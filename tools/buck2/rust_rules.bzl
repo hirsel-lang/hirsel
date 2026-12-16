@@ -275,7 +275,7 @@ def _rust(rule, name, component = None, **attrs):
     root = attrs.get("crate_root", "")
     programs = {
         "crates/hirsel-core-driver/src/lib.rs": ["module-plan"],
-        "crates/hirsel-cli/src/lib.rs": ["submission", "diagnostic"],
+        "crates/hirsel-cli/src/lib.rs": ["submission", "diagnostic", "foreign-header"],
         "crates/hirsel-worker/src/main.rs": ["submission", "registry"],
     }.get(root)
     if programs:
@@ -385,7 +385,7 @@ def _eval_producer(deps):
         exec_compatible_with = _compile_constraints("eval-package-producer"),
         target_compatible_with = ["root//tools/buck2:eval_generator"],
     )
-    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "diagnostic"]}
+    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "diagnostic", "foreign_header"]}
     _eval_package(
         name = "eval-package",
         producer = ":eval-package-producer",

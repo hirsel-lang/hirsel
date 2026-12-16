@@ -565,19 +565,3 @@ fn definition_path(text: &str) -> Option<&str> {
         && DefPath::from_full(text).is_some())
     .then_some(text)
 }
-
-pub fn c_scalar(scalar: Scalar) -> &'static str {
-    match scalar {
-        Scalar::I8 => "int8_t",
-        Scalar::I16 => "int16_t",
-        Scalar::I32 => "int32_t",
-        Scalar::I64 => "int64_t",
-        Scalar::U8 => "uint8_t",
-        Scalar::U16 => "uint16_t",
-        Scalar::U32 => "uint32_t",
-        Scalar::U64 => "uint64_t",
-        Scalar::F32 => "float",
-        Scalar::F64 => "double",
-        Scalar::Bool | Scalar::Char => unreachable!("not FFI-5 scalars"),
-    }
-}

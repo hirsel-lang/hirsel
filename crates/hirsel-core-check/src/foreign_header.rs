@@ -1,11 +1,11 @@
-//! FFI-3's C declaration and ABI text, derived from the checked headers.
+//! Checked facts for foreign interface inspection.
+use hirsel_code_admission::foreign_header::contained_state_refusal;
 pub use hirsel_code_admission::foreign_header::{Abi, Argument, Return};
-use hirsel_code_admission::foreign_header::{c_scalar, contained_state_refusal};
 use hirsel_core_front::{AbiParameter, AbiResult, ModuleInput, Program};
+use hirsel_core_ids::encoding;
 use hirsel_core_ids::{DefPath, ForeignThread};
 use hirsel_core_resolve::{CorpusManifest, ModulePath, SourceId};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
 use std::io;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,13 +100,13 @@ fn host_state(
     }
 }
 
-pub fn header(
+pub fn header_facts(
     inputs: CorpusManifest,
     module: &DefPath,
     manifested: &Manifested,
     print: Print,
     paths: &crate::diagnostics::DiagnosticPaths,
-) -> io::Result<String> {
+) -> io::Result<Vec<u8>> {
     let Manifested {
         prefix,
         binding,
@@ -205,12 +205,14 @@ pub fn header(
     } else {
         None
     };
-    let mut prototypes = String::from("#include <stdint.h>\n\n");
-    let mut text = String::new();
+    let mut facts = encoding::encode_fixed(&(
+        print == Print::Abi,
+        contained,
+        thread.as_str(),
+        signatures.len(),
+    ))?;
     for signature in signatures {
         let symbol = binding.symbol(prefix, &signature.name);
-        let mut c_params = Vec::new();
-        let mut abi_params = Vec::new();
         // FFI-12: a contained header's `mut s: S` is its interface's host
         // state, never an operand, whatever ABI form `S` also has.
         let operands = if *contained {
@@ -231,83 +233,29 @@ pub fn header(
             signature.params.len()
         };
         let skipped = signature.params.len() - operands;
+        encoding::write_fixed_vec(&mut facts, &(symbol, signature.waits, operands))?;
         for (name, parameter) in &signature.params[skipped..] {
+            encoding::write_fixed_vec(&mut facts, name)?;
             match parameter {
-                AbiParameter::Scalar(scalar) => {
-                    c_params.push(c_scalar(*scalar).into());
-                    abi_params.push(scalar.name().into());
-                }
+                AbiParameter::Scalar(s) => encoding::write_fixed_vec(&mut facts, &(0u8, s.name()))?,
                 AbiParameter::List { element, mutable } => {
-                    let c = c_scalar(*element);
-                    if *mutable {
-                        c_params.push(format!("{c} *{name}_ptr"));
-                        abi_params.push(format!("mut list {}", element.name()));
-                    } else {
-                        c_params.push(format!("const {c} *{name}_ptr"));
-                        abi_params.push(format!("list {}", element.name()));
-                    }
-                    // FFI-12: a contained loan passes a wasm32 element count.
-                    let len = if *contained { "uint32_t" } else { "uint64_t" };
-                    c_params.push(format!("{len} {name}_len"));
+                    encoding::write_fixed_vec(&mut facts, &(1u8, element.name(), mutable))?
                 }
-                AbiParameter::Handle { kind, release } => {
-                    c_params.push("void *".into());
-                    let mode = if *release { "take" } else { "handle" };
-                    abi_params.push(format!("{mode} {}", kind.definition_identity()));
-                }
-                AbiParameter::Dir => {
-                    c_params.push(format!("int {name}_fd"));
-                    c_params.push(format!("uint32_t {name}_flags"));
-                    abi_params.push("dir".into());
-                }
+                AbiParameter::Handle { kind, release } => encoding::write_fixed_vec(
+                    &mut facts,
+                    &(2u8, kind.definition_identity(), release),
+                )?,
+                AbiParameter::Dir => facts.push(3),
             }
         }
-        if c_params.is_empty() {
-            c_params.push("void".into());
-        }
-        let (c_result, abi_result) = match signature.result {
-            AbiResult::Bytes => ("uint64_t", "bytes".into()),
-            AbiResult::Unit => ("void", "()".into()),
-            AbiResult::Scalar(scalar) => (c_scalar(scalar), scalar.name().into()),
-            AbiResult::New(kind) => ("void *", format!("new {}", kind.definition_identity())),
-        };
-        let mode = if *contained {
-            "contained"
-        } else {
-            match thread {
-                ForeignThread::Any => {
-                    if signature.waits {
-                        "waits"
-                    } else {
-                        "stack"
-                    }
-                }
-                ForeignThread::Own => "own",
-                ForeignThread::Initial => "initial",
+        match signature.result {
+            AbiResult::Scalar(s) => encoding::write_fixed_vec(&mut facts, &(0u8, s.name()))?,
+            AbiResult::New(kind) => {
+                encoding::write_fixed_vec(&mut facts, &(1u8, kind.definition_identity()))?
             }
-        };
-        writeln!(prototypes, "{c_result} {symbol}({});", c_params.join(", ")).unwrap();
-        writeln!(
-            text,
-            "{symbol} {mode} ({}) -> {abi_result}",
-            abi_params.join(", ")
-        )
-        .unwrap();
+            AbiResult::Bytes => facts.push(2),
+            AbiResult::Unit => facts.push(3),
+        }
     }
-    if print == Print::Abi {
-        return Ok(text);
-    }
-    if *contained {
-        return Ok(prototypes);
-    }
-    let escaped = text
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n");
-    // Mach-O names a section by segment and section (FFI-3).
-    write!(
-        prototypes,
-        "\n#ifdef __APPLE__\n#define HIRSEL_ABI_SECTION \"__TEXT,__hirsel_abi\"\n#else\n#define HIRSEL_ABI_SECTION \".hirsel_abi\"\n#endif\n#define HIRSEL_ABI_TEXT \\\n    static const char hirsel_abi[sizeof(\"{escaped}\") - 1] \\\n        __attribute__((used, section(HIRSEL_ABI_SECTION))) = \"{escaped}\";\n"
-    ).unwrap();
-    Ok(prototypes)
+    Ok(facts)
 }

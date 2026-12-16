@@ -291,9 +291,20 @@ pub(super) fn foreign_header(
     };
     let manifested = manifested.ok_or("inspect --foreign-header requires a foreign manifest")?;
     let inputs = request.inputs.clone();
-    let text =
-        hirsel_core_driver::foreign_header::header(inputs, module, &manifested, print, paths)?;
-    print!("{text}");
+    let facts = hirsel_core_driver::foreign_header::header_facts(
+        inputs,
+        module,
+        &manifested,
+        print,
+        paths,
+    )?;
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.foreign-header.v1",
+        include_bytes!(concat!("../../foreign-header.", "ir")),
+        include_bytes!(concat!("../../foreign-header.", "digest")),
+        facts,
+    )?;
+    print!("{}", std::str::from_utf8(&bytes)?);
     Ok(true)
 }
 

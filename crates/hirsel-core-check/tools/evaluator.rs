@@ -50,6 +50,7 @@ fn main() -> io::Result<()> {
         ),
         PackageManifest::directory(&sources.join("core/core"), package("core"), true)?,
     ];
+    let (worker, entry);
     let (domain, roots): (&str, &[&str]) = if program == "registry" {
         packages.insert(
             0,
@@ -68,36 +69,6 @@ fn main() -> io::Result<()> {
             "hirsel.registry-check.v2",
             &["hirsel.ai/registry_check@1/manifest/worker"],
         )
-    } else if program == "submission" || program == "module_plan" || program == "diagnostic" {
-        let (name, domain, root) = if program == "diagnostic" {
-            (
-                "diagnostic",
-                "hirsel.diagnostic.v1",
-                &["hirsel.ai/guest_eval@1/diagnostic/worker"],
-            )
-        } else if program == "submission" {
-            (
-                "submission",
-                "hirsel.guest-submission.v4",
-                &["hirsel.ai/guest_eval@1/submission/worker"],
-            )
-        } else {
-            (
-                "module_plan",
-                "hirsel.module-plan.v2",
-                &["hirsel.ai/guest_eval@1/module_plan/worker"],
-            )
-        };
-        packages.insert(
-            0,
-            modules(
-                &sources.join("compiler/hirsel-guest-eval"),
-                "hirsel.ai/guest_eval",
-                &[(name, name)],
-                &["core"],
-            ),
-        );
-        (domain, root)
     } else if program == "evaluator" {
         packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
         packages.insert(
@@ -144,7 +115,26 @@ fn main() -> io::Result<()> {
             ],
         )
     } else {
-        return Err(io::Error::other("unknown closed program"));
+        let name = program.to_str().unwrap_or_default();
+        let domain = match name {
+            "diagnostic" => "hirsel.diagnostic.v1",
+            "foreign_header" => "hirsel.foreign-header.v1",
+            "submission" => "hirsel.guest-submission.v4",
+            "module_plan" => "hirsel.module-plan.v2",
+            _ => return Err(io::Error::other("unknown closed program")),
+        };
+        packages.insert(
+            0,
+            modules(
+                &sources.join("compiler/hirsel-guest-eval"),
+                "hirsel.ai/guest_eval",
+                &[(name, name)],
+                &["core"],
+            ),
+        );
+        worker = format!("hirsel.ai/guest_eval@1/{name}/worker");
+        entry = [worker.as_str()];
+        (domain, &entry)
     };
     let inputs = CorpusManifest {
         core: package("core"),
