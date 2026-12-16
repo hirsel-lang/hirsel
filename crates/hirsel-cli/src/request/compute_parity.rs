@@ -241,7 +241,13 @@ pub(in super::super) fn parity(
         &mut meter,
     )?;
     let sites = SiteResolver::new(&wasm, &sources)?;
-    let module = Module::new(&Engine::default(), &wasm)?;
+    let engine =
+        hirsel_rt_kernel::fiber::with_chained_fault_installer(Engine::default).map_err(|err| {
+            hirsel_rt_kernel::run_stop::Stop::from(err)
+                .name()
+                .to_owned()
+        })?;
+    let module = Module::new(&engine, &wasm)?;
     let entries: BTreeMap<_, _> = descriptor
         .exports
         .into_iter()

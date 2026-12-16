@@ -116,7 +116,14 @@ pub(crate) fn compile_bytes(
     {
         return Ok(artifact);
     }
-    let artifact = precompile(target, &checked)?;
+    let artifact =
+        hirsel_rt_kernel::fiber::with_chained_fault_installer(|| precompile(target, &checked))
+            .map_err(|err| {
+            AdmissionError::Refused(format!(
+                "FFI-15: fault handler check failed: {}",
+                hirsel_rt_kernel::run_stop::Stop::from(err).name()
+            ))
+        })??;
     if let Some((cache, key)) = key {
         cache.store.put_keyed(key, &artifact)?;
     }

@@ -61,6 +61,10 @@ static PREVIOUS_SLOT: [AtomicPtr<libc::sigaction>; FAULT_COUNT] =
 static ARM_LOCK: Mutex<()> = Mutex::new(());
 /// How many of `FAULTS`, from the front, have Hirsel's handler.
 static ARMED: AtomicUsize = AtomicUsize::new(0);
+/// Trusted chaining handler installed over Hirsel's handler for each signal in
+/// `FAULTS` (for example Wasmtime's trap handler, which chains non-Wasm faults
+/// back to Hirsel's `fault`). Zero means none registered.
+static CHAINED_HANDLER: [AtomicUsize; FAULT_COUNT] = [const { AtomicUsize::new(0) }; FAULT_COUNT];
 
 /// Diagnostic counters for the room-check laws (EMB-3).
 static GUARD_HITS: AtomicUsize = AtomicUsize::new(0);
@@ -106,8 +110,64 @@ fn sigactions_equal(a: &libc::sigaction, b: &libc::sigaction) -> bool {
     })
 }
 
-fn is_hirsel_handler(action: &libc::sigaction) -> bool {
-    action.sa_sigaction == fault as *const () as usize && (action.sa_flags & libc::SA_SIGINFO) != 0
+fn is_armed_handler(index: usize, action: &libc::sigaction) -> bool {
+    if (action.sa_flags & libc::SA_SIGINFO) == 0 {
+        return false;
+    }
+    if action.sa_sigaction == fault as *const () as usize {
+        return true;
+    }
+    let chained = CHAINED_HANDLER[index].load(Ordering::Acquire);
+    chained != 0 && action.sa_sigaction == chained
+}
+
+fn verify_armed(armed: usize) -> Result<(), ArmError> {
+    for (i, &signal) in FAULTS.iter().enumerate().take(armed) {
+        // SAFETY: querying current disposition without modifying it.
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigaction(signal, ptr::null(), &mut current) } != 0 {
+            return Err(ArmError::SignalStack);
+        }
+        if !is_armed_handler(i, &current) {
+            return Err(ArmError::FaultHandlerReplaced);
+        }
+    }
+    Ok(())
+}
+
+/// Run `install` under `ARM_LOCK` for an in-process subsystem (such as Wasmtime)
+/// that installs a `SA_SIGINFO` signal handler chaining non-owned faults to the
+/// previously installed handler.
+///
+/// Verifies every already-armed signal before `install`, then records any single
+/// `SA_SIGINFO` handler that `install` placed over Hirsel's handler so subsequent
+/// [`arm_embedded`] and [`arm_code`] checks accept that exact chainer while still
+/// refusing any unexpected replacement with [`ArmError::FaultHandlerReplaced`].
+pub fn with_chained_fault_installer<T>(install: impl FnOnce() -> T) -> Result<T, ArmError> {
+    let _guard = ARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let armed = ARMED.load(Ordering::Acquire);
+    verify_armed(armed)?;
+    let output = install();
+    for (i, &signal) in FAULTS.iter().enumerate().take(armed) {
+        // SAFETY: querying current disposition without modifying it.
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigaction(signal, ptr::null(), &mut current) } != 0 {
+            return Err(ArmError::SignalStack);
+        }
+        if is_armed_handler(i, &current) {
+            continue;
+        }
+        let valid_chainer = (current.sa_flags & libc::SA_SIGINFO) != 0
+            && (current.sa_flags & libc::SA_RESETHAND) == 0
+            && current.sa_sigaction != libc::SIG_DFL
+            && current.sa_sigaction != libc::SIG_IGN;
+        if valid_chainer && CHAINED_HANDLER[i].load(Ordering::Acquire) == 0 {
+            CHAINED_HANDLER[i].store(current.sa_sigaction, Ordering::Release);
+        } else {
+            return Err(ArmError::FaultHandlerReplaced);
+        }
+    }
+    Ok(output)
 }
 
 /// Install Hirsel's fault handler once per process, publishing the previous
@@ -130,16 +190,7 @@ pub fn arm_code() -> Result<(), ArmError> {
 fn arm_through(count: usize) -> Result<(), ArmError> {
     let _guard = ARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let armed = ARMED.load(Ordering::Acquire);
-    for &signal in &FAULTS[..armed] {
-        // SAFETY: querying current disposition without modifying it.
-        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
-        if unsafe { libc::sigaction(signal, ptr::null(), &mut current) } != 0 {
-            return Err(ArmError::SignalStack);
-        }
-        if !is_hirsel_handler(&current) {
-            return Err(ArmError::FaultHandlerReplaced);
-        }
-    }
+    verify_armed(armed)?;
     if count <= armed {
         return Ok(());
     }

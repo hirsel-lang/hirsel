@@ -409,3 +409,97 @@ fn replaced_handler_child() {
         assert_eq!(cur.sa_sigaction, host_replacement as *const () as usize);
     }
 }
+
+#[test]
+fn chained_fault_handler_is_accepted_while_unexpected_replacement_is_still_refused() {
+    let out = spawn_child("embed_stop_tests::signal::chained_handler_child", "run");
+    assert!(
+        out.status.success(),
+        "chained_handler_child failed: {out:?}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[ignore = "isolated chained handler child, invoked by named parent"]
+fn chained_handler_child() {
+    static mut CHAINED_PREV: libc::sigaction = unsafe { std::mem::zeroed() };
+    unsafe extern "C" fn trusted_chainer(
+        sig: libc::c_int,
+        info: *mut libc::siginfo_t,
+        ctx: *mut libc::c_void,
+    ) {
+        unsafe {
+            let prev = CHAINED_PREV;
+            if (prev.sa_flags & libc::SA_SIGINFO) != 0 {
+                let next: unsafe extern "C" fn(
+                    libc::c_int,
+                    *mut libc::siginfo_t,
+                    *mut libc::c_void,
+                ) = std::mem::transmute(prev.sa_sigaction);
+                next(sig, info, ctx);
+            }
+        }
+    }
+    unsafe extern "C" fn unexpected_replacement(_: libc::c_int) {}
+    unsafe extern "C" fn ok_entry(_: *mut Context, _: *const Config, _: *mut MainResult) -> u8 {
+        0
+    }
+
+    let gen1 = Execution::contained();
+    let cfg = test_config(ptr::null_mut());
+    assert_eq!(
+        unsafe { run_contained_worker(&gen1, &cfg, ok_entry) },
+        Ok(0)
+    );
+
+    // An authorized chaining SA_SIGINFO handler (such as Wasmtime's trap handler)
+    // installed over Hirsel's handler must be accepted by subsequent arm checks.
+    fiber::with_chained_fault_installer(|| unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER | libc::SA_ONSTACK;
+        act.sa_sigaction = trusted_chainer as *const () as usize;
+        libc::sigemptyset(&mut act.sa_mask);
+        assert_eq!(
+            libc::sigaction(libc::SIGSEGV, &act, &raw mut CHAINED_PREV),
+            0
+        );
+    })
+    .unwrap();
+
+    assert_eq!(fiber::arm_embedded(), Ok(()));
+    let gen2 = Execution::contained();
+    assert_eq!(
+        unsafe { run_contained_worker(&gen2, &cfg, ok_entry) },
+        Ok(0)
+    );
+
+    // Genuine unexpected replacement after chaining must still be refused fail-closed.
+    unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = unexpected_replacement as *const () as usize;
+        libc::sigemptyset(&mut act.sa_mask);
+        assert_eq!(libc::sigaction(libc::SIGSEGV, &act, ptr::null_mut()), 0);
+    }
+
+    assert_eq!(fiber::arm_embedded(), Err(ArmError::FaultHandlerReplaced));
+    assert_eq!(
+        fiber::with_chained_fault_installer(|| ()),
+        Err(ArmError::FaultHandlerReplaced)
+    );
+    let gen3 = Execution::contained();
+    match unsafe { run_contained_worker(&gen3, &cfg, ok_entry) } {
+        Err(EndReason::RunStop(stop)) => assert_eq!(stop.name(), "FaultHandlerReplaced"),
+        other => panic!("expected FaultHandlerReplaced, got {other:?}"),
+    }
+
+    // Host's action must be untouched (never reinstalled).
+    unsafe {
+        let mut cur: libc::sigaction = std::mem::zeroed();
+        assert_eq!(libc::sigaction(libc::SIGSEGV, ptr::null(), &mut cur), 0);
+        assert_eq!(
+            cur.sa_sigaction,
+            unexpected_replacement as *const () as usize
+        );
+    }
+}

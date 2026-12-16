@@ -324,7 +324,17 @@ fn verify_archives(
         root,
         recipe,
         budget,
-        hirsel_code_admission_host::compile_recipe_module,
+        |leaf, pin, bytes, target| {
+            hirsel_rt_kernel::fiber::with_chained_fault_installer(|| {
+                hirsel_code_admission_host::compile_recipe_module(leaf, pin, bytes, target)
+            })
+            .map_err(|err| {
+                AdmissionError::Refused(format!(
+                    "FFI-15: fault handler check failed: {}",
+                    hirsel_rt_kernel::run_stop::Stop::from(err).name()
+                ))
+            })?
+        },
         load,
     )?;
     Ok(crate::foreign_archive::LinkArchives::from_checked(

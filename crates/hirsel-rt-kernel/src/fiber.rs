@@ -32,6 +32,7 @@ pub use fault::arm_code;
 pub use fault::fault as check_fault;
 pub use fault::{
     Alternate, ArmError, arm_embedded, growth_faults, guard_hits, reset_fault_counters,
+    with_chained_fault_installer,
 };
 
 // The scripted runtime exercises the minimum admitted task mapping.

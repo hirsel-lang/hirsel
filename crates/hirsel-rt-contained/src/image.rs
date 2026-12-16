@@ -88,13 +88,16 @@ impl RunEngine {
         pin: CodePin,
         allocator: Option<allocator::Policy>,
     ) -> Result<Image, Error> {
-        let engine = ImageEngine::new(
-            self.slots.clone(),
-            self.slots.clone(),
-            hirsel_core_ids::foreign_settings::FIBER_BYTES as usize,
-            self.stack,
-            pin,
-        )?;
+        let engine = hirsel_rt_kernel::fiber::with_chained_fault_installer(|| {
+            ImageEngine::new(
+                self.slots.clone(),
+                self.slots.clone(),
+                hirsel_core_ids::foreign_settings::FIBER_BYTES as usize,
+                self.stack,
+                pin,
+            )
+        })
+        .unwrap_or_else(|err| hirsel_rt_kernel::run_stop::raise(err.into()))?;
         // SAFETY: the pin is now owned by the engine's code-memory handler.
         let loaded = unsafe { engine.load(artifact) }?;
         let mut linker = Linker::new(engine.engine());
