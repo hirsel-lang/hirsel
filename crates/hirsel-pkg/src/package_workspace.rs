@@ -66,6 +66,7 @@ pub struct Workspace {
 
 mod edges;
 use edges::{EdgeInputs, is_removed_toolchain};
+pub use edges::{check_charge, resolve_dependency};
 #[cfg(test)]
 mod driver_packages_tests;
 mod open;
@@ -712,18 +713,7 @@ impl Workspace {
         let mut policies = BTreeMap::new();
         let mut incomplete = false;
         for (id, (_, relative, manifest, package)) in &drafts {
-            if package.inherit_charge
-                && workspace
-                    .as_ref()
-                    .and_then(|config| config.charge.as_ref())
-                    .is_none()
-            {
-                return Err(format!(
-                    "{}: package.charge: the workspace declares no charge",
-                    manifest.display()
-                )
-                .into());
-            }
+            check_charge(package, workspace.as_ref(), manifest)?;
             let mut edges = BTreeMap::new();
             let mut aliases = BTreeMap::new();
             let mut ceilings = BTreeMap::new();

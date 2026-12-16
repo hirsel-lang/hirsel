@@ -10,9 +10,16 @@ fn component(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fn open(packages: &[(&str, Vec<(&str, &str)>)]) -> Vec<u8> {
+    open_with_pin(packages, None)
+}
+
+fn open_with_pin(
+    packages: &[(&str, Vec<(&str, &str)>)],
+    pin: Option<(hirsel_pkg::package_content::Root, &[u8])>,
+) -> Vec<u8> {
     let mut input = b"HIRSELWS\x00\x01".to_vec();
     component(&mut input, b"host");
-    input.extend((packages.len() as u64).to_le_bytes());
+    input.extend((packages.len() as u64 + u64::from(pin.is_some())).to_le_bytes());
     for (dir, files) in packages {
         component(&mut input, dir.as_bytes());
         input.extend((files.len() as u64).to_le_bytes());
@@ -20,6 +27,15 @@ fn open(packages: &[(&str, Vec<(&str, &str)>)]) -> Vec<u8> {
             component(&mut input, path.as_bytes());
             component(&mut input, text.as_bytes());
         }
+    }
+    if let Some((root, bytes)) = pin {
+        component(
+            &mut input,
+            format!("@{}", hirsel_core_ids::ContentHash(root.0)).as_bytes(),
+        );
+        input.extend(1u64.to_le_bytes());
+        component(&mut input, b"content");
+        component(&mut input, bytes);
     }
     input
 }
@@ -243,5 +259,169 @@ fn test_membership_and_authority_evidence_are_explicit() {
         let evidence = ask(&state, 5, "sample", 0);
         assert_eq!(evidence.0, 0);
         assert!(evidence.1.windows(5).any(|p| p == b"Clock"));
+    }
+}
+
+#[test]
+fn inherited_workspace_edits_rebind_references_and_charge() {
+    let temp = tempfile::tempdir().unwrap();
+    let caps = Bounds {
+        raw: 1 << 20,
+        total: 4 << 20,
+        packages: 8,
+        output: 4 << 20,
+    };
+    let run = |input: Vec<u8>| {
+        run_request(
+            hirsel_compiler_id::IDENTITY,
+            temp.path(),
+            &caps,
+            &input,
+            |_| {},
+        )
+        .unwrap()
+    };
+    let root = r#"pkg_v1.Workspace(members: ["app", "left", "right"], charge: Some(ChargeV1),
+        dependencies: Some([("dep", Path(package: "fixture.test/left", major: 1, path: "left", authority: []))]))"#;
+    let app = manifest("local/app", "main")
+        .replace("ChargeV1", "WorkspaceCharge")
+        .replace("dependencies: []", r#"dependencies: [("dep", Inherit)]"#);
+    let left = source_manifest("fixture.test/left", "main", "left");
+    let right = source_manifest("fixture.test/right", "main", "right");
+    let fresh = |root: &str| {
+        run(open(&[
+            ("ws", vec![("hirsel.hcfg", root)]),
+            (
+                "ws/app",
+                vec![
+                    ("hirsel.hcfg", &app),
+                    ("main.hirsel", "pub fn call() -> u64 { dep.value() }"),
+                ],
+            ),
+            (
+                "ws/left",
+                vec![("hirsel.hcfg", &left), ("main.hirsel", LIB_GOOD)],
+            ),
+            (
+                "ws/right",
+                vec![("hirsel.hcfg", &right), ("main.hirsel", LIB_GOOD)],
+            ),
+        ]))
+    };
+    let before = fresh(root);
+    let change = |text: &str| run(edit(&before, &[("ws", "hirsel.hcfg", text)]));
+    let redirected = root
+        .replace("fixture.test/left", "fixture.test/right")
+        .replace("path: \"left\"", "path: \"right\"");
+    let after = change(&redirected);
+    assert_eq!(after, fresh(&redirected));
+    for (state, target) in [
+        (&before, "ws/left/main.hirsel"),
+        (&after, "ws/right/main.hirsel"),
+    ] {
+        let (tag, result) = ask(state, 1, "ws/app/main.hirsel", 27);
+        assert_eq!(tag, 0);
+        assert_eq!(status(&result), (vec![0; 4], 0));
+        assert!(result.windows(target.len()).any(|s| s == target.as_bytes()));
+    }
+    for (bad, expected) in [
+        (root.replace("Some(ChargeV1)", "None"), "declares no charge"),
+        (root.replace("\"dep\"", "\"other\""), "declares no dep"),
+        (
+            root.replace("path: \"left\"", "path: \"right\""),
+            "binding mismatch",
+        ),
+        (
+            root.replace("path: \"left\"", "path: \"../ws/left\""),
+            "invalid member path",
+        ),
+        (root.replace("\"app\", ", ""), "not a member"),
+    ] {
+        let state = change(&bad);
+        assert_eq!(status(&ask(&state, 2, "call", 0).1).0, [0, 2, 0, 0]);
+        let (tag, result) = ask(&state, 0, "", 0);
+        assert_eq!(tag, 0);
+        assert!(
+            result
+                .windows(expected.len())
+                .any(|s| s == expected.as_bytes()),
+            "{expected}: {}",
+            String::from_utf8_lossy(&result)
+        );
+        assert_eq!(run(edit(&state, &[("ws", "hirsel.hcfg", root)])), before);
+    }
+    let missing = change(&root.replace("\"app\", ", "\"absent\", \"app\", "));
+    assert_eq!(status(&ask(&missing, 2, "call", 0).1).0, [2, 0, 0, 0]);
+}
+
+#[test]
+fn workspace_requires_exact_pin_bytes_even_with_archive_locator() {
+    use hirsel_pkg::package_content::PackageArchive;
+    let temp = tempfile::tempdir().unwrap();
+    let caps = Bounds {
+        raw: 1 << 20,
+        total: 4 << 20,
+        packages: 8,
+        output: 4 << 20,
+    };
+    let archive = temp.path().join("dep.hpkg");
+    let expected = package_archive(temp.path(), &archive, LIB_GOOD);
+    let read = || {
+        PackageArchive::read(std::fs::File::open(&archive).unwrap(), false)
+            .unwrap()
+            .0
+    };
+    let correct = read();
+    let wrong = package_archive(temp.path(), &archive, "pub fn value() -> u64 { 7u64 }");
+    let other = read();
+    std::fs::write(
+        &archive,
+        PackageArchive::encode(expected, &correct.entries, None).unwrap(),
+    )
+    .unwrap();
+    let app = manifest("local/app", "main").replace("dependencies: []", &format!(
+        r#"dependencies: [("dep", Published(package: "fixture.test/archive", major: 1, root: "{expected}", locator: Archive("dep.hpkg"), authority: []))]"#,
+    ));
+    let run = |pin: Option<(hirsel_pkg::package_content::Root, &[u8])>| {
+        let frame = open_with_pin(
+            &[(
+                "app",
+                vec![
+                    ("hirsel.hcfg", &app),
+                    ("main.hirsel", "pub fn call() -> u64 { dep.value() }"),
+                ],
+            )],
+            pin,
+        );
+        run_request(
+            hirsel_compiler_id::IDENTITY,
+            temp.path(),
+            &caps,
+            &frame,
+            |_| {},
+        )
+        .unwrap()
+    };
+    let bytes = &correct.entries[&expected].encoded;
+    let other_bytes = &other.entries[&wrong].encoded;
+    let state = run(Some((expected, bytes)));
+    assert_eq!(status(&ask(&state, 2, "value", 0).1), (vec![0, 0], 0));
+    for (state, coverage, reason) in [
+        (run(None), vec![2], "missing dependency"),
+        (
+            run(Some((wrong, other_bytes))),
+            vec![0, 2],
+            "binding mismatch",
+        ),
+        (
+            run(Some((expected, other_bytes))),
+            vec![2, 2],
+            "invalid pinned content",
+        ),
+    ] {
+        assert_eq!(status(&ask(&state, 2, "value", 0).1).0, coverage);
+        let (tag, result) = ask(&state, 0, "", 0);
+        assert_eq!(tag, 0);
+        assert!(result.windows(reason.len()).any(|s| s == reason.as_bytes()));
     }
 }

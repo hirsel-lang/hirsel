@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+mod inputs;
+use inputs::{Manifests, Toolchain};
+
 type Files = BTreeMap<String, Vec<u8>>;
 type Inventory = BTreeMap<String, Files>;
 
@@ -190,6 +193,8 @@ pub fn run_request(
     let mut members = BTreeMap::new();
     let mut ids = BTreeMap::<Id, &str>::new();
     let mut digests = BTreeMap::new();
+    let mut manifests = Manifests::default();
+    let mut toolchain = Toolchain::new(compiler);
     for (directory, files) in &inventory {
         if directory.starts_with('@')
             && (directory.contains('/') || files.keys().any(|name| name != "content"))
@@ -205,19 +210,28 @@ pub fn run_request(
                 return Err(Refusal::Limit(Limit::Input));
             }
         }
-        let member = Member::read(directory, files, tests != 0);
-        if let Ok(member) = &member
-            && ids.insert(member.content.id.clone(), directory).is_some()
-        {
-            return Err(Refusal::Rejected(format!(
-                "duplicate package {}",
-                member.content.id
-            )));
+        manifests.parse(directory, files);
+    }
+    for (directory, files) in &inventory {
+        let mut stamps = Vec::new();
+        if !manifests.workspace_only(directory) {
+            let member = Member::read(directory, files, tests != 0, &manifests);
+            if let Ok(member) = &member
+                && ids.insert(member.content.id.clone(), directory).is_some()
+            {
+                return Err(Refusal::Rejected(format!(
+                    "duplicate package {}",
+                    member.content.id
+                )));
+            }
+            if let Ok(member) = &member {
+                stamps = toolchain.stamps(member);
+            }
+            members.insert(directory.as_str(), member);
         }
-        members.insert(directory.as_str(), member);
         digests.insert(
             directory.as_str(),
-            encoding::hash_fixed("hirsel.workspace.files", &files).map_err(internal)?,
+            encoding::hash_fixed("hirsel.workspace.files", &(files, stamps)).map_err(internal)?,
         );
     }
     let revision = encoding::hash_fixed("hirsel.workspace", &(&identity, host, tests, &digests))
@@ -232,7 +246,10 @@ pub fn run_request(
     let mut cache = editor_cache::Cache::default();
     for (directory, files) in &inventory {
         let dir = directory.as_str();
-        let pinned = members[dir].as_ref().ok().filter(|m| m.root.is_some());
+        let pinned = members
+            .get(dir)
+            .and_then(|m| m.as_ref().ok())
+            .filter(|m| m.root.is_some());
         out.text(directory)?;
         out.count(files.len() + pinned.map_or(0, |m| m.content.files.len()))?;
         if let Some(member) = pinned {
@@ -247,11 +264,36 @@ pub fn run_request(
             out.count(bytes.len())?;
             out.write(bytes)?;
         }
-        let closure = closure(dir, &members, &ids);
         let mut facts = empty(caps.output);
+        let root_status = manifests.root_status(dir);
+        if manifests.workspace_only(dir) {
+            out.text("")?;
+            facts.text("")?;
+            match root_status.unwrap() {
+                Ok(()) => {
+                    facts.write(&[0])?;
+                    facts.text("")?;
+                    facts.count(12)?;
+                    facts.write(&[0; 24])?;
+                }
+                Err(error) => unavailable(&mut facts, dir, &error)?,
+            }
+            out.count(facts.bytes.len())?;
+            out.write(&facts.bytes)?;
+            continue;
+        }
+        let closure = root_status
+            .unwrap_or(Ok(()))
+            .and_then(|()| closure(dir, &members, &ids));
         let fingerprint = match &closure {
             Ok(packages) => {
-                let stamps: Vec<_> = packages.iter().map(|&p| (p, digests[p])).collect();
+                let stamps: Vec<_> = packages
+                    .iter()
+                    .map(|&p| {
+                        let root = members[p].as_ref().unwrap().workspace.as_deref();
+                        (p, digests[p], root.map(|r| (r, digests[r])))
+                    })
+                    .collect();
                 encoding::hash_fixed("hirsel.workspace.inputs", &(&identity, host, tests, stamps))
                     .map_err(internal)?
                     .to_string()
@@ -269,7 +311,7 @@ pub fn run_request(
         }
         let result = closure.and_then(|packages| {
             let member = members[dir].as_ref().unwrap();
-            let request = member.request(store, dir, &packages, &members)?;
+            let request = member.request(store, dir, &packages, &members, &toolchain)?;
             checked(dir);
             let mut check = editor_cache::Check::default();
             let product = driver
@@ -304,11 +346,17 @@ struct Member {
     dependencies: BTreeMap<String, Dependency>,
     test_dependencies: BTreeMap<String, Dependency>,
     root: Option<Root>,
+    workspace: Option<String>,
     stated_loops: bool,
 }
 
 impl Member {
-    fn read(dir: &str, files: &Files, tests: bool) -> Result<Self, String> {
+    fn read(
+        dir: &str,
+        files: &Files,
+        tests: bool,
+        manifests: &Manifests<'_>,
+    ) -> Result<Self, String> {
         if let Some(pin) = dir.strip_prefix('@') {
             let bytes = files.get("content").ok_or("missing pinned content")?;
             let root = Root::of(bytes);
@@ -334,25 +382,16 @@ impl Member {
                 content,
                 dependencies,
                 root: Some(root),
+                workspace: None,
                 tests: BTreeMap::new(),
                 test_dependencies: BTreeMap::new(),
                 stated_loops: false,
             });
         }
-        let manifest = format!("{dir}/{MANIFEST}");
-        let bytes = files
-            .get(MANIFEST)
-            .ok_or_else(|| format!("missing {manifest}"))?;
-        let package = Manifest::parse(bytes, Path::new(&manifest))?
-            .package
-            .ok_or_else(|| format!("{manifest}: expected package"))?;
-        if package.driver.is_some()
-            || package.open_alias.is_some()
-            || !package.foreign.is_empty()
-            || package.inherit_charge
-        {
+        let (package, workspace) = manifests.package(dir, tests)?;
+        if package.driver.is_some() || package.open_alias.is_some() || !package.foreign.is_empty() {
             return Err(format!(
-                "{manifest}: requires a driver, foreign input or inherited workspace settings"
+                "{dir}/{MANIFEST}: requires a driver or foreign input"
             ));
         }
         let sources = |names: &BTreeMap<String, Vec<String>>| {
@@ -388,6 +427,7 @@ impl Member {
         Ok(Self {
             content,
             root: None,
+            workspace: workspace.map(str::to_owned),
             stated_loops: package.stated_loops,
             dependencies: package.dependencies,
             tests: if tests {
@@ -395,11 +435,7 @@ impl Member {
             } else {
                 Default::default()
             },
-            test_dependencies: if tests {
-                package.test_dependencies
-            } else {
-                Default::default()
-            },
+            test_dependencies: package.test_dependencies,
         })
     }
 
@@ -415,9 +451,11 @@ impl Member {
         dir: &str,
         packages: &BTreeSet<&str>,
         members: &Members<'_>,
+        toolchain: &Toolchain,
     ) -> Result<CheckRequest, String> {
         let mut request = CheckRequest::library_request(None, store).map_err(|e| e.to_string())?;
         let mut ceilings = BTreeMap::<Id, Vec<_>>::new();
+        let mut bound = BTreeSet::new();
         let mut needs_std = false;
         for &path in packages {
             let member = members[path].as_ref().unwrap();
@@ -426,7 +464,7 @@ impl Member {
             for (name, dep) in member.edges(selected) {
                 let id = match dep {
                     Dependency::Toolchain(id) => {
-                        needs_std |= id.name == "std";
+                        bound.insert(id);
                         id
                     }
                     Dependency::Member(id, _, ceiling)
@@ -474,6 +512,11 @@ impl Member {
             }
             request.inputs.packages.push(package);
         }
+        toolchain.add(&bound, &mut request)?;
+        needs_std |= request.inputs.packages.iter().any(|p| {
+            p.dependencies
+                .contains(&hirsel_core_ids::PackageId::v1("std"))
+        });
         request
             .inputs
             .packages
@@ -489,6 +532,9 @@ impl Member {
                 namespace.authority = rows;
             }
         }
+        if needs_std && !bound.is_empty() {
+            toolchain.use_images(&mut request, &self.content.id)?;
+        }
         Ok(request)
     }
 }
@@ -496,7 +542,7 @@ impl Member {
 type Members<'a> = BTreeMap<&'a str, Result<Member, String>>;
 
 fn relative(dir: &str, path: &str) -> Option<String> {
-    let mut base: Vec<_> = dir.split('/').collect();
+    let mut base: Vec<_> = dir.split('/').filter(|s| !s.is_empty()).collect();
     for component in path.split('/') {
         match component {
             ".." => {
@@ -525,7 +571,7 @@ fn closure<'a>(
         for (alias, dep) in member.edges(path == dir) {
             let id = match dep {
                 Dependency::Member(id, _, _) | Dependency::Published(id, _, _, _) => id,
-                Dependency::Toolchain(id) if id.major == 1 && id.name == "std" => continue,
+                Dependency::Toolchain(_) => continue,
                 _ => return Err(format!("{path}: missing binding for {alias}")),
             };
             let &target = ids
@@ -533,8 +579,7 @@ fn closure<'a>(
                 .ok_or_else(|| format!("{path}: missing dependency {id}"))?;
             match dep {
                 Dependency::Member(_, location, _)
-                    if relative(path, location).as_deref() == Some(target)
-                        && !target.starts_with('@') => {}
+                    if location == target && !target.starts_with('@') => {}
                 Dependency::Published(_, root, _, _)
                     if members[target].as_ref().unwrap().root == Some(*root) => {}
                 _ => return Err(format!("{path}: binding mismatch for {alias}")),

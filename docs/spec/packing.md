@@ -328,13 +328,21 @@ reports a cap, the queue or the host is never cached:
 The supplied `compiler.Workspace` names member directories, each member's
 relative file paths and exact bytes, pinned library entries, a target and
 whether to include tests. Use `host` or the host target triple. The answer
-names the resolved triple. A member's `hirsel.hcfg` is a package manifest.
+names the resolved triple. Supply a package or workspace `hirsel.hcfg` in
+each directory. For example, a workspace in `ws` listing `app` needs a
+second member in `ws/app` with that package's manifest and source files.
+A workspace without a root package has a coverage row with an empty package
+identity. The nearest supplied workspace defines membership, `WorkspaceCharge`
+and `Inherit`. Inherited paths start at that root. Direct paths start at the
+declaring package.
 Paths use slash-separated nonempty components without dot, dot-dot, NUL or
 backslash. The `@` prefix names pinned content. Its root is verified against
 the supplied canonical library bytes. Pin source sites use
 `@<64 lowercase hex digits>/sources/<path>`. Local dependency paths resolve within
-the inventory. Published imports require the matching pin. The checker may
-use bundled core and std. It never follows a locator or opens an input by
+the inventory. Published imports require the matching pin. The checker uses
+bundled core and std and resolves other `Toolchain` edges, including those
+in pins, through the supervisor's registered installation and the compiler's
+vendored bindings. It never follows a locator or opens an input by
 ambient filename. Inputs confer no program, publication or project authority.
 
 `compiler.edit_workspace(base, edits)` derives a snapshot atomically.
@@ -345,8 +353,8 @@ identities, duplicate paths, repeated edits, invalid requests and limit
 failures refuse the operation. Invalid source and broken or missing manifests
 produce member diagnostics. Edits leave the base unchanged. The last owner
 dropping a snapshot releases its bytes. The revision digest covers compiler
-identity, target, test selection and all members, paths, bytes and pins in
-canonical order. It grants no access. Member facts are reusable only with
+identity, target, test selection, members, paths, bytes, pins and the selected
+toolchain archive digests in canonical order. It grants no access. Member facts are reusable only with
 unchanged inputs throughout the member's selected dependency closure.
 Every query searches the new inventory, including newly present files.
 

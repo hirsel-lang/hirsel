@@ -607,6 +607,7 @@ fn guest_evaluate_worker_seals_before_reading_a_request() {
     }
     for arg in [
         grant::module::EVALUATE_WORKER,
+        grant::workspace::WORKER_ARG,
         crate::check_library::WORKER_ARG,
     ] {
         worker_seals_before_reading_a_request(&engine_free_worker_path(), arg);

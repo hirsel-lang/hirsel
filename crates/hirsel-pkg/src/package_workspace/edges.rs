@@ -46,6 +46,46 @@ pub(super) fn is_removed_toolchain(id: &Id) -> bool {
     crate::package_content::toolchain_major(&id.name) != Some(id.major)
 }
 
+pub fn resolve_dependency<'a>(
+    dependency: &'a Dependency,
+    inherited: Option<&'a BTreeMap<String, Dependency>>,
+    name: &str,
+    relative: &'a Path,
+    manifest: &Path,
+    field: &str,
+) -> Result<(&'a Dependency, &'a Path), String> {
+    match dependency {
+        Dependency::Inherited => inherited
+            .and_then(|rows| rows.get(name))
+            .map(|dep| (dep, Path::new("")))
+            .ok_or_else(|| {
+                format!(
+                    "{}: {field}.{name}: the workspace declares no {name}",
+                    manifest.display()
+                )
+            }),
+        other => Ok((other, relative)),
+    }
+}
+
+pub fn check_charge(
+    package: &Package,
+    workspace: Option<&crate::package_manifest::Workspace>,
+    manifest: &Path,
+) -> Result<(), String> {
+    if package.inherit_charge
+        && workspace
+            .and_then(|config| config.charge.as_ref())
+            .is_none()
+    {
+        return Err(format!(
+            "{}: package.charge: the workspace declares no charge",
+            manifest.display()
+        ));
+    }
+    Ok(())
+}
+
 impl EdgeInputs<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn add(
@@ -61,22 +101,20 @@ impl EdgeInputs<'_> {
         ceilings: &mut BTreeMap<String, u32>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         for (name, dependency) in dependencies {
-            let (dependency, from) = match dependency {
-                Dependency::Inherited => match self.inherited.and_then(|rows| rows.get(name)) {
-                    Some(dep) => (dep, Path::new("")),
-                    None if self.tolerant => {
-                        *incomplete = true;
-                        continue;
-                    }
-                    None => {
-                        return Err(format!(
-                            "{}: {field}.{name}: the workspace declares no {name}",
-                            manifest.display()
-                        )
-                        .into());
-                    }
-                },
-                other => (other, relative),
+            let (dependency, from) = match resolve_dependency(
+                dependency,
+                self.inherited,
+                name,
+                relative,
+                manifest,
+                field,
+            ) {
+                Ok(binding) => binding,
+                Err(_) if self.tolerant => {
+                    *incomplete = true;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
             };
             let (expected, edge) = match dependency {
                 Dependency::Inherited => unreachable!(),

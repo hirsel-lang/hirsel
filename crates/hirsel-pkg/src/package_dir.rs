@@ -506,16 +506,7 @@ impl PackageDir {
                 .map_err(io::Error::other)?;
         let mut dependencies: Vec<_> = pinned
             .iter()
-            .map(|(root, library)| {
-                let content = &library.content;
-                Self::manifest_from_content(
-                    content,
-                    None,
-                    Some(*root),
-                    content_bindings(content),
-                    None,
-                )
-            })
+            .map(|(root, library)| Self::supplied_dependency(&library.content, Some(*root)))
             .collect();
         for id in toolchain {
             dependencies.push(Self::toolchain_dependency(&id, &installed)?);
@@ -631,10 +622,14 @@ impl PackageDir {
         installed: impl FnOnce() -> io::Result<Option<crate::installed::InstalledPackages>>,
     ) -> io::Result<PackageManifest> {
         let content = crate::installed::InstalledPackages::read(id, installed)?;
+        Ok(Self::supplied_dependency(&content, None))
+    }
+
+    pub fn supplied_dependency(content: &Content, root: Option<Root>) -> PackageManifest {
         let mut package =
-            Self::manifest_from_content(&content, None, None, content_bindings(&content), None);
-        package.toolchain = true;
-        Ok(package)
+            Self::manifest_from_content(content, None, root, content_bindings(content), None);
+        package.toolchain = root.is_none();
+        package
     }
 
     pub fn manifest_from_content<'a>(
