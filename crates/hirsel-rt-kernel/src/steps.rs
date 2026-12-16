@@ -356,6 +356,13 @@ fn flush(context: &mut Context) {
     }
     rewindow(context, |context| {
         let window = window_left(context);
+        debug_assert!(
+            window <= SLICE && context.step_slice_tail <= SLICE - window,
+            "step slice phase invariant violated: tail={} window={} slice={}",
+            context.step_slice_tail,
+            window,
+            SLICE,
+        );
         if let Some(current) = context.step_bounds.last_mut() {
             current.credit(window);
         }
@@ -520,6 +527,13 @@ pub fn leave(context: &mut Context) {
         crate::mem_prof::scope_exit(1);
     }
     let window = window_left(context);
+    debug_assert!(
+        window <= SLICE && context.step_slice_tail <= SLICE - window,
+        "step slice phase invariant violated: tail={} window={} slice={}",
+        context.step_slice_tail,
+        window,
+        SLICE,
+    );
     rewindow(context, |context| {
         context.step_slice_tail += window;
         if let Some(credit) = &mut context.import_credit {
@@ -742,6 +756,50 @@ pub fn leave_import(ctx: &mut Context) {
     draw(ctx);
 }
 
+/// Saved step accounting state for a host-isolated unbounded sub-call.
+pub struct Isolated {
+    steps: i64,
+    step_bounds: Bounds,
+    step_slice_tail: u64,
+    import_credit: Option<u64>,
+    #[cfg(feature = "testing")]
+    step_observation: Option<Observation>,
+}
+
+/// Suspend the task's active step bounds and slice phase for an unbounded
+/// host-initiated call, installing a fresh [`SLICE`] window.
+pub fn isolate(context: &mut Context) -> Isolated {
+    let saved = Isolated {
+        steps: context.steps,
+        step_bounds: std::mem::take(&mut context.step_bounds),
+        step_slice_tail: context.step_slice_tail,
+        import_credit: context.import_credit.take(),
+        #[cfg(feature = "testing")]
+        step_observation: context.step_observation.take(),
+    };
+    context.steps = SLICE as i64;
+    context.step_slice_tail = 0;
+    saved
+}
+
+impl Isolated {
+    /// Restore the task's step bounds and slice phase after the isolated call.
+    pub fn restore(self, context: &mut Context) {
+        debug_assert!(
+            context.step_bounds.is_empty(),
+            "isolated step call left open bounds"
+        );
+        context.steps = self.steps;
+        context.step_bounds = self.step_bounds;
+        context.step_slice_tail = self.step_slice_tail;
+        context.import_credit = self.import_credit;
+        #[cfg(feature = "testing")]
+        {
+            context.step_observation = self.step_observation;
+        }
+    }
+}
+
 /// # Safety
 /// The current task owns its context and has settled prior work.
 pub unsafe fn contained_checkpoint(context: *mut Context, site: u64) -> bool {
@@ -856,6 +914,54 @@ pub unsafe extern "C" fn hirsel_core_step_out(context: *mut Context, site: u64) 
         return 1;
     }
     0
+}
+
+#[test]
+fn isolated_subcalls_preserve_slice_phase_and_bounds_across_charged_work() {
+    let mut ctx = crate::context::new(1 << 20);
+    causes::task_start(&mut ctx).unwrap();
+    let mut slot = Slot::new();
+    // SAFETY: `ctx` is exclusively owned and `slot` outlives the scope.
+    unsafe {
+        assert!(enter_at(&mut ctx, slot.get(), 100, 1));
+        assert!(take_many(&mut ctx, 17, 2));
+        let steps_before = ctx.steps;
+        let tail_before = ctx.step_slice_tail;
+        let remaining_before = remaining(&ctx);
+        assert_eq!(remaining_before, Some(83));
+
+        // Repeat enough isolated sub-calls with charged work (which flushes
+        // `steps` into `step_slice_tail` via `hirsel_core_work_open -> admit
+        // -> flush`) to catch any leaked tail or oversized window.
+        for _ in 0..8 {
+            let saved = isolate(&mut ctx);
+            assert!(ctx.step_bounds.is_empty());
+            assert_eq!(ctx.steps, SLICE as i64);
+            assert_eq!(ctx.step_slice_tail, 0);
+
+            let mut cursor = std::mem::MaybeUninit::<NestedWork>::uninit();
+            assert_eq!(
+                hirsel_core_work_open(&raw mut ctx, cursor.as_mut_ptr(), 1024, 0, 16, 3),
+                0
+            );
+            let mut cursor = cursor.assume_init();
+            assert_eq!(
+                hirsel_core_work_progress(&raw mut ctx, &raw mut cursor, 1024, 1),
+                0
+            );
+            assert!(ctx.step_slice_tail <= SLICE);
+            assert!(window_left(&ctx) + ctx.step_slice_tail <= SLICE);
+
+            saved.restore(&mut ctx);
+            assert_eq!(ctx.steps, steps_before);
+            assert_eq!(ctx.step_slice_tail, tail_before);
+            assert_eq!(remaining(&ctx), remaining_before);
+        }
+
+        leave(&mut ctx);
+        assert!(ctx.step_bounds.is_empty());
+        assert_eq!(window_left(&ctx) + ctx.step_slice_tail, SLICE - 17);
+    }
 }
 
 #[test]

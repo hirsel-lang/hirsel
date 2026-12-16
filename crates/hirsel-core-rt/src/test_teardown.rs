@@ -61,9 +61,7 @@ pub unsafe extern "C" fn hirsel_core_test_db_teardown(
     let teardown_funding = hirsel_rt_kernel::limit::Scheduler::root(budget);
     let previous_funding = ctx.swap_funding(teardown_funding);
     ctx.current.bind();
-    let previous_steps = ctx.steps;
-    let previous_step_bounds = std::mem::take(&mut ctx.step_bounds);
-    ctx.steps = i64::MAX / 2;
+    let saved_steps = hirsel_rt_kernel::steps::isolate(ctx);
     ctx.cancel_shield += 1;
 
     // SAFETY: `TEARDOWN_FN` was registered from `store@1/store/verify_teardown`
@@ -72,10 +70,81 @@ pub unsafe extern "C" fn hirsel_core_test_db_teardown(
     let status = unsafe { teardown(context, db, site) };
 
     ctx.cancel_shield -= 1;
-    ctx.step_bounds = previous_step_bounds;
-    ctx.steps = previous_steps;
+    saved_steps.restore(ctx);
     let used_funding = ctx.swap_funding(previous_funding);
     ctx.current.bind();
     drop(used_funding);
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hirsel_rt_kernel::steps::{
+        NestedWork, SLICE, Slot, enter_at, hirsel_core_work_open, hirsel_core_work_progress, leave,
+        remaining, take_many,
+    };
+
+    unsafe extern "C" fn charged_work_teardown(
+        context: *mut Context,
+        _db: *const u8,
+        site: u64,
+    ) -> u8 {
+        let mut cursor = std::mem::MaybeUninit::<NestedWork>::uninit();
+        // SAFETY: `context` is exclusively owned by this test and `cursor` is live.
+        unsafe {
+            assert_eq!(
+                hirsel_core_work_open(context, cursor.as_mut_ptr(), 2048, 0, 16, site),
+                0
+            );
+            let mut cursor = cursor.assume_init();
+            assert_eq!(
+                hirsel_core_work_progress(context, &raw mut cursor, 2048, 1),
+                0
+            );
+        }
+        0
+    }
+
+    #[test]
+    fn repeated_teardown_with_charged_work_does_not_overflow_step_slice_tail() {
+        let previous = TEARDOWN_FN.swap(
+            charged_work_teardown as *const () as *mut (),
+            Ordering::AcqRel,
+        );
+        struct Restore(Option<*mut ()>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    TEARDOWN_FN.store(prev, Ordering::Release);
+                }
+            }
+        }
+        let _restore = Restore(Some(previous));
+
+        let mut ctx = hirsel_rt_kernel::context::new(1 << 20);
+        hirsel_rt_kernel::causes::task_start(&mut ctx).unwrap();
+        let mut slot = Slot::new();
+        // SAFETY: `ctx` is exclusively owned and `slot` outlives the scope.
+        unsafe {
+            assert!(enter_at(&mut ctx, slot.get(), 120, 1));
+            assert!(take_many(&mut ctx, 20, 2));
+            let steps_before = ctx.steps;
+            let tail_before = ctx.step_slice_tail;
+            assert_eq!(remaining(&ctx), Some(100));
+
+            for site in 10..18 {
+                assert_eq!(
+                    hirsel_core_test_db_teardown(&raw mut ctx, std::ptr::null(), site),
+                    0
+                );
+                assert_eq!(ctx.steps, steps_before);
+                assert_eq!(ctx.step_slice_tail, tail_before);
+                assert_eq!(remaining(&ctx), Some(100));
+            }
+
+            leave(&mut ctx);
+            assert_eq!(ctx.steps as u64 + ctx.step_slice_tail, SLICE - 20);
+        }
+    }
 }
