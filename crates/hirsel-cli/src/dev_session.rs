@@ -80,6 +80,8 @@ impl ReadyDeadline {
 pub(super) struct Releases {
     pub(super) ready: ReadyDeadline,
     active: Option<Arc<Release>>,
+    pub(super) identity: Option<[u8; 32]>,
+    pub(super) sdk: BTreeMap<std::path::PathBuf, super::sdk_outputs::State>,
     switching: bool,
     sessions: Vec<Weak<Bell>>,
     key: Option<String>,
@@ -115,7 +117,14 @@ impl Releases {
         (self.active.clone(), self.switching)
     }
 
+    pub(super) fn serve(&mut self, release: Release, identity: [u8; 32]) {
+        self.publish(Some(release));
+        self.identity = Some(identity);
+    }
+
     pub(super) fn publish(&mut self, release: Option<Release>) {
+        self.identity = None;
+        self.sdk.clear();
         self.active = release.map(Arc::new);
         self.switching = false;
         self.wake_sessions();

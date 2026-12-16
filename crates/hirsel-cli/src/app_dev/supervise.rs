@@ -51,6 +51,9 @@ pub fn command(built: &Built, launch: &ProgramLaunch) -> Command {
 
 /// Build a program member or tool by its member key, as `hirsel run` builds an entry.
 pub trait Build {
+    fn sdk_ready(&self, _key: &str) -> io::Result<bool> {
+        Ok(true)
+    }
     fn program(&mut self, key: &str) -> io::Result<Built>;
 }
 
@@ -211,6 +214,10 @@ impl<B: Build> Local for Processes<B> {
         shared.addresses.insert(slot.clone(), address.to_string());
         shared.held.insert(slot, held);
         Ok(address.to_string())
+    }
+
+    fn sdk_ready(&self, key: &str) -> io::Result<bool> {
+        self.build.sdk_ready(key)
     }
 
     fn spawn(&mut self, launch: &ProgramLaunch) -> io::Result<()> {

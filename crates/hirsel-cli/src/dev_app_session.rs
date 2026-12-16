@@ -19,9 +19,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+#[path = "dev_app_sdk.rs"]
+mod sdk;
 
 /// Whether the checked App needs the session's process path: a program member or a tool.
 pub(super) fn applies(app: &CheckedPlan) -> Result<bool, Error> {
@@ -45,6 +49,7 @@ impl Review for Recheck {
 /// Builds a program member or tool from its package as `hirsel run` builds an entry, so the
 /// package's Exec policy and grants bind exactly as they do for a run.
 struct RunBuild {
+    inputs: Arc<sdk::Inputs>,
     compiler: hirsel_core_ids::CompilerIdentity,
     requests: BTreeMap<String, Vec<String>>,
     compiler_args: Vec<String>,
@@ -53,6 +58,10 @@ struct RunBuild {
 }
 
 impl Build for RunBuild {
+    fn sdk_ready(&self, key: &str) -> io::Result<bool> {
+        self.inputs.ready(key)
+    }
+
     fn program(&mut self, key: &str) -> io::Result<Built> {
         let args = self
             .requests
@@ -80,6 +89,7 @@ impl Build for RunBuild {
             env: launch.env.clone(),
             image: launch.image.clone(),
         };
+        self.inputs.record(key)?;
         self.kept.push(launch);
         Ok(built)
     }
@@ -118,6 +128,7 @@ struct Worker {
 
 /// The ordinary dev worker per App Place, keyed by member key.
 struct ServedPlaces {
+    inputs: Arc<sdk::Inputs>,
     lowered: BTreeMap<String, Member>,
     workers: BTreeMap<String, Worker>,
 }
@@ -165,7 +176,7 @@ impl Places for ServedPlaces {
             .map_err(|e| io::Error::other(e.to_string()))?;
         let ready = options.timing.ready;
         let backend = super::backend_listener(&options)?;
-        let current = session::Releases::for_member(key);
+        let current = self.inputs.current(key);
         let worker = (
             Member {
                 options,
@@ -181,22 +192,25 @@ impl Places for ServedPlaces {
         let thread = thread::Builder::new()
             .name(key.to_owned())
             .spawn(move || run_member(worker))?;
+        self.workers
+            .insert(key.to_owned(), Worker { thread, current });
         loop {
-            let expired = {
-                let releases = current.lock().unwrap();
-                if releases.snapshot().0.is_some() {
-                    break;
-                }
-                releases.ready.expired(Instant::now())
-            };
-            if thread.is_finished() {
-                let why = match thread.join() {
+            let worker = &self.workers[key];
+            if worker.thread.is_finished() {
+                let why = match self.workers.remove(key).unwrap().thread.join() {
                     Ok(Err((_, why))) => why,
                     Ok(Ok(code)) => format!("{key} ended with status {code} before it served"),
                     Err(_) => format!("{key}: dev worker panicked"),
                 };
                 return Err(io::Error::other(why));
             }
+            let expired = {
+                let releases = worker.current.lock().unwrap();
+                if releases.snapshot().0.is_some() {
+                    return Ok(());
+                }
+                releases.ready.expired(Instant::now())
+            };
             if STOP.load(Ordering::Relaxed) || expired {
                 return Err(io::Error::other(format!(
                     "{key} did not serve its release in time"
@@ -204,9 +218,6 @@ impl Places for ServedPlaces {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        self.workers
-            .insert(key.to_owned(), Worker { thread, current });
-        Ok(())
     }
 
     fn stop_all(&mut self) -> io::Result<()> {
@@ -221,6 +232,14 @@ impl Places for ServedPlaces {
             }
         }
         failed.map_or(Ok(()), |why| Err(io::Error::other(why)))
+    }
+}
+
+impl Drop for ServedPlaces {
+    fn drop(&mut self) {
+        if !self.workers.is_empty() {
+            let _ = self.stop_all();
+        }
     }
 }
 
@@ -276,18 +295,21 @@ pub(super) fn run(
         }
         requests.insert(key.clone(), args);
     }
+    let inputs = Arc::new(sdk::Inputs::derive(&plan, capture, &lowered)?);
     let json = lowered.values().any(|m| m.options.json);
     if super::prepare_catalog(invocation, app, capture, &workspace, lowered.values_mut())? {
         return Ok(0);
     }
     let shared = Reservations::default();
     let mut foreground_build = RunBuild {
+        inputs: inputs.clone(),
         compiler,
         requests: requests.clone(),
         compiler_args: session.policy.compiler_args.clone(),
         kept: Vec::new(),
     };
     let build = RunBuild {
+        inputs: inputs.clone(),
         compiler,
         requests,
         compiler_args: session.policy.compiler_args,
@@ -295,6 +317,7 @@ pub(super) fn run(
     };
     let mut processes = Processes::new(build, shared.clone());
     let places = ServedPlaces {
+        inputs,
         lowered,
         workers: BTreeMap::new(),
     };
@@ -345,7 +368,7 @@ pub(super) fn run(
             });
         }
         let supervisor =
-            scope.spawn(|| supervise(&mut dev, app, &mut processes, &channel, &front, &done));
+            scope.spawn(|| supervise(&mut dev, app, &mut processes, &channel, &front, &done, json));
         let code = match &foreground {
             Some(launch) => foreground_build.program(&launch.key).and_then(|built| {
                 let mut command = app_dev::command(&built, launch);
@@ -396,12 +419,32 @@ fn supervise(
     channel: &ReadyChannel,
     front: &Front,
     done: &AtomicBool,
+    json: bool,
 ) -> Result<(), String> {
     let mut restarts = Restarts::default();
     while !done.load(Ordering::Relaxed) && !STOP.load(Ordering::Relaxed) {
         let events = app_dev::turn(dev, app, processes, channel, &mut restarts)
             .map_err(|e| e.to_string())?;
         front.sync(&dev.gate);
+        for key in dev.catalog.places.inputs.restart_needed(|key| {
+            dev.plan
+                .members
+                .iter()
+                .any(|m| m.foreground && m.key == key)
+                || processes.pid(key).is_some()
+        }) {
+            if json {
+                hirsel_cli_launcher::dev_client::write_record(
+                    serde_json::json!({"kind":"dev","member":key}),
+                    hirsel_envelope::StreamKind::Event,
+                    None,
+                    serde_json::json!({"event":"restart_needed","member":key,"reason":"sdk"}),
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                eprintln!("hirsel: dev {key} restart_needed (SDK changed)");
+            }
+        }
         for event in events {
             match event {
                 Event::Ready { input, endpoint } => {
@@ -426,7 +469,7 @@ mod tests {
     use hirsel_cli_args::{Action, CompilerOption, Invocation};
     use hirsel_core_driver::app::{Attachment, Protocol};
 
-    fn dev(args: &[&str]) -> Request<Opt> {
+    pub(super) fn dev(args: &[&str]) -> Request<Opt> {
         let args = std::iter::once("dev")
             .chain(args.iter().copied())
             .map(String::from);

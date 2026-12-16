@@ -20,7 +20,7 @@ impl Publish for Ts {
     }
 }
 
-fn release(byte: u8) -> ([u8; 32], Describe) {
+pub(super) fn release(byte: u8) -> ([u8; 32], Describe) {
     let describe = Describe {
         digest: vec![byte; 32],
         target: "x86_64-unknown-linux-gnu".into(),
@@ -53,7 +53,7 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     files
 }
 
-fn embedded(root: &Path) -> u8 {
+pub(super) fn embedded(root: &Path) -> u8 {
     let entries = fs::read_to_string(root.join("entries.js")).unwrap();
     let start = entries.find("digest:Uint8Array.from([").unwrap() + 24;
     let first = entries[start..].split(',').next().unwrap();
@@ -69,7 +69,7 @@ fn returning_to_a_release_restores_every_output_after_a_partial_write() {
     ];
     let (a, b) = (release(0xa1), release(0xb2));
     let hex = |(identity, _): &([u8; 32], Describe)| hirsel_core_ids::hex::encode(identity);
-    let mut state = Outputs::new(outputs.len());
+    let mut state = Outputs::new(outputs.len(), Default::default());
 
     assert!(state.publish(&outputs, a.0, &a.1).is_empty());
     assert!(state.complete());

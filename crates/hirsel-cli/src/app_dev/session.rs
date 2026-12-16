@@ -48,6 +48,9 @@ pub trait Local {
         protocol: Protocol,
         fixed: &str,
     ) -> io::Result<String>;
+    fn sdk_ready(&self, _key: &str) -> io::Result<bool> {
+        Ok(true)
+    }
     /// Start a background provider or a tool. The foreground is returned to the caller.
     fn spawn(&mut self, launch: &ProgramLaunch) -> io::Result<()>;
     fn wait(&mut self, key: &str, predicate: Predicate) -> io::Result<()>;
@@ -159,7 +162,41 @@ impl<C: Catalog> DevSession<C> {
             local.spawn(launch)?;
         }
         let mut foreground = None;
-        for m in &plan.members {
+        let mut pending: Vec<_> = plan.members.iter().collect();
+        while !pending.is_empty() {
+            let mut failed = None;
+            let mut waiting = false;
+            let next = pending.iter().position(|m| {
+                if m.waits
+                    .iter()
+                    .any(|(peer, _)| pending.iter().any(|p| &p.key == peer))
+                {
+                    return false;
+                }
+                match local.sdk_ready(&m.key) {
+                    Ok(true) => return true,
+                    Ok(false) => waiting = true,
+                    Err(error) => failed = Some(error),
+                }
+                false
+            });
+            let Some(i) = next else {
+                if let Some(error) = failed {
+                    return Err(error.into());
+                }
+                if !waiting {
+                    return Err(refusal(
+                        checked,
+                        &pending[0].key,
+                        "",
+                        "cyclic startup dependency".into(),
+                    )
+                    .into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            };
+            let m = pending.remove(i);
             for (peer, predicate) in &m.waits {
                 if plan.members.iter().any(|o| &o.key == peer) {
                     local.wait(peer, *predicate)?;

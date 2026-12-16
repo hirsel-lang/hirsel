@@ -1,5 +1,5 @@
 //! Each SDK output tracks its own last published release; a set-wide record would hide a partial edit.
-use super::Error;
+use super::{Error, session};
 use hirsel_sdk::Describe;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -20,24 +20,27 @@ impl Publish for super::workspace::Output {
 }
 
 #[derive(Clone, PartialEq)]
-struct Published {
-    identity: [u8; 32],
-    digest: Vec<u8>,
+pub(super) struct Published {
+    pub(super) identity: [u8; 32],
+    pub(super) digest: Vec<u8>,
 }
 
 #[derive(Clone, Default)]
-struct State {
-    published: Option<Published>,
-    failure: Option<String>,
+pub(super) struct State {
+    pub(super) published: Option<Published>,
+    pub(super) failure: Option<String>,
+    pub(super) generation: u64,
 }
 
 pub(super) struct Outputs {
     states: Vec<State>,
+    current: session::Current,
 }
 
 impl Outputs {
-    pub(super) fn new(count: usize) -> Self {
+    pub(super) fn new(count: usize, current: session::Current) -> Self {
         Self {
+            current,
             states: vec![State::default(); count],
         }
     }
@@ -55,27 +58,37 @@ impl Outputs {
         };
         let mut failures = Vec::new();
         for (output, state) in outputs.iter().zip(&mut self.states) {
-            if state.failure.is_none() && state.published.as_ref() == Some(&release) {
-                continue;
-            }
-            match output.write(describe) {
-                Ok(()) => {
-                    state.published = Some(release.clone());
-                    state.failure = None;
+            if state.failure.is_some() || state.published.as_ref() != Some(&release) {
+                match output.write(describe) {
+                    Ok(()) => {
+                        state.generation += 1;
+                        state.published = Some(release.clone());
+                        state.failure = None;
+                    }
+                    Err(error) => {
+                        let error = error.to_string();
+                        failures.push(failure(output, &error));
+                        state.failure = Some(error);
+                    }
                 }
-                Err(error) => {
-                    let error = error.to_string();
-                    failures.push(failure(output, &error));
-                    state.failure = Some(error);
-                }
             }
+            self.current
+                .lock()
+                .unwrap()
+                .sdk
+                .insert(output.path().to_owned(), state.clone());
         }
         failures
     }
 
     pub(super) fn refuse<O: Publish>(&mut self, outputs: &[O], error: &str) -> Vec<Value> {
-        for state in &mut self.states {
+        for (output, state) in outputs.iter().zip(&mut self.states) {
             state.failure = Some(error.to_owned());
+            self.current
+                .lock()
+                .unwrap()
+                .sdk
+                .insert(output.path().to_owned(), state.clone());
         }
         outputs
             .iter()

@@ -289,7 +289,10 @@ impl<'a> Supervisor<'a> {
             .describe
             .clone()
             .map_or(session::Release::Plain, session::Release::Place);
-        self.current.lock().unwrap().publish(Some(release));
+        self.current
+            .lock()
+            .unwrap()
+            .serve(release, image.reference.identity);
         if let Some(proof) = &proof {
             let backing = if proof.version == 0 {
                 "temporary"
@@ -930,7 +933,7 @@ fn serve_place(
         catalog,
         executable_args: Vec::new(),
         public: address,
-        current,
+        current: current.clone(),
         channel,
         cycle_started: None,
         last_describe: None,
@@ -940,7 +943,7 @@ fn serve_place(
         control,
         telemetry,
         link: link_address,
-        sdk: sdk_outputs::Outputs::new(options.sdk.len()),
+        sdk: sdk_outputs::Outputs::new(options.sdk.len(), current),
         places: std::cell::OnceCell::new(),
         admission: Default::default(),
         superseded: None,

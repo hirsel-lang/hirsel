@@ -77,7 +77,7 @@ fn describe_one(
     Describe::read(&wire)
 }
 
-fn exported(
+pub(super) fn exported(
     kind: EntryKind,
     sig: &str,
     args_fp: u64,
