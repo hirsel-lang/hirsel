@@ -552,13 +552,13 @@ fn sim_outside_wait_requires_typed_run_stop_and_exit_102() {
     )
     .outcome(&test);
     assert!(!spoofed_stderr.is_sim_outside_wait());
-    assert_eq!(rows::of_outcome(&spoofed_stderr)["kind"], "run_stop");
-    assert_eq!(rows::of_outcome(&spoofed_stderr)["detail"], "SimDeadlock");
+    assert_eq!(finish::of_outcome(&spoofed_stderr)["kind"], "run_stop");
+    assert_eq!(finish::of_outcome(&spoofed_stderr)["detail"], "SimDeadlock");
 
     let missing_record =
         Ran::from_exit_record(102, b"run stop: SimOutsideWait\n".to_vec(), None).outcome(&test);
     assert!(!missing_record.is_sim_outside_wait());
-    assert_eq!(rows::of_outcome(&missing_record)["kind"], "run_stop");
+    assert_eq!(finish::of_outcome(&missing_record)["kind"], "run_stop");
 
     let wrong_exit = Ran::from_exit_record(
         101,
@@ -567,7 +567,7 @@ fn sim_outside_wait_requires_typed_run_stop_and_exit_102() {
     )
     .outcome(&test);
     assert!(!wrong_exit.is_sim_outside_wait());
-    assert_eq!(rows::of_outcome(&wrong_exit)["kind"], "failure");
+    assert_eq!(finish::of_outcome(&wrong_exit)["kind"], "failure");
 
     let mut timed_out = Ran::from_exit_record(
         102,
@@ -577,5 +577,5 @@ fn sim_outside_wait_requires_typed_run_stop_and_exit_102() {
     .outcome(&test);
     timed_out.timed_out = true;
     assert!(!timed_out.is_sim_outside_wait());
-    assert_eq!(rows::of_outcome(&timed_out)["kind"], "timed_out");
+    assert_eq!(finish::of_outcome(&timed_out)["kind"], "timed_out");
 }

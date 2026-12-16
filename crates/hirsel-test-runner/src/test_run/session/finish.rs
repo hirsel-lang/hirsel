@@ -442,3 +442,277 @@ pub trait Reporter: Sync {
         remote: Option<&hirsel_core_driver::remote::RemoteStatus>,
     ) -> Result<(), Box<dyn std::error::Error>>;
 }
+
+fn failure_facts(outcome: &TestOutcome) -> impl serde::Serialize + '_ {
+    use hirsel_observation_format::outcome::{self as obs, OutcomeRecord};
+    use std::os::unix::process::ExitStatusExt;
+    let sweep = outcome
+        .sweep_failure()
+        .map(|(s, o, p)| (s.name(), o.map(|n| n as u64), p));
+    let output = &outcome.output;
+    let status = output.status;
+    let recorded = outcome.recorded.as_ref().map(|r| {
+        (
+            String::from_utf8_lossy(&r.stdout).into_owned(),
+            String::from_utf8_lossy(&r.stderr).into_owned(),
+            r.tester.map(|t| t.to_string()),
+            outcome.nondeterminism(),
+            status.code().map(|c| c as u32),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            status.success(),
+        )
+    });
+    let (decoded_tag, decoded_causes, decoded_text) =
+        match outcome.outcome_record.as_deref().and_then(obs::decode) {
+            None => (0u8, Vec::new(), String::new()),
+            Some(OutcomeRecord::CauseChain(causes)) => (
+                1u8,
+                causes
+                    .into_iter()
+                    .map(|c| {
+                        (
+                            obs::cause_name(c.kind).unwrap_or("failure"),
+                            c.site,
+                            c.detail,
+                            c.message,
+                            c.requested,
+                            c.available,
+                            c.root_limit,
+                        )
+                    })
+                    .collect(),
+                String::new(),
+            ),
+            Some(OutcomeRecord::RunStop { name }) => (2u8, Vec::new(), name),
+            Some(OutcomeRecord::NotStarted { message }) => (3u8, Vec::new(), message),
+            Some(OutcomeRecord::MainError { message }) => (4u8, Vec::new(), message),
+        };
+    let status_text = if status.signal().is_some() {
+        status.to_string()
+    } else if status.code().is_none() {
+        hirsel_launch::outcome_text(status)
+    } else {
+        String::new()
+    };
+    let run = (
+        outcome.sim.as_ref().is_some_and(|s| s.starvation_failure),
+        outcome.timed_out,
+        status.success(),
+        outcome.unobserved_laws(),
+        status.code().map(|c| c as u32),
+        status.signal().map(|s| s as u32),
+        status_text,
+        decoded_tag,
+        decoded_causes,
+        decoded_text,
+    );
+    (sweep, recorded, run)
+}
+
+fn session_row<T: serde::de::DeserializeOwned>(facts: impl serde::Serialize) -> T {
+    hirsel_core_driver::test_inputs::test_session_row(facts).expect("sealed test session row")
+}
+
+#[cfg(test)]
+pub(super) fn of_outcome(outcome: &TestOutcome) -> serde_json::Value {
+    let raw: String = session_row((0u8, failure_facts(outcome)));
+    serde_json::from_str(&raw).expect("valid failure json")
+}
+
+impl Units {
+    pub(super) fn report(
+        &self,
+        report: &mut Report,
+        unit: usize,
+        result: Option<TestResult>,
+        pending: Option<Pending>,
+    ) {
+        let (test, seed, engine) = self.instances[unit].clone();
+        let doc = self
+            .doc_locations
+            .as_ref()
+            .and_then(|s| s.get(&test))
+            .map(String::as_str);
+        let (json, several) = (self.json, self.engines);
+        let header = (
+            test.to_string(),
+            seed,
+            engine.name(),
+            several,
+            doc,
+            self.member.as_deref(),
+        );
+        let Some(result) = result else {
+            let (label, raw): (String, String) = session_row((1u8, header));
+            if !json {
+                self.reporter.not_run(&label);
+            }
+            report
+                .rows
+                .push(serde_json::from_str(&raw).expect("valid row json"));
+            return;
+        };
+        let base_repro = self.repro.line(&test, seed, several.then_some(engine));
+        let row = match result {
+            Ok((outcome, source)) => {
+                let stderr_path = self.write_outputs(report, &test, seed, engine, &outcome.output);
+                let passed = outcome.passed();
+                let wall_ms =
+                    (source == Source::Executed).then(|| outcome.wall_time.as_secs_f64() * 1000.0);
+                let original_wall_ms = (source == Source::Cached)
+                    .then(|| u64::try_from(outcome.wall_time.as_millis()).unwrap_or(u64::MAX));
+                let strength = self.laws.then(|| outcome.laws.strength());
+                let index = report.rows.len();
+                let coverage_note = report.coverage.as_mut().map_or_else(String::new, |(s, _)| {
+                    s.run(index, &test, seed, passed, &outcome.coverage)
+                });
+                let sim_replay = outcome
+                    .sim
+                    .as_ref()
+                    .and_then(|sim| self.repro.sim_replay(&test, several.then_some(engine), sim));
+                let (label, corpus_note, laws_note, repro, attach_stderr, raw): (
+                    String,
+                    String,
+                    String,
+                    String,
+                    bool,
+                    String,
+                ) = session_row((
+                    2u8,
+                    header,
+                    (
+                        passed,
+                        source.as_str(),
+                        outcome.output.status.code().map(|c| c as u32),
+                        String::from_utf8_lossy(&outcome.output.stdout).into_owned(),
+                        outcome.timed_out,
+                        wall_ms.map(|v| serde_json::json!(v).to_string()),
+                        original_wall_ms,
+                    ),
+                    (
+                        outcome.incomplete(),
+                        &outcome.host_grants,
+                        sim_replay.as_deref(),
+                        outcome
+                            .sim
+                            .as_ref()
+                            .is_some_and(|s| s.authoritative == "input-script"),
+                        outcome
+                            .sim
+                            .as_ref()
+                            .map(|s| serde_json::json!(s).to_string()),
+                        &base_repro,
+                    ),
+                    (
+                        outcome.corpus,
+                        strength,
+                        &coverage_note,
+                        strength.map(|_| outcome.laws.json_rows().to_string()),
+                        stderr_path.as_ref().map(|p| p.display().to_string()),
+                        (!passed).then(|| failure_facts(&outcome)),
+                    ),
+                ));
+                if !json {
+                    self.reporter.outcome(
+                        &outcome,
+                        passed,
+                        wall_ms,
+                        source.as_str(),
+                        &label,
+                        &corpus_note,
+                        &laws_note,
+                        &repro,
+                    );
+                    if attach_stderr && let Some(path) = &stderr_path {
+                        println!("  stderr: {}", path.display());
+                    }
+                }
+                let mut row: serde_json::Value =
+                    serde_json::from_str(&raw).expect("valid row json");
+                if let Some(debug) = &self.debug
+                    && !passed
+                {
+                    let retained = pending.map(|p| debug.finish(self.first_row + index, p));
+                    let missing = Tape::Unrecorded("the run wrote no tape".into());
+                    retained
+                        .as_ref()
+                        .or(outcome.tape.as_ref())
+                        .unwrap_or(&missing)
+                        .report(
+                            &self.repro,
+                            &test,
+                            seed,
+                            several.then_some(engine),
+                            json,
+                            &mut row,
+                        );
+                }
+                if strength.is_some() {
+                    let reach = report
+                        .reach
+                        .as_mut()
+                        .and_then(|s| s.test(&label, Some(&outcome.laws)));
+                    if !json {
+                        outcome.laws.print();
+                        if let Some(reach) = reach {
+                            println!("  reach {reach} tripwires");
+                        }
+                    }
+                    row["reach"] = reach.into();
+                }
+                row
+            }
+            Err(error) => {
+                let index = report.rows.len();
+                if let Some((session, _)) = &mut report.coverage {
+                    session.run(
+                        index,
+                        &test,
+                        seed,
+                        false,
+                        &RunCoverage::Unobserved("stopped".into()),
+                    );
+                }
+                let stop_site = match &error {
+                    NativeStop::ForeignRecording { site, .. } => Some(site.as_str()),
+                    _ => None,
+                };
+                let is_foreign = matches!(error, NativeStop::ForeignRecording { .. });
+                let (label, raw): (String, String) = session_row((
+                    3u8,
+                    header,
+                    stop_site,
+                    error.to_string(),
+                    is_foreign,
+                    self.laws,
+                    &base_repro,
+                ));
+                let mut row: serde_json::Value =
+                    serde_json::from_str(&raw).expect("valid row json");
+                if self.debug.is_some() {
+                    Tape::Unrecorded("the test stopped before it could record a tape".into())
+                        .report(
+                            &self.repro,
+                            &test,
+                            seed,
+                            several.then_some(engine),
+                            json,
+                            &mut row,
+                        );
+                }
+                if let Some(suite) = &mut report.reach {
+                    suite.test(
+                        &label,
+                        is_foreign.then_some(&crate::test_run::LawReport::Foreign),
+                    );
+                }
+                if !json {
+                    self.reporter.stopped(&label, &error, &base_repro);
+                }
+                row
+            }
+        };
+        report.rows.push(row);
+    }
+}

@@ -219,6 +219,7 @@ fn main() -> io::Result<()> {
             "show_settings" => "hirsel.show-settings.v1",
             "sim_boundary" => "hirsel.sim-boundary.v1",
             "test_selection" => "hirsel.test-selection.v1",
+            "test_session_row" => "hirsel.test-session-row.v1",
             "sim_flags" => "hirsel.sim-flags.v1",
             "lsp_format" => "hirsel.lsp-format.v1",
             "mcp_schema" => "hirsel.mcp-schema.v1",
@@ -246,6 +247,7 @@ fn main() -> io::Result<()> {
                 | "tape_report"
                 | "tape_verdict"
                 | "test_report"
+                | "test_session_row"
                 | "package_report"
                 | "release_manifest"
         ) {

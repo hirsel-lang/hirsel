@@ -317,6 +317,23 @@ pub fn test_selection<T: serde::de::DeserializeOwned>(facts: impl Serialize) -> 
     encoding::read_fixed::<Result<T, String>>(&output).map_err(|e| e.to_string())?
 }
 
+pub fn test_session_row<T: serde::de::DeserializeOwned>(
+    facts: impl Serialize,
+) -> Result<T, String> {
+    use hirsel_core_ids::encoding;
+    type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String>;
+    thread_local! {
+        static RUN: Box<Program> = Box::new(hirsel_core_eval::validate::prepare_program(
+            "hirsel.test-session-row.v1",
+            include_bytes!(concat!("../test-session-row.", "ir")),
+            include_bytes!(concat!("../test-session-row.", "digest")),
+        ).expect("sealed test session row program"));
+    }
+    let input = encoding::encode_fixed(&facts).map_err(|e| e.to_string())?;
+    let output = RUN.with(|run| run(input))?;
+    encoding::read_fixed::<Result<T, String>>(&output).map_err(|e| e.to_string())?
+}
+
 impl NativeOptions {
     /// Project the declared grants for planning. At launch also resolve the
     /// simulated world and report every parameter left on a host provider.

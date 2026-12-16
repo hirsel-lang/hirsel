@@ -1,7 +1,6 @@
 use super::cache::Execution;
 use hirsel_core_driver::prelude::*;
 mod finish;
-mod rows;
 #[cfg(test)]
 mod tests;
 pub use finish::{Reporter, json_report};
