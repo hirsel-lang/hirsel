@@ -45,7 +45,7 @@ def windows(root, night, base, head, change=None):
     return files
 
 
-class Masks(unittest.TestCase):
+class Admitted(unittest.TestCase):
     def setUp(self):
         self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root = self.state / "nightly"
@@ -56,6 +56,13 @@ class Masks(unittest.TestCase):
         self.controls = windows(self.state, "2026-12-06", initial, initial)
         for row in ROWS:
             nightly.admit(self.state, row, planner.bounds(row), self.controls)
+        self.initial = initial
+
+
+class Masks(Admitted):
+    def setUp(self):
+        super().setUp()
+        initial = self.initial
         files = windows(self.state, PREVIOUS, initial, BASE)
         previous = nightly.summarize(self.state, PREVIOUS, initial, BASE, "complete", files)
         self.snapshot = evidence.ledger(self.state, NIGHT)
@@ -204,42 +211,6 @@ class Masks(unittest.TestCase):
         self.assertEqual(decision["proposed_mask"], ["awfy"])
         self.assertEqual(decision["rows"], [fixture.ROW, "pool/A"])
 
-    def test_validated_inputs_freeze_before_a_changed_policy_and_dispatch(self):
-        manifest = keys.partition(FILES)
-        staged = "f" * 40
-        request = {"base": BASE, "head": HEAD, "staged": staged, "night": NIGHT, "expected": [{"kits": BUNDLES}]}
-        pins = {kit: {"tree": "b" * 64, "manifest": "c" * 64} for kit in keys.KITS.values()}
-        archived = {"pins": {"head": pins}}
-        current = {"pins": {"base": pins, "head": pins | {"frames": pins["frames"] | {"tree": "a" * 64}}},
-                   "contracts": [[row, fixture.C1] for row in ROWS]}
-        prior = {"snapshot": self.snapshot, "current": self.prior, "inputs": archived, "staged": staged}
-        previous = {"night": PREVIOUS, "schema": keys.SCHEMA, "frozen": prior, "pairs": self.origin["pairs"],
-                    "snapshot_digest": keys.digest("snapshot", prior), "host": fixture.E1, "dispatch": staged}
-        with (mock.patch.object(evidence, "plans", return_value=current),
-              mock.patch.object(evidence, "verify_build"),
-              mock.patch.object(evidence, "sources", return_value=(manifest, manifest)),
-              mock.patch.object(shadow, "origin_inputs", return_value=(fixture.E1, self.origin, archived))):
-            frozen = shadow.freeze(self.state, request, NOW, previous, self.state / "aa", closure=EXTERNAL)
-            refused = shadow.freeze(self.state, request, NOW, previous, self.state / "aa-2")
-        self.assertEqual(refused["mode"], "FULL")
-        self.assertFalse(refused["guards"])
-        self.assertEqual(frozen["proposed_mask"], ["frames"])
-        token = keys.digest("snapshot", frozen)
-        bundle = {"schema": keys.SCHEMA, "night": NIGHT, "snapshot_digest": token, "frozen": frozen}
-        policy = deepcopy(self.origin["policy"])
-        policy[ARENA]["bound"] = 0.05
-        atomic_write_json(self.root / "admission.json", policy)
-        self.record()
-        with mock.patch.object(evidence, "epoch", return_value=fixture.E2):
-            result = shadow.finish(self.state, {"night": NIGHT, "token": token, "dispatch": HEAD}, NOW,
-                                   bundle, self.state / "replay")
-        self.assertEqual(result["frozen"]["proposed_mask"], ["frames"])
-        self.assertEqual(result["recommendation"], "FULL")
-        self.assertIn("pre-night policy or history changed", result["inconclusive_cases"])
-        self.assertIn("host epoch unconfirmed or changed", result["inconclusive_cases"])
-        self.assertIn("changed or unconfirmed dispatch revision", result["inconclusive_cases"])
-        self.assertEqual((result["projected_savings"]["rows"], result["actual_work"]["measured_rows"]), (5, 6))
-
     def test_controls_third_strike_requalification_and_history_guard(self):
         with self.assertRaisesRegex(ValueError, "independent pair"):
             nightly.admit(self.state, ARENA, [0.03], self.controls[:1])
@@ -272,6 +243,203 @@ class Masks(unittest.TestCase):
         self.assertEqual(shadow.project(self.snapshot, [], {})["drift"], [])
 
 
+class ShadowNights(Admitted):
+    def setUp(self):
+        super().setUp()
+        self.directory = self.state / "nightly-shadow"
+        self.latest = self.directory / "latest.json"
+        self.anchor = self.directory / f"{PREVIOUS}.json"
+        self.staged = "f" * 40
+        self.pins = {kit: {"tree": "b" * 64, "manifest": "c" * 64} for kit in keys.KITS.values()}
+        required = {family: [family + "/image"] for family in FAMILIES}
+        required["shared"] = ["compiler", "runtime"]
+        required["frames"].append("frames/corpus")
+        self.closure = {"pins": self.pins, "required": required, "host": fixture.E1,
+                        "artifacts": {p: sha256(p.encode()).hexdigest() for paths in required.values() for p in paths},
+                        "runtime": {"tools": {"/bin/perf": "1" * 64}, "libraries": {"/lib/libc.so": "2" * 64}},
+                        "provenance": {"executor": "Re", "actions": ["compiler", "frames"]}}
+        required.update({kind: list(entries) for kind, entries in self.closure["runtime"].items()})
+        plans = {"pins": {"base": self.pins, "head": self.pins}, "contracts": [[r, fixture.C1] for r in ROWS]}
+        manifest = keys.partition(FILES)
+        for name, result in (("plans", plans), ("verify_build", None), ("sources", (manifest, manifest)),
+                             ("epoch", fixture.E1)):
+            self.enterContext(mock.patch.object(evidence, name, return_value=result))
+
+        # Seed through a real full fixture comparison after a rebase. No shadow history exists yet.
+        token = self.start(PREVIOUS, self.initial, BASE)
+        self.complete(PREVIOUS, self.initial, BASE, token)
+        seed = evidence.read(self.anchor)
+        self.assertEqual(seed["frozen"]["mode"], "FULL")
+        self.assertIsNone(seed["frozen"]["prior"])
+        self.assertIsNone(seed["frozen"]["origin"])
+        self.assertTrue(seed["confirmed"], seed["inconclusive_cases"])
+        self.prior = seed["frozen"]["current"]
+
+    def request(self, night=NIGHT, base=BASE, head=HEAD):
+        return {"night": night, "phase": "freeze", "now": night + "T19:00:00Z", "base": base, "head": head,
+                "staged": self.staged, "expected": [{"kits": BUNDLES}]}
+
+    def start(self, night=NIGHT, base=BASE, head=HEAD):
+        return shadow.observe(self.state, self.request(night, base, head), closure=self.closure)
+
+    def complete(self, night, base, head, token, change=None):
+        box = self.root / "evidence" / night / "box"
+        for index in range(1, 6):
+            runtime = deepcopy(self.closure["runtime"])
+            if index == 5 and change:
+                change(runtime)
+            atomic_write_json(box / str(index) / "acquisition/host.json", {"runtime": runtime})
+        nightly.summarize(self.state, night, base, head, "complete", windows(box, night, base, head))
+        shadow.observe(self.state, {"night": night, "phase": "finish", "now": night + "T21:00:00Z",
+                                    "token": token, "dispatch": self.staged})
+
+    def freeze(self, night=NIGHT, now=NOW):
+        with tempfile.TemporaryDirectory() as tmp:
+            return shadow.freeze(self.state, self.request(night), now, Path(tmp), closure=self.closure)
+
+    def test_same_bytes_different_executor_and_cache_hits(self):
+        self.closure["provenance"] = {"executor": "Cache", "actions": ["frames"]}
+        frozen = self.freeze()
+        self.assertEqual(frozen["mode"], "EMPTY")
+        self.assertEqual(frozen["current"], self.prior)
+
+    def test_one_generated_family_change(self):
+        self.closure["artifacts"]["frames/corpus"] = "a" * 64
+        frozen = self.freeze()
+        self.assertEqual((frozen["mode"], frozen["proposed_mask"]), ("SUBSET", ["frames"]))
+        self.assertEqual(frozen["current"]["shared"], self.prior["shared"])
+        self.assertEqual([f for f in FAMILIES if frozen["current"]["families"][f] != self.prior["families"][f]],
+                         ["frames"])
+
+    def test_shared_runtime_change(self):
+        self.closure["artifacts"]["runtime"] = "d" * 64
+        frozen = self.freeze()
+        self.assertEqual(frozen["mode"], "FULL")
+        self.assertIn("shared changed", frozen["reasons"]["frames"])
+        for name in FAMILIES:
+            self.assertNotEqual(frozen["current"]["families"][name], self.prior["families"][name])
+
+    def test_missing_generated_dependency_even_when_other_family_inputs_present(self):
+        del self.closure["artifacts"]["frames/corpus"]
+        frozen = self.freeze()
+        self.assertEqual(frozen["mode"], "FULL")
+        self.assertIn("closure: missing generated input frames/corpus", frozen["refusals"])
+        self.assertFalse(frozen["guards"])
+
+    def test_changed_or_missing_host_tools_and_libraries(self):
+        for kind in ("tools", "libraries"):
+            original = self.closure["runtime"][kind]
+            with self.subTest(kind=kind):
+                self.closure["runtime"][kind] = dict.fromkeys(original, "a" * 64)
+                frozen = self.freeze()
+                self.assertEqual(frozen["mode"], "FULL")
+                self.assertIn(f"host {kind} changed", frozen["refusals"])
+                self.closure["runtime"][kind] = {}
+                self.assertEqual(self.freeze()["mode"], "FULL")
+                self.closure["runtime"][kind] = original
+
+    def test_changed_last_acquisition_cannot_seed_next_anchor(self):
+        self.complete(NIGHT, BASE, HEAD, self.start(), lambda r: r["tools"].update({"/bin/perf": "a" * 64}))
+        result = evidence.read(self.directory / f"{NIGHT}.json")
+        self.assertFalse(result["confirmed"])
+        self.assertIn("runtime: host tools changed in window 5", result["inconclusive_cases"])
+
+    def test_intervening_unchanged_night_preserves_authoritative_anchor(self):
+        before = self.anchor.read_bytes()
+        nightly.summarize(self.state, NIGHT, BASE, BASE, "unchanged", [])
+        request = {"night": NIGHT, "phase": "finish", "now": NOW.isoformat(), "token": None, "dispatch": None}
+        shadow.observe(self.state, request)
+        self.assertEqual(evidence.read(self.latest), {"night": NIGHT})
+        self.assertEqual(evidence.read(self.directory / f"{NIGHT}.json")["actual_work"]["outcome"], "unchanged")
+        with self.assertRaisesRegex(ValueError, "already recorded"):
+            shadow.observe(self.state, request)
+        self.closure["artifacts"]["awfy/image"] = "a" * 64
+        night = "2026-12-09"
+        self.start(night)
+        frozen = evidence.read(self.directory / f"{night}.json")["frozen"]
+        self.assertEqual(self.anchor.read_bytes(), before)
+        self.assertEqual(frozen["prior"], self.prior)
+        self.assertEqual(frozen["proposed_mask"], ["awfy"])
+        self.assertEqual(evidence.read(self.latest), {"night": night})
+
+    def test_failed_intervening_night_keeps_anchor_but_blocks_skipping(self):
+        before = self.anchor.read_bytes()
+        nightly.summarize(self.state, NIGHT, BASE, HEAD, "producer-failed", [])
+        shadow.observe(self.state, {"night": NIGHT, "phase": "finish", "now": NOW.isoformat(),
+                                    "token": None, "dispatch": None})
+        self.assertEqual(evidence.read(self.latest), {"night": NIGHT})
+        self.assertEqual(self.anchor.read_bytes(), before)
+        frozen = self.freeze("2026-12-09", NOW + timedelta(days=1))
+        self.assertEqual(frozen["prior"], self.prior)
+        self.assertEqual(frozen["mode"], "FULL")
+        self.assertIn("eligibility: unhealthy anchor or eligibility", frozen["refusals"])
+
+    def test_retention_protects_anchor_beyond_evidence_window(self):
+        before = self.anchor.read_bytes()
+        for i in range(planner.EVIDENCE_KEPT + 1):
+            now = NOW + timedelta(days=i)
+            night = now.date().isoformat()
+            nightly.summarize(self.state, night, BASE, BASE, "unchanged", [])
+            shadow.observe(self.state, {"night": night, "phase": "finish", "now": now.isoformat(),
+                                        "token": None, "dispatch": None})
+        self.assertEqual(self.anchor.read_bytes(), before)
+        self.assertFalse((self.directory / f"{NIGHT}.json").exists())
+        self.assertEqual(len(list(self.directory.glob("*.json"))), planner.EVIDENCE_KEPT + 2)
+
+    def test_interrupted_freeze_never_publishes_partial_json(self):
+        def ledger():
+            return {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+
+        original, before, previous = os.replace, ledger(), self.anchor.read_bytes()
+        path = self.directory / f"{NIGHT}.json"
+        for target in (path, self.latest):
+            def interrupt(source, destination):
+                if destination == target:
+                    raise OSError("interrupted rename")
+                original(source, destination)
+
+            with mock.patch.object(os, "replace", side_effect=interrupt), self.assertRaisesRegex(OSError, "interrupted"):
+                self.start()
+            self.assertEqual(evidence.read(self.latest), {"night": PREVIOUS})
+            self.assertEqual(self.anchor.read_bytes(), previous)
+            self.assertEqual(ledger(), before)
+            if target == path:
+                self.assertFalse(path.exists())
+            else:
+                bundle = evidence.read(path)
+                self.assertEqual(bundle["phase"], "frozen")
+                self.assertEqual(bundle["snapshot_digest"], keys.digest("snapshot", bundle["frozen"]))
+            self.assertFalse(list(self.directory.glob(".*")))
+
+    def test_anchor_older_than_72_hours(self):
+        frozen = self.freeze("2026-12-10", NOW + timedelta(days=2))
+        self.assertEqual(frozen["mode"], "FULL")
+        self.assertGreater(frozen["clock"]["age_seconds"], 72 * 3600)
+        self.assertIn("expired or future measurement", frozen["reasons"]["frames"])
+
+    def test_validated_inputs_freeze_before_a_changed_policy_and_dispatch(self):
+        self.closure["artifacts"]["frames/image"] = "a" * 64
+        token = self.start()
+        bundle = evidence.read(self.directory / f"{NIGHT}.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            refused = shadow.freeze(self.state, self.request(), NOW, Path(tmp))
+        self.assertEqual(refused["mode"], "FULL")
+        self.assertFalse(refused["guards"])
+        policy = evidence.read(self.root / "admission.json")
+        policy[ARENA]["bound"] = 0.05
+        atomic_write_json(self.root / "admission.json", policy)
+        nightly.summarize(self.state, NIGHT, BASE, HEAD, "complete", windows(self.state, NIGHT, BASE, HEAD))
+        with mock.patch.object(evidence, "epoch", return_value=fixture.E2):
+            result = shadow.finish(self.state, {"night": NIGHT, "token": token, "dispatch": HEAD}, NOW,
+                                   bundle, self.state / "replay")
+        self.assertEqual(result["frozen"]["proposed_mask"], ["frames"])
+        self.assertEqual(result["recommendation"], "FULL")
+        self.assertIn("pre-night policy or history changed", result["inconclusive_cases"])
+        self.assertIn("host epoch unconfirmed or changed", result["inconclusive_cases"])
+        self.assertIn("changed or unconfirmed dispatch revision", result["inconclusive_cases"])
+        self.assertEqual((result["projected_savings"]["rows"], result["actual_work"]["measured_rows"]), (5, 6))
+
+
 class PlannerShadow(unittest.TestCase):
     def run_planner(self, enabled, crash=None):
         night = fixture.Night(self, {fixture.ROW: (fixture.C1, fixture.E1, dict.fromkeys(fixture.RATIO, 0), 0.03)})
@@ -279,7 +447,7 @@ class PlannerShadow(unittest.TestCase):
         atomic_write_json(night.root / "latest.json", fixture.anchor_night(BASE))
         run = fixture.planned(night, HEAD)
         run.produce(BASE, night.root / "evidence/base/build")
-        artifact = night.state / "nightly-shadow/observation.json"
+        artifact = night.state / "nightly-shadow" / f"{NIGHT}.json"
         builds = run.kiln.build
         calls = []
         frozen = []

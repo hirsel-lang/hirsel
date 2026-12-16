@@ -1,6 +1,6 @@
 """Private pre-dispatch snapshot and post-night differential replay."""
 
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 import shutil
 from statistics import median
@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from lib.atomic import atomic_write_json
-from perf_board import incremental as keys, nightly, render, shadow_evidence as evidence, wire
+from perf_board import incremental as keys, nightly, planner, render, shadow_evidence as evidence, wire
 
 
 def differences(full, candidate, path=()):
@@ -181,13 +181,14 @@ def check(label, problems, fn, *args):
         return None
 
 
-def origin_inputs(root, snapshot, reservation, base):
+def origin_inputs(root, snapshot, reservation, base, problems):
     record = snapshot["anchor"]
     wire.require(record and record["head"] == base and record["outcome"] == "complete", "no complete anchor")
     pairs = evidence.receipts(root, record["pairs"], "ab")
     archived = evidence.plans(root, record["night"], record["base"], base, reservation)
     host = evidence.epoch(root, record, archived, reservation, pairs)
-    evidence.validate_origin(snapshot, pairs, dict(archived["contracts"]))
+    # A failed intervening night blocks skipping, but does not change the measured anchor.
+    check("eligibility", problems, evidence.validate_origin, snapshot, pairs, dict(archived["contracts"]))
     origin = {"head": base, "pairs": record["pairs"], "policy": snapshot["policy"],
               "measured_at": pairs[-1]["restored_at"],
               "anchor_digest": keys.digest("anchor", [record, archived["pins"]["head"]]),
@@ -195,18 +196,77 @@ def origin_inputs(root, snapshot, reservation, base):
     return host, origin, archived
 
 
-def previous_inputs(previous, record, archived, snapshot, host):
-    wire.require(previous and previous["schema"] == keys.SCHEMA and previous["night"] == record["night"]
+def observation(directory, night):
+    wire.require(date.fromisoformat(night).isoformat() == night, "invalid shadow night")
+    path = directory / (night + ".json")
+    wire.require(not path.is_symlink(), "redirected shadow observation")
+    return path
+
+
+def previous_inputs(state, record, archived, snapshot, host):
+    path = observation(state / "nightly-shadow", record["night"])
+    previous = evidence.read(path) if path.exists() else None
+    wire.require(previous and previous["phase"] == "compared" and previous["schema"] == keys.SCHEMA
+                 and previous["night"] == record["night"]
                  and previous["snapshot_digest"] == keys.digest("snapshot", previous["frozen"])
                  and previous["frozen"]["inputs"] == archived and previous["pairs"] == record["pairs"]
                  and previous["dispatch"] == previous["frozen"]["staged"]
+                 and previous["frozen"]["head"] == record["head"] and previous["confirmed"] is True
                  and previous["frozen"]["snapshot"]["policy"] == snapshot["policy"], "missing anchor provenance")
     prior = previous["frozen"]["current"]
     wire.require(previous["host"] == host and prior["host"] == host, "incomparable anchor epoch")
+    wire.object_fields(prior["external"], {"tools", "libraries", "generated"})
+    confirm_runtime(state / "nightly/evidence" / record["night"] / "box", prior["external"])
     return prior
 
 
-def freeze(state, request, now, previous, scratch, *, closure=None):
+def runtime_digests(runtime):
+    wire.object_fields(runtime, {"tools", "libraries"})
+    result = {}
+    for kind, entries in runtime.items():
+        wire.require(isinstance(entries, dict) and entries, f"missing host {kind}")
+        for path, content in entries.items():
+            wire.require(Path(wire.text(path, kind)).is_absolute(), f"unresolved host {kind} path")
+            wire.digest(content, path)
+        result[kind] = keys.digest(kind, entries)
+    return result
+
+
+def attested_inputs(closure, pins, build):
+    """The producer must enumerate required inputs independently of the available hashes.
+
+    This is an offline evidence boundary. The live action log can verify provenance
+    but cannot supply that inventory, even when every action ran remotely.
+    """
+    wire.require(closure is not None, "missing generated input and measurement tool/library attestations")
+    wire.object_fields(closure, {"pins", "required", "artifacts", "host", "runtime"}, {"provenance"})
+    wire.require(closure["pins"] == pins, "generated closure for different kits")
+    host = wire.digest(closure["host"], "preflight host epoch")
+    required, artifacts = closure["required"], closure["artifacts"]
+    wire.object_fields(required, {"shared", *keys.KITS, "tools", "libraries"})
+    runtime = runtime_digests(closure["runtime"])
+    for kind in runtime:
+        wire.object_fields(closure["runtime"][kind], required[kind])
+    seen, groups = set(), {}
+    for scope in ("shared", *keys.KITS):
+        paths = required[scope]
+        wire.require(isinstance(paths, list) and paths, f"missing generated inventory for {scope}")
+        entries = {}
+        for path in paths:
+            wire.identifier(path)
+            wire.require(path not in seen, f"ambiguous generated input {path}")
+            seen.add(path)
+            wire.require(path in artifacts, f"missing generated input {path}")
+            entries[path] = wire.digest(artifacts[path], path)
+        groups[scope] = keys.digest("generated", entries)
+    wire.object_fields(artifacts, seen)
+    # Only common dependencies enter the selector's global external key.
+    external = {"generated": groups["shared"], **runtime}
+    combined = {**build, **{name: keys.digest("family inputs", [build[name], groups[name]]) for name in keys.KITS}}
+    return combined, host, external
+
+
+def freeze(state, request, now, scratch, *, closure=None):
     night, base, head, staged = (request[key] for key in ("night", "base", "head", "staged"))
     root = state / "nightly"
     problems = []
@@ -220,27 +280,38 @@ def freeze(state, request, now, previous, scratch, *, closure=None):
             for arm, commit in (("base", base), ("head", head)):
                 check(arm, problems, evidence.verify_build, root, inputs["pins"][arm], commit)
             ladders = check("controls", problems, evidence.controls, root, snapshot["policy"], scratch)
-            old = check("anchor", problems, origin_inputs, root, snapshot, reservation, base)
-            host = None
-            if old:
-                host, origin, archived = old
-                prior = check("provenance", problems, previous_inputs, previous, snapshot["anchor"], archived,
-                              snapshot, host)
-                if archived["pins"]["head"] != inputs["pins"]["base"]:
-                    problems.append("BASE differs from measured HEAD")
             build = check("producer sources", problems, evidence.sources, head)
             dispatch = build if head == staged else check("staged sources", problems, evidence.sources, staged)
-            # Pair v2 and what-ran identify outputs, but attest neither the generated closure nor host tools.
-            if closure is None:
-                problems.append("missing generated input and measurement tool/library attestations")
-            if build and dispatch:
-                current = check("keys", problems, keys.inputs, inputs["pins"]["head"], build[0], dispatch[1],
+            attested = build and check("closure", problems, attested_inputs, closure, inputs["pins"]["head"], build[0])
+            if attested and dispatch and not problems:
+                combined, host, external = attested
+                current = check("keys", problems, keys.inputs, inputs["pins"]["head"], combined, dispatch[1],
                                 dict(inputs["contracts"]), snapshot["policy"], snapshot["failures"],
-                                host, closure, ladders)
+                                host, external, ladders)
+            # A first complete run may seed its own verified epoch, even without a comparable prior.
+            old = check("anchor", problems, origin_inputs, root, snapshot, reservation, base, problems)
+            if old:
+                measured_host, origin, archived = old
+                prior = check("provenance", problems, previous_inputs, state, snapshot["anchor"], archived,
+                              snapshot, measured_host)
+                if archived["pins"]["head"] != inputs["pins"]["base"]:
+                    problems.append("BASE differs from measured HEAD")
+                if prior and current:
+                    for kind in ("tools", "libraries"):
+                        if prior["external"][kind] != current["external"][kind]:
+                            problems.append(f"host {kind} changed")
     decision = keys.select(base, head, bundles, prior, current, origin, now, problems)
     return {**decision, "snapshot": snapshot, "inputs": inputs, "prior": prior, "current": current,
             "origin": origin, "base": base, "head": head, "staged": staged, "planner": staged,
             "frozen_at": now.isoformat(), "refusals": problems}
+
+
+def confirm_runtime(box, external):
+    for index in range(1, nightly.PAIR_COUNT + 1):
+        facts = evidence.read(box / str(index) / "acquisition/host.json")
+        for kind, value in runtime_digests(facts["runtime"]).items():
+            wire.require(value == external[kind], f"host {kind} changed in window {index}")
+    return True
 
 
 def finish(state, request, now, bundle, scratch):
@@ -253,7 +324,6 @@ def finish(state, request, now, bundle, scratch):
                      and request["token"] == bundle["snapshot_digest"] == keys.digest("snapshot", bundle["frozen"]),
                      "frozen selection changed")
         frozen = bundle["frozen"]
-        problems.extend(frozen["refusals"])
         if request["dispatch"] != frozen["staged"]:
             problems.append("changed or unconfirmed dispatch revision")
         if frozen["snapshot"] != check("ledger", problems, evidence.ledger, state, night):
@@ -267,12 +337,15 @@ def finish(state, request, now, bundle, scratch):
     pairs = (evidence.receipts(root, actual["pairs"], "ab") if actual["outcome"] == "complete" else
              [nightly.pair_receipt(root / "pairs" / (wire.digest(key, "pair") + ".json")) for key in actual["pairs"]])
     host = None
+    confirmed = False
     if frozen.get("inputs") and actual["outcome"] == "complete":
         reservation = frozen["snapshot"]["deployment"]["placements"]["kiln-language"]["reservation"]
         host = check("acquisitions", problems, evidence.epoch, root, actual, frozen["inputs"], reservation, pairs)
         if frozen["current"] and host != frozen["current"]["host"]:
             problems.append("host epoch unconfirmed or changed")
-    result = compare(state, scratch, frozen, actual, pairs, now, problems)
+        if frozen["current"] and not problems:
+            confirmed = bool(check("runtime", problems, confirm_runtime, box, frozen["current"]["external"]))
+    result = compare(state, scratch, frozen, actual, pairs, now, [*frozen.get("refusals", []), *problems])
     if actual["outcome"] != "complete":
         valid, restored = check("refresh", result["inconclusive_cases"], render.last_valid, state) or (None, None)
         result["outstanding_refresh"] = ({"head": valid["head"], **keys.age({"measured_at": restored}, now)}
@@ -282,30 +355,42 @@ def finish(state, request, now, bundle, scratch):
     work = {"builds": int((directory / "build/outputs.json").exists()), "leases": len(leases),
             "sealed_pairs": len(pairs), "measured_rows": actual["measured"], "outcome": actual["outcome"]}
     return {**bundle, **result, "phase": "compared", "dispatch": request["dispatch"], "host": host,
-            "scheduled_mask": list(keys.KITS),
+            "confirmed": confirmed and not result["reference_diffs"], "scheduled_mask": list(keys.KITS),
             "scorer": frozen.get("planner"), "producer": actual["head"], "pairs": actual["pairs"],
             "actual_work": work, "proposed_mask": frozen["proposed_mask"], "finished_at": now.isoformat()}
 
 
-def observe(state, request):
+def observe(state, request, *, closure=None):
     now = datetime.fromisoformat(request["now"])
     directory = state / "nightly-shadow"
     wire.require(not directory.is_symlink(), "redirected shadow directory")
     directory.mkdir(mode=0o700, exist_ok=True)
-    artifact = directory / "observation.json"
+    night = request["night"]
+    artifact = observation(directory, night)
+    # Planner serializes both phases under the nightly runner lock. Only a
+    # matching finish may replace a frozen file. Compared observations are final.
+    token = None
     with TemporaryDirectory(dir=directory) as tmp:
         if request["phase"] == "freeze":
-            try:
-                previous = nightly.read_json(artifact, None)
-            except ValueError:
-                previous = None
-            frozen = freeze(state, request, now, previous, Path(tmp))
+            wire.require(not artifact.exists(), "shadow night already recorded")
+            frozen = freeze(state, request, now, Path(tmp), closure=closure)
             token = keys.digest("snapshot", frozen)
-            atomic_write_json(artifact, {"schema": keys.SCHEMA, "phase": "frozen", "night": request["night"],
-                                         "frozen": frozen, "snapshot_digest": token})
-            return token
-        bundle = evidence.read(artifact) if request["token"] else None
-        atomic_write_json(artifact, finish(state, request, now, bundle, Path(tmp)))
+            result = {"schema": keys.SCHEMA, "phase": "frozen", "night": night,
+                      "frozen": frozen, "snapshot_digest": token}
+        else:
+            wire.require(request["phase"] == "finish", "unknown shadow phase")
+            bundle = evidence.read(artifact) if request["token"] else None
+            wire.require(bundle["phase"] == "frozen" if bundle else not artifact.exists(), "shadow night already recorded")
+            result = finish(state, request, now, bundle, Path(tmp))
+        atomic_write_json(artifact, result)
+        atomic_write_json(directory / "latest.json", {"night": night})
+    if token is None:
+        anchor = nightly.anchor(state / "nightly")
+        nights = sorted(directory.glob("[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].json"), reverse=True)
+        for path in nights[planner.EVIDENCE_KEPT:]:
+            if path.stem != night and (not anchor or path.stem != anchor["night"]):
+                path.unlink()
+    return token
 
 
 if __name__ == "__main__":
