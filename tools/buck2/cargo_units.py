@@ -34,7 +34,7 @@ EXTRA_NATIVE_DEPS = {
     'hirsel-llvm': ('//crates/hirsel-llvm/bridge:bridge', None),
     'hirsel-core-layout': ('//:hirsel-abort-renderer', 'abort-renderer'),
 }
-CARGO_ONLY_BUILD_SCRIPTS = {*EXTRA_NATIVE_DEPS, 'hirsel-llvm-lazy'}
+CARGO_ONLY_BUILD_SCRIPTS = {*EXTRA_NATIVE_DEPS, 'hirsel-core-rt', 'hirsel-llvm-lazy'}
 
 
 def executable_target_prefix(package):

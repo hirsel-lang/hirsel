@@ -91,7 +91,7 @@ fn run_in_task(
         #[cfg(feature = "record")]
         let g = group;
         #[cfg(not(feature = "record"))]
-        let g = None;
+        let g = ();
         run_root_with_unit_contained(
             &mut context,
             root,
@@ -102,6 +102,7 @@ fn run_in_task(
             SchedulerProvider::default(),
             None,
             g,
+            #[cfg(feature = "record")]
             None,
         )
         .unwrap();

@@ -105,7 +105,8 @@ pub(crate) fn run_in_task(root: Body, input: *mut u8) {
             0,
             SchedulerProvider::default(),
             None,
-            None,
+            Default::default(),
+            #[cfg(feature = "record")]
             None,
         )
         .unwrap();

@@ -336,6 +336,7 @@ fn management_replies_keep_their_shapes() -> std::io::Result<()> {
 }
 
 #[test]
+#[cfg(feature = "record")]
 fn cut_surfaces_refuse_under_recording_before_send() -> std::io::Result<()> {
     hirsel_rt_host::places::check_cut_recording_refusal(crate::tape::test_taped_provider())
 }
@@ -376,6 +377,7 @@ fn link_send_parks_wakes_rejects_second_and_cancels_cleanly() -> std::io::Result
 }
 
 #[test]
+#[cfg(feature = "record")]
 fn link_ops_225_to_228_refuse_under_recording_before_side_effect() -> std::io::Result<()> {
     hirsel_rt_host::places::check_link_ops_recording_refusal(crate::tape::test_taped_provider())
 }
@@ -397,6 +399,7 @@ fn link_close_is_idempotent_on_closed_and_unknown_ordinals() -> std::io::Result<
 }
 
 #[test]
+#[cfg(feature = "record")]
 fn link_close_is_noop_under_recording() -> std::io::Result<()> {
     hirsel_rt_host::places::check_link_close_recording_noop(crate::tape::test_taped_provider())
 }
