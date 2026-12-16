@@ -81,6 +81,8 @@ class DarwinSymbols(unittest.TestCase):
             generated, = generator.documents(kit / apple['triple'] / 'Foundation.tbd')
             self.assertEqual(generated[1][0]['_tls']['binding'], 'thread_local')
             self.assertEqual(generated[1][0]['_weak']['binding'], 'weak')
+            generated_system, = generator.documents(kit / apple['triple'] / 'libSystem.tbd')
+            self.assertIn('_wait4', generated_system[1][0])
             with patch.object(sys, 'argv', flags + ['--check']):
                 generator.main()
                 foundation_list.write_bytes(foundation_list.read_bytes() + b' ')
@@ -107,9 +109,9 @@ class DarwinSymbols(unittest.TestCase):
         sdk = generator.SDK(path.parent)
         sdk.loaded.update(generator.documents(path))
         names, forwarded = sdk.exports('/usr/lib/libSystem.B.dylib', libsystem=True)
-        self.assertTrue({'_realpath', '_realpath$DARWIN_EXTSN', '_umask'} <= (names.keys() | forwarded.keys()))
+        self.assertTrue({'_realpath', '_realpath$DARWIN_EXTSN', '_umask', '_wait4'} <= (names.keys() | forwarded.keys()))
         curated = json.loads((generator.TOOLCHAIN / 'darwin/libSystem.symbols').read_text())['symbols']
-        self.assertTrue({'_realpath', '_realpath$DARWIN_EXTSN', '_umask'} <= curated.keys())
+        self.assertTrue({'_realpath', '_realpath$DARWIN_EXTSN', '_umask', '_wait4'} <= curated.keys())
         self.assertFalse({'_sprintf', '_strcpy', '_strcat', '_strtok', '_strtok_r', '_fseeko', '_ftello', '_vfprintf'} & curated.keys())
 
 
