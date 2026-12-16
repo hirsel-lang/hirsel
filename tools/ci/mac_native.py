@@ -18,6 +18,16 @@ import tarfile
 import tempfile
 import time
 
+from mac_cargo_fixtures import (
+    CONFIG_PROJECTIONS,
+    MAPPED_SRCS_ENV,
+    PROJECTIONS_ENV,
+    RUST_RULES,
+    discover_mapped_srcs,
+    stage_built_mapped_srcs,
+    staged_cargo_fixtures,
+)
+
 RUNTIME_TESTS = ("--lib", (
     "host::tls::tests::platform::system_trust_laws",
     "provider_tests::exec_group_identity_and_early_exit_schedules",
@@ -279,14 +289,15 @@ def cargo_executable(command, env, *, test):
         return candidates[0]
 
 
-def build(destination, suites=SUITES):
+def build(destination, suites=SUITES, *, mapped_srcs_dir=None):
     harnesses = {}
-    with patched_cargo_home(os.environ) as base_env:
+    with (patched_cargo_home(os.environ) as base_env,
+          staged_cargo_fixtures(ROOT, mapped_srcs_dir=mapped_srcs_dir, env=base_env)):
         for package, (selection, _) in suites.items():
             command = ["cargo", "test", "--locked", "--no-run", "-p", package, selection]
             env = base_env.copy()
             if package == "hirsel-core-rt":
-                command.append("--target=aarch64-apple-darwin")
+                command.extend(["--features", "record", "--target=aarch64-apple-darwin"])
                 env["RUSTC_BOOTSTRAP"] = "1"
                 env["RUSTFLAGS"] = f"{env.get('RUSTFLAGS', '')} -Zsanitizer=address"
             harnesses[package] = cargo_executable(command, env, test=True)
@@ -319,13 +330,34 @@ def run(source, suites=SUITES):
     return bool(failures)
 
 
+def export_mapped_srcs(destination, *, rules_path=RUST_RULES):
+    """Build every generated Buck2 mapped_srcs target and stage it under destination."""
+    mapped = discover_mapped_srcs(rules_path)
+    if not mapped:
+        raise SystemExit(f"No Buck2 mapped_srcs discovered in {rules_path}")
+    built = buck_outputs(*dict.fromkeys(mapped.values()))
+    stage_built_mapped_srcs(destination, mapped, built, root=ROOT)
+    projections = ROOT / CONFIG_PROJECTIONS
+    if projections.is_file() and projections.stat().st_size > 0:
+        dest_proj = destination / CONFIG_PROJECTIONS
+        dest_proj.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(projections, dest_proj)
+
+
 def export_driver_inputs(destination, part, release_runtimes=None):
     """Export one part of the driver inputs; the two parts' directories merge into one."""
     archives = {}
     if part == "packages":
-        built = buck_outputs("root//:place-starter-packages")
+        mapped = discover_mapped_srcs()
+        built = buck_outputs("root//:place-starter-packages", *dict.fromkeys(mapped.values()))
         destination.mkdir(parents=True)
         shutil.copytree(ROOT / built["root//:place-starter-packages"], destination / "place-packages")
+        stage_built_mapped_srcs(destination / "mapped-srcs", mapped, built, root=ROOT)
+        projections = ROOT / CONFIG_PROJECTIONS
+        if projections.is_file() and projections.stat().st_size > 0:
+            dest_proj = destination / "mapped-srcs" / CONFIG_PROJECTIONS
+            dest_proj.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(projections, dest_proj)
         return
     targets = {name: f"root//:{name}[aarch64-apple-darwin]" for name in DRIVER_RUNTIMES.values()}
     if release_runtimes is not None:
@@ -444,8 +476,9 @@ def driver_manifest(directory, part):
     return {"source": source, "part": part, "sha256": digests}
 
 
-def build_driver_part(destination, part):
-    with patched_cargo_home(os.environ) as env:
+def build_driver_part(destination, part, *, mapped_srcs_dir=None):
+    with (patched_cargo_home(os.environ) as env,
+          staged_cargo_fixtures(ROOT, mapped_srcs_dir=mapped_srcs_dir, env=env)):
         files = driver_cargo_outputs(part, env)
         destination.mkdir(parents=True)
         for name, path in files.items():
@@ -742,11 +775,12 @@ def run_driver(source, inputs, shard=0, shards=1):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("build", "run", "export-driver-inputs",
+    parser.add_argument("command", choices=("build", "run", "export-driver-inputs", "export-mapped-srcs",
                                             "build-driver-part", "build-driver", "run-driver"))
     parser.add_argument("path", type=Path)
     parser.add_argument("inputs", type=Path, nargs="?")
     parser.add_argument("--release-runtimes", type=Path)
+    parser.add_argument("--mapped-srcs", type=Path)
     parser.add_argument("--part")
     parser.add_argument("--parts", type=Path)
     parser.add_argument("--fast", action="store_true")
@@ -762,19 +796,23 @@ def main():
         parser.error("build-driver requires --parts, and only it takes one")
     if args.release_runtimes is not None and args.part != "runtimes":
         parser.error("--release-runtimes requires export-driver-inputs --part runtimes")
+    if args.mapped_srcs is not None and args.command not in ("build", "build-driver-part"):
+        parser.error("--mapped-srcs requires build or build-driver-part")
     if args.fast and args.command not in ("build", "run"):
         parser.error("--fast requires build or run")
     if not 0 <= args.shard < args.shards:
         parser.error("shard must be in 0..shards")
     match args.command:
         case "build":
-            build(args.path, FAST_SUITES if args.fast else SUITES)
+            build(args.path, FAST_SUITES if args.fast else SUITES, mapped_srcs_dir=args.mapped_srcs)
         case "run":
             return run(args.path, FAST_SUITES if args.fast else SUITES)
         case "export-driver-inputs":
             export_driver_inputs(args.path, args.part, args.release_runtimes)
+        case "export-mapped-srcs":
+            export_mapped_srcs(args.path)
         case "build-driver-part":
-            build_driver_part(args.path, args.part)
+            build_driver_part(args.path, args.part, mapped_srcs_dir=args.mapped_srcs)
         case "build-driver":
             build_driver(args.path, args.inputs, args.parts)
         case "run-driver":
