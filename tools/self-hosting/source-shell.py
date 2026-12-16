@@ -17,32 +17,145 @@ sys.path.insert(0, str(Path("tools/self-hosting").resolve()))
 import bootstrap
 
 
+WORKER_GROUPS = {
+    "workers": (
+        "app_image", "aws_endpoint", "compute_frame", "compute_map", "eval_replay",
+        "fleet_settings", "internal_route", "launch_config", "module_plan", "net_allowances",
+        "place_url", "release_partition", "resident_route", "sim_flags",
+        "std_record_select", "std_side_select", "submission",
+    ),
+    "reports": (
+        "compute_descriptor", "release_manifest", "package_report",
+        "doc_examples", "docs_library", "git_source", "diagnostic", "suggestions",
+        "foreign_header", "lean_bindings", "lsp_format", "sizing_evidence",
+    ),
+    "requests": (
+        "dev_history_desk", "remote_build_plan", "package_consent",
+        "dev_history_image", "environment_plan", "package_add_options", "elf_strip",
+    ),
+    "audits": (
+        "lean_audit", "test_report", "lean_syntax", "request_envelope", "eval_desk_package",
+    ),
+    "plans": (
+        "dev_session_plan", "graph_delta", "rebind_plan", "dev_classes",
+    ),
+    "documents": (
+        "ci_oidc", "mcp_schema", "show_settings",
+    ),
+    "runtime": (
+        "compute_operations", "compute_signature", "foreign_imports", "foreign_late_load",
+        "sim_boundary", "source_tree", "std_partition",
+    ),
+    "testing": (
+        "remote_test_client_plan", "remote_test_snapshot_plan", "remote_test_worker_plan",
+        "request_fix", "tape_report", "test_selection", "test_session_row",
+    ),
+    "planning": (
+        "compiler_flags_plan", "compute_parity_plan", "fleet_cli",
+        "recipe_grants", "request_output_plan",
+    ),
+    "lean_emit": (
+        "lean_expr_emit", "lean_extract", "lean_stmt_emit",
+    ),
+    "preview": (
+        "interface_view", "tape_verdict", "operator_preview", "saved_plan", "dns_providers",
+    ),
+}
+
+
+def _words(*values):
+    return struct.pack(f"<{len(values)}Q", *values)
+
+
+def _fields(*values):
+    return b"".join(_words(len(value)) + value for value in values)
+
+
+def _tags(*values):
+    return struct.pack(f"<{len(values)}I", *values)
+
+
+def _cstr(value):
+    return _tags(len(value)) + value
+
+
+def _str_list(*values):
+    return _words(len(values)) + _fields(*values)
+
+
+def _opt_field(value):
+    return b"\0" if value is None else b"\1" + _fields(value)
+
+
+def _document(data):
+    return json.dumps(data, separators=(",", ":")).encode()
+
+
+def _token(data):
+    return b"a." + base64.urlsafe_b64encode(_document(data)).rstrip(b"=") + b".b"
+
+
+def _format_drift(label, missing, extra):
+    parts = []
+    if missing:
+        parts.append(f"missing from {label} ({len(missing)}): {', '.join(missing)}")
+    if extra:
+        parts.append(f"unexpected in {label} ({len(extra)}): {', '.join(extra)}")
+    return "; ".join(parts)
+
+
+def check_worker_inventory(declared, arms):
+    errors = []
+    duplicates = sorted({name for name in arms if arms.count(name) > 1})
+    if duplicates:
+        errors.append(
+            f"duplicate dispatch arms in tools/self-hosting/worker-shell/main.hirsel: {', '.join(duplicates)}")
+    workers = set(arms)
+    if declared != workers:
+        errors.append(_format_drift(
+            "tools/self-hosting/worker-shell/main.hirsel",
+            sorted(declared - workers),
+            sorted(workers - declared),
+        ))
+    group_list = [name for members in WORKER_GROUPS.values() for name in members]
+    group_dups = sorted({name for name in group_list if group_list.count(name) > 1})
+    if group_dups:
+        errors.append(f"duplicate worker group assignments in WORKER_GROUPS: {', '.join(group_dups)}")
+    grouped = set(group_list)
+    if declared != grouped:
+        errors.append(_format_drift(
+            "WORKER_GROUPS in tools/self-hosting/source-shell.py",
+            sorted(declared - grouped),
+            sorted(grouped - declared),
+        ))
+    covered = set()
+    exercise_workers(
+        lambda frame, expected, *args: covered.add(args[0]) if args else None,
+        lambda name, frame: covered.add(name),
+    )
+    if declared != covered:
+        errors.append(_format_drift(
+            "exercise_workers in tools/self-hosting/source-shell.py",
+            sorted(declared - covered),
+            sorted(covered - declared),
+        ))
+    if errors:
+        raise SystemExit("worker inventory drift:\n  " + "\n  ".join(errors))
+
+
 def worker_units(work):
     shell = Path("tools/self-hosting/worker-shell/main.hirsel").read_text()
     arm = re.compile(r'^        "(\w+)" => eval\.\1\.worker\(frame\),$', re.M)
-    workers = set(arm.findall(shell))
+    arms = arm.findall(shell)
     manifest = Path("compiler/hirsel-guest-eval/hirsel.hcfg").read_text()
     sources = re.findall(r'\("([^"]+)\.hirsel", "(\w+)"\)', bootstrap._list(manifest, "sources"))
     root = Path("compiler/hirsel-guest-eval")
     declared = {module for file, module in sources
                 if re.search(r"^pub fn worker\(", (root / f"{file}.hirsel").read_text(), re.M)}
-    if declared != workers:
-        raise SystemExit(f"unexpected worker inventory: {declared ^ workers}")
+    check_worker_inventory(declared, arms)
     # Keep each published program inside the same 4 MiB output budget.
     # Split only the wrapper dispatch. Compile each selected source verbatim.
-    reports = {"compute_descriptor", "release_manifest", "package_report", "interface_view",
-               "doc_examples", "docs_library", "git_source", "diagnostic", "suggestions",
-               "foreign_header", "lean_bindings", "lsp_format", "sizing_evidence"}
-    if not reports < workers:
-        raise SystemExit(f"unexpected report workers: {reports - workers}")
-    audits = {"lean_audit", "test_report", "lean_syntax", "request_envelope", "eval_desk_package"}
-    plans = {"dev_session_plan", "graph_delta", "rebind_plan", "dev_classes"}
-    documents = {"ci_oidc", "mcp_schema", "show_settings"}
-    requests = {"dev_history_desk", "remote_build_plan", "package_consent",
-                "dev_history_image", "environment_plan", "package_add_options", "elf_strip"}
-    groups = {"workers": workers - reports - audits - plans - documents - requests,
-              "reports": reports, "requests": requests,
-              "audits": audits, "plans": plans, "documents": documents}
+    groups = {group: set(members) for group, members in WORKER_GROUPS.items()}
     (work / "worker-groups").write_text("\n".join(groups) + "\ngraph\n")
     floats = ["std.float float", "std.float float-ieee", "std.float float-math"]
     graph = ["core.sha3 sha3", "std.sha256 sha256", *floats]
@@ -60,7 +173,9 @@ def worker_units(work):
         units = ["core.sha3 sha3"]
         if group == "documents":
             units.extend([*floats, "std.base64 base64-decode"])
-        if "dev_classes" in members or group == "requests":
+        if group == "preview":
+            units.extend([*floats, "std.sha256 sha256"])
+        if "dev_classes" in members or group in ("reports", "requests"):
             units.append("std.sha256 sha256")
         units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
         (work / f"{group}.units").write_text("\n".join(units) + "\n")
@@ -87,61 +202,12 @@ def worker_reference(driver, work):
                    env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
 
 
-def check_workers(work, workers):
-    # A same-size edit must not acquire the core unit's reserved names.
-    sponge = Path("core/core/sha3.hirsel").read_bytes()
-    altered = sponge.replace(b"FIPS 202", b"FIPS 203", 1)
-    refused = subprocess.run([work / "published/item-0", "check", f"core.sha3:{len(sponge)}"],
-                             input=altered, capture_output=True)
-    if (refused.returncode, refused.stdout, refused.stderr) != (
-            65, b"", b"core.sha3:34:8: extension redeclares a core member\n"):
-        raise SystemExit(f"unexpected SHA3 extension result: {refused}")
-
-    exercised = set()
-    comparisons = 0
-
-    def observe(frame, expected, *args):
-        nonlocal comparisons
-        if args:
-            exercised.add(args[0])
-        group = workers.get(args[0], "workers") if args else "workers"
-        if args == ("regions",):
-            group = "documents"
-        if args == ("graph",):
-            group = "graph"
-        for program in (work / "reference-workers", work / f"published-{group}/item-0"):
-            result = subprocess.run([program, *args], input=frame, capture_output=True)
-            if expected is None:
-                if not result.stdout:
-                    raise SystemExit(f"reference {args} produced no reply: {result}")
-                expected = result.stdout
-            if (result.returncode, result.stdout, result.stderr) != (0, expected, b""):
-                raise SystemExit(f"{program.name} {args} for {frame[:80]!r}: expected {expected!r}, got {result}")
-        comparisons += 1
-        return expected
-
-    def words(*values):
-        return struct.pack(f"<{len(values)}Q", *values)
-
-    def fields(*values):
-        return b"".join(words(len(value)) + value for value in values)
-
-    head = fields(b"a", b"fixture.test/head@1", b"1.2.3", b"0.6.0")
-    closure = words(1) + head + words(0, 0)
-    observe(words(0, 0) + fields(b"a") + closure,
-            b'\x00"bindings":[],"header":{"charge":"charge-v1","identity":"fixture.test/head@1",'
-            b'"min_hirsel":"0.6.0","version":"1.2.3"}')
-    observe(words(0, 0) + fields(b"b") + closure, b"\x01missing root sha256:b")
-
-    reply = (b'{"authority":{"carried":{},"reached":{},"verdict":"pure"},'
-             b'"bindings":[],"interface":{},"root":"abc"}')
-    facts = fields(b"abc", b'"bindings":[]', b"{}") + words(0) + fields(b"[]") + words(0)
-    observe(words(1, len(reply), 0) + facts, b"\x00" + reply)
-    observe(words(1, len(reply) - 1, 0) + facts, b"\x02")
-    for why in (b"", "é猫😀".encode(), b"x" * 4097):
-        observe(words(1, 0, 1) + fields(why), b"\x01" + why)
-    observe(words(4, 5, 8, 2, 48, 100, 0, 0, 0, 0, 6), b"\x03head content length 6 exceeds 5 bytes")
-    observe(words(9, 5, 8, 2, 48, 100, 5, 0), struct.pack("<BIQ", 0, 4, 100))
+def exercise_workers(observe, compare):
+    words = _words
+    fields = _fields
+    tags = _tags
+    document = _document
+    token = _token
 
     export = fields(b"a/b", b"go")
     adapter = b"pub fn run(input: Bytes) -> Bytes {\n    std.guest.adapt(a.b.go, input)\n}\n"
@@ -161,23 +227,6 @@ def check_workers(work, workers):
     observe(words(3, limit, 2) + row * 2, struct.pack("<QI", 1, 1) + encoded, "submission")
     observe(words(3, limit - 1, 2) + row * 2, struct.pack("<QI", 2, 0), "submission")
 
-    # Exercise the unchanged worker bodies. Each reference must complete and
-    # produce a reply before its bytes can be used as the Direct oracle.
-    def compare(name, frame):
-        observe(frame, None, name)
-
-    def tags(*values):
-        return struct.pack(f"<{len(values)}I", *values)
-
-    observe(bytes([21, 5, 56]), words(42, 5, 48), "evaluate")
-    observe(bytes([21, 4, 56]), struct.pack("<qQQ", -1, 4, 48), "evaluate")
-    observe(bytes([21, 5, 7]), struct.pack("<qQQ", -2, 0, 0), "evaluate")
-    observe(b"", b"\x00\x11\xff\xfe\x44", "words")
-    for frame in (b"", bytes(range(136)), bytes(range(255))):
-        observe(frame, hashlib.shake_256(frame).digest(160), "shake")
-
-    observe(bytes(1952), b"\0", "ml_verify")
-    observe(bytes(1952) + b"\x80" * 3309, b"\0", "ml_verify")
     compare("compute_descriptor", tags(2) + fields(b"wasm32", b'compute-\n"') + words(0)
             + b"\0" + words(0, 0, 0) + tags(1, 2, 3, 4) + bytes(2) + words(5))
     compare("doc_examples", b"\0" + words(1, 1) + fields(b"module") + b"\1" + fields(b"foo.hirsel") + b"\0")
@@ -228,13 +277,6 @@ def check_workers(work, workers):
     compare("package_add_options", b"\1" + words(1) + b"\2" + fields(b"sha256:" + b"0" * 64)
             + b"\1" + fields(b"demo.hpkg") + words(0))
 
-    def document(data):
-        return json.dumps(data, separators=(",", ":")).encode()
-
-    def token(data):
-        return b"a." + base64.urlsafe_b64encode(document(data)).rstrip(b"=") + b".b"
-
-    observe(b'[null,"ok"]', words(512), "regions")
     schema = {"root": [19, 0], "definitions": [{"kind": 0, "body": [
         {"name": name, "type": [3], "removed": False} for name in ('z', 'a"', 'a')]}]}
     observe(b"\0" + document({"root": [0], "definitions": []}),
@@ -371,6 +413,305 @@ def check_workers(work, workers):
 
     compare("module_plan", b"\0" + words(3) + candidate(b"b") + candidate(b"aa") + candidate(b"a"))
     compare("module_plan", b"\0" + words(2) + candidate(b"a") * 2)
+
+    compare("compiler_flags_plan", b"\0" + fields(b"test") + words(3)
+            + b"\1" + fields(b"4096") + b"\x09" + fields(b"on") + b"\x0e" + fields(b"build.workers=2") + tags(1 << 11))
+    observe(b"\0" + fields(b"test") + words(1) + b"\1" + fields(b"bad") + tags(0),
+            tags(1) + fields(b"--debug-report-bytes needs a decimal u64"), "compiler_flags_plan")
+    ops_wasm = observe(b"\0\1provide.clock\0unique.new\0code.revision\0", None, "compute_operations")
+    ops_native = observe(b"\1\0", None, "compute_operations")
+    if ops_wasm is not None and ops_native is not None:
+        if ops_wasm[792:795] != b"-PP" or ops_wasm[272 + 149] != ord("F") or ops_native[8 + 67] != ord("F"):
+            raise SystemExit("unexpected compute_operations capability table")
+    compare("compute_parity_plan", b"\0" + words(4, 2) + fields(b"b", b"pkg@1/m/b", b"a", b"pkg@1/m/a")
+            + words(1) + fields(b"0aFF") + b"\0" + words(0))
+    observe(b"\0" + words(64, 0, 0) + b"\0" + words(0),
+            tags(1) + fields(b"compute parity requires --export and --input, or --inputs FILE"), "compute_parity_plan")
+    observe(bytes([0, 1, 0, 1, 0, 1]), b"\0", "compute_signature")
+    observe(bytes([0, 1, 0, 1, 0, 0]), b"compute_state: expected a public type", "compute_signature")
+    observe(bytes([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 1, 0]), b"\0S\1\0", "compute_signature")
+    observe(bytes([2, 1, 1, 1]), b"boundary carries a capability in", "compute_signature")
+    observe(bytes([3, 0, 0]), b"compute_state: no open export", "compute_signature")
+
+    compare("fleet_cli", b"\0\1" + words(2) + b"\0" + fields(b"4") + b"\5" + fields(b""))
+    observe(b"\0\0" + words(1) + b"\0" + fields(b"0"), b"\1--hosts must be positive", "fleet_cli")
+
+    inv = (words(1) + fields(b"entry") + words(2)
+           + b"\0" + fields(b"alpha") + b"\0\1" + tags(0) + b"\0"
+           + b"\0" + fields(b"beta") + b"\0\1" + tags(0) + _opt_field(b"V2") + words(1))
+
+    def fi_archive(libs, ver):
+        return (fields(b"a") + _str_list(*libs) + words(1) + fields(b"file.o")
+                + words(1) + fields(b"entry", b"entry") + _opt_field(ver) + b"\1" + tags(0))
+
+    observe(inv + fi_archive((b"beta",), b"V2"), b"\0", "foreign_imports")
+    observe(inv + fi_archive((), None),
+            b"FFI-3: a: member file.o imports entry of system library alpha, which its row does not declare",
+            "foreign_imports")
+
+    x86 = b"x86_64-unknown-linux-gnu"
+    pin1 = b"ec5823989814d3ab5a0554b291f00720d91e3bcd9a4c952b01a02d9208cea7db"
+    closure = b"1" * 64
+    compare("foreign_late_load", b"\0" + fields(x86, pin1))
+    observe(b"\0" + fields(b"aarch64-unknown-linux-gnu", pin1), b"\0", "foreign_late_load")
+    observe(b"\1" + fields(x86, pin1) + _opt_field(closure) + fields(closure), tags(0), "foreign_late_load")
+    observe(b"\1" + fields(x86, pin1) + _opt_field(None) + fields(closure),
+            tags(1, 0) + fields(b"FFI-3: P3 refuses native archive sha256 " + pin1
+                                + b" for " + x86 + b": the selected link closure is unqualified"),
+            "foreign_late_load")
+
+    def lean_expr_req(node_text):
+        hdr = (b"\1" + words(0) + fields(b"f") + b"\1\0" + _opt_field(b"st")
+               + _str_list(b"tx") + fields(b"pkg@1/m") + words(0, 0, 0, 0, 0))
+        pnode = b"\0" + fields(b"", b"", node_text) + tags(10, 20) + words(0) + b"\0" + words(0, 0, 0) + bytes(3)
+        return hdr + words(1) + pnode
+
+    observe(lean_expr_req(b"st.let"), bytes(80) + tags(0) + fields("(← Hirsel.get).«let»".encode()), "lean_expr_emit")
+    observe(lean_expr_req(b"tx"), bytes(80) + tags(1) + fields(b"f: the transaction `tx` used as a value"), "lean_expr_emit")
+
+    observe(b"\0" + fields(b"match"), fields("«match»".encode()), "lean_extract")
+    observe(b"\0" + fields(b"plain_1"), fields(b"plain_1"), "lean_extract")
+    plan_mod = (b"\1" + fields(b"app@1/match") + _str_list(b"caller", b"helper") + b"\0"
+                + words(2)
+                + fields(b"Outer") + words(0, 0, 0) + b"\0\1" + words(0) + _str_list(b"Inner") + _str_list()
+                + fields(b"Inner") + words(0, 1, 1) + b"\0\0" + words(2) + fields(b"Tag") + words(0)
+                + fields(b"Dup") + words(1) + _str_list() + _str_list()
+                + words(1) + fields(b"Dup", b"Hirsel.Dup") + words(1)
+                + b"\1" + fields(b"caller", b"Inner", b"Tag", b"Custom.Tag")
+                + _str_list(b"Outer") + _str_list()
+                + words(2) + fields(b"caller") + words(0) + _str_list(b"helper")
+                + fields(b"helper") + words(1) + _str_list())
+    compare("lean_extract", plan_mod)
+
+    observe(b"\0" + fields(b"f") + b"\0\0\0" + words(0, 2) + b"\0" + words(0, 1, 0, 0),
+            tags(0) + fields(b"  pure ()\n"), "lean_stmt_emit")
+    observe(b"\0" + fields(b"step") + b"\0\0\0" + words(0, 2) + b"\0" + words(0, 1, 1, 0, 1)
+            + tags(1) + fields(b"x") + _str_list(b"x") + _str_list(b"x") + fields(b"=", b"1") + b"\1" + fields(b"x = 1"),
+            tags(1) + fields(b"step: assignment to `x`, which is not a `let mut` local"), "lean_stmt_emit")
+    match_stmt = (b"\1" + fields(b"f") + b"\0\0\0" + words(0, 2) + b"\0" + words(0, 0, 1)
+                  + tags(4) + fields(b"x") + words(2)
+                  + fields(b"A n", b"_root_.Option.some (A n)", b"1, A n") + b"\0" + _str_list(b"n")
+                  + b"\0" + words(0) + fields(b"n")
+                  + fields(b"_", b"_root_.Option.some (_)", b"_, _") + b"\0" + _str_list()
+                  + b"\0" + words(0) + fields(b"0"))
+    observe(match_stmt, tags(0) + fields(b"match x with\n  | A n => n\n  | _ => 0") + b"\0", "lean_stmt_emit")
+
+    observe(b"\0" + fields(b"/var/data"), fields(b"Dir=/var/data"), "recipe_grants")
+    observe(b"\0" + fields(b"\0ro:/etc/certs"), fields(b"ReadOnlyDir=/etc/certs"), "recipe_grants")
+    observe(b"\0" + fields(b"\0ro:\0install:assets/web"), fields(b"InstalledDir=assets/web"), "recipe_grants")
+
+    compare("remote_test_client_plan", b"\0\0" + words(3)
+            + b"\5" + fields(b"data=/var/data") + _str_list(b"--fixture", b"data=/var/data")
+            + b"\6" + fields(b"ReadOnlyDir=/etc/certs") + _str_list(b"--grant", b"ReadOnlyDir=/etc/certs")
+            + b"\7" + fields(b"") + _str_list(b"--filter", b"smoke"))
+    observe(b"\3" + words(2) + _opt_field(b"boom") + words(1, 0, 0), b"\1" + fields(b"boom"), "remote_test_client_plan")
+
+    observe(b"\0" + fields(b"workspace/main.hirsel"), tags(0), "remote_test_snapshot_plan")
+    observe(b"\0" + fields(b"../escape"),
+            tags(1) + fields(b"remote test snapshot path must be a normalized relative path"),
+            "remote_test_snapshot_plan")
+    observe(b"\5" + words(2097153),
+            tags(1) + fields(b"remote test snapshot exceeds its metadata limit"),
+            "remote_test_snapshot_plan")
+
+    observe(b"\0" + words(5, 7) + b"\0" + words(2) + b"\1\0\0\0\0\1", tags(0), "remote_test_worker_plan")
+    observe(b"\0" + words(9, 7) + b"\0" + words(0),
+            tags(1) + fields(b"target test needs a host grant unavailable to the remote runner"),
+            "remote_test_worker_plan")
+    compare("remote_test_worker_plan", b"\1\0\0\1\1" + fields(x86) + b"\1" + words(4) + words(1)
+            + fields(b"data", b"/tmp/snap/fixtures/data") + words(2)
+            + b"\0" + fields(b"ReadOnlyDir=data") + b"\1" + fields(x86))
+
+    observe(b"\0\1" + fields(b"hirsel.hcfg") + words(0, 0) + b"\0" + words(0),
+            fields(b"dry run: no file was written\n"), "request_fix")
+    observe(b"\0\0" + fields(b"hirsel.hcfg") + words(1, 1) + fields(b"LANG-10", b"a.hirsel")
+            + words(0) + b"\0" + words(1) + fields(b"LANG-12", b"d.hirsel") + tags(0),
+            fields(b"fixed LANG-10 in a.hirsel (round 1)\nnot fixed LANG-12 in d.hirsel: needs --maybe or --placeholder\n"),
+            "request_fix")
+
+    observe(b"\0" + fields(b"build") + tags(115), b"\1", "request_output_plan")
+    observe(b"\0" + fields(b"image") + tags(115), b"\0", "request_output_plan")
+    observe(b"\1\1\1\0", tags(1) + fields(b"--profile-front needs the front-observer release compiler"),
+            "request_output_plan")
+    observe(b"\3" + fields(b"build") + _opt_field(b"module"), tags(0) + b"\2", "request_output_plan")
+    observe(b"\3" + fields(b"sdk swift") + _opt_field(b"exe"),
+            tags(1) + fields(b"sdk swift refuses --emit"), "request_output_plan")
+
+    sim_kinds = (b"Clock", b"Random", b"Telemetry", b"Net", b"Dir", b"Env", b"Tasks")
+    sim_params = b"".join(fields(k) + words(1 << i) + fields(f"p{i}".encode()) + b"\0"
+                          for i, k in enumerate(sim_kinds))
+    compare("sim_boundary", b"\0\1\0\0\0" + words(192) + bytes(6) + fields(b"SEED")
+            + _str_list(b"SEED", b"") + words(0) + words(len(sim_kinds)) + sim_params)
+    observe(b"\1" + words(1) + fields(b"iface") + b"\1" + _str_list(), tags(0), "sim_boundary")
+    observe(b"\1" + words(1) + fields(b"iface") + b"\0" + _str_list(b"native", b"iface", b"native"),
+            tags(1) + fields(b"SimForeign: `--sim` refuses native foreign call(s): iface, native. "
+                             b"Only contained Wasm foreign modules are admitted under deterministic simulation."),
+            "sim_boundary")
+
+    def st_req(kind, pkg, names, lim):
+        body = b"".join(_cstr(n) + _cstr(b"\xff") for n in names)
+        return bytes([kind]) + words(lim) + _cstr(pkg) + tags(0, 0, len(names)) + body + tags(0)
+
+    observe(st_req(0, b".", (b"a-b", b"a/b", b"a/bb"), 3), b"\0", "source_tree")
+    observe(st_req(0, b".", (b"a-b", b"a/b", b"a"), 3),
+            b"source tree: a file path is also a directory", "source_tree")
+    root_digest = b"0123456789abcdef" * 2
+    observe(b"\2" + _cstr(b"--frozen") + tags(1) + root_digest + root_digest + _cstr(b"one") + _cstr(b"archive"),
+            b"\0", "source_tree")
+
+    observe(bytes(33), words(0), "std_partition")
+    part_units = (words(0, 7) + b"\1\0\1" + words(1) + tags(1)
+                  + words(0, 4) + b"\1\0\1" + words(1) + tags(2)
+                  + words(0, 6) + b"\0\0\1" + words(1) + tags(1))
+    compare("std_partition", b"\1" + words(10, 100, 100, 3) + part_units)
+
+    observe(fields(b"Consistent") + words(3, 0, 0, 2, 0, 0, 0),
+            b'{"verdict":"Consistent","sealed":3,"opaque":0,"pruned":0,"blobs":2,"violations":[],"unproven":[],"gaps":[]}',
+            "tape_report")
+    observe(fields(b"Incomplete") + words(3, 0, 0, 2, 0, 1)
+            + fields(b"lost\nsend", b"UnmatchedTake", b'a"b') + words(10, 11) + fields(b"c\\d") + words(12, 1)
+            + fields(b"short", b"Truncated", b"c\\d") + tags(4) + words(5),
+            b'{"verdict":"Incomplete","sealed":3,"opaque":0,"pruned":0,"blobs":2,"violations":[],'
+            b'"unproven":[{"kind":"UnmatchedTake","message":"lost\\nsend","receiver":"a\\"b","take_frame":10,'
+            b'"conn":11,"sender":"c\\\\d","send_seq":12}],'
+            b'"gaps":[{"kind":"Truncated","message":"short","unit":"c\\\\d","stream":4,"frame":5}]}',
+            "tape_report")
+
+    compare("test_selection", b"\0" + words(2) + b"\1" + words(2) + b"\0" + words(100))
+    observe(b"\2\1" + fields(b"app@1") + _str_list(b"app@1/m/alpha") + words(1)
+            + fields(b"dep@2/m/gamma", b"dep@2") + _str_list() + _str_list(b"dep@2/m/gamma"),
+            tags(1) + fields(b'--exact "dep@2/m/gamma": that test belongs to dep@2, not to the tested package app@1'),
+            "test_selection")
+    observe(b"\5\0\1\0\0\0" + _str_list(b"core@1/core/Dir", b"core@1/core/Clock"), tags(0) + b"\0", "test_selection")
+    observe(b"\5\0\1\0\0\0" + _str_list(b"core@1/core/Exec"), tags(0) + b"\1", "test_selection")
+
+    observe(b"\1" + fields(b"app@1/m/t") + b"\0" + fields(b"direct") + b"\0\0\0",
+            tags(0) + fields(b"app@1/m/t", b'{"definition":"app@1/m/t","passed":false,"not_run":true,"engine":"direct"}'),
+            "test_session_row")
+    observe(b"\0\0\0\0\0\0\0\1" + tags(102) + b"\0" + fields(b"") + b"\2" + words(0) + fields(b"SimOutsideWait"),
+            tags(0) + fields(b'{"kind":"incomplete","site":null,"detail":"SimOutsideWait"}'),
+            "test_session_row")
+
+    observe(b"\1\0sealed: 2 of 3 units; opaque: 1\n",
+            b'["Sealed",true,{"verdict":{"kind":"Sealed","sealed":2,"total":3,"opaque":1,"pruned":0}}]',
+            "tape_verdict")
+    observe(b"\0\1Corrupt at 2 in root\nbuild differs\n",
+            b'["Build",false,{"verdict":{"kind":"Refused","reason":"build"}}]',
+            "tape_verdict")
+
+    observe(tags(0, 2) + _cstr(b"Clock") + _cstr(b'Dir=a"b') + tags(1) + _cstr(b"Net\n"),
+            b'["+ Clock","+ Dir=a\\"b","- Net\\n"]', "operator_preview")
+    compare("operator_preview", tags(4, 2, 2) + _cstr(b"*.example.org") + tags(0)
+            + _cstr(b"www.example.org") + tags(1, 0) + tags(2, 12) + tags(0, 1))
+
+    sample_digest = "0123456789abcdef" * 4
+    sample_host = "host/00000000000000000000000000000001/abcdef0123456789abcdef0123456789"
+    deploy_plan = {
+        "op": "parse", "v": 2,
+        "reply": {
+            "v": 2, "exit": 0, "contract": "plan", "command": "deploy",
+            "outcome": {"kind": "Planned", "effect": "none"},
+            "operation": {"id": sample_host, "authority": "00000000000000000000000000000001"},
+            "result": {
+                "domain": "hirsel.host.deploy.plan.v2", "plan_digest": sample_digest, "recovery": None,
+                "facts": {"triggers": {"rows": [
+                    {"class": "held", "path": "orders/sync"},
+                    {"class": "auto", "path": "orders/skip"},
+                    {"class": "held", "path": "orders/send"},
+                ]}},
+            },
+        },
+    }
+    compare("saved_plan", document(deploy_plan))
+    observe(document({"op": "parse", "v": 2, "reply": {"v": 1}}),
+            b'{"ok":false,"unsupported_version":true,"field":"","message":"expected a v2 plan reply"}', "saved_plan")
+
+    compare("dns_providers", b"\0" + fields(b"https://api.cloudflare.com/client/v4/", b"zone/1", b"tok",
+            b"*.app.example", b"A", b"203.0.113.10") + tags(120) + b"\0")
+    observe(b"\0" + fields(b"http://api.cloudflare.com/client/v4", b"z1", b"t", b"a.example", b"A", b"1.2.3.4")
+            + tags(60) + b"\0",
+            b"\1plain HTTP DNS endpoints are permitted on loopback only", "dns_providers")
+    observe(b"\2" + fields(b"POST dns_records") + b"\1" + struct.pack("<H", 401)
+            + fields(b'{"success":false,"errors":[{"code":9109,"message":"Invalid access token"},{"code":1000}]}'),
+            b"\1Cloudflare POST dns_records refused with HTTP 401: 9109 (Invalid access token); 1000", "dns_providers")
+    compare("dns_providers", b"\3" + fields(b"https://route53.amazonaws.com", b"/hostedzone/Z123456",
+            b"AKIAEXAMPLE", b"secret-key", b"*.app.example", b"A", b"203.0.113.5") + tags(300) + words(1709210096))
+
+
+def check_workers(work, workers):
+    # A same-size edit must not acquire the core unit's reserved names.
+    sponge = Path("core/core/sha3.hirsel").read_bytes()
+    altered = sponge.replace(b"FIPS 202", b"FIPS 203", 1)
+    refused = subprocess.run([work / "published/item-0", "check", f"core.sha3:{len(sponge)}"],
+                             input=altered, capture_output=True)
+    if (refused.returncode, refused.stdout, refused.stderr) != (
+            65, b"", b"core.sha3:34:8: extension redeclares a core member\n"):
+        raise SystemExit(f"unexpected SHA3 extension result: {refused}")
+
+    for program in (work / "reference-workers", work / "published-workers/item-0"):
+        unknown = subprocess.run([program, "__unknown_worker__"], input=b"", capture_output=True)
+        if unknown.returncode == 0 or unknown.stdout != b"":
+            raise SystemExit(f"{program.name} accepted unknown worker: {unknown}")
+
+    exercised = set()
+    comparisons = 0
+
+    def observe(frame, expected, *args):
+        nonlocal comparisons
+        if args:
+            exercised.add(args[0])
+        group = workers.get(args[0], "workers") if args else "workers"
+        if args == ("regions",):
+            group = "documents"
+        if args == ("graph",):
+            group = "graph"
+        for program in (work / "reference-workers", work / f"published-{group}/item-0"):
+            result = subprocess.run([program, *args], input=frame, capture_output=True)
+            if expected is None:
+                if not result.stdout:
+                    raise SystemExit(f"reference {args} produced no reply: {result}")
+                expected = result.stdout
+            if (result.returncode, result.stdout, result.stderr) != (0, expected, b""):
+                raise SystemExit(f"{program.name} {args} for {frame[:80]!r}: expected {expected!r}, got {result}")
+        comparisons += 1
+        return expected
+
+    words = _words
+    fields = _fields
+
+    head = fields(b"a", b"fixture.test/head@1", b"1.2.3", b"0.6.0")
+    closure = words(1) + head + words(0, 0)
+    observe(words(0, 0) + fields(b"a") + closure,
+            b'\x00"bindings":[],"header":{"charge":"charge-v1","identity":"fixture.test/head@1",'
+            b'"min_hirsel":"0.6.0","version":"1.2.3"}')
+    observe(words(0, 0) + fields(b"b") + closure, b"\x01missing root sha256:b")
+
+    reply = (b'{"authority":{"carried":{},"reached":{},"verdict":"pure"},'
+             b'"bindings":[],"interface":{},"root":"abc"}')
+    facts = fields(b"abc", b'"bindings":[]', b"{}") + words(0) + fields(b"[]") + words(0)
+    observe(words(1, len(reply), 0) + facts, b"\x00" + reply)
+    observe(words(1, len(reply) - 1, 0) + facts, b"\x02")
+    for why in (b"", "é猫😀".encode(), b"x" * 4097):
+        observe(words(1, 0, 1) + fields(why), b"\x01" + why)
+    observe(words(4, 5, 8, 2, 48, 100, 0, 0, 0, 0, 6), b"\x03head content length 6 exceeds 5 bytes")
+    observe(words(9, 5, 8, 2, 48, 100, 5, 0), struct.pack("<BIQ", 0, 4, 100))
+
+    # Exercise the unchanged worker bodies. Each reference must complete and
+    # produce a reply before its bytes can be used as the Direct oracle.
+    def compare(name, frame):
+        observe(frame, None, name)
+
+    observe(bytes([21, 5, 56]), words(42, 5, 48), "evaluate")
+    observe(bytes([21, 4, 56]), struct.pack("<qQQ", -1, 4, 48), "evaluate")
+    observe(bytes([21, 5, 7]), struct.pack("<qQQ", -2, 0, 0), "evaluate")
+    observe(b"", b"\x00\x11\xff\xfe\x44", "words")
+    for frame in (b"", bytes(range(136)), bytes(range(255))):
+        observe(frame, hashlib.shake_256(frame).digest(160), "shake")
+
+    observe(bytes(1952), b"\0", "ml_verify")
+    observe(bytes(1952) + b"\x80" * 3309, b"\0", "ml_verify")
+    observe(b'[null,"ok"]', words(512), "regions")
+    exercise_workers(observe, compare)
 
     fixture = Path("compiler/hirsel-guest-eval/fixtures.hirsel").read_text()
     packed = re.search(r'1 => \{\s+inflate\(\s+"([0-9a-f]+)",\s+(\d+),', fixture)
