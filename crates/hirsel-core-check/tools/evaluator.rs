@@ -170,6 +170,7 @@ fn main() -> io::Result<()> {
             "foreign_header" => "hirsel.foreign-header.v1",
             "interface_view" => "hirsel.interface-view.v1",
             "mcp_schema" => "hirsel.mcp-schema.v1",
+            "place_url" => "hirsel.place-url.v1",
             "submission" => "hirsel.guest-submission.v4",
             "module_plan" => "hirsel.module-plan.v2",
             _ => return Err(io::Error::other("unknown closed program")),

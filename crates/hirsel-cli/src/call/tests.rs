@@ -824,3 +824,44 @@ fn mcp_cancel_closes_the_sent_call_without_a_reply_or_retry() {
     assert_eq!(place.deadlines, [10_000]);
     assert_eq!(place.rows, [7]);
 }
+
+#[test]
+fn place_url_parses_and_projects_manifest_in_sealed_hirsel() {
+    let url = Url::parse("wss://[2001:db8::1]:8443/place/v1/?token=abc").unwrap();
+    assert!(url.secure());
+    let addr = url.address();
+    assert_eq!(addr.host, "[2001:db8::1]");
+    assert_eq!(addr.port, 8443);
+    assert_eq!(addr.path, "/place/v1/?token=abc");
+    assert_eq!(
+        url.manifest(),
+        "https://[2001:db8::1]:8443/place/v1/manifest.json"
+    );
+
+    let ws = Url::parse("ws://localhost?x=1").unwrap();
+    assert!(!ws.secure());
+    assert_eq!(ws.address().port, 80);
+    assert_eq!(ws.address().path, "/?x=1");
+    assert_eq!(ws.manifest(), "http://localhost:80/manifest.json");
+
+    assert_eq!(
+        Url::parse("ws://user@localhost").unwrap_err().to_string(),
+        "the Place URL cannot contain user information"
+    );
+    assert_eq!(
+        Url::parse("http://localhost").unwrap_err().to_string(),
+        "--url expects a ws:// or wss:// Place URL, got `http://localhost`"
+    );
+    assert_eq!(
+        Url::parse("ws://localhost:99999").unwrap_err().to_string(),
+        "--url has a bad port `99999`"
+    );
+    assert_eq!(
+        Url::parse("ws://").unwrap_err().to_string(),
+        "--url has no host: `ws://`"
+    );
+    assert_eq!(
+        Url::parse("ws://localhost/#frag").unwrap_err().to_string(),
+        "invalid Place URL"
+    );
+}

@@ -15,7 +15,7 @@ mod each;
 pub mod mcp;
 mod query;
 mod session;
-pub(crate) mod url;
+pub(crate) use catalog::url;
 use catalog::{Catalog, Entry, Launch};
 
 pub struct Options {
