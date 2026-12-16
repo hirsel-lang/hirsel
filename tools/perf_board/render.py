@@ -161,7 +161,7 @@ def nightly(state, now=None):
             if len(items) > SHOWN:
                 lines.append(f"- {len(items) - SHOWN} more not shown; all {len(items)} are in `{record}`")
             sections.append("\n".join(lines))
-    return "\n\n".join(sections + [flows(shown, report.get("coverage") or {}),
+    return "\n\n".join(sections + [flows(shown, report.get("coverage")),
                                     cross_place(shown.get("cross_place", {})), core_std(shown.get("core_std", {}))])
 
 
@@ -178,8 +178,12 @@ FLOWS = (
 )
 
 
-def flows(shown, families):
-    """One row per flow: admitted, last measured and current failed or stale rows of its nightly families."""
+def flows(shown, tonight):
+    """One row per flow: admitted, last measured and current failed or stale rows of its nightly families.
+
+    A night that ended before measuring records no coverage: admission then comes from the shown night and
+    tonight's failed or stale count is unknown."""
+    families = tonight if tonight is not None else (shown or {}).get("coverage") or {}
     lines = ["| Flow | Families | Admitted | Measured at last valid | Failed or stale tonight | Producer elsewhere |",
              "| --- | --- | ---: | ---: | ---: | --- |"]
     measured = {}
@@ -192,7 +196,8 @@ def flows(shown, families):
             continue
         entries = [families.get(member, {}) for member in members]
         admitted = sum(entry.get("admitted", 0) for entry in entries)
-        troubled = sum((entry.get("failed") or 0) + (entry.get("stale") or 0) for entry in entries)
+        troubled = ("unknown" if tonight is None
+                    else sum((entry.get("failed") or 0) + (entry.get("stale") or 0) for entry in entries))
         lines.append(f"| {name} | {', '.join(members)} | {admitted} | {sum(measured.get(m, 0) for m in members)}"
                      f" | {troubled} | – |")
     return "\n".join(lines)
