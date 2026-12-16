@@ -6,7 +6,14 @@ use hirsel_pkg::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod archive;
+mod capture;
+mod manifest;
 mod wire;
+pub use archive::{Reopened, Signing, is_archive};
+pub use capture::Portable;
+#[cfg(test)]
+mod round_trip;
 use wire::{Input, Output};
 #[cfg(test)]
 mod tests;

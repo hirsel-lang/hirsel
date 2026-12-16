@@ -471,7 +471,7 @@ impl Capture {
     }
 }
 
-fn asset_path_rule(path: &str) -> Result<(), String> {
+pub(super) fn asset_path_rule(path: &str) -> Result<(), String> {
     if path.is_empty() || path.len() > 1024 {
         return Err("path over 1024 bytes".into());
     }
