@@ -3624,10 +3624,11 @@ ordinary group of its executor.
    See [FLT-10](fleet.md#removing-a-bucket-seated-class-child).
 4. The host drops the child name generation once its group and Fleet assignment have
    ended. The Hub deletes its withdrawal on Catalog acknowledgement. Restarts and
-   repeated removals retry any outstanding withdrawal for that birth.
+   repeated removals while the key is vacant retry outstanding withdrawal for that birth.
 
-A repeated removal of an absent PlaceKey answers `Ok(())`. A PlaceKey registered
-under a different key or class answers `Denied`. Neither case changes a live child.
+A repeated removal of an absent PlaceKey answers `Ok(())` while the key is vacant.
+A different birth at that key, or a PlaceKey registered under a different key or
+class, answers `Denied`. Neither case changes a live child.
 
 Direct group retirement of a class child is `Denied`. The class retires its children
 under its approved disposition, with the index and charge updated in the same commit.
@@ -3695,7 +3696,10 @@ developer approves exactly the reviewed lines ([APP-6](app.md#app-6-local-execut
 Inside the approval, publication and child creation need no further answer, and a dev
 child's public origin is a loopback origin of its own birth.
 
-**The operations.** A Published class can stage files and package roots, publish templates and upgrade children:
+**The operations.** A Published class can stage files and package roots, publish templates and upgrade children.
+Staging and publication require class-wide authority. A prefix (including an empty
+prefix), selected template or partition excludes both operations, including reuse
+of a cached publication.
 
 ```text
 pub opaque type Template: codec + key + send
