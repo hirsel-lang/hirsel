@@ -30,6 +30,7 @@ impl LaunchSpec {
             place_seed: self.place_seed.clone(),
             open_places: self.open_places.clone(),
             sealed_creds: self.sealed_creds.clone(),
+            compiler_args: self.compiler_args.clone(),
             test_sweep: None,
             sweep_jobs: 1,
             memory_budget: self.memory_budget,

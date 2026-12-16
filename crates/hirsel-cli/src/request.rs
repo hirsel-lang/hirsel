@@ -547,7 +547,7 @@ fn run_compiler_request(
     if remote_build {
         remote_build::admit_launch(needs_recording, &grants)?;
     }
-    flags::run_grants(command, &grants, compiler_args, &mut run_args)?;
+    let compiler_args = flags::run_grants(command, &grants, compiler_args, &mut run_args)?;
     if let Some((lock, workspace)) = pending_lock.filter(|_| !dry_run) {
         package_stages.measure("lock publication", || lock.commit(&workspace))?;
     }
@@ -876,6 +876,7 @@ fn run_compiler_request(
             filter: test_filter,
             exact: test_exact,
             dir_rebind,
+            compiler_args,
             options: native_options.expect("native test options"),
             link_only,
             test_explain,
@@ -908,10 +909,9 @@ fn run_compiler_request(
             remote: remote_test.as_ref(),
         };
         let outcome = request.prepare().inspect(|_| drop(request_setup));
-        return if remote_test.is_some() {
-            outcome
-        } else {
-            conclude(outcome?)
+        return match remote_test {
+            Some(_) => outcome,
+            None => conclude(outcome?),
         };
     }
     let finish_build = |output: &Output<'_>, meter: &mut Meter, metrics| {

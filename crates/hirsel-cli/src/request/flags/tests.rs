@@ -321,3 +321,67 @@ mod simulation {
         assert_eq!(runtime, Some(path));
     }
 }
+
+#[test]
+fn test_command_admits_and_validates_host_registry_check_settings() {
+    let flags = CompilerFlags::read(
+        vec![
+            Opt::Setting("host.registry.check.cpu_seconds=20".into()),
+            Opt::Setting("host.registry.check.wall_ms=20000".into()),
+            Opt::Setting("host.registry.check.memory_bytes=536870912".into()),
+            Opt::Setting("host.registry.check.raw_bytes=8192".into()),
+            Opt::Setting("host.compiler.workers=1".into()),
+            Opt::Setting("host.compiler.queue=4".into()),
+        ],
+        "test",
+    )
+    .expect("test must accept valid host.registry.check.* and host.compiler.* settings");
+    assert_eq!(
+        flags.compiler_args,
+        vec![
+            "--hirsel-compiler-set=host.registry.check.cpu_seconds=20",
+            "--hirsel-compiler-set=host.registry.check.wall_ms=20000",
+            "--hirsel-compiler-set=host.registry.check.memory_bytes=536870912",
+            "--hirsel-compiler-set=host.registry.check.raw_bytes=8192",
+            "--hirsel-compiler-set=host.compiler.workers=1",
+            "--hirsel-compiler-set=host.compiler.queue=4",
+        ]
+    );
+
+    for invalid in [
+        "host.registry.check.cpu_seconds=0",
+        "host.registry.check.wall_ms=0",
+        "host.registry.check.memory_bytes=0",
+        "host.registry.check.cpu_seconds=abc",
+        "host.registry.check.wall_ms",
+        "host.registry.check.unknown_field=1",
+    ] {
+        assert!(
+            CompilerFlags::read(vec![Opt::Setting(invalid.into())], "test").is_err(),
+            "test must refuse invalid compiler setting {invalid:?}"
+        );
+    }
+
+    assert!(
+        CompilerFlags::read(
+            vec![
+                Opt::Setting("host.registry.check.cpu_seconds=10".into()),
+                Opt::Setting("host.registry.check.cpu_seconds=20".into()),
+            ],
+            "test",
+        )
+        .is_err(),
+        "test must refuse repeated host.registry.check.* settings"
+    );
+
+    for other_command in ["check", "build"] {
+        assert!(
+            CompilerFlags::read(
+                vec![Opt::Setting("host.registry.check.cpu_seconds=20".into())],
+                other_command,
+            )
+            .is_err(),
+            "{other_command} must still refuse host.registry.check.* settings"
+        );
+    }
+}

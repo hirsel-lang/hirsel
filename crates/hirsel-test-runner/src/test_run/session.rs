@@ -80,6 +80,7 @@ pub(super) struct Context<'a> {
     pub plain_runtime: Option<&'a Path>,
     pub corpus: Option<&'a Corpus>,
     pub rebindings: Option<&'a super::DirRebindings>,
+    pub compiler_args: &'a [String],
 }
 
 static NATIVE: Runner = Runner::Native;
@@ -99,6 +100,7 @@ impl Default for Context<'_> {
             plain_runtime: None,
             corpus: None,
             rebindings: None,
+            compiler_args: &[],
         }
     }
 }
@@ -184,6 +186,7 @@ impl Unit {
                 spec.place_seed.clone_from(&self.place_seed);
                 spec.open_places.clone_from(&self.open_places);
                 spec.sealed_creds.clone_from(&self.sealed_creds);
+                spec.compiler_args = cx.compiler_args.to_vec();
                 spec.sweep_jobs = self.sweep_jobs;
                 spec.memory_budget = self.memory_budget;
                 Ok(spec)
@@ -495,6 +498,7 @@ pub struct Prepare {
     pub options: NativeOptions,
     pub runs: hirsel_pkg::package_dir::TestRuns,
     pub rebound: Option<super::ReboundTestDirs>,
+    pub compiler_args: Vec<String>,
     pub instances: Vec<(DefPath, Option<u64>)>,
     pub engines: Vec<Engine>,
     pub repro: Repro,
@@ -553,6 +557,7 @@ pub struct Units {
     laws: bool,
     debug: Option<DebugReport>,
     rebindings: Option<super::DirRebindings>,
+    compiler_args: Vec<String>,
     member: Option<String>,
     first_row: usize,
     plain_runtime: Option<PathBuf>,
@@ -757,6 +762,7 @@ impl TestSession {
                 laws: prepare.laws,
                 debug: prepare.debug,
                 rebindings: prepare.rebound.map(|dirs| dirs.rebindings),
+                compiler_args: prepare.compiler_args,
                 member: prepare.member,
                 first_row,
                 plain_runtime: prepare.plain_runtime,
@@ -870,6 +876,7 @@ impl Units {
             plain_runtime: self.plain_runtime.as_deref(),
             corpus: self.corpus.as_ref(),
             rebindings: self.rebindings.as_ref(),
+            compiler_args: &self.compiler_args,
         };
         let _timing = hirsel_meter::law_report::span("test_preparation");
         let mut state = lock(self.units.get(unit)?);

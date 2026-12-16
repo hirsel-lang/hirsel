@@ -78,6 +78,8 @@ pub struct LaunchSpec {
     pub(super) open_places: Vec<String>,
     #[serde(default)]
     pub(super) sealed_creds: Vec<SealedCred>,
+    #[serde(default)]
+    pub(super) compiler_args: Vec<String>,
     pub(super) test_sweep: Option<TestSweep>,
     pub(super) sweep_jobs: usize,
     #[serde(default)]
@@ -169,6 +171,7 @@ impl LaunchSpec {
             place_seed: None,
             open_places: Vec::new(),
             sealed_creds: Vec::new(),
+            compiler_args: Vec::new(),
             test_sweep: None,
             sweep_jobs: 1,
             memory_budget: 0,
@@ -248,6 +251,9 @@ impl LaunchSpec {
         if let Some(path) = &self.image {
             let services = hirsel_launch::services(path)?;
             services.direct(&mut command)?;
+            if services.compiler {
+                command.args(&self.compiler_args);
+            }
             if let Some(grants) = &services.places {
                 let mut open_params = Vec::with_capacity(self.open_places.len());
                 let declared = &grants.params;

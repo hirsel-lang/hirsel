@@ -123,7 +123,9 @@ impl CompilerFlags {
                         return Err("repeated --settings for run".into());
                     }
                 }
-                Opt::Setting(value) if command == "run" && compiler_settings::accepts(&value) => {
+                Opt::Setting(value)
+                    if matches!(command, "run" | "test") && compiler_settings::accepts(&value) =>
+                {
                     assignments.push(value);
                 }
                 Opt::Setting(value) => settings.insert(&value)?,
@@ -784,7 +786,10 @@ pub(super) fn run_grants(
     grants: &hirsel_pkg::package_dir::Grants,
     compiler_args: Vec<String>,
     run_args: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
+    if command == "test" {
+        return Ok(compiler_args);
+    }
     if command == "run" {
         crate::launcher::spawn::check_program_arguments(run_args)?;
         run_args.splice(
@@ -801,7 +806,7 @@ pub(super) fn run_grants(
         }
         run_args.splice(..0, compiler_args);
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 pub(super) fn runner(
