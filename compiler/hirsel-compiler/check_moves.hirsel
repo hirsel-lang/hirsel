@@ -327,7 +327,7 @@ fn walk(
             let reached = walk(m, mut c, mut w, f, true)?
             join(mut w, take before, true, reached)
         }
-        Match(subject: x, arms: r, ..) => {
+        Match(subject: x, arms: r, token: t) => {
             if !walk(m, mut c, mut w, x, false)? {
                 return Ok(false)
             }
@@ -342,14 +342,37 @@ fn walk(
                 }
                 let at: u64 = int.widen(x.index)
                 let mut frozen = false
-                if c.kind[at] == SPLIT_BYTE || is_view_option(c, c.types[at])
+                let subject: Option[u32] = if c.kind[at] == SPLIT_BYTE || is_view_option(c, c.types[at])
                     || scoped_reader(m, c, c.types[at]) {
                     let bound = borrowed_pattern(m, c, mut w, a.pattern)?
                     frozen = bound && borrows_first(c.kind[at]) && freeze(m, mut c, x)
+                    None
+                } else if c.kind[at] == VARIANT || c.kind[at] == CONSTANT {
+                    None
+                } else {
+                    root_local(m, c, x)
                 }
                 let mut through = match a.guard {
-                    Some(g) => walk(m, mut c, mut w, g, false)?,
+                    Some(g) => {
+                        if subject != None {
+                            let _ = arm_bindings(m, c, mut w, a.pattern, false, None)?
+                        }
+                        walk(m, mut c, mut w, g, false)?
+                    }
                     None => true,
+                }
+                if let Some(local) = subject {
+                    let k = int.widen(local) - w.base
+                    let owner = w.owning[k] || w.names[k] == source.syntax.NO_TOKEN
+                    let whole = owner && c.kind[at] == LOCAL && spelled(m, t, "let")
+                    if arm_bindings(m, c, mut w, a.pattern, whole, Some(local))? {
+                        if c.kind[at] != LOCAL || w.views[k] || borrowed_parameter(m, w, k)
+                            || !owner && owning_type(m, c, c.types[at]) {
+                            return Error(refuse(m, t, "a pattern cannot take through a view"))
+                        }
+                        unfrozen(m, c, x)?
+                        w.state[k] = MOVED
+                    }
                 }
                 through = through && walk(m, mut c, mut w, a.body, moving)?
                 if frozen {
@@ -635,6 +658,11 @@ fn walk_payload(
     walk(m, mut c, mut w, x, false)
 }
 
+fn borrowed_parameter(m: source.syntax.Module, w: Flow, k: u64) -> bool {
+    k < w.first || k - w.first < int.widen(w.params.len)
+        && (w.codec || m.params[low(w.params) + k - w.first].mode != source.syntax.TAKE)
+}
+
 // An explicit take consumes even a scalar binding (OWN-5..8).
 fn explicit_mode(
     m: source.syntax.Module,
@@ -656,8 +684,7 @@ fn explicit_mode(
     }
     if mode == source.syntax.TAKE {
         let k = int.widen(c.target[at]) - w.base
-        if k < w.first || k - w.first < int.widen(w.params.len)
-            && (w.codec || m.params[low(w.params) + k - w.first].mode != source.syntax.TAKE) {
+        if borrowed_parameter(m, w, k) {
             return Error(refuse(m, n, "cannot move out of a view"))
         }
         if w.names[k] == source.syntax.NO_TOKEN {
@@ -763,7 +790,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
 fn borrowed(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId) -> bool {
     let at: u64 = int.widen(v.index)
     match source.syntax.expr(m, v) {
-        Field(..) | Index(..) => c.kind[at] != CONSTANT,
+        Field(..) | Index(..) => c.kind[at] != CONSTANT && c.kind[at] != VARIANT,
         Moved(mode: md, operand: x, ..) => md == source.syntax.VIEW || borrowed(m, c, w, x),
         Ascribe(value: x, ..) => borrowed(m, c, w, x),
         Name(
@@ -832,6 +859,41 @@ fn returned(
         return Error(refuse(m, token_of(m, e), "returned view is not derived from its anchor"))
     }
     Ok(alive)
+}
+
+// Guards see views even when the selected arm will take the subject.
+fn arm_bindings(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: Flow,
+    p: source.syntax.PatId,
+    whole: bool,
+    subject: Option[u32],
+) -> Result[bool, Refusal] {
+    let at: u64 = int.widen(p.index)
+    let mut takes = false
+    match source.syntax.pattern_of(m, p) {
+        Bind(name: n, mutable: mutable) => if c.pat_kind[at] == patterns.P_BIND {
+            if let Some(local) = subject {
+                takes = whole || n > 0 && spelled(m, n - 1, "take")
+                    || mutable && n > 1 && spelled(m, n - 2, "take")
+                if mutable && !takes && !c.local_mut[int.widen(local)] {
+                    return Error(refuse(m, n, "a pattern cannot borrow a view mutably"))
+                }
+            }
+            let k = int.widen(c.pat_target[at]) - w.base
+            w.names[k] = n
+            w.views[k] = !takes
+            w.owning[k] = takes && owning_type(m, c, c.pat_ty[at])
+        },
+        Ctor(fields: r, ..) | TuplePattern(items: r, ..) | Alt(items: r) => {
+            for i in low(r) .. high(r) {
+                takes = arm_bindings(m, c, mut w, m.pat_fields[i].pattern, whole, subject)? || takes
+            }
+        }
+        _ => {}
+    }
+    Ok(takes)
 }
 
 // Names bound by a lookup or map iteration borrow their storage. Mark them
