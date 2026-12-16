@@ -1,5 +1,122 @@
 pub(super) mod agent;
-pub(super) mod ci;
+pub(super) mod ci {
+    use super::super::{Failure, METADATA_LIMIT};
+    use hirsel_core_ids::encoding;
+    use serde_json::{Value, json};
+    use std::io::Read;
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct Workload {
+        pub(crate) issuer: String,
+        pub(crate) repo_id: String,
+        pub(crate) workflow: String,
+        pub(crate) environment: Option<String>,
+    }
+
+    impl Workload {
+        pub(crate) fn matches(&self, subject: &Value) -> bool {
+            subject[0] == "oidc"
+                && subject[1] == self.issuer.as_str()
+                && subject[2] == self.repo_id.as_str()
+                && subject[3] == self.workflow.as_str()
+                && (subject[4].is_null()
+                    || self.environment.as_deref().is_some_and(|e| subject[4] == e))
+        }
+
+        pub(crate) fn subject(&self) -> Value {
+            json!([
+                "oidc",
+                self.issuer,
+                self.repo_id,
+                self.workflow,
+                self.environment
+            ])
+        }
+    }
+
+    fn eval(facts: Vec<u8>) -> Result<Vec<u8>, Failure> {
+        let bytes = hirsel_core_eval::validate::run_program(
+            "hirsel.ci-oidc.v1",
+            include_bytes!(concat!("../../ci-oidc.", "ir")),
+            include_bytes!(concat!("../../ci-oidc.", "digest")),
+            facts,
+        )
+        .map_err(|error| -> Failure { error.into() })?;
+        match bytes.split_first() {
+            Some((0, payload)) => Ok(payload.to_vec()),
+            Some((1, message)) => Err(std::str::from_utf8(message)?.to_owned().into()),
+            _ => Err("invalid ci oidc result".into()),
+        }
+    }
+
+    fn workload(op: u8, token: &str) -> Result<Workload, Failure> {
+        let (issuer, repo_id, workflow, environment) =
+            encoding::read_fixed(&eval(encoding::encode_fixed(&(op, token))?)?)?;
+        Ok(Workload {
+            issuer,
+            repo_id,
+            workflow,
+            environment,
+        })
+    }
+
+    pub(crate) fn github(token: &str) -> Result<Workload, Failure> {
+        workload(0, token)
+    }
+
+    pub(crate) fn gitlab(token: &str) -> Result<Workload, Failure> {
+        workload(1, token)
+    }
+
+    pub(crate) fn audience(token: &str) -> Result<Option<String>, Failure> {
+        Ok(encoding::read_fixed(&eval(encoding::encode_fixed(&(
+            2u8, token,
+        ))?)?)?)
+    }
+
+    pub(crate) struct GitHub {
+        url: String,
+        bearer: String,
+    }
+
+    impl GitHub {
+        pub(crate) fn from_env() -> Option<Self> {
+            Some(Self {
+                url: std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL").ok()?,
+                bearer: std::env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN").ok()?,
+            })
+        }
+
+        pub(crate) fn token(&self, agent: &ureq::Agent, audience: &str) -> Result<String, Failure> {
+            let failed = || "the GitHub Actions token request failed";
+            let url =
+                String::from_utf8(eval(encoding::encode_fixed(&(3u8, &self.url, audience))?)?)?;
+            let response = agent
+                .get(&url)
+                .header("authorization", format!("bearer {}", self.bearer))
+                .config()
+                .https_only(true)
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .build()
+                .call()
+                .map_err(|_| failed())?;
+            if response.status() != 200 {
+                return Err(format!("{} (HTTP {})", failed(), response.status().as_u16()).into());
+            }
+            let mut body = Vec::new();
+            response
+                .into_body()
+                .as_reader()
+                .take(METADATA_LIMIT as u64 + 1)
+                .read_to_end(&mut body)
+                .map_err(|_| failed())?;
+            Ok(String::from_utf8(eval(encoding::encode_fixed(&(
+                4u8, body,
+            ))?)?)?)
+        }
+    }
+}
 pub(super) mod keys;
 pub(super) mod ssh;
 
@@ -235,7 +352,7 @@ impl Signers {
         }
         if let Ok(token) = std::env::var("HIRSEL_ID_TOKEN") {
             let token = token.trim().to_owned();
-            let workload = ci::gitlab(&ci::claims(&token)?)?;
+            let workload = ci::gitlab(&token)?;
             signers.environment.push(Candidate {
                 source: "HIRSEL_ID_TOKEN".into(),
                 signer: Signer::GitLab {
@@ -288,7 +405,7 @@ impl Signers {
                 github = Some(candidate);
             } else {
                 if let Signer::GitLab { token, .. } = &candidate.signer
-                    && ci::claims(token)?.get("aud").and_then(Value::as_str) != Some(intent.origin)
+                    && ci::audience(token)?.as_deref() != Some(intent.origin)
                 {
                     continue;
                 }
@@ -304,7 +421,7 @@ impl Signers {
         {
             if let Signer::GitHub { endpoint, workload } = &mut candidate.signer {
                 let token = endpoint.token(http, "hirsel-registry-whoami")?;
-                *workload = Some(ci::github(&ci::claims(&token)?)?);
+                *workload = Some(ci::github(&token)?);
             }
             held.extend(candidate.grants(grants, action, &[]));
         }
@@ -399,7 +516,7 @@ impl Signers {
                     if workload.is_none() {
                         let Some(http) = http else { continue };
                         let token = endpoint.token(http, "hirsel-registry-whoami")?;
-                        *workload = Some(ci::github(&ci::claims(&token)?)?);
+                        *workload = Some(ci::github(&token)?);
                     }
                     workload.as_ref().expect("GitHub workload").subject()
                 }
@@ -474,7 +591,7 @@ impl Signers {
             {
                 let http = http.ok_or("a GitHub Actions token needs network access")?;
                 let token = endpoint.token(http, &audience)?;
-                *workload = Some(ci::github(&ci::claims(&token)?)?);
+                *workload = Some(ci::github(&token)?);
                 minted = Some(token);
             }
         }

@@ -158,6 +158,7 @@ fn main() -> io::Result<()> {
             "aws_endpoint" => "hirsel.aws-endpoint.v1",
             "fleet_settings" => "hirsel.fleet-settings.v1",
             "net_allowances" => "hirsel.net-allowances.v1",
+            "ci_oidc" => "hirsel.ci-oidc.v1",
             "git_source" => "hirsel.git-source.v1",
             "sizing_evidence" => "hirsel.sizing-evidence.v1",
             "suggestions" => "hirsel.suggestions.v1",
@@ -195,7 +196,8 @@ fn main() -> io::Result<()> {
         };
         let deps: &[&str] = if matches!(
             name,
-            "compute_descriptor"
+            "ci_oidc"
+                | "compute_descriptor"
                 | "lean_syntax"
                 | "interface_view"
                 | "show_settings"
