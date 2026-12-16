@@ -1,3 +1,4 @@
+use super::dev_control::{AckTag, CommandTag, Relay};
 use super::{AdmittedCache, Child, ContentHash, Error, LaunchPlan, Unstaged, dev_control};
 use hirsel_rt_host::runner_bindings::candidate::{Owner, Scope};
 use std::sync::{Arc, Mutex, Weak};
@@ -45,7 +46,7 @@ struct Policy {
     closed: bool,
     current: Weak<Scope>,
     pending: Weak<Scope>,
-    channel: Option<dev_control::ControlChannel>,
+    channel: Option<Relay>,
 }
 
 #[derive(Clone, Default)]
@@ -61,7 +62,7 @@ impl Policy {
     fn revoke(&mut self) {
         self.closed = true;
         if let Some(channel) = &mut self.channel {
-            channel.fence_all();
+            channel.close();
         }
         self.channel = None;
         for scope in [&self.current, &self.pending]
@@ -86,6 +87,7 @@ fn denied() -> Unstaged {
 }
 
 pub(super) struct Lease {
+    deadline: Instant,
     request: Request,
     handle: u64,
     owner: Owner,
@@ -149,16 +151,28 @@ impl Resident {
         self.binding.is_some()
     }
 
-    pub(super) fn attach_control(&self, mut channel: dev_control::ControlChannel) {
+    pub(super) fn attach_control(
+        &self,
+        channel: dev_control::ControlChannel,
+        stop: impl FnOnce() + Send + 'static,
+    ) -> Result<(), Error> {
+        let control = Arc::downgrade(&self.control.0);
         let mut policy = self.control.0.lock().unwrap();
-        if let Some(handle) = self.handle {
-            channel.register_handle(handle);
+        if policy.closed || policy.channel.is_some() || !self.is_bound() {
+            return Err("unbound development issuer".into());
         }
-        if policy.closed {
-            channel.fence_all();
-            return;
-        }
-        policy.channel = Some(channel);
+        let handle = self.handle.ok_or("missing development registration")?;
+        policy.channel = Some(Relay::start(channel, handle, move || {
+            if let Some(policy) = control.upgrade() {
+                let mut policy = policy.lock().unwrap();
+                if !policy.closed {
+                    policy.revoke();
+                    drop(policy);
+                    stop();
+                }
+            }
+        })?);
+        Ok(())
     }
 
     pub fn authorize(
@@ -181,6 +195,13 @@ impl Resident {
                 || plan.process_socket().is_some()
             {
                 return Err(denied());
+            }
+            if policy
+                .channel
+                .as_ref()
+                .is_some_and(|relay| !relay.live(handle))
+            {
+                return Err(Unstaged::Busy);
             }
             binding.source.revision()
         };
@@ -262,17 +283,29 @@ impl Resident {
             || !binding.source.authorized(&request)
         {
             policy.pending = Weak::new();
-            if !policy.closed {
+            if !policy.closed
+                && request.revision == binding.source.revision()
+                && binding.source.authorized(&request)
+            {
                 current.resume();
+            } else {
+                policy.revoke();
             }
             return Err(denied());
         }
-        if !settled || Instant::now() >= deadline {
+        if !settled
+            || Instant::now() >= deadline
+            || policy
+                .channel
+                .as_ref()
+                .is_some_and(|relay| !relay.register(handle))
+        {
             policy.pending = Weak::new();
             current.resume();
             return Err(Unstaged::Busy);
         }
         Ok(Lease {
+            deadline,
             request,
             handle,
             owner,
@@ -281,7 +314,15 @@ impl Resident {
 
     pub fn abandon(&self, lease: Lease) {
         let abandoned = Arc::downgrade(lease.owner.scope());
-        drop(lease);
+        let request = lease.request.clone();
+        lease.owner.scope().revoke();
+        let relay = self.control.0.lock().unwrap().channel.clone();
+        if let Some(relay) = relay {
+            relay.command(lease.handle, CommandTag::Revoke, 0);
+            relay.defer(lease.handle, lease.owner);
+        } else {
+            drop(lease);
+        }
         let mut policy = self.control.0.lock().unwrap();
         if !policy.pending.ptr_eq(&abandoned) {
             return;
@@ -290,7 +331,12 @@ impl Resident {
         if !policy.closed
             && let Some(binding) = &self.binding
         {
-            binding.current.resume();
+            if request.revision == binding.source.revision() && binding.source.authorized(&request)
+            {
+                binding.current.resume();
+            } else {
+                policy.revoke();
+            }
         }
     }
 
@@ -305,6 +351,14 @@ impl Resident {
         handle: Option<u64>,
         publish: impl FnOnce() -> Result<u64, Error>,
     ) -> Result<u64, Error> {
+        let relay = self.control.0.lock().unwrap().channel.clone();
+        if let Some(relay) = &relay
+            && !relay.wait(lease.handle, 0, AckTag::Ready, lease.deadline)
+        {
+            self.control.revoke();
+            return Err("candidate issuer did not acknowledge preparation".into());
+        }
+        let prior = self.handle;
         let mut policy = self.control.0.lock().unwrap();
         let result = (|| {
             let binding = self.binding.as_mut().ok_or("missing resident authority")?;
@@ -335,7 +389,22 @@ impl Resident {
             let binding = self.binding.as_mut().expect("checked above");
             let old = std::mem::replace(&mut binding.current, lease.owner);
             drop(policy);
-            drop(old);
+            if let Some(relay) = relay {
+                let prior = prior.expect("bound predecessor");
+                relay.command(prior, CommandTag::Revoke, 0);
+                relay.defer(prior, old);
+                let live = relay
+                    .command(lease.handle, CommandTag::Activate, 0)
+                    .is_some_and(|epoch| {
+                        relay.wait(lease.handle, epoch, AckTag::Live, lease.deadline)
+                    });
+                if !live {
+                    self.control.revoke();
+                    return Err("candidate publication acknowledgment lost".into());
+                }
+            } else {
+                drop(old);
+            }
         } else {
             policy.revoke();
             lease.owner.scope().revoke();

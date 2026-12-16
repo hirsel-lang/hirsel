@@ -240,7 +240,7 @@ pub(in crate::native) fn collect_dev_constructor(
             return Err(build_error("dev candidate constructor must not wait"));
         }
         let signature = &module.signatures[function.signature.index()];
-        if !signature.results.is_empty() {
+        if signature.never || !signature.results.is_empty() {
             return Err(build_error(
                 "dev candidate constructor must return via destination slot",
             ));
@@ -248,12 +248,12 @@ pub(in crate::native) fn collect_dev_constructor(
         let [
             Param::Address {
                 place: PlaceTy::Declared(table_ty),
-                ..
+                loan: hirsel_core_ir::Loan::Mut,
             },
             Param::Value(Ty::Scalar(Scalar::U64)),
             Param::Address {
                 place: PlaceTy::Declared(supply_ty),
-                ..
+                loan: hirsel_core_ir::Loan::Mut,
             },
         ] = signature.params.as_slice()
         else {
@@ -649,6 +649,11 @@ b0(v0: ptr(place t1), v1: ptr(place t0), v2: u64):
   return
 }
 "#;
+    for operand in ["&mut t0", "&mut t1"] {
+        let wrong_loan = valid_ir.replace(operand, &operand.replace("&mut ", "&view "));
+        let module = hirsel_core_ir::text::parse(&wrong_loan).unwrap();
+        assert!(collect_dev_constructor(&module, |_| true, &mut None).is_err());
+    }
     let bad = hirsel_core_ir::text::parse(wrong_abi).unwrap();
     let mut slot = None;
     assert!(collect_dev_constructor(&bad, |_| true, &mut slot).is_err());

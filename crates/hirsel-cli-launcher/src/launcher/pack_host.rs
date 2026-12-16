@@ -446,7 +446,10 @@ impl Host<'_> {
                 head.registration_handle(),
                 |scope| head.bind_current(scope),
             );
-            resident.attach_control(channel);
+            let on_disconnect = stop.clone();
+            resident.attach_control(channel, move || {
+                on_disconnect.request_host_stop();
+            })?;
             if !resident.is_bound() {
                 return Err("development issuer refused initial registration binding".into());
             }

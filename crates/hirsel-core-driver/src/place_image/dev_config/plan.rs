@@ -81,67 +81,130 @@ impl ClosedPlan {
         let bad = DevConfigRefusal::MalformedPlan;
         let mut slots = BTreeSet::new();
         for need in &self.needs {
-            if !slots.insert(need.slot) {
-                return Err(bad(format!("duplicate provider slot {}", need.slot)));
-            }
-            if need.kind.is_empty() || need.purpose.is_empty() {
-                return Err(bad(format!(
-                    "provider slot {} has empty metadata",
-                    need.slot
-                )));
+            let mut operations = BTreeSet::new();
+            if !slots.insert(need.slot)
+                || need.kind.is_empty()
+                || need.purpose.is_empty()
+                || need.operations.is_empty()
+                || need
+                    .operations
+                    .iter()
+                    .any(|op| op.is_empty() || !operations.insert(op))
+            {
+                return Err(bad(format!("invalid provider slot {}", need.slot)));
             }
         }
-        let check_slots = |refs: &[u32], name: &str| {
+        let mut used = BTreeSet::new();
+        let mut check_slots = |refs: &[u32], name: &str| {
+            let mut seen = BTreeSet::new();
             for &slot in refs {
-                if !slots.contains(&slot) {
-                    return Err(bad(format!(
-                        "{name} references undeclared provider slot {slot}"
-                    )));
+                if !slots.contains(&slot) || !seen.insert(slot) {
+                    return Err(bad(format!("invalid {name} provider slot {slot}")));
                 }
+                used.insert(slot);
             }
             Ok(())
         };
-        let check_group = |group: &GroupFact, allowed: &[&str], name: &str| {
-            if !allowed.contains(&group.mode.as_str()) {
-                return Err(bad(format!("invalid {name} group mode `{}`", group.mode)));
+        for (name, group) in [
+            ("Wire", &self.wire),
+            ("HTTP", &self.http),
+            ("Triggers", &self.triggers),
+            ("Members", &self.members),
+            ("Hub", &self.hub),
+        ] {
+            let Some(g) = group else { continue };
+            let mut routes = BTreeSet::new();
+            let mut limits = BTreeSet::new();
+            let mut entries = BTreeSet::new();
+            let mode_ok = if name == "Wire" {
+                matches!(
+                    g.mode.as_str(),
+                    "implicit" | "Plain" | "DeadlineOnly" | "Watched"
+                )
+            } else {
+                g.mode == name
+            };
+            if !mode_ok
+                || (name != "HTTP" && !g.routes.is_empty())
+                || (matches!(g.mode.as_str(), "Hub" | "implicit") && !g.identities.is_empty())
+                || (matches!(g.mode.as_str(), "Hub" | "implicit" | "Triggers")
+                    && !g.limits.is_empty())
+                || g.identities.iter().any(Vec::is_empty)
+                || g.routes.iter().any(|(method, path, id)| {
+                    method.is_empty()
+                        || path.is_empty()
+                        || id.is_empty()
+                        || !routes.insert((method, path))
+                })
+                || g.limits
+                    .iter()
+                    .any(|(key, _)| key.is_empty() || !limits.insert(key))
+            {
+                return Err(bad(format!("invalid {name} group")));
             }
-            let mut keys = BTreeSet::new();
-            for (k, _) in &group.limits {
-                if k.is_empty() || !keys.insert(k.as_str()) {
-                    return Err(bad(format!("duplicate or empty {name} limit `{k}`")));
+            for row in &g.entries {
+                if !matches!(name, "Hub" | "Triggers" | "Wire")
+                    || row.path.is_empty()
+                    || row.schema.is_empty()
+                    || !entries.insert(&row.path)
+                    || (name == "Hub") != row.host.is_some()
+                    || (name != "Triggers" && !row.granted)
+                    || row.host.as_ref().is_some_and(|(_, key, result)| {
+                        key.len() <= row.path.len() + 18
+                            || result.is_empty()
+                            || key[1..=row.path.len()] != row.path
+                            || key[1 + row.path.len()] != b'('
+                            || key.last() != Some(&0)
+                            || key[key.len() - 17..key.len() - 9]
+                                != fingerprint(&row.schema).to_le_bytes()
+                            || key[key.len() - 9..key.len() - 1]
+                                != fingerprint(result).to_le_bytes()
+                    })
+                {
+                    return Err(bad(format!("invalid {name} entry")));
                 }
             }
-            if name != "http" && !group.routes.is_empty() {
-                return Err(bad(format!("non-HTTP group `{name}` carries HTTP routes")));
+            check_slots(&g.slots, name)?;
+        }
+        for (name, mint) in [
+            ("attempt", &self.attempt),
+            ("bind", &self.bind),
+            ("claim", &self.claim),
+            ("call", &self.call),
+        ] {
+            if let Some(m) = mint {
+                if m.identity.is_empty() || m.mint_bytes == 0 || m.mint_steps == 0 {
+                    return Err(bad(format!("invalid {name} mint")));
+                }
+                check_slots(&m.slots, name)?;
             }
-            check_slots(&group.slots, name)
-        };
-        if let Some(g) = &self.wire {
-            check_group(g, &["implicit", "Plain", "DeadlineOnly", "Watched"], "wire")?;
         }
-        if let Some(g) = &self.http {
-            check_group(g, &["HTTP"], "http")?;
+        if slots != used {
+            return Err(bad("unreferenced provider slot".into()));
         }
-        if let Some(g) = &self.triggers {
-            check_group(g, &["Triggers"], "triggers")?;
+        if self.attempt.is_some() && self.triggers.is_none()
+            || self.attempt.is_none()
+                && self
+                    .triggers
+                    .as_ref()
+                    .is_some_and(|group| group.entries.iter().any(|row| row.granted))
+        {
+            return Err(bad("inconsistent attempt provider".into()));
         }
-        if let Some(m) = &self.attempt {
-            check_slots(&m.slots, "attempt")?;
-        }
-        if let Some(m) = &self.bind {
-            check_slots(&m.slots, "bind")?;
-        }
-        if let Some(m) = &self.claim {
-            check_slots(&m.slots, "claim")?;
-        }
-        if let Some(g) = &self.members {
-            check_group(g, &["Members"], "members")?;
-        }
-        if let Some(g) = &self.hub {
-            check_group(g, &["Hub"], "hub")?;
-        }
-        if let Some(m) = &self.call {
-            check_slots(&m.slots, "call")?;
+        if self.bind.is_some()
+            != self
+                .wire
+                .as_ref()
+                .is_some_and(|g| matches!(g.mode.as_str(), "Watched" | "DeadlineOnly"))
+            || self.call.is_some() && self.hub.is_none() && self.wire.is_none()
+            || self.call.is_none()
+                && (self.hub.is_some()
+                    || self
+                        .wire
+                        .as_ref()
+                        .is_some_and(|g| g.mode == "implicit" || !g.entries.is_empty()))
+        {
+            return Err(bad("inconsistent call or bind provider".into()));
         }
         Ok(())
     }
@@ -178,37 +241,42 @@ impl StartupPlan {
     }
 
     pub fn resolve(&self, args: &[String]) -> Result<&ClosedPlan, DevConfigRefusal> {
-        match self {
-            Self::NoService => Err(DevConfigRefusal::NoService),
-            Self::Fixed(closed) => Ok(closed),
+        self.select(args).map(|(_, plan)| plan)
+    }
+
+    pub fn select(&self, args: &[String]) -> Result<(u64, &ClosedPlan), DevConfigRefusal> {
+        let (first, yes, no) = match self {
+            Self::NoService => return Err(DevConfigRefusal::NoService),
+            Self::Fixed(closed) => return Ok((0, closed)),
             Self::FirstValue {
                 flag,
                 value,
                 yes,
                 no,
-            } => {
-                let mut iter = args.iter();
-                while let Some(arg) = iter.next() {
-                    if arg == flag {
-                        return Ok(if iter.next().is_some_and(|v| v == value) {
-                            yes
-                        } else {
-                            no
-                        });
-                    }
-                    if let Some(rest) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
-                        return Ok(if rest == value { yes } else { no });
-                    }
-                }
-                Ok(no)
-            }
-            Self::HasArg { flag, yes, no } => Ok(if args.iter().any(|arg| arg == flag) {
-                yes
-            } else {
-                no
-            }),
+            } => (
+                args.iter()
+                    .position(|arg| arg == flag)
+                    .and_then(|at| args.get(at + 1))
+                    == Some(value),
+                yes,
+                no,
+            ),
+            Self::HasArg { flag, yes, no } => (args.contains(flag), yes, no),
+        };
+        Ok(if first { (0, yes) } else { (1, no) })
+    }
+}
+
+fn fingerprint(schema: &[u8]) -> u64 {
+    const AVRO: u64 = 0xc15d213aa4d7a795;
+    let mut crc = AVRO;
+    for &byte in schema {
+        crc ^= u64::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ if crc & 1 == 0 { 0 } else { AVRO };
         }
     }
+    crc
 }
 
 struct PlanReader<'a> {

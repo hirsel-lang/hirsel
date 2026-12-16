@@ -13,6 +13,9 @@ use std::fmt;
 #[path = "dev_config/plan.rs"]
 mod plan;
 pub use plan::*;
+#[path = "dev_config/supply.rs"]
+mod supply;
+pub use supply::Supply;
 
 #[cfg(test)]
 #[path = "dev_config/tests.rs"]

@@ -2,6 +2,8 @@
 //! Per handle: one-slot desired-state mailbox and one-slot ack over fixed LE u64 tuples.
 #![cfg_attr(not(test), allow(dead_code))]
 
+mod relay;
+pub(super) use relay::Relay;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -80,7 +82,7 @@ impl CommandFrame {
         let epoch = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let tag = CommandTag::decode(u64::from_le_bytes(bytes[16..24].try_into().unwrap()))?;
         let deadline_ns = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        if !matches!(tag, CommandTag::Pause) && deadline_ns != 0 {
+        if handle == 0 || epoch == 0 || matches!(tag, CommandTag::Pause) != (deadline_ns != 0) {
             return None;
         }
         Some(Self {
@@ -170,7 +172,7 @@ impl ControlChannel {
     }
 
     pub(super) fn register_handle(&mut self, handle: u64) -> bool {
-        if self.closed || handle == 0 || self.slots.contains_key(&handle) {
+        if self.closed || handle == 0 || self.slots.len() >= 2 || self.slots.contains_key(&handle) {
             return false;
         }
         self.slots.insert(handle, HandleSlot::default());
@@ -191,6 +193,9 @@ impl ControlChannel {
     ) -> Result<u64, &'static str> {
         if self.closed {
             return Err("dev control channel closed");
+        }
+        if tag == CommandTag::Pause && deadline_ns == 0 {
+            return Err("missing dev pause deadline");
         }
         let slot = self
             .slots
@@ -293,7 +298,7 @@ impl ControlChannel {
     /// and fences all handles on EOF or malformed framing.
     pub(super) fn poll_inbound(&mut self) -> io::Result<Vec<AckFrame>> {
         let mut accepted = Vec::new();
-        loop {
+        for _ in 0..32 {
             if self.closed {
                 return Ok(accepted);
             }
@@ -329,13 +334,27 @@ impl ControlChannel {
                 }
             }
         }
+        Ok(accepted)
     }
 
     fn apply_ack_to_slot(slot: &mut HandleSlot, ack: AckFrame) -> bool {
-        if ack.epoch > slot.sent_epoch {
+        if ack.epoch != slot.sent_epoch || slot.desired.is_some_and(|cmd| ack.epoch != cmd.epoch) {
             return false;
         }
         if ack.epoch == 0 && !matches!(ack.tag, AckTag::Ready | AckTag::Failed) {
+            return false;
+        }
+        if ack.epoch != 0
+            && !matches!(
+                (slot.desired.map(|cmd| cmd.tag), ack.tag),
+                (Some(CommandTag::Pause), AckTag::Settled | AckTag::Failed)
+                    | (
+                        Some(CommandTag::Activate | CommandTag::Resume),
+                        AckTag::Live | AckTag::Failed
+                    )
+                    | (Some(CommandTag::Revoke), AckTag::Retired)
+            )
+        {
             return false;
         }
         if let Some(prev) = slot.ack {

@@ -489,7 +489,21 @@ fn startup_plan_decodes_resolves_arms_and_refuses_no_service_and_trailing_bytes(
     assert_eq!(wire_arm.n_place, 4096);
     assert!(wire_arm.all_non_hub_siblings_absent());
     let eq_wire_arm = plan.resolve(&["--routes=wire".into()]).unwrap();
-    assert_eq!(eq_wire_arm.n_place, 4096);
+    assert_eq!(eq_wire_arm.n_place, 8192);
+    assert_eq!(
+        plan.select(&[
+            "--routes".into(),
+            "other".into(),
+            "--routes".into(),
+            "wire".into()
+        ])
+        .unwrap(),
+        (1, eq_wire_arm)
+    );
+    assert_eq!(
+        plan.select(&["--routes".into(), "wire".into()]).unwrap(),
+        (0, wire_arm)
+    );
     let default_arm = plan.resolve(&[]).unwrap();
     assert_eq!(default_arm.n_place, 8192);
     assert!(default_arm.http.is_some());
@@ -514,4 +528,54 @@ fn startup_plan_decodes_resolves_arms_and_refuses_no_service_and_trailing_bytes(
         StartupPlan::decode(&bad_mode),
         Err(DevConfigRefusal::MalformedPlan(_))
     ));
+}
+
+#[test]
+fn granted_trigger_requires_a_distinct_attempt_provider_and_exact_slots() {
+    let mut bytes = Vec::new();
+    push_u32(&mut bytes, 1);
+    encode_empty_closed(&mut bytes, 4096, false);
+    let StartupPlan::Fixed(mut closed) = StartupPlan::decode(&bytes).unwrap() else {
+        unreachable!()
+    };
+    closed.triggers = Some(GroupFact {
+        mode: "Triggers".into(),
+        identities: vec![],
+        routes: vec![],
+        limits: vec![],
+        slots: vec![],
+        entries: vec![EntryFact {
+            path: b"alarm".to_vec(),
+            schema: vec![1],
+            granted: true,
+            host: None,
+        }],
+    });
+    assert_eq!(
+        closed.validate(),
+        Err(DevConfigRefusal::MalformedPlan(
+            "inconsistent attempt provider".into()
+        ))
+    );
+    closed.needs.push(ProviderNeed {
+        slot: 3,
+        kind: "Clock".into(),
+        purpose: "alarm".into(),
+        operations: vec!["read".into()],
+    });
+    closed.attempt = Some(MintFact {
+        identity: vec![1],
+        mint_bytes: 4096,
+        mint_steps: 128,
+        slots: vec![3],
+    });
+    closed.validate().unwrap();
+    assert!(!closed.all_non_hub_siblings_absent());
+    for slots in [vec![], vec![2], vec![3, 3]] {
+        closed.attempt.as_mut().unwrap().slots = slots;
+        assert!(closed.validate().is_err());
+    }
+    closed.attempt.as_mut().unwrap().slots = vec![3];
+    closed.needs[0].operations.push("read".into());
+    assert!(closed.validate().is_err());
 }

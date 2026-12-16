@@ -626,9 +626,78 @@ fn resident_revoke_fences_and_closes_attached_dev_control_channel() {
     let dev = fixture.resident();
     let (host, mut guest) = UnixStream::pair().unwrap();
     let channel = super::dev_control::ControlChannel::new(host).unwrap();
-    dev.attach_control(channel);
+    dev.attach_control(channel, || {}).unwrap();
     dev.control.revoke();
     // Host end is closed on revoke, so guest sees EOF immediately.
     let mut buf = [0u8; 1];
     assert_eq!(guest.read(&mut buf).unwrap(), 0);
+}
+
+#[test]
+fn publication_waits_for_matching_live_but_owner_release_waits_for_retired() {
+    use super::super::dev_control::{AckFrame, COMMAND_BYTES, CommandFrame, ControlChannel};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let fixture = Factory::new(100, 0);
+    let mut dev = fixture.resident();
+    let (host, mut peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (lost, disconnected) = channel();
+    dev.attach_control(ControlChannel::new(host).unwrap(), move || {
+        lost.send(()).unwrap()
+    })
+    .unwrap();
+    let ack = |handle, epoch, tag| AckFrame { handle, epoch, tag }.encode();
+    let read = |s: &mut UnixStream| {
+        let mut bytes = [0; COMMAND_BYTES];
+        s.read_exact(&mut bytes).unwrap();
+        CommandFrame::decode(&bytes).unwrap()
+    };
+    peer.write_all(&ack(1, 0, AckTag::Ready)).unwrap();
+    let first = read(&mut peer);
+    assert_eq!(
+        (first.handle, first.epoch, first.tag),
+        (1, 1, CommandTag::Activate)
+    );
+    let relay = dev.control.0.lock().unwrap().channel.clone().unwrap();
+    assert_eq!(stage(&dev).err(), Some(Unstaged::Busy));
+    peer.write_all(&ack(1, 1, AckTag::Live)).unwrap();
+    assert!(relay.wait(1, 1, AckTag::Live, Instant::now() + Duration::from_secs(5)));
+    let lease = stage(&dev).unwrap();
+    peer.write_all(&ack(8, 0, AckTag::Ready)).unwrap();
+    let (finish, allow) = channel();
+    let guest = std::thread::spawn(move || {
+        let fence = read(&mut peer);
+        assert_eq!((fence.handle, fence.tag), (1, CommandTag::Revoke));
+        let activate = read(&mut peer);
+        assert_eq!((activate.handle, activate.tag), (8, CommandTag::Activate));
+        peer.write_all(&ack(8, activate.epoch, AckTag::Retired))
+            .unwrap();
+        peer.write_all(&ack(8, activate.epoch, AckTag::Live))
+            .unwrap();
+        allow.recv().unwrap();
+        peer.write_all(&ack(1, fence.epoch, AckTag::Retired))
+            .unwrap();
+        peer
+    });
+    assert_eq!(
+        dev.publish(lease, &child(), 3, B, Some(8), || Ok(4))
+            .unwrap(),
+        4
+    );
+    assert!(!fixture.a.valid.load(SeqCst));
+    assert!(!fixture.a.joined.load(SeqCst));
+    assert!(relay.live(8));
+    finish.send(()).unwrap();
+    let peer = guest.join().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !fixture.a.joined.load(SeqCst) {
+        assert!(Instant::now() < end);
+        std::thread::yield_now();
+    }
+    drop(peer);
+    disconnected.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!fixture.b.valid.load(SeqCst));
+    drop(dev);
+    fixture.check(100, 0);
 }
