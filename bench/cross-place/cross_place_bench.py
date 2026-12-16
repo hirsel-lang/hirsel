@@ -127,7 +127,7 @@ def render_app():
         '    app.new("cross-place", [\n'
         '        app.host(caller),\n'
         '        app.class(caller, "near", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: 268435456u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
-        '        app.class(caller, "apart", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: 268435456u64, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
+        f'        app.class(caller, "apart", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: {BUILD_LIMIT}u64, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
         '    ])\n'
         '}\n'
     )
