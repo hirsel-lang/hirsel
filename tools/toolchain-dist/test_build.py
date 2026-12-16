@@ -144,6 +144,7 @@ class BuildRecordTest(unittest.TestCase):
                     self.assertNotIn(record_path.name, build.notices.file_inventory(output))
                     notices.parent.mkdir()
                     notices.write_bytes(b'notices')
+                    return {'files': build.notices.file_inventory(output)}
 
                 with (patch.object(build.subprocess, 'run', side_effect=run),
                       patch.object(build.subprocess, 'check_output', side_effect=['a' * 40, '', 'rustc']),

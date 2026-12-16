@@ -475,6 +475,26 @@ pub(super) fn link_bundled_once(
     Ok(linked)
 }
 
+/// Install a host helper without the linker's symbol tables. The development
+/// linker still needs them to bind source positions and patch its own image.
+/// Only the delivered copy and its matching detached DWARF leave the build.
+pub fn install_elf_helper(source: &Path, output: &Path) -> Result<(), NativeStop> {
+    use hirsel_native_link::native_debug::{SymbolSource, resolve_symbols};
+
+    let image = ImageBytes::map(source)?;
+    let SymbolSource::DetachedDwarf(mut debug) = resolve_symbols(source, &image, None)? else {
+        return Err(NativeStop::Link(format!(
+            "missing matching detached DWARF for {}",
+            source.display()
+        )));
+    };
+    let scratch = crate::executable::output_directory(output)?;
+    let stripped = strip_elf_metadata(image, false, scratch)?;
+    crate::native_debug::detached::retarget_digest(&mut debug, &stripped, false)?;
+    NativeImage::new(stripped, debug, 0).deliver(output)?;
+    Ok(())
+}
+
 /// Bind detached DWARF against the linked executable and, on ELF `--release`
 /// builds, strip `.symtab` and its linked `.strtab` from the delivered image
 /// while keeping every program header, allocatable section, `.note.gnu.build-id`,
@@ -603,6 +623,47 @@ mod tests {
             let unstripped = std::fs::read(&image).unwrap();
             let parsed_before = object::File::parse(unstripped.as_slice()).unwrap();
             assert!(parsed_before.section_by_name(".symtab").is_some());
+
+            if style == "--build-id=none" {
+                // A helper links with a symbol table, then installs into a
+                // separate directory with only its final digest's sidecar.
+                assert!(ld.arg("--strip-debug").status().unwrap().success());
+                let linked = finalize_image(
+                    false,
+                    false,
+                    false,
+                    std::fs::read(&image).unwrap().into(),
+                    dir.path(),
+                    [&debug],
+                    &map,
+                    None,
+                    &[],
+                    &[],
+                    0,
+                )
+                .unwrap();
+                let detached = linked.deliver(&image).unwrap().unwrap();
+                let output = dir.path().join("installed/helper");
+                super::install_elf_helper(&image, &output).unwrap();
+                let installed = std::fs::read(&output).unwrap();
+                assert!(
+                    object::File::parse(&*installed)
+                        .unwrap()
+                        .section_by_name(".symtab")
+                        .is_none()
+                );
+                let SymbolSource::DetachedDwarf(rows) =
+                    resolve_symbols(&output, &installed, None).unwrap()
+                else {
+                    panic!("installed helper lost its detached DWARF");
+                };
+                assert_eq!(
+                    source_positions(&rows).unwrap(),
+                    [("/hirsel-source/app@1/main.hirsel".into(), 2, 2)]
+                );
+                std::fs::remove_file(detached).unwrap();
+                assert!(super::install_elf_helper(&image, &output).is_err());
+            }
 
             let binary = finalize_image(
                 true,

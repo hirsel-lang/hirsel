@@ -428,6 +428,7 @@ def distribution_gates(out, call, Raw, reads, slots):
     for name in ("hirsel-toolchain", "hirsel-toolchain-dist", "hirsel-toolchain-linux-dist"):
         helpers = "toolchain-helpers" if name == "hirsel-toolchain" else f"{name}-helpers"
         out.append("\n" + call("hirsel_toolchain_helpers", name=helpers, base=f"//:{name}-base",
+                                distribution=name.endswith("-dist"),
                                 toolchain_packages="//:toolchain-packages",
                                 platform_sources=platform_sources))
         out.append("\n" + call("hirsel_toolchain_bundle", name=name, base=f"//:{name}-base",

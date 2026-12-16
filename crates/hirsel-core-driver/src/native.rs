@@ -46,6 +46,7 @@ use cleanup::result_cleanup;
 pub(crate) mod glue;
 mod table;
 pub(crate) use link::command;
+pub use link::install_elf_helper;
 pub(crate) use link::{direct_link, direct_link_collecting};
 pub use object_product::ObjectProduct;
 use table::Table;

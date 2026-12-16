@@ -309,9 +309,26 @@ fn decode_runtime_binds_the_reviewed_closure() {
     use crate::native_entry::component::binding;
     let rt = std::fs::read(&runtime).unwrap();
     let mut component = binding::read(&runtime, target, &rt).unwrap();
+    let installed = work
+        .path()
+        .join(hirsel_pkg::installed::registration::runtime_path(
+            target,
+            hirsel_core_ids::ContentHash::of_bytes(&rt),
+        ));
+    let shared = binding::installed_path(&work.path().join("runtime").join(target), &component);
+    assert_eq!(
+        binding::read(&installed, target, &rt).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    std::fs::write(&shared, &component).unwrap();
+    assert_eq!(binding::read(&installed, target, &rt).unwrap(), component);
     let copy = work.path().join("libhirsel_core_rt.a");
     let half = component.len() / 2;
     component[half] ^= 1;
+    std::fs::write(&shared, &component).unwrap();
+    let refusal = binding::read(&installed, target, &rt).unwrap_err();
+    assert!(refusal.to_string().contains("archive digest mismatch"));
     std::fs::write(copy.with_file_name(binding::ARCHIVE), &component).unwrap();
     let refusal = binding::read(&copy, target, &rt).unwrap_err();
     assert!(refusal.to_string().contains("archive digest mismatch"));

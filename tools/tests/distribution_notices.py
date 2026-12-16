@@ -484,14 +484,22 @@ class GlibcBaseline(unittest.TestCase):
     def setUpClass(cls):
         cls.build = distribution_build()
 
-    def check(self, fixture, target='x86_64-unknown-linux-gnu'):
+    def check(self, fixture, target='x86_64-unknown-linux-gnu', workers=()):
         with tempfile.TemporaryDirectory() as directory:
             prefix = Path(directory)
             for relative in ('hirsel', 'lib/libLLVM.so.23.1', 'bin/ld.lld', 'libexec/hirsel/pack_host'):
                 (prefix / relative).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(self.FIXTURES / fixture, prefix / relative)
             with contextlib.redirect_stdout(io.StringIO()):
-                self.build.check_glibc(prefix, target=target)
+                self.build.check_glibc(prefix, workers, target=target)
+
+    def test_combined_gate_checks_the_second_worker(self):
+        installer = self.FIXTURES / 'weak-dynsym'
+        launcher = self.FIXTURES / 'strong-glibc239'
+        with self.assertRaisesRegex(SystemExit, r'strong-glibc239 requires GLIBC_2\.39'):
+            self.check('weak-symtab', workers=[installer, launcher])
+        with self.assertRaisesRegex(SystemExit, 'absent is missing or is not ELF'):
+            self.check('weak-symtab', workers=[installer, self.FIXTURES / 'absent'])
 
     def test_weak_reference_only_in_symtab_passes(self):
         self.check('weak-symtab')

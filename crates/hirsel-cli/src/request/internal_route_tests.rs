@@ -60,6 +60,10 @@ fn internal_route_platform_and_toolchain_operations() {
     );
     assert_eq!(route(&args(&["toolchain-images", "root"])), Images);
     assert_eq!(route(&args(&["toolchain-docs", "dir"])), Docs);
+    let install = "toolchain-install-helper";
+    assert_eq!(plan(&args(&[install, "a", "b"])), (false, InstallHelper));
+    assert_eq!(route(&args(&[install, "a"])), Pass);
+    assert_eq!(route(&args(&[install, "a", "b", "c"])), Pass);
     assert_eq!(route(&args(&["--compare-pack-stores", "a", "b"])), Compare);
     for (source, explicit) in [("installed", false), ("src", true)] {
         assert_eq!(

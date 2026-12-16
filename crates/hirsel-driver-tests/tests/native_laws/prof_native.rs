@@ -528,17 +528,26 @@ fn run_logical_charge_report_selects_the_installed_observer() {
         &mut Meter::new(false),
     )
     .unwrap();
-    let runtime = |name| std::fs::read(root.join(std::env::var_os(name).unwrap())).unwrap();
-    let ordinary = runtime("HIRSEL_CORE_RT_ARCHIVE");
-    let observed = runtime("HIRSEL_CORE_RT_OBSERVED_ARCHIVE");
+    let runtime = |name| root.join(std::env::var_os(name).unwrap());
+    let plain = runtime("HIRSEL_CORE_RT_ARCHIVE");
+    let component =
+        std::fs::read(plain.with_file_name("libhirsel_data_decode_component.a")).unwrap();
+    let ordinary = std::fs::read(plain).unwrap();
+    let observed = std::fs::read(runtime("HIRSEL_CORE_RT_OBSERVED_ARCHIVE")).unwrap();
     let target = crate::host::HOST_TARGET.triple();
     crate::installation::register(
         &prefix,
         "core",
         &product.image,
         [
-            (Flavour::PLAIN, (ordinary.as_slice(), target)),
-            (Flavour::OBSERVED, (observed.as_slice(), target)),
+            (
+                Flavour::PLAIN,
+                (ordinary.as_slice(), target, component.as_slice()),
+            ),
+            (
+                Flavour::OBSERVED,
+                (observed.as_slice(), target, component.as_slice()),
+            ),
         ],
         None,
     )

@@ -62,6 +62,7 @@ def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, a
                    '--build-report', work / 'helpers-buck.json', *HELPERS,
                    stdout=subprocess.PIPE, text=True)
     outputs = json.loads(built.stdout)
+    workers = []
     for label, name in HELPERS.items():
         helper = checkout / outputs['root' + label]
         if name in ('hirsel-install', 'hirsel-launcher'):
@@ -69,11 +70,12 @@ def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, a
             shutil.copyfile(helper, asset)
             asset.chmod(0o755)
             invoke(checkout / 'tools/buck2/toolchains/llvm-files/bin/llvm-strip', asset)
-            invoke(TOOLS / 'build', '--linux-target', target, '--check-glibc', prefix, '--check-worker', asset)
+            workers.extend(['--check-worker', asset])
         else:
             tool = work / name
             shutil.copyfile(helper, tool)
             tool.chmod(0o755)
+    invoke(TOOLS / 'build', '--linux-target', target, '--check-glibc', prefix, *workers)
     options = ['--without-fixtures'] if rolling else []
     if archive_cache is not None:
         options.extend(['--archive-cache', archive_cache])

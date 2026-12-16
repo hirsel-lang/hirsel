@@ -692,14 +692,16 @@ INSTALLED_SH = 'mkdir -p "$root"; tar -m -C "$root" -xf "$base"; cp "$packages"/
 def _toolchain_helpers_impl(ctx):
     # The host programs product.hcfg names, each built by the installed host
     # compiler in its own action: <helper>/<helper> and the debug file the
-    # build leaves beside it. They are host programs of the host installation,
+    # installer binds to the shipped image. They are host programs of the host installation,
     # so every bundle takes the same ones. Buck2 empties an action's scratch only
     # before that action runs again, so each helper deletes its own (about 2 GB: the
     # unpacked base and the compiler's cache) or a local build keeps all of them.
     platform_sources = _program_sources(ctx, "platform-sources", ctx.attrs.platform_sources)
     target = [ctx.attrs.target] if ctx.attrs.target else []
     views = {}
-    for helper in BUILT_HELPERS:
+    for helper, embedded in BUILT_HELPERS.items():
+        # The embedded platform host has no separate debug file in the bundle.
+        install = ["--install-elf"] if ctx.attrs.distribution and not embedded else []
         output = ctx.actions.declare_output("helpers/" + helper, dir = True)
         ctx.actions.run(
             cmd_args("/bin/sh", "-c", "set -eu; " + SCRATCH_SH +
@@ -709,7 +711,7 @@ def _toolchain_helpers_impl(ctx):
                      'rm -rf "$scratch"', "sh",
                      ctx.attrs.base[DefaultInfo].default_outputs[0],
                      ctx.attrs.toolchain_packages[DefaultInfo].default_outputs[0],
-                     ctx.attrs._programs, ctx.attrs._product, platform_sources, helper, output.as_output(), target,
+                     ctx.attrs._programs, ctx.attrs._product, platform_sources, helper, output.as_output(), install, target,
                      hidden = [ctx.attrs._hcfg] + ctx.attrs._hcfg_lib),
             env = _product_env(ctx),
             category = "toolchain_helper",
@@ -726,6 +728,7 @@ _toolchain_helpers = rule(
         "toolchain_packages": attrs.one_of(attrs.configured_dep(), attrs.dep()),
         "target": attrs.option(attrs.string(), default = None),
         "platform_sources": attrs.list(attrs.source()),
+        "distribution": attrs.bool(),
         "_product": attrs.source(default = "root//tools/toolchain-dist:product.hcfg"),
         "_hcfg": attrs.source(default = "root//tools/toolchain-dist:hcfg.py"),
         "_hcfg_lib": attrs.list(attrs.source(), default = _HCFG_LIB),

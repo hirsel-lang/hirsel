@@ -494,6 +494,11 @@ class LinuxQualificationTest(unittest.TestCase):
             self.assertIn("--docs-signing-key", build_cmd)
             self.assertEqual(build_cmd[build_cmd.index("--docs-signing-key") + 1], str(key))
 
+            floors = [cmd for cmd, _ in invocations if "--check-glibc" in cmd]
+            self.assertEqual(len(floors), 1)
+            self.assertEqual([floors[0][i + 1] for i, flag in enumerate(floors[0]) if flag == "--check-worker"],
+                             [str(release / f"{name}-{linux_cut.TARGETS[0]}") for name in ("hirsel-install", "hirsel-launcher")])
+
             pack_cmd = next(cmd for cmd, _ in invocations if cmd[0].endswith("tools/toolchain-dist/pack-release"))
             self.assertIn("--require-signed-docs", pack_cmd)
             self.assertIn("--verifier", pack_cmd)

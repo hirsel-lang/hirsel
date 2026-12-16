@@ -21,6 +21,7 @@ pub(super) enum Action {
     Stage(Option<usize>, Option<usize>),
     Invalid(String),
     Docs,
+    InstallHelper,
 }
 
 fn plan(args: &[String]) -> (bool, Action) {
@@ -110,6 +111,9 @@ impl Action {
                 )?;
             }
             Self::Docs => crate::docs::produce::run_cli(compiler, &args[1..])?,
+            Self::InstallHelper => {
+                hirsel_core_driver::native::install_elf_helper(path(1), path(2))?
+            }
             Self::Stage(libraries, example) => hirsel_cli_package::package_add::edit::stage(
                 compiler,
                 path(1),

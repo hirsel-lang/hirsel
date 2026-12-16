@@ -228,9 +228,15 @@ def installed(product, digest='0' * 64):
     return paths
 
 
-def helper(product, root, source, work, name, output, target=None):
+def helper(product, root, source, work, name, output, target=None, *, install_elf=False):
     output.mkdir(parents=True, exist_ok=True)
-    Helpers(product, root, source, work, target=target).build(name, output / name)
+    builder = Helpers(product, root, source, work, target=target)
+    if install_elf:
+        linked = work / 'linked'
+        builder.build(name, linked)
+        subprocess.run([root / 'hirsel', 'toolchain-install-helper', linked, output / name], check=True)
+    else:
+        builder.build(name, output / name)
     # notices.py classifies the shipped helpers from `installed` without building them.
     left = sorted(p.relative_to(output).as_posix() for p in output.rglob('*') if not p.is_dir())
     if platform.system() != 'Darwin' and not (
@@ -255,6 +261,7 @@ if __name__ == '__main__':
     elif command == 'helpers':
         helpers(*map(Path, args))
     elif command == 'helper':
-        helper(*map(Path, args[:4]), args[4], Path(args[5]), *(args[6:7]))
+        install_elf = args[6:7] == ['--install-elf']
+        helper(*map(Path, args[:4]), args[4], Path(args[5]), *args[7 if install_elf else 6:], install_elf=install_elf)
     else:
         sys.exit(f'toolchain_programs.py: unknown command {command}')

@@ -79,24 +79,30 @@ def floor_link_host():
     return None
 
 
-def check_glibc(prefix, worker=None, *, target=HOST_TARGET):
+def check_glibc(prefix, workers=(), *, target=HOST_TARGET):
     required = {'hirsel', PRODUCT['hosts'][target]['llvm_library'], 'bin/ld.lld', 'libexec/hirsel/pack_host'}
     elfs = []
-    for path in sorted(prefix.rglob('*')):
+    machines = {'x86_64': 62, 'aarch64': 183}
+    host_machine = machines[target.split('-')[0]]
+    host_elfs = []
+    paths = {path.relative_to(prefix).as_posix(): path for path in sorted(prefix.rglob('*'))}
+    for worker in workers:
+        if worker.name in required or worker.name in paths:
+            raise SystemExit(f'duplicate required ELF name: {worker.name}')
+        required.add(worker.name)
+        paths[worker.name] = worker
+    for relative, path in paths.items():
         if not path.is_file():
             continue
-        with path.open('rb') as candidate:
-            if candidate.read(4) == b'\x7fELF':
-                elfs.append((path.relative_to(prefix).as_posix(), path))
-    if worker is not None:
-        required.add(worker.name)
-        with worker.open('rb') as candidate:
-            if candidate.read(4) == b'\x7fELF':
-                elfs.append((worker.name, worker))
-    for relative, path in elfs:
-        parts = Path(relative).parts
         with path.open('rb') as binary:
             header = binary.read(20)
+        if header[:4] != b'\x7fELF':
+            continue
+        elfs.append((relative, path))
+        machine = int.from_bytes(header[18:20], 'little')
+        if machine == host_machine:
+            host_elfs.append((relative, path))
+        parts = Path(relative).parts
         if len(parts) > 2 and parts[0] == 'runtime':
             image_target = parts[1]
         elif len(parts) > 3 and parts[:2] == ('link', 'kit'):
@@ -106,11 +112,12 @@ def check_glibc(prefix, worker=None, *, target=HOST_TARGET):
             continue
         else:
             image_target = target
-        expected = {'x86_64': 62, 'aarch64': 183}[image_target.split('-')[0]]
-        if header[4:6] != b'\x02\x01' or int.from_bytes(header[18:20], 'little') != expected:
+        expected = machines[image_target.split('-')[0]]
+        if header[4:6] != b'\x02\x01' or machine != expected:
             raise SystemExit(f'{relative}: expected ELF for {image_target}')
     check_glibc_elfs(elfs, required, target=target)
     check_shared_libraries(prefix, elfs, target)
+    return host_elfs
 
 
 def bundled_library_dirs(prefix, path, search_path):
@@ -278,8 +285,8 @@ def run_on_baseline(cpu, name, command, **options):
     return done
 
 
-def check_cpu_baseline(prefix, worker=None, *, target=HOST_TARGET):
-    """Start every executable of an x86_64 bundle (and the installer worker) as an
+def check_cpu_baseline(elfs, *, target=HOST_TARGET):
+    """Start every executable of an x86_64 bundle (including installer workers) as an
     x86-64-v2 CPU on the glibc floor. An exit status is not a failure: the run
     shows the loader, the libraries it binds and startup take no newer instruction
     or symbol. Shared objects run as the executables that load them start."""
@@ -287,16 +294,11 @@ def check_cpu_baseline(prefix, worker=None, *, target=HOST_TARGET):
     if cpu is None:
         return
     executables = []
-    for path in [*sorted(prefix.rglob('*')), *([worker] if worker else [])]:
-        relative = path.name if path == worker else path.relative_to(prefix).as_posix()
-        if not path.is_file() or relative.startswith('link/kit/') or '/.hirsel-debug/' in f'/{relative}':
+    for relative, path in elfs:
+        if relative.startswith('link/kit/') or '/.hirsel-debug/' in f'/{relative}':
             continue
         parts = Path(relative).parts
         if parts[0] == 'runtime' and len(parts) > 2 and parts[1] != target:
-            continue
-        with path.open('rb') as binary:
-            header = binary.read(20)
-        if header[:4] != b'\x7fELF' or int.from_bytes(header[18:20], 'little') != 62:
             continue
         # An executable is ET_EXEC, or a PIE (dynamic or static), never a shared object.
         facts = subprocess.check_output(['readelf', '--wide', '--file-header', '--dynamic', path],
@@ -714,12 +716,16 @@ def manifest(output, release_tag, mode, fdata, *, darwin_llvm=None, target=HOST_
         inventory = inventory_at(PRODUCT, target, output)
         (output / HOST_INVENTORY).write_text(json.dumps(inventory, sort_keys=True, indent=2) + '\n')
         if darwin_llvm is None:
-            notices.collect(output, mode, target)
+            collected = notices.collect(output, mode, target)
         else:
-            notices.collect_darwin(output, darwin_llvm)
+            collected = notices.collect_darwin(output, darwin_llvm)
     except Exception:
         shutil.rmtree(output)
         raise
+    # Collection already compared the complete inventory before and after writing notices.
+    files = collected['files']
+    def subtree(directory):
+        return {name.removeprefix(directory): digest for name, digest in files.items() if name.startswith(directory)}
     digest = notices.sha256
     rustc = str(ROOT / 'tools/buck2/toolchains/rust-files/bin/rustc') if darwin_llvm is None else 'rustc'
     record = dict(version=version,
@@ -730,9 +736,9 @@ def manifest(output, release_tag, mode, fdata, *, darwin_llvm=None, target=HOST_
                   profile='dist', pgo=mode, lto='thin' if thin else 'fat', codegen_units=1,
                   training='hirsel new project: check, Cranelift, LLVM' if darwin_llvm is None else None,
                   generation_lease=1,
-                  hirsel_sha256=digest(output / 'hirsel'),
-                  compute_kit=notices.file_inventory(output / 'compute'),
-                  core_packages_sha256=hashlib.sha256(json.dumps({str(p.relative_to(output / 'core-packages')): digest(p) for p in sorted((output / 'core-packages').rglob('*')) if p.is_file()}, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
+                  hirsel_sha256=files['hirsel'],
+                  compute_kit=subtree('compute/'),
+                  core_packages_sha256=hashlib.sha256(json.dumps(subtree('core-packages/'), sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
                   notices_sha256=digest(output / 'notices/manifest.json'))
     if docs_manifest is not None:
         record['docs_manifest_sha256'] = digest(docs_manifest)
@@ -767,8 +773,8 @@ def main():
     action.add_argument('--check-link', choices=['generate', 'off'], metavar='MODE',
                         help="link the compiler as PGO mode MODE (generate or off) does and run the release's "
                              'glibc and BOLT gates on it, before any training or packing')
-    parser.add_argument('--check-worker', type=Path, metavar='WORKER',
-                        help='also check the installer worker against the Linux glibc floor')
+    parser.add_argument('--check-worker', type=Path, metavar='WORKER', action='append', default=[],
+                        help='also check a worker against the Linux glibc floor (repeatable)')
     parser.add_argument('--host', choices=[darwin_host.TARGET],
                         help='build or check natively on this host instead of with Buck2 on Linux')
     parser.add_argument('--runtime-archives', type=Path, metavar='DIR',
@@ -863,16 +869,14 @@ def main():
         manifest(output, release_tag, 'off', None, darwin_llvm=llvm, target=darwin_host.TARGET, **docs_opts)
         darwin_host.check(output, FRESH_SEQUENCE, accept, relocation_witness)
         return
-    if args.check_glibc is not None:
-        check_glibc(args.check_glibc.resolve(), args.check_worker, target=target)
-        check_cpu_baseline(args.check_glibc.resolve(), args.check_worker, target=target)
-        return
-    if args.check_fresh is not None:
-        if target != HOST_TARGET:
+    if args.check_glibc is not None or args.check_fresh is not None:
+        if args.check_fresh is not None and target != HOST_TARGET:
             parser.error('run the fresh-machine check on the target architecture')
-        check_glibc(args.check_fresh.resolve(), args.check_worker, target=target)
-        check_cpu_baseline(args.check_fresh.resolve(), args.check_worker, target=target)
-        fresh_witness(args.check_fresh.resolve(), linux_only=args.linux_only)
+        prefix = (args.check_glibc or args.check_fresh).resolve()
+        elfs = check_glibc(prefix, args.check_worker, target=target)
+        check_cpu_baseline(elfs, target=target)
+        if args.check_fresh is not None:
+            fresh_witness(prefix, linux_only=args.linux_only)
         return
     profile = pinned_profile(args.pgo.resolve(), '.profdata') if args.pgo else None
     fdata = pinned_profile(args.bolt.resolve(), '.fdata') if args.bolt else None

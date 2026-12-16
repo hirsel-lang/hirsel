@@ -240,27 +240,20 @@ pub fn register<'a>(
     root: &Path,
     name: &str,
     image: &CoreImage,
-    runtimes: impl IntoIterator<Item = (Flavour, (&'a [u8], &'a str))>,
+    runtimes: impl IntoIterator<Item = (Flavour, (&'a [u8], &'a str, &'a [u8]))>,
     link: Option<(&str, &Path)>,
 ) -> io::Result<()> {
     let _lock = profiles::lock(root)?;
-    stage_product(
-        root,
-        name,
-        image,
-        runtimes.into_iter().map(|(f, (b, t))| (f, (b, t, None))),
-        link,
-        None,
-    )?
-    .registration
-    .write(root)
+    stage_product(root, name, image, runtimes, link, None)?
+        .registration
+        .write(root)
 }
 
 fn stage_product<'a>(
     root: &Path,
     name: &str,
     image: &CoreImage,
-    runtimes: impl IntoIterator<Item = (Flavour, (&'a [u8], &'a str, Option<&'a [u8]>))>,
+    runtimes: impl IntoIterator<Item = (Flavour, (&'a [u8], &'a str, &'a [u8]))>,
     link: Option<(&str, &Path)>,
     exec_helper: Option<(&[u8], &str)>,
 ) -> io::Result<Installed> {
@@ -286,13 +279,10 @@ fn stage_product<'a>(
         let path = root.join(&relative);
         let parent = path.parent().expect("runtime path has a parent");
         std::fs::create_dir_all(parent)?;
-        if let Some(component) = component {
-            install_file(
-                component,
-                &parent.join(crate::native_entry::component::binding::ARCHIVE),
-                0o644,
-            )?;
-        }
+        let directory = parent.parent().expect("runtime target directory");
+        let component_path =
+            crate::native_entry::component::binding::installed_path(directory, component);
+        install_file(component, &component_path, 0o644)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         file.write_all(bytes)?;
         let (_, staged) = file.into_parts();
@@ -643,10 +633,7 @@ pub fn publish_product(
         runtimes
             .iter()
             .map(|(flavour, (bytes, target, component))| {
-                (
-                    *flavour,
-                    (bytes.as_slice(), *target, Some(component.as_slice())),
-                )
+                (*flavour, (bytes.as_slice(), *target, component.as_slice()))
             }),
         link.as_ref()
             .map(|(target, recipe)| (*target, recipe.as_path())),

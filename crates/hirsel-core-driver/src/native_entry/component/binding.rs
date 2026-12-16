@@ -42,8 +42,7 @@ fn binding(runtime: &[u8]) -> io::Result<&[u8]> {
     found.ok_or_else(|| invalid("missing entry"))
 }
 
-fn verify(target: &str, runtime: &[u8], bytes: &[u8]) -> io::Result<()> {
-    let seal = binding(runtime)?;
+fn verify(target: &str, seal: &[u8], bytes: &[u8]) -> io::Result<()> {
     if seal[..32] != hirsel_core_check::validation::component_digest() {
         return Err(invalid("operation table mismatch"));
     }
@@ -67,11 +66,37 @@ fn verify(target: &str, runtime: &[u8], bytes: &[u8]) -> io::Result<()> {
     check(&DATA_DECODE, target, object).map_err(|why| invalid(format_args!("{why:?}")))
 }
 
+/// Installed runtime flavours share the component named by their seal.
+/// Standalone build inputs carry the component beside the archive.
+fn installed_target<'a>(runtime: &'a Path, target: &str) -> Option<&'a Path> {
+    let directory = runtime.parent()?;
+    let digest = hirsel_core_ids::hex::decode_lower_32(directory.file_name()?.to_str()?)?;
+    let relative = hirsel_pkg::installed::registration::runtime_path(
+        target,
+        hirsel_core_ids::ContentHash(digest),
+    );
+    runtime.ends_with(relative).then_some(directory.parent()?)
+}
+
+fn shared_path(directory: &Path, digest: &[u8]) -> PathBuf {
+    directory
+        .join(hirsel_core_ids::hex::encode(digest))
+        .join(ARCHIVE)
+}
+
+pub(crate) fn installed_path(directory: &Path, component: &[u8]) -> PathBuf {
+    shared_path(directory, &Sha256::digest(component))
+}
+
 pub(crate) fn read(runtime: &Path, target: &str, bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let path = runtime.with_file_name(ARCHIVE);
+    let seal = binding(bytes)?;
+    let path = match installed_target(runtime, target) {
+        Some(directory) => shared_path(directory, &seal[64..]),
+        None => runtime.with_file_name(ARCHIVE),
+    };
     let component = std::fs::read(&path)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-    verify(target, bytes, &component)?;
+    verify(target, seal, &component)?;
     Ok(component)
 }
 
@@ -81,14 +106,13 @@ pub(crate) fn append(
 ) -> io::Result<Option<tempfile::NamedTempFile>> {
     let selected = options.linked_runtime()?;
     inputs.push(selected.to_owned());
-    let path = selected.with_file_name(ARCHIVE);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
+    if installed_target(selected, &options.target).is_none()
+        && !selected.with_file_name(ARCHIVE).try_exists()?
+    {
+        return Ok(None);
+    }
     let runtime = crate::installation::read_runtime_archive(selected)?;
-    verify(&options.target, &runtime, &bytes)?;
+    let bytes = read(selected, &options.target, &runtime)?;
     // The linker must consume the exact bytes that passed verification.
     let mut file = tempfile::Builder::new().suffix(".a").tempfile()?;
     file.write_all(&bytes)?;

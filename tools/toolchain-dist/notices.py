@@ -596,6 +596,8 @@ def generate(bundle, graph, metadata, root=ROOT, cargo_home=None, sources=None, 
                   for pattern, entry in sources['files'].items() if 'crates' in entry}
         checked = inventory(root, sources)
     before = check_bundle(bundle, sources, checked, llvm_tree, bootstrap_tree=bootstrap_tree)
+    if bootstrap_tree is not None:
+        check_shipped(before)
     if not before or 'hirsel' not in before:
         raise ValueError('bundle has no compiler')
     native = {}
@@ -719,7 +721,6 @@ def collect(bundle, mode, target=None):
     bootstrap = ROOT / 'tools/buck2/toolchains/llvm-files'
     if target is not None and target != host_target():
         bootstrap = bootstrap.with_name(f'llvm-files-{target}')
-    check_shipped(file_inventory(bundle))
     return generate(bundle, *facts(mode, target), sources=notice_sources(target)[0], bootstrap_tree=bootstrap)
 
 

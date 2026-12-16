@@ -1,5 +1,6 @@
 """Exercise the ready-candidate controller with Git and scripted release services."""
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import io
 import json
 import os
@@ -17,7 +18,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from archive_members import pack
+from archive_members import END, final_chunks, pack
 from fixtures.verification import decision
 import linux_cut
 import release_failure
@@ -689,6 +690,13 @@ class EvidenceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "fragment .* has changed"):
                 pack(prefix, three, cache, "x86")
 
+    def test_stream_requires_both_tar_end_blocks(self):
+        for truncated in (END[:-1], b"x" + END[1:]):
+            with self.assertRaisesRegex(ValueError, "canonical TAR end marker"):
+                list(final_chunks(io.BytesIO(truncated)))
+        data = bytes([1]) * ((1 << 20) - 512) + END
+        self.assertEqual(b"".join(final_chunks(io.BytesIO(data))), data)
+
     def test_pack_release_refuses_missing_tampered_or_unverified_docs_sidecar(self):
         pack_release = runpy.run_path(str(HERE / "pack-release"))
         verify = pack_release["verify_docs_sidecar"]
@@ -703,14 +711,27 @@ class EvidenceTest(unittest.TestCase):
                 verify(prefix, build, "v0.4.6-pre", require_signed=True)
 
             manifest = docs / "manifest.v1"
-            manifest.write_bytes(b'{"signed":"manifest"}')
+            build["commit"] = "b" * 40
+            index = docs / "index.zst"
+            index.write_bytes(b"zstd-index")
+            section = docs / "sections/intro.zst"
+            section.parent.mkdir()
+            section.write_bytes(b"zstd-section")
+
+            def blob(path):
+                return dict(path=path.relative_to(docs).as_posix(), sha256=sha(path), compressed_bytes=path.stat().st_size)
+
+            payload = dict(schema=1, tag="v0.4.6-pre", commit=build["commit"], compiler_sha256=build["hirsel_sha256"],
+                           index=blob(index), sections=[dict(id="intro", blob=blob(section))])
+            manifest.write_text(json.dumps(dict(payload=base64.b64encode(json.dumps(payload).encode()).decode())))
+            index.unlink()
             build["docs_manifest_sha256"] = sha(manifest)
             with self.assertRaisesRegex(ValueError, "missing docs index"):
                 verify(prefix, build, "v0.4.6-pre", require_signed=True)
 
             (docs / "index.zst").write_bytes(b"zstd-index")
             build_bad = dict(build, docs_manifest_sha256="0" * 64)
-            with self.assertRaisesRegex(ValueError, "docs_manifest_sha256"):
+            with self.assertRaisesRegex(ValueError, "digest .* differs from hirsel-build"):
                 verify(prefix, build_bad, "v0.4.6-pre", require_signed=True)
 
             bad_verifier = root / "bad-verifier"
