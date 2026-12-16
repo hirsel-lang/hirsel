@@ -384,6 +384,10 @@ fn run_compiler_request(
         )?;
         return conclude(Outcome::Exit(0));
     }
+    let needs_rt = !test_schedule.no_rt(test_command, emit_recipe, output_kind);
+    if test_command && !test_explain && needs_rt {
+        eprintln!("hirsel test: preparing libraries and checking the package");
+    }
     let mut meter = output::meter(metrics.is_some(), profile_front)?;
     let installed_std = output::installed_std_image(
         compiler,
@@ -548,10 +552,8 @@ fn run_compiler_request(
         package_stages.measure("lock publication", || lock.commit(&workspace))?;
     }
     package_stages.finish(&mut meter.result);
-    if !emit_recipe
-        && native_command
-        && (native_backend == Backend::Llvm || test_schedule.runs_llvm())
-    {
+    let uses_llvm = native_backend == Backend::Llvm || test_schedule.runs_llvm();
+    if !emit_recipe && native_command && uses_llvm {
         hirsel_llvm_lazy::llvm_library()?;
     }
     if output::foreign_header(inspect_foreign, &request, symbol_prefix, &diagnostic_paths)? {
@@ -613,16 +615,13 @@ fn run_compiler_request(
                 || output::default_path(output_kind),
                 |scratch| scratch.path().join("program"),
             );
-            let mut options = native_options(
-                output_path.unwrap_or(default_output),
-                request.store.clone(),
-                !test_schedule.no_rt(test_command, emit_recipe, output_kind),
-            )?;
+            let output = output_path.unwrap_or(default_output);
+            let mut options = native_options(output, request.store.clone(), needs_rt)?;
             options.require_entry_grants =
                 recipe_command && !emit_recipe && output_kind == OutputKind::Executable;
             options.backend = native_backend;
             options.codegen = codegen;
-            if native_backend == Backend::Llvm || test_schedule.runs_llvm() {
+            if uses_llvm {
                 options.require_llvm_size_std(installed_std.as_deref())?;
             }
             options.sizing = sizing_entry.clone();

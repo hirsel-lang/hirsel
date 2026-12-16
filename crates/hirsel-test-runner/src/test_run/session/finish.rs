@@ -38,8 +38,20 @@ pub(super) fn stage_native_handoff(
     let mut all_staged = true;
     let batch = units.len() > 1;
     let mut staged = crate::test_run::StagedBatch::default();
+    let total = units.len();
+    let mut cached = 0;
+    let mut update = std::time::Instant::now();
+    eprintln!("hirsel test: checking pass cache and preparing native tests ({total} selected)");
     for (index, unit) in units.iter_mut().enumerate() {
         let _task = first_task.map(|first| law_report::task(first + index));
+        if update.elapsed() >= Duration::from_secs(5) {
+            eprintln!(
+                "hirsel test: preparing {}/{total} ({cached} cached) {}",
+                index + 1,
+                unit.test
+            );
+            update = std::time::Instant::now();
+        }
         let options = match std::mem::replace(&mut unit.phase, Phase::Done) {
             Phase::Start(Ok(options)) => options,
             other => {
@@ -63,6 +75,7 @@ pub(super) fn stage_native_handoff(
             prepare.rebound.as_ref().map(|dirs| &dirs.rebindings),
         ) {
             Ok(crate::test_run::PreparedTestLaunch::Cached(outcome)) => {
+                cached += 1;
                 law_report::event("cache_hit");
                 unit.phase = Phase::Cached(outcome);
             }
@@ -77,6 +90,15 @@ pub(super) fn stage_native_handoff(
                 unit.phase = Phase::Start(Err(stop));
             }
         }
+    }
+    let pending = units
+        .iter()
+        .filter(|unit| matches!(unit.phase, Phase::Staged(_)))
+        .count();
+    if pending == 0 {
+        eprintln!("hirsel test: {cached}/{total} cached");
+    } else {
+        eprintln!("hirsel test: {cached}/{total} cached, building harnesses ({pending} pending)");
     }
     staged.objects.finish_staging();
     (all_staged, batch.then_some(staged.objects))
@@ -100,6 +122,33 @@ pub(super) fn pre_emit_staged_objects(
         for unit in units {
             if matches!(unit.phase, Phase::Staged(ref staged) if staged.object_build().is_some()) {
                 unit.phase = Phase::Start(Err(NativeStop::Link(error.to_string())));
+            }
+        }
+    }
+}
+
+pub(super) fn group_harnesses(units: &mut [Unit]) {
+    let mut groups = BTreeMap::new();
+    for (index, unit) in units.iter().enumerate() {
+        if let Phase::Staged(staged) = &unit.phase
+            && let Some(profile) = staged.profile
+            && let Ok(services) = hirsel_core_driver::encode(&(
+                &unit.place_seed,
+                &unit.open_places,
+                &unit.sealed_creds,
+            ))
+        {
+            groups
+                .entry((unit.engine.name(), profile, services))
+                .or_insert_with(Vec::new)
+                .push(index);
+        }
+    }
+    for indices in groups.values().filter(|indices| indices.len() > 1) {
+        let harness = Arc::new(crate::test_run::harness::Harness::default());
+        for &index in indices {
+            if let Phase::Staged(staged) = &mut units[index].phase {
+                harness.add(&mut staged.build);
             }
         }
     }

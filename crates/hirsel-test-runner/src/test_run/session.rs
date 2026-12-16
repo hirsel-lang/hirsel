@@ -722,6 +722,9 @@ impl TestSession {
                 finish::pre_emit_staged_objects(&mut units, shared);
                 hirsel_core_driver::link_batch::settle_for_link();
             }
+            if prepare.output.is_some() {
+                finish::group_harnesses(&mut units);
+            }
             finish::share_repeated_links(&mut units);
             None
         } else {
@@ -885,7 +888,18 @@ impl Units {
                 self.builds.compile(step)
             };
             match result {
-                Ok(spec) => return Some(spec),
+                Ok(spec) => {
+                    if state.engine != Engine::Eval && (unit == 0 || (unit + 1).is_multiple_of(32))
+                    {
+                        eprintln!(
+                            "hirsel test: running {}/{} {}",
+                            unit + 1,
+                            self.instances.len(),
+                            state.test
+                        );
+                    }
+                    return Some(spec);
+                }
                 Err(Err(stop))
                     if !hirsel_core_driver::working_sets::serving()
                         && hirsel_core_driver::is_recoverable_damaged_body(&stop) =>

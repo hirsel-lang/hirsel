@@ -15,6 +15,8 @@ use serde::Serialize;
 use std::os::unix::ffi::OsStrExt;
 
 mod adapter;
+mod harness;
+pub use harness::{can_share_test_image, test_selector};
 mod code;
 pub mod component;
 mod data;
@@ -163,6 +165,8 @@ impl Activation {
 pub struct Plan<'a> {
     symbol: String,
     identity: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tests: Vec<Plan<'a>>,
     #[serde(skip)]
     manifest: Option<Vec<u8>>,
     layout: &'a Fixed,
@@ -477,6 +481,7 @@ impl<'a> Plan<'a> {
             .collect::<std::result::Result<_, NativeStop>>()?;
         Ok(Self {
             manifest: None,
+            tests: Vec::new(),
             symbol,
             front_reload_stdin: launch_config::front_reload_stdin(&identity, launch, options),
             identity,
@@ -743,18 +748,7 @@ impl<'a> Plan<'a> {
         } else {
             None
         };
-        let signature = signature(&object, &[I64, I64, I64], Some(I8));
-        let entry = object
-            .declare_function("__hirsel_entry", Linkage::Local, &signature)
-            .map_err(error)?;
-        adapter::emit(
-            &mut object,
-            &mut unwind,
-            self,
-            entry,
-            signature,
-            adapter::Entry::Program,
-        )?;
+        let entries = self.emit_entries(&mut object, &mut unwind)?;
         if let Some(manifest) = &self.manifest {
             embed::emit(
                 &mut object,
@@ -762,7 +756,7 @@ impl<'a> Plan<'a> {
                 target,
                 self,
                 &data,
-                entry,
+                entries[0],
                 revision_data,
                 manifest,
                 waits,
@@ -775,7 +769,7 @@ impl<'a> Plan<'a> {
                 target,
                 self,
                 &data,
-                entry,
+                &entries,
                 waits,
                 uses,
                 build,

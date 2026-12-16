@@ -2,6 +2,7 @@
 use super::*;
 use crate::instances::view_results::{defines_view, recipe_contracts};
 use hirsel_core_ir::extent::{ViewImports, ViewUses};
+
 use hirsel_pkg::exec_binding::PolicyBase;
 
 pub(super) fn launch_options(
@@ -356,6 +357,10 @@ use dedicated_setup::{DedicatedSetup, dedicated_setup};
 #[path = "release_prebuild.rs"]
 pub(crate) mod prebuild;
 
+#[path = "release_test_harness.rs"]
+mod harness;
+use harness::TestRoot;
+
 impl Publication {
     fn reaches_place(&self) -> bool {
         crate::native_entry::reaches_place(
@@ -433,6 +438,15 @@ impl Publication {
         options: &NativeOptions,
         library: Option<&Path>,
     ) -> Result<Option<StdSide>, NativeStop> {
+        self.std_for_entries(options, library, &[])
+    }
+
+    fn std_for_entries(
+        &self,
+        options: &NativeOptions,
+        library: Option<&Path>,
+        tests: &[TestRoot],
+    ) -> Result<Option<StdSide>, NativeStop> {
         let (options, _) = self.launch(options)?;
         if !options.llvm_release() {
             return Ok(None);
@@ -449,6 +463,7 @@ impl Publication {
             let libraries = packed_libraries(&options.target, &self.recipe.prepared);
             let mut entered = self.entered(&options);
             entered.push(entry.clone());
+            entered.extend(tests.iter().map(|test| test.identity.clone()));
             entered.sort();
             entered.dedup();
             if let Some(side) = crate::native::std_release::packed_library_side(
@@ -470,11 +485,22 @@ impl Publication {
     /// bodies and calls each by its exported symbol. The side comes from
     /// `library` (a library image's store) when its std product prebuilt it.
     pub(crate) fn assemble_over(
+        self,
+        options: &NativeOptions,
+        counters: crate::reach::ReachCounters,
+        std: Option<StdSide>,
+        library: Option<&Path>,
+    ) -> Result<BuildProduct, NativeStop> {
+        self.assemble_entries(options, counters, std, library, &[])
+    }
+
+    fn assemble_entries(
         mut self,
         options: &NativeOptions,
         counters: crate::reach::ReachCounters,
         std: Option<StdSide>,
         library: Option<&Path>,
+        tests: &[TestRoot],
     ) -> Result<BuildProduct, NativeStop> {
         let _phase = crate::meter::trace::span("assemble/admit");
         let memory = crate::assembly_memory::Probe::enabled();
@@ -531,7 +557,7 @@ impl Publication {
             .expect("a checked recipe has main")
             .address;
         let store = Store::cas(&options.cas)?;
-        if !self.checked_source {
+        if tests.is_empty() && !self.checked_source {
             self.checked_source = cursor_publication::checked(&store, options.compiler, self.root)?;
         }
         // The recipe names the entire bound closure, including the bodies,
@@ -548,7 +574,8 @@ impl Publication {
             },
             early_miss: None,
         };
-        if options.output_kind == OutputKind::Executable
+        if tests.is_empty()
+            && options.output_kind == OutputKind::Executable
             && options.coverage.is_none()
             && let Some(cas) = options.link_slots()
         {
@@ -580,7 +607,19 @@ impl Publication {
             assembly.early_miss = Some(slot_key);
         }
         let activation = self.place_entry(&options)?;
-        let entered = self.entered(&options);
+        let mut entered = self.entered(&options);
+        entered.extend(tests.iter().map(|test| test.identity.clone()));
+        let program = if tests.is_empty() {
+            self.root
+        } else {
+            key(
+                "hirsel.release-test-harness.v1",
+                &(
+                    self.root,
+                    tests.iter().map(|test| test.recipe).collect::<Vec<_>>(),
+                ),
+            )?
+        };
         if let Some(std) = &std {
             self.units.retain(|identity, _| {
                 identity == entry || entered.contains(identity) || !std.roots.contains(identity)
@@ -591,7 +630,9 @@ impl Publication {
         }
         let sources_digest = source_bindings(
             std.as_ref(),
-            (self.recipe.bodies.iter()).flat_map(|b| [&b.body.hash.0[..], &b.annex.hash.0[..]]),
+            (self.recipe.bodies.iter())
+                .flat_map(|b| [&b.body.hash.0[..], &b.annex.hash.0[..]])
+                .chain(tests.iter().map(|test| &test.recipe.0[..])),
             &self.recipe.sources,
         )?;
         let no_points = BTreeMap::new();
@@ -613,6 +654,24 @@ impl Publication {
         let (abi, cleanup) = bound_entry_abi(&decl, &entry.definition, root.module(), FuncId(0))
             .map_err(NativeStop::Entry)?;
         let root_body = root.code.body.hash;
+        let mut adapters = Vec::new();
+        let mut cleanups = Vec::new();
+        for test in tests {
+            let root = &self.units[&test.identity];
+            let (binding, cleanup) = bound_entry_abi(
+                &test.decl,
+                &test.identity.definition,
+                root.module(),
+                FuncId(0),
+            )
+            .map_err(NativeStop::Entry)?;
+            let symbol = cleanup.map(|module| {
+                let symbol = cleanup_identity(&module).symbol();
+                cleanups.push((module, root.code.body.hash));
+                symbol
+            });
+            adapters.push((test.identity.clone(), binding, symbol));
+        }
         let layered = match &options.platform {
             Some(pack) => pack.dev_store(store.clone()),
             None => library.map_or_else(|| store.clone(), |root| store.clone().over(root)),
@@ -631,7 +690,7 @@ impl Publication {
                 &options,
                 (
                     tools.runtime,
-                    Some(key("hirsel.release-program.v1", &(self.root, codegen))?),
+                    Some(key("hirsel.release-program.v1", &(program, codegen))?),
                     &entered,
                     self.checked_source,
                 ),
@@ -820,7 +879,12 @@ impl Publication {
             }
             (objects, false, false)
         };
-        let cleanup = if let Some(module) = cleanup {
+        let cleanup = cleanup.map(|module| {
+            let symbol = cleanup_identity(&module).symbol();
+            cleanups.push((module, root_body));
+            symbol
+        });
+        for (module, root_body) in cleanups {
             let id = cleanup_identity(&module);
             let k = key("hirsel.recipe-entry-cleanup.v1", &(emitter, root_body))?;
             objects.push(object(
@@ -832,10 +896,7 @@ impl Publication {
                 &ViewImports::new(),
                 || Ok(Cow::Borrowed(&module)),
             )?);
-            Some(id.symbol())
-        } else {
-            None
-        };
+        }
         drop(load);
         let launch = crate::native_entry::launch_plan(
             &entry.definition.to_string(),
@@ -851,6 +912,7 @@ impl Publication {
             &launch,
             &options,
         )?
+        .with_tests(&adapters, &launch, &options)?
         .with_closed_image(closed_image)
         .with_place((is_place, activation), &options)?
         .with_store_teardown(options.store_teardown, self.addresses.keys())
@@ -882,7 +944,7 @@ impl Publication {
                     .map(|(id, address)| (id, hirsel_core_ir::code_revision(address)))
                     .collect())
             },
-            Some(assembly),
+            tests.is_empty().then_some(assembly),
             None,
         )?;
         match result {
@@ -906,88 +968,5 @@ pub fn parse_root(text: &str) -> Result<ContentHash, &'static str> {
 }
 
 #[cfg(any(test, feature = "native-test-fixtures"))]
-impl Publication {
-    /// Install a second version of the inline widening operation without changing
-    /// the serialized body, only the version binding and emitted constant.
-    pub(crate) fn bump_inline_builtin(&mut self, store: &CodeStore) {
-        let unit = self
-            .units
-            .get_mut(
-                &self
-                    .recipe
-                    .serve()
-                    .expect("a checked recipe has main")
-                    .identity,
-            )
-            .unwrap();
-        let UnitModule::Decoded(module) = &mut unit.module else {
-            unreachable!("the entry is prepared during publication");
-        };
-        let builtin = module.functions[0]
-            .body
-            .as_ref()
-            .unwrap()
-            .insts
-            .iter()
-            .filter_map(|instruction| match instruction {
-                hirsel_core_ir::Inst::BuiltinUse { definition } => Some(definition),
-                _ => None,
-            })
-            .position(|definition| definition.is_core("float.widen"))
-            .unwrap();
-        let mut old = 0;
-        for instruction in module.functions[0].body.as_mut().unwrap().insts.iter_mut() {
-            if let hirsel_core_ir::Inst::Const { bits, .. } = instruction
-                && *bits == 7.0f32.to_bits() as u64
-            {
-                *bits = 8.0f32.to_bits() as u64;
-                old += 1;
-            }
-        }
-        assert_eq!(old, 1, "B4 modifies the designated inline input");
-        assert_eq!(self.recipe.total_groups(), 1);
-        let group_hash = if let Some(inline) = self.recipe.inline_groups.get_mut(0) {
-            let Binding::Builtin(number) = &mut inline.slots[builtin] else {
-                panic!("B4 expects the inline widening builtin");
-            };
-            assert_eq!(*number, unit.builtins[builtin]);
-            *number += 1;
-            unit.builtins[builtin] = *number;
-            let hash = Group::hash(&inline.to_group().encode());
-            inline.hash = hash;
-            hash
-        } else {
-            let frame = crate::code_admission::read_stored_object(
-                store,
-                ObjectKind::Group,
-                &self.recipe.groups[0],
-                // unbounded-ok: the test hook is mutating a group it just published.
-                &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
-            )
-            .unwrap();
-            let mut group = Group::decode(
-                &frame,
-                // unbounded-ok: the test hook is mutating a group it just published.
-                &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
-            )
-            .unwrap();
-            assert_eq!(group.members.len(), 1);
-            let Binding::Builtin(number) = &mut group.members[0].slots[builtin] else {
-                panic!("B4 expects the inline widening builtin");
-            };
-            assert_eq!(*number, unit.builtins[builtin]);
-            *number += 1;
-            unit.builtins[builtin] = *number;
-            let group = store.put(ObjectKind::Group, &group.encode()).unwrap();
-            self.recipe.groups[0] = group;
-            group.hash
-        };
-        let main = &mut self.recipe.exports[0];
-        main.address = Group::member_address(group_hash, 0);
-        Arc::make_mut(&mut self.addresses).insert(main.identity.clone(), main.address);
-        let recipe = store
-            .put(ObjectKind::Recipe, &self.recipe.encode())
-            .unwrap();
-        (self.root, self.recipe_len) = (recipe.hash, recipe.len);
-    }
-}
+#[path = "release_builtin_fixture.rs"]
+mod builtin_fixture;

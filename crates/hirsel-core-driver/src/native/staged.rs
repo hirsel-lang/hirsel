@@ -11,6 +11,8 @@ use std::borrow::Cow;
 
 #[path = "staged_cranelift.rs"]
 pub(crate) mod cranelift;
+#[path = "staged_harness.rs"]
+mod harness;
 
 pub(super) struct PreemittedRow {
     pub(super) instance: Identity,
@@ -339,17 +341,10 @@ impl StagedObjects {
 }
 
 impl StagedObjectBuild {
-    /// Share this build's image with `reuses` later builds of the same link
-    /// in the request.
-    pub fn reuse_link(&mut self, reuse: Arc<LinkReuse>, reuses: usize) {
-        self.reuse = Some((reuse, reuses));
-    }
-
-    pub fn build(self) -> Result<BuildProduct, NativeStop> {
-        self.build_with_options().map(|(built, _)| built)
-    }
-
-    pub fn build_with_options(mut self) -> Result<(BuildProduct, NativeOptions), NativeStop> {
+    fn assemble(
+        mut self,
+        tests: Vec<harness::Test>,
+    ) -> Result<(BuildProduct, NativeOptions), NativeStop> {
         if !self.options.backend.supports_target(&self.options.target) {
             return Err(NativeStop::Entry(format!(
                 "{:?} engine does not support target {}",
@@ -364,7 +359,7 @@ impl StagedObjectBuild {
         let _timing = crate::meter::law_report::span_of("assemble", &self.entry);
         let store = Store::cas(&self.options.cas)?;
         let mut compiled_any = false;
-        let (objects, instances, sources, revisions, cleanup) =
+        let (mut objects, instances, sources, revisions, cleanup) =
             if let Some((pre_rows, cleanup_sym)) = self.preemitted.take() {
                 let shared = self
                     .shared
@@ -374,7 +369,7 @@ impl StagedObjectBuild {
                 let (objects, instances) = cranelift::materialize_preemitted(
                     &shared,
                     &pre_rows,
-                    cleanup_sym.is_some(),
+                    cleanup_sym.is_some() && tests.is_empty(),
                     &store,
                     self.inputs.library.as_ref(),
                 );
@@ -510,6 +505,7 @@ impl StagedObjectBuild {
                 };
                 (objects, instances, sources, revisions, cleanup)
             };
+        let adapters = self.adapters(tests, &store, &mut objects, &mut compiled_any)?;
         self.shared = StagedObjects::default();
         self.rows = Vec::new();
         self.revisions = Vec::new();
@@ -538,6 +534,7 @@ impl StagedObjectBuild {
             &launch,
             &self.options,
         )?
+        .with_tests(&adapters, &launch, &self.options)?
         .with_place(self.place, &self.options)?
         .with_store_teardown(self.options.store_teardown, instances.iter())
         .with_reach(self.reach.as_deref())

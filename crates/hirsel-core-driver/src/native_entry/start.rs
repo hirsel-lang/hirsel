@@ -9,7 +9,7 @@ pub(super) fn emit(
     target: Target,
     plan: &Plan<'_>,
     data: &data::Tables,
-    entry: FuncId,
+    entries: &[FuncId],
     foreign_waits: bool,
     uses: RuntimeUses,
     build: Option<DataId>,
@@ -77,7 +77,12 @@ pub(super) fn emit(
         let addr = f.b.ins().func_addr(I64, func);
         f.void_call("hirsel_core_test_db_teardown_register", &[addr])?;
     }
-    let argc = f.b.ins().uextend(I64, parameters[0]);
+    let entry = select_entry(&mut f, entries, parameters[0], parameters[1])?;
+    let argc = if entries.len() == 1 {
+        f.b.ins().uextend(I64, parameters[0])
+    } else {
+        f.constant(1)
+    };
     let n = f.b.ins().iadd_imm_s(argc, -1);
     let one = f.constant(1);
     let size = f.constant(16);
@@ -254,8 +259,6 @@ pub(super) fn emit(
     }
     let names = f.address(data.names);
     let sources = f.address(data.sources);
-    let entry = f.object.declare_func_in_func(entry, f.b.func);
-    let entry = f.b.ins().func_addr(I64, entry);
     let build = build.map(|build| f.address(build));
     let status = if let (Some(replay), Some(build)) = (plan.replay, build) {
         let path = f.string(replay.path.as_bytes())?;
@@ -413,6 +416,50 @@ fn coverage_open(
     let main = f.object.declare_func_in_func(main, f.b.func);
     let entry = f.b.ins().func_addr(I64, main);
     f.void_call("hirsel_core_coverage_open", &[start, length, entry])
+}
+
+// Consume the private selector before constructing the program's argument views.
+fn select_entry(
+    f: &mut Code<'_, '_>,
+    entries: &[FuncId],
+    argc: Value,
+    argv: Value,
+) -> Result<Value> {
+    let address = |f: &mut Code<'_, '_>, entry| {
+        let function = f.object.declare_func_in_func(entry, f.b.func);
+        f.b.ins().func_addr(I64, function)
+    };
+    if let [entry] = entries {
+        return Ok(address(f, *entry));
+    }
+    let valid = f.b.ins().icmp_imm(IntCC::Equal, argc, 2);
+    let (read, refuse) = f.if_nonzero(valid);
+    f.b.switch_to_block(refuse);
+    f.return_i32(102);
+    f.b.switch_to_block(read);
+    let selector = f.load(I64, argv, 8);
+    let length = f.value_call("strlen", I64, &[selector])?;
+    let valid = f.b.ins().icmp_imm(IntCC::Equal, length, 8);
+    let dispatch = f.b.create_block();
+    f.b.ins().brif(valid, dispatch, &[], refuse, &[]);
+    f.b.switch_to_block(dispatch);
+    let word = f.load(I64, selector, 0);
+    let selected = f.b.create_block();
+    f.b.append_block_param(selected, I64);
+    for (index, entry) in entries.iter().enumerate() {
+        let bytes = test_selector(index)?.into_bytes().try_into().unwrap();
+        let matches =
+            f.b.ins()
+                .icmp_imm(IntCC::Equal, word, i64::from_le_bytes(bytes));
+        let next = f.b.create_block();
+        let entry = address(f, *entry);
+        f.b.ins()
+            .brif(matches, selected, &[entry.into()], next, &[]);
+        f.b.switch_to_block(next);
+    }
+    f.b.ins().jump(refuse, &[]);
+    f.b.switch_to_block(selected);
+    Ok(f.b.block_params(selected)[0])
 }
 
 fn argv(f: &mut Code<'_, '_>, argv: Value, args: Value, n: Value) -> Result<()> {

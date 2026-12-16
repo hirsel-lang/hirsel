@@ -654,9 +654,15 @@ fn link_only_accepts_run_bounds_and_refuses_run_modes() {
     ];
     assert!(requested(&bounded).unwrap());
     let laws = requested(&["test", ".", "--link-only", "--laws"]).unwrap_err();
-    assert!(laws.to_string().contains("Laws"), "{laws}");
+    assert_eq!(
+        laws.to_string(),
+        "test --link-only cannot be combined with --laws"
+    );
     let test_cache = requested(&["test", ".", "--link-only", "--test-cache", "cache"]).unwrap_err();
-    assert!(test_cache.to_string().contains("TestCache"), "{test_cache}");
+    assert_eq!(
+        test_cache.to_string(),
+        "test --link-only cannot be combined with --test-cache"
+    );
 }
 
 #[test]

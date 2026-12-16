@@ -11,6 +11,7 @@ mod build_grant;
 mod cache;
 pub mod candidate;
 mod coverage;
+mod harness;
 mod identity;
 mod launch;
 pub use launch::capture;
@@ -328,24 +329,33 @@ impl ReleaseLaunch {
     fn assemble_with_options(
         self,
     ) -> Result<(hirsel_core_driver::BuildProduct, NativeOptions), NativeStop> {
-        let publication = match self.publication {
-            Published::Ready(publication) => publication,
-            Published::Stored(root, store) => {
-                hirsel_core_driver::native::recipe_build::Publication::open(
-                    self.options.compiler,
-                    &store,
-                    root,
-                    &hirsel_core_driver::code_admission::limits::local_admission_limits(),
-                )
-                .map_err(|error| NativeStop::Link(error.to_string()))?
-            }
-        };
+        let publication = self.publication.open(self.options.compiler)?;
         let built =
             publication.assemble_image(&self.options, self.counters, self.library.as_deref())?;
         for line in self.grant_lines {
             eprintln!("{line}");
         }
         Ok((built, self.options))
+    }
+}
+
+impl Published {
+    fn open(
+        self,
+        compiler: hirsel_core_ids::CompilerIdentity,
+    ) -> Result<hirsel_core_driver::native::recipe_build::Publication, NativeStop> {
+        Ok(match self {
+            Published::Ready(publication) => publication,
+            Published::Stored(root, store) => {
+                hirsel_core_driver::native::recipe_build::Publication::open(
+                    compiler,
+                    &store,
+                    root,
+                    &hirsel_core_driver::code_admission::limits::local_admission_limits(),
+                )
+                .map_err(|error| NativeStop::Link(error.to_string()))?
+            }
+        })
     }
 }
 
@@ -367,7 +377,8 @@ impl StagedBuild {
 
 struct StagedLaunch {
     test: DefPath,
-    build: StagedBuild,
+    build: harness::Build,
+    profile: Option<hirsel_core_ids::ContentHash>,
     slots: InheritedSlots,
     plan: Option<identity::InstancePlan>,
     execution: Option<cache::Execution>,
@@ -385,25 +396,26 @@ struct StagedLaunch {
 impl StagedLaunch {
     fn object_build(&self) -> Option<&hirsel_core_driver::native::StagedObjectBuild> {
         match &self.build {
-            StagedBuild::Objects(objects) => Some(objects),
-            StagedBuild::Release(_) => None,
+            harness::Build::Single(StagedBuild::Objects(objects)) => Some(objects),
+            _ => None,
         }
     }
 
     fn object_build_mut(&mut self) -> Option<&mut hirsel_core_driver::native::StagedObjectBuild> {
         match &mut self.build {
-            StagedBuild::Objects(objects) => Some(objects),
-            StagedBuild::Release(_) => None,
+            harness::Build::Single(StagedBuild::Objects(objects)) => Some(objects),
+            _ => None,
         }
     }
 
     fn assemble(self, runner: &Runner) -> Result<TestLaunch, NativeStop> {
-        let (built, options) = self.build.assemble_with_options()?;
+        let (built, options, selector) = self.build.assemble()?;
         finish_test_launch(
             &self.test,
             &options,
             runner,
-            built,
+            &built,
+            selector,
             self.slots,
             self.plan,
             self.execution,
@@ -431,7 +443,8 @@ fn finish_test_launch(
     test: &DefPath,
     options: &NativeOptions,
     runner: &Runner,
-    built: hirsel_core_driver::BuildProduct,
+    built: &hirsel_core_driver::BuildProduct,
+    selector: Option<String>,
     slots: InheritedSlots,
     plan: Option<identity::InstancePlan>,
     execution: Option<cache::Execution>,
@@ -447,6 +460,7 @@ fn finish_test_launch(
 ) -> Result<TestLaunch, NativeStop> {
     let executable = std::fs::canonicalize(&built.executable)?;
     let mut command = runner.test_command(&executable)?;
+    command.args(selector);
     if options.manifest_test_grants {
         command.env(hirsel_core_ids::launch::TEST_MANIFEST_GRANTS_ENV, "1");
     }
@@ -668,6 +682,11 @@ impl<'product> TestProduct<'product> {
             Some(Err(execution)) => execution,
             None => None,
         };
+        let profile = if batch.is_some() && seed.is_none() && recorded.is_none() {
+            harness::profile(self.0, test, options, &checked)?
+        } else {
+            None
+        };
         let recipe = checked.recipe();
         let CheckedLaunch {
             mut options,
@@ -692,7 +711,8 @@ impl<'product> TestProduct<'product> {
             let build = self.stage_native(test, reached, native, options, recipe, batch)?;
             return Ok(PreparedTestLaunch::Staged(Box::new(StagedLaunch {
                 test: test.clone(),
-                build,
+                build: harness::Build::Single(build),
+                profile,
                 slots,
                 plan,
                 execution,
@@ -721,7 +741,8 @@ impl<'product> TestProduct<'product> {
             test,
             options,
             runner,
-            built,
+            &built,
+            None,
             slots,
             plan,
             execution,

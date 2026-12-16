@@ -190,6 +190,42 @@ tests: Some(Tests(sources: [], root_limit: Some(1048576), grants: [], runs: []))
         assert_eq!(row["source"], expected_source, "{report}");
     }
 
+    let mut shared = make_prepare(
+        check(),
+        llvm_opts.clone(),
+        vec![Engine::Native(Backend::Llvm)],
+        false,
+    );
+    shared.output = Some(Store::cas(&llvm_opts.cas).unwrap().scratch().unwrap());
+    shared
+        .instances
+        .push((DefPath::from_full("app@1/main/other").unwrap(), None));
+    shared.timeout = Some(std::time::Duration::from_secs(3));
+    let session = TestSession::prepare(shared);
+    let units = session.units();
+    let second = units.step(1, None).unwrap();
+    let first = units.step(0, None).unwrap();
+    assert_eq!(first.image, second.image);
+    assert_ne!(first.args, second.args);
+    for args in [
+        vec![],
+        vec!["00000002"],
+        vec!["invalid!"],
+        vec!["00000000", "extra"],
+    ] {
+        let run = std::process::Command::new(first.image.as_ref().unwrap())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(102));
+    }
+    for (index, launch) in [first, second].into_iter().enumerate() {
+        assert_eq!(launch.memory_budget, 1 << 20);
+        assert_eq!(launch.timeout, Some(std::time::Duration::from_secs(3)));
+        assert!(units.step(index, Some(Ok(launch.run().unwrap()))).is_none());
+    }
+    assert_eq!(session.finish().unwrap(), 0);
+
     let product = check();
     let weak = Arc::downgrade(&product);
     let cranelift_session = TestSession::prepare(make_prepare(
@@ -445,4 +481,83 @@ fn t6() -> Result[(), ()] { if id(6u64) + id(6u64) == 12u64 { Ok(()) } else { Er
         rows.iter().all(|row| row["passed"] == true),
         "all -j2 laws must pass without cache-changed failure: {rows:?}"
     );
+}
+
+#[test]
+fn shared_harness_keeps_test_grants_limits_and_verdicts_separate() {
+    let law = PackageLaw::new();
+    let driver = hirsel_native_fixtures::ClosedTestDriver::install(&law);
+    law.manifest(
+        "app",
+        "local/app",
+        "1.0.0",
+        r#"sources: [("main.hirsel", "main")], dependencies: [],
+tests: Some(Tests(sources: [], root_limit: Some(1048576), grants: [], runs: [
+    ("local/app@1/main/tiny", TestRun(root_limit: Some(288))),
+    ("local/app@1/main/writes", TestRun(grant_change: Some(ReplaceAll([Stdout])))),
+])),"#,
+    );
+    law.write(
+        "app/main.hirsel",
+        r#"
+@test
+fn spins() -> Result[(), ()] {
+    let mut n: u64 = 0
+    while n != 1u64 { n = int.wrapping_add(n, 2u64) }
+    Ok(())
+}
+@test
+fn exits() -> Result[(), Exit] { Error(Exit(status: 7)) }
+@test
+fn raises() -> Result[(), ()] { fail("one failure") }
+@test
+fn normal() -> Result[(), ()] { let _: Bytes = list.with_capacity(8u64); Ok(()) }
+@test
+fn tiny() -> Result[(), ()] { let _: Bytes = list.with_capacity(8u64); Ok(()) }
+@test
+fn writes(out: Stdout) -> Result[(), ()] waits {
+    result.unwrap(stdout.write(out, "granted"))
+    Ok(())
+}
+"#,
+    );
+    for mode in [
+        vec!["--backend", "cranelift"],
+        vec!["--backend", "llvm"],
+        vec!["--release"],
+    ] {
+        let mut args = vec!["test", "app", "--test-timeout", "1", "--json", "--rerun"];
+        args.extend(mode);
+        let (status, stdout, stderr) = driver.run(&law, &args);
+        assert_eq!(status, Some(1), "{args:?} {stdout} {stderr}");
+        let report = serde_json::from_str::<serde_json::Value>(&stdout).unwrap()["result"].take();
+        assert_eq!(
+            stderr.matches("shared harness for 4 tests").count(),
+            1,
+            "{stderr} {report}"
+        );
+        let rows = report["tests"].as_array().unwrap();
+        assert_eq!(rows.len(), 6, "{report}");
+        let row = |name: &str| {
+            rows.iter()
+                .find(|row| row["definition"] == format!("local/app@1/main/{name}"))
+                .unwrap()
+        };
+        assert!(
+            rows.iter().all(|row| row["source"] == "executed"),
+            "{report}"
+        );
+        assert_eq!(row("exits")["status"], 7, "{report}");
+        assert_eq!(
+            row("raises")["failure"]["detail"],
+            "one failure",
+            "{report}"
+        );
+        assert_eq!(row("spins")["timed_out"], true, "{report}");
+        assert_eq!(row("normal")["passed"], true, "{report}");
+        assert_eq!(row("tiny")["status"], 101, "{report}");
+        assert_eq!(row("tiny")["failure"]["kind"], "Capacity", "{report}");
+        assert_eq!(row("writes")["stdout"], "granted", "{report}");
+        assert_eq!(row("writes")["passed"], true, "{report}");
+    }
 }
