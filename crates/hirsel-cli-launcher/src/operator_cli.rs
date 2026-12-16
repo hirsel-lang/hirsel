@@ -28,6 +28,7 @@ pub mod operators;
 pub(crate) mod pairing;
 pub mod pitr;
 pub mod pitr_decision;
+pub mod plan_render;
 pub mod receipt;
 pub mod store_custody;
 pub mod store_desk;

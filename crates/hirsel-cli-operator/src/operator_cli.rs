@@ -33,7 +33,9 @@ pub mod observe;
 mod offline;
 pub mod operators;
 pub mod place;
-pub mod preview;
+use hirsel_cli_launcher::operator_cli::plan_render;
+#[cfg(test)]
+mod preview_laws;
 mod pump;
 pub mod quota;
 mod receipt;
@@ -63,7 +65,7 @@ use hirsel_cli_launcher::operator_cli::test_root;
 pub use saved_plan::inspect;
 pub use submit::deploy;
 
-use preview::{decision_json, grants_text, preview_json};
+use plan_render::{decision_json, grants_text, preview_json};
 use pump::Pump;
 use source::{Source, submission};
 

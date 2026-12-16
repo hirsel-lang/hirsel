@@ -27,8 +27,8 @@ fn registration_json(g: &Registration, spread: Option<&[String]>) -> Value {
         })),
         "pitr_days": g.pitr_days,
         "spread": spread,
-        "places": g.classes.iter().map(|class| super::preview::class_json(class, &g.tenant, &g.name, true)).collect::<Vec<_>>(),
-        "fronts": super::preview::fronts_json(&g.fronts),
+        "places": super::plan_render::classes_json(&g.classes, &g.tenant, &g.name, true),
+        "fronts": super::plan_render::fronts_json(&g.fronts),
         "assets": g.assets.as_ref().map(|a| json!({
             "roots": a.roots,
             "files": a.files.len(),

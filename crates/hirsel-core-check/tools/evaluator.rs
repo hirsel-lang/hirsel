@@ -176,6 +176,7 @@ fn main() -> io::Result<()> {
             "std_record_select" => "hirsel.std-record-select.v1",
             "std_side_select" => "hirsel.std-side-select.v1",
             "launch_config" => "hirsel.launch-config.v1",
+            "operator_preview" => "hirsel.operator-preview.v1",
             "tape_report" => "hirsel.tape-report.v1",
             "test_report" => "hirsel.test-report.v1",
             "lean_bindings" => "hirsel.lean-bindings.v1",
@@ -223,6 +224,7 @@ fn main() -> io::Result<()> {
                 | "show_settings"
                 | "mcp_schema"
                 | "suggestions"
+                | "operator_preview"
                 | "tape_report"
                 | "test_report"
                 | "package_report"

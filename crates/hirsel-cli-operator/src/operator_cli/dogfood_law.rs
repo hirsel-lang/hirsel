@@ -759,7 +759,7 @@ mod stack_frame;
 fn pinned_and_published_classes_lower_the_same_valued_ceiling() {
     use crate::operator::Code;
     use crate::operator_cli::app_fixture::{Member, workspace};
-    use crate::operator_cli::{config, preview};
+    use crate::operator_cli::{config, plan_render};
 
     let temp = tempfile::tempdir().unwrap();
     let child = Member {
@@ -804,8 +804,8 @@ fn pinned_and_published_classes_lower_the_same_valued_ceiling() {
             "Dir=extra"
         ]
     );
-    let [pinned, published] =
-        [pinned, published].map(|class| preview::class_json(class, "t", "hub", false));
+    let shown = plan_render::classes_json(&plan.registration.classes, "t", "hub", false);
+    let [published, pinned] = [&shown[0], &shown[1]];
     assert_eq!(pinned["ceiling"], published["ceiling"]);
     let bound = [
         ("hub".to_owned(), recipe.clone()),

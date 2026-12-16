@@ -34,8 +34,8 @@ pub(super) fn plan_json(p: &DeployPlan, hash: &[u8]) -> Value {
         "trusted":g.trusted,"memory_bytes":g.memory.map(|v|v.to_string()),"args":g.args,
         "package_roots":g.packages.iter().map(|v|hex::encode(v)).collect::<Vec<_>>(),
         "recording":g.record.as_ref().map(|r|json!({"retention_seconds":r.retention_s.to_string()})),
-        "places":g.classes.iter().map(|class| super::preview::class_json(class, &g.tenant, &g.name, false)).collect::<Vec<_>>(),
-        "fronts":super::preview::fronts_json(&g.fronts),
+        "places":super::plan_render::classes_json(&g.classes, &g.tenant, &g.name, false),
+        "fronts":super::plan_render::fronts_json(&g.fronts),
         "pitr_days":g.pitr_days,
         "assets": g.assets.as_ref().map(|a| json!({"roots": a.roots, "files": a.files.len()})),
     }));
