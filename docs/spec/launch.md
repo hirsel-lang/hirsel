@@ -1606,6 +1606,9 @@ appears once, and the next edit to a watched input starts the Place once more. B
 attaching ingress, dev and production validate the opening report against the selected
 activation, Store ID, registration binding and allowance. A recovery open with missing
 or conflicting evidence is refused. Successful recovery reports `Restarted`.
+Status and selected-edit wait retain the member’s most recent `last_crash` for the
+session, including the serving generation, exit reason and any Store error from
+the packed child’s bounded stderr tail. Recovery leaves the edit outcome intact.
 JSON snapshots and events name the member in `subject.place`. Each member
 numbers its own edit attempts. The terminal end record covers the session.
 Use a member directory for status, edit receipts and control. Stopping any

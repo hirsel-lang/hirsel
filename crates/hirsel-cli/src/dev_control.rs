@@ -78,6 +78,7 @@ struct Session {
     active: Option<Value>,
     sdk: Value,
     receipts: VecDeque<Receipt>,
+    last_crash: Option<Value>,
     stopping: bool,
 }
 
@@ -187,6 +188,7 @@ impl State {
                 active: None,
                 sdk: Value::Null,
                 receipts: VecDeque::new(),
+                last_crash: None,
                 stopping: false,
             })),
             link,
@@ -319,6 +321,21 @@ impl State {
             receipt.cause = None;
         }
         (receipt.value(), receipt.cause.as_ref().map(Cause::refusal))
+    }
+
+    // Crashes belong to the serving session, independently of edit outcomes.
+    pub(super) fn crashed(
+        &self,
+        generation: u64,
+        reason: String,
+        store_error: Option<String>,
+    ) -> Value {
+        let mut crash = json!({"generation":generation.to_string(), "reason":reason, "log":"hirsel dev stderr"});
+        if let Some(message) = store_error {
+            crash["store_error"] = message.into();
+        }
+        self.session.lock().unwrap().last_crash = Some(crash.clone());
+        crash
     }
 
     pub(super) fn snapshot(&self) -> Value {
@@ -477,6 +494,9 @@ fn serve(mut peer: UnixStream, state: &State) -> io::Result<()> {
         let session = state.session.lock().unwrap();
         reply["stopping"] = json!(session.stopping || stopped());
         reply["session"] = json!(session.id);
+        if let Some(crash) = &session.last_crash {
+            reply["last_crash"] = crash.clone();
+        }
     }
     reply["addresses"] = (*state.addresses).clone();
     serde_json::to_writer(&mut peer, &reply)?;

@@ -2,6 +2,13 @@ use super::*;
 use crate::launcher::supervision::DevDirs;
 use std::collections::BTreeMap;
 
+/// A serving exit and the Store diagnostic captured for this child, if any.
+#[derive(Debug)]
+pub struct ServingExit {
+    pub status: Status,
+    pub store_error: Option<String>,
+}
+
 /// How the Catalog's serving open ended.
 pub enum Packing {
     Ready(PlaceReady),
@@ -40,7 +47,7 @@ pub struct Packed {
     members: BTreeMap<String, Serving>,
     /// Members whose serving child ended while no wait of theirs observed it, with its
     /// status, until [`Packed::reap`] takes it.
-    ended: BTreeMap<String, Status>,
+    ended: BTreeMap<String, ServingExit>,
     /// Class children's starts and ends, until [`Packed::reap`] takes them.
     children: Vec<ClassChild>,
     timing: DevTiming,
@@ -355,7 +362,20 @@ impl Packed {
                         {
                             route.teardown();
                         }
-                        self.ended.insert(member, end.status);
+                        let store_error = self
+                            .launcher
+                            .supervisor
+                            .dev_errors
+                            .remove(&member)
+                            .filter(|(source, _)| source == &child)
+                            .map(|(_, text)| text);
+                        self.ended.insert(
+                            member,
+                            ServingExit {
+                                status: end.status,
+                                store_error,
+                            },
+                        );
                     } else if !self.members.contains_key(&child.group.name) {
                         self.children.push(ClassChild::Ended {
                             child: child.clone(),
@@ -391,7 +411,7 @@ impl Packed {
     /// Turn once, then take the status `member`'s serving child ended with, once no wait of
     /// its own observed that end, and the class children's starts and ends since the last
     /// reap, in order.
-    pub fn reap(&mut self, member: &str) -> io::Result<(Option<Status>, Vec<ClassChild>)> {
+    pub fn reap(&mut self, member: &str) -> io::Result<(Option<ServingExit>, Vec<ClassChild>)> {
         self.turn()?;
         Ok((
             self.ended.remove(member),

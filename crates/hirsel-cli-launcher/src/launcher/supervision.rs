@@ -166,6 +166,9 @@ pub(super) struct ChildSupervisor {
     /// Package dev's members by group name, each with its own working directory and
     /// `<store>/app` directory; `None` outside package dev.
     pub(super) dev_members: Option<std::collections::BTreeMap<String, DevDirs>>,
+    // One bounded terminal diagnostic per registered dev member. Never
+    // attribute a preceding serving child's failure to its replacement.
+    pub(super) dev_errors: FxHashMap<String, (Child, String)>,
     pub(super) dev_trace: Option<crate::dev_telemetry::Session>,
     pub(super) bucket: Option<super::seat::Credentials>,
     pub(super) flight: Option<super::flight::Recorder>,
@@ -241,6 +244,7 @@ impl ChildSupervisor {
             named_packs: Default::default(),
             pack_slots: PackSlots::new(hirsel_config_schema::host_v1::DEFAULT_PLACE_PACK_PROCESSES),
             dev_members: None,
+            dev_errors: FxHashMap::default(),
             dev_trace: None,
             bucket: None,
             flight: None,

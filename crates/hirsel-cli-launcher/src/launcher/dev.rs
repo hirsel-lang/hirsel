@@ -568,4 +568,4 @@ impl Image {
 
 #[path = "dev_packed.rs"]
 mod packed;
-pub use packed::{ClassChild, Packed, PackedStage, Packing};
+pub use packed::{ClassChild, Packed, PackedStage, Packing, ServingExit};

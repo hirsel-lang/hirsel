@@ -7,6 +7,39 @@ use crate::launcher::{
 };
 
 #[test]
+fn serving_crash_survives_reopen_in_status_and_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = State::new(None, json!({}));
+    let _server = Server::start(dir.path(), state.clone()).unwrap();
+    let path = socket_path(dir.path()).unwrap();
+    let edit = "a".repeat(64);
+    let active = json!({"generation":"1"});
+    state.begin(edit.clone()).unwrap();
+    state.active(Some(active.clone()));
+    state.finish(Outcome::Activated, None);
+    assert!(
+        query(&path, b"status")
+            .unwrap()
+            .unwrap()
+            .get("last_crash")
+            .is_none()
+    );
+    state.active(None);
+    let message = "place: store: JournalStopped(RelayClosed)";
+    state.crashed(1, "Code(1)".to_owned(), Some(message.to_owned()));
+    state.active(Some(active.clone()));
+    for request in [b"status".as_slice(), edit.as_bytes()] {
+        let reply = query(&path, request).unwrap().unwrap();
+        assert_eq!(reply["active"], active);
+        assert_eq!(reply["state"], "Activated");
+        assert!(reply["cause"].is_null());
+        assert_eq!(reply["last_crash"]["generation"], "1");
+        assert_eq!(reply["last_crash"]["reason"], "Code(1)");
+        assert_eq!(reply["last_crash"]["store_error"], message);
+    }
+}
+
+#[test]
 fn selected_receipt_retains_first_cause_across_newer_saves() {
     let dir = tempfile::tempdir().unwrap();
     let state = State::new(None, json!({}));

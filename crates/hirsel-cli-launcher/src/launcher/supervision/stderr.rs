@@ -33,6 +33,13 @@ impl ChildSupervisor {
                 child.group.name, child.role
             );
             eprintln!("{line}");
+            if matches!(child.role, super::Role::Serving(_))
+                && self.dev_dirs(&child.group.name).is_some()
+                && let Some(reason) = tail.store_error()
+            {
+                self.dev_errors
+                    .insert(child.group.name.clone(), (child.clone(), reason));
+            }
             #[cfg(test)]
             self.logged_stderr.push(line);
         }

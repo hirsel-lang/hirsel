@@ -235,12 +235,9 @@ fn object_journal_advance(
     }
 }
 
-fn swap_entry_room(mut lane: ObjectJournalSession, take entry: EntryRoom) -> EntryRoom {
-    let EntryRoom(packet: take packet, compare: take compare) = take entry
-    EntryRoom(
-        packet: replace(mut lane.buffers.packet, take packet),
-        compare: replace(mut lane.buffers.compare, take compare),
-    )
+fn swap_entry_room(mut lane: ObjectJournalSession, take entry: (Bytes, Bytes)) -> (Bytes, Bytes) {
+    let (take packet, take compare) = take entry
+    (replace(mut lane.buffers.packet, take packet), replace(mut lane.buffers.compare, take compare))
 }
 
 fn object_journal_add(
@@ -253,55 +250,62 @@ fn object_journal_add(
     host_stream.history_group_append(mut lane.buffers.packet, ctx, frame)
 }
 
-// Hands one streamed group to the slot pump without waiting on the slot or
-// the reply connection; the relay task delivers `SlotAck` back into
-// `object_journal_loop`.
+type StreamQueue {
+    front: host_stream.SlotGroup,
+    back: host_stream.SlotGroup
+}
+
+fn stream_enqueue(
+    mut queued: StreamQueue,
+    take frame: Box[host_stream.SlotFrameNode],
+    take raw: Bytes,
+    sequence: u64,
+) {
+    let mut node = take frame
+    node.raw = take raw
+    node.sequence = sequence
+    node.next = replace(mut queued.back, None)
+    queued.back = Some(take node)
+}
+
 fn object_journal_stream_send(
     link: host_stream.SlotLink,
     input: ObjectJournalTask,
-    take raw: Bytes,
-    sequence: u64,
-    mut queued: List[(Bytes, u64)],
+    mut queued: StreamQueue,
     mut deferred: Option[JournalMsg],
 ) -> Result[(u64, u64), types.Failure] {
-    let mut group: List[(Bytes, u64)] = list.new()
-    let mut group_size = list.len(raw)
-    let mut last_sequence = sequence
-    types.capacity(list.try_reserve(mut group, 1))?
-    list.push(mut group, (take raw, sequence))
-    let mut taken = 1u64
-    while taken < input.group_commits && list.len(queued) != 0 limit input.group_commits {
-        let width = list.len(queued[0u64].0)
-        if group_size + width > input.group_bytes {
+    let mut group: host_stream.SlotGroup = None
+    let mut group_size = 0u64
+    let mut last_sequence = 0u64
+    for at in 0u64 .. input.group_commits {
+        if let None = queued.front {
+            if let None = queued.back {
+                match channel.try_receive(input.receive) {
+                    Ok(Frame(take raw, sequence, Some(StreamNode(take node)))) => {
+                        stream_enqueue(mut queued, take node, take raw, sequence)
+                    },
+                    Ok(take control) => {
+                        deferred = Some(take control)
+                        break
+                    },
+                    Error(_) => break,
+                }
+            }
+            queued.front = host_stream.reverse_frames(replace(mut queued.back, None))
+        }
+        let Some(take frame) = replace(mut queued.front, None) else {
             break
         }
-        types.capacity(list.try_reserve(mut group, 1))?
-        let (take next_raw, next_seq) = list.remove(mut queued, 0u64)
-        list.push(mut group, (take next_raw, next_seq))
-        group_size += width
-        last_sequence = next_seq
-        taken += 1
-    }
-    while taken < input.group_commits limit input.group_commits {
-        match channel.try_receive(input.receive) {
-            Ok(Frame(take follower_frame, following, None)) => {
-                let width = list.len(follower_frame)
-                if group_size + width > input.group_bytes {
-                    deferred = Some(Frame(take follower_frame, following, None))
-                    break
-                }
-                types.capacity(list.try_reserve(mut group, 1))?
-                list.push(mut group, (take follower_frame, following))
-                group_size += width
-                last_sequence = following
-                taken += 1
-            },
-            Ok(take control) => {
-                deferred = Some(take control)
-                break
-            },
-            Error(_) => break,
+        let mut node = take frame
+        let width = list.len(node.raw)
+        if at != 0 && group_size + width > input.group_bytes {
+            queued.front = Some(take node)
+            break
         }
+        group_size += width
+        last_sequence = node.sequence
+        queued.front = replace(mut node.next, take group)
+        group = Some(take node)
     }
     host_stream.slot_send(link, take group)?
     Ok((last_sequence, group_size))
@@ -335,7 +339,7 @@ fn give_back_page(page: Option[(u64, Latest[u64])]) {
 }
 
 fn object_journal_loop(
-    take input: ObjectJournalTask,
+    input: ObjectJournalTask,
     take initial: ObjectJournalStart,
 ) -> Result[(), types.Failure] waits {
     let mut lane = object_journal_begin(take initial)
@@ -350,7 +354,7 @@ fn object_journal_loop(
     let mut stream_in_flight: Option[(u64, u64)] = None
     let mut is_stalled = false
     let mut stream_awaiting_fence = false
-    let mut stream_queued: List[(Bytes, u64)] = list.new()
+    let mut stream_queued = StreamQueue(front: None, back: None)
     // The pager's answer to the last cut's request for the warm hint (§13.2).
     let mut warm_hint: Option[Receiver[Option[Bytes]]] = None
     // The checksum of the last hint this worker stored, 0 before the first.
@@ -421,9 +425,11 @@ fn object_journal_loop(
                 }
                 if use_stream {
                     if let Some(link) = lane.stream {
+                        let Some(StreamNode(take node)) = take room else {
+                            fail("stream frame without reserved link")
+                        }
+                        stream_enqueue(mut stream_queued, take node, take raw, sequence)
                         if stream_in_flight != None || is_stalled || stream_awaiting_fence {
-                            types.capacity(list.try_reserve(mut stream_queued, 1))?
-                            list.push(mut stream_queued, (take raw, sequence))
                             continue
                         }
                         let (
@@ -432,8 +438,6 @@ fn object_journal_loop(
                         ) = object_journal_stream_send(
                             link,
                             input,
-                            take raw,
-                            sequence,
                             mut stream_queued,
                             mut deferred,
                         )?
@@ -443,8 +447,10 @@ fn object_journal_loop(
                 }
                 let ctx = host_stream.history_group_context(history.register_head(lane.register))?
                 let standing = match take room {
-                    Some(take entry) => Some(swap_entry_room(mut lane, take entry)),
-                    None => None,
+                    Some(
+                        Buffers(take packet, take compare),
+                    ) => Some(swap_entry_room(mut lane, (take packet, take compare))),
+                    _ => None,
                 }
                 history.history_packet_header(
                     mut lane.buffers.packet,
@@ -510,17 +516,22 @@ fn object_journal_loop(
                 owe_head_poll(input.owed, None)
             },
             // The worker's failure is the pump's: object_journal_worker takes it at the join.
-            StreamPumpFailed => return Error(Io(Closed)),
+            StreamPumpFailed => return Error(JournalStopped(PumpFailed)),
             // The backing stream service closed this Place's answer connection.
             // Ignore once detached (e.g. object_cut_close); otherwise fail closed
             // promptly so in-flight and future frames cannot stall.
-            StreamRelayClosed => {
+            StreamRelayClosed(reason) => {
                 let attached_live = match history.register_attach(lane.register) {
                     Some(a) => option.is_some(a.live),
                     None => false,
                 }
                 if attached_live {
-                    return Error(Io(Closed))
+                    return Error(JournalStopped(
+                        match reason {
+                            Closed => RelayClosed,
+                            Capacity(cap) => RelayCapacity(cap),
+                        },
+                    ))
                 }
             },
             StreamAnswer(take ack) => {
@@ -551,17 +562,17 @@ fn object_journal_loop(
                         }
                         if !stream_awaiting_fence
                             && stream_in_flight == None
-                            && list.len(stream_queued) != 0 {
+                            && (
+                                option.is_some(stream_queued.front)
+                                    || option.is_some(stream_queued.back)
+                            ) {
                             if let Some(link) = lane.stream {
-                                let (take next_raw, next_seq) = list.remove(mut stream_queued, 0u64)
                                 let (
                                     last_sequence,
                                     group_size,
                                 ) = object_journal_stream_send(
                                     link,
                                     input,
-                                    take next_raw,
-                                    next_seq,
                                     mut stream_queued,
                                     mut deferred,
                                 )?
@@ -885,44 +896,38 @@ fn object_journal_worker(take task_input: ObjectJournalTask) -> Result[(), types
         Ok(take ready) => take ready,
         Error(_) => return Ok(()),
     }
-    let signals = match input.health_signal {
-        Some(
-            signal,
-        ) => Some(ObjectHealthSignal(
-            value: latest.handle(signal.value),
-            terminal: channel.sender(signal.terminal),
-        )),
-        None => None,
-    }
-    let acks = channel.sender(input.acks)
-    let synced = channel.sender(input.synced)
+    // Keep the receiver live through publication. A racing handoff must
+    // see this failure before it can observe a disconnected request queue.
     let weak_wakes = weak_notice_senders(initial.weak)
     let mut pump: Option[Task[Result[(), types.Failure]]] = None
     let mut failure = match object_journal_pump(mut input, mut initial) {
         Ok(take started) => {
             pump = take started
-            object_journal_loop(take input, take initial)
+            object_journal_loop(input, take initial)
         },
         Error(take problem) => Error(take problem),
     }
     // A pump blocked on a stuck service observes the cancel at its wait.
     if let Some(take running) = replace(mut pump, None) {
         let mut stopping = take running
-        task.cancel(mut stopping)
-        if let Ok(Error(take problem)) = task.join(take stopping) {
-            if let Error(Io(Closed)) = failure {
+        if let Error(JournalStopped(PumpFailed)) = failure {
+            // The pump already sent its terminal notice. Do not cancel away its result.
+            if let Ok(Error(take problem)) = task.join(take stopping) {
                 failure = Error(take problem)
             }
+        } else {
+            task.cancel(mut stopping)
+            let _ = task.join(take stopping)
         }
     }
     if let Error(problem) = failure {
-        if let Some(signal) = signals {
+        if let Some(signal) = input.health_signal {
             emit_health(signal, health_failure(problem))
         }
-        let _ = channel.send(acks, ObjectBroken(clone(problem)))
+        let _ = channel.send(input.acks, ObjectBroken(clone(problem)))
         weak_notify_strong(weak_wakes)
         // wake-only: a pending wake already wakes the receiver
-        let _ = channel.try_send(synced, ())
+        let _ = channel.try_send(input.synced, ())
     }
     take failure
 }
@@ -943,8 +948,8 @@ fn slot_relay(take input: SlotRelayInput) waits {
                     return
                 }
             },
-            Error(_) => {
-                let _ = channel.send(journal, StreamRelayClosed)
+            Error(reason) => {
+                let _ = channel.send(journal, StreamRelayClosed(reason))
                 return
             },
         }

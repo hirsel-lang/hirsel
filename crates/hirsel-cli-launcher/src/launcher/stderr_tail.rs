@@ -57,6 +57,14 @@ impl StderrTail {
         self.watch.as_ref().map(Watch::token)
     }
 
+    pub(super) fn store_error(&self) -> Option<String> {
+        let text = String::from_utf8_lossy(&self.kept);
+        text.lines()
+            .map(str::trim)
+            .rfind(|line| line.starts_with("place: store: "))
+            .map(str::to_owned)
+    }
+
     pub(super) fn text(&self) -> Option<String> {
         let text = String::from_utf8_lossy(&self.kept);
         let lines: Vec<&str> = text
@@ -66,4 +74,23 @@ impl StderrTail {
             .collect();
         (!lines.is_empty()).then(|| lines.join(" | "))
     }
+}
+
+#[test]
+fn dev_retains_only_the_terminal_store_line() {
+    use std::io::Write;
+    let poll = Readiness::new().unwrap();
+    let (mut tail, fd) = StderrTail::pipe(&poll).unwrap();
+    let mut pipe = File::from(fd);
+    writeln!(pipe, "other output | place: store: unrelated").unwrap();
+    tail.drain();
+    assert_eq!(tail.store_error(), None);
+    writeln!(pipe, "place: store: JournalStopped(RelayClosed)").unwrap();
+    writeln!(pipe, "cleanup").unwrap();
+    drop(pipe);
+    tail.drain();
+    assert_eq!(
+        tail.store_error().as_deref(),
+        Some("place: store: JournalStopped(RelayClosed)")
+    );
 }

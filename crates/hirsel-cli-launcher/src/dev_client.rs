@@ -119,6 +119,16 @@ pub fn project(directory: Option<&str>, env: &mut Envelope) -> Result<PathBuf, F
 }
 
 pub fn present_edit_diagnostic(env: &mut Envelope) {
+    if let Some(crash) = env.result_ref().get("last_crash") {
+        let generation = crash["generation"].as_str().unwrap_or("?");
+        let reason = crash["reason"].as_str().unwrap_or("unknown");
+        let detail = crash["store_error"]
+            .as_str()
+            .unwrap_or("see hirsel dev stderr");
+        env.text.push(format!(
+            "last crash in generation {generation} ({reason}) {detail:?}"
+        ));
+    }
     if let Some(message) = env.result_ref()["cause"]["diagnostic"]["message"].as_str() {
         let line = format!("cause message {message:?}");
         env.text.push(line);

@@ -431,19 +431,23 @@ impl<'a> Supervisor<'a> {
             .transpose()?
             .unwrap_or_default();
         control::announce_children(self.options.json, &children)?;
+        use crate::launcher::dev::ServingExit;
         let ended = match self.active.as_mut() {
             Some(super::Serving {
                 child: Some(child), ..
-            }) => child.exited()?,
+            }) => child.exited()?.map(|status| ServingExit {
+                status,
+                store_error: None,
+            }),
             Some(super::Serving { child: None, .. }) => packed_end,
             None => None,
         };
-        if let Some(status) = ended {
+        if let Some(exit) = ended {
             let active = self.active.take().expect("exited Place");
             let (store, version) = active.store();
             drop(active.child);
             self.stop_place()?;
-            if self.ended(status)? && !stopped() {
+            if self.ended(exit, active.image.reference.number)? && !stopped() {
                 match self.try_reopen(active.image, store, version)? {
                     Ok(()) => {
                         let pid = self.serving_pid();
@@ -462,13 +466,21 @@ impl<'a> Supervisor<'a> {
     /// refusal (`NOT_STARTED`) answers the session's inputs, so the same image
     /// would be refused again: dev waits for an input edit, whose cycle starts
     /// the Place once more. Any other exit is a crash.
-    fn ended(&self, status: Status) -> Result<bool, Error> {
+    fn ended(
+        &self,
+        exit: crate::launcher::dev::ServingExit,
+        generation: u64,
+    ) -> Result<bool, Error> {
+        let status = exit.status;
         let reason = serde_json::json!({"reason": format!("{status:?}")});
         if status == Status::Code(hirsel_rt_kernel::process::NOT_STARTED.into()) {
             self.lifecycle("NotStarted", reason)?;
             return Ok(false);
         }
-        self.lifecycle("PlaceCrashed", reason)?;
+        let crash = self
+            .control
+            .crashed(generation, format!("{status:?}"), exit.store_error);
+        self.lifecycle("PlaceCrashed", crash)?;
         Ok(true)
     }
 
