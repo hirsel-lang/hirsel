@@ -645,6 +645,9 @@ fn front_writer_step_put(
     mut act: Box[FrontWriteActive],
     out: Option[Sender[FrontIn]],
 ) -> (bool, bool, bool) {
+    if prof.enabled() {
+        front_reply_attempt(mut group, act.current, prof.EDGE_BEGIN, Ok(None))
+    }
     let put = match view act.current {
         Some(
             TaskRaw(data, at, ..),
@@ -662,6 +665,9 @@ fn front_writer_step_put(
             TaskClose(data, at, ..),
         ) => front_writer_try_put(mut group, id, mut w, list.slice(data, at, list.len(data))),
         None => return (true, true, false),
+    }
+    if prof.enabled() {
+        front_reply_attempt(mut group, act.current, prof.EDGE_END, put)
     }
     match put {
         Ok(Some(n)) => match front_writer_advance(mut group, mut w, mut act, n, out) {
@@ -718,7 +724,14 @@ fn front_writer_fast_turn(
                 FRONT_JOIN_MAX_BYTES - len0,
             ))
         if !join1 {
-            match front_writer_try_put_pair(mut group, id, mut w, data0, b"") {
+            if prof.enabled() {
+                front_reply_socket(mut group, s0, prof.EDGE_BEGIN, Ok(None), 0u64)
+            }
+            let put = front_writer_try_put_pair(mut group, id, mut w, data0, b"")
+            if prof.enabled() {
+                front_reply_socket(mut group, s0, prof.EDGE_END, put, 0u64)
+            }
+            match put {
                 Ok(Some(n)) if n == len0 => {
                     track_front_frames(mut w.seen, data0, n)
                     let ok_link = front_writer_report_in(mut group, None, Sent(s0), out)
@@ -777,7 +790,16 @@ fn front_writer_fast_turn(
                 FRONT_JOIN_MAX_BYTES - total2,
             ))
         if !join3 && front_writer_is_stream(w.sink) {
-            match front_writer_try_put_pair(mut group, id, mut w, data0, data1) {
+            if prof.enabled() {
+                front_reply_socket(mut group, s0, prof.EDGE_BEGIN, Ok(None), 0u64)
+                front_reply_socket(mut group, s1, prof.EDGE_BEGIN, Ok(None), len0)
+            }
+            let put = front_writer_try_put_pair(mut group, id, mut w, data0, data1)
+            if prof.enabled() {
+                front_reply_socket(mut group, s0, prof.EDGE_END, put, 0u64)
+                front_reply_socket(mut group, s1, prof.EDGE_END, put, len0)
+            }
+            match put {
                 Ok(Some(n)) if n == total2 => {
                     track_front_frames(mut w.seen, data0, len0)
                     track_front_frames(mut w.seen, data1, len1)
@@ -882,7 +904,14 @@ fn front_writer_fast_turn(
             }
         }
         let total = list.len(buf)
-        match front_writer_try_put_pair(mut group, id, mut w, buf, b"") {
+        if prof.enabled() {
+            front_reply_batch(mut group, ends, 0u64, 0u64, prof.EDGE_BEGIN, Ok(None))
+        }
+        let put = front_writer_try_put_pair(mut group, id, mut w, buf, b"")
+        if prof.enabled() {
+            front_reply_batch(mut group, ends, 0u64, 0u64, prof.EDGE_END, put)
+        }
+        match put {
             Ok(Some(n)) if n == total => {
                 track_front_frames(mut w.seen, buf, n)
                 let mut ok_link = true
@@ -1202,5 +1231,135 @@ fn front_purge_session(mut group: FrontGroup, session: u64) {
         } else {
             deque.push_back(mut group.staged, take staged)
         }
+    }
+}
+
+// FrontOut carries no profiling data. Front and Serve number every Unit,
+// including control units, in the session's single outstanding write slot.
+fn front_reply_width(data: Bytes, maximum: u64) -> u64 {
+    let mut decoder = std.websocket.decoder(Client, maximum)
+    let mut cursor = 0u64
+    let mut width = 0u64
+    let codec: std.codec.Codec[Frame] = std.codec.of()
+    while cursor < list.len(data) {
+        let Message(body) = std.websocket.next(mut decoder, data, mut cursor) else {
+            break
+        }
+        match std.codec.decode(codec, body) {
+            Ok(Batch(_, _, _, _, done, local, queued, _, _))
+                | Ok(Reset(_, _, _, done, local, queued)) => {
+                width += list.len(done) + list.len(local) + list.len(queued)
+            },
+            _ => {},
+        }
+    }
+    width
+}
+
+fn front_reply_receive(mut group: FrontGroup, msg: FrontOut) {
+    match msg {
+        GatedUnit(generation, ..) if generation != group.limits.generation => {},
+        Unit(session, _, data) | GatedUnit(_, session, _, _, data) => {
+            let _ = map.update(
+                mut group.rows,
+                session,
+                scoped fn(mut row: Box[FrontRow]) {
+                    row.output_seq = prof.word(prof.value(row.output_seq) + 1u64)
+                    row.output_width = prof.word(front_reply_width(data, row.maximum))
+                    row.output_size = prof.word(list.len(data))
+                    row.output_written = prof.word(0u64)
+                    if row.state == Dismissed {
+                        front_reply_finish(mut row, session, prof.REASON_ABANDONED)
+                    }
+                },
+            )
+        },
+        _ => {},
+    }
+}
+
+fn front_reply_finish(mut row: Box[FrontRow], session: u64, reason: u64) noalloc {
+    let width = prof.value(row.output_width)
+    if width != 0u64 {
+        let count = if reason == prof.REASON_COMMIT {
+            prof.value(row.output_size)
+        } else {
+            prof.value(row.output_written)
+        }
+        reply_end(reply_id(session, prof.value(row.output_seq)), width, count, reason)
+        row.output_width = prof.word(0u64)
+    }
+}
+
+fn front_reply_socket(
+    mut group: FrontGroup,
+    session: u64,
+    edge: u64,
+    put: Result[Option[u64], ()],
+    skip: u64,
+) {
+    let _ = map.update(
+        mut group.rows,
+        session,
+        scoped fn(mut row: Box[FrontRow]) {
+            let width = prof.value(row.output_width)
+            if width == 0u64 {
+                return
+            }
+            let left = prof.value(row.output_size) - prof.value(row.output_written)
+            let count = match put {
+                Ok(Some(n)) => order.min(left, int.saturating_sub(n, skip)),
+                _ => 0u64,
+            }
+            let reason = match put {
+                Error(()) => prof.REASON_ABANDONED,
+                _ if count == left => prof.REASON_COMMIT,
+                _ => prof.REASON_NONE,
+            }
+            prof.mark(
+                prof.STAGE_SOCKET_WRITE,
+                edge,
+                prof.ENTITY_REPLY,
+                reply_id(session, prof.value(row.output_seq)),
+                width,
+                count,
+                reason,
+            )
+            row.output_written = prof.word(prof.value(row.output_written) + count)
+            if reason == prof.REASON_ABANDONED {
+                front_reply_finish(mut row, session, reason)
+            }
+        },
+    )
+}
+
+fn front_reply_batch(
+    mut group: FrontGroup,
+    ends: List[(u64, u64)],
+    sent: u64,
+    at: u64,
+    edge: u64,
+    put: Result[Option[u64], ()],
+) {
+    let mut skip = 0u64
+    for i in sent .. list.len(ends) {
+        let (end, session) = ends[i]
+        front_reply_socket(mut group, session, edge, put, skip)
+        skip = end - at
+    }
+}
+
+fn front_reply_attempt(
+    mut group: FrontGroup,
+    current: Option[FrontWriteTask],
+    edge: u64,
+    put: Result[Option[u64], ()],
+) {
+    match view current {
+        Some(TaskUnit(session, ..)) => front_reply_socket(mut group, session, edge, put, 0u64),
+        Some(
+            TaskUnitBatch(ends, _, at, sent, _),
+        ) => front_reply_batch(mut group, ends, sent, at, edge, put),
+        _ => {},
     }
 }
