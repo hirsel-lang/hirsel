@@ -61,7 +61,7 @@ pub fn class_grants(grants: &[Grant]) -> impl Iterator<Item = &Grant> {
 
 #[derive(serde::Serialize)]
 pub(super) struct CapturedFile {
-    digest: String,
+    pub(super) digest: String,
     len: u64,
 }
 
@@ -269,6 +269,28 @@ impl Capture {
         Ok(packages)
     }
 
+    /// Manifest-only templates live outside the workspace snapshot. Bind each read
+    /// for lowering to the exact bytes that passed revalidation, without keeping a
+    /// second copy of every template manifest resident.
+    pub fn ceiling_manifest(&self, selector: &str) -> Result<std::sync::Arc<[u8]>, String> {
+        let expected = self
+            .ceilings
+            .get(selector)
+            .ok_or("missing captured class ceiling")?;
+        let bytes = self.read_ceiling(&Path::new(selector).join("hirsel.hcfg"))?;
+        if digest(&bytes) != *expected {
+            return Err(format!("APP-STALE: class ceiling changed for {selector}"));
+        }
+        Ok(bytes)
+    }
+
+    fn read_ceiling(&self, path: &Path) -> Result<std::sync::Arc<[u8]>, String> {
+        Ok(walk(&self.resolution.workspace.root, path)
+            .and_then(|f| f.read(4 << 20))
+            .map_err(|e| e.explain("workspace", "a template manifest"))?
+            .bytes)
+    }
+
     /// A source-free class ceiling never enters the executable package reader.
     pub(super) fn ceiling(
         &self,
@@ -277,10 +299,7 @@ impl Capture {
     ) -> Result<Package, String> {
         path_rule(selector, "")?;
         let path = Path::new(selector).join("hirsel.hcfg");
-        let bytes = walk(&self.resolution.workspace.root, &path)
-            .and_then(|f| f.read(4 << 20))
-            .map_err(|e| e.explain("workspace", "a template manifest"))?
-            .bytes;
+        let bytes = self.read_ceiling(&path)?;
         let manifest = cfg::Package::read(&bytes, Limits::default())
             .map_err(|e| e.render(Some(&path), &bytes))?;
         if !manifest.sources.is_empty() || manifest.foreign.is_some() {

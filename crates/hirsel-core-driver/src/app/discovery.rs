@@ -21,6 +21,7 @@ pub struct Capture {
     pub(super) explicit: bool,
     pub(super) path: PathBuf,
     pub(super) bytes: Vec<u8>,
+    pub(super) ceilings: std::collections::BTreeMap<String, String>,
 }
 
 impl Capture {
@@ -174,6 +175,7 @@ fn discover_in(
         .map_err(invalid)?;
     }
     Ok(Discovery::Composition(Box::new(Capture {
+        ceilings: Default::default(),
         source,
         resolution,
         path,

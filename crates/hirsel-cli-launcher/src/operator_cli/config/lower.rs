@@ -240,14 +240,17 @@ fn captured_manifest(capture: &Capture, selector: &str) -> Result<(h::Package, [
         (if d.is_empty() { "." } else { d.as_ref() }) == selector
     });
     let path = capture.root().join(selector).join("hirsel.hcfg");
+    let external;
     let bytes = match member {
         Some(m) => workspace
             .member_manifest(m)
-            .ok_or("missing captured manifest")?
-            .to_vec(),
-        None => hirsel_config_schema::read_bounded(std::fs::File::open(&path)?)?,
+            .ok_or("missing captured manifest")?,
+        None => {
+            external = capture.ceiling_manifest(selector)?;
+            &external
+        }
     };
-    Ok((package(&bytes, &path)?, sha256(&bytes)))
+    Ok((package(bytes, &path)?, sha256(bytes)))
 }
 
 fn class(fact: &Fact, package: h::Package) -> Result<Class, Error> {

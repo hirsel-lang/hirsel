@@ -68,7 +68,7 @@ impl Evaluator {
                 .parent()
                 .ok_or_else(|| stale("invalid source".into()))?
         };
-        let super::Discovery::Composition(capture) =
+        let super::Discovery::Composition(mut capture) =
             super::discover_with_sources(&plan.workspace, selected, plan.sources.0.clone())
                 .map_err(|e| stale(e.to_string()))?
         else {
@@ -78,12 +78,18 @@ impl Evaluator {
         let mut assets = BTreeMap::new();
         for (r, _) in &plan.provenance {
             if r.kind == Kind::Class && !packages.contains_key(&r.selector) {
-                packages.insert(
-                    r.selector.clone(),
-                    capture
-                        .ceiling(&r.selector, &mut Vec::new())
-                        .map_err(stale)?,
-                );
+                let package = capture
+                    .ceiling(&r.selector, &mut Vec::new())
+                    .map_err(stale)?;
+                let manifest = package
+                    .files
+                    .values()
+                    .next()
+                    .ok_or_else(|| stale("missing ceiling manifest".into()))?;
+                capture
+                    .ceilings
+                    .insert(r.selector.clone(), manifest.digest.clone());
+                packages.insert(r.selector.clone(), package);
             }
             if matches!(r.kind, Kind::Assets | Kind::PlaceAssets) && !assets.contains_key(&r.value)
             {

@@ -107,6 +107,49 @@ fn settings_name_declared_places_and_the_host_target() {
     }
 }
 
+#[test]
+fn manifest_only_ceiling_uses_the_revalidated_bytes() {
+    let dir = classes_project(false);
+    let root = dir.path();
+    write(
+        root,
+        "hirsel.hcfg",
+        r#"pkg_v1.Workspace(members: ["hub", "room"])"#,
+    );
+    let path = root.join("site/hirsel.hcfg");
+    let reviewed = fs::read_to_string(&path)
+        .unwrap()
+        .replace(r#"[("main.hirsel", "main")]"#, "[]");
+    fs::write(&path, &reviewed).unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let (evaluator, mut plan) =
+        open_release(hirsel_compiler_id::IDENTITY, store.path(), root, true, None)
+            .unwrap()
+            .unwrap();
+    settle(&mut plan).unwrap();
+    let capture = evaluator.revalidate(&plan).unwrap();
+    let group = Declaration::from_plan(&plan, &capture, &[])
+        .unwrap()
+        .group("hub")
+        .unwrap();
+    let sites = group
+        .registration
+        .classes
+        .iter()
+        .find(|line| line.param == "sites")
+        .unwrap();
+    assert_eq!(sites.ceiling.lines().collect::<Vec<_>>(), ["Clock"]);
+    fs::write(&path, reviewed.replace("[Clock]", "[Clock, Random]")).unwrap();
+    let error = Declaration::from_plan(&plan, &capture, &[]).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "APP-STALE: class ceiling changed for site"
+    );
+    fs::write(&path, reviewed).unwrap();
+    let restored = evaluator.revalidate(&plan).unwrap();
+    Declaration::from_plan(&plan, &restored, &[]).unwrap();
+}
+
 /// A Hub with two Published classes, each its own template and ceiling, and optionally a Pinned
 /// one.
 fn classes_project(pinned: bool) -> tempfile::TempDir {
