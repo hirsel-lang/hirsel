@@ -83,6 +83,9 @@ fn scoped_record(
 // A scoped result borrows a place even when its declaration hides all
 // views. Its result still needs an explicit anchor.
 pub fn scoped_result(m: source.syntax.Module, unit: u32, t: source.syntax.TypeId) -> bool {
+    if region_name(m, unit, t) {
+        return true
+    }
     let children = match source.syntax.type_expr_of(m, t) {
         Named(name: name, args: args) => {
             if scoped_record(m, unit, t) != None {
@@ -106,21 +109,6 @@ pub fn scoped_result(m: source.syntax.Module, unit: u32, t: source.syntax.TypeId
         }
     }
     false
-}
-
-fn view_payload(m: source.syntax.Module, t: source.syntax.TypeId) -> bool {
-    match source.syntax.type_expr_of(m, t) {
-        Named(name: n, args: args) => args.len == 1 && spelled(m, n, "View"),
-        TupleType(items: r, ..) => {
-            for i in low(r) .. high(r) {
-                if !view_payload(m, m.type_args[i]) {
-                    return false
-                }
-            }
-            r.len > 0
-        }
-        _ => false,
-    }
 }
 
 fn any_view(m: source.syntax.Module, r: source.syntax.Range) -> bool {
@@ -619,6 +607,17 @@ fn moving_call(
         }
         if kind == VARIANT && is_view_option(c, c.types[at]) {
             let payload = c.types[int.widen(a.value.index)]
+            // A view of one tuple and a tuple of separate views have the
+            // same erased payload but different borrowing requirements.
+            if let types.OptionViewOf(tuple_views: split, ..) = c.tys[int.widen(c.types[at])] {
+                let tuple = match source.syntax.expr(m, a.value) {
+                    Tuple(..) => true,
+                    _ => false,
+                }
+                if split != tuple || split && a.mode != source.syntax.PLAIN {
+                    return Error(refuse(m, token_of(m, a.value), "expected the declared view shape"))
+                }
+            }
             if is_view_option(c, payload) {
                 if a.mode == source.syntax.VIEW {
                     return Error(refuse(m, token_of(m, a.value), "expected an option of views"))
@@ -1052,7 +1051,8 @@ fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -
                 if k == RECORD && !borrowed_field(m, c, c.types[at], i - low(r)) {
                     continue
                 }
-                if (k == RECORD || is_view_option(c, c.types[at]) || owning_type(m, c, t) || scoped_reader(m, c, t)
+                if (k == RECORD || is_view_option(c, c.types[at]) || is_view_option(c, t)
+                    || owning_type(m, c, t) || scoped_reader(m, c, t) || view_value(m, c, w, x)
                     || types.callable_parts(c.tys, t) != None) && !anchored(m, c, w, x) {
                     return false
                 }
@@ -1068,6 +1068,7 @@ fn scoped_reader(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
         return false
     }
     match c.tys[int.widen(t)] {
+        types.RegionParam => true,
         types.RecordOf(i) => m.records[int.widen(i)].is_scoped,
         types.OptionOf(x) => types.scoped_callable(c.tys, x) || scoped_reader(m, c, x),
         _ => false,
@@ -1113,7 +1114,7 @@ fn reader_borrow(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bo
 
 fn is_view_option(c: Ctx, t: u32) -> bool {
     match c.tys[int.widen(t)] {
-        types.OptionViewOf(_) => true,
+        types.OptionViewOf(..) => true,
         types.OptionOf(x) => is_view_option(c, x),
         _ => false,
     }
@@ -1122,11 +1123,24 @@ fn is_view_option(c: Ctx, t: u32) -> bool {
 // A list can close a recursive type. Visit each row at most once while
 // checking whether a copy would duplicate a resource or scoped value.
 fn unique_storage(m: source.syntax.Module, c: Ctx, t: u32, cloning: bool) -> bool {
+    forbidden_storage(m, c, t, if cloning { CloneValue } else { CopyValue })
+}
+
+type StorageUse: key = CopyValue | CloneValue | CellElement
+
+fn forbidden_storage(m: source.syntax.Module, c: Ctx, t: u32, use: StorageUse) -> bool {
     let mut pending: List[u32] = [t]
     let mut seen: List[u32] = list.new()
     loop {
         let Some(x) = list.pop(mut pending) else {
             break
+        }
+        // Args and Causes are opaque data, not capabilities or resources.
+        if use == CellElement && (x == types.ARGS || x == types.CAUSES) {
+            continue
+        }
+        if use == CellElement && (types.is_grant(x) || x >= types.CORES && x <= types.CLOCK_HAND) {
+            return true
         }
         if types.is_owned_handle(x) {
             return true
@@ -1144,13 +1158,19 @@ fn unique_storage(m: source.syntax.Module, c: Ctx, t: u32, cloning: bool) -> boo
         list.push(mut seen, x)
         match c.tys[int.widen(x)] {
             types.Formal(index: i, bounds: bs) => {
-                if !formal_bound(m, i, bs, "plain")
-                    && (!cloning || !formal_bound(m, i, bs, "shareable")
+                if use == CellElement {
+                    if !formal_bound(m, i, bs, "codec") && !formal_bound(m, i, bs, "inert") {
+                        return true
+                    }
+                } else if !formal_bound(m, i, bs, "plain")
+                    && (use == CopyValue || !formal_bound(m, i, bs, "shareable")
                         && !formal_bound(m, i, bs, "codec") && !formal_bound(m, i, bs, "inert")) {
                     return true
                 }
             }
-            types.OptionViewOf(_) => return true,
+            types.CellOf(_) if use != CellElement => return true,
+            types.ArcOf(el) | types.SharedOf(el) if use == CellElement => list.push(mut pending, el),
+            types.OptionViewOf(..) | types.RegionParam => return true,
             types.ServedOf(_) | types.CallOf(_)
                 | types.SenderOf(_) | types.ReceiverOf(_) | types.ClientOf(_) | types.InboxOf(_)
                 | types.TaskOf(_) | types.LatestOf(_) | types.PublisherOf(_) | types.ReaderOf(_) => return true,
