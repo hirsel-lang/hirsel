@@ -21,7 +21,6 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 mod custom;
-mod graph_delta;
 pub(crate) mod intent;
 pub(crate) mod plan;
 #[path = "package_remove.rs"]

@@ -3,20 +3,22 @@ use hirsel_core_driver::reachability::authority::card::{
 };
 use hirsel_core_resolve::DefinitionKind;
 use hirsel_core_syntax::{NodeKind, ParseMode, Symbols, parse_bytes};
-use hirsel_pkg::package_content::{Content, Id, Root, archive_digest};
+use hirsel_pkg::package_content::{
+    Content, Id, Root, archive_digest, check_identity, toolchain_bindings,
+};
 use hirsel_pkg::package_files::Captured;
-use hirsel_pkg::package_lock::{NAME as LOCK, Row, Rows};
+use hirsel_pkg::package_lock::{NAME as LOCK, Row, RowKind, Rows};
 use hirsel_pkg::package_manifest::{Dependency, Manifest, Selections};
-use hirsel_pkg::package_workspace::Workspace;
+use hirsel_pkg::package_store::Entry as StoreEntry;
+use hirsel_pkg::package_workspace::{Edge, Workspace};
 use hirsel_pkg_registry::package_lock::{Lock, make_rows};
 use hirsel_pkg_registry::package_resolve::Resolution;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use super::Rebound;
-use super::graph_delta::GraphDelta;
 
 #[derive(Serialize)]
 pub(crate) struct Plan {
@@ -809,6 +811,170 @@ impl UpdateEvidence {
                 &self.fetched,
                 result,
             ),
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct GraphDelta {
+    added: ByDistance<Addition>,
+    removed: ByDistance<String>,
+    outside: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ByDistance<T> {
+    direct: Vec<T>,
+    transitive: Vec<T>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Addition {
+    id: String,
+    path: Vec<String>,
+    introduced_by: Vec<String>,
+}
+
+fn prior_dependencies(
+    member: &Id,
+    before: &Workspace,
+    baseline: Option<&Resolution>,
+    trial: &Resolution,
+    locked: &Rows,
+) -> Result<BTreeSet<Id>, String> {
+    let mut pending = vec![(member.clone(), None)];
+    let mut visited = BTreeSet::new();
+    while let Some((id, recorded)) = pending.pop() {
+        let local = before.members.get(&id);
+        let root = recorded
+            .filter(|_| local.is_none())
+            .map(|r| before.selections.get(&id).map_or(r, |(s, _)| *s));
+        if !visited.insert((id.clone(), root)) {
+            continue;
+        }
+        if let Some(local) = local {
+            pending.extend(local.edges.iter().map(|(c, e)| {
+                let r = match e {
+                    Edge::Published(r, _) => Some(*r),
+                    Edge::Toolchain | Edge::Member => None,
+                };
+                (c.clone(), r)
+            }));
+        } else if let Some(root) = root {
+            let cached = baseline
+                .and_then(|o| o.libraries.get(&root))
+                .or_else(|| trial.libraries.get(&root));
+            let stored = cached.is_none().then(|| trial.store.cache.read(root));
+            let owned;
+            let found = if let Some(lib) = cached {
+                Some(lib)
+            } else if let Some(Ok(StoreEntry::Present(lib))) = &stored {
+                Some(lib)
+            } else if let Some(lib) = hirsel_pkg::package_content::vendored(root) {
+                owned = lib?;
+                Some(&owned)
+            } else {
+                None
+            };
+            if let Some(lib) = found {
+                check_identity(&id, root, &lib.content.id)?;
+                pending.extend(lib.content.edges());
+            } else if let Some(row) = locked.get(&id)
+                && let RowKind::Published {
+                    root: p, tested, ..
+                } = &row.kind
+                && *p == root
+                && let Some(edges) = row
+                    .edges
+                    .iter()
+                    .map(|c| {
+                        let eff = locked.get(c)?.root();
+                        let rec = tested
+                            .iter()
+                            .find(|e| e.edge == *c)
+                            .map_or(eff, |e| Some(e.root));
+                        Some((c.clone(), rec))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            {
+                pending.extend(edges);
+            } else if let Some(Err(error)) = stored {
+                return Err(format!("{id} {root}: {error}"));
+            } else {
+                return Err(format!(
+                    "cannot determine the prior dependency graph: {id} {root} is unavailable"
+                ));
+            }
+        } else {
+            pending.extend(
+                toolchain_bindings(&id).ok_or_else(|| format!("unknown toolchain package {id}"))?,
+            );
+        }
+    }
+    Ok(visited.into_iter().map(|(id, _)| id).collect())
+}
+
+impl GraphDelta {
+    fn new(
+        member: &Id,
+        before: &Workspace,
+        baseline: Option<&Resolution>,
+        trial: &Resolution,
+        locked: &Rows,
+        rows: &BTreeMap<Id, Row>,
+    ) -> Result<Self, String> {
+        fn id_pair(id: &Id) -> (&str, u32) {
+            (id.name.as_str(), id.major)
+        }
+        let old = prior_dependencies(member, before, baseline, trial, locked)?;
+        let entries: Vec<_> = rows
+            .iter()
+            .map(|(k, r)| {
+                (
+                    id_pair(k),
+                    trial.workspace.members.contains_key(k),
+                    r.is_toolchain(),
+                    r.edges.iter().map(id_pair).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let input = hirsel_core_ids::encoding::encode_fixed(&(
+            id_pair(member),
+            old.iter().map(id_pair).collect::<Vec<_>>(),
+            before.members[member]
+                .edges
+                .keys()
+                .map(id_pair)
+                .collect::<Vec<_>>(),
+            entries,
+        ))
+        .map_err(|e| e.to_string())?;
+        let bytes = hirsel_core_eval::validate::run_program(
+            "hirsel.graph-delta.v1",
+            include_bytes!(concat!("../../graph-delta.", "ir")),
+            include_bytes!(concat!("../../graph-delta.", "digest")),
+            input,
+        )?;
+        match bytes.split_first() {
+            Some((0, payload)) => {
+                hirsel_core_ids::encoding::read_fixed(payload).map_err(|e| e.to_string())
+            }
+            Some((1, msg)) => Err(String::from_utf8_lossy(msg).into_owned()),
+            _ => Err("invalid graph delta result".into()),
+        }
+    }
+
+    fn report_fields(&self) -> impl Serialize + '_ {
+        fn paths(rows: &[Addition]) -> Vec<&[String]> {
+            rows.iter().map(|r| r.path.as_slice()).collect()
+        }
+        (
+            self.outside.len(),
+            paths(&self.added.direct),
+            &self.removed.direct,
+            paths(&self.added.transitive),
+            &self.removed.transitive,
+            &self.outside,
         )
     }
 }

@@ -1,0 +1,468 @@
+// Sealed package dependency graph delta planner.
+// Computes shortest-path additions, introducer sets, outside packages, and
+// direct/transitive removals in canonical Id (name, major) order.
+//
+// Wire protocol (bincode fixed-int):
+//   Input:
+//     member: (String, u32)
+//     old: Vec<(String, u32)>
+//     old_direct: Vec<(String, u32)>
+//     rows: Vec<((String, u32), bool /* is_member */, bool /* is_toolchain */, Vec<(String, u32)>)>
+//   Output:
+//     0u8 + GraphDelta {
+//       added: ByDistance { direct: Vec<Addition>, transitive: Vec<Addition> },
+//       removed: ByDistance { direct: Vec<String>, transitive: Vec<String> },
+//       outside: Vec<String>,
+//     }
+//     where Addition = (id: String, path: Vec<String>, introduced_by: Vec<String>)
+//   or:
+//     1u8 + error UTF-8 bytes
+
+type Cursor {
+    data: Bytes,
+    at: u64,
+}
+
+type PkgId {
+    name: String,
+    major: u32,
+}
+
+type RowEntry {
+    id: PkgId,
+    is_member: bool,
+    is_toolchain: bool,
+    edges: List[PkgId],
+}
+
+type Addition {
+    id: String,
+    path: List[String],
+    introduced_by: List[String],
+}
+
+fn err_msg(message: String) -> Bytes {
+    let mut out: Bytes = [1u8]
+    list.append(mut out, string.as_bytes(message))
+    take out
+}
+
+fn read_u8(mut c: Cursor) -> Result[u8, String] {
+    if c.at >= list.len(c.data) {
+        return Error("truncated graph delta input")
+    }
+    let b = c.data[c.at]
+    c.at += 1u64
+    Ok(b)
+}
+
+fn read_bool(mut c: Cursor) -> Result[bool, String] {
+    let b = read_u8(mut c)?
+    if b == 0u8 {
+        Ok(false)
+    } else if b == 1u8 {
+        Ok(true)
+    } else {
+        Error("invalid boolean in graph delta input")
+    }
+}
+
+fn read_u32(mut c: Cursor) -> Result[u32, String] {
+    if list.len(c.data) - c.at < 4u64 {
+        return Error("truncated graph delta u32")
+    }
+    let n: u32 = list.word_le(c.data, c.at)
+    c.at += 4u64
+    Ok(n)
+}
+
+fn read_u64(mut c: Cursor) -> Result[u64, String] {
+    if list.len(c.data) - c.at < 8u64 {
+        return Error("truncated graph delta u64")
+    }
+    let n: u64 = list.word_le(c.data, c.at)
+    c.at += 8u64
+    Ok(n)
+}
+
+fn read_str(mut c: Cursor) -> Result[String, String] {
+    let n = read_u64(mut c)?
+    if list.len(c.data) - c.at < n {
+        return Error("truncated graph delta string")
+    }
+    let Some(text) = string.view_utf8(list.slice(c.data, c.at, c.at + n)) else {
+        return Error("invalid UTF-8 in graph delta input")
+    }
+    c.at += n
+    Ok(clone(text))
+}
+
+fn read_pkg_id(mut c: Cursor) -> Result[PkgId, String] {
+    let name = read_str(mut c)?
+    let major = read_u32(mut c)?
+    Ok(PkgId(name, major))
+}
+
+fn read_pkg_id_list(mut c: Cursor) -> Result[List[PkgId], String] {
+    let count = read_u64(mut c)?
+    let mut items: List[PkgId] = list.new()
+    for _ in 0u64 .. count {
+        list.push(mut items, read_pkg_id(mut c)?)
+    }
+    Ok(take items)
+}
+
+fn read_rows(mut c: Cursor) -> Result[List[RowEntry], String] {
+    let count = read_u64(mut c)?
+    let mut rows: List[RowEntry] = list.new()
+    for _ in 0u64 .. count {
+        let id = read_pkg_id(mut c)?
+        let is_member = read_bool(mut c)?
+        let is_toolchain = read_bool(mut c)?
+        let edges = read_pkg_id_list(mut c)?
+        list.push(mut rows, RowEntry(id, is_member, is_toolchain, edges))
+    }
+    Ok(take rows)
+}
+
+fn put_str(mut out: Bytes, text: String) {
+    let raw = string.as_bytes(text)
+    list.put_word_le(mut out, list.len(raw))
+    list.append(mut out, raw)
+}
+
+fn put_str_list(mut out: Bytes, items: List[String]) {
+    list.put_word_le(mut out, list.len(items))
+    for i in 0u64 .. list.len(items) {
+        put_str(mut out, items[i])
+    }
+}
+
+fn put_additions(mut out: Bytes, items: List[Addition]) {
+    list.put_word_le(mut out, list.len(items))
+    for i in 0u64 .. list.len(items) {
+        put_str(mut out, items[i].id)
+        put_str_list(mut out, items[i].path)
+        put_str_list(mut out, items[i].introduced_by)
+    }
+}
+
+fn cmp_bytes(a: Bytes, b: Bytes) -> i32 {
+    let na = list.len(a)
+    let nb = list.len(b)
+    let limit = if na < nb { na } else { nb }
+    for i in 0u64 .. limit {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+    }
+    if na < nb {
+        -1i32
+    } else if na > nb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+fn cmp_id(a: PkgId, b: PkgId) -> i32 {
+    let c = cmp_bytes(string.as_bytes(a.name), string.as_bytes(b.name))
+    if c != 0i32 {
+        return c
+    }
+    if a.major < b.major {
+        -1i32
+    } else if a.major > b.major {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+fn eq_id(a: PkgId, b: PkgId) -> bool {
+    a.major == b.major && a.name == b.name
+}
+
+fn format_u32(value: u32) -> String {
+    let mut n = value
+    if n == 0u32 {
+        return "0"
+    }
+    let mut rev: Bytes = list.new()
+    while n > 0u32 {
+        let d: u8 = int.truncate(n % 10u32)
+        list.push(mut rev, b'0' + d)
+        n = n / 10u32
+    }
+    let len = list.len(rev)
+    let mut fwd: Bytes = list.new()
+    for i in 0u64 .. len {
+        list.push(mut fwd, rev[len - 1u64 - i])
+    }
+    let Some(text) = string.view_utf8(fwd) else {
+        fail("decimal digits are valid UTF-8")
+    }
+    clone(text)
+}
+
+fn format_id(id: PkgId) -> String {
+    let mut out = clone(id.name)
+    string.push(mut out, "@")
+    string.push(mut out, format_u32(id.major))
+    take out
+}
+
+fn sort_dedup_ids(items: List[PkgId]) -> List[PkgId] {
+    let mut sorted: List[PkgId] = list.new()
+    for i in 0u64 .. list.len(items) {
+        let item = clone(items[i])
+        let mut insert_at = list.len(sorted)
+        let mut duplicate = false
+        for j in 0u64 .. list.len(sorted) {
+            let c = cmp_id(item, sorted[j])
+            if c == 0i32 {
+                duplicate = true
+                break
+            }
+            if c < 0i32 {
+                insert_at = j
+                break
+            }
+        }
+        if !duplicate {
+            list.push(mut sorted, take item)
+            let mut k = list.len(sorted) - 1u64
+            while k > insert_at {
+                let prev = clone(sorted[k - 1u64])
+                let cur = clone(sorted[k])
+                sorted[k] = prev
+                sorted[k - 1u64] = cur
+                k -= 1u64
+            }
+        }
+    }
+    take sorted
+}
+
+fn sort_rows(rows: List[RowEntry]) -> List[RowEntry] {
+    let mut sorted: List[RowEntry] = list.new()
+    for i in 0u64 .. list.len(rows) {
+        let entry = RowEntry(
+            id: clone(rows[i].id),
+            is_member: rows[i].is_member,
+            is_toolchain: rows[i].is_toolchain,
+            edges: sort_dedup_ids(rows[i].edges),
+        )
+        let mut insert_at = list.len(sorted)
+        for j in 0u64 .. list.len(sorted) {
+            if cmp_id(entry.id, sorted[j].id) < 0i32 {
+                insert_at = j
+                break
+            }
+        }
+        list.push(mut sorted, take entry)
+        let mut k = list.len(sorted) - 1u64
+        while k > insert_at {
+            let prev = clone(sorted[k - 1u64])
+            let cur = clone(sorted[k])
+            sorted[k] = prev
+            sorted[k - 1u64] = cur
+            k -= 1u64
+        }
+    }
+    take sorted
+}
+
+fn contains_id(items: List[PkgId], target: PkgId) -> bool {
+    for i in 0u64 .. list.len(items) {
+        if eq_id(items[i], target) {
+            return true
+        }
+    }
+    false
+}
+
+fn find_row(rows: List[RowEntry], target: PkgId) -> Option[u64] {
+    let mut lo = 0u64
+    let mut hi = list.len(rows)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_id(rows[mid].id, target)
+        if c == 0i32 {
+            return Some(mid)
+        }
+        if c < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    None
+}
+
+fn insert_u64_sorted(mut items: List[u64], value: u64) {
+    let mut insert_at = list.len(items)
+    for i in 0u64 .. list.len(items) {
+        if items[i] == value {
+            return
+        }
+        if value < items[i] {
+            insert_at = i
+            break
+        }
+    }
+    list.push(mut items, value)
+    let mut k = list.len(items) - 1u64
+    while k > insert_at {
+        let prev = items[k - 1u64]
+        items[k] = prev
+        items[k - 1u64] = value
+        k -= 1u64
+    }
+}
+
+fn compute(
+    member: PkgId,
+    old_raw: List[PkgId],
+    old_direct_raw: List[PkgId],
+    rows_raw: List[RowEntry],
+) -> Result[Bytes, String] {
+    let old = sort_dedup_ids(old_raw)
+    let old_direct = sort_dedup_ids(old_direct_raw)
+    let rows = sort_rows(rows_raw)
+    let count = list.len(rows)
+    let Some(member_idx) = find_row(rows, member) else {
+        return Error("missing member row in graph delta")
+    }
+
+    let mut visited: List[bool] = list.new()
+    let mut predecessor: List[Option[u64]] = list.new()
+    let mut binders: List[List[u64]] = list.new()
+    for _ in 0u64 .. count {
+        list.push(mut visited, false)
+        list.push(mut predecessor, None)
+        let empty: List[u64] = list.new()
+        list.push(mut binders, take empty)
+    }
+
+    visited[member_idx] = true
+    let mut queue: List[u64] = [member_idx]
+    let mut head = 0u64
+    while head < list.len(queue) {
+        let parent_idx = queue[head]
+        head += 1u64
+        let edges = rows[parent_idx].edges
+        for j in 0u64 .. list.len(edges) {
+            let child = edges[j]
+            let Some(child_idx) = find_row(rows, child) else {
+                return Error("missing child row in graph delta")
+            }
+            if !contains_id(old, child) {
+                let mut b = clone(binders[child_idx])
+                insert_u64_sorted(mut b, parent_idx)
+                binders[child_idx] = take b
+            }
+            if !visited[child_idx] {
+                visited[child_idx] = true
+                predecessor[child_idx] = Some(parent_idx)
+                list.push(mut queue, child_idx)
+            }
+        }
+    }
+
+    let mut direct_added: List[Addition] = list.new()
+    let mut transitive_added: List[Addition] = list.new()
+    let mut outside: List[String] = list.new()
+
+    for i in 0u64 .. count {
+        let b = binders[i]
+        if list.len(b) == 0u64 {
+            continue
+        }
+        let id_text = format_id(rows[i].id)
+        if !rows[i].is_member && !rows[i].is_toolchain {
+            list.push(mut outside, clone(id_text))
+        }
+        let mut rev_path: List[String] = list.new()
+        let mut cur: Option[u64] = Some(i)
+        while true {
+            match cur {
+                None => break,
+                Some(idx) => {
+                    list.push(mut rev_path, format_id(rows[idx].id))
+                    cur = predecessor[idx]
+                },
+            }
+        }
+        let plen = list.len(rev_path)
+        let mut path: List[String] = list.new()
+        for k in 0u64 .. plen {
+            list.push(mut path, clone(rev_path[plen - 1u64 - k]))
+        }
+        let mut introduced_by: List[String] = list.new()
+        for k in 0u64 .. list.len(b) {
+            list.push(mut introduced_by, format_id(rows[b[k]].id))
+        }
+        let entry = Addition(id: take id_text, path: take path, introduced_by: take introduced_by)
+        if plen == 2u64 {
+            list.push(mut direct_added, take entry)
+        } else {
+            list.push(mut transitive_added, take entry)
+        }
+    }
+
+    let mut direct_removed: List[String] = list.new()
+    let mut transitive_removed: List[String] = list.new()
+    for i in 0u64 .. list.len(old) {
+        let id = old[i]
+        let still_reached = match find_row(rows, id) {
+            Some(idx) => visited[idx],
+            None => false,
+        }
+        if !still_reached {
+            if contains_id(old_direct, id) {
+                list.push(mut direct_removed, format_id(id))
+            } else {
+                list.push(mut transitive_removed, format_id(id))
+            }
+        }
+    }
+
+    let mut out: Bytes = [0u8]
+    put_additions(mut out, direct_added)
+    put_additions(mut out, transitive_added)
+    put_str_list(mut out, direct_removed)
+    put_str_list(mut out, transitive_removed)
+    put_str_list(mut out, outside)
+    Ok(take out)
+}
+
+pub fn worker(input: Bytes) -> Bytes {
+    let mut c = Cursor(data: clone(input), at: 0u64)
+    let member = match read_pkg_id(mut c) {
+        Ok(v) => v,
+        Error(e) => return err_msg(e),
+    }
+    let old = match read_pkg_id_list(mut c) {
+        Ok(v) => v,
+        Error(e) => return err_msg(e),
+    }
+    let old_direct = match read_pkg_id_list(mut c) {
+        Ok(v) => v,
+        Error(e) => return err_msg(e),
+    }
+    let rows = match read_rows(mut c) {
+        Ok(v) => v,
+        Error(e) => return err_msg(e),
+    }
+    if c.at != list.len(c.data) {
+        return err_msg("trailing bytes in graph delta input")
+    }
+    match compute(member, old, old_direct, rows) {
+        Ok(out) => out,
+        Error(e) => err_msg(e),
+    }
+}
