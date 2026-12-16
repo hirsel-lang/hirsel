@@ -180,6 +180,7 @@ fn main() -> io::Result<()> {
             "app_image" => "hirsel.app-image.v1",
             "dev_classes" => "hirsel.dev-classes.v1",
             "dev_history_desk" => "hirsel.dev-history-desk.v1",
+            "dev_history_image" => "hirsel.dev-history-image.v1",
             "dev_session_plan" => "hirsel.dev-session-plan.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
             "doc_examples" => "hirsel.doc-examples.v1",
@@ -207,6 +208,7 @@ fn main() -> io::Result<()> {
             "ci_oidc"
                 | "dev_classes"
                 | "dev_history_desk"
+                | "dev_history_image"
                 | "compute_descriptor"
                 | "lean_syntax"
                 | "request_envelope"

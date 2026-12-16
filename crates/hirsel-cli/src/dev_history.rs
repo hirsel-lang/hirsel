@@ -1,9 +1,9 @@
 use super::calls::{CallRecord, MAX_ENTRIES};
 #[path = "dev_history_join.rs"]
 mod join;
-use crate::eval::desk_frame::{Collection as DeskCollection, DeskReply, Refusal};
+use crate::eval::desk_frame::{DeskReply, Refusal};
 use crate::launcher::session::{DeskBoundary, DeskTarget};
-use hirsel_client::codec::{Reader, Wire, decode, encode};
+use hirsel_client::codec::{decode, encode};
 use hirsel_core_ids::hex;
 use join::verify;
 pub(crate) use join::{CallJoin, EntryIdentity};
@@ -22,13 +22,102 @@ pub(crate) use crate::launcher::dev::history::{
     Budget, Charge, Frame, History, Ledger, Receipt, Scope, Source,
 };
 
-#[path = "dev_history_image.rs"]
-mod image;
 #[path = "dev_history_ingest.rs"]
 mod ingest;
 
-pub(crate) use image::Image;
-use image::*;
+pub(crate) struct Block {
+    level: u8,
+    stamp: u64,
+    rows: u64,
+    payload: Box<[u8]>,
+    _charge: Option<Charge>,
+}
+
+pub(crate) struct Collection {
+    visibility: u8,
+    id: u32,
+    counter_id: u32,
+    counter: Box<[u8]>,
+    first: u64,
+    next: u64,
+    catalog_key: Box<[u8]>,
+    catalog_record: Box<[u8]>,
+    desk: Box<[u8]>,
+    name: Box<str>,
+    blocks: Box<[Arc<Block>]>,
+}
+
+/// One complete logical Store state, owning its full ordered directory.
+pub(crate) struct Image {
+    id: u64,
+    source: Source,
+    serial: u64,
+    branch: u32,
+    head: u64,
+    wall_ms: u64,
+    collections: Box<[Collection]>,
+    _charge: Option<Charge>,
+}
+
+impl Image {
+    pub(crate) fn head(&self) -> u64 {
+        self.head
+    }
+
+    pub(crate) fn wall_ms(&self) -> u64 {
+        self.wall_ms
+    }
+
+    /// The worker form: tag 0 blocks of application collections only.
+    pub(crate) fn write_resolved(&self, out: &mut impl Write) -> io::Result<()> {
+        fn put(out: &mut impl Write, b: &[u8]) -> io::Result<()> {
+            out.write_all(&(b.len() as u32).to_le_bytes())?;
+            out.write_all(b)
+        }
+        let visible = || self.collections.iter().filter(|c| c.visibility == 0);
+        out.write_all(&self.source.store.0.to_le_bytes())?;
+        out.write_all(&self.source.store.1.to_le_bytes())?;
+        out.write_all(&self.branch.to_le_bytes())?;
+        out.write_all(&self.head.to_le_bytes())?;
+        out.write_all(&self.wall_ms.to_le_bytes())?;
+        out.write_all(&(visible().count() as u64).to_le_bytes())?;
+        for c in visible() {
+            out.write_all(&[c.visibility])?;
+            out.write_all(&c.id.to_le_bytes())?;
+            out.write_all(&c.counter_id.to_le_bytes())?;
+            put(out, &c.counter)?;
+            out.write_all(&c.first.to_le_bytes())?;
+            out.write_all(&c.next.to_le_bytes())?;
+            put(out, &c.catalog_key)?;
+            put(out, &c.catalog_record)?;
+            out.write_all(&c.desk)?;
+            out.write_all(&(c.blocks.len() as u64).to_le_bytes())?;
+            for b in &c.blocks {
+                out.write_all(&[0, b.level])?;
+                out.write_all(&b.stamp.to_le_bytes())?;
+                out.write_all(&b.rows.to_le_bytes())?;
+                put(out, &b.payload)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolved_len(&self) -> u64 {
+        let mut n = 44u64;
+        for c in self.collections.iter().filter(|c| c.visibility == 0) {
+            n += 37
+                + c.counter.len() as u64
+                + c.catalog_key.len() as u64
+                + c.catalog_record.len() as u64
+                + c.desk.len() as u64
+                + 8;
+            for b in &c.blocks {
+                n += 22 + b.payload.len() as u64;
+            }
+        }
+        n
+    }
+}
 
 const LENGTH: usize = 8;
 const IMAGE: u8 = 0;
@@ -668,6 +757,16 @@ impl State {
             .map_err(|_| Refusal::Busy)?;
         Ok((pin, at))
     }
+}
+
+fn run_image_worker(input: Vec<u8>) -> Option<Vec<u8>> {
+    hirsel_core_eval::validate::run_program(
+        "hirsel.dev-history-image.v1",
+        include_bytes!(concat!("../dev-history-image.", "ir")),
+        include_bytes!(concat!("../dev-history-image.", "digest")),
+        input,
+    )
+    .ok()
 }
 
 fn run_desk_worker(input: Vec<u8>) -> Option<Vec<u8>> {

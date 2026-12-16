@@ -167,12 +167,12 @@ impl State {
             }
             RECEIPT => self.receive(source, payload, now),
             GAP => {
-                let mut c = Cursor::new(payload);
-                match (c.u32(), c.u64(), c.u64(), c.u8(), c.rest().is_empty()) {
-                    (Some(branch), Some(_), Some(wall), Some(_), true) => {
-                        self.gap(source, Some(branch), wall)
-                    }
-                    _ => self.break_open(index),
+                if payload.len() == 21 {
+                    let branch = u32::from_le_bytes(payload[..4].try_into().unwrap());
+                    let wall = u64::from_le_bytes(payload[12..20].try_into().unwrap());
+                    self.gap(source, Some(branch), wall);
+                } else {
+                    self.break_open(index);
                 }
             }
             _ => self.break_open(index),
@@ -400,11 +400,174 @@ impl State {
 }
 
 fn plan_identity(payload: &[u8]) -> (Option<u32>, Option<u64>) {
-    let mut c = Cursor::new(payload);
-    let _ = (c.u64(), c.u64());
-    let branch = c.u32();
-    let _ = c.u64();
-    (branch, c.u64())
+    let branch = payload
+        .get(16..20)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let wall = payload
+        .get(28..36)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    (branch, wall)
+}
+
+struct Planned<'a> {
+    visibility: u8,
+    id: u32,
+    counter_id: u32,
+    counter: &'a [u8],
+    first: u64,
+    next: u64,
+    catalog_key: &'a [u8],
+    catalog_record: &'a [u8],
+    desk: &'a [u8],
+    name: String,
+    rows: u64,
+    blocks: Vec<PlannedBlock<'a>>,
+}
+
+enum PlannedBlock<'a> {
+    Data {
+        level: u8,
+        stamp: u64,
+        rows: u64,
+        payload: &'a [u8],
+    },
+    Splice {
+        serial: u64,
+        collection: u32,
+        first: u64,
+        count: u64,
+    },
+}
+
+struct Plan<'a> {
+    store: (u64, u64),
+    branch: u32,
+    head: u64,
+    wall_ms: u64,
+    collections: Vec<Planned<'a>>,
+}
+
+fn plan(payload: &[u8]) -> Option<Plan<'_>> {
+    let mut input = Vec::with_capacity(1 + payload.len());
+    input.push(0);
+    input.extend_from_slice(payload);
+    let reply = run_image_worker(input)?;
+    let (&0, mut rest) = reply.split_first()? else {
+        return None;
+    };
+    fn take<'b>(r: &mut &'b [u8], n: usize) -> Option<&'b [u8]> {
+        let (head, tail) = r.split_at_checked(n)?;
+        *r = tail;
+        Some(head)
+    }
+    let u8_ = |r: &mut &[u8]| Some(take(r, 1)?[0]);
+    let u32_ = |r: &mut &[u8]| Some(u32::from_le_bytes(take(r, 4)?.try_into().ok()?));
+    let u64_ = |r: &mut &[u8]| Some(u64::from_le_bytes(take(r, 8)?.try_into().ok()?));
+    let span = |r: &mut &[u8]| -> Option<&[u8]> {
+        let off = usize::try_from(u64_(r)?).ok()?;
+        let len = usize::try_from(u64_(r)?).ok()?;
+        payload.get(off..off.checked_add(len)?)
+    };
+    let store = (u64_(&mut rest)?, u64_(&mut rest)?);
+    let branch = u32_(&mut rest)?;
+    let head = u64_(&mut rest)?;
+    let wall_ms = u64_(&mut rest)?;
+    let count = usize::try_from(u64_(&mut rest)?).ok()?;
+    let mut collections = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (visibility, id, counter_id) = (u8_(&mut rest)?, u32_(&mut rest)?, u32_(&mut rest)?);
+        let counter = span(&mut rest)?;
+        let (first, next) = (u64_(&mut rest)?, u64_(&mut rest)?);
+        let (catalog_key, catalog_record, desk) =
+            (span(&mut rest)?, span(&mut rest)?, span(&mut rest)?);
+        let name_len = usize::try_from(u64_(&mut rest)?).ok()?;
+        let name = std::str::from_utf8(take(&mut rest, name_len)?)
+            .ok()?
+            .to_owned();
+        let (rows, block_count) = (u64_(&mut rest)?, usize::try_from(u64_(&mut rest)?).ok()?);
+        let mut blocks = Vec::with_capacity(block_count);
+        for _ in 0..block_count {
+            blocks.push(match u8_(&mut rest)? {
+                0 => PlannedBlock::Data {
+                    level: u8_(&mut rest)?,
+                    stamp: u64_(&mut rest)?,
+                    rows: u64_(&mut rest)?,
+                    payload: span(&mut rest)?,
+                },
+                1 => PlannedBlock::Splice {
+                    serial: u64_(&mut rest)?,
+                    collection: u32_(&mut rest)?,
+                    first: u64_(&mut rest)?,
+                    count: u64_(&mut rest)?,
+                },
+                _ => return None,
+            });
+        }
+        collections.push(Planned {
+            visibility,
+            id,
+            counter_id,
+            counter,
+            first,
+            next,
+            catalog_key,
+            catalog_record,
+            desk,
+            name,
+            rows,
+            blocks,
+        });
+    }
+    rest.is_empty().then_some(Plan {
+        store,
+        branch,
+        head,
+        wall_ms,
+        collections,
+    })
+}
+
+fn directory_cost(plan: &Plan<'_>, slots: &[usize]) -> u64 {
+    let mut n = ARC_HEADER + size_of::<Image>() + plan.collections.len() * size_of::<Collection>();
+    for (p, slots) in plan.collections.iter().zip(slots) {
+        n += p.counter.len()
+            + p.catalog_key.len()
+            + p.catalog_record.len()
+            + p.desk.len()
+            + p.name.len()
+            + slots * size_of::<Arc<Block>>();
+    }
+    n as u64
+}
+
+fn block_cost(payload: usize) -> u64 {
+    (ARC_HEADER + size_of::<Block>() + payload) as u64
+}
+
+fn finish(p: Planned<'_>, blocks: Box<[Arc<Block>]>) -> Option<Collection> {
+    let mut input = vec![1u8];
+    input.extend_from_slice(&p.rows.to_le_bytes());
+    input.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
+    for block in blocks.iter() {
+        input.extend_from_slice(&block.rows.to_le_bytes());
+        push_framed(&mut input, &block.payload);
+    }
+    if run_image_worker(input)?.as_slice() != [0] {
+        return None;
+    }
+    Some(Collection {
+        visibility: p.visibility,
+        id: p.id,
+        counter_id: p.counter_id,
+        counter: p.counter.into(),
+        first: p.first,
+        next: p.next,
+        catalog_key: p.catalog_key.into(),
+        catalog_record: p.catalog_record.into(),
+        desk: p.desk.into(),
+        name: p.name.into(),
+        blocks,
+    })
 }
 
 impl Ledger for DevHistory {
