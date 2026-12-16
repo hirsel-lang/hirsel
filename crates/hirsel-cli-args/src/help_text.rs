@@ -280,6 +280,7 @@ pub fn describe(command: &CommandSpec) -> serde_json::Value {
             ),
             ReadContract::ConfigExport => ("file", "local", "configuration exported", false),
             ReadContract::DataCheck => ("file", "local", "data document checked", false),
+            ReadContract::LockInspect => ("none", "local", "supplied lock bytes inspected", false),
             ReadContract::CacheRead => ("store", "local", "cache metadata observed", false),
             ReadContract::CacheWrite => ("store", "local", "verdict recorded", false),
             ReadContract::VendorRead => ("workspace", "local", "vendor cache key observed", false),

@@ -34,6 +34,7 @@ pub(crate) use hirsel_cli_launcher::{
 pub(crate) use hirsel_cli_operator::operator_cli;
 mod inspect;
 mod link_only;
+mod lock_inspect;
 mod lsp;
 mod prof_command;
 pub mod request;

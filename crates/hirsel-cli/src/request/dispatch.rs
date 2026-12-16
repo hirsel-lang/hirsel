@@ -533,6 +533,9 @@ pub(super) fn run(
             };
             conclude(Outcome::Exit(exit))
         }
+        Invocation::LockInspect(request) => {
+            conclude(Outcome::Exit(crate::lock_inspect::run(request)))
+        }
         Invocation::ConfigVectorPackage(request) => {
             let (Some(package), [vector, directory]) =
                 (request.positional.as_deref(), request.arguments.as_slice())

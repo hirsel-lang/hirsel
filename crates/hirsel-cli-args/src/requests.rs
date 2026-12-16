@@ -865,6 +865,12 @@ pub enum DataCheckOption {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LockInspectOption {
+    LockStdin,
+    Json,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretOption {
     PackageStore(String),
     HostState(String),

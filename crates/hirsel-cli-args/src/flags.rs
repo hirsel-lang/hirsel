@@ -167,6 +167,7 @@ flags! {
     FmtCheck ["--check"] => "Exit 1 on differences without writing. For files, list paths that differ.";
     FmtData ["--data"] => "Format a qualified data document.";
     FmtStdin ["--stdin"] => "Read source from standard input and write the formatted bytes to standard output.";
+    LockStdin ["--stdin"] => "Read hirsel.lock bytes from standard input without filesystem or network I/O.";
     Signatures ["--signatures"] => "Allow core declaration headers without bodies.";
     ListRules ["--list"] => "List every rule in the current specification.";
     ExplainShape ["--shape"] "SHAPE" => "Select an example that asserts this refusal shape.";

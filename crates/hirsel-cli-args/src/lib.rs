@@ -295,6 +295,9 @@ commands! {
         exits Finite [Refused];
     "lock", "lock [package-dir] [options]", "Resolve a workspace and write or verify its lock.";
         Compiler(CompilerOption), One: PackageStore, Locked, Offline, Frozen, Libraries, HELP;
+    "lock inspect", "lock inspect --stdin [--json]", "Inspect supplied hirsel.lock bytes from standard input without filesystem or network I/O.";
+        [LockInspect] LockInspect(LockInspectOption), None: HELP, LockStdin as Once, Json as Once;
+        exits Finite [Refused];
     "lean", "lean <extract|status|probe>", "Extract checked functions for optional Lean proofs.";
         Simple(NoOption), Namespace: HELP;
     "lean extract", "lean extract MODULE [--coreir] --inputs MANIFEST --store DIRECTORY -o FILE -- FUNCTION...", "Generate Lean definitions or export a checked CoreIR closure.";

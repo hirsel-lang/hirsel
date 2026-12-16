@@ -1155,6 +1155,12 @@ Published pins follow paths from any member that never cross a `Toolchain`
 row. Another path through the toolchain does not exclude a shared pin. All
 locators are inert. Inventory alone proves neither freshness nor content.
 
+For external tooling, `hirsel lock inspect --stdin [--json]` performs the same
+inert inspection on supplied `hirsel.lock` bytes read from standard input with
+zero filesystem, workspace, or network I/O, and reports both the member /
+compiler-query inventory (stopping at `Toolchain` rows) and the complete frozen
+publication closure (including `Toolchain` rows and toolchain-only pins).
+
 **Staleness.** Compare the bytes against the derived lock. Commands refuse a TOML
 `hirsel.lock`. Delete that file and run `hirsel lock` to write the current format.
 On a difference between current-format locks, report changed rows in lock order. Prefix each line

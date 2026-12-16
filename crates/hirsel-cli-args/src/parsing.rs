@@ -323,7 +323,8 @@ pub fn requires_offline(args: &[std::ffi::OsString]) -> bool {
     );
     if matches!(
         command.name,
-        "toolchain show"
+        "lock inspect"
+            | "toolchain show"
             | "toolchain list"
             | "toolchain gc"
             | "toolchain override set"
