@@ -1,0 +1,567 @@
+// The UID-only operator socket supplies an independent, single-opening enrollment.
+// It must establish continuity through predecessor and the recovered Place head
+// outside the service and the control backup. Absence is never genesis evidence.
+pub type ExecutionDeployment: codec + send {
+    control: (u64, u64),
+    bucket: platform.operator.BucketCoordinates,
+    node: u64,
+    incarnation: u64,
+    candidate: platform.operator.ExecutionCandidate,
+    policy: runner.ExecutionPolicy,
+    predecessor: runner.ExecutionPredecessor
+}
+
+// Only the operator can witness the relation between the live opening and
+// the recovered Place head. HeadView.progress is a journal sequence.
+pub type ExecutionWitness: codec + send {
+    request: platform.operator.ExecutionRequest,
+    place_head: Inline[u8, 32],
+    vacant: Option[(u64, u64)]
+}
+
+pub type ExecutionState {
+    external: Option[(u64, u64)],
+    pending: Map[(u64, String), Enrollment]
+}
+
+pub type Enrollment {
+    incarnation: u64,
+    fence: Option[Bytes],
+    candidate: Option[platform.operator.ExecutionCandidate],
+    deployment: Option[ExecutionDeployment],
+    request: Option[platform.operator.ExecutionRequest]
+}
+
+fn execution_state() -> ExecutionState {
+    ExecutionState(external: None, pending: map.new())
+}
+
+// Only operator-selected slots can accumulate a candidate or request.
+// The token and both stages are volatile. A restart needs fresh evidence.
+fn execution_fence(
+    mut c: Control,
+    d: Deliveries,
+    hub: host_links.HostLinks,
+    node: u64,
+    group: String,
+) -> OperatorAnswer {
+    if !host_links.can_configure(hub) || option.is_none(c.execution.external) {
+        return ExecutionPending
+    }
+    let mut nonce: Bytes = list.with_capacity(32)
+    host.random(d.signer.random, mut nonce)
+    let key = (node, clone(group))
+    let mut slot = match map.remove(mut c.execution.pending, key) {
+        Some(take found) => take found,
+        None => Enrollment(
+            incarnation: 0,
+            fence: None,
+            candidate: None,
+            deployment: None,
+            request: None,
+        ),
+    }
+    slot.fence = Some(clone(nonce))
+    let answer: OperatorAnswer = ExecutionFenced(
+        take nonce,
+        clone(slot.candidate),
+        clone(slot.request),
+    )
+    map.insert(mut c.execution.pending, take key, take slot)
+    take answer
+}
+
+fn valid_enrollment(pin: ExecutionDeployment, public: Bytes) -> bool {
+    let candidate = view pin.candidate
+    let policy = view pin.policy
+    pin.control != (0u64, 0u64)
+        && pin.control != policy.original
+        && pin.bucket.prefix != ""
+        && list.len(public) == 32
+        && policy.authority == public
+        && list.len(policy.namespace) > 0
+        && list.len(policy.all_inside) == 32
+        && platform.operator.execution_creation(candidate.registration, candidate.custody)
+            == Some(clone(policy.creation))
+        && candidate.original == policy.original
+        && candidate.original != (0u64, 0u64)
+        && candidate.group != ""
+        && candidate.incarnation != 0
+        && candidate.activation > 0
+        && list.len(candidate.binding) == 32
+        && list.len(candidate.release) == 32
+        && list.len(candidate.executable) == 32
+}
+
+fn valid_request(pin: ExecutionDeployment, request: platform.operator.ExecutionRequest) -> bool {
+    let candidate = view pin.candidate
+    let opening = view request.opening
+    request.policy == pin.policy
+        && list.len(request.challenge) == 32
+        && candidate.original == opening.store_id
+        && candidate.group == opening.term.group
+        && candidate.incarnation == opening.term.incarnation
+        && opening.term.prior_retired
+        && opening.term.generation > 0
+        && opening.branch == 0
+        && opening.activation > 0
+        && opening.version >= opening.activation
+        && list.len(opening.nonce) == 32
+        && opening.activation == candidate.activation
+        && opening.binding == candidate.binding
+        && opening.release == candidate.release
+        && opening.executable == candidate.executable
+}
+
+fn predecessor_matches(pin: ExecutionDeployment, history: Option[runner.ExecutionHistory]) -> bool {
+    match (view pin.predecessor, view history) {
+        (Creation(id), None) => id == pin.policy.creation,
+        (
+            AdmittedThrough(head),
+            Some(old),
+        ) => old.policy == pin.policy && runner.execution_commitment(old) == Some(clone(head)),
+        _ => false,
+    }
+}
+
+fn authorize_execution(
+    mut c: Control,
+    d: Deliveries,
+    db: store.Db,
+    mut hub: host_links.HostLinks,
+    token: Bytes,
+    pin: ExecutionDeployment,
+) -> OperatorAnswer waits {
+    let key = (pin.node, clone(pin.candidate.group))
+    let Some(take held) = map.remove(mut c.execution.pending, key) else {
+        return ExecutionPending
+    }
+    let mut slot = take held
+    if !host_links.can_configure(hub)
+        || slot.fence != Some(clone(token))
+        || slot.incarnation != pin.incarnation
+        || slot.candidate != Some(clone(pin.candidate))
+        || !valid_enrollment(pin, d.signer.public)
+        || !current_controller(mut c, db, pin) {
+        return ExecutionPending
+    }
+    let Ok(reader) = store.reader(db) else {
+        return ExecutionPending
+    }
+    let Ok(
+        history,
+    ) = store.get(reader, store.snapshot(db), c.tables.executions, pin.policy.namespace) else {
+        return ExecutionPending
+    }
+    if !predecessor_matches(pin, history) {
+        return ExecutionPending
+    }
+    let Some(take approval) = candidate_reply(c, d, db, hub, pin) else {
+        return ExecutionPending
+    }
+    send_stream(mut hub, pin.node, ExecutionCandidateReply(take approval))
+    slot.fence = None
+    slot.deployment = Some(clone(pin))
+    slot.request = None
+    map.insert(mut c.execution.pending, take key, take slot)
+    ExecutionAuthorized
+}
+
+// Test the actual writer, including after the durability wait. A roster entry
+// or a previous election alone does not establish current tenure.
+fn current_controller(mut c: Control, db: store.Db, pin: ExecutionDeployment) -> bool waits {
+    if c.execution.external != Some(pin.control)
+        || store.identity_words(db) != pin.control
+        || option.is_some(c.unprotected) {
+        return false
+    }
+    if let Some(mut client) = c.inspector {
+        return controller_tenure(mut client, db, pin.bucket)
+    }
+    false
+}
+
+fn external_endpoint(endpoint: String) -> bool {
+    let Ok(uri) = std.uri.parse(endpoint) else {
+        return false
+    }
+    let span = match uri.host {
+        Some(Name(s)) | Some(Ip6(s)) => s,
+        None => return false,
+    }
+    let name = string.slice(endpoint, span.start, span.end)
+    if !std.string.starts_with(endpoint, "https://")
+        || option.is_some(uri.userinfo)
+        || name == ""
+        || std.string.ends_with(name, ".") {
+        return false
+    }
+    if let Ok(ip) = std.net.parse_ip(name) {
+        return match std.net.unmap_v4(ip) {
+            V4(127, _, _, _)
+                | V4(0, _, _, _)
+                | V6(0, 0, 0, 0, 0, 0, 0, 1)
+                | V6(0, 0, 0, 0, 0, 0, 0, 0) => false,
+            _ => true,
+        }
+    }
+    let mut host_name = string.new()
+    std.string.push_lower(mut host_name, name)
+    std.string.contains(host_name, ".") && !std.string.ends_with(host_name, ".localhost")
+}
+
+fn controller_tenure(
+    mut client: s3.Client,
+    db: store.Db,
+    bucket: platform.operator.BucketCoordinates,
+) -> bool waits {
+    if !external_endpoint(bucket.endpoint)
+        || !s3.endpoint_secure(client)
+        || s3.simulated(client)
+        || s3.proven(client)
+        || s3.linked(client)
+        || bucket_coords_of(s3.bucket_config(client)) != bucket {
+        return false
+    }
+    writer_current(mut client, db)
+}
+
+fn writer_current(mut client: s3.Client, db: store.Db) -> bool waits {
+    let Ok(claim) = store.claim_of(db) else {
+        return false
+    }
+    let Ok(head) = store.head_view(mut client, Some(store.identity(db)), HEAD_OP_MS) else {
+        return false
+    }
+    head.claim == claim
+}
+
+fn execution_place(
+    c: Control,
+    d: Deliveries,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    pin: ExecutionDeployment,
+) -> Option[fleet_kernel.move_kernel.HeadView] waits {
+    let q = view pin.candidate
+    let member = host_links.member(hub, pin.node)?
+    if !host_links.can_configure(hub)
+        || member.status != Serving
+        || placement_incarnation(c, member) != pin.incarnation {
+        return None
+    }
+    let Ok(reader) = store.reader(db) else {
+        return None
+    }
+    let snap = store.snapshot(db)
+    let key = registration_key(pin.node, GroupRegistration(clone(q.group)))
+    let Ok(Some(reg)) = store.get(reader, snap, c.tables.registrations, key) else {
+        return None
+    }
+    let Some(RegisteredGroup(birth, _)) = view reg.facts else {
+        return None
+    }
+    let Ok(Some(order)) = store.get(reader, snap, d.tables.orders, q.place) else {
+        return None
+    }
+    let Ok(Some(row)) = store.get(reader, snap, c.tables.places, q.place) else {
+        return None
+    }
+    let k = view row.kernel
+    if birth != q.incarnation
+        || reg.incarnation != pin.incarnation
+        || order.order.group != q.group
+        || order.order.place != q.place
+        || order.order.node != pin.node
+        || order.order.incarnation != pin.incarnation
+        || order.outcome != Some(Taken)
+        || !ed25519.verify(d.signer.public, order_message(order.order), order.signature)
+        || row.head_store != Some(store.StoreId(hi: q.original.0, lo: q.original.1))
+        || k.incumbent_node != pin.node
+        || k.incumbent_incarnation != pin.incarnation
+        || k.frozen
+        || k.barrier != BarrierClear
+        || list.len(k.open_permits) != 0
+        || k.known_head.pair.epoch == 0 {
+        return None
+    }
+    let Ok(None) = store.get(reader, snap, c.tables.removals, q.place) else {
+        return None
+    }
+    let Ok(None) = store.get(reader, snap, c.tables.class_removal_requests, q.place) else {
+        return None
+    }
+    let Ok(None) = store.get(reader, snap, c.tables.revoked_buckets, pin.node) else {
+        return None
+    }
+    Some(clone(k.known_head))
+}
+
+// Compare the independently witnessed bytes, not just StoreId and journal
+// sequence. The latter is not a branch version or proof of ancestry.
+fn place_digest(mut client: s3.Client) -> Option[Inline[u8, 32]] waits {
+    let due = s3.deadline_after_ms(client, HEAD_OP_MS)
+    let (meta, take raw) = s3.fetch(mut client, "head", list.with_capacity(131072), due)
+    let Ok(m) = meta else {
+        return None
+    }
+    if m.size != list.len(raw) {
+        return None
+    }
+    Some(std.sha256.hash(raw))
+}
+
+fn authoritative_place(
+    mut c: Control,
+    pin: ExecutionDeployment,
+    known: fleet_kernel.move_kernel.HeadView,
+    expected: Inline[u8, 32],
+) -> bool waits {
+    let Some(take held) = take_turn_client(mut c, pin.candidate.place) else {
+        return false
+    }
+    let mut client = take held
+    let valid = witnessed_place(mut client, pin, known, expected)
+    return_turn_client(mut c, take client)
+    valid
+}
+
+fn witnessed_place(
+    mut client: s3.Client,
+    pin: ExecutionDeployment,
+    known: fleet_kernel.move_kernel.HeadView,
+    expected: Inline[u8, 32],
+) -> bool waits {
+    let id = store.StoreId(hi: pin.policy.original.0, lo: pin.policy.original.1)
+    let witnessed = place_digest(mut client) == Some(expected)
+    let seen = store.head_view(mut client, Some(id), HEAD_OP_MS)
+    let stable = witnessed && place_digest(mut client) == Some(expected)
+    let Ok(head) = seen else {
+        return false
+    }
+    stable
+        && kernel_head(head) == Some(clone(known))
+        && head.activation == pin.candidate.activation
+        && head.binding == pin.candidate.binding
+}
+
+fn approve_candidate(
+    mut c: Control,
+    d: Deliveries,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    from: u64,
+    incarnation: u64,
+    raw: Bytes,
+) -> Option[Bytes] waits {
+    let codec: std.codec.Codec[platform.operator.ExecutionCandidate] = std.codec.of()
+    let Ok(q) = std.codec.decode(codec, raw) else {
+        return None
+    }
+    let key = (from, clone(q.group))
+    let Some(take held) = map.remove(mut c.execution.pending, key) else {
+        return None
+    }
+    let mut slot = take held
+    if option.is_none(slot.deployment) {
+        slot.incarnation = incarnation
+        slot.candidate = Some(clone(q))
+        map.insert(mut c.execution.pending, take key, take slot)
+        return None
+    }
+    let pin = clone(slot.deployment)?
+    map.insert(mut c.execution.pending, take key, take slot)
+    if pin.incarnation != incarnation || pin.candidate != q || !current_controller(mut c, db, pin) {
+        return None
+    }
+    candidate_reply(c, d, db, hub, pin)
+}
+
+fn candidate_reply(
+    c: Control,
+    d: Deliveries,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    pin: ExecutionDeployment,
+) -> Option[Bytes] waits {
+    let _ = execution_place(c, d, db, hub, pin)?
+    let q = view pin.candidate
+    let approval = platform.operator.ExecutionApproval(
+        group: clone(q.group),
+        incarnation: q.incarnation,
+        place: q.place,
+        registration: clone(q.registration),
+        custody: clone(q.custody),
+        policy: clone(pin.policy),
+    )
+    let out: std.codec.Codec[platform.operator.ExecutionApproval] = std.codec.of()
+    let mut body: Bytes = list.new()
+    if let Error(_) = std.codec.encode(out, mut body, approval) {
+        return None
+    }
+    Some(take body)
+}
+
+type ExecutionWrite: send {
+    records: store.Table[Bytes, runner.ExecutionHistory],
+    challenges: store.Table[Bytes, Bytes],
+    pin: ExecutionDeployment,
+    proof: ExecutionWitness
+}
+
+fn write_execution(
+    mut tx: store.Tx,
+    e: ExecutionWrite,
+) -> Result[Option[(runner.ExecutionHistory, Bytes)], store.Error] {
+    if option.is_some(store.fetch(tx, e.challenges, e.proof.request.challenge)?) {
+        return Ok(None)
+    }
+    let Some(
+        take history,
+    ) = runner.record_execution(
+        mut tx,
+        e.records,
+        e.pin.predecessor,
+        e.pin.policy,
+        e.proof.request.opening,
+        e.proof.vacant,
+    )? else {
+        return Ok(None)
+    }
+    let Some(take commitment) = runner.execution_commitment(history) else {
+        return Error(Missing("execution commitment"))
+    }
+    store.put(mut tx, e.challenges, e.proof.request.challenge, commitment)?
+    Ok(Some((take history, take commitment)))
+}
+
+fn advance_execution(
+    mut db: store.Db,
+    tables: ControlTables,
+    pin: ExecutionDeployment,
+    proof: ExecutionWitness,
+) -> Result[Option[(runner.ExecutionHistory, Bytes)], MoveError] waits {
+    let input = ExecutionWrite(
+        records: store.copy_env(tables.executions),
+        challenges: store.copy_env(tables.challenges),
+        pin: clone(pin),
+        proof: clone(proof),
+    )
+    let ran = store.run(mut db, None, take input, write_execution) ?=> |_| Storage
+    let Committed(store.Done(value: take value, ticket, ..)) = take ran else {
+        return Error(Storage)
+    }
+    let _ = store.durable(mut db, ticket) ?=> |_| Storage
+    Ok(take value)
+}
+
+fn execution_reply(
+    signer: Signer,
+    request: platform.operator.ExecutionRequest,
+    take history: runner.ExecutionHistory,
+) -> Option[Bytes] {
+    if signer.public != history.policy.authority
+        || history.policy != request.policy
+        || history.current != request.opening {
+        return None
+    }
+    let message = runner.execution_receipt_message(history, request.challenge)?
+    let signature = sign_bytes(signer, message)?
+    let reply = platform.operator.ExecutionReply(
+        challenge: clone(request.challenge),
+        history: take history,
+        signature: take signature,
+    )
+    let codec: std.codec.Codec[platform.operator.ExecutionReply] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    if let Error(_) = std.codec.encode(codec, mut raw, reply) {
+        return None
+    }
+    Some(take raw)
+}
+
+fn observe_execution(mut state: ExecutionState, from: u64, incarnation: u64, raw: Bytes) {
+    let codec: std.codec.Codec[platform.operator.ExecutionRequest] = std.codec.of()
+    let Ok(take request) = std.codec.decode(codec, raw) else {
+        return
+    }
+    let key = (from, clone(request.opening.term.group))
+    let Some(take held) = map.remove(mut state.pending, key) else {
+        return
+    }
+    let mut slot = take held
+    if let Some(pin) = view slot.deployment {
+        if pin.incarnation == incarnation
+            && valid_request(pin, request)
+            && slot.request != Some(clone(request)) {
+            slot.fence = None
+            slot.request = Some(take request)
+        }
+    }
+    map.insert(mut state.pending, take key, take slot)
+}
+
+fn attest_execution(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    mut hub: host_links.HostLinks,
+    node: u64,
+    token: Bytes,
+    proof: ExecutionWitness,
+) -> OperatorAnswer waits {
+    let key = (node, clone(proof.request.opening.term.group))
+    let Some(take slot) = map.remove(mut c.execution.pending, key) else {
+        return ExecutionPending
+    }
+    let Some(approved) = view slot.deployment else {
+        return ExecutionPending
+    }
+    if slot.fence != Some(clone(token)) || slot.request != Some(clone(proof.request)) {
+        return ExecutionPending
+    }
+    let Some(known) = execution_place(c, d, db, hub, approved) else {
+        return ExecutionPending
+    }
+    if !authoritative_place(mut c, approved, known, proof.place_head)
+        || !current_controller(mut c, db, approved) {
+        return ExecutionPending
+    }
+    if let Some(mut inspector) = c.inspector {
+        match durable_receipt(mut db, c.tables, mut inspector, d.signer, approved, proof) {
+            Ok(Some((take raw, take head))) => {
+                send_stream(mut hub, node, ExecutionReply(take raw))
+                return ExecutionAdmitted(take head)
+            },
+            Error(e) => return DeployRefused(e),
+            _ => (),
+        }
+    }
+    ExecutionPending
+}
+
+fn durable_receipt(
+    mut db: store.Db,
+    tables: ControlTables,
+    mut inspector: s3.Client,
+    signer: Signer,
+    pin: ExecutionDeployment,
+    proof: ExecutionWitness,
+) -> Result[Option[(Bytes, Bytes)], MoveError] waits {
+    if !valid_request(pin, proof.request)
+        || !valid_enrollment(pin, signer.public)
+        || pin.control != store.identity_words(db)
+        || !writer_current(mut inspector, db) {
+        return Ok(None)
+    }
+    let Some((take history, take head)) = advance_execution(mut db, tables, pin, proof)? else {
+        return Ok(None)
+    }
+    if !writer_current(mut inspector, db) {
+        return Ok(None)
+    }
+    let Some(take raw) = execution_reply(signer, proof.request, take history) else {
+        return Ok(None)
+    }
+    Ok(Some((take raw, take head)))
+}
