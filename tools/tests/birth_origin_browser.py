@@ -79,7 +79,7 @@ def main(command_prefix):
         root = Path(work)
         stage_libraries(ROOT / "core", root, ["claim_rule", "store", "explore", "runner"])
         runner = root / "programs/runner"
-        fixture = Path(__file__).with_suffix(".hirsel").read_text()
+        fixture = Path(__file__).with_suffix(".hirsel.in").read_text()
         with (runner / "runner-front-origin-law.hirsel").open("a") as out:
             out.write("\n" + fixture.replace("CONTROL_PORT", f"{listener.getsockname()[1]}u16"))
         manifest = runner / "hirsel.hcfg"
