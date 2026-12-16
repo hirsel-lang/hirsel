@@ -8,7 +8,7 @@ pub mod checked;
 pub use checked::Driver;
 pub use hirsel_core_ids::module_build::ExportSelection;
 pub mod code_store;
-use checked::{AuthorityReport, Checked};
+use checked::{AuthorityReport, CheckReuse, Checked};
 pub mod diagnostics;
 pub mod entry_show;
 pub mod exec_launch;
@@ -184,7 +184,7 @@ impl Driver {
         mut compute: Option<&mut dyn checked::ProductProof>,
         reuse: checked::CheckReuse<'_, '_>,
     ) -> io::Result<Checked> {
-        use checked::CheckReuse;
+        let mut workspace = None;
         let mut pin_proof = None;
         let mut probe = None;
         let (mut editor, mut dev, sdk) = match reuse {
@@ -199,6 +199,10 @@ impl Driver {
                 manifest,
             } => {
                 probe = Some((store, prepared, parse, manifest));
+                (None, None, None)
+            }
+            CheckReuse::Workspace(check) => {
+                workspace = Some(check);
                 (None, None, None)
             }
             CheckReuse::Ordinary => (None, None, None),
@@ -651,7 +655,7 @@ impl Driver {
                     &p,
                     &resolution_inputs,
                     &test_sources,
-                    report_authority == AuthorityReport::LibraryDocs,
+                    report_authority,
                 );
             }
             result.collect_foreign_headers(&p);
@@ -981,10 +985,8 @@ impl Driver {
         let result = Arc::new(result);
         meter.finish("publish/commit and Arc move");
         drop(index);
-        if let Some((_, editor)) = editor {
-            editor.resolutions(resolutions);
-        } else {
-            drop(resolutions);
+        if let Some(check) = editor.map(|(_, check)| check).or(workspace) {
+            check.resolutions(resolutions);
         }
         drop((keys, prior, request));
         meter.finish("publish/scratch cleanup");

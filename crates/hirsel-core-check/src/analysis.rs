@@ -141,12 +141,6 @@ impl References {
         ))
     }
 
-    pub fn entries(&self) -> impl Iterator<Item = (&Key, &Occurrence)> {
-        self.by_key
-            .iter()
-            .flat_map(|(key, sites)| sites.iter().map(move |site| (key, site)))
-    }
-
     pub fn occurrences(&self, key: &Key) -> impl Iterator<Item = &Occurrence> {
         self.by_key.get(key).into_iter().flatten()
     }
@@ -201,9 +195,28 @@ pub fn binder_declaration(
     )
 }
 
-pub fn member_references(product: &CheckProduct, check: &Check, owner: &PackageId) -> References {
+pub fn member_references(
+    product: &CheckProduct,
+    check: &Check,
+    owner: &PackageId,
+) -> Vec<(Key, Occurrence)> {
     use hirsel_core_resolve::Target;
-    let mut references = References::default();
+    // Workspace snapshots serialize by key once. Avoid building the editor's
+    // reverse index (a separate set of keys for every source span).
+    let mut references = Vec::new();
+    let mut record = |key, path: &Path, span: Span, declaration| {
+        if !span.is_empty() {
+            references.push((
+                key,
+                Occurrence {
+                    path: path.to_owned(),
+                    start: span.start,
+                    end: span.end,
+                    declaration,
+                },
+            ));
+        }
+    };
     let index = &product.index;
     for (file, rows) in product.files.iter().zip(&check.resolutions) {
         if index.module_path(file.module).package != *owner {
@@ -217,17 +230,15 @@ pub fn member_references(product: &CheckProduct, check: &Check, owner: &PackageI
             let ordinal = ordinal as u32;
             for binder in &resolution.binders {
                 let (key, location) = binder_declaration(path, ordinal, item, binder);
-                references.declaration(key, &location);
+                record(key, path, location.selection, true);
             }
             if let Some(id) = declared_definition(product, file, item, ordinal) {
                 let selection = absolute(item, index.get(id).site.span);
-                references.declaration(
+                record(
                     Key::Definition(index.definition_path(id), None),
-                    &Location {
-                        path: path.to_owned(),
-                        selection,
-                        declaration: selection,
-                    },
+                    path,
+                    selection,
+                    true,
                 );
             }
             for &usage in &resolution.names {
@@ -241,10 +252,12 @@ pub fn member_references(product: &CheckProduct, check: &Check, owner: &PackageI
                     .copied()
                     .or(item.tree.node(usage.node).token)
                 {
-                    references.use_site(key, path, absolute(item, item.token_span(token)));
+                    record(key, path, absolute(item, item.token_span(token)), false);
                 }
             }
         }
     }
+    references.sort_unstable();
+    references.dedup();
     references
 }

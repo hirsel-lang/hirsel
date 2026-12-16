@@ -707,8 +707,8 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
     isolated_common = {key: value for key, value in common.items() if key != "args"}
     if name == PACK_SUITE:
         isolated_common["files_env"] = {}
-    # The Place install is read only by the bodies that install a Place; a
-    # listing runs no body and a delegated-cgroup case installs none.
+    # Both pool and delegated workspace laws can require a specific installation.
+    installs = {case: dict(isolated_common, files_env = dict(common["files_env"], HIRSEL_PLACE_TEST_INSTALL = target)) for case, target in install_cases.items()}
     without_place = dict(isolated_common, files_env = {key: value for key, value in isolated_common["files_env"].items() if key != "HIRSEL_PLACE_TEST_INSTALL"})
     if sharded:
         _rust_test(
@@ -726,8 +726,6 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
         case_files = common["files_env"]
         if name == PACK_SUITE:
             case_files = {key: files_env[key] for key in PACK_CASE_FILES[case]}
-        if case in install_cases:
-            case_files = dict(case_files, HIRSEL_PLACE_TEST_INSTALL = install_cases[case])
         _rust_test(
             name = target,
             args = ["--exact", case],
@@ -735,7 +733,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
             exec_compatible_with = test_platform(name),
             pool = not TESTS_ON_HOST,
             extra_env = {"HIRSEL_TEST_DEDICATED_CASE": case},
-            **dict(isolated_common, files_env = case_files)
+            **installs.get(case, dict(isolated_common, files_env = case_files))
         )
     host_targets = []
     openat2_targets = []
@@ -771,7 +769,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
             exec_compatible_with = [budget_constraint("host")],
             pool = False,
             extra_env = environment,
-            **(without_place if requirement == "user-scope" else isolated_common)
+            **installs.get(case, without_place if requirement == "user-scope" else isolated_common)
         )
     if openat2_targets:
         suite(name = name + "-openat2", tests = openat2_targets, labels = ["local-execution", "requires-openat2"])

@@ -243,7 +243,6 @@ pub fn run_request(
     out.text(host)?;
     out.count(inventory.len())?;
     let mut driver = Driver::new(compiler);
-    let mut cache = editor_cache::Cache::default();
     for (directory, files) in &inventory {
         let dir = directory.as_str();
         let pinned = members
@@ -311,11 +310,14 @@ pub fn run_request(
         }
         let result = closure.and_then(|packages| {
             let member = members[dir].as_ref().unwrap();
+            // Return the previous owner's scratch pages before opening the
+            // next closure under the worker's writable-memory limit.
+            hirsel_core_check::working_sets::release_unused_pages();
             let request = member.request(store, dir, &packages, &members, &toolchain)?;
             checked(dir);
             let mut check = editor_cache::Check::default();
             let product = driver
-                .check_for_editor(request, &mut cache, &mut check)
+                .check_for_workspace(request, &mut check)
                 .map_err(|e| e.to_string())?;
             Ok((product, check))
         });
@@ -456,6 +458,7 @@ impl Member {
         let mut request = CheckRequest::library_request(None, store).map_err(|e| e.to_string())?;
         let mut ceilings = BTreeMap::<Id, Vec<_>>::new();
         let mut bound = BTreeSet::new();
+        let mut directories = BTreeMap::new();
         let mut needs_std = false;
         for &path in packages {
             let member = members[path].as_ref().unwrap();
@@ -496,16 +499,9 @@ impl Member {
             if selected {
                 namespace.test_aliases = member.test_dependencies.keys().cloned().collect();
             }
-            for source in &mut package.sources {
-                let file = source.package_path.as_deref().unwrap();
-                let name = if member.root.is_some() {
-                    format!("{path}/sources/{file}")
-                } else {
-                    format!("{path}/{file}")
-                };
-                let captured = source.captured.as_mut().unwrap();
-                captured.name = Some(name.clone());
-                source.file = name.into();
+            directories.insert(package.package.clone(), path);
+            for source in &package.sources {
+                let captured = source.captured.as_ref().unwrap();
                 needs_std |= [b"hub_call".as_slice(), b"child_call"]
                     .iter()
                     .any(|needle| captured.bytes.windows(needle.len()).any(|s| s == *needle));
@@ -534,6 +530,25 @@ impl Member {
         }
         if needs_std && !bound.is_empty() {
             toolchain.use_images(&mut request, &self.content.id)?;
+        }
+        // Image stamps include diagnostic names. Keep the package-relative names
+        // through image selection so an exact pin shared with the toolchain
+        // doesn't invalidate every installed image above it. Only sources still
+        // checked here (including any fallback) need snapshot paths.
+        for package in &mut request.inputs.packages {
+            let Some(path) = directories.get(&package.package) else {
+                continue;
+            };
+            for source in &mut package.sources {
+                let file = source.package_path.as_deref().unwrap();
+                let name = if path.starts_with('@') {
+                    format!("{path}/sources/{file}")
+                } else {
+                    format!("{path}/{file}")
+                };
+                source.captured.as_mut().unwrap().name = Some(name.clone());
+                source.file = name.into();
+            }
         }
         Ok(request)
     }
@@ -683,8 +698,8 @@ fn project(
     out.count(rows.bytes.len())?;
     out.write(&rows.bytes)?;
     let references = analysis::member_references(product, check, owner);
-    out.count(references.entries().count())?;
-    for (key, site) in references.entries() {
+    out.count(references.len())?;
+    for (key, site) in references {
         let identity = match key {
             Key::Definition(def, _) => def.to_string(),
             Key::Binder(path, ordinal, id) => format!("{}@{ordinal}:{id}", path.display()),

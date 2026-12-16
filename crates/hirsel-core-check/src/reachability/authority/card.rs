@@ -156,12 +156,18 @@ pub fn carried(
     program: &Program<'_>,
     inputs: &CorpusManifest,
     test_sources: &BTreeSet<SourceId>,
-    include_toolchain: bool,
+    report: crate::checked::AuthorityReport,
 ) -> Cards {
+    use crate::checked::AuthorityReport;
     let mut cards: Cards = inputs
         .packages
         .iter()
-        .filter(|p| include_toolchain || (p.namespace.is_some() && !p.toolchain))
+        .filter(|p| {
+            report == AuthorityReport::LibraryDocs
+                || (p.namespace.is_some()
+                    && !p.toolchain
+                    && (report != AuthorityReport::Workspace || !p.sources.is_empty()))
+        })
         .map(|p| (p.package.clone(), Card::default()))
         .collect();
     let public: BTreeSet<_> = program
@@ -214,36 +220,36 @@ fn core_kind(path: &DefPath) -> u32 {
         .map_or(0, |ordinal| 1 << ordinal)
 }
 
-fn held(program: &Program<'_>, ty: TyId, active: &mut BTreeSet<TyId>) -> u32 {
-    if !active.insert(ty) {
+// Each root unions the masks of all reachable types. A shared subtree
+// contributes its bits once even when many fields reach it.
+fn held(program: &Program<'_>, ty: TyId, seen: &mut BTreeSet<TyId>) -> u32 {
+    if !seen.insert(ty) {
         return 0;
     }
-    let result = match program.types.kind(ty) {
+    match program.types.kind(ty) {
         TyKind::Fn(..) => FUNCTION,
         TyKind::Tuple(items) => items
             .iter()
-            .fold(0, |mask, t| mask | held(program, *t, active)),
-        TyKind::Array(t, _) | TyKind::View(t) | TyKind::Anchored(t, _) => held(program, *t, active),
+            .fold(0, |mask, t| mask | held(program, *t, seen)),
+        TyKind::Array(t, _) | TyKind::View(t) | TyKind::Anchored(t, _) => held(program, *t, seen),
         TyKind::Adt(id, args) => {
             let decl = &program.decls[id.0 as usize];
             let arguments = args
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| decl.opaque || decl.summary.holds_params.contains(*i))
-                .fold(0, |mask, (_, t)| mask | held(program, *t, active));
+                .fold(0, |mask, (_, t)| mask | held(program, *t, seen));
             core_kind(&decl.path)
                 | arguments
                 | match decl.body {
-                    DeclBody::Alias(t) => held(program, t, active),
+                    DeclBody::Alias(t) => held(program, t, seen),
                     _ => decl
                         .all_fields()
-                        .fold(0, |mask, field| mask | held(program, field.ty, active)),
+                        .fold(0, |mask, field| mask | held(program, field.ty, seen)),
                 }
         }
         _ => 0,
-    };
-    active.remove(&ty);
-    result
+    }
 }
 
 pub fn holds_function(program: &Program<'_>, ty: TyId) -> bool {

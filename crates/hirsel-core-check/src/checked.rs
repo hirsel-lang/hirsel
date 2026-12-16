@@ -179,6 +179,7 @@ pub enum CheckReuse<'a, 'cache> {
     },
     Publication(&'a mut crate::publication_proof::PinProofs),
     Sdk(&'a mut crate::sdk_place::Selection),
+    Workspace(&'a mut crate::editor_cache::Check),
     Editor(
         &'a mut crate::editor_cache::Cache,
         &'a mut crate::editor_cache::Check,
@@ -400,7 +401,7 @@ impl Driver {
         }
     }
     pub fn check_for_authority(&mut self, request: CheckRequest) -> io::Result<Arc<CheckProduct>> {
-        self.check_authority(request, AuthorityReport::Packages)
+        self.check_authority(request, AuthorityReport::Packages, CheckReuse::Ordinary)
     }
 
     /// Check the toolchain libraries for the signed documentation index.
@@ -408,13 +409,41 @@ impl Driver {
         &mut self,
         request: CheckRequest,
     ) -> io::Result<Arc<CheckProduct>> {
-        self.check_authority(request, AuthorityReport::LibraryDocs)
+        self.check_authority(request, AuthorityReport::LibraryDocs, CheckReuse::Ordinary)
+    }
+
+    /// Workspace queries need resolutions, but no editor type tables or
+    /// session cache. Use ordinary body reuse and the full package report.
+    pub fn check_for_workspace(
+        &mut self,
+        request: CheckRequest,
+        check: &mut crate::editor_cache::Check,
+    ) -> io::Result<Arc<CheckProduct>> {
+        self.check_authority(
+            request,
+            AuthorityReport::Workspace,
+            CheckReuse::Workspace(check),
+        )
+    }
+
+    pub fn check_for_editor(
+        &mut self,
+        request: CheckRequest,
+        cache: &mut crate::editor_cache::Cache,
+        editor: &mut crate::editor_cache::Check,
+    ) -> io::Result<Arc<CheckProduct>> {
+        self.check_authority(
+            request,
+            AuthorityReport::Packages,
+            CheckReuse::Editor(cache, editor),
+        )
     }
 
     fn check_authority(
         &mut self,
         request: CheckRequest,
         report: AuthorityReport,
+        reuse: CheckReuse<'_, '_>,
     ) -> io::Result<Arc<CheckProduct>> {
         hirsel_core_ids::published::catch_io(|| {
             self.check_inner::<false>(
@@ -424,27 +453,7 @@ impl Driver {
                 report,
                 &[],
                 None,
-                CheckReuse::Ordinary,
-            )?
-            .product()
-        })
-    }
-
-    pub fn check_for_editor(
-        &mut self,
-        request: CheckRequest,
-        cache: &mut crate::editor_cache::Cache,
-        editor: &mut crate::editor_cache::Check,
-    ) -> io::Result<Arc<CheckProduct>> {
-        hirsel_core_ids::published::catch_io(|| {
-            self.check_inner::<false>(
-                request,
-                &mut Meter::new(false),
-                None,
-                AuthorityReport::Packages,
-                &[],
-                None,
-                CheckReuse::Editor(cache, editor),
+                reuse,
             )?
             .product()
         })
@@ -523,6 +532,9 @@ pub(super) fn capture(
 pub enum AuthorityReport {
     None,
     Packages,
+    /// Report exports for source packages. Checked images already carry
+    /// the facts required to enforce every dependency ceiling.
+    Workspace,
     LibraryDocs,
 }
 

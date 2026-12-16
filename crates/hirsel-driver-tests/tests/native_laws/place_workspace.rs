@@ -70,15 +70,109 @@ fn ordinary_place_workspace_from_hirsel() {
     );
 }
 
+fn component(input: &mut Vec<u8>, bytes: &[u8]) {
+    input.extend((bytes.len() as u64).to_le_bytes());
+    input.extend(bytes);
+}
+
+#[test]
+fn workspace_shared_pins_and_tests_fit_the_worker_budget() {
+    use hirsel_compiler::{GrantSettings, grant::Designation, workspace::Reader};
+    use hirsel_pkg::package_content::{Id, toolchain_supply};
+
+    // Supply published dependencies both explicitly and through an installed
+    // parent. Renaming them before image lookup forces the parent to rebuild.
+    let (_, pins) = toolchain_supply(vec![Id {
+        name: "store".into(),
+        major: 1,
+    }])
+    .unwrap();
+    assert!(pins.len() >= 2);
+    let mut dependencies =
+        vec![r#"("runner", Toolchain(package: "runner", major: 1, authority: []))"#.to_owned()];
+    for (index, (root, pin)) in pins.iter().enumerate() {
+        let id = &pin.content.id;
+        dependencies.push(format!(
+            r#"("dep{index}", Published(package: "{}", major: {}, root: "{root}", locator: Store, authority: []))"#,
+            id.name, id.major
+        ));
+    }
+    let manifest = format!(
+        r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+        sources: [("main.hirsel", "main")], dependencies: [{}],
+        tests: Some(Tests(sources: [("test.hirsel", "main")], root_limit: None, grants: [], runs: [])))"#,
+        dependencies.join(", ")
+    );
+    let mut open = b"HIRSELWS\x00\x01".to_vec();
+    component(&mut open, b"host");
+    open.extend((1 + pins.len() as u64).to_le_bytes());
+    component(&mut open, b"app");
+    open.extend(3u64.to_le_bytes());
+    for (path, text) in [
+        ("hirsel.hcfg", manifest.as_str()),
+        ("main.hirsel", "pub fn value() -> u64 { 7u64 }"),
+        ("test.hirsel", "fn verify_value() -> u64 { value() }"),
+    ] {
+        component(&mut open, path.as_bytes());
+        component(&mut open, text.as_bytes());
+    }
+    for (root, pin) in &pins {
+        component(&mut open, format!("@{}", ContentHash(root.0)).as_bytes());
+        open.extend(1u64.to_le_bytes());
+        component(&mut open, b"content");
+        component(&mut open, &pin.encoded);
+    }
+
+    let host = workspace_host();
+    let mut settings = GrantSettings::read(None, &[], 2 << 30).unwrap();
+    assert_eq!(settings.check.memory_bytes, 512 << 20);
+    let grant = Designation::new(host.compiler.clone(), settings.clone());
+    let (tag, result) = grant.check(&open);
+    assert_eq!(tag, 0, "{}", String::from_utf8_lossy(&result));
+    let mut state = Reader(&result);
+    state.text().unwrap();
+    state.text().unwrap();
+    assert_eq!(state.byte().unwrap(), 1);
+    state.text().unwrap();
+    assert_eq!(state.count().unwrap(), 1 + pins.len());
+    let mut test_use = false;
+    for _ in 0..=pins.len() {
+        let dir = state.text().unwrap();
+        for _ in 0..state.count().unwrap() {
+            state.text().unwrap();
+            state.bytes().unwrap();
+        }
+        state.text().unwrap();
+        let mut facts = Reader(state.bytes().unwrap());
+        facts.text().unwrap();
+        let coverage = facts.byte().unwrap();
+        let reason = facts.text().unwrap();
+        assert_eq!(coverage, 0, "{dir}: {reason}");
+        assert_eq!(facts.bytes().unwrap(), &[0; 12], "{dir}");
+        for _ in 0..facts.count().unwrap() {
+            let name = facts.text().unwrap();
+            let path = facts.text().unwrap();
+            facts.count().unwrap();
+            facts.count().unwrap();
+            let declaration = facts.byte().unwrap();
+            test_use |=
+                name == "local/app@1/main/value" && path == "app/test.hirsel" && declaration == 0;
+        }
+    }
+    state.finish().unwrap();
+    assert!(test_use);
+
+    settings.check.memory_bytes = 32 << 20;
+    assert_eq!(
+        Designation::new(host.compiler, settings).check(&open),
+        (6, vec![])
+    );
+}
+
 #[test]
 fn workspace_revalidates_transitive_toolchain_before_reusing_facts() {
     use hirsel_compiler::{GrantSettings, grant::Designation, workspace::Reader};
     use hirsel_pkg::package_content::PackageArchive;
-
-    fn component(input: &mut Vec<u8>, bytes: &[u8]) {
-        input.extend((bytes.len() as u64).to_le_bytes());
-        input.extend(bytes);
-    }
 
     let host = workspace_host();
     let grant = Designation::new(

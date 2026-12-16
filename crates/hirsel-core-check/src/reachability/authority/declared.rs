@@ -469,11 +469,15 @@ pub(super) fn collect(
                 .insert(path, roots);
         }
     }
-    // A bound package an image holds is solved once, when the image is
-    // made: its facts are the image's.
+    // Workspace checks only project source exports. As in an ordinary check,
+    // use each imported package's verified facts for its ceilings. The source
+    // roots still traverse calls into those packages for their own witnesses.
     let imaged = image
         .as_ref()
-        .filter(|_| cards.is_none())
+        .filter(|_| {
+            cards.is_none()
+                || product.authority_report == crate::checked::AuthorityReport::Workspace
+        })
         .map(|image| &image.authority);
     let cache = cache.filter(|_| cards.is_none() && product.accepted());
     let Some((store, key)) = cache else {

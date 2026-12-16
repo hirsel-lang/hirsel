@@ -67,8 +67,15 @@ FILE_RING_TEST_CASES = {
     ],
 }
 
+DRIVER_WORKSPACE_CASES = [
+    "native::tests::ordinary_place_workspace_from_hirsel",
+    "native::tests::workspace_revalidates_transitive_toolchain_before_reusing_facts",
+    "native::tests::workspace_shared_pins_and_tests_fit_the_worker_budget",
+]
+
 # These laws create delegated systemd user scopes or measure their io.pressure.
 USER_SCOPE_TEST_CASES = {
+    "hirsel-driver-tests-test-native_laws": DRIVER_WORKSPACE_CASES,
     "hirsel-cli-package-unittest": [
         "registry_publish::laws::local_git::publish_local_git_proves_the_exact_closure_and_cold_install_needs_no_git",
     ],
@@ -111,7 +118,9 @@ DRIVER_IMAGE_CASES = [
 PLACE_INSTALL_CASES = {
     "hirsel-driver-tests-test-native_laws": {
         "native::tests::installed_packed_std_owners_match_recipe": "//:place-test-install",
-    } | {case: "//:driver-image-install" for case in DRIVER_IMAGE_CASES},
+    } | {case: "//:driver-image-install" for case in DRIVER_IMAGE_CASES} | {
+        case: "//:place-test-images" for case in DRIVER_WORKSPACE_CASES
+    },
 }
 
 # Both library selections exercise the same recipe-edit latency gate on
@@ -166,7 +175,9 @@ POOL_TEST_CASES = {
         "launcher::s1_assembly_laws::s1_launcher_single_executor_and_assembly_cache_law",
         "launcher::source_laws::publish_bounds_laws::cold_fleet_place_assembles_under_two_gib",
     ],
-    "hirsel-driver-tests-test-native_laws": list(PLACE_INSTALL_CASES["hirsel-driver-tests-test-native_laws"].keys()) + [
+    "hirsel-driver-tests-test-native_laws": [
+        case for case in PLACE_INSTALL_CASES["hirsel-driver-tests-test-native_laws"] if case not in DRIVER_WORKSPACE_CASES
+    ] + [
         "native::tests::store_recovery::allocation_sweep",
     ],
     "hirsel-core-rt-unittest": ["units::check::tests::" + case for case in [
