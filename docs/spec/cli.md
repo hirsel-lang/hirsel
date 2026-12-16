@@ -3014,6 +3014,29 @@ hirsel secret set api_token --state DIR
 hirsel secret rotate api_token --state DIR
 ```
 
+For a local App, select the dev Catalog before the first `hirsel dev` with
+`--app PATH`. Use the directory containing `app.hirsel` or the composition file.
+The checked dev plan must select a Place. No member, launcher or listener starts
+during provisioning.
+
+```sh
+hirsel secret init --app . --recovery-recipient HEX
+hirsel secret set api_token --app app.hirsel
+hirsel secret status --app . --json
+hirsel secret rotate api_token --app .
+hirsel secret status --app . --manifest app.hirsel --json
+hirsel dev app.hirsel
+```
+
+`--app`, `--state` and `--context` are mutually exclusive. Only `secret init`
+creates missing App state. Stop the App before using any of the four commands.
+Each holds the same exclusive lock as `hirsel dev` and refuses a busy Catalog,
+a nonprivate directory or a Catalog whose ownership does not match the canonical
+workspace and exact App key. `--manifest` with `--app` must select that same
+workspace and App. Without `--manifest`, JSON status lists installed names and
+generations. `set` and `rotate` also accept `--encrypted` with `--app`.
+**`hirsel dev --fresh` discards the Catalog, including its sealed secrets.**
+
 A terminal prompts with echo off. A pipe supplies exact bytes, including any final
 newline. Set creates generation 1 and refuses an existing name. Rotate verifies the
 current generation and stages its successor. Both verify the staged ciphertext on

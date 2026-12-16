@@ -119,6 +119,7 @@ mod packed_tests;
 #[path = "dev_workspace.rs"]
 mod workspace;
 use packed::Stageable;
+pub(in crate::request) use workspace::secret_catalog;
 #[path = "dev_sources.rs"]
 mod sources;
 use sources::{Sources, fallback_sources, sources, web_assets};

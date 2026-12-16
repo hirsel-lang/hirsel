@@ -159,22 +159,13 @@ fn reconcile(
 }
 
 fn render_manifest_status(
-    compiler: hirsel_core_ids::CompilerIdentity,
+    declaration: &Declaration,
     vault: &Vault,
     state: &Path,
     manifest_arg: &Path,
-    package_store: Option<&Path>,
     settings_arg: Option<&Path>,
     json: bool,
 ) -> Result<i32, Error> {
-    let declaration = Declaration::open(
-        compiler,
-        manifest_arg,
-        &[],
-        &Default::default(),
-        package_store,
-    )
-    .map_err(|f| f.to_string())?;
     let required = declaration.sealed_bindings()?;
     let host_bound = host_sealed_bindings(state, settings_arg)?;
     let (host, installed) = vault.inventory()?;
@@ -289,10 +280,12 @@ fn key(text: &str) -> Result<Key, Error> {
         .and_then(|v| v.try_into().ok())
         .ok_or_else(|| "expected a 32-byte public key in hex".into())
 }
-pub fn run(
+pub fn run<G>(
     compiler: hirsel_core_ids::CompilerIdentity,
     request: Request<Opt>,
+    open_app: impl FnOnce(&Path, bool, Option<&Declaration>) -> Result<(PathBuf, G), Error>,
 ) -> Result<i32, Error> {
+    let mut app = None;
     let mut state = None;
     let mut context = None;
     let mut manifest = None;
@@ -305,6 +298,7 @@ pub fn run(
     let mut generation = None;
     for opt in request.options {
         match opt {
+            Opt::SecretApp(path) => app = Some(PathBuf::from(path)),
             Opt::HostState(path) => state = Some(PathBuf::from(path)),
             Opt::Context(name) => context = Some(name),
             Opt::PackageStore(path) => package_store = Some(PathBuf::from(path)),
@@ -343,33 +337,57 @@ pub fn run(
         hirsel_guard::output::stdout().lock().write_all(&blob)?;
         return Ok(0);
     }
-    let state = match (state, context) {
-        (Some(_), Some(_)) => return Err("choose --state or --context".into()),
-        (Some(state), None) if command == "secret init" => crate::launcher::private_dir(state)?,
-        (Some(state), None) => state,
-        (None, context) => crate::operator_cli::secret_state(context.as_deref())?,
+    if app.is_some() && (state.is_some() || context.is_some()) {
+        return Err("choose --app, --state or --context".into());
+    }
+    if command == "secret init" && recovery.is_none() {
+        return Err("--recovery-recipient HEX is required".into());
+    }
+    if settings.is_some() && manifest.is_none() {
+        return Err("--settings requires --manifest".into());
+    }
+    let declaration = manifest
+        .as_deref()
+        .map(|path| {
+            Declaration::open(
+                compiler,
+                path,
+                &[],
+                &Default::default(),
+                package_store.as_deref(),
+            )
+            .map_err(|f| f.to_string())
+        })
+        .transpose()?;
+    let init = command == "secret init";
+    let (state, _home) = match (app, state, context) {
+        (Some(path), _, _) => {
+            let (state, guard) = open_app(&path, init, declaration.as_ref())?;
+            (state, Some(guard))
+        }
+        (_, Some(_), Some(_)) => return Err("choose --state or --context".into()),
+        (_, Some(state), None) if init => (crate::launcher::private_dir(state)?, None),
+        (_, Some(state), None) => (state, None),
+        (_, None, context) => (crate::operator_cli::secret_state(context.as_deref())?, None),
     };
     crate::operator::check_state(&state)?;
     let vault = Vault::at(&state);
     match command {
         "secret init" => {
-            vault.init(recovery.ok_or("--recovery-recipient HEX is required")?)?;
+            vault.init(recovery.expect("init recipient checked"))?;
             println!("{}", vault.status()?);
         }
         "secret status" => {
-            if let Some(manifest_arg) = manifest.as_deref() {
+            if let Some((manifest_arg, declaration)) = manifest.as_deref().zip(declaration.as_ref())
+            {
                 return render_manifest_status(
-                    compiler,
+                    declaration,
                     &vault,
                     &state,
                     manifest_arg,
-                    package_store.as_deref(),
                     settings.as_deref(),
                     json,
                 );
-            }
-            if settings.is_some() {
-                return Err("--settings requires --manifest".into());
             }
             if json {
                 let (host, installed) = vault.inventory()?;

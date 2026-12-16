@@ -223,6 +223,47 @@ fn checked_app(
     }
 }
 
+pub(in crate::request) fn secret_catalog(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    path: &Path,
+    init: bool,
+    manifest: Option<&hirsel_cli_launcher::operator_cli::config::Declaration>,
+) -> Result<(PathBuf, directory::AppHome), Error> {
+    use crate::app_cli::{Checker, Planned, Planner, Selection};
+    use crate::app_dev::{Runtime, SessionPlan};
+    let mut checker = Checker::new(compiler, None);
+    let selection = Selection {
+        command: Command::Dev,
+        ..Default::default()
+    };
+    let Planned::Composition(plan) = checker.plan(&std::env::current_dir()?, path, &selection)?
+    else {
+        return Err("--app requires an App directory or composition file".into());
+    };
+    let session = SessionPlan::from_checked(&plan, &BTreeSet::new())?;
+    if !session.members.iter().any(|m| m.runtime == Runtime::Place) {
+        return Err(app_refusal(
+            &plan.key,
+            "the App selects no local Place to serve",
+        ));
+    }
+    let workspace = fs::canonicalize(&plan.workspace)?;
+    if let Some(manifest) = manifest
+        && (manifest.revision.as_deref() != Some(&plan.key)
+            || manifest.base.canonicalize()? != workspace)
+    {
+        return Err("--manifest must name the same workspace and App as --app".into());
+    }
+    checker.revalidate(&plan)?;
+    let access = if init {
+        directory::AppAccess::Init
+    } else {
+        directory::AppAccess::Existing
+    };
+    let home = directory::AppHome::open(&workspace, &plan.key, access)?;
+    Ok((home.catalog(), home))
+}
+
 /// Each attached `(consumer, slot)` to the address the caller delivers for it.
 type Addresses = BTreeMap<(String, String), String>;
 
@@ -586,7 +627,11 @@ fn share_catalog(
     members: &mut [&mut Member],
 ) -> Result<PathBuf, Error> {
     let fresh = members.iter().any(|m| m.options.fresh);
-    let home = Arc::new(directory::AppHome::open(workspace, app, fresh)?);
+    let home = Arc::new(directory::AppHome::open(
+        workspace,
+        app,
+        directory::AppAccess::Dev { fresh },
+    )?);
     let keys: Vec<(String, PathBuf)> = members
         .iter()
         .map(|m| (m.options.name.clone(), m.options.server.clone()))

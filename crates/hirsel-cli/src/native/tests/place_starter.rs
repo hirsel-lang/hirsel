@@ -121,6 +121,19 @@ fn dev_compiles_guest_after_dependency_edit() {
 }
 
 #[test]
+fn app_secrets_provision_before_first_boot() {
+    let law = PackageLaw::new();
+    law.write("secrets.py", include_str!("../../testdata/dev_secrets.py"));
+    checked(
+        Command::new("python3")
+            .arg(law.path("secrets.py"))
+            .arg(install_path().join("hirsel"))
+            .arg(platform_host())
+            .current_dir(law.dir.path()),
+    );
+}
+
+#[test]
 fn workspace_serves_edits_and_restarts() {
     let law = PackageLaw::new();
     let hirsel = installed(&law);

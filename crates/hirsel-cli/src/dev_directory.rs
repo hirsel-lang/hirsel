@@ -269,7 +269,7 @@ fn current(stores: &Path) -> Result<Option<u64>, Error> {
 /// workspace and App key, held for the session. It keeps the session's one Catalog state and
 /// each member's own dev state root, both named by digests of exact keys, so a member keeps
 /// its state whatever order or selection a later session starts its members in.
-pub(super) struct AppHome {
+pub(in crate::request) struct AppHome {
     root: PathBuf,
     _lock: File,
 }
@@ -280,25 +280,81 @@ fn keyed(key: &str) -> String {
     hirsel_core_ids::hex::encode(&sha2::Sha256::digest(key.as_bytes())[..16])
 }
 
+pub(super) enum AppAccess {
+    Dev { fresh: bool },
+    Init,
+    Existing,
+}
+
+fn app_dir(path: &Path, create: bool) -> io::Result<()> {
+    if create {
+        crate::launcher::private_dir(path.to_owned())?;
+    } else if !path.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other("expected a private App directory"));
+    }
+    crate::operator::check_state(path)
+}
+
 impl AppHome {
-    /// Open and hold the home of App `app` in the canonical `workspace`. `fresh` discards the
-    /// session's Catalog state, and with it every member's Store.
-    pub(super) fn open(workspace: &Path, app: &str, fresh: bool) -> Result<Self, Error> {
+    pub(super) fn open(workspace: &Path, app: &str, access: AppAccess) -> Result<Self, Error> {
+        let create = !matches!(access, AppAccess::Existing);
         let dev = workspace.join(".hirsel-dev");
         wsl_storage::reject_destination(&dev, "dev state")?;
-        let dev = crate::launcher::private_dir(dev)?;
-        let apps = crate::launcher::private_dir(dev.join("apps"))?;
-        let root = crate::launcher::private_dir(apps.join(keyed(app)))?;
-        let lock = lock(&root.join("dev.lock"), |pid| {
-            format!("hirsel dev is already running App {app:?} (pid {pid})")
-        })?;
-        crate::launcher::private_dir(root.join("members"))?;
+        let apps = dev.join("apps");
+        let root = apps.join(keyed(app));
+        for path in [&dev, &apps, &root] {
+            app_dir(path, create)?;
+        }
+        let lock = open_regular(&root.join("dev.lock"), create)?;
+        let meta = lock.metadata()?;
+        if meta.uid() != crate::operator::operator_uid()
+            || meta.mode() & 0o077 != 0
+            || meta.nlink() != 1
+        {
+            return Err("expected a private App lock".into());
+        }
+        if !try_lock(&lock)? {
+            return Err(format!("dev Catalog for App {app:?} is locked").into());
+        }
         let home = Self { root, _lock: lock };
-        if fresh {
-            match fs::remove_dir_all(home.catalog()) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-                _ => {}
+        let state = home.catalog();
+        let marker = state.join(MARKER);
+        let identity = || -> Result<Vec<u8>, Error> {
+            Ok(serde_json::to_vec(&(
+                workspace.as_os_str().as_encoded_bytes(),
+                app,
+                id(&open_dir(&state)?)?,
+            ))?)
+        };
+        let fresh = matches!(access, AppAccess::Dev { fresh: true });
+        let exists = state.try_exists()?;
+        if exists || !create {
+            app_dir(&state, false)?;
+            let expected = identity()?;
+            let mut found = Vec::new();
+            open_regular(&marker, false)?
+                .take(expected.len() as u64 + 1)
+                .read_to_end(&mut found)?;
+            if found != expected {
+                return Err("dev Catalog does not belong to this workspace and App".into());
             }
+            if fresh {
+                fs::remove_dir_all(&state)?;
+            }
+        }
+        if !exists || fresh {
+            fs::DirBuilder::new().mode(0o700).create(&state)?;
+            hirsel_pkg::fs::atomic_write(&marker, &identity()?)?;
+        }
+        let sealed = state.join("sealed");
+        for path in [&sealed, &sealed.join("values")] {
+            match app_dir(path, false) {
+                Err(e) if create && e.kind() == io::ErrorKind::NotFound => break,
+                result => result?,
+            }
+        }
+        if matches!(access, AppAccess::Dev { .. }) {
+            app_dir(&home.root.join("members"), true)?;
         }
         Ok(home)
     }

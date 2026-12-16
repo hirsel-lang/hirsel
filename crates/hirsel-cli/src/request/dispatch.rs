@@ -282,9 +282,11 @@ pub(super) fn run(
         Invocation::Front(request) => {
             conclude(Outcome::Exit(crate::front_cli::run(compiler, request)?))
         }
-        Invocation::Secret(request) => {
-            conclude(Outcome::Exit(crate::secret_cli::run(compiler, request)?))
-        }
+        Invocation::Secret(request) => conclude(Outcome::Exit(crate::secret_cli::run(
+            compiler,
+            request,
+            |path, init, manifest| launch::dev::secret_catalog(compiler, path, init, manifest),
+        )?)),
         Invocation::Fleet(request) => conclude(launch::fleet_cli::controller(request)?),
         Invocation::FleetPlace(request) => {
             conclude(Outcome::Exit(operator_cli::place::run(request)))

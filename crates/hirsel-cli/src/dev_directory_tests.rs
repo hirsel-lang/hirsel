@@ -54,7 +54,8 @@ fn app_members_share_one_catalog_and_hold_their_own_state() {
         for server in &servers {
             fs::create_dir_all(server).unwrap();
         }
-        let home = Arc::new(AppHome::open(&workspace, "app", false).unwrap());
+        let home =
+            Arc::new(AppHome::open(&workspace, "app", AppAccess::Dev { fresh: false }).unwrap());
         let shares = super::super::packed::AppMember::allocate(
             &home,
             &[("alpha", &servers[0]), ("beta", &servers[1])],
@@ -88,7 +89,7 @@ fn app_member_state_survives_a_reordered_restart() {
         identity: [number as u8; 32],
         build: None,
     };
-    let home = AppHome::open(&workspace, "app", false).unwrap();
+    let home = AppHome::open(&workspace, "app", AppAccess::Dev { fresh: false }).unwrap();
     for (number, member) in [(1, "alpha"), (2, "beta")] {
         let directory =
             Directory::open_in(&home.member(member), &server, None, false, None).unwrap();
@@ -101,7 +102,7 @@ fn app_member_state_survives_a_reordered_restart() {
     }
     drop(home);
 
-    let home = AppHome::open(&workspace, "app", false).unwrap();
+    let home = AppHome::open(&workspace, "app", AppAccess::Dev { fresh: false }).unwrap();
     for (number, member) in [(2, "beta"), (1, "alpha")] {
         let directory =
             Directory::open_in(&home.member(member), &server, None, false, None).unwrap();
@@ -114,9 +115,35 @@ fn app_member_state_survives_a_reordered_restart() {
 fn a_second_session_of_a_running_app_is_refused() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().canonicalize().unwrap();
-    let _running = AppHome::open(&workspace, "app", false).unwrap();
-    assert!(AppHome::open(&workspace, "app", false).is_err());
-    AppHome::open(&workspace, "other", false).unwrap();
+    let _running = AppHome::open(&workspace, "app", AppAccess::Dev { fresh: false }).unwrap();
+    assert!(AppHome::open(&workspace, "app", AppAccess::Dev { fresh: false }).is_err());
+    AppHome::open(&workspace, "other", AppAccess::Dev { fresh: false }).unwrap();
+}
+
+#[test]
+fn fresh_discards_only_the_owned_catalog_and_its_seal() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().canonicalize().unwrap();
+    let open = |key, access| AppHome::open(&workspace, key, access);
+    let first = open("first", AppAccess::Init).unwrap().catalog();
+    let second = open("second", AppAccess::Init).unwrap().catalog();
+    for state in [&first, &second] {
+        let sealed = crate::launcher::private_dir(state.join("sealed")).unwrap();
+        crate::launcher::private_dir(sealed.join("values")).unwrap();
+        fs::write(sealed.join("host"), b"keep").unwrap();
+    }
+    let fresh = || open("first", AppAccess::Dev { fresh: true });
+    let saved = workspace.join("saved");
+    fs::rename(&first, &saved).unwrap();
+    fs::rename(&second, &first).unwrap();
+    assert!(fresh().is_err());
+    assert_eq!(fs::read(first.join("sealed/host")).unwrap(), b"keep");
+    fs::rename(&first, &second).unwrap();
+    fs::rename(&saved, &first).unwrap();
+    drop(fresh().unwrap());
+    assert!(!first.join("sealed").exists());
+    assert!(open("first", AppAccess::Existing).is_err());
+    assert_eq!(fs::read(second.join("sealed/host")).unwrap(), b"keep");
 }
 
 #[test]

@@ -869,6 +869,7 @@ pub enum SecretOption {
     PackageStore(String),
     HostState(String),
     Context(String),
+    SecretApp(String),
     SecretManifest(String),
     SettingsFile(String),
     Json,

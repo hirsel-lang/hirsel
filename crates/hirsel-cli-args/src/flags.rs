@@ -271,6 +271,7 @@ flags! {
     RecoveryRecipient ["--recovery-recipient"] "HEX" => "Operator-held recovery public key.";
     Recipient ["--recipient"] "HEX" => "Pinned X25519 public sealing key of the target host.";
     SecretGeneration ["--generation"] "N" => "The generation the recipient must be ready to install.";
+    SecretApp ["--app"] "PATH" => "Select the stopped App's dev Catalog by directory or composition file, even before first boot. Only init creates it.";
     SecretManifest ["--manifest"] "PATH" => "Check sealed secret bindings declared in this manifest file or directory.";
     FrontAddress ["--address"] "A[,AAAA]" => "Comma-separated IPv4 (A) and/or IPv6 (AAAA) target addresses for the front.";
     FrontTtl ["--ttl"] "N" => "DNS record TTL in seconds (default 60, or 1 with --proxied on Cloudflare).";

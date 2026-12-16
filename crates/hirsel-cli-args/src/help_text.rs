@@ -458,6 +458,13 @@ pub fn describe(command: &CommandSpec) -> serde_json::Value {
             _ => json!({"type":"finite"}),
         };
     }
+    if matches!(
+        command.name,
+        "secret init" | "secret status" | "secret set" | "secret rotate"
+    ) {
+        spec["result"]["mutually_exclusive"] = json!([["--app", "--state", "--context"]]);
+        spec["result"]["--app"] = json!({"target_kind":"dev_catalog", "authority":"operator_uid", "creates":command.name == "secret init"});
+    }
     spec["result"]["exit_codes"] = json!(command.exits.codes());
     if command.exits.forwards() {
         spec["result"]["exit_forwarded"] = json!(true);
