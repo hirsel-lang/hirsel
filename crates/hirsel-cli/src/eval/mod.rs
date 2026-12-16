@@ -1,8 +1,8 @@
 pub(crate) mod desk;
 pub(crate) mod desk_host;
-pub(crate) mod render;
+mod reply;
 
-pub(crate) use render::{
+pub(crate) use reply::{
     EvalDiagnostic, EvalReceipt, EvalWireReply, OverlayDiffEntry, reply_to_lsp_json,
 };
 

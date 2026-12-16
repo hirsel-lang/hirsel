@@ -3,11 +3,11 @@ use super::desk::{
     Collection, DeskReply, DeskRequest, DeskWriteOp, Form, KeyBound, PageLimits, Row, State,
     decode, encode,
 };
-use super::render::render_json;
 use crate::launcher::session::DeskTarget;
 use hirsel_core_eval::PureStop;
 use hirsel_core_eval::eval_host::{EvalHost, EvalHostCall, EvalHostResult};
 use hirsel_core_ids::{DefPath, PackageId, hex};
+use hirsel_core_layout::show::{Memory, Node, Show, located_text};
 use hirsel_core_resolve::{CapturedSource, ModuleSource, PackageManifest};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -796,4 +796,112 @@ pub(super) fn plan_eval_desk_package(
         toolchain: true,
     };
     Ok((pkg, collections.map(|_| schema_bytes)))
+}
+
+fn capture(show: &Show, memory: &impl Memory, id: u32, at: u64, depth: usize, out: &mut Vec<u8>) {
+    use hirsel_core_ids::encoding::write_fixed_vec as emit;
+    if depth == 128 {
+        out.push(0);
+        return;
+    }
+    let read = |address, width: u64| {
+        let mut bytes = [0; 8];
+        memory.read(address, &mut bytes[..width as usize]);
+        u64::from_le_bytes(bytes)
+    };
+    let mut child = |id, address| capture(show, memory, id, address, depth + 1, out);
+    let node = &show.nodes[id as usize];
+    let (kind, name, parts) = match node {
+        Node::Text(s) => return emit(out, &(2u8, Some(s))).unwrap(),
+        Node::Located => return emit(out, &(2u8, located_text(memory, at))).unwrap(),
+        Node::Str => {
+            let mut bytes = vec![0; read(at + 8, 8) as usize];
+            if !bytes.is_empty() {
+                memory.read(read(at, 8), &mut bytes);
+            }
+            return emit(out, &(2u8, Some(String::from_utf8_lossy(&bytes)))).unwrap();
+        }
+        Node::Scalar(s) => return emit(out, &(3u8, s.name(), read(at, s.size()))).unwrap(),
+        Node::Boxed(inner) => return child(*inner, read(at, 8)),
+        Node::List { element, stride }
+        | Node::Array {
+            element, stride, ..
+        } => {
+            let (base, count) = match node {
+                Node::Array { count, .. } => (at, *count),
+                _ => (read(at, 8), read(at + 8, 8)),
+            };
+            for i in 0..count {
+                child(*element, base + i * stride);
+            }
+            return emit(out, &(4u8, count)).unwrap();
+        }
+        Node::Record { name, parts } => (5u8, name, parts),
+        Node::Variant { tag, cases } => {
+            let index = tag.map_or(0, |t| {
+                hirsel_core_layout::case_of(&t, read(at + t.offset, t.width))
+            });
+            let Some(case) = cases.get(index as usize) else {
+                return out.push(1);
+            };
+            (6u8, &case.name, &case.parts)
+        }
+    };
+    for part in parts {
+        child(part.node, at + part.offset);
+    }
+    emit(out, &(kind, name, parts.len())).unwrap();
+    for part in parts {
+        emit(out, &part.label).unwrap();
+    }
+}
+
+#[derive(serde::Deserialize)]
+enum Json {
+    Null,
+    Bool(bool),
+    Unsigned(u64),
+    Signed(i64),
+    Single(f32),
+    Double(f64),
+    Text(String),
+    Array(usize),
+    Object(Vec<String>),
+}
+
+pub(super) fn render_json(show: &Show, base: u64, memory: &impl Memory) -> Value {
+    let mut input = vec![6];
+    capture(
+        show,
+        memory,
+        show.root,
+        base.wrapping_add(show.offset),
+        0,
+        &mut input,
+    );
+    let plan = super::eval_program(input).expect("sealed eval value");
+    let mut rest = plan.as_slice();
+    let mut stack = Vec::new();
+    while !rest.is_empty() {
+        let (op, tail) =
+            hirsel_core_ids::encoding::read_fixed_prefix(rest).expect("eval constructor");
+        rest = tail;
+        let value = match op {
+            Json::Null => Value::Null,
+            Json::Bool(b) => b.into(),
+            Json::Unsigned(n) => n.into(),
+            Json::Signed(n) => n.into(),
+            Json::Single(n) => f64::from(n).into(),
+            Json::Double(n) => n.into(),
+            Json::Text(s) => Value::String(s),
+            Json::Array(n) => Value::Array(stack.split_off(stack.len() - n)),
+            Json::Object(keys) => {
+                let values = stack.drain(stack.len() - keys.len()..);
+                Value::Object(keys.into_iter().zip(values).collect())
+            }
+        };
+        stack.push(value);
+    }
+    assert_eq!(stack.len(), 1);
+    stack.pop().unwrap()
 }

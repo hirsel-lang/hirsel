@@ -498,3 +498,117 @@ fn eval_reply_preserves_nested_values_and_orders_terminal_details() {
     assert_eq!(editor["status"], "capped row-limit");
     assert_eq!(editor["diagnostics"], json!([]));
 }
+
+struct Image(Vec<u8>);
+
+impl hirsel_core_layout::show::Memory for Image {
+    fn read(&self, at: u64, out: &mut [u8]) {
+        out.copy_from_slice(&self.0[at as usize..at as usize + out.len()]);
+    }
+}
+
+#[test]
+fn eval_json_all_scalar_widths_and_float_edges() {
+    use hirsel_core_layout::{
+        Scalar::*,
+        show::{Node, Show},
+    };
+    for (scalar, bits, expected) in [
+        (Bool, 2u64, json!(true)),
+        (Char, 0x1f6b2, json!("🚲")),
+        (Char, 0xd800, json!("�")),
+        (I8, 0x80, json!(i8::MIN)),
+        (I16, 0x7fff, json!(i16::MAX)),
+        (I32, 0x80000000, json!(i32::MIN)),
+        (I64, u64::MAX, json!(-1)),
+        (U8, u64::MAX, json!(u8::MAX)),
+        (U16, u64::MAX, json!(u16::MAX)),
+        (U32, u64::MAX, json!(u32::MAX)),
+        (U64, u64::MAX, json!(u64::MAX)),
+        (F32, u64::from(0.1f32.to_bits()), json!(f64::from(0.1f32))),
+        (F32, u64::from(f32::NAN.to_bits()), json!(null)),
+        (F64, 1, json!(f64::from_bits(1))),
+        (F64, f64::NEG_INFINITY.to_bits(), json!(null)),
+    ] {
+        let show = Show {
+            nodes: vec![Node::Scalar(scalar)],
+            ..Default::default()
+        };
+        let memory = Image(bits.to_le_bytes().to_vec());
+        assert_eq!(
+            super::desk_host::render_json(&show, 0, &memory),
+            expected,
+            "{scalar:?}"
+        );
+    }
+}
+
+#[test]
+fn eval_json_variant_shapes_and_memory_offsets() {
+    use hirsel_core_layout::{
+        Encoding, Scalar, Tag,
+        show::{Case, Node, Part, Show},
+    };
+    let part = |label: Option<&str>, offset| Part {
+        label: label.map(str::to_owned),
+        offset,
+        node: 1,
+    };
+    let case = |name: &str, parts| Case {
+        name: name.into(),
+        parens: true,
+        parts,
+    };
+    let show = Show {
+        root: 0,
+        offset: 1,
+        nodes: vec![
+            Node::Variant {
+                tag: Some(Tag {
+                    offset: 0,
+                    width: 1,
+                    encoding: Encoding::Direct,
+                }),
+                cases: vec![
+                    case("Empty", vec![]),
+                    case("Single", vec![part(None, 1)]),
+                    case("Pair", vec![part(None, 1), part(None, 2)]),
+                    case("Named", vec![part(Some("y"), 2), part(Some("x"), 1)]),
+                ],
+            },
+            Node::Scalar(Scalar::U8),
+        ],
+    };
+    for (tag, expected) in [
+        json!("Empty"),
+        json!({"Single": 42}),
+        json!({"Pair": [42, 7]}),
+        json!({"Named": {"x": 42, "y": 7}}),
+        json!("<variant>"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let memory = Image(vec![0, 0, tag as u8, 42, 7]);
+        assert_eq!(super::desk_host::render_json(&show, 1, &memory), expected);
+    }
+}
+
+#[test]
+fn eval_json_depth_limit_applies_to_the_value_not_worker_calls() {
+    use hirsel_core_layout::show::{Node, Show};
+    let show = Show {
+        nodes: vec![Node::Array {
+            element: 0,
+            stride: 0,
+            count: 1,
+        }],
+        ..Default::default()
+    };
+    let value = super::desk_host::render_json(&show, 0, &Image(vec![]));
+    let mut at = &value;
+    for _ in 0..128 {
+        at = &at.as_array().unwrap()[0];
+    }
+    assert_eq!(at, "<depth>");
+}
