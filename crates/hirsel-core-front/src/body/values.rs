@@ -442,12 +442,27 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         want: Option<Want>,
     ) -> (TyId, Option<ValueId>) {
         let p: &'c Program<'a> = self.p;
-        match &p.decls[d.index()].body {
+        let decl = &p.decls[d.index()];
+        if !p.representation_visible(self.at, decl) {
+            self.refuse("PROG-2", n, decl.representation_refusal());
+            return (ERROR, None);
+        }
+        match &decl.body {
             DeclBody::Record(fields) => {
                 let args = &self.kids(n)[1..];
                 self.construct(n, d, None, fields, true, args, want)
             }
-            _ => self.gap_ty(n, "construction of this type is not built"),
+            DeclBody::Variant(_) | DeclBody::Alias(_) => {
+                let name = decl.path.0.name.clone();
+                self.refuse_compared(
+                    "LANG-13",
+                    self.kids(n)[0],
+                    name,
+                    "a record or variant constructor",
+                    "this type cannot be constructed directly",
+                );
+                (ERROR, None)
+            }
         }
     }
     pub(super) fn construct_variant(

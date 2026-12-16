@@ -234,6 +234,24 @@ impl NameIndex {
         }
         (out, idx)
     }
+    pub(crate) fn has_qualified_variant(
+        &self,
+        from: ModuleId,
+        name: Symbol,
+        module: ModuleId,
+        tests: bool,
+    ) -> bool {
+        let own = self.module_package(from);
+        let extensions = self.modules[module.0 as usize]
+            .merge
+            .slice(&self.extensions);
+        self.variants(name).any(move |id| {
+            let d = self.get(id);
+            (d.site.module == module || extensions.contains(&d.site.module))
+                && self.representation_visible_from(d, from)
+                && self.scoped_reachable(own, self.module_package(d.site.module), tests)
+        })
+    }
     pub fn constructor_candidates(
         &self,
         from: ModuleId,
@@ -254,10 +272,13 @@ impl NameIndex {
             self.representation_visible_from(d, from)
                 && self.scoped_reachable(own, self.module_package(d.site.module), tests)
         });
-        let member = qualifier
-            .is_none()
-            .then(|| self.member_row(from, name, Namespace::Type, true))
-            .flatten();
+        let member = self
+            .member_row(qualifier.unwrap_or(from), name, Namespace::Type, true)
+            .filter(|&(_, d)| {
+                qualifier.is_none()
+                    || (self.representation_visible_from(d, from)
+                        && self.scoped_reachable(own, self.module_package(d.site.module), tests))
+            });
         let prelude = self
             .prelude_row(name, Namespace::Type, true)
             .filter(|&(id, _)| qualifier.is_none() && member.map(|(local, _)| local) != Some(id));

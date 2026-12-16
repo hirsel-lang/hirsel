@@ -33,14 +33,13 @@ impl<const RECORD_LOCAL: bool> Resolver<'_, '_, RECORD_LOCAL> {
         let name = self.name(token);
         let target = self
             .index
-            .constructor_candidates(
+            .has_qualified_variant(
                 self.module,
                 name,
-                Some(module),
+                module,
                 self.index.is_test_source(self.source),
             )
-            .next()
-            .map(|_| Target::ContextualConstructor {
+            .then_some(Target::ContextualConstructor {
                 name,
                 module: Some(module),
             });

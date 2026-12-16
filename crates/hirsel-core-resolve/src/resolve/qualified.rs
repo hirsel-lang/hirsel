@@ -351,32 +351,7 @@ impl<const RECORD_LOCAL: bool> Resolver<'_, '_, RECORD_LOCAL> {
             }
             module = root;
         }
-        let ns = if TYPE_CONTEXT {
-            Namespace::Type
-        } else {
-            Namespace::Value
-        };
-        self.qualified_member(scope_package, n, module, last, ns, CONSTRUCT)
-            .or_else(|| {
-                if TYPE_CONTEXT {
-                    None
-                } else {
-                    self.qualified_variant(n, module, last)
-                }
-            })
-            .unwrap_or_else(|| {
-                self.missing_name(
-                    n,
-                    Some((
-                        last,
-                        NameScope::ModuleMember {
-                            module: self.index.module_path(module),
-                            namespace: ns,
-                            constructor: CONSTRUCT,
-                        },
-                    )),
-                )
-            })
+        self.qualified_terminal::<TYPE_CONTEXT, CONSTRUCT>(scope_package, n, module, last)
     }
 
     pub(super) fn module_path<const TYPE_CONTEXT: bool, const CONSTRUCT: bool>(
@@ -477,11 +452,41 @@ impl<const RECORD_LOCAL: bool> Resolver<'_, '_, RECORD_LOCAL> {
             }
             return value;
         }
+        self.qualified_terminal::<TYPE_CONTEXT, CONSTRUCT>(scope_package, n, module, last)
+    }
+    fn qualified_terminal<const TYPE_CONTEXT: bool, const CONSTRUCT: bool>(
+        &mut self,
+        scope_package: PackageKey,
+        n: NodeId,
+        module: ModuleId,
+        last: TokenId,
+    ) -> Target {
         let ns = if TYPE_CONTEXT {
             Namespace::Type
         } else {
             Namespace::Value
         };
+        if !TYPE_CONTEXT && CONSTRUCT {
+            return self
+                .qualified_member(scope_package, n, module, last, Namespace::Value, false)
+                .or_else(|| self.qualified_variant(n, module, last))
+                .or_else(|| {
+                    self.qualified_member(scope_package, n, module, last, Namespace::Type, true)
+                })
+                .unwrap_or_else(|| {
+                    self.missing_name(
+                        n,
+                        Some((
+                            last,
+                            NameScope::ModuleMember {
+                                module: self.index.module_path(module),
+                                namespace: ns,
+                                constructor: CONSTRUCT,
+                            },
+                        )),
+                    )
+                });
+        }
         self.qualified_member(scope_package, n, module, last, ns, CONSTRUCT)
             .or_else(|| {
                 if TYPE_CONTEXT {
