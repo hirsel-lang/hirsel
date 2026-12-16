@@ -208,26 +208,11 @@ pub(super) unsafe fn release_local(state: Local<'_>, page: PagePointer, payload:
         // head stays as the spare unless it is spread.
         if slots.live > slots.watch && (slots.live != slots.limit || slots.head) {
             slots.live -= 1;
-            push_free(slots, payload);
+            slots.free.push(payload);
         } else {
             release_slow(state, page, payload);
         }
     }
-}
-
-/// # Safety
-/// The context custodian owns `slots`; `payload` is one of its slots, no longer live.
-#[inline(always)]
-pub(super) unsafe fn push_free(slots: &mut Slots, payload: NonNull<u8>) {
-    // SAFETY: the released slot holds at least one pointer-sized word.
-    unsafe {
-        #[cfg(feature = "memcheck")]
-        allocation_check::link_access(payload, true);
-        payload.cast::<*mut u8>().write(slots.free);
-        #[cfg(feature = "memcheck")]
-        allocation_check::link_access(payload, false);
-    }
-    slots.free = payload.as_ptr();
 }
 
 impl Spread {
@@ -353,7 +338,7 @@ pub(super) unsafe fn extend(page: PagePointer, class: Class) {
             for index in (0..slots.limit).rev() {
                 let start = region + index * stride - header;
                 if overlaps(slots.discarded, start, stride, native) {
-                    push_free(slots, slots.first.add(index * stride));
+                    slots.free.push(slots.first.add(index * stride));
                 }
             }
             slots.discarded = 0;
@@ -365,7 +350,7 @@ pub(super) unsafe fn extend(page: PagePointer, class: Class) {
             .div_ceil(stride)
             .min(slots.limit - slots.bump);
         for index in (slots.bump..slots.bump + count).rev() {
-            push_free(slots, slots.first.add(index * stride));
+            slots.free.push(slots.first.add(index * stride));
         }
         slots.bump += count;
         let spread = &mut *page.as_ref().spread.get();
@@ -432,15 +417,10 @@ pub(super) unsafe fn trim_page(page: PagePointer) {
         debug_assert!(slots.live == 0 || (slots.bump - slots.live) * stride >= native);
         slots.take_watch = u16::from(slots.live == 0);
         let mut free = [0_u64; SLAB / 8 / 64];
-        let mut cursor = slots.free;
-        while let Some(slot) = NonNull::new(cursor) {
+        while !slots.free.is_empty() {
+            let slot = slots.free.pop(page);
             let index = (slot.addr().get() - slots.first.addr().get()) / stride;
             free[index / 64] |= 1 << (index % 64);
-            #[cfg(feature = "memcheck")]
-            allocation_check::link_access(slot, true);
-            cursor = slot.cast::<*mut u8>().read();
-            #[cfg(feature = "memcheck")]
-            allocation_check::link_access(slot, false);
         }
         let is_free = |index: usize| free[index / 64] & (1 << (index % 64)) != 0;
         // Native pages with a live slot, and the header's.
@@ -480,10 +460,9 @@ pub(super) unsafe fn trim_page(page: PagePointer) {
         }
         // Rebuild the free list in address order from free slots that
         // overlap no returned page.
-        slots.free = ptr::null_mut();
         for index in (0..top).rev() {
             if is_free(index) && !overlaps(lost as u16, region + index * stride, stride, native) {
-                push_free(slots, slots.first.add(index * stride));
+                slots.free.push(slots.first.add(index * stride));
             }
         }
         slots.bump = top;
@@ -540,7 +519,7 @@ unsafe fn release_slow(mut state: Local<'_>, page: PagePointer, payload: NonNull
             return;
         }
         let pages = state.private_pages();
-        push_free(slots, payload);
+        slots.free.push(payload);
         if slots.live != 0 {
             if was_out {
                 pages.link(page, class);

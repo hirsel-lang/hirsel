@@ -1,5 +1,56 @@
 use super::*;
 
+/// Nonzero slab offsets, newest in the low 16 bits. The oldest slot of
+/// each group holds the preceding group, so only it needs a payload access.
+#[derive(Default)]
+pub(super) struct FreeSlots(usize);
+
+const _: () = assert!(SLAB == 1 << u16::BITS);
+
+impl FreeSlots {
+    #[inline(always)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// # Safety
+    /// The custodian owns this free slab slot and its list.
+    #[inline(always)]
+    pub(super) unsafe fn push(&mut self, slot: NonNull<u8>) {
+        let offset = slot.addr().get() & (SLAB - 1);
+        if self.is_empty() || self.0 >> (usize::BITS - u16::BITS) != 0 {
+            #[cfg(feature = "memcheck")]
+            allocation_check::link_access(slot, true);
+            // SAFETY: every slab payload reserves at least one aligned word.
+            unsafe { slot.cast::<usize>().write(self.0) };
+            #[cfg(feature = "memcheck")]
+            allocation_check::link_access(slot, false);
+            self.0 = offset;
+        } else {
+            self.0 = (self.0 << u16::BITS) | offset;
+        }
+    }
+
+    /// # Safety
+    /// The custodian owns this nonempty list in the slab at `page`.
+    #[inline(always)]
+    pub(super) unsafe fn pop(&mut self, page: PagePointer) -> NonNull<u8> {
+        // SAFETY: the aligned descriptor shares the slot's mapping. Only
+        // offsets of free slots in this slab enter the list.
+        let slot = unsafe { page.cast::<u8>().add(self.0 & (SLAB - 1)) };
+        self.0 >>= u16::BITS;
+        if self.is_empty() {
+            #[cfg(feature = "memcheck")]
+            allocation_check::link_access(slot, true);
+            // SAFETY: push initialized this group's oldest slot with the prior group.
+            self.0 = unsafe { slot.cast::<usize>().read() };
+            #[cfg(feature = "memcheck")]
+            allocation_check::link_access(slot, false);
+        }
+        slot
+    }
+}
+
 impl Page {
     pub(super) fn new(
         heap: &Arc<Heap>,
@@ -140,7 +191,7 @@ impl Page {
             limit,
             bump: 0,
             live: 0,
-            free: ptr::null_mut(),
+            free: FreeSlots::default(),
             discarded: 0,
             take_watch: 0,
             watch: 1,
@@ -221,10 +272,7 @@ impl Heap {
         unsafe {
             let slots = &mut *page.as_ref().slots.get();
             let pointer = if class.slab {
-                let free = NonNull::new_unchecked(slots.free);
-                #[cfg(feature = "memcheck")]
-                allocation_check::link_access(free, true);
-                slots.free = free.cast::<*mut u8>().read();
+                let free = slots.free.pop(page);
                 Page::payer_tag(free, class.payer_offset).write(payer);
                 free
             } else {

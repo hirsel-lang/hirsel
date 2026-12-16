@@ -275,6 +275,50 @@ fn repeated_parks_reserve_the_scan_total_without_accessing_page_lists() {
 }
 
 #[test]
+fn scattered_slot_refill_preserves_live_words_and_refunds_the_new_payer() {
+    const COUNT: u64 = 4096;
+    let mut ctx = context::new(COUNT * 8);
+    let allocate = |ctx: &crate::Context, value: u64| {
+        let b = block::Block::new(ctx, Some(8), 8, 8).unwrap();
+        // SAFETY: the newly allocated payload holds one aligned word.
+        unsafe { b.pointer().cast::<u64>().write(value) };
+        (b, value)
+    };
+    let mut live: Vec<_> = (0..COUNT).map(|i| allocate(&ctx, i)).collect();
+    let mut kept = Vec::new();
+    for (b, i) in live.drain(..) {
+        if i % 5 == 0 && !(1024..2048).contains(&i) {
+            kept.push((b, i));
+        } else {
+            // SAFETY: the custodian returns each removed slot with its exact charge.
+            unsafe { block::free_in(&ctx, b.into_raw(), 8) };
+        }
+    }
+    // SAFETY: the context owns its open heap exclusively.
+    unsafe { ctx.existing_heap().unwrap().trim() };
+    let holes = COUNT - kept.len() as u64;
+    assert_eq!(ctx.available(), holes * 8);
+    ctx.limit_enter(holes * 8).unwrap();
+    live.extend((0..holes).map(|i| allocate(&ctx, !i)));
+    assert_eq!(
+        block::Block::new(&ctx, Some(1), 1, 8).err(),
+        Some(crate::limit::Capacity {
+            requested: 1,
+            available: 0
+        })
+    );
+    for (b, value) in kept.iter().chain(&live) {
+        // SAFETY: every surviving and refilled block still owns its initialized word.
+        assert_eq!(unsafe { b.pointer().cast::<u64>().read() }, *value);
+    }
+    drop(live);
+    assert_eq!(ctx.available(), holes * 8);
+    ctx.limit_exit();
+    drop(kept);
+    assert_eq!(ctx.available(), COUNT * 8);
+}
+
+#[test]
 fn trim_totals_follow_holes_refill_spare_rebinding_and_detachment() {
     let _guard = DEFERRED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = context::new(4 << 20);

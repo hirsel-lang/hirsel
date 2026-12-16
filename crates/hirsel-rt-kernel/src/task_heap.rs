@@ -112,8 +112,8 @@ fn dedicated_page(payload: NonNull<u8>) -> PagePointer {
 /// is isolated on its own 64-byte cache line to eliminate false sharing.
 #[repr(C)]
 pub struct Page {
-    slots: std::cell::UnsafeCell<Slots>,
     class: UnsafeCell<Class>,
+    slots: UnsafeCell<Slots>,
     payer_delta: UnsafeCell<usize>,
     heap: Arc<Heap>,
     // Survives class changes: it describes the mapping's resident pages.
@@ -146,22 +146,24 @@ use crate::host::page_backing::Backing;
 /// where a spread page is trimmed or listed for trimming.
 #[repr(C)]
 struct Slots {
-    free: *mut u8,
+    free: page::FreeSlots,
     live: usize,
     limit: usize,
     watch: usize,
+    discarded: u16,
+    /// Next live count at which taking a slot changes trim eligibility (zero if none).
+    take_watch: u16,
+    /// Whether this page is first in its class's current list.
+    head: bool,
     bump: usize,
     first: NonNull<u8>,
     previous: Option<PagePointer>,
     next: Option<PagePointer>,
     #[cfg(feature = "memcheck")]
     checked_bytes: usize,
-    discarded: u16,
-    /// Next live count at which taking a slot changes trim eligibility (zero if none).
-    take_watch: u16,
-    /// Whether this page is first in its class's current list.
-    head: bool,
 }
+
+const _: () = assert!(std::mem::offset_of!(Page, slots) + std::mem::offset_of!(Slots, head) < 64);
 
 impl Page {
     // SAFETY: a live slot retains the descriptor and its class. Open slot
@@ -721,9 +723,8 @@ impl Heap {
                     && (*page.as_ref().class.get()).align == 8
                 {
                     let slots = &mut *page.as_ref().slots.get();
-                    if !slots.free.is_null() {
-                        let free = NonNull::new_unchecked(slots.free);
-                        slots.free = free.cast::<*mut u8>().read();
+                    if !slots.free.is_empty() {
+                        let free = slots.free.pop(page);
                         Page::payer_tag(free, payer_offset).write(payer);
                         slots.live += 1;
                         if slots.live == usize::from(slots.take_watch) {
@@ -759,7 +760,7 @@ impl Heap {
                     && (*page.as_ref().class.get()).align == class.align
                 {
                     let slots = &*page.as_ref().slots.get();
-                    if !slots.free.is_null() {
+                    if !slots.free.is_empty() {
                         let pointer =
                             Self::take(Local(heap).private_pages(), page, payer, class, bytes);
                         return finish_allocation(heap, pointer, class);
@@ -831,7 +832,7 @@ impl Heap {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .dedicated
                     .add_live(0, after, after > before);
-            } else if (*page.as_ref().slots.get()).free.is_null() {
+            } else if (*page.as_ref().slots.get()).free.is_empty() {
                 release::extend(page, class);
             }
             let pointer = Self::take(pages, page, payer, class, bytes);
