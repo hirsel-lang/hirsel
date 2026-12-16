@@ -1,0 +1,814 @@
+fn wf_lower(text: String) -> (source.syntax.Module, check.Checked, List[ir.Body]) {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let Ok(take parsed) = check.read(take raw, 1048576) else {
+        fail("wf_lower: unread")
+    }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => fail("wf_lower: refused: \(r.message)"),
+    }
+    let bodies = match native.bodies(m, c) {
+        Ok(take bs) => bs,
+        Error(why) => fail("wf_lower: not lowered: \(why)"),
+    }
+    (take m, take c, take bodies)
+}
+
+fn wf_fn_index(m: source.syntax.Module, name: String) -> u64 {
+    for i in 0u64 .. list.len(m.functions) {
+        if check.spelled(m, m.functions[i].name, name) {
+            return i
+        }
+    }
+    fail("wf_fn_index: no function \(name)")
+}
+
+fn wf_stats(b: ir.Body) -> (u64, u64, u64) {
+    let mut reads = 0u64
+    let mut stores = 0u64
+    for k in 0u64 .. list.len(b.insts) {
+        match b.insts[k] {
+            ir.Read(..) => { reads += 1 }
+            ir.Store(..) => { stores += 1 }
+            _ => {}
+        }
+    }
+    (rn_slots(b), reads, stores)
+}
+
+fn wf_verify_direct(b: ir.Body) {
+    let Ok(take xp) = direct.select(b) else {
+        fail("x86-64 direct.select refused")
+    }
+    if direct_check.plan(b, xp) != Ok(()) {
+        fail("x86-64 direct_check.plan refused")
+    }
+    let Ok(_) = x86_64.encode(xp, 0, 0) else {
+        fail("x86_64.encode refused")
+    }
+    let Ok(take ap) = direct_aarch64.select(b) else {
+        fail("aarch64 direct_aarch64.select refused")
+    }
+    if direct_check.arm_plan(b, ap) != Ok(()) {
+        fail("aarch64 direct_check.arm_plan refused")
+    }
+    let printed = graph.print(b)
+    let Ok(take reparsed) = graph.parse(printed) else {
+        fail("graph.parse refused printed forwarded body")
+    }
+    assert(graph.print(reparsed) == printed)
+}
+
+fn wf_tag_store_after_call(b: ir.Body) -> bool {
+    let mut call_at = 18446744073709551615u64
+    let mut tag_at = 18446744073709551615u64
+    let out = ir.param(b, 0, 0).id
+    for k in 0u64 .. list.len(b.insts) {
+        match b.insts[k] {
+            ir.Call(..) => {
+                if call_at == 18446744073709551615 {
+                    call_at = k
+                }
+            }
+            ir.Store(address: a, ..) => {
+                let row = b.addresses[int.widen(a.id)]
+                if row.steps.len == 1 {
+                    if let ir.ValueBase(v) = row.base {
+                        if v.id == out {
+                            if let ir.Field(0) = b.steps[int.widen(row.steps.start)] {
+                                tag_at = k
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    call_at != 18446744073709551615 && tag_at != 18446744073709551615 && tag_at > call_at
+}
+
+@test
+fn wide_varying_results_forward_into_fresh_outer_destinations_without_temp_copies() -> Result[(), ()] {
+    let src =
+        #|type Wide {
+        #|    a: u64,
+        #|    b: u64,
+        #|    c: u64
+        #|}
+        #|type Outer {
+        #|    head: u64,
+        #|    body: Wide,
+        #|    tail: u64
+        #|}
+        #|fn produce(x: u64, y: u64, z: u64) -> Wide {
+        #|    Wide(a: x + 1, b: y * 2, c: z + 3)
+        #|}
+        #|fn wrap_direct(x: u64, y: u64, z: u64) -> Wide {
+        #|    produce(x, y, z)
+        #|}
+        #|fn wrap_ok(x: u64, y: u64, z: u64) -> Result[Wide, u64] {
+        #|    Ok(produce(x, y, z))
+        #|}
+        #|fn wrap_if(cond: bool, x: u64, y: u64, z: u64) -> Result[Wide, u64] {
+        #|    if cond {
+        #|        Ok(produce(x, y, z))
+        #|    } else {
+        #|        Error(9)
+        #|    }
+        #|}
+        #|fn wrap_chain(cond: bool, x: u64, y: u64, z: u64) -> Result[Wide, u64] {
+        #|    let w = if cond {
+        #|        produce(x, y, z)
+        #|    } else {
+        #|        return Error(7)
+        #|    }
+        #|    Ok(w)
+        #|}
+        #|fn wrap_outer(h: u64, x: u64, y: u64, z: u64, t: u64) -> Outer {
+        #|    Outer(head: h, body: produce(x, y, z), tail: t)
+        #|}
+        #|fn wrap_local(x: u64, y: u64, z: u64) -> u64 {
+        #|    let mut w = produce(x, y, z)
+        #|    w.a = w.a + 10
+        #|    w.a + w.b + w.c
+        #|}
+        #|fn wrap_bound(x: u64, y: u64, z: u64) -> Result[Wide, Capacity] {
+        #|    bound bytes 1024 {
+        #|        produce(x, y, z)
+        #|    }
+        #|}
+        #|fn main() -> i64 {
+        #|    let d = wrap_direct(2, 3, 4)
+        #|    let s1 = d.a + d.b + d.c
+        #|    let s2: u64 = match wrap_ok(5, 6, 7) {
+        #|        Ok(w) => w.a + w.b + w.c,
+        #|        Error(_) => 0u64,
+        #|    }
+        #|    let s3: u64 = match wrap_if(true, 1, 2, 3) {
+        #|        Ok(w) => w.a + w.b + w.c,
+        #|        Error(_) => 0u64,
+        #|    }
+        #|    let s4: u64 = match wrap_if(false, 1, 2, 3) {
+        #|        Ok(_) => 0u64,
+        #|        Error(e) => e,
+        #|    }
+        #|    let s5: u64 = match wrap_chain(true, 4, 5, 6) {
+        #|        Ok(w) => w.a + w.b + w.c,
+        #|        Error(_) => 0u64,
+        #|    }
+        #|    let o = wrap_outer(100, 1, 2, 3, 200)
+        #|    let s6 = o.head + o.body.a + o.body.b + o.body.c + o.tail
+        #|    let s7 = wrap_local(1, 2, 3)
+        #|    let s8: u64 = match wrap_bound(2, 4, 6) {
+        #|        Ok(w) => w.a + w.b + w.c,
+        #|        Error(_) => 0u64,
+        #|    }
+        #|    int.narrow(s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8)
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    let (d_slots, d_reads, d_stores) = wf_stats(bodies[wf_fn_index(m, "wrap_direct")])
+    assert(d_slots == 0 && d_reads == 0 && d_stores == 0)
+
+    let ok_body = bodies[wf_fn_index(m, "wrap_ok")]
+    let (ok_slots, ok_reads, ok_stores) = wf_stats(ok_body)
+    assert(ok_slots == 0 && ok_reads == 0 && ok_stores == 1)
+    assert(wf_tag_store_after_call(ok_body))
+
+    let (if_slots, if_reads, _) = wf_stats(bodies[wf_fn_index(m, "wrap_if")])
+    assert(if_slots == 0 && if_reads == 0)
+
+    let (ch_slots, ch_reads, ch_stores) = wf_stats(bodies[wf_fn_index(m, "wrap_chain")])
+    assert(ch_slots == 0 && ch_reads == 0 && ch_stores == 5)
+
+    let (o_slots, o_reads, o_stores) = wf_stats(bodies[wf_fn_index(m, "wrap_outer")])
+    assert(o_slots == 0 && o_reads == 0 && o_stores == 2)
+
+    let (l_slots, l_reads, l_stores) = wf_stats(bodies[wf_fn_index(m, "wrap_local")])
+    assert(l_slots == 3 && l_reads == 4 && l_stores == 1)
+
+    let (b_slots, _, _) = wf_stats(bodies[wf_fn_index(m, "wrap_bound")])
+    assert(b_slots == 0)
+
+    for i in 0u64 .. list.len(bodies) {
+        wf_verify_direct(bodies[i])
+    }
+    let Ok(image) = native.image(m, c) else {
+        fail("native.image refused")
+    }
+    assert(list.len(image) > 0)
+    // Hand-derived total:
+    // s1=(3+6+7)=16, s2=(6+12+10)=28, s3=(2+4+6)=12, s4=9, s5=(5+10+9)=24,
+    // s6=(100+2+4+6+200)=312, s7=(12+4+6)=22, s8=(3+8+9)=20 -> sum = 443.
+    assert(rn_gave(src, 443, ""))
+    Ok(())
+}
+
+@test
+fn early_failure_after_partial_writes_and_cancellation_never_expose_partial_results() -> Result[(), ()] {
+    let src =
+        #|type Wide {
+        #|    a: u64,
+        #|    b: u64,
+        #|    c: u64
+        #|}
+        #|fn part_a(x: u64) -> Wide {
+        #|    Wide(a: x + 10, b: x + 20, c: x + 30)
+        #|}
+        #|fn may_fail(x: u64, div: u64) -> Result[Wide, u64] {
+        #|    let w = part_a(x)
+        #|    let q = 100u64 / div
+        #|    Ok(Wide(a: w.a + q, b: w.b, c: w.c))
+        #|}
+        #|fn wrap_ok_may_fail(x: u64, div: u64) -> Result[Wide, u64] {
+        #|    if div == 0 {
+        #|        let _ = 1u64 / div
+        #|    }
+        #|    Ok(part_a(x))
+        #|}
+        #|fn run_isolated(x: u64, div: u64) -> Result[Result[Result[Wide, u64], Causes], Capacity] {
+        #|    isolate(fn() -> Result[Wide, u64] {
+        #|        may_fail(x, div)
+        #|    })
+        #|}
+        #|fn run_isolated_ok(x: u64, div: u64) -> Result[Result[Result[Wide, u64], Causes], Capacity] {
+        #|    isolate(fn() -> Result[Wide, u64] {
+        #|        wrap_ok_may_fail(x, div)
+        #|    })
+        #|}
+        #|fn bound_refused(n: u64) -> Result[Wide, Capacity] {
+        #|    bound bytes n {
+        #|        part_a(n)
+        #|    }
+        #|}
+        #|fn main() -> u64 {
+        #|    let a: u64 = match run_isolated(1, 0) {
+        #|        Ok(Ok(_)) => 1000u64,
+        #|        Ok(Error(take cause)) => {
+        #|            drop(take cause)
+        #|            10u64
+        #|        }
+        #|        Error(_) => 2000u64,
+        #|    }
+        #|    let b: u64 = match run_isolated(1, 5) {
+        #|        Ok(Ok(Ok(w))) => w.a + w.b + w.c,
+        #|        _ => 3000u64,
+        #|    }
+        #|    let c: u64 = match run_isolated_ok(2, 0) {
+        #|        Ok(Ok(_)) => 4000u64,
+        #|        Ok(Error(take cause)) => {
+        #|            drop(take cause)
+        #|            20u64
+        #|        }
+        #|        Error(_) => 5000u64,
+        #|    }
+        #|    let d: u64 = match run_isolated_ok(2, 1) {
+        #|        Ok(Ok(Ok(w))) => w.a + w.b + w.c,
+        #|        _ => 6000u64,
+        #|    }
+        #|    let e: u64 = match bound bytes 16 { bound_refused(64) } {
+        #|        Ok(Error(_)) => 5u64,
+        #|        _ => 7000u64,
+        #|    }
+        #|    a + b + c + d + e
+        #|}
+        #|
+    let (m, _, bodies) = wf_lower(src)
+    // In `run_isolated`, the isolate call's failure edge catches and returns Ok(Error(causes)),
+    // so the isolate call itself must NOT forward into `out`.
+    let iso_body = bodies[wf_fn_index(m, "run_isolated")]
+    let (iso_slots, _, _) = wf_stats(iso_body)
+    assert(iso_slots >= 4)
+    for i in 0u64 .. list.len(bodies) {
+        wf_verify_direct(bodies[i])
+    }
+    // Hand-derived: a=10, b=(11+20)+21+31=83, c=20, d=12+22+32=66, e=5 -> 184.
+    assert(rn_gave(src, 184, ""))
+
+    // Direct IR adversarial test: failure edge returns normally -> DstOut MUST be refused.
+    let bad_fail_returns =
+        #|graph v1
+        #|values 7
+        #|addr a0 = s2
+        #|addr a1 = s2
+        #|addr a2 = s1
+        #|addr a3 = s0
+        #|addr a4 = v0 field 0
+        #|addr a5 = v0 field 1
+        #|addr a6 = v0 field 2
+        #|b0(v0, v1, v2, v3):
+        #|  address a0
+        #|  call f0 (&a0, v1, v2, v3) fail b1
+        #|  address a1
+        #|  v4 = read a1
+        #|  address a2
+        #|  v5 = read a2
+        #|  address a3
+        #|  v6 = read a3
+        #|  address a4
+        #|  store a4, v4
+        #|  address a5
+        #|  store a5, v5
+        #|  address a6
+        #|  store a6, v6
+        #|  return
+        #|b1:
+        #|  return
+        #|
+    let mut b_ret = load(bad_fail_returns)
+    lower.forward_destinations(mut b_ret, 0)
+    assert(graph.print(b_ret) == bad_fail_returns)
+
+    // Direct IR adversarial test: failure edge reads destination slot -> DstSlot MUST be refused.
+    let bad_fail_reads_slot =
+        #|graph v1
+        #|values 8
+        #|addr a0 = s5
+        #|addr a1 = s5
+        #|addr a2 = s4
+        #|addr a3 = s3
+        #|addr a4 = s2
+        #|addr a5 = s1
+        #|addr a6 = s0
+        #|addr a7 = s2
+        #|b0(v0, v1, v2):
+        #|  address a0
+        #|  call f0 (&a0, v0, v1, v2) fail b1
+        #|  address a1
+        #|  v3 = read a1
+        #|  address a2
+        #|  v4 = read a2
+        #|  address a3
+        #|  v5 = read a3
+        #|  address a4
+        #|  store a4, v3
+        #|  address a5
+        #|  store a5, v4
+        #|  address a6
+        #|  store a6, v5
+        #|  return v0
+        #|b1:
+        #|  address a7
+        #|  v6 = read a7
+        #|  return v6
+        #|
+    let mut b_slot = load(bad_fail_reads_slot)
+    lower.forward_destinations(mut b_slot, check.NONE)
+    assert(graph.print(b_slot) == bad_fail_reads_slot)
+    Ok(())
+}
+
+@test
+fn aliased_destinations_and_mut_parameters_are_rejected_and_keep_exact_results() -> Result[(), ()] {
+    let src =
+        #|type Wide {
+        #|    a: u64,
+        #|    b: u64,
+        #|    c: u64
+        #|}
+        #|fn shift_wide(mut x: Wide) -> Wide {
+        #|    let old_a = x.a
+        #|    let old_b = x.b
+        #|    let old_c = x.c
+        #|    x.a = old_a + 100
+        #|    Wide(a: old_b + 1, b: old_c + 2, c: old_a + 3)
+        #|}
+        #|fn overwrite_mut(mut dst: Wide, k: u64) {
+        #|    dst = Wide(a: dst.c + k, b: dst.a + k, c: dst.b + k)
+        #|}
+        #|fn overwrite_mut_call(mut dst: Wide, k: u64) {
+        #|    dst = shift_wide(mut dst)
+        #|    dst.a = dst.a + k
+        #|}
+        #|fn alias_local() -> u64 {
+        #|    let mut x = Wide(a: 10, b: 20, c: 30)
+        #|    x = shift_wide(mut x)
+        #|    x.a * 10000 + x.b * 100 + x.c
+        #|}
+        #|fn main() -> i64 {
+        #|    let r1 = alias_local()
+        #|    let mut y = Wide(a: 1, b: 2, c: 3)
+        #|    overwrite_mut(mut y, 5)
+        #|    overwrite_mut_call(mut y, 1)
+        #|    // r1: x=(21, 32, 13) -> 213213
+        #|    // y after overwrite_mut: (8, 6, 7)
+        #|    // y after shift_wide: (7, 9, 11); +1 to a -> (8, 9, 11) -> sum 28
+        #|    int.narrow(r1 + y.a + y.b + y.c)
+        #|}
+        #|
+    let (m, _, bodies) = wf_lower(src)
+    // `alias_local` must NOT eliminate the temp buffer for `shift_wide(mut x)` because `x` aliases `args[1]`.
+    let (al_slots, _, _) = wf_stats(bodies[wf_fn_index(m, "alias_local")])
+    assert(al_slots >= 6)
+    // `overwrite_mut_call` must NOT forward into `mut dst` (`ValueBase(p)` where `p != out`).
+    let (om_slots, _, _) = wf_stats(bodies[wf_fn_index(m, "overwrite_mut_call")])
+    assert(om_slots >= 3)
+    for i in 0u64 .. list.len(bodies) {
+        wf_verify_direct(bodies[i])
+    }
+    assert(rn_gave(src, 213241, ""))
+    Ok(())
+}
+
+@test
+fn destructors_and_failing_finalizers_preserve_drop_order_ownership_and_zero_leaks() -> Result[(), ()] {
+    let body =
+        #|resource type FailNote { out: Stdout, tag: String } drop(n) {
+        #|    let _ = stdout.write(n.out, n.tag)
+        #|    let z = 0u64
+        #|    let _ = 1u64 / z
+        #|}
+        #|fn fail_note(out: Stdout, tag: String) -> FailNote {
+        #|    match FailNote(out: out, tag: clone(tag)) {
+        #|        Ok(n) => n,
+        #|        Error(_) => core.fail("fail_note"),
+        #|    }
+        #|}
+        #|type WideOwned {
+        #|    label: String,
+        #|    a: u64,
+        #|    b: u64
+        #|}
+        #|fn make_owned(s: String, a: u64, b: u64) -> WideOwned {
+        #|    WideOwned(label: clone(s), a: a + 1, b: b + 2)
+        #|}
+        #|fn make_owned_may_fail(s: String, a: u64, div: u64) -> WideOwned {
+        #|    let q = 100u64 / div
+        #|    WideOwned(label: clone(s), a: a + q, b: a + 2)
+        #|}
+        #|fn wrap_with_note(out: Stdout, div: u64) -> Result[WideOwned, u64] {
+        #|    let n = note(out, "n")
+        #|    Ok(make_owned_may_fail("hi", 5, div))
+        #|}
+        #|type WidePlain {
+        #|    x: u64,
+        #|    y: u64,
+        #|    z: u64
+        #|}
+        #|fn make_plain(a: u64, b: u64, c: u64) -> WidePlain {
+        #|    WidePlain(x: a + 1, y: b + 2, z: c + 3)
+        #|}
+        #|fn wrap_with_failing_drop(out: Stdout) -> Result[WidePlain, u64] {
+        #|    let f = fail_note(out, "f")
+        #|    Ok(make_plain(1, 2, 3))
+        #|}
+        #|fn reassign_owned(out: Stdout, div: u64) -> u64 {
+        #|    let mut w = make_owned("first", 1, 2)
+        #|    let n = note(out, "r")
+        #|    w = make_owned_may_fail("second", 3, div)
+        #|    list.len(string.as_bytes(w.label)) + w.a + w.b
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let s1: u64 = match wrap_with_note(out, 5) {
+        #|        Ok(w) => list.len(string.as_bytes(w.label)) + w.a + w.b,
+        #|        Error(_) => 0u64,
+        #|    }
+        #|    let _ = match isolate(fn() -> Result[WideOwned, u64] {
+        #|        wrap_with_note(out, 0)
+        #|    }) {
+        #|        Ok(Error(take cause)) => drop(take cause),
+        #|        _ => {}
+        #|    }
+        #|    let s2 = reassign_owned(out, 10)
+        #|    let _ = match isolate(fn() -> u64 {
+        #|        reassign_owned(out, 0)
+        #|    }) {
+        #|        Ok(Error(take cause)) => drop(take cause),
+        #|        _ => {}
+        #|    }
+        #|    let s3: u64 = match isolate(fn() -> Result[WidePlain, u64] {
+        #|        wrap_with_failing_drop(out)
+        #|    }) {
+        #|        Ok(Error(take cause)) => {
+        #|            drop(take cause)
+        #|            7u64
+        #|        }
+        #|        _ => 999u64,
+        #|    }
+        #|    s1 + s2 + s3
+        #|}
+        #|
+    let src = "\(rn_note())\(body)"
+    let (m, _, bodies) = wf_lower(src)
+    let wn_body = bodies[wf_fn_index(m, "wrap_with_note")]
+    let (wn_slots, _, _) = wf_stats(wn_body)
+    assert(wn_slots == 1)
+    assert(wf_tag_store_after_call(wn_body))
+    // `reassign_owned` reassigns an owning local `w` whose cleanup drops `w` on failure and
+    // whose assign reads old `w` before storing new `w` -> must keep a separate temp buffer.
+    let (ro_slots, _, _) = wf_stats(bodies[wf_fn_index(m, "reassign_owned")])
+    assert(ro_slots >= 7)
+    // Hand-derived: s1=34 ("n"), fail ("n"), s2=24 ("r"), fail ("r"), failing drop s3=7 ("f")
+    // total = 65, trace = "nnrrf", zero leaked blocks!
+    assert(rn_gave(src, 65, "nnrrf"))
+    Ok(())
+}
+
+@test
+fn loops_observing_preceding_values_do_not_clobber_prior_iteration() -> Result[(), ()] {
+    let src =
+        #|type Wide {
+        #|    a: u64,
+        #|    b: u64,
+        #|    c: u64
+        #|}
+        #|fn make_iter(i: u64) -> Wide {
+        #|    Wide(a: i * 10 + 1, b: i * 10 + 2, c: i * 10 + 3)
+        #|}
+        #|fn loop_observe_prev() -> u64 {
+        #|    let mut prev = make_iter(0)
+        #|    let mut acc = 0u64
+        #|    for i in 1u64 .. 4 {
+        #|        let next = make_iter(i)
+        #|        acc += prev.a + prev.b + prev.c
+        #|        prev = next
+        #|    }
+        #|    acc + prev.a + prev.b + prev.c
+        #|}
+        #|fn loop_early_return_prev(stop: u64) -> Wide {
+        #|    let mut prev = make_iter(0)
+        #|    for i in 1u64 .. 5 {
+        #|        let next = make_iter(i)
+        #|        if i == stop {
+        #|            return prev
+        #|        }
+        #|        prev = next
+        #|    }
+        #|    prev
+        #|}
+        #|fn loop_fresh_local() -> u64 {
+        #|    let mut acc = 0u64
+        #|    for i in 0u64 .. 4 {
+        #|        let mut cur = make_iter(i)
+        #|        cur.a += 1
+        #|        acc += cur.a + cur.b + cur.c
+        #|    }
+        #|    acc
+        #|}
+        #|fn main() -> i64 {
+        #|    let a = loop_observe_prev()
+        #|    let w = loop_early_return_prev(3)
+        #|    let b = w.a + w.b + w.c
+        #|    let c = loop_fresh_local()
+        #|    // loop_observe_prev sums make_iter(0..=3): 6 + 36 + 66 + 96 = 204
+        #|    // loop_early_return_prev(3) returns prev from i=2: (21, 22, 23) -> 66
+        #|    // loop_fresh_local sums (6+1)+(36+1)+(66+1)+(96+1) = 208
+        #|    int.narrow(a + b + c)
+        #|}
+        #|
+    let (m, _, bodies) = wf_lower(src)
+    // `loop_fresh_local` has `acc` (1 slot) + loop counter (1 slot) + fresh `cur` (3 slots) = 5 slots
+    // (no extra 3-slot temp buffer!).
+    let (lf_slots, _, _) = wf_stats(bodies[wf_fn_index(m, "loop_fresh_local")])
+    assert(lf_slots == 5)
+    for i in 0u64 .. list.len(bodies) {
+        wf_verify_direct(bodies[i])
+    }
+    assert(rn_gave(src, 478, ""))
+    Ok(())
+}
+
+@test
+fn negative_control_rejects_partial_word_discard_and_permuted_stores() -> Result[(), ()] {
+    let src =
+        #|type Wide3 {
+        #|    a: u64,
+        #|    b: u64,
+        #|    c: u64
+        #|}
+        #|type Wide4 {
+        #|    a: u64,
+        #|    b: u64,
+        #|    c: u64,
+        #|    d: u64
+        #|}
+        #|fn make3(x: u64) -> Wide3 {
+        #|    Wide3(a: x + 1, b: x + 2, c: x + 3)
+        #|}
+        #|fn make4(x: u64) -> Wide4 {
+        #|    Wide4(a: x + 1, b: x + 2, c: x + 3, d: x + 4)
+        #|}
+        #|fn shrink_discard(x: u64) -> Wide3 {
+        #|    let w = make4(x)
+        #|    Wide3(a: w.a, b: w.b, c: w.c)
+        #|}
+        #|fn permute_fields(x: u64) -> Wide3 {
+        #|    let w = make3(x)
+        #|    Wide3(a: w.c, b: w.b, c: w.a)
+        #|}
+        #|fn main() -> i64 {
+        #|    let s = shrink_discard(10)
+        #|    let p = permute_fields(10)
+        #|    // s=(11,12,13), p=(13,12,11) -> weighted check distinguishes order:
+        #|    // s.a*100 + s.b*10 + s.c = 1233; p.a*100 + p.b*10 + p.c = 1431 -> 2664
+        #|    int.narrow(s.a * 100 + s.b * 10 + s.c + p.a * 100 + p.b * 10 + p.c)
+        #|}
+        #|
+    let (m, _, bodies) = wf_lower(src)
+    // Both MUST refuse forwarding and keep their temporary slots!
+    let (sh_slots, sh_reads, sh_stores) = wf_stats(bodies[wf_fn_index(m, "shrink_discard")])
+    assert(sh_slots == 4 && sh_reads == 4 && sh_stores == 3)
+    let (pm_slots, pm_reads, pm_stores) = wf_stats(bodies[wf_fn_index(m, "permute_fields")])
+    assert(pm_slots == 3 && pm_reads == 3 && pm_stores == 3)
+    for i in 0u64 .. list.len(bodies) {
+        wf_verify_direct(bodies[i])
+    }
+    assert(rn_gave(src, 2664, ""))
+
+    // Negative control: verify an illegal aliased redirect corrupts the result on `rn_exec`,
+    // proving the aliasing check catches a real miscompilation rather than passing vacuously.
+    let callee_ir = load(
+        #|graph v1
+        #|values 7
+        #|addr a0 = v0 field 0
+        #|addr a1 = v1 field 1
+        #|addr a2 = v0 field 1
+        #|addr a3 = v1 field 0
+        #|addr a4 = v0 field 2
+        #|addr a5 = v1 field 2
+        #|b0(v0, v1):
+        #|  v2 = const 99
+        #|  address a0
+        #|  store a0, v2
+        #|  address a1
+        #|  v3 = read a1
+        #|  address a2
+        #|  store a2, v3
+        #|  address a3
+        #|  v4 = read a3
+        #|  address a4
+        #|  store a4, v4
+        #|  return
+        #|
+    )
+    let caller_safe = load(
+        #|graph v1
+        #|values 9
+        #|addr a0 = s2
+        #|addr a1 = s1
+        #|addr a2 = s0
+        #|addr a3 = s5
+        #|addr a4 = s2
+        #|addr a5 = s5
+        #|addr a6 = s4
+        #|addr a7 = s3
+        #|addr a8 = s2
+        #|addr a9 = s1
+        #|addr a10 = s0
+        #|addr a11 = s0
+        #|b0:
+        #|  v0 = const 10
+        #|  v1 = const 20
+        #|  v2 = const 30
+        #|  address a0
+        #|  store a0, v0
+        #|  address a1
+        #|  store a1, v1
+        #|  address a2
+        #|  store a2, v2
+        #|  address a3
+        #|  address a4
+        #|  call f0 (&a3, &a4) fail b1
+        #|  address a5
+        #|  v3 = read a5
+        #|  address a6
+        #|  v4 = read a6
+        #|  address a7
+        #|  v5 = read a7
+        #|  address a8
+        #|  store a8, v3
+        #|  address a9
+        #|  store a9, v4
+        #|  address a10
+        #|  store a10, v5
+        #|  address a11
+        #|  v6 = read a11
+        #|  return v6
+        #|b1:
+        #|  propagate
+        #|
+    )
+    let mut checked_caller = clone(caller_safe)
+    lower.forward_destinations(mut checked_caller, check.NONE)
+    assert(graph.print(checked_caller) == graph.print(caller_safe))
+    let mut vm_ok = RnVm(mem: map.new(), live: map.new(), next: RN_HEAP, sp: RN_STACK, out: list.new(), fuel: RN_FUEL)
+    let safe_res = rn_body(mut vm_ok, [clone(callee_ir), clone(checked_caller)], 1, list.new())
+    assert(safe_res == Some([10u64]))
+    let wrong_caller = load(
+        #|graph v1
+        #|values 4
+        #|addr a0 = s2
+        #|addr a1 = s1
+        #|addr a2 = s0
+        #|addr a3 = s2
+        #|addr a4 = s2
+        #|addr a5 = s0
+        #|b0:
+        #|  v0 = const 10
+        #|  v1 = const 20
+        #|  v2 = const 30
+        #|  address a0
+        #|  store a0, v0
+        #|  address a1
+        #|  store a1, v1
+        #|  address a2
+        #|  store a2, v2
+        #|  address a3
+        #|  address a4
+        #|  call f0 (&a3, &a4) fail b1
+        #|  address a5
+        #|  v3 = read a5
+        #|  return v3
+        #|b1:
+        #|  propagate
+        #|
+    )
+    let mut vm_bad = RnVm(mem: map.new(), live: map.new(), next: RN_HEAP, sp: RN_STACK, out: list.new(), fuel: RN_FUEL)
+    let bad_res = rn_body(mut vm_bad, [callee_ir, wrong_caller], 1, list.new())
+    assert(bad_res == Some([99u64]))
+    Ok(())
+}
+
+@test
+fn real_compiler_caller_pattern_forwards_and_verifies_on_x86_and_aarch64() -> Result[(), ()] {
+    // Mirrors `frame.hirsel::frame` and `frame.hirsel::full`: owned `Live` is dropped
+    // on return while `capture` writes a 5-word `Frame` directly into `Result[Frame, u64]`.
+    let src =
+        #|type Live {
+        #|    names: u64,
+        #|    words: u64,
+        #|    sites: List[u64],
+        #|    rows: List[u64],
+        #|    entry: List[u64]
+        #|}
+        #|type Frame {
+        #|    size: u64,
+        #|    homes: List[u64],
+        #|    sites: List[u64],
+        #|    saved: List[u64],
+        #|    at: List[u64]
+        #|}
+        #|fn live_after(n: u64) -> Result[Live, u64] {
+        #|    if n == 0 {
+        #|        return Error(1)
+        #|    }
+        #|    let mut sites: List[u64] = list.new()
+        #|    list.push(mut sites, n)
+        #|    let mut rows: List[u64] = list.new()
+        #|    list.push(mut rows, n * 2)
+        #|    let mut entry: List[u64] = list.new()
+        #|    list.push(mut entry, n * 3)
+        #|    Ok(Live(names: n, words: 1, sites: take sites, rows: take rows, entry: take entry))
+        #|}
+        #|fn capture(live: Live) -> Frame {
+        #|    let mut homes: List[u64] = list.new()
+        #|    list.push(mut homes, live.names + 16)
+        #|    let mut sites: List[u64] = list.new()
+        #|    list.push(mut sites, live.sites[0])
+        #|    let mut saved: List[u64] = list.new()
+        #|    list.push(mut saved, live.rows[0])
+        #|    let mut at: List[u64] = list.new()
+        #|    list.push(mut at, live.entry[0])
+        #|    Frame(size: live.names * 8 + 16, homes: take homes, sites: take sites, saved: take saved, at: take at)
+        #|}
+        #|fn frame_of(n: u64) -> Result[Frame, u64] {
+        #|    let live = live_after(n)?
+        #|    Ok(capture(live))
+        #|}
+        #|fn full_of(n: u64) -> Result[Frame, u64] {
+        #|    frame_of(n)
+        #|}
+        #|fn main() -> i64 {
+        #|    let a: u64 = match full_of(5) {
+        #|        Ok(f) => f.size + f.homes[0] + f.sites[0] + f.saved[0] + f.at[0],
+        #|        Error(e) => e,
+        #|    }
+        #|    let b: u64 = match full_of(0) {
+        #|        Ok(_) => 999u64,
+        #|        Error(e) => e,
+        #|    }
+        #|    // n=5: size=56, homes=21, sites=5, saved=10, at=15 -> 107; b=1 -> 108.
+        #|    int.narrow(a + b)
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    let full_body = bodies[wf_fn_index(m, "full_of")]
+    let (fu_slots, fu_reads, fu_stores) = wf_stats(full_body)
+    assert(fu_slots == 0 && fu_reads == 0 && fu_stores == 0)
+
+    let fr_body = bodies[wf_fn_index(m, "frame_of")]
+    assert(wf_tag_store_after_call(fr_body))
+
+    for i in 0u64 .. list.len(bodies) {
+        wf_verify_direct(bodies[i])
+    }
+    let Ok(image) = native.image(m, c) else {
+        fail("native.image refused real compiler caller pattern")
+    }
+    assert(list.len(image) > 0)
+    assert(rn_gave(src, 108, ""))
+    Ok(())
+}

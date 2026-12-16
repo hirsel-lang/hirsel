@@ -1,0 +1,1742 @@
+const FORWARD_WALK_LIMIT: u64 = 256
+
+const FORWARD_CHAIN_LIMIT: u64 = 8
+
+const FORWARD_PASS_LIMIT: u64 = 2
+
+const NO_INDEX: u64 = 18446744073709551615
+
+type ForwardDst: key =
+    DstOut(offset: u32)
+    | DstSlot(first: u32)
+
+type ChainHop {
+    edge: u32,
+    target: u64,
+    positions: List[u64]
+}
+
+type InlineSink: key {
+    from_blk: u64,
+    join_blk: u64,
+    edge: u32,
+    offset: u32
+}
+
+type ForwardPlan {
+    call_blk: u64,
+    call_inst: u64,
+    place_inst: u64,
+    out_addr: u32,
+    temp_base: u32,
+    words: u64,
+    dst: ForwardDst,
+    store_blk: u64,
+    store_places: List[u64],
+    store_insts: List[u64],
+    hops: List[ChainHop],
+    sink: Option[InlineSink]
+}
+
+type BodyInfo {
+    val_uses: List[u64],
+    val_store: List[u64],
+    addr_defs: List[u64],
+    addr_def_inst: List[u64],
+    addr_uses: List[u64],
+    slot_places: List[u64],
+    inst_block: List[u64],
+    pred_count: List[u64],
+    out_ok: bool,
+    out_escaped: bool,
+    has_base_addr: bool,
+    has_located_slot: bool,
+    max_located_slot: u64
+}
+
+pub fn forward_destinations(mut b: ir.Body, out: u32) {
+    if list.len(b.calls) == 0 || list.len(b.blocks) == 0 {
+        return
+    }
+    for _ in 0u64 .. FORWARD_PASS_LIMIT {
+        if !forward_pass(mut b, out) {
+            return
+        }
+    }
+}
+
+fn slot_bound(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. list.len(b.addresses) {
+        if let ir.SlotBase(s) = b.addresses[i].base {
+            let need: u64 = int.widen(s.id) + 1
+            if need > n {
+                n = need
+            }
+        }
+    }
+    n
+}
+
+fn addr_slot(b: ir.Body, a: ir.AddressId) -> Option[u32] {
+    let row = b.addresses[int.widen(a.id)]
+    if row.steps.len != 0 {
+        return None
+    }
+    match row.base {
+        ir.SlotBase(s) => Some(s.id),
+        _ => None,
+    }
+}
+
+fn addr_out_field(b: ir.Body, a: ir.AddressId, out: u32) -> Option[u32] {
+    let row = b.addresses[int.widen(a.id)]
+    if row.steps.len != 1 {
+        return None
+    }
+    let ir.ValueBase(v) = row.base else {
+        return None
+    }
+    if v.id != out {
+        return None
+    }
+    match b.steps[int.widen(row.steps.start)] {
+        ir.Field(f) => Some(f),
+        _ => None,
+    }
+}
+
+fn addr_uses_out(b: ir.Body, a: ir.AddressId, out: u32) -> bool {
+    let row = b.addresses[int.widen(a.id)]
+    if let ir.ValueBase(v) = row.base {
+        if v.id == out {
+            return true
+        }
+    }
+    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+        let hit = match b.steps[i] {
+            ir.Index(v) => v.id == out,
+            ir.Element(v) => v.id == out,
+            ir.Byte(v) => v.id == out,
+            _ => false,
+        }
+        if hit {
+            return true
+        }
+    }
+    false
+}
+
+fn count_val(mut info: BodyInfo, v: ir.ValueId, out: u32, check_escape: bool) {
+    let id = ir.value_name(v)
+    info.val_uses[id] = info.val_uses[id] + 1
+    if check_escape && info.out_ok && v.id == out {
+        info.out_escaped = true
+    }
+}
+
+fn count_addr_use(b: ir.Body, mut info: BodyInfo, a: ir.AddressId, out: u32, allow_out: bool) {
+    let id: u64 = int.widen(a.id)
+    info.addr_uses[id] = info.addr_uses[id] + 1
+    if !allow_out && info.out_ok && addr_uses_out(b, a, out) {
+        info.out_escaped = true
+    }
+}
+
+fn count_edge(b: ir.Body, mut info: BodyInfo, e: ir.EdgeId, out: u32) {
+    let edge = b.edges[int.widen(e.id)]
+    let t: u64 = int.widen(edge.target.id)
+    info.pred_count[t] = info.pred_count[t] + 1
+    for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+        count_val(mut info, b.pool[i], out, true)
+    }
+}
+
+fn analyze(b: ir.Body, out: u32) -> BodyInfo {
+    let nv: u64 = int.widen(b.values)
+    let na = list.len(b.addresses)
+    let ns = slot_bound(b)
+    let ni = list.len(b.insts)
+    let nb = list.len(b.blocks)
+    let out_ok = out != check.NONE
+        && nb > 0
+        && b.blocks[0].params.len >= 1
+        && ir.param(b, 0, 0).id == out
+    let mut info = BodyInfo(
+        val_uses: list.new(),
+        val_store: list.new(),
+        addr_defs: list.new(),
+        addr_def_inst: list.new(),
+        addr_uses: list.new(),
+        slot_places: list.new(),
+        inst_block: list.new(),
+        pred_count: list.new(),
+        out_ok: out_ok,
+        out_escaped: false,
+        has_base_addr: false,
+        has_located_slot: false,
+        max_located_slot: 0,
+    )
+    list.fill(mut info.val_uses, nv, 0)
+    list.fill(mut info.val_store, nv, NO_INDEX)
+    list.fill(mut info.addr_defs, na, 0)
+    list.fill(mut info.addr_def_inst, na, NO_INDEX)
+    list.fill(mut info.addr_uses, na, 0)
+    list.fill(mut info.slot_places, ns, 0)
+    list.fill(mut info.inst_block, ni, NO_INDEX)
+    list.fill(mut info.pred_count, nb, 0)
+    if nb > 0 {
+        info.pred_count[0] = 1
+    }
+    for i in 0u64 .. na {
+        if let ir.BaseAddress(_) = b.addresses[i].base {
+            info.has_base_addr = true
+        }
+    }
+    for t in 0u64 .. nb {
+        let blk = b.blocks[t]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            info.inst_block[k] = t
+            if let Some(f) = ir.fail_of(b, b.insts[k]) {
+                let fi: u64 = int.widen(f.id)
+                info.pred_count[fi] = info.pred_count[fi] + 1
+            }
+            match b.insts[k] {
+                ir.Const(..) => {}
+                ir.Binary(left: l, right: r, ..) => {
+                    count_val(mut info, l, out, true)
+                    count_val(mut info, r, out, true)
+                }
+                ir.Compare(left: l, right: r, ..) => {
+                    count_val(mut info, l, out, true)
+                    count_val(mut info, r, out, true)
+                }
+                ir.Place(address: a, fail: f) => {
+                    let aid: u64 = int.widen(a.id)
+                    info.addr_defs[aid] = info.addr_defs[aid] + 1
+                    info.addr_def_inst[aid] = k
+                    let row = b.addresses[aid]
+                    match row.base {
+                        ir.SlotBase(s) => {
+                            let sid: u64 = int.widen(s.id)
+                            info.slot_places[sid] = info.slot_places[sid] + 1
+                        }
+                        ir.ValueBase(v) => {
+                            let is_out = info.out_ok && v.id == out
+                            count_val(mut info, v, out, false)
+                            if is_out && (f != None || addr_out_field(b, a, out) == None) {
+                                info.out_escaped = true
+                            }
+                        }
+                        ir.BaseAddress(x) => {
+                            count_addr_use(b, mut info, x, out, false)
+                        }
+                    }
+                    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+                        match b.steps[i] {
+                            ir.Index(v) => count_val(mut info, v, out, true),
+                            ir.Element(v) => count_val(mut info, v, out, true),
+                            ir.Byte(v) => count_val(mut info, v, out, true),
+                            _ => {}
+                        }
+                    }
+                }
+                ir.Read(address: a, ..) => {
+                    count_addr_use(b, mut info, a, out, false)
+                }
+                ir.Locate(address: a, ..) => {
+                    count_addr_use(b, mut info, a, out, false)
+                    if let ir.SlotBase(s) = b.addresses[int.widen(a.id)].base {
+                        let sid: u64 = int.widen(s.id)
+                        if !info.has_located_slot || sid > info.max_located_slot {
+                            info.has_located_slot = true
+                            info.max_located_slot = sid
+                        }
+                    }
+                }
+                ir.Store(address: a, value: v) => {
+                    count_addr_use(b, mut info, a, out, true)
+                    count_val(mut info, v, out, true)
+                    info.val_store[ir.value_name(v)] = k
+                }
+                ir.Drop(address: a, ..) => {
+                    count_addr_use(b, mut info, a, out, false)
+                }
+                ir.Tick(..) => {}
+                ir.Call(call: c) => {
+                    let row = b.calls[int.widen(c.id)]
+                    match row.callee {
+                        ir.Indirect(v) => count_val(mut info, v, out, true),
+                        ir.Closure(a) => count_addr_use(b, mut info, a, out, false),
+                        _ => {}
+                    }
+                    for i in int.widen(row.args.start) .. ir.end(row.args) {
+                        match b.args[i] {
+                            ir.ByValue(v) => count_val(mut info, v, out, true),
+                            ir.ByAddress(a) => count_addr_use(b, mut info, a, out, false),
+                        }
+                    }
+                }
+            }
+        }
+        match blk.term {
+            ir.Jump(e) => count_edge(b, mut info, e, out),
+            ir.Branch(condition: cond, yes: y, no: n) => {
+                count_val(mut info, cond, out, true)
+                count_edge(b, mut info, y, out)
+                count_edge(b, mut info, n, out)
+            }
+            ir.Switch(value: v, arms: arms, otherwise: o) => {
+                count_val(mut info, v, out, true)
+                for i in int.widen(arms.start) .. ir.end(arms) {
+                    count_edge(b, mut info, b.arms[i].edge, out)
+                }
+                count_edge(b, mut info, o, out)
+            }
+            ir.Raise(cause: cause, cleanup: cleanup) => {
+                if let Some(c) = cleanup {
+                    let ci: u64 = int.widen(c.id)
+                    info.pred_count[ci] = info.pred_count[ci] + 1
+                }
+                match cause {
+                    ir.Fail(a) => count_addr_use(b, mut info, a, out, false),
+                    ir.Unwrap(Some(a)) => count_addr_use(b, mut info, a, out, false),
+                    ir.Assert(text: tx, left: l, right: r, ..) => {
+                        count_addr_use(b, mut info, tx, out, false)
+                        count_addr_use(b, mut info, l, out, false)
+                        count_addr_use(b, mut info, r, out, false)
+                    }
+                    ir.Capacity(requested: q, available: av) => {
+                        count_val(mut info, q, out, true)
+                        count_val(mut info, av, out, true)
+                    }
+                    _ => {}
+                }
+            }
+            ir.Return(r) => {
+                for i in int.widen(r.start) .. ir.end(r) {
+                    count_val(mut info, b.pool[i], out, true)
+                }
+            }
+            ir.Propagate => {}
+            ir.Unreachable => {}
+        }
+    }
+    info
+}
+
+fn is_in_list(xs: List[u64], x: u64) -> bool {
+    for i in 0u64 .. list.len(xs) {
+        if xs[i] == x {
+            return true
+        }
+    }
+    false
+}
+
+fn slot_may_touch_range(b: ir.Body, a: ir.AddressId, dst_lo: u64, dst_hi: u64, exact_only: bool) -> bool {
+    match b.addresses[int.widen(a.id)].base {
+        ir.SlotBase(s) => {
+            let sid: u64 = int.widen(s.id)
+            if exact_only && b.addresses[int.widen(a.id)].steps.len == 0 {
+                sid >= dst_lo && sid <= dst_hi
+            } else {
+                // Slot addresses descend in slot ID as byte offsets increase, so a base pointer
+                // at `sid >= dst_lo` can address any slot `<= sid`.
+                sid >= dst_lo
+            }
+        }
+        ir.BaseAddress(_) => true,
+        ir.ValueBase(_) => false,
+    }
+}
+
+fn inst_touches_dst_out(b: ir.Body, k: u64, out: u32, offset: u32, words: u64, allow_disjoint_store: bool) -> bool {
+    match b.insts[k] {
+        ir.Store(address: a, ..) => {
+            if let Some(f) = addr_out_field(b, a, out) {
+                let fi: u64 = int.widen(f)
+                let lo: u64 = int.widen(offset)
+                if allow_disjoint_store {
+                    fi >= lo && fi < lo + words
+                } else {
+                    true
+                }
+            } else {
+                addr_uses_out(b, a, out)
+            }
+        }
+        ir.Place(address: a, ..) => {
+            if allow_disjoint_store {
+                false
+            } else {
+                addr_uses_out(b, a, out)
+            }
+        }
+        ir.Read(address: a, ..) | ir.Locate(address: a, ..) | ir.Drop(address: a, ..) => {
+            addr_uses_out(b, a, out)
+        }
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            match row.callee {
+                ir.Indirect(v) => if v.id == out { return true },
+                ir.Closure(a) => if addr_uses_out(b, a, out) { return true },
+                _ => {}
+            }
+            for i in int.widen(row.args.start) .. ir.end(row.args) {
+                match b.args[i] {
+                    ir.ByValue(v) => if v.id == out { return true },
+                    ir.ByAddress(a) => if addr_uses_out(b, a, out) { return true },
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn inst_touches_dst_slot(b: ir.Body, k: u64, dst_lo: u64, dst_hi: u64) -> bool {
+    match b.insts[k] {
+        ir.Read(address: a, ..) | ir.Store(address: a, ..) => {
+            slot_may_touch_range(b, a, dst_lo, dst_hi, true)
+        }
+        ir.Locate(address: a, ..) | ir.Drop(address: a, ..) => {
+            slot_may_touch_range(b, a, dst_lo, dst_hi, false)
+        }
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            if let ir.Closure(a) = row.callee {
+                if slot_may_touch_range(b, a, dst_lo, dst_hi, false) {
+                    return true
+                }
+            }
+            for i in int.widen(row.args.start) .. ir.end(row.args) {
+                if let ir.ByAddress(a) = b.args[i] {
+                    if slot_may_touch_range(b, a, dst_lo, dst_hi, false) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn term_touches_dst_slot(b: ir.Body, blk: u64, dst_lo: u64, dst_hi: u64) -> bool {
+    match b.blocks[blk].term {
+        ir.Raise(cause: cause, ..) => match cause {
+            ir.Fail(a) => slot_may_touch_range(b, a, dst_lo, dst_hi, false),
+            ir.Unwrap(Some(a)) => slot_may_touch_range(b, a, dst_lo, dst_hi, false),
+            ir.Assert(text: tx, left: l, right: r, ..) => {
+                slot_may_touch_range(b, tx, dst_lo, dst_hi, false)
+                    || slot_may_touch_range(b, l, dst_lo, dst_hi, false)
+                    || slot_may_touch_range(b, r, dst_lo, dst_hi, false)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn push_fail(b: ir.Body, k: u64, mut pending: List[u64]) {
+    if let Some(f) = ir.fail_of(b, b.insts[k]) {
+        list.push(mut pending, int.widen(f.id))
+    }
+}
+
+// Every failure path from the call and intervening instructions must exit without
+// observing the forwarded destination, returning normally (for DstOut), or looping back.
+fn fail_paths_safe(
+    b: ir.Body,
+    out: u32,
+    dst: ForwardDst,
+    words: u64,
+    walk_blks: List[u64],
+    take seeds: List[u64],
+) -> bool {
+    let nb = list.len(b.blocks)
+    let mut seen: List[bool] = list.new()
+    list.fill(mut seen, nb, false)
+    let mut pending = take seeds
+    let mut walked = 0u64
+    let mut succ: List[u64] = list.new()
+    while list.len(pending) > 0 {
+        let Some(u) = list.pop(mut pending) else {
+            break
+        }
+        if is_in_list(walk_blks, u) {
+            return false
+        }
+        if seen[u] {
+            continue
+        }
+        walked += 1
+        if walked > FORWARD_WALK_LIMIT {
+            return false
+        }
+        seen[u] = true
+        let blk = b.blocks[u]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            let bad = match dst {
+                DstOut(offset: offset) => inst_touches_dst_out(b, k, out, offset, words, false),
+                DstSlot(first: first) => {
+                    let hi: u64 = int.widen(first)
+                    inst_touches_dst_slot(b, k, hi + 1 - words, hi)
+                }
+            }
+            if bad {
+                return false
+            }
+            push_fail(b, k, mut pending)
+        }
+        match dst {
+            DstOut(..) => {
+                if let ir.Return(_) = blk.term {
+                    return false
+                }
+            }
+            DstSlot(first: first) => {
+                let hi: u64 = int.widen(first)
+                if term_touches_dst_slot(b, u, hi + 1 - words, hi) {
+                    return false
+                }
+            }
+        }
+        list.clear(mut succ)
+        ir.successors(b, u, mut succ)
+        for i in 0u64 .. list.len(succ) {
+            list.push(mut pending, succ[i])
+        }
+    }
+    true
+}
+
+// Verify every normal path leaving `start_blk`'s terminator forms a finite DAG ending at
+// `store_blk` without exiting, looping, or touching `dst`. Records intermediate blocks and
+// their failure edges.
+fn normal_paths_reach_store(
+    b: ir.Body,
+    out: u32,
+    dst: ForwardDst,
+    words: u64,
+    start_blk: u64,
+    store_blk: u64,
+    mut between_blks: List[u64],
+    mut fail_seeds: List[u64],
+) -> bool {
+    let nb = list.len(b.blocks)
+    let mut state: List[u8] = list.new()
+    list.fill(mut state, nb, 0)
+    let mut stack: List[(u64, bool)] = list.new()
+    let mut succ: List[u64] = list.new()
+    ir.successors(b, start_blk, mut succ)
+    if list.len(succ) == 0 {
+        return false
+    }
+    for i in 0u64 .. list.len(succ) {
+        list.push(mut stack, (succ[i], false))
+    }
+    let mut walked = 0u64
+    while list.len(stack) > 0 {
+        let Some((u, closing)) = list.pop(mut stack) else {
+            break
+        }
+        if closing {
+            state[u] = 2
+            continue
+        }
+        if u == store_blk {
+            continue
+        }
+        if u == start_blk || state[u] == 1 {
+            return false
+        }
+        if state[u] == 2 {
+            continue
+        }
+        walked += 1
+        if walked > FORWARD_WALK_LIMIT {
+            return false
+        }
+        state[u] = 1
+        list.push(mut between_blks, u)
+        list.push(mut stack, (u, true))
+        let blk = b.blocks[u]
+        for m in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            let bad = match dst {
+                DstOut(offset: offset) => inst_touches_dst_out(b, m, out, offset, words, true),
+                DstSlot(first: first) => {
+                    let hi: u64 = int.widen(first)
+                    inst_touches_dst_slot(b, m, hi + 1 - words, hi)
+                }
+            }
+            if bad {
+                return false
+            }
+            push_fail(b, m, mut fail_seeds)
+        }
+        if let DstSlot(first: first) = dst {
+            let hi: u64 = int.widen(first)
+            if term_touches_dst_slot(b, u, hi + 1 - words, hi) {
+                return false
+            }
+        }
+        list.clear(mut succ)
+        ir.successors(b, u, mut succ)
+        if list.len(succ) == 0 {
+            return false
+        }
+        for i in 0u64 .. list.len(succ) {
+            list.push(mut stack, (succ[i], false))
+        }
+    }
+    true
+}
+
+fn param_index(b: ir.Body, blk: u64, v: ir.ValueId) -> Option[u64] {
+    let r = b.blocks[blk].params
+    for i in 0u64 .. int.widen(r.len) {
+        if b.pool[int.widen(r.start) + i].id == v.id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn pure_return_sink_match(
+    b: ir.Body,
+    info: BodyInfo,
+    out: u32,
+    join_blk: u64,
+    edge: u32,
+    vals: List[ir.ValueId],
+) -> Option[u32] {
+    if !info.out_ok || info.out_escaped || join_blk == 0 {
+        return None
+    }
+    let blk = b.blocks[join_blk]
+    let ir.Return(ret_vals) = blk.term else {
+        return None
+    }
+    if ret_vals.len != 0 {
+        return None
+    }
+    let n = list.len(vals)
+    let er = b.edges[int.widen(edge)].args
+    if er.len != blk.params.len {
+        return None
+    }
+    let mut const_in_join: List[ir.ValueId] = list.new()
+    let mut placed_in_join: List[u32] = list.new()
+    let mut store_fields: List[u32] = list.new()
+    let mut store_vals: List[ir.ValueId] = list.new()
+    for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+        match b.insts[k] {
+            ir.Const(result: r, ..) => list.push(mut const_in_join, r),
+            ir.Place(address: a, fail: None) => {
+                if addr_out_field(b, a, out) == None {
+                    return None
+                }
+                let aid: u64 = int.widen(a.id)
+                if info.addr_defs[aid] != 1 || info.addr_uses[aid] != 1 {
+                    return None
+                }
+                list.push(mut placed_in_join, a.id)
+            }
+            ir.Store(address: a, value: v) => {
+                let Some(f) = addr_out_field(b, a, out) else {
+                    return None
+                }
+                let mut ok_addr = false
+                for p in 0u64 .. list.len(placed_in_join) {
+                    if placed_in_join[p] == a.id {
+                        ok_addr = true
+                    }
+                }
+                if !ok_addr {
+                    return None
+                }
+                list.push(mut store_fields, f)
+                list.push(mut store_vals, v)
+            }
+            _ => return None,
+        }
+    }
+    let mut offset = 0u32
+    for j in 0u64 .. n {
+        let mut pos = NO_INDEX
+        for m in 0u64 .. int.widen(er.len) {
+            if b.pool[int.widen(er.start) + m].id == vals[j].id {
+                if pos != NO_INDEX {
+                    return None
+                }
+                pos = m
+            }
+        }
+        if pos == NO_INDEX {
+            return None
+        }
+        let param_v = ir.param(b, join_blk, pos)
+        if info.val_uses[ir.value_name(param_v)] != 1 {
+            return None
+        }
+        let mut found_field = check.NONE
+        for s in 0u64 .. list.len(store_vals) {
+            if store_vals[s].id == param_v.id {
+                found_field = store_fields[s]
+            }
+        }
+        if found_field == check.NONE {
+            return None
+        }
+        if j == 0 {
+            let ff_u: u64 = int.widen(found_field)
+            if ff_u + n > 4294967295 {
+                return None
+            }
+            offset = found_field
+        } else if found_field != offset + int.narrow(j) {
+            return None
+        }
+    }
+    let lo: u64 = int.widen(offset)
+    let mut covered = 0u64
+    for s in 0u64 .. list.len(store_fields) {
+        let fi: u64 = int.widen(store_fields[s])
+        if fi >= lo && fi < lo + n {
+            covered += 1
+        }
+    }
+    if covered != n {
+        return None
+    }
+    Some(offset)
+}
+
+fn try_candidate(
+    b: ir.Body,
+    info: BodyInfo,
+    out: u32,
+    blk_id: u64,
+    k: u64,
+    call_id: u32,
+) -> Option[ForwardPlan] {
+    let row = b.calls[int.widen(call_id)]
+    let ir.Direct(_) = row.callee else {
+        return None
+    }
+    if row.results.len != 0 || row.args.len == 0 {
+        return None
+    }
+    let ir.ByAddress(out_addr) = b.args[int.widen(row.args.start)] else {
+        return None
+    }
+    let Some(base_slot) = addr_slot(b, out_addr) else {
+        return None
+    }
+    let out_aid: u64 = int.widen(out_addr.id)
+    if info.addr_defs[out_aid] != 1 || info.addr_uses[out_aid] != 1 {
+        return None
+    }
+    let place_k = info.addr_def_inst[out_aid]
+    if place_k == NO_INDEX || info.inst_block[place_k] != blk_id || place_k >= k {
+        return None
+    }
+    let ir.Place(fail: None, ..) = b.insts[place_k] else {
+        return None
+    }
+    let blk_end = ir.end(b.blocks[blk_id].insts)
+    let mut n = 0u64
+    let mut vals: List[ir.ValueId] = list.new()
+    while k + 1 + 2 * n + 1 < blk_end && int.widen(base_slot) >= n {
+        let pk = k + 1 + 2 * n
+        let rk = pk + 1
+        let ir.Place(address: ra, fail: None) = b.insts[pk] else {
+            break
+        }
+        let Some(rs) = addr_slot(b, ra) else {
+            break
+        }
+        if rs != base_slot - int.narrow(n) {
+            break
+        }
+        let raid: u64 = int.widen(ra.id)
+        if info.addr_defs[raid] != 1 || info.addr_uses[raid] != 1 {
+            break
+        }
+        let ir.Read(result: rv, address: read_a) = b.insts[rk] else {
+            break
+        }
+        if read_a.id != ra.id {
+            break
+        }
+        list.push(mut vals, rv)
+        n += 1
+    }
+    if n < 3 {
+        return None
+    }
+    // Temporary buffer `[base_slot - (n - 1) ..= base_slot]` must be completely private to this call+reloads.
+    for j in 0u64 .. n {
+        let sid: u64 = int.widen(base_slot) - j
+        let want: u64 = if j == 0 { 2 } else { 1 }
+        if info.slot_places[sid] != want {
+            return None
+        }
+    }
+    for j in 0u64 .. n {
+        if info.val_uses[ir.value_name(vals[j])] != 1 {
+            return None
+        }
+    }
+    let mut cur_blk = blk_id
+    let mut cur_vals = clone(vals)
+    let mut hops: List[ChainHop] = list.new()
+    let mut sink: Option[InlineSink] = None
+    let mut store_places: List[u64] = list.new()
+    let mut store_insts: List[u64] = list.new()
+    let mut dst_opt: Option[ForwardDst] = None
+    let mut postdom_from: Option[u64] = None
+    let mut steps = 0u64
+    loop {
+        let first_st = info.val_store[ir.value_name(cur_vals[0])]
+        let mut target_store_blk = NO_INDEX
+        if first_st != NO_INDEX {
+            let sb = info.inst_block[first_st]
+            let mut all_stored = sb != NO_INDEX
+            if all_stored {
+                for j in 0u64 .. n {
+                    let st = info.val_store[ir.value_name(cur_vals[j])]
+                    if st == NO_INDEX || info.inst_block[st] != sb {
+                        all_stored = false
+                        break
+                    }
+                    if sb == blk_id && st < k + 1 + 2 * n {
+                        all_stored = false
+                        break
+                    }
+                }
+            }
+            if all_stored {
+                target_store_blk = sb
+            }
+        }
+        if target_store_blk != NO_INDEX {
+            if target_store_blk != cur_blk {
+                postdom_from = Some(cur_blk)
+            }
+            cur_blk = target_store_blk
+            let mut places: List[u64] = list.new()
+            let mut stores: List[u64] = list.new()
+            let mut dst: Option[ForwardDst] = None
+            let mut ok = true
+            for j in 0u64 .. n {
+                let st = info.val_store[ir.value_name(cur_vals[j])]
+                let ir.Store(address: da, ..) = b.insts[st] else {
+                    ok = false
+                    break
+                }
+                let daid: u64 = int.widen(da.id)
+                if info.addr_defs[daid] != 1 || info.addr_uses[daid] != 1 {
+                    ok = false
+                    break
+                }
+                let dp = info.addr_def_inst[daid]
+                if dp == NO_INDEX || info.inst_block[dp] != cur_blk || dp >= st {
+                    ok = false
+                    break
+                }
+                if cur_blk == blk_id && dp < k + 1 + 2 * n {
+                    ok = false
+                    break
+                }
+                let ir.Place(fail: None, ..) = b.insts[dp] else {
+                    ok = false
+                    break
+                }
+                if j == 0 {
+                    if info.out_ok && !info.out_escaped {
+                        if let Some(off) = addr_out_field(b, da, out) {
+                            let off_u: u64 = int.widen(off)
+                            if off_u + n <= 4294967295 {
+                                dst = Some(DstOut(offset: off))
+                            }
+                        }
+                    }
+                    if dst == None {
+                        if let Some(fs) = addr_slot(b, da) {
+                            let fs_u: u64 = int.widen(fs)
+                            if fs_u + 1 >= n {
+                                dst = Some(DstSlot(first: fs))
+                            }
+                        }
+                    }
+                    if dst == None {
+                        ok = false
+                        break
+                    }
+                } else {
+                    let matched = match dst {
+                        Some(DstOut(offset: off)) => addr_out_field(b, da, out) == Some(off + int.narrow(j)),
+                        Some(DstSlot(first: fs)) => addr_slot(b, da) == Some(fs - int.narrow(j)),
+                        None => false,
+                    }
+                    if !matched {
+                        ok = false
+                        break
+                    }
+                }
+                list.push(mut places, dp)
+                list.push(mut stores, st)
+            }
+            if !ok {
+                return None
+            }
+            store_places = take places
+            store_insts = take stores
+            dst_opt = dst
+            break
+        }
+        let ir.Jump(edge_id) = b.blocks[cur_blk].term else {
+            return None
+        }
+        let target: u64 = int.widen(b.edges[int.widen(edge_id.id)].target.id)
+        if target == 0 || target == cur_blk || target == blk_id {
+            return None
+        }
+        for h in 0u64 .. list.len(hops) {
+            if hops[h].target == target {
+                return None
+            }
+        }
+        if info.pred_count[target] == 1 {
+            if steps >= FORWARD_CHAIN_LIMIT {
+                return None
+            }
+            let er = b.edges[int.widen(edge_id.id)].args
+            if er.len != b.blocks[target].params.len {
+                return None
+            }
+            let mut positions: List[u64] = list.new()
+            let mut next_vals: List[ir.ValueId] = list.new()
+            for j in 0u64 .. n {
+                let mut pos = NO_INDEX
+                for m in 0u64 .. int.widen(er.len) {
+                    if b.pool[int.widen(er.start) + m].id == cur_vals[j].id {
+                        if pos != NO_INDEX {
+                            return None
+                        }
+                        pos = m
+                    }
+                }
+                if pos == NO_INDEX {
+                    return None
+                }
+                let pv = ir.param(b, target, pos)
+                if info.val_uses[ir.value_name(pv)] != 1 {
+                    return None
+                }
+                list.push(mut positions, pos)
+                list.push(mut next_vals, pv)
+            }
+            list.push(mut hops, ChainHop(edge: edge_id.id, target: target, positions: take positions))
+            cur_blk = target
+            cur_vals = take next_vals
+            steps += 1
+            continue
+        }
+        let Some(off) = pure_return_sink_match(b, info, out, target, edge_id.id, cur_vals) else {
+            return None
+        }
+        dst_opt = Some(DstOut(offset: off))
+        sink = Some(InlineSink(from_blk: cur_blk, join_blk: target, edge: edge_id.id, offset: off))
+        break
+    }
+    let Some(dst) = dst_opt else {
+        return None
+    }
+    match dst {
+        DstOut(offset: offset) => {
+            if !info.out_ok || info.out_escaped {
+                return None
+            }
+            if sink == None {
+                let ir.Return(ret_vals) = b.blocks[cur_blk].term else {
+                    return None
+                }
+                if ret_vals.len != 0 {
+                    return None
+                }
+                let mut st_max = 0u64
+                for j in 0u64 .. n {
+                    if store_insts[j] > st_max {
+                        st_max = store_insts[j]
+                    }
+                }
+                for m in st_max + 1 .. ir.end(b.blocks[cur_blk].insts) {
+                    if ir.fail_of(b, b.insts[m]) != None {
+                        return None
+                    }
+                    match b.insts[m] {
+                        ir.Call(..) | ir.Drop(..) | ir.Tick(..) => return None,
+                        _ => {}
+                    }
+                    if inst_touches_dst_out(b, m, out, offset, n, true) {
+                        return None
+                    }
+                }
+            }
+        }
+        DstSlot(first: first) => {
+            if info.has_base_addr {
+                return None
+            }
+            let dst_hi: u64 = int.widen(first)
+            let dst_lo = dst_hi + 1 - n
+            let tmp_hi: u64 = int.widen(base_slot)
+            let tmp_lo = tmp_hi + 1 - n
+            if !(dst_hi < tmp_lo || tmp_hi < dst_lo) {
+                return None
+            }
+            if info.has_located_slot && info.max_located_slot >= dst_lo {
+                return None
+            }
+            let arg_start: u64 = int.widen(row.args.start)
+            for i in arg_start + 1 .. ir.end(row.args) {
+                if let ir.ByAddress(a) = b.args[i] {
+                    if slot_may_touch_range(b, a, dst_lo, dst_hi, false) {
+                        return None
+                    }
+                }
+            }
+        }
+    }
+    let mut fail_seeds: List[u64] = list.new()
+    push_fail(b, k, mut fail_seeds)
+    let mut walk_blks: List[u64] = [blk_id]
+    for h in 0u64 .. list.len(hops) {
+        list.push(mut walk_blks, hops[h].target)
+    }
+    let mut between_blks: List[u64] = list.new()
+    if let Some(from_blk) = postdom_from {
+        if !normal_paths_reach_store(b, out, dst, n, from_blk, cur_blk, mut between_blks, mut fail_seeds) {
+            return None
+        }
+        list.push(mut walk_blks, cur_blk)
+    }
+    let mut st_max = 0u64
+    for j in 0u64 .. list.len(store_insts) {
+        if store_insts[j] > st_max {
+            st_max = store_insts[j]
+        }
+    }
+    for bi in 0u64 .. list.len(walk_blks) {
+        let ub = walk_blks[bi]
+        let start = if ub == blk_id { k + 1 + 2 * n } else { int.widen(b.blocks[ub].insts.start) }
+        let stop = if ub == cur_blk && sink == None { st_max + 1 } else { ir.end(b.blocks[ub].insts) }
+        for m in start .. stop {
+            if ub == cur_blk && (is_in_list(store_places, m) || is_in_list(store_insts, m)) {
+                continue
+            }
+            let bad = match dst {
+                DstOut(offset: offset) => inst_touches_dst_out(b, m, out, offset, n, true),
+                DstSlot(first: first) => {
+                    let hi: u64 = int.widen(first)
+                    inst_touches_dst_slot(b, m, hi + 1 - n, hi)
+                }
+            }
+            if bad {
+                return None
+            }
+            push_fail(b, m, mut fail_seeds)
+        }
+    }
+    for bi in 0u64 .. list.len(between_blks) {
+        list.push(mut walk_blks, between_blks[bi])
+    }
+    if !fail_paths_safe(b, out, dst, n, walk_blks, take fail_seeds) {
+        return None
+    }
+    Some(ForwardPlan(
+        call_blk: blk_id,
+        call_inst: k,
+        place_inst: place_k,
+        out_addr: out_addr.id,
+        temp_base: base_slot,
+        words: n,
+        dst: dst,
+        store_blk: cur_blk,
+        store_places: take store_places,
+        store_insts: take store_insts,
+        hops: take hops,
+        sink: take sink,
+    ))
+}
+
+fn plan_conflicts(
+    plan: ForwardPlan,
+    claimed_inst: List[bool],
+    claimed_slot: List[bool],
+    claimed_term: List[bool],
+    claimed_join: List[bool],
+    out_ranges: List[(u64, u64, u64)],
+) -> bool {
+    if claimed_inst[plan.call_inst] || claimed_inst[plan.place_inst] {
+        return true
+    }
+    for j in 0u64 .. 2 * plan.words {
+        if claimed_inst[plan.call_inst + 1 + j] {
+            return true
+        }
+    }
+    for j in 0u64 .. list.len(plan.store_places) {
+        if claimed_inst[plan.store_places[j]] || claimed_inst[plan.store_insts[j]] {
+            return true
+        }
+    }
+    for j in 0u64 .. plan.words {
+        if claimed_slot[int.widen(plan.temp_base) - j] {
+            return true
+        }
+    }
+    match plan.dst {
+        DstSlot(first: first) => {
+            for j in 0u64 .. plan.words {
+                if claimed_slot[int.widen(first) - j] {
+                    return true
+                }
+            }
+        }
+        DstOut(offset: offset) => {
+            let lo: u64 = int.widen(offset)
+            let hi = lo + plan.words
+            for i in 0u64 .. list.len(out_ranges) {
+                let (blk, rlo, rhi) = out_ranges[i]
+                if blk == plan.store_blk && !(hi <= rlo || rhi <= lo) {
+                    return true
+                }
+            }
+        }
+    }
+    if claimed_join[plan.call_blk] || claimed_join[plan.store_blk] {
+        return true
+    }
+    for h in 0u64 .. list.len(plan.hops) {
+        if claimed_join[plan.hops[h].target] {
+            return true
+        }
+    }
+    if let Some(sk) = plan.sink {
+        if claimed_term[sk.from_blk] {
+            return true
+        }
+    }
+    if claimed_term[plan.store_blk] {
+        return true
+    }
+    false
+}
+
+fn claim_plan(
+    plan: ForwardPlan,
+    mut claimed_inst: List[bool],
+    mut claimed_slot: List[bool],
+    mut claimed_term: List[bool],
+    mut claimed_join: List[bool],
+    mut out_ranges: List[(u64, u64, u64)],
+) {
+    claimed_inst[plan.call_inst] = true
+    claimed_inst[plan.place_inst] = true
+    for j in 0u64 .. 2 * plan.words {
+        claimed_inst[plan.call_inst + 1 + j] = true
+    }
+    for j in 0u64 .. list.len(plan.store_places) {
+        claimed_inst[plan.store_places[j]] = true
+        claimed_inst[plan.store_insts[j]] = true
+    }
+    for j in 0u64 .. plan.words {
+        claimed_slot[int.widen(plan.temp_base) - j] = true
+    }
+    match plan.dst {
+        DstSlot(first: first) => {
+            for j in 0u64 .. plan.words {
+                claimed_slot[int.widen(first) - j] = true
+            }
+        }
+        DstOut(offset: offset) => {
+            let lo: u64 = int.widen(offset)
+            list.push(mut out_ranges, (plan.store_blk, lo, lo + plan.words))
+        }
+    }
+    for h in 0u64 .. list.len(plan.hops) {
+        claimed_join[plan.hops[h].target] = true
+    }
+    if let Some(sk) = plan.sink {
+        claimed_term[sk.from_blk] = true
+    }
+}
+
+fn forward_pass(mut b: ir.Body, out: u32) -> bool {
+    let info = analyze(b, out)
+    let ni = list.len(b.insts)
+    let ns = list.len(info.slot_places)
+    let nb = list.len(b.blocks)
+    let mut claimed_inst: List[bool] = list.new()
+    list.fill(mut claimed_inst, ni, false)
+    let mut claimed_slot: List[bool] = list.new()
+    list.fill(mut claimed_slot, ns, false)
+    let mut claimed_term: List[bool] = list.new()
+    list.fill(mut claimed_term, nb, false)
+    let mut claimed_join: List[bool] = list.new()
+    list.fill(mut claimed_join, nb, false)
+    let mut out_ranges: List[(u64, u64, u64)] = list.new()
+    let mut plans: List[ForwardPlan] = list.new()
+    for t in 0u64 .. nb {
+        let blk = b.blocks[t]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if let ir.Call(call: c) = b.insts[k] {
+                if let Some(take plan) = try_candidate(b, info, out, t, k, c.id) {
+                    if !plan_conflicts(plan, claimed_inst, claimed_slot, claimed_term, claimed_join, out_ranges) {
+                        claim_plan(
+                            plan,
+                            mut claimed_inst,
+                            mut claimed_slot,
+                            mut claimed_term,
+                            mut claimed_join,
+                            mut out_ranges,
+                        )
+                        list.push(mut plans, take plan)
+                    }
+                }
+            }
+        }
+    }
+    if list.len(plans) == 0 {
+        return false
+    }
+    apply_plans(mut b, out, info, take plans)
+    true
+}
+
+fn apply_plans(mut b: ir.Body, out: u32, info: BodyInfo, take plans: List[ForwardPlan]) {
+    let ni = list.len(b.insts)
+    let nb = list.len(b.blocks)
+    let mut deleted: List[bool] = list.new()
+    list.fill(mut deleted, ni, false)
+    let mut insert_place: List[u32] = list.new()
+    list.fill(mut insert_place, ni, check.NONE)
+    let mut drop_param_blk: List[List[u64]] = list.new()
+    for _ in 0u64 .. nb {
+        list.push(mut drop_param_blk, list.new())
+    }
+    let mut drop_edge_arg: List[List[u64]] = list.new()
+    for _ in 0u64 .. list.len(b.edges) {
+        list.push(mut drop_edge_arg, list.new())
+    }
+    let mut extra_insts: List[List[ir.Inst]] = list.new()
+    for _ in 0u64 .. nb {
+        list.push(mut extra_insts, list.new())
+    }
+    let mut term_return: List[bool] = list.new()
+    list.fill(mut term_return, nb, false)
+    let mut live_preds = clone(info.pred_count)
+    let mut touched_joins: List[bool] = list.new()
+    list.fill(mut touched_joins, nb, false)
+    let mut elim_ranges: List[(u64, u64)] = list.new()
+    for p in 0u64 .. list.len(plans) {
+        let plan = view plans[p]
+        let tmp_hi: u64 = int.widen(plan.temp_base)
+        list.push(mut elim_ranges, (tmp_hi + 1 - plan.words, tmp_hi))
+        match plan.dst {
+            DstOut(offset: offset) => {
+                let step_start: u32 = int.narrow(list.len(b.steps))
+                list.push(mut b.steps, ir.Field(offset))
+                b.addresses[int.widen(plan.out_addr)] = ir.AddressRow(
+                    base: ir.ValueBase(ir.ValueId(id: out)),
+                    steps: ir.Range(start: step_start, len: 1),
+                )
+            }
+            DstSlot(first: first) => {
+                b.addresses[int.widen(plan.out_addr)] = ir.AddressRow(
+                    base: ir.SlotBase(ir.SlotId(id: first)),
+                    steps: ir.Range(start: 0, len: 0),
+                )
+            }
+        }
+        deleted[plan.place_inst] = true
+        insert_place[plan.call_inst] = plan.out_addr
+        for j in 0u64 .. 2 * plan.words {
+            deleted[plan.call_inst + 1 + j] = true
+        }
+        for j in 0u64 .. list.len(plan.store_places) {
+            deleted[plan.store_places[j]] = true
+            deleted[plan.store_insts[j]] = true
+        }
+        for h in 0u64 .. list.len(plan.hops) {
+            let hop = view plan.hops[h]
+            for j in 0u64 .. list.len(hop.positions) {
+                list.push(mut drop_param_blk[hop.target], hop.positions[j])
+                list.push(mut drop_edge_arg[int.widen(hop.edge)], hop.positions[j])
+            }
+        }
+        if let Some(sk) = plan.sink {
+            let join = b.blocks[sk.join_blk]
+            let er = b.edges[int.widen(sk.edge)].args
+            let mut join_consts: List[(u32, u64)] = list.new()
+            for m in int.widen(join.insts.start) .. ir.end(join.insts) {
+                if let ir.Const(result: r, bits: bits) = b.insts[m] {
+                    list.push(mut join_consts, (r.id, bits))
+                }
+            }
+            let lo: u64 = int.widen(sk.offset)
+            for m in int.widen(join.insts.start) .. ir.end(join.insts) {
+                if let ir.Store(address: a, value: v) = b.insts[m] {
+                    let Some(f) = addr_out_field(b, a, out) else {
+                        continue
+                    }
+                    let fi: u64 = int.widen(f)
+                    if fi >= lo && fi < lo + plan.words {
+                        continue
+                    }
+                    let sv = match param_index(b, sk.join_blk, v) {
+                        Some(pi) => b.pool[int.widen(er.start) + pi],
+                        None => {
+                            let mut found_const: Option[u64] = None
+                            for ci in 0u64 .. list.len(join_consts) {
+                                if join_consts[ci].0 == v.id {
+                                    found_const = Some(join_consts[ci].1)
+                                }
+                            }
+                            match found_const {
+                                Some(bits) => {
+                                    let nv = ir.ValueId(id: b.values)
+                                    b.values += 1
+                                    list.push(mut extra_insts[sk.from_blk], ir.Const(result: nv, bits: bits))
+                                    nv
+                                }
+                                None => v,
+                            }
+                        }
+                    }
+                    let step_start: u32 = int.narrow(list.len(b.steps))
+                    list.push(mut b.steps, ir.Field(f))
+                    let aid: u32 = int.narrow(list.len(b.addresses))
+                    list.push(
+                        mut b.addresses,
+                        ir.AddressRow(
+                            base: ir.ValueBase(ir.ValueId(id: out)),
+                            steps: ir.Range(start: step_start, len: 1),
+                        ),
+                    )
+                    let fa = ir.AddressId(id: aid)
+                    list.push(mut extra_insts[sk.from_blk], ir.Place(address: fa, fail: None))
+                    list.push(mut extra_insts[sk.from_blk], ir.Store(address: fa, value: sv))
+                }
+            }
+            term_return[sk.from_blk] = true
+            touched_joins[sk.join_blk] = true
+            if live_preds[sk.join_blk] > 0 {
+                live_preds[sk.join_blk] = live_preds[sk.join_blk] - 1
+            }
+        }
+    }
+    let mut new_insts: List[ir.Inst] = list.new()
+    for t in 0u64 .. nb {
+        let start: u32 = int.narrow(list.len(new_insts))
+        if touched_joins[t] && live_preds[t] == 0 {
+            b.blocks[t].params = ir.Range(start: 0, len: 0)
+            b.blocks[t].insts = ir.Range(start: start, len: 0)
+            b.blocks[t].term = ir.Unreachable
+            continue
+        }
+        let blk = b.blocks[t]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if insert_place[k] != check.NONE {
+                list.push(mut new_insts, ir.Place(address: ir.AddressId(id: insert_place[k]), fail: None))
+            }
+            if !deleted[k] {
+                list.push(mut new_insts, b.insts[k])
+            }
+        }
+        for e in 0u64 .. list.len(extra_insts[t]) {
+            list.push(mut new_insts, extra_insts[t][e])
+        }
+        b.blocks[t].insts = ir.Range(start: start, len: int.narrow(list.len(new_insts) - int.widen(start)))
+        if term_return[t] {
+            b.blocks[t].term = ir.Return(ir.Range(start: 0, len: 0))
+        }
+    }
+    b.insts = take new_insts
+    compact_body(mut b, elim_ranges, drop_param_blk, drop_edge_arg)
+}
+
+fn slot_shift(elim_ranges: List[(u64, u64)], s: u64) -> u64 {
+    let mut shift = 0u64
+    for i in 0u64 .. list.len(elim_ranges) {
+        let (lo, hi) = elim_ranges[i]
+        if hi < s {
+            shift += hi + 1 - lo
+        }
+    }
+    shift
+}
+
+fn mark_addr_live(b: ir.Body, mut live_addr: List[bool], mut live_val: List[bool], a: ir.AddressId) {
+    let mut cur = Some(a)
+    while let Some(x) = cur {
+        let id: u64 = int.widen(x.id)
+        if live_addr[id] {
+            return
+        }
+        live_addr[id] = true
+        let row = b.addresses[id]
+        cur = None
+        match row.base {
+            ir.ValueBase(v) => {
+                live_val[ir.value_name(v)] = true
+            }
+            ir.BaseAddress(parent) => {
+                cur = Some(parent)
+            }
+            ir.SlotBase(_) => {}
+        }
+        for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+            match b.steps[i] {
+                ir.Index(v) | ir.Element(v) | ir.Byte(v) => {
+                    live_val[ir.value_name(v)] = true
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn mark_edge_live(
+    b: ir.Body,
+    mut live_val: List[bool],
+    e: ir.EdgeId,
+    drop_edge_arg: List[List[u64]],
+) {
+    let eid: u64 = int.widen(e.id)
+    let r = b.edges[eid].args
+    for i in 0u64 .. int.widen(r.len) {
+        if !is_in_list(drop_edge_arg[eid], i) {
+            live_val[ir.value_name(b.pool[int.widen(r.start) + i])] = true
+        }
+    }
+}
+
+fn compact_body(
+    mut b: ir.Body,
+    elim_ranges: List[(u64, u64)],
+    drop_param_blk: List[List[u64]],
+    drop_edge_arg: List[List[u64]],
+) {
+    let nv: u64 = int.widen(b.values)
+    let na = list.len(b.addresses)
+    let nb = list.len(b.blocks)
+    let mut live_val: List[bool] = list.new()
+    list.fill(mut live_val, nv, false)
+    let mut live_addr: List[bool] = list.new()
+    list.fill(mut live_addr, na, false)
+    for t in 0u64 .. nb {
+        let blk = b.blocks[t]
+        for i in 0u64 .. int.widen(blk.params.len) {
+            if !is_in_list(drop_param_blk[t], i) {
+                live_val[ir.value_name(b.pool[int.widen(blk.params.start) + i])] = true
+            }
+        }
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            match b.insts[k] {
+                ir.Const(result: r, ..) => {
+                    live_val[ir.value_name(r)] = true
+                }
+                ir.Binary(result: r, left: l, right: x, ..) => {
+                    live_val[ir.value_name(r)] = true
+                    live_val[ir.value_name(l)] = true
+                    live_val[ir.value_name(x)] = true
+                }
+                ir.Compare(result: r, left: l, right: x, ..) => {
+                    live_val[ir.value_name(r)] = true
+                    live_val[ir.value_name(l)] = true
+                    live_val[ir.value_name(x)] = true
+                }
+                ir.Place(address: a, ..) => mark_addr_live(b, mut live_addr, mut live_val, a),
+                ir.Read(result: r, address: a) => {
+                    live_val[ir.value_name(r)] = true
+                    mark_addr_live(b, mut live_addr, mut live_val, a)
+                }
+                ir.Locate(result: r, address: a) => {
+                    live_val[ir.value_name(r)] = true
+                    mark_addr_live(b, mut live_addr, mut live_val, a)
+                }
+                ir.Store(address: a, value: v) => {
+                    mark_addr_live(b, mut live_addr, mut live_val, a)
+                    live_val[ir.value_name(v)] = true
+                }
+                ir.Drop(address: a, ..) => mark_addr_live(b, mut live_addr, mut live_val, a),
+                ir.Tick(..) => {}
+                ir.Call(call: c) => {
+                    let row = b.calls[int.widen(c.id)]
+                    match row.callee {
+                        ir.Indirect(v) => {
+                            live_val[ir.value_name(v)] = true
+                        }
+                        ir.Closure(a) => mark_addr_live(b, mut live_addr, mut live_val, a),
+                        _ => {}
+                    }
+                    for i in int.widen(row.args.start) .. ir.end(row.args) {
+                        match b.args[i] {
+                            ir.ByValue(v) => {
+                                live_val[ir.value_name(v)] = true
+                            }
+                            ir.ByAddress(a) => mark_addr_live(b, mut live_addr, mut live_val, a),
+                        }
+                    }
+                    for i in int.widen(row.results.start) .. ir.end(row.results) {
+                        live_val[ir.value_name(b.pool[i])] = true
+                    }
+                }
+            }
+        }
+        match blk.term {
+            ir.Jump(e) => mark_edge_live(b, mut live_val, e, drop_edge_arg),
+            ir.Branch(condition: cond, yes: y, no: n) => {
+                live_val[ir.value_name(cond)] = true
+                mark_edge_live(b, mut live_val, y, drop_edge_arg)
+                mark_edge_live(b, mut live_val, n, drop_edge_arg)
+            }
+            ir.Switch(value: v, arms: arms, otherwise: o) => {
+                live_val[ir.value_name(v)] = true
+                for i in int.widen(arms.start) .. ir.end(arms) {
+                    mark_edge_live(b, mut live_val, b.arms[i].edge, drop_edge_arg)
+                }
+                mark_edge_live(b, mut live_val, o, drop_edge_arg)
+            }
+            ir.Raise(cause: cause, ..) => match cause {
+                ir.Fail(a) => mark_addr_live(b, mut live_addr, mut live_val, a),
+                ir.Unwrap(Some(a)) => mark_addr_live(b, mut live_addr, mut live_val, a),
+                ir.Assert(text: tx, left: l, right: r, ..) => {
+                    mark_addr_live(b, mut live_addr, mut live_val, tx)
+                    mark_addr_live(b, mut live_addr, mut live_val, l)
+                    mark_addr_live(b, mut live_addr, mut live_val, r)
+                }
+                ir.Capacity(requested: q, available: av) => {
+                    live_val[ir.value_name(q)] = true
+                    live_val[ir.value_name(av)] = true
+                }
+                _ => {}
+            },
+            ir.Return(r) => {
+                for i in int.widen(r.start) .. ir.end(r) {
+                    live_val[ir.value_name(b.pool[i])] = true
+                }
+            }
+            ir.Propagate => {}
+            ir.Unreachable => {}
+        }
+    }
+    let mut val_map: List[u32] = list.new()
+    list.fill(mut val_map, nv, check.NONE)
+    let mut next_val = 0u32
+    for i in 0u64 .. nv {
+        if live_val[i] {
+            val_map[i] = next_val
+            next_val += 1
+        }
+    }
+    let mut addr_map: List[u32] = list.new()
+    list.fill(mut addr_map, na, check.NONE)
+    let mut next_addr = 0u32
+    for i in 0u64 .. na {
+        if live_addr[i] {
+            addr_map[i] = next_addr
+            next_addr += 1
+        }
+    }
+    let mut new_addrs: List[ir.AddressRow] = list.new()
+    let mut new_steps: List[ir.Step] = list.new()
+    for i in 0u64 .. na {
+        if !live_addr[i] {
+            continue
+        }
+        let row = b.addresses[i]
+        let base = match row.base {
+            ir.SlotBase(s) => {
+                let old_s: u64 = int.widen(s.id)
+                let new_s = old_s - slot_shift(elim_ranges, old_s)
+                ir.SlotBase(ir.SlotId(id: int.narrow(new_s)))
+            }
+            ir.ValueBase(v) => ir.ValueBase(ir.ValueId(id: val_map[ir.value_name(v)])),
+            ir.BaseAddress(x) => ir.BaseAddress(ir.AddressId(id: addr_map[int.widen(x.id)])),
+        }
+        let st_start: u32 = int.narrow(list.len(new_steps))
+        for j in int.widen(row.steps.start) .. ir.end(row.steps) {
+            let step = match b.steps[j] {
+                ir.Field(f) => ir.Field(f),
+                ir.Index(v) => ir.Index(ir.ValueId(id: val_map[ir.value_name(v)])),
+                ir.Element(v) => ir.Element(ir.ValueId(id: val_map[ir.value_name(v)])),
+                ir.Byte(v) => ir.Byte(ir.ValueId(id: val_map[ir.value_name(v)])),
+                ir.Deref => ir.Deref,
+            }
+            list.push(mut new_steps, step)
+        }
+        list.push(
+            mut new_addrs,
+            ir.AddressRow(base: base, steps: ir.Range(start: st_start, len: row.steps.len)),
+        )
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        b.insts[k] = match b.insts[k] {
+            ir.Const(result: r, bits: bits) => {
+                ir.Const(result: ir.ValueId(id: val_map[ir.value_name(r)]), bits: bits)
+            }
+            ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: f) => ir.Binary(
+                op: op,
+                ty: ty,
+                result: ir.ValueId(id: val_map[ir.value_name(r)]),
+                left: ir.ValueId(id: val_map[ir.value_name(l)]),
+                right: ir.ValueId(id: val_map[ir.value_name(x)]),
+                fail: f,
+            ),
+            ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => ir.Compare(
+                op: op,
+                ty: ty,
+                result: ir.ValueId(id: val_map[ir.value_name(r)]),
+                left: ir.ValueId(id: val_map[ir.value_name(l)]),
+                right: ir.ValueId(id: val_map[ir.value_name(x)]),
+            ),
+            ir.Place(address: a, fail: f) => {
+                ir.Place(address: ir.AddressId(id: addr_map[int.widen(a.id)]), fail: f)
+            }
+            ir.Read(result: r, address: a) => ir.Read(
+                result: ir.ValueId(id: val_map[ir.value_name(r)]),
+                address: ir.AddressId(id: addr_map[int.widen(a.id)]),
+            ),
+            ir.Locate(result: r, address: a) => ir.Locate(
+                result: ir.ValueId(id: val_map[ir.value_name(r)]),
+                address: ir.AddressId(id: addr_map[int.widen(a.id)]),
+            ),
+            ir.Store(address: a, value: v) => ir.Store(
+                address: ir.AddressId(id: addr_map[int.widen(a.id)]),
+                value: ir.ValueId(id: val_map[ir.value_name(v)]),
+            ),
+            ir.Drop(address: a, fail: f) => {
+                ir.Drop(address: ir.AddressId(id: addr_map[int.widen(a.id)]), fail: f)
+            }
+            ir.Tick(fail: f) => ir.Tick(fail: f),
+            ir.Call(call: c) => ir.Call(call: c),
+        }
+    }
+    let mut new_pool: List[ir.ValueId] = list.new()
+    for t in 0u64 .. nb {
+        let r = b.blocks[t].params
+        let p_start: u32 = int.narrow(list.len(new_pool))
+        for i in 0u64 .. int.widen(r.len) {
+            if !is_in_list(drop_param_blk[t], i) {
+                let v = b.pool[int.widen(r.start) + i]
+                list.push(mut new_pool, ir.ValueId(id: val_map[ir.value_name(v)]))
+            }
+        }
+        b.blocks[t].params = ir.Range(
+            start: p_start,
+            len: int.narrow(list.len(new_pool) - int.widen(p_start)),
+        )
+    }
+    for c in 0u64 .. list.len(b.calls) {
+        let row = b.calls[c]
+        let callee = match row.callee {
+            ir.Indirect(v) => ir.Indirect(ir.ValueId(id: val_map[ir.value_name(v)])),
+            ir.Closure(a) => ir.Closure(ir.AddressId(id: addr_map[int.widen(a.id)])),
+            other => other,
+        }
+        for i in int.widen(row.args.start) .. ir.end(row.args) {
+            b.args[i] = match b.args[i] {
+                ir.ByValue(v) => {
+                    let nv = val_map[ir.value_name(v)]
+                    ir.ByValue(ir.ValueId(id: if nv == check.NONE { 0 } else { nv }))
+                }
+                ir.ByAddress(a) => {
+                    let na_id = addr_map[int.widen(a.id)]
+                    ir.ByAddress(ir.AddressId(id: if na_id == check.NONE { 0 } else { na_id }))
+                }
+            }
+        }
+        let r_start: u32 = int.narrow(list.len(new_pool))
+        for i in int.widen(row.results.start) .. ir.end(row.results) {
+            let v = b.pool[i]
+            let nv = val_map[ir.value_name(v)]
+            list.push(mut new_pool, ir.ValueId(id: if nv == check.NONE { 0 } else { nv }))
+        }
+        b.calls[c] = ir.CallRow(
+            callee: callee,
+            args: row.args,
+            results: ir.Range(start: r_start, len: row.results.len),
+            fail: row.fail,
+        )
+    }
+    for e in 0u64 .. list.len(b.edges) {
+        let edge = b.edges[e]
+        let e_start: u32 = int.narrow(list.len(new_pool))
+        for i in 0u64 .. int.widen(edge.args.len) {
+            if !is_in_list(drop_edge_arg[e], i) {
+                let v = b.pool[int.widen(edge.args.start) + i]
+                let nv = val_map[ir.value_name(v)]
+                list.push(mut new_pool, ir.ValueId(id: if nv == check.NONE { 0 } else { nv }))
+            }
+        }
+        b.edges[e] = ir.Edge(
+            target: edge.target,
+            args: ir.Range(start: e_start, len: int.narrow(list.len(new_pool) - int.widen(e_start))),
+        )
+    }
+    for t in 0u64 .. nb {
+        b.blocks[t].term = match b.blocks[t].term {
+            ir.Jump(e) => ir.Jump(e),
+            ir.Branch(condition: cond, yes: y, no: n) => ir.Branch(
+                condition: ir.ValueId(id: val_map[ir.value_name(cond)]),
+                yes: y,
+                no: n,
+            ),
+            ir.Switch(value: v, arms: arms, otherwise: o) => ir.Switch(
+                value: ir.ValueId(id: val_map[ir.value_name(v)]),
+                arms: arms,
+                otherwise: o,
+            ),
+            ir.Raise(cause: cause, cleanup: cleanup) => {
+                let mapped = match cause {
+                    ir.Bounds => ir.Bounds,
+                    ir.Unwrap(None) => ir.Unwrap(None),
+                    ir.Unwrap(Some(a)) => ir.Unwrap(Some(ir.AddressId(id: addr_map[int.widen(a.id)]))),
+                    ir.Fail(a) => ir.Fail(ir.AddressId(id: addr_map[int.widen(a.id)])),
+                    ir.Assert(op: op, text: tx, left: l, right: r) => ir.Assert(
+                        op: op,
+                        text: ir.AddressId(id: addr_map[int.widen(tx.id)]),
+                        left: ir.AddressId(id: addr_map[int.widen(l.id)]),
+                        right: ir.AddressId(id: addr_map[int.widen(r.id)]),
+                    ),
+                    ir.Capacity(requested: q, available: av) => ir.Capacity(
+                        requested: ir.ValueId(id: val_map[ir.value_name(q)]),
+                        available: ir.ValueId(id: val_map[ir.value_name(av)]),
+                    ),
+                }
+                ir.Raise(cause: mapped, cleanup: cleanup)
+            }
+            ir.Return(r) => {
+                let r_start: u32 = int.narrow(list.len(new_pool))
+                for i in int.widen(r.start) .. ir.end(r) {
+                    let v = b.pool[i]
+                    list.push(mut new_pool, ir.ValueId(id: val_map[ir.value_name(v)]))
+                }
+                ir.Return(ir.Range(start: r_start, len: r.len))
+            }
+            ir.Propagate => ir.Propagate,
+            ir.Unreachable => ir.Unreachable,
+        }
+    }
+    b.values = next_val
+    b.addresses = take new_addrs
+    b.steps = take new_steps
+    b.pool = take new_pool
+}
