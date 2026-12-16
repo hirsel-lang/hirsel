@@ -7,6 +7,9 @@ use std::os::unix::fs::PermissionsExt;
 struct NullReporter;
 
 impl Reporter for NullReporter {
+    fn coverage(&self, _: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        unreachable!("fixture does not request coverage")
+    }
     fn outcome(
         &self,
         _: &TestOutcome,

@@ -8,6 +8,9 @@ fn llvm_dev_test_session_drops_check_product_before_assembly() {
 
     struct CaptureReporter(Mutex<Vec<serde_json::Value>>);
     impl Reporter for CaptureReporter {
+        fn coverage(&self, _: Vec<u8>) -> std::io::Result<Vec<u8>> {
+            unreachable!("fixture does not request coverage")
+        }
         fn outcome(
             &self,
             _: &TestOutcome,
@@ -275,6 +278,9 @@ fn cranelift_j2_staged_links_survive_cache_generation_flip() {
 
     struct CaptureReporter(Mutex<Vec<serde_json::Value>>);
     impl Reporter for CaptureReporter {
+        fn coverage(&self, _: Vec<u8>) -> std::io::Result<Vec<u8>> {
+            unreachable!("fixture does not request coverage")
+        }
         fn outcome(
             &self,
             _: &TestOutcome,

@@ -2,9 +2,8 @@ use super::StagedBatch;
 use super::{Runner, StagedBuild, TestLaunch, TestProduct, selection::configure};
 use hirsel_core_driver::{CheckProduct, NativeStop, native::Backend, native::NativeOptions};
 use hirsel_core_ids::DefPath;
-use hirsel_core_layout::Target;
 use hirsel_pkg::package_dir::TestRuns;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct Staged(Artifact);
@@ -272,19 +271,6 @@ fn stage_one(
     Ok(Staged(Artifact::Linked(executable, options.target)))
 }
 
-fn check_structure(executable: &Path, target: &str) -> Result<(), NativeStop> {
-    match Target::from_triple(target) {
-        Some(Target::Aarch64Darwin) => {
-            hirsel_native_link::native_debug::macho_structure(executable)?
-        }
-        Some(Target::X86_64Linux | Target::Aarch64Linux) => {}
-        Some(Target::Aarch64Ios | Target::Aarch64IosSim) | None => {
-            return Err(NativeStop::Entry(format!("unsupported target {target}")));
-        }
-    }
-    Ok(())
-}
-
 impl Staged {
     pub fn link(self) -> Result<(), NativeStop> {
         let (executable, target) = match self.0 {
@@ -294,7 +280,7 @@ impl Staged {
                 (std::fs::canonicalize(&built.executable)?, options.target)
             }
         };
-        check_structure(&executable, &target)
+        hirsel_core_driver::native_debug::check_structure(&executable, &target)
     }
 }
 

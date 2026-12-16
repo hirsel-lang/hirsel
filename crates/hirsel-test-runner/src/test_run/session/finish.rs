@@ -229,14 +229,16 @@ impl TestSession {
             .report
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        let coverage = coverage.and_then(|(session, flags)| {
+        let coverage = if let Some((session, flags)) = coverage {
             let scope = units.options.coverage.as_ref().unwrap();
             let product = units
                 .product
                 .as_deref()
                 .expect("coverage test session holds checked product");
-            session.finish(product, scope, &mut rows, &flags)
-        });
+            session.finish(product, scope, &mut rows, &flags, units.reporter)
+        } else {
+            Ok(None)
+        };
         let reach = reach.filter(|_| !units.narrowed);
         if let Some((store, scope)) = &units.failures
             && let Err(error) = store.record_result_rows(scope, &rows)
@@ -263,7 +265,7 @@ impl TestSession {
                 code,
                 summary,
                 rows,
-                coverage,
+                coverage: coverage?,
                 reach,
                 rebindings: units.rebindings,
                 remote,
@@ -335,6 +337,7 @@ pub fn json_report(
 }
 
 pub trait Reporter: Sync {
+    fn coverage(&self, facts: Vec<u8>) -> io::Result<Vec<u8>>;
     fn outcome(
         &self,
         outcome: &TestOutcome,

@@ -84,11 +84,7 @@ fn definition_path_diagnostics_corpus() {
         target: "x86_64-unknown-linux-gnu".into(),
     };
     let (profile, _) = Profile::of_run(&build, app, None, true, Some(Vec::new()), false);
-    std::fs::write(
-        dir.join("coverage.json"),
-        profile.report(None, None).document.to_string(),
-    )
-    .unwrap();
+    std::fs::write(dir.join("coverage.json"), profile.json().to_string()).unwrap();
     let app_paths = [
         ("main/loopback", false),
         ("local/appp@1/main/loopback", true),

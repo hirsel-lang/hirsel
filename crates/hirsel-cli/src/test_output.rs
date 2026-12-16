@@ -113,6 +113,10 @@ pub(crate) fn sim_notes(sim: &hirsel_test_runner::test_run::SimFailureInfo) {
 pub(crate) struct Output;
 
 impl Reporter for Output {
+    fn coverage(&self, facts: Vec<u8>) -> io::Result<Vec<u8>> {
+        test_report(facts)
+    }
+
     fn outcome(
         &self,
         outcome: &TestOutcome,
@@ -515,7 +519,7 @@ pub(crate) fn reach_json(reach: &Reach) -> io::Result<serde_json::Value> {
     Ok(serde_json::from_slice(&test_report(reach.facts(true)?)?)?)
 }
 
-fn test_report(facts: Vec<u8>) -> io::Result<Vec<u8>> {
+pub(crate) fn test_report(facts: Vec<u8>) -> io::Result<Vec<u8>> {
     hirsel_core_eval::validate::run_program(
         "hirsel.test-report.v1",
         include_bytes!(concat!("../test-report.", "ir")),

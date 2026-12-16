@@ -3,6 +3,7 @@ use crate::coverage::{
 };
 use hirsel_core_driver::CheckProduct;
 use hirsel_core_driver::prelude::*;
+use hirsel_core_ids::encoding::{encode_fixed, write_fixed_vec};
 use hirsel_core_ids::{ContentHash, DefPath};
 use hirsel_core_ir::coverage::{Fragment, RECORD_HEADER, RECORD_MAGIC, Record, Scope, SiteRow};
 use hirsel_core_ir::source::SourcePositions;
@@ -355,11 +356,15 @@ impl Session {
         scope: &Scope,
         rows: &mut [Value],
         flags: &Flags,
-    ) -> Option<Report> {
-        let (profile, counts) = self
+        reporter: &dyn super::session::Reporter,
+    ) -> io::Result<Option<Report>> {
+        let Some((profile, counts)) = self
             .placed(product, scope)
             .map_err(|error| eprintln!("coverage: the profile cannot be placed: {error}"))
-            .ok()?;
+            .ok()
+        else {
+            return Ok(None);
+        };
         let base = flags.base.as_deref().and_then(|path| {
             read_profile(path)
                 .map_err(|error| eprintln!("coverage: base {}: {error}", path.display()))
@@ -372,13 +377,15 @@ impl Session {
                 .map_err(|error| eprintln!("coverage: targets {}: {error}", path.display()))
                 .ok()
         });
-        let report = profile.report(targets.as_ref(), base.as_ref());
+        let report = profile.report(targets.as_ref(), base.as_ref(), |facts| {
+            reporter.coverage(facts)
+        })?;
         if let Some(path) = &flags.out
             && let Err(error) = std::fs::write(path, format!("{}\n", report.document))
         {
             eprintln!("coverage: {} cannot be written: {error}", path.display());
         }
-        let only = profile.only();
+        let only = &report.only;
         for (index, counts) in counts {
             let row = &mut rows[index];
             let only = row["definition"].as_str().and_then(|test| only.get(test));
@@ -386,7 +393,122 @@ impl Session {
                 serde_json::json!({"functions": c.functions, "arms": c.arms, "only": only.copied().unwrap_or(0)})
             });
         }
-        Some(report)
+        Ok(Some(report))
+    }
+}
+
+// Marshal the same ordered facts for live test sessions and imported profiles.
+impl Profile {
+    // Pair rows by stable identity. The guest decides which source changes
+    // invalidate comparisons and which sites were gained or lost.
+    fn comparison(&self, base: &Profile, facts: &mut Vec<u8>) -> io::Result<()> {
+        let common: Vec<_> = self
+            .functions
+            .iter()
+            .filter_map(|(key, new)| Some((key, &base.functions.get(key)?.src, &new.src)))
+            .collect();
+        let keys: BTreeSet<_> = self.sites.keys().chain(base.sites.keys()).collect();
+        write_fixed_vec(facts, &(base.digest(), self.digest(), common, keys.len()))?;
+        fn site(s: &Site) -> (&str, u64) {
+            (&s.function, s.reached())
+        }
+        for key in keys {
+            write_fixed_vec(
+                facts,
+                &(
+                    key,
+                    base.sites.get(key).map(site),
+                    self.sites.get(key).map(site),
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn diff_facts(&self, base: &Profile, machine: bool) -> io::Result<Vec<u8>> {
+        let mut facts = encode_fixed(&(4u8, machine))?;
+        self.comparison(base, &mut facts)?;
+        Ok(facts)
+    }
+
+    pub fn test_facts(&self, test: &str, machine: bool) -> io::Result<Vec<u8>> {
+        let mut facts = encode_fixed(&(5u8, machine, test, self.reached_by_test()))?;
+        for (key, site) in &self.sites {
+            write_fixed_vec(&mut facts, &(key, site.shape.map(Shape::name)))?;
+        }
+        Ok(facts)
+    }
+
+    pub(crate) fn report_facts(
+        &self,
+        targets: Option<&Targets>,
+        base: Option<&Profile>,
+        tests: &BTreeMap<&str, BTreeSet<&str>>,
+        only: &BTreeMap<String, usize>,
+    ) -> io::Result<Vec<u8>> {
+        let builds: Vec<_> = self
+            .builds()
+            .into_iter()
+            .map(|b| (&b.engine, b.optimize))
+            .collect();
+        let files: BTreeSet<_> = self
+            .sites
+            .values()
+            .map(|s| &s.place)
+            .chain(self.unreferenced.values())
+            .filter_map(|p| p.file.as_ref())
+            .collect();
+        let index: BTreeMap<_, _> = files
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, f)| (f, i))
+            .collect();
+        let file = |p: &Place| p.file.as_ref().map(|f| index[f]);
+        // Tags 3 through 5 belong to the pinned test_report worker.
+        // File and site indexes follow the sorted profile keys.
+        let mut facts = encode_fixed(&(
+            3u8,
+            &self.scope,
+            builds,
+            tests.len(),
+            self.pairs().len(),
+            self.unobserved_runs,
+            targets.map(|t| &t.0),
+            files,
+            self.sites.len(),
+        ))?;
+        for (key, s) in &self.sites {
+            write_fixed_vec(
+                &mut facts,
+                &(
+                    key,
+                    &s.function,
+                    &s.definition,
+                    &s.arm,
+                    s.shape.map(Shape::name),
+                    s.reached(),
+                    file(&s.place),
+                    s.place.line,
+                    s.place.col,
+                    s.place.end_line,
+                ),
+            )?;
+        }
+        write_fixed_vec(
+            &mut facts,
+            &self.unreferenced.values().map(file).collect::<Vec<_>>(),
+        )?;
+        write_fixed_vec(&mut facts, &self.functions.keys().collect::<Vec<_>>())?;
+        write_fixed_vec(&mut facts, &base.is_some())?;
+        if let Some(base) = base {
+            self.comparison(base, &mut facts)?;
+        }
+        for (&test, reached) in tests {
+            write_fixed_vec(&mut facts, &(test, only[test], reached.len()))?;
+            facts.extend(reached.iter().map(|k| u8::from(self.sites[*k].entry())));
+        }
+        Ok(facts)
     }
 }
 

@@ -1,10 +1,110 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
-pub mod report;
+pub struct Report {
+    pub document: Value,
+    pub text: String,
+    pub(crate) only: BTreeMap<String, usize>,
+}
 
-pub use report::{Report, Targets};
+#[derive(Clone, Debug, Default)]
+pub struct Targets(pub(crate) Vec<(String, u64, u64)>);
+
+impl Targets {
+    pub fn read(text: &str) -> std::result::Result<Self, String> {
+        let mut targets = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let bad = |why: &str| format!("target line {}: {why}", index + 1);
+            let row: Value = serde_json::from_str(line).map_err(|e| bad(&e.to_string()))?;
+            let file = row["file"].as_str().ok_or_else(|| bad("no file"))?;
+            let [Some(begin), Some(end)] =
+                [&row["begin_line"], &row["end_line"]].map(Value::as_u64)
+            else {
+                return Err(bad("no begin_line and end_line"));
+            };
+            targets.push((file.to_owned(), begin, end));
+        }
+        Ok(Self(targets))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Projection {
+    text: String,
+    totals: Value,
+    files: Value,
+    functions: Vec<serde_json::Map<String, Value>>,
+    uncovered: Vec<(usize, serde_json::Map<String, Value>)>,
+    diff: Option<Value>,
+}
+
+impl Profile {
+    pub fn report(
+        &self,
+        targets: Option<&Targets>,
+        base: Option<&Profile>,
+        project: impl FnOnce(Vec<u8>) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Report> {
+        let tests = self.reached_by_test();
+        let only = Self::only(&tests);
+        let facts = self.report_facts(targets, base, &tests, &only)?;
+        let result: Projection = serde_json::from_slice(&project(facts)?)?;
+        let mut document = self.json();
+        if let Some(runs) = &self.run_rows {
+            let builds: Vec<&Build> = self.builds().into_iter().collect();
+            let mut by = BTreeMap::<&str, BTreeMap<(&str, usize), BTreeSet<Option<u64>>>>::new();
+            for ((test, seed, build), row) in runs {
+                let index = builds.iter().position(|b| *b == build).unwrap();
+                for key in &row.reached {
+                    let seeds = by.entry(key).or_default().entry((test, index)).or_default();
+                    seeds.insert(*seed);
+                }
+            }
+            for row in document["sites"].as_array_mut().unwrap() {
+                let tests = by.get(row["site"].as_str().unwrap());
+                row["reached_by"] = (tests.into_iter().flatten())
+                    .map(|((test, build), held)| {
+                        json!({"definition": test, "build": build, "seeds": seeds(held)})
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
+            }
+        }
+        let functions = document["functions"].as_array_mut().unwrap();
+        if functions.len() != result.functions.len() {
+            return Err(io::Error::other("coverage report function count mismatch"));
+        }
+        for (row, fields) in functions.iter_mut().zip(result.functions) {
+            row.as_object_mut().unwrap().extend(fields);
+        }
+        let sites: Vec<_> = self.sites.iter().collect();
+        let mut uncovered = Vec::with_capacity(result.uncovered.len());
+        for (index, fields) in result.uncovered {
+            let &(key, site) = sites
+                .get(index)
+                .ok_or_else(|| io::Error::other("unknown coverage site"))?;
+            let mut row = site.row(key);
+            row.as_object_mut().unwrap().extend(fields);
+            uncovered.push(row);
+        }
+        document["uncovered"] = uncovered.into();
+        document["totals"] = result.totals;
+        document["files"] = result.files;
+        if let Some(diff) = result.diff {
+            document["diff"] = diff;
+        }
+        Ok(Report {
+            document,
+            text: result.text,
+            only,
+        })
+    }
+}
 
 pub(crate) const PROFILE_VERSION: u64 = 3;
 pub(crate) const MAP_VERSION: u64 = 2;
@@ -436,19 +536,23 @@ impl Profile {
         tests
     }
 
-    pub(crate) fn only(&self) -> BTreeMap<&str, usize> {
-        let tests = self.reached_by_test();
+    fn only(tests: &BTreeMap<&str, BTreeSet<&str>>) -> BTreeMap<String, usize> {
         let mut holders = BTreeMap::<&str, usize>::new();
         for key in tests.values().flatten() {
             *holders.entry(key).or_default() += 1;
         }
         tests
             .iter()
-            .map(|(test, reached)| (*test, reached.iter().filter(|k| holders[*k] == 1).count()))
+            .map(|(test, reached)| {
+                (
+                    (*test).to_owned(),
+                    reached.iter().filter(|k| holders[*k] == 1).count(),
+                )
+            })
             .collect()
     }
 
-    fn pairs(&self) -> BTreeSet<(&str, Option<u64>)> {
+    pub(crate) fn pairs(&self) -> BTreeSet<(&str, Option<u64>)> {
         self.tests
             .iter()
             .flat_map(|((test, _), row)| row.seeds.iter().map(move |seed| (test.as_str(), *seed)))

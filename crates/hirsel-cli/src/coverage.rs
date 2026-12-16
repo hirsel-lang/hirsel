@@ -1,9 +1,6 @@
 use crate::request::Outcome;
 use hirsel_cli_args::{CoverageOption as Opt, Request};
-use hirsel_test_runner::coverage::{
-    Profile, Refusal, SiteMap, Targets,
-    report::{Diff, Others},
-};
+use hirsel_test_runner::coverage::{Profile, Refusal, SiteMap, Targets};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -71,22 +68,27 @@ pub(crate) fn run(invocation: Request<Opt>) -> Result<Outcome, Error> {
 }
 
 fn diff(base: &Path, new: &Path, json: bool) -> hirsel_test_runner::coverage::Result<()> {
-    let diff = Diff::of(&profile(base)?, &profile(new)?);
+    let base = profile(base)?;
+    comparison(profile(new)?.diff_facts(&base, json), json)
+}
+
+fn comparison(
+    facts: std::io::Result<Vec<u8>>,
+    json: bool,
+) -> hirsel_test_runner::coverage::Result<()> {
+    let output = facts
+        .and_then(crate::test_output::test_report)
+        .map_err(|e| Refusal(e.to_string()))?;
     if json {
         let mut env = hirsel_cli_output::Envelope::read("coverage diff");
-        env.set_result(diff.json());
+        let value: Value = serde_json::from_slice(&output).map_err(|e| Refusal(e.to_string()))?;
+        env.set_result(value);
         env.render(true);
     } else {
-        println!("{}", diff.line());
-        for key in &diff.gained {
-            println!("  + {key}");
-        }
-        for key in &diff.lost {
-            println!("  - {key}");
-        }
-        for function in &diff.changed_functions {
-            println!("  changed {function}");
-        }
+        print!(
+            "{}",
+            String::from_utf8(output).map_err(|e| Refusal(e.to_string()))?
+        );
     }
     Ok(())
 }
@@ -94,37 +96,18 @@ fn diff(base: &Path, new: &Path, json: bool) -> hirsel_test_runner::coverage::Re
 fn others(path: &Path, test: &str, json: bool) -> hirsel_test_runner::coverage::Result<()> {
     let profile = profile(path)?;
     let parsed = crate::definition_path::parse(test);
-    let others = parsed
-        .as_ref()
-        .and_then(|_| Others::of(&profile, test))
-        .ok_or_else(|| {
-            let candidates = profile
-                .test_definitions()
-                .filter_map(crate::definition_path::parse);
-            let mut diagnostic = crate::definition_path::refusal(test, candidates).to_string();
-            if let Some(definition) = &parsed {
-                use std::fmt::Write;
-                let _ = write!(diagnostic, "\n  the profile holds no run of {definition}");
-            }
-            at(path, Refusal(diagnostic))
-        })?;
-    if json {
-        let mut env = hirsel_cli_output::Envelope::read("coverage diff");
-        env.set_result(others.json());
-        env.render(true);
-    } else {
-        println!("{}", others.line());
-        let row = |sign: char, key: &String| {
-            let shape = profile.sites[key].shape;
-            match shape {
-                Some(shape) => println!("  {sign} {key}  {}", shape.name()),
-                None => println!("  {sign} {key}"),
-            }
-        };
-        others.others_only.iter().for_each(|key| row('+', key));
-        others.test_only.iter().for_each(|key| row('-', key));
+    if parsed.is_none() || !profile.test_definitions().any(|name| name == test) {
+        let candidates = profile
+            .test_definitions()
+            .filter_map(crate::definition_path::parse);
+        let mut diagnostic = crate::definition_path::refusal(test, candidates).to_string();
+        if let Some(definition) = &parsed {
+            use std::fmt::Write;
+            let _ = write!(diagnostic, "\n  the profile holds no run of {definition}");
+        }
+        return Err(at(path, Refusal(diagnostic)));
     }
-    Ok(())
+    comparison(profile.test_facts(test, json), json)
 }
 
 fn expand(inputs: &[String]) -> hirsel_test_runner::coverage::Result<Vec<PathBuf>> {
@@ -199,7 +182,13 @@ fn merge(
                 .map_err(|why| Refusal(format!("{}: {why}", path.display())))
         })
         .transpose()?;
-    let report = merged.report(targets.as_ref(), base.as_ref());
+    let report = merged
+        .report(
+            targets.as_ref(),
+            base.as_ref(),
+            crate::test_output::test_report,
+        )
+        .map_err(|e| Refusal(e.to_string()))?;
     if let Some(output) = output {
         std::fs::write(output, format!("{}\n", report.document))
             .map_err(|e| Refusal(format!("{}: {e}", output.display())))?;

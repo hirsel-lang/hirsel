@@ -86,7 +86,21 @@ fn coverage_profiles_merge_read_back_and_refuse_conflicts() {
     merged
         .merge(b.clone())
         .expect("two runs of one build that share f merge");
-    let document = merged.report(None, None).document;
+    let refused = merged.report(None, None, |_| {
+        Err(std::io::Error::other("projection refused"))
+    });
+    assert!(matches!(refused, Err(e) if e.to_string() == "projection refused"));
+    let law = PackageLaw::new();
+    let input = law.path("input.json");
+    std::fs::write(&input, merged.json().to_string()).unwrap();
+    let (status, stdout, stderr) =
+        law.tool(&["coverage", "merge", input.to_str().unwrap(), "--json"]);
+    assert_eq!(status, Some(0), "{stdout}\n{stderr}");
+    let document = serde_json::from_str::<serde_json::Value>(&stdout).unwrap()["result"].take();
+    assert_eq!(
+        document["totals"]["arms"],
+        serde_json::json!({"reached":2,"total":2})
+    );
     let counts: Vec<(&str, u64, u64)> = document["sites"]
         .as_array()
         .unwrap()
@@ -131,7 +145,6 @@ fn coverage_profiles_merge_read_back_and_refuse_conflicts() {
         (&2.into(), &1.into(), &3.into())
     );
     assert_eq!(Profile::from_json(&document), Ok(merged.clone()));
-    let law = PackageLaw::new();
     let path = law.path("merged.json");
     std::fs::write(&path, document.to_string()).unwrap();
     let others = |test: &str| {

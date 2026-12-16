@@ -822,3 +822,20 @@ fn link_reuse_holds_within_its_budget_and_serves_each_reuse_once() {
     });
     assert_eq!(served, reuses);
 }
+
+#[test]
+fn linked_test_structure_is_checked_by_target() {
+    use hirsel_core_layout::Target;
+    let invalid = tempfile::NamedTempFile::new().unwrap();
+    let check = |target: Target| super::check_structure(invalid.path(), target.triple());
+    check(Target::X86_64Linux).unwrap();
+    check(Target::Aarch64Linux).unwrap();
+    assert!(check(Target::Aarch64Darwin).is_err());
+    for target in [Target::Aarch64Ios, Target::Aarch64IosSim] {
+        assert!(matches!(check(target), Err(crate::NativeStop::Entry(_))));
+    }
+    assert!(matches!(
+        super::check_structure(invalid.path(), "unknown"),
+        Err(crate::NativeStop::Entry(_))
+    ));
+}
