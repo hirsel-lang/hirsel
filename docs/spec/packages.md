@@ -49,7 +49,7 @@ The identity's major is `MAJOR`. The version, including its prerelease, enters `
 **Encoding.** In `C`, a number is unsigned LEB128 with no redundant byte, and a text is its
 byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
 
-1. the encoding version, the number 7;
+1. the encoding version, the number 7 or 8 (below);
 2. the package's minimum Hirsel: `MAJOR`, `MINOR` and `PATCH` as numbers. Every later
    encoding version keeps items 1 and 2 at these positions;
 3. the package's name, a text, then its version: `MAJOR`, `MINOR` and `PATCH` as numbers and
@@ -85,7 +85,30 @@ byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
    Only contained modules may use an empty prefix, which need not be unique.
 8. its **assets**, encoded as a count followed by rows in strictly increasing bytewise
    path order. Each row holds the path as text and the byte length as a number followed
-   by the raw bytes. The count is mandatory, including zero. EOF follows this item.
+   by the raw bytes. The count is mandatory, including zero. In encoding 7, EOF follows
+   this item;
+9. in encoding 8 only, its **extension**, after which EOF follows:
+   - its `Open` alias, a text: the alias of the driver's client, empty when the package is
+     not a driver. It is an alias as below and never one of the package's bindings;
+   - its **header declarations**, framed as a byte length followed by the bytes: the field
+     bounds ([LANG-22](language.md#lang-22-field-bounds)), then the provider inputs, then
+     the provider operations, each a count followed by its rows in canonical order, then the
+     provider protocol, `0` for none or `1` followed by the protocol;
+   - for a driver only, its entry: `0` (process), `1` (hosted) followed by the hosted key (a
+     text) and either `0` or `1` and the producer's module path, encoded as in item 6, or
+     `2` (exports only); then its host protocol, `0` for none or `1` followed by the
+     provider (a text), its version (a number) and its client references (their count,
+     then each as a key, a text, and a module path, in strictly ascending order of key);
+     then its exports (their count, then each as its key, a text other than empty or
+     `main`, its call, `0` Public or `1` Host, the function's module path and its name, a
+     text, in strictly ascending order of key).
+
+**Which encoding.** A package has exactly one encoding. It is 8 when the package is a
+driver or declares field bounds, provider inputs, provider operations or a provider
+protocol. Every other package, including an application that only selects a driver, is
+encoding 7, byte for byte as above: the selection lives in its program settings, outside
+`C`. Encoding 7 has no item 9, so extension bytes after item 8 are trailing bytes, and a
+decoder refuses encoding 8 that carries neither a driver nor a declaration.
 
 Foreign modules are in strictly ascending order of module path, compared component by
 component, each component by its UTF-8 bytes bytewise, and a path that is a proper prefix of
@@ -115,7 +138,7 @@ both binding tags from any source.
 **Inventory.** Include exactly the listed `sources`, `assets` and `foreign` artifacts for all
 targets, with their original bytes and module assignments. Test-only files are excluded
 even when they join a library module. Expand inherited values (§4) and encode member
-bindings by root (§6). Only the manifest fields in items 2–8 enter `C`. Permissions,
+bindings by root (§6). Only the manifest fields in items 2–9 enter `C`. Permissions,
 timestamps, ownership, unlisted files and directory enumeration order have no effect.
 
 **Companion files.** `Package.assets: Option[List[String]]` lists literal package-relative
@@ -169,7 +192,11 @@ store. It refuses, and its first failure is reported in these words:
 
 | refused | first decoding failure |
 |---|---|
-| an encoding version below 7, or above 7 with a satisfied minimum | `unknown version <n>` |
+| an encoding version below 7, or above 8 with a satisfied minimum | `unknown version <n>` |
+| an encoding 8 with an empty `Open` alias and no header declarations | `encoding 8 carries no Open alias or header declarations` |
+| an `Open` alias outside the alias form or `core` | `bad Open alias "<alias>"` |
+| an `Open` alias that is also a binding's alias | `Open alias <alias> is also a closed binding` |
+| header declarations that are not in their canonical encoding | `bad header declarations: <reason>` |
 | a minimum below the [minimum base](#minimum-hirsel) | `bad minimum <min>` |
 | a number with a redundant byte, or above its range (a major, minor or patch above 4294967295) | `bad number at byte <offset>` |
 | a text that is not UTF-8 | `bad text at byte <offset>` |
@@ -179,7 +206,7 @@ store. It refuses, and its first failure is reported in these words:
 | an alias outside `[a-z][a-z0-9_]*`, over 64 bytes, or `core` | `bad alias "<alias>"` |
 | a binding of `core`; a tag above 2; a tag 0 on anything but a toolchain package at the major the toolchain supplies; a tag 1 or 2 on a bare name; a binding of the package's own identity | `bad binding <alias> = <name>@<major>` |
 | two bindings of one identity that differ in tag, root or bound version | `bindings of <name>@<major> differ` |
-| bindings, files, foreign modules or rows out of order or repeated | `<part> out of order at <the later item>`, with part `bindings`, `files`, `foreign modules`, `archive rows` or `import namespaces` |
+| bindings, files, foreign modules or rows out of order or repeated | `<part> out of order at <the later item>`, with part `bindings`, `files`, `foreign modules`, `archive rows`, `import namespaces`, `protocol references` or `driver exports` |
 | asset paths out of order | `assets out of order at <path>` |
 | unlisted asset suffix | `bad path "<path>": does not end in an admitted asset suffix` |
 | asset count or raw byte limit exceeded | `over the limit of 64 assets` or `over the limit of 1048576 asset bytes` |
@@ -232,7 +259,7 @@ by package identity. Raise the member's `min_hirsel` or select a dependency that
 dependency rows and the highest dependency minimum reached by each audited member.
 
 A pack or registry publication must use a minimum at least as new as the first reader
-of the package encoding (MIN-6). For encoding 7 that reader is Hirsel 0.6.0. Before
+of the package encoding (MIN-6). For encodings 7 and 8 that reader is Hirsel 0.6.0. Before
 signing, `registry publish` checks the planned package and its captured closure with the
 single authenticated tagged compiler whose numeric core equals the declaration, using
 that compiler's bundled libraries. No matching signed release or a failed check refuses
@@ -557,7 +584,7 @@ the lock, and §10 its root in the check environment.
 bounds both stored bytes and total decompressed bytes. The package count limit applies
 to the complete archive. The `.hpkg` extension is conventional.
 
-**Publisher documents (G-51).** A library archive may end with one docs entry (CAC-1 kind
+**Publisher documents.** A library archive may end with one docs entry (CAC-1 kind
 12) holding the head's `README.md` and `USAGE.md`. `pack` and `publish` capture both files
 from the member directory under the containment rules of §1. A missing file is an absent
 document, and a package with neither has no entry. Every other file, `AGENTS.md` included,
