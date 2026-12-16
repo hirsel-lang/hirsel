@@ -97,7 +97,8 @@ class WorkloadMatching(unittest.TestCase):
                     "--artifacts", str(toolchain), "--hirsel-entries", "pool_index",
                     "--goose", "goose", "--goose-entries", "pool_index"]
             with (patch.object(sys, "argv", argv), patch.object(build, "llvm_path", return_value=root),
-                  patch.object(build.subprocess, "run", side_effect=compile_image)):
+                  patch.object(build.subprocess, "run", side_effect=compile_image),
+                  patch.object(build, "control_answers")):
                 build.main()
             build_report = json.loads((out / "hirsel-pool_index-build.json").read_text())
             self.assertIn("awfy@1/pool_index/main", build_report["measurement"]["flags"])
@@ -129,6 +130,45 @@ class WorkloadMatching(unittest.TestCase):
                 command, marker = pools[pool][side]
                 self.assertEqual(command[1:], [pool, "1", inner, workload])
                 self.assertIsNotNone(re.fullmatch(marker, f"verified checksum={checksum}\n".encode()))
+
+    def test_answer_controls_refuse_images_without_live_answer_checks(self):
+        faithful = 'inner in ("1", "500", "750") if name == "Mandelbrot" else sys.argv[4] != "6"'
+        behaviours = {
+            "faithful": (faithful, "sys.exit(1)"),
+            "accepts any answer": ("True", "sys.exit(1)"),
+            "refuses by crashing": (faithful, "os.kill(os.getpid(), signal.SIGSEGV)"),
+            "refuses with a usage error": (faithful, "sys.exit(2)"),
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            upstream = Path(temp) / "awfy"
+            (upstream / "benchmarks/JavaScript").mkdir(parents=True)
+            (upstream / "benchmarks/JavaScript/json.js").write_text('const RAP_BENCHMARK_MINIFIED = "{}";\n')
+            (upstream / "rebench.conf").write_text(
+                "            - Mandelbrot:\n                extra_args: 500\n"
+                "            - Storage:\n                extra_args: 7\n")
+            (upstream / "test.conf").write_text("    test-som:\n" + "".join(
+                f"            - {name}:\n                input_sizes: [{'1, 500, 750' if name == 'Mandelbrot' else 1}]\n"
+                for name in awfy_measure.EXPECTED["AWFY original"]) + "    test-somns:\n")
+            real_run = subprocess.run
+            outcomes = {}
+            for label, (answer_check, refuse) in behaviours.items():
+                build_dir = Path(temp) / label.replace(" ", "-")
+                build_dir.mkdir()
+                image = build_dir / "hirsel-harness"
+                image.write_text(f"#!{sys.executable}\nimport os, signal, sys\nname, inner = sys.argv[1], sys.argv[3]\n"
+                                 f"if not ({answer_check}):\n    {refuse}\nprint('verified')\n")
+                image.chmod(0o755)
+                with patch.object(awfy_measure.subprocess, "run",
+                                  side_effect=lambda command, **kwargs: real_run(command[1:], **kwargs)):
+                    try:
+                        outcomes[label] = awfy_measure.answer_controls(build_dir, upstream, "hirsel", dict(os.environ))
+                    except ValueError as error:
+                        outcomes[label] = str(error)
+        self.assertEqual(outcomes["faithful"], {"hirsel-harness": 6})
+        for label in ("accepts any answer", "refuses by crashing", "refuses with a usage error"):
+            self.assertIn("hirsel-harness Mandelbrot 499: expected an answer refusal", outcomes[label], label)
+            self.assertIn("hirsel-harness Storage 1 6: expected an answer refusal", outcomes[label], label)
+
 
 class MeasurementBoundaries(unittest.TestCase):
     def test_checkbox_rss_subtracts_startup_idle_before_session_division(self):

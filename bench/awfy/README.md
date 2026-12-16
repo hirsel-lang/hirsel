@@ -53,6 +53,14 @@ per inner iteration. The board uses `88888888`. The other numeric workloads
 read comma-separated values, one per inner iteration. Json and JsonPool
 receive the upstream RAP document as text.
 
+Before the build returns, it runs every built image once at each size in
+upstream `test.conf`, and each run must print its verified answer. Each image
+must also refuse a size with no known answer and an input whose answer differs
+from the pinned one. A refusal is exit 1, without a crash or a usage error, and
+Goose and Rust must also print their verification failure. If any check fails,
+the build fails and leaves no binaries to time. The sampler does not repeat
+these checks.
+
 The runtime sample counts process-tree user instructions and
 takes peak RSS from GNU time. The startup sample measures monotonic elapsed time
 from the spawn request to the first line confirming the work. For Hello that

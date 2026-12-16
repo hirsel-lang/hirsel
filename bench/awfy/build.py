@@ -259,6 +259,13 @@ def hirsel(args, matched=False, *, clang=None, launcher=(ROOT / "tools/capped",)
             sys.stderr.buffer.write(result.stdout)
             result.check_returncode()
         write_native_report(binary, result.stdout, provenance)
+    control_answers(args, "hirsel", env)
+
+
+def control_answers(args, side, env):
+    import awfy_measure
+
+    awfy_measure.answer_controls(args.out, args.upstream, side, env)
 
 
 def port(source, destination, replacements):
@@ -298,6 +305,7 @@ def goose(args, matched=False):
     for module in args.goose_entries:
         goose_executable(args.goose, source / f"{module}.goose", args.out / f"goose-{module}",
                          env, AWFY_GOOSE_CFLAGS, clang=getattr(args, "clang", "clang"))
+    control_answers(args, "goose", env)
 
 
 def stage_awfy_rust(port_root, source):
@@ -416,10 +424,11 @@ def rust(args, matched=False):
             '        "StoragePool" => small::verify_numbers(inner, input, 7, |n| trees_pool::benchmark(n as u32) == 5461),\n',
         })
         sources.append(("pool_index", main))
+    env = getattr(args, "env", capped_env(args.out))
     for module, source in sources:
         subprocess.run([ROOT / "tools/capped", "rustc", "--edition=2021", "-C", "opt-level=3", "-C", "debuginfo=1",
-                        source, "-o", args.out / f"rust-{module}"],
-                       env=getattr(args, "env", capped_env(args.out)), check=True)
+                        source, "-o", args.out / f"rust-{module}"], env=env, check=True)
+    control_answers(args, "rust", env)
 
 
 def main():

@@ -208,6 +208,62 @@ def matched_pool_rows(root, upstream):
             }
 
 
+# No port has an answer for these sizes. Each input has a known answer other
+# than the pinned one: 1 step gives at most 200 bounces, pi(100) = 25, depth 6
+# has 1365 nodes and 12 disks take 4095 moves.
+UNSUPPORTED_SIZE = {"Mandelbrot": "499", "NBody": "2", "CD": "11", "Havlak": "2"}
+WRONG_ANSWER_INPUT = {"Bounce": "1", "Permute": "5", "Sieve": "100", "Storage": "6", "Towers": "12"}
+ANSWER_REFUSAL = {"hirsel": None, "goose": rb"benchmark verification failed|failed checksum=\d+",
+                  "rust": rb"Benchmark failed with incorrect result"}
+
+
+def upstream_test_sizes(upstream):
+    config = (upstream / "test.conf").read_text().split("    test-somns:")[0]
+    sizes = {name: tuple(re.findall(r"\d+", value)) for name, value in re.findall(
+        r"^            - (\w+):\n                (?:extra_args|input_sizes): (.+)$", config, re.M)}
+    if sorted(sizes) != sorted(EXPECTED["AWFY original"]) or not all(sizes.values()):
+        raise ValueError("upstream test.conf must size each original AWFY workload")
+    return sizes
+
+
+def answer_controls(directory, upstream, side, env):
+    """Require each built image to verify every upstream test size and to refuse wrong answers."""
+    sizes = upstream_test_sizes(upstream)
+    cases = [case for case in rows(directory, False, upstream) if case[0] != "Hello"]
+    controls = {}
+    for name, commands in [*cases, *matched_pool_rows(directory, upstream)]:
+        (binary, row, _, _, *args), marker = commands[side]
+        if not binary.is_file():
+            continue
+        workload = name.removesuffix("Pool")
+        runs = controls.setdefault(binary, {})
+        runs.update({(row, size, *args): (True, marker) for size in sizes[workload]})
+        if workload in UNSUPPORTED_SIZE:
+            runs[(row, UNSUPPORTED_SIZE[workload], *args)] = (False, marker)
+        if workload in WRONG_ANSWER_INPUT:
+            runs[(row, "1", WRONG_ANSWER_INPUT[workload])] = (False, marker)
+    failures = [f"{binary.name}: no wrong-answer control" for binary, runs in controls.items()
+                if all(accept for accept, _ in runs.values())]
+    for binary, runs in controls.items():
+        for (row, inner, *args), (accept, marker) in runs.items():
+            run = subprocess.run([ROOT / "tools/capped", binary, row, "1", inner, *args],
+                                 cwd=directory, env=env, capture_output=True)
+            verified = any(re.fullmatch(marker, line) for line in run.stdout.splitlines(keepends=True))
+            refusal = ANSWER_REFUSAL[side]
+            if accept:
+                passed = run.returncode == 0 and verified
+            else:
+                passed = (run.returncode == 1 and not verified
+                          and (refusal is None or re.search(refusal, run.stdout + run.stderr) is not None))
+            if not passed:
+                shown = " ".join([row, inner, *(arg if len(arg) < 20 else arg[:16] + "..." for arg in args)])
+                failures.append(f"{binary.name} {shown}: expected {'a verified answer' if accept else 'an answer refusal'},"
+                                f" got exit {run.returncode}")
+    if failures:
+        raise ValueError("AWFY answer controls failed:\n" + "\n".join(failures))
+    return {binary.name: len(runs) for binary, runs in controls.items()}
+
+
 def runtime_cases(suite, directory, upstream):
     if suite == "pool":
         yield from matched_pool_rows(directory, upstream)
