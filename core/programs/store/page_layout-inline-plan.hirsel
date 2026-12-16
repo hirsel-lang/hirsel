@@ -57,10 +57,10 @@ fn key_byte_at_p(key: Bytes, p: u64) -> u16 noalloc {
     }
 }
 
-fn slot_byte_at_p(image: Image, slot: u64) -> u16 noalloc {
-    let raw = payload(image)
-    let at = entry_at(image, slot)
-    let suffix = u16_at(raw, at)
+fn slot_byte_at_p(raw: Bytes, heap: u64, slot: u64) -> u16 noalloc {
+    let offset: u16 = list.word_le(raw, heap + 2 * slot)
+    let at: u64 = int.widen(offset)
+    let suffix: u16 = list.word_le(raw, at)
     if suffix == 0 {
         256u16
     } else {
@@ -150,26 +150,30 @@ fn plan_at(
     path: Option[page_inline.RowPath],
     mut charge_bytes: u64,
 ) -> bool {
-    let image = image_of(root)
-    let map_page = key_domain(image) == CollectionMap
+    let image = view root.image
+    let fields: u64 = list.word_le(image.raw, 0)
+    let lvl = fields & 255
+    let orig_n = (fields >> 16) & 65535
+    let map_page = image.domain == CollectionMap
     let n = list.len(plan.children)
     let fresh = depth == plan.depth && n == 0 && option.is_none(plan.first_row)
     if fresh {
         plan.path[depth].map_page = map_page
         charge_bytes += inline_copy_charge(root)
-        plan.path[depth].children_first = batch && !map_page
-        if plan.path[depth].children_first
+        let children_first = batch && !map_page
+        plan.path[depth].children_first = children_first
+        if children_first
             && sibling
-            && (list.len(payload(image)) < TARGET / 4 || (level(image) != 0 && count(image) == 1)) {
+            && (list.len(image.raw) < TARGET / 4 || (lvl != 0 && orig_n == 1)) {
             return false
         }
         // The sorted batch reducer also joins a unary untouched sibling.
-        if plan.path[depth].children_first && level(image) > 1 && count(image) > 1 {
-            for slot in 0u64 .. count(image) {
-                let Some(HotPage(kid)) = child_slot(root, slot) else {
+        if children_first && lvl > 1 && orig_n > 1 {
+            for edge in root.kids {
+                let HotPage(kid) = edge else {
                     return false
                 }
-                if count(image_of(kid)) == 1 {
+                if list.len(kid.kids) == 1 {
                     return false
                 }
             }
@@ -183,27 +187,27 @@ fn plan_at(
         None
     }
     let location: page_inline.Location = if map_page
-        && level(image) == 0
+        && lvl == 0
         && option.is_some(last)
         && leaf_key_matches(image, option.unwrap(last), collection) {
         Below(option.unwrap(last), false, path)
     } else if !fresh
-        && key_domain(image) == Unprefixed
+        && image.domain == Unprefixed
         && option.is_some(last)
-        && option.unwrap(last) + 1 == count(image) {
-        Below(count(image) - 1, count(image) > 1, None)
+        && option.unwrap(last) + 1 == orig_n {
+        Below(orig_n - 1, orig_n > 1, None)
     } else if !fresh
-        && key_domain(image) == Unprefixed
+        && image.domain == Unprefixed
         && option.is_none(last)
-        && int.widen(plan.leaf_scanned_orig) == count(image) {
-        AtRow(count(image), false)
+        && int.widen(plan.leaf_scanned_orig) == orig_n {
+        AtRow(orig_n, false)
     } else {
         page_inline.locate(image, collection, key, path)
     }
     let (slot, hit) = match location {
         NoLocation => return false,
         Below(slot, siblings, remaining) => {
-            let Some(HotPage(kid)) = child_slot(root, slot) else {
+            let Some(HotPage(kid)) = list.get(root.kids, slot) else {
                 return false
             }
             if (fresh && depth < 4) || (depth < plan.depth && last == Some(slot)) {
@@ -253,36 +257,34 @@ fn plan_at(
         },
         AtRow(slot, hit) => (slot, hit),
     }
-    if root.loose {
+    if root.loose || orig_n == 0 {
         return false
     }
-    let orig_n = count(image)
-    if orig_n == 0 {
-        return false
-    }
+    let heap = list.len(image.raw) - 2 * orig_n
     if option.is_none(plan.first_row) {
-        plan.capacity = list.len(root.image.raw)
+        plan.capacity = list.len(image.raw)
         plan.leaf_count = int.truncate(orig_n)
-        plan.leaf_heap = int.truncate(u32_at(payload(image), 16))
+        plan.leaf_heap = int.truncate(heap)
         if !batch {
-            plan.leaf_first_byte = slot_byte_at_p(image, 0u64)
+            plan.leaf_first_byte = slot_byte_at_p(image.raw, heap, 0u64)
         }
     }
-    let p = u16_at(payload(image), 4)
+    let p = (fields >> 32) & 65535
     let mut cur_count: u64 = int.widen(plan.leaf_count)
     let mut cur_heap: u64 = int.widen(plan.leaf_heap)
     let mut first_orig: u64 = int.widen(plan.leaf_first_orig)
     let mut scanned_orig: u64 = int.widen(plan.leaf_scanned_orig)
     let prev_heap = cur_heap
+    let previous = if hit {
+        let offset: u16 = list.word_le(image.raw, heap + 2 * slot)
+        int.widen(offset)
+    } else {
+        0u64
+    }
     let fit = match data {
         Some(raw) => {
             if list.len(raw) > inline {
                 return false
-            }
-            let previous = if hit {
-                entry_at(image, slot)
-            } else {
-                0u64
             }
             let Some(
                 planned,
@@ -316,16 +318,14 @@ fn plan_at(
                 }
                 cur_heap = planned.needed - 2 * cur_count
             }
+            let lead = key_byte_at_p(key, p)
             if !plan.leaf_first_locked {
                 if planned.slot == 0 && !planned.hit {
-                    plan.leaf_first_byte = key_byte_at_p(key, p)
+                    plan.leaf_first_byte = lead
                 }
                 plan.leaf_first_locked = true
             }
-            if slot > scanned_orig {
-                plan.leaf_last_kept_byte = slot_byte_at_p(image, slot - 1)
-            }
-            plan.leaf_last_kept_byte = key_byte_at_p(key, p)
+            plan.leaf_last_kept_byte = lead
             scanned_orig = if hit {
                 slot + 1
             } else {
@@ -342,7 +342,7 @@ fn plan_at(
             ) = page_inline.leaf_delete_fit(
                 image,
                 slot,
-                entry_at(image, slot),
+                previous,
                 sibling,
                 cur_count,
                 cur_heap,
@@ -356,13 +356,13 @@ fn plan_at(
             if !plan.leaf_first_locked {
                 if slot == first_orig {
                     first_orig += 1
-                    plan.leaf_first_byte = slot_byte_at_p(image, first_orig)
+                    plan.leaf_first_byte = slot_byte_at_p(image.raw, heap, first_orig)
                 } else {
                     plan.leaf_first_locked = true
                 }
             }
             if slot > scanned_orig {
-                plan.leaf_last_kept_byte = slot_byte_at_p(image, slot - 1)
+                plan.leaf_last_kept_byte = slot_byte_at_p(image.raw, heap, slot - 1)
             }
             scanned_orig = slot + 1
             planned
@@ -373,7 +373,7 @@ fn plan_at(
     plan.leaf_first_orig = int.truncate(first_orig)
     plan.leaf_scanned_orig = int.truncate(scanned_orig)
     let cur_last_byte = if scanned_orig < orig_n {
-        slot_byte_at_p(image, orig_n - 1)
+        slot_byte_at_p(image.raw, heap, orig_n - 1)
     } else {
         plan.leaf_last_kept_byte
     }
