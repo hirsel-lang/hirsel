@@ -1,5 +1,6 @@
 import OwnSoundness.Sound
 import OwnSoundness.Exec
+import OwnSoundness.ExplicitDrop
 
 /-!
 # The statements of the headline theorems
@@ -70,5 +71,15 @@ example {P : Prog} {k : Fault} (wr : Bool) (ms : List Move)
     (h : (exec P wr ms (.run 0 0 (Store.entry P wr))).faultOf = some k) :
     Reachable P (.fault k) :=
   reach_of_exec wr ms h
+
+open ExplicitDrop in
+example {view : Bool} {ops : List Op} {events : List Event} (h : trace view ops = .ok events) :
+    Accepted (body view ops) ∧ events.count .finalize = 1 :=
+  accepted_once h
+
+open ExplicitDrop in
+example {view : Bool} {ops : List Op} {k : Fault} (h : trace view ops = .error k) :
+    Reachable (body view ops) (.fault k) ∧ ¬ Accepted (body view ops) :=
+  fault_rejected h
 
 end Hirsel.CoreIR.Own
