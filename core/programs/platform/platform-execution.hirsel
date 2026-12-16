@@ -1,0 +1,134 @@
+type ExecutionRegistration: codec + send {
+    catalog: (u64, u64),
+    instance: Bytes,
+    intent: Bytes,
+    group: launcher.Group,
+    generation: u64,
+    original: (u64, u64),
+    activation: u64,
+    assembly: Bytes,
+    executable: Bytes,
+    release: Bytes,
+    binding: Bytes,
+}
+
+fn register_execution_store(
+    mut tx: store.Tx,
+    t: Tables,
+    catalog: (u64, u64),
+    name: String,
+    g: GroupRow,
+    ready: runner.PlaceReady,
+    generation: u64,
+) -> Result[(), Refused] {
+    if g.stream_listen == ""
+        || ready.version == 0
+        || generation == 0
+        || option.is_some(g.recovery)
+        || option.is_some(g.retiring)
+        || (ready.store_hi, ready.store_lo) == (0u64, 0u64)
+        || list.len(ready.release) != 32
+        || list.len(g.assembly) != 32 {
+        return Ok(())
+    }
+    let Some(id) = st(store.fetch(tx, t.active, name))? else {
+        return Ok(())
+    }
+    let Some(row) = st(store.fetch(tx, t.requests, id))? else {
+        return Ok(())
+    }
+    let Done(AwaitStorePhase(_)) = view row.status else {
+        return Ok(())
+    }
+    let Some(
+        RegisterAsk(request, spec, input, _, _, subject, _),
+    ) = operator.decode_ask(row.begin) else {
+        return Ok(())
+    }
+    if let RecoveredInput(_) = input {
+        return Ok(())
+    }
+    if request != id
+        || spec.name != name
+        || spec.stream_listen != g.stream_listen
+        || subject.name != name
+        || option.is_some(subject.predecessor)
+        || option.is_some(subject.store_id)
+        || row.group != group_of(name, g.incarnation)
+        || option.is_some(st(store.fetch(tx, t.restored_groups, g.incarnation))?) {
+        return Ok(())
+    }
+    let Some(read) = read_place(ready.read) else {
+        return Ok(())
+    }
+    let Ok(description) = runner.decode_description(ready.describe) else {
+        return Ok(())
+    }
+    if read.store_hi != ready.store_hi
+        || read.store_lo != ready.store_lo
+        || list.len(description.digest) != 32
+        || !matches_binding(binding_of(description), read)
+        || list.len(read.binding) != 32 {
+        return Ok(())
+    }
+    let instance = st(store.cell_fetch(tx, t.catalog_instance))? ?=> |_| Unknown
+    if option.is_some(st(store.fetch(tx, t.execution_registrations, g.incarnation))?) {
+        return Error(Unknown)
+    }
+    let registration = ExecutionRegistration(
+        catalog,
+        instance: take instance,
+        intent: digest_of(row.begin),
+        group: clone(row.group),
+        generation,
+        original: (read.store_hi, read.store_lo),
+        activation: ready.version,
+        assembly: clone(g.assembly),
+        executable: clone(description.digest),
+        release: clone(ready.release),
+        binding: clone(read.binding),
+    )
+    st(store.put(mut tx, t.execution_registrations, g.incarnation, registration))
+}
+
+/// Identifies the first Store accepted for an approved registration. The controller
+/// must independently establish creation under custody and continuous ancestry.
+pub fn execution_registration(
+    h: Host,
+    opening: runner.ExecutionOpening,
+) -> Result[Option[Bytes], Refused] waits {
+    let term = view opening.term
+    if h.failed || option.is_some(h.unsynced) || opening.branch != 0 || !term.prior_retired {
+        return Ok(None)
+    }
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let Some(reg) = st(store.get(rd, snap, h.t.execution_registrations, term.incarnation))? else {
+        return Ok(None)
+    }
+    let Some(g) = st(store.get(rd, snap, h.t.groups, term.group))? else {
+        return Ok(None)
+    }
+    let catalog = store.identity(h.db)
+    if reg.catalog != (catalog.hi, catalog.lo)
+        || reg.instance != h.catalog_instance
+        || reg.group != group_of(term.group, term.incarnation)
+        || term.generation < reg.generation
+        || g.incarnation != term.incarnation
+        || option.is_some(g.retiring)
+        || option.is_some(g.recovery)
+        || reg.original != opening.store_id
+        || g.store_id != Some(reg.original)
+        || reg.activation != opening.activation
+        || g.activation != reg.activation
+        || g.assembly != reg.assembly
+        || reg.executable != opening.executable
+        || reg.release != opening.release
+        || reg.binding != opening.binding
+        || opening.version < reg.activation {
+        return Ok(None)
+    }
+    let mut raw: Bytes = b"hirsel.catalog.execution.registration.v1\x00"
+    list.append(mut raw, plan_bytes(reg))
+    Ok(Some(digest_of(raw)))
+}
