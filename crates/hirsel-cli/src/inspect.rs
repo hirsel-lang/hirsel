@@ -1,5 +1,4 @@
 //! Package inspection over the check product and the native reach walk.
-pub(crate) mod driver;
 
 use hirsel_cli_args::{CompilerOption as Opt, Request};
 use hirsel_core_driver::CheckProduct;
@@ -414,6 +413,28 @@ fn write_interface(
             )?;
         }
     }
+    let data = run_interface_view(facts)?;
+    if json {
+        let mut mask = data.iter();
+        interface.modules.retain_mut(|m| {
+            let selected = mask.next().unwrap();
+            m.items.retain(|_| *mask.next().unwrap() != 0);
+            *selected != 0
+        });
+        let mut env = hirsel_cli_output::Envelope::read("inspect");
+        let mut result = serde_json::to_value(&interface)?;
+        if let Some(minimum) = minimum {
+            result["min_hirsel"] = minimum.into();
+        }
+        env.set_result(result);
+        env.render(true);
+    } else {
+        print!("{}", std::str::from_utf8(&data).map_err(io::Error::other)?);
+    }
+    Ok(())
+}
+
+fn run_interface_view(facts: Vec<u8>) -> io::Result<Vec<u8>> {
     let bytes = hirsel_core_eval::validate::run_program(
         "hirsel.interface-view.v1",
         include_bytes!(concat!("../interface-view.", "ir")),
@@ -430,22 +451,359 @@ fn write_interface(
                 .to_owned(),
         ));
     }
-    if json {
-        let mut mask = data.iter();
-        interface.modules.retain_mut(|m| {
-            let selected = mask.next().unwrap();
-            m.items.retain(|_| *mask.next().unwrap() != 0);
-            *selected != 0
-        });
-        let mut env = hirsel_cli_output::Envelope::read("inspect");
-        let mut result = serde_json::to_value(&interface)?;
-        if let Some(minimum) = minimum {
-            result["min_hirsel"] = minimum.into();
-        }
-        env.set_result(result);
-        env.render(true);
-    } else {
-        print!("{}", std::str::from_utf8(data).map_err(io::Error::other)?);
+    Ok(data.to_vec())
+}
+
+pub(crate) mod driver {
+    use super::run_interface_view;
+    use hirsel_core_driver::CheckProduct;
+    use hirsel_core_driver::checked::RejectedCheck;
+    use hirsel_core_driver::driver_inventory::{
+        CheckedLaunch, ExecutionInput, FunctionHeader, FunctionIdentity, grant_binding_plan,
+    };
+    use hirsel_core_ids::encoding::{encode_fixed, write_fixed_vec};
+    use hirsel_core_ids::{DefPath, PackageId};
+    use hirsel_core_resolve::{DriverProgram, DriverProgramEntry};
+    use hirsel_pkg::package_content::DriverContent;
+    use hirsel_pkg::package_manifest::DriverEntry;
+    use serde_json::Value;
+    use std::io;
+    use std::ops::ControlFlow;
+
+    pub(crate) struct Selection {
+        pub(crate) target: PackageId,
+        pub(crate) program: DriverProgram,
+        pub(crate) content: DriverContent,
+        pub(crate) entry: Option<DefPath>,
     }
-    Ok(())
+
+    type FnFact = (String, Option<String>, Option<String>);
+    type ClientUseFact = (Vec<String>, Vec<String>, u8, Option<FnFact>);
+
+    pub(crate) fn select(
+        inspection: &Option<super::Inspection>,
+        request: &hirsel_core_driver::CheckRequest,
+        content: &Option<DriverContent>,
+        target: &Option<PackageId>,
+    ) -> Result<(), String> {
+        let Some(inspection) = inspection.as_ref().filter(|i| i.driver()) else {
+            return Ok(());
+        };
+        let (Some(program), Some(content), Some(target)) = (request.driver(), content, target)
+        else {
+            let shown = target
+                .as_ref()
+                .map_or_else(|| "the package".to_owned(), package_text);
+            return Err(format!(
+                "inspect --driver: {shown} selects no driver (program.driver); inspect --interface lists its declarations"
+            ));
+        };
+        inspection.selection.get_or_init(|| Selection {
+            target: target.clone(),
+            program: program.clone(),
+            content: content.clone(),
+            entry: request.entry.clone(),
+        });
+        Ok(())
+    }
+
+    fn package_text(package: &PackageId) -> String {
+        format!("{}@{}", package.name, package.version)
+    }
+
+    fn declared(
+        product: &CheckProduct,
+        path: &DefPath,
+    ) -> Option<hirsel_core_resolve::DefinitionId> {
+        let module = product.index.module_at(&path.0.package, &path.0.modules)?;
+        let name = product.index.symbols.find(&path.0.name)?;
+        product.index.definition(module, name)
+    }
+
+    fn function_fact(product: Option<&CheckProduct>, path: &DefPath) -> io::Result<FnFact> {
+        let def = path.to_string();
+        let Some(product) = product else {
+            return Ok((def, None, None));
+        };
+        let Some(id) = declared(product, path) else {
+            return Ok((def, None, None));
+        };
+        let definition = product.index.get(id);
+        let Some(source) = definition.site.source else {
+            return Ok((def, None, None));
+        };
+        let file = match product.files.iter().find(|f| f.file == source) {
+            Some(file) => std::sync::Arc::clone(file),
+            None => match &product.image {
+                Some(image) => image.declaration_file(source)?,
+                None => return Ok((def, None, None)),
+            },
+        };
+        let item = definition.site.item as usize;
+        let signature = (item < file.syntax.items.len()).then(|| {
+            hirsel_core_driver::diagnostics::interface::signature(
+                file.syntax.item(item),
+                definition.kind,
+                definition.opaque,
+            )
+            .to_owned()
+        });
+        let site = serde_json::to_string(&product.source_site(&definition.site)?)
+            .map_err(io::Error::other)?;
+        Ok((def, signature, Some(site)))
+    }
+
+    fn client_use_fact(
+        product: Option<&CheckProduct>,
+        parts: &[String],
+        candidates: &[DefPath],
+        checked: Option<&DefPath>,
+    ) -> io::Result<ClientUseFact> {
+        let (kind, resolved) = match (checked, product) {
+            (Some(path), _) => (1u8, Some(function_fact(product, path)?)),
+            (None, Some(product)) => {
+                match candidates.iter().find(|p| declared(product, p).is_some()) {
+                    Some(path) => (2u8, Some(function_fact(Some(product), path)?)),
+                    None => (0u8, None),
+                }
+            }
+            (None, None) => (0u8, None),
+        };
+        Ok((
+            parts.to_vec(),
+            candidates.iter().map(ToString::to_string).collect(),
+            kind,
+            resolved,
+        ))
+    }
+
+    fn grants_fact(
+        program: &DriverProgram,
+        key: &str,
+        launch: &CheckedLaunch,
+    ) -> Option<(
+        Vec<(String, u64, String, String, bool)>,
+        Vec<(String, Vec<u64>)>,
+    )> {
+        let header = |path: &DefPath| {
+            launch.headers.get(path).map(|checked| FunctionHeader {
+                function: FunctionIdentity {
+                    identity: path.to_string().into_bytes(),
+                    revision: [0; 32],
+                },
+                params: checked.params.clone(),
+                ok: checked.ok.clone(),
+                error: checked.error.clone(),
+            })
+        };
+        let primary = program.host.get(key).and_then(header)?;
+        let producer = launch.producer.as_ref().and_then(header);
+        let phases: Vec<_> = launch
+            .phases
+            .iter()
+            .filter_map(|p| Some((p.as_str(), header(&program.host[p])?)))
+            .collect();
+        let phase_refs: Vec<_> = phases.iter().map(|(k, h)| (*k, h)).collect();
+        let plan = grant_binding_plan(&primary, producer.as_ref(), &phase_refs).ok()?;
+        let slots = plan
+            .slots
+            .iter()
+            .map(|slot| {
+                (
+                    String::from_utf8_lossy(&slot.function.identity).into_owned(),
+                    u64::from(slot.ordinal),
+                    slot.name.clone(),
+                    String::from_utf8_lossy(&slot.ty.0).into_owned(),
+                    producer.is_some()
+                        && slot.function == primary.function
+                        && ExecutionInput::of(&slot.ty).is_some(),
+                )
+            })
+            .collect();
+        let projections = plan
+            .projections
+            .iter()
+            .map(|p| {
+                (
+                    p.key.clone(),
+                    p.primary_ordinals.iter().map(|&o| u64::from(o)).collect(),
+                )
+            })
+            .collect();
+        Some((slots, projections))
+    }
+
+    pub(crate) fn view(
+        selection: &Selection,
+        product: Option<&CheckProduct>,
+        failure: Option<String>,
+    ) -> io::Result<Value> {
+        let Selection {
+            target,
+            program,
+            content,
+            entry,
+        } = selection;
+        let launch = product
+            .filter(|p| p.accepted() && failure.is_none())
+            .and_then(|p| p.driver_launch.as_ref());
+        let driver_package = entry
+            .iter()
+            .filter(|_| program.runs_process())
+            .chain(program.host.values())
+            .chain(program.public.values())
+            .map(|p| package_text(&p.0.package))
+            .next();
+        let mut facts = encode_fixed(&(
+            2u8,
+            launch.is_some(),
+            product.is_some(),
+            package_text(target),
+            driver_package,
+            &program.label,
+            &content.open_alias,
+        ))?;
+        let primary = match &program.entry {
+            DriverProgramEntry::Process => {
+                let func = entry
+                    .as_ref()
+                    .map(|p| function_fact(product, p))
+                    .transpose()?;
+                write_fixed_vec(&mut facts, &(0u8, func))?;
+                None
+            }
+            DriverProgramEntry::Hosted { key, .. } => {
+                let func = program
+                    .host
+                    .get(key)
+                    .map(|p| function_fact(product, p))
+                    .transpose()?;
+                write_fixed_vec(&mut facts, &(1u8, key, func))?;
+                Some(key.as_str())
+            }
+            DriverProgramEntry::ExportsOnly => {
+                write_fixed_vec(&mut facts, &2u8)?;
+                None
+            }
+        };
+        let mut exports = Vec::with_capacity(content.callables.len());
+        for (key, callable) in &content.callables {
+            exports.push((
+                key.as_str(),
+                program.host.contains_key(key),
+                launch.is_some_and(|l| l.phases.contains(key)),
+                function_fact(product, &callable.path)?,
+            ));
+        }
+        let producer = match (&program.entry, &content.entry) {
+            (
+                DriverProgramEntry::Hosted {
+                    produce: Some(candidates),
+                    ..
+                },
+                DriverEntry::Hosted {
+                    produce: Some(parts),
+                    ..
+                },
+            ) => Some(client_use_fact(
+                product,
+                parts,
+                candidates,
+                launch.and_then(|l| l.producer.as_ref()),
+            )?),
+            _ => None,
+        };
+        let mut uses = Vec::new();
+        for (key, parts) in content.protocol.iter().flat_map(|p| &p.references) {
+            let candidates = program.references.get(key).map_or(&[][..], Vec::as_slice);
+            let checked = launch.and_then(|l| l.references.get(key));
+            uses.push((
+                key.as_str(),
+                client_use_fact(product, parts, candidates, checked)?,
+            ));
+        }
+        let protocol = content
+            .protocol
+            .as_ref()
+            .map(|p| (p.provider.as_str(), u64::from(p.version)));
+        let grants = match (primary, launch) {
+            (Some(key), Some(launch)) => grants_fact(program, key, launch),
+            _ => None,
+        };
+        write_fixed_vec(
+            &mut facts,
+            &(exports, producer, uses, protocol, grants, failure),
+        )?;
+        let json_bytes = run_interface_view(facts)?;
+        serde_json::from_slice(&json_bytes).map_err(io::Error::other)
+    }
+
+    pub(crate) fn print(view: Option<&Value>) {
+        let Some(view) = view else {
+            return;
+        };
+        let mut facts = vec![3u8];
+        if let Ok(json_bytes) = serde_json::to_vec(view) {
+            facts.extend_from_slice(&json_bytes);
+            if let Ok(text) = run_interface_view(facts)
+                && let Ok(text) = std::str::from_utf8(&text)
+            {
+                print!("{text}");
+            }
+        }
+    }
+
+    pub(crate) fn refused<T>(
+        inspection: Option<&super::Inspection>,
+        checked: io::Result<T>,
+        json: bool,
+    ) -> io::Result<ControlFlow<i32, io::Result<T>>> {
+        let selection = inspection.and_then(|i| i.selection.get());
+        let (Some(selection), Err(error)) = (selection, &checked) else {
+            return Ok(ControlFlow::Continue(checked));
+        };
+        let rejected = error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<RejectedCheck>());
+        let view = view(
+            selection,
+            rejected.map(|r| &*r.product),
+            Some(error.to_string()),
+        )?;
+        if !json {
+            print(Some(&view));
+            return Ok(ControlFlow::Continue(checked));
+        }
+        let error = Box::new(checked.err().expect("a refused check"));
+        let mut env =
+            crate::request::dispatch::envelope::error_to_envelope("inspect".into(), &[], error);
+        env.set_result(view);
+        Ok(ControlFlow::Break(env.render(true)))
+    }
+
+    pub(crate) fn partial(
+        inspection: Option<&super::Inspection>,
+        product: &CheckProduct,
+    ) -> io::Result<Option<Value>> {
+        inspection
+            .and_then(|i| i.selection.get())
+            .map(|selection| view(selection, Some(product), None))
+            .transpose()
+    }
+
+    pub(crate) fn answer(
+        selection: &Selection,
+        product: &CheckProduct,
+        json: bool,
+    ) -> io::Result<()> {
+        let view = view(selection, Some(product), None)?;
+        if json {
+            let mut env = hirsel_cli_output::Envelope::read("inspect");
+            env.set_result(view);
+            env.render(true);
+        } else {
+            print(Some(&view));
+        }
+        Ok(())
+    }
 }
