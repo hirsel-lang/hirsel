@@ -5,7 +5,6 @@ mod config_query;
 mod diagnostics;
 mod documents;
 mod file_uri;
-mod formatting;
 mod hover;
 mod inlay_hints;
 mod navigation;
@@ -712,11 +711,11 @@ impl State {
                                 .unwrap_or_default()
                         }
                         (kind @ (QueryKind::Format | QueryKind::RangeFormat(_)), _) if writable => {
-                            formatting::edits(
+                            symbols::format_edits(
                                 text,
                                 hirsel_core_syntax::ParseMode::Data,
                                 self.encoding,
-                                kind.format_range(),
+                                &kind,
                             )
                         }
                         (kind, _) => empty_query(&kind),
@@ -825,7 +824,7 @@ impl State {
                     (Some(text), kind @ (QueryKind::Format | QueryKind::RangeFormat(_)))
                         if writable =>
                     {
-                        formatting::edits(text, mode, self.encoding, kind.format_range())
+                        symbols::format_edits(text, mode, self.encoding, &kind)
                     }
                     _ => json!([]),
                 }

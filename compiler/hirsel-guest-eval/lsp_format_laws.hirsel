@@ -1,0 +1,194 @@
+type DecodedEdit {
+    start: u64,
+    end: u64,
+    text: String,
+}
+
+type DecodedReply {
+    changed: bool,
+    candidate: String,
+    edits: List[DecodedEdit],
+}
+
+fn encode_req(
+    mode: u8,
+    sel_start: u64,
+    sel_end: u64,
+    before: String,
+    after: String,
+    anchors: List[Anchor],
+    groups: List[SpanRange],
+) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.push(mut out, mode)
+    list.put_word_le(mut out, sel_start)
+    list.put_word_le(mut out, sel_end)
+    let b = string.as_bytes(before)
+    list.put_word_le(mut out, list.len(b))
+    list.append(mut out, b)
+    let a = string.as_bytes(after)
+    list.put_word_le(mut out, list.len(a))
+    list.append(mut out, a)
+    list.put_word_le(mut out, list.len(anchors))
+    for i in 0u64 .. list.len(anchors) {
+        list.put_word_le(mut out, anchors[i].old_start)
+        list.put_word_le(mut out, anchors[i].old_end)
+        list.put_word_le(mut out, anchors[i].new_start)
+        list.put_word_le(mut out, anchors[i].new_end)
+    }
+    list.put_word_le(mut out, list.len(groups))
+    for i in 0u64 .. list.len(groups) {
+        list.put_word_le(mut out, groups[i].start)
+        list.put_word_le(mut out, groups[i].end)
+    }
+    take out
+}
+
+fn decode_str(data: Bytes, mut at: u64) -> String {
+    let n = list.word_le(data, at)
+    at += 8u64
+    let Some(s) = string.view_utf8(list.slice(data, at, at + n)) else {
+        fail("expected utf-8 string")
+    }
+    at += n
+    clone(s)
+}
+
+fn decode_ok(reply: Bytes) -> DecodedReply {
+    assert(list.len(reply) >= 10u64)
+    assert(reply[0u64] == 0u8)
+    let changed = reply[1u64] == 1u8
+    let mut at = 2u64
+    let mut candidate = ""
+    if changed {
+        candidate = decode_str(reply, mut at)
+    }
+    let count = list.word_le(reply, at)
+    at += 8u64
+    let mut edits: List[DecodedEdit] = list.new()
+    for _ in 0u64 .. count {
+        let start = list.word_le(reply, at)
+        at += 8u64
+        let end = list.word_le(reply, at)
+        at += 8u64
+        let text = decode_str(reply, mut at)
+        list.push(mut edits, DecodedEdit(start: start, end: end, text: take text))
+    }
+    assert(at == list.len(reply))
+    DecodedReply(changed: changed, candidate: take candidate, edits: take edits)
+}
+
+@test
+fn projects_anchored_gaps_and_trims_prefix_suffix() -> Result[(), ()] {
+    let before = "fn  a() {}\r\n"
+    let after = "fn a() {}\n"
+    let mut anchors: List[Anchor] = list.new()
+    list.push(mut anchors, Anchor(old_start: 4u64, old_end: 10u64, new_start: 3u64, new_end: 9u64))
+    let groups: List[SpanRange] = list.new()
+    let reply = decode_ok(worker(encode_req(0u8, 0u64, 0u64, before, after, anchors, groups)))
+    assert(reply.changed)
+    assert(reply.candidate == "fn a() {}\n")
+    assert(list.len(reply.edits) == 2u64)
+    assert(reply.edits[0u64].start == 3u64)
+    assert(reply.edits[0u64].end == 4u64)
+    assert(reply.edits[0u64].text == "")
+    assert(reply.edits[1u64].start == 10u64)
+    assert(reply.edits[1u64].end == 12u64)
+    assert(reply.edits[1u64].text == "\n")
+    Ok(())
+}
+
+@test
+fn respects_utf8_char_boundaries_and_crlf_pairs() -> Result[(), ()] {
+    // "é" (0xC3 0xA9) vs "ê" (0xC3 0xAA) share leading byte 0xC3; edit must start at 0, not 1.
+    let anchors: List[Anchor] = list.new()
+    let groups: List[SpanRange] = list.new()
+    let reply = decode_ok(worker(encode_req(0u8, 0u64, 0u64, "é", "ê", anchors, groups)))
+    assert(reply.changed)
+    assert(list.len(reply.edits) == 1u64)
+    assert(reply.edits[0u64].start == 0u64)
+    assert(reply.edits[0u64].end == 2u64)
+    assert(reply.edits[0u64].text == "ê")
+
+    // "\r\n" vs "\n" must not split between '\r' and '\n' on the suffix match of '\n'.
+    let crlf = decode_ok(worker(encode_req(0u8, 0u64, 0u64, "a\r\n", "a\n", anchors, groups)))
+    assert(crlf.changed)
+    assert(list.len(crlf.edits) == 1u64)
+    assert(crlf.edits[0u64].start == 1u64)
+    assert(crlf.edits[0u64].end == 3u64)
+    assert(crlf.edits[0u64].text == "\n")
+    Ok(())
+}
+
+@test
+fn splits_item_seam_newline_and_splices_only_selected_items() -> Result[(), ()] {
+    // Two items separated by "\n\n" where item 0 ends right after the first '\n'.
+    // before: "fn  a(){}\n\n\nfn  b(){}\n"
+    //          0123456789 0 1 2345678901
+    // item 0 owned: 0..10 ("fn  a(){}\n")
+    // item 1 owned: 10..22 ("\n\nfn  b(){}\n")
+    // after:  "fn a(){}\n\nfn b(){}\n"
+    let before = "fn  a(){}\n\n\nfn  b(){}\n"
+    let after = "fn a(){}\n\nfn b(){}\n"
+    let mut anchors: List[Anchor] = list.new()
+    list.push(mut anchors, Anchor(old_start: 4u64, old_end: 9u64, new_start: 3u64, new_end: 8u64))
+    list.push(
+        mut anchors,
+        Anchor(old_start: 12u64, old_end: 14u64, new_start: 10u64, new_end: 12u64),
+    )
+    list.push(
+        mut anchors,
+        Anchor(old_start: 16u64, old_end: 21u64, new_start: 13u64, new_end: 18u64),
+    )
+    let mut groups: List[SpanRange] = list.new()
+    list.push(mut groups, SpanRange(start: 0u64, end: 10u64))
+    list.push(mut groups, SpanRange(start: 10u64, end: 22u64))
+
+    // Selecting inside item 0 only formats item 0 and preserves item 1 and the seam extra newline.
+    let first = decode_ok(worker(encode_req(2u8, 1u64, 5u64, before, after, anchors, groups)))
+    assert(first.changed)
+    assert(first.candidate == "fn a(){}\n\n\nfn  b(){}\n")
+    assert(list.len(first.edits) == 1u64)
+    assert(first.edits[0u64].start == 3u64)
+    assert(first.edits[0u64].end == 4u64)
+    assert(first.edits[0u64].text == "")
+
+    // Selecting inside item 1 formats the seam blank line and item 1, preserving item 0.
+    let second = decode_ok(worker(encode_req(2u8, 12u64, 18u64, before, after, anchors, groups)))
+    assert(second.changed)
+    assert(second.candidate == "fn  a(){}\n\nfn b(){}\n")
+    assert(list.len(second.edits) == 2u64)
+    assert(second.edits[0u64].start == 11u64)
+    assert(second.edits[0u64].end == 12u64)
+    assert(second.edits[0u64].text == "")
+    assert(second.edits[1u64].start == 15u64)
+    assert(second.edits[1u64].end == 16u64)
+    assert(second.edits[1u64].text == "")
+    Ok(())
+}
+
+@test
+fn handles_unchanged_empty_selection_and_malformed_input() -> Result[(), ()] {
+    let anchors: List[Anchor] = list.new()
+    let groups: List[SpanRange] = list.new()
+    let same = decode_ok(worker(encode_req(
+        0u8,
+        0u64,
+        0u64,
+        "fn a() {}\n",
+        "fn a() {}\n",
+        anchors,
+        groups,
+    )))
+    assert(!same.changed)
+    assert(list.len(same.edits) == 0u64)
+
+    // Mode 2 with no matching group returns status 1 (None).
+    let none = worker(encode_req(2u8, 5u64, 5u64, "abc", "abc", anchors, groups))
+    assert(list.len(none) == 1u64 && none[0u64] == 1u8)
+
+    // Malformed short input returns status 1.
+    let bad = worker(b"short")
+    assert(list.len(bad) == 1u64 && bad[0u64] == 1u8)
+    Ok(())
+}
