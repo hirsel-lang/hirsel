@@ -1,6 +1,5 @@
 pub(crate) mod desk_frame;
 pub(crate) mod desk_host;
-pub(crate) mod desk_package;
 pub(crate) mod render;
 pub(crate) mod wire;
 
@@ -12,7 +11,7 @@ pub(crate) use wire::{
 use crate::launcher::session::DeskTarget;
 use desk_host::{
     DESK_EXCHANGE_DEF, DESK_HISTORY_DEF, DESK_WRITE_DEF, DeskHost, DeskState, DeskTransport,
-    DevDeskTransport, desk_package as build_desk_package, schema_module_source,
+    DevDeskTransport, plan_eval_desk_package,
 };
 use hirsel_cli_args::{EvalOption as Opt, Request};
 use hirsel_core_driver::prelude::*;
@@ -725,6 +724,7 @@ fn build_check_request(
     };
 
     if has_desk {
+        let (desk_pkg, schema_src) = plan_eval_desk_package(collections)?;
         let desk_id = PackageId::v1("desk");
         let std_pos = check_req
             .inputs
@@ -733,10 +733,7 @@ fn build_check_request(
             .position(|p| p.package == PackageId::v1("std"))
             .map(|i| i + 1)
             .unwrap_or_else(|| check_req.inputs.packages.len().saturating_sub(1));
-        check_req
-            .inputs
-            .packages
-            .insert(std_pos, build_desk_package());
+        check_req.inputs.packages.insert(std_pos, desk_pkg);
         if let Some(head) = check_req.inputs.packages.last_mut() {
             if !head.dependencies.contains(&desk_id) {
                 head.dependencies.push(desk_id.clone());
@@ -744,8 +741,7 @@ fn build_check_request(
             if let Some(ns) = head.namespace.as_mut() {
                 ns.aliases.insert("desk".into(), desk_id);
             }
-            if let Some(cols) = collections {
-                let schema_src = schema_module_source(cols);
+            if let Some(schema_src) = schema_src {
                 head.sources.push(ModuleSource {
                     file: PathBuf::from("__hirsel_eval_schema.hirsel"),
                     package_path: None,
@@ -754,7 +750,7 @@ fn build_check_request(
                     foreign: None,
                     captured: Some(CapturedSource {
                         on_disk: false,
-                        bytes: schema_src.into_bytes().into(),
+                        bytes: schema_src.into(),
                         name: Some("schema.hirsel".into()),
                         test: false,
                     }),

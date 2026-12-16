@@ -1,5 +1,5 @@
 use super::desk_frame::{
-    Collection, DeskReply, DeskRequest, DeskWriteOp, KeyBound, PageLimits, Row,
+    Collection, DeskReply, DeskRequest, DeskWriteOp, Form, KeyBound, PageLimits, Row, State,
 };
 use super::render::render_json;
 use super::wire::OverlayDiffEntry;
@@ -7,12 +7,12 @@ use crate::launcher::session::DeskTarget;
 use hirsel_client::codec::{decode, encode};
 use hirsel_core_eval::PureStop;
 use hirsel_core_eval::eval_host::{EvalHost, EvalHostCall, EvalHostResult};
-use hirsel_core_ids::{DefPath, hex};
+use hirsel_core_ids::{DefPath, PackageId, hex};
+use hirsel_core_resolve::{CapturedSource, ModuleSource, PackageManifest};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-
-pub(crate) use super::desk_package::{desk_package, schema_module_source};
+use std::path::PathBuf;
 
 pub(crate) const DESK_EXCHANGE_DEF: &str = "desk@1/desk/exchange";
 pub(crate) const DESK_WRITE_DEF: &str = "desk@1/desk/write_frame";
@@ -734,4 +734,71 @@ impl EvalHost for DeskHost<'_> {
         }
         Err(PureStop::Foreign)
     }
+}
+
+pub(super) fn plan_eval_desk_package(
+    collections: Option<&[Collection]>,
+) -> Result<(PackageManifest, Option<Vec<u8>>), String> {
+    let mut input = Vec::new();
+    if let Some(cols) = collections {
+        input.push(1);
+        input.extend_from_slice(&(cols.len() as u64).to_le_bytes());
+        for col in cols {
+            input.push(u8::from(col.state == State::Public));
+            input.push(u8::from(matches!(col.form, Form::Table | Form::SeqTable)));
+            input.extend_from_slice(&(col.name.len() as u64).to_le_bytes());
+            input.extend_from_slice(col.name.as_bytes());
+        }
+    } else {
+        input.push(0);
+    }
+    let reply = hirsel_core_eval::validate::run_program(
+        "hirsel.eval-desk-package.v1",
+        include_bytes!(concat!("../../eval-desk-package.", "ir")),
+        include_bytes!(concat!("../../eval-desk-package.", "digest")),
+        input,
+    )
+    .map_err(|err| format!("eval desk package planner failed: {err}"))?;
+    let mut at = 0usize;
+    let take_bytes = |at: &mut usize| -> Result<Vec<u8>, String> {
+        let len_bytes: [u8; 8] = reply
+            .get(*at..*at + 8)
+            .ok_or_else(|| "malformed eval desk package reply".to_owned())?
+            .try_into()
+            .map_err(|_| "malformed eval desk package reply".to_owned())?;
+        *at += 8;
+        let len = usize::try_from(u64::from_le_bytes(len_bytes))
+            .map_err(|_| "malformed eval desk package reply".to_owned())?;
+        let slice = reply
+            .get(*at..*at + len)
+            .ok_or_else(|| "malformed eval desk package reply".to_owned())?;
+        *at += len;
+        Ok(slice.to_vec())
+    };
+    let desk_bytes = take_bytes(&mut at)?;
+    let schema_bytes = take_bytes(&mut at)?;
+    if at != reply.len() {
+        return Err("malformed eval desk package reply".to_owned());
+    }
+    let pkg = PackageManifest {
+        comptime: Default::default(),
+        package: PackageId::v1("desk"),
+        sources: vec![ModuleSource {
+            file: PathBuf::from("desk.hirsel"),
+            package_path: None,
+            modules: vec!["desk".into()],
+            signatures: true,
+            foreign: None,
+            captured: Some(CapturedSource {
+                on_disk: false,
+                bytes: desk_bytes.into(),
+                name: Some("desk.hirsel".into()),
+                test: false,
+            }),
+        }],
+        dependencies: vec![PackageId::v1("core"), PackageId::v1("std")],
+        namespace: None,
+        toolchain: true,
+    };
+    Ok((pkg, collections.map(|_| schema_bytes)))
 }
