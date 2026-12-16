@@ -88,19 +88,35 @@ pub fn parse(r: Region, s: String) -> Result[Json in r, Error] {
 
 /// A byte cursor borrowed by the composable JSON readers. Start one with decode.
 pub opaque type Cursor {
-    at: u64
+    at: u64,
+    depth: u64
 }
+
+/// Half-open UTF-8 byte range `[start, end)` in the JSON input string.
+pub type Span: plain + key + send {
+    start: u64,
+    end: u64
+}
+
+/// Control returned by a cursor visitor callback: keep walking or stop early.
+pub type VisitControl: plain + key + send = Continue | Stop
 
 /// The six JSON value kinds.
 pub type ValueKind: key = JsonNull | JsonBool | JsonNumber | JsonString | JsonArray | JsonObject
 
+/// Returns the cursor's current byte offset in the input string.
+pub fn cursor_offset(c: Cursor) -> u64 noalloc {
+    c.at
+}
+
 /// Decodes one whole JSON value, allowing leading and trailing JSON whitespace.
-/// The reader composes record_of, list_of and the scalar readers for its type.
+/// The reader composes visit_object, visit_array, record_of, list_of and the scalar readers.
 pub fn decode[T](
     s: String,
     read: scoped fn(String, mut Cursor) -> Result[T, Error],
 ) -> Result[T, Error] {
-    let mut c = Cursor(at: 0)
+    let mut c = Cursor(at: 0, depth: 0)
+    skip(s, mut c.at)
     let value = read(s, mut c)?
     skip(s, mut c.at)
     if c.at != string.byte_len(s) {
@@ -132,8 +148,24 @@ fn list_items[T](
     item: scoped fn(String, mut Cursor) -> Result[T, Error],
 ) -> Result[(), Error] {
     opening(s, mut c.at, b'[')?
+    if c.depth == MAX_DEPTH {
+        return Error(Depth)
+    }
+    c.depth += 1
+    let read = list_items_body(mut out, s, mut c, item)
+    c.depth -= 1
+    read
+}
+
+fn list_items_body[T](
+    mut out: List[T],
+    s: String,
+    mut c: Cursor,
+    item: scoped fn(String, mut Cursor) -> Result[T, Error],
+) -> Result[(), Error] {
     if !ends(s, mut c.at, b']') {
         loop {
+            skip(s, mut c.at)
             list.push(mut out, item(s, mut c)?)
             if after_item(s, mut c.at, b']')? {
                 break
@@ -153,10 +185,26 @@ pub fn record_of[T](
     field: scoped fn(String, String, mut Cursor, mut T) -> Result[(), Error],
 ) -> Result[T, Error] {
     opening(s, mut c.at, b'{')?
+    if c.depth == MAX_DEPTH {
+        return Error(Depth)
+    }
+    c.depth += 1
+    let read = record_items(s, mut c, take seed, field)
+    c.depth -= 1
+    read
+}
+
+fn record_items[T](
+    s: String,
+    mut c: Cursor,
+    take seed: T,
+    field: scoped fn(String, String, mut Cursor, mut T) -> Result[(), Error],
+) -> Result[T, Error] {
     let mut value = take seed
     if !ends(s, mut c.at, b'}') {
         loop {
             let (start, end, width) = member_name(s, mut c.at)?
+            skip(s, mut c.at)
             if end - start == width {
                 field(string.slice(s, start, end), s, mut c, mut value)?
             } else {
@@ -169,6 +217,143 @@ pub fn record_of[T](
         }
     }
     Ok(take value)
+}
+
+/// Visits an array's elements in place without allocating a list.
+/// Each call receives the zero-based element index, the input string, and the cursor
+/// positioned at the element's first byte. Returning `Ok(Stop)` stops invoking `item`
+/// and validates and skips any remaining elements through the closing `]`.
+pub fn visit_array(
+    s: String,
+    mut c: Cursor,
+    item: scoped fn(u64, String, mut Cursor) -> Result[VisitControl, Error],
+) -> Result[(), Error] {
+    let (_, after_open) = expect_kind(s, c.at, JsonArray)?
+    if c.depth == MAX_DEPTH {
+        return Error(Depth)
+    }
+    c.at = after_open
+    c.depth += 1
+    let outcome = visit_array_items(s, mut c, item)
+    c.depth -= 1
+    outcome
+}
+
+fn visit_array_items(
+    s: String,
+    mut c: Cursor,
+    item: scoped fn(u64, String, mut Cursor) -> Result[VisitControl, Error],
+) -> Result[(), Error] {
+    if ends(s, mut c.at, b']') {
+        return Ok(())
+    }
+    let mut index: u64 = 0
+    loop {
+        skip(s, mut c.at)
+        let value_start_at = c.at
+        let next = at(s, value_start_at)
+        if next == 0 || next == b']' || next == b',' {
+            return Error(Syntax(value_start_at))
+        }
+        match item(index, s, mut c)? {
+            Continue => if c.at == value_start_at {
+                return Error(Syntax(value_start_at))
+            },
+            Stop => {
+                if c.at == value_start_at {
+                    let (_, after) = sized_value_at(s, value_start_at, c.depth)?
+                    c.at = after
+                }
+                return skip_rest_of_array(s, mut c)
+            },
+        }
+        if after_item(s, mut c.at, b']')? {
+            return Ok(())
+        }
+        index += 1
+    }
+}
+
+fn skip_rest_of_array(s: String, mut c: Cursor) -> Result[(), Error] noalloc {
+    loop {
+        if after_item(s, mut c.at, b']')? {
+            return Ok(())
+        }
+        let (_, after) = sized_value_at(s, c.at, c.depth)?
+        c.at = after
+    }
+}
+
+/// Visits an object's members in wire order (including duplicates) without allocating
+/// a map or tree. Unescaped keys borrow from `s`; escaped keys are decoded.
+/// Each call receives the decoded key, the input string, and the cursor positioned at
+/// the member value's first byte. Returning `Ok(Stop)` stops invoking `member` and
+/// validates and skips any remaining members through the closing `}`.
+pub fn visit_object(
+    s: String,
+    mut c: Cursor,
+    member: scoped fn(String, String, mut Cursor) -> Result[VisitControl, Error],
+) -> Result[(), Error] {
+    let (_, after_open) = expect_kind(s, c.at, JsonObject)?
+    if c.depth == MAX_DEPTH {
+        return Error(Depth)
+    }
+    c.at = after_open
+    c.depth += 1
+    let outcome = visit_object_items(s, mut c, member)
+    c.depth -= 1
+    outcome
+}
+
+fn visit_object_items(
+    s: String,
+    mut c: Cursor,
+    member: scoped fn(String, String, mut Cursor) -> Result[VisitControl, Error],
+) -> Result[(), Error] {
+    if ends(s, mut c.at, b'}') {
+        return Ok(())
+    }
+    loop {
+        let (start, end, width) = member_name(s, mut c.at)?
+        skip(s, mut c.at)
+        let value_start_at = c.at
+        let next = at(s, value_start_at)
+        if next == 0 || next == b'}' || next == b',' {
+            return Error(Syntax(value_start_at))
+        }
+        let control = if end - start == width {
+            member(string.slice(s, start, end), s, mut c)?
+        } else {
+            let key = decode_string(s, start)?
+            member(key, s, mut c)?
+        }
+        match control {
+            Continue => if c.at == value_start_at {
+                return Error(Syntax(value_start_at))
+            },
+            Stop => {
+                if c.at == value_start_at {
+                    let (_, after) = sized_value_at(s, value_start_at, c.depth)?
+                    c.at = after
+                }
+                return skip_rest_of_object(s, mut c)
+            },
+        }
+        if after_item(s, mut c.at, b'}')? {
+            return Ok(())
+        }
+    }
+}
+
+fn skip_rest_of_object(s: String, mut c: Cursor) -> Result[(), Error] noalloc {
+    loop {
+        if after_item(s, mut c.at, b'}')? {
+            return Ok(())
+        }
+        let _ = member_name(s, mut c.at)?
+        let (_, after) = sized_value_at(s, c.at, c.depth)?
+        c.at = after
+    }
 }
 
 /// One owned JSON node with children already constructed as T.
@@ -350,13 +535,20 @@ pub fn read_option[T](
     Ok(Some(take value))
 }
 
-/// Checks and consumes one value, returning its original bytes without surrounding whitespace.
-pub fn read_raw(s: String, mut c: Cursor) -> Result[View[String], Error] in s noalloc {
+/// Checks and consumes one value, returning its exact `[start, end)` UTF-8 byte offsets
+/// in `s` without surrounding whitespace.
+pub fn read_raw_span(s: String, mut c: Cursor) -> Result[Span, Error] noalloc {
     let mut start = c.at
     skip(s, mut start)
-    let (_, end) = sized_value(s, start)?
+    let (_, end) = sized_value_at(s, start, c.depth)?
     c.at = end
-    Ok(string.slice(s, start, end))
+    Ok(Span(start, end))
+}
+
+/// Checks and consumes one value, returning its original bytes without surrounding whitespace.
+pub fn read_raw(s: String, mut c: Cursor) -> Result[View[String], Error] in s noalloc {
+    let span = read_raw_span(s, mut c)?
+    Ok(string.slice(s, span.start, span.end))
 }
 
 /// Reads one finite JSON number, with the same grammar as parse.
@@ -371,7 +563,8 @@ pub fn read_f64(s: String, mut c: Cursor) -> Result[f64, Error] noalloc {
 
 /// Checks and consumes one complete value without allocating a document.
 pub fn skip_value(s: String, mut c: Cursor) -> Result[(), Error] noalloc {
-    let _ = value_size(s, mut c.at)?
+    let (_, after) = sized_value_at(s, c.at, c.depth)?
+    c.at = after
     Ok(())
 }
 
@@ -745,17 +938,17 @@ fn value_start(s: String, mut i: u64) -> Result[ValueKind, Error] noalloc {
 }
 
 fn value_size(s: String, mut i: u64) -> Result[u64, Error] noalloc {
-    let (n, after) = sized_value(s, i)?
+    let (n, after) = sized_value_at(s, i, 0)?
     i = after
     Ok(n)
 }
 
-// One value from byte `from`: its size and the byte after it. Iterative, with
-// serde_json's depth limit: each open container's closing bracket is one bit
+// One value from byte `from` at container nesting `base_depth`: its size and the byte after it.
+// Iterative, with serde_json's depth limit: each open container's closing bracket is one bit
 // (1 = '}') of a 128-bit shift register, so nothing is initialized per call. The
 // position comes in and goes out by value, so the walk stays one shared copy that
-// size and every skip_value call, the way the recursive sizer did.
-fn sized_value(s: String, from: u64) -> Result[(u64, u64), Error] noalloc {
+// size and every cursor skip/raw call share.
+fn sized_value_at(s: String, from: u64, base_depth: u64) -> Result[(u64, u64), Error] noalloc {
     let mut i = from
     let mut n: u64 = 0
     let mut close: u8 = 0
@@ -785,7 +978,7 @@ fn sized_value(s: String, from: u64) -> Result[(u64, u64), Error] noalloc {
             JsonObject => b'}',
         }
         if opened != 0 {
-            if depth == MAX_DEPTH {
+            if base_depth + depth >= MAX_DEPTH {
                 return Error(Depth)
             }
             n += 9

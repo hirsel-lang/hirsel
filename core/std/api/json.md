@@ -251,27 +251,34 @@ nesting and allocation limits, and codec `via` constraints.
 `json.push_quoted(mut out, value)` appends one escaped JSON string, including
 quotes, to a String. `json.append_quoted` writes the same bytes to a Bytes buffer.
 
-Use `decode` to read one complete value into an owned type. Compose
-`record_of` for object members and `list_of(mut out, s, mut c, item)` for
-arrays: it appends each decoded element to `out`. `peek` reports the
-next `ValueKind` without advancing the cursor. `read_bool` reads a boolean.
-`read_string(mut out, s, mut c)` appends a decoded string to `out`. An error
-from `list_of` or `read_string` leaves `out` at its entry length. `read_i64` and `read_u64` require canonical
-decimal integers in range. These readers report `WrongKind` at a different
-value kind, and the integer readers report `IntegerRange` on overflow.
-`read_f64` reads finite floating-point numbers. `read_option` consumes null as
-None and calls the supplied reader for other values. `read_raw` consumes one
-value and returns its exact spelling as a view of the input, excluding
-surrounding whitespace.
+Use `decode` to read one complete value into an owned type or stream over it in place.
+Compose `visit_object` and `visit_array` for scoped, allocation-free traversal over
+`mut Cursor`, or `record_of` and `list_of(mut out, s, mut c, item)` to populate owned
+records and lists. `visit_array` passes `(index, s, mut c)` and `visit_object` passes
+`(key, s, mut c)` in wire order (including duplicate keys; unescaped keys borrow from
+`s`, escaped keys are decoded). At callback entry, `cursor_offset(c)` is the exact byte
+offset of the value's first non-whitespace byte; after consuming a value, `cursor_offset(c)`
+is the byte immediately after it. Callbacks return `Result[VisitControl, Error]`:
+`Ok(Continue)` walks to the next item, `Ok(Stop)` stops invoking the callback and validates
+and skips any remaining items through the container's closing bracket, and `Error(e)`
+propagates immediately. `peek` reports the next `ValueKind` without advancing the cursor.
+`read_bool` reads a boolean. `read_string(mut out, s, mut c)` appends a decoded string to
+`out`. An error from `list_of` or `read_string` leaves `out` at its entry length. `read_i64`
+and `read_u64` require canonical decimal integers in range. These readers and `visit_array` /
+`visit_object` report `WrongKind` at a different value kind, and the integer readers report
+`IntegerRange` on overflow. `read_f64` reads finite floating-point numbers. `read_option`
+consumes null as None and calls the supplied reader for other values. `read_raw_span`
+consumes one value and returns its exact `[start, end)` `Span` in `s`, excluding surrounding
+whitespace; `read_raw` returns the matching `View[String]`.
 
-A record reader receives decoded keys in their input order and
+A record reader or `visit_object` callback receives decoded keys in their input order and
 chooses which fields to keep. It calls `skip_value` for unknown fields to
 check their syntax without building a DOM.
 
-`size` and `parse` allow up to 128 nested arrays and objects, counting the
-root container as one. `skip_value` applies the same limit to the value it
-skips. A 129th container returns `Error(Depth)`. The sizing pass checks the
-limit before `parse` admits or writes the document. The threshold follows
+`size`, `parse`, and cursor readers (`visit_array`, `visit_object`, `list_of`, `record_of`,
+`read_raw`, `read_raw_span`, `skip_value`) share the 128-container nesting limit, counting
+the root container as one. A 129th container returns `Error(Depth)`. The sizing pass checks
+the limit before `parse` admits or writes the document. The threshold follows
 [serde_json's default recursion limit](https://github.com/serde-rs/json/blob/f51fa15a7015c7d02817a46d2db44c899a0016e8/src/de.rs#L63).
 
 Use `write` to serialize one value directly into a caller-owned `String`.
