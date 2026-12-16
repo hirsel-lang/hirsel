@@ -7,10 +7,12 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Barrier
+import time
 import unittest
 from unittest.mock import patch
 
 import linux_cut
+import release_decision
 
 HERE = Path(__file__).resolve().parent
 
@@ -250,6 +252,115 @@ class CanaryTest(unittest.TestCase):
                                        maintain=lambda *args: None, nightly_age=lambda now: 0), 1)
         self.assertIn("missing release evidence", self.attempt()["reason"])
         self.assertFalse((self.home / "signed").exists())
+
+    def decide(self, tag, commit, *, named_tag=None):
+        now = int(time.time())
+        row = dict(commit=commit, configuration="linux", scope="canary", result="passed",
+                   evidence_sha256="e" * 64, finished_at=now - 10, expires_at=now + 3600, executed=1, expected=1)
+        decision = dict(owner="Verification", result="approved", holds="cleared", tag=named_tag or tag,
+                        commit=commit, configuration="linux", scope="canary", decided_at=now - 5,
+                        expires_at=now + 3600, rows={name: dict(row) for name in release_decision.ROWS})
+        directory = self.home / "state/candidates" / tag
+        directory.mkdir(parents=True, exist_ok=True)
+        directory.chmod(0o700)
+        (directory / "ready.json").write_text(json.dumps(dict(verification=decision)))
+        (directory / "ready.json").chmod(0o600)
+
+    def release_tick(self, builds, published):
+        host = self.main.__globals__["HOST"]
+
+        def built(tag, commit, work, timings):
+            builds.append(commit)
+            (work / host).mkdir(parents=True)
+            (work / host / "hirsel-release").write_bytes(b"verifier " + commit.encode())
+            (work / "release").mkdir()
+            (work / "release" / f"hirsel-{tag}.tar.zst").write_bytes(b"archive " + commit.encode())
+            (work / "qualified.json").write_text(json.dumps({"record": {"tag": tag, "commit": commit}}))
+            return work / host
+
+        def publish(tag, source, verifier, tags):
+            published.append((tag, sorted(p.name for p in (source / "release").iterdir()), verifier.read_bytes()))
+
+        with patch.dict(os.environ, HIRSEL_RELEASE_STATE=str(self.home / "state")):
+            return self.tick("--publish", build=built, publish=publish, sign_record=self.fail,
+                             maintain=lambda *args: None, nightly_age=lambda now: 0)
+
+    def status(self):
+        return json.loads(self.state.read_text())
+
+    def test_refused_candidate_is_retained_and_published_after_its_exact_decision_without_rebuild(self):
+        self.git("tag", "v0.4.3-pre")
+        commit = self.git("rev-parse", "HEAD")
+        retained_dir = self.main.__globals__["RETAINED"]
+        builds, published = [], []
+        self.assertEqual(self.release_tick(builds, published), 1)
+        status = self.status()
+        tag = status["last_attempt"]["tag"]
+        self.assertIn("missing release evidence", status["last_attempt"]["reason"])
+        self.assertEqual((status["retained"]["tag"], status["retained"]["commit"]), (tag, commit))
+        self.assertIn(f"cut record-decision {tag} --commit {commit}", status["retained"]["approve"])
+        self.assertTrue((retained_dir / "release" / f"hirsel-{tag}.tar.zst").is_file())
+        self.assertFalse(self.main.__globals__["WORK"].exists())
+
+        # Awaiting approval at the same commit: no rebuild, nothing published.
+        self.assertEqual(self.release_tick(builds, published), 0)
+        self.assertIn("awaiting approval", self.status()["last_skip"]["reason"])
+        # Decisions for another commit or another tag still refuse it.
+        self.decide(tag, "f" * 40)
+        self.assertEqual(self.release_tick(builds, published), 0)
+        self.assertIn("wrong candidate", self.status()["last_skip"]["reason"])
+        self.decide(tag, commit, named_tag=tag.replace("canary.", "canary.1"))
+        self.assertEqual(self.release_tick(builds, published), 0)
+        self.assertEqual((builds, published), ([commit], []))
+
+        self.decide(tag, commit)
+        self.assertEqual(self.release_tick(builds, published), 0)
+        self.assertEqual(builds, [commit])
+        self.assertEqual(published, [(tag, [f"hirsel-{tag}.tar.zst"], b"verifier " + commit.encode())])
+        status = self.status()
+        self.assertNotIn("retained", status)
+        self.assertEqual((status["last_green"]["tag"], status["last_attempt"]["reused"]), (tag, True))
+        self.assertFalse(retained_dir.exists())
+
+    def test_changed_retained_candidate_is_refused_and_discarded_despite_its_decision(self):
+        self.git("tag", "v0.4.3-pre")
+        commit = self.git("rev-parse", "HEAD")
+        retained_dir = self.main.__globals__["RETAINED"]
+        builds, published = [], []
+        self.assertEqual(self.release_tick(builds, published), 1)
+        tag = self.status()["retained"]["tag"]
+        self.decide(tag, commit)
+        (retained_dir / "release" / f"hirsel-{tag}.tar.zst").write_bytes(b"substituted")
+        self.assertEqual(self.release_tick(builds, published), 1)
+        self.assertEqual((builds, published), ([commit], []))
+        status = self.status()
+        self.assertIn("files changed", status["last_attempt"]["reason"])
+        self.assertNotIn("retained", status)
+        self.assertFalse(retained_dir.exists())
+
+    def test_one_retained_candidate_is_replaced_by_a_newer_one_and_published_once_approved(self):
+        self.git("tag", "v0.4.3-pre")
+        first = self.git("rev-parse", "HEAD")
+        work = self.main.__globals__["SHARE"] / "work"
+        builds, published = [], []
+        self.assertEqual(self.release_tick(builds, published), 1)
+        second = self.commit("docs/usage.md", "newer")
+        self.assertEqual(self.release_tick(builds, published), 1)
+        self.assertEqual(builds, [first, second])
+        self.assertEqual(sorted(p.name for p in work.iterdir()), ["retained"])
+        retained = self.status()["retained"]
+        self.assertEqual(retained["commit"], second)
+        manifest = json.loads((work / "retained/retained.json").read_text())
+        self.assertEqual((manifest["tag"], manifest["commit"]), (retained["tag"], second))
+
+        # Approved while main moved on: published from the slot before building the new head.
+        self.decide(retained["tag"], second)
+        third = self.commit("docs/usage.md", "newest")
+        self.assertEqual(self.release_tick(builds, published), 0)
+        self.assertEqual(builds, [first, second])
+        self.assertEqual([tag for tag, *_ in published], [retained["tag"]])
+        self.assertEqual(self.release_tick(builds, published), 1)
+        self.assertEqual(builds, [first, second, third])
 
     def test_install_live_disables_the_timer_without_starting_the_service(self):
         calls = []

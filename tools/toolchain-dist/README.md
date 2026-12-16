@@ -161,6 +161,9 @@ On the signing host, pipe the reviewed JSON object to
 the `verification` field of the private `candidates/TAG/ready.json` evidence.
 For a controller build, finish preparation first. A cut awaiting approval stops
 after preparation and retains both smokes. Resume the same command after approval.
+A signing or publishing `canary tick` refused for its decision retains that one
+qualified candidate; `status.json` names its tag, commit and approval command, and
+the next tick after approval re-checks it and publishes it without a rebuild.
 For a hosted build or standalone signer, record the decision for its exact tag
 and source before the first release action. Use the same state directory throughout
 (default `~/.local/share/hirsel-release`, `cut --state-dir DIR` and

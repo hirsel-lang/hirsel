@@ -6,6 +6,13 @@
     canary tick --commit SHA --sign-into DIR
                                 a manual run: build SHA and sign the record and pointers into DIR
 
+A qualified candidate refused for a missing or invalid release decision is
+retained under `work/retained`, replacing any earlier retained candidate. Record
+the decision for its exact tag and commit with `cut record-decision`; the next
+signing or publishing tick checks the decision and every retained file digest,
+then signs or publishes it without a rebuild. Until then a tick at the same
+commit reports it as awaiting approval instead of rebuilding.
+
 `install` disables the timer. `install --live` enables publication through a
 service drop-in. Start the service with `systemctl --user start hirsel-canary.service`.
 
@@ -74,6 +81,10 @@ LIFETIME = 7 * DAY
 RENEW_AFTER = DAY
 RETENTION = 14 * DAY
 NIGHTLY = "https://dl.hirsel.ai/releases/v2/rolling/nightly.json"
+WORK = SHARE / "work/tick"
+RETAINED = SHARE / "work/retained"
+RETIRED = SHARE / "work/retired"
+MANIFEST = "retained.json"
 
 
 class Red(Exception):
@@ -244,6 +255,100 @@ def clear_path(path):
         shutil.rmtree(path)
 
 
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def inventory(root):
+    """Every retained path's digest; the signed envelope and the manifest are written later."""
+    files = {}
+    for directory, names, leaves in os.walk(root):
+        for name in names + leaves:
+            path = Path(directory, name)
+            relative = path.relative_to(root).as_posix()
+            if relative in (MANIFEST, "record.json"):
+                continue
+            if path.is_symlink():
+                files[relative] = "symlink:" + os.readlink(path)
+            elif path.is_file():
+                files[relative] = sha256(path)
+    return files
+
+
+def retain(work, tag, commit, verifier, status, now):
+    """Keep one qualified candidate refused only for its release decision."""
+    manifest = dict(tag=tag, commit=commit, verifier=verifier.relative_to(work).as_posix(), retained_at=now,
+                    files=inventory(work))
+    write_json(work / MANIFEST, manifest)
+    clear_path(RETIRED)
+    if RETAINED.exists() or RETAINED.is_symlink():
+        RETAINED.rename(RETIRED)
+    work.rename(RETAINED)
+    clear_path(RETIRED)
+    status["retained"] = dict(tag=tag, commit=commit, path=str(RETAINED), retained_at=now,
+                              manifest_sha256=sha256(RETAINED / MANIFEST),
+                              approve=f"tools/toolchain-dist/cut record-decision {tag} --commit {commit}")
+    log(f"retained {tag} from {commit} at {RETAINED} awaiting "
+        f"`tools/toolchain-dist/cut record-decision {tag} --commit {commit}`")
+
+
+def discard_retained(status):
+    clear_path(RETAINED)
+    status.pop("retained", None)
+
+
+def retained_candidate(status):
+    """The retained candidate's manifest when the slot and its status entry agree."""
+    clear_path(RETIRED)
+    entry = status.get("retained")
+    path = RETAINED / MANIFEST
+    try:
+        if (isinstance(entry, dict) and not RETAINED.is_symlink() and path.is_file()
+                and entry.get("manifest_sha256") == sha256(path)):
+            manifest = json.loads(path.read_text())
+            if manifest["tag"] == entry["tag"] and manifest["commit"] == entry["commit"]:
+                return manifest
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if entry is not None or RETAINED.exists() or RETAINED.is_symlink():
+        log("discarded an incomplete or unrecorded retained candidate")
+    discard_retained(status)
+    return None
+
+
+def approved(manifest):
+    try:
+        release_decision.require_release(manifest["tag"], manifest["commit"])
+    except ValueError as error:
+        return str(error)
+    return None
+
+
+def verify_retained(manifest):
+    """Refuse a retained candidate whose files or sealed identity changed since retention."""
+    if inventory(RETAINED) != manifest["files"]:
+        raise Red("the retained candidate's files changed since it was qualified")
+    qualified = RETAINED / "qualified.json"
+    if qualified.exists():
+        record = json.loads(qualified.read_text())["record"]
+        if record.get("tag") != manifest["tag"] or record.get("commit") != manifest["commit"]:
+            raise Red("the retained candidate's sealed record names another tag or commit")
+    return RETAINED / manifest["verifier"]
+
+
+def release(tag, commit, source, verifier, sign_into, publishing, published, now):
+    """Sign or publish a qualified candidate after checking its release decision."""
+    release_decision.require_release(tag, commit)
+    if sign_into:
+        into = sign_into.resolve()
+        into.mkdir(parents=True, exist_ok=True)
+        sign_record(source, verifier, into / "record.json")
+        sign_pointers(verifier, tag, into / "record.json", into, now)
+    if publishing:
+        publish(tag, source, verifier, published)
+
+
 def build(tag, commit, work, timings):
     """Build and qualify both Linux hosts from the retained Kiln checkout."""
     clear_path(work)
@@ -398,6 +503,35 @@ def skip_reason(last, commit):
     return f"known red at {previous[:8]} ({last['failed_check']}), with no changed input or newer sentinel green"
 
 
+def reuse(manifest, slot, status, verifier, sign_into, publishing, published, now):
+    """Sign or publish the approved retained candidate without rebuilding it."""
+    tag, commit = manifest["tag"], manifest["commit"]
+    attempt = dict(commit=commit, tag=tag, started=now, result="running", reused=True)
+    status[slot] = attempt
+    write_json(STATE / "status.json", status)
+    log(f"{tag} from {commit}: reusing the retained candidate")
+    try:
+        try:
+            helper = verify_retained(manifest)
+        except (Red, OSError, ValueError, KeyError, TypeError):
+            discard_retained(status)
+            raise
+        update_checkout(commit, CHECKOUT)
+        shutil.copyfile(helper, verifier)
+        verifier.chmod(0o755)
+        release(tag, commit, RETAINED, verifier, sign_into, publishing, published, now)
+        discard_retained(status)
+        attempt.update(result="green", reason=None)
+        status["last_green"] = dict(commit=commit, tag=tag, at=now, published=publishing)
+        return 0
+    except (Red, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        attempt.update(result="red", reason=str(error), failed_check="retained candidate")
+        log(f"red: {error}")
+        return 1
+    finally:
+        attempt["finished"] = int(time.time())
+
+
 def tick(args):
     STATE.mkdir(parents=True, exist_ok=True)
     tmpdir()
@@ -423,8 +557,19 @@ def tick(args):
         slot = "last_manual_attempt" if args.commit else "last_attempt"
         last = status.get(slot) or {}
         verifier = STATE / "hirsel-release"
+        signing = bool(args.sign_into or publishing)
         code = 0
-        if not args.commit and (reason := skip_reason(last, commit)):
+        retained = retained_candidate(status)
+        refusal = None
+        if retained:
+            refusal = approved(retained) if signing else "no signing or publication requested"
+        if retained and signing and not refusal and (not args.commit or retained["commit"] == commit):
+            code = reuse(retained, slot, status, verifier, args.sign_into, publishing, published, now)
+        elif retained and retained["commit"] == commit:
+            reason = f"{retained['tag']} from {commit} is retained awaiting approval ({refusal})"
+            status["last_skip"] = dict(at=now, commit=commit, tag=retained["tag"], reason=reason)
+            log(reason)
+        elif not args.commit and (reason := skip_reason(last, commit)):
             status["last_skip"] = dict(at=now, commit=commit, reason=reason)
             log(reason)
         else:
@@ -441,21 +586,20 @@ def tick(args):
                 tag = rolling_tag(commit, now)
                 attempt["tag"] = tag
                 log(f"{tag} from {commit}")
-                work = SHARE / "work/tick"
-                helpers = build(tag, commit, work, timings)
+                helpers = build(tag, commit, WORK, timings)
                 with phase("record evidence", timings):
                     shutil.copyfile(helpers / "hirsel-release", verifier)
                     verifier.chmod(0o755)
                 with phase("sign" if not publishing else "publish", timings):
-                    if args.sign_into or publishing:
-                        release_decision.require_release(tag, commit)
-                    if args.sign_into:
-                        into = args.sign_into.resolve()
-                        into.mkdir(parents=True, exist_ok=True)
-                        sign_record(work, verifier, into / "record.json")
-                        sign_pointers(verifier, tag, into / "record.json", into, now)
-                    if publishing:
-                        publish(tag, work, verifier, published)
+                    if signing:
+                        try:
+                            release_decision.require_release(tag, commit)
+                        except ValueError:
+                            retain(WORK, tag, commit, helpers / "hirsel-release", status, now)
+                            attempt["retained"] = True
+                            raise
+                        release(tag, commit, WORK, verifier, args.sign_into, publishing, published, now)
+                        discard_retained(status)
                 attempt.update(result="green", reason=None)
                 status["last_green"] = dict(commit=commit, tag=tag, at=now, published=publishing)
             except (Red, OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
@@ -469,7 +613,7 @@ def tick(args):
                 attempt["finished"] = int(time.time())
                 attempt["wall_seconds"] = round(time.time() - started)
                 attempt["phases"] = timings
-                shutil.rmtree(SHARE / "work/tick", ignore_errors=True)
+                shutil.rmtree(WORK, ignore_errors=True)
         if publishing and verifier.exists():
             try:
                 maintain(verifier, published, now)
