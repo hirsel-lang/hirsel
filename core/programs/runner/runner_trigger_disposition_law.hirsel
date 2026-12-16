@@ -658,3 +658,260 @@ fn draining_waits_for_claimed_invoke(c: Clock, tasks: Tasks) waits {
     assert(result.unwrap(publish_draining(control.cut.root, status, None, None, mut current)))
     assert(!claim_invoke(control))
 }
+
+fn private_tick(
+    mut tx: store.Tx,
+    h: TriggerLawTables,
+    author: Caller,
+    take digit: u64,
+    base: u64,
+) -> Result[u64, u64] {
+    let prior = match result.unwrap(store.fetch(tx, h.effects, 0u64)) {
+        Some(n) => n,
+        None => 0u64,
+    }
+    let next = prior * base + digit
+    result.unwrap(store.put(mut tx, h.effects, 0u64, next))
+    if digit == 2 && prior == 0 {
+        return Error(22u64)
+    }
+    if author.issuer != 7u8 {
+        return Error(7u64)
+    }
+    Ok(next)
+}
+
+fn private_ticks(mut reg: Registry[(), TriggerLawTables]) -> Result[(), RegisterError] {
+    use_trigger_tables(
+        mut reg,
+        fn(h: TriggerLawTables) -> triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    register_trigger_transact(mut reg, private_tick, 10u64, private_tick, 131072, DEFAULT_STEPS)
+}
+
+@test
+fn trigger_only_settles_once_across_reopen(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    sink: Telemetry,
+) waits {
+    for installed in [false, true] {
+        let dir = triggers.law_directory(d)
+        let mut initial = result.unwrap(store.open(tasks, dir, c, r, triggers.law_options()))
+        let h = result.unwrap(store.bind_declaration(mut initial, Migrate, trigger_law_schema))
+        let target: triggers.Entry[
+            u64,
+        ] = result.unwrap(triggers.transact_via(private_tick, private_tick))
+        let mut allowed = triggers.empty_entries()
+        result.unwrap(triggers.allow(mut allowed, target))
+        let armed = result
+            .unwrap(trigger_commit(store.run(
+            mut initial,
+            None,
+            (clone(h.triggers), clone(allowed), store.copy_env(target)),
+            fn(
+                mut tx: store.Tx,
+                env: (triggers.Tables, triggers.Entries, triggers.Entry[u64]),
+            ) -> Result[(triggers.Id, triggers.Id), triggers.Error] {
+                let retry = triggers.write_for(
+                    mut tx,
+                    env.0,
+                    env.1,
+                    env.2,
+                    2u64,
+                    AfterCommit,
+                    Obligation(b"retry"),
+                )?
+                let ready = triggers.write(mut tx, env.0, env.1, env.2, 1u64, AfterCommit)?
+                Ok((retry, ready))
+            },
+        )))
+        result.unwrap(store.durable(mut initial, armed.ticket))
+        let before = store.version(store.snapshot(initial))
+        result.unwrap(store.close(take initial))
+        for pass in 0u64 .. 3u64 {
+            let mut db = result.unwrap(store.open(tasks, dir, c, r, triggers.law_options()))
+            let handles = result.unwrap(store.bind_declaration(mut db, Open, trigger_law_schema))
+            let mut table = bound_place(private_ticks, 1048576u64)
+            let handle = if installed {
+                adopt_table(table)
+            } else {
+                0u64
+            }
+            let reg = if installed {
+                let ServingActivation(
+                    registries: ServingRegistries(head: take head, ..),
+                    ..,
+                ) = bound_handoff(mut table, handle)
+                take head
+            } else {
+                result.unwrap(placed(private_ticks, 1048576u64))
+            }
+            let config = TriggerConfig(
+                entries: clone(allowed),
+                author: store.Caller(issuer: 7u8, subject: list.new()),
+            )
+            let (
+                take ran,
+                _,
+                take count,
+            ) = run_due_triggers(
+                take db,
+                take reg,
+                handles,
+                take config,
+                b"r1",
+                c,
+                tasks,
+                None,
+                head_telemetry(sink, r, 1000000),
+            )
+            if installed {
+                release_bindings(handle)
+            }
+            bound_release(take table)
+            let snap = store.snapshot(ran)
+            let reader = result.unwrap(store.reader(ran))
+            let pending = result
+                .unwrap(triggers.pending_at(reader, snap, handles.triggers, armed.value.0))
+            let done = result
+                .unwrap(triggers.outcome(reader, snap, handles.triggers, armed.value.1))
+            assert(trigger_law_invoked(done, Ok(1u64)))
+            assert(option.is_some(pending) == (pass == 0))
+            let commits = if pass == 0 {
+                1u64
+            } else {
+                2u64
+            }
+            let settled = if pass == 2 {
+                0u64
+            } else {
+                1u64
+            }
+            let effect = if pass == 0 {
+                1u64
+            } else {
+                12u64
+            }
+            assert(result.unwrap(take count) == settled)
+            assert(store.version(snap) == before + commits)
+            assert(trigger_law_effect(ran, handles) == Some(effect))
+            result.unwrap(store.close(take ran))
+        }
+    }
+}
+
+@test
+fn trigger_only_refuses_calls(tasks: Tasks, c: Clock, r: Random, sink: Telemetry) waits {
+    let mut rig = w3c_rig(tasks, c, r, sink)
+    let mut prior: Bytes = list.new()
+    result.unwrap(describe(rig.head.r, mut prior))
+    let hint = ordinal_hint(Some(list.len(rig.head.r.t.rows)))
+    result
+        .unwrap(register_trigger_transact(
+        mut rig.head.r,
+        reply_law_via,
+        (),
+        reply_law_via,
+        65536,
+        DEFAULT_STEPS,
+    ))
+    let mut after: Bytes = list.new()
+    result.unwrap(describe(rig.head.r, mut after))
+    assert(prior == after)
+    let catalog = wire_key_catalog(rig.head.r)
+    let http = http_reg_data(rig.head.r)
+    let start = store.version(store.snapshot(rig.head.db))
+    let control = w3c_send(mut rig, 1, 0, 0, w3c_arg(42))
+    let before = start + 1
+    assert(w3c_answer(control, before, w3c_stream(rig, 1), 0, w3c_ok(before)))
+    let args: std.codec.Codec[ReplyLawInput] = std.codec.of()
+    let reply: std.codec.Codec[Result[Bytes, u32]] = std.codec.of()
+    let mut slot = 4u32
+    let modes: Inline[
+        Option[Recovery],
+        4,
+    ] = [None, Some(Recovered), Some(Unrecovered), Some(Participating)]
+    for recovery in modes {
+        let key = w3c_key(code.identity(code.describe(reply_law_via)), args, reply, recovery)
+        assert(!map.contains(catalog.offsets, key))
+        let mut allowed: List[Bytes] = list.new()
+        list.push(mut allowed, clone(key))
+        let caller = admitted(law_caller(1), None, take allowed, 0, 0, 65536, 65536)
+        let Error(NoEntry) = http_reg_validate_call(http, caller, key, w3c_arg(280), 1000) else {
+            fail("HTTP resolved a private transaction")
+        }
+        let Gone = answer_want(rig.head.r, key, slot) else {
+            fail("private transaction advertised on Wire")
+        }
+        wire_know(mut rig.owner, rig.head.r, clone(key))
+        let frame = w3c_send(mut rig, slot, 0, slot, w3c_arg(280))
+        assert(w3c_answer(frame, before, w3c_stream(rig, slot), 0, Refused(NoEntry)))
+        let Batch(
+            _,
+            _,
+            _,
+            _,
+            _,
+            locals,
+            _,
+            _,
+            _,
+        ) = argument_law_local(mut rig, slot, w3c_arg(280)) else {
+            fail("missing local refusal")
+        }
+        let Refused(Malformed(Bad(kind: 6, at: 0))) = locals[0].outcome else {
+            fail("local transaction accepted")
+        }
+        result
+            .unwrap(wire_post_local(
+            mut rig.owner,
+            mut rig.work,
+            8,
+            law_caller(1),
+            clone(key),
+            hint,
+            w3c_arg(280),
+            18446744073709551615u64,
+            host.mono_ns(c),
+        ))
+        let PostTaken = wire_post(mut rig.work, wire_me(rig.owner)) else {
+            fail("local request did not reach Head")
+        }
+        let RunRequests(take requests) = result.unwrap(channel.try_receive(rig.requests)) else {
+            fail("missing local request")
+        }
+        let Batch(_, _, _, _, _, direct, _, _, _) = w3c_deliver(mut rig, take requests) else {
+            fail("missing Head response")
+        }
+        let Failed(Gone) = direct[0].outcome else {
+            fail("Head accepted a private transaction by ordinal")
+        }
+        let binding = HttpBinding(
+            op: "tick",
+            method: Post,
+            path: "/tick",
+            entry: clone(key),
+            fields: [FieldSource(field: "body", source: Body)],
+            mode: Stream,
+            ok_status: 200,
+            error_status: 422,
+            body_max: 1024,
+            arg_max: 65536,
+            deadline_ms: 1000,
+            steps: DEFAULT_STEPS,
+        )
+        let Error(
+            InvalidBinding(BindError(check: NoEntry, ..)),
+        ) = bind(mut rig.head.r, take binding) else {
+            fail("private transaction bound to HTTP")
+        }
+        slot += 1
+    }
+    assert(store.version(store.snapshot(rig.head.db)) == before)
+    w3c_close(take rig)
+}
