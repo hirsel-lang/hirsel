@@ -1,7 +1,17 @@
 //! LLVM inlining policy for CoreIR definitions and direct callback calls.
 
-use super::{empty, sink::Inline, steps};
+use super::{empty, expose, steps};
 use hirsel_core_ir::*;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Inline {
+    #[default]
+    Default,
+    Always,
+    Never,
+    /// Definition only. The release goal is selected after Core lowering.
+    NeverForSize,
+}
 
 #[derive(Clone)]
 struct CallbackRole {
@@ -128,8 +138,15 @@ pub(super) fn definitions(
             false
         });
         if pending.len() == before {
-            for (i, _) in pending {
-                inline[i] = Some(Inline::Never);
+            for (i, body) in pending {
+                // The speed inliner may price small checked helpers. Keep
+                // larger checked bodies out of line even at a single call
+                // site, where LLVM would discount the whole callee.
+                inline[i] = Some(if expose::price(body) <= expose::EXPOSE_BUDGET {
+                    Inline::NeverForSize
+                } else {
+                    Inline::Never
+                });
             }
             return inline;
         }

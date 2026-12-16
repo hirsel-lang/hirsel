@@ -411,31 +411,27 @@ fn composite_map_hash(seed: u64) -> u64 {
         .iter()
         .map(|ir| hirsel_llvm_lazy::Unit::Text(ir.as_str()))
         .collect();
-    let partitioned_parts = hirsel_llvm_lazy::emit_program_parts(
-        &units,
-        &export_names,
-        target,
-        1,
-        &mut hirsel_llvm_lazy::Unheld,
-        hirsel_llvm_lazy::Lend::None,
-    )
-    .unwrap();
-    let merge_scratch = host_memory::NativeArtifacts::new();
-    let mut part_paths = Vec::new();
-    for (idx, bytes) in partitioned_parts.objects.iter().enumerate() {
-        let path = merge_scratch.path().join(format!("part_{idx}.o"));
-        std::fs::write(&path, bytes).unwrap();
-        part_paths.push(path);
-    }
-    let merged_path = merge_scratch.path().join("partitioned.o");
-    let mut merge = c_linker(target, false);
-    merge.args(["-r", "-nostdlib"]);
-    for path in &part_paths {
-        merge.arg(path);
-    }
-    merge.arg("-o").arg(&merged_path);
-    output(&mut merge);
-    let llvm_partitioned = std::fs::read(&merged_path).unwrap();
+    use hirsel_core_ids::CodegenProfile::{Size, Speed};
+    let emit = |units: &[hirsel_llvm_lazy::Unit<'_>], profile, jobs| {
+        let mut parts = hirsel_llvm_lazy::lower_program(units, target)
+            .unwrap()
+            .emit(
+                profile,
+                &export_names,
+                jobs,
+                &mut hirsel_llvm_lazy::Unheld,
+                hirsel_llvm_lazy::Lend::None,
+            )
+            .unwrap();
+        if jobs == 0 {
+            parts.objects.pop().unwrap()
+        } else {
+            hirsel_core_program_tests::combine(&parts.objects, target)
+        }
+    };
+    let llvm_partitioned = emit(&units, Speed, 1);
+    let llvm_partitioned_size = emit(&units, Size, 1);
+    let llvm_size = emit(&[hirsel_llvm_lazy::Unit::Text(&ir_facts)], Size, 0);
 
     let ceiling_binding = r#"
 extern int setenv(const char *, const char *, int);
@@ -447,6 +443,13 @@ __attribute__((constructor)) static void enable_work_ceiling(void) {
         ("cranelift", Optimization::None, "", cranelift),
         ("llvm-o0", Optimization::None, "", llvm_o0),
         ("llvm-o3", Optimization::Speed, "", llvm_o3),
+        ("llvm-size", Optimization::Speed, "", llvm_size),
+        (
+            "llvm-partitioned-size",
+            Optimization::Speed,
+            "",
+            llvm_partitioned_size,
+        ),
         (
             "llvm-release",
             Optimization::Speed,

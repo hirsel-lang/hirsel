@@ -77,23 +77,15 @@ extern "C" LLVMBool hirsel_llvm_resume_deferred_unroll(LLVMValueRef function);
 
 namespace {
 
-// A checked body pays for an exit, its synchronisation and a source
-// relocation at each refill. Price duplication of those paths for size,
-// including when the regular release pipeline unrolls a loop.
-void compact_metered_bodies(Module &module) {
-    for (StringRef name : {"hirsel_core_step_out", "hirsel_core_work_steps",
-                           "hirsel_core_work_begin", "hirsel_core_work_open",
-                           "hirsel_core_work_progress"}) {
-        auto *refill = module.getFunction(name);
-        if (!refill) continue;
-        for (User *use : refill->users()) {
-            auto *call = dyn_cast<CallBase>(use);
-            if (!call || call->getCalledFunction() != refill) continue;
-            Function *body = call->getFunction();
-            if (body->hasFnAttribute(Attribute::OptimizeNone)) continue;
-            body->removeFnAttr(Attribute::InlineHint);
-            body->addFnAttr(Attribute::OptimizeForSize);
-            body->addFnAttr(Attribute::MinSize);
+// A cold refill does not make its caller cold. Size already sets minsize
+// on every definition. Resolve the separate duplication policy here, before
+// either release inliner, without disturbing hard noinline constraints.
+void metered_inlining(Module &module, bool size) {
+    constexpr StringLiteral noinlineForSize = "hirsel-noinline-for-size";
+    for (Function &function : module) {
+        if (function.hasFnAttribute(noinlineForSize)) {
+            function.removeFnAttr(noinlineForSize);
+            if (size) function.addFnAttr(Attribute::NoInline);
         }
     }
 }
@@ -1063,8 +1055,7 @@ extern "C" void hirsel_llvm_configure_codegen(LLVMModuleRef module, LLVMBool fra
         // Hirsel failures propagate through the call ABI with source sites.
         f.setUWTableKind(UWTableKind::Async);
         f.setDoesNotThrow();
-        // The release splitter creates new cold functions after the
-        // initial metering pass. Keep these out-of-line exits compact too.
+        // Keep outlined exits and refill thunks compact at either goal.
         if (f.hasFnAttribute(Attribute::Cold) && !f.hasFnAttribute(Attribute::OptimizeNone)) {
             f.addFnAttr(Attribute::OptimizeForSize);
             f.addFnAttr(Attribute::MinSize);
@@ -1379,8 +1370,8 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release_partition(
     LLVMBool prepay_steps, CounterRangeReport report, hirsel_llvm::SourceRemark source,
     void *receiver) {
     using namespace hirsel_llvm;
+    metered_inlining(*unwrap(raw_module), size);
     limit_recursive_entry_inlining(*unwrap(raw_module));
-    compact_metered_bodies(*unwrap(raw_module));
     ReleasePipeline release(raw_module, raw_machine);
     PassBuilder &builder = release.builder;
     registerReleasePasses(builder, report, source, receiver);
@@ -1442,8 +1433,8 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release(
     LLVMModuleRef raw_module, LLVMTargetMachineRef raw_machine, LLVMBool size, LLVMBool prune,
     LLVMBool prepay_steps, CounterRangeReport report, hirsel_llvm::SourceRemark source, void *receiver, const uint8_t *lent,
     size_t lent_len) {
+    metered_inlining(*unwrap(raw_module), size);
     limit_recursive_entry_inlining(*unwrap(raw_module));
-    compact_metered_bodies(*unwrap(raw_module));
     ReleasePipeline release(raw_module, raw_machine);
     PassBuilder &builder = release.builder;
     registerReleasePasses(builder, report, source, receiver);

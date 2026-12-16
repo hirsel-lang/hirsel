@@ -625,7 +625,7 @@ pub(super) fn price(b: &Body) -> usize {
 }
 
 /// The callee price one caller may expose in total.
-const EXPOSE_BUDGET: usize = 128;
+pub(super) const EXPOSE_BUDGET: usize = 128;
 
 /// Spend exposure first where a literal can specialize a short helper.
 fn literal_calls(body: &Body) -> Vec<bool> {

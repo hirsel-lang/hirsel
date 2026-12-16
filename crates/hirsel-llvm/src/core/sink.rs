@@ -381,13 +381,7 @@ impl FnSig {
         self
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Inline {
-    #[default]
-    Default,
-    Always,
-    Never,
-}
+pub(super) use super::inlining::Inline;
 #[derive(Clone, Debug, Default)]
 pub(super) struct CallAttrs {
     pub step_neutral: bool,

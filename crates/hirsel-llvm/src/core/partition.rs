@@ -187,9 +187,6 @@ impl Analyses {
         let definition = module.instances[f.instance.index()].definition.to_string();
         FnAttrs {
             inline: self.inline[i].expect("a defined body has an inline decision"),
-            // Checked continuations and their failure edges survive release
-            // optimization. Limit duplication in functions with many sites.
-            minsize: steps::heavy(body, &self.inline),
             cold: f.cold,
             noreturn: facts && self.noreturn[i],
             // Core and the runtime ABI report failure as a status, without unwinding.

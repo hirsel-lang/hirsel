@@ -386,7 +386,7 @@ impl NativeSink {
         };
         self.signature_attributes(f, sig);
         match attrs.inline {
-            Inline::Default => {}
+            Inline::Default | Inline::NeverForSize => {}
             Inline::Always => self.attribute(f, FUNCTION, ALWAYS_INLINE, None, 0),
             Inline::Never => self.attribute(f, FUNCTION, NO_INLINE, None, 0),
         }
@@ -427,6 +427,9 @@ impl NativeSink {
             // SAFETY: the argument at this index belongs to the function just created.
             let argument = unsafe { (self.api.parameter)(f, i as u32) };
             string(argument, TASK_CONTEXT_ATTRIBUTE, "");
+        }
+        if attrs.inline == Inline::NeverForSize {
+            string(f, "hirsel-noinline-for-size", "");
         }
         if !attrs.carriers.is_empty() {
             string(f, "hirsel-carriers", &attrs.carriers);
@@ -796,6 +799,9 @@ impl Sink for NativeSink {
                         Inline::Default => {}
                         Inline::Always => self.attribute(call, FUNCTION, ALWAYS_INLINE, None, 0),
                         Inline::Never => self.attribute(call, FUNCTION, NO_INLINE, None, 0),
+                        Inline::NeverForSize => {
+                            unreachable!("size policy applies only to definitions")
+                        }
                     }
                     if attrs.cold {
                         self.attribute(call, FUNCTION, COLD, None, 0);

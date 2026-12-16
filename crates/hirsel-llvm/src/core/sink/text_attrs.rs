@@ -32,6 +32,7 @@ pub(super) fn call_attrs(out: &mut String, attrs: &CallAttrs) {
         Inline::Default => {}
         Inline::Always => out.push_str(" alwaysinline"),
         Inline::Never => out.push_str(" noinline"),
+        Inline::NeverForSize => unreachable!("size policy applies only to definitions"),
     }
     if attrs.cold {
         out.push_str(" cold");
@@ -49,6 +50,7 @@ pub(super) fn function_attrs(out: &mut String, attrs: &FnAttrs, no_jump_tables: 
         Inline::Default => {}
         Inline::Always => out.push_str(" alwaysinline"),
         Inline::Never => out.push_str(" noinline"),
+        Inline::NeverForSize => out.push_str(" \"hirsel-noinline-for-size\""),
     }
     if attrs.cold {
         out.push_str(" cold");

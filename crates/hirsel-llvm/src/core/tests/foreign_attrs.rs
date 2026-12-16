@@ -446,3 +446,124 @@ b4:
     assert!(!ir.contains("work_advance"), "{ir}");
     assert!(!ir.contains("@hirsel_core_work_steps("), "{ir}");
 }
+
+#[test]
+fn metered_loops_follow_the_release_goal() {
+    use hirsel_core_ids::CodegenProfile::{Size, Speed};
+    use hirsel_llvm_lazy::{Lend, ReleaseSchedule, Unheld, lower_release};
+    use object::{Object, ObjectSection, ObjectSymbol};
+
+    // Four checks keep the leaf outside the forced-inline set. Only the
+    // ordinary speed pipeline may price it into this loop.
+    let mut module = text::parse(
+        r#"core v1
+sig g0 = (u64) -> (u64)
+inst n0 = tests@0/meter/reverse [] []
+inst n1 = tests@0/meter/fold [] []
+fn f0 = n0 g0 {
+b0(v0: u64):
+  step
+  step
+  v1: u64 = swap_bytes v0
+  step
+  step
+  return v1
+}
+fn f1 = n1 g0 {
+b0(v0: u64):
+  v1: u64 = const 0
+  v2: u64 = const 1
+  jump b1(v1, v1)
+b1(v3: u64, v4: u64):
+  v5: bool = lt v3, v0
+  branch v5, b2, b3
+b2:
+  step
+  v6: u64 = call f0 g0 (v3)
+  v7: u64 = wrapping_add v4, v6
+  step
+  v8: u64 = wrapping_add v3, v2
+  jump b1(v8, v7)
+b3:
+  return v4
+}
+"#,
+    )
+    .unwrap();
+    wf::module(&module).unwrap();
+    let target = Target::X86_64Linux;
+    let exports = module.link_symbols();
+    let ir = emit_optimized_ir_for_test(&module, target).unwrap();
+    let fold = ir
+        .split("\ndefine ")
+        .skip(1)
+        .find(|def| {
+            def.lines()
+                .next()
+                .unwrap()
+                .contains(&format!("@{}(", exports[1]))
+        })
+        .unwrap();
+    let (body, _) = fold.split_once("\n}").unwrap();
+    assert!(body.contains("@llvm.bswap.i64("), "{body}");
+    assert!(!body.contains(&format!("@{}", exports[0])), "{body}");
+
+    for packed in [false, true] {
+        module.pack_module = packed;
+        let facts = hirsel_core_ir::roles::Facts::new(&module);
+        for goal in [Size, Speed] {
+            let Ok(units) = lower_release(
+                module.clone(),
+                &hirsel_core_ids::PackageId {
+                    name: "tests".into(),
+                    version: "0".into(),
+                },
+                &facts,
+                target,
+                false,
+                packed,
+                if packed { 1 } else { usize::MAX },
+                |_| ReleaseSchedule::fixed(1, 1),
+                tempfile::tempfile,
+                &|partition| {
+                    let (lowered, _) = partition.lower()?;
+                    let program = lowered.emit(goal, &exports, 0, &mut Unheld, Lend::None)?;
+                    Ok::<_, String>(program.objects)
+                },
+            ) else {
+                panic!("could not emit {goal:?} packed={packed}");
+            };
+            assert_eq!(units.len(), if packed { 2 } else { 1 });
+            // The loop can stay in a private body or be inlined into its
+            // public entry. Only speed should align it as a hot loop.
+            let entry = format!(".text.{}", exports[1]);
+            let (align, calls_leaf) = units
+                .iter()
+                .flatten()
+                .find_map(|bytes| {
+                    let file = object::File::parse(bytes.as_slice()).unwrap();
+                    let section = file
+                        .section_by_name(&format!("{entry}.body"))
+                        .or_else(|| file.section_by_name(&entry))?;
+                    let calls_leaf = section.relocations().any(|(_, relocation)| {
+                        let object::RelocationTarget::Symbol(index) = relocation.target() else {
+                            return false;
+                        };
+                        file.symbol_by_index(index)
+                            .unwrap()
+                            .name()
+                            .unwrap()
+                            .starts_with(&exports[0])
+                    });
+                    Some((section.align(), calls_leaf))
+                })
+                .expect("loop definition");
+            assert_eq!(align >= 64, goal == Speed, "{goal:?} packed={packed}");
+            assert_eq!(
+                calls_leaf,
+                packed || goal == Size,
+                "{goal:?} packed={packed}"
+            );
+        }
+    }
+}
