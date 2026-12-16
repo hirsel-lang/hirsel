@@ -227,6 +227,7 @@ fn main() -> io::Result<()> {
             "mcp_schema" => "hirsel.mcp-schema.v1",
             "place_url" => "hirsel.place-url.v1",
             "resident_route" => "hirsel.resident-route.v1",
+            "saved_plan" => "hirsel.saved-plan.v1",
             "submission" => "hirsel.guest-submission.v4",
             "module_plan" => "hirsel.module-plan.v2",
             _ => return Err(io::Error::other("unknown closed program")),
@@ -242,6 +243,7 @@ fn main() -> io::Result<()> {
                 | "lean_syntax"
                 | "request_envelope"
                 | "interface_view"
+                | "saved_plan"
                 | "show_settings"
                 | "mcp_schema"
                 | "suggestions"

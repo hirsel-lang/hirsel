@@ -32,6 +32,15 @@ pub mod toolchain;
 use hirsel_core_ids::{DefPath, encoding};
 use std::io;
 
+pub fn run_saved_plan(input: Vec<u8>) -> Result<Vec<u8>, String> {
+    hirsel_core_eval::validate::run_program(
+        "hirsel.saved-plan.v1",
+        include_bytes!(concat!("../saved-plan.", "ir")),
+        include_bytes!(concat!("../saved-plan.", "digest")),
+        input,
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AwsEndpointClass {
     Aws,

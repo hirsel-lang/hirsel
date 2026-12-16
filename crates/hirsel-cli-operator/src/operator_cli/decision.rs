@@ -389,7 +389,7 @@ pub fn decide(compiler: hirsel_core_ids::CompilerIdentity, mut req: Request<O>) 
     let result = (|| {
         let saved = reply.as_ref().map(SavedPlan::parse).transpose()?;
         if let Some(plan) = &saved {
-            req.positional = Some(plan.id.into());
+            req.positional = Some(plan.id.clone());
         }
         apply(compiler, req, saved.as_ref(), &mut env)
     })();
@@ -401,12 +401,12 @@ pub fn decide(compiler: hirsel_core_ids::CompilerIdentity, mut req: Request<O>) 
 fn apply(
     compiler: hirsel_core_ids::CompilerIdentity,
     req: Request<O>,
-    saved: Option<&SavedPlan<'_>>,
+    saved: Option<&SavedPlan>,
     env: &mut Envelope,
 ) -> Result<(), Failure> {
     let op = req.positional.as_deref();
     let mut source = DecisionSource::Terminal;
-    let mut approve_plan_reply = None;
+    let mut approve_plan = None;
     let mut package_store = None;
     let mut context = None;
     let mut wait = None;
@@ -437,10 +437,10 @@ fn apply(
                     }
                     source = DecisionSource::Approve {
                         path: None,
-                        digest: plan.digest.to_owned(),
+                        digest: plan.digest.clone(),
                         held: plan.held_paths(),
                     };
-                    approve_plan_reply = Some(reply);
+                    approve_plan = Some(plan);
                 } else {
                     return Err(Failure::input("approve", "--approve requires @PLAN.json"));
                 }
@@ -454,10 +454,6 @@ fn apply(
             O::Json => (),
         }
     }
-    let approve_plan = approve_plan_reply
-        .as_ref()
-        .map(SavedPlan::parse)
-        .transpose()?;
     let saved = saved.or(approve_plan.as_ref());
     let unused_store = || {
         Failure::input(

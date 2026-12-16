@@ -47,7 +47,7 @@ pub fn get(req: Request<OpGetOption>, env: &mut Envelope) -> Result<(), Failure>
 }
 pub fn decide(
     op: &str,
-    saved: Option<&SavedPlan<'_>>,
+    saved: Option<&SavedPlan>,
     source: DecisionSource,
     wait: Option<&Wait>,
     env: &mut Envelope,
@@ -101,7 +101,7 @@ pub fn decide(
 pub fn decide_host(
     context: &str,
     op: &str,
-    saved: Option<&SavedPlan<'_>>,
+    saved: Option<&SavedPlan>,
     source: DecisionSource,
     wait: Option<&Wait>,
     env: &mut Envelope,
@@ -110,7 +110,9 @@ pub fn decide_host(
     let held = host_exchange(context, &Ask::RestoreGet(id.clone()), wait, env)?;
     if let Some(saved) = saved {
         saved.check(&held)?;
-        if saved.authority != env.operation.as_ref().and_then(|o| o["authority"].as_str()) {
+        if saved.authority.as_deref()
+            != env.operation.as_ref().and_then(|o| o["authority"].as_str())
+        {
             return Err(Failure::input("context", "plan belongs to another catalog"));
         }
     }

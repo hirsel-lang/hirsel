@@ -42,7 +42,6 @@ mod receipt;
 pub mod repair;
 mod restore_decision;
 pub mod retire;
-mod saved_plan;
 #[cfg(test)]
 mod scalar_law;
 #[cfg(test)]
@@ -248,4 +247,101 @@ fn state_json(
         out[key] = value.clone();
     }
     out
+}
+
+pub(super) mod saved_plan {
+    use super::finite::{Envelope, Failure};
+    use hirsel_cli_args::{InspectOption, Request};
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+    use std::{fs::File, io::BufReader};
+
+    pub(super) fn read(path: &str) -> Result<Value, Failure> {
+        let file = File::open(path).map_err(|e| Failure::input("plan", e))?;
+        serde_json::from_reader(BufReader::new(file)).map_err(|e| Failure::input("plan", e))
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct SavedPlan {
+        pub id: String,
+        pub digest: String,
+        pub authority: Option<String>,
+        held_paths: Vec<String>,
+        review: Value,
+        #[serde(skip)]
+        result: Value,
+    }
+
+    fn worker(req: Value) -> Result<Value, Failure> {
+        let input = serde_json::to_vec(&req).map_err(Failure::damaged)?;
+        let out = hirsel_cli_launcher::run_saved_plan(input).map_err(Failure::damaged)?;
+        let doc: Value = serde_json::from_slice(&out).map_err(Failure::damaged)?;
+        if doc["ok"] == true {
+            return Ok(doc);
+        }
+        let msg = doc["message"].as_str().unwrap_or("invalid saved plan");
+        if doc["unsupported_version"] == true {
+            return Err(Failure::unsupported_version(msg.to_owned()));
+        }
+        let field = match doc["field"].as_str().unwrap_or("plan") {
+            "exit" => "exit",
+            "outcome.effect" => "outcome.effect",
+            "contract" => "contract",
+            "command" => "command",
+            "outcome.kind" => "outcome.kind",
+            "operation.id" => "operation.id",
+            "result.plan_digest" => "result.plan_digest",
+            "result" => "result",
+            _ => "plan",
+        };
+        Err(Failure::input(field, msg))
+    }
+
+    impl SavedPlan {
+        pub fn parse(reply: &Value) -> Result<Self, Failure> {
+            let doc = worker(json!({
+                "op": "parse",
+                "v": hirsel_envelope::SCHEMA_VERSION,
+                "reply": reply,
+            }))?;
+            let mut plan: Self = serde_json::from_value(doc).map_err(Failure::damaged)?;
+            plan.result = reply["result"].clone();
+            Ok(plan)
+        }
+
+        pub fn held_paths(&self) -> Vec<String> {
+            self.held_paths.clone()
+        }
+
+        pub fn check(&self, held: &Value) -> Result<(), Failure> {
+            worker(json!({
+                "op": "check",
+                "digest": self.digest,
+                "saved": self.result,
+                "held": held,
+            }))?;
+            Ok(())
+        }
+    }
+
+    pub fn inspect(req: Request<InspectOption>) -> i32 {
+        let mut env = Envelope::read("op inspect");
+        let result = (|| -> Result<(), Failure> {
+            let path = req
+                .positional
+                .as_deref()
+                .and_then(|s| s.strip_prefix('@'))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Failure::input("plan", "expected @PLAN.json"))?;
+            let plan = SavedPlan::parse(&read(path)?)?;
+            env.set_operation(json!({"id": plan.id}));
+            env.set_target(json!({"file": path}));
+            env.set_result(plan.review);
+            Ok(())
+        })();
+        if let Err(f) = result {
+            env.fail(f);
+        }
+        env.render(req.options.contains(&InspectOption::Json))
+    }
 }
