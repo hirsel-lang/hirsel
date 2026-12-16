@@ -25,6 +25,7 @@ pub(super) enum GroupAdmitState {
 }
 
 mod control;
+mod custody;
 mod dev;
 #[cfg(test)]
 mod fixtures;
@@ -151,6 +152,7 @@ pub(super) struct ChildSupervisor {
     ordered_stops: BTreeSet<Child>,
     pub(super) hub_bindings: FxHashMap<Child, InstalledCalls>,
     linked: FxHashMap<Child, [u8; 32]>,
+    custody: custody::Custody,
     group_live: FxHashMap<Group, usize>,
     group_serving: FxHashMap<Group, usize>,
     tokens: FxHashMap<u64, WatchTarget>,
@@ -227,6 +229,7 @@ impl ChildSupervisor {
             hub_bindings: FxHashMap::default(),
             linked: FxHashMap::default(),
             cores: Default::default(),
+            custody: Default::default(),
             group_live: FxHashMap::default(),
             group_serving: FxHashMap::default(),
             tokens: FxHashMap::default(),
@@ -405,6 +408,9 @@ impl ChildSupervisor {
     }
 
     pub(super) fn retire(&mut self, group: &Group, notices: &mut Vec<ChildNotice>) {
+        if self.listener(group).is_some() {
+            self.custody.forget(&group.name);
+        }
         self.broker.discard(group);
         if let Some(listener) = self.listener_mut(group) {
             listener.retiring = true;
@@ -575,12 +581,18 @@ impl ChildSupervisor {
     }
 
     pub(super) fn send_command(&mut self, child: &Child, command: &HostCommand) -> bool {
+        if matches!(command, HostCommand::ExecutionReceipt(_)) && !self.can_attest(child) {
+            return false;
+        }
         let Some(kept) = self.children.get_mut(child) else {
             return false;
         };
         let Some(process) = kept.process.as_mut() else {
             return false;
         };
+        if !self.custody.command(child, command) {
+            return false;
+        }
         let draining = *command == HostCommand::Drain;
         let accepting = *command == HostCommand::StoreAccepted;
         if let HostCommand::Child(key, ..) = command {
@@ -617,6 +629,7 @@ impl ChildSupervisor {
         }
         let front_pending = conn.offering_front();
         if accepting {
+            self.custody.accepting(child);
             conn.queue_tracked(command);
         } else {
             conn.queue(command);
@@ -655,6 +668,7 @@ impl ChildSupervisor {
                 return false;
             }
         };
+        self.custody.accepted(child);
         let front = std::mem::replace(&mut process.front, front::FrontEnd::Absent);
         process.front = match front {
             front::FrontEnd::Held(stream) => front::FrontEnd::Accepted(stream, sockets),
@@ -887,6 +901,9 @@ impl ChildSupervisor {
                 match self.control.opening(control::Open::Ready(child, ready)) {
                     Some(control::Effect::OpenChecked(Ok(()))) => {
                         child.wake_mark("launcher_open_checked");
+                        if let Some(event) = self.custody.opened(child, ready) {
+                            notices.push(ChildNotice::Event(event));
+                        }
                         if let Some(table) = self.hub_bindings.get_mut(child)
                             && std::mem::take(&mut table.opening_genesis)
                             && !hirsel_core_ids::launch::HubBindings::bind_genesis(
@@ -923,7 +940,9 @@ impl ChildSupervisor {
                     child.group.name
                 );
             }
-            notices.push(ChildNotice::Reply(child.clone(), reply));
+            if self.custody.reply(child, &reply) {
+                notices.push(ChildNotice::Reply(child.clone(), reply));
+            }
         }
         if let Some(accepted) = staged {
             self.answer_packed(child, accepted);

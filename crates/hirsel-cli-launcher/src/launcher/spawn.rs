@@ -361,6 +361,7 @@ pub(super) fn spawn_child(
     image: &Image,
     stream_listener: Option<OwnedFd>,
     supervision: Option<&hirsel_core_ids::launch::SupervisionEvidence>,
+    before_spawn: impl FnOnce(BorrowedFd<'_>, bool),
     pack_host: Option<&Path>,
     sinks: Option<&super::telemetry::Sinks>,
     bucket: Option<&super::seat::Credentials>,
@@ -376,6 +377,7 @@ pub(super) fn spawn_child(
         && image.edge.is_none()
         && matches!(&launch.mode, Mode::Install(..) | Mode::Serving(..));
     let holds_store = place_store && launch.seat.is_none();
+    let mut created = false;
     let (workdir, shown) = match (&image.edge, launch.place, dev_workdir) {
         _ if matches!(launch.mode, Mode::Reader(..)) => {
             std::fs::create_dir_all(scratch)?;
@@ -391,7 +393,11 @@ pub(super) fn spawn_child(
             std::fs::create_dir_all(scratch)?;
             (platform::open_cwd(scratch)?, scratch.to_path_buf())
         }
-        (None, None, _) if holds_store => (groups.create_store(name)?, groups.path(name)?),
+        (None, None, _) if holds_store => {
+            let (store, fresh) = groups.create_store(name)?;
+            created = fresh;
+            (store, groups.path(name)?)
+        }
         (None, None, _) => (groups.create(name)?, groups.path(name)?),
     };
     let (path, file) = match &image.artifact {
@@ -875,6 +881,7 @@ pub(super) fn spawn_child(
         .transpose()?;
     let outcome = (|| {
         let directory = group.as_ref().map(cgroup::Group::directory).transpose()?;
+        before_spawn(workdir.as_fd(), created);
         platform::begin(&prepared, workdir.as_fd(), directory.as_ref(), false)
     })();
     match outcome {

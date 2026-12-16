@@ -1,6 +1,6 @@
 use super::mode::{get_horizon, get_recipe, put_horizon, put_recipe};
 use super::{
-    AwakeWhy, ChildAnswer, ChildFill, ClaimClass, CutoverAnswer, Handed, HostCommand, HostReply,
+    AwakeWhy, ChildAnswer, ChildFill, CutoverAnswer, Handed, HostCommand, HostReply,
     InstallRefusal, Origin, PlaceReady, Reader, ResolvedRoom, Wire, Writer, malformed,
 };
 use super::{
@@ -248,6 +248,14 @@ impl HostCommand {
 impl Wire for HostCommand {
     fn put(&self, w: &mut Writer) {
         match self {
+            Self::ExecutionPin(bytes) => {
+                w.u32(32);
+                w.bytes(bytes);
+            }
+            Self::ExecutionReceipt(bytes) => {
+                w.u32(31);
+                w.bytes(bytes);
+            }
             Self::Export(a, retry) => {
                 w.u32(0);
                 w.bytes(a);
@@ -437,6 +445,8 @@ impl Wire for HostCommand {
     }
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         Ok(match r.u32()? {
+            31 => Self::ExecutionReceipt(r.bytes()?),
+            32 => Self::ExecutionPin(r.bytes()?),
             0 => Self::Export(r.bytes()?, r.bool()?),
             1 => Self::Import(r.bytes()?, r.bytes()?, r.bytes()?, r.bytes()?),
             2 => Self::Cutover(
@@ -665,6 +675,10 @@ impl Wire for AwakeWhy {
 impl Wire for HostReply {
     fn put(&self, w: &mut Writer) {
         match self {
+            Self::ExecutionAsk(bytes) => {
+                w.u32(41);
+                w.bytes(bytes);
+            }
             Self::Opened(ready) => {
                 w.u32(0);
                 ready.put(w);
@@ -856,6 +870,7 @@ impl Wire for HostReply {
     }
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         Ok(match r.u32()? {
+            41 => Self::ExecutionAsk(r.bytes()?),
             0 => Self::Opened(PlaceReady::get(r)?),
             1 => Self::Current(r.u64()?, r.bytes()?),
             2 => Self::Refused(r.string()?),
@@ -959,34 +974,6 @@ impl Wire for HostReply {
             }
             40 => Self::StageDeclined(super::StageDecline::get(r)?),
             _ => return Err(malformed("host reply tag")),
-        })
-    }
-}
-
-impl Wire for Origin {
-    fn put(&self, w: &mut Writer) {
-        w.u64(self.epoch);
-        w.bytes(&self.attempt);
-        w.u32(match self.class {
-            ClaimClass::Permit => 0,
-            ClaimClass::Continue => 1,
-            ClaimClass::Adopt => 2,
-        });
-        w.u64(self.permit_epoch);
-        w.bytes(&self.permit_attempt);
-    }
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Self {
-            epoch: r.u64()?,
-            attempt: r.bytes()?,
-            class: match r.u32()? {
-                0 => ClaimClass::Permit,
-                1 => ClaimClass::Continue,
-                2 => ClaimClass::Adopt,
-                _ => return Err(malformed("claim class tag")),
-            },
-            permit_epoch: r.u64()?,
-            permit_attempt: r.bytes()?,
         })
     }
 }

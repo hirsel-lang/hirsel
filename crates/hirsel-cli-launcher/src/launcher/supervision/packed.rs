@@ -391,7 +391,7 @@ impl PackHost {
             ),
             (None, Some((place, incarnation))) => open_place(place, incarnation)?,
             (None, None) if launch.seat.is_none() => (
-                groups.create_store(&launch.group.name)?,
+                groups.create_store(&launch.group.name)?.0,
                 groups.path(&launch.group.name)?,
             ),
             (None, None) => (

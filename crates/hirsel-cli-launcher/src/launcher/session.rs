@@ -108,6 +108,8 @@ pub enum HostCommand {
     ChildCall(ChildCall),
     FinishOwned(HubTicket, bool),
     HubLink(HubLink),
+    ExecutionReceipt(Vec<u8>),
+    ExecutionPin(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,6 +244,7 @@ pub enum HostReply {
     OwnedFinished(HubTicket, bool),
     History(u64, Vec<u8>),
     StageDeclined(StageDecline),
+    ExecutionAsk(Vec<u8>),
 }
 
 pub use super::places::InstallRefusal;
@@ -316,6 +319,7 @@ pub enum Request {
     WarmOverlap(Child, Child, u64),
     ExportToEscrow(Child, u64, [u8; 32]),
     ClaimEscrow(Child, u64),
+    CheckCustody(u64, ExecutionOpening),
     Stop(Child),
     Kill(Child),
     Acknowledge(Child),
@@ -415,6 +419,9 @@ pub struct WorkloadSample {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    ExecutionCustody(Child, (u64, u64), [u8; 32], [u8; 32], u64),
+    CustodyChecked(u64, Option<Option<(u64, u64)>>),
+    ExecutionCustodyLost,
     Inventory(Vec<ChildState>, Vec<Group>, Vec<(Child, Attempt)>),
     Launched(Child, Phase),
     Refused(Child, Refusal),
@@ -653,6 +660,10 @@ pub use session_calls::{
     CallExecution, CallScope, ChildCall, HubCall, HubLink, HubTicket, OwnerStamp, PinResult,
 };
 
+#[path = "session_execution.rs"]
+mod execution;
+pub use execution::{ExecutionOpening, ExecutionPin};
+
 #[path = "session_host.rs"]
 mod session_host;
 pub(in crate::launcher) use session_host::valid_hub_reply;
@@ -714,6 +725,8 @@ session_wire!(Request, "request tag", w, r;
     50 => StartClaim(launch) { launch.put(w); } => Self::StartClaim(Launch::get(r)?),
     51 => WarmOverlap(old,new,id) { old.put(w);new.put(w);w.u64(*id); } => Self::WarmOverlap(Child::get(r)?,Child::get(r)?,r.u64()?),
     52 => ExportToEscrow(old,id,target) { old.put(w);w.u64(*id);w.0.extend_from_slice(target); } => Self::ExportToEscrow(Child::get(r)?,r.u64()?,r.fixed::<32>()?),
+    54 => CheckCustody(id, opening) { w.u64(*id); opening.put(w); }
+        => Self::CheckCustody(r.u64()?, ExecutionOpening::get(r)?),
     53 => ClaimEscrow(new,id) { new.put(w);w.u64(*id); } => Self::ClaimEscrow(Child::get(r)?,r.u64()?),
     3 => Start(launch) { launch.put(w); } => Self::Start(Launch::get(r)?),
     4 => Stop(c) { c.put(w); } => Self::Stop(Child::get(r)?),

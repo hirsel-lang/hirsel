@@ -436,6 +436,11 @@ impl<I: Images> Launcher<I> {
     fn apply_notices(&mut self, notices: Vec<ChildNotice>) {
         for notice in notices {
             match notice {
+                ChildNotice::Event(Event::ExecutionCustody(..))
+                    if !self.authenticated_catalog() =>
+                {
+                    self.disconnect_custody();
+                }
                 ChildNotice::Event(event) => {
                     if let Event::Refused(child, _) = &event {
                         self.supervisor.record_refusal(child);
@@ -515,6 +520,14 @@ impl<I: Images> Launcher<I> {
     pub fn handle(&mut self, request: Request) {
         match request {
             Request::Hello => self.hello(),
+            Request::CheckCustody(id, opening) => {
+                let decision = if self.authenticated_catalog() {
+                    self.supervisor.check_custody(&opening)
+                } else {
+                    None
+                };
+                self.emit(Event::CustodyChecked(id, decision));
+            }
             Request::Bind(group, address, stream) => self.bind_group(group, &address, &stream),
             Request::Close(group) => {
                 let ev = self.supervisor.close(group);
@@ -703,6 +716,13 @@ impl<I: Images> Launcher<I> {
     }
 
     fn command(&mut self, child: Child, command: &HostCommand) {
+        if matches!(
+            command,
+            HostCommand::ExecutionPin(_) | HostCommand::ExecutionReceipt(_)
+        ) && !self.authenticated_catalog()
+        {
+            return;
+        }
         if matches!(command, HostCommand::History(..)) {
             self.emit(Event::Placed(
                 child,
@@ -736,7 +756,13 @@ impl<I: Images> Launcher<I> {
             if cutover {
                 self.settle_cut(Cut::Forwarded(&child, command));
             }
-        } else if *command != HostCommand::StoreAccepted {
+        } else if !matches!(
+            command,
+            HostCommand::StoreAccepted
+                | HostCommand::ExecutionPin(_)
+                | HostCommand::ExecutionReceipt(_)
+        ) {
+            // A missing custody exchange leaves only admission pending.
             self.emit(Event::Placed(child, command.missing_endpoint()));
         }
     }
@@ -882,6 +908,7 @@ impl<I: Images> Launcher<I> {
             .as_ref()
             .map_or(PeerPolicy::Any, |b| PeerPolicy::Only(b.pid()));
         if self.session.accept_if_ready(&self.poll, events, policy) {
+            self.disconnect_custody();
             self.detach_hubs(false);
             self.collection(Collection::End);
             self.restoring.new_session();

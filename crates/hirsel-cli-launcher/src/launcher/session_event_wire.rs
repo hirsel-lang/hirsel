@@ -349,6 +349,41 @@ session_wire!(HandoverRefusal, "handover refusal tag", w, r;
 );
 
 session_wire!(Event, "event tag", w, r;
+    65 => ExecutionCustodyLost => Self::ExecutionCustodyLost,
+    63 => ExecutionCustody(child, domain, nonce, custody, previous) {
+        child.put(w);
+        w.u64(domain.0);
+        w.u64(domain.1);
+        w.bytes(nonce);
+        w.bytes(custody);
+        w.u64(*previous);
+    } => {
+        let child = Child::get(r)?;
+        let domain = (r.u64()?, r.u64()?);
+        let nonce = execution::digest(r)?;
+        let custody = execution::digest(r)?;
+        let previous = r.u64()?;
+        if domain == (0, 0) || child.group.incarnation == 0 || child.group.name.is_empty()
+            || child.group.name.len() > 127
+            || !matches!(child.role, Role::Serving(generation) if generation > previous)
+            || nonce == [0; 32] || custody == [0; 32] {
+            return Err(malformed("execution custody"));
+        }
+        Self::ExecutionCustody(child, domain, nonce, custody, previous)
+    },
+    64 => CustodyChecked(id, result) {
+        w.u64(*id);
+        w.option(result, |w, gap| w.option(gap, |w, &(first, last)| {
+            w.u64(first);
+            w.u64(last);
+        }));
+    } => Self::CustodyChecked(r.u64()?, r.option(|r| r.option(|r| {
+        let interval = (r.u64()?, r.u64()?);
+        if interval.0 == 0 || interval.0 > interval.1 {
+            return Err(malformed("vacant generations"));
+        }
+        Ok(interval)
+    }))?),
     0 => Inventory(children, readable, cutovers) {
         w.len(children.len());
         for state in children {

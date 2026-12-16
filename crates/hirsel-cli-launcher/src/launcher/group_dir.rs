@@ -83,12 +83,19 @@ impl GroupDirs {
     }
 
     pub fn create(&self, name: &str) -> io::Result<OwnedFd> {
+        Ok(self.open_or_create(name)?.0)
+    }
+
+    fn open_or_create(&self, name: &str) -> io::Result<(OwnedFd, bool)> {
         let leaf = leaf(name)?;
-        match rustix::fs::mkdirat(self.root.as_fd(), leaf.as_str(), Mode::from_raw_mode(0o700)) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-            Err(e) => return Err(e.into()),
-        }
-        open_beneath(self.root.as_fd(), &leaf)
+        let created =
+            match rustix::fs::mkdirat(self.root.as_fd(), leaf.as_str(), Mode::from_raw_mode(0o700))
+            {
+                Ok(()) => true,
+                Err(rustix::io::Errno::EXIST) => false,
+                Err(e) => return Err(e.into()),
+            };
+        Ok((open_beneath(self.root.as_fd(), &leaf)?, created))
     }
 
     pub fn recordings(&self, name: &str) -> io::Result<PathBuf> {
@@ -100,11 +107,11 @@ impl GroupDirs {
         Ok(self.path(name)?.join("recordings"))
     }
 
-    pub(crate) fn create_store(&self, name: &str) -> io::Result<OwnedFd> {
-        let dir = self.create(name)?;
+    pub(crate) fn create_store(&self, name: &str) -> io::Result<(OwnedFd, bool)> {
+        let (dir, created) = self.open_or_create(name)?;
         let file = std::fs::File::from(dir);
         crate::host::wsl_storage::reject_opened(&self.path(name)?, "Store", &file)?;
-        Ok(file.into())
+        Ok((file.into(), created))
     }
 
     pub(super) fn root_fd(&self) -> BorrowedFd<'_> {

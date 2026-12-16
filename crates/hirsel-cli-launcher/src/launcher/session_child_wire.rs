@@ -138,3 +138,31 @@ impl Launch {
         }
     }
 }
+
+impl Wire for Origin {
+    fn put(&self, w: &mut Writer) {
+        w.u64(self.epoch);
+        w.bytes(&self.attempt);
+        w.u32(match self.class {
+            ClaimClass::Permit => 0,
+            ClaimClass::Continue => 1,
+            ClaimClass::Adopt => 2,
+        });
+        w.u64(self.permit_epoch);
+        w.bytes(&self.permit_attempt);
+    }
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            epoch: r.u64()?,
+            attempt: r.bytes()?,
+            class: match r.u32()? {
+                0 => ClaimClass::Permit,
+                1 => ClaimClass::Continue,
+                2 => ClaimClass::Adopt,
+                _ => return Err(malformed("claim class tag")),
+            },
+            permit_epoch: r.u64()?,
+            permit_attempt: r.bytes()?,
+        })
+    }
+}

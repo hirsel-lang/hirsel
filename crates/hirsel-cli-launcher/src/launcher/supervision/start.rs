@@ -491,6 +491,7 @@ impl ChildSupervisor {
                     &image,
                     stream,
                     supervision.as_ref(),
+                    |dir, created| self.custody.spawning(&child, dir, created),
                     self.pack_config.as_ref().map(|pack| pack.program()),
                     self.sinks.as_ref(),
                     self.bucket.as_ref(),
@@ -504,6 +505,7 @@ impl ChildSupervisor {
                 )
             }
             ChildProgram::StoreControl => {
+                self.custody.forget(&child.group.name);
                 let program = self.store_control_program();
                 let state = self.scratch.parent().expect("host state contains scratch");
                 let places = &self.places;
@@ -726,6 +728,7 @@ impl ChildSupervisor {
         if matches!(child.role, Role::Reader(_)) {
             self.front_ended(child);
         }
+        self.custody.withdraw(child);
         if self.deliver_signal(child, signal) && signal == libc::SIGTERM {
             self.note_ordered_stop(child);
         }
@@ -794,6 +797,7 @@ impl ChildSupervisor {
         oom_kills: Option<u64>,
         notices: &mut Vec<ChildNotice>,
     ) -> io::Result<()> {
+        self.custody.withdraw(child);
         self.retire_exclusive(child)?;
         self.drain_endpoint(child, notices);
         self.drop_places(child);

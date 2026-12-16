@@ -275,6 +275,7 @@ pub(super) struct ControlSession {
     out: Vec<Event>,
     ordered: Option<Request>,
     inventoried: Option<u64>,
+    custody_lost: bool,
 }
 
 impl ControlSession {
@@ -463,6 +464,21 @@ impl ControlSession {
 }
 
 impl<I: super::Images> super::Launcher<I> {
+    pub(super) fn authenticated_catalog(&self) -> bool {
+        self.bootstrap
+            .as_ref()
+            .and_then(bootstrap::Bootstrap::pid)
+            .is_some_and(|pid| {
+                self.session.session.as_ref().is_some_and(|conn| {
+                    !conn.closed && bootstrap::peer_pid(&conn.stream) == Some(pid)
+                })
+            })
+    }
+
+    pub(super) fn disconnect_custody(&mut self) {
+        self.session.custody_lost |= self.supervisor.disconnect_custody();
+    }
+
     pub(super) fn read_requests(&mut self) {
         let backlogged = self.backlogged();
         self.session.fill(backlogged);
@@ -478,6 +494,7 @@ impl<I: super::Images> super::Launcher<I> {
     pub(super) fn serve_session(&mut self) {
         self.read_requests();
         if self.session.flush() {
+            self.disconnect_custody();
             self.detach_hubs(false);
             if let Some(remote) = &mut self.remote_operator {
                 remote.session(None);
@@ -497,6 +514,9 @@ impl<I: super::Images> super::Launcher<I> {
         };
         self.emit(Event::Inventory(children, cold, cutovers));
         self.session.inventory_queued();
+        if self.authenticated_catalog() && std::mem::take(&mut self.session.custody_lost) {
+            self.emit(Event::ExecutionCustodyLost);
+        }
         if self
             .telemetry
             .as_ref()

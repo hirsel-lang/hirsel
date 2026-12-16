@@ -234,6 +234,15 @@ impl Group {
         fs::write(self.path.join("cgroup.kill"), b"1")
     }
 
+    pub(super) fn holds(&self, root: &Path, child: &Child, pid: libc::pid_t) -> io::Result<bool> {
+        let path = root.join(child_name(child));
+        let info = path.metadata()?;
+        Ok(self.path == path
+            && self.identity == (info.dev(), info.ino())
+            && !self.empty()?
+            && membership(Some(pid))? == path)
+    }
+
     pub(super) fn empty(&self) -> io::Result<bool> {
         let mut buffer = [0; 256];
         let count = self.events.read_at(&mut buffer, 0)?;
