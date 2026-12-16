@@ -9,7 +9,8 @@ import type {Codec} from './protocol/codec.js';
 import type {Frame, StorePosition, Want} from './protocol/frame.js';
 import type {Outcome} from './outcome.js';
 import type {Open} from './protocol/step.js';
-import type {Phase} from './state.js';
+import type {CredentialReason, Phase} from './state.js';
+export type {CredentialReason} from './state.js';
 import type {FeedOptions, FeedSpec} from './local-feed.js';
 import type {PendingCall, Publications, Publication} from './publication.js';
 
@@ -82,9 +83,10 @@ export interface Options {
   // The generated bindings' `stub`, one per `want`: the entry's canonical export key and argument codec. A
   // preview registry resolves stored intents through it (sdk.md "L3 reconciliation").
   stubs?: readonly Stub[];
-  // Called for the first upgrade and once per credential recovery, outside the client's
+  // Called for the first upgrade, each ordinary reconnect (`Initial`) and once per credential
+  // recovery after the place refused or expired the last bytes (`Refused`), outside the client's
   // serialized work and storage lock. Undefined bytes mean none can be had.
-  credential?: () => Promise<Uint8Array | undefined>;
+  credential?: (reason: CredentialReason) => Promise<Uint8Array | undefined>;
   http?: HttpOptions;
   // `protocols` lists the wire revision, the neutral protocol, and any credential entry.
   socket?: (url: string, protocols: string[]) => Socket; clock?: Clock;
@@ -105,7 +107,7 @@ export interface Options {
 }
 
 export class ClientError extends Error {
-  constructor(public readonly code: string) { super(code); this.name = 'ClientError'; }
+  constructor(public readonly code: string, message = code) { super(message); this.name = 'ClientError'; }
 }
 export class SubjectTooLong extends ClientError {
   constructor(public readonly limit: bigint, public readonly actual: bigint) { super('SubjectTooLong'); }

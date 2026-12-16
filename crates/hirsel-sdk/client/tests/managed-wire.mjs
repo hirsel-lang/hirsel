@@ -127,6 +127,12 @@ test('missing fields, anonymous Caller, invalid flags and widened subscribe mode
   }
 });
 
+test('a managed open names the explicit frame option it refuses', async () => {
+  await assert.rejects(sdk.Client.open({managed: true, frame: Frame, url: 'wss://service.invalid/',
+    storage: new sdk.MemoryStorage(), wants: [], kinds: []}),
+  {code: 'ManagedFrameGiven', message: /managed open .* remove the `frame` option/});
+});
+
 test('a fresh call can be allowed independently of prior recovery', async t => {
   const storage = new sdk.MemoryStorage();
   const first = await tab(t, storage);

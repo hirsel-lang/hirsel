@@ -9,7 +9,8 @@ import type { Codec } from './protocol/codec.js';
 import type { Frame, StorePosition, Want } from './protocol/frame.js';
 import type { Outcome } from './outcome.js';
 import type { Open } from './protocol/step.js';
-import type { Phase } from './state.js';
+import type { CredentialReason, Phase } from './state.js';
+export type { CredentialReason } from './state.js';
 import type { FeedOptions, FeedSpec } from './local-feed.js';
 import type { PendingCall, Publications, Publication } from './publication.js';
 export interface Transport extends Publications {
@@ -64,7 +65,7 @@ export interface Options {
     kinds: readonly EntryKind[];
     identity?: Identity;
     stubs?: readonly Stub[];
-    credential?: () => Promise<Uint8Array | undefined>;
+    credential?: (reason: CredentialReason) => Promise<Uint8Array | undefined>;
     http?: HttpOptions;
     socket?: (url: string, protocols: string[]) => Socket;
     clock?: Clock;
@@ -79,7 +80,7 @@ export interface Options {
 }
 export declare class ClientError extends Error {
     readonly code: string;
-    constructor(code: string);
+    constructor(code: string, message?: string);
 }
 export declare class SubjectTooLong extends ClientError {
     readonly limit: bigint;
@@ -101,4 +102,3 @@ export declare class WindowRefused extends ClientError {
     constructor(head: number, max: number);
 }
 export declare function connectionError(phase: Phase, code: string): ClientError;
-export {};

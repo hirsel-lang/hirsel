@@ -1873,7 +1873,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     };
   }
   const source=()=>{
-    const asks=[];const fn=()=>new Promise((resolve,reject)=>asks.push({resolve,reject}));
+    const asks=[];const fn=reason=>new Promise((resolve,reject)=>asks.push({resolve,reject,reason}));
     return {fn,asks,give:async(i,b)=>{asks[i].resolve(b);await settle();},fail:async i=>{asks[i].reject(new Error('down'));await settle();}};
   };
   tests.auth_expired_refreshes_once_and_recovers=async()=>{
@@ -1888,7 +1888,8 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert(changes.length>seen,'the public image clears when the expiry is observed');
     await settle();assert.equal(h.client.state,'CredentialNeeded');
     await h.time.advance(120000);
-    assert.equal(h.server.sockets.length,1,'no upgrade may carry the expired credential');assert.equal(c.asks.length,2);
+    assert.equal(h.server.sockets.length,1,'no upgrade may carry the expired credential');
+    assert.deepEqual(c.asks.map(ask=>ask.reason),['Initial','Refused'],'an expiry asks with the Refused reason');
     await c.give(1,fresh);await settle();
     assert.deepEqual(h.server.sockets[1].token,fresh);
     assert.deepEqual(h.server.sent.filter(f=>f.tag==='Hello')[1].values[2],
@@ -1905,6 +1906,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     h.server.onHello=s=>{if(equalBytes(s.token,credential))h.server.close(s,1008);};
     await h.time.advance(50);await c.give(1,credential);
     assert.equal(h.client.state,'CredentialNeeded');assert.equal(h.server.calls.length,1);
+    assert.deepEqual(c.asks.map(ask=>ask.reason),['Initial','Initial','Refused'],'an ordinary reconnect asks with Initial');
     await c.give(2,fresh);await settle();
     assert.deepEqual(callFields(h.server.calls[1].frame),call(savedQueues(h.storage.raw)[0].id,0n,7));
     h.server.answer(h.server.sockets.at(-1),savedQueues(h.storage.raw)[0].id,0n,returned(7));await settle();

@@ -32,7 +32,7 @@
  * @import {Open} from './protocol/step.js'
  */
 /**
- * @import {Phase} from './state.js'
+ * @import {CredentialReason, Phase} from './state.js'
  */
 /**
  * @import {FeedOptions, FeedSpec} from './local-feed.js'
@@ -114,7 +114,7 @@ export function resolveSettings(settings = {}) {
         imagesBytes: resolve('client.images.bytes_max') };
 }
 /**
- * @typedef {{ managed?: boolean; settings?: ClientSettings; open?: Open; crashDurable?: boolean; url: string; storage: Storage; frame?: Codec<Frame>; wants: Want[]; kinds: readonly EntryKind[]; identity?: Identity; stubs?: readonly Stub[]; credential?: () => Promise<Uint8Array | undefined>; http?: HttpOptions; socket?: (url: string, protocols: string[]) => Socket; clock?: Clock; onPublication?: (unit: Publication) => void; onQueueCapacity?: (stream: string, position: bigint, requestBytes: bigint, replyBytes: bigint) => void; onRelease?: (booted: string, serving: string) => void; returnedError?: (want: Want, bytes: Uint8Array) => boolean; feeds?: FeedOptions; offline?: {readonly release: readonly Artifact[]} }} Options
+ * @typedef {{ managed?: boolean; settings?: ClientSettings; open?: Open; crashDurable?: boolean; url: string; storage: Storage; frame?: Codec<Frame>; wants: Want[]; kinds: readonly EntryKind[]; identity?: Identity; stubs?: readonly Stub[]; credential?: (reason: CredentialReason) => Promise<Uint8Array | undefined>; http?: HttpOptions; socket?: (url: string, protocols: string[]) => Socket; clock?: Clock; onPublication?: (unit: Publication) => void; onQueueCapacity?: (stream: string, position: bigint, requestBytes: bigint, replyBytes: bigint) => void; onRelease?: (booted: string, serving: string) => void; returnedError?: (want: Want, bytes: Uint8Array) => boolean; feeds?: FeedOptions; offline?: {readonly release: readonly Artifact[]} }} Options
  */
 /**
  * @extends {Error}
@@ -124,8 +124,8 @@ export class ClientError extends Error {
     /**
      * @param {string} code
      */
-    constructor(code) {
-        super(code);
+    constructor(code, message = code) {
+        super(message);
         this.code = code;
         this.name = 'ClientError';
     }

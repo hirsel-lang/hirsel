@@ -1,7 +1,7 @@
 export * from './dynamic.js';
 import {resolveSettings, ClientError, StorageVersion, WindowRefused, connectionError, type EventTransport, type Transport, type Options, type State} from './client-api.js';
 export {Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused} from './client-api.js';
-export type {EntryKind, EventTransport, Identity, Options, State, Transport} from './client-api.js';
+export type {CredentialReason, EntryKind, EventTransport, Identity, Options, State, Transport} from './client-api.js';
 import {listenForBrowserWake} from './browser.js';
 import {aliasWants, copyWant, indexWants} from './bindings.js';
 import {applyQueue, claimStream, leaseIdleStream, leaseStreams, sameCaller, emptyStream, fresh, hex, maxU64, randomGeneration, streamHex,
@@ -52,7 +52,8 @@ export class Client extends Session implements EventTransport {
   readonly feeds: LocalFeeds = localFeeds(this, this.options.feeds); // attached only by `subscribe` with a `FeedSpec`
   static async open(options: Options): Promise<Client> {
     if (options.managed !== undefined && typeof options.managed !== 'boolean') throw new ClientError('InvalidAdmission');
-    if (options.managed && options.frame) throw new ClientError('ManagedFrameRequired');
+    if (options.managed && options.frame) throw new ClientError('ManagedFrameGiven',
+      'ManagedFrameGiven: a managed open uses the managed wire frame codec; remove the `frame` option');
     if (options.kinds.length !== options.wants.length || options.wants.some((want, i) =>
       (options.kinds[i] === 'transact') !== (want.recovery?.tag === 'Some')) ||
       (options.stubs !== undefined && options.stubs.length !== options.wants.length))
@@ -169,7 +170,8 @@ export class Client extends Session implements EventTransport {
           const operation = action.effect!.operation;
           const complete = (bytes?: Uint8Array) => this.enqueue(() => this.complete(operation,
             {tag: 'Credential', value: bytes ? {tag: 'Some', value: bytes} : {tag: 'None'}}));
-          void Promise.resolve().then(this.options.credential!).then(complete, () => complete()).catch(() => {});
+          const {reason} = action;
+          void Promise.resolve(reason).then(this.options.credential!).then(complete, () => complete()).catch(() => {});
           break;
         }
         case 'RecordLoss':

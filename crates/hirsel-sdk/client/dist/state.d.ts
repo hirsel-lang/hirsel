@@ -9,6 +9,9 @@ type Credential = {
     bytes: Uint8Array;
     refused?: Uint8Array;
 };
+/** Why the client asks its credential source: `Initial` for the first upgrade and each ordinary
+ * reconnect, `Refused` when the place refused or expired the previous credential. */
+export type CredentialReason = 'Initial' | 'Refused';
 interface Epoch {
     readonly epoch: number;
 }
@@ -156,6 +159,7 @@ export type Action = {
     state: 'Connecting' | 'Ready' | 'Backoff' | 'ConnectDenied' | 'BindingRevoked' | 'CredentialNeeded' | 'Incompatible' | 'Unbound' | 'SubjectTooLong' | OpenRefusal['tag'] | Stopped;
 } | {
     tag: 'RefreshCredential';
+    reason: CredentialReason;
 } | {
     tag: 'BindWelcome';
     frame: Welcome;

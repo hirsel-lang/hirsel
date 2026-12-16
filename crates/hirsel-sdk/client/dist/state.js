@@ -15,6 +15,9 @@ import { frameDefinitions, makeCodec } from './protocol/codec.js';
  * @typedef {{bytes: Uint8Array; refused?: Uint8Array}} Credential
  */
 /**
+ * @typedef {'Initial' | 'Refused'} CredentialReason
+ */
+/**
  * @typedef {{ readonly epoch: number }} Epoch
  */
 /**
@@ -81,7 +84,7 @@ import { frameDefinitions, makeCodec } from './protocol/codec.js';
   | {tag: 'RecordLoss'; closeCode?: number}
   | {tag: 'Begin' | 'SendPending'}
   | {tag: 'State'; state: 'Connecting' | 'Ready' | 'Backoff' | 'ConnectDenied' | 'BindingRevoked' | 'CredentialNeeded' | 'Incompatible' | 'Unbound' | 'SubjectTooLong' | OpenRefusal['tag'] | Stopped}
-  | {tag: 'RefreshCredential'}
+  | {tag: 'RefreshCredential'; reason: CredentialReason}
   | {tag: 'BindWelcome'; frame: Welcome}
   | {tag: 'Credit'; frame: Extract<Frame, {tag: 'Credit'}>}
   | {tag: 'WindowRefused'; frame: Extract<Frame, {tag: 'WindowRefused'}>}
@@ -148,7 +151,7 @@ function begin(phase, { hasCredentialSource }) {
     if (hasCredentialSource) {
         const refused = phase.credential?.refused;
         return change({ tag: 'Acquiring', epoch, backoff: phase.backoff, credential: phase.credential,
-            request: refused ? { tag: 'Refresh', refused } : { tag: 'Initial' } }, { tag: 'State', state: 'Connecting' }, { tag: 'RefreshCredential' });
+            request: refused ? { tag: 'Refresh', refused } : { tag: 'Initial' } }, { tag: 'State', state: 'Connecting' }, { tag: 'RefreshCredential', reason: refused ? 'Refused' : 'Initial' });
     }
     return change({ tag: 'Opening', epoch, backoff: phase.backoff, credential: phase.credential }, { tag: 'State', state: 'Connecting' }, { tag: 'ClearSubscriptions' }, { tag: 'OpenSocket' });
 }
@@ -187,7 +190,7 @@ function lose(phase, loss, ctx) {
         case 'CredentialLost':
             if (!ctx.hasCredentialSource || credential?.refused)
                 return unbound(phase);
-            return change({ tag: 'Acquiring', epoch, backoff, request: { tag: 'Refresh', refused: credential?.bytes } }, ...teardown, { tag: 'State', state: 'CredentialNeeded' }, { tag: 'RefreshCredential' });
+            return change({ tag: 'Acquiring', epoch, backoff, request: { tag: 'Refresh', refused: credential?.bytes } }, ...teardown, { tag: 'State', state: 'CredentialNeeded' }, { tag: 'RefreshCredential', reason: 'Refused' });
     }
 }
 /**

@@ -99,7 +99,7 @@ export class Client extends Session {
         if (options.managed !== undefined && typeof options.managed !== 'boolean')
             throw new ClientError('InvalidAdmission');
         if (options.managed && options.frame)
-            throw new ClientError('ManagedFrameRequired');
+            throw new ClientError('ManagedFrameGiven', 'ManagedFrameGiven: a managed open uses the managed wire frame codec; remove the `frame` option');
         if (options.kinds.length !== options.wants.length || options.wants.some((want, i) => (options.kinds[i] === 'transact') !== (want.recovery?.tag === 'Some')) ||
             (options.stubs !== undefined && options.stubs.length !== options.wants.length))
             throw new ClientError('InvalidBindings');
@@ -285,8 +285,9 @@ export class Client extends Session {
                      * @param {Uint8Array} [bytes]
                      */
                     (bytes) => this.enqueue(() => this.complete(operation, { tag: 'Credential', value: bytes ? { tag: 'Some', value: bytes } : { tag: 'None' } })));
-                    void Promise.resolve().then((/**
-                     * @type {() => Promise<Uint8Array | undefined>}
+                    const { reason } = action;
+                    void Promise.resolve(reason).then((/**
+                     * @type {(reason: import("./state.js").CredentialReason) => Promise<Uint8Array | undefined>}
                      */
                     (this.options.credential))).then(complete, () => complete()).catch(() => { });
                     break;

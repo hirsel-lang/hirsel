@@ -848,8 +848,12 @@ updates that state in place. Use a fresh initial state for an independent replay
 `client/live.js` adds transport and clock drivers.
 
 The optional `credential` source on `Client.open` and `openPlace` supplies opaque
-bytes for each Hello, including reconnects. A durable device can return the same
-bytes each time. A source can renew on every connection over its lifetime. The optional `socket` and
+bytes for each Hello, including reconnects. The client passes a `CredentialReason`:
+`'Initial'` for the first upgrade and every ordinary reconnect, and `'Refused'` for
+the one recovery after the place refused or expired the previous bytes. A durable
+device can return the same bytes each time. A source can renew on every connection
+over its lifetime. A managed open uses the managed wire's own frame codec and
+refuses an explicit `frame` option with `ManagedFrameGiven`. The optional `socket` and
 `clock` override the platform drivers. `onPublication` and `client.observe`
 read the same ordered stream. A recovered call's Fate arrives there like any
 other. `client.observeState` reports each connection state with the latest
