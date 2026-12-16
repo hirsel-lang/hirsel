@@ -2,7 +2,6 @@
 //! image is compiled by the installation's own compiler, with the member's entry and grants.
 use super::PackageLaw;
 use super::dev_laws::place_starter::installed;
-use crate::app_bundle::{Layout, MANIFEST};
 use hirsel_driver_fixtures::{PACKAGE_X, PACKAGE_X_SOURCE};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -39,9 +38,12 @@ fn report(output: &Output) -> String {
 
 /// The installation root of a built program, as its bundle manifest names it.
 fn root(out: &Path, key: &str) -> PathBuf {
-    let layout = Layout::for_member(hirsel_core_driver::host::HOST_TARGET.triple(), true);
-    let root = out.join(layout.top(key)).join(layout.inner());
-    assert!(root.join(MANIFEST).is_file(), "{}", root.display());
+    use hirsel_core_layout::Os;
+    let root = match hirsel_core_driver::host::HOST_TARGET.os() {
+        Os::Macos => out.join(format!("{key}.app/Contents/MacOS")),
+        Os::Linux | Os::Ios => out.join(key),
+    };
+    assert!(root.join("bundle.json").is_file(), "{}", root.display());
     root
 }
 

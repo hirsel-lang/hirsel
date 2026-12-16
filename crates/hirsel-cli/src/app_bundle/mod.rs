@@ -21,12 +21,10 @@
 //! `InstalledDir` grant of a member must name a delivered directory, or the build refuses
 //! rather than ship a start that fails. A hosted start has no installation, so a Place or
 //! job keeps its `ReadOnlyDir` and the manifest records its slot with no installed grant.
-mod layout;
 mod native;
 #[cfg(test)]
 mod tests;
 
-pub use layout::{ASSETS, HELPERS, LAUNCHER, Layout, MANIFEST, POLICY};
 pub use native::Native;
 pub(crate) use native::{image_request, package_flags};
 
@@ -43,6 +41,29 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+
+pub const POLICY: &str = "exec.hcfg";
+pub const MANIFEST: &str = "bundle.json";
+pub const LAUNCHER: &str = "hirsel";
+pub const HELPERS: &str = "libexec";
+pub const ASSETS: &str = "assets";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum Layout {
+    Tree,
+    MacApp,
+}
+
+#[derive(serde::Deserialize)]
+struct Installation {
+    helpers: BTreeMap<String, String>,
+    assets: BTreeMap<String, String>,
+    layout: Layout,
+    top: String,
+    inner: String,
+    plist: Option<(String, String)>,
+    launcher: Option<String>,
+}
 
 /// What a built image is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -222,7 +243,7 @@ pub fn write(
     let members = plan
         .selected
         .iter()
-        .map(|key| Member::plan(plan, key))
+        .map(|key| Member::plan(plan, key, target))
         .collect::<Result<Vec<_>, _>>()?;
     let inputs = members
         .iter()
@@ -272,6 +293,7 @@ struct Asset {
 }
 
 struct Member {
+    installation: Installation,
     key: String,
     role: Role,
     package: String,
@@ -285,7 +307,7 @@ struct Member {
 struct Read {
     /// The entry definition the member's image builds, or none for the package's own.
     entry: Option<String>,
-    assets: Vec<(String, Vec<u8>)>,
+    assets: Vec<Vec<u8>>,
     profiles: BTreeMap<String, exec_v1::Profile>,
     /// The paths of the member's `InstalledDir` grants.
     installed: Vec<String>,
@@ -334,7 +356,7 @@ impl Read {
 }
 
 impl Member {
-    fn plan(plan: &CheckedPlan, key: &str) -> Result<Self, Diagnostic> {
+    fn plan(plan: &CheckedPlan, key: &str, target: &str) -> Result<Self, Diagnostic> {
         let fail = |slot: &str, m: &str| refusal(key, slot, m);
         let root = plan
             .provenance
@@ -354,9 +376,6 @@ impl Member {
             Kind::Job => Role::Job,
             _ => return Err(fail("", "a local member is never built")),
         };
-        if layout::RESERVED.contains(&key) {
-            return Err(fail("", "the member key names a part of its installation"));
-        }
         let mut assets = Vec::new();
         for f in plan.ship.files.iter().filter(|f| f.owner == key) {
             if !matches!(f.reason, Kind::Assets | Kind::PlaceAssets) {
@@ -392,6 +411,30 @@ impl Member {
             }
             helpers.push((r.slot.clone(), r.value.clone()));
         }
+        let profiles = helpers.iter().map(|(name, _)| name).collect::<Vec<_>>();
+        let slots = assets
+            .iter()
+            .map(|a| &a.slot)
+            .collect::<std::collections::BTreeSet<_>>();
+        let request = hirsel_core_ids::encoding::encode_fixed(&(
+            5u8,
+            key,
+            target,
+            role == Role::Program,
+            POLICY,
+            MANIFEST,
+            LAUNCHER,
+            HELPERS,
+            ASSETS,
+            profiles,
+            slots,
+        ))
+        .map_err(|e| fail("", &e.to_string()))?;
+        let response = crate::request::run_manifest(request).map_err(|e| fail("", &e))?;
+        let installation =
+            hirsel_core_ids::encoding::read_fixed::<Result<Installation, String>>(&response)
+                .map_err(|e| fail("", &e.to_string()))?
+                .map_err(|e| fail("", &e))?;
         let inputs = plan
             .connect
             .bindings
@@ -409,6 +452,7 @@ impl Member {
             })
             .collect();
         Ok(Self {
+            installation,
             key: key.into(),
             role,
             package: root.package.clone(),
@@ -431,7 +475,7 @@ impl Member {
         };
         let mut assets = Vec::new();
         for a in &self.assets {
-            assets.push((a.slot.clone(), reviewed(&a.source, &a.digest)?));
+            assets.push(reviewed(&a.source, &a.digest)?);
         }
         let manifest = package_path(&self.package, "hirsel.hcfg");
         let digest = plan
@@ -502,8 +546,8 @@ impl Member {
         let files = self
             .assets
             .iter()
-            .map(|a| format!("{}/{}", Layout::assets(&a.slot), a.relative))
-            .chain(self.helpers.iter().map(|(p, _)| Layout::helper(p)))
+            .map(|a| format!("{}/{}", self.installation.assets[&a.slot], a.relative))
+            .chain(self.installation.helpers.values().cloned())
             .collect::<Vec<_>>();
         for path in installed {
             let slot = hirsel_core_ids::launch::installed_dir_slot(path)
@@ -536,13 +580,14 @@ impl Member {
         read: Read,
         builder: &mut dyn Builder,
     ) -> Result<Built, String> {
-        let layout = Layout::for_member(target, self.role == Role::Program);
-        let top = out.join(layout.top(&self.key));
-        let staged = out.join(format!(".{}.staging", layout.top(&self.key)));
+        let install = &self.installation;
+        let layout = install.layout;
+        let top = out.join(&install.top);
+        let staged = out.join(format!(".{}.staging", install.top));
         if staged.exists() {
             std::fs::remove_dir_all(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
         }
-        let inner = Path::new(layout.inner());
+        let inner = Path::new(&install.inner);
         let root = staged.join(inner);
         std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
         let mut put = Put {
@@ -564,15 +609,13 @@ impl Member {
                 exec: None,
                 ceiling: None,
             })?;
-            let image = Layout::helper(profile);
+            let image = install.helpers[profile].clone();
             let sha256 = put.file(&image, &bytes, true)?;
             pins.push((profile.as_str(), image, sha256));
         }
-        let mut dirs = BTreeMap::new();
-        for (asset, (slot, bytes)) in self.assets.iter().zip(&read.assets) {
-            let dir = Layout::assets(slot);
+        for (asset, bytes) in self.assets.iter().zip(&read.assets) {
+            let dir = &install.assets[&asset.slot];
             put.file(&format!("{dir}/{}", asset.relative), bytes, false)?;
-            dirs.insert(slot.clone(), dir);
         }
         // A program's image reads every delivered slot beneath its root: its build turns the
         // slot's `ReadOnlyDir` into this `InstalledDir`, or refuses.
@@ -583,24 +626,28 @@ impl Member {
                 .and_then(|s| hirsel_core_ids::launch::read_only_grant_display(&s))
         };
         let slots = match self.role {
-            Role::Program => dirs.keys().cloned().collect(),
+            Role::Program => install.assets.keys().cloned().collect(),
             _ => Vec::new(),
         };
-        let assets = dirs
-            .into_iter()
+        let assets = install
+            .assets
+            .iter()
             .map(|(slot, dir)| {
-                let grant = installed(&dir);
-                (slot, AssetDir { dir, grant })
+                let grant = installed(dir);
+                (
+                    slot.clone(),
+                    AssetDir {
+                        dir: dir.clone(),
+                        grant,
+                    },
+                )
             })
             .collect();
-        let launcher = if self.role == Role::Program {
+        if let Some(launcher) = &install.launcher {
             let bytes = put.builder.launcher(target)?;
-            put.file(LAUNCHER, &bytes, true)?;
-            Some(LAUNCHER.to_string())
-        } else {
-            None
-        };
-        if let Some((path, plist)) = layout.info_plist(&self.key) {
+            put.file(launcher, &bytes, true)?;
+        }
+        if let Some((path, plist)) = &install.plist {
             let path = staged.join(path);
             std::fs::write(&path, plist).map_err(|e| format!("{}: {e}", path.display()))?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))
@@ -654,9 +701,9 @@ impl Member {
             role: self.role,
             target: target.into(),
             layout,
-            root: layout.inner().into(),
+            root: install.inner.clone(),
             image,
-            launcher,
+            launcher: install.launcher.clone(),
             policy: POLICY.into(),
             exec: grant,
             assets,

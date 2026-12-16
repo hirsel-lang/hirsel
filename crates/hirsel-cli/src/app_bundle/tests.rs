@@ -333,6 +333,33 @@ fn app_bundle_refuses_a_stale_capture_before_effects() {
     assert!(plan.ship.artifact_digest.is_empty());
 }
 
+#[test]
+fn app_bundle_refuses_a_reserved_image_name_before_effects() {
+    let p = Project::new();
+    p.write("app.hirsel", &COMPOSE.replace(r#""import""#, r#""hirsel""#));
+    let mut plan = p.plan(&["hirsel"]);
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("bundle");
+    let mut fake = Fake::new("a");
+    let error = write(
+        &evaluator(),
+        &mut plan,
+        &dest,
+        "aarch64-apple-darwin",
+        &mut fake,
+    )
+    .unwrap_err();
+    assert_eq!(error.category, "APP-BUNDLE");
+    assert_eq!(error.key, "hirsel");
+    assert_eq!(
+        error.message,
+        "the member key names a part of its installation"
+    );
+    assert!(!dest.exists());
+    assert!(fake.calls.is_empty());
+    assert!(plan.ship.artifact_digest.is_empty());
+}
+
 /// A desktop program for an Apple target is an application bundle whose installation root
 /// is `Contents/MacOS`, the image's directory, with the policy and its record there.
 #[test]
@@ -359,6 +386,10 @@ fn app_bundle_apple_program_is_an_application_bundle() {
     ] {
         assert!(contents.join(path).is_file(), "{path}");
     }
+    let plist = std::fs::read_to_string(contents.join("../Info.plist")).unwrap();
+    assert!(plist.contains("<key>CFBundleExecutable</key>\n\t<string>editor</string>"));
+    assert_eq!(built[0].manifest.layout, Layout::MacApp);
+    assert_eq!(built[0].manifest.root, "Contents/MacOS");
     let text = std::fs::read(contents.join(POLICY)).unwrap();
     let policy = exec_v1::Policy::read(&text, Limits::default()).unwrap();
     let install = policy.install.unwrap();
