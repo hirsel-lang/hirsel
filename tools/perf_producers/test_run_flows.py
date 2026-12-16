@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -225,6 +226,77 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(row["cache_speedup_ratio"], dict(samples=[4, 2], median=3))
             self.assertEqual([call.args[-1] for call in run.call_args_list], [False, True, False]*2)
             self.assertNotEqual(run.call_args_list[0].args[1], run.call_args_list[3].args[1])
+
+    def test_wasm_uses_hirsel_node_for_version_and_invocation_with_private_env(self):
+        custom = self.root / "custom-node"
+        custom.write_text("#!/bin/sh\nexit 0\n")
+        custom.chmod(0o755)
+        wasm = [{"fresh_ms": 8, "reused_ms": 4}, {"fresh_ms": 4, "reused_ms": 1}]
+        seen = []
+
+        def fake_command(cwd, env, *args, **kwargs):
+            seen.append((cwd, dict(env), args))
+            if args[1:] == ("--version",):
+                return "v25.2.1\n"
+            if args[1] == "build":
+                return ""
+            return json.dumps(wasm)
+
+        minimal_path = "/usr/bin:/bin"
+        with (patch.dict(os.environ, {"HIRSEL_NODE": str(custom), "PATH": minimal_path, "HOME": "/nonexistent"},
+                         clear=True),
+              patch.object(p, "command", side_effect=fake_command)):
+            row = r.measure(r.WASM, self.opts)
+
+        self.assertEqual(row["status"], "measured")
+        self.assertEqual(row["runs"], 2)
+        self.assertEqual(len(seen), 3)
+        version_cwd, version_env, version_args = seen[0]
+        _, _, build_args = seen[1]
+        wasm_cwd, wasm_env, wasm_args = seen[2]
+        self.assertEqual(version_args, (str(custom), "--version"))
+        self.assertEqual(build_args[0], self.binary)
+        self.assertEqual(wasm_args[0], str(custom))
+        self.assertEqual(wasm_args[1], p.HERE / "wasm.mjs")
+        for cwd, env in [(version_cwd, version_env), (wasm_cwd, wasm_env)]:
+            self.assertEqual(env["PATH"], minimal_path)
+            self.assertEqual(env["HOME"], str(cwd))
+            self.assertNotEqual(env["HOME"], "/nonexistent")
+            self.assertNotIn("HIRSEL_NODE", env)
+
+    def test_wasm_blocks_when_hirsel_node_is_missing_empty_or_broken_without_fallback(self):
+        path_dir = self.root / "path-bin"
+        path_dir.mkdir()
+        fallback = path_dir / "node"
+        fallback.write_text("#!/bin/sh\necho v99.0.0\n")
+        fallback.chmod(0o755)
+        broken = self.root / "broken-node"
+        broken.write_text("#!/bin/sh\necho broken >&2\nexit 1\n")
+        broken.chmod(0o755)
+        non_exec = self.root / "non-exec-node"
+        non_exec.write_text("#!/bin/sh\necho v99.0.0\n")
+        non_exec.chmod(0o644)
+
+        cases = [
+            ("empty", ""),
+            ("whitespace", "   "),
+            ("missing", str(self.root / "does-not-exist")),
+            ("non_executable", str(non_exec)),
+            ("broken", str(broken)),
+        ]
+        for label, value in cases:
+            with self.subTest(case=label):
+                with patch.dict(os.environ, {"HIRSEL_NODE": value, "PATH": str(path_dir)}, clear=True):
+                    row = r.measure(r.WASM, self.opts)
+                self.assert_blocked(row)
+
+    def test_wasm_blocks_when_no_hirsel_node_and_node_absent_from_path(self):
+        empty_path = self.root / "empty-bin"
+        empty_path.mkdir()
+        with patch.dict(os.environ, {"PATH": str(empty_path), "HOME": str(self.root)}, clear=True):
+            row = r.measure(r.WASM, self.opts)
+        self.assert_blocked(row)
+        self.assertIn("FileNotFoundError", row["blocked_reason"])
 
 
 if __name__ == "__main__":

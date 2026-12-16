@@ -91,7 +91,10 @@ def measure(name, options):
             root = Path(directory)
             if name == WASM:
                 fixture = HERE / "scalar"
-                inputs["node"] = p.command(root, p.environment(root), "node", "--version").strip()
+                node = p.node_executable()
+                version = p.command(root, p.environment(root), node, "--version").strip()
+                p.require(version, "node --version returned empty output")
+                inputs["node"] = version
             else:
                 fixture = root / "demo"
                 args = ["new", "demo"] + (["--place"] if name == LIVE else [])
@@ -99,7 +102,7 @@ def measure(name, options):
             inputs["fixture"] = fixture_hash(fixture)
             if name == INSTALL:
                 inputs["archive"] = p.file_hash(options.archive) if options.archive else None
-            samples = list(run(options, fixture))
+            samples = list(run(options, fixture, node=node) if name == WASM else run(options, fixture))
             p.require(len(samples) == options.runs and all(set(sample) == set(keys) for sample in samples),
                       "incomplete set of measurements")
             metrics = {key: summary([sample[key] for sample in samples]) for key in keys}

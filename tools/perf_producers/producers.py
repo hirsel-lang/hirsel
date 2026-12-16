@@ -50,6 +50,14 @@ def environment(root):
                 HIRSEL_JOBS="1", HIRSEL_NO_RESIDENT="1")
 
 
+def node_executable():
+    if "HIRSEL_NODE" not in os.environ:
+        return "node"
+    node = os.environ["HIRSEL_NODE"].strip()
+    require(node, "HIRSEL_NODE is set but empty")
+    return os.path.abspath(node) if os.sep in node else node
+
+
 def command(cwd, env, *args, expected=0, timeout=120):
     result = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=timeout)
@@ -198,9 +206,10 @@ def cache(options, fixture):
             yield dict(cold_ms=cold, warm_after_noop_ms=warm, warm_after_edit_ms=changed)
 
 
-def wasm(options, fixture):
+def wasm(options, fixture, node=None):
+    node = node_executable() if node is None else node
     with sandbox(fixture) as (root, app, env):
         module = root / "scalar.wasm"
         command(app, env, options.hirsel, "build", "--target", "wasm32", "--entry",
                 "app.example/scalar@1/scalar/identity", "-o", module)
-        yield from json.loads(command(root, env, "node", HERE / "wasm.mjs", module, str(options.runs)))
+        yield from json.loads(command(root, env, node, HERE / "wasm.mjs", module, str(options.runs)))
