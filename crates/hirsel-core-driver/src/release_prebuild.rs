@@ -51,25 +51,27 @@ impl ReleasePrebuildProduct for CheckProduct {
         let (tools, _) = crate::tool_inputs::native_toolchain(options)?;
         let emitter = emitter(options, tools.runtime, &target)?;
         let mut compiled = 0;
-        for (identity, unit) in &units {
+        for (identity, unit) in units {
+            let UnitModule::Decoded(mut module) = unit.module else {
+                unreachable!("prepare_unit decodes each checked library instance");
+            };
             let views = self
-                .view_imports(unit.module(), target.into(), options.instances())
+                .view_imports(&module, target.into(), options.instances())
                 .map_err(NativeStop::Instances)?;
-            let key = unit_object_key(
-                emitter,
-                identity,
-                unit.module(),
-                &unit.builtins,
-                &views.imports,
-            )?;
+            let key = unit_object_key(emitter, &identity, &module, &unit.builtins, &views.imports)?;
             let object = object(
                 store,
                 options,
                 key,
                 emitter,
-                identity,
+                &identity,
                 &views.imports,
-                || Ok(Cow::Borrowed(unit.module())),
+                || {
+                    // Authority comes from this checked library walk. The
+                    // normal form reconstructed by prepare_unit carries none.
+                    module.toolchain_cursors = true;
+                    Ok(Cow::Owned(*module))
+                },
             )?;
             compiled += usize::from(object.compiled);
         }

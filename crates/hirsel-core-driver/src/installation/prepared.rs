@@ -352,6 +352,54 @@ pub(crate) static PREPARED_COVERAGE: crate::working_sets::Memo<
     .shed(crate::working_sets::Shed::HEAVY_BUILD);
 
 #[test]
+fn std_prebuild_emits_cursor_recipe_without_authorizing_the_installed_body() {
+    use crate::{CheckRequest, CorpusManifest, DefPath, Driver, LibraryInput, Store};
+    use hirsel_compiler_id::IDENTITY as COMPILER;
+    use hirsel_core_ir::paired_work;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut meter = Meter::new(false);
+    let image = PackageProduct::bundled_std(COMPILER, root, &mut meter)
+        .unwrap()
+        .image;
+    let request = CheckRequest {
+        manifest: None,
+        inputs: CorpusManifest {
+            core: image.directory().unwrap().inputs.core.clone(),
+            packages: vec![],
+        },
+        store: root.join("request"),
+        library: LibraryInput::Image(image.clone()),
+        entry: None,
+    };
+    let checked = Driver::new(COMPILER).check(request, &mut meter).unwrap();
+    let options =
+        crate::test_fixtures::native_options(COMPILER, crate::native::Backend::Cranelift, root);
+    let library = Store::cas_artifact(&root.join("objects")).unwrap();
+    let verify = Identity::plain(DefPath::from_full("core@1/ed25519/verify").unwrap());
+    let build = || {
+        checked
+            .prepare_fixed_library(&image, &options, &library, vec![verify.clone()])
+            .unwrap()
+    };
+    let (cold, prepared) = build();
+    assert_eq!(cold.recipe_compiled, 1, "{cold:?}");
+    prepared.publish(root).unwrap();
+    let hash = *prepared.bodies.keys().next().unwrap();
+    let bytes = std::fs::read(object_store(root).path(ObjectKind::Body, hash)).unwrap();
+    let module = normal::assembly_module(&bytes);
+    let body = module.functions[0].body.as_ref().unwrap();
+    assert_eq!(
+        paired_work::plan(&module, body, &[], false).err(),
+        Some("untrusted core work cursor")
+    );
+    let (warm, _) = build();
+    assert_eq!(warm.instances, 1, "{warm:?}");
+    assert_eq!(warm.recipe_compiled, 0, "{warm:?}");
+}
+
+#[test]
 fn rebuilding_a_stale_library_keeps_entry_parameters_on_the_body_path() {
     use super::prepared_laws::{UNBOUND, app_supply, verify};
     use crate::test_fixtures::admission::{Fixture, TARGET};
