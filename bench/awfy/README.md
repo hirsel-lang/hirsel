@@ -53,13 +53,32 @@ per inner iteration. The board uses `88888888`. The other numeric workloads
 read comma-separated values, one per inner iteration. Json and JsonPool
 receive the upstream RAP document as text.
 
-Before the build returns, it runs every built image once at each size in
-upstream `test.conf`, and each run must print its verified answer. Each image
-must also refuse a size with no known answer and an input whose answer differs
-from the pinned one. A refusal is exit 1, without a crash or a usage error, and
-Goose and Rust must also print their verification failure. If any check fails,
-the build fails and leaves no binaries to time. The sampler does not repeat
-these checks.
+No AWFY image is timed until it passes the answer controls. Every sampler runs
+them on the exact files it is about to time, after selecting rows and sides and
+before the first sample, outside any timing lock it takes. A selection controls each
+image it touches across every row that image serves, so a pool/index image is
+checked on its original-workload rows as well as on `JsonPool` and
+`StoragePool`. Each image runs once at every size in upstream `test.conf` and
+must print its verified answer. Each image must also refuse at least one input:
+a size with no known answer (Mandelbrot, NBody, CD, Havlak) or an input whose
+answer differs from the pinned one (Bounce, Permute, Sieve, Storage, Towers).
+A refusal is exit 1, without a crash or a usage error, and Goose and Rust must
+also print their verification failure. Any failed check refuses the whole run
+before its first sample. Hello is not controlled because
+it has no answer to check.
+
+The build does not run these checks. It may leave a failing image on disk, but
+no sampler admits it. The controls run in `awfy_measure.py` (selected rows and
+`--sides`), `receipt.py sample` and `pair-samples` (the selected Hirsel rows),
+`receipt.py cycle-pairs --peer` and `profile-peer` (the Rust or Goose image
+beside each selected Hirsel row, or the `--rust-image` that stands in for it),
+the comparison board (every built image, after its builds), `screen.py`
+(the stripped copies staged into each bundle arm), and the `perf_suites.py` and
+nightly pair kits (at measurement time, from the kit's `upstream/test.conf`).
+Plain `cycle-pairs`, `profile-diff` and the Hirsel arm of `--peer` time images
+named by an instruction receipt, which `sample` controlled and whose image
+digest they recheck. Receipts from before version 7 and kits without
+`upstream/test.conf` are refused. LangArena rows are outside these controls.
 
 The runtime sample counts process-tree user instructions and
 takes peak RSS from GNU time. The startup sample measures monotonic elapsed time

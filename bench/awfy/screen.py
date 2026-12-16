@@ -105,6 +105,7 @@ def stage(directory, upstream, target, selected, *, instructions_only):
     if any(suite == "arena" for suite, _ in selected):
         shutil.copyfile(config, target / config.name)
     rows = []
+    controlled = set()
     for suite, name in selected:
         cases = (awfy_measure.arena_rows(config.parent, config) if suite == "arena"
                  else awfy_measure.runtime_cases(suite, directory / "awfy", upstream))
@@ -115,12 +116,15 @@ def stage(directory, upstream, target, selected, *, instructions_only):
         if not shipped.exists():
             strip_image(binary, shipped)
             shipped.chmod(0o755)
+        if suite != "arena":
+            controlled.add(shipped)
         row = {"name": f"{suite}/{name}", "argv": [f"./{shipped.name}", *arguments],
                "marker": marker.decode(),
                "workload_sources_sha256": report["measurement"]["workload_sources_sha256"]}
         if instructions_only:
             row.update({field: report["measurement"][field] for field in ("flags", "clang_sha256")})
         rows.append(row)
+    awfy_measure.answer_controls(target, upstream, controlled)
     return commit, rows
 
 

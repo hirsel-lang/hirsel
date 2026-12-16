@@ -174,6 +174,10 @@ def acquire(plan, destination, *, preflight=False, started_at=None, expected_pla
     evidence(destination / "host.json", facts | {"boot": boot, "method": method})
     place_cpus = set(facts["reserved_cpus"]) - {cpu} - set(siblings)
     wire.require(bool(place_cpus), "the reservation has no second physical core for the Frames Place")
+    for arm in request["arms"].values():
+        awfy = request_kit(plan, arm, "awfy")
+        awfy_measure.answer_controls(awfy / "awfy", awfy / "upstream", awfy_measure.case_images(
+            awfy_measure.answer_cases(awfy / "awfy", awfy / "upstream"), ("hirsel",)))
     arms = {}
     for name in request["order"]:
         kit_id, cases = staged[name]

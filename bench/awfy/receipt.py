@@ -27,7 +27,7 @@ from receipt_identity import (
     ARTIFACT_HASHES, CANDIDATE_HASHES, IDENTITY, WORKLOAD_IDENTITY, candidate_identity, match_rows, verified_build)
 from timing_shield import file_locks, hold, measurement_affinity
 
-VERSION = 6
+VERSION = 7
 REFUSED = 2
 RSS_LIMIT = 5
 GUARD_B_INSTRUCTION_LIMIT = Decimal("0.5")
@@ -195,6 +195,12 @@ def runtime_rows(args):
                 yield f"{suite}/{name}", (suite, name, directory, *commands["hirsel"])
 
 
+def control_hirsel_rows(cases, upstream):
+    """Run the AWFY answer controls on the Hirsel images these runtime rows will time."""
+    awfy_measure.control_located(upstream, ((directory, command[0]) for suite, _, directory, command, _ in cases
+                                            if suite != "arena"))
+
+
 def sample(args):
     if not any((args.awfy_build, args.pool_build, args.arena_build)):
         raise ValueError("choose at least one build directory")
@@ -213,6 +219,7 @@ def sample(args):
         cases = {key: cases[key] for key in args.only}
     if not cases:
         raise ValueError("no runtime rows selected")
+    control_hirsel_rows(cases.values(), args.upstream)
     out.mkdir(parents=True)
     receipt = make_receipt(cases)
     target = out / "receipt.json"
@@ -516,6 +523,10 @@ def cycle_pairs(args):
     if target.resolve() in {path.resolve() for path in [args.lock, *inputs]}:
         raise ValueError("--out must differ from the input receipts and lock")
     report = pair_report(args, "peer" if args.peer else "A/A" if args.aa else "A/B")
+    if args.peer and not args.multicore:
+        base, refusals = instruction_rows(inputs[0])
+        control_peers({key: base[key] for key in select_pair_rows(args.rows, base) if key not in refusals},
+                      args.upstream, args.peer)
     with hold(args.lock, force=True), tempfile.TemporaryDirectory() as temporary:
         siblings = sibling_cpus((args.cpu,))
         env = build.capped_env(Path(temporary))
@@ -587,6 +598,20 @@ def peer_commands(key, hirsel, upstream):
     if argv != hirsel["argv"] or marker.decode() != hirsel["marker"]:
         raise ValueError("the peer commands do not match the Hirsel receipt's workload")
     return commands
+
+
+def control_peers(hirsel_rows, upstream, peers):
+    """Run the AWFY answer controls on the peer images paired with these Hirsel receipt rows.
+
+    A row whose peer commands cannot be derived is refused later by its own pair."""
+    located = []
+    for key, hirsel in hirsel_rows.items():
+        try:
+            commands = peer_commands(key, hirsel, upstream) if hirsel.get("suite") != "arena" else {}
+        except INVALID_RECEIPT:
+            continue
+        located += [(hirsel["cwd"], commands[peer][0][0]) for peer in peers if commands]
+    awfy_measure.control_located(upstream, located)
 
 
 def peer_cycle_pairs(key, hirsel, args, siblings, env, report=None):
@@ -751,10 +776,13 @@ def pair_samples(args):
         raise ValueError("A/B requires --candidate-artifacts, candidate build directories and --aa")
     base_cases = dict(runtime_rows(args))
     keys = select_pair_rows(args.rows, base_cases)
+    candidate_cases = dict(runtime_rows(candidate)) if comparing else {}
+    control_hirsel_rows([cases[key] for cases in (base_cases, candidate_cases) if cases for key in keys],
+                        args.upstream)
     base = prepare_pair_rows(base_cases, keys, args.artifacts, args.upstream)
     after, noise = base, {}
     if comparing:
-        after = prepare_pair_rows(dict(runtime_rows(candidate)), keys, args.candidate_artifacts, args.upstream)
+        after = prepare_pair_rows(candidate_cases, keys, args.candidate_artifacts, args.upstream)
         control = read(args.aa)
         if control["comparison"] != "A/A":
             raise ValueError("--aa must name an A/A pair receipt")
@@ -855,7 +883,11 @@ def profile_peer_row(args):
     if key in refusals:
         raise ValueError(refusals[key])
     left = cycle_row(key, rows[key], "Hirsel", args.cpu)
-    rust = None if args.aa else peer_commands(key, left, args.upstream)["rust"]
+    rust = None
+    if not args.aa:
+        rust = peer_commands(key, left, args.upstream)["rust"]
+        image = rust[0][0]
+        awfy_measure.answer_controls(Path(left["cwd"]), args.upstream, {image: args.rust_image or image})
     return profile_peer.run(args, key, left, rust, cycle_samples, write)
 
 

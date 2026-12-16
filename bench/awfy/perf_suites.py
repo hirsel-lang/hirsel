@@ -114,7 +114,7 @@ def prepare(args):
         build.rust(inputs, matched=True)
         build.goose(inputs, matched=True)
         build.hirsel(inputs, matched=True, clang=build.llvm_path() / "bin/clang", launcher=())
-        for name in ("rebench.conf", "benchmarks/JavaScript/json.js"):
+        for name in ("rebench.conf", "test.conf", "benchmarks/JavaScript/json.js"):
             path = kit / "upstream" / name
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(upstream / name, path)
@@ -247,6 +247,8 @@ def acquire(args, producer, cpu, locked, dispatched):
     raw = args.out / "raw"
     provenance = arm_provenance(kit, locked)
     if suite == "awfy":
+        images = awfy_measure.case_images(awfy_measure.answer_cases(kit / "awfy", kit / "upstream"))
+        awfy_measure.answer_controls(kit / "awfy", kit / "upstream", images)
         try:
             require_dispatched_size(kit, dispatched, locked)
             size_suite(producer, kit / "awfy", kit / "upstream", provenance, raw, kit / "strip")

@@ -97,8 +97,7 @@ class WorkloadMatching(unittest.TestCase):
                     "--artifacts", str(toolchain), "--hirsel-entries", "pool_index",
                     "--goose", "goose", "--goose-entries", "pool_index"]
             with (patch.object(sys, "argv", argv), patch.object(build, "llvm_path", return_value=root),
-                  patch.object(build.subprocess, "run", side_effect=compile_image),
-                  patch.object(build, "control_answers")):
+                  patch.object(build.subprocess, "run", side_effect=compile_image)):
                 build.main()
             build_report = json.loads((out / "hirsel-pool_index-build.json").read_text())
             self.assertIn("awfy@1/pool_index/main", build_report["measurement"]["flags"])
@@ -131,7 +130,10 @@ class WorkloadMatching(unittest.TestCase):
                 self.assertEqual(command[1:], [pool, "1", inner, workload])
                 self.assertIsNotNone(re.fullmatch(marker, f"verified checksum={checksum}\n".encode()))
 
-    def test_answer_controls_refuse_images_without_live_answer_checks(self):
+    def test_sampler_times_no_image_that_fails_its_answer_controls(self):
+        # The sampler must control the images it is handed, whatever built them,
+        # and refuse before any timed call when an image accepts a wrong answer or
+        # refuses one by crashing or with a usage error.
         faithful = 'inner in ("1", "500", "750") if name == "Mandelbrot" else sys.argv[4] != "6"'
         behaviours = {
             "faithful": (faithful, "sys.exit(1)"),
@@ -158,16 +160,39 @@ class WorkloadMatching(unittest.TestCase):
                 image.write_text(f"#!{sys.executable}\nimport os, signal, sys\nname, inner = sys.argv[1], sys.argv[3]\n"
                                  f"if not ({answer_check}):\n    {refuse}\nprint('verified')\n")
                 image.chmod(0o755)
-                with patch.object(awfy_measure.subprocess, "run",
-                                  side_effect=lambda command, **kwargs: real_run(command[1:], **kwargs)):
-                    try:
-                        outcomes[label] = awfy_measure.answer_controls(build_dir, upstream, "hirsel", dict(os.environ))
-                    except ValueError as error:
-                        outcomes[label] = str(error)
-        self.assertEqual(outcomes["faithful"], {"hirsel-harness": 6})
+                out = Path(temp) / f"{build_dir.name}-samples"
+                timed = []
+                argv = ["awfy_measure.py", str(build_dir), str(out), "--upstream", str(upstream),
+                        "--sides", "hirsel", "--only", "Storage", "--build-cpus", "0", "--measure-cpus", "1"]
+                stderr = io.StringIO()
+                cwd = os.getcwd()
+                try:
+                    with (patch.object(sys, "argv", argv), patch.dict(os.environ), redirect_stderr(stderr),
+                          patch.object(awfy_measure, "LOCK", Path(temp) / "lock"),
+                          patch.object(awfy_measure, "validate_cpu_sets"),
+                          patch.object(awfy_measure, "sibling_cpus", return_value=()),
+                          patch.object(awfy_measure.os, "sched_setaffinity"),
+                          patch.object(awfy_measure, "stripped_size", return_value=1),
+                          patch.object(awfy_measure, "runtime",
+                                       side_effect=lambda command, *_, **__: timed.append(command) or {"status": "ok"}),
+                          patch.object(awfy_measure, "startup",
+                                       side_effect=lambda command, *_: timed.append(command) or 1),
+                          patch.object(awfy_measure.subprocess, "run",
+                                       side_effect=lambda command, **kwargs: real_run(command[1:], **kwargs)),
+                          redirect_stdout(io.StringIO())):
+                        code = awfy_measure.main()
+                except SystemExit as exit:
+                    code = exit.code
+                finally:
+                    os.chdir(cwd)
+                outcomes[label] = (code, len(timed), out.exists(), stderr.getvalue())
+        # Selecting Storage alone still controls the whole image, including its Mandelbrot row.
+        self.assertEqual(outcomes["faithful"][:3], (0, 2, True))
         for label in ("accepts any answer", "refuses by crashing", "refuses with a usage error"):
-            self.assertIn("hirsel-harness Mandelbrot 499: expected an answer refusal", outcomes[label], label)
-            self.assertIn("hirsel-harness Storage 1 6: expected an answer refusal", outcomes[label], label)
+            code, timed, sampled, stderr = outcomes[label]
+            self.assertEqual((code, timed, sampled), (1, 0, False), label)
+            self.assertIn("hirsel-harness Mandelbrot 499: expected an answer refusal", stderr, label)
+            self.assertIn("hirsel-harness Storage 1 6: expected an answer refusal", stderr, label)
 
 
 class MeasurementBoundaries(unittest.TestCase):
@@ -453,6 +478,7 @@ class PairedSampling(unittest.TestCase):
 
         with (tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()),
               patch.object(receipt, "runtime_rows", return_value=[(key, ())]),
+              patch.object(receipt, "control_hirsel_rows"),
               patch.object(receipt, "prepare_pair_rows", side_effect=[{key: base}] + [{key: base}, {key: candidate}] * 2),
               patch.object(receipt, "sibling_cpus", return_value=[18]),
               patch.object(receipt.os, "sched_setaffinity"), patch.object(receipt, "observe", side_effect=observe)):

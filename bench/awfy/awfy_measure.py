@@ -226,30 +226,52 @@ def upstream_test_sizes(upstream):
     return sizes
 
 
-def answer_controls(directory, upstream, side, env):
-    """Require each built image to verify every upstream test size and to refuse wrong answers."""
+def answer_cases(directory, upstream):
+    """Every AWFY workload row an image in `directory` serves, original and pool/index."""
+    return [*((name, commands) for name, commands in rows(directory, False, upstream) if name != "Hello"),
+            *matched_pool_rows(directory, upstream)]
+
+
+def case_images(cases, sides=SIDES):
+    """The built workload images that `cases` would time on `sides`."""
+    return {commands[side][0][0] for name, commands in cases if name != "Hello" for side in sides
+            if commands[side][0][0].is_file()}
+
+
+def answer_controls(directory, upstream, images):
+    """Admit `images` to timing only after each verifies every upstream test size and refuses wrong answers.
+
+    Every caller that times AWFY images runs this on the exact files it will time, before its first sample.
+    `images` names built images in `directory`, or maps each to the executable that stands in for it.
+    """
+    if not images:
+        return {}
     sizes = upstream_test_sizes(upstream)
-    cases = [case for case in rows(directory, False, upstream) if case[0] != "Hello"]
+    pairs = images.items() if isinstance(images, dict) else ((image, image) for image in images)
+    wanted = {Path(image).resolve(): Path(executable).resolve() for image, executable in pairs}
     controls = {}
-    for name, commands in [*cases, *matched_pool_rows(directory, upstream)]:
-        (binary, row, _, _, *args), marker = commands[side]
-        if not binary.is_file():
-            continue
-        workload = name.removesuffix("Pool")
-        runs = controls.setdefault(binary, {})
-        runs.update({(row, size, *args): (True, marker) for size in sizes[workload]})
-        if workload in UNSUPPORTED_SIZE:
-            runs[(row, UNSUPPORTED_SIZE[workload], *args)] = (False, marker)
-        if workload in WRONG_ANSWER_INPUT:
-            runs[(row, "1", WRONG_ANSWER_INPUT[workload])] = (False, marker)
-    failures = [f"{binary.name}: no wrong-answer control" for binary, runs in controls.items()
-                if all(accept for accept, _ in runs.values())]
-    for binary, runs in controls.items():
+    for name, commands in answer_cases(directory, upstream):
+        for side, ((binary, row, _, _, *args), marker) in commands.items():
+            if binary.resolve() not in wanted:
+                continue
+            workload = name.removesuffix("Pool")
+            _, runs = controls.setdefault(wanted[binary.resolve()], (side, {}))
+            runs.update({(row, size, *args): (True, marker) for size in sizes[workload]})
+            if workload in UNSUPPORTED_SIZE:
+                runs[(row, UNSUPPORTED_SIZE[workload], *args)] = (False, marker)
+            if workload in WRONG_ANSWER_INPUT:
+                runs[(row, "1", WRONG_ANSWER_INPUT[workload])] = (False, marker)
+    failures = [f"{image}: not an AWFY workload image in {directory}"
+                for image, executable in sorted(wanted.items()) if executable not in controls]
+    failures += [f"{binary.name}: no wrong-answer control" for binary, (_, runs) in controls.items()
+                 if all(accept for accept, _ in runs.values())]
+    env = {**os.environ, "HIRSEL_MEMORY_LIMIT": "2G", "HIRSEL_JOBS": "1"}
+    for binary, (side, runs) in controls.items():
+        refusal = ANSWER_REFUSAL[side]
         for (row, inner, *args), (accept, marker) in runs.items():
             run = subprocess.run([ROOT / "tools/capped", binary, row, "1", inner, *args],
                                  cwd=directory, env=env, capture_output=True)
             verified = any(re.fullmatch(marker, line) for line in run.stdout.splitlines(keepends=True))
-            refusal = ANSWER_REFUSAL[side]
             if accept:
                 passed = run.returncode == 0 and verified
             else:
@@ -261,7 +283,16 @@ def answer_controls(directory, upstream, side, env):
                                 f" got exit {run.returncode}")
     if failures:
         raise ValueError("AWFY answer controls failed:\n" + "\n".join(failures))
-    return {binary.name: len(runs) for binary, runs in controls.items()}
+    return {binary.name: len(runs) for binary, (_, runs) in controls.items()}
+
+
+def control_located(upstream, located):
+    """Run `answer_controls` on (directory, image) pairs, once per directory."""
+    grouped = {}
+    for directory, image in located:
+        grouped.setdefault(Path(directory), set()).add(image)
+    for directory, images in grouped.items():
+        answer_controls(directory, upstream, images)
 
 
 def runtime_cases(suite, directory, upstream):
@@ -332,16 +363,31 @@ def main():
     out = args.out.resolve()
     if out.is_relative_to(ROOT):
         parser.error("use an evidence directory outside the repo")
+    if args.size_board and (args.only or set(args.sides) != set(SIDES)):
+        parser.error("the size board requires all original workloads on all three sides")
+    cases = None if args.size_board else selected_cases(parser, args)
+    if cases and not args.arena:
+        try:
+            answer_controls(args.build.resolve(), args.upstream.resolve(), case_images(cases.items(), args.sides))
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"{error}\n")
     with measurement_slot():
         os.sched_setaffinity(0, {args.measure_cpus[0]})
         out.mkdir(parents=True, exist_ok=False)
-        return collect(parser, args, out, siblings)
+        return collect(args, out, siblings, cases)
 
 
-def collect(parser, args, out, siblings):
+def selected_cases(parser, args):
+    build = args.build.resolve()
+    upstream = args.upstream.resolve() if args.upstream else None
+    cases = dict(pool_rows(build, upstream) if args.pool else rows(build, args.arena, upstream))
+    if args.only and set(args.only) - cases.keys():
+        parser.error("unknown benchmark selection")
+    return {name: commands for name, commands in cases.items() if not args.only or name in args.only}
+
+
+def collect(args, out, siblings, cases):
     if args.size_board:
-        if args.only or set(args.sides) != set(SIDES):
-            parser.error("the size board requires all original workloads on all three sides")
         with smt_activity(siblings, "AWFY original size checks") as busy:
             result = size_board(args.build.resolve(), args.upstream.resolve())
         result["smt_busy_percent"] = busy
@@ -349,16 +395,10 @@ def collect(parser, args, out, siblings):
         print(json.dumps(result, indent=2))
         return 0
     os.environ.update(HIRSEL_MEMORY_LIMIT="2G", HIRSEL_JOBS="1")
-    upstream = args.upstream.resolve() if args.upstream else None
     os.chdir(args.build.resolve())
     sizes = {}
     results = {}
-    cases = dict(pool_rows(Path.cwd(), upstream) if args.pool else rows(Path.cwd(), args.arena, upstream))
-    if args.only and set(args.only) - cases.keys():
-        parser.error("unknown benchmark selection")
     for name, commands in cases.items():
-        if args.only and name not in args.only:
-            continue
         result = results.setdefault(name, {})
         for side in args.sides:
             command, marker = commands[side]

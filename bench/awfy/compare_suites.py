@@ -406,6 +406,9 @@ def prepare_awfy(out, args, goose, artifact_file, env, *, matched):
                                   hirsel_entries=entries, goose_entries=entries)
     for builder in (build.rust, build.goose, build.hirsel):
         builder(settings, matched=matched)
+    if matched:
+        images = awfy_measure.case_images(awfy_measure.answer_cases(out, args.awfy))
+        awfy_measure.answer_controls(out, args.awfy, images)
     return out
 
 def require_comparison_window():
