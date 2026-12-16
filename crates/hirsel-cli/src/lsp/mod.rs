@@ -1,7 +1,6 @@
 mod code_actions;
 mod completion;
 mod config;
-mod config_query;
 mod diagnostics;
 mod documents;
 mod file_uri;
@@ -687,15 +686,14 @@ impl State {
                         snapshot.inputs.owns(&path) && !snapshot.immutable.contains(&path);
                     match (kind, snapshot.configs.get(&path)) {
                         (QueryKind::Hover(position), Some(schema)) => {
-                            config_query::hover(text, schema, position, self.encoding)
-                                .unwrap_or_default()
+                            config::hover(text, schema, position, self.encoding).unwrap_or_default()
                         }
                         (QueryKind::Completion(position), Some(schema)) => {
-                            config_query::complete(text, schema, position, self.encoding)
+                            config::complete(text, schema, position, self.encoding)
                                 .unwrap_or_else(|| json!([]))
                         }
                         (QueryKind::Definition(position), Some(schema)) => {
-                            config_query::definition(text, schema, position, self.encoding)
+                            config::definition(text, schema, position, self.encoding)
                                 .and_then(|(span, target)| {
                                     navigation::definition(
                                         text,

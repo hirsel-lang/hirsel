@@ -643,3 +643,51 @@ fn registered_root_later_failure_is_never_replaced_by_earlier_success() {
     }
     client.shutdown(20);
 }
+
+#[test]
+fn nested_config_queries_distinguish_map_keys_fields_and_value_slots() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = root.join("hirsel.hcfg");
+    let mut client = Client::start(&driver(), &root, &root.join("cache"));
+    client.request(1, "initialize", json!({}));
+    assert!(client.response(1)["result"].is_object());
+    let source = r#"pkg_v1.Package(dependencies: [("😀", Path(major: 1, authority: [Clock]))])"#;
+    let at = |s: &str, offset| json!({"textDocument": {"uri": file_uri(&path)}, "position": position(s, offset)});
+    client.open(&path, source);
+    let start = source.find("major").unwrap();
+    client.request(2, "textDocument/hover", at(source, start));
+    let range = json!({"start": position(source, start), "end": position(source, start + 5)});
+    assert_eq!(
+        client.response(2)["result"],
+        json!({"range": range, "contents": {"kind": "markdown", "value": "`major: u32`\n\nRequired. Field of `pkg_v1.Dependency.Path`."}})
+    );
+    client.request(3, "textDocument/completion", at(source, start + 2));
+    assert_eq!(
+        client.response(3)["result"],
+        json!([{"label":"major","kind":5,"detail":"u32","textEdit":{"newText":"major","range":range}}])
+    );
+    client.request(
+        4,
+        "textDocument/hover",
+        at(source, source.find("Clock").unwrap()),
+    );
+    assert_eq!(
+        client.response(4)["result"]["contents"]["value"],
+        "`pkg_v1.Capability.Clock`"
+    );
+    client.request(
+        5,
+        "textDocument/completion",
+        at(source, source.find("😀").unwrap()),
+    );
+    assert_eq!(client.response(5)["result"], json!([]));
+    let partial = "pkg_v1.Package(stated_loops: Some(tr";
+    client.change(&path, 2, json!([{"text": partial}]));
+    client.request(6, "textDocument/completion", at(partial, partial.len()));
+    assert_eq!(
+        client.response(6)["result"][0]["textEdit"]["newText"],
+        "true"
+    );
+    client.shutdown(7);
+}

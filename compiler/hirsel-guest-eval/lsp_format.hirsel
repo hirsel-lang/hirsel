@@ -296,6 +296,12 @@ fn outline(input: Bytes) -> Bytes {
 }
 
 pub fn worker(input: Bytes) -> Bytes {
+    if list.len(input) > 0 && (input[0] == 4u8 || input[0] == 5u8) {
+        return match config_query(input) {
+            Ok(take response) => take response,
+            Error(_) => none_reply(),
+        }
+    }
     if list.len(input) > 0 && input[0] == 3u8 {
         return outline(input)
     }
@@ -472,4 +478,340 @@ pub fn worker(input: Bytes) -> Bytes {
         append_range(mut out, after, new_lo, new_hi)
     }
     take out
+}
+
+fn byte(input: Bytes, mut at: u64) -> Result[u8, ()] {
+    if at >= list.len(input) { return Error(()) }
+    let b = input[at]
+    at += 1
+    Ok(b)
+}
+
+fn word(input: Bytes, mut at: u64) -> Result[u64, ()] {
+    let Some(value) = read_u64(input, mut at) else { return Error(()) }
+    Ok(value)
+}
+
+fn text(input: Bytes, mut at: u64) -> Result[String, ()] {
+    let n = word(input, mut at)?
+    if n > list.len(input) - at { return Error(()) }
+    let Some(s) = string.view_utf8(list.slice(input, at, at + n)) else { return Error(()) }
+    at += n
+    Ok(clone(s))
+}
+
+fn put(mut out: Bytes, s: String) {
+    list.put_word_le(mut out, string.byte_len(s))
+    list.append(mut out, string.as_bytes(s))
+}
+
+fn cursor_probe(input: Bytes, mut at: u64) -> Result[Bytes, ()] {
+    let cursor = word(input, mut at)?
+    let count = word(input, mut at)?
+    let mut start = cursor
+    let mut end = cursor
+    let mut next = true
+    let mut colon = false
+    let mut balanced = true
+    let mut stack: Bytes = list.new()
+    for _ in 0u64 .. count {
+        let kind = byte(input, mut at)?
+        let lo = word(input, mut at)?
+        let hi = word(input, mut at)?
+        if lo > hi { return Error(()) }
+        if kind == b'i' && lo <= cursor && cursor <= hi && start == end {
+            start = lo
+            end = hi
+        } else if lo < cursor && (cursor < hi || cursor == hi && kind == b'#') {
+            return Error(())
+        } else if hi <= start {
+            if kind == b'(' { list.push(mut stack, b')') }
+            if kind == b'[' { list.push(mut stack, b']') }
+            if kind == b')' || kind == b']' {
+                if list.pop(mut stack) != Some(kind) { balanced = false }
+            }
+        } else if next && lo >= end && kind != b'#' {
+            colon = kind == b':'
+            next = false
+        }
+    }
+    let mut out: Bytes = [0u8]
+    list.put_word_le(mut out, start)
+    list.put_word_le(mut out, end)
+    list.push(mut out, if colon { 1u8 } else { 0u8 })
+    list.push(mut out, if balanced { 1u8 } else { 0u8 })
+    if balanced {
+        let n = list.len(stack)
+        list.put_word_le(mut out, n)
+        for i in 0u64 .. n { list.push(mut out, stack[n - 1 - i]) }
+    }
+    Ok(take out)
+}
+
+type Edge {
+    name: String,
+    fallback: String,
+    target: u64,
+}
+
+type SchemaRow {
+    kind: String,
+    module: String,
+    name: String,
+    edges: List[Edge],
+}
+
+type Step {
+    kind: String,
+    child: u64,
+    name: String,
+    start: u64,
+    end: u64,
+    labels: List[String],
+}
+
+type Query {
+    complete: bool,
+    prefix: String,
+    colon: bool,
+    offset: u64,
+    rows: List[SchemaRow],
+    path: List[Step],
+}
+
+fn read_query(input: Bytes, mut at: u64) -> Result[Query, ()] {
+    let complete = byte(input, mut at)?
+    let prefix = text(input, mut at)?
+    let colon = byte(input, mut at)?
+    let offset = word(input, mut at)?
+    let count = word(input, mut at)?
+    if complete > 1 || colon > 1 || count == 0 { return Error(()) }
+    let mut rows: List[SchemaRow] = list.new()
+    for _ in 0u64 .. count {
+        let kind = text(input, mut at)?
+        let owner = text(input, mut at)?
+        let name = text(input, mut at)?
+        let n = word(input, mut at)?
+        let mut edges: List[Edge] = list.new()
+        for _ in 0u64 .. n {
+            let label = text(input, mut at)?
+            let fallback = text(input, mut at)?
+            let target = word(input, mut at)?
+            if target >= count { return Error(()) }
+            list.push(mut edges, Edge(name: take label, fallback: take fallback, target: target))
+        }
+        list.push(mut rows, SchemaRow(kind: take kind, module: take owner, name: take name, edges: take edges))
+    }
+    let depth = word(input, mut at)?
+    let mut path: List[Step] = list.new()
+    for _ in 0u64 .. depth {
+        let kind = text(input, mut at)?
+        let child = word(input, mut at)?
+        let name = text(input, mut at)?
+        let start = word(input, mut at)?
+        let end = word(input, mut at)?
+        let n = word(input, mut at)?
+        let mut labels: List[String] = list.new()
+        for _ in 0u64 .. n { list.push(mut labels, text(input, mut at)?) }
+        list.push(mut path, Step(kind: take kind, child: child, name: take name, start: start, end: end, labels: take labels))
+    }
+    Ok(Query(complete: complete == 1, prefix: take prefix, colon: colon == 1, offset: offset, rows: take rows, path: take path))
+}
+
+fn detail(rows: List[SchemaRow], index: u64) -> Result[String, ()] {
+    let row = rows[index]
+    if row.kind == "Record" || row.kind == "Sum" || row.kind == "Scalar" {
+        return Ok(clone(row.name))
+    }
+    if row.kind == "Unit" { return Ok("()") }
+    let tuple = row.kind == "Tuple"
+    if !tuple && list.len(row.edges) != 1 { return Error(()) }
+    let mut result = if tuple { "(" } else if row.kind == "Map" { "Map[String, " } else { "\(row.kind)[" }
+    for i in 0u64 .. list.len(row.edges) {
+        let child = row.edges[i].target
+        if child >= index { return Error(()) }
+        if i > 0 { string.push(mut result, ", ") }
+        string.push(mut result, detail(rows, child)?)
+    }
+    string.push(mut result, if tuple { ")" } else { "]" })
+    Ok(take result)
+}
+
+fn edge_index(row: SchemaRow, name: String) -> Result[u64, ()] {
+    for i in 0u64 .. list.len(row.edges) {
+        if row.edges[i].name == name { return Ok(i) }
+    }
+    Error(())
+}
+
+fn occurrence(q: Query, step: Step, owner: SchemaRow, variant: String, field: Option[View[Edge]]) -> Result[Bytes, ()] {
+    let mut label = "\(owner.module).\(owner.name)"
+    if !string.is_empty(variant) { string.push(mut label, ".\(variant)") }
+    let mut markdown = "`\(label)`"
+    let mut name = string.new()
+    if let Some(f) = field {
+        name = clone(f.name)
+        let ty = q.rows[f.target]
+        let shown = detail(q.rows, f.target)?
+        let requirement = if !string.is_empty(f.fallback) {
+            "Optional. Defaults to `\(f.fallback)`."
+        } else if ty.kind == "Option" {
+            "Optional. Omission uses `None`."
+        } else { "Required." }
+        markdown = "`\(name): \(shown)`\n\n\(requirement) Field of `\(label)`."
+        if ty.kind == "Map" {
+            string.push(mut markdown, " Write a list of `(\"key\", value)` pairs with unique string keys.")
+        }
+        if ty.kind == "Sum" {
+            string.push(mut markdown, " Accepted cases are ")
+            for i in 0u64 .. list.len(ty.edges) {
+                if i > 0 { string.push(mut markdown, ", ") }
+                string.push(mut markdown, "`\(ty.edges[i].name)`")
+            }
+            string.push(mut markdown, ".")
+        }
+    }
+    let mut out: Bytes = [0u8]
+    list.put_word_le(mut out, step.start)
+    list.put_word_le(mut out, step.end)
+    put(mut out, owner.module)
+    put(mut out, owner.name)
+    put(mut out, variant)
+    put(mut out, name)
+    put(mut out, markdown)
+    Ok(take out)
+}
+
+fn offer(mut out: Bytes, prefix: String, name: String, kind: u8, shown: String, suffix: String) {
+    let n = string.byte_len(prefix)
+    if n > string.byte_len(name) || !bytes_eq(string.as_bytes(prefix), 0, string.as_bytes(name), 0, n) {
+        return
+    }
+    let count: u64 = list.word_le(out, 1)
+    list.set_word_le(mut out, 1, count + 1)
+    put(mut out, name)
+    list.push(mut out, kind)
+    put(mut out, shown)
+    put(mut out, "\(name)\(suffix)")
+}
+
+fn completions(q: Query, row: SchemaRow, call: Step, fields: bool) -> Result[Bytes, ()] {
+    let mut out: Bytes = [0u8]
+    list.put_word_le(mut out, 0u64)
+    if fields {
+        let suffix = if q.colon { "" } else { ": " }
+        for f in row.edges {
+            let mut used = false
+            for label in call.labels {
+                if label == f.name { used = true; break }
+            }
+            if !used {
+                let shown = detail(q.rows, f.target)?
+                offer(mut out, q.prefix, f.name, 5u8, shown, suffix)
+            }
+        }
+    } else if row.kind == "Sum" {
+        for variant in row.edges {
+            offer(mut out, q.prefix, variant.name, 20u8, row.name, "")
+        }
+    } else if row.kind == "Option" {
+        offer(mut out, q.prefix, "None", 20u8, "Option", "")
+        offer(mut out, q.prefix, "Some", 20u8, "Option", "")
+    } else if row.kind == "Scalar" && row.name == "bool" {
+        offer(mut out, q.prefix, "false", 12u8, "bool", "")
+        offer(mut out, q.prefix, "true", 12u8, "bool", "")
+    }
+    Ok(take out)
+}
+
+fn resolve(q: Query) -> Result[Bytes, ()] {
+    let mut index = 0u64
+    let mut i = 0u64
+    let n = list.len(q.path)
+    if n == 0 || q.rows[0].kind != "Record" || q.path[0].kind != "Call" { return Error(()) }
+    while i < n {
+        let step = q.path[i]
+        let row = q.rows[index]
+        i += 1
+        if step.kind == "Group" { continue }
+        if step.kind == "Path" || step.kind == "Call" && step.child == 0 {
+            if i == 1 {
+                if q.complete { return Error(()) }
+                return occurrence(q, step, row, "", None)
+            }
+            if q.complete { return completions(q, row, step, false) }
+            let head = if step.kind == "Call" { i } else { i - 1 }
+            if head >= n { return Error(()) }
+            let token = q.path[head]
+            if row.kind == "Sum" {
+                let variant = edge_index(row, token.name)?
+                return occurrence(q, token, row, row.edges[variant].name, None)
+            }
+            if row.kind == "Record" && row.name == token.name {
+                return occurrence(q, token, row, "", None)
+            }
+            return Error(())
+        }
+        if i == n { return Error(()) }
+        if step.kind == "Array" && (row.kind == "Map" || row.kind == "List") {
+            if row.kind == "Map" {
+                if q.path[i].kind != "Tuple" || q.path[i].child != 1 { return Error(()) }
+                i += 1
+            }
+            if list.len(row.edges) != 1 { return Error(()) }
+            index = row.edges[0].target
+            continue
+        }
+        if step.kind == "Tuple" && row.kind == "Tuple" {
+            if step.child >= list.len(row.edges) { return Error(()) }
+            index = row.edges[step.child].target
+            continue
+        }
+        if step.kind != "Call" { return Error(()) }
+        if row.kind == "Option" && step.name == "Some" && step.child == 1 {
+            if list.len(row.edges) != 1 { return Error(()) }
+            index = row.edges[0].target
+            continue
+        }
+        let mut variant = string.new()
+        let mut member = index
+        if row.kind == "Sum" {
+            let selected = edge_index(row, step.name)?
+            variant = clone(step.name)
+            member = row.edges[selected].target
+            if q.rows[member].kind == "Positional" {
+                let arg = step.child - 1
+                if arg >= list.len(q.rows[member].edges) { return Error(()) }
+                index = q.rows[member].edges[arg].target
+                continue
+            }
+            if q.rows[member].kind != "Labelled" { return Error(()) }
+        } else if row.kind != "Record" || i != 1 && row.name != step.name {
+            return Error(())
+        }
+        let fields = q.rows[member]
+        let arg = q.path[i]
+        if arg.kind != "Label" || q.offset < arg.end {
+            if q.complete { return completions(q, fields, step, true) }
+            if arg.kind != "Label" || q.offset < arg.start { return Error(()) }
+            let field = edge_index(fields, arg.name)?
+            return occurrence(q, arg, row, variant, Some(fields.edges[field]))
+        }
+        let field = edge_index(fields, arg.name)?
+        index = fields.edges[field].target
+        i += 1
+    }
+    Error(())
+}
+
+fn config_query(input: Bytes) -> Result[Bytes, ()] {
+    let mut at = 1u64
+    if input[0] == 4u8 {
+        let out = cursor_probe(input, mut at)?
+        if at != list.len(input) { return Error(()) }
+        return Ok(take out)
+    }
+    let query = read_query(input, mut at)?
+    if at != list.len(input) { return Error(()) }
+    resolve(query)
 }

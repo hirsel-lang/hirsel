@@ -78,7 +78,7 @@ pub(super) fn range(text: &Text, span: Span, encoding: Encoding) -> Option<Value
     }))
 }
 
-fn project<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> Option<T> {
+pub(super) fn project<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> Option<T> {
     use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
     let reply = hirsel_core_eval::validate::run_program(
         "hirsel.lsp-format.v1",
