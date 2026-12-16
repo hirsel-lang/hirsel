@@ -513,14 +513,16 @@ class FastMacTest(unittest.TestCase):
         ), patch.object(
             mac_native, "staged_cargo_fixtures", side_effect=fake_fixtures,
         ), patch.object(
-            mac_native, "cargo_executable", side_effect=["cli", "runtime"],
+            mac_native, "cargo_executable", side_effect=["launcher", "runtime"],
         ) as cargo:
             manifest = Path(scratch) / "native-tests.json"
             mac_native.build(manifest, mac_native.FAST_SUITES)
-            self.assertEqual(json.loads(manifest.read_text()), {"hirsel-cli": "cli", "hirsel-core-rt": "runtime"})
-            cli, runtime = cargo.call_args_list
-            self.assertEqual(cli.args[0], ["cargo", "test", "--locked", "--no-run", "-p", "hirsel-cli", "--lib"])
-            self.assertEqual(cli.args[1]["CARGO_HOME"], "/tmp/patched-cargo")
+            self.assertEqual(json.loads(manifest.read_text()),
+                             {"hirsel-cli-launcher": "launcher", "hirsel-core-rt": "runtime"})
+            launcher, runtime = cargo.call_args_list
+            self.assertEqual(launcher.args[0],
+                             ["cargo", "test", "--locked", "--no-run", "-p", "hirsel-cli-launcher", "--lib"])
+            self.assertEqual(launcher.args[1]["CARGO_HOME"], "/tmp/patched-cargo")
             self.assertEqual(runtime.args[0], ["cargo", "test", "--locked", "--no-run", "-p",
                                                "hirsel-core-rt", "--lib", "--features", "record",
                                                "--target=aarch64-apple-darwin"])
@@ -585,7 +587,7 @@ print(f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 1 filt
 ''')
             harness.chmod(0o755)
             manifest = root / "native-tests.json"
-            manifest.write_text(json.dumps({"hirsel-cli": str(harness), "hirsel-core-rt": str(harness)}))
+            manifest.write_text(json.dumps({"hirsel-cli-launcher": str(harness), "hirsel-core-rt": str(harness)}))
             trace = root / "trace"
             output = root / "output"
             absent = "launcher::supervision_laws::slow_exec_does_not_block_unrelated_start"
@@ -605,6 +607,38 @@ print(f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 1 filt
             ))
             self.assertEqual(json.loads(output.read_text().removeprefix("failures=")),
                              ["slow_exec_does_not_block_unrelated_start"])
+
+    def test_every_suite_selector_exists_in_its_target_crate_and_zero_matches_fail_closed(self):
+        def missing_selectors(suites):
+            missing = []
+            for package, (selection, cases) in suites.items():
+                crate_dir = mac_native.ROOT / "crates" / package
+                if selection == "--lib":
+                    sources = list((crate_dir / "src").rglob("*.rs"))
+                elif selection.startswith("--test="):
+                    target = selection.removeprefix("--test=")
+                    sources = [p for p in (crate_dir / "tests" / f"{target}.rs",) if p.is_file()]
+                    target_dir = crate_dir / "tests" / target
+                    if target_dir.is_dir():
+                        sources.extend(target_dir.rglob("*.rs"))
+                else:
+                    self.fail(f"Unexpected suite selection {selection!r} for {package}")
+                corpus = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in sources)
+                for case in cases:
+                    fn_name = case.rsplit("::", 1)[-1]
+                    if f"fn {fn_name}(" not in corpus and f"fn {fn_name} (" not in corpus:
+                        missing.append((package, selection, case))
+            return missing
+
+        self.assertEqual(missing_selectors(mac_native.FAST_SUITES), [])
+        self.assertEqual(missing_selectors(mac_native.SUITES), [])
+        stale = {"hirsel-cli": ("--lib", ("launcher::supervision_laws::slow_exec_does_not_block_unrelated_start",))}
+        self.assertEqual(missing_selectors(stale), [
+            ("hirsel-cli", "--lib", "launcher::supervision_laws::slow_exec_does_not_block_unrelated_start"),
+        ])
+        self.assertFalse(mac_native.one_pass(
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 428 filtered out; finished in 0.00s\n"
+        ))
 
 
 class CargoFixturesTest(unittest.TestCase):

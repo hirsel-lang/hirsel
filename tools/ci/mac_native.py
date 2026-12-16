@@ -38,7 +38,7 @@ RUNTIME_TESTS = ("--lib", (
     "host::entry::startup_host_tests::sealed_grant_enters_only_with_its_pipe_right",
 ))
 FAST_SUITES = {
-    "hirsel-cli": ("--lib", (
+    "hirsel-cli-launcher": ("--lib", (
         "launcher::supervision_laws::old_readiness_batch_cannot_fire_a_replacement_watch",
         "launcher::supervision_laws::slow_exec_does_not_block_unrelated_start",
     )),
