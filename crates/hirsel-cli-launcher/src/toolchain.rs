@@ -1,4 +1,3 @@
-pub use hirsel_cli_package::receipt::observe_install;
 use hirsel_cli_package::receipt::{RuntimeArchive, ToolchainRefusal as Refusal, no_supplier};
 use hirsel_core_driver::{
     NativeStop,

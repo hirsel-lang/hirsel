@@ -86,7 +86,7 @@ fn info(cap: Capabilities, options: Vec<CacheOption>) -> Result<serde_json::Valu
         launch::native_instance_limit(&mut assignments)?,
     );
     assignments.finish()?;
-    let archive = crate::operator_cli::upgrade::resolve_install(false)?
+    let archive = hirsel_cli_package::receipt::resolve_install(false)?
         .receipt
         .map(|(_, receipt)| receipt.archive_sha256);
     let workspace = Workspace::discover_for(&directory, false)?;

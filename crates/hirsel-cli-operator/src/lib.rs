@@ -4,9 +4,7 @@
 #[macro_use]
 extern crate hirsel_cli_output;
 
-use hirsel_cli_launcher::{
-    dev_client, launch_settings, launcher, operator, sizing, tape_cli, toolchain,
-};
+use hirsel_cli_launcher::{dev_client, launch_settings, launcher, operator, sizing, tape_cli};
 
 pub mod operator_cli;
 

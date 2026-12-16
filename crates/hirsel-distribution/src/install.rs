@@ -27,19 +27,6 @@ pub enum Method {
     Unknown,
 }
 
-impl Method {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Standalone => "standalone",
-            Self::Homebrew => "homebrew",
-            Self::Pacman => "pacman",
-            Self::Nix => "nix",
-            Self::DevCheckout => "dev-checkout",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
 pub struct Identity<'a> {
     pub executable: &'a Path,
     pub executable_metadata: &'a Metadata,

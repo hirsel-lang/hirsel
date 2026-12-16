@@ -75,9 +75,9 @@ pub(super) fn run(
             let json = hirsel_cli_args::render::detect_json_invocation(&args).is_some();
             let name = hirsel_cli_args::command_path(&args);
             if matches!(name, "version" | "upgrade") {
-                return conclude(Outcome::Exit(crate::operator_cli::upgrade::invalid_parse(
+                return conclude(Outcome::Exit(hirsel_cli_package::receipt::invalid_install(
                     name, &args, error, json,
-                )));
+                )?));
             }
             if matches!(name, "add" | "update" | "remove") {
                 let plan = args
@@ -133,10 +133,10 @@ pub(super) fn run(
             conclude(Outcome::Exit(compute::parity(compiler, request)?))
         }
         Invocation::Version(request) => conclude(Outcome::Exit(
-            crate::operator_cli::upgrade::version(compiler, request),
+            hirsel_cli_package::receipt::version(compiler, request)?,
         )),
         Invocation::Upgrade(request) => conclude(Outcome::Exit(
-            crate::operator_cli::upgrade::upgrade(request),
+            hirsel_cli_package::receipt::upgrade(request)?,
         )),
         Invocation::Toolchain(request) => conclude(Outcome::Exit(hirsel_cli_output::invalid(
             request.command.name,

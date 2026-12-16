@@ -137,17 +137,6 @@ impl Failure {
             .unwrap_or_else(|| self.refusal.exit_class.code())
     }
 
-    pub fn distribution(failure: hirsel_distribution::Failure) -> Self {
-        let (refusal, diagnostics, next) = failure.to_envelope_parts();
-        Self {
-            refusal,
-            diagnostics,
-            next,
-            exit_override: None,
-            rerun: None,
-        }
-    }
-
     pub fn input(field: &'static str, detail: impl Display) -> Self {
         Self::new(
             RefusalCode::InvalidInput,

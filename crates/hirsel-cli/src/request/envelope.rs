@@ -21,7 +21,7 @@ pub(crate) fn error_to_envelope(
     };
     let error = match error.downcast::<hirsel_distribution::Failure>() {
         Ok(failure) => {
-            env.fail(Failure::distribution(*failure));
+            env.fail(hirsel_cli_package::receipt::distribution_failure(&failure));
             return env;
         }
         Err(error) => error,

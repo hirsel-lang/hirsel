@@ -55,7 +55,6 @@ pub mod tape_capture;
 mod template_audit;
 #[cfg(test)]
 mod template_stream_law;
-pub mod upgrade;
 
 pub use decision::decide;
 pub use finite::get;

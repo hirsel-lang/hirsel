@@ -1,12 +1,15 @@
 use crate::package_update::plan::{Plan, digest};
 use hirsel_cli_args::results::{PackageEdit, PackageEditRefused};
 use hirsel_cli_args::{
-    Action, AddOption, DecideOption, Invocation, RemoveOption, Request, UpdateOption,
+    Action, AddOption, DecideOption, Invocation, ParseError, RemoveOption, Request, UpdateOption,
+    UpgradeOption, VersionOption,
 };
-use hirsel_cli_output::{Envelope, Failure};
+use hirsel_cli_output::{ContractMode, Envelope, Failure};
 use hirsel_config_schema::host_v1 as h;
 use hirsel_core_driver::installation::{self, Installed};
-use hirsel_distribution::{Identity, Install};
+use hirsel_distribution::{
+    Channel, Code, Failure as InstallFailure, Identity, Install, VersionFacts, display_path,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
@@ -27,7 +30,7 @@ pub(crate) fn render(kind: &str, facts: impl Serialize) -> Result<String, String
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
-pub fn observe_install(
+fn observe_install(
     executable: &Path,
     installed: Option<&Installed>,
     query_managers: bool,
@@ -43,6 +46,166 @@ pub fn observe_install(
         },
         query_managers,
     ))
+}
+
+pub fn resolve_install(query_managers: bool) -> Result<Install, InstallFailure> {
+    let executable = hirsel_host_tools::compiler_executable().map_err(|error| {
+        if error.kind() == io::ErrorKind::Unsupported {
+            InstallFailure::input("installation", error.to_string())
+        } else {
+            InstallFailure::new(
+                Code::Filesystem,
+                "cannot locate the running Hirsel executable",
+            )
+        }
+    })?;
+    let registration = match Installed::discover(&executable) {
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            return Err(InstallFailure::input("installation", error.to_string()));
+        }
+        result => result.ok().flatten(),
+    };
+    observe_install(&executable, registration.as_ref(), query_managers).map_err(|_| {
+        InstallFailure::new(
+            Code::Filesystem,
+            "cannot inspect the running Hirsel executable",
+        )
+    })
+}
+
+pub fn version(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    request: Request<VersionOption>,
+) -> Result<i32, String> {
+    let machine = request.options.contains(&VersionOption::Json);
+    let mut envelope = Envelope::read("version");
+    let identity = compiler.0.to_string();
+    let facts = match version_facts(&identity) {
+        Ok(facts) => facts,
+        Err(failure) => return fail_install(envelope, failure, machine),
+    };
+    if machine {
+        envelope.set_result(json!(facts));
+        return Ok(envelope.render(true));
+    }
+
+    print!("{}", version_text(&facts)?);
+    Ok(0)
+}
+
+fn version_facts(compiler: &str) -> Result<VersionFacts<'_>, InstallFailure> {
+    let install = resolve_install(false)?;
+    let version = installation::version()
+        .map_err(|error| InstallFailure::new(Code::IntegrityFailure, error.to_string()))?;
+    Ok(VersionFacts {
+        version,
+        commit: install.commit,
+        compiler,
+        toolchain_sha256: install
+            .receipt
+            .as_ref()
+            .map(|(_, receipt)| receipt.archive_sha256),
+        target: hirsel_core_driver::host::HOST_TARGET.triple(),
+        install_prefix: install.prefix,
+        install_method: install.method,
+        receipt: install.receipt.map(|(path, _)| path),
+    })
+}
+
+fn version_text(facts: &VersionFacts<'_>) -> Result<String, String> {
+    render(
+        "version",
+        (
+            facts.version,
+            &facts.commit,
+            facts.compiler,
+            facts.toolchain_sha256,
+            facts.target,
+            facts.install_prefix.as_deref().map(display_path),
+            facts.install_method,
+            facts.receipt.as_deref().map(display_path),
+        ),
+    )
+}
+
+fn upgrade_contract(check: bool, dry_run: bool) -> ContractMode {
+    if check {
+        ContractMode::Read
+    } else if dry_run {
+        ContractMode::Plan
+    } else {
+        ContractMode::Submit
+    }
+}
+
+pub fn invalid_install(
+    command: &str,
+    args: &[String],
+    error: ParseError,
+    machine: bool,
+) -> Result<i32, String> {
+    let mut envelope = Envelope::read(command.to_owned());
+    if command == "upgrade" {
+        envelope.contract = upgrade_contract(
+            args.iter().any(|a| a == "--check"),
+            args.iter().any(|a| a == "--dry-run"),
+        );
+    }
+    let field = match error {
+        ParseError::Duplicate { option, .. } => option.trim_start_matches('-'),
+        _ => "arguments",
+    };
+    fail_install(
+        envelope,
+        InstallFailure::input(field, error.into_detail()),
+        machine,
+    )
+}
+
+pub fn upgrade(request: Request<UpgradeOption>) -> Result<i32, String> {
+    use UpgradeOption as Opt;
+    let flags = &request.options;
+    let mut envelope = Envelope::read("upgrade");
+    envelope.contract = upgrade_contract(
+        flags.contains(&Opt::UpgradeCheck),
+        flags.contains(&Opt::UpgradeDryRun),
+    );
+    let failure = match Channel::for_upgrade(flags).and_then(|_| resolve_install(true)) {
+        Ok(install) => install.refusal,
+        Err(failure) => failure,
+    };
+    if failure.code != Code::InvalidInput {
+        envelope.set_target(json!(hirsel_core_driver::host::HOST_TARGET.triple()));
+    }
+    fail_install(envelope, failure, flags.contains(&Opt::Json))
+}
+
+pub fn distribution_failure(failure: &InstallFailure) -> Failure {
+    let (refusal, diagnostics, next) = failure.to_envelope_parts();
+    Failure::with_diagnostics(refusal, diagnostics).with_next(next)
+}
+
+fn fail_install(
+    mut envelope: Envelope,
+    failure: InstallFailure,
+    machine: bool,
+) -> Result<i32, String> {
+    if machine {
+        envelope.outcome.effect = failure.effect.envelope_effect();
+        envelope.fail(distribution_failure(&failure));
+        return Ok(envelope.render(true));
+    }
+    let message = render(
+        "install_failure",
+        (
+            failure.code.name(),
+            failure.detail,
+            failure.effect.name(),
+            failure.next,
+        ),
+    )?;
+    eprint!("{message}");
+    Ok(failure.code.exit())
 }
 
 /// Fixed encoding shared with toolchain() in package_report.hirsel.
@@ -532,4 +695,40 @@ fn resume(
     // Keep the public command as op decide, but digest the original edit.
     receipt.action = Some("update");
     crate::package_update::execute(compiler, req, &intent.directory, receipt)
+}
+
+#[test]
+fn version_reports_all_install_methods_and_escaped_paths() {
+    use hirsel_distribution::{Digest, Method};
+    use std::os::unix::ffi::OsStrExt;
+
+    for (install_method, name) in [
+        (Method::Standalone, "standalone"),
+        (Method::Homebrew, "homebrew"),
+        (Method::Pacman, "pacman"),
+        (Method::Nix, "nix"),
+        (Method::DevCheckout, "dev-checkout"),
+        (Method::Unknown, "unknown"),
+    ] {
+        let facts = VersionFacts {
+            version: "1.2.3",
+            commit: Some("abc".into()),
+            compiler: "c",
+            toolchain_sha256: Some(Digest::of(b"")),
+            target: "x86",
+            install_prefix: Some("/a\nb".into()),
+            install_method,
+            receipt: Some(std::ffi::OsStr::from_bytes(b"/r\xff").into()),
+        };
+        assert_eq!(
+            version_text(&facts).unwrap(),
+            format!(
+                "hirsel 1.2.3\ncommit abc\ncompiler c\ntoolchain sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\ntarget x86\nprefix /a\\nb\ninstall {name}\nreceipt /r\\xff\n"
+            )
+        );
+        let json = json!(facts);
+        assert_eq!(json["install_method"], name);
+        assert_eq!(json["install_prefix"], "/a\nb");
+        assert!(json["receipt"].is_null());
+    }
 }

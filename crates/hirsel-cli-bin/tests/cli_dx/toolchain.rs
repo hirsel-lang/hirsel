@@ -501,3 +501,50 @@ fn compiler_worker_skips_manager_home_lease_under_inaccessible_home() {
         );
     }
 }
+
+#[test]
+fn upgrade_rejects_conflicting_and_duplicate_options_before_install_discovery() {
+    for (flags, contract, field, detail) in [
+        (
+            ["--dry-run", "--check"],
+            "read",
+            "mode",
+            "--check and --dry-run are mutually exclusive",
+        ),
+        (
+            ["--dry-run", "--dry-run"],
+            "plan",
+            "dry-run",
+            "--dry-run given twice",
+        ),
+        (
+            ["--channel", "invalid"],
+            "submit",
+            "channel",
+            "expected latest, canary or nightly",
+        ),
+    ] {
+        let run = |extra: &[&str]| {
+            Command::new(hirsel_bin())
+                .arg("upgrade")
+                .args(flags)
+                .args(extra)
+                .output()
+                .unwrap()
+        };
+        let text = run(&[]);
+        assert_eq!(text.status.code(), Some(2));
+        assert!(text.stdout.is_empty());
+        assert_eq!(stderr(&text), format!("hirsel: invalid_input: {detail}\n"));
+        let machine = run(&["--json"]);
+        assert_eq!(machine.status.code(), Some(2));
+        assert!(machine.stderr.is_empty());
+        let reply: serde_json::Value = serde_json::from_slice(&machine.stdout).unwrap();
+        assert_eq!(reply["contract"], contract);
+        assert!(reply["target"].is_null());
+        assert_eq!(reply["outcome"]["effect"], "none");
+        assert_eq!(reply["error"]["code"], "invalid_input");
+        assert_eq!(reply["error"]["field"], field);
+        assert_eq!(reply["error"]["message"], detail);
+    }
+}

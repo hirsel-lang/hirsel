@@ -36,21 +36,7 @@ pub(super) fn run(
     let flags = &request.options;
     let check = flags.contains(&Opt::UpgradeCheck);
     let dry = flags.contains(&Opt::UpgradeDryRun);
-    if check && dry {
-        return Err(Failure::input(
-            "mode",
-            "--check and --dry-run are mutually exclusive",
-        ));
-    }
-    let tag = flags.iter().find_map(|f| match f {
-        Opt::UpgradeVersion(v) => Some(v),
-        _ => None,
-    });
-    let named = flags.iter().find_map(|f| match f {
-        Opt::UpgradeChannel(name) => Some(name.as_str()),
-        _ => None,
-    });
-    let channel = Channel::select(tag.map(String::as_str), named)?;
+    let channel = Channel::for_upgrade(flags)?;
     let launcher = ownership::check_owner(home, executable)?;
     let state = state(home)?;
     let default = default_release(state.as_ref())?

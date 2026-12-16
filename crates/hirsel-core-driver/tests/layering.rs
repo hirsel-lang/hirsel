@@ -218,10 +218,8 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-core-ir"
                         | "hirsel-core-syntax"
                         | "hirsel-data"
-                        | "hirsel-distribution"
                         | "hirsel-durable-publish"
                         | "hirsel-envelope"
-                        | "hirsel-host-tools"
                         | "hirsel-guard"
                         | "hirsel-pkg"
                         | "hirsel-rt-kernel"
@@ -299,11 +297,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
             kind == Kind::Production
                 && matches!(
                     to,
-                    "hirsel-cli-args"
-                        | "hirsel-config-schema"
-                        | "hirsel-distribution"
-                        | "hirsel-envelope"
-                        | "hirsel-guard"
+                    "hirsel-cli-args" | "hirsel-config-schema" | "hirsel-envelope" | "hirsel-guard"
                 )
         }
         _ if matches!(
