@@ -1,0 +1,1324 @@
+// Sealed DNS provider planning, response parsing, and AWS SigV4 signing for `hirsel front`.
+// Wire protocol (bincode fixed-int):
+//   Op 0: (0u8, api_base, zone_id, token, name, kind, ip, ttl: u32, proxied: bool)
+//         -> 0u8 + (secure: bool, HttpReq) | 1u8 + err
+//   Op 1: (1u8, api_base, zone_id, token, name, kind, ip, ttl: u32, proxied: bool, status: u16, body: Bytes)
+//         -> 0u8 + CfPlan | 1u8 + err
+//   Op 2: (2u8, op_name, want_id: bool, status: u16, body: Bytes)
+//         -> 0u8 + Option<String> | 1u8 + err
+//   Op 3: (3u8, api_base, hosted_zone, access_key_id, secret_key, name, kind, ip, ttl: u32, unix_secs: u64)
+//         -> 0u8 + (secure: bool, HttpReq) | 1u8 + err
+//   Op 4: (4u8, api_base, hosted_zone, access_key_id, secret_key, name, kind, ip, ttl: u32, unix_secs: u64, status: u16, body: Bytes)
+//         -> 0u8 + R53Plan | 1u8 + err
+//   Op 5: (5u8, existed: bool, status: u16, body: Bytes)
+//         -> 0u8 + (action: u8, Option<String>) | 1u8 + err
+
+fn read_u8(data: Bytes, mut at: u64) -> u8 {
+    if at >= list.len(data) {
+        fail("truncated dns provider input")
+    }
+    let b = data[at]
+    at += 1u64
+    b
+}
+
+fn read_bool(data: Bytes, mut at: u64) -> bool {
+    let b = read_u8(data, mut at)
+    if b > 1u8 {
+        fail("invalid bool in dns provider input")
+    }
+    b == 1u8
+}
+
+fn read_u16_le(data: Bytes, mut at: u64) -> u16 {
+    if at + 2u64 > list.len(data) {
+        fail("truncated dns provider u16")
+    }
+    let lo: u16 = int.widen(data[at])
+    let hi: u16 = int.widen(data[at + 1u64])
+    at += 2u64
+    lo | (hi << 8u16)
+}
+
+fn read_u32_le(data: Bytes, mut at: u64) -> u32 {
+    if at + 4u64 > list.len(data) {
+        fail("truncated dns provider u32")
+    }
+    let b0: u32 = int.widen(data[at])
+    let b1: u32 = int.widen(data[at + 1u64])
+    let b2: u32 = int.widen(data[at + 2u64])
+    let b3: u32 = int.widen(data[at + 3u64])
+    at += 4u64
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn read_u64_le(data: Bytes, mut at: u64) -> u64 {
+    if at + 8u64 > list.len(data) {
+        fail("truncated dns provider u64")
+    }
+    let n: u64 = list.word_le(data, at)
+    at += 8u64
+    n
+}
+
+fn read_bytes(data: Bytes, mut at: u64) -> Bytes {
+    let n = read_u64_le(data, mut at)
+    if at + n > list.len(data) {
+        fail("truncated dns provider bytes")
+    }
+    let mut out: Bytes = list.new()
+    for i in at .. (at + n) {
+        list.push(mut out, data[i])
+    }
+    at += n
+    take out
+}
+
+fn read_str(data: Bytes, mut at: u64) -> String {
+    let raw = read_bytes(data, mut at)
+    let Ok(text) = string.from_utf8(take raw) else {
+        fail("non-utf8 dns provider string")
+    }
+    take text
+}
+
+fn put_u32_le(mut out: Bytes, v: u32) {
+    list.push(mut out, int.truncate(v))
+    list.push(mut out, int.truncate(v >> 8u32))
+    list.push(mut out, int.truncate(v >> 16u32))
+    list.push(mut out, int.truncate(v >> 24u32))
+}
+
+fn put_u64_le(mut out: Bytes, v: u64) {
+    for i in 0u64 .. 8u64 {
+        list.push(mut out, int.truncate(v >> (i * 8u64)))
+    }
+}
+
+fn put_bytes(mut out: Bytes, data: Bytes) {
+    put_u64_le(mut out, list.len(data))
+    list.append(mut out, data)
+}
+
+fn put_str(mut out: Bytes, s: String) {
+    put_bytes(mut out, string.as_bytes(s))
+}
+
+fn put_opt_str(mut out: Bytes, s: Option[String]) {
+    match s {
+        None => list.push(mut out, 0u8),
+        Some(v) => {
+            list.push(mut out, 1u8)
+            put_str(mut out, v)
+        },
+    }
+}
+
+fn ok_raw(payload: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.push(mut out, 0u8)
+    list.append(mut out, payload)
+    take out
+}
+
+fn err_msg(msg: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.push(mut out, 1u8)
+    list.append(mut out, string.as_bytes(msg))
+    take out
+}
+
+type HttpReq {
+    method: u8,
+    url: String,
+    headers: List[(String, String)],
+    body: Bytes,
+    label: String,
+}
+
+fn put_req(mut out: Bytes, req: HttpReq) {
+    list.push(mut out, req.method)
+    put_str(mut out, req.url)
+    put_u64_le(mut out, list.len(req.headers))
+    for i in 0u64 .. list.len(req.headers) {
+        let (k, v) = req.headers[i]
+        put_str(mut out, k)
+        put_str(mut out, v)
+    }
+    put_bytes(mut out, req.body)
+    put_str(mut out, req.label)
+}
+
+fn ascii_lower(b: u8) -> u8 noalloc {
+    if b >= b'A' && b <= b'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+fn eq_ignore_ascii_case(a: String, b: String) -> bool noalloc {
+    let ab = string.as_bytes(a)
+    let bb = string.as_bytes(b)
+    if list.len(ab) != list.len(bb) {
+        return false
+    }
+    for i in 0u64 .. list.len(ab) {
+        if ascii_lower(ab[i]) != ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn trim_end_byte(s: String, target: u8) -> String {
+    let b = string.as_bytes(s)
+    let mut end = list.len(b)
+    while end > 0u64 && b[end - 1u64] == target {
+        end -= 1u64
+    }
+    clone(string.slice(s, 0u64, end))
+}
+
+fn trim_start_byte(s: String, target: u8) -> String {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    let mut start = 0u64
+    while start < n && b[start] == target {
+        start += 1u64
+    }
+    clone(string.slice(s, start, n))
+}
+
+fn trim_ascii_ws(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut start = 0u64
+    let mut end = list.len(b)
+    while start < end
+        && (b[start] == b' ' || b[start] == b'\t' || b[start] == b'\n' || b[start] == b'\r') {
+        start += 1u64
+    }
+    while end > start
+        && (b[end - 1u64] == b' '
+            || b[end - 1u64] == b'\t'
+            || b[end - 1u64] == b'\n'
+            || b[end - 1u64] == b'\r') {
+        end -= 1u64
+    }
+    clone(string.slice(s, start, end))
+}
+
+fn push_rev_ascii(mut out: String, digits: Bytes) {
+    let mut rev: Bytes = list.new()
+    let mut i = list.len(digits)
+    while i > 0u64 {
+        i -= 1u64
+        list.push(mut rev, digits[i])
+    }
+    string.push(mut out, result.unwrap(string.from_utf8(take rev)))
+}
+
+fn push_u64_dec(mut out: String, v: u64) {
+    if v == 0u64 {
+        string.push_char(mut out, '0')
+        return
+    }
+    let mut digits: Bytes = list.new()
+    let mut n = v
+    while n > 0u64 {
+        let d: u8 = int.truncate(n % 10u64)
+        list.push(mut digits, b'0' + d)
+        n /= 10u64
+    }
+    push_rev_ascii(mut out, digits)
+}
+
+fn push_i64_dec(mut out: String, v: i64) {
+    if v == 0i64 {
+        string.push_char(mut out, '0')
+        return
+    }
+    let mut n = v
+    if n < 0i64 {
+        string.push_char(mut out, '-')
+        if n == -9223372036854775807i64 - 1i64 {
+            string.push(mut out, "9223372036854775808")
+            return
+        }
+        n = 0i64 - n
+    }
+    let mut digits: Bytes = list.new()
+    while n > 0i64 {
+        let d: u8 = int.truncate(n % 10i64)
+        list.push(mut digits, b'0' + d)
+        n /= 10i64
+    }
+    push_rev_ascii(mut out, digits)
+}
+
+fn push_padded_u64(mut out: String, v: u64, width: u64) {
+    let mut tmp = string.new()
+    push_u64_dec(mut tmp, v)
+    let mut len = string.byte_len(tmp)
+    while len < width {
+        string.push_char(mut out, '0')
+        len += 1u64
+    }
+    string.push(mut out, tmp)
+}
+
+fn parse_u32_dec(s: String) -> Option[u32] noalloc {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0u64 {
+        return None
+    }
+    let mut acc: u64 = 0u64
+    for i in 0u64 .. n {
+        let c = b[i]
+        if c < b'0' || c > b'9' {
+            return None
+        }
+        let digit: u64 = int.widen(c - b'0')
+        acc = acc * 10u64 + digit
+        if acc > 4294967295u64 {
+            return None
+        }
+    }
+    Some(int.truncate(acc))
+}
+
+fn percent_encode(input: String) -> String {
+    let raw = string.as_bytes(input)
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. list.len(raw) {
+        let b = raw[i]
+        let unreserved = (b >= b'A' && b <= b'Z')
+            || (b >= b'a' && b <= b'z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-'
+            || b == b'.'
+            || b == b'_'
+            || b == b'~'
+        if unreserved {
+            list.push(mut out, b)
+        } else {
+            let (hi, lo) = std.hex.encode_byte(b, true)
+            list.push(mut out, b'%')
+            list.push(mut out, hi)
+            list.push(mut out, lo)
+        }
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn hex_lower_32(digest: Inline[u8, 32]) -> String {
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. 32u64 {
+        let (hi, lo) = std.hex.encode_byte(digest[i], false)
+        list.push(mut out, hi)
+        list.push(mut out, lo)
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn sha256_hex(data: Bytes) -> String {
+    hex_lower_32(std.sha256.hash(data))
+}
+
+fn hmac_bytes(key: Bytes, data: Bytes) -> Bytes {
+    let tag = std.hmac.sha256(key, data)
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. 32u64 {
+        list.push(mut out, tag[i])
+    }
+    take out
+}
+
+fn ip_equal(a: String, b: String) -> bool noalloc {
+    let Ok(ia) = std.net.parse_ip(a) else {
+        return false
+    }
+    let Ok(ib) = std.net.parse_ip(b) else {
+        return false
+    }
+    match (std.net.v4_bits(ia), std.net.v4_bits(ib)) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => match (std.net.v6_bits(ia), std.net.v6_bits(ib)) {
+            (Some((x0, x1)), Some((y0, y1))) => x0 == y0 && x1 == y1,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+type Endpoint {
+    base: String,
+    secure: bool,
+    authority: String,
+}
+
+fn validate_endpoint(api_base: String, for_route53: bool) -> Result[Endpoint, String] {
+    let base = trim_end_byte(api_base, b'/')
+    let raw = string.as_bytes(base)
+    for i in 0u64 .. list.len(raw) {
+        let c = raw[i]
+        if c <= 32u8 || c == 127u8 {
+            return Error(
+                if for_route53 {
+                    "invalid Route 53 endpoint URL: invalid uri character"
+                } else {
+                    "invalid DNS provider URL: invalid uri character"
+                },
+            )
+        }
+    }
+    let (secure, rest_start) = if string.starts_with(base, "https://") {
+        (true, 8u64)
+    } else if string.starts_with(base, "http://") {
+        (false, 7u64)
+    } else {
+        let mut has_colon = false
+        for i in 0u64 .. list.len(raw) {
+            if raw[i] == b':' {
+                has_colon = true
+            }
+        }
+        if !has_colon {
+            return Error(
+                if for_route53 {
+                    "invalid Route 53 endpoint URL: invalid format"
+                } else {
+                    "invalid DNS provider URL: invalid format"
+                },
+            )
+        }
+        return Error("DNS provider URL must use https")
+    }
+    let mut auth_end = list.len(raw)
+    for i in rest_start .. list.len(raw) {
+        let c = raw[i]
+        if c == b'/' || c == b'?' || c == b'#' {
+            auth_end = i
+            break
+        }
+    }
+    let authority = clone(string.slice(base, rest_start, auth_end))
+    if string.byte_len(authority) == 0u64 {
+        return Error(
+            if for_route53 {
+                "Route 53 endpoint URL missing host"
+            } else {
+                "invalid DNS provider URL: empty host"
+            },
+        )
+    }
+    let auth_bytes = string.as_bytes(authority)
+    let host = if auth_bytes[0] == b'[' {
+        let mut close_idx = 0u64
+        let mut found = false
+        for i in 1u64 .. list.len(auth_bytes) {
+            if auth_bytes[i] == b']' {
+                close_idx = i
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Error(
+                if for_route53 {
+                    "invalid Route 53 endpoint URL: unclosed bracket"
+                } else {
+                    "invalid DNS provider URL: unclosed bracket"
+                },
+            )
+        }
+        clone(string.slice(authority, 0u64, close_idx + 1u64))
+    } else {
+        let mut colon_idx = list.len(auth_bytes)
+        for i in 0u64 .. list.len(auth_bytes) {
+            if auth_bytes[i] == b':' {
+                colon_idx = i
+                break
+            }
+        }
+        clone(string.slice(authority, 0u64, colon_idx))
+    }
+    if !secure {
+        let loopback = host == "127.0.0.1"
+            || host == "::1"
+            || host == "[::1]"
+            || host == "localhost"
+        if !loopback {
+            return Error("plain HTTP DNS endpoints are permitted on loopback only")
+        }
+    }
+    Ok(Endpoint(base: clone(base), secure, authority: clone(authority)))
+}
+
+fn cloudflare_error(op: String, status: u16, body: Bytes) -> String {
+    let mut details = string.new()
+    if let Ok(text) = string.from_utf8(clone(body)) {
+        region r {
+            if let Ok(doc) = std.json.parse(r, take text) {
+                if let Obj(ms) = doc {
+                    if let Some(errs) = std.json.find(ms, "errors") {
+                        if let Arr(items) = errs {
+                            let mut parts: List[String] = list.new()
+                            let mut valid = true
+                            for item in items {
+                                let Obj(em) = item else {
+                                    valid = false
+                                    break
+                                }
+                                let Some(code_v) = std.json.find(em, "code") else {
+                                    valid = false
+                                    break
+                                }
+                                let Some(code) = std.json.as_i64(code_v) else {
+                                    valid = false
+                                    break
+                                }
+                                let mut msg = string.new()
+                                if let Some(msg_v) = std.json.find(em, "message") {
+                                    if let Some(s) = std.json.as_text(msg_v) {
+                                        string.push(mut msg, s)
+                                    } else {
+                                        valid = false
+                                        break
+                                    }
+                                }
+                                let mut entry = string.new()
+                                push_i64_dec(mut entry, code)
+                                if string.byte_len(msg) > 0u64 {
+                                    string.push(mut entry, " (")
+                                    string.push(mut entry, msg)
+                                    string.push_char(mut entry, ')')
+                                }
+                                list.push(mut parts, take entry)
+                            }
+                            if valid && list.len(parts) > 0u64 {
+                                string.push(mut details, ": ")
+                                for i in 0u64 .. list.len(parts) {
+                                    if i > 0u64 {
+                                        string.push(mut details, "; ")
+                                    }
+                                    string.push(mut details, parts[i])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = clone("Cloudflare ")
+    string.push(mut out, op)
+    string.push(mut out, " refused with HTTP ")
+    push_u64_dec(mut out, int.widen(status))
+    string.push(mut out, details)
+    take out
+}
+
+type CfRecord {
+    id: String,
+    record_type: String,
+    name: String,
+    content: String,
+    ttl: Option[u32],
+    proxied: Option[bool],
+}
+
+fn parse_cf_record(v: std.json.Json) -> Option[CfRecord] {
+    let Obj(ms) = v else {
+        return None
+    }
+    let Some(id_v) = std.json.find(ms, "id") else {
+        return None
+    }
+    let Some(id) = std.json.as_text(id_v) else {
+        return None
+    }
+    let Some(type_v) = std.json.find(ms, "type") else {
+        return None
+    }
+    let Some(record_type) = std.json.as_text(type_v) else {
+        return None
+    }
+    let Some(name_v) = std.json.find(ms, "name") else {
+        return None
+    }
+    let Some(name) = std.json.as_text(name_v) else {
+        return None
+    }
+    let Some(content_v) = std.json.find(ms, "content") else {
+        return None
+    }
+    let Some(content) = std.json.as_text(content_v) else {
+        return None
+    }
+    let ttl: Option[u32] = match std.json.find(ms, "ttl") {
+        None => None,
+        Some(tv) => match tv {
+            Null => None,
+            _ => match std.json.as_u64(tv) {
+                Some(n) => if n <= 4294967295u64 {
+                    Some(int.truncate(n))
+                } else {
+                    return None
+                },
+                None => return None,
+            },
+        },
+    }
+    let proxied: Option[bool] = match std.json.find(ms, "proxied") {
+        None => None,
+        Some(pv) => match pv {
+            Null => None,
+            True => Some(true),
+            False => Some(false),
+            _ => return None,
+        },
+    }
+    Some(
+        CfRecord(
+            id: clone(id),
+            record_type: clone(record_type),
+            name: clone(name),
+            content: clone(content),
+            ttl,
+            proxied,
+        ),
+    )
+}
+
+fn cf_record_matches(rec: CfRecord, ip: String, ttl: u32, proxied: bool) -> bool noalloc {
+    let ip_ok = ip_equal(rec.content, ip)
+    let rec_proxied = match rec.proxied {
+        Some(b) => b,
+        None => false,
+    }
+    let proxied_ok = rec_proxied == proxied
+    let ttl_ok = proxied
+        || match rec.ttl {
+            Some(t) => t == ttl,
+            None => false,
+        }
+    ip_ok && proxied_ok && ttl_ok
+}
+
+fn cf_payload_bytes(kind: String, name: String, ip: String, ttl: u32, proxied: bool) -> Bytes {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_key(mut b, "type")
+    std.json.builder_string(mut b, kind)
+    std.json.builder_key(mut b, "name")
+    std.json.builder_string(mut b, name)
+    std.json.builder_key(mut b, "content")
+    std.json.builder_string(mut b, ip)
+    std.json.builder_key(mut b, "ttl")
+    let mut ttl_str = string.new()
+    push_u64_dec(mut ttl_str, int.widen(ttl))
+    let _ = std.json.builder_raw(mut b, ttl_str)
+    std.json.builder_key(mut b, "proxied")
+    let _ = std.json.builder_raw(
+        mut b,
+        if proxied {
+            "true"
+        } else {
+            "false"
+        },
+    )
+    std.json.end_object(mut b)
+    let text = std.json.finish_builder(take b)
+    clone(string.as_bytes(text))
+}
+
+fn cf_headers(token: String, with_content_type: bool) -> List[(String, String)] {
+    let mut auth = clone("Bearer ")
+    string.push(mut auth, token)
+    let mut headers: List[(String, String)] = list.new()
+    list.push(mut headers, (clone("Authorization"), take auth))
+    list.push(mut headers, (clone("Accept"), clone("application/json")))
+    if with_content_type {
+        list.push(mut headers, (clone("Content-Type"), clone("application/json")))
+    }
+    take headers
+}
+
+fn handle_cf_start(data: Bytes, mut at: u64) -> Bytes {
+    let api_base = read_str(data, mut at)
+    let zone_id = read_str(data, mut at)
+    let token = read_str(data, mut at)
+    let name = read_str(data, mut at)
+    let kind = read_str(data, mut at)
+    let _ip = read_str(data, mut at)
+    let _ttl = read_u32_le(data, mut at)
+    let _proxied = read_bool(data, mut at)
+    let ep = match validate_endpoint(api_base, false) {
+        Ok(v) => take v,
+        Error(e) => return err_msg(e),
+    }
+    let mut url = clone(ep.base)
+    string.push(mut url, "/zones/")
+    string.push(mut url, percent_encode(zone_id))
+    string.push(mut url, "/dns_records?type=")
+    string.push(mut url, kind)
+    string.push(mut url, "&name=")
+    string.push(mut url, percent_encode(name))
+    string.push(mut url, "&per_page=100")
+    let req = HttpReq(
+        method: 0u8,
+        url: take url,
+        headers: cf_headers(token, false),
+        body: list.new(),
+        label: clone("GET dns_records"),
+    )
+    let mut out: Bytes = list.new()
+    list.push(
+        mut out,
+        if ep.secure {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    put_req(mut out, take req)
+    ok_raw(take out)
+}
+
+fn handle_cf_plan(data: Bytes, mut at: u64) -> Bytes {
+    let api_base = read_str(data, mut at)
+    let zone_id = read_str(data, mut at)
+    let token = read_str(data, mut at)
+    let name = read_str(data, mut at)
+    let kind = read_str(data, mut at)
+    let ip = read_str(data, mut at)
+    let ttl = read_u32_le(data, mut at)
+    let proxied = read_bool(data, mut at)
+    let status = read_u16_le(data, mut at)
+    let body = read_bytes(data, mut at)
+    if status < 200u16 || status >= 300u16 {
+        return err_msg(cloudflare_error("GET dns_records", status, body))
+    }
+    let Ok(text) = string.from_utf8(clone(body)) else {
+        return err_msg("Cloudflare GET dns_records returned invalid JSON")
+    }
+    let mut existing: List[CfRecord] = list.new()
+    let mut ok_flag = false
+    let mut parse_ok = false
+    region r {
+        if let Ok(doc) = std.json.parse(r, take text) {
+            if let Obj(ms) = doc {
+                if let Some(sv) = std.json.find(ms, "success") {
+                    match sv {
+                        True => {
+                            ok_flag = true
+                            parse_ok = true
+                        },
+                        False => {
+                            ok_flag = false
+                            parse_ok = true
+                        },
+                        _ => {},
+                    }
+                    if parse_ok && ok_flag {
+                        if let Some(rv) = std.json.find(ms, "result") {
+                            match rv {
+                                Null => {},
+                                Arr(items) => {
+                                    for item in items {
+                                        let Some(rec) = parse_cf_record(item) else {
+                                            parse_ok = false
+                                            break
+                                        }
+                                        if eq_ignore_ascii_case(rec.record_type, kind)
+                                            && eq_ignore_ascii_case(
+                                                trim_end_byte(rec.name, b'.'),
+                                                name,
+                                            ) {
+                                            list.push(mut existing, take rec)
+                                        }
+                                    }
+                                },
+                                _ => {
+                                    parse_ok = false
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !parse_ok {
+        return err_msg("Cloudflare GET dns_records returned invalid JSON")
+    }
+    if !ok_flag {
+        return err_msg(cloudflare_error("GET dns_records", status, body))
+    }
+    let base = trim_end_byte(api_base, b'/')
+    let zone = percent_encode(zone_id)
+    let payload = cf_payload_bytes(kind, name, ip, ttl, proxied)
+    let count = list.len(existing)
+    if count == 0u64 {
+        let mut create_url = clone(base)
+        string.push(mut create_url, "/zones/")
+        string.push(mut create_url, zone)
+        string.push(mut create_url, "/dns_records")
+        let req = HttpReq(
+            method: 1u8,
+            url: take create_url,
+            headers: cf_headers(token, true),
+            body: take payload,
+            label: clone("POST dns_records"),
+        )
+        let mut out: Bytes = list.new()
+        put_u32_le(mut out, 1u32)
+        put_req(mut out, take req)
+        return ok_raw(take out)
+    }
+    if count == 1u64 && cf_record_matches(existing[0], ip, ttl, proxied) {
+        let mut out: Bytes = list.new()
+        put_u32_le(mut out, 0u32)
+        put_opt_str(mut out, Some(clone(existing[0].id)))
+        return ok_raw(take out)
+    }
+    let mut keep_idx = 0u64
+    for i in 0u64 .. count {
+        if cf_record_matches(existing[i], ip, ttl, proxied) {
+            keep_idx = i
+            break
+        }
+    }
+    let kept_id = clone(existing[keep_idx].id)
+    let mut steps: List[HttpReq] = list.new()
+    if !cf_record_matches(existing[keep_idx], ip, ttl, proxied) {
+        let mut put_url = clone(base)
+        string.push(mut put_url, "/zones/")
+        string.push(mut put_url, zone)
+        string.push(mut put_url, "/dns_records/")
+        string.push(mut put_url, percent_encode(kept_id))
+        list.push(
+            mut steps,
+            HttpReq(
+                method: 2u8,
+                url: take put_url,
+                headers: cf_headers(token, true),
+                body: take payload,
+                label: clone("PUT dns_records"),
+            ),
+        )
+    }
+    for i in 0u64 .. count {
+        if i == keep_idx {
+            continue
+        }
+        let mut del_url = clone(base)
+        string.push(mut del_url, "/zones/")
+        string.push(mut del_url, zone)
+        string.push(mut del_url, "/dns_records/")
+        string.push(mut del_url, percent_encode(existing[i].id))
+        list.push(
+            mut steps,
+            HttpReq(
+                method: 3u8,
+                url: take del_url,
+                headers: cf_headers(token, false),
+                body: list.new(),
+                label: clone("DELETE dns_records"),
+            ),
+        )
+    }
+    let mut out: Bytes = list.new()
+    put_u32_le(mut out, 2u32)
+    put_opt_str(mut out, Some(take kept_id))
+    put_u64_le(mut out, list.len(steps))
+    for i in 0u64 .. list.len(steps) {
+        put_req(mut out, steps[i])
+    }
+    ok_raw(take out)
+}
+
+fn handle_cf_reply(data: Bytes, mut at: u64) -> Bytes {
+    let op_name = read_str(data, mut at)
+    let want_id = read_bool(data, mut at)
+    let status = read_u16_le(data, mut at)
+    let body = read_bytes(data, mut at)
+    if status < 200u16 || status >= 300u16 {
+        return err_msg(cloudflare_error(op_name, status, body))
+    }
+    let Ok(text) = string.from_utf8(clone(body)) else {
+        let mut msg = clone("Cloudflare ")
+        string.push(mut msg, op_name)
+        string.push(mut msg, " returned invalid JSON")
+        return err_msg(take msg)
+    }
+    let mut parse_ok = false
+    let mut ok_flag = false
+    let mut rec_id: Option[String] = None
+    region r {
+        if let Ok(doc) = std.json.parse(r, take text) {
+            if let Obj(ms) = doc {
+                if let Some(sv) = std.json.find(ms, "success") {
+                    match sv {
+                        True => {
+                            ok_flag = true
+                            parse_ok = true
+                        },
+                        False => {
+                            ok_flag = false
+                            parse_ok = true
+                        },
+                        _ => {},
+                    }
+                    if parse_ok && ok_flag && want_id {
+                        if let Some(rv) = std.json.find(ms, "result") {
+                            match rv {
+                                Null => {},
+                                _ => match parse_cf_record(rv) {
+                                    Some(rec) => {
+                                        rec_id = Some(clone(rec.id))
+                                    },
+                                    None => {
+                                        parse_ok = false
+                                    },
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !parse_ok {
+        let mut msg = clone("Cloudflare ")
+        string.push(mut msg, op_name)
+        string.push(mut msg, " returned invalid JSON")
+        return err_msg(take msg)
+    }
+    if !ok_flag {
+        return err_msg(cloudflare_error(op_name, status, body))
+    }
+    let mut out: Bytes = list.new()
+    put_opt_str(mut out, take rec_id)
+    ok_raw(take out)
+}
+
+fn utc_timestamp(unix_secs: u64) -> (String, String) {
+    let days = unix_secs / 86400u64
+    let secs_of_day = unix_secs % 86400u64
+    let hour = secs_of_day / 3600u64
+    let minute = (secs_of_day % 3600u64) / 60u64
+    let second = secs_of_day % 60u64
+    let z = days + 719468u64
+    let era = z / 146097u64
+    let doe = z - era * 146097u64
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe + era * 400u64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let day = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month = if mp < 10u64 {
+        mp + 3u64
+    } else {
+        mp - 9u64
+    }
+    let year = if month <= 2u64 {
+        y + 1u64
+    } else {
+        y
+    }
+    let mut date = string.new()
+    push_padded_u64(mut date, year, 4u64)
+    push_padded_u64(mut date, month, 2u64)
+    push_padded_u64(mut date, day, 2u64)
+    let mut amz_date = clone(date)
+    string.push_char(mut amz_date, 'T')
+    push_padded_u64(mut amz_date, hour, 2u64)
+    push_padded_u64(mut amz_date, minute, 2u64)
+    push_padded_u64(mut amz_date, second, 2u64)
+    string.push_char(mut amz_date, 'Z')
+    (take date, take amz_date)
+}
+
+fn sigv4_headers(
+    method: String,
+    host: String,
+    path: String,
+    canonical_query: String,
+    body: Bytes,
+    access_key_id: String,
+    secret_key: String,
+    unix_secs: u64,
+) -> (String, String, String) {
+    let (date, amz_date) = utc_timestamp(unix_secs)
+    let payload_hash = sha256_hex(body)
+    let mut canonical_headers = clone("host:")
+    string.push(mut canonical_headers, host)
+    string.push(mut canonical_headers, "\nx-amz-content-sha256:")
+    string.push(mut canonical_headers, payload_hash)
+    string.push(mut canonical_headers, "\nx-amz-date:")
+    string.push(mut canonical_headers, amz_date)
+    string.push_char(mut canonical_headers, '\n')
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    let mut canonical_request = clone(method)
+    string.push_char(mut canonical_request, '\n')
+    string.push(mut canonical_request, path)
+    string.push_char(mut canonical_request, '\n')
+    string.push(mut canonical_request, canonical_query)
+    string.push_char(mut canonical_request, '\n')
+    string.push(mut canonical_request, canonical_headers)
+    string.push_char(mut canonical_request, '\n')
+    string.push(mut canonical_request, signed_headers)
+    string.push_char(mut canonical_request, '\n')
+    string.push(mut canonical_request, payload_hash)
+    let mut scope = clone(date)
+    string.push(mut scope, "/us-east-1/route53/aws4_request")
+    let mut string_to_sign = clone("AWS4-HMAC-SHA256\n")
+    string.push(mut string_to_sign, amz_date)
+    string.push_char(mut string_to_sign, '\n')
+    string.push(mut string_to_sign, scope)
+    string.push_char(mut string_to_sign, '\n')
+    string.push(mut string_to_sign, sha256_hex(string.as_bytes(canonical_request)))
+    let mut k_secret: Bytes = clone(b"AWS4")
+    list.append(mut k_secret, string.as_bytes(secret_key))
+    let k_date = hmac_bytes(k_secret, string.as_bytes(date))
+    let k_region = hmac_bytes(k_date, b"us-east-1")
+    let k_service = hmac_bytes(k_region, b"route53")
+    let k_signing = hmac_bytes(k_service, b"aws4_request")
+    let sig_bytes = std.hmac.sha256(k_signing, string.as_bytes(string_to_sign))
+    let signature = hex_lower_32(sig_bytes)
+    let mut auth = clone("AWS4-HMAC-SHA256 Credential=")
+    string.push(mut auth, access_key_id)
+    string.push_char(mut auth, '/')
+    string.push(mut auth, scope)
+    string.push(mut auth, ", SignedHeaders=")
+    string.push(mut auth, signed_headers)
+    string.push(mut auth, ", Signature=")
+    string.push(mut auth, signature)
+    (take amz_date, take payload_hash, take auth)
+}
+
+fn find_bytes(haystack: Bytes, start: u64, needle: Bytes) -> Option[u64] noalloc {
+    let hlen = list.len(haystack)
+    let nlen = list.len(needle)
+    if nlen == 0u64 {
+        return Some(start)
+    }
+    if start + nlen > hlen {
+        return None
+    }
+    let limit = hlen - nlen + 1u64
+    for i in start .. limit {
+        let mut matched = true
+        for j in 0u64 .. nlen {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn xml_tag(src: String, tag: String) -> Option[(String, String)] {
+    let mut open = clone("<")
+    string.push(mut open, tag)
+    string.push_char(mut open, '>')
+    let mut close = clone("</")
+    string.push(mut close, tag)
+    string.push_char(mut close, '>')
+    let sb = string.as_bytes(src)
+    let ob = string.as_bytes(open)
+    let cb = string.as_bytes(close)
+    let Some(pos) = find_bytes(sb, 0u64, ob) else {
+        return None
+    }
+    let inner_start = pos + list.len(ob)
+    let Some(end_pos) = find_bytes(sb, inner_start, cb) else {
+        return None
+    }
+    let tail_start = end_pos + list.len(cb)
+    Some(
+        (
+            clone(string.slice(src, inner_start, end_pos)),
+            clone(string.slice(src, tail_start, list.len(sb))),
+        ),
+    )
+}
+
+fn replace_octal_star(name: String) -> String {
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    let mut out: Bytes = list.new()
+    let mut i = 0u64
+    while i < n {
+        if i + 4u64 <= n
+            && raw[i] == b'\\'
+            && raw[i + 1u64] == b'0'
+            && raw[i + 2u64] == b'5'
+            && raw[i + 3u64] == b'2' {
+            list.push(mut out, b'*')
+            i += 4u64
+        } else {
+            list.push(mut out, raw[i])
+            i += 1u64
+        }
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+type R53Rrset {
+    ttl: Option[u32],
+    values: List[String],
+}
+
+fn parse_route53_rrset(xml: String, fqdn: String, kind: String) -> Option[R53Rrset] {
+    let mut rest = clone(xml)
+    while true {
+        let Some((block, tail)) = xml_tag(rest, "ResourceRecordSet") else {
+            break
+        }
+        rest = take tail
+        let Some((name, _)) = xml_tag(block, "Name") else {
+            continue
+        }
+        let Some((rtype, _)) = xml_tag(block, "Type") else {
+            continue
+        }
+        let normalized = replace_octal_star(name)
+        if !eq_ignore_ascii_case(normalized, fqdn) || !eq_ignore_ascii_case(rtype, kind) {
+            continue
+        }
+        let ttl: Option[u32] = match xml_tag(block, "TTL") {
+            Some((v, _)) => parse_u32_dec(trim_ascii_ws(v)),
+            None => None,
+        }
+        let mut values: List[String] = list.new()
+        let mut vrest = clone(block)
+        while true {
+            let Some((val, vtail)) = xml_tag(vrest, "Value") else {
+                break
+            }
+            list.push(mut values, trim_ascii_ws(val))
+            vrest = take vtail
+        }
+        return Some(R53Rrset(ttl, values: take values))
+    }
+    None
+}
+
+fn normalize_r53_zone(hosted_zone: String) -> String {
+    let trimmed = trim_start_byte(hosted_zone, b'/')
+    if string.starts_with(trimmed, "hostedzone/") {
+        clone(string.slice(trimmed, 11u64, string.byte_len(trimmed)))
+    } else {
+        take trimmed
+    }
+}
+
+fn handle_r53_start(data: Bytes, mut at: u64) -> Bytes {
+    let api_base = read_str(data, mut at)
+    let hosted_zone = read_str(data, mut at)
+    let access_key_id = read_str(data, mut at)
+    let secret_key = read_str(data, mut at)
+    let name = read_str(data, mut at)
+    let kind = read_str(data, mut at)
+    let _ip = read_str(data, mut at)
+    let _ttl = read_u32_le(data, mut at)
+    let unix_secs = read_u64_le(data, mut at)
+    let ep = match validate_endpoint(api_base, true) {
+        Ok(v) => take v,
+        Error(e) => return err_msg(e),
+    }
+    let zone = normalize_r53_zone(hosted_zone)
+    let mut fqdn = clone(name)
+    string.push_char(mut fqdn, '.')
+    let mut list_path = clone("/2013-04-01/hostedzone/")
+    string.push(mut list_path, percent_encode(zone))
+    string.push(mut list_path, "/rrset")
+    let mut query = clone("maxitems=1&name=")
+    string.push(mut query, percent_encode(fqdn))
+    string.push(mut query, "&type=")
+    string.push(mut query, kind)
+    let (amz_date, payload_hash, auth) = sigv4_headers(
+        "GET",
+        ep.authority,
+        list_path,
+        query,
+        list.new(),
+        access_key_id,
+        secret_key,
+        unix_secs,
+    )
+    let mut url = clone(ep.base)
+    string.push(mut url, list_path)
+    string.push_char(mut url, '?')
+    string.push(mut url, query)
+    let mut headers: List[(String, String)] = list.new()
+    list.push(mut headers, (clone("x-amz-date"), take amz_date))
+    list.push(mut headers, (clone("x-amz-content-sha256"), take payload_hash))
+    list.push(mut headers, (clone("Authorization"), take auth))
+    let req = HttpReq(
+        method: 0u8,
+        url: take url,
+        headers: take headers,
+        body: list.new(),
+        label: clone("Route 53 ListResourceRecordSets"),
+    )
+    let mut out: Bytes = list.new()
+    list.push(
+        mut out,
+        if ep.secure {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    put_req(mut out, take req)
+    ok_raw(take out)
+}
+
+fn handle_r53_plan(data: Bytes, mut at: u64) -> Bytes {
+    let api_base = read_str(data, mut at)
+    let hosted_zone = read_str(data, mut at)
+    let access_key_id = read_str(data, mut at)
+    let secret_key = read_str(data, mut at)
+    let name = read_str(data, mut at)
+    let kind = read_str(data, mut at)
+    let ip = read_str(data, mut at)
+    let ttl = read_u32_le(data, mut at)
+    let unix_secs = read_u64_le(data, mut at)
+    let status = read_u16_le(data, mut at)
+    let body = read_bytes(data, mut at)
+    if status < 200u16 || status >= 300u16 {
+        let mut msg = clone("Route 53 ListResourceRecordSets refused with HTTP ")
+        push_u64_dec(mut msg, int.widen(status))
+        return err_msg(take msg)
+    }
+    let Ok(xml) = string.from_utf8(take body) else {
+        return err_msg("Route 53 ListResourceRecordSets returned non-UTF-8 body")
+    }
+    let mut fqdn = clone(name)
+    string.push_char(mut fqdn, '.')
+    let existing = parse_route53_rrset(xml, fqdn, kind)
+    let mut existed = false
+    if let Some(rrset) = existing {
+        existed = true
+        let ttl_ok = match rrset.ttl {
+            Some(t) => t == ttl,
+            None => false,
+        }
+        if ttl_ok && list.len(rrset.values) == 1u64 && ip_equal(rrset.values[0], ip) {
+            let mut out: Bytes = list.new()
+            put_u32_le(mut out, 0u32)
+            return ok_raw(take out)
+        }
+    }
+    let ep = match validate_endpoint(api_base, true) {
+        Ok(v) => take v,
+        Error(e) => return err_msg(e),
+    }
+    let zone = normalize_r53_zone(hosted_zone)
+    let mut change_path = clone("/2013-04-01/hostedzone/")
+    string.push(mut change_path, percent_encode(zone))
+    string.push(mut change_path, "/rrset/")
+    let mut xml_body = clone(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><ChangeBatch><Changes><Change><Action>UPSERT</Action><ResourceRecordSet><Name>",
+    )
+    string.push(mut xml_body, fqdn)
+    string.push(mut xml_body, "</Name><Type>")
+    string.push(mut xml_body, kind)
+    string.push(mut xml_body, "</Type><TTL>")
+    push_u64_dec(mut xml_body, int.widen(ttl))
+    string.push(mut xml_body, "</TTL><ResourceRecords><ResourceRecord><Value>")
+    string.push(mut xml_body, ip)
+    string.push(
+        mut xml_body,
+        "</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>",
+    )
+    let body_bytes = clone(string.as_bytes(xml_body))
+    let (amz_date, payload_hash, auth) = sigv4_headers(
+        "POST",
+        ep.authority,
+        change_path,
+        "",
+        body_bytes,
+        access_key_id,
+        secret_key,
+        unix_secs,
+    )
+    let mut url = clone(ep.base)
+    string.push(mut url, change_path)
+    let mut headers: List[(String, String)] = list.new()
+    list.push(mut headers, (clone("Content-Type"), clone("application/xml")))
+    list.push(mut headers, (clone("x-amz-date"), take amz_date))
+    list.push(mut headers, (clone("x-amz-content-sha256"), take payload_hash))
+    list.push(mut headers, (clone("Authorization"), take auth))
+    let req = HttpReq(
+        method: 1u8,
+        url: take url,
+        headers: take headers,
+        body: take body_bytes,
+        label: clone("Route 53 ChangeResourceRecordSets"),
+    )
+    let mut out: Bytes = list.new()
+    put_u32_le(mut out, 1u32)
+    list.push(
+        mut out,
+        if existed {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    put_req(mut out, take req)
+    ok_raw(take out)
+}
+
+fn handle_r53_reply(data: Bytes, mut at: u64) -> Bytes {
+    let existed = read_bool(data, mut at)
+    let status = read_u16_le(data, mut at)
+    let body = read_bytes(data, mut at)
+    if status < 200u16 || status >= 300u16 {
+        let mut msg = clone("Route 53 ChangeResourceRecordSets refused with HTTP ")
+        push_u64_dec(mut msg, int.widen(status))
+        return err_msg(take msg)
+    }
+    let change_id: Option[String] = match string.from_utf8(take body) {
+        Ok(text) => match xml_tag(text, "Id") {
+            Some((id, _)) => Some(trim_ascii_ws(id)),
+            None => None,
+        },
+        Error(_) => None,
+    }
+    let mut out: Bytes = list.new()
+    list.push(
+        mut out,
+        if existed {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    put_opt_str(mut out, take change_id)
+    ok_raw(take out)
+}
+
+pub fn worker(input: Bytes) -> Bytes {
+    let mut at = 0u64
+    let op = read_u8(input, mut at)
+    match op {
+        0u8 => handle_cf_start(input, mut at),
+        1u8 => handle_cf_plan(input, mut at),
+        2u8 => handle_cf_reply(input, mut at),
+        3u8 => handle_r53_start(input, mut at),
+        4u8 => handle_r53_plan(input, mut at),
+        5u8 => handle_r53_reply(input, mut at),
+        _ => err_msg("unknown dns provider operation"),
+    }
+}

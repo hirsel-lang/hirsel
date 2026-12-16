@@ -195,6 +195,7 @@ fn main() -> io::Result<()> {
             "dev_history_image" => "hirsel.dev-history-image.v1",
             "dev_session_plan" => "hirsel.dev-session-plan.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
+            "dns_providers" => "hirsel.dns-providers.v1",
             "doc_examples" => "hirsel.doc-examples.v1",
             "docs_library" => "hirsel.docs-library.v1",
             "eval_desk_package" => "hirsel.eval-desk-package.v1",
@@ -230,6 +231,7 @@ fn main() -> io::Result<()> {
         let deps: &[&str] = if matches!(
             name,
             "ci_oidc"
+                | "dns_providers"
                 | "dev_classes"
                 | "dev_history_desk"
                 | "dev_history_image"

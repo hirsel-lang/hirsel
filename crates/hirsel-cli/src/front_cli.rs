@@ -1,5 +1,3 @@
-mod providers;
-
 use crate::launch_settings;
 use hirsel_cli_args::{FrontOption as Opt, Request};
 use hirsel_cli_launcher::operator_cli::config::Declaration;
@@ -223,7 +221,7 @@ pub(crate) fn run_with_base_url(
         let secret = credential_str(&credential)?;
         for &(kind, ip) in &targets {
             let (action, record_id) = match &entry.provider {
-                DnsProviderSpec::Cloudflare { zone_id, .. } => providers::upsert_cloudflare(
+                DnsProviderSpec::Cloudflare { zone_id, .. } => upsert_cloudflare(
                     api_base_override.unwrap_or(CLOUDFLARE_API_BASE),
                     zone_id,
                     secret,
@@ -237,7 +235,7 @@ pub(crate) fn run_with_base_url(
                     hosted_zone,
                     access_key_id,
                     ..
-                } => providers::upsert_route53(
+                } => upsert_route53(
                     api_base_override.unwrap_or(ROUTE53_API_BASE),
                     hosted_zone,
                     access_key_id,
@@ -529,5 +527,203 @@ fn render_outcomes(outcomes: &[RecordOutcome], json: bool) {
             row.action.as_str(),
             row.provider
         );
+    }
+}
+
+const DNS_REPLY_MAX: u64 = 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct DnsHttpReq {
+    method: u8,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    label: String,
+}
+
+#[derive(serde::Deserialize)]
+enum CfPlan {
+    Unchanged(Option<String>),
+    Create(DnsHttpReq),
+    Update(Option<String>, Vec<DnsHttpReq>),
+}
+
+#[derive(serde::Deserialize)]
+enum R53Plan {
+    Unchanged,
+    Change(bool, DnsHttpReq),
+}
+
+fn dns_worker<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> Result<T, Error> {
+    let encoded = hirsel_core_ids::encoding::encode_fixed(&input)?;
+    let reply = hirsel_core_eval::validate::run_program(
+        "hirsel.dns-providers.v1",
+        include_bytes!(concat!("../dns-providers.", "ir")),
+        include_bytes!(concat!("../dns-providers.", "digest")),
+        encoded,
+    )?;
+    match reply.split_first() {
+        Some((0, payload)) => Ok(hirsel_core_ids::encoding::read_fixed(payload)?),
+        Some((1, msg)) => Err(String::from_utf8_lossy(msg).into_owned().into()),
+        _ => Err("malformed dns-providers reply".into()),
+    }
+}
+
+fn send_dns_http(agent: &ureq::Agent, req: &DnsHttpReq) -> Result<(u16, Vec<u8>), Error> {
+    let mut reply = match req.method {
+        0 => {
+            let mut r = agent.get(&req.url);
+            for (k, v) in &req.headers {
+                r = r.header(k.as_str(), v.as_str());
+            }
+            r.call()
+        }
+        1 => {
+            let mut r = agent.post(&req.url);
+            for (k, v) in &req.headers {
+                r = r.header(k.as_str(), v.as_str());
+            }
+            r.send(req.body.as_slice())
+        }
+        2 => {
+            let mut r = agent.put(&req.url);
+            for (k, v) in &req.headers {
+                r = r.header(k.as_str(), v.as_str());
+            }
+            r.send(req.body.as_slice())
+        }
+        _ => {
+            let mut r = agent.delete(&req.url);
+            for (k, v) in &req.headers {
+                r = r.header(k.as_str(), v.as_str());
+            }
+            r.call()
+        }
+    }
+    .map_err(|e| format!("{} failed: {e}", req.label))?;
+    let status = reply.status().as_u16();
+    let bytes = reply
+        .body_mut()
+        .with_config()
+        .limit(DNS_REPLY_MAX)
+        .read_to_vec()?;
+    Ok((status, bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_cloudflare(
+    api_base: &str,
+    zone_id: &str,
+    token: &str,
+    name: &str,
+    kind: RecordKind,
+    ip: IpAddr,
+    ttl: u32,
+    proxied: bool,
+) -> Result<(UpsertAction, Option<String>), Error> {
+    let ip_s = ip.to_string();
+    let (secure, get_req): (bool, DnsHttpReq) = dns_worker((
+        0u8,
+        api_base,
+        zone_id,
+        token,
+        name,
+        kind.as_str(),
+        ip_s.as_str(),
+        ttl,
+        proxied,
+    ))?;
+    let agent = hirsel_http::dns_update_agent(secure)?;
+    let (status, body) = send_dns_http(&agent, &get_req)?;
+    let plan: CfPlan = dns_worker((
+        1u8,
+        api_base,
+        zone_id,
+        token,
+        name,
+        kind.as_str(),
+        ip_s.as_str(),
+        ttl,
+        proxied,
+        status,
+        body,
+    ))?;
+    match plan {
+        CfPlan::Unchanged(id) => Ok((UpsertAction::Unchanged, id)),
+        CfPlan::Create(req) => {
+            let (st, bytes) = send_dns_http(&agent, &req)?;
+            let id: Option<String> = dns_worker((2u8, req.label.as_str(), true, st, bytes))?;
+            Ok((UpsertAction::Created, id))
+        }
+        CfPlan::Update(kept_id, steps) => {
+            for req in steps {
+                let (st, bytes) = send_dns_http(&agent, &req)?;
+                let _: Option<String> = dns_worker((2u8, req.label.as_str(), false, st, bytes))?;
+            }
+            Ok((UpsertAction::Updated, kept_id))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_route53(
+    api_base: &str,
+    hosted_zone: &str,
+    access_key_id: &str,
+    secret_key: &str,
+    name: &str,
+    kind: RecordKind,
+    ip: IpAddr,
+    ttl: u32,
+) -> Result<(UpsertAction, Option<String>), Error> {
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "system clock precedes Unix epoch")?
+        .as_secs();
+    let ip_s = ip.to_string();
+    let (secure, get_req): (bool, DnsHttpReq) = dns_worker((
+        3u8,
+        api_base,
+        hosted_zone,
+        access_key_id,
+        secret_key,
+        name,
+        kind.as_str(),
+        ip_s.as_str(),
+        ttl,
+        unix_secs,
+    ))?;
+    let agent = hirsel_http::dns_update_agent(secure)?;
+    let (status, body) = send_dns_http(&agent, &get_req)?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "system clock precedes Unix epoch")?
+        .as_secs();
+    let plan: R53Plan = dns_worker((
+        4u8,
+        api_base,
+        hosted_zone,
+        access_key_id,
+        secret_key,
+        name,
+        kind.as_str(),
+        ip_s.as_str(),
+        ttl,
+        now_secs,
+        status,
+        body,
+    ))?;
+    match plan {
+        R53Plan::Unchanged => Ok((UpsertAction::Unchanged, None)),
+        R53Plan::Change(existed, req) => {
+            let (st, bytes) = send_dns_http(&agent, &req)?;
+            let (action, change_id): (u8, Option<String>) = dns_worker((5u8, existed, st, bytes))?;
+            let action = if action == 1 {
+                UpsertAction::Updated
+            } else {
+                UpsertAction::Created
+            };
+            Ok((action, change_id))
+        }
     }
 }
