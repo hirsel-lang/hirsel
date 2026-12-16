@@ -354,9 +354,33 @@ fn packed_dev_keeps_the_selected_store_on_a_body_edit() {
         .arg(&selected);
     let mut dev = launch_dev(&law, command);
     dev.wait_for("\"service\":\"public\"");
-    let catalog_dir = selected.join("fleet/catalog");
-    let inode = fs::metadata(&catalog_dir).unwrap().ino();
-    let first = law.path("app/.hirsel-dev/gen/1/place");
+    let only_child = |parent: &Path| {
+        let mut entries = fs::read_dir(parent).unwrap();
+        let child = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none(), "multiple entries in {parent:?}");
+        child
+    };
+    let home = only_child(&law.path("app/.hirsel-dev/apps"));
+    let member = only_child(&home.join("members"));
+    let identity = |path: &Path| {
+        let dir = fs::metadata(path).unwrap();
+        assert!(dir.is_dir());
+        (dir.dev(), dir.ino())
+    };
+    let selected_id = identity(&selected);
+    let persisted = || {
+        let record = fs::read(member.join("state.json")).unwrap();
+        let state: Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(state[0], json!(selected.canonicalize().unwrap()));
+        assert_eq!(state[1], json!(selected_id));
+        assert_eq!(identity(&selected), selected_id);
+        (
+            identity(&home.join("catalog/catalog")),
+            identity(&selected.join("app")),
+        )
+    };
+    let initial_dirs = persisted();
+    let first = member.join("gen/1/place");
     hirsel_mod::Module::parse(&fs::read(first).unwrap()).expect("dev served a packed Place");
     assert!(!law.path("app/LOCK").exists());
     let initial = serving_event(&dev);
@@ -387,7 +411,7 @@ fn packed_dev_keeps_the_selected_store_on_a_body_edit() {
         catalog.lines().any(|line| line == "table notes: 0 rows"),
         "{catalog}"
     );
-    assert_eq!(fs::metadata(catalog_dir).unwrap().ino(), inode);
+    assert_eq!(persisted(), initial_dirs);
     assert!(!law.path("app/LOCK").exists());
     dev.stop();
 }
