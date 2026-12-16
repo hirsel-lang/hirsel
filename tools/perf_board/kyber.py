@@ -1,6 +1,6 @@
 """The kyber section of PERF.md, refusing by default.
 
-`check` is hirsel-benchmarks `tools/kyber.py` at 30891496 (and its shared `Verdict`)
+`check` is hirsel-benchmarks `tools/kyber.py` at a6fb3240 (and its shared `Verdict`)
 ported rule for rule, so the page never reports what the release manifest refuses. The one
 change: the deployment's shared_hosts replace the hostnames in source. Keep them in step.
 
@@ -110,6 +110,21 @@ def _text(value):
 
 def _dist(d, keys=("p50", "p95")):
     return isinstance(d, dict) and all(_num(d.get(k)) for k in keys)
+
+
+QUANTILES = ("p50", "p95", "p99")
+
+
+def _delta(d, keys=("p50", "p95")):
+    """A signed finite delta between two clients' observations. An observer can see a verified
+    result before the writer reads its own reply, so the quantiles may be negative; they must be
+    finite and ordered (p50 <= p95 <= p99, a present p99 included)."""
+    if not isinstance(d, dict):
+        return False
+    present = [k for k in QUANTILES if k in keys or k in d]
+    values = [d.get(k) for k in present]
+    return (all(_num(x, -math.inf) for x in values)
+            and all(a <= b for a, b in zip(values, values[1:])))
 
 
 def _host(h):
@@ -257,9 +272,10 @@ def _workload_problem(name, w):
         if not (_count(iso.get("writes")) and iso["writes"] > 0
                 and iso.get("delivered") == iso["writes"] and iso.get("repeated_snapshots") == 0):
             return "isolated writes must all be delivered with zero repeated snapshots"
-        if not all(_dist(iso.get(k)) for k in ("from_send_ms", "write_reply_ms",
-                                                "reply_to_board_ms")):
-            return "isolated from_send_ms, write_reply_ms and reply_to_board_ms need p50 and p95"
+        if not all(_dist(iso.get(k)) for k in ("from_send_ms", "write_reply_ms")):
+            return "isolated from_send_ms and write_reply_ms need nonnegative p50 and p95"
+        if not _delta(iso.get("reply_to_board_ms")):
+            return "isolated reply_to_board_ms needs finite, ordered p50 and p95 (signed)"
         if not _scheduled(w.get("scheduled"), RATES):
             return f"scheduled needs rates {RATES} with delivered_pct, updates_per_sec, p50"
         if not _num(w["scheduled"]["60"].get("hz60_intervals_hit_pct"), 0, 100):
@@ -273,9 +289,10 @@ def _workload_problem(name, w):
             return "rooms must be the upstream 1,000 rooms with writes"
         if w.get("extra_snapshots") != 0 or w.get("unaffected_room_spurious_updates") != 0:
             return "extra snapshots or updates to unaffected rooms"
-        if not all(_dist(w.get(k), ("p50", "p95", "p99"))
-                   for k in ("from_send_ms", "write_reply_ms", "reply_to_last_room_ms")):
-            return "from_send_ms, write_reply_ms and reply_to_last_room_ms need p50, p95, p99"
+        if not all(_dist(w.get(k), QUANTILES) for k in ("from_send_ms", "write_reply_ms")):
+            return "from_send_ms and write_reply_ms need nonnegative p50, p95, p99"
+        if not _delta(w.get("reply_to_last_room_ms"), QUANTILES):
+            return "reply_to_last_room_ms needs finite, ordered p50, p95, p99 (signed)"
     elif name == "multiwriter":
         if w.get("writers") != 8 or not _scheduled(w.get("scheduled"), WRITER_RATES):
             return f"8 writers with scheduled rates {WRITER_RATES}"
@@ -377,6 +394,12 @@ def _ms(value):
     return f"{value:,.2f} ms"
 
 
+def _delta_ms(value):
+    """A signed delta: an observer can see the result before the writer sees its reply."""
+    text = f"{value:+,.2f}"
+    return f"{'0.00' if text[1:] == '0.00' else text} ms"
+
+
 def _rate(rate):
     return f"{int(rate):,}/s" if str(rate).isdigit() else _cell(rate)
 
@@ -413,7 +436,7 @@ def _render(name, w):
         return (f"One write at a time ({isolated['writes']:,} writes, all delivered): from send p50"
                 f" {_ms(isolated['from_send_ms']['p50'])}, p95 {_ms(isolated['from_send_ms']['p95'])} · write reply"
                 f" p50 {_ms(isolated['write_reply_ms']['p50'])} · reply to board p50"
-                f" {_ms(isolated['reply_to_board_ms']['p50'])} · 60 Hz intervals hit"
+                f" {_delta_ms(isolated['reply_to_board_ms']['p50'])} · 60 Hz intervals hit"
                 f" {w['scheduled']['60']['hz60_intervals_hit_pct']:.1f}% · delivery ceilings ≥99%"
                 f" {_cell(ceilings['gte_99_pct_rate'])}, ≥95% {_cell(ceilings['gte_95_pct_rate'])}, ≥50%"
                 f" {_cell(ceilings['gte_50_pct_rate'])}\n\n" + _scheduled_table(w["scheduled"], RATES))
@@ -422,7 +445,7 @@ def _render(name, w):
                        "Extra snapshots", "Unaffected room updates"],
                       [[f"{w['writes']:,} writes across 1,000 rooms",
                         *(_ms(w["from_send_ms"][p]) for p in ("p50", "p95", "p99")),
-                        _ms(w["write_reply_ms"]["p50"]), _ms(w["reply_to_last_room_ms"]["p50"]), "0", "0"]])
+                        _ms(w["write_reply_ms"]["p50"]), _delta_ms(w["reply_to_last_room_ms"]["p50"]), "0", "0"]])
     if name == "multiwriter":
         return "8 concurrent writers:\n\n" + _scheduled_table(w["scheduled"], WRITER_RATES)
     if name == "saturation":

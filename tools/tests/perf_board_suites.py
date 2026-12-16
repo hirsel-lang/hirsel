@@ -7,7 +7,9 @@ withholds only what failed.
 """
 
 import hashlib
+import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -388,6 +390,45 @@ def kyber_doc(board, tier="self_hosted_paired"):
                          "invariants_checked": sorted(kyber.INVARIANTS), "verified_at": "2026-12-16T12:00:05.000Z"}}
 
 
+# Signed deltas: reply_to_board_ms and reply_to_last_room_ms time a reader's observation against
+# the writer's reply, and an observer can see a verified result first, so these quantiles may be
+# negative. They must still be finite and ordered (p50 <= p95 <= p99); elapsed durations stay >= 0.
+# (name, path into workloads, distribution, reported). "nan", "inf" and "-inf" stand for the floats.
+# hirsel-benchmarks tools/test_kyber.py holds the same table; SharedValidator below runs it against
+# both validators when HIRSEL_BENCHMARKS names that checkout. Keep the two in step.
+BOARD = ("leaderboard", "isolated", "reply_to_board_ms")
+LAST_ROOM = ("rooms", "reply_to_last_room_ms")
+SIGNED_DELTA_CASES = (
+    ("negative board median and p95", BOARD, {"p50": -0.4, "p95": -0.1, "p99": 0.2}, True),
+    ("board wholly negative without p99", BOARD, {"p50": -0.9, "p95": -0.5}, True),
+    ("last room negative with tied quantiles", LAST_ROOM, {"p50": -0.3, "p95": -0.3, "p99": 0.1}, True),
+    ("last room wholly negative", LAST_ROOM, {"p50": -2.0, "p95": -1.0, "p99": -0.5}, True),
+    ("board p95 below p50", BOARD, {"p50": -0.1, "p95": -0.4, "p99": 0.2}, False),
+    ("positive board p95 below p50", BOARD, {"p50": 0.5, "p95": 0.3}, False),
+    ("board p99 below p95", BOARD, {"p50": -0.4, "p95": -0.1, "p99": -0.2}, False),
+    ("last room p99 below p95", LAST_ROOM, {"p50": -0.3, "p95": 0.1, "p99": 0.0}, False),
+    ("board NaN median", BOARD, {"p50": "nan", "p95": 0.1}, False),
+    ("last room infinite p99", LAST_ROOM, {"p50": -0.3, "p95": 0.1, "p99": "inf"}, False),
+    ("last room minus-infinite p50", LAST_ROOM, {"p50": "-inf", "p95": 0.1, "p99": 0.2}, False),
+    ("last room without p99", LAST_ROOM, {"p50": -0.3, "p95": 0.1}, False),
+    ("negative elapsed write reply", ("leaderboard", "isolated", "write_reply_ms"),
+     {"p50": -0.1, "p95": 0.5}, False),
+    ("negative elapsed room from_send", ("rooms", "from_send_ms"),
+     {"p50": -1.0, "p95": 2.0, "p99": 3.0}, False),
+    ("negative elapsed scheduled from_send", ("multiwriter", "scheduled", "480", "from_send_ms"),
+     {"p50": -0.5}, False),
+)
+
+
+def apply_case(doc, path, dist):
+    """Set one distribution in a results document; returns the workload it belongs to."""
+    parent = doc["workloads"]
+    for key in path[:-1]:
+        parent = parent[key]
+    parent[path[-1]] = {k: float(x) if isinstance(x, str) else x for k, x in dist.items()}
+    return path[0]
+
+
 class KyberPage(unittest.TestCase):
     def setUp(self):
         self.board = Board(self)
@@ -459,6 +500,31 @@ class KyberPage(unittest.TestCase):
         del doc["environment"]["clock"]
         self.assert_refused(doc, "Kyber self_hosted_paired · refused, not reported")
 
+    def test_signed_deltas_report_only_finite_ordered_quantiles_and_elapsed_times_stay_nonnegative(self):
+        for name, path, dist, reported in SIGNED_DELTA_CASES:
+            with self.subTest(name):
+                doc = kyber_doc(self.board)
+                workload = apply_case(doc, path, dist)
+                text = self.tier_text(self.page(doc), "self_hosted_paired")
+                if reported:
+                    self.assertIn("Kyber self_hosted_paired · measured", text)
+                    self.assertNotIn("Refused", text)
+                else:
+                    self.assertIn("Kyber self_hosted_paired · partly refused", text)
+                    self.assertIn(f": `{workload}`\n\nRefused, not reported:", text)
+                    self.assertEqual(text.count("Refused, not reported:"), 1)
+
+    def test_negative_deltas_render_signed(self):
+        doc = kyber_doc(self.board)
+        apply_case(doc, BOARD, {"p50": -0.4, "p95": -0.1})
+        apply_case(doc, LAST_ROOM, {"p50": -1234.5, "p95": -0.001, "p99": 0.0})
+        text = self.tier_text(self.page(doc), "self_hosted_paired")
+        self.assertIn("reply to board p50 -0.40 ms · ", text)
+        self.assertIn("| 1.40 ms | -1,234.50 ms | 0 | 0 |", text)
+        doc = kyber_doc(self.board)
+        apply_case(doc, LAST_ROOM, {"p50": -0.001, "p95": 0.1, "p99": 0.2})  # rounds to zero, unsigned
+        self.assertIn("| 1.40 ms | 0.00 ms | 0 | 0 |", self.tier_text(self.page(doc), "self_hosted_paired"))
+
     def test_unchecked_raw_or_offline_validation_is_refused(self):
         for field, value in (("output_verified", False), ("validation_passed", False),
                              ("refusal_reason", "drop counter missing")):
@@ -525,6 +591,49 @@ class KyberPage(unittest.TestCase):
         doc = kyber_doc(self.board)
         del doc["workloads"]["unwatched_overhead"]["postgres_only_scope_note"]
         self.assert_refused(doc, "PostgreSQL-only arms must be null with a postgres_only_scope_note")
+
+
+BENCHMARKS = Path(os.environ.get("HIRSEL_BENCHMARKS") or "/nonexistent") / "tools"
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@unittest.skipUnless((BENCHMARKS / "kyber.py").is_file(), "HIRSEL_BENCHMARKS names no hirsel-benchmarks checkout")
+class SharedValidator(unittest.TestCase):
+    """perf_board.kyber and hirsel-benchmarks tools/kyber.py give one verdict on one case table."""
+
+    def setUp(self):
+        sys.path.insert(0, str(BENCHMARKS))
+        self.addCleanup(sys.path.remove, str(BENCHMARKS))
+        self.bench = load("kyber", BENCHMARKS / "kyber.py")
+        self.bench_tests = load("test_kyber", BENCHMARKS / "test_kyber.py")
+        self.addCleanup(lambda: [sys.modules.pop(n, None) for n in ("kyber", "test_kyber", "suite_verdict")])
+
+    def verdicts(self, doc):
+        ours = kyber.check(doc, frozenset(SHARED), self.bench_tests.read_raw)
+        theirs = self.bench.check(doc, self.bench_tests.read_raw)
+        return [(v.green, sorted(r["case"] for r in v.rows), sorted({str(g) for g, *_ in v.refusals}))
+                for v in (ours, theirs)]
+
+    def test_both_validators_agree_on_the_shared_cases(self):
+        self.assertEqual(repr(self.bench_tests.SIGNED_DELTA_CASES), repr(SIGNED_DELTA_CASES))
+        fixture = self.bench_tests.FIXTURE
+        ours, theirs = self.verdicts(fixture)
+        self.assertTrue(ours[0])
+        self.assertEqual(ours, theirs)
+        for name, path, dist, reported in SIGNED_DELTA_CASES:
+            with self.subTest(name):
+                doc = json.loads(json.dumps(fixture))
+                apply_case(doc, path, dist)
+                ours, theirs = self.verdicts(doc)
+                self.assertEqual(ours[0], reported)
+                self.assertEqual(ours, theirs)
 
 
 if __name__ == "__main__":

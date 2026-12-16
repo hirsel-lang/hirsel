@@ -145,7 +145,11 @@ clears no host.
   never shown as a timed score, and no row compares machines.
 
 `speedtest.check` and `kyber.check` apply the hirsel-benchmarks validators'
-rules. Keep the two in step.
+rules. Keep the two in step: with `HIRSEL_BENCHMARKS` set to that checkout,
+`tools/tests/perf_board_suites.py` runs both Kyber validators on one case table.
+Kyber's `reply_to_board_ms` and `reply_to_last_room_ms` are signed deltas (an
+observer can see a result before the writer sees its reply), so they may be
+negative but must be finite and ordered.
 
 ## Correctness jobs
 
