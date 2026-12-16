@@ -275,7 +275,7 @@ def _rust(rule, name, component = None, **attrs):
         attrs["mapped_srcs"] = {"//tools/toolchain-dist:" + path.removeprefix("tools/toolchain-dist/"): path for path in trust}
     root = attrs.get("crate_root", "")
     programs = {
-        "crates/hirsel-compute/src/lib.rs": ["compute-frame", "compute-map"],
+        "crates/hirsel-compute/src/lib.rs": ["compute-descriptor", "compute-frame", "compute-map"],
         "crates/hirsel-core-driver/src/lib.rs": ["module-plan"],
         "crates/hirsel-cli-package/src/lib.rs": ["package-report"],
         "crates/hirsel-cli-launcher/src/lib.rs": ["suggestions"],

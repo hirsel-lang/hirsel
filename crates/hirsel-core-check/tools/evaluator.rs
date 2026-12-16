@@ -156,6 +156,7 @@ fn main() -> io::Result<()> {
         let name = program.to_str().unwrap_or_default();
         let domain = match name {
             "suggestions" => "hirsel.suggestions.v1",
+            "compute_descriptor" => "hirsel.compute-descriptor.v1",
             "compute_frame" => "hirsel.compute-frame.v1",
             "compute_map" => "hirsel.compute-map.v1",
             "package_report" => "hirsel.package-report.v1",
@@ -170,7 +171,8 @@ fn main() -> io::Result<()> {
         };
         let deps: &[&str] = if matches!(
             name,
-            "interface_view"
+            "compute_descriptor"
+                | "interface_view"
                 | "suggestions"
                 | "test_report"
                 | "package_report"

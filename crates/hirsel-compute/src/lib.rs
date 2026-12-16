@@ -2,7 +2,7 @@
 //! checks sources, proves authority and supplies the host tool inputs.
 use hirsel_core_front::Mode;
 use hirsel_core_ids::{ContentHash, DefPath, PackageId, encoding};
-use hirsel_core_ir::Identity;
+use hirsel_core_ir::{FuncId, Identity, Module};
 use hirsel_core_resolve::{
     CapturedSource, CorpusManifest, ModuleSource, PackageManifest, PackageNamespace,
 };
@@ -10,7 +10,6 @@ use hirsel_sdk::Schema;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-pub mod descriptor;
 mod link;
 pub mod operations;
 
@@ -256,6 +255,280 @@ pub fn frame_metadata(entry: &Identity) -> Identity {
     let mut id = entry.clone();
     id.definition.item_mut().name.push_str("_identity");
     id
+}
+
+#[derive(serde::Serialize)]
+struct DescriptorEntryFact {
+    definition: String,
+    path: Vec<String>,
+    revision: String,
+    role: u8,
+    packet_grants: bool,
+    parameters: Vec<String>,
+    parameter_names: Vec<String>,
+    result: String,
+    fingerprints: Vec<u8>,
+}
+
+#[derive(serde::Serialize)]
+struct DescriptorRequest<'a> {
+    abi: u32,
+    target: &'a str,
+    layout: &'a str,
+    features: &'a [String],
+    state: Option<String>,
+    entries: Vec<DescriptorEntryFact>,
+    items: Vec<String>,
+    sites: Vec<(u32, u32)>,
+    memory_pages: u32,
+    stack_bytes: u32,
+    cleanup_bytes: u32,
+    wire_bytes: u32,
+    private_memory: bool,
+    map_key: bool,
+    max_depth: u64,
+}
+
+pub fn descriptor_fingerprints(
+    units: &Units,
+    entries: &[Identity],
+    revisions: &BTreeMap<Identity, ContentHash>,
+) -> io::Result<Vec<[u8; 80]>> {
+    let module = units.join(entries)?;
+    let revisions = revisions
+        .iter()
+        .map(|(id, rev)| (id.digest(), *rev))
+        .collect();
+    let functions: BTreeMap<_, _> = module
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.body.is_some())
+        .map(|(i, f)| (module.identity(f.instance), FuncId(i as u32)))
+        .collect();
+    entries
+        .iter()
+        .map(|id| {
+            let mut pair = [0; 80];
+            let report = hirsel_core_eval::run_entry(
+                &module,
+                functions[id],
+                &[],
+                u64::MAX,
+                hirsel_core_eval::Nans::Canonical,
+                Some(&mut pair),
+                1_000_000_000,
+                &revisions,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .0;
+            if matches!(report.outcome, hirsel_core_eval::Outcome::Returned(_)) {
+                Ok(pair)
+            } else {
+                Err(io::Error::other(format!(
+                    "{}: SEM-10 fingerprint unavailable: {:?}",
+                    id.definition, report.outcome
+                )))
+            }
+        })
+        .collect()
+}
+
+pub fn descriptor_section(
+    admission: &ComputeDescriptor,
+    module: &Module,
+    revisions: &BTreeMap<Identity, ContentHash>,
+    profile: ComputeProfile,
+    wire_bytes: u32,
+    pairs: Vec<[u8; 80]>,
+    map_key: bool,
+) -> io::Result<Vec<u8>> {
+    if admission.exports.len() != pairs.len() {
+        return Err(io::Error::other("compute fingerprint count mismatch"));
+    }
+    let mut entries = Vec::with_capacity(admission.exports.len());
+    for (export, pair) in admission.exports.iter().zip(pairs) {
+        let revision = revisions
+            .get(&Identity::plain(export.definition.clone()))
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "missing compute export revision for {}",
+                    export.definition
+                ))
+            })?;
+        let canonical_schema = |schema: &Schema| -> io::Result<String> {
+            let value = serde_json::to_value(schema).map_err(io::Error::other)?;
+            serde_json::to_string(&value).map_err(io::Error::other)
+        };
+        let parameters = export
+            .parameters
+            .iter()
+            .map(canonical_schema)
+            .collect::<io::Result<Vec<_>>>()?;
+        let result = canonical_schema(&export.result)?;
+        entries.push(DescriptorEntryFact {
+            definition: export.definition.to_string(),
+            path: export.key.components().map(ToOwned::to_owned).collect(),
+            revision: revision.to_string(),
+            role: export.role as u8,
+            packet_grants: export.packet_grants,
+            parameters,
+            parameter_names: export.parameter_names.clone(),
+            result,
+            fingerprints: pair.to_vec(),
+        });
+    }
+    let items: Vec<String> = module.items.iter().map(ToString::to_string).collect();
+    let sites: Vec<(u32, u32)> = hirsel_llvm_lazy::core::compute::sites(module)
+        .into_keys()
+        .collect();
+    let private_memory = admission.packet_grants()
+        || module
+            .functions
+            .iter()
+            .filter_map(|f| f.body.as_ref())
+            .any(|body| {
+                body.insts.iter().any(|inst| {
+                    matches!(inst, hirsel_core_ir::Inst::Alloc { place, kind, .. }
+                        if *place == hirsel_core_ir::AllocPlace::PrivateBytes || kind.private_resource(&module.types))
+                }) || body.calls.iter().any(|call| {
+                    matches!(
+                        call.callee,
+                        hirsel_core_ir::Callee::Runtime(hirsel_core_ir::RtOp::CtBarrier)
+                    )
+                })
+            });
+    let request = DescriptorRequest {
+        abi: admission.abi,
+        target: &admission.target,
+        layout: &admission.layout,
+        features: &admission.features,
+        state: admission.state.as_ref().map(ToString::to_string),
+        entries,
+        items,
+        sites,
+        memory_pages: profile.memory_pages,
+        stack_bytes: profile.stack_bytes,
+        cleanup_bytes: profile.cleanup_bytes,
+        wire_bytes,
+        private_memory,
+        map_key,
+        max_depth: hirsel_core_front::TYPE_DEPTH as u64,
+    };
+    let facts = encoding::encode_fixed(&request)?;
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.compute-descriptor.v1",
+        include_bytes!(concat!("../compute-descriptor.", "ir")),
+        include_bytes!(concat!("../compute-descriptor.", "digest")),
+        facts,
+    )
+    .map_err(io::Error::other)?;
+    encoding::read_fixed::<Result<Vec<u8>, String>>(&bytes)?.map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn sealed_compute_descriptor_builds_verified_wasm_custom_section_and_sdk_files() {
+        let def = DefPath::from_full("local/app@1/main/compute").unwrap();
+        let state = DefPath::from_full("local/app@1/main/State").unwrap();
+        let export = ComputeExport {
+            definition: def.clone(),
+            key: hirsel_sdk::ExportKey::from_components(vec!["main".into(), "compute".into()])
+                .unwrap(),
+            role: Role::Open,
+            packet_grants: true,
+            parameters: vec![Schema::value(json!([5]), vec![])],
+            parameter_names: vec!["count".into()],
+            modes: vec![Mode::View],
+            result: Schema::value(json!([0]), vec![]),
+            codecs: BTreeSet::new(),
+        };
+        let admission = ComputeDescriptor {
+            abi: 2,
+            target: "wasm32".into(),
+            layout: "compute-v2".into(),
+            features: vec!["simd128".into()],
+            compiler: ContentHash([0x11; 32]),
+            state: Some(state.clone()),
+            exports: vec![export],
+            indirect: vec![],
+            bodies: vec![],
+        };
+        let mut revisions = BTreeMap::new();
+        revisions.insert(Identity::plain(def.clone()), ContentHash([0x22; 32]));
+        let mut pair = [0u8; 80];
+        pair[..32].fill(0xaa);
+        pair[32..40].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        pair[40..72].fill(0xbb);
+        pair[72..80].copy_from_slice(&0x0000_0000_0000_0099u64.to_le_bytes());
+        let profile = ComputeProfile {
+            memory_pages: 16,
+            stack_bytes: 65536,
+            cleanup_bytes: 4096,
+        };
+        let module = Module::default();
+        let section = descriptor_section(
+            &admission,
+            &module,
+            &revisions,
+            profile,
+            0,
+            vec![pair],
+            true,
+        )
+        .unwrap();
+
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        wasm.extend_from_slice(&section);
+        let extracted = hirsel_core_contained::compile::compute_descriptor(&wasm).unwrap();
+        let outer: Value = serde_json::from_slice(extracted).unwrap();
+        let descriptor = &outer["descriptor"];
+        let expected_hash =
+            hirsel_core_ids::hex::encode(&Sha256::digest(serde_json::to_vec(descriptor).unwrap()));
+        assert_eq!(outer["sha256"].as_str(), Some(expected_hash.as_str()));
+        assert_eq!(descriptor["maxNodes"], json!(1));
+        assert_eq!(descriptor["privateMemory"], json!(true));
+        assert_eq!(descriptor["mapKey"], json!(true));
+        assert_eq!(descriptor["state"], json!(state.to_string()));
+        assert_eq!(
+            descriptor["entries"][0]["argumentsFingerprint"]["schema"],
+            json!("0123456789abcdef")
+        );
+        assert_eq!(
+            descriptor["entries"][0]["resultFingerprint"]["schema"],
+            json!("0000000000000099")
+        );
+        let sdk = hirsel_sdk::compute::files(extracted, "fixture-hash", Some("demo")).unwrap();
+        assert!(sdk.contains_key("index.js"));
+        assert!(sdk.contains_key("packet.js"));
+        assert!(sdk["index.d.ts"].contains("reservePacketSeat"));
+
+        let err = descriptor_section(&admission, &module, &revisions, profile, 64, vec![], false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "compute fingerprint count mismatch");
+
+        let err = descriptor_section(
+            &admission,
+            &module,
+            &BTreeMap::new(),
+            profile,
+            64,
+            vec![pair],
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("missing compute export revision"));
+    }
 }
 
 #[cfg(test)]

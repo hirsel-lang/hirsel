@@ -17,7 +17,7 @@ pub use hirsel_compute::{
     ComputeDescriptor, ComputeExport, ComputeIndirect, ComputeKit, ComputeProfile, EngineDepth,
     ModuleBuild, ModuleLink, ObjectCache, Observe, RetainedSymbol, Role, has_f,
 };
-use hirsel_compute::{Units, descriptor, operations};
+use hirsel_compute::{Units, operations};
 
 const LINK_TOOLS: hirsel_compute::LinkTools = hirsel_compute::LinkTools {
     linker: crate::tool_inputs::INSTALLED_LINKER,
@@ -483,8 +483,9 @@ impl ComputeSteps for Driver {
             packet_fixture: packet_grants,
         };
         let identities: Vec<_> = exports.iter().map(hirsel_compute::frame_metadata).collect();
-        let fingerprints = descriptor::fingerprints(&units, &identities, &revisions)?;
-        let section = descriptor::section(
+        let fingerprints =
+            hirsel_compute::descriptor_fingerprints(&units, &identities, &revisions)?;
+        let section = hirsel_compute::descriptor_section(
             &descriptor,
             &module,
             &revisions,
