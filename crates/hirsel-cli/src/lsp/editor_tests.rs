@@ -593,3 +593,57 @@ fn references_require_complete_members_and_follow_repairs() {
         assert_eq!(client.response(6)["result"].as_array().unwrap().len(), 3);
     });
 }
+
+#[test]
+fn inspect_dependents_includes_reverse_workspace_members() {
+    let driver = driver();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let lib = workspace.join("lib");
+    let app = workspace.join("app");
+    write(
+        &workspace.join("hirsel.hcfg"),
+        r#"pkg_v1.Workspace(members: ["app","lib"])"#,
+    );
+    write(
+        &lib.join("hirsel.hcfg"),
+        &source_manifest("fixture.test/lib", "main", "lib"),
+    );
+    write(&lib.join("main.hirsel"), LIB_GOOD);
+    let application = manifest("local/app", "main").replace(
+        "dependencies: []",
+        r#"dependencies: [("dep", Path(package: "fixture.test/lib", major: 1, path: "../lib", authority: []))]"#,
+    );
+    write(&app.join("hirsel.hcfg"), &application);
+    let source = app.join("main.hirsel");
+    write(
+        &source,
+        "fn use_dep() -> u64 { dep.value() }\nfn other() -> u64 { use_dep() }",
+    );
+    cli(&driver, &root, &workspace, &["lock"], 0);
+    let inspect = |flags: &[&str]| cli(&driver, &root, &lib, flags, 0);
+    assert_eq!(
+        inspect(&["inspect", "--dependents", "value"]),
+        b"local/app@1/main/use_dep\n"
+    );
+    assert_eq!(
+        inspect(&["inspect", "--dependents", "value", "--transitive"]),
+        b"local/app@1/main/other\nlocal/app@1/main/use_dep\n"
+    );
+    write(&source, "fn broken(");
+    let refused = Command::new(driver)
+        .current_dir(&root)
+        .args(["inspect", "--dependents", "value"])
+        .arg(lib)
+        .env("XDG_CACHE_HOME", root.join("cli-cache"))
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("Incomplete dependents scope at local/app@1"),
+        "{refused:?}"
+    );
+}

@@ -135,3 +135,45 @@ fn query_keeps_its_issued_revision_through_release_and_cancellation() {
         assert!(result == expected || result == (15, vec![]));
     });
 }
+
+#[test]
+fn workspace_admission_bounds_frames_before_starting_a_worker() {
+    let limits = CheckLibraryCaps {
+        max_raw_content_bytes: 32,
+        max_total_content_bytes: 64,
+        output_bytes: 128,
+        ..CheckLibraryCaps::REGISTRY
+    };
+    let service = grant(limits);
+    for (op, ceiling) in [(0, 64), (1, 192), (2, 160)] {
+        let mut input = b"HIRSELWS".to_vec();
+        input.push(op);
+        input.resize(ceiling, 0);
+        assert!(service.admit(&input, None).is_ok());
+        assert_eq!(
+            service.check_cancellable(&input, &AtomicBool::new(true)),
+            (15, vec![])
+        );
+        input.push(0);
+        assert_eq!(service.check(&input), (3, vec![]));
+    }
+    assert_eq!(service.check(b"HIRSELWS\x00\x02").0, 1);
+    assert!(service.bound.lock().unwrap().is_none());
+}
+
+#[test]
+fn workspace_refuses_malformed_worker_status() {
+    for reply in [
+        vec![],
+        vec![0],
+        vec![7, 0],
+        vec![1, 255],
+        vec![11],
+        vec![14],
+        vec![255],
+    ] {
+        assert!(matches!(decode(reply), Err(Refusal::Internal(_))));
+    }
+    assert_eq!(decode(vec![0, 12, 34]), Ok((0, vec![12, 34])));
+    assert_eq!(decode(vec![16]), Ok((16, vec![])));
+}

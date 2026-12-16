@@ -6,6 +6,7 @@ use std::io;
 use std::path::PathBuf;
 
 mod library;
+pub mod workspace;
 pub use library::Registry;
 pub mod module;
 
@@ -23,6 +24,7 @@ pub fn serve(
         [arg] if arg == hirsel_compiler::grant::module::EVALUATE_WORKER => {
             module::serve(compiler, submission, module::Serve::Evaluate)
         }
+        [arg] if arg == hirsel_compiler::grant::workspace::WORKER_ARG => workspace::serve(compiler),
         [arg] if arg == hirsel_compiler::check_library::WORKER_ARG => registry.serve(compiler),
         _ => {
             let _ = io::Write::write_all(

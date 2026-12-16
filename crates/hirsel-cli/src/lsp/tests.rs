@@ -8,6 +8,8 @@ mod formatting_tests;
 mod hcfg_tests;
 #[path = "image_navigation.rs"]
 mod image_navigation;
+#[path = "workspace_tests.rs"]
+mod workspace_tests;
 
 use super::documents::file_uri;
 pub(super) use super::stdio_client::Client;

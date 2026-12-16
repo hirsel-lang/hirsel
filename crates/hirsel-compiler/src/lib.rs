@@ -302,13 +302,13 @@ impl Service {
                 Ok((pinned, _)) => pinned.verify(),
                 Err(why) => Err(unavailable(why)),
             },
-            check_library::WORKER_ARG | grant::module::EVALUATE_WORKER => {
-                self.engine_free.clone().ok_or_else(|| {
-                    unavailable(format!(
-                        "{ENGINE_FREE_WORKER} is not installed beside hirsel"
-                    ))
-                })
-            }
+            check_library::WORKER_ARG
+            | grant::module::EVALUATE_WORKER
+            | grant::workspace::WORKER_ARG => self.engine_free.clone().ok_or_else(|| {
+                unavailable(format!(
+                    "{ENGINE_FREE_WORKER} is not installed beside hirsel"
+                ))
+            }),
             _ => Ok(self.worker.clone()),
         }
     }

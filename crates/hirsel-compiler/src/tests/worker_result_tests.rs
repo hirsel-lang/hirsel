@@ -648,3 +648,51 @@ fn worker_seals_before_reading_a_request(executable: &std::path::Path, arg: &str
     worker.wait().unwrap();
     assert!(sealed, "{arg} blocked on its request without sealing");
 }
+
+#[test]
+fn workspace_queries_from_hirsel() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let (pin, content) = super::encode_c_v7(
+        "fixture.test/pinned",
+        (1, 0, 0),
+        "",
+        &[],
+        &[(
+            "api.hirsel",
+            &["api"],
+            b"pub fn now(c: Clock) -> u64 { host.mono_ns(c) }\n",
+        )],
+    );
+    let bytes: String = content.iter().map(|b| format!("\\x{b:02x}")).collect();
+    let source = include_str!("workspace.hirsel")
+        .replace("PIN_ROOT", &pin.to_string())
+        .replace("PIN_BYTES", &bytes);
+    std::fs::write(root.join("main.hirsel"), source).unwrap();
+    let manifest = r#"pkg_v1.Package(
+        name: "local/analysis", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+        sources: [("main.hirsel", "main")], dependencies: [],
+        program: Some(Program(grants: Some([Compiler]))))"#;
+    std::fs::write(root.join("hirsel.hcfg"), manifest).unwrap();
+    let out = std::process::Command::new(real_worker_path())
+        .current_dir(root)
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .args([
+            "run",
+            "--source-core",
+            "--backend",
+            "cranelift",
+            "--runtime",
+        ])
+        .arg(super::test_executable("HIRSEL_CORE_RT_ARCHIVE"))
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -159,7 +159,9 @@ fn run_with(
             None => command.env(STAGING_ENV, job.0.join("images")),
         };
     }
-    if images || guest || arg == MODULE_WORKER {
+    if arg == crate::grant::workspace::WORKER_ARG {
+        command.env(crate::check_library::wire::STORE_ENV, job.0.join("store"));
+    } else if images || guest || arg == MODULE_WORKER {
         use crate::check_library::wire::{STORE_ENV, TOOLCHAIN_ENV};
         command.env(STORE_ENV, job.0.join("store"));
         let worker = host::canonicalize(&service.worker).map_err(unavailable)?;

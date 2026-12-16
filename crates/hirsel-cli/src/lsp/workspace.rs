@@ -514,11 +514,11 @@ impl EditorSession {
                         let configs: Vec<_> =
                             configs.into_iter().map(|(config, _)| config).collect();
                         snapshot.unavailable(&configs, &error.to_string());
-                        snapshot.project_problem(
-                            &resolved.workspace.members[&member].manifest_path,
-                            error,
-                            &paths,
-                        );
+                        let manifest = &resolved.workspace.members[&member].manifest_path;
+                        snapshot
+                            .failed_members
+                            .insert(root.clone(), manifest.clone());
+                        snapshot.project_problem(manifest, error, &paths);
                     }
                 }
             }

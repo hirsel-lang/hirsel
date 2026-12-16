@@ -1,7 +1,7 @@
 use crate::{definition_path, operator_cli, toolchain};
 use hirsel_cli_args::{CompilerOption as Opt, Request};
 use hirsel_core_driver::{
-    CheckRequest, CoreImage, Driver, InstanceLimit, LibraryInput, Meter, code_store::CodeStore,
+    CheckRequest, Driver, InstanceLimit, Meter, code_store::CodeStore,
     diagnostics::DiagnosticPaths, installation, native::Backend, native::Link,
     native::NativeOptions, prelude::*, product::ProductLibraries, remote::Remote,
 };
@@ -60,15 +60,17 @@ fn run_compiler_request(
     let conclude = |outcome| launch::conclude_request(outcome, remote.as_deref(), historical);
     let comparison = test_revision::Inputs::since(historical, &invocation, &package_input);
     let replay_command = command == "tape replay";
-    let inspection = (command == "inspect")
+    let mut inspection = (command == "inspect")
         .then(|| crate::inspect::Inspection::read(&mut invocation))
         .transpose()?;
     let bundle_out = debug_bundle::out(command, &mut invocation)?;
     let mut inspect_library = inspection.as_ref().and_then(|option| option.source_library);
     let link_only = crate::link_only::requested(&invocation)?;
-    let inspect_foreign = inspection
+    let foreign = inspection
         .as_ref()
-        .and_then(crate::inspect::Inspection::foreign_module);
+        .and_then(crate::inspect::Inspection::foreign_module)
+        .map(|(path, print)| (path.clone(), print));
+    let inspect_foreign = foreign.as_ref().map(|(path, print)| (path, *print));
     let (dir_rebind, assets, ceiling) = rebind::read(&invocation.options)?;
     let test_repro = test_command::repro(&invocation);
     let positional = invocation.positional.map(PathBuf::from);
@@ -269,6 +271,9 @@ fn run_compiler_request(
                             dev.as_deref_mut().map(|build| build.packages()),
                         )
                     })?);
+                }
+                if let Some(query) = &mut inspection {
+                    query.capture(&resolved, &selected)?;
                 }
                 pending_lock = deferred_lock.map(|lock| (lock, resolved.workspace));
             } else {
@@ -472,9 +477,7 @@ fn run_compiler_request(
     if command == "core-product" || command == "std-product" {
         meter.finish("startup/discovery");
         let (image, rebuilt) = if let Some(path) = image_path {
-            let image = CoreImage::open(compiler, &path)?
-                .ok_or("core image cache miss; rebuild the image")?;
-            (image, false)
+            (packages::explicit_image(compiler, &path)?, false)
         } else {
             let package = release::resolve_product(
                 compiler,
@@ -501,29 +504,18 @@ fn run_compiler_request(
         )?);
     }
     let image = image_path
-        .as_ref()
-        .map(|path| {
-            CoreImage::open(compiler, path)?
-                .ok_or_else(|| std::io::Error::other("core image cache miss; rebuild the image"))
-        })
+        .as_deref()
+        .map(|p| packages::explicit_image(compiler, p))
         .transpose()?;
     if command == "image" && image.is_some() {
         return Err("image production takes sources, not an image".into());
     }
     let (mut manifest_runs, mut refusal_cases) = (None, Vec::new());
+    let inspect_store = store.clone();
     let (mut package_owner, mut manifest_entry) = (None, None);
     let mut driver_content = None;
     let mut request = if let Some(manifest) = manifest {
-        CheckRequest {
-            inputs: serde_json::from_slice(&dispatch::watch::read_input(&manifest)?)?,
-            manifest: Some(match manifest.parent() {
-                Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
-                _ => PathBuf::from("."),
-            }),
-            store,
-            library: LibraryInput::Sources,
-            entry: None,
-        }
+        packages::manifest_request(&manifest, store)?
     } else if inspect_library.is_some() {
         CheckRequest::library_request(libraries, &store)?
     } else if command == "image" {
@@ -859,7 +851,15 @@ fn run_compiler_request(
         .map_or_else(|| product.accepted(), |r| r.accepted());
     let driver_view = crate::inspect::driver::partial(inspection.as_ref(), &product)?;
     if accepted && let Some(inspection) = inspection {
-        inspection.write(&product, selected_entry.as_ref(), minimum.declared, json)?;
+        inspection.write(
+            &product,
+            &inspect_store,
+            source_libraries.then_some(libraries).flatten(),
+            package_owner.as_ref(),
+            selected_entry.as_ref(),
+            minimum.declared,
+            json,
+        )?;
         return conclude(Outcome::Exit(0));
     }
     if accepted && let Some(out) = &bundle_out {

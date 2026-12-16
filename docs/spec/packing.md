@@ -322,6 +322,61 @@ reports a cap, the queue or the host is never cached:
 | `Unavailable` | the host cannot prepare or start the worker, or cannot collect its reply due to a host I/O failure | no |
 | `Internal` | a started worker crashes or returns a missing, malformed or mismatched reply | no |
 
+### Compiler workspaces
+
+`compiler.open_workspace(c, workspace)` returns an owned `compiler.Snapshot`.
+The supplied `compiler.Workspace` names member directories, each member's
+relative file paths and exact bytes, pinned library entries, a target and
+whether to include tests. Use `host` or the host target triple. The answer
+names the resolved triple. A member's `hirsel.hcfg` is a package manifest.
+Paths use slash-separated nonempty components without dot, dot-dot, NUL or
+backslash. The `@` prefix names pinned content. Its root is verified against
+the supplied canonical library bytes. Pin source sites use
+`@<64 lowercase hex digits>/sources/<path>`. Local dependency paths resolve within
+the inventory. Published imports require the matching pin. The checker may
+use bundled core and std. It never follows a locator or opens an input by
+ambient filename. Inputs confer no program, publication or project authority.
+
+`compiler.edit_workspace(base, edits)` derives a snapshot atomically.
+`Put(directory, file)` supplies an entire file, including an empty one, and
+may introduce a member. `Delete(directory, path)` removes one existing file.
+Removing a manifest leaves an unavailable member in scope. Duplicate member
+identities, duplicate paths, repeated edits, invalid requests and limit
+failures refuse the operation. Invalid source and broken or missing manifests
+produce member diagnostics. Edits leave the base unchanged. The last owner
+dropping a snapshot releases its bytes. The revision digest covers compiler
+identity, target, test selection and all members, paths, bytes and pins in
+canonical order. It grants no access. Member facts are reusable only with
+unchanged inputs throughout the member's selected dependency closure.
+Every query searches the new inventory, including newly present files.
+
+`compiler.query_workspace(snapshot, query, max_rows)` returns a
+`WorkspaceAnswer` for exactly that revision. `WorkspaceDiagnostics` supplies
+a `Report` per member, including related spans and fixes. `Definition` takes
+a workspace-relative path and a UTF-8 byte boundary. `References` returns
+uses excluding the declaration. `Dependents` returns direct readers or the
+transitive reverse closure, excluding the subject. `Authority` returns
+available export evidence, keeping carried and reached grants distinct and
+including witness paths. An absent card is `None`, never evidence of purity.
+Name queries accept a resolved identity or an unambiguous suffix. Site
+ranges are half-open byte offsets. A name or position can be `Unresolved`
+or `Ambiguous`. Only `Resolved` with every member `Complete` supports a
+negative conclusion. `Partial` and `UnavailableMember` carry the reason.
+Unsupported inputs, including missing toolchain packages, cannot silently
+shrink the search.
+
+The grant bounds input, retained state, worker CPU and wall time, memory and
+output. `max_rows` limits diagnostic, site or evidence rows. Limits refuse
+the operation without a truncated answer. Cancellation returns `Cancelled`
+and an incompatible handle returns `Evicted`. Recording refuses the private
+Compiler check operation before dispatch. Open and edit run in a confined
+worker. Queries read the immutable facts held by the caller.
+
+`hirsel inspect DIR --dependents NAME` searches the selected workspace,
+including tests. An unchecked member fails the command before any names
+are printed. The language server returns a request failure for incomplete
+reference scope and refuses semantic renames without complete coverage.
+
 ### Guest source
 
 A program runs guest source through one of two operations. Each has one engine and

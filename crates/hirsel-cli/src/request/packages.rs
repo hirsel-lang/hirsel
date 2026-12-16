@@ -16,6 +16,31 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(super) fn explicit_image(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    path: &Path,
+) -> std::io::Result<Arc<hirsel_core_driver::CoreImage>> {
+    hirsel_core_driver::CoreImage::open(compiler, path)?
+        .ok_or_else(|| std::io::Error::other("core image cache miss; rebuild the image"))
+}
+
+pub(super) fn manifest_request(
+    manifest: &Path,
+    store: PathBuf,
+) -> std::io::Result<hirsel_core_driver::CheckRequest> {
+    let dir = manifest
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(hirsel_core_driver::CheckRequest {
+        inputs: serde_json::from_slice(&super::dispatch::watch::read_input(manifest)?)?,
+        manifest: Some(dir.to_owned()),
+        store,
+        library: hirsel_core_driver::LibraryInput::Sources,
+        entry: None,
+    })
+}
+
 pub(super) fn select_sdk_entry(
     selected: Option<hirsel_core_ids::DefPath>,
     entry: &mut Option<hirsel_core_ids::DefPath>,

@@ -637,7 +637,7 @@ impl PackageDir {
         Ok(package)
     }
 
-    fn manifest_from_content<'a>(
+    pub fn manifest_from_content<'a>(
         content: &Content,
         selected: Option<&Id>,
         root: Option<Root>,

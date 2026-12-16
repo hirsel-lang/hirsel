@@ -36,7 +36,7 @@ impl From<io::Error> for Failure {
     }
 }
 
-fn span<'a>(product: &CheckProduct, site: &'a SourceSite) -> (&'a str, [usize; 4]) {
+pub(crate) fn span<'a>(product: &CheckProduct, site: &'a SourceSite) -> (&'a str, [usize; 4]) {
     let line = site.line.unwrap_or(0);
     let column = site.column.unwrap_or(0);
     (

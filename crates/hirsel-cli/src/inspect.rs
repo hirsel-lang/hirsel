@@ -20,6 +20,7 @@ enum Query {
 
 pub(crate) struct Inspection {
     query: Query,
+    scope: Vec<hirsel_pkg::package_dir::PackageDir>,
     transitive: bool,
     library: bool,
     module: Option<String>,
@@ -148,6 +149,7 @@ impl Inspection {
         }
         Ok(Self {
             query,
+            scope: Vec::new(),
             transitive,
             library,
             module,
@@ -155,6 +157,28 @@ impl Inspection {
             source_library,
             selection: std::cell::OnceCell::new(),
         })
+    }
+
+    pub(crate) fn capture(
+        &mut self,
+        resolved: &hirsel_pkg_registry::package_resolve::Resolution,
+        selected: &hirsel_pkg::package_content::Id,
+    ) -> io::Result<()> {
+        if matches!(self.query, Query::Dependents(_)) {
+            for id in resolved
+                .workspace
+                .members
+                .keys()
+                .filter(|id| *id != selected)
+            {
+                self.scope.push(resolved.package_dir(
+                    id,
+                    true,
+                    hirsel_core_driver::installation::installed_packages,
+                )?);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn includes_tests(&self) -> bool {
@@ -182,6 +206,9 @@ impl Inspection {
     pub(crate) fn write(
         self,
         product: &CheckProduct,
+        store: &std::path::Path,
+        libraries: Option<&std::path::Path>,
+        owner: Option<&PackageId>,
         entry: Option<&DefPath>,
         minimum: Option<hirsel_core_ids::hirsel_version::Core>,
         json: bool,
@@ -194,6 +221,7 @@ impl Inspection {
                 || hirsel_core_driver::package(self.source_library.unwrap_or("std")),
                 |path| path.0.package.clone(),
             );
+            let package = owner.cloned().unwrap_or(package);
             if matches!(self.query, Query::Interface) {
                 return write_interface(
                     unfiltered_interface(product, package)?,
@@ -207,7 +235,44 @@ impl Inspection {
             let paths = match self.query {
                 Query::Dependents(name) => {
                     let definition = graph.resolve(&name)?;
-                    graph.dependents(definition, self.transitive)
+                    let mut users = hirsel_compiler::workspace::Dependents::<String>::default();
+                    let mut driver = hirsel_core_driver::Driver::new(product.compiler);
+                    let mut meter = hirsel_core_driver::Meter::new(false);
+                    for app in self.scope {
+                        let id = app.package.package.clone();
+                        let name = format!("{}@{}", id.name, id.version);
+                        let request =
+                            hirsel_core_driver::CheckRequest::from_app(app, libraries, store)?;
+                        let checked = driver.check(request, &mut meter).map_err(|error| {
+                            io::Error::other(format!(
+                                "Incomplete dependents scope at {name}: {error}"
+                            ))
+                        })?;
+                        if !checked.accepted() {
+                            let reason = checked
+                                .machine_diagnostics()?
+                                .into_iter()
+                                .next()
+                                .map(|d| d.message)
+                                .unwrap_or_else(|| "check incomplete".into());
+                            return Err(io::Error::other(format!(
+                                "Incomplete dependents scope at {name}: {reason}"
+                            )));
+                        }
+                        for (caller, callee) in hirsel_core_driver::analysis::reads(&checked, &id) {
+                            users.record(caller.to_string(), callee.to_string());
+                        }
+                    }
+                    for (caller, callee) in
+                        hirsel_core_driver::analysis::reads(product, &graph.package)
+                    {
+                        users.record(caller.to_string(), callee.to_string());
+                    }
+                    let name = product.index.definition_path(definition).to_string();
+                    for path in users.search(name, self.transitive, || Ok::<_, io::Error>(()))? {
+                        println!("{path}");
+                    }
+                    return Ok(());
                 }
                 Query::Unused => graph.unused(entry, self.library),
                 Query::Interface | Query::Driver | Query::Foreign(..) => unreachable!(),
@@ -280,22 +345,6 @@ impl<'a> Definitions<'a> {
             .filter(|(path, id)| path.0.package == self.package && selected(**id))
             .map(|(path, _)| path.clone())
             .collect()
-    }
-
-    fn dependents(&self, definition: DefinitionId, transitive: bool) -> Vec<DefPath> {
-        let mut users = BTreeMap::<_, Vec<_>>::new();
-        for &user in self.names.values() {
-            for read in self.reads(user) {
-                users.entry(read).or_default().push(user);
-            }
-        }
-        let direct = |id| users.get(&id).into_iter().flatten().copied();
-        let users: BTreeSet<_> = if transitive {
-            walk(direct(definition), direct)
-        } else {
-            direct(definition).collect()
-        };
-        self.own_paths(|id| id != definition && users.contains(&id))
     }
 
     fn unused(&self, entry: Option<&DefPath>, library: bool) -> Vec<DefPath> {

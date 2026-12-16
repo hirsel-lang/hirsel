@@ -40,6 +40,7 @@ pub(super) struct EditorSnapshot {
     pub(super) fixes: BTreeMap<PathBuf, Vec<Offer>>,
     pub(super) verdicts: Verdicts,
     pub(super) configs: BTreeMap<PathBuf, super::config::ConfigSchema>,
+    pub(super) failed_members: BTreeMap<PathBuf, PathBuf>,
     pub(super) member_sources: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 }
 
@@ -110,6 +111,7 @@ impl EditorSnapshot {
             fixes: BTreeMap::new(),
             verdicts: Verdicts::new(),
             configs: BTreeMap::new(),
+            failed_members: BTreeMap::new(),
             member_sources: BTreeMap::new(),
         }
     }
@@ -148,6 +150,13 @@ impl EditorSnapshot {
                 .get(source)
                 .is_none_or(|&(graph, _)| !self.graphs[graph].complete)
         };
+        if let Some((_, manifest)) = self
+            .failed_members
+            .iter()
+            .find(|(root, _)| path.starts_with(root))
+        {
+            return Some(manifest);
+        }
         if missing(path) {
             return Some(path);
         }
@@ -386,17 +395,14 @@ impl Context<'_> {
     ) {
         let mut local = BTreeMap::new();
         for binder in &resolution.binders {
-            let selection = analysis::binder_span(item, binder);
+            let (identity, location) = analysis::binder_declaration(path, ordinal, item, binder);
+            let selection = location.selection;
             let ty = types
                 .get(&(binder.site.span.start, binder.site.span.end))
                 .map(|(ty, _)| Arc::clone(ty));
             let declaration = Arc::new(Declaration {
-                identity: Key::Binder(path.to_owned(), ordinal, binder.id),
-                location: Some(Location {
-                    path: path.to_owned(),
-                    selection,
-                    declaration: selection,
-                }),
+                identity,
+                location: Some(location),
                 signature: None,
                 doc: None,
                 ty: ty.clone(),
@@ -415,47 +421,41 @@ impl Context<'_> {
             });
             local.insert(binder.id, declaration);
         }
-        if let Some(id) = self
-            .product
-            .index
-            .item_definition(file.module, file.file, ordinal, item)
-        {
+        if let Some(id) = analysis::declared_definition(self.product, file, item, ordinal) {
             let definition = self.product.index.get(id);
-            if definition.site.source == Some(file.file) && definition.site.item == ordinal {
-                let target = self.declaration(snapshot, id);
-                let ty = target.ty.clone();
-                if let Some(location) = &target.location {
-                    snapshot
-                        .references
-                        .declaration(target.identity.clone(), location);
-                }
-                if definition.kind == DefinitionKind::Type {
-                    let index = &self.product.index;
-                    let owner = index.definition_path(id);
-                    let names = index
-                        .field_names(id)
-                        .iter()
-                        .chain(index.variant_names(id))
-                        .map(|&name| index.symbols.text(name).to_owned())
-                        .collect::<Vec<_>>();
-                    for name in names {
-                        if let Some(target) = self.member(snapshot, &owner, &name)
-                            && let Some(location) = &target.location
-                        {
-                            snapshot
-                                .references
-                                .declaration(target.identity.clone(), location);
-                        }
+            let target = self.declaration(snapshot, id);
+            let ty = target.ty.clone();
+            if let Some(location) = &target.location {
+                snapshot
+                    .references
+                    .declaration(target.identity.clone(), location);
+            }
+            if definition.kind == DefinitionKind::Type {
+                let index = &self.product.index;
+                let owner = index.definition_path(id);
+                let names = index
+                    .field_names(id)
+                    .iter()
+                    .chain(index.variant_names(id))
+                    .map(|&name| index.symbols.text(name).to_owned())
+                    .collect::<Vec<_>>();
+                for name in names {
+                    if let Some(target) = self.member(snapshot, &owner, &name)
+                        && let Some(location) = &target.location
+                    {
+                        snapshot
+                            .references
+                            .declaration(target.identity.clone(), location);
                     }
                 }
-                facts.push(Fact {
-                    span: absolute(item, definition.site.span),
-                    target: Some(target),
-                    ty,
-                    authority: None,
-                    unresolved: false,
-                });
             }
+            facts.push(Fact {
+                span: absolute(item, definition.site.span),
+                target: Some(target),
+                ty,
+                authority: None,
+                unresolved: false,
+            });
         }
         let calls = item
             .range

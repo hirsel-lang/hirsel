@@ -1,0 +1,197 @@
+fn file(take path: String, take content: Bytes) -> compiler.WorkspaceFile {
+    compiler.WorkspaceFile(path: take path, content: take content)
+}
+
+fn library() -> compiler.WorkspaceMember {
+    let mut files: List[compiler.WorkspaceFile] = list.new()
+    list.push(
+        mut files,
+        file(
+            "hirsel.hcfg",
+            b"pkg_v1.Package(name: \"fixture.test/lib\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"lib\")], dependencies: [])",
+        ),
+    )
+    list.push(mut files, file("main.hirsel", b"pub fn value() -> u64 { 42u64 }"))
+    compiler.WorkspaceMember(directory: "lib", files: take files)
+}
+
+fn caller() -> compiler.WorkspaceMember {
+    let mut files: List[compiler.WorkspaceFile] = list.new()
+    list.push(
+        mut files,
+        file(
+            "hirsel.hcfg",
+            b"pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"dep\", Path(package: \"fixture.test/lib\", major: 1, path: \"../lib\", authority: []))])",
+        ),
+    )
+    list.push(
+        mut files,
+        file(
+            "main.hirsel",
+            b"fn use_dep() -> u64 { dep.value() }\nfn other() -> u64 { use_dep() }",
+        ),
+    )
+    compiler.WorkspaceMember(directory: "app", files: take files)
+}
+
+fn open(c: Compiler, both: bool) -> compiler.Snapshot waits {
+    let mut members: List[compiler.WorkspaceMember] = list.new()
+    list.push(mut members, library())
+    if both {
+        list.push(mut members, caller())
+    }
+    let input = compiler.Workspace(
+        members: take members,
+        pins: list.new(),
+        target: "host",
+        include_tests: true,
+    )
+    match compiler.open_workspace(c, input) {
+        Ok(take made) => take made,
+        Error(WorkspaceRefusal(Unavailable(s))) => fail(take s),
+        Error(WorkspaceRefusal(Internal(s))) => fail(take s),
+        Error(WorkspaceRefusal(Rejected(s))) => fail(take s),
+        Error(_) => fail("workspace open refused"),
+    }
+}
+
+fn ask(base: compiler.Snapshot, query: compiler.WorkspaceQuery) -> compiler.WorkspaceAnswer waits {
+    let Ok(answer) = compiler.query_workspace(base, query, 100) else {
+        fail("query refused")
+    }
+    take answer
+}
+
+fn derive(c: Compiler) -> compiler.Snapshot waits {
+    let base = open(c, false)
+    let before = ask(base, References("value"))
+    let Complete = before.members[0u64].coverage else {
+        fail("missing library facts")
+    }
+    let Resolved = before.resolution else {
+        fail("unresolved library export")
+    }
+    assert(list.len(before.sites) == 0)
+    let app = caller()
+    let mut edits: List[compiler.WorkspaceEdit] = list.new()
+    for f in app.files {
+        list.push(mut edits, Put(directory: "app", file: clone(f)))
+    }
+    let Ok(take derived) = compiler.edit_workspace(base, edits) else {
+        fail("edit refused")
+    }
+    assert(list.len(ask(base, References("value")).sites) == 0)
+    take derived
+}
+
+fn pinned(c: Compiler) waits {
+    let mut pins: List[compiler.LibraryEntry] = list.new()
+    list.push(mut pins, compiler.LibraryEntry(root: "PIN_ROOT", content: b"PIN_BYTES"))
+    let input = compiler.Workspace(
+        members: list.new(),
+        pins: take pins,
+        target: "host",
+        include_tests: false,
+    )
+    let Ok(base) = compiler.open_workspace(c, input) else {
+        fail("pinned open")
+    }
+    let report = ask(base, WorkspaceDiagnostics)
+    let Complete = report.members[0u64].coverage else {
+        fail(clone(report.members[0u64].diagnostics.rows[0u64].message))
+    }
+    let query: compiler.WorkspaceQuery = Definition(path: "@PIN_ROOT/sources/api.hirsel", offset: 7)
+    let site = ask(base, query)
+    assert(site.sites[0u64].definition == "fixture.test/pinned@1/api/now")
+    let Some(evidence) = ask(base, Authority("now")).authority else {
+        fail("missing clock evidence")
+    }
+    assert(evidence.carried.takes[0u64] == "Clock")
+    assert(evidence.reached.kinds[0u64] == "Clock")
+    assert(evidence.witnesses[0u64].kind == "Clock")
+    assert(!string.is_empty(evidence.witnesses[0u64].path))
+    let Ok(next) = compiler.edit_workspace(base, list.new()) else {
+        fail("pin edit")
+    }
+    assert(ask(next, query).revision == site.revision)
+}
+
+pub fn main(c: Compiler) -> Result[(), Exit] waits {
+    pinned(c)
+    let derived = derive(c)
+    let fresh = open(c, true)
+    let found = ask(derived, References("value"))
+    for member in found.members {
+        let Complete = member.coverage else {
+            let d = ask(derived, WorkspaceDiagnostics)
+            fail(clone(d.members[0u64].diagnostics.rows[0u64].message))
+        }
+    }
+    assert(list.len(found.sites) == 1)
+    assert(found.sites[0u64].path == "app/main.hirsel")
+    assert(found.sites[0u64].start == 26 && found.sites[0u64].end == 31)
+    let mut queries: List[compiler.WorkspaceQuery] = list.new()
+    list.push(mut queries, WorkspaceDiagnostics)
+    list.push(mut queries, Definition(path: "app/main.hirsel", offset: 26))
+    list.push(mut queries, References("value"))
+    list.push(mut queries, Dependents(name: "value", transitive: false))
+    list.push(mut queries, Dependents(name: "value", transitive: true))
+    list.push(mut queries, Authority("value"))
+    for q in queries {
+        let old = ask(derived, q)
+        let new = ask(fresh, q)
+        assert(old.revision == new.revision)
+        assert(old.definition == new.definition)
+        assert(list.len(old.sites) == list.len(new.sites))
+        for i in 0 .. list.len(old.sites) {
+            assert(old.sites[i].path == new.sites[i].path)
+            assert(old.sites[i].definition == new.sites[i].definition)
+            assert(old.sites[i].start == new.sites[i].start)
+            assert(old.sites[i].end == new.sites[i].end)
+        }
+        assert(old.revision == found.revision)
+    }
+    let declaration = ask(derived, Definition(path: "app/main.hirsel", offset: 26))
+    assert(declaration.sites[0u64].path == "lib/main.hirsel")
+    assert(declaration.sites[0u64].start == 7)
+    let direct = ask(derived, Dependents(name: "value", transitive: false))
+    assert(list.len(direct.sites) == 1)
+    assert(direct.sites[0u64].definition == "local/app@1/main/use_dep")
+    assert(list.len(ask(derived, Dependents(name: "value", transitive: true)).sites) == 2)
+    let Some(evidence) = ask(derived, Authority("value")).authority else {
+        fail("missing public card")
+    }
+    assert(list.len(evidence.reached.kinds) == 0)
+    let None = ask(derived, Authority("other")).authority else {
+        fail("private card")
+    }
+    let Error(
+        WorkspaceRefusal(Limit(Output)),
+    ) = compiler.query_workspace(derived, References("value"), 0) else {
+        fail("expected row limit")
+    }
+    let mut edits: List[compiler.WorkspaceEdit] = list.new()
+    list.push(mut edits, Delete(directory: "app", path: "main.hirsel"))
+    let Ok(missing) = compiler.edit_workspace(derived, edits) else {
+        fail("delete")
+    }
+    let broken = ask(missing, WorkspaceDiagnostics)
+    let UnavailableMember(_) = broken.members[0u64].coverage else {
+        fail("missing source")
+    }
+    assert(list.len(broken.members[0u64].diagnostics.rows) > 0)
+    let Complete = broken.members[1u64].coverage else {
+        fail("unrelated package lost")
+    }
+    list.clear(mut edits)
+    list.push(mut edits, Put(directory: "app", file: clone(caller().files[1u64])))
+    let Ok(restored) = compiler.edit_workspace(missing, edits) else {
+        fail("repair")
+    }
+    assert(ask(restored, References("value")).revision == found.revision)
+    list.push(mut edits, Delete(directory: "app", path: "main.hirsel"))
+    let Error(WorkspaceRefusal(Rejected(_))) = compiler.edit_workspace(restored, edits) else {
+        fail("duplicate edit")
+    }
+    Ok(())
+}

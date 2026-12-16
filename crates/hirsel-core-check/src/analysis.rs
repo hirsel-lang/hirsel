@@ -39,7 +39,7 @@ pub fn name_tokens(item: Item<'_>, usage: ResolvedUse) -> Vec<TokenId> {
         .collect::<Vec<_>>()
 }
 
-pub fn binder_span(item: Item<'_>, binder: &Binder) -> Span {
+fn binder_span(item: Item<'_>, binder: &Binder) -> Span {
     let site = absolute(item, binder.site.span);
     let tokens = &item.tree.tokens;
     let at = tokens.partition_point(|token| token.span.start < site.start);
@@ -150,4 +150,101 @@ impl References {
     pub fn occurrences(&self, key: &Key) -> impl Iterator<Item = &Occurrence> {
         self.by_key.get(key).into_iter().flatten()
     }
+}
+
+pub fn reads<'a>(
+    product: &'a CheckProduct,
+    owner: &'a PackageId,
+) -> impl Iterator<Item = (DefPath, DefPath)> + 'a {
+    product
+        .index
+        .definitions()
+        .filter_map(move |(id, _)| {
+            let path = product.index.definition_path(id);
+            (path.0.package == *owner).then_some((id, path))
+        })
+        .flat_map(move |(id, path)| {
+            product
+                .definition_reads(id)
+                .map(move |read| (path.clone(), product.index.definition_path(read)))
+        })
+}
+
+/// The checked declaration belongs to this item, even in a product
+/// with duplicate definitions or recovery items.
+pub fn declared_definition(
+    product: &CheckProduct,
+    file: &crate::FileProduct,
+    item: Item<'_>,
+    ordinal: u32,
+) -> Option<hirsel_core_resolve::DefinitionId> {
+    let index = &product.index;
+    let id = index.item_definition(file.module, file.file, ordinal, item)?;
+    let site = &index.get(id).site;
+    (site.source == Some(file.file) && site.item == ordinal).then_some(id)
+}
+
+pub fn binder_declaration(
+    path: &Path,
+    ordinal: u32,
+    item: Item<'_>,
+    binder: &Binder,
+) -> (Key, Location) {
+    let selection = binder_span(item, binder);
+    (
+        Key::Binder(path.to_owned(), ordinal, binder.id),
+        Location {
+            path: path.to_owned(),
+            selection,
+            declaration: selection,
+        },
+    )
+}
+
+pub fn member_references(product: &CheckProduct, check: &Check, owner: &PackageId) -> References {
+    use hirsel_core_resolve::Target;
+    let mut references = References::default();
+    let index = &product.index;
+    for (file, rows) in product.files.iter().zip(&check.resolutions) {
+        if index.module_path(file.module).package != *owner {
+            continue;
+        }
+        let Some(name) = file.name.as_deref() else {
+            continue;
+        };
+        let path = Path::new(name);
+        for (ordinal, (item, resolution)) in file.syntax.items().zip(rows).enumerate() {
+            let ordinal = ordinal as u32;
+            for binder in &resolution.binders {
+                let (key, location) = binder_declaration(path, ordinal, item, binder);
+                references.declaration(key, &location);
+            }
+            if let Some(id) = declared_definition(product, file, item, ordinal) {
+                let selection = absolute(item, index.get(id).site.span);
+                references.declaration(
+                    Key::Definition(index.definition_path(id), None),
+                    &Location {
+                        path: path.to_owned(),
+                        selection,
+                        declaration: selection,
+                    },
+                );
+            }
+            for &usage in &resolution.names {
+                let key = match usage.target {
+                    Target::Definition(id) => Key::Definition(index.definition_path(id), None),
+                    Target::Binder(id) => Key::Binder(path.to_owned(), ordinal, id),
+                    _ => continue,
+                };
+                if let Some(token) = name_tokens(item, usage)
+                    .last()
+                    .copied()
+                    .or(item.tree.node(usage.node).token)
+                {
+                    references.use_site(key, path, absolute(item, item.token_span(token)));
+                }
+            }
+        }
+    }
+    references
 }
