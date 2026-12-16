@@ -141,19 +141,23 @@ pub(crate) fn unbound(
     Ok((findings, checked))
 }
 
-pub(crate) fn report(finding: &Finding, id: impl std::fmt::Display) {
-    print!("{id}: {}", finding.status.replace('-', " "));
-    if let (Some(reason), Some(message)) = (&finding.reason, &finding.message) {
-        print!(" ({reason}: {message})");
-    }
-    if let Some(trust) = finding.trust {
-        print!("; {trust}");
-    }
-    println!();
-    for (osv, doc) in &finding.advisories {
-        println!(
-            "{id}: {osv} (severity {}, aliases {}, modified {})",
-            doc["severity"], doc["aliases"], doc["modified"]
-        );
-    }
+pub(crate) fn fields(f: &Finding) -> impl serde::Serialize + '_ {
+    let advisories = f
+        .advisories
+        .iter()
+        .map(|(osv, doc)| {
+            (
+                osv,
+                doc["severity"].to_string(),
+                doc["aliases"].to_string(),
+                doc["modified"].to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    (
+        f.status,
+        f.reason.as_ref().zip(f.message.as_ref()),
+        f.trust,
+        advisories,
+    )
 }

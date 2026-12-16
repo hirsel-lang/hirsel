@@ -76,7 +76,7 @@ pub fn select(
                     let selected = match registry
                         .select(
                             &query,
-                            Some((&origin, current, &id.name)),
+                            crate::registry_select::Request::Update(&origin, current, &id.name),
                             |id| bounds.get(id).or(running.as_ref()),
                             |root, v| edges.iter().all(|e| e.accepts(root, v)),
                         )

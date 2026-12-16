@@ -2,7 +2,7 @@ use hirsel_cli_args::{AuditOption, Request};
 use hirsel_pkg::package_content::{Id, Root};
 
 use hirsel_core_driver::reachability::authority::card::{
-    Card, Cards, Reached, carried_names, names, project_card,
+    Card, Cards, Reached, names, project_card,
 };
 use hirsel_core_driver::{CheckRequest, Driver};
 use hirsel_pkg::package_lock::{Mode, Row};
@@ -411,7 +411,7 @@ fn since(
     let mut reasons = Vec::new();
     for id in head.keys().chain(base.keys()).collect::<BTreeSet<_>>() {
         let after = head.get(id).unwrap_or(&gone);
-        let diff = crate::package_update::report::Diff::between(base.get(id), after);
+        let diff = crate::package_update::plan::Diff::between(base.get(id), after);
         if diff.widens() {
             reasons.push(format!("{id}: authority widened since {revision}"));
         }
@@ -429,8 +429,10 @@ fn since(
         if json {
             packages.push(serde_json::json!({"id": id.to_string(), "diff": diff}));
         } else {
-            println!("{id} since {revision}");
-            diff.print();
+            print!(
+                "{}",
+                crate::receipt::render("since", (id.to_string(), revision, diff.fields()))?
+            );
         }
     }
     if json {
@@ -479,39 +481,6 @@ fn since(
         eprintln!("hirsel: {error}");
     }
     Ok(if refused { 2 } else { 0 })
-}
-
-fn print_card(card: &Card) {
-    println!("  carried authority");
-    for (name, export) in &card.exports {
-        let carried = export.carried;
-        if carried.takes | carried.returns != 0 {
-            println!(
-                "    {name}: takes [{}], returns [{}]",
-                carried_names(carried.takes).join(", "),
-                carried_names(carried.returns).join(", ")
-            );
-        }
-    }
-    println!("  reached kinds");
-    for (name, export) in &card.exports {
-        let reached = &export.reached;
-        print!("    {name}: [{}]", names(reached.kinds).join(", "));
-        for op in &reached.operations {
-            print!(" ({op})");
-        }
-        if reached.provided != 0 {
-            print!(" (provides {})", names(reached.provided).join(", "));
-        }
-        for module in &reached.contained {
-            print!(" (contained {module})");
-        }
-        if let Some(error) = &reached.unresolved {
-            print!(" ({error})");
-        }
-        println!();
-    }
-    println!("  verdict: {}", card.verdict().label());
 }
 
 pub fn mode(options: &[AuditOption]) -> Mode {
@@ -646,35 +615,28 @@ pub fn run(
             }));
         } else {
             printed = true;
-            println!(
-                "{id} {version} {} ({})",
-                root.as_deref().unwrap_or("member"),
-                source
+            let card = card.as_ref().map(|card| {
+                let p = project_card(card);
+                (p.carried, p.reached, p.verdict.label().into_owned())
+            });
+            print!(
+                "{}",
+                crate::receipt::render(
+                    "audit",
+                    (
+                        id.to_string(),
+                        version,
+                        root,
+                        source,
+                        minimum,
+                        bindings,
+                        tested,
+                        finding.map(registry::fields),
+                        assets,
+                        card,
+                    )
+                )?
             );
-            if let Some(minimum) = minimum {
-                println!("  min_hirsel: {minimum}");
-            }
-            for binding in bindings {
-                println!(
-                    "  {}{}",
-                    binding.row,
-                    binding.authority.map_or_else(String::new, |kinds| {
-                        format!(" authority = [{}]", kinds.join(", "))
-                    })
-                );
-            }
-            for tested in tested {
-                println!("  tested: {tested}");
-            }
-            if let Some(finding) = finding {
-                crate::package_audit::registry::report(finding, id);
-            }
-            if let Some(note) = assets {
-                println!("  {note}");
-            }
-            if let Some(card) = card {
-                print_card(&card);
-            }
         }
     }
     let passed = !affected && checked.authority.is_empty();

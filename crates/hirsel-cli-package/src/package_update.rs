@@ -26,9 +26,7 @@ pub(crate) mod intent;
 pub(crate) mod plan;
 #[path = "package_remove.rs"]
 pub mod remove;
-pub(crate) mod report;
 pub(crate) mod transaction;
-use report::Report;
 use transaction::Edit;
 
 type Failure = Box<dyn std::error::Error>;
@@ -205,7 +203,11 @@ impl Refresh<'_> {
             let mut blocked = None;
             let choice = self.registry.select(
                 &query,
-                Some((origin, before, if alias_scope { alias } else { &id.name })),
+                hirsel_pkg_registry::registry_select::Request::Update(
+                    origin,
+                    before,
+                    if alias_scope { alias } else { &id.name },
+                ),
                 |id| self.bounds.get(id).or(self.running_bound.as_ref()),
                 |root, version| {
                     let accepts = self.constraints.accepts(id, root, version);
@@ -684,7 +686,7 @@ pub(crate) fn execute(
             Resolution::resolve_cached(before, store.clone(), true, captured, &mut BTreeSet::new())
                 .ok()
         });
-    let mut report = Report::new(
+    let mut report = plan::UpdateEvidence::new(
         &trial,
         &workspace.selections,
         before_rows.as_ref(),
@@ -729,7 +731,7 @@ pub(crate) fn execute(
     };
     receipt.describe(change, &plan, report.evidence())?;
     if !receipt.machine() {
-        report.print(change);
+        print!("{}", report.terminal(change)?);
     }
     if plan_only {
         let mut refusals: Vec<Failure> = Vec::new();
@@ -747,7 +749,7 @@ pub(crate) fn execute(
             refusals.push(
                 EditFailure::blocked(
                     hirsel_envelope::RefusalCode::RegistryCooldown,
-                    &report::cooldown(hint)?,
+                    &cooldown(hint)?,
                 )
                 .into(),
             );
@@ -769,7 +771,7 @@ pub(crate) fn execute(
     if let Some(hint) = young.reason() {
         return Err(EditFailure::blocked(
             hirsel_envelope::RefusalCode::RegistryCooldown,
-            &report::cooldown(hint)?,
+            &cooldown(hint)?,
         )
         .into());
     }
@@ -788,5 +790,29 @@ pub(crate) fn execute(
         (before_lock.as_ref(), &lock),
         receipt,
         &mut |_| {},
+    )
+}
+
+fn cooldown(
+    retired: hirsel_pkg_registry::registry_select::RetiredRelease,
+) -> Result<String, String> {
+    let hirsel_pkg_registry::registry_select::RetiredRelease {
+        alias,
+        previous,
+        reason,
+        message,
+        only_replacement,
+        wait_seconds,
+    } = retired;
+    crate::receipt::render(
+        "retired",
+        (
+            alias,
+            previous.to_string(),
+            reason,
+            message,
+            wait_seconds,
+            only_replacement.map(|(version, age)| (version.to_string(), age)),
+        ),
     )
 }

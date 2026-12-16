@@ -1,19 +1,22 @@
-use hirsel_core_driver::reachability::authority::card::{Cards, names};
+use hirsel_core_driver::reachability::authority::card::{
+    Card, Cards, Verdict, carried_names, names,
+};
 use hirsel_core_resolve::DefinitionKind;
 use hirsel_core_syntax::{NodeKind, ParseMode, Symbols, parse_bytes};
 use hirsel_pkg::package_content::{Content, Id, Root, archive_digest};
 use hirsel_pkg::package_files::Captured;
 use hirsel_pkg::package_lock::{NAME as LOCK, Row, Rows};
-use hirsel_pkg::package_manifest::{Dependency, Manifest};
+use hirsel_pkg::package_manifest::{Dependency, Manifest, Selections};
 use hirsel_pkg::package_workspace::Workspace;
 use hirsel_pkg_registry::package_lock::{Lock, make_rows};
 use hirsel_pkg_registry::package_resolve::Resolution;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use super::Rebound;
 use super::graph_delta::GraphDelta;
-use super::report::Diff;
 
 #[derive(Serialize)]
 pub(crate) struct Plan {
@@ -454,4 +457,358 @@ pub(crate) fn registry_heads(
             })
         })
         .collect()
+}
+
+#[derive(Serialize)]
+struct RootVersion {
+    version: String,
+    root: String,
+}
+
+#[derive(Serialize)]
+struct PackageChange {
+    id: String,
+    before: Option<RootVersion>,
+    after: RootVersion,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assets: Option<String>,
+    diff: Diff,
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct Diff {
+    before: Option<Verdict>,
+    after: Option<Verdict>,
+    exports: BTreeMap<String, ExportDiff>,
+}
+
+#[derive(Default, Serialize)]
+struct ExportDiff {
+    change: Option<&'static str>,
+    reached: Delta,
+    witness: BTreeMap<&'static str, String>,
+    takes: Delta,
+    returns: Delta,
+    provided: Delta,
+    contained: Delta<String>,
+    unresolved: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    noalloc: Option<NoallocChange>,
+}
+
+#[derive(Serialize)]
+struct NoallocChange {
+    before: bool,
+    after: bool,
+    breaking: bool,
+}
+
+#[derive(Default, Serialize)]
+struct Delta<T = &'static str> {
+    added: Vec<T>,
+    removed: Vec<T>,
+}
+
+impl Delta {
+    fn carried(before: u32, after: u32) -> Self {
+        Self {
+            added: carried_names(after & !before),
+            removed: carried_names(before & !after),
+        }
+    }
+
+    fn of(before: u32, after: u32) -> Self {
+        Self {
+            added: names(after & !before),
+            removed: names(before & !after),
+        }
+    }
+}
+
+impl Diff {
+    pub(crate) fn between(before: Option<&Card>, after: &Card) -> Self {
+        let mut diff = Self {
+            before: before.map(Card::verdict),
+            after: Some(after.verdict()),
+            exports: BTreeMap::new(),
+        };
+        let empty = Card::default();
+        let old = &before.unwrap_or(&empty).exports;
+        let new = &after.exports;
+        for name in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
+            let left = old.get(name);
+            let right = new.get(name);
+            if let (Some(left), Some(right)) = (left, right)
+                && left.carried == right.carried
+                && left.reached.same_authority(&right.reached)
+                && left.noalloc == right.noalloc
+            {
+                continue;
+            }
+            let change = match (left, right) {
+                (None, Some(_)) => Some("added"),
+                (Some(_), None) => Some("removed"),
+                _ => None,
+            };
+            let empty = Default::default();
+            let left = left.unwrap_or(&empty);
+            let right = right.unwrap_or(&empty);
+            let noalloc = left.noalloc.zip(right.noalloc).and_then(|(before, after)| {
+                (before != after).then_some(NoallocChange {
+                    before,
+                    after,
+                    breaking: before,
+                })
+            });
+            let reached = Delta::of(left.reached.kinds, right.reached.kinds);
+            let witness = right
+                .reached
+                .witnesses()
+                .filter(|(kind, _)| reached.added.contains(kind))
+                .map(|(kind, path)| (kind, path.to_owned()))
+                .collect();
+            diff.exports.insert(
+                name.to_owned(),
+                ExportDiff {
+                    change,
+                    reached,
+                    witness,
+                    takes: Delta::carried(left.carried.takes, right.carried.takes),
+                    returns: Delta::carried(left.carried.returns, right.carried.returns),
+                    provided: Delta::of(left.reached.provided, right.reached.provided),
+                    contained: Delta {
+                        added: right
+                            .reached
+                            .contained
+                            .difference(&left.reached.contained)
+                            .cloned()
+                            .collect(),
+                        removed: left
+                            .reached
+                            .contained
+                            .difference(&right.reached.contained)
+                            .cloned()
+                            .collect(),
+                    },
+                    unresolved: right.reached.unresolved.clone(),
+                    noalloc,
+                },
+            );
+        }
+        diff
+    }
+
+    pub(crate) fn widens(&self) -> bool {
+        self.exports
+            .values()
+            .any(|delta| !delta.reached.added.is_empty())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.exports.is_empty() && self.before == self.after
+    }
+
+    pub(crate) fn removes_noalloc(&self) -> bool {
+        self.exports
+            .values()
+            .any(|delta| delta.noalloc.as_ref().is_some_and(|change| change.breaking))
+    }
+
+    pub(crate) fn fields(&self) -> impl Serialize + '_ {
+        let verdict = (self.before != self.after).then(|| {
+            (
+                self.before.as_ref().unwrap_or(&Verdict::Unknown).label(),
+                self.after.as_ref().unwrap_or(&Verdict::Unknown).label(),
+            )
+        });
+        let exports = self
+            .exports
+            .iter()
+            .map(|(name, d)| {
+                (
+                    name,
+                    d.change,
+                    d.noalloc.as_ref().map(|n| n.breaking),
+                    &d.reached,
+                    &d.takes,
+                    &d.returns,
+                    &d.provided,
+                    &d.contained,
+                    &d.unresolved,
+                    &d.witness,
+                )
+            })
+            .collect::<Vec<_>>();
+        (exports, verdict)
+    }
+}
+
+pub(super) struct UpdateEvidence {
+    pub(super) registry: BTreeMap<String, hirsel_pkg_registry::registry_select::Finding>,
+    pub(super) blocked: Vec<String>,
+    changes: BTreeMap<Id, PackageChange>,
+    written: BTreeMap<String, String>,
+    removed: Vec<String>,
+    rebound: Vec<Rebound>,
+    tested: Vec<String>,
+    fetched: BTreeSet<String>,
+}
+
+impl UpdateEvidence {
+    pub(super) fn new(
+        trial: &Resolution,
+        before: &Selections,
+        before_rows: Option<&Rows>,
+        baseline: Option<&Resolution>,
+        rebound: Vec<Rebound>,
+        fetched: BTreeSet<String>,
+    ) -> Self {
+        let old = before_rows.map_or_else(
+            || Cow::Owned(baseline.map(make_rows).unwrap_or_default()),
+            Cow::Borrowed,
+        );
+        let next = make_rows(trial);
+        let changes = trial
+            .published
+            .keys()
+            .filter_map(|id| {
+                let new = &next[id];
+                let root = new.root()?;
+                let prior = old.get(id);
+                if prior.is_some_and(|row| row.root() == Some(root)) {
+                    return None;
+                }
+                Some((
+                    id.clone(),
+                    PackageChange {
+                        id: id.to_string(),
+                        before: prior.and_then(|row| {
+                            Some(RootVersion {
+                                version: row.version()?.to_string(),
+                                root: row.root()?.to_string(),
+                            })
+                        }),
+                        after: RootVersion {
+                            version: new.version()?.to_string(),
+                            root: root.to_string(),
+                        },
+                        assets: crate::assets::note(trial, id),
+                        diff: Diff::default(),
+                    },
+                ))
+            })
+            .collect();
+        let after = &trial.workspace.selections;
+        let written = after
+            .iter()
+            .filter(|(id, value)| before.get(*id) != Some(*value))
+            .map(|(id, (root, _))| (id.to_string(), root.to_string()))
+            .collect();
+        let removed = before
+            .keys()
+            .filter(|id| !after.contains_key(*id))
+            .map(ToString::to_string)
+            .collect();
+        let mut tested = Vec::new();
+        for (id, root) in &trial.published {
+            let Some(library) = trial.libraries.get(root) else {
+                continue;
+            };
+            for (child, edge) in library.content.bindings.values() {
+                let Some(recorded) = edge.root() else {
+                    continue;
+                };
+                if trial.published.get(child) == Some(&recorded) {
+                    continue;
+                }
+                let version = match edge {
+                    hirsel_pkg::package_content::Binding::Floor { minor, patch, .. } => {
+                        Some(format!("{}.{minor}.{patch}", child.major))
+                    }
+                    _ => trial
+                        .libraries
+                        .get(&recorded)
+                        .map(|lib| lib.content.version.to_string()),
+                };
+                let before = version.unwrap_or_else(|| recorded.to_string());
+                let after = next
+                    .get(child)
+                    .and_then(|row| row.version().map(ToString::to_string))
+                    .unwrap_or_else(|| "unknown".into());
+                tested.push(format!(
+                    "{id}: published against {child} {before}, built with {after}"
+                ));
+            }
+        }
+        tested.sort();
+        tested.dedup();
+        Self {
+            registry: Default::default(),
+            blocked: Vec::new(),
+            changes,
+            written,
+            removed,
+            rebound,
+            tested,
+            fetched,
+        }
+    }
+
+    pub(super) fn matches_previous(&self, resolved: &Resolution) -> bool {
+        self.changes.iter().all(|(id, change)| {
+            change.before.as_ref().is_none_or(|before| {
+                resolved
+                    .published
+                    .get(id)
+                    .is_some_and(|root| root.to_string() == before.root)
+            })
+        })
+    }
+
+    pub(super) fn set_diffs(&mut self, before: &Cards, after: &Cards) {
+        for (id, change) in &mut self.changes {
+            let key = id.compiler_id();
+            if let Some(card) = after.get(&key) {
+                change.diff = Diff::between(before.get(&key), card);
+            }
+        }
+    }
+
+    pub(super) fn evidence(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rebound": self.rebound,
+            "selections": {"written": self.written, "removed": self.removed},
+            "registry": self.registry,
+            "changed": self.changes.values().collect::<Vec<_>>(),
+            "tested": self.tested, "fetched": self.fetched,
+            "blocked": self.blocked,
+        })
+    }
+
+    pub(super) fn terminal(&self, result: &str) -> Result<String, String> {
+        let findings = self
+            .registry
+            .iter()
+            .map(|(id, f)| (id, crate::package_audit::registry::fields(f)))
+            .collect::<Vec<_>>();
+        let changes = self
+            .changes
+            .values()
+            .map(|c| (&c.id, &c.before, &c.after, &c.assets, c.diff.fields()))
+            .collect::<Vec<_>>();
+        crate::receipt::render(
+            "update",
+            (
+                &self.blocked,
+                findings,
+                changes,
+                &self.written,
+                &self.removed,
+                &self.rebound,
+                &self.tested,
+                &self.fetched,
+                result,
+            ),
+        )
+    }
 }

@@ -237,7 +237,7 @@ impl State {
             assert!(intent[6][8].is_null(), "{intent}");
         }
         let digest = hirsel_core_ids::hex::encode(&root.0);
-        let content = Content::decode_as(&bytes::Bytes::copy_from_slice(&expanded), false).unwrap();
+        let content = Content::decode_as(&expanded.into(), false).unwrap();
         assert_eq!(content.id.to_string(), format!("fixture.test/{member}@1"));
         assert_eq!(content.version.to_string(), "1.2.3");
         assert_eq!(roots[0], digest);

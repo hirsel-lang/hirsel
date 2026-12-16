@@ -68,15 +68,14 @@ pub(super) fn binding(
                 BTreeMap::new(),
                 &mut BTreeSet::new(),
             )?;
-            let chosen = registry
-                .add_candidate(
-                    query,
-                    &libs,
-                    options.alias_for(&query.name),
-                    options.workspace,
-                    workspace,
-                )
-                .map_err(|error| options.cooldown(error))?;
+            let chosen = registry.add_candidate(
+                query,
+                &libs,
+                options.alias_for(&query.name),
+                options.workspace,
+                workspace,
+                |wait, version, age| options.cooldown(&query.name, wait, version, age),
+            )?;
             let root = chosen.root;
             let len = chosen.library.encoded.len();
             let locator = SourceLocation::Registry(chosen.origin);

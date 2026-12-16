@@ -101,7 +101,7 @@ pub(super) fn check_on_receiving_worker(head: &Library, children: &[(Root, Libra
 
     // One byte short, under the root of the shortened bytes: the root check
     // passes and the shared decoder refuses it.
-    let malformed = bytes::Bytes::copy_from_slice(&head.encoded[..head.encoded.len() - 1]);
+    let malformed = head.encoded.slice(..head.encoded.len() - 1);
     let reason = hirsel_pkg::package_content::Content::decode_as(&malformed, false)
         .err()
         .expect("a truncated frame does not decode");

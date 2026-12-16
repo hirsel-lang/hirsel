@@ -26,31 +26,9 @@ impl std::fmt::Display for NoEligible {
 }
 impl std::error::Error for NoEligible {}
 
-#[derive(Debug)]
-pub struct RegistryCooldown {
-    pub origin: Origin,
-    pub package: String,
-    pub wait_seconds: u64,
-    pub youngest: (Version, u64),
-}
-impl std::fmt::Display for RegistryCooldown {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "no eligible registry release for {} is outside the {} wait",
-            self.package,
-            wait_text(self.wait_seconds)
-        )
-    }
-}
-impl std::error::Error for RegistryCooldown {}
-
-pub fn wait_text(seconds: u64) -> String {
-    if seconds.is_multiple_of(3600) {
-        format!("{} h", seconds / 3600)
-    } else {
-        format!("{seconds} s")
-    }
+pub enum Request<'a> {
+    Add(&'a dyn Fn(u64, &Version, u64) -> Failure),
+    Update(&'a Origin, Root, &'a str),
 }
 
 pub struct Query {
@@ -443,6 +421,7 @@ impl Registry {
         alias: &str,
         shared: bool,
         workspace: &Workspace,
+        cooldown: impl Fn(u64, &Version, u64) -> Failure,
     ) -> Result<Selected, Failure> {
         let constraints = Constraints::from_graph(workspace, libs, |id, a| {
             a == alias
@@ -470,7 +449,7 @@ impl Registry {
         let running = MinimumBound::running()?;
         match self.select(
             query,
-            None,
+            Request::Add(&cooldown),
             |id| {
                 bounds
                     .get(id)

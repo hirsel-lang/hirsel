@@ -782,7 +782,7 @@ fn young_only_add_names_the_exact_add_that_works() {
     serve_log(&server, Log::Status, &[], true);
     let pristine = snapshot(dir);
     let refusal = invoke(&server, dir, NOW, &["add", NAME, "--as", "j"], 75);
-    let hint = "fixture.test/json 0.3.1 was published 2 h ago.\nTo take it now: hirsel add fixture.test/json@0.3.1 --as j";
+    let hint = "no eligible registry release for fixture.test/json is outside the 72 h wait.\nfixture.test/json 0.3.1 was published 2 h ago.\nTo take it now: hirsel add fixture.test/json@0.3.1 --as j";
     assert!(refusal.contains(hint), "{refusal}");
     assert_eq!(snapshot(dir), pristine);
     let command = hint.rsplit_once("hirsel ").unwrap().1;

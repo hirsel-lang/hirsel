@@ -188,17 +188,18 @@ impl Options {
             .unwrap_or_else(|| hirsel_core_resolve::short_name(name))
     }
 
-    pub(super) fn cooldown(&self, error: Failure) -> Failure {
-        use hirsel_pkg_registry::registry_select::RegistryCooldown;
-        let Some(young) = error.downcast_ref::<RegistryCooldown>() else {
-            return error;
-        };
-        let (version, age) = &young.youngest;
+    pub(super) fn cooldown(
+        &self,
+        name: &str,
+        wait: u64,
+        version: &hirsel_pkg::package_manifest::name::Version,
+        age: u64,
+    ) -> Failure {
         match crate::receipt::render(
             "cooldown",
             (
-                young.to_string(),
-                &young.package,
+                name,
+                wait,
                 version.to_string(),
                 age,
                 &self.alias,

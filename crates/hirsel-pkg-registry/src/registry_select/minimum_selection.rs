@@ -4,11 +4,15 @@ impl Registry {
     pub fn select<'a>(
         &mut self,
         query: &Query,
-        pin: Option<(&Origin, Root, &str)>,
+        request: Request<'_>,
         bound: impl Fn(&Id) -> Option<&'a MinimumBound>,
         mut accepts: impl FnMut(Root, &Version) -> bool,
     ) -> Result<Selection, Failure> {
         let name = &query.name;
+        let pin = match request {
+            Request::Add(_) => None,
+            Request::Update(origin, root, alias) => Some((origin, root, alias)),
+        };
         let origin = self.open(name, pin.map(|p| p.0))?;
         self.candidates(name, &origin)?;
         let versions = &self.names[name];
@@ -142,16 +146,10 @@ impl Registry {
             return Err(text.into());
         }
         if selected.is_none()
-            && pin.is_none()
+            && let Request::Add(cooldown) = request
             && let Some((candidate, age)) = young.first()
         {
-            return Err(RegistryCooldown {
-                origin,
-                package: name.clone(),
-                wait_seconds: wait,
-                youngest: (candidate.leaf.version().clone(), *age),
-            }
-            .into());
+            return Err(cooldown(wait, candidate.leaf.version(), *age));
         }
         let candidate = selected.ok_or_else(|| NoEligible(name.clone()))?;
         let root = candidate.leaf.root();

@@ -901,7 +901,7 @@ fn package_l1b_floor_roots() {
     let wfloor = wfloor();
     assert_eq!(wfloor.len(), 161);
     assert_eq!(Root::of(&wfloor).to_string(), WFLOOR_ROOT);
-    let content = Content::decode_as(&bytes::Bytes::from(wfloor), false).unwrap();
+    let content = Content::decode_as(&wfloor.into(), false).unwrap();
     let (id, binding) = &content.bindings["json"];
     assert_eq!(id.to_string(), "fixture.test/json@1");
     assert_eq!(
