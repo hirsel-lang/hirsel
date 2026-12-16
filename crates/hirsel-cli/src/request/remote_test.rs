@@ -3,7 +3,11 @@ use super::{Opt, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[path = "remote_test/client_worker.rs"]
 mod client;
+#[cfg(test)]
+#[path = "remote_test/client_tests.rs"]
+mod client_tests;
 mod server;
 pub(super) use server::serve;
 mod snapshot;
