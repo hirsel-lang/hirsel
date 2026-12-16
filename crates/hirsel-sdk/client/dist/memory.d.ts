@@ -9,7 +9,7 @@ export declare class MemoryStorage implements Storage {
     private readonly images;
     private index;
     private readonly ledgers;
-    private lastLedgerQueue?;
+    private readonly namedLedgers;
     private lastLedger?;
     private extraQueue?;
     private ledgerEpoch;
@@ -55,6 +55,7 @@ export declare class MemoryStorage implements Storage {
     private applyIssueOne;
     private applyIssue;
     private applySettleOne;
+    private storeDelivery;
     private applySettle;
     private applyReceiptOne;
     private applyReceipt;

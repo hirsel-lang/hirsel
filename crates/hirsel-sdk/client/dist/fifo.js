@@ -31,15 +31,14 @@ export class KeyTable {
     /**
      * @type {(TableKey | undefined)[]}
      */
-    keys = [];
+    keys = new Array(16);
     /**
      * @type {(V | undefined)[]}
      */
-    items = [];
-    /**
-     * @type {number[]}
-     */
-    hashes = [];
+    items = new Array(16);
+    hashes = new Int32Array(16);
+    head = 0;
+    span = 0;
     count = 0;
     index = new Int32Array(16);
     shift = 26;
@@ -59,6 +58,8 @@ export class KeyTable {
     get(key) {
         if (this.count === 0)
             return undefined;
+        if (this.keys[this.head] === key)
+            return this.items[this.head];
         const at = this.find(key, hashKey(key));
         return at < 0 ? undefined : this.items[this.index[at] - 1];
     }
@@ -73,18 +74,31 @@ export class KeyTable {
             this.items[this.index[at] - 1] = value;
             return;
         }
-        const compact = this.keys.length >= 2 * this.count + 8;
-        if (compact)
-            this.compact();
-        this.keys.push(key);
-        this.items.push(value);
-        this.hashes.push(hash);
-        if (2 * ++this.count > this.index.length)
-            this.resize(2 * this.index.length);
-        else if (compact)
-            this.place(this.keys.length - 1);
+        const capacity = this.index.length;
+        if (2 * this.count >= capacity || this.span === capacity || (capacity > shrinkFloor && 8 * this.count < capacity)) {
+            let size = 2 * this.count >= capacity ? 2 * capacity : capacity;
+            while (size > shrinkFloor && 8 * this.count < size)
+                size /= 2;
+            this.resize(size);
+            this.append(key, value, hash, ~this.find(key, hash));
+        }
         else
-            this.index[~at] = this.keys.length;
+            this.append(key, value, hash, ~at);
+    }
+    /**
+     * @param {TableKey} key
+     * @param {V} value
+     * @param {number} hash
+     * @param {number} at
+     * @returns {void}
+     */
+    append(key, value, hash, at) {
+        const entry = (this.head + this.span++) & (this.index.length - 1);
+        this.keys[entry] = key;
+        this.items[entry] = value;
+        this.hashes[entry] = hash;
+        this.index[at] = entry + 1;
+        this.count++;
     }
     /**
      * @param {TableKey} key
@@ -93,7 +107,7 @@ export class KeyTable {
     delete(key) {
         if (this.count === 0)
             return false;
-        const at = this.find(key, hashKey(key));
+        const at = this.find(key, this.keys[this.head] === key ? this.hashes[this.head] : hashKey(key));
         if (at < 0)
             return false;
         this.removeAt(at);
@@ -107,7 +121,7 @@ export class KeyTable {
     take(key, keep) {
         if (this.count === 0)
             return;
-        const at = this.find(key, hashKey(key));
+        const at = this.find(key, this.keys[this.head] === key ? this.hashes[this.head] : hashKey(key));
         if (at < 0)
             return;
         const value = (/**
@@ -128,6 +142,12 @@ export class KeyTable {
         this.keys[entry] = this.items[entry] = undefined;
         this.count--;
         const index = this.index, mask = index.length - 1;
+        if (entry === this.head) {
+            do {
+                this.head = (this.head + 1) & mask;
+                this.span--;
+            } while (this.span && this.keys[this.head] === undefined);
+        }
         let hole = at;
         for (let next = (at + 1) & mask; index[next] !== 0; next = (next + 1) & mask) {
             const home = this.hashes[index[next] - 1] >>> this.shift;
@@ -142,9 +162,8 @@ export class KeyTable {
      * @returns {void}
      */
     clear() {
-        this.keys.length = this.items.length = this.hashes.length = this.count = 0;
-        this.index = new Int32Array(16);
-        this.shift = 26;
+        this.head = this.span = this.count = 0;
+        this.resize(16);
     }
     /**
      * @returns {Array<readonly [TableKey, V]>}
@@ -154,8 +173,8 @@ export class KeyTable {
          * @type {Array<readonly [TableKey, V]>}
          */
         const out = [];
-        for (let i = 0; i < this.keys.length; i++) {
-            const key = this.keys[i];
+        for (let offset = 0; offset < this.span; offset++) {
+            const i = (this.head + offset) & (this.index.length - 1), key = this.keys[i];
             if (key !== undefined)
                 out.push([key, (/**
                      * @type {NonNullable<V>}
@@ -168,12 +187,14 @@ export class KeyTable {
      * @returns {Generator<V>}
      */
     *values() {
-        for (let i = 0; i < this.keys.length; i++)
+        for (let offset = 0; offset < this.span; offset++) {
+            const i = (this.head + offset) & (this.index.length - 1);
             if (this.keys[i] !== undefined)
                 yield (/**
                  * @type {NonNullable<V>}
                  */
                 (this.items[i]));
+        }
     }
     /**
      * @param {TableKey} key
@@ -190,57 +211,28 @@ export class KeyTable {
                 return at;
         }
     }
-    /**
-     * @param {number} entry
-     * @returns {void}
-     */
-    place(entry) {
-        const index = this.index, mask = index.length - 1;
-        let at = this.hashes[entry] >>> this.shift;
-        while (index[at] !== 0)
-            at = (at + 1) & mask;
-        index[at] = entry + 1;
-    }
+    // FIFO replies free the front of the ring. Only holes behind a delayed
+    // reply can fill it before the index itself needs to grow.
     /**
      * @param {number} capacity
      * @returns {void}
      */
     resize(capacity) {
-        if (capacity === this.index.length)
-            this.index.fill(0);
-        else {
-            this.index = new Int32Array(capacity);
-            this.shift = 30 - Math.log2(capacity);
+        const { keys, items, hashes, head, span } = this;
+        this.keys = new Array(capacity);
+        this.items = new Array(capacity);
+        this.hashes = new Int32Array(capacity);
+        this.index = new Int32Array(capacity);
+        this.shift = 30 - Math.log2(capacity);
+        this.count = this.head = this.span = 0;
+        for (let offset = 0; offset < span; offset++) {
+            const i = (head + offset) & (keys.length - 1), key = keys[i];
+            if (key !== undefined)
+                this.append(key, (/**
+                 * @type {NonNullable<V>}
+                 */
+                (items[i])), hashes[i], ~this.find(key, hashes[i]));
         }
-        for (let entry = 0; entry < this.keys.length; entry++)
-            if (this.keys[entry] !== undefined)
-                this.place(entry);
-    }
-    // In-flight tables swing between empty and their working size on every reply batch, so only a
-    // large, mostly empty index shrinks; shrinking a small one would rebuild it on each refill.
-    /**
-     * @returns {void}
-     */
-    compact() {
-        const { keys, items, hashes } = this;
-        let live = 0;
-        for (let i = 0; i < keys.length; i++) {
-            if (keys[i] === undefined)
-                continue;
-            keys[live] = keys[i];
-            items[live] = items[i];
-            hashes[live] = hashes[i];
-            live++;
-        }
-        while (keys.length > live) {
-            keys.pop();
-            items.pop();
-            hashes.pop();
-        }
-        let capacity = this.index.length;
-        while (capacity > shrinkFloor && 8 * live < capacity)
-            capacity /= 2;
-        this.resize(capacity);
     }
 }
 /**
@@ -285,7 +277,7 @@ export class Fifo {
             this.head = 0;
             this.span = index;
         }
-        const index = (this.head + this.span++) % this.slots.length;
+        const index = (this.head + this.span++) & (this.slots.length - 1);
         this.slots[index] = item;
         item.slotIndex = index;
         this.count++;
@@ -300,10 +292,15 @@ export class Fifo {
             return false;
         this.slots[index] = undefined;
         item.slotIndex = undefined;
-        this.count--;
-        while (this.span && !this.first) {
-            this.head = (this.head + 1) % this.slots.length;
-            this.span--;
+        if (--this.count === 0) {
+            this.span = 0;
+            return true;
+        }
+        if (index === this.head) {
+            do {
+                this.head = (this.head + 1) & (this.slots.length - 1);
+                this.span--;
+            } while (this.span && !this.first);
         }
         return true;
     }
@@ -322,7 +319,7 @@ export class Fifo {
      */
     appendTo(out) {
         for (let offset = 0; offset < this.span; offset++) {
-            const row = this.slots[(this.head + offset) % this.slots.length];
+            const row = this.slots[(this.head + offset) & (this.slots.length - 1)];
             if (row)
                 out.push(row);
         }
@@ -332,7 +329,7 @@ export class Fifo {
      */
     *[Symbol.iterator]() {
         for (let offset = 0; offset < this.span; offset++) {
-            const row = this.slots[(this.head + offset) % this.slots.length];
+            const row = this.slots[(this.head + offset) & (this.slots.length - 1)];
             if (row)
                 yield row;
         }
@@ -345,9 +342,9 @@ export class Fifo {
         const index = previous?.slotIndex;
         if (index === undefined || this.slots[index] !== previous)
             return this.first;
-        const start = (index - this.head + this.slots.length) % this.slots.length + 1;
+        const start = ((index - this.head) & (this.slots.length - 1)) + 1;
         for (let offset = start; offset < this.span; offset++) {
-            const row = this.slots[(this.head + offset) % this.slots.length];
+            const row = this.slots[(this.head + offset) & (this.slots.length - 1)];
             if (row)
                 return row;
         }

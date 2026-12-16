@@ -1,9 +1,11 @@
 export declare function empty(list: unknown[]): void;
 type TableKey = bigint | string;
 export declare class KeyTable<V> {
-    private readonly keys;
-    private readonly items;
-    private readonly hashes;
+    private keys;
+    private items;
+    private hashes;
+    private head;
+    private span;
     private count;
     private index;
     private shift;
@@ -11,6 +13,7 @@ export declare class KeyTable<V> {
     has(key: TableKey): boolean;
     get(key: TableKey): V | undefined;
     set(key: TableKey, value: V): void;
+    private append;
     delete(key: TableKey): boolean;
     take(key: TableKey, keep?: (value: V) => boolean): V | undefined;
     private removeAt;
@@ -18,9 +21,7 @@ export declare class KeyTable<V> {
     snapshotEntries(): Array<readonly [TableKey, V]>;
     values(): Generator<V>;
     private find;
-    private place;
     private resize;
-    private compact;
 }
 export interface Slotted {
     slotIndex?: number;

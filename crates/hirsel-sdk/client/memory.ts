@@ -112,10 +112,12 @@ class QueueLedger {
   private maxOrder = -1n;
   private byOrder?: Map<bigint, OwnedSlot>;
 
+  constructor(readonly queue: bigint, readonly name: string) {}
+
   insert(slot: OwnedSlot): void {
-    const index = this.free.length > 0 ? this.free.pop()! : this.slots.length;
+    const index = this.count === 0 && this.slots.length <= 1 ? 0
+      : this.free.length > 0 ? this.free.pop()! : this.slots.length;
     slot.index = index;
-    slot.live = true;
     this.slots[index] = slot;
     this.count++;
     if (slot.order > this.maxOrder) this.maxOrder = slot.order;
@@ -126,7 +128,7 @@ class QueueLedger {
     if (!slot.live) return;
     slot.live = false;
     this.slots[slot.index] = undefined;
-    this.free.push(slot.index);
+    if (this.slots.length > 1) this.free.push(slot.index);
     this.count--;
     this.byOrder?.delete(slot.order);
     if (this.count === 0) {
@@ -185,7 +187,7 @@ export class MemoryStorage implements Storage {
   private readonly images = new Map<string, Uint8Array>();
   private index: ImageIndex = {seq: 0, entries: {}};
   private readonly ledgers = new Map<bigint, QueueLedger>();
-  private lastLedgerQueue?: bigint;
+  private readonly namedLedgers = new Map<string, QueueLedger>();
   private lastLedger?: QueueLedger;
   private extraQueue?: Map<string, Stored>;
   private ledgerEpoch = 0;
@@ -419,30 +421,34 @@ export class MemoryStorage implements Storage {
     this.ledgerEpoch++;
     for (const ledger of this.ledgers.values()) ledger.invalidateAll();
     this.ledgers.clear();
-    this.lastLedgerQueue = undefined;
+    this.namedLedgers.clear();
     this.lastLedger = undefined;
     this.extraQueue = undefined;
   }
 
-  private getLedger(queue: bigint): QueueLedger {
-    if (this.lastLedger !== undefined && this.lastLedgerQueue === queue) return this.lastLedger;
+  private getLedger(queue: bigint, name: string): QueueLedger {
+    if (this.lastLedger?.queue === queue) return this.lastLedger;
+    // A name can be reused by another owner. Only the full token identifies a queue.
+    const named = this.namedLedgers.get(name);
+    if (named?.queue === queue) return named;
     let ledger = this.ledgers.get(queue);
-    if (!ledger) this.ledgers.set(queue, ledger = new QueueLedger());
-    this.lastLedgerQueue = queue;
+    if (!ledger) {
+      ledger = new QueueLedger(queue, name);
+      this.ledgers.set(queue, ledger);
+      this.namedLedgers.set(name, ledger);
+    }
     this.lastLedger = ledger;
     return ledger;
   }
 
-  private deleteLedger(queue: bigint): void {
-    this.ledgers.delete(queue);
-    if (this.lastLedgerQueue === queue) {
-      this.lastLedgerQueue = undefined;
-      this.lastLedger = undefined;
-    }
+  private deleteLedger(ledger: QueueLedger): void {
+    this.ledgers.delete(ledger.queue);
+    if (this.namedLedgers.get(ledger.name) === ledger) this.namedLedgers.delete(ledger.name);
+    if (this.lastLedger === ledger) this.lastLedger = undefined;
   }
 
   private findSlot(queue: bigint, order: bigint): OwnedSlot | undefined {
-    const ledger = this.lastLedger !== undefined && this.lastLedgerQueue === queue ? this.lastLedger : this.ledgers.get(queue);
+    const ledger = this.lastLedger?.queue === queue ? this.lastLedger : this.ledgers.get(queue);
     return ledger?.find(order);
   }
 
@@ -500,7 +506,7 @@ export class MemoryStorage implements Storage {
   }
 
   private putSlot(row: Stored, ownBuffers: boolean): OwnedSlot {
-    const ledger = this.getLedger(row.queue);
+    const ledger = this.getLedger(row.queue, row.key);
     const existing = ledger.find(row.order);
     if (existing) {
       if (existing.delivery) this.dropDelivery();
@@ -537,7 +543,7 @@ export class MemoryStorage implements Storage {
       if (existing) {
         if (existing.delivery) this.dropDelivery();
         ledger!.remove(existing);
-        if (ledger!.count === 0 && this.ledgers.size > 64) this.deleteLedger(parsed[0]);
+        if (ledger!.count === 0 && this.ledgers.size > 64) this.deleteLedger(ledger!);
         return;
       }
     }
@@ -582,6 +588,10 @@ export class MemoryStorage implements Storage {
   private applySettleOne(slot: MemorySlot, delivery: OwedDelivery, retained: Stored['retained'] | undefined,
     stream: string, settled: bigint | undefined, shareRequest: boolean): void {
     if (settled !== undefined) this.installation!.streams[stream]!.ordered!.settled = settled;
+    this.storeDelivery(slot, delivery, retained, shareRequest);
+  }
+
+  private storeDelivery(slot: MemorySlot, delivery: OwedDelivery, retained: Stored['retained'] | undefined, shareRequest: boolean): void {
     if (retained) {
       const copiedDelivery = copyOutcome(delivery.outcome);
       const copiedRetained = retained.outcome === delivery.outcome ? copiedDelivery : copyOutcome(retained.outcome);
@@ -607,17 +617,7 @@ export class MemoryStorage implements Storage {
     }
     for (let i = 0; i < entryCount; i++) {
       const {slot, delivery, retained} = entries[i];
-      if (retained) {
-        const copiedDelivery = copyOutcome(delivery.outcome);
-        const copiedRetained = retained.outcome === delivery.outcome ? copiedDelivery : copyOutcome(retained.outcome);
-        slot.retained = retained.deliveryVersion !== undefined
-          ? {outcome: copiedRetained, deliveryVersion: retained.deliveryVersion}
-          : {outcome: copiedRetained};
-        slot.delivery = {...delivery, outcome: copiedDelivery};
-      } else {
-        slot.delivery = shareRequest ? delivery : {...delivery, outcome: copyOutcome(delivery.outcome)};
-      }
-      this.noteDelivery(delivery.unit);
+      this.storeDelivery(slot, delivery, retained, shareRequest);
     }
   }
 
@@ -627,20 +627,12 @@ export class MemoryStorage implements Storage {
     if (slot.retained) slot.delivery = undefined;
     else {
       slot.ledger.remove(slot);
-      if (slot.ledger.count === 0 && this.ledgers.size > 64) this.deleteLedger(slot.queue);
+      if (slot.ledger.count === 0 && this.ledgers.size > 64) this.deleteLedger(slot.ledger);
     }
   }
 
   private applyReceipt(slots: readonly MemorySlot[], count: number): void {
-    for (let i = 0; i < count; i++) {
-      const slot = slots[i] as OwnedSlot;
-      if (slot.delivery) this.dropDelivery();
-      if (slot.retained) slot.delivery = undefined;
-      else {
-        slot.ledger.remove(slot);
-        if (slot.ledger.count === 0 && this.ledgers.size > 64) this.deleteLedger(slot.queue);
-      }
-    }
+    for (let i = 0; i < count; i++) this.applyReceiptOne(slots[i]);
   }
 
   async image(key: string): Promise<Uint8Array | null> {

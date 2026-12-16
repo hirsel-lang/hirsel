@@ -18,6 +18,7 @@ interface Claim {
   authLedger?: MemoryLedger; authEpoch: number; authCaller?: Caller | null; authHistory?: StoreId; authBranch: number;
   handle?: bigint; blocked?: boolean; cursor?: bigint; reported?: bigint; retired?: boolean; unconfirmed?: bigint;
   issueStamp: number; issueAllocated?: bigint;
+  replyStamp: number; replyThrough?: bigint;
   // The last item of the contiguous issued prefix. A retry reopens a hole.
   dispatched?: Item;
   onceInFlight?: Item;
@@ -30,7 +31,8 @@ const sequence = (value?: bigint) => (value ?? -1n) + 1n;
 const sameStore = (x: StoreId, y: StoreId) => x.hi === y.hi && x.lo === y.lo;
 const fixedId = (id: bigint) => Array.from(intentBytes(id)) as QueueBinding['token'];
 const makeClaim = (queue: Queue, record: StreamRecord & {ordered: QueueHeader}, reported?: bigint, retired?: boolean): Claim =>
-  ({queue, record, owned: false, authEpoch: -1, authBranch: -1, reported, retired, onceInFlight: undefined, issueStamp: 0, issueAllocated: undefined});
+  ({queue, record, owned: false, authEpoch: -1, authBranch: -1, reported, retired, onceInFlight: undefined,
+    issueStamp: 0, issueAllocated: undefined, replyStamp: 0, replyThrough: undefined});
 export class OrderedDispatch {
   private history?: StoreId; private branch = 0; private limits?: QueueLimits;
   private mayHaveCursors = false;
@@ -42,9 +44,9 @@ export class OrderedDispatch {
   private mismatch?: Issued; private adjacentStamp = 0; private issueStamp = 0;
   private readonly scratchQueues: Queue[] = []; private readonly scratchCandidates: Item[] = [];
   private readonly scratchBatchClaims: Claim[] = []; private readonly scratchBatchItems: Item[] = [];
-  private readonly scratchBatchPrices: number[] = []; private readonly scratchIssueEntries: MemoryIssueEntry[] = [];
+  private readonly scratchBatchPrices: number[] = []; private readonly scratchIssueEntries: (MemoryIssueEntry & {sendId: bigint})[] = [];
   private readonly frameScratch = new OrderedFrameScratch();
-  private readonly scratchThrough = new Map<Claim, bigint>();
+  private readonly scratchThrough: Claim[] = [];
   private readonly scratchSendIds: bigint[] = []; private readonly scratchSends: Issued[] = [];
   private readonly scratchRows: Settlement[] = [];
   private readonly scratchUnits: Settlement[][] = []; private readonly scratchSettleEntries: MemorySettleEntry[] = [];
@@ -171,14 +173,19 @@ export class OrderedDispatch {
     if (first === undefined || claim.handle === undefined || claim.blocked || !this.limits || first.record.delivery) return;
     let item = items.next(claim.dispatched);
     if (item === undefined) return;
-    const h = claim.record.ordered;
-    let available = Math.min(64, this.limits.positions) - Number((h.allocated ?? -1n) - (h.settled ?? -1n));
+    let available: number | undefined;
     for (; item && out.length < limit; item = items.next(item)) {
       if (!item.durable || item.record.delivery || item.record.retained) break;
       if (unrecovered(item.record.want)) { if (item === first && item.inFlight === undefined && !item.record.sent) out.push(item); break; }
       if (claim.unconfirmed !== undefined && (item.record.position ?? maxU64) >= claim.unconfirmed) break;
       if (item.inFlight !== undefined) continue;
-      if (item.record.position === undefined && available-- <= 0) break;
+      if (item.record.position === undefined) {
+        if (available === undefined) {
+          const h = claim.record.ordered;
+          available = Math.min(64, this.limits.positions) - Number((h.allocated ?? -1n) - (h.settled ?? -1n));
+        }
+        if (available-- <= 0) break;
+      }
       out.push(item);
     }
   }
@@ -452,7 +459,7 @@ export class OrderedDispatch {
       const ledger = acquired, entries = this.scratchIssueEntries, fs = this.frameScratch;
       const {handles, epochs, keys, positions, slots, deadlines, args, onces} = fs, stamp = ++this.issueStamp;
       let ok = true, physical = callHeader, positionInFrame = window.nextSend;
-      const id = positionInFrame, defaultDeadline = this.host.deadline();
+      const defaultDeadline = this.host.deadline();
       let nowClock: number | undefined;
       try {
         for (let i = 0; i < count; i++) {
@@ -462,16 +469,16 @@ export class OrderedDispatch {
             claim.issueStamp = stamp; claim.issueAllocated = claim.record.ordered.allocated;
           }
           const allocated = claim.issueAllocated;
-          const r = item.record, once = unrecovered(r.want), position = once ? positionInFrame : r.position ?? sequence(allocated);
-          positionInFrame++;
+          const r = item.record, once = unrecovered(r.want), sendId = positionInFrame++;
+          const position = once ? sendId : r.position ?? sequence(allocated);
           if (position > maxU64) { ok = false; break; }
           const slot = ledger.slot(r.queue, r.order, item.memorySlot);
           if (!slot || slot.intent !== r.intent) { ok = false; break; }
           item.memorySlot = slot;
           const allocate = !once && r.position === undefined;
           if (allocate) claim.issueAllocated = position;
-          if (i < entries.length) { const e = entries[i]; e.stream = name; e.slot = slot; e.position = position; e.once = once; e.allocate = allocate; }
-          else entries.push({stream: name, slot, position, once, allocate});
+          if (i < entries.length) { const e = entries[i]; e.sendId = sendId; e.stream = name; e.slot = slot; e.position = position; e.once = once; e.allocate = allocate; }
+          else entries.push({sendId, stream: name, slot, position, once, allocate});
           const key = this.key(item);
           handles[i] = claim.handle!; epochs[i] = claim.record.ordered.epoch; keys[i] = key; positions[i] = position;
           slots[i] = item.call.binding?.slot ?? 0xffffffff; args[i] = r.args; onces[i] = once;
@@ -480,15 +487,15 @@ export class OrderedDispatch {
         }
         if (ok) {
           ledger.commitIssue(entries, count);
-          let sendId = id;
           for (let i = 0; i < count; i++) {
             const claim = claims[i], item = items[i], e = entries[i], bytes = BigInt(prices[i]);
             claim.record.sent = true;
             if (e.allocate) claim.record.ordered.allocated = e.position;
             if (!e.once) { claim.dispatched = item; (item.record as {position?: bigint}).position = e.position; }
             else { this.setOnce(claim, item); (item.record as {sent?: true}).sent = true; }
-            item.inFlight = sendId; this.putSend(sendId++, this.takeIssued(claim, item, e.position, bytes)); this.sentBytes += bytes;
+            item.inFlight = e.sendId; this.putSend(e.sendId, this.takeIssued(claim, item, e.position, bytes));
           }
+          this.sentBytes += BigInt(totalCost);
           this.host.queues.dispatched(items, count);
         }
       } finally {
@@ -717,7 +724,7 @@ export class OrderedDispatch {
     }
     const through = this.scratchThrough, rows = this.scratchRows, units = this.scratchUnits;
     const sendIds = this.scratchSendIds, sends = this.scratchSends, stamp = ++this.adjacentStamp;
-    let singleClaim: Claim | undefined, singleThrough = -1n, multiClaims = false, rowCount = 0;
+    let rowCount = 0;
     empty(rows);
     try {
       for (let group = 0; group < unitCount; group++) {
@@ -734,24 +741,17 @@ export class OrderedDispatch {
               row.epoch !== claim.record.ordered.epoch || row.handle !== claim.handle || row.position !== position ||
               (outcome.tag !== 'Returned' && outcome.tag !== 'Failed')) return undefined;
           if (!once) {
-            const prevThrough = claim === singleClaim ? singleThrough : multiClaims ? (through.get(claim) ?? claim.record.ordered.settled) : claim.record.ordered.settled;
-            if (position !== sequence(prevThrough)) return undefined;
+            const first = claim.replyStamp !== stamp;
+            if (position !== sequence(first ? claim.record.ordered.settled : claim.replyThrough)) return undefined;
+            if (first) { through.push(claim); claim.replyStamp = stamp; }
+            claim.replyThrough = position;
           }
           try { if (outcome.tag === 'Returned') item.call.validate?.(outcome.value); } catch { return undefined; }
           send.seenStamp = stamp; sendIds[rowCount] = row.send_id; sends[rowCount] = send;
-          if (!once) {
-            if (!singleClaim) { singleClaim = claim; singleThrough = position; }
-            else if (claim === singleClaim) singleThrough = position;
-            else {
-              if (!multiClaims) { multiClaims = true; through.clear(); through.set(singleClaim, singleThrough); }
-              through.set(claim, position);
-            }
-          }
           const settlement = {claim, item, outcome, version: frame.values[0], group};
           unit.push(settlement); rows[rowCount++] = settlement;
         }
       }
-      if (!multiClaims && singleClaim) { through.clear(); through.set(singleClaim, singleThrough); }
       const settled = this.settle(rows, through);
       if (settled === true) return this.deliverAdjacent(frames, publish, sendIds, sends, rowCount, units, unitCount, 0);
       if (settled === false) return false;
@@ -759,7 +759,7 @@ export class OrderedDispatch {
       for (let i = 0; i < unitCount; i++) unitsCopy[i] = units[i].slice();
       return settled.then(ok => ok ? this.deliverAdjacent(frames, publish, seenCopy, undefined, seenCopy.length, unitsCopy, unitCount, 0) : false);
     } finally {
-      if (multiClaims || singleClaim) through.clear();
+      empty(through);
       empty(rows);
       for (let i = 0; i < rowCount; i++) sends[i] = undefined as unknown as Issued;
       for (let i = 0; i < unitCount && i < units.length; i++) empty(units[i]);
@@ -821,7 +821,7 @@ export class OrderedDispatch {
     }
   }
 
-  private settle(rows: readonly Settlement[], through: Map<Claim, bigint>, version?: bigint, retiring?: Claim): boolean | Promise<boolean> {
+  private settle(rows: readonly Settlement[], through: Map<Claim, bigint> | readonly Claim[], version?: bigint, retiring?: Claim): boolean | Promise<boolean> {
     const acquired = this.host.acquireLedger();
     if (acquired !== undefined && acquired instanceof Promise) return acquired.then(() => false);
     if (acquired) {
@@ -848,10 +848,20 @@ export class OrderedDispatch {
           entryCount++;
         }
         if (ok) {
-          for (const [claim, settled] of through) { settledStreams[settledCount] = claim.queue.stream!; settledPositions[settledCount] = settled; settledCount++; }
+          const claims = through instanceof Map ? Array.from(through.keys()) : through;
+          settledCount = claims.length;
+          for (let i = 0; i < settledCount; i++) {
+            const claim = claims[i];
+            settledStreams[i] = claim.queue.stream!;
+            settledPositions[i] = through instanceof Map ? through.get(claim)! : claim.replyThrough!;
+          }
           ledger.commitSettle(entries, settledStreams, settledPositions, this.host.shareRequest(), retiring?.queue.stream, entryCount, settledCount);
           if (retiring) retiring.record.retired = true;
-          for (const [claim, settled] of through) { claim.record.ordered.settled = settled; claim.cursor = settled; this.mayHaveCursors = true; }
+          for (let i = 0; i < settledCount; i++) {
+            const claim = claims[i];
+            claim.record.ordered.settled = claim.cursor = settledPositions[i];
+            this.mayHaveCursors = true;
+          }
           for (let i = 0; i < entryCount; i++) {
             const record = rows[i].item.record as {delivery?: OwedDelivery; retained?: Stored['retained']};
             record.delivery = entries[i].delivery; if (entries[i].retained) record.retained = entries[i].retained;
@@ -865,7 +875,7 @@ export class OrderedDispatch {
     }
     const savedRows = rows === this.scratchRows
       ? rows.map(s => ({claim: s.claim, item: s.item, outcome: s.outcome, version: s.version, group: s.group})) : rows;
-    const savedThrough = through === this.scratchThrough ? new Map(through) : through;
+    const savedThrough = through instanceof Map ? through : new Map(through.map(claim => [claim, claim.replyThrough!]));
     const write = this.host.rows(state => {
       const edits: Record<string, Stored | null> = {}, records: Record<string, StreamRecord> = {};
       if (retiring) { if (!this.authority(state, retiring, true)) return false; records[retiring.queue.stream!] = {...retiring.record, retired: true}; }
