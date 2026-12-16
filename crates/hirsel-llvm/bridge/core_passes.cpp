@@ -199,10 +199,38 @@ static void begin_conditional_slots(llvm::Function &f) {
     }
 }
 
+// The metering passes need direct runtime calls. Only after they finish can
+// we move the caller-save cost from every checked body to the refill path.
+static void outline_step_refill(llvm::Module &m) {
+    using namespace llvm;
+    auto arch = m.getTargetTriple().getArch();
+    if (arch != Triple::x86_64 && arch != Triple::aarch64) return;
+    auto *runtime = m.getFunction("hirsel_core_step_out");
+    if (!runtime || runtime->use_empty()) return;
+
+    auto *thunk = Function::Create(runtime->getFunctionType(), GlobalValue::InternalLinkage,
+                                   "hirsel.step.refill", m);
+    thunk->setCallingConv(CallingConv::PreserveMost);
+    thunk->setAttributes(runtime->getAttributes());
+    thunk->addFnAttr(Attribute::Cold);
+    thunk->addFnAttr(Attribute::NoInline);
+    for (Use &use : make_early_inc_range(runtime->uses())) {
+        auto *call = dyn_cast<CallBase>(use.getUser());
+        if (!call || !call->isCallee(&use)) continue;
+        call->setCalledFunction(thunk);
+        call->setCallingConv(CallingConv::PreserveMost);
+    }
+    IRBuilder<> builder(BasicBlock::Create(m.getContext(), "", thunk));
+    auto *status = builder.CreateCall(runtime, {thunk->getArg(0), thunk->getArg(1)});
+    status->setAttributes(runtime->getAttributes());
+    builder.CreateRet(status);
+}
+
 extern "C" void hirsel_llvm_prepare_codegen(LLVMModuleRef module, int profile, uint64_t frame_limit) {
     if (profile != HIRSEL_CODEGEN_DEV)
         for (llvm::Function &f : *llvm::unwrap(module))
             if (!f.isDeclaration()) begin_conditional_slots(f);
+    outline_step_refill(*llvm::unwrap(module));
     if (profile == HIRSEL_CODEGEN_SPEED) hirsel_llvm_align_release_functions(module);
     if (profile == HIRSEL_CODEGEN_DEV) hirsel_llvm_promote_development_slots(module);
 #ifdef HIRSEL_PROFILE_FRAME_POINTERS

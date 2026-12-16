@@ -272,10 +272,6 @@ fn release_machine_code_pins() {
         debug_lines: false,
     }];
     let scratch = super::host_memory::NativeArtifacts::new();
-    let objdump = std::path::PathBuf::from(
-        std::env::var_os("LLVM_SYS_231_PREFIX").expect("pinned LLVM toolchain"),
-    )
-    .join("bin/llvm-objdump");
     let mut failures = Vec::new();
     for target_pins in PINS.chunk_by(|a, b| a.0.triple == b.0.triple) {
         let triple = target_pins[0].0.triple;
@@ -340,13 +336,7 @@ fn release_machine_code_pins() {
         for (body, name, pins) in bodies {
             let label = body.label();
             let (section, extent) = extent(&file, &name, &label);
-            let dump = output(
-                Command::new(&objdump)
-                    .args(["-drz", &format!("--triple={triple}"), "--section", section])
-                    .arg(format!("--start-address={:#x}", extent.start))
-                    .arg(format!("--stop-address={:#x}", extent.end))
-                    .arg(&path),
-            );
+            let dump = disassemble(&path, triple, section, &extent);
             let insns = instructions(&dump, &extent, target, &label);
             let calls: Vec<_> = insns
                 .iter()
@@ -381,6 +371,57 @@ fn release_machine_code_pins() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+pub(super) fn check_step_refills(path: &std::path::Path, bytes: &[u8], target: Target, name: &str) {
+    let file = object::File::parse(bytes).unwrap();
+    let label = target.triple();
+    let (section, range) = extent(&file, name, label);
+    let dump = disassemble(path, label, section, &range);
+    let code = instructions(&dump, &range, target, label);
+    let calls: Vec<_> = code
+        .iter()
+        .filter_map(|i| i.call_target(target, &range, name, label))
+        .collect();
+    assert_eq!(calls.len(), 2, "{dump}");
+    assert_eq!(calls[0], calls[1], "{dump}");
+    let thunk = calls[0].strip_prefix(".text.unlikely.").unwrap_or(calls[0]);
+    let (section, range) = extent(&file, thunk, label);
+    let slow = disassemble(path, label, section, &range);
+    assert!(
+        instructions(&slow, &range, target, label).iter().any(|i| {
+            i.call_target(target, &range, thunk, label) == Some("hirsel_core_step_out")
+        }),
+        "{slow}"
+    );
+
+    // The C entry must save the incoming context register.
+    let saved = [
+        "rbx", "rbp", "r12", "r13", "r14", "r15", "x19", "x20", "x21", "x22", "x23", "x24", "x25",
+        "x26", "x27", "x28",
+    ];
+    for insn in code.iter().filter(|i| i.matches(Stack, target)) {
+        assert!(
+            !insn
+                .registers()
+                .any(|r| r != target.context_register() && saved.contains(&r)),
+            "{dump}"
+        );
+    }
+}
+
+fn disassemble(path: &std::path::Path, triple: &str, section: &str, extent: &Range<u64>) -> String {
+    let objdump = std::path::PathBuf::from(
+        std::env::var_os("LLVM_SYS_231_PREFIX").expect("pinned LLVM toolchain"),
+    )
+    .join("bin/llvm-objdump");
+    output(
+        Command::new(objdump)
+            .args(["-drz", &format!("--triple={triple}"), "--section", section])
+            .arg(format!("--start-address={:#x}", extent.start))
+            .arg(format!("--stop-address={:#x}", extent.end))
+            .arg(path),
+    )
 }
 
 fn extent<'a>(file: &'a object::File<'_>, name: &str, label: &str) -> (&'a str, Range<u64>) {

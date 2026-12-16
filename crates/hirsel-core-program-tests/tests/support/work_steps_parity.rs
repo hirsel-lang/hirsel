@@ -1,4 +1,25 @@
 #[test]
+fn metered_word_reader_keeps_register_saves_off_the_hot_path() {
+    // A fixed-width read has two checks and no separate bounds-error call.
+    let source = r#"
+fn u16_at(xs: Inline[u8, 2]) -> u64 {
+    let word: u16 = inline.word_be(xs, 0)
+    int.widen(word)
+}
+"#;
+    let (program, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);
+    let leaf = names["u16_at"];
+    let name = symbol(&program, leaf);
+    let scratch = host_memory::NativeArtifacts::new();
+    let path = scratch.path().join("reader.o");
+    for target in [Target::X86_64Linux, Target::Aarch64Linux] {
+        let bytes = program.llvm_program(target, false, false, &[leaf]);
+        std::fs::write(&path, &bytes).unwrap();
+        llvm_codegen::check_step_refills(&path, &bytes, target, &name);
+    }
+}
+
+#[test]
 fn release_inlines_std_word_decoder() {
     let source = r#"// library: std
 fn decode(raw: Bytes) -> u64 {
@@ -54,6 +75,16 @@ fn read_words(budget: u64) -> u64 {
             acc += u16_at(raw, i)
         }
         acc
+    }) {
+        Ok(v) => v,
+        Error(e) => e.steps,
+    }
+}
+fn read_across_slice(budget: u64) -> u64 {
+    let raw = b"abc"
+    match (bound steps budget {
+        for _ in 0u64 .. 65534u64 {}
+        u16_at(raw, 1u64)
     }) {
         Ok(v) => v,
         Error(e) => e.steps,
@@ -253,6 +284,16 @@ fn composite_map_hash(seed: u64) -> u64 {
             injection: None,
         });
     }
+    // After 65534 back edges and the call, the word load ends the slice.
+    // The widening needs the first credit drawn after the turn.
+    for budget in 65_535..=65_538 {
+        cases.push(Case {
+            function: names["read_across_slice"],
+            args: vec![budget],
+            limit: 1 << 20,
+            injection: None,
+        });
+    }
     // One source step and ceil(4097 * 3 / 4096) COPY steps.
     assert_eq!(find_threshold(names["repeat_budget"], &[], 12, 100000), 5);
     for budget in [4, 5] {
@@ -296,6 +337,15 @@ fn composite_map_hash(seed: u64) -> u64 {
         .collect();
 
     for (case, outcome) in cases.iter().zip(&expected) {
+        if case.function == names["read_across_slice"] {
+            let budget = case.args[0];
+            let value = if budget < 65_537 { budget } else { 0x6263 };
+            assert_eq!(
+                outcome,
+                &eval::Outcome::Returned(vec![value]),
+                "budget={budget}"
+            );
+        }
         if case.function == names["read_words"] {
             let budget = case.args[0];
             let value = if budget < 8 { budget } else { 0x6162 + 0x6263 };
@@ -309,6 +359,7 @@ fn composite_map_hash(seed: u64) -> u64 {
 
     let exports: Vec<_> = [
         "read_words",
+        "read_across_slice",
         "unbounded_then_bounded",
         "work_exact",
         "work_across_slice",
@@ -430,6 +481,7 @@ __attribute__((constructor)) static void enable_work_ceiling(void) {
             );
         }
         let reports = execute_object(&module, &cases, bindings, "", mode, Some(object));
+        assert_eq!(reports.len(), cases.len(), "{label}");
         for ((case, report), want) in cases.iter().zip(reports).zip(&expected) {
             assert_eq!(
                 &report.outcome, want,
