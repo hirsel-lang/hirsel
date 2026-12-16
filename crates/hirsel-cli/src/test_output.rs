@@ -6,9 +6,8 @@ use hirsel_envelope::{
 use hirsel_test_runner::{
     coverage::Report,
     test_run::{
-        TestOutcome, diagnostics_from_rows,
+        TestOutcome,
         session::{Reporter, Summary, json_report},
-        write_failure_groups,
     },
 };
 use std::io::{self, Write};
@@ -296,7 +295,7 @@ impl Reporter for Output {
                     None,
                 );
             } else {
-                let diagnostics: Vec<Diagnostic> = diagnostics_from_rows(rows);
+                let diagnostics: Vec<Diagnostic> = diagnostics_from_rows(rows)?;
                 let message = if summary.incomplete != 0 {
                     format!(
                         "{} failed, {} timed out, {} incomplete",
@@ -365,4 +364,248 @@ pub(crate) fn write_terminal(
         writeln!(out, "  refusal case {definition}")?;
     }
     write_failure_groups(out, rows)
+}
+
+pub(crate) fn explain(
+    report: hirsel_test_runner::test_run::Explanation<'_>,
+    json: bool,
+) -> io::Result<i32> {
+    use hirsel_test_runner::test_run::Explanation;
+    use serde_json::json;
+    let Explanation {
+        exit,
+        root,
+        rows,
+        removed,
+        profile,
+        rebindings,
+    } = report;
+    let mut out = hirsel_guard::output::stdout().lock();
+    if json {
+        let mut result = json!({
+            "snapshot": root.to_string(),
+            "tests": rows,
+            "removed": removed,
+            "profile_changes": profile,
+        });
+        if let Some(rebindings) = rebindings {
+            result["rebindings"] = json!(rebindings);
+        }
+        let mut env = Envelope::ok("test", ContractMode::Read, Some(result));
+        if exit == 0 {
+            env.outcome = Outcome::new("Explained", Effect::None);
+        } else if exit == 2 {
+            env.fail_simple(
+                RefusalCode::NoTests,
+                ExitClass::Invalid,
+                DiagnosticKind::Input,
+                "no tests found",
+                RetryPolicy::None,
+                None,
+            );
+        } else {
+            let diagnostics: Vec<_> = rows
+                .iter()
+                .filter(|row| row["action"] == "refused")
+                .map(|row| {
+                    let test = row["test"].as_str().unwrap_or("test");
+                    let reason = row["reason"].as_str().unwrap_or("refused");
+                    Diagnostic::error(
+                        DiagnosticKind::Refusal,
+                        RefusalCode::TestFailed,
+                        format!("{test}: {reason}"),
+                    )
+                })
+                .collect();
+            env.fail_with_exit(
+                exit,
+                Refusal::new(
+                    RefusalCode::TestFailed,
+                    ExitClass::Negative,
+                    "one or more tests were refused during explanation",
+                    RetryPolicy::None,
+                    None,
+                ),
+                diagnostics,
+            );
+        }
+        env.normalize();
+        writeln!(out, "{}", serde_json::to_string(&env)?)?;
+    } else {
+        writeln!(out, "snapshot {root}")?;
+        for field in profile {
+            writeln!(out, "profile changed: {field}")?;
+        }
+        for row in rows {
+            let test = row["test"].as_str().unwrap();
+            let seed = row["seed"]
+                .as_u64()
+                .map_or_else(String::new, |seed| format!(" (seed {seed})"));
+            writeln!(
+                out,
+                "{} {test}{seed}: {}",
+                row["action"].as_str().unwrap(),
+                row["reason"].as_str().unwrap()
+            )?;
+            if let Some(changes) = row["changes"].as_array() {
+                for change in changes {
+                    writeln!(out, "  {change}")?;
+                }
+            }
+        }
+        for row in removed {
+            let test = row["test"].as_str().unwrap();
+            if let Some(seed) = row["seed"].as_u64() {
+                writeln!(out, "removed {test} (seed {seed})")?;
+            } else {
+                writeln!(out, "removed {test}")?;
+            }
+        }
+    }
+    Ok(exit)
+}
+
+// Project only report fields. Captured streams, tapes and the rest of the
+// execution evidence stay in the original rows.
+pub(crate) fn failure_report(rows: &[serde_json::Value], machine: bool) -> io::Result<Vec<u8>> {
+    use hirsel_core_ids::encoding::write_fixed_vec;
+    use serde_json::Value;
+    let mut facts = vec![u8::from(machine)];
+    for row in rows.iter().filter(|row| row["passed"] == false) {
+        let failures: Vec<_> = row["failures"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let failure = &row["failure"];
+        let causes = failure["causes"].as_array().map_or(&[][..], Vec::as_slice);
+        write_fixed_vec(
+            &mut facts,
+            &(
+                row["definition"].as_str().unwrap_or("test"),
+                row["not_run"] == true,
+                row["refusal"] == true,
+                failures,
+                row["engine"].as_str(),
+                row["seed"].as_u64(),
+                row["repro"].as_str(),
+                row["stderr_path"].as_str(),
+                causes.len() + 1,
+            ),
+        )?;
+        for cause in std::iter::once(failure).chain(causes) {
+            write_fixed_vec(
+                &mut facts,
+                &(
+                    cause["kind"].as_str().unwrap_or("failure"),
+                    cause["site"].as_str().unwrap_or_default(),
+                    cause["detail"].as_str(),
+                ),
+            )?;
+        }
+    }
+    if facts.len() == 1 {
+        return Ok(if machine { b"[]".to_vec() } else { Vec::new() });
+    }
+    hirsel_core_eval::validate::run_program(
+        "hirsel.test-report.v1",
+        include_bytes!(concat!("../test-report.", "ir")),
+        include_bytes!(concat!("../test-report.", "digest")),
+        facts,
+    )
+    .map_err(io::Error::other)
+}
+
+pub(crate) fn diagnostics_from_rows(rows: &[serde_json::Value]) -> io::Result<Vec<Diagnostic>> {
+    let report = failure_report(rows, true)?;
+    Ok(serde_json::from_slice(&report)?)
+}
+
+fn write_failure_groups(out: &mut impl Write, rows: &[serde_json::Value]) -> io::Result<()> {
+    out.write_all(&failure_report(rows, false)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hirsel_envelope::CauseLinkKind;
+    use serde_json::json;
+
+    #[test]
+    fn report_outside_wait() {
+        let rows = [
+            serde_json::json!({"definition":"app@1/main/outside_wait","passed":false,"engine":"cranelift","failure":{"kind":"incomplete","detail":"SimOutsideWait"},"repro":"hirsel test"}),
+        ];
+        let diags = diagnostics_from_rows(&rows).unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code, RefusalCode::Unproved);
+        assert!(diags[0].cause_chain.is_empty());
+
+        let mut groups = Vec::new();
+        write_failure_groups(&mut groups, &rows).unwrap();
+        let groups_text = String::from_utf8(groups).unwrap();
+        assert!(
+            groups_text.contains(
+                "incomplete group app@1/main/outside_wait (cranelift): incomplete: SimOutsideWait"
+            ),
+            "{groups_text}"
+        );
+        assert!(!groups_text.contains("failure group"), "{groups_text}");
+    }
+
+    #[test]
+    fn report_mutual_deadlock() {
+        let rows = [
+            serde_json::json!({"definition":"app@1/main/mutual_deadlock","passed":false,"engine":"cranelift","failure":{"kind":"run_stop","detail":"SimDeadlock"},"repro":"hirsel test"}),
+        ];
+        let diags = diagnostics_from_rows(&rows).unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code, RefusalCode::RunStop);
+        assert_eq!(diags[0].cause_chain.len(), 1);
+        assert_eq!(diags[0].cause_chain[0].kind, CauseLinkKind::RunStop);
+
+        let mut groups = Vec::new();
+        write_failure_groups(&mut groups, &rows).unwrap();
+        let groups_text = String::from_utf8(groups).unwrap();
+        assert!(
+            groups_text.contains(
+                "failure group app@1/main/mutual_deadlock (cranelift): run_stop: SimDeadlock"
+            ),
+            "{groups_text}"
+        );
+    }
+    #[test]
+    fn report_mixed_failures() {
+        let rows = [
+            json!({"definition":"skip","passed":false,"not_run":true}),
+            json!({"definition":"case","passed":false,"refusal":true,"failures":["one","two"]}),
+            json!({"definition":"x","passed":false,"failure":{"kind":"not_started","site":"src:2:5","detail":"bad","causes":[{"kind":"exit"},{"kind":"Fail","site":"a:4:6"}]},"stderr_path":"a\nb","repro":"repeat"}),
+        ];
+        let diags = diagnostics_from_rows(&rows).unwrap();
+        assert_eq!(diags.len(), 2);
+        assert_eq!(diags[0].message, "case: one; two");
+        assert_eq!(
+            diags[1].message,
+            "x: not_started: bad; stderr saved to a\nb"
+        );
+        assert_eq!(diags[1].code, RefusalCode::NotStarted);
+        assert_eq!(diags[1].primary.as_ref().unwrap().column, Some(5));
+        let links = &diags[1].cause_chain;
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].kind, CauseLinkKind::StartupGrant);
+        assert_eq!(links[1].kind, CauseLinkKind::Fail);
+        assert_eq!(links[1].site.as_ref().unwrap().line, Some(4));
+        let mut text = vec![];
+        write_terminal(
+            &hirsel_test_runner::test_run::session::summarize(&rows),
+            &mut text,
+            &rows,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(text).unwrap(),
+            "test result: 0 passed, 2 failed, 0 timed out, 0 cached, 1 not run\n  refusal case case\n  failure group x: not_started at src:2:5 (1 run)\n  repeat\n"
+        );
+    }
 }

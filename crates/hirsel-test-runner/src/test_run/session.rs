@@ -1,5 +1,4 @@
 use super::cache::Execution;
-pub use super::failure::Summary;
 use hirsel_core_driver::prelude::*;
 mod finish;
 mod rows;
@@ -7,10 +6,47 @@ mod rows;
 mod tests;
 pub use finish::{Reporter, json_report};
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+#[derive(Default, serde::Serialize)]
+pub struct Summary {
+    pub passed: usize,
+    pub failed: usize,
+    pub timed_out: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub incomplete: usize,
+    pub cached: usize,
+    pub not_run: usize,
+}
+
+impl Summary {
+    fn from_rows(rows: &[serde_json::Value]) -> Self {
+        let mut summary = Self::default();
+        for row in rows {
+            if row["not_run"] == true {
+                summary.not_run += 1;
+            } else if row["timed_out"] == true {
+                summary.timed_out += 1;
+            } else if row["incomplete"] == true {
+                summary.incomplete += 1;
+            } else if row["passed"] == false {
+                summary.failed += 1;
+            } else if row["source"] == Source::Cached.as_str() {
+                summary.cached += 1;
+            } else {
+                summary.passed += 1;
+            }
+        }
+        summary
+    }
+}
+
 pub fn summarize(rows: &[serde_json::Value]) -> Summary {
     Summary::from_rows(rows)
 }
-use super::failure::{self, Repro};
+use super::Repro;
 use super::launch::{LaunchSpec, Plan, Ran};
 use super::replay::{self, Recording};
 use super::snapshot::{Snapshot, TestPlan};
@@ -790,13 +826,16 @@ impl TestSession {
         self.units.no_tests
     }
 
-    pub fn explain(&self, base: Option<&Snapshot>, allow_empty: bool) -> io::Result<i32> {
+    pub fn explain(
+        &self,
+        base: Option<&Snapshot>,
+        allow_empty: bool,
+    ) -> io::Result<super::Explanation<'_>> {
         let u = &self.units;
-        self.snapshot().write(
+        self.snapshot().explain(
             u.cache.as_ref(),
             u.options.compiler,
             u.rerun,
-            u.json,
             base,
             allow_empty,
             u.rebindings.as_ref(),

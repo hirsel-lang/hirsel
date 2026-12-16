@@ -7,7 +7,7 @@ use hirsel_core_ir::Identity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{self, Write};
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -196,16 +196,15 @@ impl Snapshot {
         }
     }
 
-    pub(super) fn write(
+    pub(super) fn explain<'a>(
         &self,
         cache: Option<&TestCache>,
         compiler: CompilerIdentity,
         force: bool,
-        json: bool,
         base: Option<&Self>,
         allow_empty: bool,
-        rebindings: Option<&super::DirRebindings>,
-    ) -> io::Result<i32> {
+        rebindings: Option<&'a super::DirRebindings>,
+    ) -> io::Result<Explanation<'a>> {
         if base.is_some_and(|base| base.owner != self.owner) {
             return Err(io::Error::other(
                 "comparison snapshot belongs to a different package",
@@ -314,95 +313,24 @@ impl Snapshot {
         }
         let no_tests = self.rows.is_empty() && !allow_empty;
         let exit = if no_tests { 2 } else { i32::from(refused) };
-        let mut out = hirsel_guard::output::stdout().lock();
-        if json {
-            let mut result = json!({
-                "snapshot": root.to_string(),
-                "tests": rows,
-                "removed": removed,
-                "profile_changes": profile,
-            });
-            if let Some(rebindings) = rebindings {
-                result["rebindings"] = json!(rebindings);
-            }
-            let mut env = hirsel_envelope::Envelope::ok(
-                "test",
-                hirsel_envelope::ContractMode::Read,
-                Some(result),
-            );
-            if exit == 0 {
-                env.outcome =
-                    hirsel_envelope::Outcome::new("Explained", hirsel_envelope::Effect::None);
-            } else if no_tests {
-                env.fail_simple(
-                    hirsel_envelope::RefusalCode::NoTests,
-                    hirsel_envelope::ExitClass::Invalid,
-                    hirsel_envelope::DiagnosticKind::Input,
-                    "no tests found",
-                    hirsel_envelope::RetryPolicy::None,
-                    None,
-                );
-            } else {
-                let diagnostics: Vec<_> = rows
-                    .iter()
-                    .filter(|row| row["action"] == "refused")
-                    .map(|row| {
-                        let test = row["test"].as_str().unwrap_or("test");
-                        let reason = row["reason"].as_str().unwrap_or("refused");
-                        hirsel_envelope::Diagnostic::error(
-                            hirsel_envelope::DiagnosticKind::Refusal,
-                            hirsel_envelope::RefusalCode::TestFailed,
-                            format!("{test}: {reason}"),
-                        )
-                    })
-                    .collect();
-                env.fail_with_exit(
-                    exit,
-                    hirsel_envelope::Refusal::new(
-                        hirsel_envelope::RefusalCode::TestFailed,
-                        hirsel_envelope::ExitClass::Negative,
-                        "one or more tests were refused during explanation",
-                        hirsel_envelope::RetryPolicy::None,
-                        None,
-                    ),
-                    diagnostics,
-                );
-            }
-            env.normalize();
-            writeln!(out, "{}", serde_json::to_string(&env)?)?;
-        } else {
-            writeln!(out, "snapshot {root}")?;
-            for field in profile {
-                writeln!(out, "profile changed: {field}")?;
-            }
-            for row in rows {
-                let test = row["test"].as_str().unwrap();
-                let seed = row["seed"]
-                    .as_u64()
-                    .map_or_else(String::new, |seed| format!(" (seed {seed})"));
-                writeln!(
-                    out,
-                    "{} {test}{seed}: {}",
-                    row["action"].as_str().unwrap(),
-                    row["reason"].as_str().unwrap()
-                )?;
-                if let Some(changes) = row["changes"].as_array() {
-                    for change in changes {
-                        writeln!(out, "  {change}")?;
-                    }
-                }
-            }
-            for row in removed {
-                let test = row["test"].as_str().unwrap();
-                if let Some(seed) = row["seed"].as_u64() {
-                    writeln!(out, "removed {test} (seed {seed})")?;
-                } else {
-                    writeln!(out, "removed {test}")?;
-                }
-            }
-        }
-        Ok(exit)
+        Ok(Explanation {
+            exit,
+            root,
+            rows,
+            removed,
+            profile,
+            rebindings,
+        })
     }
+}
+
+pub struct Explanation<'a> {
+    pub exit: i32,
+    pub root: ContentHash,
+    pub rows: Vec<Value>,
+    pub removed: Vec<Value>,
+    pub profile: Vec<&'static str>,
+    pub rebindings: Option<&'a super::DirRebindings>,
 }
 
 fn changes(

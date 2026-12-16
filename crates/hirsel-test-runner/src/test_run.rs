@@ -11,7 +11,6 @@ mod build_grant;
 mod cache;
 pub mod candidate;
 mod coverage;
-mod failure;
 mod identity;
 mod launch;
 pub use launch::capture;
@@ -31,7 +30,6 @@ mod tripwires;
 pub use cache::{Recorded, TestCache};
 use coverage::CoverageCapture;
 pub use coverage::{Flags, RunCoverage, Session, header, records};
-pub use failure::{Repro, diagnostics_from_rows, write_failure_groups};
 use launch::Observe;
 pub use launch::{LaunchSpec, Plan, Ran, Steps, UNIT_STACK, drive};
 pub(crate) use laws::LawReport;
@@ -41,12 +39,13 @@ pub use session::Prepare;
 pub use session::TestSession;
 pub use sim_minimize::SimFailureInfo;
 use slots::InheritedSlots;
-pub use snapshot::Snapshot;
+pub use snapshot::{Explanation, Snapshot};
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
+pub use tapes::Repro;
 pub use tapes::{DEFAULT_DEBUG_REPORT_BYTES, DebugReport, REPORT_FULL, Tape};
 
 #[derive(Clone, Debug, Default)]
@@ -252,7 +251,24 @@ impl TestOutcome {
     }
 
     pub fn nondeterminism(&self) -> Option<String> {
-        failure::contradiction(self)
+        let recorded = self.recorded.as_ref()?;
+        let output = &self.output;
+        let mut differs: Vec<&str> = [
+            (!output.status.success(), "status"),
+            (output.stdout != recorded.stdout, "stdout"),
+            (output.stderr != recorded.stderr, "stderr"),
+        ]
+        .into_iter()
+        .filter_map(|(differs, part)| differs.then_some(part))
+        .collect();
+        if differs.is_empty() {
+            differs.push("observations");
+        }
+        let detail = format!("differs from the recorded pass in {}", differs.join(", "));
+        Some(match recorded.tester {
+            Some(id) => format!("{detail} (tester {id})"),
+            None => detail,
+        })
     }
 
     pub fn sweep_failure(&self) -> Option<(TestSweep, Option<usize>, Option<&str>)> {

@@ -1,5 +1,8 @@
 use super::*;
 use crate::test_run::LawReport;
+use hirsel_observation_format::outcome::{self, CauseRecord, OutcomeRecord};
+use serde_json::{Value, json};
+use std::os::unix::process::ExitStatusExt;
 
 impl Units {
     pub(super) fn report(
@@ -103,9 +106,9 @@ impl Units {
                     row["sim"] = serde_json::json!(sim);
                 }
                 if !passed {
-                    row["failure"] = failure::of_outcome(&outcome);
+                    row["failure"] = of_outcome(&outcome);
                     row["repro"] = repro.into();
-                    failure::attach_stderr_path(&mut row, stderr_path, json);
+                    attach_stderr_path(&mut row, stderr_path, json);
                 }
                 if let Some(state) = outcome.corpus {
                     row["property_corpus"] = state.into();
@@ -154,7 +157,7 @@ impl Units {
                         &RunCoverage::Unobserved("stopped".into()),
                     );
                 }
-                let mut row = serde_json::json!({"definition":test.to_string(),"passed":false,"source":"executed","failure":failure::of_stop(&error),"repro":repro,"wall_ms":null});
+                let mut row = serde_json::json!({"definition":test.to_string(),"passed":false,"source":"executed","failure":of_stop(&error),"repro":repro,"wall_ms":null});
                 if self.debug.is_some() {
                     Tape::Unrecorded("the test stopped before it could record a tape".into())
                         .report(
@@ -200,4 +203,153 @@ impl Units {
         }
         report.rows.push(row);
     }
+}
+
+fn failure(kind: &str, site: Option<&str>, detail: Option<String>) -> Value {
+    json!({"kind": kind, "site": site, "detail": detail})
+}
+
+pub(super) fn of_outcome(outcome: &TestOutcome) -> Value {
+    if let Some((sweep, ordinal, problem)) = outcome.sweep_failure() {
+        let mut row = problem.map_or_else(
+            || of_run(outcome),
+            |problem| failure(sweep.name(), None, Some(problem.to_owned())),
+        );
+        if let Some(ordinal) = ordinal {
+            row[sweep.name()] = ordinal.into();
+        }
+        return row;
+    }
+    let Some(recorded) = &outcome.recorded else {
+        return of_run(outcome);
+    };
+    // Never retried: a determined run that contradicts its recorded pass is a
+    // runtime or runner fault, reported with both runs' outputs.
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let output = &outcome.output;
+    let mut run = json!({
+        "status": output.status.code(),
+        "stdout": text(&output.stdout),
+        "stderr": text(&output.stderr),
+    });
+    if !output.status.success() {
+        run["failure"] = of_run(outcome);
+    }
+    let mut failure = failure("nondeterministic", None, outcome.nondeterminism());
+    failure["recorded"] = json!({
+        "status": 0,
+        "stdout": text(&recorded.stdout),
+        "stderr": text(&recorded.stderr),
+    });
+    if let Some(tester) = recorded.tester {
+        failure["recorded"]["tester"] = tester.to_string().into();
+    }
+    failure["run"] = run;
+    failure
+}
+
+fn of_run(outcome: &TestOutcome) -> Value {
+    if outcome
+        .sim
+        .as_ref()
+        .is_some_and(|sim| sim.starvation_failure)
+    {
+        return failure("starvation", None, Some("ready work never ran".into()));
+    }
+    if outcome.timed_out {
+        return failure("timed_out", None, None);
+    }
+    if outcome.output.status.success()
+        && let Some(cause) = outcome.unobserved_laws()
+    {
+        return failure("unobserved", None, Some(cause.to_owned()));
+    }
+    let decoded = outcome.outcome_record.as_deref().and_then(outcome::decode);
+    let status = outcome.output.status;
+    match status.code() {
+        Some(101) => match decoded {
+            Some(OutcomeRecord::CauseChain(causes)) if !causes.is_empty() => {
+                let mut rows = causes.iter().map(cause_record_value);
+                let mut primary = rows.next().unwrap();
+                let rest: Vec<Value> = rows.collect();
+                if !rest.is_empty() {
+                    primary["causes"] = rest.into();
+                }
+                primary
+            }
+            _ => failure("failure", None, None),
+        },
+        Some(102) => match decoded {
+            Some(OutcomeRecord::RunStop { name }) if name == crate::test_run::SIM_OUTSIDE_WAIT => {
+                failure("incomplete", None, Some(name))
+            }
+            Some(OutcomeRecord::RunStop { name }) => failure("run_stop", None, Some(name)),
+            _ => failure("run_stop", None, None),
+        },
+        Some(103) => match decoded {
+            Some(OutcomeRecord::NotStarted { message }) => {
+                failure("not_started", None, Some(message))
+            }
+            _ => failure("not_started", None, None),
+        },
+        Some(code) => match decoded {
+            Some(OutcomeRecord::MainError { message }) if code == 1 => {
+                failure("error", None, Some(message))
+            }
+            _ => failure("exit", None, Some(format!("status {code}"))),
+        },
+        None => match status.signal() {
+            Some(signal) => {
+                let mut row = failure("signal", None, Some(status.to_string()));
+                row["signal"] = signal.into();
+                row
+            }
+            None => failure("exit", None, Some(hirsel_launch::outcome_text(status))),
+        },
+    }
+}
+
+fn attach_stderr_path(row: &mut Value, path: Option<PathBuf>, json: bool) {
+    let Some(path) = path else { return };
+    let failure = &row["failure"];
+    let run = if failure["kind"] == "nondeterministic" {
+        &failure["run"]["failure"]
+    } else {
+        failure
+    };
+    if matches!(run["kind"].as_str(), Some("signal" | "exit")) {
+        if !json {
+            println!("  stderr: {}", path.display());
+        }
+        row["stderr_path"] = path.display().to_string().into();
+    }
+}
+
+fn cause_record_value(record: &CauseRecord) -> Value {
+    let kind = outcome::cause_name(record.kind).unwrap_or("failure");
+    let mut detail = if let Some(detail) = &record.detail {
+        Some(detail.clone())
+    } else if let Some(message) = &record.message {
+        Some(message.clone())
+    } else if let (Some(requested), Some(available)) = (record.requested, record.available) {
+        Some(format!("requested: {requested}, available: {available}"))
+    } else {
+        None
+    };
+    if let Some(limit) = record.root_limit {
+        let note = format!("root limit {limit} bytes, raise tests.root_limit");
+        detail = Some(match detail {
+            Some(existing) => format!("{existing} ({note})"),
+            None => note,
+        });
+    }
+    failure(kind, record.site.as_deref(), detail)
+}
+
+fn of_stop(stop: &NativeStop) -> Value {
+    let site = match stop {
+        NativeStop::ForeignRecording { site, .. } => Some(site.as_str()),
+        _ => None,
+    };
+    failure("stopped", site, Some(stop.to_string()))
 }

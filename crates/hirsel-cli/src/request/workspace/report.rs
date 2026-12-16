@@ -105,43 +105,45 @@ pub(super) fn print_run<'a>(
 ) -> io::Result<()> {
     let mut diagnostics = Vec::new();
     let members: Vec<_> = rows
-        .map(|(member, result)| match result {
-            MemberResult::Ran(code, mut report) => {
-                if let Some(tests) = report["tests"].as_array() {
-                    diagnostics.extend(hirsel_test_runner::test_run::diagnostics_from_rows(tests));
+        .map(|(member, result)| {
+            Ok(match result {
+                MemberResult::Ran(code, mut report) => {
+                    if let Some(tests) = report["tests"].as_array() {
+                        diagnostics.extend(crate::test_output::diagnostics_from_rows(tests)?);
+                    }
+                    if code != 0 && report["tests"].as_array().is_none_or(|t| t.is_empty()) {
+                        diagnostics.push(hirsel_envelope::Diagnostic::error(
+                            hirsel_envelope::DiagnosticKind::Runtime,
+                            if code == 2 {
+                                hirsel_envelope::RefusalCode::NoTests
+                            } else {
+                                hirsel_envelope::RefusalCode::TestFailed
+                            },
+                            format!("workspace member {member} failed (exit {code})"),
+                        ));
+                    }
+                    report["member"] = member.into();
+                    report["status"] = if code == 0 { "passed" } else { "failed" }.into();
+                    report["exit_code"] = code.into();
+                    report
                 }
-                if code != 0 && report["tests"].as_array().is_none_or(|t| t.is_empty()) {
-                    diagnostics.push(hirsel_envelope::Diagnostic::error(
-                        hirsel_envelope::DiagnosticKind::Runtime,
-                        if code == 2 {
-                            hirsel_envelope::RefusalCode::NoTests
-                        } else {
-                            hirsel_envelope::RefusalCode::TestFailed
-                        },
-                        format!("workspace member {member} failed (exit {code})"),
-                    ));
+                MemberResult::Skipped(reason) => {
+                    json!({"member": member, "status": "skipped", "reason": reason, "tests": []})
                 }
-                report["member"] = member.into();
-                report["status"] = if code == 0 { "passed" } else { "failed" }.into();
-                report["exit_code"] = code.into();
-                report
-            }
-            MemberResult::Skipped(reason) => {
-                json!({"member": member, "status": "skipped", "reason": reason, "tests": []})
-            }
-            MemberResult::Exit(code) => {
-                if code != 0 {
-                    diagnostics.push(hirsel_envelope::Diagnostic::error(
-                        hirsel_envelope::DiagnosticKind::Runtime,
-                        hirsel_envelope::RefusalCode::TestFailed,
-                        format!("workspace member {member} failed (exit {code})"),
-                    ));
+                MemberResult::Exit(code) => {
+                    if code != 0 {
+                        diagnostics.push(hirsel_envelope::Diagnostic::error(
+                            hirsel_envelope::DiagnosticKind::Runtime,
+                            hirsel_envelope::RefusalCode::TestFailed,
+                            format!("workspace member {member} failed (exit {code})"),
+                        ));
+                    }
+                    json!({"member": member, "status": "failed", "exit_code": code, "tests": []})
                 }
-                json!({"member": member, "status": "failed", "exit_code": code, "tests": []})
-            }
-            MemberResult::Listed(_) => unreachable!("a run returns verdicts"),
+                MemberResult::Listed(_) => unreachable!("a run returns verdicts"),
+            })
         })
-        .collect();
+        .collect::<io::Result<_>>()?;
     let passed = exit_code == 0;
     let mut report = json!({"mode": "run", "passed": passed});
     report["members"] = members.into();

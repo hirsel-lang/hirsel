@@ -1,4 +1,3 @@
-use super::failure::{Repro, quote};
 use super::identity::InstancePlan;
 use super::launch::LaunchSpec;
 use super::{Engine, TestOutcome};
@@ -242,4 +241,98 @@ pub(super) fn end(stage: Result<Pending, Tape>, outcome: &TestOutcome) -> Result
         }
     };
     Err(Tape::Unrecorded(reason))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Repro {
+    pub dir: String,
+    pub settings: Vec<String>,
+}
+
+impl Repro {
+    pub fn line(&self, test: &DefPath, seed: Option<u64>, engine: Option<Engine>) -> String {
+        let mut words = vec![
+            "hirsel".to_owned(),
+            "test".to_owned(),
+            self.dir.clone(),
+            "--exact".to_owned(),
+            test.to_string(),
+        ];
+        if let Some(seed) = seed {
+            words.extend(["--seed".to_owned(), seed.to_string()]);
+        }
+        if let Some(engine) = engine {
+            words.extend(["--backend".to_owned(), engine.name().to_owned()]);
+        }
+        words.extend(self.settings.iter().cloned());
+        words
+            .iter()
+            .map(|word| quote(word))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    pub fn sim_replay(
+        &self,
+        test: &DefPath,
+        engine: Option<Engine>,
+        sim: &super::SimFailureInfo,
+    ) -> Option<String> {
+        let token =
+            hirsel_core_ids::sim_token::SimScheduleToken::parse(sim.token.as_deref()?).ok()?;
+        if token.build_digest_short != sim.build_digest_short
+            || token.root_seed != sim.root_seed
+            || token.skew_mode != sim.skew_mode
+            || sim.withheld_reason.is_some()
+        {
+            return None;
+        }
+        let mut settings = self.clone();
+        settings
+            .settings
+            .retain(|word| word != "--allow-host-grants");
+        let base = settings.line(test, None, engine);
+        Some(format!("{base} --sim-replay {}", token.encode()))
+    }
+
+    pub fn replay(
+        &self,
+        test: &DefPath,
+        seed: Option<u64>,
+        engine: Option<Engine>,
+        tape: &Path,
+    ) -> String {
+        let mut settings: Vec<String> = self
+            .settings
+            .iter()
+            .filter(|word| *word != "--debug")
+            .cloned()
+            .collect();
+        settings.extend([
+            "--replay".into(),
+            "--tape".into(),
+            tape.display().to_string(),
+        ]);
+        Self {
+            dir: self.dir.clone(),
+            settings,
+        }
+        .line(test, seed, engine)
+    }
+
+    pub fn debug(tape: &Path) -> String {
+        format!("hirsel debug {}", quote(&tape.to_string_lossy()))
+    }
+}
+
+fn quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./_-".contains(&b));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
 }

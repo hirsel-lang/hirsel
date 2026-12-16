@@ -219,7 +219,7 @@ fn report(
         if terminal.status == 0 {
             env.outcome = hirsel_envelope::Outcome::new("Passed", hirsel_envelope::Effect::None);
         } else {
-            let mut diagnostics = hirsel_test_runner::test_run::diagnostics_from_rows(&rows);
+            let mut diagnostics = crate::test_output::diagnostics_from_rows(&rows)?;
             if let Some(diag) = &terminal.diagnostic {
                 diagnostics.push(hirsel_envelope::Diagnostic::error(
                     hirsel_envelope::DiagnosticKind::Runtime,

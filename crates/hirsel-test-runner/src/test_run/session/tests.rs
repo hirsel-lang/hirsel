@@ -1,7 +1,6 @@
 use super::super::launch::Observe;
 use super::super::sim_minimize::SimLaunchContext;
 use super::*;
-use hirsel_envelope::{CauseLinkKind, RefusalCode};
 use hirsel_observation_format::outcome::{self, OutcomeRecord};
 use std::os::unix::fs::PermissionsExt;
 
@@ -240,21 +239,9 @@ fn sim_outside_wait_maps_to_incomplete_and_skips_capture_minimization_and_tokens
         assert_eq!(summary_json["incomplete"], 1);
         assert_eq!(summary_json["failed"], 0);
 
-        let diags = failure::diagnostics_from_rows(&rows);
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, RefusalCode::Unproved);
-        assert!(diags[0].cause_chain.is_empty());
-
-        let mut groups = Vec::new();
-        failure::write_failure_groups(&mut groups, &rows).unwrap();
-        let groups_text = String::from_utf8(groups).unwrap();
-        assert!(
-            groups_text.contains(
-                "incomplete group app@1/main/outside_wait (cranelift): incomplete: SimOutsideWait"
-            ),
-            "{groups_text}"
-        );
-        assert!(!groups_text.contains("failure group"), "{groups_text}");
+        assert_eq!(rows[0]["definition"], "app@1/main/outside_wait");
+        assert_eq!(rows[0]["engine"], "cranelift");
+        assert!(rows[0]["repro"].is_string());
     }
 }
 
@@ -545,21 +532,9 @@ fn sim_deadlock_behavior_remains_unchanged() {
     assert!(summary_json.get("incomplete").is_none(), "{summary_json}");
     assert_eq!(summary_json["failed"], 1);
 
-    let diags = failure::diagnostics_from_rows(&rows);
-    assert_eq!(diags.len(), 1);
-    assert_eq!(diags[0].code, RefusalCode::RunStop);
-    assert_eq!(diags[0].cause_chain.len(), 1);
-    assert_eq!(diags[0].cause_chain[0].kind, CauseLinkKind::RunStop);
-
-    let mut groups = Vec::new();
-    failure::write_failure_groups(&mut groups, &rows).unwrap();
-    let groups_text = String::from_utf8(groups).unwrap();
-    assert!(
-        groups_text.contains(
-            "failure group app@1/main/mutual_deadlock (cranelift): run_stop: SimDeadlock"
-        ),
-        "{groups_text}"
-    );
+    assert_eq!(rows[0]["definition"], "app@1/main/mutual_deadlock");
+    assert_eq!(rows[0]["engine"], "cranelift");
+    assert!(rows[0]["repro"].is_string());
 }
 
 #[test]
@@ -573,16 +548,13 @@ fn sim_outside_wait_requires_typed_run_stop_and_exit_102() {
     )
     .outcome(&test);
     assert!(!spoofed_stderr.is_sim_outside_wait());
-    assert_eq!(failure::of_outcome(&spoofed_stderr)["kind"], "run_stop");
-    assert_eq!(
-        failure::of_outcome(&spoofed_stderr)["detail"],
-        "SimDeadlock"
-    );
+    assert_eq!(rows::of_outcome(&spoofed_stderr)["kind"], "run_stop");
+    assert_eq!(rows::of_outcome(&spoofed_stderr)["detail"], "SimDeadlock");
 
     let missing_record =
         Ran::from_exit_record(102, b"run stop: SimOutsideWait\n".to_vec(), None).outcome(&test);
     assert!(!missing_record.is_sim_outside_wait());
-    assert_eq!(failure::of_outcome(&missing_record)["kind"], "run_stop");
+    assert_eq!(rows::of_outcome(&missing_record)["kind"], "run_stop");
 
     let wrong_exit = Ran::from_exit_record(
         101,
@@ -591,7 +563,7 @@ fn sim_outside_wait_requires_typed_run_stop_and_exit_102() {
     )
     .outcome(&test);
     assert!(!wrong_exit.is_sim_outside_wait());
-    assert_eq!(failure::of_outcome(&wrong_exit)["kind"], "failure");
+    assert_eq!(rows::of_outcome(&wrong_exit)["kind"], "failure");
 
     let mut timed_out = Ran::from_exit_record(
         102,
@@ -601,5 +573,5 @@ fn sim_outside_wait_requires_typed_run_stop_and_exit_102() {
     .outcome(&test);
     timed_out.timed_out = true;
     assert!(!timed_out.is_sim_outside_wait());
-    assert_eq!(failure::of_outcome(&timed_out)["kind"], "timed_out");
+    assert_eq!(rows::of_outcome(&timed_out)["kind"], "timed_out");
 }

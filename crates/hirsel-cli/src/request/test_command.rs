@@ -430,7 +430,10 @@ impl Request<'_> {
                     )
                 })
                 .transpose()?;
-            return Ok(Outcome::Exit(session.explain(base.as_ref(), test_failed)?));
+            return Ok(Outcome::Exit(crate::test_output::explain(
+                session.explain(base.as_ref(), test_failed)?,
+                json,
+            )?));
         }
         Ok(Outcome::Test(Box::new(session)))
     }
