@@ -1,0 +1,303 @@
+use crate::request::{Launch, Outcome};
+use crate::toolchain;
+use hirsel_cli_args::{CompilerOption as Opt, FleetOption, Request};
+use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
+use hirsel_host_tools::compiler_executable;
+use serde::Deserialize;
+use std::path::PathBuf;
+use std::sync::LazyLock;
+
+type Error = Box<dyn std::error::Error>;
+
+fn call<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> Result<T, Error> {
+    type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
+    static PROGRAM: LazyLock<Box<Program>> = LazyLock::new(|| {
+        Box::new(
+            hirsel_core_eval::validate::prepare_program(
+                "hirsel.fleet-cli.v1",
+                include_bytes!(concat!("../fleet-cli.", "ir")),
+                include_bytes!(concat!("../fleet-cli.", "digest")),
+            )
+            .expect("sealed fleet cli"),
+        )
+    });
+    let reply = PROGRAM(encode_fixed(&input)?)?;
+    match reply.split_first() {
+        Some((0, payload)) => Ok(read_fixed(payload)?),
+        Some((1, message)) => Err(std::str::from_utf8(message)?.into()),
+        _ => Err("malformed fleet cli reply".into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct PreparePlan {
+    forwarded: Vec<String>,
+    keep: Vec<bool>,
+    json: bool,
+    add_limit: Option<String>,
+    entry: Option<String>,
+    grants: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ControllerPlan {
+    state: String,
+    helper: String,
+    input: String,
+    arguments: Vec<String>,
+    founder: bool,
+    json: bool,
+    wait_contract: bool,
+}
+
+fn launch_helper(
+    helper: PathBuf,
+    arguments: Vec<String>,
+    json_helper: Option<(&'static str, hirsel_envelope::ContractMode)>,
+) -> Launch {
+    Launch {
+        image: helper.clone(),
+        argv: std::iter::once(helper.into_os_string())
+            .chain(arguments.into_iter().map(Into::into))
+            .collect(),
+        env: Vec::new(),
+        reserved: hirsel_core_net::ReservedEnv::EMPTY,
+        mode: crate::tape_cli::outputs::Mode::Run,
+        keep: None,
+        json_helper,
+    }
+}
+
+pub(crate) fn prepare(invocation: &mut Request<Opt>) -> Result<Option<Launch>, Error> {
+    let tags: Vec<(u8, &str)> = invocation
+        .options
+        .iter()
+        .map(|opt| match opt {
+            Opt::FleetHosts(v) => (0, v.as_str()),
+            Opt::FleetScript(v) => (1, v.as_str()),
+            Opt::FleetRounds(v) => (2, v.as_str()),
+            Opt::FleetPlaces(v) => (3, v.as_str()),
+            Opt::FleetPartitions(v) => (4, v.as_str()),
+            Opt::FleetPlacement => (5, ""),
+            Opt::Json => (6, ""),
+            Opt::Setting(v) => (7, v.as_str()),
+            _ => (8, ""),
+        })
+        .collect();
+    let plan: PreparePlan = call((0u8, invocation.positional.is_some(), tags))?;
+    let mut kept: Vec<_> = std::mem::take(&mut invocation.options)
+        .into_iter()
+        .zip(plan.keep)
+        .filter_map(|(opt, keep)| keep.then_some(opt))
+        .collect();
+    invocation.arguments.extend(plan.forwarded);
+    if invocation.positional.is_none() {
+        let installed = toolchain::require_installation(
+            &compiler_executable()?,
+            "fleet sim",
+            ", or pass a package directory",
+        )?;
+        if !kept.is_empty() {
+            return Err("fleet sim build options require an explicit package directory".into());
+        }
+        let helper = toolchain::installed_input(installed.libexec("fleet_sim"), "fleet simulator")?;
+        return Ok(Some(launch_helper(
+            helper,
+            invocation.arguments.drain(..).collect(),
+            plan.json
+                .then_some(("fleet sim", hirsel_cli_args::default_contract("fleet sim"))),
+        )));
+    }
+    if plan.json {
+        kept.push(Opt::Json);
+    }
+    if let Some(setting) = plan.add_limit {
+        kept.push(Opt::Setting(setting));
+    }
+    if let Some(entry) = plan.entry {
+        kept.push(Opt::Entry(entry));
+    }
+    kept.extend(plan.grants.into_iter().map(Opt::Grant));
+    invocation.options = kept;
+    Ok(None)
+}
+
+pub(crate) fn controller(invocation: Request<FleetOption>) -> Result<Outcome, Error> {
+    if hirsel_core_driver::working_sets::serving() {
+        return Err("a resident compiler serves check, build, run and test requests only".into());
+    }
+    let name = invocation.command.name;
+    if matches!(
+        name,
+        "fleet execution-fence" | "fleet authorize-execution" | "fleet witness-execution"
+    ) {
+        return Ok(Outcome::Exit(
+            hirsel_cli_launcher::operator_cli::execution::run(invocation),
+        ));
+    }
+    if name == "fleet class-history" {
+        return Ok(Outcome::Exit(
+            hirsel_cli_launcher::operator_cli::class_history::run(invocation),
+        ));
+    }
+    if name == "fleet dev" {
+        crate::fleet_dev::run(invocation)?;
+        return Ok(Outcome::Exit(0));
+    }
+    let options: Vec<(u8, &str, u64, u64)> = invocation
+        .options
+        .iter()
+        .map(|opt| match opt {
+            FleetOption::FleetState(dir) => (0, dir.as_str(), 0, 0),
+            FleetOption::FleetListen(addr) => (1, addr.as_str(), 0, 0),
+            FleetOption::FleetFounder => (2, "", 0, 0),
+            FleetOption::FleetPlace(id) => (3, id.as_str(), 0, 0),
+            FleetOption::FleetFailureDomain(label) => (4, label.as_str(), 0, 0),
+            FleetOption::FleetExpiry(ms) => (5, ms.as_str(), 0, 0),
+            FleetOption::Wait(None) => (6, "", 0, 0),
+            FleetOption::Wait(Some(d)) => (7, "", d.as_secs(), u64::from(d.subsec_nanos())),
+            FleetOption::WaitErased => (8, "", 0, 0),
+            FleetOption::Json => (9, "", 0, 0),
+            FleetOption::ExecutionNode(_)
+            | FleetOption::ExecutionToken(_)
+            | FleetOption::ExecutionDeployment(_)
+            | FleetOption::ExecutionRequest(_)
+            | FleetOption::ExecutionHead(_)
+            | FleetOption::ExecutionVacant(_)
+            | FleetOption::GroupName(_)
+            | FleetOption::FleetClass(_)
+            | FleetOption::FleetDays(_)
+            | FleetOption::FleetRequestId(_)
+            | FleetOption::Context(_) => (10, "", 0, 0),
+            FleetOption::FleetNodes(_)
+            | FleetOption::FleetPort(_)
+            | FleetOption::FleetStoreShareBytes(_)
+            | FleetOption::FleetHandlerBytes(_)
+            | FleetOption::FleetMaxConnections(_)
+            | FleetOption::FleetNoFsync => (11, "", 0, 0),
+        })
+        .collect();
+    let plan: ControllerPlan = call((1u8, name, invocation.positional.as_deref(), options))?;
+    let installed = toolchain::require_installation(&compiler_executable()?, name, "")?;
+    let helper = toolchain::installed_input(installed.libexec(&plan.helper), &plan.input)?;
+    std::env::set_current_dir(&plan.state).map_err(|e| format!("--state {}: {e}", plan.state))?;
+    crate::operator::check_state(std::path::Path::new("."))?;
+    if name == "fleet control" {
+        let state = std::path::Path::new(".");
+        let code = if plan.founder {
+            crate::launcher::found::serve_founder(state, &plan.arguments[0])?
+        } else {
+            if !state.join("identity/key.der").is_file() {
+                return Err("fleet control needs the controller identity".into());
+            }
+            crate::launcher::found::serve(state, &plan.arguments[0])?
+        };
+        return Ok(Outcome::Exit(code));
+    }
+    Ok(Outcome::Launch(launch_helper(
+        helper,
+        plan.arguments,
+        plan.json.then_some((
+            name,
+            if plan.wait_contract {
+                hirsel_envelope::ContractMode::Wait
+            } else {
+                hirsel_cli_args::default_contract(name)
+            },
+        )),
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hirsel_cli_args::{Action, Invocation};
+
+    #[test]
+    fn fleet_execution_routes_missing_evidence_to_input_refusal() {
+        for verb in [
+            "execution-fence",
+            "authorize-execution",
+            "witness-execution",
+        ] {
+            let Action::Invoke(Invocation::Fleet(req)) = hirsel_cli_args::parse(
+                ["fleet", verb, "--state", "ctl", "--json"].map(str::to_owned),
+            )
+            .unwrap() else {
+                panic!()
+            };
+            assert!(matches!(controller(req), Ok(Outcome::Exit(2))));
+        }
+    }
+
+    #[test]
+    fn fleet_invite_domain_bytes() {
+        for label in ["a", "0", "0a-._z", &"z".repeat(63)] {
+            let plan: ControllerPlan = call((
+                1u8,
+                "fleet invite",
+                None::<&str>,
+                vec![(0u8, "ctl", 0u64, 0u64), (4u8, label, 0u64, 0u64)],
+            ))
+            .unwrap();
+            assert_eq!(plan.arguments, vec!["invite", "text", "", label]);
+        }
+        for label in [
+            "",
+            "-a",
+            ".a",
+            "_a",
+            "A",
+            "a/b",
+            "é",
+            "a\0b",
+            &"z".repeat(64),
+        ] {
+            let err = call::<ControllerPlan>((
+                1u8,
+                "fleet invite",
+                None::<&str>,
+                vec![(0u8, "ctl", 0u64, 0u64), (4u8, label, 0u64, 0u64)],
+            ))
+            .err()
+            .expect("invalid domain must refuse");
+            assert!(err.to_string().contains("--failure-domain"));
+        }
+    }
+
+    #[test]
+    fn fleet_sim_prepare_and_controller_refusals() {
+        let Action::Invoke(Invocation::Compiler(mut req)) = hirsel_cli_args::parse(
+            ["fleet", "sim", "pkg", "--hosts", "3", "--placement"].map(str::to_owned),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(prepare(&mut req).unwrap().is_none());
+        assert_eq!(req.arguments, vec!["--hosts", "3", "--placement"]);
+        assert!(req.options.contains(&Opt::Json));
+        assert!(
+            req.options
+                .contains(&Opt::Setting("build.root_limit=536870912".to_owned()))
+        );
+
+        let Action::Invoke(Invocation::Fleet(bad_listen)) = hirsel_cli_args::parse(
+            [
+                "fleet",
+                "control",
+                "--state",
+                "ctl",
+                "--listen",
+                "not-an-ip",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let err = controller(bad_listen)
+            .err()
+            .expect("bad listen must refuse");
+        assert_eq!(err.to_string(), "--listen expects IP:PORT");
+    }
+}

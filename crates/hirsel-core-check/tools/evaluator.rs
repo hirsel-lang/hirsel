@@ -156,6 +156,7 @@ fn main() -> io::Result<()> {
         let name = program.to_str().unwrap_or_default();
         let domain = match name {
             "aws_endpoint" => "hirsel.aws-endpoint.v1",
+            "fleet_cli" => "hirsel.fleet-cli.v1",
             "fleet_settings" => "hirsel.fleet-settings.v1",
             "net_allowances" => "hirsel.net-allowances.v1",
             "ci_oidc" => "hirsel.ci-oidc.v1",
