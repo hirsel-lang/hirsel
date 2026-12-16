@@ -122,10 +122,22 @@ if name == "--version" {}
 ''')
         self.write(root, "compiler/hirsel-guest-eval/package_report.hirsel",
                    'const STANDALONE_INSTALLER: String = "curl -fsSL https://hirsel.ai/install.sh | sh"\n')
+        install_cmd = (
+            "curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh"
+            " | env HIRSEL_VERSION=v0.5.2-pre sh"
+        )
+        self.write(root, "docs/releases/v0.5.2-pre.md", "# Release\n")
         self.write(root, "docs/building.md",
                    "# Build\n\n## The installation\nInstall with `curl -fsSL https://hirsel.ai/install.sh | sh`.\n\n## Next\n")
+        self.write(root, "README.md",
+                   f"# Doc\n\nRun `hirsel build --release`.\n\n## Install\n\n```sh\n{install_cmd}\n```\n")
+        self.write(root, "docs/FAQ.md",
+                   f"# FAQ\n\n## Which release do I install?\n\nRun `hirsel build --release`.\n\n```sh\n{install_cmd}\n```\n\n"
+                   f"## Ubuntu on WSL2\n\n```sh\n{install_cmd}\n```\n")
+        self.write(root, "docs/FIRST-DAY.md",
+                   f"# First Day\n\n## Install\n\nRun `hirsel build --release`.\n\n```sh\n{install_cmd}\n```\n")
         for doc in check_doc_refs.DOCS:
-            if doc != "docs/building.md":
+            if doc not in {"docs/building.md", "README.md", "docs/FAQ.md", "docs/FIRST-DAY.md"}:
                 self.write(root, doc, "# Doc\n\nRun `hirsel build --release`.\n")
         self.write(root, "docs/spec/language.md", "# Spec\n\nUse `hirsel test`.\n")
         self.git(root, "add", ".")

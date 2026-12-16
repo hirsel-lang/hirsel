@@ -102,19 +102,41 @@ def references(document):
                     yield line_no, span[2].strip()
 
 
+def release_tag_key(tag):
+    match = RELEASE_NOTE_TAG.fullmatch(tag)
+    if not match:
+        return None
+    major, minor, patch, pre = match.groups()
+    return int(major), int(minor), int(patch), pre is None, pre or ''
+
+
+def git_release_tags(root):
+    if not (root / '.git').exists():
+        return set()
+    result = subprocess.run(
+        ['git', 'tag', '-l', 'v*'],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return set()
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+
 def latest_release_tag(root):
     releases_dir = root / 'docs/releases'
-    candidates = []
+    candidates = {}
     for path in releases_dir.glob('v*.md'):
-        match = RELEASE_NOTE_TAG.fullmatch(path.stem)
-        if not match:
-            continue
-        major, minor, patch, pre = match.groups()
-        key = (int(major), int(minor), int(patch), pre is None, pre or '')
-        candidates.append((key, path.stem))
+        key = release_tag_key(path.stem)
+        if key is not None:
+            candidates[path.stem] = key
     if not candidates:
         raise ValueError('docs/releases: no release note files found')
-    return max(candidates)[1]
+    git_tags = git_release_tags(root)
+    published = {tag: key for tag, key in candidates.items() if tag in git_tags}
+    pool = published or candidates
+    return max(pool, key=pool.__getitem__)
 
 
 def markdown_section(document, heading):

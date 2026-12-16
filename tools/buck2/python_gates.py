@@ -442,6 +442,7 @@ def python_gates(out, reads, root):
         ("test-fmt-checkers", "tools/tests/fmt_checkers.py",
          ["tools/check_agent_docs.py", "tools/check_doc_refs.py", "tools/check_repo_hygiene.py", "tools/check_spec_narration.py",
           "tools/check_workflows.py", "tools/doc_gate.py", "tools/doc_constants.py", "tools/sanitizers/run.py"]),
+        ("test-check-doc-refs", "tools/test_check_doc_refs.py", ["tools/check_doc_refs.py"]),
         ("test-check-file-lengths", "tools/test_check_file_lengths.py", source_checks),
         ("test-check-bug-classes", "tools/test_check_bug_classes.py",
          ["tools/check_bug_classes.py", "tools/bug_class_baseline.tsv"]),

@@ -1,7 +1,10 @@
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_doc_refs
 
 
@@ -64,6 +67,24 @@ class OnboardingReleaseVersionTest(unittest.TestCase):
             self.assertTrue(any('README.md' in err and 'v0.5.2-pre' in err for err in errors), errors)
             self.assertTrue(any('docs/FAQ.md' in err and 'v0.5.2-pre' in err for err in errors), errors)
             self.assertTrue(any('docs/FIRST-DAY.md' in err and 'v0.5.0-pre' in err for err in errors), errors)
+
+    def test_untagged_staged_release_note_ignored_in_git_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_onboarding(root, 'v0.5.2-pre')
+            _write(root, 'docs/releases/v0.6.0-pre.md', '# Staged Release\n')
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=root, check=True)
+            subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=root, check=True)
+            subprocess.run(['git', 'add', '.'], cwd=root, check=True)
+            subprocess.run(['git', 'commit', '-qm', 'init'], cwd=root, check=True)
+            subprocess.run(['git', 'tag', 'v0.5.2-pre'], cwd=root, check=True)
+            self.assertEqual(check_doc_refs.latest_release_tag(root), 'v0.5.2-pre')
+            self.assertEqual(list(check_doc_refs.check_onboarding_release_versions(root)), [])
+            subprocess.run(['git', 'tag', 'v0.6.0-pre'], cwd=root, check=True)
+            self.assertEqual(check_doc_refs.latest_release_tag(root), 'v0.6.0-pre')
+            errors = list(check_doc_refs.check_onboarding_release_versions(root))
+            self.assertTrue(any('v0.6.0-pre' in err for err in errors), errors)
 
 
 if __name__ == '__main__':
