@@ -333,19 +333,9 @@ impl StdRecord {
                 "the release std's points name other files than its members".into(),
             ));
         }
-        let mut symbols: BTreeMap<Vec<u8>, u32> = (self.units.iter().enumerate())
+        let symbols: BTreeMap<Vec<u8>, u32> = (self.units.iter().enumerate())
             .map(|(at, unit)| (unit.identity.symbol().into_bytes(), at as u32))
             .collect();
-        for root in &self.roots {
-            if root.summary.free {
-                let at = self
-                    .units
-                    .binary_search_by(|unit| unit.identity.cmp(&root.identity))
-                    .expect("a root is a member") as u32;
-                let free = hirsel_core_ir::step_contexts::free_identity(root.code);
-                symbols.insert(hirsel_core_ir::symbol(free).into_bytes(), at);
-            }
-        }
         let digests = component_digests(&self.units)?;
         let finals: Vec<Vec<u8>> = (self.parts.iter())
             .map(|part| part_final_name(&part.def, &self.modules[part.def.module], &self.shared))
@@ -653,6 +643,7 @@ fn prepare<U: LowerUnit>(
         .cloned()
         .ok_or_else(|| NativeStop::Entry("the release std has no root".into()))?;
     let (mut module, _) = prepared.join(&first, &reached)?;
+    module.toolchain_cursors = true;
     module.law_observation = recording;
     let mut functions: BTreeMap<Identity, FuncId> = BTreeMap::new();
     let wanted: BTreeSet<&Identity> = all_roots.iter().collect();
@@ -686,36 +677,13 @@ fn prepare<U: LowerUnit>(
         .iter()
         .map(|&f| module.code_identity(f))
         .collect();
-    // Packed library deferred modules (`lends == false`, runner@1/store@1) are
-    // only linked into packed Places (`closed_executable == false`), which
-    // never specialize step-free entry points. Skipping `specialize_library`
-    // avoids duplicating every body into `.checked.body`/`.checked.ok` copies.
     let summaries = if lends {
-        let mut summaries =
-            hirsel_core_ir::step_contexts::specialize_library(&mut module, &all_ids);
-        summaries.truncate(public_count);
-        summaries
+        hirsel_core_ir::step_contexts::library_summaries(&module, &all_ids[..public_count])
     } else {
-        vec![
-            Summary {
-                free: false,
-                opens_bound: true,
-                launches: true,
-                calls_values: u64::MAX,
-            };
-            public_count
-        ]
+        vec![Summary { launches: true }; public_count]
     };
     held::descriptors(&mut module);
-    let mut exports = Vec::with_capacity(roots.len() * 2);
-    for ((root, code), summary) in roots.iter().zip(&codes).zip(&summaries) {
-        exports.push(root.symbol());
-        if summary.free {
-            exports.push(hirsel_core_ir::symbol(
-                hirsel_core_ir::step_contexts::free_identity(*code),
-            ));
-        }
-    }
+    let exports: Vec<_> = roots.iter().map(|root| root.symbol()).collect();
     let mut emit_exports = Vec::with_capacity(exports.len() + shared.len());
     emit_exports.extend(exports.iter().cloned());
     emit_exports.extend(shared.iter().map(Identity::symbol));

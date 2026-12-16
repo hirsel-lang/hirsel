@@ -1,6 +1,7 @@
 //! Refused steps latch an account exhausted; late credits still settle at close but cannot fund new steps.
 
 use super::*;
+use hirsel_core_layout::abi_layout::STEP_SLICE;
 
 #[derive(Default)]
 pub(super) struct StepBook {
@@ -82,15 +83,20 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         }
     }
 
-    pub(super) fn take_steps(&mut self, t: &mut Task, mut count: u64) -> X<()> {
+    pub(super) fn take_steps(&mut self, t: &mut Task, count: u64) -> X<()> {
+        self.admit_steps(t, count)?;
+        self.advance_steps(t, count);
+        Ok(())
+    }
+
+    pub(super) fn admit_steps(&mut self, t: &mut Task, count: u64) -> X<()> {
         self.host.admit_operation(PureOperation::Steps(count))?;
-        while count != 0 {
-            let Some(&StepBound { id }) = t.step_bounds.last() else {
-                self.steps = self.steps.saturating_add(count);
-                break;
-            };
+        if count == 0 {
+            return Ok(());
+        }
+        if let Some(&StepBound { id }) = t.step_bounds.last() {
             let account = self.account(id);
-            if account.available() == 0 {
+            if account.available() < count {
                 account.exhausted = true;
                 let budget = account.budget;
                 if id == pure::ROOT_STEPS {
@@ -111,17 +117,22 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 );
                 return Err(Stop::Chained);
             }
-            let amount = count.min(account.left).min(65_536 - t.slice_steps);
-            account.left -= amount;
+            account.left -= count;
+        }
+        Ok(())
+    }
+
+    pub(super) fn advance_steps(&mut self, t: &mut Task, mut count: u64) {
+        while count != 0 {
+            let amount = count.min(STEP_SLICE as u64 - t.slice_steps);
             count -= amount;
             t.slice_steps += amount;
             self.steps = self.steps.saturating_add(amount);
-            if t.slice_steps == 65_536 {
+            if t.slice_steps == STEP_SLICE as u64 {
                 t.slice_steps = 0;
                 H::slice_end(self);
             }
         }
-        Ok(())
     }
 
     pub(super) fn work_steps(&mut self, t: &mut Task, a: &[u64]) -> X<Vec<u64>> {
@@ -131,11 +142,10 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
     }
 
     pub(super) fn step_room(&mut self, t: &Task, count: u64) -> bool {
-        let window = t.step_bounds.last().map_or(i64::MAX as u64, |bound| {
-            self.account(bound.id)
-                .available()
-                .min(65_536 - t.slice_steps)
-        });
+        let remaining = STEP_SLICE as u64 - t.slice_steps;
+        let window = self
+            .available_steps(t)
+            .map_or(remaining, |n| n.min(remaining));
         window > count && self.steps.checked_add(count).is_some()
     }
 

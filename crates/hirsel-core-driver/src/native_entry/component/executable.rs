@@ -105,14 +105,6 @@ pub(super) fn project(mut module: Module, root: FuncId) -> Result<(Module, FuncI
             )
         })
         .collect();
-    module.step_free = module
-        .step_free
-        .into_iter()
-        .map(|(id, mut v)| {
-            v.body = map.function(v.body);
-            (map.function(id), v)
-        })
-        .collect();
     if let Some(id) = map.missing {
         return Err(format!(
             "the closed component reaches {id:?}, which has no body"

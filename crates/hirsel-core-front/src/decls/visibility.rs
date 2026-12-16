@@ -10,6 +10,35 @@ pub(crate) struct Exposure {
 }
 
 impl Program<'_> {
+    pub(super) fn check_private_body(
+        &mut self,
+        definition: DefinitionId,
+        path: &super::DefPath,
+        site: super::Site,
+        (private_kernel, body, monomorphic): (bool, bool, bool),
+        untrusted: &mut bool,
+    ) {
+        if std::mem::take(untrusted)
+            || hirsel_core_ir::paired_work::cursor_definition(path)
+                && (self.index.get(definition).visibility != Visibility::Package
+                    || !monomorphic
+                    || !body)
+        {
+            self.refusals.push(refusal(
+                "LANG-7",
+                site,
+                "work cursors require package-private toolchain definitions",
+            ));
+        }
+        if private_kernel && (!body && !path.package_is("core", "1") || !monomorphic) {
+            self.refusals.push(refusal(
+                "CT-1",
+                site,
+                "a private kernel requires a monomorphic checked body",
+            ));
+        }
+    }
+
     pub(crate) fn exposed_type(
         &mut self,
         at: ItemRef,
@@ -128,4 +157,45 @@ impl TypeDecl {
         self.site.module == from
             || !self.opaque && self.visibility.visible_from(index, self.site.module, from)
     }
+}
+
+// Source-only manifests can carry the real core without a toolchain flag.
+// Authenticate the defining module and every direct caller from the parsed
+// bytes. A package spelling or a manifest flag alone grants no authority.
+// Update these ContentHash::of_bytes values with reviewed core changes.
+pub(super) fn cursor_source(
+    index: &hirsel_core_resolve::NameIndex,
+    module: &crate::ModuleInput,
+) -> bool {
+    let source = &module.syntax.source;
+    if !["work_open_", "work_progress", "work_reject"]
+        .iter()
+        .any(|name| source.contains(name))
+    {
+        return true;
+    }
+    let path = index.module_path(module.id);
+    if path.package != hirsel_core_ids::PackageId::v1("core") {
+        return true;
+    }
+    let [name] = path.modules.as_slice() else {
+        return false;
+    };
+    let expected = match name.as_str() {
+        "deque" => "1e931b61ad891cb1a7986e4d07f3b08a912d707b04e56483b4eb0de3c39de933",
+        "ed25519" => "a572a49cae828ecc78a01202fb73f1b71bdf4cfe0ee79987a3e0a3e34d62024f",
+        "int" => "7b7c4a6e6d9afedc2cf634ff9542f8252db1a220cbfc2012c529d981a3dbb7d2",
+        "list" => "80971adf8a052dce89d4d9b7de119d9314beb84394454f9a574ea9200ca7af1d",
+        "p256" => "07e7a4ddd9754cdbaad2854eb7a453dca20e281f685a44cd4988da37980a8dfd",
+        "p384" => "f5c54f32e4ea0c32190de5bb7ae9070e84e6458ea63769b7149b5c91b4f3174c",
+        "rsa" => "b69a2529955e0ddec4193ec231717c6431d28836508ce75d6069caa013cad1cf",
+        "sha3" => "6d78e2e9c264b629e6104b72ce10325dd96e61022287b045d413cb2041f04b5a",
+        "string" => "fbf496d693b63deb04a5b502679f0509c1b49c7f14547ed07fcf61a988231865",
+        "verify_ecdsa" => "45aac11b231aa4fb5057b2a3fbe067968f9f0d393dcd804fe302378a301fe651",
+        "verify_ed" => "65d579ef6fc6eb5f7d6ffb8204fb927e069cddec80b8e9d3a990cb259d46736b",
+        "verify_hash" => "a4799ce8942c9f735ab453cf3feccbf0e7635ef1013e5bc6a82799881dfecc35",
+        "verify_rsa" => "722dbbf95dbc24ce1e076b7ea4fe431a02feeb8bfb80767ac68690e0a7c2bd17",
+        _ => return false,
+    };
+    hirsel_core_ids::ContentHash::of_bytes(source.as_bytes()).to_string() == expected
 }

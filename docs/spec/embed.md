@@ -327,11 +327,9 @@ differs is how it ends:
    task holds no lock (next item).
 3. **Workers leave.** It returns to its worker's scheduler, which runs no further task of
    this generation. Every other worker observes the recorded end at its next scheduling
-   point (a task switch, a park or a provider completion) — and in pure Hirsel code with no
-   `bound steps`, through the embed slot's cooperative step check below — and leaves the
-   same way. Pure Hirsel code without a step bound checks for termination every
-   `embed_stop_poll_steps` steps. The check does not create a scheduling event or
-   a slice end ([MEM-30](budgets.md#mem-30-step-bounds)).
+   point (a task switch, a park or a provider completion) and leaves the same way.
+   Pure Hirsel code checks for generation end at each turn point
+   ([MEM-30](budgets.md#mem-30-step-bounds)), with or without a step bound.
    A provider call blocked in the host finishes, and its result is discarded. Every provider
    wait is bounded by its deadline or by the runtime's cancellation of host waits at a
    generation end, as at a standalone run's end (and `SecTrust` runs on an independently
@@ -875,7 +873,6 @@ measurement contain none of them.
 | Setting | Default | Owner |
 |---|---|---|
 | `apple_deployment_floor` | 26.0 for each supported Apple variant | EMB-2 |
-| `embed_stop_poll_steps` | 65,536 steps | EMB-3 |
 | `embed_terminal_reserve` | 8,192 bytes | EMB-4 |
 
 ## Deferred designs (not built)

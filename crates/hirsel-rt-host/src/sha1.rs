@@ -68,6 +68,11 @@ pub unsafe extern "C" fn hirsel_core_sha1_blocks(state: *mut u32, data: *const u
     if !blocks.is_empty() {
         unsafe { compress(state, blocks) };
     }
+    finish(state, tail, len);
+}
+
+pub(super) fn finish(state: &mut [u32; 5], tail: &[u8], len: u64) {
+    let compress = compressor();
     let mut padded = [0; 128];
     padded[..tail.len()].copy_from_slice(tail);
     padded[tail.len()] = 0x80;

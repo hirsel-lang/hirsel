@@ -162,7 +162,13 @@ impl Unit {
     }
 }
 
+#[path = "cursor_publication.rs"]
+mod cursor_publication;
+
 pub struct Publication {
+    // Never serialized. Admission of external CoreIR does not establish
+    // the source-level contract of the private cursor helpers.
+    checked_source: bool,
     pub(crate) root: ContentHash,
     recipe_len: u64,
     decoded_bytes: u64,
@@ -784,8 +790,15 @@ impl ReleasePublicationSteps for CheckProduct {
         let commit_phase = crate::meter::trace::span("recipe encode and commit");
         let stored = store.put(ObjectKind::Recipe, &recipe.encode())?;
         store.commit()?;
+        if addresses
+            .keys()
+            .any(|id| hirsel_core_ir::paired_work::cursor_definition(&id.definition))
+        {
+            cursor_publication::remember(self.compiler, &options.cas, stored.hash)?;
+        }
         drop(commit_phase);
         Ok(Publication {
+            checked_source: true,
             root: stored.hash,
             recipe_len: stored.len,
             decoded_bytes: crate::code_admission::limits::control_limits().decoded_bytes as u64,

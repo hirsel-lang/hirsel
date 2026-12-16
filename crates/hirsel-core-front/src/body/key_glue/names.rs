@@ -1,6 +1,6 @@
 use super::*;
 
-pub const GLUE_OPERATIONS: [(&str, &str); 17] = [
+pub const GLUE_OPERATIONS: [(&str, &str); 21] = [
     ("map", "$key_hash"),
     ("map", "$key_place"),
     ("map", "$key_strong"),
@@ -14,6 +14,10 @@ pub const GLUE_OPERATIONS: [(&str, &str); 17] = [
     ("order", "$gt"),
     ("order", "$ge"),
     ("core", "$clone"),
+    ("core", "$open_copy"),
+    ("core", "$open_items"),
+    ("core", "$progress"),
+    ("core", "$transfer_copy"),
     ("span", "$encode"),
     ("core", "$needs_drop"),
     ("telemetry", "$dims"),
@@ -21,6 +25,13 @@ pub const GLUE_OPERATIONS: [(&str, &str); 17] = [
 ];
 
 impl KeyOp {
+    pub(in crate::body) fn instance(self, ty: TypeId) -> InstanceKey {
+        InstanceKey {
+            definition: self.definition(),
+            arguments: vec![ty],
+            dictionaries: vec![],
+        }
+    }
     pub fn of(key: &InstanceKey) -> Option<(Self, TypeId)> {
         let op = Self::named(&key.definition)?;
         Some((op, *key.arguments.first()?))
@@ -43,6 +54,10 @@ impl KeyOp {
             ([m], "$le") if m == "order" => Self::Ordered(CompareOp::Le),
             ([m], "$gt") if m == "order" => Self::Ordered(CompareOp::Gt),
             ([m], "$ge") if m == "order" => Self::Ordered(CompareOp::Ge),
+            ([m], "$open_copy") if m == "core" => Self::OpenCopy,
+            ([m], "$open_items") if m == "core" => Self::OpenItems,
+            ([m], "$progress") if m == "core" => Self::Progress,
+            ([m], "$transfer_copy") if m == "core" => Self::TransferCopy,
             ([m], "$clone") if m == "core" => Self::Clone,
             ([m], "$encode") if m == "span" => Self::Encode,
             ([m], "$needs_drop") if m == "core" => Self::NeedsDrop,

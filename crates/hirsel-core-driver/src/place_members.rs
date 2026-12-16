@@ -446,7 +446,11 @@ impl Members {
         &mut self,
         prior: Option<&PlaceLink>,
         environment: ContentHash,
-        (store, published): (&Store, Option<&crate::code_admission::BodySource>),
+        (store, published, checked_source): (
+            &Store,
+            Option<&crate::code_admission::BodySource>,
+            bool,
+        ),
         (units, facts, previous): (BTreeMap<Identity, Unit>, &[Arc<Facts>], Previous<'_>),
         options: &NativeOptions,
         contracts: &Arc<ViewContracts>,
@@ -614,6 +618,7 @@ impl Members {
                 let _phase = crate::meter::trace::span("Place unit emit");
                 let mut required = place_objects::Required::new(&cleanups, optimized);
                 let (mut module, annex, code) = pending.into_parts()?;
+                module.toolchain_cursors = checked_source;
                 let added = bind_module(&mut module, &annex, Some(&identity.symbol()));
                 let sites = binding::Bound::of(&annex, Some(added));
                 drop(annex);

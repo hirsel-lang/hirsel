@@ -8,6 +8,7 @@ mod join;
 mod map_placement;
 pub(super) use map_placement::HashStateCache;
 mod pack_code;
+mod paired;
 mod prof;
 mod signature;
 
@@ -131,6 +132,23 @@ impl Function<'_, '_, '_> {
                 0
             }
             RtOp::WorkSteps => {
+                if !self.calls.component
+                    && let Some((block, at)) = c::fills::charged_zero(self.body, self.contain.row)
+                {
+                    let args = [
+                        self.get(block),
+                        self.get(at),
+                        args[0],
+                        args[1],
+                        args[2],
+                        site,
+                    ];
+                    let status =
+                        self.ctx_call(hirsel_core_zero_work, &[P, P, P, U, U, U, U], &[K], &args)?
+                            [0];
+                    self.call_failure(status, call.fail)?;
+                    return Ok(());
+                }
                 let status = self.ctx_call(
                     hirsel_core_work_steps,
                     &[P, U, U, U, U],
@@ -485,6 +503,16 @@ impl Function<'_, '_, '_> {
                 0
             }
             RtOp::ZeroBytes => {
+                if !self.calls.component
+                    && self
+                        .contain
+                        .row
+                        .checked_sub(1)
+                        .and_then(|row| c::fills::charged_zero(self.body, row))
+                        .is_some()
+                {
+                    return Ok(());
+                }
                 self.c_call(hirsel_core_zero_bytes, &[P, P, U], &[], &args[..3])?;
                 0
             }

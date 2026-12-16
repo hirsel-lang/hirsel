@@ -165,7 +165,7 @@ impl<'a> Points<'a> {
         sources: &SourceMap,
         architecture: object::Architecture,
     ) -> Result<Vec<u8>> {
-        use hirsel_core_layout::source_positions::LINKED_POINT_BYTES;
+        use hirsel_core_layout::source_positions::linked_point;
         use object::write::{Object, Relocation, Symbol, SymbolSection};
         use object::{
             BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind,
@@ -191,7 +191,9 @@ impl<'a> Points<'a> {
                 )
             })?;
             let file = &sources.files[index];
-            let file_symbol = *file_symbols.entry(index).or_insert_with(|| {
+            let group = if let Some(&symbol) = file_symbols.get(&index) {
+                symbol
+            } else {
                 let section = output.add_section(
                     Vec::new(),
                     LINKED_FILE_SECTION.as_bytes().into(),
@@ -201,22 +203,40 @@ impl<'a> Points<'a> {
                 bytes.extend_from_slice(&file.digest.0);
                 bytes.extend_from_slice(file.path.as_bytes());
                 output.set_section_data(section, bytes, 1);
-                output.section_symbol(section)
-            });
+                let file = output.section_symbol(section);
+                let header = output.add_section(
+                    Vec::new(),
+                    format!("{LINKED_POINT_PREFIX}{index:08x}.0").into_bytes(),
+                    SectionKind::ReadOnlyData,
+                );
+                output.set_section_data(header, vec![0; 5], 1);
+                output
+                    .add_relocation(
+                        header,
+                        Relocation {
+                            offset: 1,
+                            symbol: file,
+                            addend: 0,
+                            flags: RelocationFlags::Elf { r_type: relative },
+                        },
+                    )
+                    .map_err(error)?;
+                let symbol = output.section_symbol(header);
+                file_symbols.insert(index, symbol);
+                symbol
+            };
             let section = output.add_section(
                 Vec::new(),
-                format!("{LINKED_POINT_PREFIX}{site:08x}").into_bytes(),
+                format!("{LINKED_POINT_PREFIX}{index:08x}.1.{site:08x}").into_bytes(),
                 SectionKind::ReadOnlyData,
             );
-            let mut point = Vec::with_capacity(LINKED_POINT_BYTES);
-            for word in [site as u32, line, column, 0] {
-                point.extend_from_slice(&word.to_le_bytes());
-            }
-            output.set_section_data(section, point, 4);
+            let point = linked_point(site, line, column);
+            let size = point.len() as u64;
+            output.set_section_data(section, point, 1);
             output.add_symbol(Symbol {
                 name: point_symbol(site).into_bytes(),
                 value: 0,
-                size: LINKED_POINT_BYTES as u64,
+                size,
                 kind: SymbolKind::Data,
                 scope: SymbolScope::Linkage,
                 weak: false,
@@ -227,10 +247,12 @@ impl<'a> Points<'a> {
                 .add_relocation(
                     section,
                     Relocation {
-                        offset: 12,
-                        symbol: file_symbol,
+                        offset: 0,
+                        symbol: group,
                         addend: 0,
-                        flags: RelocationFlags::Elf { r_type: relative },
+                        flags: RelocationFlags::Elf {
+                            r_type: elf::RelocationType(0),
+                        },
                     },
                 )
                 .map_err(error)?;
@@ -261,7 +283,7 @@ pub(crate) fn linker_script(linked_sites: bool) -> String {
              QUAD(__hirsel_linked_points_end - {start}); \
              *(SORT_BY_NAME({point}*)) HIDDEN(__hirsel_linked_points_end = .); *({file})",
             start = source::LINKED_TABLE_START,
-            tag = source::LINKED_TABLE as u64,
+            tag = source::LINKED_TAG,
             point = source::LINKED_POINT_PREFIX,
             file = source::LINKED_FILE_SECTION,
         )

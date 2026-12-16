@@ -95,6 +95,78 @@ impl Function<'_, '_, '_> {
         Ok(())
     }
 
+    // Match LLVM's physical prefix at x logical bytes. Keeping len unchanged
+    // across progress leaves exactly the previous prefix to clean up on error.
+    pub(super) fn transfer_spans(
+        &mut self,
+        row: c::AddressId,
+        base: ValueId,
+        span: c::paired_work::TransferSpan,
+        fail: Option<BlockId>,
+    ) -> Result<()> {
+        let place = self.body.addresses[span.to.index()].ty;
+        let size = super::place::storage(self.input, self.layouts, place)?.0;
+        let (stride, logical) = span.widths(self.input, self.layouts, place, size);
+        let (at, from, row, base) = (
+            self.addr(span.to),
+            self.addr(span.from),
+            self.addr(row),
+            self.get(base),
+        );
+        let (dst, publish) = if span.push {
+            let len = self.load_word(at, 8);
+            (self.element_at(at, len, stride), Some(len))
+        } else {
+            (at, None)
+        };
+        if logical == 0
+            || span.push
+                && hirsel_core_ids::work_steps::table::COPY
+                    .quantum()
+                    .is_multiple_of(logical)
+        {
+            self.copy_bytes(dst, from, stride)?;
+        } else {
+            let head = self.b.create_block();
+            let settle = self.b.create_block();
+            let done = self.b.create_block();
+            let prev = self.b.append_block_param(head, types::I64);
+            let zero = self.b.ins().iconst(types::I64, 0);
+            self.b.ins().jump(head, &[zero.into()]);
+            self.b.switch_to_block(head);
+            let end = self.load_word(row, 0);
+            let offered = self.b.ins().isub(end, base);
+            let width = self.b.ins().iconst(types::I64, logical as i64);
+            let more = self.b.ins().icmp(IntCC::UnsignedLessThan, offered, width);
+            let x = self.b.ins().umin(offered, width);
+            let extra = self.b.ins().iconst(types::I64, (stride % logical) as i64);
+            let rem = self.b.ins().umin(x, extra);
+            let scaled = self.b.ins().imul_imm_s(x, (stride / logical) as i64);
+            let through = self.b.ins().iadd(scaled, rem);
+            let size = self.b.ins().isub(through, prev);
+            let dest = self.b.ins().iadd(dst, prev);
+            let src = self.b.ins().iadd(from, prev);
+            let (p, u, k) = (RAW_PTR, Ty::Scalar(Scalar::U64), Ty::Scalar(Scalar::U8));
+            self.c_call(native_import::memmove, &[p, p, u], &[p], &[dest, src, size])?;
+            self.b.ins().brif(more, settle, &[], done, &[]);
+            self.b.switch_to_block(settle);
+            let status = self.ctx_call(
+                native_import::hirsel_core_work_progress,
+                &[p, p, u, u],
+                &[k],
+                &[row, end, zero],
+            )?[0];
+            self.call_failure(status, fail)?;
+            self.b.ins().jump(head, &[through.into()]);
+            self.b.switch_to_block(done);
+        }
+        if let Some(len) = publish {
+            let next = self.b.ins().iadd_imm_s(len, 1);
+            self.store_word(at, 8, next);
+        }
+        Ok(())
+    }
+
     fn carrier_shape(&self, carrier: c::AddressId) -> CarrierShape {
         let place = self.body.addresses[carrier.index()].ty;
         match c::closed_edge(&self.input.types, place) {

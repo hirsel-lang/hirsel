@@ -426,6 +426,6 @@ fn compact_reader_rejects_unversioned_and_incompatible_modules() {
     assert_eq!(&bytes[..prefix.len()], &prefix);
     assert!(encoding::read_compact::<Module>(&bytes).is_ok());
     assert!(encoding::read_compact::<Module>(&bytes[prefix.len()..]).is_err());
-    bytes[3] -= 1;
+    bytes[prefix.len() - 2] -= 1;
     assert!(encoding::read_compact::<Module>(&bytes).is_err());
 }

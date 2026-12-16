@@ -852,7 +852,7 @@ unsafe fn existing(
         if operation != UDP_SEND && !resource.receiving {
             return fail(DENIED);
         }
-        let charge = |steps| hirsel_rt_kernel::steps::take_many(context, steps, site);
+        let charge = |steps| hirsel_rt_kernel::steps::take_charge(context, steps, site);
         let out_of_time = || {
             fail(Outcome {
                 status: 1,

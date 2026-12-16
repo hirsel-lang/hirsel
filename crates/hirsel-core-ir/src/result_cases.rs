@@ -46,21 +46,11 @@ impl ResultCases {
                 Some(plan)
             })
             .collect();
-        let mut dispatch = vec![Vec::new(); cases.len()];
-        for (&f, variant) in module.step_free.iter().filter(|(_, v)| v.dispatch) {
-            dispatch[f.index()].push(variant.body.index());
-            dispatch[variant.body.index()].push(f.index());
-            callers[f.index()].push(variant.body.index());
-            callers[variant.body.index()].push(f.index());
-        }
         while let Some(i) = pending.pop() {
             let Some(plan) = &plans[i] else {
                 continue;
             };
-            let mut next = plan.returns(module, &cases);
-            for &other in &dispatch[i] {
-                next |= cases[other];
-            }
+            let next = plan.returns(module, &cases);
             if next & !cases[i] != 0 {
                 cases[i] |= next;
                 pending.extend(callers[i].iter().copied());

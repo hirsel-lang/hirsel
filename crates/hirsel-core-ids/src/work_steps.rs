@@ -177,6 +177,7 @@ pub mod code {
     pub const P384_VERIFY: u64 = 17;
     pub const ARGON2_BLOCK: u64 = 18;
     pub const CRC32: u64 = 19;
+    pub const COLUMNS_FILL: u64 = 20;
 
     pub fn work(code: u64) -> Option<Work> {
         Some(match code {
@@ -188,6 +189,7 @@ pub mod code {
             COPY => table::COPY,
             UTF8_ASCII => table::UTF8_ASCII,
             CRC32 => table::CRC32,
+            COLUMNS_FILL => table::COLUMNS_FILL,
             CRC32C => table::CRC32C,
             CRC64 => table::CRC64,
             KECCAK_F => table::KECCAK_F,

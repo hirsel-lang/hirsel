@@ -273,7 +273,23 @@ impl FunctionEmitter<'_> {
                 return Ok(());
             }
         }
+        if !self.items.component
+            && op == RtOp::ZeroBytes
+            && self
+                .row
+                .checked_sub(1)
+                .and_then(|row| hirsel_core_ir::fills::charged_zero(self.body, row))
+                .is_some()
+        {
+            return Ok(());
+        }
         if op == RtOp::WorkSteps {
+            if !self.items.component
+                && let Some((block, at)) = hirsel_core_ir::fills::charged_zero(self.body, self.row)
+            {
+                self.zero_work(block, at, &args, site.fail);
+                return Ok(());
+            }
             self.work_steps(&args[0], &args[1], &args[2], site.fail);
             return Ok(());
         }

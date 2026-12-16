@@ -231,7 +231,7 @@ impl Context {
         };
         let bindings = (!launch.matches(&c, c.root_limit))
             .then(|| c.helper_bindings(c.root_limit, launch.grants.clone(), None));
-        let step_slice_tail = (c.step_slice_tail != steps::SLICE).then_some(c.step_slice_tail);
+        let step_slice_tail = (c.step_slice_tail != 0).then_some(c.step_slice_tail);
         let (record_on_current, record) = match c.task_record.take() {
             Some(record) => match record.park(unsafe { c.current.payer() }) {
                 Ok(()) => (true, None),
@@ -361,7 +361,7 @@ impl Custody {
             step_ids: scopes.step_ids,
             #[cfg(feature = "testing")]
             step_observation: scopes.step_observation,
-            step_slice_tail: scopes.step_slice_tail.unwrap_or(steps::SLICE),
+            step_slice_tail: scopes.step_slice_tail.unwrap_or_default(),
             import_credit: None,
             contained_active: false,
             activation: None,

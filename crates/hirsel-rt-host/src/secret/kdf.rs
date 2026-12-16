@@ -206,7 +206,7 @@ impl SealedResult {
     ) -> Result<Self, Outcome> {
         let retained = SecretGrant::logical_size(policy.pattern_bytes(), len).ok_or(INVALID)?;
         let total_size = retained.checked_add(working).ok_or(INVALID)?;
-        if steps != 0 && !unsafe { hirsel_rt_kernel::steps::take_many(context, steps, site) } {
+        if steps != 0 && !unsafe { hirsel_rt_kernel::steps::take_charge(context, steps, site) } {
             return Err(Outcome::CANCELLED);
         }
         let payer = unsafe { (*context).current.payer() };

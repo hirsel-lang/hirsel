@@ -102,6 +102,8 @@ fn plans(module: &Module, body: &Body, neutral: &[bool], checked: &BTreeSet<usiz
             continue;
         };
         let nodes = costs.keys().copied().collect::<BTreeSet<_>>();
+        // The paid copy duplicates every operation and exit in the region.
+        // Clone only dense runs. Sparse runs keep their single checked CFG.
         if cost < 2
             || nodes.len() < 2
             || nodes.len() > 64
@@ -109,7 +111,7 @@ fn plans(module: &Module, body: &Body, neutral: &[bool], checked: &BTreeSet<usiz
                 .iter()
                 .flat_map(|&b| body.blocks[b].insts.get(&body.insts).unwrap())
                 .count()
-                > 512
+                > (3 * cost as usize).min(512)
         {
             continue;
         }
@@ -210,7 +212,7 @@ pub(in crate::core) fn batch(
         .iter()
         .enumerate()
         .map(|(i, block)| {
-            if checked.contains(&i) {
+            if checked.contains(&i) || regions.iter().any(|r| r.covers(i)) {
                 BTreeMap::new()
             } else {
                 super::groups(module, body, neutral, block.insts)

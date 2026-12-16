@@ -107,7 +107,10 @@ impl<'a> Dispatch<'a> {
         std: &StdSide,
         worker: Option<&'a Worker<'a>>,
     ) -> Self {
-        let remote = options.remote.as_deref().filter(|_| eligible(options));
+        let remote = options
+            .remote
+            .as_deref()
+            .filter(|_| eligible(options) && !hirsel_core_ir::paired_work::uses_cursors(module));
         // Whole-program conclusions such as may_fail cannot be checked from
         // projected declarations. Send their common evidence once per batch.
         let input = remote.and_then(Remote::executor).map(|_| {
@@ -311,6 +314,9 @@ pub(crate) fn compile(
     module.descriptor_revisions = revisions;
     DebugRows::put(&mut module, debug).ok_or_else(|| invalid("invalid remote debug rows"))?;
     hirsel_core_ir::wf::module(&module).map_err(io::Error::other)?;
+    if hirsel_core_ir::paired_work::uses_cursors(&module) {
+        return Err(invalid("untrusted core work cursor"));
+    }
     let entry = module
         .functions
         .get(plan.entry.index())

@@ -187,3 +187,34 @@ pub fn fills(module: &Module, body: &Body) -> Vec<Option<Fill>> {
         })
         .collect()
 }
+
+/// The charge and store must be adjacent on a single control-flow path.
+/// Both engines use the charge's failure edge and site for the combined call.
+pub fn charged_zero(body: &Body, row: usize) -> Option<(ValueId, ValueId)> {
+    use crate::{Arg, Callee, RtOp};
+    let [Inst::Call { call: debit }, Inst::Call { call: store }] =
+        body.insts.get(row..=row.checked_add(1)?)?
+    else {
+        return None;
+    };
+    let debit = &body.calls[debit.index()];
+    let store = &body.calls[store.index()];
+    if debit.callee != Callee::Runtime(RtOp::WorkSteps)
+        || store.callee != Callee::Runtime(RtOp::ZeroBytes)
+    {
+        return None;
+    }
+    let [Arg::Value(n), _, _] = debit.args.get(&body.pools.args)? else {
+        return None;
+    };
+    let [Arg::Value(block), Arg::Value(at), Arg::Value(len)] = store.args.get(&body.pools.args)?
+    else {
+        return None;
+    };
+    (n == len
+        && body.blocks.iter().any(|b| {
+            let start = b.insts.start as usize;
+            start <= row && row + 1 < start + b.insts.len as usize
+        }))
+    .then_some((*block, *at))
+}

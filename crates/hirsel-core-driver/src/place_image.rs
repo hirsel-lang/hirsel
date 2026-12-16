@@ -502,6 +502,7 @@ fn assemble_place_closure(
         ..Default::default()
     };
     let store = Store::cas(&options.cas)?;
+    let checked_source = cursor_publication::checked(&store, options.compiler, root)?;
     let revisions: Vec<_> = Arc::unwrap_or_clone(export.addresses).into_iter().collect();
     let (objects, symbols, sites, compiled, use_retained) = if options.backend == Backend::Llvm {
         let phase = crate::meter::trace::span("Place partitioned LLVM emission");
@@ -613,7 +614,7 @@ fn assemble_place_closure(
             entry,
             std,
             &options,
-            (hirsel_mod::abi(), Some(codegen), &entered),
+            (hirsel_mod::abi(), Some(codegen), &entered, checked_source),
             &store,
             false,
         )?;
@@ -673,7 +674,7 @@ fn assemble_place_closure(
         let placed = members.units(
             retained.as_deref(),
             environment,
-            (&store, body_source.as_deref()),
+            (&store, body_source.as_deref(), checked_source),
             (export.units, &facts, previous),
             &options,
             &contracts,

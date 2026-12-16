@@ -312,9 +312,118 @@ unsafe fn short_wake_heap_law(context: *mut Context) {
 pub(crate) unsafe fn socket_law(law: &str, context: *mut Context, n: u64) {
     match law {
         // SAFETY: the child pins the context and its files through the law.
+        "busy_turns" => unsafe { busy_turns(context) },
         "short_wake_keeps_stack" => unsafe { short_wake_law(context) },
         "short_wake_keeps_heap_slab" => unsafe { short_wake_heap_law(context) },
         "accept_emfile_and_econnaborted" => unsafe { crate::net_accept_tests::law(context, n) },
         _ => panic!("unknown socket law {law}"),
+    }
+}
+
+#[test]
+fn busy_turns_deliver_readiness_and_ready_reads_share_the_processor() {
+    crate::net_tests::isolated("busy_turns");
+}
+
+unsafe fn busy_turns(context: *mut Context) {
+    use hirsel_rt_kernel::{steps, tasks::*};
+    use std::{
+        io::Write,
+        net::{TcpListener, TcpStream},
+    };
+    struct Exchange {
+        key: u64,
+        peer: TcpStream,
+        progress: [usize; 2],
+    }
+    unsafe extern "C" fn read(context: *mut Context, _: *mut u8, input: *mut u8) -> u8 {
+        // SAFETY: the owner pins the exchange until join. Both tasks run on one Unit.
+        unsafe {
+            let state = input.cast::<*mut Exchange>().read();
+            for round in 1..=4 {
+                let mut bytes = [0u8; 1];
+                let mut b = carrier(&mut bytes, 0);
+                let out = hirsel_core_host_recv_bounded(
+                    context,
+                    (*state).key,
+                    &mut b,
+                    u64::MAX,
+                    0,
+                    0,
+                    0,
+                    1,
+                );
+                assert_eq!((out.error.tag, b.len, bytes[0]), (0, 1, 7));
+                (*state).progress[0] = round;
+                let before = (*state).progress[1];
+                assert!(steps::take_many(context, steps::SLICE, 90));
+                assert!((*state).progress[1] > before);
+            }
+            0
+        }
+    }
+    unsafe extern "C" fn compute(context: *mut Context, _: *mut u8, input: *mut u8) -> u8 {
+        // SAFETY: no reference to the exchange spans a switch.
+        unsafe {
+            let mut state = input.cast::<*mut Exchange>().read();
+            let child = hirsel_core_spawn(
+                context,
+                0,
+                8192,
+                (&raw mut state).cast(),
+                read,
+                crate::tasks_tests::layout::<*mut Exchange, ()>(0),
+                91,
+            );
+            assert!(!child.task.is_null());
+            assert!(steps::take_many(context, steps::SLICE, 92));
+            assert_eq!((*state).progress[0], 0);
+            (*state).peer.write_all(&[7; 4]).unwrap();
+            for _ in 0..4096 {
+                (*state).progress[1] += 1;
+                assert!(steps::take_many(context, steps::SLICE, 93));
+                if (*state).progress[0] == 4 {
+                    break;
+                }
+            }
+            assert_eq!((*state).progress[0], 4);
+            (*state).progress[1] += 1;
+            let joined = hirsel_core_join(context, child.task, ptr::null_mut(), 94);
+            assert_eq!((joined.kind, joined.status), (0, 0));
+        }
+        0
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let peer =
+        crate::loopback::accept_from_address(&listener, socket.local_addr().unwrap()).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    // SAFETY: the isolated process owns both socket halves and pins its state.
+    unsafe {
+        let key = (*(*context).host_files.open())
+            .insert(socket.into())
+            .unwrap();
+        let halves = hirsel_core_net_split(context, key, 1);
+        let mut state = Exchange {
+            key: halves.value,
+            peer,
+            progress: [0; 2],
+        };
+        let mut input = &raw mut state;
+        hirsel_rt_kernel::causes::task_start(&mut *context).unwrap();
+        assert_eq!(
+            run_root(
+                context,
+                compute,
+                (&raw mut input).cast(),
+                ptr::null_mut(),
+                size_of::<*mut Exchange>(),
+                0,
+                SchedulerProvider::default()
+            ),
+            0
+        );
+        hirsel_core_socket_drop(context, halves.value);
+        hirsel_core_socket_drop(context, halves.written);
     }
 }

@@ -205,8 +205,8 @@ fn reads_launch_digest_distinguishes_digest_and_metadata_fields() {
 }
 
 #[test]
-fn specialize_library_marks_launches_only_for_digest_readers() {
-    let mut module = bare_module(vec![
+fn library_summaries_mark_launches_only_for_digest_readers() {
+    let module = bare_module(vec![
         func(0, Some(body_with_launch_word_const(0))),
         func(1, Some(body_with_launch_word_const(5))),
         func(2, Some(body_with_launch_word_const(1))),
@@ -221,7 +221,7 @@ fn specialize_library_marks_launches_only_for_digest_readers() {
         ),
     ]);
     let roots = (0..6).map(FuncId).collect::<Vec<_>>();
-    let summaries = specialize_library(&mut module, &roots);
+    let summaries = library_summaries(&module, &roots);
     assert_eq!(
         summaries.iter().map(|s| s.launches).collect::<Vec<_>>(),
         vec![false, false, true, true, true, true]
@@ -238,24 +238,8 @@ fn uses_launch_digest_ignores_unreachable_bodies_and_dead_external_summaries() {
         func(4, None),
     ]);
     let mut external = BTreeMap::new();
-    external.insert(
-        module.code_identity(FuncId(2)),
-        Summary {
-            free: false,
-            opens_bound: false,
-            launches: false,
-            calls_values: 0,
-        },
-    );
-    external.insert(
-        module.code_identity(FuncId(4)),
-        Summary {
-            free: false,
-            opens_bound: false,
-            launches: true,
-            calls_values: 0,
-        },
-    );
+    external.insert(module.code_identity(FuncId(2)), Summary { launches: false });
+    external.insert(module.code_identity(FuncId(4)), Summary { launches: true });
     assert!(!uses_launch_digest(&module, &[FuncId(0)], &external));
 
     let mut via_ref = module.clone();

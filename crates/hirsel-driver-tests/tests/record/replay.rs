@@ -405,7 +405,7 @@ fn recording_schedule_replays_across_engines() {
 #[test]
 #[ignore = "explicit native integration target"]
 fn step_bounds_replay_across_engines() {
-    use hirsel_tape_format::{Blocks, Decoder, END};
+    use hirsel_tape_format::{Blocks, Decoder, END, Frame::Turn};
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().unwrap();
@@ -489,12 +489,14 @@ fn step_bounds_replay_across_engines() {
         assert_eq!(recorded[0].0, other.0, "what each build printed");
         assert!(recorded[0].1 == other.1, "each build's frames");
     }
-    let slices = recorded[0]
-        .1
-        .iter()
-        .filter(|frame| matches!(frame, hirsel_tape_format::Frame::Turn { slice: true, .. }))
-        .count();
-    assert!(slices >= 8, "the run must pass slice ends: {slices}");
+    let turns = recorded[0].1.iter().filter_map(|frame| match frame {
+        Turn {
+            task, slice: true, ..
+        } => Some(*task),
+        _ => None,
+    });
+    assert!(turns.clone().count() >= 10);
+    assert_eq!(turns.filter(|task| *task == 0).count(), 2);
 }
 
 struct ChildGuard(Option<std::process::Child>);

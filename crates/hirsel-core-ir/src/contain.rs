@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn prepared_scope_preserves_the_outer_charge_and_failure_continuation() {
-        use crate::{FuncId, decode::DecodeBudget, step_contexts, text::parse, wf};
+        use crate::{decode::DecodeBudget, text::parse, wf};
 
         let source = r#"core v1
 type t0 = own "Caught" { c: causes }
@@ -432,7 +432,7 @@ b6:
         fn strict(m: &crate::Module) -> Result<(), wf::Error> {
             wf::metering_strict_with_budget(m, &DecodeBudget::fixture().debit())
         }
-        let mut m = parse(source).unwrap();
+        let m = parse(source).unwrap();
         strict(&m).unwrap();
         let checked = plan(m.functions[0].body.as_ref().unwrap(), &|_| false, &|_| {
             false
@@ -441,25 +441,22 @@ b6:
         assert_eq!(checked.prepared_leaves, BTreeSet::from([5]));
         assert!(!checked.closed_reserve(8));
 
-        step_contexts::specialize(&mut m, FuncId(0));
         wf::specialized_module(&m).unwrap();
-        let free = m.functions[0].body.as_ref().unwrap();
-        let fused = plan(free, &|_| false, &|_| false);
-        assert_eq!(
-            fused.enters.get(&0),
-            Some(&Enter {
-                first: Layer::Reserve,
-                second: 1,
-                operand: Operand::Value(ValueId(0)),
-            })
-        );
-        assert!(fused.closed_reserve(4));
-        assert!(plan(free, &|_| false, &|_| true).enters.is_empty());
         let adjacent = parse(&source.replace("  step fail b5\n", "")).unwrap();
         strict(&adjacent).unwrap();
         let body = adjacent.functions[0].body.as_ref().unwrap();
         let planned = plan(body, &|_| false, &|_| false);
         assert_eq!(planned.entered.get(&2), Some(&1));
+        assert_eq!(
+            planned.enters.get(&1),
+            Some(&Enter {
+                first: Layer::Reserve,
+                second: 2,
+                operand: Operand::Value(ValueId(0)),
+            })
+        );
+        assert!(planned.closed_reserve(5));
+        assert!(plan(body, &|_| false, &|_| true).enters.is_empty());
         let dependent = parse(
             &source
                 .replace("  step fail b5\n", "")

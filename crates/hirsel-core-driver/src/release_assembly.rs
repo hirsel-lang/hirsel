@@ -258,6 +258,7 @@ impl Publication {
         let recipe_len = release.recipe_bytes().len() as u64;
         let (_, recipe, ..) = release.into_parts();
         Self {
+            checked_source: false,
             root,
             recipe_len,
             decoded_bytes: crate::code_admission::limits::control_limits().decoded_bytes as u64,
@@ -524,6 +525,9 @@ impl Publication {
             .expect("a checked recipe has main")
             .address;
         let store = Store::cas(&options.cas)?;
+        if !self.checked_source {
+            self.checked_source = cursor_publication::checked(&store, options.compiler, self.root)?;
+        }
         // The recipe names the entire bound closure, including the bodies,
         // annexes, values, builtin bindings, foreign archives, and launch
         // grants. The fingerprint names the emitter and external link inputs.
@@ -622,6 +626,7 @@ impl Publication {
                     tools.runtime,
                     Some(key("hirsel.release-program.v1", &(self.root, codegen))?),
                     &entered,
+                    self.checked_source,
                 ),
                 &store,
                 options.output_kind == OutputKind::Executable
@@ -681,6 +686,7 @@ impl Publication {
                         coverage,
                     }) => {
                         let mut module = module.into_bound(&annex, &identity);
+                        module.toolchain_cursors = self.checked_source;
                         if let Some(decisions) = coverage {
                             let symbol = hirsel_core_ir::symbol(identity.digest());
                             module.coverage_rebound = Some(Arc::new([(symbol, decisions)].into()));
@@ -750,9 +756,13 @@ impl Publication {
                             emitter,
                             &identity,
                             &imports,
-                            || match decoded {
-                                Some(module) => Ok(Cow::Owned(module)),
-                                None => index.module(&identity, &memo).map(Cow::Owned),
+                            || {
+                                let mut module = match decoded {
+                                    Some(module) => module,
+                                    None => index.module(&identity, &memo)?,
+                                };
+                                module.toolchain_cursors = self.checked_source;
+                                Ok(Cow::Owned(module))
                             },
                         )?);
                         let address = if reuse {

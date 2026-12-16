@@ -58,6 +58,39 @@ fn work_across_slice(budget: u64) -> u64 {
         Error(e) => e.steps,
     }
 }
+fn repeat_budget(budget: u64) -> u64 {
+    let a = string.with_capacity(12291)
+    match (bound steps budget {
+        let mut s = take a
+        string.fill_within(mut s, '€', 4097)
+    }) {
+        Ok(true) => 100000u64,
+        Ok(false) => 0u64,
+        Error(e) => e.steps,
+    }
+}
+fn cursor_rows(budget: u64, n: u64) -> u64 {
+    let mut xs: Bytes = list.with_capacity(n)
+    list.fill(mut xs, n, 7u8)
+    match (bound steps budget {
+        let copied: Bytes = clone(xs)
+        let mut s = string.with_capacity(3u64 * n)
+        let filled = string.fill_within(mut s, '€', n)
+        let mut c: Columns[u8] = columns.with_capacity(n)
+        columns.fill(mut c, n, 3u8)
+        let mut wide: Columns[u64] = columns.with_capacity(n)
+        columns.fill(mut wide, n, 98u64)
+        let right = match columns.get(wide, n - 1) { Some(98) => true, _ => false }
+        if right && filled && string.as_bytes(s)[3u64 * n - 1] == 0xacu8 && copied[n - 1] == 7u8 {
+            100000u64 + columns.len(c)
+        } else {
+            0u64
+        }
+    }) {
+        Ok(v) => v,
+        Error(e) => e.steps,
+    }
+}
 fn composite_map_hash(seed: u64) -> u64 {
     let mut words: Map[(u64, u64), u64] = map.new()
     let mut mixed: Map[(u64, u32, String), u64] = map.new()
@@ -85,6 +118,20 @@ fn composite_map_hash(seed: u64) -> u64 {
     let ir_facts =
         emit_ir_for_test_with_facts(&module, Target::X86_64Linux, false, false, true).unwrap();
     verify_ir(&ir_facts);
+    assert!(
+        ir_facts
+            .lines()
+            .any(|line| line.contains("icmp uge i64") && line.contains(", 9")),
+        "expected the wide column cursor to carry an incomplete scalar: {ir_facts}"
+    );
+    for symbol in ["hirsel_core_work_open", "hirsel_core_work_progress"] {
+        assert!(
+            ir_facts
+                .lines()
+                .any(|line| line.contains("call ") && line.contains(symbol)),
+            "expected a generated call to {symbol}"
+        );
+    }
     assert!(
         ir_facts.contains("work_steps_fast") && ir_facts.contains("work_steps_slow"),
         "expected inline WorkSteps fast/slow blocks in LLVM IR"
@@ -130,6 +177,7 @@ fn composite_map_hash(seed: u64) -> u64 {
     for (name, extra, ceiling, ok_floor) in [
         ("unbounded_then_bounded", &[0u64][..], 512, 1_000_000),
         ("unbounded_then_bounded", &[256u64][..], 512, 1_000_000),
+        ("cursor_rows", &[4097u64][..], 1024, 100000),
         ("work_exact", &[0u64][..], 512, 10_000_000),
         ("work_exact", &[32u64][..], 512, 10_000_000),
         ("work_exact", &[33u64][..], 512, 10_000_000),
@@ -148,6 +196,16 @@ fn composite_map_hash(seed: u64) -> u64 {
                 injection: None,
             });
         }
+    }
+    // One source step and ceil(4097 * 3 / 4096) COPY steps.
+    assert_eq!(find_threshold(names["repeat_budget"], &[], 12, 100000), 5);
+    for budget in [4, 5] {
+        cases.push(Case {
+            function: names["repeat_budget"],
+            args: vec![budget],
+            limit: 1 << 20,
+            injection: None,
+        });
     }
     let slice_total = find_threshold(names["work_across_slice"], &[], 70_000, 100_000);
     assert!(slice_total > 65_536, "slice_total={slice_total}");
@@ -185,6 +243,8 @@ fn composite_map_hash(seed: u64) -> u64 {
         "unbounded_then_bounded",
         "work_exact",
         "work_across_slice",
+        "cursor_rows",
+        "repeat_budget",
         "composite_map_hash",
     ]
     .into_iter()
@@ -286,6 +346,14 @@ __attribute__((constructor)) static void enable_work_ceiling(void) {
             llvm_partitioned,
         ),
     ] {
+        for symbol in ["hirsel_core_work_open", "hirsel_core_work_progress"] {
+            assert!(
+                object
+                    .windows(symbol.len())
+                    .any(|name| name == symbol.as_bytes()),
+                "{label} did not import {symbol}"
+            );
+        }
         let reports = execute_object(&module, &cases, bindings, "", mode, Some(object));
         for ((case, report), want) in cases.iter().zip(reports).zip(&expected) {
             assert_eq!(
@@ -295,4 +363,74 @@ __attribute__((constructor)) static void enable_work_ceiling(void) {
             );
         }
     }
+}
+
+#[test]
+fn reconstructed_core_cursor_calls_require_toolchain_authority() {
+    let (checked, _) = hirsel_core_program_tests::SourceProgram::lower(
+        "fn total(xs: List[u64]) -> u64 { list.sum(xs) }",
+        None,
+    );
+    let mut bytes = vec![];
+    write_compact_module(&mut bytes, &checked).unwrap();
+    let mut module: Module = hirsel_core_ids::encoding::read_compact(&bytes).unwrap();
+    assert!(paired_work::uses_cursors(&module));
+    assert!(!module.toolchain_cursors);
+    let refuse = |m: &Module, reason: &str| {
+        let target = Target::X86_64Linux;
+        let llvm = emit_ir_for_test_with_facts(m, target, false, false, true).unwrap_err();
+        assert_eq!(llvm.to_string(), reason);
+        let cl = hirsel_cranelift::core::emit_object_for_test(
+            m,
+            &hirsel_core_layout::compute(&m.types).unwrap(),
+            &hirsel_cranelift::core::Options {
+                target: target.triple(),
+                codegen: hirsel_core_ids::CodegenProfile::Speed,
+                debug_lines: false,
+            },
+            hirsel_core_ids::ContentHash([0; 32]),
+        );
+        assert_eq!(cl.err().unwrap().to_string(), reason);
+    };
+    refuse(&module, "untrusted core work cursor");
+    let helper = module
+        .instances
+        .iter_mut()
+        .find(|i| i.definition.0.name == "work_progress")
+        .unwrap();
+    helper.dictionaries.push("substituted".into());
+    module.toolchain_cursors = true;
+    refuse(&module, "invalid core work cursor identity");
+}
+
+#[test]
+fn substituted_cursor_source_is_refused_before_native_emission() {
+    let source = "fn sum(xs: List[u64]) -> u64 { list.sum(xs) }";
+    let genuine = hirsel_core_program_tests::Checked::source(source, None);
+    assert!(genuine.product.diagnostics.is_empty());
+    let core = hirsel_core_program_tests::repo().join("core/core");
+    let copy = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(core).unwrap() {
+        let file = file.unwrap();
+        if file.path().extension().is_none_or(|x| x != "hirsel") {
+            continue;
+        }
+        let mut text = std::fs::read_to_string(file.path()).unwrap();
+        if file.file_name() == "int.hirsel" {
+            let at = text.find("pkg fn work_open_walk(").unwrap();
+            let start = at + text[at..].find("row[0] = units").unwrap();
+            text.replace_range(start..start + "row[0] = units".len(), "row[0] = 0");
+        }
+        std::fs::write(copy.path().join(file.file_name()), text).unwrap();
+    }
+    let substituted =
+        hirsel_core_program_tests::Checked::source_with_core(source, None, copy.path());
+    assert!(substituted.product.diagnostics.iter().any(|d| {
+        d.rule == "LANG-7"
+            && substituted
+                .product
+                .render_refusal(d)
+                .unwrap()
+                .contains("work cursors require package-private toolchain definitions")
+    }));
 }

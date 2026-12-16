@@ -783,7 +783,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let one = self.konst(U64, 1, n)?;
         let (per, _) = self.list_arith(ArithOp::Add, ArithMode::Saturating, size, one, n);
         let (units, _) = self.list_arith(ArithOp::Mul, ArithMode::Saturating, count, per, n);
-        self.charge_work(hirsel_core_ids::work_steps::table::COLUMNS_FILL, units, n)?;
         let len = self.read_sequence_word(c, 8, U64, n);
         let cap = self.read_sequence_word(c, 16, U64, n);
         let (end, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, len, count, n);
@@ -791,6 +790,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let fits = self.list_compare(CompareOp::Le, end, cap, n);
         let ok = self.list_bool(BinaryOp::BitAnd, no_over, fits, n);
         self.require_invariant(ok, n);
+        let row = if cols.scalar.is_none() && self.drop_id(cols.item).is_none() {
+            Some(self.open_span("work_open_columns", units, n)?)
+        } else {
+            self.charge_work(hirsel_core_ids::work_steps::table::COLUMNS_FILL, units, n)?;
+            None
+        };
         let head = self.new_block(&[U64]);
         let (body, done) = (self.new_block(&[]), self.new_block(&[]));
         self.jump(head, &[len], n);
@@ -799,11 +804,37 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let more = self.list_compare(CompareOp::Lt, i, end, n);
         self.list_branch(more, body, done, n);
         self.start(body);
+        if let Some(row) = row {
+            let (next, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, i, one, n);
+            let (filled, _) = self.list_arith(ArithOp::Sub, ArithMode::Wrapping, next, len, n);
+            let (position, _) =
+                self.list_arith(ArithOp::Mul, ArithMode::Saturating, filled, per, n);
+            self.span_cover(row, position, n)?;
+            // The progress call invalidates the earlier capacity fact for
+            // a borrowed carrier. Prove the write against its current cap.
+            let cap = self.read_sequence_word(c, 16, U64, n);
+            let fits = self.list_compare(CompareOp::Lt, i, cap, n);
+            self.require_invariant(fits, n);
+        }
         self.columns_store(cols, c, i, value, n)?;
-        let one = self.konst(U64, 1, n)?;
         let (next, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, i, one, n);
         self.jump(head, &[next], n);
         self.start(done);
+        if let Some(row) = row {
+            let zero = self.konst(U64, 0, n)?;
+            let nonempty = self.list_compare(CompareOp::Ne, units, zero, n);
+            let settle = self.new_block(&[]);
+            let commit = self.new_block(&[]);
+            self.list_branch(nonempty, settle, commit, n);
+            self.start(settle);
+            self.settle_span(row, units, false, n)?;
+            self.jump(commit, &[], n);
+            self.start(commit);
+            // Settlement is also a call. Validate the length at publication.
+            let cap = self.read_sequence_word(c, 16, U64, n);
+            let fits = self.list_compare(CompareOp::Le, end, cap, n);
+            self.require_invariant(fits, n);
+        }
         self.sequence_word(c, 8, U64, end, n);
         Some(())
     }

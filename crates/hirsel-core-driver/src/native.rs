@@ -203,8 +203,6 @@ pub(crate) use link_objects::Linked;
 
 struct Emitted {
     objects: Vec<ObjectProduct>,
-    /// The image was specialized for the hirsel launcher alone entering it
-    /// (`step_contexts::specialize`): the entry runs with no step bound current.
     closed_image: bool,
     launch_digest_unused: bool,
     release_sites: Vec<hirsel_core_ir::source::ReleaseSite>,
@@ -270,7 +268,7 @@ impl NativeProduct for CheckProduct {
         )?;
         let (mut units, files) = (released.units, released.files);
         drop(reached);
-        let generator = (inputs.toolchain.runtime, None, &[][..]);
+        let generator = (inputs.toolchain.runtime, None, &[][..], true);
         let library = self.image.as_ref().map(|image| image.store_root());
         let std = std_release::std_side(&units, &root, library.as_deref(), options, &files)?;
         units.retain(|identity, _| identity == &root || !std.roots.contains(identity));

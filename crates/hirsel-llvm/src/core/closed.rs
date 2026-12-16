@@ -93,6 +93,83 @@ impl FunctionEmitter<'_> {
         }
     }
 
+    // The slot owns the completed child until the final store to len. Copy
+    // disjoint physical prefixes for successive logical offers, distributing
+    // layout padding over the row. At x == logical this is exactly stride.
+    pub(super) fn transfer_spans(
+        &mut self,
+        row: AddressId,
+        base: ValueId,
+        span: hirsel_core_ir::paired_work::TransferSpan,
+        fail: Option<BlockId>,
+    ) {
+        let place = self.body.addresses[span.to.index()].ty;
+        let (stride, logical) =
+            span.widths(self.module, self.recipes, place, self.place_layout(place).0);
+        let at = self.address(span.to);
+        let from = self.address(span.from);
+        let row = self.address(row);
+        let base = self.numeric(base);
+        let t = Type::I64;
+        let (dst, publish) = if span.push {
+            let len_at = self.offset(&at, 8);
+            let len = self.load(&t, &len_at, 8);
+            (self.element_at(&at, &len, stride), Some((len, len_at)))
+        } else {
+            (at, None)
+        };
+        if logical == 0
+            || span.push
+                && hirsel_core_ids::work_steps::table::COPY
+                    .quantum()
+                    .is_multiple_of(logical)
+        {
+            self.copy_bytes(&dst, &from, stride);
+        } else {
+            let progress = self.temp(t.clone());
+            self.store(&t, &int(0), &progress, 8);
+            let n = self.counter();
+            let head = Label::new("transfer", n);
+            let settle = Label::new("transfer_settle", n);
+            let done = Label::new("transfer_done", n);
+            self.br(head);
+            self.block(head);
+            let prev = self.load(&t, &progress, 8);
+            let end = self.load(&t, &row, 8);
+            let offered = self.bin(Binary::Sub, &t, &end, &base);
+            let more = self.cmp(Predicate::Ult, &t, &offered, &int(logical));
+            let x = self.select(&t, &more, &offered, &int(logical));
+            let extra = int(stride % logical);
+            let low = self.cmp(Predicate::Ult, &t, &x, &extra);
+            let rem = self.select(&t, &low, &x, &extra);
+            let scaled = self.bin(Binary::Mul, &t, &x, &int(stride / logical));
+            let through = self.bin(Binary::Add, &t, &scaled, &rem);
+            let size = self.bin(Binary::Sub, &t, &through, &prev);
+            let dest = self.offset_by(&dst, &prev);
+            let src = self.offset_by(&from, &prev);
+            self.intrinsic_void(
+                "llvm.memcpy.p0.p0.i64",
+                &super::abi::memcpy(&dest, &src, size),
+            );
+            self.cond(&more, settle, done);
+            self.block(settle);
+            self.store(&t, &through, &progress, 8);
+            let status = self.runtime_bool(
+                hirsel_core_work_progress,
+                &[ptr(CONTEXT), ptr(row), word(end), word(int(0))],
+                &CallAttrs::default(),
+            );
+            let failed = self.cmp(Predicate::Ne, &Type::I8, &status, &int(0));
+            self.branch_failure(&failed, fail, None);
+            self.br(head);
+            self.block(done);
+        }
+        if let Some((len, len_at)) = publish {
+            let next = self.bin(Binary::Add, &t, &len, &int(1));
+            self.store(&t, &next, &len_at, 8);
+        }
+    }
+
     fn carrier_shape(&self, carrier: AddressId) -> CarrierShape {
         let place = self.body.addresses[carrier.index()].ty;
         match hirsel_core_ir::closed_edge(&self.module.types, place) {

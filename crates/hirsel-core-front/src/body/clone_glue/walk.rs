@@ -2,6 +2,7 @@ use super::*;
 use hirsel_core_ir::RtOp;
 
 struct Machine {
+    mark: ValueId,
     members: Vec<TypeId>,
     starts: Vec<BlockId>,
     resumes: Vec<BlockId>,
@@ -25,6 +26,7 @@ enum Undo {
         item: FieldTy,
         array: Option<u64>,
         wrap: TypeId,
+        spilled: bool,
     },
 }
 
@@ -104,6 +106,7 @@ impl Derive<'_> {
             })
             .collect();
         let mut m = Machine {
+            mark,
             members,
             starts,
             resumes: vec![],
@@ -148,6 +151,9 @@ impl Derive<'_> {
                 .get(&c.body.pools.values)
                 .unwrap()
                 .to_vec();
+            if matches!(undo, Undo::Items { spilled: true, .. }) {
+                self.pop_cursors(c, mark, None)?;
+            }
             self.undo(c, undo, ps[1], ps[2])?;
             c.jump(m.unwind, &[]);
         }
@@ -443,6 +449,8 @@ impl Derive<'_> {
         let u = Ty::Scalar(Scalar::U64);
         let wrap = seq_wrapper_row(self.module, &mut self.recipes, field)?;
         let wrap_ty = decl_ptr(self.module, wrap);
+        let mut cursors = None;
+        let width = hirsel_core_layout::field_size(&self.module.types, &self.recipes, item).2;
         if array.is_none() {
             let len = c.read_seq_word(x, SeqWord::Len, u);
             let zero = c.constant(0);
@@ -456,11 +464,12 @@ impl Derive<'_> {
             });
             c.jump(m.dispatch, &[]);
             c.start(some);
-            let logical = hirsel_core_layout::field_size(&self.module.types, &self.recipes, item).2;
-            let logical = c.constant(logical);
+            let logical = c.constant(width);
             let units = c.mul(len, logical);
-            self.clone_work(c, table::COPY, units, m.unwind);
-            self.clone_work(c, table::CLONE_ITEM, len, m.unwind);
+            cursors = Some([
+                self.open_cursor(c, KeyOp::OpenCopy, units, m.unwind)?,
+                self.open_cursor(c, KeyOp::OpenItems, len, m.unwind)?,
+            ]);
             let charge = self.seq_charge(c, item, len);
             let kind = AllocKind::own(FieldTy::Seq(Box::new(item.clone())));
             let block = alloc_kind(
@@ -491,6 +500,7 @@ impl Derive<'_> {
         let [hx, hy, i] = resume(c, head);
         let ax = c.address(hx, PlaceTy::Declared(wrap));
         let ay = c.address(hy, PlaceTy::Declared(wrap));
+        let cursors = cursors.map(|pair| pair.map(|row| row.local(c)));
         let (px, py) = if let Some(n) = array {
             let len = c.constant(n);
             let more = c.compare(CompareOp::Lt, i, len);
@@ -505,14 +515,41 @@ impl Derive<'_> {
             let len_x = c.read_seq_word(ax, SeqWord::Len, u);
             let more_x = c.compare(CompareOp::Lt, i, len_x);
             let push = c.block(&[]);
-            c.branch(more_x, push, m.dispatch);
+            let done = c.block(&[]);
+            c.branch(more_x, push, done);
+            c.start(done);
+            let [copy, items] = cursors.unwrap();
+            copy.close(c);
+            items.close(c);
+            c.jump(m.dispatch, &[]);
             c.start(push);
+            let release = c.block(&[]);
+            let one = c.constant(1);
+            let next = c.binary(BinaryOp::Add, i, one);
+            let logical = c.constant(width);
+            let bytes = c.mul(i, logical);
+            let through = c.mul(next, logical);
+            let current = c.read_seq_word(ax, SeqWord::Len, u);
+            let fits = c.compare(CompareOp::Lt, i, current);
+            let ok = c.block(&[]);
+            let trap = c.block(&[]);
+            c.branch(fits, ok, trap);
+            c.start(trap);
+            c.end(Terminator::Unreachable);
+            c.start(release);
+            self.drop_field(c, field, ay)?;
+            c.jump(m.unwind, &[]);
+            c.start(ok);
             let place = field_place_ty(self.module, &mut self.recipes, item)?;
             let px_raw = c.sub_addr(ax, &[Step::Deref, Step::Index(i)], place);
             let px_ptr = c.pointer_of(self.module, px_raw);
             let px = c.address(px_ptr, place);
             let (slot, whole, part) = self.item_slot(c, item)?;
             self.init_placeholder(c, item, part, px)?;
+            // The placeholder contains borrowed bits. On a partial transfer
+            // discard the slot without dropping it and release only the prefix.
+            let discard = c.block(&[]);
+            self.cursor_call(c, KeyOp::TransferCopy, copy, bytes, discard)?;
             let len_y = c.read_seq_word(ay, SeqWord::Len, u);
             let cap_y = c.read_seq_word(ay, SeqWord::Cap, u);
             let room = c.compare(CompareOp::Lt, len_y, cap_y);
@@ -526,6 +563,31 @@ impl Derive<'_> {
                 from: whole,
             });
             c.inst(Inst::StorageDead { slot });
+            let transferred = detour(c);
+            c.start(discard);
+            c.inst(Inst::StorageDead { slot });
+            c.jump(release, &[]);
+            c.start(transferred);
+            // The placeholder is now in the private prefix. On refusal
+            // remove it without dropping its borrowed, unfinished fields.
+            let undo = c.block(&[]);
+            self.progress(c, copy, through, undo)?;
+            let ok = detour(c);
+            c.start(undo);
+            self.undo(
+                c,
+                &Undo::Items {
+                    field: field.clone(),
+                    item: item.clone(),
+                    array,
+                    wrap,
+                    spilled: false,
+                },
+                hy,
+                i,
+            )?;
+            c.jump(m.unwind, &[]);
+            c.start(ok);
             let len_y = c.read_seq_word(ay, SeqWord::Len, u);
             let more_y = c.compare(CompareOp::Lt, i, len_y);
             c.branch(more_y, body, m.dispatch);
@@ -539,13 +601,32 @@ impl Derive<'_> {
             item: item.clone(),
             array,
             wrap,
+            spilled: cursors.is_some(),
         };
+        if let Some(pair) = cursors {
+            self.push_cursors(c, pair)?;
+        }
         let r = self.push_frame(c, m, [hx, hy, i], undo);
         self.clone_descend(c, m, item, px, py)?;
         let [hx, hy, i] = resume(c, r);
         let one = c.constant(1);
         let next = c.binary(BinaryOp::Add, i, one);
-        c.jump(head, &[hx, hy, next]);
+        if let Some(pair) = cursors {
+            self.pop_cursors(c, m.mark, Some(pair))?;
+            let items = pair[1].local(c);
+            // The child has completed. Its old frame is gone, so rollback
+            // here must drop the whole initialized prefix including it.
+            let failed = c.block(&[]);
+            self.progress(c, items, i, failed)?;
+            self.progress(c, items, next, failed)?;
+            c.jump(head, &[hx, hy, next]);
+            c.start(failed);
+            let to = c.address(hy, PlaceTy::Declared(wrap));
+            self.drop_field(c, field, to)?;
+            c.jump(m.unwind, &[]);
+        } else {
+            c.jump(head, &[hx, hy, next]);
+        }
         Ok(())
     }
 
@@ -625,6 +706,7 @@ impl Derive<'_> {
                 item,
                 array,
                 wrap,
+                ..
             } => {
                 let u = Ty::Scalar(Scalar::U64);
                 let ay = c.address(w1, PlaceTy::Declared(*wrap));

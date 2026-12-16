@@ -224,8 +224,8 @@ A user function declared `waits` is not itself a cancellation point. A flow oper
 ([FAIL-2](failure.md#fail-2-causes)), which runs the task's cleanup. `host.wait_until`,
 `exec.wait` and `exec.signal` observe the request by returning a typed `Aborted` error.
 Pure code outside a contained callback never observes cancellation. A step bound may
-stop it, and the scheduler may run another task at its slice
-ends ([MEM-30](budgets.md#mem-30-step-bounds)); neither is a cancellation point. A **shield**, a finalizer
+stop it, and the scheduler may run another task at its turn
+points ([MEM-30](budgets.md#mem-30-step-bounds)); neither is a cancellation point. A **shield**, a finalizer
 ([FAIL-11](failure.md#fail-11-resources)) or the wait of CONC-8, holds a cancellation: inside
 it no cancellation point observes a request and no operation it waits in, issued or not, is
 ended by one; a request made before or during it stays pending and takes effect at the
@@ -236,7 +236,7 @@ checks before preflight, after each guest fuel yield, before and after each
 host callback, at most every 1,024 charged host steps within the callback
 and before publishing success. This includes import-free guest loops and
 unbounded execution. Settle executed work first. A checkpoint coinciding
-with a slice runs on resumption. A long straight-line guest segment may run
+with a turn point runs on resumption. A long straight-line guest segment may run
 to its next fuel check. No wall clock, epoch, wait or asynchronous unwind
 delivers cancellation.
 
@@ -276,7 +276,7 @@ that unit; a program that never calls `task.spawn_unit` is one unit, so its run 
 order. The events are: spawn, task end, cancellation requests and their
 observation, every `task.check_cancel()`, publication by `send`, every `try_send` decision, delivery by `receive`, every `try_receive` decision, the `Closed` outcome of a blocking `send` or `receive`, every
 change of a channel's sender count, `join`, every `try_join` decision, channel close, every `latest.publish` and
-`latest.read` and every change of a `Latest` root's handle count (CONC-13), every slice end ([MEM-30](budgets.md#mem-30-step-bounds)), every `task.widen` and
+`latest.read` and every change of a `Latest` root's handle count (CONC-13), every turn point ([MEM-30](budgets.md#mem-30-step-bounds)), every `task.widen` and
 `task.give_back` ([MEM-19](budgets.md#mem-19-limits)), every refund or hand-over that
 crosses tasks ([MEM-20](budgets.md#mem-20-limit-records-and-hand-over)), every `Arc`
 creation, share, release, `try_unwrap` and `with_unique` test, and every refused admission
@@ -327,17 +327,21 @@ task's state: a `try_send` that returns `Full`, a `try_receive` that returns `Em
 request, a `try_join` that finds the child running, a `try_unwrap` that returns the `Arc`, a `with_unique` that returns `None`, and a refused admission;
 any later operation of that kind is a poll too. Every event is a point where the scheduler
 may run another task, and every scheduler provider is fair: no task performs unboundedly
-many polls while another task that is not waiting performs no event, unless that other
-task computes forever without an event. A task is waiting only inside a `waits` operation
-at a moment it would wait (CONC-7); a polling task is not waiting, so the tasks it polls
-for reach their events. Fairness limits which orders the scheduler may choose; a replay
-follows the recorded order. A task that runs forever with neither a poll nor a wait waits
-for nobody and may keep every other task from running; it is a program error: the run
-does not end, and which events other tasks perform meanwhile is not specified.
-This is about computing forever; a run whose tasks all wait stops with `Deadlock` (FAIL-15).
-A step bound limits only the first: runnable code under it reaches a slice end, where other
-tasks run, or exhausts the bound ([MEM-30](budgets.md#mem-30-step-bounds)). Waiting takes no
-steps (MEM-30), so tasks under a bound that all wait still stop with `Deadlock`
+many polls while another runnable task performs no event. A task is waiting only
+inside a `waits` operation at a moment it would wait (CONC-7). A polling task is
+runnable, so the tasks it polls for reach their events. Fairness limits which orders
+the scheduler may choose. A replay follows the recorded order.
+
+Even without a poll, a wait or a step bound, a task reaches a turn point every
+65,536 steps ([MEM-30](budgets.md#mem-30-step-bounds)). Other runnable tasks get
+to run, and the unit takes queued wakes at each turn point. The unit eventually
+polls for new readiness under sustained computation. Discovery can take more
+than one turn. There is no elapsed-time bound. An owner that needs to check
+readiness before starting more work can use `shared_hints`.
+Drop and growth take no steps,
+flow stages run within their item bounds, fixed work weights are indivisible and
+audited native foreign code can run indefinitely ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)).
+Waiting takes no steps, so a run whose tasks all wait still stops with `Deadlock`
 ([FAIL-15](failure.md#fail-15-run-stops)). Each `Full`
 below is a poll, so the parent that drains the gate runs while the child polls:
 
@@ -494,6 +498,10 @@ failed, with the failing item's key. Cleaning a flow without `finish` may skip r
 
 Every answer depends only on the owner's operations and is identical at every degree of parallelism.
 A refused wiring admission is the flow's only event ([CONC-10](#conc-10-event-order)).
+The owner takes any turn points due for stage work before the operation
+returns. Each item runs at most once at each stage on its remaining path.
+One operation can process at most the entries already buffered in the ports
+through those paths, with at most each visited stage's `k` steps per item.
 Flow operations end within bounded steps and observe no cancellation ([CONC-7](#conc-7-cancellation-points)).
 An owner that loops over flow operations checks for cancellation at an explicit cancellation point.
 

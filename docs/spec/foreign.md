@@ -802,8 +802,8 @@ what the two share is archive memory under the archives' own synchronization; a 
 never crosses from one interface to the other (FFI-6).
 
 **Native work is accounted for separately.** A foreign call takes the one step of its call
-expression. The native code's time takes no steps, a step bound does not bound it, and a slice
-end cannot fall inside it ([MEM-30](budgets.md#mem-30-step-bounds)). The memory the native code
+expression. The native code's time takes no steps, a step bound does not bound it, and a turn
+point cannot fall inside it ([MEM-30](budgets.md#mem-30-step-bounds)). The memory the native code
 allocates is host memory outside every limit, as the host memory behind a provider operation
 is ([CAP-5](capabilities.md#cap-5-provider-operations)). A native allocation failure is a
 result of the C function, and the wrapper maps it to its own error. A program that needs
@@ -1031,7 +1031,7 @@ no Dir`. Each header declares its own `waits`. A waiting import requires
 `waits` on each callable that binds it. The static namespace table binds every
 import to every callable, including a non-waiting sibling. A matching declaration
 allows checking. Executable builds still refuse a waiting target before entry.
-Ordinary guest computation yields at slice ends (FFI-13).
+Ordinary guest computation yields at turn points (FFI-13).
 
 **Owned byte results.** `OffsetLow` places the offset in the low half and
 length in the high half. `LengthLow` reverses them. An undeclared integer
@@ -1341,17 +1341,19 @@ For example, five steps arm 81 fuel. After seven fuel, `L = 74`, `D = 1` and
 Nine further units cost nothing more and ten cost one step. If a sibling spends
 both steps before resumption, resume with 10 and the tenth unit stops the call.
 
-**Slice ends.** Use the task's current account and slice phase for all debits.
-Release unused step credit before suspension. Every 65,536 bounded steps end
-a slice (MEM-30), including inside a bulk settlement. A sibling may spend the
-remaining shared balance there. A refusal on redraw is an ordinary failure.
-Unbounded execution creates no slice. A fuel yield or import alone adds no
-wait, scheduler event or tape record.
+**Turn points.** All debits advance the task's turn countdown, with or
+without a step bound ([MEM-30](budgets.md#mem-30-step-bounds)). For guest
+work, take each turn point at the first fuel checkpoint, import or return
+that settles the corresponding steps, including inside a bulk settlement.
+Release unused step credit before suspension. A sibling may spend the
+remaining shared balance there. Reread the live bound on resumption.
+A refusal on redraw is an ordinary failure. A fuel yield or import alone
+adds no wait, scheduler event or tape record.
 
 **Cancellation.** Apply [CONC-7](tasks.md#conc-7-cancellation-points) before
 preflight, after each fuel settlement, before and after each callback, at its
 work checkpoints and before publishing success. Settle executed work first.
-A checkpoint due at a slice end runs on resumption. A shield, finalizer or
+A checkpoint due at a turn point runs on resumption. A shield, finalizer or
 release defers observation. Observation aborts the entry without copy-back.
 Cleanup cannot observe another request recursively.
 
@@ -1380,8 +1382,8 @@ and its event order. The following engine rules preserve that property.
   deterministic-execution guide offers `relaxed_simd_deterministic` "at the cost of
   performance" or turning the proposal off. Off is the smaller trusted surface.
 - Only the closed targets of FFI-12 execute. No callback has ambient inputs.
-- Fuel, not epochs, bounds and slices the work (FFI-13). `memory_init_cow` is off, because the
-  guide warns that otherwise "instantiation can consume a different amount of fuel depending on
+- Fuel determines the work charged toward bounds and turn points (FFI-13).
+  `memory_init_cow` is off, because the guide warns that otherwise "instantiation can consume a different amount of fuel depending on
   the host".
 - Growth is decided only by the program's limits. The guide warns that `memory.grow` may
   otherwise "non-deterministically succeed or fail". Here a host refusal is a run stop, not an
@@ -1418,7 +1420,7 @@ Propagate an existing Hirsel cause unchanged before classifying engine traps.
 **Replay.** A program reaching native archives follows FFI-8. Include import
 targets in checked reach before simulation or recording. Simulation and tape
 replay reexecute the guest and its callbacks with the same program inputs,
-state, budgets and Unit event choices. Steps, slices, charges, refusals,
+state, budgets and Unit event choices. Steps, turn points, charges, refusals,
 cancellation observations and outcomes follow SEM-8. There is no import
 record, provider traffic or event for a successful cancellation probe.
 [PROG-4](programs.md#prog-4-tests) forbids reuse of a contained test pass.

@@ -126,8 +126,6 @@ impl Projection {
         let code_functions = map.functions.old.len();
         // Each function's rows, then each row's, until no row names another.
         let mut functions = Vec::new();
-        let mut step_dispatch = Vec::new();
-        let mut step_free = std::collections::BTreeMap::new();
         let mut instances = Rows::new(module.instances.len());
         let (mut types, mut signatures, mut pointees, mut statics, mut keys) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -143,18 +141,6 @@ impl Projection {
             while functions.len() < map.functions.old.len() {
                 let old = FuncId(map.functions.old[functions.len()]);
                 let f = &module.functions[old.index()];
-                let new = FuncId(functions.len() as u32);
-                step_dispatch
-                    .push(analyses.items.step_dispatch[old.index()].map(|free| map.function(free)));
-                if let Some(free) = module.step_free.get(&old) {
-                    step_free.insert(
-                        new,
-                        hirsel_core_ir::step_contexts::StepFree {
-                            body: map.function(free.body),
-                            dispatch: free.dispatch,
-                        },
-                    );
-                }
                 functions.push(Function {
                     instance: InstanceId(instances.get(f.instance.0)),
                     signature: map.signature(f.signature),
@@ -211,7 +197,7 @@ impl Projection {
             }
         }
         // Bodies and descriptors have named all their functions before the
-        // row walk. Of the additional rows, only finalizers and step targets
+        // row walk. Of the additional rows, only finalizers
         // can be entered implicitly. Clone and codec hooks are selected by the
         // front and invoked by ordinary calls. Keep their signature for type
         // identity, but a metadata-only reference is always a declaration,
@@ -221,12 +207,6 @@ impl Projection {
             if let Some(f) = row.finalizer {
                 implicit[f.0 as usize] = true;
             }
-        }
-        for f in step_dispatch.iter().flatten() {
-            implicit[f.index()] = true;
-        }
-        for free in step_free.values() {
-            implicit[free.body.index()] = true;
         }
         for (i, function) in functions.iter_mut().enumerate().skip(code_functions) {
             if !implicit[i] {
@@ -248,13 +228,13 @@ impl Projection {
             instances: keys,
             functions,
             external_call_sites: module.external_call_sites,
+            toolchain_cursors: module.toolchain_cursors,
             law_observation: module.law_observation,
             profiling: module.profiling,
             law_reach: module.law_reach.clone(),
             store_teardown: module.store_teardown,
             pack_module: module.pack_module,
             track_pack_owners: module.track_pack_owners,
-            step_free,
             ..Module::default()
         };
         for (new, old) in order.iter().enumerate() {
@@ -277,7 +257,6 @@ impl Projection {
                     .map(|f| items.function_symbols[f.index()].clone())
                     .collect(),
                 versioned: items.versioned.as_deref().map(by),
-                step_dispatch,
                 callback_sites: items
                     .callback_sites
                     .as_ref()
@@ -411,7 +390,6 @@ impl Projection {
                 (
                     &items.function_symbols,
                     &items.versioned,
-                    &items.step_dispatch,
                     &analyses.failures.may_fail,
                     &analyses.byte_scopes,
                     &analyses.result_cases,
@@ -463,8 +441,6 @@ fn imports(
             && !function.cold
             && !function.pack_export
             && !analyses.items.is_versioned(f)
-            && analyses.items.step_dispatch[i].is_none()
-            && !module.step_free.contains_key(&f)
             && !module.descriptor_revisions.contains_key(&f)
             && !described.contains(&i)
     };

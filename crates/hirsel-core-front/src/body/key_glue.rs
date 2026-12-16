@@ -26,15 +26,13 @@ pub enum KeyOp {
     Dims,
     Dim,
     CandidateEqual,
+    OpenCopy,
+    OpenItems,
+    Progress,
+    // Pair with the next checked private copy or sequence push.
+    TransferCopy,
 }
 impl KeyOp {
-    pub(super) fn instance(self, ty: TypeId) -> InstanceKey {
-        InstanceKey {
-            definition: self.definition(),
-            arguments: vec![ty],
-            dictionaries: vec![],
-        }
-    }
     fn definition(self) -> DefPath {
         DefPath::core(match self {
             Self::Hash => "map.$key_hash",
@@ -51,6 +49,10 @@ impl KeyOp {
             Self::Ordered(CompareOp::Ge) => "order.$ge",
             Self::Ordered(_) => unreachable!("ordered predicates"),
             Self::Clone => "core.$clone",
+            Self::OpenCopy => "core.$open_copy",
+            Self::OpenItems => "core.$open_items",
+            Self::Progress => "core.$progress",
+            Self::TransferCopy => "core.$transfer_copy",
             Self::Encode => "span.$encode",
             Self::NeedsDrop => "core.$needs_drop",
             Self::Dims => "telemetry.$dims",
@@ -64,6 +66,19 @@ impl KeyOp {
         };
         let mut params = vec![view(ty)];
         match self {
+            Self::OpenCopy | Self::OpenItems | Self::Progress | Self::TransferCopy => {
+                return Signature::new(
+                    vec![
+                        Param::Address {
+                            place: PlaceTy::Declared(ty),
+                            loan: Loan::Mut,
+                        },
+                        Param::Value(Ty::Scalar(Scalar::U64)),
+                    ],
+                    vec![],
+                    None,
+                );
+            }
             Self::NeedsDrop => {
                 return Signature::new(
                     vec![],
@@ -255,7 +270,11 @@ pub fn derive_glue(module: &mut Module, ty: TypeId, op: KeyOp) -> Result<FuncId,
 impl KeyOp {
     pub(super) fn abi(self) -> scalar_abi::SignatureAbi {
         let (params, result) = match self {
-            Self::Clone => (vec![false; 2], false),
+            Self::Clone
+            | Self::OpenCopy
+            | Self::OpenItems
+            | Self::Progress
+            | Self::TransferCopy => (vec![false; 2], false),
             Self::NeedsDrop | Self::Class | Self::Dims => (vec![], true),
             Self::Encode => (vec![false; 3], false),
             Self::Equal | Self::CandidateEqual | Self::Order | Self::Ordered(_) => {
@@ -378,73 +397,8 @@ pub(super) fn is_seq_index_row(row: &hirsel_core_layout::Row) -> bool {
         )
 }
 
-pub(super) fn hash_state_row(module: &mut Module) -> TypeId {
-    const NAME: &str = "core@1/map/$hash_state";
-    if let Some(i) = module.types.iter().position(|shape| shape.name == NAME) {
-        return TypeId(i as u32);
-    }
-    let state = TypeId(module.types.len() as u32);
-    module
-        .types
-        .push(hirsel_core_layout::Row::new(hirsel_core_layout::Shape {
-            presentation: Default::default(),
-            name: NAME.into(),
-            repr: LRepr::Scoped,
-            carried: Carried::Address,
-            body: ShapeBody::Record(vec![hirsel_core_layout::Field {
-                name: "words".into(),
-                ty: FieldTy::Array(
-                    Box::new(FieldTy::Scalar(Scalar::U64)),
-                    hirsel_core_layout::map_hash::STATE_WORDS as u64,
-                ),
-            }]),
-            finalizer: None,
-            clone: None,
-            codec: None,
-            key_codec: None,
-            grant: 0,
-            send: false,
-            held: None,
-        }));
-    state
-}
-
-pub(super) fn seq_wrapper_row(
-    module: &mut Module,
-    recipes: &mut Vec<RecipeRow>,
-    field: &FieldTy,
-) -> Result<TypeId, &'static str> {
-    if let Some(i) = module.types.iter().position(|r| {
-        r.repr == LRepr::Scoped
-            && r.name.starts_with("$glue_seq_wrap_")
-            && matches!(&r.body, ShapeBody::Record(fs) if fs.len() == 1 && fs[0].ty == *field)
-    }) {
-        return Ok(TypeId(i as u32));
-    }
-    let id = TypeId(module.types.len() as u32);
-    module
-        .types
-        .push(hirsel_core_layout::Row::new(hirsel_core_layout::Shape {
-            presentation: Default::default(),
-            name: format!("$glue_seq_wrap_{}", id.0),
-            repr: LRepr::Scoped,
-            carried: Carried::Address,
-            body: ShapeBody::Record(vec![hirsel_core_layout::Field {
-                name: "v".into(),
-                ty: field.clone(),
-            }]),
-            finalizer: None,
-            clone: None,
-            codec: None,
-            key_codec: None,
-            grant: 0,
-            send: false,
-            held: None,
-        }));
-    hirsel_core_layout::extend(&module.types, recipes)
-        .map_err(|_| "glue sequence wrapper layout is not built")?;
-    Ok(id)
-}
+mod rows;
+pub(super) use rows::{hash_state_row, seq_wrapper_row};
 
 pub(super) fn signature_id(module: &mut Module, sig: Signature) -> SigId {
     if let Some(i) = module.signatures.iter().position(|s| *s == sig) {
@@ -759,6 +713,10 @@ impl Derive<'_> {
             KeyOp::NeedsDrop | KeyOp::Class | KeyOp::Dims => {
                 unreachable!("type properties return above")
             }
+            KeyOp::OpenCopy | KeyOp::OpenItems | KeyOp::Progress | KeyOp::TransferCopy => {
+                self.cursor_body(&mut c, ty, op, ps)?;
+                None
+            }
             KeyOp::Dim => Some(match &self.module.types[ty.index()].body {
                 ShapeBody::Variant(_) => {
                     let at = c.payload_addr(self.module, ps[0], ty);
@@ -853,7 +811,7 @@ impl Derive<'_> {
         self.emit_call(c, f, args).unwrap()
     }
 
-    fn emit_call(&self, c: &mut Code, f: FuncId, args: &[Arg]) -> Option<ValueId> {
+    pub(super) fn emit_call(&self, c: &mut Code, f: FuncId, args: &[Arg]) -> Option<ValueId> {
         let signature = self.module.functions[f.index()].signature;
         let result = self.module.signatures[signature.index()]
             .results

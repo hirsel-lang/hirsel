@@ -86,8 +86,6 @@ fn check_result_case_reachability(
     )
     .unwrap()
     .bytes;
-    let mut release = module.clone();
-    step_contexts::specialize(&mut release, names["observe"]);
     let sites = source::module_sites(module);
     for (engine, sites, reports) in [
         (
@@ -98,7 +96,7 @@ fn check_result_case_reachability(
         (
             "LLVM release",
             sites.as_slice(),
-            execute_optimized(&release, &runs, "", "", Optimization::Speed),
+            execute_optimized(module, &runs, "", "", Optimization::Speed),
         ),
     ] {
         for (((run, _), want), got) in cases.iter().zip(wanted).zip(reports) {
@@ -127,7 +125,7 @@ fn inline_list() {
 #[test]
 fn every_front_run_case_survives_the_release_passes() {
     use hirsel_core_ir::{returnable, step_contexts};
-    let (mut count, mut free, mut executable, mut native, mut open) = (0, 0, 0, 0, 0);
+    let (mut count, mut executable, mut native, mut open) = (0, 0, 0, 0);
     let mut failures = Vec::new();
     for path in front_run_paths() {
         let source = std::fs::read_to_string(&path).unwrap();
@@ -163,26 +161,15 @@ fn every_front_run_case_survives_the_release_passes() {
             let mut entries: Vec<FuncId> = cases.iter().map(|(_, c)| c.function).collect();
             entries.sort();
             entries.dedup();
-            let mut library = module.clone();
-            step_contexts::specialize_library(&mut library, &entries);
-            for ((run, case), want) in cases.iter().zip(&wanted) {
-                let checked = eval::run(&library, case.function, &case.args, case.limit);
-                same_report(&format!("library checked `{run}`"), &checked, want);
-                if let Some(variant) = library.step_free.get(&case.function) {
-                    let got = eval::run(&library, variant.body, &case.args, case.limit);
-                    same_report(&format!("library step-free `{run}`"), &got, want);
-                    free += 1;
-                }
-            }
             count += cases.len();
             if !step_contexts::self_contained(module) {
                 open += cases.len();
                 return;
             }
             for &entry in &entries {
-                let mut split = module.clone();
-                step_contexts::specialize(&mut split, entry);
-                let mut rewritten = split.clone();
+                let mut planned = module.clone();
+                hirsel_core_ir::residue::specialize(&mut planned, Some(&[entry]));
+                let mut rewritten = planned.clone();
                 let applied = returnable::apply(&mut rewritten);
                 if std::env::var_os("HIRSEL_RETURNABLE_REPORT").is_some() {
                     eprint!(
@@ -191,7 +178,7 @@ fn every_front_run_case_survives_the_release_passes() {
                         returnable::report(&rewritten, &applied)
                     );
                 }
-                let rewrote = rewritten != split;
+                let rewrote = rewritten != planned;
                 if rewrote {
                     hirsel_core_ir::wf::specialized_module(&rewritten)
                         .unwrap_or_else(|e| panic!("returnable rewrite is ill-formed: {e}"));
@@ -202,7 +189,7 @@ fn every_front_run_case_survives_the_release_passes() {
                     .filter(|((_, case), _)| case.function == entry);
                 let mut natively = Vec::new();
                 for ((run, case), want) in mine {
-                    let got = eval::run(&split, entry, &case.args, case.limit);
+                    let got = eval::run(&planned, entry, &case.args, case.limit);
                     same_report(&format!("executable `{run}`"), &got, want);
                     executable += 1;
                     if rewrote && !held(run) {
@@ -249,7 +236,7 @@ fn every_front_run_case_survives_the_release_passes() {
         }
     }
     println!(
-        "release passes: {count} run cases; {free} step-free library bodies; {executable} executable splits; {native} returnable native runs; {open} in modules that are not self-contained; file failures: {}",
+        "release passes: {count} run cases; {executable} executable cases; {native} returnable native runs; {open} in modules that are not self-contained; file failures: {}",
         failures.len()
     );
     assert!(count > 0);

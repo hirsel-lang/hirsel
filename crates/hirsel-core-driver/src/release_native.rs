@@ -168,7 +168,7 @@ fn emit_release_image(
     // descriptor reference in the image: the launcher supplies only
     // capabilities, and spawn, flow, cleanup and the task entry adapters
     // call back into the same image. Drop glue calls finalizers by type.
-    // The std's step summaries stand for the bodies the program calls in it.
+    // The std's launch summaries stand for the bodies the program calls in it.
     // A Place executable's launcher also enters its activation and factory,
     // and a contained module's guest its import targets.
     let mut roots = vec![entry_function];
@@ -198,9 +198,6 @@ fn emit_release_image(
     }
     let contained =
         closed_executable && hirsel_core_ir::step_contexts::self_contained_over(&joined, summaries);
-    if contained {
-        hirsel_core_ir::step_contexts::specialize_over(&mut joined, &roots, summaries);
-    }
     // Owned network waits give their task's stack back where every frame
     // down to them, from a spawned task's entry, is represented
     // (returnable.rs). The rule reads only the unit's bodies: the variants are
@@ -567,7 +564,12 @@ pub(super) fn release_objects(
     entry: &Identity,
     std: StdSide,
     options: &NativeOptions,
-    (runtime, codegen, entered): (ContentHash, Option<ContentHash>, &[Identity]),
+    (runtime, codegen, entered, checked_source): (
+        ContentHash,
+        Option<ContentHash>,
+        &[Identity],
+        bool,
+    ),
     store: &Store,
     closed_executable: bool,
 ) -> Result<Emitted, NativeStop> {
@@ -610,7 +612,7 @@ pub(super) fn release_objects(
         None => {
             let prepared = prepare_release_unit(
                 units,
-                (entry, entered),
+                (entry, entered, checked_source),
                 &std,
                 options,
                 runtime,
@@ -634,7 +636,7 @@ pub(super) fn release_objects(
 
 fn prepare_release_unit(
     units: BTreeMap<Identity, Unit>,
-    (entry, entered): (&Identity, &[Identity]),
+    (entry, entered, checked_source): (&Identity, &[Identity], bool),
     std: &StdSide,
     options: &NativeOptions,
     runtime: ContentHash,
@@ -736,6 +738,7 @@ fn prepare_release_unit(
     let join = crate::meter::trace::span("release join specialized bodies");
     let mut joined = prepared.join_with_width(entry, &reached, width)?;
     drop(join);
+    joined.0.toolchain_cursors = checked_source;
     joined.0.coverage_rebound = options
         .coverage
         .is_some()

@@ -120,6 +120,7 @@ impl Module {
         self.functions.clear();
         self.placement_targets.clear();
         self.external_call_sites = false;
+        self.toolchain_cursors = false;
         self.descriptor_revisions.clear();
         self.law_observation = false;
         self.profiling = false;
@@ -131,7 +132,6 @@ impl Module {
         self.coverage_rebound = None;
         self.coverage_moved = Default::default();
         self.code_variants.clear();
-        self.step_free.clear();
         best
     }
 

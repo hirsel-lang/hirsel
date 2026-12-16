@@ -36,10 +36,16 @@ pub fn bound_rows(body: &Body) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// A native frame's fixed storage: its slots plus one bound slot per row that
-/// opens a lexical step scope.
+/// opens a lexical step scope. A function with bulk charges can use at
+/// most one shared native cursor, including any scalar helper outputs.
 pub fn native_frame_bytes(body: &Body, types: &[Row], recipes: &[RecipeRow]) -> u64 {
     let bounds = bound_rows(body).count() as u64;
+    let cursor = body
+        .calls
+        .iter()
+        .any(|c| c.callee == Callee::Runtime(RtOp::WorkSteps));
     frame_slot_bytes(body, types, recipes)
+        .saturating_add(u64::from(cursor) * paired_work::CURSOR_WORDS * 8)
         .saturating_add(bounds.saturating_mul(hirsel_core_layout::steps::BOUND_SLOT_BYTES))
 }
 

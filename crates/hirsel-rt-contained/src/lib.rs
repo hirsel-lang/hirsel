@@ -742,7 +742,7 @@ unsafe fn call(
             operands.rollback();
             return refuse(b"contained loans exceed linear memory");
         };
-        if !steps::take_many(context, layout.steps, site) {
+        if !steps::take_charge(context, layout.steps, site) {
             operands.rollback();
             return 1;
         }

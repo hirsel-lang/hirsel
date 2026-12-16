@@ -1,3 +1,6 @@
+//! Only the closed data_decode/1 component sets `items.component`. It returns
+//! its step count to the caller and has no task window. Ordinary tasks,
+//! including host callbacks from contained code, use the checks below.
 use super::*;
 
 impl FunctionEmitter<'_> {
@@ -63,8 +66,8 @@ impl FunctionEmitter<'_> {
     }
     /// Whether more than `count` steps fit in the window. The test is
     /// `window > count` with the window on the left, the one comparison the
-    /// step-tree prepay pass accepts. The window never exceeds 2^62, so a
-    /// count read at run time as negative is refused by a sign test.
+    /// step-tree prepay pass accepts. The window ends at or before the next
+    /// turn point. Reject dynamic counts with the sign bit set.
     pub(in crate::core) fn step_room(&mut self, count: &Value) -> Value {
         if self.items.component {
             return true.into();
@@ -86,13 +89,8 @@ impl FunctionEmitter<'_> {
         let room = self.step_room(count);
         vec![self.zext(&Type::I1, &room, &Type::I8)]
     }
-    /// Inline MEM-30 `RtOp::WorkSteps` fast path:
-    /// - When `window > STEP_SLICE`, no step bound is active (`step_bounds.is_empty()`),
-    ///   so no decrement and no call occur.
-    /// - When `count < STEP_SLICE` and `window > count`, decrement the cached window
-    ///   inline without calling `hirsel_core_work_steps`.
-    /// - Exhaustion, slice boundaries, and the ceiling check (`Work::check_ceiling`)
-    ///   stay in the out-of-line `hirsel_core_work_steps` slow path in every build.
+    /// Debit inline only when the work fits strictly inside the window.
+    /// Equality must reach the runtime for a turn point or account redraw.
     pub(in crate::core) fn work_steps(
         &mut self,
         units: &Value,
@@ -145,22 +143,18 @@ impl FunctionEmitter<'_> {
                 }
             }
         };
+        if matches!(count, Value::Int(n) if n as u64 >= memory_layout::STEP_SLICE as u64) {
+            return self.work_steps_slow(units, shift, weight, fail);
+        }
         let counter = self.step_counter();
         let window = self.load_steps(&counter);
-        let slice = int(i128::from(memory_layout::STEP_SLICE));
-        let unbounded = self.cmp(Predicate::Sgt, &Type::I64, &window, &slice);
-        let fast = match count {
-            Value::Int(known) if (known as u64) < (memory_layout::STEP_SLICE as u64) => {
-                // Since count < STEP_SLICE, window > STEP_SLICE implies window > count.
-                self.cmp(Predicate::Sgt, &Type::I64, &window, &count)
-            }
-            Value::Int(_) => unbounded.clone(),
-            _ => {
-                let small = self.cmp(Predicate::Ult, &Type::I64, &count, &slice);
-                let has_room = self.cmp(Predicate::Sgt, &Type::I64, &window, &count);
-                let fits = self.bin(Binary::And, &Type::I1, &small, &has_room);
-                self.bin(Binary::Or, &Type::I1, &unbounded, &fits)
-            }
+        let room = self.cmp(Predicate::Sgt, &Type::I64, &window, &count);
+        let fast = if matches!(count, Value::Int(_)) {
+            room
+        } else {
+            let slice = int(i128::from(memory_layout::STEP_SLICE));
+            let small = self.cmp(Predicate::Ult, &Type::I64, &count, &slice);
+            self.bin(Binary::And, &Type::I1, &small, &room)
         };
         let n = self.counter();
         let fast_block = Label::new("work_steps_fast", n);
@@ -168,16 +162,22 @@ impl FunctionEmitter<'_> {
         let ready_block = Label::new("work_steps_ready", n);
         self.likely(&fast, fast_block, slow_block);
         self.block(fast_block);
-        if !matches!(
-            count,
-            Value::Int(known) if known == 0 || (known as u64) >= (memory_layout::STEP_SLICE as u64)
-        ) {
-            let dec = self.bin(Binary::Sub, &Type::I64, &window, &count);
-            let next = self.select(&Type::I64, &unbounded, &window, &dec);
-            self.store_steps(&next, &counter);
-        }
+        let dec = self.bin(Binary::Sub, &Type::I64, &window, &count);
+        self.store_steps(&dec, &counter);
         self.br(ready_block);
         self.block(slow_block);
+        self.work_steps_slow(units, shift, weight, fail);
+        self.br(ready_block);
+        self.block(ready_block);
+    }
+
+    fn work_steps_slow(
+        &mut self,
+        units: &Value,
+        shift: &Value,
+        weight: &Value,
+        fail: Option<BlockId>,
+    ) {
         let site = self.site_word();
         let status = self.runtime_bool(
             hirsel_core_work_steps,
@@ -195,7 +195,5 @@ impl FunctionEmitter<'_> {
         );
         let failed = self.cmp(Predicate::Ne, &Type::I8, &status, &int(0));
         self.branch_failure(&failed, fail, None);
-        self.br(ready_block);
-        self.block(ready_block);
     }
 }

@@ -440,7 +440,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let carrier = self.list_carrier(scalar(Scalar::U8), n)?;
         let count = self.carrier_word(source, carrier, SeqWord::Len, n);
         let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
-        self.charge_work(table::COPY, count, n)?;
         let copy = self.new_block(&[]);
         let done = self.new_block(&[]);
         let nonempty = self.list_compare(CompareOp::Ne, count, zero, n);
@@ -455,6 +454,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
         let from = self.carrier_deref_byte(source, carrier, zero, byte, n);
         let to = self.carrier_deref_byte(header, carrier, offset, byte, n);
+        self.charge_work(table::COPY, count, n)?;
         self.inst(
             Inst::Copy {
                 from,

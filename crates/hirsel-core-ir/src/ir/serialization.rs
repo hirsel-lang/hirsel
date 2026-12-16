@@ -8,9 +8,9 @@ use serde::{
 pub struct ModuleFormat;
 
 impl ModuleFormat {
-    pub(super) const PREFIX: [u8; 5] = {
+    pub(super) const PREFIX: [u8; 6] = {
         let version = crate::normal::VERSION.to_le_bytes();
-        [0xff, b'I', b'R', version[0], version[1]]
+        [0xff, b'I', b'R', b'T', version[0], version[1]]
     };
 }
 
@@ -22,7 +22,7 @@ impl Serialize for ModuleFormat {
 
 impl<'de> Deserialize<'de> for ModuleFormat {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if <[u8; 5]>::deserialize(deserializer)? == Self::PREFIX {
+        if <[u8; 6]>::deserialize(deserializer)? == Self::PREFIX {
             Ok(Self)
         } else {
             Err(serde::de::Error::custom("unsupported CoreIR module format"))
@@ -73,7 +73,6 @@ struct ModuleFields<'a, F> {
     functions: F,
     placement_targets: &'a std::collections::BTreeMap<FuncId, Vec<FuncId>>,
     code_variants: &'a std::collections::BTreeMap<FuncId, ContentHash>,
-    step_free: &'a std::collections::BTreeMap<FuncId, StepFree>,
 }
 
 impl Module {
@@ -99,7 +98,6 @@ impl Module {
             functions,
             placement_targets: &self.placement_targets,
             code_variants: &self.code_variants,
-            step_free: &self.step_free,
         }
     }
 }

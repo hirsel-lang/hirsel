@@ -757,7 +757,7 @@ fn large_acyclic_bodies_keep_the_context_wrapper() {
 }
 
 #[test]
-fn promoted_scalar_slots_and_step_free_loops_emit_clean_clif() {
+fn promoted_scalar_slots_keep_the_checked_loop_in_both_profiles() {
     let source = "core v1\n\
         sig g0 = (u64) -> (u64)\n\
         inst n0 = test@0/loops/sum [] []\n\
@@ -796,8 +796,8 @@ fn promoted_scalar_slots_and_step_free_loops_emit_clean_clif() {
         "scalar slot must be promoted:\n{speed}"
     );
     assert!(
-        speed.contains("0x0001_0000"),
-        "speed loop must guard step-free path with STEP_SLICE:\n{speed}"
+        !speed.contains("0x0001_0000") && speed.contains("brif"),
+        "speed loop must use a single checked body:\n{speed}"
     );
     let dev = body_clif(source, hirsel_core_ids::CodegenProfile::Dev);
     assert!(
@@ -806,7 +806,7 @@ fn promoted_scalar_slots_and_step_free_loops_emit_clean_clif() {
     );
     assert!(
         !dev.contains("0x0001_0000"),
-        "dev profile must not duplicate for step-free:\n{dev}"
+        "dev loop must use a single checked body:\n{dev}"
     );
 }
 
@@ -880,4 +880,50 @@ fn fixed_array_repeat_fill_unrolls_small_zero_loop() {
         4,
         "32-byte zero repeat must emit 4 i64 stores:\n{clif}"
     );
+}
+
+#[test]
+fn paired_work_splits_a_dynamic_fill_at_the_cursor_end() {
+    let source = r#"core v1
+type t0 = own "sample@1/count/Buf" { bytes: seq u8 }
+sig g0 = (&mut t0, u64, u8) -> ()
+sig g1 = (u64, u64, u64) -> ()
+inst n0 = sample@1/count/bytes [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 deref index v6 : u8
+  addr a1 = v0 field 0 seq len : u64
+b0(v0: ptr(place t0), v1: u64, v2: u8):
+  v3: u64 = const 0
+  v4: u64 = const 12
+  v5: u64 = const 1
+  address a1
+  v9: u64 = read a1
+  v10: bool = le v1, v9
+  branch v10, b4, b3
+b1(v6: u64):
+  v7: bool = lt v6, v1
+  branch v7, b2, b3
+b2:
+  address a0
+  store a0, v2
+  v8: u64 = wrapping_add v6, v5
+  jump b1(v8)
+b3:
+  return
+b4:
+  call rt.work_steps g1 (v1, v4, v3)
+  jump b1(v3)
+}
+"#;
+
+    let clif = body_clif(source, hirsel_core_ids::CodegenProfile::Speed);
+    let (begin, rest) = clif
+        .split_once("store.i8 notrap")
+        .unwrap_or_else(|| panic!("{clif}"));
+    assert_eq!(begin.matches("call fn").count(), 1, "{clif}");
+    let (check, settle) = rest
+        .split_once("icmp ne")
+        .unwrap_or_else(|| panic!("{clif}"));
+    assert!(check.contains("load.i64 notrap aligned"), "{clif}");
+    assert_eq!(settle.matches("call fn").count(), 1, "{clif}");
 }

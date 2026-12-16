@@ -1,4 +1,5 @@
-use super::{Module, eval::Report, residue};
+use super::{Module, eval, residue};
+use eval::Report;
 
 pub(super) fn plan(m: &Module) -> Module {
     let mut specialized = m.clone();
@@ -79,4 +80,115 @@ fn copy_and_count_preserve_the_prefix_refusal_and_slice() {
         );
         assert_eq!(original.events, fused.events);
     }
+}
+
+#[test]
+fn unbounded_room_stops_before_the_turn_even_across_a_scope() {
+    let module = Module::default();
+    let mut machine = eval::Machine::new(&module, vec![], 64, &eval::WorldInput::default());
+    let mut task = machine.root_task(0);
+    assert!(machine.step_room(&task, 65_535));
+    assert!(!machine.step_room(&task, 65_536));
+    machine.take_steps(&mut task, 65_530).unwrap();
+    assert_eq!(task.slice_steps, 65_530);
+    assert!(machine.step_enter(&mut task, 3).unwrap());
+    assert!(!machine.step_room(&task, 3));
+    machine.take_steps(&mut task, 2).unwrap();
+    machine.step_leave(&mut task);
+    assert_eq!(task.slice_steps, 65_532);
+    assert!(machine.step_room(&task, 3));
+    assert!(!machine.step_room(&task, 4));
+}
+
+fn with_events(module: &Module, function: u32, args: &[u64]) -> Report {
+    eval::run_world(
+        module,
+        hirsel_core_ir::FuncId(function),
+        args,
+        1_000_000,
+        eval::WorldInput {
+            events: true,
+            ..Default::default()
+        },
+    )
+    .0
+}
+
+#[test]
+fn unbounded_counted_loop_and_bulk_tail_take_the_same_turns_after_planning() {
+    use hirsel_core_ir::{Callee, RtOp, text};
+    // Start the counted loop inside a turn. The partial last quantum of the
+    // bulk charge counts too. The loop can finish exactly at the next turn.
+    let source = include_str!("../../../hirsel-core-ir/samples/steps.core").replacen(
+        "  jump b1(v1)",
+        "  v6: u64 = const 262149\n  v7: u64 = const 2\n  call rt.work_steps g7 (v6, v7, v1)\n  jump b1(v1)",
+        1,
+    );
+    let checked = text::parse(&source).unwrap();
+    let planned = plan(&checked);
+    assert!(
+        planned.functions[0]
+            .body
+            .as_ref()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|c| c.callee == Callee::Runtime(RtOp::StepRoom))
+    );
+    for (count, turns) in [(0, 1), (65_533, 1), (65_534, 2), (65_535, 2)] {
+        let original = with_events(&checked, 0, &[count]);
+        let optimized = with_events(&planned, 0, &[count]);
+        assert_eq!(original.outcome, eval::Outcome::Returned(vec![count]));
+        assert_eq!(original.steps, 65_538 + count);
+        assert_eq!(
+            original
+                .events
+                .iter()
+                .filter(|e| e.kind == eval::event::STEP_SLICE)
+                .count(),
+            turns
+        );
+        agree("unbounded loop", &count.to_string(), &original, &optimized);
+        assert_eq!(original.events, optimized.events);
+    }
+}
+
+#[test]
+fn turn_inside_unbounded_work_leaves_cancellation_for_the_checkpoint() {
+    use eval::event::{CANCEL, CANCELLED, STEP_SLICE};
+    let source = include_str!("../../../hirsel-core-ir/samples/custody.core")
+        .replace(
+            "pointee p0 =",
+            "sig g14 = (borrow view p3) -> ()
+sig g15 = (u64, u64, u64) -> ()
+pointee p0 =",
+        )
+        .replacen(
+            "  v10: u8, v11: ptr p4 = call rt.join",
+            "  call rt.cancel g14 (v4)
+  v10: u8, v11: ptr p4 = call rt.join",
+            1,
+        )
+        .replace(
+            "  call rt.check_cancel",
+            "  v8: u64 = const 131072
+  v9: u64 = const 0
+  call rt.work_steps g15 (v8, v9, v9) fail b3
+  step fail b3
+  call rt.check_cancel",
+        );
+    let module = hirsel_core_ir::text::parse(&source).unwrap();
+    hirsel_core_ir::wf::module(&module).unwrap();
+    let report = with_events(&module, 2, &[7, 100]);
+    assert_eq!(report.outcome, eval::Outcome::Returned(vec![2, 0, 0]));
+    assert_eq!(report.steps, 131_073);
+    assert_eq!(
+        report
+            .events
+            .iter()
+            .map(|e| e.kind)
+            .filter(|&k| matches!(k, CANCEL | STEP_SLICE | CANCELLED))
+            .collect::<Vec<_>>(),
+        [CANCEL, STEP_SLICE, STEP_SLICE, CANCELLED]
+    );
 }

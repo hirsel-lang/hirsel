@@ -1,7 +1,7 @@
 use super::Snapshot;
 use hirsel_core_ids::launch::GrantKind;
 use hirsel_core_ir::release_recipe::{Backend, GrantBinding, Launch};
-use hirsel_core_ir::{FuncId, StepFree, decode, normal, source, text};
+use hirsel_core_ir::{FuncId, decode, normal, source, text};
 use hirsel_core_layout::{Layout, Target};
 use serde_json::Value;
 
@@ -37,13 +37,6 @@ b0(v0: u64):
 #[test]
 fn checked_snapshot_preserves_recipes_control_flow_and_sites() {
     let mut module = text::parse(TEXT).unwrap();
-    module.step_free.insert(
-        FuncId(1),
-        StepFree {
-            body: FuncId(3),
-            dispatch: true,
-        },
-    );
     module
         .code_variants
         .insert(FuncId(3), hirsel_core_ids::ContentHash([7; 32]));

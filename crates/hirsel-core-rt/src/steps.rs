@@ -18,6 +18,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_fill_turn_exposes_only_the_paid_prefix_to_the_probe() {
+        use crate::tasks_tests::{layout, run};
+        use hirsel_rt_host::zero::hirsel_core_zero_work;
+        use hirsel_rt_kernel::{
+            Context,
+            tasks::{hirsel_core_join, hirsel_core_spawn},
+        };
+        unsafe extern "C" fn probe(context: *mut Context, result: *mut u8, input: *mut u8) -> u8 {
+            // SAFETY: this test inspects the suspended owner's buffer only while
+            // the owner is off the processor. No reference survives this call.
+            unsafe {
+                let ptr = input.cast::<*const u8>().read();
+                assert_eq!(ptr.add(4095).read(), 0);
+                assert_eq!(ptr.add(4096).read(), 7);
+                assert_eq!(remaining(&*context), Some(2));
+                assert!(take_many(context, 1, 44));
+                result.cast::<u64>().write(1);
+            }
+            0
+        }
+        unsafe extern "C" fn owner(context: *mut Context, result: *mut u8, _: *mut u8) -> u8 {
+            // SAFETY: the owner pins the buffer, handle and both bound slots.
+            unsafe {
+                let mut bytes = [7u8; 8193];
+                let address = bytes.as_mut_ptr();
+                assert!(take_many(context, SLICE - 1, 31));
+                let mut outer = Slot::new();
+                let mut inner = Slot::new();
+                assert!(hirsel_core_step_enter(context, outer.get(), 13));
+                assert!(hirsel_core_step_enter(context, inner.get(), 2));
+                assert_eq!(
+                    hirsel_core_zero_work(context, std::ptr::null_mut(), address, 8193, 12, 0, 42),
+                    1
+                );
+                let caught = hirsel_core_step_catch(context);
+                assert!(caught.caught);
+                assert_eq!(caught.site, 42);
+                assert_eq!(bytes, [7; 8193]);
+                assert_eq!(remaining(&*context), Some(13));
+                assert!(hirsel_core_step_enter(context, inner.get(), 5));
+                let mut input = address.cast_const();
+                let child = hirsel_core_spawn(
+                    context,
+                    0,
+                    0,
+                    (&raw mut input).cast(),
+                    probe,
+                    layout::<*const u8, u64>(8),
+                    0,
+                );
+                assert!(!child.task.is_null());
+                assert_eq!(
+                    hirsel_core_zero_work(context, std::ptr::null_mut(), address, 8193, 12, 0, 43),
+                    0
+                );
+                assert_eq!(bytes, [0; 8193]);
+                assert_eq!(remaining(&*context), Some(1));
+                let joined = hirsel_core_join(context, child.task, result, 0);
+                assert_eq!((joined.kind, joined.status), (0, 0));
+                hirsel_core_step_leave(context);
+                assert_eq!(remaining(&*context), Some(9));
+                hirsel_core_step_leave(context);
+                assert_eq!((*context).steps, SLICE as i64 - 2);
+                assert!(take_many(context, SLICE - 2, 45));
+            }
+            0
+        }
+        let (seen, events) = run(owner, ());
+        assert_eq!(seen, 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == hirsel_core_layout::event::STEP_SLICE)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn nested_spawn_refunds_only_after_the_last_participant() {
         let mut parent = context::new(4096);
         let mut child = context::new(4096);
@@ -78,3 +157,5 @@ mod tests {
         assert_eq!(ids.len(), 4 * per_task);
     }
 }
+
+mod work;

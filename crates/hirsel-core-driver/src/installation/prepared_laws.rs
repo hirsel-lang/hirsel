@@ -592,13 +592,15 @@ fn malformed_and_earlier_version_records_are_refused() {
     let layout = || Err(AdmissionError::Binding("prepared library layout"));
     let counts = 4 + 32 + 32 + 2 + TARGET.len();
     let mut cases: Vec<(&str, Vec<u8>, Result<(), AdmissionError>)> = Vec::new();
-    let mut earlier = bytes.clone();
-    earlier[..4].copy_from_slice(&5u32.to_le_bytes());
-    cases.push((
-        "earlier version",
-        earlier,
-        Err(AdmissionError::Unsupported("prepared library version")),
-    ));
+    for version in [5u32, 8] {
+        let mut earlier = bytes.clone();
+        earlier[..4].copy_from_slice(&version.to_le_bytes());
+        cases.push((
+            "earlier version",
+            earlier,
+            Err(AdmissionError::Unsupported("prepared library version")),
+        ));
+    }
     let mut longer = bytes.clone();
     longer.push(0);
     cases.push(("trailing byte", longer, layout()));

@@ -140,7 +140,6 @@ impl Cx<'_, '_, '_> {
             n,
         );
         if count != 0 {
-            self.charge_work(table::COPY, size, n)?;
             let zero = self.konst(word, 0, n)?;
             let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
             let from = self.carrier_deref_index(source, carrier, zero, byte, n);
@@ -150,6 +149,7 @@ impl Cx<'_, '_, '_> {
                 byte,
                 n,
             );
+            self.charge_work(table::COPY, size, n)?;
             self.inst(
                 Inst::Copy {
                     to,

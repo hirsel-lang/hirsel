@@ -346,12 +346,7 @@ mod laws {
                 .map(|name| StdRoot {
                     identity: id(name),
                     code: digest(&format!("code {name}")),
-                    summary: Summary {
-                        free: false,
-                        opens_bound: true,
-                        launches: true,
-                        calls_values: 0,
-                    },
+                    summary: Summary { launches: true },
                 })
                 .into(),
             units,

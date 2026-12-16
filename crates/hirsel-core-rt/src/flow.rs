@@ -226,7 +226,7 @@ pub struct Failure {
 // 1,024-step mix takes about 1.5 us on one worker, enough to amortize a handoff.
 const BESIDE_MIN_STEPS: u64 = 1024;
 
-type Transform<T> = Box<dyn FnMut(u64, &T) -> (Result<Option<T>, Halt>, bool)>;
+type Transform<T> = Box<dyn FnMut(u64, &T) -> (Result<Option<T>, Halt>, bool, u64)>;
 
 struct Stage<T> {
     input: usize,
@@ -234,6 +234,7 @@ struct Stage<T> {
     body: Transform<T>,
     /// Whether the last item charged at least BESIDE_MIN_STEPS.
     expensive: bool,
+    spent: u128,
     /// Only an item awaiting its output credit needs a prepared result. The
     /// input head is still present until that step can commit.
     prepared: Option<Result<Option<T>, Halt>>,
@@ -243,9 +244,10 @@ struct Stage<T> {
 
 impl<T> Stage<T> {
     fn prepare(&mut self, key: u64, slots: &impl Fifo<T>) {
-        let (result, expensive) = slots.value(|value| (self.body)(key, value));
+        let (result, expensive, spent) = slots.value(|value| (self.body)(key, value));
         self.prepared = Some(result);
         self.expensive = expensive;
+        self.spent += u128::from(spent);
     }
 
     fn beside_item<'a, Q: Fifo<T>>(
@@ -438,7 +440,6 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
         self.stage_with_size(context, to, cap, charge, 0, || body)
     }
 
-    #[expect(clippy::unwrap_used, reason = "a stage runs under a step bound")]
     pub fn stage_with_size<F>(
         &mut self,
         context: &hirsel_rt_kernel::Context,
@@ -486,12 +487,11 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
                             bound.get(),
                             charge.item_steps,
                         ) {
-                            return (Err(Halt::OutOfTime), false);
+                            return (Err(Halt::OutOfTime), false, 0);
                         }
                         let result = body(&mut stage, key, input);
-                        let expensive = beside_at.is_some_and(|at| {
-                            hirsel_rt_kernel::steps::remaining(&stage).unwrap() <= at
-                        });
+                        let remaining = hirsel_rt_kernel::steps::private_residual(&stage);
+                        let expensive = beside_at.is_some_and(|at| remaining <= at);
                         hirsel_rt_kernel::steps::hirsel_core_step_leave(&mut stage);
                         let result = match stage.causes.iter().next() {
                             Some(cause) if cause.kind() == cause::OUT_OF_TIME => {
@@ -500,11 +500,12 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
                             Some(_) => Err(Halt::Failed),
                             None => result,
                         };
-                        (result, expensive)
+                        (result, expensive, charge.item_steps - remaining)
                     }
                 })
             }),
             expensive: false,
+            spent: 0,
             prepared: None,
             live: true,
             failure: None,
@@ -812,6 +813,10 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
     }
 
     pub fn finish(mut self) -> Result<(), Failure> {
+        self.finish_stages()
+    }
+
+    fn finish_stages(&mut self) -> Result<(), Failure> {
         for &writer in &self.writers {
             self.ports[writer].end();
         }

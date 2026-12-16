@@ -79,6 +79,44 @@ uint8_t hirsel_core_stack_out(HirselCoreContext *, uint64_t site);
 /* Charges units of one counted work kind (shift, weight); returns 1 when the
    step bound stops it. */
 uint8_t hirsel_core_work_steps(HirselCoreContext *, uint64_t units, uint64_t shift, uint64_t weight, uint64_t site);
+/* Task-stack leaf work. Status 1 ends the operation with the current cause.
+ * Begin admits once. Execute [previous end, end) then call next, even for
+ * the final range. An unchanged end means done. Nonzero finish settles an
+ * early result. No intervening scheduler entry or other step accounting. */
+typedef struct { uint64_t end, private_words[5]; } HirselWorkCursor;
+uint8_t hirsel_core_work_begin(HirselCoreContext *, HirselWorkCursor *, uint64_t units,
+    uint64_t shift, uint64_t weight, uint64_t site);
+uint8_t hirsel_core_work_next(HirselCoreContext *, HirselWorkCursor *, uint64_t finish);
+/* For nested rows use open and progress instead. Report cumulative done
+ * before nested metering, then refresh with the same done afterwards. */
+uint8_t hirsel_core_work_open(HirselCoreContext *, HirselWorkCursor *, uint64_t units,
+    uint64_t shift, uint64_t weight, uint64_t site);
+uint8_t hirsel_core_work_progress(HirselCoreContext *, HirselWorkCursor *, uint64_t done,
+    uint64_t finish);
+uint8_t hirsel_core_copy_work(HirselCoreContext *, uint8_t *dst, const uint8_t *src,
+    uint64_t bytes, uint64_t site);
+uint8_t hirsel_core_fill_work(HirselCoreContext *, uint8_t *dst, const uint8_t *pattern,
+    uint64_t width, uint64_t count, uint64_t site);
+uint8_t hirsel_core_compare_work(HirselCoreContext *, const uint8_t *a, uint64_t a_len,
+    const uint8_t *b, uint64_t b_len, int8_t *out, uint64_t site);
+uint8_t hirsel_core_crc32_work(HirselCoreContext *, uint32_t *state, const uint8_t *data,
+    uint64_t bytes, uint64_t site);
+uint8_t hirsel_core_crc32c_work(HirselCoreContext *, uint32_t *state, const uint8_t *data,
+    uint64_t bytes, uint64_t site);
+uint8_t hirsel_core_crc64nvme_work(HirselCoreContext *, uint64_t *state, const uint8_t *data,
+    uint64_t bytes, uint64_t site);
+uint8_t hirsel_core_sha1_blocks_work(HirselCoreContext *, uint32_t *state, const uint8_t *data,
+    uint64_t bytes, uint64_t site);
+uint8_t hirsel_core_sha1_compress_work(HirselCoreContext *, uint32_t *state, const uint8_t *data,
+    uint64_t blocks, uint64_t site);
+uint8_t hirsel_core_sha256_blocks_work(HirselCoreContext *, uint32_t *state, const uint8_t *data,
+    uint64_t blocks, uint64_t site);
+uint8_t hirsel_core_sha512_blocks_work(HirselCoreContext *, uint64_t *state, const uint8_t *data,
+    uint64_t blocks, uint64_t site);
+uint8_t hirsel_core_xxh3_stripes_work(HirselCoreContext *, uint64_t *acc, const uint8_t *data,
+    const uint8_t *secret, uint64_t stripes, uint64_t site);
+uint8_t hirsel_core_xxh3_blocks_work(HirselCoreContext *, uint64_t *acc, const uint8_t *data,
+    const uint8_t *secret, uint64_t blocks, uint64_t site);
 typedef struct HirselCoreLimitRecord HirselCoreLimitRecord;
 typedef struct { uint64_t requested, available; } HirselCoreCapacity;
 typedef struct { void *pointer; HirselCoreCapacity capacity; } HirselCoreAllocation;
@@ -115,6 +153,7 @@ void hirsel_core_sha1_compress(uint32_t *state, const uint8_t *data, uint64_t bl
 /* rt.zero_bytes: zero len bytes at at, inside the storage block that starts at
    block; pages the kernel never backed are already zero and stay untouched. */
 void hirsel_core_zero_bytes(uint8_t *block, uint8_t *at, uint64_t len);
+uint8_t hirsel_core_zero_work(HirselCoreContext *, uint8_t *block, uint8_t *at, uint64_t units, uint64_t shift, uint64_t weight, uint64_t site);
 
 /* rt.sha256_blocks: FIPS 180-4 compression of blocks 64-byte blocks into the
    eight state words, with the CPU's SHA-256 instructions when it has them; no

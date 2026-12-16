@@ -1,8 +1,8 @@
 //! Coverage flag stores (`docs/coverage.md`, "Sites" and "The raw file"), with
 //! the Cranelift engine's records and arithmetic. A coverage body owns one
 //! record in the `hirsel_cov` section: the header the raw file format pins,
-//! then one zeroed byte per site. Every emission of the body (each ISA level,
-//! the checked and step-free bodies) writes that record: its entry sets flag
+//! then one zeroed byte per site. Every ISA level of the body
+//! writes that record: its entry sets flag
 //! 0, and each decision sets the flag of the arm it takes, `[no, yes]` for a
 //! branch, beside the terminator. No CoreIR instruction can address a record.
 use super::sink::Name;

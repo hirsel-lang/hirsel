@@ -888,13 +888,13 @@ fn busy_pure_code_peer_worker_exits_on_run_stop_and_host_stop() {
         unsafe {
             let st = &*(*cfg).state.cast::<LoopState>();
             assert!((*context).step_bounds.is_empty());
-            assert_eq!((*context).steps, hirsel_rt_kernel::steps::EMBED_QUANTUM);
+            assert_eq!((*context).steps, steps::SLICE as i64);
             loop {
                 // Emulate emitted `Inst::Step` decrementing to 0 and hitting cold check.
                 (*context).steps = 0;
                 let failed = steps::hirsel_core_step_out(context, 0);
                 assert_eq!(failed, 0);
-                assert_eq!((*context).steps, hirsel_rt_kernel::steps::EMBED_QUANTUM);
+                assert_eq!((*context).steps, steps::SLICE as i64);
                 let n = st.reloads.fetch_add(1, Ordering::AcqRel) + 1;
                 if n == 3 {
                     st.running.store(true, Ordering::Release);

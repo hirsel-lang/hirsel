@@ -206,8 +206,19 @@ pub unsafe extern "C" fn hirsel_core_flow(
             output.write([0, Box::into_raw(flow).expose_provenance() as u64, 0, 0]);
             return 0;
         }
+        let owner_work = |graph: &mut NativeFlow| {
+            graph
+                .stages
+                .iter_mut()
+                .map(|stage| std::mem::take(&mut stage.spent))
+                .sum::<u128>()
+        };
         if command == Op::Finish {
-            let finish = Box::from_raw(flow.cast::<NativeFlow>()).finish();
+            let mut graph = Box::from_raw(flow.cast::<NativeFlow>());
+            let finish = graph.finish_stages();
+            let spent = owner_work(&mut graph);
+            drop(graph);
+            hirsel_rt_kernel::steps::advance_flow(context, spent);
             let result = match finish {
                 Ok(()) => [0, 0, 0, 0],
                 Err(error) => [1, error.stage as u64, error.key, error.halt as u64],
@@ -215,117 +226,125 @@ pub unsafe extern "C" fn hirsel_core_flow(
             output.write(result);
             return 0;
         }
-        let ctx = &mut *context;
-        let flow = &mut *flow.cast::<NativeFlow>();
-        let word = |i| args.add(i).read();
-        let endpoint = || Endpoint(word(0));
-        let foreign = |ctx: &mut Context| {
-            causes::record(ctx, cause::Cause::new(cause::BOUNDS, site));
-            1
-        };
-        let response = match command {
-            Op::New | Op::Finish => unreachable!(),
-            Op::Sink => wire(flow.sink()),
-            Op::Port => wire(flow.port_with_size(
-                ctx,
-                endpoint(),
-                word(1) as u32,
-                word(2),
-                host_size(word(3)),
-            )),
-            Op::Stage => {
-                let output_size = word(7);
-                let code = std::ptr::with_exposed_provenance(word(9) as usize);
-                let adapter: Transform = std::mem::transmute(word(10) as usize);
-                wire(flow.stage_with_size(
+        let graph = flow.cast::<NativeFlow>();
+        let status = (|| {
+            let ctx = &mut *context;
+            let flow = &mut *graph;
+            let word = |i| args.add(i).read();
+            let endpoint = || Endpoint(word(0));
+            let foreign = |ctx: &mut Context| {
+                causes::record(ctx, cause::Cause::new(cause::BOUNDS, site));
+                1
+            };
+            let response = match command {
+                Op::New | Op::Finish => unreachable!(),
+                Op::Sink => wire(flow.sink()),
+                Op::Port => wire(flow.port_with_size(
                     ctx,
                     endpoint(),
                     word(1) as u32,
-                    StageCharge {
-                        output: word(8),
-                        working: word(2),
-                        state: word(6),
-                        item_steps: word(3),
-                    },
-                    host_size(output_size),
-                    || {
-                        let mut state = Plain::copy(
-                            word(5),
-                            std::ptr::with_exposed_provenance(word(4) as usize),
-                        );
-                        move |stage: &mut Context, key, value: &Plain| {
-                            let out = Plain::new(output_size);
-                            let mut present = 0u8;
-                            let status = adapter(
-                                stage,
-                                code,
-                                state.address(),
-                                key,
-                                value.at,
-                                out.at,
-                                &mut present,
-                                site,
-                            );
-                            if status != 0 {
-                                Err(Halt::Failed)
-                            } else {
-                                Ok((present != 0).then_some(out))
-                            }
-                        }
-                    },
-                ))
-            }
-            Op::Push => {
-                let item = Plain::span(
-                    std::ptr::with_exposed_provenance_mut(word(2) as usize),
+                    word(2),
                     host_size(word(3)),
-                );
-                let result = match flow.push(endpoint(), word(1), item) {
-                    Ok(()) => 0,
-                    Err(PushError::Ended(_)) => 1,
-                    Err(PushError::Order(_)) => 2,
-                    Err(PushError::Closed(_)) => 3,
-                    Err(PushError::Stalled(_)) => 4,
-                    Err(PushError::Foreign(_)) => return foreign(ctx),
-                };
-                [result, 0, 0, 0]
-            }
-            Op::Advance => {
-                if flow.advance(endpoint(), word(1)).is_err() {
-                    return foreign(ctx);
+                )),
+                Op::Stage => {
+                    let output_size = word(7);
+                    let code = std::ptr::with_exposed_provenance(word(9) as usize);
+                    let adapter: Transform = std::mem::transmute(word(10) as usize);
+                    wire(flow.stage_with_size(
+                        ctx,
+                        endpoint(),
+                        word(1) as u32,
+                        StageCharge {
+                            output: word(8),
+                            working: word(2),
+                            state: word(6),
+                            item_steps: word(3),
+                        },
+                        host_size(output_size),
+                        || {
+                            let mut state = Plain::copy(
+                                word(5),
+                                std::ptr::with_exposed_provenance(word(4) as usize),
+                            );
+                            move |stage: &mut Context, key, value: &Plain| {
+                                let out = Plain::new(output_size);
+                                let mut present = 0u8;
+                                let status = adapter(
+                                    stage,
+                                    code,
+                                    state.address(),
+                                    key,
+                                    value.at,
+                                    out.at,
+                                    &mut present,
+                                    site,
+                                );
+                                if status != 0 {
+                                    Err(Halt::Failed)
+                                } else {
+                                    Ok((present != 0).then_some(out))
+                                }
+                            }
+                        },
+                    ))
                 }
-                [0; 4]
-            }
-            Op::End => {
-                if flow.end(endpoint()).is_err() {
-                    return foreign(ctx);
+                Op::Push => {
+                    let item = Plain::span(
+                        std::ptr::with_exposed_provenance_mut(word(2) as usize),
+                        host_size(word(3)),
+                    );
+                    let result = match flow.push(endpoint(), word(1), item) {
+                        Ok(()) => 0,
+                        Err(PushError::Ended(_)) => 1,
+                        Err(PushError::Order(_)) => 2,
+                        Err(PushError::Closed(_)) => 3,
+                        Err(PushError::Stalled(_)) => 4,
+                        Err(PushError::Foreign(_)) => return foreign(ctx),
+                    };
+                    [result, 0, 0, 0]
                 }
-                [0; 4]
-            }
-            Op::Next => {
-                let write = |item: &Plain| {
-                    item.write(std::ptr::with_exposed_provenance_mut(word(1) as usize))
-                };
-                let pulled = flow.next(endpoint()).map(|pull| match pull {
-                    Pull::Item(key, from, item) => {
-                        write(&item);
-                        Pull::Item(key, from, ())
+                Op::Advance => {
+                    if flow.advance(endpoint(), word(1)).is_err() {
+                        return foreign(ctx);
                     }
-                    Pull::Dropped(from, at) => Pull::Dropped(from, at),
-                    Pull::End => Pull::End,
-                    Pull::Stalled => Pull::Stalled,
-                });
-                match pulled {
-                    Ok(Pull::Item(key, from, ())) => [0, key, from as u64, 0],
-                    Ok(Pull::Dropped(from, at)) => [1, at, from as u64, 0],
-                    Ok(Pull::End) => [2, 0, 0, 0],
-                    Ok(Pull::Stalled) => [3, 0, 0, 0],
-                    Err(Foreign) => return foreign(ctx),
+                    [0; 4]
                 }
-            }
-        };
-        output.write(response);
-        0
+                Op::End => {
+                    if flow.end(endpoint()).is_err() {
+                        return foreign(ctx);
+                    }
+                    [0; 4]
+                }
+                Op::Next => {
+                    let write = |item: &Plain| {
+                        item.write(std::ptr::with_exposed_provenance_mut(word(1) as usize))
+                    };
+                    let pulled = flow.next(endpoint()).map(|pull| match pull {
+                        Pull::Item(key, from, item) => {
+                            write(&item);
+                            Pull::Item(key, from, ())
+                        }
+                        Pull::Dropped(from, at) => Pull::Dropped(from, at),
+                        Pull::End => Pull::End,
+                        Pull::Stalled => Pull::Stalled,
+                    });
+                    match pulled {
+                        Ok(Pull::Item(key, from, ())) => [0, key, from as u64, 0],
+                        Ok(Pull::Dropped(from, at)) => [1, at, from as u64, 0],
+                        Ok(Pull::End) => [2, 0, 0, 0],
+                        Ok(Pull::Stalled) => [3, 0, 0, 0],
+                        Err(Foreign) => return foreign(ctx),
+                    }
+                }
+            };
+            output.write(response);
+            0
+        })();
+        if matches!(command, Op::Push | Op::Next | Op::Advance | Op::End) {
+            let spent = owner_work(&mut *graph);
+            hirsel_rt_kernel::steps::advance_flow(context, spent);
+        }
+        status
     }
 }
 

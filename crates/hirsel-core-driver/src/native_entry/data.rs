@@ -409,7 +409,7 @@ pub fn source_site(binary: &std::path::Path, site: u64) -> Option<String> {
     };
     let data = image.section_by_name(section)?.data().ok()?;
     let word = |row: &[u8], at| u64::from_le_bytes(row[at..at + 8].try_into().unwrap());
-    if word(data.get(..8)?, 0) == source_positions::LINKED_TABLE as u64 {
+    if word(data.get(..8)?, 0) == source_positions::LINKED_TAG {
         let (path, line, column) = source_positions::linked_position(data, site)?;
         return Some(format!("{path}:{line}:{column}"));
     }

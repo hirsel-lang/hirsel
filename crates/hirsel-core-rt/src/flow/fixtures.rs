@@ -281,3 +281,35 @@ fn owner_cuts_keep_the_flow_laws_and_refund_on_cancel() {
         });
     }
 }
+
+#[test]
+fn private_stage_moves_only_the_owners_turn() {
+    use hirsel_rt_kernel::steps::{self, SLICE};
+    unsafe extern "C" fn owner(context: *mut Context, _: *mut u8, _: *mut u8) -> u8 {
+        // SAFETY: the owner pins the slot until the flow is closed.
+        unsafe {
+            assert!(steps::take_many(context, SLICE - 500, 17));
+            let mut slot = steps::Slot::new();
+            assert!(steps::hirsel_core_step_enter(context, slot.get(), 4096));
+            let flow = FlowFixture::new(context);
+            let sink = flow.sink();
+            let stage = flow.stage(sink, check_cancel_until_out_of_time);
+            let port = flow.port(stage);
+            flow.push(port, 1, 40);
+            assert_eq!(flow.next(sink), Pull::Dropped(0, 1));
+            assert_eq!(flow.finish(), Err((0, 1, Halt::OutOfTime as u64)));
+            assert_eq!(steps::remaining(&*context), Some(4096));
+            steps::hirsel_core_step_leave(context);
+            assert_eq!((*context).steps, SLICE as i64 - 500);
+        }
+        0
+    }
+    let (_, events) = crate::tasks_tests::run(owner, ());
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == hirsel_core_layout::event::STEP_SLICE)
+            .count(),
+        1
+    );
+}

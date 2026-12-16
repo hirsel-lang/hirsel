@@ -61,7 +61,6 @@ impl Cx<'_, '_, '_> {
         let key_end = self.konst(u64_, 128, n)?;
         let offset_in_range = self.list_compare(CompareOp::Le, offset, key_end, n);
         self.list_require_element(offset_in_range, n);
-        self.charge_work(table::XXH3, len, n)?;
         let nonempty = self.list_compare(CompareOp::Ne, len, zero, n);
         let stripes = self.new_block(&[]);
         let done = self.new_block(&[]);
@@ -85,10 +84,27 @@ impl Cx<'_, '_, '_> {
         );
         let (last, _) = self.list_arith(ArithOp::Sub, ArithMode::Wrapping, count, one, n);
         let (advance, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, last, eight, n);
-        self.require_copy_range(offset, advance, key_end, n);
+        // Preserve the original debit before a bad final secret offset.
+        // On success the paired kernel receives the already-offset secret.
+        let (room, _) = self.list_arith(ArithOp::Sub, ArithMode::Wrapping, key_end, offset, n);
+        let fits = self.list_compare(CompareOp::Le, advance, room, n);
+        let valid = self.new_block(&[]);
+        let invalid = self.new_block(&[]);
+        self.list_branch(fits, valid, invalid, n);
+        self.start(invalid);
+        self.charge_work(table::XXH3, len, n)?;
+        let cleanup = self.fail_to(n);
+        self.end(
+            Terminator::Raise {
+                cause: hirsel_core_ir::RaiseCause::Bounds,
+                cleanup,
+            },
+            Some(n),
+        );
+        self.start(valid);
         let byte_storage = self.e.byte_storage_ptr();
         let data = self.read_sequence_word(header, 0, byte_storage, n);
-        self.xxh3_stripe_row(acc, data, secret, offset, count, n)?;
+        self.xxh3_stripe_row(acc, data, secret, offset, Some(count), n)?;
         self.jump(done, &[], n);
         self.start(done);
         None
@@ -119,7 +135,6 @@ impl Cx<'_, '_, '_> {
         );
         let whole = self.list_compare(CompareOp::Eq, tail, zero, n);
         self.list_require_element(whole, n);
-        self.charge_work(table::XXH3, len, n)?;
         let nonempty = self.list_compare(CompareOp::Ne, len, zero, n);
         let blocks = self.new_block(&[]);
         let done = self.new_block(&[]);
@@ -143,6 +158,9 @@ impl Cx<'_, '_, '_> {
         let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
         let key = self.address(AddressBase::Value(secret), &[Step::Index(zero)], byte, n);
         let key = self.pointer(key, n);
+        let width = self.konst(u64_, 1024, n)?;
+        let (bytes, _) = self.list_arith(ArithOp::Mul, ArithMode::Saturating, count, width, n);
+        self.charge_work(table::XXH3, bytes, n)?;
         self.runtime_row(
             hirsel_core_ir::RtOp::Xxh3Blocks,
             &[
@@ -170,8 +188,7 @@ impl Cx<'_, '_, '_> {
         let key_end = self.konst(u64_, 128, n)?;
         let offset_in_range = self.list_compare(CompareOp::Le, offset, key_end, n);
         self.list_require_element(offset_in_range, n);
-        let one = self.konst(u64_, 1, n)?;
-        self.xxh3_stripe_row(acc, data, secret, offset, one, n)?;
+        self.xxh3_stripe_row(acc, data, secret, offset, None, n)?;
         None
     }
 
@@ -181,12 +198,20 @@ impl Cx<'_, '_, '_> {
         data: ValueId,
         secret: ValueId,
         offset: ValueId,
-        count: ValueId,
+        stripes: Option<ValueId>,
         n: NodeId,
     ) -> Option<()> {
         let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
         let key = self.address(AddressBase::Value(secret), &[Step::Index(offset)], byte, n);
         let key = self.pointer(key, n);
+        let count = if let Some(count) = stripes {
+            let width = self.konst(Ty::Scalar(Scalar::U64), 64, n)?;
+            let (bytes, _) = self.list_arith(ArithOp::Mul, ArithMode::Saturating, count, width, n);
+            self.charge_work(table::XXH3, bytes, n)?;
+            count
+        } else {
+            self.konst(Ty::Scalar(Scalar::U64), 1, n)?
+        };
         self.runtime_row(
             hirsel_core_ir::RtOp::Xxh3Stripes,
             &[

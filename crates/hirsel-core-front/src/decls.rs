@@ -358,6 +358,7 @@ impl Program<'_> {
         }
         for (m, module) in self.modules.iter().enumerate().skip(self.library_modules) {
             let mut module_path = None;
+            let mut untrusted = functions && !visibility::cursor_source(self.index, module);
             for (i, item) in module.syntax.items().enumerate() {
                 let root = item.tree.node(item.root);
                 if root.kind == NodeKind::BoundAlias {
@@ -493,16 +494,8 @@ impl Program<'_> {
                             .iter()
                             .copied()
                             .find(|&c| item.tree.node(c).kind == NodeKind::Block);
-                        if private_kernel
-                            && (body.is_none() && !path.package_is("core", "1")
-                                || !generics.is_empty())
-                        {
-                            self.refusals.push(refusal(
-                                "CT-1",
-                                site,
-                                "a private kernel requires a monomorphic checked body",
-                            ));
-                        }
+                        let flags = (private_kernel, body.is_some(), generics.is_empty());
+                        self.check_private_body(definition, &path, site, flags, &mut untrusted);
                         self.fns.push(FnDecl {
                             visibility: self.index.get(definition).visibility,
                             is_test,

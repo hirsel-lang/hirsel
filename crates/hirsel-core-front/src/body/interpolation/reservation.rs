@@ -64,7 +64,6 @@ impl Cx<'_, '_, '_> {
             let count = piece.size?;
             let site = piece.node;
             if matches!(piece.writer, FormatFunction::StringPush) {
-                self.charge_work(table::COPY, count, site)?;
                 let source = piece.arguments[0]?;
                 let copying = self.new_block(&[]);
                 let done = self.new_block(&[]);
@@ -88,6 +87,7 @@ impl Cx<'_, '_, '_> {
                     self.carrier_deref_byte(source, carrier, zero, byte, site)
                 };
                 let to = self.carrier_deref_byte(header, carrier, at, byte, site);
+                self.charge_work(table::COPY, count, site)?;
                 self.inst(
                     Inst::Copy {
                         from,
@@ -107,9 +107,6 @@ impl Cx<'_, '_, '_> {
                     cx.copy_tail_bytes(header, start, data, site)
                 })?;
             } else {
-                if matches!(piece.writer, FormatFunction::StringAlignedByte) {
-                    self.charge_work(table::COPY, piece.arguments[2]?, site)?;
-                }
                 self.write_field_bytes(piece, header, carrier, at, count, zero)?;
             }
             at = self
@@ -138,6 +135,11 @@ impl Cx<'_, '_, '_> {
         zero: ValueId,
     ) -> Option<()> {
         let n = piece.node;
+        let row = if matches!(piece.writer, FormatFunction::StringAlignedByte) {
+            Some(self.open_span("work_open_copy", count, n)?)
+        } else {
+            None
+        };
         let test = self.new_block(&[Ty::Scalar(Scalar::U64)]);
         let store = self.new_block(&[]);
         let done = self.new_block(&[]);
@@ -169,6 +171,17 @@ impl Cx<'_, '_, '_> {
         let next = self
             .list_arith(ArithOp::Add, ArithMode::Wrapping, index, one, n)
             .0;
+        if let Some(row) = row {
+            let end = self.span_end(row, n)?;
+            let reached = self.list_compare(CompareOp::Eq, next, end, n);
+            let settle = self.new_block(&[]);
+            let resume = self.new_block(&[]);
+            self.list_branch(reached, settle, resume, n);
+            self.start(settle);
+            self.settle_span(row, next, false, n)?;
+            self.jump(resume, &[], n);
+            self.start(resume);
+        }
         self.jump(test, &[next], n);
         self.start(done);
         Some(())

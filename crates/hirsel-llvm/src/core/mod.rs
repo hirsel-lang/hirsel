@@ -27,7 +27,6 @@ mod div_wide;
 mod exit;
 pub use debug::finish_native_object;
 mod split;
-mod step_free;
 pub use split::*;
 mod empty;
 mod engine;
@@ -52,10 +51,12 @@ mod inlining;
 mod inputs;
 use inputs::{Inputs, SourceEmission};
 mod law;
+mod lifetimes;
 mod optimized_ir;
 #[cfg(hirsel_lazy_core)]
 mod oracle;
 mod pack_code;
+mod paired;
 mod partition;
 pub use optimized_ir::CompilationStage;
 #[cfg(not(hirsel_lazy_core))]
@@ -237,7 +238,6 @@ struct Items {
     empty_scope_calls: bool,
     function_symbols: Vec<String>,
     versioned: Option<Vec<bool>>,
-    step_dispatch: Vec<Option<FuncId>>,
     callback_sites: Option<inlining::CallbackSites>,
     pending: std::collections::BTreeMap<String, Item>,
     release_sites: Option<ReleaseSites>,
@@ -264,7 +264,6 @@ impl Items {
             empty_scope_calls: false,
             function_symbols: hirsel_core_ir::capture::link_symbols(module),
             versioned: None,
-            step_dispatch: vec![None; module.functions.len()],
             callback_sites: None,
             pending: Default::default(),
             release_sites: None,
@@ -546,7 +545,6 @@ fn emit_prepared(
             module,
             &items.function_symbols,
             items.versioned.as_deref(),
-            &items.step_dispatch,
             analyses,
             target,
             provided.release_sites,
@@ -613,7 +611,6 @@ fn emit_prepared(
                 &mut foreign,
                 ForeignBody {
                     name: &name,
-                    free: items.step_dispatch[i].is_some(),
                     versioned,
                     stubs: versioned && versions::has_stub(sig),
                     suffix,
@@ -771,14 +768,7 @@ fn emit_prepared(
                 fixed_rank: None,
                 coverage: records.get(i).and_then(Option::as_ref),
             };
-            // A selecting entry takes the function's symbol; its checked body
-            // keeps the direct calls.
-            let free_body = e.items.step_dispatch[i];
-            let body_base = match free_body {
-                Some(_) => step_free::checked(&name),
-                None => name.clone(),
-            };
-            let body_name = format!("{body_base}{suffix}");
+            let body_name = format!("{name}{suffix}");
             let attrs = FnAttrs {
                 linkage: analyses.body_linkage(i, private, own),
                 level,
@@ -793,7 +783,6 @@ fn emit_prepared(
             } else {
                 context_reg::load(e.sink, target);
             }
-            // The divided body has no steps, so it never takes a step-free stub.
             if divq {
                 e.div_wide_divq(sig.dest.is_some());
                 if private {
@@ -904,14 +893,16 @@ fn emit_prepared(
                         e.view_invariants.push((token, pointer, bytes));
                     }
                 }
-                // The inliner prices a loop body with its exits. Keep the
-                // ends on the incoming paths of an existing scoped exit so
-                // folding the epilogue does not change that decision early.
+                // Keep scoped exits separate until the inliner has priced the loop.
                 e.view_ends_before_exit = !e.view_invariants.is_empty()
                     && attrs.inline == Inline::Default
                     && e.scoped.slots.iter().any(|&scoped| scoped)
                     && !empty::loop_free(body);
             }
+            let (pairs, repeats, words) =
+                paired_work::plan(module, body, e.constants, e.items.component)
+                    .map_err(|e| Error::Llvm(e.into()))?;
+            let cursor = (words != 0).then(|| e.temp(Type::words(words)));
             let fills = hirsel_core_ir::fills::fills(module, body);
             e.set_flag(0, None);
             e.br(Label::block(0u32));
@@ -926,7 +917,11 @@ fn emit_prepared(
                 }
                 let ending = forwarding.ending(module, &recipes, sig, e.constants, i);
                 let mut returned = false;
-                let fill = fills.get(i).copied().flatten();
+                let fill = fills
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .filter(|_| !repeats.latches.contains_key(&i));
                 let groups = &step_groups[i];
                 let skipped = groups
                     .values()
@@ -938,6 +933,10 @@ fn emit_prepared(
                         continue;
                     }
                     e.debug_location = function_debug.map(|d| d.location(body.inst_anchors[index]));
+                    if e.paired_instruction(index, offset, inst, &pairs, &repeats, cursor.as_ref())
+                    {
+                        continue;
+                    }
                     if let Some(fill) = fill {
                         e.bulk_fill(fill)?;
                         for index in b.insts.start as usize..(b.insts.start + b.insts.len) as usize
@@ -970,6 +969,9 @@ fn emit_prepared(
                 if !returned {
                     e.anchor = b.anchor;
                     e.debug_location = function_debug.map(|d| d.location(b.anchor));
+                    if let Some(&repeat) = repeats.latches.get(&i) {
+                        e.advance_repeat(repeat, cursor.as_ref().unwrap());
+                    }
                     e.term(i)?;
                 }
             }
@@ -983,19 +985,6 @@ fn emit_prepared(
             e.sink.end_function();
             e.current = None;
             e.step_counter = None;
-            if let Some(free) = free_body {
-                let free = format!("{}{suffix}", e.items.function_symbols[free.index()]);
-                step_free::stub(
-                    &mut *e.sink,
-                    &format!("{name}{suffix}"),
-                    &body_name,
-                    &free,
-                    &signature,
-                    &locals,
-                    attrs.linkage,
-                    target,
-                );
-            }
             if private {
                 e.emit_public_wrapper(&mut foreign, &name, sig, role_facts, function_debug);
             }
@@ -1399,44 +1388,6 @@ impl FunctionEmitter<'_> {
             self.br(Label::block(fail.0));
         } else {
             self.return_failure();
-        }
-    }
-
-    fn enter_block(&mut self, block: usize) {
-        self.live = Some(self.scoped.may_live_at(block));
-        let ends = self.scoped.ends_at_entry(block);
-        for slot in 0..self.scoped.slots.len() {
-            if ends[slot / 64] & (1 << (slot % 64)) != 0 {
-                self.end_slot(slot);
-            }
-        }
-    }
-
-    fn end_slot(&mut self, slot: usize) {
-        if !self.scoped.slots[slot] {
-            return;
-        }
-        let (word, bit) = (slot / 64, 1u64 << (slot % 64));
-        if let Some(live) = self.live.as_mut() {
-            if live[word] & bit == 0 {
-                return;
-            }
-            live[word] &= !bit;
-        }
-        let home = Value::from(Local::Slot(slot));
-        self.intrinsic_void("llvm.lifetime.end.p0", &[ptr(home)]);
-    }
-
-    fn inst(&mut self, inst: &Inst, index: usize) -> Result<()> {
-        self.inst_body(inst, index)?;
-        self.ends_after(index);
-        Ok(())
-    }
-
-    fn ends_after(&mut self, index: usize) {
-        let ends: Vec<usize> = self.scoped.ends_after(index).collect();
-        for slot in ends {
-            self.end_slot(slot);
         }
     }
 

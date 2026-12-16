@@ -434,8 +434,8 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   one step for each 16 KiB, or part, of each byte loan it copies in and again of each it copies
   back, at the call and before any copy. Round cumulative Wasm fuel up once
   per entry at 16 units per step. Debit only the increase at each settlement.
-  Each import adds one dispatch step and the actual callback steps. Slice
-  ends and exhaustion can fall inside either debit
+  Each import adds one dispatch step and the actual callback steps. Turn
+  points and exhaustion can fall inside either debit
   ([FFI-13](foreign.md#ffi-13-instances-bounds-and-steps)). `secret.scram_sha256` takes
   one further step for each PBKDF2 iteration it admits, at the call and before any
   derivation, because an untrusted server chooses the work ([TLS-6](tls.md#tls-6-scram-sha-256)).
@@ -593,7 +593,7 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   a bound of `n` take are at most `n`, so a spawn-then-continue whose aggregate work fits completes,
   and one whose work does not fit fails `OutOfTime` in whichever sharing task would take the step
   past the bound. One worker runs a unit's tasks ([CONC-10](tasks.md#conc-10-event-order)), so one
-  task spends at a time. Before a task runs it reserves at most what is left of its slice and of the
+  task spends at a time. Before a task runs it reserves at most what is left of its turn and of the
   bound, and before any other task of the unit runs, and before it waits, ends or changes its
   current bound, it returns what it did not spend. A task that is not running holds none of a
   shared bound's steps, and no bound is overrun, not even by one step. Which task runs next is the
@@ -611,27 +611,40 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   A flow stage ([CONC-14](tasks.md#conc-14-flows)) copies the owner's remaining steps at
   `flow.stage`. Each item uses a fresh bound of `k` within that copy. The copy refuses
   entry when fewer than `k` remain. The stage state is an input value of this bound.
-- **Slices.** While a step bound is current, every 65,536th step a task takes under it is a
-  **slice end**: an event ([CONC-10](tasks.md#conc-10-event-order)) at which the scheduler may
-  run another task. A flow stage has no event at its slice end. A task's slice end observes
-  no cancellation and changes nothing else, so code under a
-  bound that computes for long does not keep the tasks it does not wait for from running.
+- **Turns.** Each task starts with a countdown of 65,536 steps. Every step counts,
+  including work steps and extra steps, whether or not a bound is current. Entering
+  or leaving a bound, catching `OutOfTime` and crossing a contained call or callback
+  boundary do not reset the countdown. At zero the task reaches a **turn point**
+  ([CONC-10](tasks.md#conc-10-event-order)) and the countdown restarts. The task
+  returns unused shared step credit, the scheduler takes queued wakes and the task
+  goes to the back of the runnable queue. Nested bounds keep their reservations
+  until scope exit. A turn point takes no step, waits for nothing and observes no
+  cancellation. Private flow stages have no such event. When an owner operation
+  returns, the steps its stages took advance the owner's countdown without a
+  second account debit ([CONC-14](tasks.md#conc-14-flows)).
+- **Work during a turn.** Admit and charge a work row once at the call, before
+  doing the work. Advance the countdown as the work runs. Count the fixed weight
+  first, then one step per complete quantum and one for any final partial quantum.
+  Take each turn point reached during the operation, including one at the end,
+  before returning. Other tasks cannot see partial results. A turn point neither
+  repeats nor refunds the charge.
 - **Determinism.** A step bound is a fuel and termination bound. Which steps a run takes,
-  where a bound stops it and where its slices end depend only on its build, its source and
-  the values at its replay point, the scheduler's choices among them, so every run of one build stops at the same step
+  where a bound stops it and where it reaches turn points depend only on its build,
+  its source and the values at its replay point, including the scheduler's choices.
+  Given those inputs, every run of one build stops at the same step
   ([SEM-8](semantics.md#sem-8-determinism)). They are not the reference count and not the
   same across toolchains: a toolchain may take fewer or more steps than the reference count,
   for example by inlining a call or merging loop heads before its engines compile the code,
   so no program or test may rely on an exact count. The builds one toolchain makes of one
-  code revision take the same steps on either engine and at every optimisation level: an
-  engine takes one step at each step instruction it is given and neither adds nor drops
-  one. Replay on another build relies on this ([recording](../recording.md#replay)). Every build takes at least one step for each
+  code revision take the same steps and reach the same turn points on every engine and
+  at every optimisation level. Each engine takes one step at each step instruction
+  it is given and neither adds nor drops one. Replay on another build relies on this ([recording](../recording.md#replay)). Every build takes at least one step for each
   iteration of a loop in user code and each call into user code that recursion reaches, and
   the extra steps of
   `secret.scram_sha256`, `argon2.id`, `secret.derive_argon2id`, the work steps,
   `host.udp_recv` and `host.udp_send` as the reference count does, so code that computes without end exhausts every bound and work an untrusted input
-  chooses is bounded by it. A step taken while no bound is current uses nothing and
-  ends no slice. An engine may omit that count outside contained execution.
+  chooses is bounded by it. A step taken while no bound is current debits no account
+  but still advances the turn countdown.
 - **Contained checkpoints.** For [CONC-7](tasks.md#conc-7-cancellation-points),
   retain guest fuel yields even in import-free loops and without a step bound.
   During a callback keep a task-local countdown of at most 1,024 charged host
@@ -639,7 +652,7 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   and inside work debits, splitting long transfers or computations as needed.
   Keep every ordinary charge and failure site. Check on reaching zero and
   restart the countdown. This also applies without a bound, with no debit
-  to a step account. A check adds no step, wait or slice. If a slice ends,
+  to a step account. A check adds no step, wait or turn point. At a turn point,
   run a due check on resumption after settling the work. Return unused
   shared credit before switching and reread the live bound before guest
   resumption as FFI-13 requires.

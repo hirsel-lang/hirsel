@@ -213,11 +213,6 @@ pub fn release(mut account: Arc<Account>) {
     }
 }
 
-pub const UNBOUNDED: i64 = 1 << 62;
-/// EMB-3: in contained/embed mode, tasks without an explicit `bound steps`
-/// initialize their countdown to 65,536 so pure loops observe generation end
-/// without emitting any scheduling event or ending a slice.
-pub const EMBED_QUANTUM: i64 = 65_536;
 pub const SLICE: u64 = abi_layout::STEP_SLICE as u64;
 /// The first id no task has taken. Ids are nonzero and never reused in a
 /// process: a caught `OutOfTime` names its account by id (`is_active`).
@@ -300,16 +295,6 @@ use crate::cause;
 use crate::{Context, causes};
 use hirsel_core_ids::work_steps::Work;
 
-#[inline(always)]
-pub(crate) fn initial_unbounded_steps(context: &Context) -> i64 {
-    // SAFETY: a run's record outlives every task context made under it.
-    let contained = match unsafe { context.execution.as_ref() } {
-        Some(execution) => execution.is_contained(),
-        None => crate::run_stop::is_contained(),
-    };
-    if contained { EMBED_QUANTUM } else { UNBOUNDED }
-}
-
 /// Start observing this context before a native fixture enters its bound.
 ///
 /// # Safety
@@ -373,26 +358,24 @@ fn flush(context: &mut Context) {
         let window = window_left(context);
         if let Some(current) = context.step_bounds.last_mut() {
             current.credit(window);
-            context.step_slice_tail += window;
-            if let Some(credit) = &mut context.import_credit {
-                *credit += window;
-            }
-            context.steps -= window as i64;
         }
+        context.step_slice_tail += window;
+        if let Some(credit) = &mut context.import_credit {
+            *credit += window;
+        }
+        context.steps = 0;
     });
 }
 
-/// Lend the running fiber the rest of its slice the innermost account funds.
 fn draw(context: &mut Context) -> u64 {
-    #[expect(clippy::expect_used, reason = "a funded fiber has an account")]
-    let current = context.step_bounds.last_mut().expect("a step account");
-    let (tail, credit) = (
-        context.step_slice_tail,
-        context.import_credit.unwrap_or(SLICE),
-    );
-    let window = current
-        .take(|available| Some(available.min(tail).min(credit)))
-        .unwrap_or(0);
+    let room = context
+        .step_slice_tail
+        .min(context.import_credit.unwrap_or(SLICE));
+    let window = context.step_bounds.last_mut().map_or(room, |current| {
+        current
+            .take(|available| Some(available.min(room)))
+            .unwrap_or(0)
+    });
     if window != 0 {
         rewindow(context, |context| {
             context.step_slice_tail -= window;
@@ -410,6 +393,14 @@ fn draw(context: &mut Context) -> u64 {
 pub fn suspend(context: &mut Context) {
     if matches!(context.step_bounds.last(), Some(Bound::Shared(_))) {
         flush(context);
+    }
+}
+
+/// A private stage's unspent grant, including credit frozen on refusal.
+pub fn private_residual(context: &Context) -> u64 {
+    match context.step_bounds.last() {
+        Some(Bound::Inline { balance, .. }) => balance.left + window_left(context),
+        _ => unreachable!("a private flow item cannot share its account"),
     }
 }
 
@@ -440,7 +431,6 @@ pub fn share(child: &mut Context, parent: &mut Context) {
 /// A flow stage's private copy of the wiring task's remaining steps (MEM-30).
 pub fn copy(stage: &mut Context, parent: &Context) {
     if let Some(left) = remaining(parent) {
-        stage.step_slice_tail = SLICE;
         // SAFETY: a null slot opens the stage's task-level bound.
         unsafe { open_inline(stage, left, std::ptr::null_mut()) };
     }
@@ -450,7 +440,10 @@ pub fn copy(stage: &mut Context, parent: &Context) {
 /// account the handle keeps open until it settles.
 pub fn grant(context: &mut Context) -> Option<(Arc<Account>, u64)> {
     flush(context);
-    let donor = promote(&mut context.step_bounds)?;
+    let Some(donor) = promote(&mut context.step_bounds) else {
+        draw(context);
+        return None;
+    };
     let grant = donor.take(|available| Some(available / 2)).unwrap_or(0);
     donor.participate();
     draw(context);
@@ -492,7 +485,7 @@ pub fn end(context: &mut Context) {
     while let Some(bound) = context.step_bounds.pop() {
         bound.close(0, context.step_bounds.last_mut());
     }
-    context.steps = initial_unbounded_steps(context);
+    draw(context);
 }
 
 /// The task's stack is going without its frames returning (a run stop): close
@@ -533,21 +526,14 @@ pub fn leave(context: &mut Context) {
             *credit += window;
         }
         // The unpublished root has neither a funder nor another participant.
+        context.steps = 0;
         if !context.step_bounds.pop_only_inline() {
-            context.steps -= window as i64;
             #[expect(clippy::expect_used, reason = "the scope being closed is open")]
             let bound = context.step_bounds.pop().expect("an open step scope");
             bound.close(window, context.step_bounds.last_mut());
         }
     });
-    if context.step_bounds.is_empty() {
-        context.steps = match context.import_credit.as_mut() {
-            Some(credit) => std::mem::take(credit) as i64,
-            None => initial_unbounded_steps(context),
-        };
-    } else {
-        draw(context);
-    }
+    draw(context);
 }
 
 /// A host's lexical scope at no source site.
@@ -666,8 +652,8 @@ pub unsafe extern "C" fn hirsel_core_step_enter_clamped(
 /// As [`Bounds::push`].
 #[inline(always)]
 unsafe fn open_inline(context: &mut Context, steps: u64, slot: *mut u8) {
-    if context.step_bounds.is_empty() && context.import_credit.is_some() {
-        context.import_credit = Some(window_left(context));
+    if context.step_bounds.is_empty() {
+        flush(context);
     }
     let window = steps
         .min(context.step_slice_tail)
@@ -746,23 +732,14 @@ const INTERVAL: u64 = 1024;
 /// callback credit, including when there is no step account.
 pub fn enter_import(ctx: &mut Context) {
     flush(ctx);
-    if ctx.step_bounds.is_empty() {
-        ctx.import_credit = Some(0);
-        ctx.steps = INTERVAL as i64;
-    } else {
-        ctx.import_credit = Some(INTERVAL);
-        draw(ctx);
-    }
+    ctx.import_credit = Some(INTERVAL);
+    draw(ctx);
 }
 
 pub fn leave_import(ctx: &mut Context) {
     flush(ctx);
     ctx.import_credit = None;
-    if ctx.step_bounds.is_empty() {
-        ctx.steps = initial_unbounded_steps(ctx);
-    } else {
-        draw(ctx);
-    }
+    draw(ctx);
 }
 
 /// # Safety
@@ -778,14 +755,10 @@ pub unsafe fn contained_checkpoint(context: *mut Context, site: u64) -> bool {
     }
 }
 
-/// Charge work at its source call, including slice boundaries.
-/// An unbounded task pays no additional steps.
+/// Settle a sequence of individual steps, including guest fuel already spent.
 /// # Safety
 /// `context` is the running task's.
 pub unsafe fn take_many(context: *mut Context, mut count: u64, site: u64) -> bool {
-    if unsafe { (*context).step_bounds.is_empty() && (*context).import_credit.is_none() } {
-        return true;
-    }
     // A charge inside the window leaves it positive, so it ends no slice.
     if count < unsafe { window_left(&*context) } {
         unsafe { (*context).steps -= count as i64 };
@@ -804,26 +777,29 @@ pub unsafe fn take_many(context: *mut Context, mut count: u64, site: u64) -> boo
     true
 }
 
-/// Charge a work-table row before carrying out its operation.
-/// # Safety
-/// `context` is the running task's.
-#[inline]
-pub unsafe fn take_work(context: *mut Context, work: Work, units: &[u64], site: u64) -> bool {
-    if unsafe { (*context).step_bounds.is_empty() && (*context).import_credit.is_none() } {
-        return true;
+mod work;
+pub use work::{
+    NestedWork, WorkCursor, advance_flow, hirsel_core_work_begin, hirsel_core_work_next,
+    hirsel_core_work_open, hirsel_core_work_progress, run_work, take_charge, take_work,
+};
+
+unsafe fn refuse(ctx: &mut Context, site: u64) {
+    #[cfg(feature = "testing")]
+    if let Some(obs) = &mut ctx.step_observation {
+        obs.refusal.get_or_insert(site);
     }
-    let check = Work::check_ceiling();
-    let before = check.then(|| remaining(unsafe { &*context })).flatten();
-    let count = work.steps_sum(units);
-    if !unsafe { take_many(context, count, site) } {
-        return false;
-    }
-    if let Some(before) = before {
-        #[expect(clippy::expect_used, reason = "work keeps its step bound")]
-        let after = remaining(unsafe { &*context }).expect("work keeps its step bound");
-        work.assert_ceiling(units, before - after);
-    }
-    true
+    #[expect(clippy::unwrap_used, reason = "a refusal has an open scope")]
+    let current = ctx.step_bounds.last_mut().unwrap();
+    let budget = current.exhaust();
+    let id = current.id();
+    #[cfg(feature = "prof")]
+    crate::mem_prof::step_refused();
+    ctx.steps = 0;
+    let mut cause = cause::Cause::new(cause::OUT_OF_TIME, site);
+    cause.message.data = std::ptr::without_provenance_mut(budget as usize);
+    cause.message.len = id;
+    // SAFETY: the failed step owns the active obligation's primary cell.
+    unsafe { causes::record(ctx, cause) };
 }
 
 /// # Safety
@@ -845,20 +821,6 @@ pub unsafe extern "C" fn hirsel_core_work_steps(
 pub unsafe extern "C" fn hirsel_core_step_out(context: *mut Context, site: u64) -> u8 {
     // SAFETY: the engine supplies the exclusively running task's context.
     let ctx = unsafe { &mut *context };
-    if ctx.step_bounds.is_empty() {
-        // EMB-3: unbound tasks in the embed slot check generation end here and
-        // reload 65,536 without emitting any scheduling event or ending a slice.
-        if ctx.execution_ended() {
-            crate::run_stop::leave_on_ended();
-        }
-        if ctx.import_credit.is_some() {
-            ctx.steps = INTERVAL as i64;
-            // SAFETY: the unbounded callback just finished a window.
-            return u8::from(!unsafe { contained_checkpoint(context, site) });
-        }
-        ctx.steps = initial_unbounded_steps(ctx);
-        return 0;
-    }
     if ctx.execution_ended() {
         crate::run_stop::leave_on_ended();
     }
@@ -889,22 +851,8 @@ pub unsafe extern "C" fn hirsel_core_step_out(context: *mut Context, site: u64) 
             // Nothing left to lend: the next step is refused here.
             return 0;
         }
-        #[cfg(feature = "testing")]
-        if let Some(obs) = &mut ctx.step_observation {
-            obs.refusal.get_or_insert(site);
-        }
-        #[expect(clippy::unwrap_used, reason = "a refusal has an open scope")]
-        let current = ctx.step_bounds.last_mut().unwrap();
-        let budget = current.exhaust();
-        let id = current.id();
-        #[cfg(feature = "prof")]
-        crate::mem_prof::step_refused();
-        ctx.steps = 0;
-        let mut cause = cause::Cause::new(cause::OUT_OF_TIME, site);
-        cause.message.data = std::ptr::without_provenance_mut(budget as usize);
-        cause.message.len = id;
-        // SAFETY: the failed step owns the active obligation's primary cell.
-        unsafe { causes::record(ctx, cause) };
+        // SAFETY: this task owns its active obligation.
+        unsafe { refuse(ctx, site) };
         return 1;
     }
     0

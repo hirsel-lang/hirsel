@@ -459,18 +459,26 @@ fn schedule(action: Action) -> Vec<tasks::Event> {
             tasks::checkpoint();
             tasks::hirsel_core_cancel(ctx, spawn.task);
             let joined = tasks::hirsel_core_join(ctx, spawn.task, &mut 0, 76);
-            assert_eq!(joined.kind, 0);
+            assert_eq!(joined.kind, 2);
+            let causes = causes::Causes::from_raw(joined.causes);
+            assert_eq!(
+                causes
+                    .iter()
+                    .map(|c| (c.kind(), c.site))
+                    .collect::<Vec<_>>(),
+                [(cause::CANCELLED, 73)]
+            );
         }
     });
     let count = |kind| events.iter().filter(|e| e.kind == kind).count();
-    assert_eq!(case.done, action == Action::Unbounded);
-    assert_eq!(
-        count(hirsel_core_layout::event::STEP_SLICE),
-        usize::from(action != Action::Unbounded)
-    );
+    assert!(!case.done);
+    assert_eq!(count(hirsel_core_layout::event::STEP_SLICE), 1);
     assert_eq!(
         count(tasks::CANCELLED),
-        usize::from(matches!(action, Action::Cancel | Action::CancelHost))
+        usize::from(matches!(
+            action,
+            Action::Cancel | Action::CancelHost | Action::Unbounded
+        ))
     );
     assert_eq!(count(tasks::CHECK_CANCEL), 0);
     if matches!(
@@ -495,10 +503,8 @@ fn bounded_shared_resume_and_requester_progress() {
     }
 }
 
-// No slice means no opportunity for a same-Unit sibling to request
-// cancellation. Even an infinite loop has no unbounded preemption guarantee.
 #[test]
-fn unbounded_fuel_yields_do_not_schedule_the_requester() {
+fn unbounded_turn_runs_the_requester_before_the_due_fuel_check() {
     assert_eq!(schedule(Action::Unbounded), schedule(Action::Unbounded));
 }
 

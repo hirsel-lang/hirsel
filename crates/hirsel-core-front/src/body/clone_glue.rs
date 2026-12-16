@@ -7,6 +7,7 @@ use hirsel_core_ids::work_steps::table;
 use hirsel_core_ir::CopyLen;
 use hirsel_core_layout::{Body as ShapeBody, FieldTy};
 
+mod cursor;
 mod drops;
 mod walk;
 pub(super) use walk::owned_edges;
@@ -292,7 +293,14 @@ impl Derive<'_> {
                     let (share, copy) = (c.block(&[]), c.block(&[]));
                     c.branch(shareable, share, copy);
                     c.start(share);
-                    copy_addr(c, to, from);
+                    // ShareStaticFrozen retained the owner. Initialize the
+                    // new carrier with that count, including on rollback.
+                    for (word, ty) in [data_ty, u, u].into_iter().enumerate() {
+                        let src = c.word_field_addr(from, word as u32, PlaceTy::Value(ty));
+                        let dst = c.word_field_addr(to, word as u32, PlaceTy::Value(ty));
+                        let bits = c.read_at(src, ty);
+                        c.store_at(dst, bits);
+                    }
                     c.jump(done, &[]);
                     c.start(copy);
                     let one = c.constant(1);
@@ -340,10 +348,13 @@ impl Derive<'_> {
                     hirsel_core_layout::field_size(&self.module.types, &self.recipes, item).2;
                 let logical = c.constant(logical);
                 let units = c.mul(len, logical);
-                self.clone_work(c, table::COPY, units, fail);
-                if self.owns(item, &mut vec![]) {
-                    self.clone_work(c, table::CLONE_ITEM, len, fail);
-                }
+                let owns = self.owns(item, &mut vec![]);
+                let copy = self.open_cursor(c, KeyOp::OpenCopy, units, fail)?;
+                let items = if owns {
+                    Some(self.open_cursor(c, KeyOp::OpenItems, len, fail)?)
+                } else {
+                    None
+                };
                 let charge = self.seq_charge(c, item, len);
                 let kind = AllocKind::own(FieldTy::Seq(Box::new(item.clone())));
                 let block =
@@ -383,22 +394,15 @@ impl Derive<'_> {
                     c.start(trap);
                     c.end(Terminator::Unreachable);
                     c.start(copy_ok);
-                    let src_bytes = c.sub_addr(
-                        src_addr,
-                        &[Step::Deref, Step::Byte(zero)],
-                        PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-                    );
-                    let dst_bytes = c.sub_addr(
-                        dst_addr,
-                        &[Step::Deref, Step::Byte(zero)],
-                        PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-                    );
-                    c.inst(Inst::Copy {
-                        to: dst_bytes,
-                        from: src_bytes,
-                        len: CopyLen::Bytes(len),
-                        transfer: Transfer::Plain,
-                    });
+                    let release = c.block(&[]);
+                    self.copy_bytes(c, copy, src_addr, dst_addr, len, release)?;
+                    let commit = detour(c);
+                    c.start(release);
+                    self.drop_field(c, &seq, dst_addr)?;
+                    c.inst(Inst::StorageDead { slot: dst_slot });
+                    c.inst(Inst::StorageDead { slot: src_slot });
+                    c.jump(fail, &[]);
+                    c.start(commit);
                     let data = c.seq_word(dst_addr, SeqWord::Data, data_ty);
                     let block = c.take_at(data, data_ty);
                     c.inst(Inst::StorageDead { slot: dst_slot });
@@ -420,7 +424,15 @@ impl Derive<'_> {
                             capacity: len,
                         },
                     });
-                    self.push_clones(c, field, item, from, to, fail)?;
+                    self.push_clones(
+                        c,
+                        field,
+                        item,
+                        from,
+                        to,
+                        fail,
+                        (copy, items.unwrap(), logical),
+                    )?;
                 } else {
                     c.inst(Inst::Carrier {
                         to,
@@ -437,15 +449,17 @@ impl Derive<'_> {
                     c.start(trap);
                     c.end(Terminator::Unreachable);
                     c.start(copy_ok);
-                    let place = field_place_ty(self.module, &mut self.recipes, item)?;
-                    let src = c.sub_addr(from, &[Step::Deref, Step::Index(zero)], place);
-                    let dst = c.sub_addr(to, &[Step::Deref, Step::Index(zero)], place);
-                    c.inst(Inst::Copy {
-                        to: dst,
-                        from: src,
-                        len: CopyLen::Elements(len),
-                        transfer: Transfer::Lend,
-                    });
+                    let release = c.block(&[]);
+                    if *item == byte {
+                        self.copy_bytes(c, copy, from, to, len, release)?;
+                    } else {
+                        self.copy_rows(c, copy, [from, to], item, false, len, release)?;
+                    }
+                    let commit = detour(c);
+                    c.start(release);
+                    self.drop_field(c, field, to)?;
+                    c.jump(fail, &[]);
+                    c.start(commit);
                 }
                 c.jump(done, &[]);
                 c.start(done);
@@ -467,15 +481,11 @@ impl Derive<'_> {
                 });
                 c.jump(done, &[]);
                 c.start(some);
-                let cols: Vec<FieldTy> = hirsel_core_layout::columns(&self.module.types, row)
-                    .into_iter()
-                    .cloned()
-                    .collect();
                 let logical =
                     hirsel_core_layout::field_size(&self.module.types, &self.recipes, row).2;
                 let logical = c.constant(logical);
                 let units = c.mul(len, logical);
-                self.clone_work(c, table::COPY, units, fail);
+                let copy = self.open_cursor(c, KeyOp::OpenCopy, units, fail)?;
                 let charge = self.seq_charge(c, row, len);
                 let kind = AllocKind::own(field.clone());
                 let block =
@@ -488,26 +498,12 @@ impl Derive<'_> {
                         capacity: len,
                     },
                 });
-                for (k, col) in cols.iter().enumerate() {
-                    let place = field_place_ty(self.module, &mut self.recipes, col)?;
-                    let source = c.sub_addr(
-                        from,
-                        &[Step::Deref, Step::Field(k as u32), Step::Index(zero)],
-                        place,
-                    );
-                    let target = c.sub_addr(
-                        to,
-                        &[Step::Deref, Step::Field(k as u32), Step::Index(zero)],
-                        place,
-                    );
-                    c.inst(Inst::Copy {
-                        to: target,
-                        from: source,
-                        len: CopyLen::Elements(len),
-                        transfer: Transfer::Plain,
-                    });
-                }
+                let release = c.block(&[]);
+                self.copy_rows(c, copy, [from, to], row, true, len, release)?;
                 c.jump(done, &[]);
+                c.start(release);
+                self.drop_field(c, field, to)?;
+                c.jump(fail, &[]);
                 c.start(done);
             }
             FieldTy::Array(item, n) => {
@@ -552,6 +548,7 @@ impl Derive<'_> {
             _ => false,
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn push_clones(
         &mut self,
         c: &mut Code,
@@ -560,6 +557,7 @@ impl Derive<'_> {
         from: AddressId,
         to: AddressId,
         undo: BlockId,
+        (copy, items, width): (cursor::Cursor, cursor::Cursor, ValueId),
     ) -> Result<(), &'static str> {
         let u = Ty::Scalar(Scalar::U64);
         let zero = c.constant(0);
@@ -569,6 +567,8 @@ impl Derive<'_> {
         c.jump(head, &[zero]);
         c.start(head);
         let i = c.params(head)[0];
+        let release = c.block(&[]);
+        let bytes = c.mul(i, width);
         let len_from = c.read_seq_word(from, SeqWord::Len, u);
         let on = c.compare(CompareOp::Lt, i, len_from);
         c.branch(on, body, done);
@@ -583,6 +583,14 @@ impl Derive<'_> {
         }
         let fail = c.block(&[]);
         self.clone_field(c, item, x, y, fail)?;
+        // A nested clone may spend the rest of the turn. Refresh both
+        // parent offers before transferring ownership to the private prefix.
+        let one = c.constant(1);
+        let next = c.binary(BinaryOp::Add, i, one);
+        let filled = c.mul(next, width);
+        let discard = c.block(&[]);
+        // Until the last span, the source slot remains the sole owner.
+        self.cursor_call(c, KeyOp::TransferCopy, copy, bytes, discard)?;
         let len_to = c.read_seq_word(to, SeqWord::Len, u);
         let cap_to = c.read_seq_word(to, SeqWord::Cap, u);
         let room = c.compare(CompareOp::Lt, len_to, cap_to);
@@ -596,14 +604,24 @@ impl Derive<'_> {
             from: whole,
         });
         c.inst(Inst::StorageDead { slot });
-        let one = c.constant(1);
-        let next = c.binary(BinaryOp::Add, i, one);
+        // Only a completed child joins the prefix. Settle the transfer
+        // before refreshing the item row, which can itself end a turn.
+        self.progress(c, copy, filled, release)?;
+        self.progress(c, items, i, release)?;
+        self.progress(c, items, next, release)?;
         c.jump(head, &[next]);
+        c.start(discard);
+        self.drop_field(c, item, y)?;
+        c.jump(fail, &[]);
         c.start(fail);
         c.inst(Inst::StorageDead { slot });
+        c.jump(release, &[]);
+        c.start(release);
         self.drop_field(c, field, to)?;
         c.jump(undo, &[]);
         c.start(done);
+        copy.close(c);
+        items.close(c);
         Ok(())
     }
     fn each(
@@ -846,6 +864,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Rep::Place(id) => id,
         };
         let at = self.clone_part(x, u, v, n)?;
+        // A byte sequence has no element cleanup. Its private destination
+        // belongs to the helper until the entire copy succeeds.
+        if Some(u) == self.byte_literal_ty()
+            && let Some(f) = self.p.core_function("string", "clone_bytes")
+        {
+            return self.emit_call(f, &[], &[Some(at)], result, n);
+        }
         let (id, function, _) = self.key_function(KeyOp::Clone, u, n)?;
         let slot = self.new_slot(PlaceTy::Declared(rid), n);
         let mut_ty = scalar_abi::mut_place(&self.e.module.types, rid);

@@ -81,3 +81,25 @@ pub unsafe extern "C" fn hirsel_core_zero_bytes(block: *mut u8, at: *mut u8, len
         }
     });
 }
+
+/// # Safety
+/// As for [`hirsel_core_zero_bytes`]. The task owns the uncommitted span
+/// across each turn and the context is flushed at the work charge.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_zero_work(
+    context: *mut hirsel_rt_kernel::Context,
+    block: *mut u8,
+    at: *mut u8,
+    units: u64,
+    shift: u64,
+    weight: u64,
+    site: u64,
+) -> u8 {
+    let work = hirsel_core_ids::work_steps::Work::from_operands(shift, weight);
+    // SAFETY: the page-map borrow ends before the next checkpoint.
+    u8::from(!unsafe {
+        hirsel_rt_kernel::steps::run_work(context, work, units, site, |part| {
+            hirsel_core_zero_bytes(block, at.add(part.start as usize), part.end - part.start);
+        })
+    })
+}

@@ -614,8 +614,14 @@ fn literal_recursive_entries(module: &Module) -> Vec<bool> {
 fn price(b: &Body) -> usize {
     b.insts
         .iter()
-        .filter(|i| !matches!(i, Inst::StorageDead { .. }))
-        .count()
+        .map(|i| match i {
+            // A checked step expands to a decrement, a cold refill and
+            // two control transfers. Price that CFG before cloning it.
+            Inst::Step { .. } => 8,
+            Inst::StorageDead { .. } => 0,
+            _ => 1,
+        })
+        .sum()
 }
 
 /// The callee price one caller may expose in total.
@@ -669,6 +675,8 @@ pub(super) fn module<'m>(
         .map(|(i, f)| {
             f.body.as_ref().is_some_and(|b| {
                 !step_entry(i)
+                    && !paired_work::cursor_call(&module, FuncId(i as u32))
+                    && !steps::many_checks(b)
                     && !covered[i]
                     && !(module.law_observation
                         && hirsel_core_ir::law::observes(

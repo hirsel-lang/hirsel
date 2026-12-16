@@ -90,8 +90,9 @@ static void protocol_cases(hirsel_embed_config *config, hirsel_buffer *info) {
     extended.tail = 0;
     assert(hirsel_embed_v4_start(&extended.config, &runtime, info) == HIRSEL_OK);
     assert(hirsel_embed_v4_stop(runtime, info) == HIRSEL_OK);
-    for (int mode = 7; mode <= 8; ++mode) {
-        embed_abi_fixture_set_mode(mode);
+    const int timed_modes[] = {7, 8, 20};
+    for (size_t i = 0; i < sizeof timed_modes / sizeof timed_modes[0]; ++i) {
+        embed_abi_fixture_set_mode(timed_modes[i]);
         hirsel_embed_config timed = *config;
         timed.start_timeout_ms = 50;
         assert(hirsel_embed_v4_start(&timed, &runtime, info) == HIRSEL_REFUSED);

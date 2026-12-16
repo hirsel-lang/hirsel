@@ -852,7 +852,7 @@ unsafe fn compiler_call(
                     ..Default::default()
                 };
             };
-            if !hirsel_rt_kernel::steps::take_many(context, u64::from_le_bytes(*steps), site) {
+            if !hirsel_rt_kernel::steps::take_charge(context, u64::from_le_bytes(*steps), site) {
                 return Outcome::CANCELLED;
             }
             reply.drain(..8);

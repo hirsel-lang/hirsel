@@ -197,16 +197,9 @@ fn transparent_callees(module: &Module) -> Vec<bool> {
     let mut ready = Vec::new();
     for (i, f) in module.functions.iter().enumerate() {
         let Some(body) = &f.body else { continue };
-        let Some(mut dependencies) = transparent_dependencies(body) else {
+        let Some(dependencies) = transparent_dependencies(body) else {
             continue;
         };
-        if let Some(free) = module
-            .step_free
-            .get(&FuncId(i as u32))
-            .filter(|s| s.dispatch)
-        {
-            dependencies.push(free.body);
-        }
         outstanding[i] = Some(dependencies.len());
         if dependencies.is_empty() {
             ready.push(i);

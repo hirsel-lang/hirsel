@@ -7,45 +7,67 @@ pub const TABLE_SYMBOL: &str = "hirsel_core_logical_source_table_v1";
 pub const ELF_SECTION: &str = ".rodata.hirsel_sites";
 pub const MACHO_SECTION: &str = "__hirsel_sites";
 pub const LINKED_TABLE: usize = usize::MAX;
-pub const LINKED_TABLE_SYMBOL: &str = "hirsel_core_linked_source_table_v1";
+pub const LINKED_TABLE_SYMBOL: &str = "hirsel_core_linked_source_table_v2";
+
+// Require the runtime decoder, not a schema-only copy of this crate.
+#[cfg(feature = "abort-renderer")]
+#[unsafe(export_name = "hirsel_core_linked_source_table_v2")]
+pub static LINKED_DECODER: u8 = TAG;
+
 pub const LINKED_TABLE_START: &str = "__hirsel_linked_source_points";
 pub const LINKED_POINT_PREFIX: &str = ".hirsel.site_point.";
 pub const LINKED_FILE_SECTION: &str = ".hirsel.site_file";
 pub const LINKED_HEADER_BYTES: usize = 24;
-pub const LINKED_POINT_BYTES: usize = 16;
+pub const LINKED_TAG: u64 = u64::MAX - 1;
 /// Linked site words stay below 2^31 so codegen emits 32-bit sign-extended immediates; 0 means no site.
 pub const SITE_END: u64 = 1 << 31;
 
 pub fn linked_table_len(header: &[u8; LINKED_HEADER_BYTES]) -> Option<usize> {
     let tag = u64::from_le_bytes(header[..8].try_into().unwrap());
-    if tag != LINKED_TABLE as u64 {
+    if tag != LINKED_TAG {
         return None;
     }
     usize::try_from(u64::from_le_bytes(header[8..16].try_into().unwrap())).ok()
+}
+
+/// Each live file starts with zero and a relative file reference. Point
+/// records are independently collected, so each uses its own absolute site.
+pub fn linked_point(site: u64, line: u32, column: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for word in [site, u64::from(line), u64::from(column)] {
+        push_uleb(&mut bytes, word);
+    }
+    bytes
 }
 
 pub fn linked_position(bytes: &[u8], site: u64) -> Option<(&str, u32, u32)> {
     let header = bytes.get(..LINKED_HEADER_BYTES)?.try_into().unwrap();
     let bytes = bytes.get(..linked_table_len(header)?)?;
     let end = usize::try_from(u64::from_le_bytes(header[16..24].try_into().unwrap())).ok()?;
-    let (points, remainder) = bytes
-        .get(LINKED_HEADER_BYTES..end)?
-        .as_chunks::<LINKED_POINT_BYTES>();
-    if !remainder.is_empty() {
-        return None;
+    let mut points = bytes.get(LINKED_HEADER_BYTES..end)?;
+    let mut file_at = None;
+    while !points.is_empty() {
+        let key = try_take_uleb(&mut points)?;
+        if key == 0 {
+            let at = end - points.len();
+            let delta = i32::from_le_bytes(points.get(..4)?.try_into().unwrap());
+            points = &points[4..];
+            file_at = Some(at.checked_add_signed(delta as isize)?.checked_sub(end)?);
+            continue;
+        }
+        if key > site {
+            return None;
+        }
+        let line = u32::try_from(try_take_uleb(&mut points)?).ok()?;
+        let column = u32::try_from(try_take_uleb(&mut points)?).ok()?;
+        if key == site {
+            let file = bytes[end..].get(file_at?..)?;
+            let len = u32::from_le_bytes(file.get(..4)?.try_into().unwrap()) as usize;
+            let path = file.get(36..36usize.checked_add(len)?)?;
+            return Some((std::str::from_utf8(path).ok()?, line, column));
+        }
     }
-    let word = |row: &[u8], at| u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
-    let site = u32::try_from(site).ok()?;
-    let index = points
-        .binary_search_by_key(&site, |row| word(row, 0))
-        .ok()?;
-    let row = &points[index];
-    let offset = LINKED_HEADER_BYTES + index * LINKED_POINT_BYTES + 12;
-    let file_at = offset.checked_add_signed(word(row, 12) as i32 as isize)?;
-    let file = bytes.get(file_at..)?;
-    let len = u32::from_le_bytes(file.get(..4)?.try_into().unwrap()) as usize;
-    let path = file.get(36..36usize.checked_add(len)?)?;
-    Some((std::str::from_utf8(path).ok()?, word(row, 4), word(row, 8)))
+    None
 }
 
 pub fn encode(text: &str) -> Vec<u8> {
@@ -399,5 +421,39 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn linked_points_keep_sparse_file_groups_and_full_width_positions() {
+        let mut bytes = vec![0; LINKED_HEADER_BYTES];
+        bytes[..8].copy_from_slice(&LINKED_TAG.to_le_bytes());
+        let mut references = Vec::new();
+        for (site, line, col) in [(1, 1, 2), (SITE_END - 1, u32::MAX, u32::MAX)] {
+            bytes.push(0);
+            references.push(bytes.len());
+            bytes.extend_from_slice(&[0; 4]);
+            bytes.extend(linked_point(site, line, col));
+        }
+        let end = bytes.len() as u64;
+        bytes[16..24].copy_from_slice(&end.to_le_bytes());
+        for (at, path) in references.into_iter().zip(["one", "two"]) {
+            let delta = (bytes.len() - at) as i32;
+            bytes[at..at + 4].copy_from_slice(&delta.to_le_bytes());
+            bytes.extend_from_slice(&3u32.to_le_bytes());
+            bytes.extend_from_slice(&[0; 32]);
+            bytes.extend_from_slice(path.as_bytes());
+        }
+        let len = bytes.len() as u64;
+        bytes[8..16].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(linked_position(&bytes, 1), Some(("one", 1, 2)));
+        assert_eq!(linked_position(&bytes, 2), None);
+        assert_eq!(
+            linked_position(&bytes, SITE_END - 1),
+            Some(("two", u32::MAX, u32::MAX))
+        );
+        for i in 0..bytes.len() {
+            assert_eq!(linked_position(&bytes[..i], SITE_END - 1), None);
+        }
+        bytes[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(linked_position(&bytes, 1), None);
     }
 }

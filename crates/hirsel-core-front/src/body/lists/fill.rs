@@ -16,7 +16,6 @@ impl Cx<'_, '_, '_> {
         }
         let old_len = self.carrier_word(header, carrier, SeqWord::Len, n);
         let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
-        self.charge_elements(table::COPY, item, count, n)?;
         let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
         let filling = self.list_compare(CompareOp::Ne, count, zero, n);
         let fill = self.new_block(&[]);
@@ -62,6 +61,7 @@ impl Cx<'_, '_, '_> {
                 self.require_invariant(in_cap, n);
                 let base = self.carrier_deref_index(header, carrier, old_len, place, n);
                 let base = self.pointer(base, n);
+                self.charge_work(table::COPY, bytes, n)?;
                 self.runtime_row(
                     hirsel_core_ir::RtOp::ZeroBytes,
                     &[Arg::Value(data), Arg::Value(base), Arg::Value(bytes)],
@@ -70,6 +70,7 @@ impl Cx<'_, '_, '_> {
                 self.jump(commit, &[], n);
                 self.start(stores);
             }
+            self.charge_elements(table::COPY, item, count, n)?;
             let one = self.konst(Ty::Scalar(Scalar::U64), 1, n)?;
             let test = self.new_block(&[Ty::Scalar(Scalar::U64)]);
             let store = self.new_block(&[]);

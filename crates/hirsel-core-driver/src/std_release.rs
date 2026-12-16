@@ -20,11 +20,8 @@
 //! wait, whose private and returnable variants a program builds.
 //!
 //! The unit and a program meet at five contracts:
-//! - callable: each root is defined under its instance symbol, and one
-//!   with a step-free body also under that body's code symbol;
-//! - step: each root's [`Summary`] (step-free body, opens a bound,
-//!   launches) stands in the program's step specialisation for the body it
-//!   calls;
+//! - callable: each root is defined under its instance symbol;
+//! - launch: each root's [`Summary`] records whether it reaches a launch digest;
 //! - width: neither side resolves a blob's `W` over the other's bodies;
 //! - link: every other strong definition of the unit is renamed into its
 //!   own namespace (`$std`), so no name the unit defines meets a program's;
@@ -71,7 +68,7 @@ mod selection;
 mod stored;
 use stored::{code_name, load_record, named_rows, record_files, whole};
 
-const STD_SCHEMA: u32 = 20;
+const STD_SCHEMA: u32 = 21;
 
 /// The largest body, in LLVM instructions after the std's optimiser, the std
 /// lends a program's inliner. LLVM's inline cost decides each call site; this

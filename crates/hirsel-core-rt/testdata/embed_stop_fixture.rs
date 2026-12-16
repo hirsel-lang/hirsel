@@ -14,7 +14,6 @@ use hirsel_rt_kernel::run_stop::EndReason;
 use hirsel_rt_kernel::run_stop::Execution;
 use hirsel_rt_kernel::run_stop::run_contained_worker;
 use hirsel_rt_kernel::steps;
-use hirsel_rt_kernel::steps::EMBED_QUANTUM;
 use hirsel_rt_kernel::tasks::layout::ValueLayout;
 use hirsel_rt_kernel::worker_fault::{RUNTIME_ROOM, room};
 use hirsel_rt_kernel::{process::MainResult, tasks::SchedulerProvider};
@@ -372,7 +371,7 @@ pub unsafe extern "C" fn embed_fixture_host_stop() -> i32 {
             loop {
                 (*context).steps = 0;
                 steps::hirsel_core_step_out(context, 0);
-                if (*context).steps != EMBED_QUANTUM {
+                if (*context).steps != steps::SLICE as i64 {
                     return 9;
                 }
                 n += 1;

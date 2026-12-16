@@ -130,7 +130,7 @@ impl Function<'_, '_, '_> {
         1
     }
     fn step(&mut self, fail: Option<BlockId>) -> Result<()> {
-        if self.calls.component || self.step_free {
+        if self.calls.component {
             return Ok(());
         }
         // Keep the counter in its existing Context word. A function-long SSA
@@ -163,8 +163,7 @@ impl Function<'_, '_, '_> {
             &[Ty::Scalar(Scalar::U8)],
             &[slow_ctx, site],
         )?[0];
-        self.call_failure(status, fail)?;
-        self.b.ins().jump(ready, &[]);
+        self.checked_exit(status, fail, ready);
         self.b.switch_to_block(ready);
         Ok(())
     }

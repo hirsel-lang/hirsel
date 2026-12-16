@@ -302,18 +302,14 @@ impl Context {
         Self {
             current,
             events: 0,
-            steps: if execution.is_some_and(crate::execution::Generation::is_contained) {
-                steps::EMBED_QUANTUM
-            } else {
-                steps::UNBOUNDED
-            },
+            steps: steps::SLICE as i64,
             step_bounds: crate::steps::Bounds::default(),
             step_ids: crate::steps::Ids::default(),
             heap_heads: std::ptr::null(),
             execution: execution.map_or(std::ptr::null(), std::ptr::from_ref),
             #[cfg(feature = "testing")]
             step_observation: None,
-            step_slice_tail: crate::steps::SLICE,
+            step_slice_tail: 0,
             import_credit: None,
             contained_active: false,
             activation: None,

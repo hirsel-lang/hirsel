@@ -54,6 +54,7 @@ pub mod tls;
 pub mod tls_server;
 pub mod udp_net;
 pub mod unix_net;
+pub mod work;
 pub mod xxh3;
 pub mod zero;
 

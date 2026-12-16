@@ -179,6 +179,8 @@ fn emit_missing_rows(
                     options::optimized(options, instance),
                 );
                 let symbols = materialized.link_symbols(instance, &module, &names);
+                let mut module = module;
+                module.to_mut().toolchain_cursors = true;
                 match emit_bound(
                     module,
                     (symbols, imports),
@@ -945,6 +947,8 @@ pub(super) fn emit_v4_instances<'v>(
                     options::optimized(options, instance),
                 );
                 let symbols = materialized.link_symbols(instance, &module, names);
+                let mut module = module;
+                module.to_mut().toolchain_cursors = true;
                 let object = emit_bound(
                     module,
                     (symbols, imports.as_ref()),

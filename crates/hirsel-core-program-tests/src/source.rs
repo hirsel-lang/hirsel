@@ -173,12 +173,16 @@ impl SourceProgram {
             )
             .unwrap();
         let reached = units.modules().unwrap();
-        let joined = hirsel_core_materialize::join(
+        let mut joined = hirsel_core_materialize::join(
             &reached,
             roots.first().expect("source fixture has a concrete root"),
         )
         .unwrap()
         .0;
+        joined.toolchain_cursors = checked
+            .product
+            .index
+            .supplied_by_toolchain(&package("core"));
         if let Err(error) = hirsel_core_ir::wf::module(&joined) {
             let listing = hirsel_core_ir::text::print(&joined);
             let function = error.split(':').next().unwrap();
@@ -209,7 +213,14 @@ impl SourceProgram {
                 .then(|| (key.definition.0.name.clone(), FuncId(i as u32)))
             })
             .collect();
-        let modules = reached.iter().map(|u| u.module.clone()).collect();
+        let modules = reached
+            .iter()
+            .map(|u| {
+                let mut module = u.module.clone();
+                module.toolchain_cursors = joined.toolchain_cursors;
+                module
+            })
+            .collect();
         (
             Self {
                 modules,

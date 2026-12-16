@@ -275,15 +275,24 @@ impl Function<'_, '_, '_> {
         self.b.switch_to_block(next);
     }
     pub fn call_failure(&mut self, status: Value, target: Option<BlockId>) -> Result<()> {
+        let next = self.b.create_block();
+        self.checked_exit(status, target, next);
+        self.b.switch_to_block(next);
+        Ok(())
+    }
+
+    pub(super) fn checked_exit(
+        &mut self,
+        status: Value,
+        target: Option<BlockId>,
+        ready: ir::Block,
+    ) {
         let failed = if let Some(target) = target {
             self.blocks[target.index()]
         } else {
             self.propagation_block()
         };
-        let next = self.b.create_block();
-        self.b.ins().brif(status, failed, &[], next, &[]);
-        self.b.switch_to_block(next);
-        Ok(())
+        self.b.ins().brif(status, failed, &[], ready, &[]);
     }
     pub fn checked_binary(
         &mut self,

@@ -808,14 +808,6 @@ impl<'a> FastVec<'a> {
                 self.serde_fallback(v);
             }
         }
-        self.len(m.step_free.len());
-        if !m.step_free.is_empty() {
-            for (k, v) in &m.step_free {
-                self.ensure(5);
-                self.var_u32_u(k.0);
-                self.serde_fallback(v);
-            }
-        }
     }
 
     fn debug_binding(&mut self, b: &DebugBinding) {

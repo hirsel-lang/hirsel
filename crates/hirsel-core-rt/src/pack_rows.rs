@@ -62,6 +62,7 @@ mod functions {
     pub(super) use hirsel_rt_host::tls_server::*;
     pub(super) use hirsel_rt_host::udp_net::abi::*;
     pub(super) use hirsel_rt_host::unix_net::*;
+    pub(super) use hirsel_rt_host::work::*;
     pub(super) use hirsel_rt_host::xxh3::*;
     pub(super) use hirsel_rt_host::zero::*;
     pub(super) use hirsel_rt_kernel::abi::*;

@@ -16,6 +16,15 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         };
         let derived = has_param(&self.t, t) || self.comparable(t, 0).is_err();
         if derived {
+            if let Some(item) = self.walked_list(t) {
+                let equality = matches!(op, CompareOp::Eq | CompareOp::Ne);
+                let Some(order) = self.list_order(t, item, [l, r], equality, n) else {
+                    return Ok(None);
+                };
+                return Ok(self
+                    .konst(Ty::Scalar(Scalar::I8), 0, n)
+                    .map(|zero| self.list_compare(op, order, zero, n)));
+            }
             self.charge_derived(t, l, r, n);
         }
         if derived && matches!(op, CompareOp::Eq | CompareOp::Ne) {
@@ -115,8 +124,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let word = t == UNIT || value_ty(&self.t, t).ok().flatten().is_some() || self.word_like(t);
         let derived = !word && (has_param(&self.t, t) || self.comparable(t, 0).is_err());
         let (left, right) = if derived {
-            self.charge_derived(t, l, r, n);
-            let ordering = self.key_operation(key_glue::KeyOp::Order, t, &[l, r], n)?;
+            let ordering = if let Some(item) = self.walked_list(t) {
+                self.list_order(t, item, [l, r], false, n)?
+            } else {
+                self.charge_derived(t, l, r, n);
+                self.key_operation(key_glue::KeyOp::Order, t, &[l, r], n)?
+            };
             (ordering, self.konst(ord, 0, n)?)
         } else if t == UNIT {
             let zero = self.konst(ord, 0, n)?;
@@ -529,6 +542,162 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             );
             self.start(next);
         }
+    }
+
+    fn walked_list(&mut self, t: TyId) -> Option<TyId> {
+        if !self.steps_in_source || !self.live() {
+            return None;
+        }
+        let TyKind::Adt(d, args) = self.t.kind(self.bare(t)) else {
+            return None;
+        };
+        if self.p.decls[d.index()].role != Some(Role::List) {
+            return None;
+        }
+        let item = args[0];
+        if has_param(&self.t, t)
+            || matches!(self.rep(item).ok()?, Rep::None | Rep::Scalar(Ty::Ptr(_)))
+        {
+            return None;
+        }
+        matches!(self.rep(t).ok()?, Rep::Place(_)).then_some(item)
+    }
+
+    fn list_order(
+        &mut self,
+        t: TyId,
+        item: TyId,
+        [l, r]: [Option<ValueId>; 2],
+        equality: bool,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let (l, r) = (l?, r?);
+        let u = Ty::Scalar(Scalar::U64);
+        let ord = Ty::Scalar(Scalar::I8);
+        let zero = self.konst(u, 0, n)?;
+        let one = self.konst(u, 1, n)?;
+        let equal = self.konst(ord, 0, n)?;
+        let carrier = self.list_carrier(item, n)?;
+        let a = self.carrier_word(l, carrier, SeqWord::Len, n);
+        let b = self.carrier_word(r, carrier, SeqWord::Len, n);
+        let shorter = self.value(u);
+        self.inst(
+            Inst::Binary {
+                result: shorter,
+                op: BinaryOp::Min,
+                left: a,
+                right: b,
+                fail: None,
+            },
+            n,
+        );
+        let header = self.layout_size(t, true, n)?;
+        let width = self.layout_size(item, true, n)?;
+        let add = |cx: &mut Self, x, y| cx.list_arith(ArithOp::Add, ArithMode::Wrapping, x, y, n).0;
+        let base = add(self, header, one);
+        let per = add(self, width, one);
+        let position = |cx: &mut Self, i| {
+            let bytes = cx
+                .list_arith(ArithOp::Mul, ArithMode::Wrapping, i, per, n)
+                .0;
+            add(cx, base, bytes)
+        };
+        let units = position(self, shorter);
+        let row = self.open_span("work_open_walk", units, n)?;
+        // The list itself used to enter the recursive walk once, even on
+        // a length mismatch. Child entries still run the checked walk.
+        if let Rep::Place(list) = self.rep(t).ok()?
+            && super::depth_steps::reaches_itself(&self.e.module.types, list)
+        {
+            self.source_step(n);
+            self.settle_span(row, zero, false, n)?;
+        }
+        let head = self.new_block(&[u]);
+        let second = self.new_block(&[]);
+        let body = self.new_block(&[]);
+        let end = self.new_block(&[]);
+        let early = self.new_block(&[ord]);
+        let result = self.new_block(&[ord]);
+        if equality {
+            let mismatch = self.new_block(&[]);
+            let lengths_match = self.new_block(&[]);
+            let same = self.list_compare(CompareOp::Eq, a, b, n);
+            self.list_branch(same, lengths_match, mismatch, n);
+            self.start(mismatch);
+            self.settle_span(row, zero, true, n)?;
+            let different = self.konst(ord, 1, n)?;
+            self.jump(result, &[different], n);
+            self.start(lengths_match);
+        }
+        self.jump(head, &[zero], n);
+        self.start(head);
+        let i = self.block_params(head)[0];
+        let more = self.list_compare(CompareOp::Lt, i, a, n);
+        self.list_branch(more, second, end, n);
+        self.start(second);
+        let more = self.list_compare(CompareOp::Lt, i, b, n);
+        self.list_branch(more, body, end, n);
+        self.start(body);
+        let next = add(self, i, one);
+        let through = position(self, next);
+        let place = self.place_of(item, n);
+        let before = position(self, i);
+        if matches!(place, Some(PlaceTy::Declared(_))) {
+            // Settle just the prefix before nested work. A wide item can
+            // span several offers, so its end cannot be settled here.
+            self.span_cover(row, before, n)?;
+            self.settle_span(row, before, false, n)?;
+        } else {
+            self.span_cover(row, through, n)?;
+        }
+        if let Some(place) = place {
+            for header in [l, r] {
+                let current = self.carrier_word(header, carrier, SeqWord::Len, n);
+                let fits = self.list_compare(CompareOp::Lt, i, current, n);
+                self.require_invariant(fits, n);
+            }
+            let left = self.element_address(item, l, carrier, i, place, n)?;
+            let right = self.element_address(item, r, carrier, i, place, n)?;
+            match place {
+                PlaceTy::Value(word) => {
+                    let x = self.read_bits(left, word, n);
+                    let y = self.read_bits(right, word, n);
+                    self.scalars(x, y, early, equality, n);
+                }
+                PlaceTy::Declared(_) => {
+                    // Child glue may itself be metered. No partial result is
+                    // published while it runs, and its window can change.
+                    let args = [Some(self.pointer(left, n)), Some(self.pointer(right, n))];
+                    let op = if equality {
+                        key_glue::KeyOp::Equal
+                    } else {
+                        key_glue::KeyOp::Order
+                    };
+                    let answer = self.key_operation(op, item, &args, n)?;
+                    self.settle_span(row, before, false, n)?;
+                    self.span_cover(row, through, n)?;
+                    if equality {
+                        let yes = self.konst(Ty::Scalar(Scalar::Bool), 1, n)?;
+                        self.scalars(answer, yes, early, true, n);
+                    } else {
+                        self.scalars(answer, equal, early, false, n);
+                    }
+                }
+            }
+        }
+        self.jump(head, &[next], n);
+        self.start(early);
+        let diff = self.block_params(early)[0];
+        self.settle_span(row, through, true, n)?;
+        self.jump(result, &[diff], n);
+        self.start(end);
+        self.settle_span(row, units, false, n)?;
+        if !equality {
+            self.scalars(a, b, result, false, n);
+        }
+        self.jump(result, &[equal], n);
+        self.start(result);
+        Some(self.block_params(result)[0])
     }
 
     fn charge_derived(&mut self, t: TyId, l: Option<ValueId>, r: Option<ValueId>, n: NodeId) {

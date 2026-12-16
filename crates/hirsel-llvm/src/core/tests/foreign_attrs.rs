@@ -133,6 +133,60 @@ b0(v0: u64):
 }
 
 #[test]
+fn work_steps_debits_every_fast_path_and_checks_a_full_turn() {
+    for units in ["v0", "v2", "v3", "v4"] {
+        let module = text::parse(&format!(
+            "core v1
+sig g0 = (u64) -> ()
+sig g1 = (u64, u64, u64) -> ()
+inst n0 = tests@0/steps/work [] []
+fn f0 = n0 g0 {{
+b0(v0: u64):
+  v1: u64 = const 0
+  v2: u64 = const 65535
+  v3: u64 = const 65536
+  v4: u64 = const 65537
+  call rt.work_steps g1 ({units}, v1, v1)
+  return
+}}
+",
+        ))
+        .unwrap();
+        wf::module(&module).unwrap();
+        let ir = emit_ir(&module).unwrap();
+        assert!(ir.contains("@hirsel_core_work_steps("), "{ir}");
+        assert!(
+            !ir.lines()
+                .any(|line| line.contains("icmp sgt i64") && line.ends_with(", 65536")),
+            "{ir}"
+        );
+        if matches!(units, "v3" | "v4") {
+            assert!(!ir.contains("work_steps_fast"), "{ir}");
+            continue;
+        }
+        let (guard, tail) = ir
+            .split_once("\nwork_steps_fast")
+            .unwrap_or_else(|| panic!("{ir}"));
+        assert!(guard.contains("icmp sgt i64"), "{ir}");
+        if units == "v0" {
+            assert!(
+                guard.contains("icmp ult i64")
+                    && guard.contains(", 65536")
+                    && guard.contains("and i1"),
+                "{ir}"
+            );
+        }
+        let (fast, _) = tail.split_once("\nwork_steps_slow").unwrap();
+        assert!(!fast.contains("select i1"), "{ir}");
+        let (before, _) = fast
+            .split_once(" = sub i64 ")
+            .unwrap_or_else(|| panic!("{ir}"));
+        let debit = before.split_whitespace().last().unwrap();
+        assert!(fast.contains(&format!("store i64 {debit},")), "{ir}");
+    }
+}
+
+#[test]
 fn growing_packed_workers_preserve_partition_keys_and_objects() {
     use hirsel_llvm_lazy::{Lend, ReleaseSchedule, Unheld, lower_release};
     let mut module = partition_imports();
@@ -222,22 +276,119 @@ fn release_partition_imports_always_inline_with_steps_and_leaf_calls() {
                 && line.contains(&format!("@{step_helper}"))),
         "caller partition should import Inline::Always helper with Inst::Step and leaf call:\n{caller_ir}"
     );
+    let work_ir = caller_ir
+        .split("define available_externally ")
+        .skip(1)
+        .find(|body| {
+            body.lines()
+                .next()
+                .unwrap()
+                .contains(&format!("@{work_helper}"))
+        })
+        .expect("caller partition imports the inline work helper")
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    // Nine units at quantum 32 cost one step. The native sink numbers blocks.
     assert!(
-        caller_ir
+        work_ir
             .lines()
-            .any(|line| line.starts_with("define available_externally ")
-                && line.contains(&format!("@{work_helper}"))),
-        "caller partition should import Inline::Always helper with RtOp::WorkSteps:\n{caller_ir}"
-    );
-    assert!(
-        caller_ir.contains("icmp sgt i64")
-            && caller_ir.contains(", 65536")
-            && caller_ir.contains("@hirsel_core_work_steps("),
-        "RtOp::WorkSteps should emit inline fast path and cold slow path:\n{caller_ir}"
+            .any(|line| line.contains("icmp sgt i64") && line.contains(", 1,"))
+            && work_ir.contains("sub i64")
+            && !work_ir.contains("select i1")
+            && work_ir.contains("@hirsel_core_work_steps("),
+        "RtOp::WorkSteps should emit inline fast path and cold slow path:\n{work_ir}"
     );
     assert!(
         !caller_ir.contains(&format!("define weak_odr {{ i64, i8 }} @{step_helper}("))
             && !caller_ir.contains(&format!("define weak_odr {{ i64, i8 }} @{work_helper}(")),
         "imported helpers must not emit duplicate weak_odr public wrappers:\n{caller_ir}"
     );
+}
+
+#[test]
+fn paired_work_preserves_charge_and_refuses_mismatched_spans() {
+    let source = r#"core v1
+type t0 = own "H" { w: array 5 u32 }
+sig g0 = (borrow mut(place t0), borrow mut(storage seq u8)) -> ()
+sig g1 = (u64, u64, u64) -> ()
+sig g2 = (borrow mut(place t0), borrow view(storage seq u8), u64) -> ()
+inst n0 = sample@1/count/kernel [] []
+fn f0 = n0 g0 {
+b0(v0: ptr(place t0), v1: ptr(storage seq u8)):
+  step
+  v2: u64 = const 5
+  v3: u64 = const 320
+  v4: u64 = const 8
+  v5: u64 = const 0
+  call rt.work_steps g1 (v3, v4, v5)
+  call rt.sha1_compress g2 (v0, v1, v2)
+  return
+}
+"#;
+
+    let emit = |s: &str| {
+        let m = text::parse(s).unwrap();
+        wf::module(&m).unwrap();
+        emit_ir(&m).unwrap()
+    };
+    let ir = emit(source);
+    assert!(ir.contains("@hirsel_core_sha1_compress_work("), "{ir}");
+    assert!(!ir.contains("@hirsel_core_work_steps("), "{ir}");
+    for other in [
+        source.replace("const 320", "const 319"),
+        source.replace("const 8", "const 9"),
+        source.replace("const 0", "const 1"),
+        source.replace("  call rt.sha1", "  step\n  call rt.sha1"),
+    ] {
+        let ir = emit(&other);
+        assert!(ir.contains("@hirsel_core_work_steps("), "{ir}");
+        assert!(!ir.contains("@hirsel_core_sha1_compress_work("), "{ir}");
+    }
+}
+
+#[test]
+fn paired_work_advances_only_after_the_store() {
+    let source = r#"core v1
+type t0 = own "sample@1/count/Buf" { bytes: seq u8 }
+sig g0 = (&mut t0, u64, u8) -> ()
+sig g1 = (u64, u64, u64) -> ()
+inst n0 = sample@1/count/bytes [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 deref index v6 : u8
+  addr a1 = v0 field 0 seq len : u64
+b0(v0: ptr(place t0), v1: u64, v2: u8):
+  v3: u64 = const 0
+  v4: u64 = const 12
+  v5: u64 = const 1
+  address a1
+  v9: u64 = read a1
+  v10: bool = le v1, v9
+  branch v10, b4, b3
+b1(v6: u64):
+  v7: bool = lt v6, v1
+  branch v7, b2, b3
+b2:
+  address a0
+  store a0, v2
+  v8: u64 = wrapping_add v6, v5
+  jump b1(v8)
+b3:
+  return
+b4:
+  call rt.work_steps g1 (v1, v4, v3)
+  jump b1(v3)
+}
+"#;
+
+    let m = text::parse(source).unwrap();
+    wf::module(&m).unwrap();
+    let ir = emit_ir(&m).unwrap();
+    let (before, after) = ir
+        .split_once("\nwork_advance")
+        .unwrap_or_else(|| panic!("{ir}"));
+    assert!(before.contains("store i8 "), "{ir}");
+    assert!(after.contains("@hirsel_core_work_next("), "{ir}");
+    assert!(ir.contains("@hirsel_core_work_begin("), "{ir}");
+    assert!(!ir.contains("@hirsel_core_work_steps("), "{ir}");
 }

@@ -783,7 +783,7 @@ impl LaunchedPlace {
     }
 
     /// Force-stop a stuck or timed-out generation (stops pure Hirsel loops via
-    /// `EMBED_QUANTUM` and wakes parked waiters) and join the worker thread.
+    /// each turn point and wakes parked waiters) and join the worker thread.
     pub(crate) fn force_stop_and_join(&self) {
         self.bridge.host_stopping.store(true, Ordering::Release);
         self.generation_end.request_host_stop();

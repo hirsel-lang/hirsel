@@ -22,7 +22,6 @@ impl Cx<'_, '_, '_> {
         let old_len = self.carrier_word(header, carrier, SeqWord::Len, n);
         let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
         let src_len = self.carrier_word(source, carrier, SeqWord::Len, n);
-        self.charge_elements(table::COPY, item, count, n)?;
         let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
         let copying = self.list_compare(CompareOp::Ne, count, zero, n);
         let copy = self.new_block(&[]);
@@ -39,6 +38,7 @@ impl Cx<'_, '_, '_> {
         if let Some(elem_place) = self.rep_at(item, n)?.stored() {
             let from = self.carrier_deref_index(source, carrier, zero, elem_place, n);
             let to = self.carrier_deref_index(header, carrier, old_len, elem_place, n);
+            self.charge_elements(table::COPY, item, count, n)?;
             self.inst(
                 Inst::Copy {
                     to,
@@ -48,6 +48,8 @@ impl Cx<'_, '_, '_> {
                 },
                 n,
             );
+        } else {
+            self.charge_elements(table::COPY, item, count, n)?;
         }
         self.set_carrier_word(header, carrier, SeqWord::Len, len, n);
         self.jump(done, &[], n);

@@ -110,13 +110,12 @@ pub(super) fn record(
         module.functions[0].signature,
         &mut closures,
     );
-    let summary =
-        hirsel_core_ir::step_contexts::specialize_library(&mut module.clone(), &[FuncId(0)])
-            .into_iter()
-            .next()
-            .ok_or(AdmissionError::Malformed(
-                "a library member has no root summary",
-            ))?;
+    let summary = hirsel_core_ir::step_contexts::library_summaries(module, &[FuncId(0)])
+        .into_iter()
+        .next()
+        .ok_or(AdmissionError::Malformed(
+            "a library member has no root summary",
+        ))?;
     let encoded = abi.encode();
     let probe = DecodeBudget::new(DecodeLimits {
         bytes: usize::MAX,

@@ -9,6 +9,13 @@ mod window;
 use neutral_runtime::neutral_runtime;
 pub(super) use regions::{Region, batch};
 
+pub(super) fn many_checks(body: &Body) -> bool {
+    body.blocks.iter().flat_map(|b| b.insts.get(&body.insts).unwrap()).filter(|i| {
+        matches!(i, Inst::Step { .. })
+            || matches!(i, Inst::Call { call } if body.calls[call.index()].callee == Callee::Runtime(RtOp::WorkSteps))
+    }).nth(1).is_some()
+}
+
 fn next(body: &Body, block: usize) -> Option<Vec<usize>> {
     let edge = |e: EdgeId| body.edges[e.index()].target.index();
     Some(match &body.terminators[block] {
@@ -56,7 +63,7 @@ pub(super) fn neutral_inst(module: &Module, body: &Body, inst: &Inst, neutral: &
         Inst::SeqTruncate { .. } => hirsel_core_ir::cut_row(inst)
             .is_none_or(|t| inert_drop(module, t.index(), &mut BTreeSet::new())),
         Inst::Call { call } => match body.calls[call.index()].callee {
-            Callee::Direct(f) => neutral[f.index()],
+            Callee::Direct(f) => !paired_work::cursor_call(module, f) && neutral[f.index()],
             Callee::Runtime(op) => neutral_runtime(op),
             Callee::Indirect(_) | Callee::Closure(_) | Callee::PackExport(_) => false,
         },
@@ -155,7 +162,7 @@ pub(super) fn groups(
             }
             at += 1;
         }
-        if cost > 1 {
+        if cost > 1 && end - start <= 3 * cost as usize {
             let start = range.start as usize + start;
             let end = range.start as usize + end;
             groups.insert(start, Group { start, end, cost });

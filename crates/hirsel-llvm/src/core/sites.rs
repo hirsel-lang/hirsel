@@ -306,7 +306,6 @@ pub(super) fn debug_plan(
     module: &Module,
     function_symbols: &[String],
     versioned: Option<&[bool]>,
-    step_dispatch: &[Option<FuncId>],
     analyses: &Analyses,
     target: Target,
     release: bool,
@@ -398,14 +397,9 @@ pub(super) fn debug_plan(
             ty: signature,
             unit,
         };
-        let body_base = if step_dispatch[i].is_some() {
-            super::step_free::checked(base)
-        } else {
-            base.to_owned()
-        };
         let (abi, has_status) = analyses.body_abi(module, target, i);
         let suffix = abi.suffix(has_status);
-        let linkage = format!("{body_base}{suffix}");
+        let linkage = format!("{base}{suffix}");
         let scope = node(subprogram(linkage));
         let fallback = node(Metadata::Location {
             line: 0,

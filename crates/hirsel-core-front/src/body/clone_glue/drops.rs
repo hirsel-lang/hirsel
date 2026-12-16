@@ -118,26 +118,20 @@ impl Derive<'_> {
                 });
             }
             FieldTy::Seq(_) if hirsel_core_layout::storage_free(&self.module.types, field) => {}
-            FieldTy::Seq(_) | FieldTy::FrozenBytes => {
-                let is_frozen = matches!(field, FieldTy::FrozenBytes);
-                let byte = FieldTy::Scalar(Scalar::U8);
-                let item = if let FieldTy::Seq(item) = field {
-                    &**item
-                } else {
-                    &byte
-                };
+            FieldTy::FrozenBytes => {
+                // A retained literal and a heap block have different owners.
+                // Use the ordinary carrier drop for both rollback paths.
+                let ty = seq_wrapper_row(self.module, &mut self.recipes, field)?;
+                c.inst(Inst::Drop {
+                    address: at,
+                    ty,
+                    fail: None,
+                });
+            }
+            FieldTy::Seq(item) => {
                 let u = Ty::Scalar(Scalar::U64);
-                let data_ty = if is_frozen {
-                    byte_storage_ptr(self.module)
-                } else {
-                    storage_ptr(self.module, field.clone())
-                };
-                let cap = if is_frozen {
-                    let cp = c.word_field_addr(at, 2, PlaceTy::Value(u));
-                    c.read_at(cp, u)
-                } else {
-                    c.read_seq_word(at, SeqWord::Cap, u)
-                };
+                let data_ty = storage_ptr(self.module, field.clone());
+                let cap = c.read_seq_word(at, SeqWord::Cap, u);
                 let zero = c.constant(0);
                 let held = c.compare(CompareOp::Ne, cap, zero);
                 let (yes, done) = (c.block(&[]), c.block(&[]));
@@ -146,11 +140,7 @@ impl Derive<'_> {
                 if self.owns(item, &mut vec![]) {
                     self.pop_drops(c, item, at)?;
                 }
-                let data = if is_frozen {
-                    c.word_field_addr(at, 0, PlaceTy::Value(data_ty))
-                } else {
-                    c.seq_word(at, SeqWord::Data, data_ty)
-                };
+                let data = c.seq_word(at, SeqWord::Data, data_ty);
                 let block = c.take_at(data, data_ty);
                 let charge = self.seq_charge(c, item, cap);
                 c.inst(Inst::Free { block, charge });

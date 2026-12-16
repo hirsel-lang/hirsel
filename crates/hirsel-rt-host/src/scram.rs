@@ -181,7 +181,7 @@ pub unsafe extern "C" fn hirsel_core_scram_sha256(
             Ok(transcript) => transcript,
             Err(error) => return refusal(error as u8),
         };
-        if !hirsel_rt_kernel::steps::take_many(context, transcript.iterations().into(), site) {
+        if !hirsel_rt_kernel::steps::take_charge(context, transcript.iterations().into(), site) {
             return Outcome::CANCELLED;
         }
         let payer = (*context).current.payer();

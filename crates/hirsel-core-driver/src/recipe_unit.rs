@@ -290,6 +290,7 @@ impl Publication {
             })
             .collect::<Result<_, AdmissionError>>()?;
         Ok(Self {
+            checked_source: false,
             root,
             recipe_len,
             decoded_bytes,

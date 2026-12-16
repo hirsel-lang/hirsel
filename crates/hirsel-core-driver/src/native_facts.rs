@@ -13,15 +13,13 @@ pub(crate) struct ProgramFacts {
     pub consumed: Vec<Vec<BodyFacts>>,
 }
 
-/// `step_contexts`: the joined module was specialized by step context
-/// ([`hirsel_core_ir::step_contexts`]), which rewrites bodies in place.
 pub(crate) fn key(
     compiler: ContentHash,
     entry: &DefPath,
     modules: &[ContentHash],
     instances: &[hirsel_core_ir::Identity],
     recorded: &[ContentHash],
-    step_contexts: bool,
+    closed_image: bool,
 ) -> io::Result<ContentHash> {
     hirsel_core_ids::encoding::key(
         "hirsel.native-program-facts.v2",
@@ -32,7 +30,7 @@ pub(crate) fn key(
             modules,
             instances,
             recorded,
-            step_contexts,
+            closed_image,
         ),
     )
 }

@@ -413,7 +413,6 @@ pub struct Applied {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stackful {
     Callee,
-    StepFree,
     Entry(Refusal),
 }
 
@@ -567,8 +566,7 @@ pub fn apply(module: &mut Module) -> Applied {
                       ok: &[bool],
                       shapes: &BTreeMap<usize, Shape>,
                       rejected_roots: &BTreeSet<(FuncId, FuncId)>| {
-        let free_of = |g: FuncId| module.step_free.get(&g).map_or(g, |s| s.body);
-        let mut roots: Vec<(Spawn, Form, Option<Form>)> = vec![];
+        let mut roots: Vec<(Spawn, Form)> = vec![];
         let mut stackful = vec![];
         for spawn in spawns(module) {
             if rejected_roots.contains(&(spawn.entry, spawn.callee)) {
@@ -581,7 +579,6 @@ pub fn apply(module: &mut Module) -> Applied {
                 }
                 continue;
             }
-            let selects = module.step_free.get(&spawn.entry).filter(|s| s.dispatch);
             let form = |entry: FuncId, callee: FuncId| -> Result<Form, Stackful> {
                 if !ok[callee.index()] || !owns[callee.index()] {
                     return Err(Stackful::Callee);
@@ -591,29 +588,7 @@ pub fn apply(module: &mut Module) -> Applied {
                 if let Some(r) = refusal(module, function, old) {
                     return Err(Stackful::Entry(r));
                 }
-                let indirect = if entry == spawn.entry {
-                    spawn.indirect
-                } else {
-                    let calls: Vec<CallId> = old
-                        .insts
-                        .iter()
-                        .filter_map(|i| match *i {
-                            Inst::Call { call }
-                                if matches!(
-                                    old.calls[call.index()].callee,
-                                    Callee::Indirect(_)
-                                ) =>
-                            {
-                                Some(call)
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    let [call] = calls[..] else {
-                        return Err(Stackful::StepFree);
-                    };
-                    call
-                };
+                let indirect = spawn.indirect;
                 let mut body = forwarded(old);
                 body.calls[indirect.index()].callee = Callee::Direct(callee);
                 body.calls[indirect.index()].signature = module.functions[callee.index()].signature;
@@ -635,14 +610,9 @@ pub fn apply(module: &mut Module) -> Applied {
                     shape: s,
                 })
             };
-            let checked = form(spawn.entry, spawn.callee);
-            let free = match selects {
-                Some(free) => form(free.body, free_of(spawn.callee)).map(Some),
-                None => Ok(None),
-            };
-            match (checked, free) {
-                (Ok(checked), Ok(free)) => roots.push((spawn, checked, free)),
-                (Err(why), _) | (_, Err(why)) => {
+            match form(spawn.entry, spawn.callee) {
+                Ok(form) => roots.push((spawn, form)),
+                Err(why) => {
                     if owns[spawn.callee.index()] {
                         stackful.push((spawn.entry, spawn.callee, why));
                     }
@@ -651,13 +621,12 @@ pub fn apply(module: &mut Module) -> Applied {
         }
         (roots, stackful)
     };
-    let reached = |roots: &[(Spawn, Form, Option<Form>)], shapes: &BTreeMap<usize, Shape>| {
+    let reached = |roots: &[(Spawn, Form)], shapes: &BTreeMap<usize, Shape>| {
         let mut needed = vec![false; n];
         let mut targets = BTreeSet::new();
         let mut work: Vec<(usize, bool)> = roots
             .iter()
-            .flat_map(|(_, checked, free)| [Some(checked), free.as_ref()])
-            .flatten()
+            .map(|(_, form)| form)
             .map(|form| (form.callee.index(), false))
             .collect();
         while let Some((f, target)) = work.pop() {
@@ -684,18 +653,7 @@ pub fn apply(module: &mut Module) -> Applied {
     let pointees_len = module.pointees.len();
     let sigs_len = module.signatures.len();
     let funcs_len = module.functions.len();
-    let (
-        roots,
-        variant,
-        transfer_root,
-        bodies,
-        root_bodies,
-        moved,
-        selecting,
-        rewrites,
-        shapes,
-        stackful,
-    ) = loop {
+    let (roots, variant, transfer_root, bodies, root_bodies, moved, rewrites, shapes, stackful) = loop {
         let mut shapes = compute(module, &mut ok, &mut why, &BTreeMap::new());
         let (mut roots, mut stackful) = make_roots(module, &ok, &shapes, &rejected_roots);
         let (needed, _) = reached(&roots, &shapes);
@@ -709,14 +667,12 @@ pub fn apply(module: &mut Module) -> Applied {
                 }
             }
         }
-        for (_, checked, free) in &roots {
-            for form in [Some(checked), free.as_ref()].into_iter().flatten() {
-                let entry = &module.functions[form.entry.index()];
-                for (&k, site) in &form.shape.sites {
-                    if let Site::Callee(g) = *site {
-                        let tail = tail_like(module, entry, &form.body, k);
-                        callers.entry(g.index()).or_default().push((None, tail));
-                    }
+        for (_, form) in &roots {
+            let entry = &module.functions[form.entry.index()];
+            for (&k, site) in &form.shape.sites {
+                if let Site::Callee(g) = *site {
+                    let tail = tail_like(module, entry, &form.body, k);
+                    callers.entry(g.index()).or_default().push((None, tail));
                 }
             }
         }
@@ -803,8 +759,7 @@ pub fn apply(module: &mut Module) -> Applied {
             .chain(
                 roots
                     .iter()
-                    .flat_map(|(_, checked, free)| [Some(checked), free.as_ref()])
-                    .flatten()
+                    .map(|(_, form)| form)
                     .map(|form| (&form.body, &form.shape)),
             )
             .flat_map(|(body, s)| {
@@ -1001,75 +956,67 @@ pub fn apply(module: &mut Module) -> Applied {
         let mut entries: BTreeMap<(FuncId, FuncId), FuncId> = BTreeMap::new();
         let mut root_bodies = vec![];
         let mut root_keys: Vec<(FuncId, FuncId)> = vec![];
-        let mut selecting = vec![];
         let mut rewrites = vec![];
-        for (spawn, checked, free) in &roots {
+        for (spawn, form) in &roots {
             let key = (spawn.entry, spawn.callee);
             let id = match entries.get(&key) {
                 Some(&id) => id,
                 None => {
-                    let mut ids = vec![];
-                    for form in [Some(checked), free.as_ref()].into_iter().flatten() {
-                        let canonical = &module.functions[form.entry.index()];
-                        let (instance, signature, versioned, cold, pack_export) = (
-                            canonical.instance,
-                            canonical.signature,
-                            canonical.versioned,
-                            canonical.cold,
-                            canonical.pack_export,
-                        );
-                        let id = FuncId((module.functions.len() + root_bodies.len()) as u32);
-                        let identity = module.code_identity(form.entry);
-                        let callee = module.code_identity(form.callee);
-                        let root = ContentHash::of_parts(
-                            "hirsel.returnable.root.v1",
-                            [identity.0.as_slice(), callee.0.as_slice()],
-                        );
-                        let results: Vec<Ty> = module.signatures[signature.index()]
-                            .results
-                            .iter()
-                            .map(|r| r.ty())
-                            .collect();
-                        let child = |g: FuncId| (rows[&g.index()].ty, shapes[&g.index()].area);
-                        let row = row::declare(
-                            module,
-                            &recipes,
-                            &form.body,
-                            &form.shape,
-                            &child,
-                            format!("$hirsel.returnable.frame.{root}"),
-                        );
-                        root_bodies.push((
-                            Function {
-                                instance,
-                                signature,
-                                body: Some(built(
-                                    &mut moved,
-                                    id,
-                                    build(
-                                        &mut module.pointees,
-                                        &form.body,
-                                        &form.shape,
-                                        &row,
-                                        true,
-                                        &results,
-                                        &calls,
-                                    ),
-                                )),
-                                versioned,
-                                cold,
-                                pack_export,
-                            },
-                            root,
-                        ));
-                        root_keys.push(key);
-                        ids.push(id);
-                    }
-                    if let [checked, free] = ids[..] {
-                        selecting.push((checked, free));
-                    }
-                    entries.insert(key, ids[0]);
-                    ids[0]
+                    let canonical = &module.functions[form.entry.index()];
+                    let (instance, signature, versioned, cold, pack_export) = (
+                        canonical.instance,
+                        canonical.signature,
+                        canonical.versioned,
+                        canonical.cold,
+                        canonical.pack_export,
+                    );
+                    let id = FuncId((module.functions.len() + root_bodies.len()) as u32);
+                    let identity = module.code_identity(form.entry);
+                    let callee = module.code_identity(form.callee);
+                    let root = ContentHash::of_parts(
+                        "hirsel.returnable.root.v1",
+                        [identity.0.as_slice(), callee.0.as_slice()],
+                    );
+                    let results: Vec<Ty> = module.signatures[signature.index()]
+                        .results
+                        .iter()
+                        .map(|r| r.ty())
+                        .collect();
+                    let child = |g: FuncId| (rows[&g.index()].ty, shapes[&g.index()].area);
+                    let row = row::declare(
+                        module,
+                        &recipes,
+                        &form.body,
+                        &form.shape,
+                        &child,
+                        format!("$hirsel.returnable.frame.{root}"),
+                    );
+                    root_bodies.push((
+                        Function {
+                            instance,
+                            signature,
+                            body: Some(built(
+                                &mut moved,
+                                id,
+                                build(
+                                    &mut module.pointees,
+                                    &form.body,
+                                    &form.shape,
+                                    &row,
+                                    true,
+                                    &results,
+                                    &calls,
+                                ),
+                            )),
+                            versioned,
+                            cold,
+                            pack_export,
+                        },
+                        root,
+                    ));
+                    root_keys.push(key);
+                    entries.insert(key, id);
+                    id
                 }
             };
             rewrites.push((spawn.function, spawn.reference, id));
@@ -1090,7 +1037,6 @@ pub fn apply(module: &mut Module) -> Applied {
                 bodies,
                 root_bodies,
                 moved,
-                selecting,
                 rewrites,
                 shapes,
                 stackful,
@@ -1124,7 +1070,7 @@ pub fn apply(module: &mut Module) -> Applied {
     for &g in transfer_root.keys() {
         applied.transfers.push((FuncId(g as u32), shapes[&g].sizes));
     }
-    for (spawn, checked, _) in &roots {
+    for (spawn, checked) in &roots {
         applied.sizes.push((spawn.entry, checked.shape.sizes));
     }
     for (id, body) in bodies {
@@ -1137,15 +1083,6 @@ pub fn apply(module: &mut Module) -> Applied {
         let id = FuncId(module.functions.len() as u32);
         module.functions.push(function);
         module.code_variants.insert(id, hash);
-    }
-    for (checked, free) in selecting {
-        module.step_free.insert(
-            checked,
-            crate::StepFree {
-                body: free,
-                dispatch: true,
-            },
-        );
     }
     for (f, k, id) in rewrites {
         let body = module.functions[f].body.as_mut().unwrap();

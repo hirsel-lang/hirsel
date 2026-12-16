@@ -139,6 +139,21 @@ unsafe extern "C" fn fixture_entry(
             assert_eq!(handle(ctx, grants[1]), handle(ctx, grants[2]));
         }
     }
+    if mode == 20 {
+        use hirsel_rt_kernel::steps;
+        let mut slot = steps::Slot::new();
+        loop {
+            // SAFETY: the entry owns the task and closes the slot before reuse.
+            unsafe {
+                assert!(steps::hirsel_core_step_enter(ctx, slot.get(), 1));
+                steps::hirsel_core_step_leave(ctx);
+                (*ctx).steps -= 1;
+                if (*ctx).steps <= 0 {
+                    assert_eq!(steps::hirsel_core_step_out(ctx, 0), 0);
+                }
+            }
+        }
+    }
     if mode == 7 || mode == 8 {
         while !hirsel_rt_kernel::run_stop::is_ended() {
             if mode == 7 {

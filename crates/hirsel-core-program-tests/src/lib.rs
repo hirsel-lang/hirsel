@@ -46,6 +46,8 @@ fn std_manifest() -> PackageManifest {
 pub fn source_manifest(source: &str, path: PathBuf, core: &Path, module: &str) -> CorpusManifest {
     let mut dependencies = vec![package("core")];
     let mut packages = vec![PackageManifest::directory(core, package("core"), true).unwrap()];
+    packages[0].toolchain =
+        core.canonicalize().unwrap() == repo().join("core/core").canonicalize().unwrap();
     let uses_runner = source.lines().any(|line| line == "// library: runner");
     let uses_std = source.lines().any(|line| line == "// library: std");
     if uses_runner || source.lines().any(|line| line == "// library: store") {

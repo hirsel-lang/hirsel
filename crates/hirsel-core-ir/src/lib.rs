@@ -473,8 +473,8 @@
 //! fails, as the store loop it replaces (MEM-28, MEM-30). The run time may
 //! leave a whole page untouched when the kernel shows it was never backed in
 //! one of its private anonymous mappings, since such a page already reads as
-//! zero. Engines map it to `void hirsel_core_zero_bytes(uint8_t *, uint8_t *,
-//! uint64_t)`, with no context or status.
+//! zero. Native engines may fuse an immediately preceding work charge
+//! with the write, preserving its failure continuation and site.
 //!
 //! # Glue worklist
 //!

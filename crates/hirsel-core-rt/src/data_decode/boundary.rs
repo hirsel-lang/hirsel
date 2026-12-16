@@ -235,7 +235,7 @@ pub unsafe fn decode(
     };
     let work = hirsel_data::guest::steps(witness.plan.len(), input.len(), limits);
     // SAFETY: debit on the task fiber, before any host-stack frame or live scratch.
-    if !unsafe { steps::take_many(cx, work, site) } {
+    if !unsafe { steps::take_charge(cx, work, site) } {
         return Settled::Stopped;
     }
     // SAFETY: FORM gives the task exclusive context access through this operation.
@@ -297,7 +297,7 @@ pub unsafe fn decode(
     // Validation steps are the enclosing task's: its own refusal wins over
     // any fault or report the component returned.
     // SAFETY: back on the task fiber, with every admitted byte journalled.
-    if validator_steps != 0 && !unsafe { steps::take_many(cx, validator_steps, site) } {
+    if validator_steps != 0 && !unsafe { steps::take_charge(cx, validator_steps, site) } {
         discard(unsafe { &mut *cx });
         return Settled::Stopped;
     }

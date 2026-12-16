@@ -62,19 +62,9 @@ impl Analyses {
             );
         }
         items.component = provided.component;
-        for (&f, free) in &module.step_free {
-            if free.dispatch
-                && !items.component
-                && !items.is_versioned(f)
-                && !module.functions[f.index()].pack_export
-            {
-                items.step_dispatch[f.index()] = Some(free.body);
-            }
-        }
-        let step_variants = hirsel_core_ir::step_contexts::variants(module);
         items.callback_sites = source
             .batch_steps
-            .then(|| inlining::CallbackSites::new(module, &step_variants));
+            .then(|| inlining::CallbackSites::new(module));
         let descriptors = Descriptors::new(module, &items);
         let failures = failure::Failures::native(module, recipes, provided.component);
         let called_in_loop = empty::called_in_loop(module);
@@ -125,7 +115,7 @@ impl Analyses {
                     body,
                     source.batch_steps,
                     called_in_loop[i],
-                    inlining::specialized(module, &step_variants, FuncId(i as u32)),
+                    inlining::specialized(module, FuncId(i as u32)),
                 ))
             })
             .collect();
@@ -193,7 +183,6 @@ impl Analyses {
             empty_scope_calls: false,
             function_symbols: items.function_symbols.clone(),
             versioned: items.versioned.clone(),
-            step_dispatch: items.step_dispatch.clone(),
             callback_sites: items.callback_sites.clone(),
             pending: Default::default(),
             release_sites: None,
@@ -228,6 +217,9 @@ impl Analyses {
         let definition = module.instances[f.instance.index()].definition.to_string();
         FnAttrs {
             inline: self.inline[i].expect("a defined body has an inline decision"),
+            // Checked continuations and their failure edges survive release
+            // optimization. Limit duplication in functions with many sites.
+            minsize: steps::many_checks(body),
             cold: f.cold,
             noreturn: facts && self.noreturn[i],
             // Core and the runtime ABI report failure as a status, without unwinding.
@@ -421,7 +413,6 @@ impl Descriptors {
 
 pub(super) struct ForeignBody<'n, P> {
     pub(super) name: &'n str,
-    pub(super) free: bool,
     pub(super) versioned: bool,
     pub(super) stubs: bool,
     pub(super) suffix: &'static str,
@@ -439,7 +430,6 @@ pub(super) fn foreign_symbols(
 ) {
     let ForeignBody {
         name,
-        free,
         versioned,
         stubs,
         suffix,
@@ -470,20 +460,7 @@ pub(super) fn foreign_symbols(
             level,
             ..attrs.clone()
         };
-        if free {
-            declare(
-                format!("{}{suffix}", step_free::checked(&name)),
-                body.clone(),
-                attrs,
-            );
-            declare(
-                body_name,
-                body.clone(),
-                step_free::stub_attrs(Linkage::Hidden),
-            );
-        } else {
-            declare(body_name, body.clone(), attrs);
-        }
+        declare(body_name, body.clone(), attrs);
         if let Some(signature) = &public_wrapper {
             declare(
                 name,

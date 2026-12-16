@@ -77,6 +77,27 @@ extern "C" LLVMBool hirsel_llvm_resume_deferred_unroll(LLVMValueRef function);
 
 namespace {
 
+// A checked body pays for an exit, its synchronisation and a source
+// relocation at each refill. Price duplication of those paths for size,
+// including when the regular release pipeline unrolls a loop.
+void compact_metered_bodies(Module &module) {
+    for (StringRef name : {"hirsel_core_step_out", "hirsel_core_work_steps",
+                           "hirsel_core_work_begin", "hirsel_core_work_open",
+                           "hirsel_core_work_progress"}) {
+        auto *refill = module.getFunction(name);
+        if (!refill) continue;
+        for (User *use : refill->users()) {
+            auto *call = dyn_cast<CallBase>(use);
+            if (!call || call->getCalledFunction() != refill) continue;
+            Function *body = call->getFunction();
+            if (body->hasFnAttribute(Attribute::OptimizeNone)) continue;
+            body->removeFnAttr(Attribute::InlineHint);
+            body->addFnAttr(Attribute::OptimizeForSize);
+            body->addFnAttr(Attribute::MinSize);
+        }
+    }
+}
+
 void limit_recursive_entry_inlining(Module &module) {
     for (Function &function : module) {
         if (function.isDeclaration()) continue;
@@ -1042,7 +1063,16 @@ extern "C" void hirsel_llvm_configure_codegen(LLVMModuleRef module, LLVMBool fra
         // Hirsel failures propagate through the call ABI with source sites.
         f.setUWTableKind(UWTableKind::Async);
         f.setDoesNotThrow();
-        if (frame_pointers) f.addFnAttr("frame-pointer", "all");
+        // The release splitter creates new cold functions after the
+        // initial metering pass. Keep these out-of-line exits compact too.
+        if (f.hasFnAttribute(Attribute::Cold) && !f.hasFnAttribute(Attribute::OptimizeNone)) {
+            f.addFnAttr(Attribute::OptimizeForSize);
+            f.addFnAttr(Attribute::MinSize);
+        }
+        // A fixed CFA avoids one unwind rule per transient stack adjustment
+        // on the many checked return paths in a metered body.
+        if (frame_pointers || (x86 && f.hasMinSize() && f.size() >= 16))
+            f.addFnAttr("frame-pointer", "all");
         f.addFnAttr("hirsel-native-frame-limit", std::to_string(frame_limit));
         f.addFnAttr("probe-stack", "inline-asm");
         f.addFnAttr("stack-probe-size", probe);
@@ -1350,6 +1380,7 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release_partition(
     void *receiver) {
     using namespace hirsel_llvm;
     limit_recursive_entry_inlining(*unwrap(raw_module));
+    compact_metered_bodies(*unwrap(raw_module));
     ReleasePipeline release(raw_module, raw_machine);
     PassBuilder &builder = release.builder;
     registerReleasePasses(builder, report, source, receiver);
@@ -1412,6 +1443,7 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release(
     LLVMBool prepay_steps, CounterRangeReport report, hirsel_llvm::SourceRemark source, void *receiver, const uint8_t *lent,
     size_t lent_len) {
     limit_recursive_entry_inlining(*unwrap(raw_module));
+    compact_metered_bodies(*unwrap(raw_module));
     ReleasePipeline release(raw_module, raw_machine);
     PassBuilder &builder = release.builder;
     registerReleasePasses(builder, report, source, receiver);

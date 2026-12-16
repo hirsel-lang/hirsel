@@ -1196,7 +1196,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         };
         let u64_ = Ty::Scalar(Scalar::U64);
         let stride = self.layout_size(item, false, n)?;
-        self.charge_elements(table::COPY, item, count, n)?;
         let zero = self.konst(u64_, 0, n)?;
         let one = self.konst(u64_, 1, n)?;
         let empty = self.list_compare(CompareOp::Eq, stride, zero, n);
@@ -1206,6 +1205,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let done = self.new_block(&[]);
         self.list_branch(empty, done, setup, n);
         self.start(setup);
+        self.charge_elements(table::COPY, item, count, n)?;
         self.jump(test, &[at], n);
         self.start(test);
         let index = self.block_params(test)[0];
@@ -1277,7 +1277,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             hirsel_core_ir::RtOp::Crc32c => table::CRC32C,
             _ => table::CRC64,
         };
-        self.charge_work(work, len, n)?;
         let zero = self.konst(u64_, 0, n)?;
         let nonempty = self.list_compare(CompareOp::Ne, len, zero, n);
         let update = self.new_block(&[]);
@@ -1294,6 +1293,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(update);
         let byte_storage = self.e.byte_storage_ptr();
         let data = self.read_sequence_word(header, 0, byte_storage, n);
+        self.charge_work(work, len, n)?;
         let next =
             self.runtime_row(op, &[Arg::Value(crc), Arg::Value(data), Arg::Value(len)], n)?[0];
         self.jump(done, &[next], n);
@@ -1351,7 +1351,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             hirsel_core_ir::RtOp::Sha256Blocks => table::SHA256,
             _ => table::SHA512,
         };
-        self.charge_work(work, bytes, n)?;
         let zero = self.konst(u64_, 0, n)?;
         let compressing = self.list_compare(CompareOp::Ne, count, zero, n);
         let compress = self.new_block(&[]);
@@ -1363,6 +1362,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
         let from = self.carrier_deref_byte(header, carrier, at, byte, n);
         let from = self.pointer(from, n);
+        self.charge_work(work, bytes, n)?;
         self.runtime_row(
             op,
             &[Arg::Value(state), Arg::Value(from), Arg::Value(count)],
@@ -1409,9 +1409,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         count: ValueId,
         n: NodeId,
     ) -> Option<()> {
-        self.charge_elements(table::COPY, item, count, n)?;
         let Some(elem_place) = self.rep_at(item, n)?.stored() else {
-            return Some(());
+            return self.charge_elements(table::COPY, item, count, n);
         };
         let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
         let copying = self.list_compare(CompareOp::Ne, count, zero, n);
@@ -1434,6 +1433,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 ),
             ),
         };
+        self.charge_elements(table::COPY, item, count, n)?;
         if within.is_some() {
             self.inst(
                 Inst::Move {

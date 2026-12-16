@@ -444,6 +444,10 @@ impl<'a> Source<'a> {
                 | KeyOp::Order
                 | KeyOp::Ordered(_)
                 | KeyOp::Encode
+                | KeyOp::OpenCopy
+                | KeyOp::OpenItems
+                | KeyOp::Progress
+                | KeyOp::TransferCopy
                 | KeyOp::NeedsDrop
                 | KeyOp::Place
                 | KeyOp::Strong

@@ -14,11 +14,11 @@ use std::{
 mod record;
 pub use record::{Bound, Constant, Debits, Edge, GroupRow, Member, MemberRow, Supplier, encode};
 
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 pub fn digest(compiler: ContentHash, target: &str, bytes: &[u8]) -> ContentHash {
     ContentHash::of_parts(
-        "hirsel.prepared-library.v8",
+        "hirsel.prepared-library.v9",
         [compiler.0.as_slice(), target.as_bytes(), bytes],
     )
 }
@@ -121,7 +121,7 @@ impl PreparedIndex {
             let member = hirsel_core_ids::encoding::encode_fixed(&layout.members[at])
                 .expect("member row encodes");
             let key = ContentHash::of_parts(
-                "hirsel.prepared-member.v8",
+                "hirsel.prepared-member.v9",
                 [
                     body.0.as_slice(),
                     &layout.annexes[row.annex as usize].0,

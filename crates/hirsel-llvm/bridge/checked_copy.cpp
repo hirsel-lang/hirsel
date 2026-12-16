@@ -870,7 +870,7 @@ static bool stepWord(Instruction &I, Value *Context, const DataLayout &DL) {
 }
 // Any word access at the Step window's address, tagged or not: a body imported
 // from a library and inlined here keeps the untagged window reads and writes
-// its own cold paths and step-free dispatch were given there.
+// its own cold paths were given there.
 static bool windowWord(Instruction &I, Value *Context, const DataLayout &DL) {
   if (stepWord(I, Context, DL)) return true;
   Value *P = nullptr;

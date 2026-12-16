@@ -100,7 +100,8 @@ impl InstanceEmitProduct for CheckProduct {
             let (object_key, location) = materialized.keys[instance];
             let store = records.store(location);
             let materialized_body = materialized.get(instance);
-            let module = materialized_body.transient_ir()?;
+            let mut module = materialized_body.transient_ir()?.into_owned();
+            module.toolchain_cursors = true;
             let symbols = materialized.link_symbols(instance, &module, names);
             let items = module.items.clone();
             let mut glue = glue::Stored::with_batch(
@@ -112,7 +113,7 @@ impl InstanceEmitProduct for CheckProduct {
             let imports = materialized.view_imports.get(instance).unwrap_or(&empty);
             let object = options::emit_cranelift_batch(
                 &mut emitter,
-                module.into_owned(),
+                module,
                 (symbols, imports),
                 options,
                 object_key,

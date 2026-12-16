@@ -1,7 +1,5 @@
 //! LLVM inlining policy for CoreIR definitions and direct callback calls.
 
-use std::collections::BTreeMap;
-
 use super::{empty, sink::Inline};
 use hirsel_core_ir::*;
 
@@ -31,7 +29,7 @@ impl CallbackSites {
         )
     }
 
-    pub(super) fn new(module: &Module, step_variants: &BTreeMap<FuncId, FuncId>) -> Self {
+    pub(super) fn new(module: &Module) -> Self {
         Self(
             module
                 .functions
@@ -40,7 +38,7 @@ impl CallbackSites {
                 .map(|(i, f)| {
                     let sig = &module.signatures[f.signature.index()];
                     let caller = f.body.as_ref().is_some_and(|body| body.insts.len() <= 192)
-                        && specialized(module, step_variants, FuncId(i as u32));
+                        && specialized(module, FuncId(i as u32));
                     let output_loop = !f.cold
                         && sig.dest.is_some()
                         && sig
@@ -81,12 +79,8 @@ impl CallbackSites {
 #[cfg(hirsel_lazy_core)]
 pub(super) const PARTITION_ALWAYS_LIMIT: usize = 96;
 
-pub(super) fn specialized(
-    module: &Module,
-    step_variants: &BTreeMap<FuncId, FuncId>,
-    function: FuncId,
-) -> bool {
-    module.code_variants.contains_key(&function) && !step_variants.contains_key(&function)
+pub(super) fn specialized(module: &Module, function: FuncId) -> bool {
+    module.code_variants.contains_key(&function)
 }
 
 pub(super) fn definition(
@@ -107,6 +101,7 @@ pub(super) fn definition(
     match definition {
         // LANG-8: a cold function is never inlined, wherever it is defined.
         _ if function.cold => Inline::Never,
+        _ if super::steps::many_checks(body) => Inline::Never,
         "core@1/string/push_char" => Inline::Always,
         "core@1/map/placement" | "core@1/map/probe" => Inline::Always,
         "std@1/codec/need"

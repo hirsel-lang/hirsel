@@ -43,7 +43,6 @@ pub(super) struct Function<'a, 'b, 'c> {
     pub(super) invariant_params: Vec<bool>,
     pub(super) hash_state: Option<super::tasks::HashStateCache>,
     pub(super) regions: super::alias::Regions,
-    pub(super) step_free: bool,
     pub frame_obligations: std::collections::HashMap<AddressId, ir::StackSlot>,
     pub functions: &'c [cranelift_module::FuncId],
     pub statics: &'c [cranelift_module::DataId],
@@ -105,17 +104,23 @@ pub(super) fn emit(
         tables.functions,
         tables.statics,
     );
+    // Refuse untrusted calls before populating reusable builder state.
+    let plan = paired_work::plan(
+        input,
+        body,
+        &tables.failures.constants[id.index()],
+        tables.component,
+    )
+    .map_err(error)?;
     let cold = super::cfg::cold_blocks(body);
-    let create_blocks = |b: &mut FunctionBuilder<'_>, with_entry_params: bool| {
+    let blocks = {
         let blocks: Vec<_> = body.blocks.iter().map(|_| b.create_block()).collect();
         for (i, &is_cold) in cold.iter().enumerate() {
             if is_cold {
                 b.set_cold_block(blocks[i]);
             }
         }
-        if with_entry_params {
-            b.append_block_params_for_function_params(blocks[0]);
-        }
+        b.append_block_params_for_function_params(blocks[0]);
         for (i, block) in body.blocks.iter().enumerate().skip(1) {
             for v in block.params.get(&body.pools.values).unwrap() {
                 let t = body.values[v.index()];
@@ -156,23 +161,7 @@ pub(super) fn emit(
     let repeat_fills = super::storage::repeat_fills(input, layouts, body, constants);
     let slot_plan = super::slots::analyze(input, layouts, body, &returns, &fills);
     let law = c::law::Hooks::pick(input, function, body, layouts);
-    let split_steps = super::slots::should_emit_step_free(
-        body,
-        &order,
-        tables,
-        empty_bounds,
-        law.is_some(),
-        coverage.is_some(),
-    );
-    let entry_block = if split_steps {
-        let entry = b.create_block();
-        b.append_block_params_for_function_params(entry);
-        entry
-    } else {
-        ir::Block::from_u32(0)
-    };
-    let blocks = create_blocks(&mut b, !split_steps);
-    let entry = if split_steps { entry_block } else { blocks[0] };
+    let entry = blocks[0];
     let missing = Value::from_u32(0);
     let mut values = vec![missing; body.values.len()];
     let mut high = if function.versioned {
@@ -180,9 +169,7 @@ pub(super) fn emit(
     } else {
         Vec::new()
     };
-    if !split_steps {
-        bind_non_entry_params(&b, &blocks, &mut values, &mut high);
-    }
+    bind_non_entry_params(&b, &blocks, &mut values, &mut high);
     let mut definitions = vec![0u32; body.addresses.len()];
     let mut defined_in = vec![usize::MAX; body.addresses.len()];
     for (block, row) in body.blocks.iter().enumerate() {
@@ -421,7 +408,6 @@ pub(super) fn emit(
         invariant_params: slot_plan.invariant_params,
         hash_state: None,
         regions: Default::default(),
-        step_free: false,
         context,
         frame_obligations,
         functions,
@@ -471,36 +457,8 @@ pub(super) fn emit(
     };
     f.set_flag(0, None);
     f.open_leave_credit();
-    if split_steps {
-        let checked_blocks = create_blocks(&mut f.b, false);
-        let ctx = f.ctx();
-        let flags = f.step_mem_flags();
-        let steps =
-            f.b.ins()
-                .load(types::I64, flags, ctx, memory_layout::CONTEXT_STEPS as i32);
-        let unbounded =
-            f.b.ins()
-                .icmp_imm_s(IntCC::SignedGreaterThan, steps, memory_layout::STEP_SLICE);
-        f.b.ins()
-            .brif(unbounded, f.blocks[0], &[], checked_blocks[0], &[]);
-        let entry_values = f.values.clone();
-        let entry_high = f.high.clone();
-        bind_non_entry_params(&f.b, &f.blocks, &mut f.values, &mut f.high);
-        f.step_free = true;
-        f.emit_blocks(&order, &fills, &repeat_fills, &returns, true)?;
-        f.emit_pending_raises()?;
-        f.raise_lookup.clear();
-        f.values = entry_values;
-        f.high = entry_high;
-        f.blocks = checked_blocks;
-        bind_non_entry_params(&f.b, &f.blocks, &mut f.values, &mut f.high);
-        f.step_free = false;
-        f.emit_blocks(&order, &fills, &repeat_fills, &returns, true)?;
-        f.emit_failure_blocks()?;
-    } else {
-        f.emit_blocks(&order, &fills, &repeat_fills, &returns, false)?;
-        f.emit_failure_blocks()?;
-    }
+    f.emit_blocks(plan, &order, &fills, &repeat_fills, &returns)?;
+    f.emit_failure_blocks()?;
     f.b.seal_all_blocks();
     f.b.finalize(f.object.target_config());
     Ok(())
@@ -525,7 +483,6 @@ impl Function<'_, '_, '_> {
             | Inst::BuiltinUse { .. }
             | Inst::LoopIteration
             | Inst::Prefetch { .. } => true,
-            Inst::Step { .. } => self.step_free,
             Inst::Address { fail, .. } | Inst::Unary { fail, .. } | Inst::Binary { fail, .. } => {
                 fail.is_none()
             }
@@ -545,23 +502,34 @@ impl Function<'_, '_, '_> {
 
     fn emit_blocks(
         &mut self,
+        (pairs, repeats, words): (paired_work::Pairs, paired_work::Repeats, u64),
         order: &[usize],
         fills: &[Option<c::fills::Fill>],
         repeat_fills: &[Option<super::storage::RepeatFill>],
         returns: &c::extent::ReturnSlots,
-        switch_entry: bool,
     ) -> Result<()> {
         let body = self.body;
+        let cursor = (words != 0).then(|| self.own_slot((words * 8) as u32));
         for &i in order {
             let block = &body.blocks[i];
-            if i != 0 || switch_entry {
+            if i != 0 {
                 self.b.switch_to_block(self.blocks[i]);
             }
             self.hash_state = None;
             self.law_enter(i)?;
-            let fill = fills.get(i).copied().flatten();
+            let fill = fills
+                .get(i)
+                .copied()
+                .flatten()
+                .filter(|_| !repeats.latches.contains_key(&i));
             let repeat_fill = if fill.is_none() {
-                repeat_fills.get(i).copied().flatten()
+                // A fixed repeat within one COPY quantum always fits the
+                // first offer. Settle it after the existing inline stores.
+                repeat_fills.get(i).copied().flatten().filter(|f| {
+                    !repeats.latches.contains_key(&i)
+                        || f.bound_val.saturating_mul(f.stride)
+                            <= hirsel_core_ids::work_steps::table::COPY.quantum()
+                })
             } else {
                 None
             };
@@ -622,7 +590,20 @@ impl Function<'_, '_, '_> {
                 if !self.preserves_hash_state(inst) {
                     self.flush_hash_state();
                 }
-                self.instruction(inst)?;
+                if repeats.starts.contains(&index)
+                    && let Inst::Call { call } = *inst
+                {
+                    self.begin_repeat(&body.calls[call.index()], cursor.unwrap())?;
+                } else if let Some(pair) = pairs.get(&index) {
+                    let site = self.site()?;
+                    self.emit_pair(pair, site, inst.fail(body), cursor)?;
+                } else if offset == 0
+                    || !pairs
+                        .get(&(index - 1))
+                        .is_some_and(paired_work::Pair::consumes_next)
+                {
+                    self.instruction(inst)?;
+                }
             }
             if let (Some(fill), Some(index)) = (fill, original_index) {
                 self.set(fill.index, index);
@@ -630,6 +611,9 @@ impl Function<'_, '_, '_> {
                 self.set(fill.index, index);
             }
             self.flush_hash_state();
+            if let Some(&repeat) = repeats.latches.get(&i) {
+                self.advance_repeat(repeat, cursor.unwrap())?;
+            }
             self.at_anchor(block.anchor, body.insts.len() as u32 + i as u32 + 1);
             match &body.terminators[i] {
                 Terminator::Return(range) => {

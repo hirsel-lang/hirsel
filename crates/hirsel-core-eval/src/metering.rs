@@ -230,16 +230,16 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         work: hirsel_core_ids::work_steps::Work,
         units: &[u64],
     ) -> X<()> {
-        let before = self.steps_left(t).unwrap_or(self.steps);
+        let before = self.steps_left(t);
         let steps = self.host.work_steps(work, units);
-        self.take_steps(t, steps)?;
+        self.admit_steps(t, steps)?;
         if hirsel_core_ids::work_steps::Work::check_ceiling() {
-            let charged = match self.steps_left(t) {
-                Some(left) => before - left,
-                None => self.steps - before,
-            };
+            let charged = before
+                .zip(self.steps_left(t))
+                .map_or(steps, |(before, after)| before - after);
             work.assert_ceiling(units, charged);
         }
+        self.advance_steps(t, steps);
         Ok(())
     }
 }

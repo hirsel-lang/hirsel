@@ -2,6 +2,7 @@
 pub mod body_frame;
 pub mod dominance;
 mod flow;
+pub mod paired_work;
 pub mod residue;
 pub use crate::static_data::StaticValue;
 pub(crate) use flow::scc::{BodyComponents, tarjan_sccs, walk_sccs};
@@ -26,7 +27,6 @@ pub use stack::{
 };
 pub(crate) mod runtime_types;
 mod simd;
-pub use crate::step_contexts::StepFree;
 pub use allocation::*;
 pub use body::{Body, Pools};
 pub use closed::CLOSED;
@@ -663,6 +663,10 @@ pub struct Module {
     pub placement_targets: std::collections::BTreeMap<FuncId, Vec<FuncId>>,
     #[serde(skip)]
     pub external_call_sites: bool,
+    /// Granted only while emitting checked toolchain code. Never transferred
+    /// by a CoreIR module, including a module submitted for remote emission.
+    #[serde(skip)]
+    pub toolchain_cursors: bool,
     #[serde(skip)]
     pub descriptor_revisions: std::collections::BTreeMap<FuncId, RevisionRoot>,
     #[serde(skip)]
@@ -685,7 +689,6 @@ pub struct Module {
     #[serde(skip)]
     pub coverage_moved: crate::coverage::Moved,
     pub code_variants: std::collections::BTreeMap<FuncId, ContentHash>,
-    pub step_free: std::collections::BTreeMap<FuncId, StepFree>,
 }
 
 mod serialization;
