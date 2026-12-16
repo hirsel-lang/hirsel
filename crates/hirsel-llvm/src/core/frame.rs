@@ -77,7 +77,7 @@ pub(super) fn return_slots_and_scoped(
     hirsel_core_ir::extent::ReturnSlots,
     hirsel_core_ir::extent::ScopedSlots,
 ) {
-    let returns = if let Some(t) = sig.dest
+    let mut returns = if let Some(t) = sig.dest
         && body.slots.contains(&PlaceTy::Declared(t))
     {
         let order = block_order(body);
@@ -92,10 +92,11 @@ pub(super) fn return_slots_and_scoped(
     } else {
         Default::default()
     };
+    returns.coalesce_moves(module, recipes, body, constants);
     let mut scoped = hirsel_core_ir::extent::scoped_slots(body, &module.signatures);
-    for (slot, coalesced) in returns.slots.iter().enumerate() {
-        if *coalesced {
-            scoped.slots[slot] = false;
+    for (slot, scoped) in scoped.slots.iter_mut().enumerate() {
+        if returns.slots.get(slot) == Some(&true) || returns.shared_home(slot).is_some() {
+            *scoped = false;
         }
     }
     (returns, scoped)
@@ -177,13 +178,13 @@ impl FunctionEmitter<'_> {
         Value::from(if self.returns.slots.get(slot.index()) == Some(&true) {
             Local::DEST
         } else {
-            Local::Slot(slot.index())
+            Local::Slot(self.returns.home(slot.index()))
         })
     }
 
     pub(super) fn allocate_storage(&mut self) {
         for (i, t) in self.body.slots.iter().enumerate() {
-            if self.returns.slots.get(i) == Some(&true) {
+            if self.returns.slots.get(i) == Some(&true) || self.returns.home(i) != i {
                 continue;
             }
             let (bytes, align) = self.place_layout(*t);

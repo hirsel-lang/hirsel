@@ -375,3 +375,55 @@ fn f1 = n1 g1 extern
     );
     wf::module(&m).expect("sharing keeps region-anchored call dest apart from join arm");
 }
+
+#[test]
+fn wide_move_keeps_reinitialized_source_apart_from_destination_on_failure() {
+    let m = load(
+        "move_cleanup",
+        r#"core v1
+type t0 = own "Leaf" { x: u64 }
+type t1 = own "Wide" { first: u64, rest: array 63 u64, leaf: box t0 }
+sig g0 = (&take t1, &take t1) -> (u64)
+inst n0 = app@1/main/check [] []
+fn f0 = n0 g0 {
+  slot s0 = t1
+  slot s1 = t1
+  addr a0 = v0 : t1
+  addr a1 = v1 : t1
+  addr a2 = s0 : t1
+  addr a3 = s1 : t1
+  addr a4 = v2 : t1
+  addr a5 = a3 field 0 : u64
+b0(v0: ptr(place t1), v1: ptr(place t1)):
+  live s0
+  address a0
+  address a1
+  address a2
+  copy a2, a0, whole move
+  v2: ptr(place t1) = pointer a2
+  live s1
+  address a3
+  copy a3, a2, whole move
+  address a4
+  copy a4, a1, whole move
+  step fail b1
+  address a5
+  v3: u64 = read a5
+  drop a3 t1
+  drop a4 t1
+  return v3
+b1:
+  drop a4 t1
+  drop a3 t1
+  propagate
+}
+"#,
+    );
+    wf::module(&m).unwrap();
+    let recipes = hirsel_core_layout::compute(&m.types).unwrap();
+    let b = m.functions[0].body.as_ref().unwrap();
+    let mut plan = extent::ReturnSlots::default();
+    plan.coalesce_moves(&m, &recipes, b, &failure::constants(b));
+    assert!(!plan.omitted.contains(&true));
+    assert_ne!(plan.home(0), plan.home(1));
+}

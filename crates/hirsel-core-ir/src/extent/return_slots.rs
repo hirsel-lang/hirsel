@@ -3,7 +3,8 @@ use super::*;
 #[derive(Default)]
 pub struct ReturnSlots {
     pub slots: Vec<bool>,
-    pub copies: Vec<bool>,
+    pub omitted: Vec<bool>,
+    pub(super) homes: Vec<Option<usize>>,
 }
 
 pub(super) fn whole_base(
@@ -29,6 +30,14 @@ pub(super) fn whole_base(
 }
 
 impl ReturnSlots {
+    pub fn shared_home(&self, slot: usize) -> Option<usize> {
+        self.homes.get(slot).copied().flatten()
+    }
+
+    pub fn home(&self, slot: usize) -> usize {
+        self.shared_home(slot).unwrap_or(slot)
+    }
+
     pub fn new(
         b: &Body,
         signatures: &[Signature],
@@ -188,6 +197,10 @@ impl ReturnSlots {
             .into_iter()
             .map(|s| s.is_some_and(|s| slots[s.index()]))
             .collect();
-        Self { slots, copies }
+        Self {
+            slots,
+            omitted: copies,
+            homes: vec![],
+        }
     }
 }

@@ -1394,7 +1394,7 @@ impl FunctionEmitter<'_> {
     fn inst_body(&mut self, inst: &Inst, index: usize) -> Result<()> {
         self.anchor = self.body.inst_anchors[index];
         self.row = index;
-        if self.returns.copies.get(index) == Some(&true) {
+        if self.returns.omitted.get(index) == Some(&true) {
             return Ok(());
         }
         if let Inst::StorageDead { slot } = *inst {

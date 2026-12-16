@@ -149,7 +149,7 @@ pub(super) fn emit(
     let order = cfg::order(body);
     let constants = &tables.failures.constants[id.index()];
     let core_signature = &input.signatures[function.signature.index()];
-    let returns = if let Some(t) = core_signature.dest
+    let mut returns = if let Some(t) = core_signature.dest
         && body.slots.contains(&PlaceTy::Declared(t))
     {
         let (size, _) = super::place::storage(input, layouts, PlaceTy::Declared(t))?;
@@ -157,6 +157,7 @@ pub(super) fn emit(
     } else {
         Default::default()
     };
+    returns.coalesce_moves(input, layouts, body, constants);
     let fills = c::fills::fills(input, body);
     let repeat_fills = super::storage::repeat_fills(input, layouts, body, constants);
     let slot_plan = super::slots::analyze(input, layouts, body, &returns, &fills);
@@ -362,6 +363,10 @@ pub(super) fn emit(
             slots.push(place::SlotHome::Address(values[dest.index()]));
             continue;
         }
+        if returns.home(i) != i {
+            slots.push(place::SlotHome::Address(zero_addr));
+            continue;
+        }
         if slot_plan.scalar[i] {
             let PlaceTy::Value(t) = s else {
                 unreachable!("scalar promoted slot");
@@ -388,6 +393,15 @@ pub(super) fn emit(
         }
         let (size, align) = super::place::storage(input, layouts, s)?;
         slots.push(place::local_home(&mut b, size, align)?);
+    }
+    for i in 0..slots.len() {
+        let home = returns.home(i);
+        if home != i {
+            let place::SlotHome::Stack(slot) = slots[home] else {
+                unreachable!("a shared aggregate has a stack allocation")
+            };
+            slots[i] = place::SlotHome::Stack(slot);
+        }
     }
     let coverage = coverage.map(|record| super::coverage::Flags::new(record, object, b.func));
     let scope_omitted = (!empty_bounds.is_empty()).then(|| b.declare_var(types::I8));
@@ -571,7 +585,7 @@ impl Function<'_, '_, '_> {
                     index as u32 + 1,
                 );
                 self.contain.row = index;
-                if returns.copies.get(index) == Some(&true) {
+                if returns.omitted.get(index) == Some(&true) {
                     continue;
                 }
                 if matches!((fill, inst), (Some(fill), Inst::Store { address, .. }) if fill.store == *address)

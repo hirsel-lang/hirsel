@@ -947,3 +947,6 @@ int main(void) {{ assert(hirsel_core_run(udp_config(), entry) == 0); return 0; }
 #[path = "support/spans.rs"]
 mod spans;
 include!("support/span_native.rs");
+
+include!("support/llvm_body.rs");
+include!("support/move_prefix.rs");

@@ -1,4 +1,5 @@
 use super::*;
+mod prefixes;
 use hirsel_core_layout::{Layout, RecipeRow, Repr};
 use std::borrow::Cow;
 
@@ -24,7 +25,7 @@ pub(super) fn forward_body(
     sig: &Signature,
     body: &Body,
 ) -> Option<Body> {
-    let mut out: Option<Body> = None;
+    let mut out = prefixes::forward_empty(m, recipes, sig, body);
     loop {
         let b = out.as_ref().unwrap_or(body);
         let take_homes = take_param_homes(m, recipes, sig, b);
@@ -429,19 +430,7 @@ fn round(
     }
     let take_values: Vec<ValueId> = take_homes.iter().map(|&(v, _, _)| v).collect();
     let from = provenance_with_formals(b, &m.signatures, &take_values);
-    let escapes = escaping(b, &m.signatures, &from, Loans::Typed, take_homes.len());
-    let anchored = anchored(b, &m.signatures, &from, total);
-    let mut private: Vec<bool> = (0..total)
-        .map(|s| sizes[s].is_some() && !escapes[s] && !anchored[s])
-        .collect();
-    for address in b.frame_obligations() {
-        if let Some(r) = &roots[address.index()] {
-            private[r.slot] = false;
-        }
-        for &s in &from[b.values.len() + address.index()] {
-            private[s as usize] = false;
-        }
-    }
+    let private = private_slots(m, b, &roots, &from, total);
     copies.retain(|c| private[c.0] && private[c.1]);
     if copies.is_empty() {
         return vec![];
@@ -492,6 +481,27 @@ fn round(
         }
     }
     merges
+}
+
+fn private_slots(
+    m: &Module,
+    b: &Body,
+    roots: &[Option<Root>],
+    from: &[Vec<u32>],
+    total: usize,
+) -> Vec<bool> {
+    let escapes = escaping(b, &m.signatures, from, Loans::Typed, total - b.slots.len());
+    let anchored = anchored(b, &m.signatures, from, total);
+    let mut private: Vec<bool> = (0..total).map(|s| !escapes[s] && !anchored[s]).collect();
+    for address in b.frame_obligations() {
+        if let Some(r) = &roots[address.index()] {
+            private[r.slot] = false;
+        }
+        for &s in &from[b.values.len() + address.index()] {
+            private[s as usize] = false;
+        }
+    }
+    private
 }
 
 fn anchored(b: &Body, signatures: &[Signature], from: &[Vec<u32>], total: usize) -> Vec<bool> {
