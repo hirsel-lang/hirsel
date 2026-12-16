@@ -661,32 +661,10 @@ impl ReleasePublicationSteps for CheckProduct {
                         })
                     })
                 };
-                let covered: rustc_hash::FxHashSet<_> = index
-                    .covered_pairs(bodies.values().filter(same_supply))
-                    .collect();
                 let before = covered_by_prepared.len();
-                covered_by_prepared.extend(covered.iter().copied());
+                covered_by_prepared
+                    .extend(index.covered_pairs(bodies.values().filter(same_supply)));
                 if covered_by_prepared.len() != before {
-                    let mut installed_groups = Vec::new();
-                    let mut installed = index.group_hashes().peekable();
-                    for (&hash, group) in &inline_groups {
-                        while installed.next_if(|other| *other < hash).is_some() {}
-                        if installed.peek() == Some(&hash) && covered.contains(&group.body) {
-                            installed_groups.push(hash);
-                        }
-                    }
-                    let existing = store.republish_groups_batch(&installed_groups)?;
-                    for (hash, present_len) in installed_groups.into_iter().zip(existing) {
-                        let group = inline_groups.remove(&hash).expect("selected group");
-                        let object = match present_len {
-                            Some(len) => ObjectRef { hash, len },
-                            None => {
-                                let bytes = group.to_group().encode();
-                                store.put_addressed(ObjectKind::Group, hash, &bytes)?
-                            }
-                        };
-                        groups.insert(hash, object);
-                    }
                     prepared.push(digest);
                 }
             }
@@ -725,47 +703,14 @@ impl ReleasePublicationSteps for CheckProduct {
                 packed::read(store, ObjectKind::Annex, annex)?.into(),
             ))
         };
-        let mut to_pack = Vec::new();
-        let mut covered_list = Vec::with_capacity(covered_by_prepared.len());
-        let mut covered_bodies = Vec::with_capacity(covered_by_prepared.len());
-        let mut covered_annexes = Vec::with_capacity(covered_by_prepared.len());
-        for (&hash, pair) in &bodies {
-            let covered = covered_by_prepared.contains(&hash);
-            let payload = raw_bodies.remove(&hash);
-            if covered {
-                covered_bodies.push(pair.body);
-                covered_annexes.push(pair.annex);
-                covered_list.push((hash, *pair, payload));
-            } else {
-                to_pack.push((pair.body, pair.annex, payload));
-            }
-        }
-        let body_present = store.republish_batch(ObjectKind::Body, &covered_bodies)?;
-        let annex_present = store.republish_batch(ObjectKind::Annex, &covered_annexes)?;
-        for (((hash, pair, payload), body_ok), annex_ok) in covered_list
-            .into_iter()
-            .zip(body_present)
-            .zip(annex_present)
-        {
-            if !body_ok || !annex_ok {
-                let (body, annex) = match payload {
-                    Some(payload) => payload,
-                    None => load_missing(pair.body, pair.annex)?,
-                };
-                if !body_ok {
-                    store.put_shared(ObjectKind::Body, hash, &body.shared())?;
-                }
-                if !annex_ok {
-                    store.put(ObjectKind::Annex, &annex)?;
-                }
-            }
-        }
+        let to_pack = bodies
+            .values()
+            .map(|pair| (pair.body, pair.annex, raw_bodies.remove(&pair.body.hash)))
+            .collect();
         drop(pack_phase);
         let (packs, body_to_pack) = packed::pack_bodies_with(store, to_pack, load_missing)?;
         for (hash, pair) in &mut bodies {
-            if let Some(&pack_idx) = body_to_pack.get(hash) {
-                pair.pack = Some(pack_idx);
-            }
+            pair.pack = Some(body_to_pack[hash]);
         }
         let opacity = reached.unit_opacity(self, &entry.definition)?;
         let recipe = Recipe {

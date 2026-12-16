@@ -395,6 +395,13 @@ fn verify_packed_launch_and_cached_describe(
         decoded_limit,
         module_bytes,
     );
+    let published = record.read_recipe(&CodeStore::new(code)).unwrap();
+    assert!(!published.prepared.is_empty());
+    assert!(published.bodies.iter().all(|pair| pair.pack.is_some()));
+    assert!(published.inline_groups.len() > published.groups.len());
+    let keys = 1 + crate::launcher::code_job::members(&published).len();
+    let max_name_bytes = keys * ("archive/".len() + 64);
+    assert!(keys < 4096 && max_name_bytes < 512 * 1024, "{keys} keys");
     records
         .put_assembly(&record, AssembledArtifact::Packed(module_bytes))
         .unwrap();
