@@ -83,6 +83,7 @@ pub(super) struct Catalog {
     home: Option<Arc<directory::AppHome>>,
     places: u64,
     owner: Mutex<Option<Owner>>,
+    pub(super) compiler: Arc<compiler::Slot>,
     pub(super) first_failure: crate::launcher::dev::FirstChildFailure,
 }
 
@@ -149,6 +150,7 @@ impl Catalog {
             home: None,
             places: 1,
             owner: Mutex::default(),
+            compiler: Arc::default(),
             first_failure: Default::default(),
         })
     }
@@ -159,6 +161,7 @@ impl Catalog {
             home: Some(home),
             places,
             owner: Mutex::default(),
+            compiler: Arc::default(),
             first_failure: Default::default(),
         })
     }

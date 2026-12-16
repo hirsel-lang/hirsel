@@ -67,7 +67,9 @@ pub(super) struct State {
     desk_ask: Arc<AtomicU64>,
     served: Arc<Mutex<Option<served::Served>>>,
     jobs: checkpoint::Jobs,
-    compiler: Arc<Mutex<Option<super::compiler::Compiler>>>,
+    pub(super) compiler: Arc<super::compiler::Slot>,
+    member: String,
+    libraries: Option<String>,
     timing: crate::launch_settings::DevTiming,
     pub(super) calls: Option<super::calls::SharedCallRing>,
     history: Option<Arc<super::history::DevHistory>>,
@@ -199,7 +201,9 @@ impl State {
             desk_ask: Arc::new(AtomicU64::new(0)),
             served: Arc::new(Mutex::new(None)),
             jobs: checkpoint::Jobs::default(),
-            compiler: Arc::new(Mutex::new(None)),
+            compiler: Arc::default(),
+            member: String::new(),
+            libraries: None,
             timing: crate::launch_settings::DevTiming::resolve(&mut Default::default(), None)
                 .expect("default dev timing"),
             calls: None,
@@ -207,8 +211,15 @@ impl State {
         }
     }
 
-    pub(super) fn set_timing(&mut self, timing: crate::launch_settings::DevTiming) {
-        self.timing = timing;
+    pub(super) fn set_compiler(
+        &mut self,
+        options: &super::Options,
+        catalog: &super::packed::Catalog,
+    ) {
+        self.compiler = Arc::clone(&catalog.compiler);
+        self.member.clone_from(&options.name);
+        self.libraries = options.libraries();
+        self.timing = options.timing;
     }
 
     pub(super) fn set_calls(&mut self, calls: super::calls::SharedCallRing) {
@@ -221,10 +232,6 @@ impl State {
 
     pub(super) fn history(&self) -> Option<&Arc<super::history::DevHistory>> {
         self.history.as_ref()
-    }
-
-    pub(super) fn compiler_handle(&self) -> Arc<Mutex<Option<super::compiler::Compiler>>> {
-        Arc::clone(&self.compiler)
     }
 
     pub(super) fn take_job(&self) -> Option<(checkpoint::Job, std::sync::mpsc::Sender<Value>)> {

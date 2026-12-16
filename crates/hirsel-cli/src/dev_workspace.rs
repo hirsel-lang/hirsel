@@ -95,6 +95,7 @@ struct Edge {
 struct Plan {
     members: Vec<Member>,
     edges: Vec<Edge>,
+    waits: BTreeMap<String, Vec<String>>,
 }
 
 /// A dev session served here, or one an App's program members or tools ran to completion.
@@ -194,6 +195,7 @@ fn plan(
         return Ok(Served::Places(Plan {
             members: vec![Member { options, arguments }],
             edges: Vec::new(),
+            waits: BTreeMap::new(),
         }));
     }
 }
@@ -395,8 +397,19 @@ fn app_plan(
     if prepare_catalog(invocation, app, capture, &workspace, &mut members)? {
         return Ok(Served::Session(0));
     }
+    let waits = session
+        .members
+        .into_iter()
+        .map(|member| {
+            (
+                member.key,
+                member.waits.into_iter().map(|(key, _)| key).collect(),
+            )
+        })
+        .collect();
     Ok(Served::Places(Plan {
         members,
+        waits,
         edges: Vec::new(),
     }))
 }
@@ -732,7 +745,11 @@ pub(super) fn run(
     compiler: hirsel_core_ids::CompilerIdentity,
     invocation: Request<Opt>,
 ) -> Result<i32, Error> {
-    let Plan { members, edges } = match plan(compiler, invocation)? {
+    let Plan {
+        members,
+        edges,
+        waits,
+    } = match plan(compiler, invocation)? {
         Served::Places(plan) => plan,
         Served::Session(code) => return Ok(code),
     };
@@ -845,7 +862,21 @@ pub(super) fn run(
         )?);
         control::announce_edge(json, name, address)?;
     }
-    let result = serve_members(workers);
+    let result = serve_members(workers, |worker| {
+        let options = &worker.0.options;
+        if let Some(peers) = waits.get(&options.name) {
+            let local = peers
+                .iter()
+                .filter_map(|peer| backends.get(peer).map(|(_, current, _)| current));
+            while !prerequisites_serving(local.clone()) {
+                if super::stopped() {
+                    return Ok(0);
+                }
+                thread::sleep(options.timing.poll);
+            }
+        }
+        run_member(worker)
+    });
     for proxy in proxies {
         proxy.stop()?;
     }
@@ -861,14 +892,22 @@ type Worker = (
     serde_json::Map<String, serde_json::Value>,
 );
 
-fn serve_members(mut workers: Vec<Worker>) -> Result<i32, Error> {
+fn prerequisites_serving<'a>(mut peers: impl Iterator<Item = &'a session::Current>) -> bool {
+    peers.all(|current| current.lock().unwrap().snapshot().0.is_some())
+}
+
+fn serve_members(
+    mut workers: Vec<Worker>,
+    run: impl Fn(Worker) -> Result<i32, (bool, String)> + Sync,
+) -> Result<i32, Error> {
+    let run = &run;
     let first = workers.pop().expect("a nonempty selection");
     thread::scope(|scope| {
         let mut threads = Vec::new();
         for worker in workers {
             let started = thread::Builder::new()
                 .name(worker.0.options.name.clone())
-                .spawn_scoped(scope, move || run_member(worker));
+                .spawn_scoped(scope, move || run(worker));
             match started {
                 Ok(worker) => threads.push(worker),
                 Err(error) => {
@@ -878,7 +917,7 @@ fn serve_members(mut workers: Vec<Worker>) -> Result<i32, Error> {
             }
         }
         // Keep the terminal thread as the parent of the one-Place session.
-        let mut results = vec![run_member(first)];
+        let mut results = vec![run(first)];
         for worker in threads {
             results.push(worker.join().map_err(|_| "dev worker panicked")?);
         }

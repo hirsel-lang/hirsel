@@ -397,6 +397,40 @@ fn disconnected_dev_is_not_deploy_offline() {
 }
 
 #[test]
+fn place_readiness_waits_for_the_provider_before_launching_the_consumer() {
+    for predicate in ["started", "healthy"] {
+        let plan = checked(
+            vec![
+                place(Kind::Local, "consumer"),
+                place(Kind::Local, "provider"),
+                fact(
+                    Kind::Readiness,
+                    "consumer",
+                    "provider",
+                    predicate,
+                    "provider",
+                ),
+            ],
+            Binding::Session,
+            dev(),
+        );
+        let calls = Default::default();
+        run(&Fresh, &plan, &calls, &[]).unwrap();
+        let calls = calls.borrow();
+        let launches: Vec<_> = calls
+            .0
+            .iter()
+            .filter(|call| call.starts_with("launch ") || call.starts_with("wait "))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            launches,
+            ["launch provider", "wait provider", "launch consumer"]
+        );
+    }
+}
+
+#[test]
 fn completed_job_readiness_needs_a_receipt_and_never_starts_the_job() {
     let mut rows = two_args();
     rows.push(fact(

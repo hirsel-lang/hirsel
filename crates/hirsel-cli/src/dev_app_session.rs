@@ -177,14 +177,18 @@ impl Places for ServedPlaces {
             DevChannel::new(),
             serde_json::Map::new(),
         );
+        current.lock().unwrap().ready.start(Instant::now() + ready);
         let thread = thread::Builder::new()
             .name(key.to_owned())
             .spawn(move || run_member(worker))?;
-        let deadline = Instant::now() + ready;
         loop {
-            if current.lock().unwrap().snapshot().0.is_some() {
-                break;
-            }
+            let expired = {
+                let releases = current.lock().unwrap();
+                if releases.snapshot().0.is_some() {
+                    break;
+                }
+                releases.ready.expired(Instant::now())
+            };
             if thread.is_finished() {
                 let why = match thread.join() {
                     Ok(Err((_, why))) => why,
@@ -193,7 +197,7 @@ impl Places for ServedPlaces {
                 };
                 return Err(io::Error::other(why));
             }
-            if STOP.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if STOP.load(Ordering::Relaxed) || expired {
                 return Err(io::Error::other(format!(
                     "{key} did not serve its release in time"
                 )));

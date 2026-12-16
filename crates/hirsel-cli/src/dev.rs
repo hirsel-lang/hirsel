@@ -200,7 +200,6 @@ struct Supervisor<'a> {
     sdk: sdk_outputs::Outputs,
     control: control::State,
     telemetry: telemetry::Session,
-    compiler: Arc<std::sync::Mutex<Option<compiler::Compiler>>>,
     link: Option<SocketAddr>,
     places: std::cell::OnceCell<hirsel_launch::places::Harness>,
     admission: std::cell::RefCell<hirsel_core_driver::code_admission::DevFrames>,
@@ -894,7 +893,7 @@ fn serve_place(
     let mut control =
         control::State::new(relay.as_ref().map(link::Relay::control), addresses.clone());
     control.first_failure = catalog.first_failure.clone();
-    control.set_timing(options.timing);
+    control.set_compiler(&options, &catalog);
     let call_ring = calls::open_shared(&directory.root);
     current.lock().unwrap().set_calls(Arc::clone(&call_ring));
     control.set_calls(call_ring);
@@ -904,7 +903,6 @@ fn serve_place(
             control.set_history(ledger);
             history
         });
-    let compiler_handle = control.compiler_handle();
     let telemetry = telemetry::Session::start(
         &directory.root,
         control.session(),
@@ -941,7 +939,6 @@ fn serve_place(
         announced: false,
         control,
         telemetry,
-        compiler: compiler_handle,
         link: link_address,
         sdk: sdk_outputs::Outputs::new(options.sdk.len()),
         places: std::cell::OnceCell::new(),

@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::{SocketAddr, TcpStream},
     sync::{Arc, Mutex, Weak, mpsc::TryRecvError},
+    time::Instant,
 };
 
 use super::{
@@ -47,7 +48,37 @@ pub(super) fn schema_changed(old: &Describe, new: &Describe) -> bool {
 pub(super) type Current = Arc<Mutex<Releases>>;
 
 #[derive(Default)]
+pub(super) struct ReadyDeadline {
+    deadline: Option<Instant>,
+    queued: Option<Instant>,
+}
+
+impl ReadyDeadline {
+    pub(super) fn start(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
+    }
+
+    pub(super) fn queue(&mut self, now: Instant) {
+        self.queued = Some(now);
+    }
+
+    pub(super) fn resume(&mut self, now: Instant) {
+        if let Some(start) = self.queued.take()
+            && let Some(deadline) = &mut self.deadline
+        {
+            *deadline += now - start;
+        }
+    }
+
+    pub(super) fn expired(&self, now: Instant) -> bool {
+        self.deadline
+            .is_some_and(|deadline| self.queued.unwrap_or(now) >= deadline)
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Releases {
+    pub(super) ready: ReadyDeadline,
     active: Option<Arc<Release>>,
     switching: bool,
     sessions: Vec<Weak<Bell>>,

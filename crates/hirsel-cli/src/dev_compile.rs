@@ -18,7 +18,7 @@ use std::{
         unix::net::UnixStream,
     },
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Mutex, mpsc},
+    sync::{Mutex, MutexGuard, mpsc},
     thread,
     time::Instant,
 };
@@ -157,6 +157,68 @@ pub(crate) struct BuildRequest<'a, 'session> {
     pub(crate) build: &'a mut Build<'session>,
     pub(crate) diagnostic: &'a mut Option<Diagnostic>,
     pub(crate) channel: &'a UnixStream,
+}
+
+/// One resident compiler per session. A change of Place must discard the previous
+/// compiler's package state before starting another process.
+#[derive(Default)]
+pub(super) struct Slot(Mutex<Resident>);
+
+#[derive(Default)]
+pub(super) struct Resident {
+    member: String,
+    pub(super) worker: Option<Compiler>,
+}
+
+impl Slot {
+    pub(super) fn acquire(
+        &self,
+        member: &str,
+        current: Option<&super::session::Current>,
+    ) -> MutexGuard<'_, Resident> {
+        let mut resident = self.0.try_lock().unwrap_or_else(|_| {
+            if let Some(current) = current {
+                current.lock().unwrap().ready.queue(Instant::now());
+            }
+            let guard = self.0.lock().unwrap();
+            if let Some(current) = current {
+                current.lock().unwrap().ready.resume(Instant::now());
+            }
+            guard
+        });
+        if resident.member != member {
+            resident.worker = None;
+            member.clone_into(&mut resident.member);
+        }
+        resident
+    }
+
+    fn build(
+        &self,
+        member: &str,
+        current: &super::session::Current,
+        start: impl FnOnce() -> io::Result<Compiler>,
+        args: &[String],
+        kind: RequestKind,
+        on_admission: impl FnMut(ContentHash) -> io::Result<()>,
+    ) -> io::Result<ResultKind> {
+        let mut owner = self.acquire(member, Some(current));
+        if stopped() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let answer = live(&mut owner.worker, start)?.request(args, kind, on_admission);
+        if answer.is_err() {
+            owner.worker = None;
+        }
+        answer
+    }
+
+    fn stop(&self, member: &str) {
+        let mut resident = self.0.lock().unwrap();
+        if resident.member == member {
+            resident.worker = None;
+        }
+    }
 }
 
 pub(super) struct Compiler {
@@ -397,15 +459,11 @@ fn work(compiler: hirsel_core_ids::CompilerIdentity) -> Result<(), Error> {
     let mut channel = BufReader::new(socket);
     let mut line = Vec::new();
     let mut session = Session::default();
-    let mut last_libraries: Option<String> = None;
     let tracing = trace::enabled();
     while channel.read_until(b'\n', &mut line)? != 0 {
         let (args, kind): (Vec<String>, RequestKind) = serde_json::from_slice(&line)?;
         line.clear();
-        if let RequestKind::Eval(mut req) = kind {
-            if req.libraries.is_none() {
-                req.libraries = last_libraries.clone();
-            }
+        if let RequestKind::Eval(req) = kind {
             let answer =
                 ResultKind::Evaluated(crate::eval::execute_warm(compiler, &mut session, &req));
             hirsel_guard::output::stdout().flush()?;
@@ -413,11 +471,6 @@ fn work(compiler: hirsel_core_ids::CompilerIdentity) -> Result<(), Error> {
             send(channel.get_ref(), Reply::Finished(answer))?;
             hirsel_core_driver::working_sets::release_unused_pages();
             continue;
-        }
-        if let Some(pos) = args.iter().position(|a| a == "--libraries")
-            && let Some(val) = args.get(pos + 1)
-        {
-            last_libraries = Some(val.clone());
         }
         let mut build = match kind {
             RequestKind::Build(active) => Build::new(&mut session, active),
@@ -478,24 +531,25 @@ impl super::Supervisor<'_> {
         args: &[String],
         kind: RequestKind,
     ) -> io::Result<(ResultKind, Option<super::packed::Admission>)> {
-        let mut slot = self.compiler.lock().unwrap();
-        let timing = self.options.timing;
-        let worker = live(&mut slot, || Compiler::start(timing))?;
         // This request alone owns the verdict. A repaired build can publish
         // again, and only its last admission can accompany the final reply.
         let mut admission = None;
-        let answer = worker.request(args, kind, |root| {
-            admission = Some(self.admit_module(root));
-            Ok(())
-        });
-        if answer.is_err() {
-            *slot = None;
-        }
+        let answer = self.control.compiler.build(
+            &self.options.name,
+            &self.current,
+            || Compiler::start(self.options.timing),
+            args,
+            kind,
+            |root| {
+                admission = Some(self.admit_module(root));
+                Ok(())
+            },
+        );
         answer.map(|result| (result, admission))
     }
 
     pub(super) fn stop_compiler(&self) {
-        *self.compiler.lock().unwrap() = None;
+        self.control.compiler.stop(&self.options.name);
     }
 }
 
@@ -565,6 +619,98 @@ mod tests {
             child: spawn_worker(command).unwrap(),
             channel: BufReader::new(parent),
         }
+    }
+
+    #[test]
+    fn three_places_share_one_resident_compiler_across_builds_refusal_and_rebuilds() {
+        use super::super::{
+            directory::{AppAccess, AppHome},
+            packed::AppMember,
+            session::Releases,
+        };
+        use std::sync::{Arc, Barrier};
+        let root = tempfile::tempdir().unwrap();
+        let home =
+            Arc::new(AppHome::open(root.path(), "app", AppAccess::Dev { fresh: false }).unwrap());
+        let keys = ["alpha", "beta", "gamma"];
+        let shares = AppMember::allocate(&home, &keys.map(|key| (key, root.path())));
+        let start = Barrier::new(keys.len());
+        let last = Mutex::new(None);
+        let spawn = || {
+            let mut pid = last.lock().unwrap();
+            if let Some(previous) = *pid {
+                // SAFETY: signal zero checks existence, including zombies.
+                assert_eq!(unsafe { libc::kill(previous, 0) }, -1);
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+            }
+            let worker = stand_in(
+                r#"while read -r line; do
+                case "$line" in
+                    *refuse*) echo '{"Finished":{"Failed":null}}' >&0 ;;
+                    *) echo '{"Finished":"Unchanged"}' >&0 ;;
+                esac
+            done"#,
+            );
+            *pid = Some(worker.child.id() as libc::pid_t);
+            Ok(worker)
+        };
+        for round in 0..2 {
+            thread::scope(|scope| {
+                for (key, share) in keys.into_iter().zip(&shares) {
+                    let start = &start;
+                    scope.spawn(move || {
+                        let current = Releases::for_member(key);
+                        let refused = round == 0 && key == "beta";
+                        start.wait();
+                        let answer = share
+                            .catalog
+                            .compiler
+                            .build(
+                                key,
+                                &current,
+                                spawn,
+                                &[if refused { "refuse" } else { "build" }.into()],
+                                RequestKind::Build(None),
+                                |_| panic!("unexpected admission"),
+                            )
+                            .unwrap();
+                        assert!(matches!(
+                            (refused, answer),
+                            (true, ResultKind::Failed(None)) | (false, ResultKind::Unchanged)
+                        ));
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn queued_place_excludes_only_compiler_wait_from_its_ready_deadline() {
+        use super::super::session::Releases;
+        let slot = Slot::default();
+        let busy = slot.acquire("first", None);
+        let current = Releases::for_member("next");
+        let later = Instant::now() + Duration::from_secs(60);
+        let future = later + Duration::from_secs(60);
+        current.lock().unwrap().ready.start(later);
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| drop(slot.acquire("next", Some(&current))));
+            while current.lock().unwrap().ready.expired(future) {
+                assert!(!waiting.is_finished());
+                assert!(Instant::now() < later);
+                thread::yield_now();
+            }
+            drop(busy);
+            waiting.join().unwrap();
+        });
+        let mut state = current.lock().unwrap();
+        assert!(state.ready.expired(future));
+        let ready = &mut state.ready;
+        ready.start(later);
+        ready.queue(later - Duration::from_millis(5));
+        ready.resume(future);
+        assert!(!ready.expired(future + Duration::from_millis(4)));
+        assert!(ready.expired(future + Duration::from_millis(5)));
     }
 
     /// Dev evals and call replays start the worker on their own request

@@ -77,10 +77,14 @@ fn eval_error(message: String) -> EvalWireReply {
     EvalWireReply::error_reply(1, message, "EVAL")
 }
 
-pub(super) fn eval_on_worker(state: &State, req: EvalWireRequest) -> EvalWireReply {
-    let mut slot = state.compiler.lock().unwrap();
+pub(super) fn eval_on_worker(state: &State, mut req: EvalWireRequest) -> EvalWireReply {
+    if req.libraries.is_none() {
+        req.libraries.clone_from(&state.libraries);
+    }
+    let mut owner = state.compiler.acquire(&state.member, None);
+    let slot = &mut owner.worker;
     let timing = state.timing;
-    let worker = match compiler::live(&mut slot, || Compiler::start(timing)) {
+    let worker = match compiler::live(slot, || Compiler::start(timing)) {
         Ok(worker) => worker,
         Err(error) => {
             return eval_error(format!("failed to start dev compiler worker: {error}"));

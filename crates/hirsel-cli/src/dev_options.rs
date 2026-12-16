@@ -325,6 +325,13 @@ impl Options {
         build
     }
 
+    pub(super) fn libraries(&self) -> Option<String> {
+        self.build
+            .windows(2)
+            .find(|pair| pair[0] == "--libraries")
+            .and_then(|pair| pair[1].to_str().map(str::to_owned))
+    }
+
     pub(super) fn exec_args(&self, inputs: &Sources) -> Vec<String> {
         inputs.exec.iter().chain(&self.exec).cloned().collect()
     }
