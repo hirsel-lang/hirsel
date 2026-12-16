@@ -1,0 +1,547 @@
+type Cursor {
+    data: Bytes,
+    at: u64,
+}
+
+type PathFact {
+    package: String,
+    modules: List[String],
+    name: String,
+}
+
+type ParamFact {
+    mode: u8,
+    schema_tag: Option[u64],
+}
+
+type ExportFact {
+    definition: PathFact,
+    role: u8,
+    packet_grants: bool,
+    parameters: List[ParamFact],
+    result_tag: Option[u64],
+}
+
+fn refuse(message: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, 1u32)
+    put_text(mut out, message)
+    take out
+}
+
+fn put_text(mut out: Bytes, value: String) {
+    list.put_word_le(mut out, string.byte_len(value))
+    list.append(mut out, string.as_bytes(value))
+}
+
+fn read_byte(mut c: Cursor) -> Result[u8, String] {
+    if c.at >= list.len(c.data) {
+        return Error("truncated compute frame request")
+    }
+    let b = c.data[c.at]
+    c.at += 1
+    Ok(b)
+}
+
+fn read_bool(mut c: Cursor) -> Result[bool, String] {
+    let b = read_byte(mut c)?
+    if b == 0u8 {
+        Ok(false)
+    } else if b == 1u8 {
+        Ok(true)
+    } else {
+        Error("invalid boolean in compute frame request")
+    }
+}
+
+fn read_u64(mut c: Cursor) -> Result[u64, String] {
+    if list.len(c.data) - c.at < 8u64 {
+        return Error("truncated compute frame request")
+    }
+    let n: u64 = list.word_le(c.data, c.at)
+    c.at += 8
+    Ok(n)
+}
+
+fn read_opt_u64(mut c: Cursor) -> Result[Option[u64], String] {
+    let present = read_bool(mut c)?
+    if present {
+        Ok(Some(read_u64(mut c)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn read_text(mut c: Cursor) -> Result[String, String] {
+    let n = read_u64(mut c)?
+    if list.len(c.data) - c.at < n {
+        return Error("truncated compute frame request")
+    }
+    let start = c.at
+    c.at += n
+    let Some(s) = string.view_utf8(list.slice(c.data, start, c.at)) else {
+        return Error("invalid UTF-8 in compute frame request")
+    }
+    Ok(clone(s))
+}
+
+fn read_path(mut c: Cursor) -> Result[PathFact, String] {
+    let package = read_text(mut c)?
+    let count = read_u64(mut c)?
+    let mut modules: List[String] = list.new()
+    for _ in 0u64 .. count {
+        list.push(mut modules, read_text(mut c)?)
+    }
+    let name = read_text(mut c)?
+    Ok(PathFact(package: take package, modules: take modules, name: take name))
+}
+
+fn slice_text(raw: Bytes, lo: u64, hi: u64) -> String {
+    let Some(s) = string.view_utf8(list.slice(raw, lo, hi)) else {
+        fail("invalid UTF-8 slice")
+    }
+    clone(s)
+}
+
+fn short_name(package: String) -> String {
+    let raw = string.as_bytes(package)
+    let len = list.len(raw)
+    let mut at = len
+    while at > 0u64 {
+        at -= 1
+        if raw[at] == b'/' {
+            return slice_text(raw, at + 1, len)
+        }
+    }
+    clone(package)
+}
+
+fn spelled(path: PathFact) -> String {
+    let short = short_name(path.package)
+    let skip = if !list.is_empty(path.modules) && path.modules[0] == short { 1u64 } else { 0u64 }
+    let mut out = string.from("subject")
+    for i in skip .. list.len(path.modules) {
+        string.push(mut out, ".")
+        string.push(mut out, path.modules[i])
+    }
+    string.push(mut out, ".")
+    string.push(mut out, path.name)
+    take out
+}
+
+fn fixed_scalar(tag: Option[u64]) -> Option[(String, u8)] {
+    let Some(code) = tag else {
+        return None
+    }
+    match code {
+        1u64 => Some(("bool", 1u8)),
+        2u64 => Some(("char", 4u8)),
+        3u64 => Some(("u8", 1u8)),
+        4u64 => Some(("u16", 2u8)),
+        5u64 => Some(("u32", 4u8)),
+        6u64 => Some(("u64", 8u8)),
+        7u64 => Some(("i8", 1u8)),
+        8u64 => Some(("i16", 2u8)),
+        9u64 => Some(("i32", 4u8)),
+        10u64 => Some(("i64", 8u8)),
+        11u64 => Some(("f32", 4u8)),
+        12u64 => Some(("f64", 8u8)),
+        _ => None,
+    }
+}
+
+fn is_unit_tag(tag: Option[u64]) -> bool noalloc {
+    match tag {
+        Some(code) => code == 0u64,
+        None => false,
+    }
+}
+
+fn join_strings(items: List[String], sep: String) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(items) {
+        if i > 0u64 {
+            string.push(mut out, sep)
+        }
+        string.push(mut out, items[i])
+    }
+    take out
+}
+
+fn contains_v1_package(existing: List[(String, String)], name: String) -> bool {
+    for i in 0u64 .. list.len(existing) {
+        let pair = view existing[i]
+        if pair.1 == "1" && pair.0 == name {
+            return true
+        }
+    }
+    false
+}
+
+fn replace_all(text: String, needle: String, replacement: String) -> String {
+    let raw = string.as_bytes(text)
+    let pat = string.as_bytes(needle)
+    let total = list.len(raw)
+    let pat_len = list.len(pat)
+    if pat_len == 0u64 || total < pat_len {
+        return clone(text)
+    }
+    let mut out = string.new()
+    let mut at = 0u64
+    let mut copied = 0u64
+    while at + pat_len <= total {
+        let mut matched = true
+        for j in 0u64 .. pat_len {
+            if raw[at + j] != pat[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            if at > copied {
+                string.push(mut out, slice_text(raw, copied, at))
+            }
+            string.push(mut out, replacement)
+            at += pat_len
+            copied = at
+        } else {
+            at += 1
+        }
+    }
+    if copied < total {
+        string.push(mut out, slice_text(raw, copied, total))
+    }
+    take out
+}
+
+fn emit_adapter(
+    mut out: String,
+    id: u64,
+    entry: String,
+    export: ExportFact,
+    state: Option[String],
+) -> Result[(), String] {
+    if export.role > 3u8 {
+        return Error("invalid compute export role")
+    }
+    if export.role != 0u8 && option.is_none(state) {
+        return Error("stateful compute export requires a state type")
+    }
+    let state_name = match state {
+        Some(s) => clone(s),
+        None => string.new(),
+    }
+    let mut generics: List[String] = list.new()
+    let mut parameters: List[String] = list.new()
+    let mut arguments: List[String] = list.new()
+    let mut reads = string.new()
+    let mut types: List[String] = list.new()
+    let transport = "input: Bytes, max: u64, mut output: Bytes, mut detail: u64"
+    let (held, slot, lend) = match export.role {
+        0u8 => (string.new(), string.new(), string.new()),
+        1u8 => (
+            ", mut state: List[\(state_name)]",
+            ", mut state: List[\(state_name)]",
+            string.from(", mut state"),
+        ),
+        2u8 => {
+            list.push(mut parameters, "mut \(state_name)")
+            list.push(mut arguments, string.from("mut state"))
+            (
+                ", mut state: \(state_name)",
+                ", mut state: List[\(state_name)]",
+                string.from(", mut state[0]"),
+            )
+        },
+        _ => {
+            list.push(mut parameters, clone(state_name))
+            list.push(mut arguments, string.from("state"))
+            (
+                ", state: \(state_name)",
+                ", state: List[\(state_name)]",
+                string.from(", state[0]"),
+            )
+        },
+    }
+    let (grants, take_grants) = if export.packet_grants {
+        list.push(mut parameters, string.from("take Secret"))
+        list.push(mut parameters, string.from("take Secret"))
+        list.push(mut arguments, string.from("take send"))
+        list.push(mut arguments, string.from("take receive"))
+        (
+            string.from(", take send: Secret, take receive: Secret"),
+            string.from(", take send, take receive"),
+        )
+    } else {
+        (string.new(), string.new())
+    }
+    for i in 0u64 .. list.len(export.parameters) {
+        let param = view export.parameters[i]
+        let prefix = match param.mode {
+            0u8 => string.new(),
+            1u8 => string.from("take "),
+            2u8 => string.from("bytes "),
+            3u8 => string.from("steps "),
+            4u8 => return Error("mutable export parameter"),
+            _ => return Error("invalid export parameter mode"),
+        }
+        let (ty, read) = match fixed_scalar(param.schema_tag) {
+            Some((scalar, _)) => (clone(scalar), "std.codec.take_\(scalar)(input, mut at)"),
+            None => {
+                list.push(mut generics, "A\(i): codec")
+                let name = "A\(i)"
+                string.push(mut reads, "let c\(i): std.codec.Codec[\(name)] = std.codec.of()\n")
+                (take name, "std.codec.take_with(input, mut at, c\(i))")
+            },
+        }
+        list.push(mut types, clone(ty))
+        list.push(mut parameters, "\(prefix)\(ty)")
+        list.push(mut arguments, "\(prefix)a\(i)")
+        string.push(
+            mut reads,
+            "let a\(i) = match \(read) {\n    Ok(take v) => take v,\n    Error(e) => return decode_error(e, mut detail),\n}\n",
+        )
+    }
+    let fallible = export.role == 1u8 && !is_unit_tag(export.result_tag)
+    let (result_ty, crossing, write) = if export.role == 1u8 {
+        let keep = "state = list.with_capacity(1)\n            list.push(mut state, take made)"
+        if fallible {
+            list.push(mut generics, string.from("E: codec"))
+            let mut body = string.from("match take value {\n")
+            string.push(mut body, "        Ok(take made) => {\n")
+            string.push(mut body, "            let reply: Result[(), E] = Ok(())\n")
+            string.push(mut body, "            let code = write_result(reply, max, mut output, mut detail)\n")
+            string.push(mut body, "            if code == 0 {\n")
+            string.push(mut body, "            \(keep)\n")
+            string.push(mut body, "            }\n")
+            string.push(mut body, "            code\n")
+            string.push(mut body, "        },\n")
+            string.push(mut body, "        Error(take e) => {\n")
+            string.push(mut body, "            let reply: Result[(), E] = Error(take e)\n")
+            string.push(mut body, "            write_result(reply, max, mut output, mut detail)\n")
+            string.push(mut body, "        },\n")
+            string.push(mut body, "    }")
+            ("Result[\(state_name), E]", string.from("Result[(), E]"), take body)
+        } else {
+            (
+                clone(state_name),
+                string.from("()"),
+                "let made = take value\n            \(keep)\n    0",
+            )
+        }
+    } else {
+        match fixed_scalar(export.result_tag) {
+            Some((scalar, width)) => {
+                let mut body = "if \(width)u64 > max { return 5 }\n"
+                string.push(mut body, "    output = list.with_capacity(\(width))\n")
+                string.push(mut body, "    std.codec.put_\(scalar)(mut output, value)\n")
+                string.push(mut body, "    0")
+                (clone(scalar), clone(scalar), take body)
+            },
+            None => {
+                list.push(mut generics, string.from("R: codec"))
+                (
+                    string.from("R"),
+                    string.from("R"),
+                    string.from("write_result(value, max, mut output, mut detail)"),
+                )
+            },
+        }
+    }
+    let generics_str = if list.is_empty(generics) {
+        string.new()
+    } else {
+        "[\(join_strings(generics, ", "))]"
+    }
+    let parameters_str = join_strings(parameters, ", ")
+    let arguments_str = join_strings(arguments, ", ")
+    let tuple_str = if list.len(types) == 1u64 {
+        clone(types[0])
+    } else {
+        "(\(join_strings(types, ", ")))"
+    }
+    let subject = spelled(export.definition)
+    string.push(
+        mut out,
+        "\nfn invoke_\(id)\(generics_str)(f: fn(\(parameters_str)) -> \(result_ty), \(transport)\(held)\(grants)) -> u32 {\n",
+    )
+    string.push(mut out, "    let mut at = 0u64\n")
+    string.push(mut out, "    \(reads)\n")
+    string.push(mut out, "    if at != list.len(input) {\n")
+    string.push(mut out, "        detail = at\n")
+    string.push(mut out, "        return 20\n")
+    string.push(mut out, "    }\n")
+    string.push(mut out, "    let value = f(\(arguments_str))\n")
+    string.push(mut out, "    \(write)\n")
+    string.push(mut out, "}\n")
+    string.push(mut out, "pub fn \(entry)(\(transport)\(slot)\(grants)) -> u32 {\n")
+    string.push(mut out, "    invoke_\(id)(\(subject), input, max, mut output, mut detail\(lend)\(take_grants))\n")
+    string.push(mut out, "}\n")
+    string.push(
+        mut out,
+        "fn identify_\(id)\(generics_str)(f: fn(\(parameters_str)) -> \(result_ty)) -> Inline[u8, 80] {\n",
+    )
+    string.push(mut out, "    let args: std.codec.Codec[\(tuple_str)] = std.codec.of()\n")
+    string.push(mut out, "    let result_codec: std.codec.Codec[\(crossing)] = std.codec.of()\n")
+    string.push(mut out, "    let mut pair: Inline[u8, 80] =[0; 80]\n")
+    string.push(mut out, "    codec_identity(args, mut pair, 0)\n")
+    string.push(mut out, "    codec_identity(result_codec, mut pair, 40)\n")
+    string.push(mut out, "    pair\n")
+    string.push(mut out, "}\n")
+    string.push(mut out, "pub fn \(entry)_identity() -> Inline[u8, 80] {\n")
+    string.push(mut out, "    identify_\(id)(\(subject))\n")
+    string.push(mut out, "}\n")
+    Ok(())
+}
+
+fn emit_runner(
+    mut out: String,
+    exports: List[ExportFact],
+    state: Option[String],
+    native_frame_template: String,
+    native_calls_template: String,
+    native_machine_template: String,
+) {
+    let transport = "id: u32, input: Bytes, max: u64, mut output: Bytes, mut detail: u64"
+    let stop = "        _ => fail(\"invalid native compute export ID\"),\n    }\n}\n"
+    let pass = "input, max, mut output, mut detail"
+    string.push(mut out, "\nfn role(id: u32) -> u32 {\n    match id {\n")
+    for i in 0u64 .. list.len(exports) {
+        let export = view exports[i]
+        string.push(mut out, "        \(i) => \(export.role),\n")
+    }
+    string.push(mut out, stop)
+    let Some(state_name) = state else {
+        string.push(mut out, "fn rest(\(transport)) -> u32 {\n    match id {\n")
+        for i in 0u64 .. list.len(exports) {
+            string.push(mut out, "        \(i) => entry_\(i)(\(pass)),\n")
+        }
+        string.push(mut out, stop)
+        string.push(mut out, native_frame_template)
+        string.push(mut out, native_calls_template)
+        return
+    }
+    string.push(mut out, "fn rest(\(transport), state: Option[\(state_name)]) -> u32 {\n    match id {\n")
+    for i in 0u64 .. list.len(exports) {
+        let export = view exports[i]
+        if export.role == 0u8 {
+            string.push(mut out, "        \(i) => entry_\(i)(\(pass)),\n")
+        } else if export.role == 3u8 {
+            let subject = spelled(export.definition)
+            string.push(mut out, "        \(i) => match state {\n")
+            string.push(mut out, "            Some(held) => invoke_\(i)(\(subject), \(pass), held),\n")
+            string.push(mut out, "            None => fail(\"view of no state\"),\n")
+            string.push(mut out, "        },\n")
+        }
+    }
+    string.push(mut out, stop)
+    string.push(mut out, "fn open(\(transport), mut state: List[\(state_name)]) -> u32 {\n    match id {\n")
+    for i in 0u64 .. list.len(exports) {
+        let export = view exports[i]
+        if export.role == 1u8 {
+            string.push(mut out, "        \(i) => entry_\(i)(\(pass), mut state),\n")
+        }
+    }
+    string.push(mut out, stop)
+    string.push(mut out, "fn step(\(transport), mut state: \(state_name)) -> u32 {\n    match id {\n")
+    for i in 0u64 .. list.len(exports) {
+        let export = view exports[i]
+        if export.role == 2u8 {
+            let subject = spelled(export.definition)
+            string.push(mut out, "        \(i) => invoke_\(i)(\(subject), \(pass), mut state),\n")
+        }
+    }
+    string.push(mut out, stop)
+    string.push(mut out, native_frame_template)
+    string.push(mut out, replace_all(native_machine_template, "STATE", state_name))
+}
+
+fn process(input: Bytes) -> Result[(String, String, List[String]), String] {
+    let mut c = Cursor(data: clone(input), at: 0)
+    let pkg_count = read_u64(mut c)?
+    let mut existing: List[(String, String)] = list.new()
+    for _ in 0u64 .. pkg_count {
+        let name = read_text(mut c)?
+        let version = read_text(mut c)?
+        list.push(mut existing, (take name, take version))
+    }
+    let has_state = read_bool(mut c)?
+    let state = if has_state {
+        Some(spelled(read_path(mut c)?))
+    } else {
+        None
+    }
+    let export_count = read_u64(mut c)?
+    let mut exports: List[ExportFact] = list.new()
+    for _ in 0u64 .. export_count {
+        let definition = read_path(mut c)?
+        let role = read_byte(mut c)?
+        let packet_grants = read_bool(mut c)?
+        let param_count = read_u64(mut c)?
+        let mut parameters: List[ParamFact] = list.new()
+        for _ in 0u64 .. param_count {
+            let mode = read_byte(mut c)?
+            let schema_tag = read_opt_u64(mut c)?
+            list.push(mut parameters, ParamFact(mode: mode, schema_tag: schema_tag))
+        }
+        let result_tag = read_opt_u64(mut c)?
+        list.push(
+            mut exports,
+            ExportFact(
+                definition: take definition,
+                role: role,
+                packet_grants: packet_grants,
+                parameters: take parameters,
+                result_tag: result_tag,
+            ),
+        )
+    }
+    let native = read_bool(mut c)?
+    let base_template = read_text(mut c)?
+    let native_frame_template = read_text(mut c)?
+    let native_calls_template = read_text(mut c)?
+    let native_machine_template = read_text(mut c)?
+    if c.at != list.len(c.data) {
+        return Error("trailing compute frame request bytes")
+    }
+    let mut package_name = string.from("hirsel.compute/frames")
+    while contains_v1_package(existing, package_name) {
+        string.push(mut package_name, "_")
+    }
+    let mut source = take base_template
+    let mut entries: List[String] = list.new()
+    for i in 0u64 .. list.len(exports) {
+        let entry = "entry_\(i)"
+        let export = view exports[i]
+        emit_adapter(mut source, i, entry, export, state)?
+        list.push(mut entries, take entry)
+    }
+    if native {
+        emit_runner(
+            mut source,
+            exports,
+            state,
+            native_frame_template,
+            native_calls_template,
+            native_machine_template,
+        )
+    }
+    Ok((take package_name, take source, take entries))
+}
+
+pub fn worker(input: Bytes) -> Bytes {
+    match process(input) {
+        Ok((take package_name, take source, take entries)) => {
+            let mut out: Bytes = list.new()
+            list.put_word_le(mut out, 0u32)
+            put_text(mut out, package_name)
+            put_text(mut out, source)
+            list.put_word_le(mut out, list.len(entries))
+            for i in 0u64 .. list.len(entries) {
+                put_text(mut out, entries[i])
+            }
+            take out
+        },
+        Error(take message) => refuse(take message),
+    }
+}

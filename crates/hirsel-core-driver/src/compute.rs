@@ -17,7 +17,7 @@ pub use hirsel_compute::{
     ComputeDescriptor, ComputeExport, ComputeIndirect, ComputeKit, ComputeProfile, EngineDepth,
     ModuleBuild, ModuleLink, ObjectCache, Observe, RetainedSymbol, Role, has_f,
 };
-use hirsel_compute::{Units, descriptor, frame, operations};
+use hirsel_compute::{Units, descriptor, operations};
 
 const LINK_TOOLS: hirsel_compute::LinkTools = hirsel_compute::LinkTools {
     linker: crate::tool_inputs::INSTALLED_LINKER,
@@ -344,7 +344,8 @@ impl ComputeDriver for Driver {
                 "compute parity does not supply browser traffic grants".into(),
             ));
         }
-        let adapters = frame::install(&mut request.inputs, package, exports, state, true);
+        let adapters =
+            hirsel_compute::install_frames(&mut request.inputs, package, exports, state, true)?;
         let roots: Vec<_> = exports.iter().map(|e| e.definition.clone()).collect();
         let target = hirsel_core_layout::Target::from_triple(&options.target).ok_or_else(|| {
             crate::NativeStop::Entry(format!(
@@ -397,13 +398,7 @@ impl ComputeSteps for Driver {
             None,
             None,
         )?;
-        Ok(frame::install(
-            &mut request.inputs,
-            package,
-            &source.exports,
-            state,
-            false,
-        ))
+        hirsel_compute::install_frames(&mut request.inputs, package, &source.exports, state, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -487,7 +482,7 @@ impl ComputeSteps for Driver {
             map_key,
             packet_fixture: packet_grants,
         };
-        let identities: Vec<_> = exports.iter().map(frame::metadata).collect();
+        let identities: Vec<_> = exports.iter().map(hirsel_compute::frame_metadata).collect();
         let fingerprints = descriptor::fingerprints(&units, &identities, &revisions)?;
         let section = descriptor::section(
             &descriptor,
@@ -693,7 +688,7 @@ impl Selection<'_> {
         // become dispatch targets or link roots in the guest.
         for export in &exports {
             if let Some(entry) = self.adapters.and_then(|a| a.get(&export.definition)) {
-                proof.export(export, Some(&frame::metadata(entry)))?;
+                proof.export(export, Some(&hirsel_compute::frame_metadata(entry)))?;
             }
         }
         self.descriptor = Some((
