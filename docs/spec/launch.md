@@ -1556,6 +1556,21 @@ grant that permits port 0. Dev reports each address in three places:
 - **Status.** The live session's `hirsel status SERVER --context dev` reply carries the same
   `addresses` object.
 
+**Forks in an App.** The Hub's member key is its tenant. Approving `fork: true`
+grants permission to copy history. The operator supplies the budget separately.
+The App's Catalog state directory is
+`<workspace>/.hirsel-dev/apps/<sha256(App)[:16]>/catalog`. To retain signed history,
+initialize [backup custody](#backup-custody-keys) there for the Hub's tenant before
+starting the session.
+
+While dev is running, `hirsel login STATE --local` with that directory selects the
+Catalog and replaces the `local` context. Before creating the child, set
+[retention](fleet.md#class-history-retention) with `hirsel fleet class-history`.
+Use `hirsel host quota set MEMBER --context local` with `--groups`, `--live` and
+all five fork allowances (`--fork-workers`, `--fork-capture-bytes`, `--fork-reseal-bytes`,
+`--fork-job-capture-bytes` and `--fork-job-reseal-bytes`). This replaces the entire
+quota. With no fork budget, `places.resolve_cut` answers `Busy` without starting work.
+
 **Edges.** A dev edge (lowered from published HTTP sites in
 [`app.hirsel`](app.md#app-7-interfaces-and-sites)) is a further client-facing listener, bound like
 the others before any member starts. It sends each request to the backend of the member its
