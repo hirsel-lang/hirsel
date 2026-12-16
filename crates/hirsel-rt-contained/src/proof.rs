@@ -5,6 +5,7 @@ use hirsel_rt_kernel::{
     cause, context,
     tasks::layout::{TaskLayout, ValueLayout},
 };
+use std::sync::Mutex;
 
 pub(super) fn module(bytes: &[u8]) -> Guest {
     let slots = Arc::new(slots::Creator(Arc::new(slots::Slots::new(1 << 28))));

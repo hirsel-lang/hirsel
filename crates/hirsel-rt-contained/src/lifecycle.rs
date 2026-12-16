@@ -955,3 +955,6 @@ mod guest_tests;
 
 #[path = "boundary_tests.rs"]
 mod boundary_tests;
+
+#[path = "pinned_tests.rs"]
+mod pinned_tests;
