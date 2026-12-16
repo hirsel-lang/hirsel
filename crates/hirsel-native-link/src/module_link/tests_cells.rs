@@ -90,7 +90,7 @@ fn a_capacity_threshold_crossed_and_recrossed_links_as_a_clean_link() {
         assert_eq!(retained, clean, "{n}");
         let module = Module::parse(&clean).unwrap();
         let table = if n == 4 { 8 } else { 16 };
-        assert_eq!(module.text().len(), 8192 + 16 * table + 2 * 32, "{n}");
+        assert_eq!(module.text().len(), TEXT_BASE + 16 * table + 2 * 32, "{n}");
         images.push(clean);
     }
     assert_eq!(images[0], images[2]);
@@ -124,7 +124,7 @@ fn edit_place_packs_text_and_keeps_warm_bytes_equal_to_streaming() {
         link_members_in_place(h, &members, &roots, vec![], None, &mut layout).unwrap();
         let image = layout.image().unwrap();
         assert_eq!(image.header.density, Density::Edit);
-        assert_eq!(image.text.byte_len(), 8192 + n * 16 + 32);
+        assert_eq!(image.text.byte_len(), TEXT_BASE + n * 16 + 32);
         let warm = image.encode_ref();
         let cold = link_streaming(
             h,

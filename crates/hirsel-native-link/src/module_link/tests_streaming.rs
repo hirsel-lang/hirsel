@@ -234,7 +234,7 @@ fn private_rodata_constants_dedupe_skipping_shf_merge_and_keeping_layout_edit_so
     )
     .unwrap();
     assert_eq!(retained.clone().encode(), streamed.encode());
-    let (base, cell) = (4096 - hirsel_mod::SLOTS, 72);
+    let (base, cell) = (DATA_START - hirsel_mod::SLOTS, 72);
     assert_eq!(
         retained.data.len(),
         base + cell,

@@ -7,8 +7,8 @@ enum To {
     Import,
 }
 
-/// The linked section starts on page 2: its first byte is text address 8192.
-const A: u64 = 8192;
+/// The linked section starts at the page-aligned text base.
+const A: u64 = TEXT_BASE as u64;
 
 pub(super) fn words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
@@ -136,8 +136,8 @@ fn page_and_low12_references_encode_both_sides_of_a_page_edge() {
     assert_eq!(
         fixups,
         [
-            data(36, Kind::Low12LoadData, 4096 + 20),
-            data(40, Kind::Low12AddData, 4096 + 3),
+            data(36, Kind::Low12LoadData, DATA_START as i64 + 20),
+            data(40, Kind::Low12AddData, DATA_START as i64 + 3),
         ]
     );
 }
@@ -289,7 +289,7 @@ fn macho_text_aliases_do_not_shadow_exported_place_entries() {
         b"__const".to_vec(),
         SectionKind::ReadOnlyData,
     );
-    let mut add_descriptor = |obj: &mut Object<'_>, name: &str, target: SymbolId| {
+    let add_descriptor = |obj: &mut Object<'_>, name: &str, target: SymbolId| {
         let offset = obj.append_section_data(desc_sec, &[0u8; hirsel_mod::DESCRIPTOR], 8);
         let desc = obj.add_symbol(Symbol {
             name: name.as_bytes().to_vec(),

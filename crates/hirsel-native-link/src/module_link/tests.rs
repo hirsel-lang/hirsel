@@ -7,6 +7,8 @@ use object::{
 };
 
 const ENTRY: &str = "haaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const TEXT_BASE: usize = (2 * hirsel_mod::SLOTS).next_multiple_of(PAGE as usize);
+const DATA_START: usize = hirsel_mod::SLOTS.next_multiple_of(PAGE as usize);
 
 fn header() -> Header {
     Header {
@@ -188,8 +190,8 @@ fn a_link_resolves_each_reference_kind_to_its_laid_out_target() {
         .encode();
     let module = Module::parse(&image).unwrap();
     let text = module.text();
-    let (a, b, k) = (8208usize, 8192usize, 4096usize);
-    assert_eq!(text.len(), 8240);
+    let (a, b, k) = (TEXT_BASE + 16, TEXT_BASE, DATA_START);
+    assert_eq!(text.len(), TEXT_BASE + 48);
     assert!(text[..b].iter().all(|byte| *byte == 0xcc));
     assert!(text[a + 20..].iter().all(|byte| *byte == 0xcc));
     assert_eq!(
@@ -376,7 +378,7 @@ fn a_link_resolves_the_aarch64_reference_forms() {
             .encode();
         let module = Module::parse(&image).unwrap();
         let text = module.text();
-        let (a, b) = (8192usize, 12640usize);
+        let (a, b) = (TEXT_BASE, TEXT_BASE + 4448);
         assert_eq!(text.len(), b + 16);
         assert_eq!(text[a..a + 4], 0x9400_0458u32.to_le_bytes());
         assert_eq!(module.header.text_align, 4096);
@@ -387,12 +389,12 @@ fn a_link_resolves_the_aarch64_reference_forms() {
         for at in (a + 4104..b).step_by(4).chain((0..a).step_by(4)) {
             assert_eq!(text[at..at + 4], brk, "{at}");
         }
-        let k_at = module.data()[4096..4112]
+        let k_at = module.data()[DATA_START..DATA_START + 16]
             .chunks(8)
             .position(|word| word == [0x11; 8])
-            .map(|cell| 4096 + 8 * cell)
+            .map(|cell| DATA_START + 8 * cell)
             .unwrap();
-        let pointer = 4096 + 4104 - k_at;
+        let pointer = 2 * DATA_START + 8 - k_at;
         let alloc = 8 * i64::from(hirsel_mod::row("hirsel_core_alloc").unwrap());
         assert_eq!(
             module.text_fixups().collect::<Vec<_>>(),
@@ -423,7 +425,7 @@ fn a_link_resolves_the_aarch64_reference_forms() {
                 },
             ]
         );
-        assert_eq!(module.data().len(), 4112);
+        assert_eq!(module.data().len(), DATA_START + 16);
         assert_eq!(
             module.data_fixups().collect::<Vec<_>>(),
             [Fixup {
@@ -536,10 +538,10 @@ fn local_data_aarch64_relocations_keep_the_symbol_offset() {
         .iter()
         .enumerate()
         .map(|(i, &(_, _, kind))| Fixup {
-            site: 8192 + 4 * i as u32,
+            site: TEXT_BASE as u32 + 4 * i as u32,
             kind,
             bias: 0,
-            addend: 4096 + 16,
+            addend: DATA_START as i64 + 16,
         })
         .collect();
     assert_eq!(module.text_fixups().collect::<Vec<_>>(), expected);
@@ -568,14 +570,14 @@ fn local_data_pc32_uses_instruction_end_and_checks_target() {
         assert_eq!(
             module.text_fixups().next().unwrap(),
             Fixup {
-                site: 8192 + 2,
+                site: TEXT_BASE as u32 + 2,
                 kind: Kind::Rel32Data,
                 bias: 5,
-                addend: 4096 + offset,
+                addend: DATA_START as i64 + offset,
             }
         );
     }
-    for addend in [-4096 - 6, 13, i64::MIN, i64::MAX] {
+    for addend in [-(DATA_START as i64) - 6, 13, i64::MIN, i64::MAX] {
         assert!(link_cmp(addend).unwrap_err().contains("PC32"));
     }
 }
@@ -591,7 +593,10 @@ fn pc32_text_accepts_both_signed_limits_and_refuses_overflow() {
     };
     for limit in [i32::MIN, i32::MAX] {
         let image = branch(i64::from(limit) + 1).unwrap();
-        assert_eq!(image.text[8193..8197], limit.to_le_bytes());
+        assert_eq!(
+            image.text[TEXT_BASE + 1..TEXT_BASE + 5],
+            limit.to_le_bytes()
+        );
     }
     for addend in [i64::from(i32::MIN), i64::from(i32::MAX) + 2, i64::MIN] {
         assert_eq!(branch(addend).unwrap_err(), "a branch farther than 2 GiB");
@@ -622,7 +627,7 @@ fn aarch64_branch26_patches_only_b_or_bl_within_its_signed_reach() {
         let image = branch(word, addend).unwrap();
         let mut expected = patched.to_le_bytes().to_vec();
         expected.extend(0xd420_0000u32.to_le_bytes().repeat(3));
-        assert_eq!(image.text[8192..], expected, "{word:#x} {addend}");
+        assert_eq!(image.text[TEXT_BASE..], expected, "{word:#x} {addend}");
     }
     for addend in [1 << 27, -(1 << 27) - 4, i64::MAX - 3, i64::MIN] {
         assert_eq!(
@@ -928,7 +933,7 @@ fn streaming_cold_link_matches_retained_layout_byte_for_byte() {
         .encode();
     assert_eq!(cold, retained);
     let parsed = Module::parse(&cold).unwrap();
-    assert_eq!(parsed.text()[8208 + 20], 0x8d);
+    assert_eq!(parsed.text()[TEXT_BASE + 16 + 20], 0x8d);
     assert_eq!(parsed.spans().count(), 2);
 
     let raw_inputs: Vec<Arc<[u8]>> = vec![
