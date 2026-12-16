@@ -32,6 +32,9 @@ class CargoFixturesTest(unittest.TestCase):
         self.assertEqual(discovered["crates/hirsel-core-eval/evaluator.ir"], "root//:eval-package")
         self.assertEqual(discovered["crates/hirsel-core-eval/evaluator.seal"], "root//:eval-package[seal]")
         self.assertEqual(discovered["crates/hirsel-core-eval/evaluator.verifier"], "root//:eval-package[verifier]")
+        self.assertEqual(discovered["crates/hirsel-compiler-id/checker.digest"], "root//:compiler-identity[checker]")
+        self.assertEqual(discovered["crates/hirsel-compiler-id/darwin-aarch64.digest"], "root//:compiler-identity[darwin-aarch64]")
+        self.assertEqual(discovered["crates/hirsel-compiler-id/x86-closure.digest"], "root//:compiler-x86-closure")
         for rel_path, target in (
             ("crates/hirsel-compute/compute-descriptor.ir", "root//:compute-descriptor-package"),
             ("crates/hirsel-compute/compute-descriptor.digest", "root//:compute-descriptor-package[digest]"),

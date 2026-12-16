@@ -43,10 +43,12 @@ def python_gates(out, reads, root):
     )] + product + ["tools/native-toolchain/llvm_lock.py", "tools/check_boundaries.py", "tools/check_file_lengths.py"]
     out.append("\n" + call("hirsel_script_test", name="test-buck2-preparation", script="tools/tests/buck2_preparation.py",
                             data=sync_test_sources, needs_llvm=False))
+    out.append("\n" + call("hirsel_script_test", name="test-compiler-source-identity", script="tools/tests/compiler_source_identity.py",
+                            data=["//tools/buck2:compiler_source.py", "//tools/buck2:generated.py",
+                                  "crates/hirsel-build-inputs/src/compiler_source.toml"], needs_llvm=False))
     out.append("\n" + call("hirsel_script_test", name="test-native-scratch-tools", script="tools/tests/buck2_sync.py",
-                            args=["AtomicScratch", "ProductionFeatures", "CargoUnits", "ExecutorConfiguration", "ProjectionStamp", "AppleTargetRecords",
-                                  "CompilerSourceLists"],
-                            data=sync_test_sources + ["tools/native-toolchain/apple-targets.json", "crates/hirsel-build-inputs/src/compiler_source.rs",
+                            args=["AtomicScratch", "ProductionFeatures", "CargoUnits", "ExecutorConfiguration", "ProjectionStamp", "AppleTargetRecords"],
+                            data=sync_test_sources + ["tools/native-toolchain/apple-targets.json",
                                                       "crates/hirsel-build-inputs/src/compiler_source.toml",
                                                       "//third-party:reindeer.toml"], files_env=exporter))
     out.append("\n" + call("hirsel_script_test", name="test-toolchain-std-closure", script="tools/tests/buck2_toolchain.py",

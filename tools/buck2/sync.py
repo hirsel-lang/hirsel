@@ -53,6 +53,7 @@ import tomllib
 from action_sizes_from_log import CPU_CLASSES
 import apple_records
 import bootstrap_store
+import compiler_source
 import generated
 from generated import write
 import prepare
@@ -267,7 +268,11 @@ def sources(root_dir: pathlib.Path, crate_root: pathlib.Path) -> Raw:
     dirs = [own] + sorted({p.removeprefix("dir:") for p in found if p.startswith("dir:")})
     dirs = [d for d in dirs if not any(d.startswith(o + "/") for o in dirs if o != d)]
     extra = sorted(p for p in found if not p.startswith("dir:") and not any(p.startswith(d + "/") for d in dirs))
-    expression = f"glob({starlark([d + '/**' for d in dirs], 4)})"
+    exclude = [compiler_source.LISTS] if own == "crates/hirsel-build-inputs/src" else []
+    if exclude:
+        expression = f"glob({starlark([d + '/**' for d in dirs], 4)}, exclude = {starlark(exclude, 4)})"
+    else:
+        expression = f"glob({starlark([d + '/**' for d in dirs], 4)})"
     if extra:
         expression += " + " + starlark(extra, 4)
     return Raw(expression)
@@ -312,7 +317,10 @@ def test_data(binary: str, package: str, package_dir: pathlib.Path, src: pathlib
     own = target_dir(package_dir, src)
     if own != package_dir / "tests":
         directory = relative(own)
-        expression += f" + glob([{json.dumps(directory + '/**')}], exclude = [{json.dumps(directory + '/**/*.rs')}])"
+        excluded = [directory + "/**/*.rs"]
+        if directory == "crates/hirsel-build-inputs/src":
+            excluded.append(compiler_source.LISTS)
+        expression += f" + glob([{json.dumps(directory + '/**')}], exclude = {starlark(excluded, 4)})"
     return Raw(expression)
 
 
@@ -334,7 +342,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
         'load("//tools/buck2:apple_check.bzl", "apple_metadata_checks")\n',
         'load("//tools/buck2:platforms.bzl", "default_budget", "special_budget")\n',
         'load("//tools/buck2:rust_rules.bzl", "suite")\n',
-        'load("//tools/buck2:defs.bzl", "cargo_platforms", "hirsel_binary", "hirsel_build_script", "hirsel_core_llvm_native_test", "hirsel_core_driver_native_test", "hirsel_driver_archive_test", "hirsel_compiler_pair", "hirsel_core_image", "hirsel_ios_gate_inputs", "hirsel_library", "hirsel_pic_staticlib", "hirsel_core_runtime_archives", "hirsel_script_test", "hirsel_repro_install", "hirsel_toolchain_package", "hirsel_toolchain_packages", "hirsel_test", "hirsel_toolchain_base", "hirsel_toolchain_bundle", "hirsel_toolchain_helpers", "hirsel_toolchain_images", "hirsel_store_retain", "hirsel_data_decode_component", "hirsel_std_release", "hirsel_darwin_foreign_kit", "hirsel_dev_fixture_cache", "hirsel_place_test_install", "hirsel_read_source_worker")\n',
+        'load("//tools/buck2:defs.bzl", "cargo_platforms", "hirsel_binary", "hirsel_build_script", "hirsel_compiler_identity", "hirsel_core_llvm_native_test", "hirsel_core_driver_native_test", "hirsel_driver_archive_test", "hirsel_compiler_pair", "hirsel_core_image", "hirsel_ios_gate_inputs", "hirsel_library", "hirsel_pic_staticlib", "hirsel_core_runtime_archives", "hirsel_script_test", "hirsel_repro_install", "hirsel_toolchain_package", "hirsel_toolchain_packages", "hirsel_test", "hirsel_toolchain_base", "hirsel_toolchain_bundle", "hirsel_toolchain_helpers", "hirsel_toolchain_images", "hirsel_store_retain", "hirsel_data_decode_component", "hirsel_std_release", "hirsel_darwin_foreign_kit", "hirsel_dev_fixture_cache", "hirsel_place_test_install", "hirsel_read_source_worker")\n',
         'load("//tools/buck2:store_crash.bzl", "hirsel_store_crash")\n',
     ]
     out.append(apple_metadata_gate(READS, starlark))
@@ -479,6 +487,25 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                 }
                 out.append("\n" + call("hirsel_test", name=f"{target_prefix}-test-{target['name']}", deps=own + test_deps, bin_exes=binaries,
                                           **test_attrs(f"{target_prefix}-test-{target['name']}", src), **attrs))
+    cli = next(m for m in members if packages[m]["name"] == "hirsel-cli-bin")
+    id_globs, id_exclude, id_files, id_groups = compiler_source.identity_inputs(
+        READS, ROOT, cli, nodes, packages, members)
+
+    def render_platform(value):
+        return Raw(f"cargo_platforms({starlark(value.values, 4)})") if isinstance(value, PlatformValue) else value
+
+    out.append("\n" + call(
+        "hirsel_compiler_identity",
+        name="compiler-identity",
+        x86_closure_name="compiler-x86-closure",
+        inputs=Raw(f"glob({starlark(id_globs, 4)}, exclude = {starlark(id_exclude, 4)})"),
+        input_files=id_files,
+        input_groups=id_groups,
+        lists=compiler_source.LISTS,
+        operator_wire=render_platform(resolution.build_script_of("hirsel-cli-bin-hirsel", "hirsel-cli-launcher")),
+        bundled=render_platform(resolution.build_script_of("hirsel-cli-bin-hirsel", "hirsel-bundled")),
+        foreign_x86_closure="//:foreign-x86-closure",
+    ))
     core_gates(out, call, Raw, READS, fixture_deps, json.loads(READS.text(HERE / "test-sizes.json")),
                json.loads(READS.text(HERE / "action-sizes.json"))["special_requests"])
     std_schema_vectors = std_schema_vector_expr()

@@ -308,6 +308,12 @@ def _rust(rule, name, component = None, **attrs):
         }
     if attrs.get("crate_root") == "crates/hirsel-data/src/lib.rs":
         attrs["srcs"] = attrs["srcs"] + ["compiler/hirsel-guest-eval/witness.hirsel"]
+    if attrs.get("crate_root") == "crates/hirsel-compiler-id/src/lib.rs":
+        attrs["mapped_srcs"] = {
+            "//:compiler-identity[checker]": "crates/hirsel-compiler-id/checker.digest",
+            "//:compiler-identity[darwin-aarch64]": "crates/hirsel-compiler-id/darwin-aarch64.digest",
+            "//:compiler-x86-closure": "crates/hirsel-compiler-id/x86-closure.digest",
+        }
     if attrs.get("crate_root") == "crates/hirsel-core-eval/src/lib.rs":
         attrs["mapped_srcs"] = select({
             "root//tools/buck2:eval_generator": {},
@@ -456,8 +462,13 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
         deps = deps + select({_FAULT_CFG: ["//:hirsel-client"], "DEFAULT": []})
     component = None
     if package_name == "hirsel-compiler-id":
-        script = selects.apply(build_script, lambda target: component_target(target) if target else None)
-        component = {"env": _compile_env(package_name, crate, version, script)}
+        component = {
+            "mapped_srcs": {
+                "//:compiler-identity[checker]": "crates/hirsel-compiler-id/checker.digest",
+                "//:compiler-identity[darwin-aarch64]": "crates/hirsel-compiler-id/darwin-aarch64.digest",
+            },
+            "rustc_flags": _flags(manifest_dir, target = name) + ["--cfg=hirsel_component_producer"],
+        }
     _rust(
         native.rust_library,
         name = name,
@@ -884,17 +895,12 @@ def _workspace_build_script_run_impl(ctx):
     inputs = {f.short_path: f for f in ctx.attrs.inputs}
     inputs.update(ctx.attrs.input_paths)
     tree = ctx.actions.symlinked_dir("workspace", inputs)
-    checks = []
-    if ctx.attrs.package_name == "hirsel-compiler-id":
-        evidence = ".hirsel-native-inputs/foreign-x86-closure"
-        checks = [('test -s ' if evidence in inputs else 'test ! -e ') + '"$tree/' + evidence + '"']
     out_dir = ctx.actions.declare_output("OUT_DIR", dir = True)
     script = ctx.actions.write(
         "run.sh",
         [
             "set -eu",
             'tree="$(cd "$1" && pwd)"; script="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; mkdir -p "$3"; out="$(cd "$3" && pwd)"',
-        ] + checks + [
             'cd "$tree/{}"'.format(ctx.attrs.manifest_dir),
             'CARGO_MANIFEST_DIR="$tree/{}" OUT_DIR="$out" "$script" > /dev/null'.format(ctx.attrs.manifest_dir),
         ],
@@ -961,12 +967,3 @@ def hirsel_build_script(name, crate_root, srcs, deps, inputs, features, manifest
         version = version,
     )
     _workspace_build_script_run(name = name, input_paths = input_paths, **run)
-    if package_name == "hirsel-compiler-id":
-        evidence = ".hirsel-native-inputs/foreign-x86-closure"
-        if evidence not in input_paths:
-            fail("the compiler requires its shipped Foreign closure")
-        _workspace_build_script_run(
-            name = component_target(name),
-            input_paths = {path: src for path, src in input_paths.items() if path != evidence},
-            **run
-        )

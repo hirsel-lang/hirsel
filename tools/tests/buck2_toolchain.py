@@ -95,7 +95,7 @@ class ToolchainActions(unittest.TestCase):
         cli = 'root//:hirsel-cli-bin-hirsel'
         archive = 'root//:hirsel-data-decode-component'
         graph = json.loads(subprocess.check_output([
-            buck, 'cquery', f'deps({cli} + {archive})', '--json', '-a', r'^(buck\.deps|deps|input_paths)$',
+            buck, 'cquery', f'deps({cli} + {archive})', '--json', '-a', r'^(buck\.deps|deps)$',
         ], cwd=sync.ROOT))
 
         def one(labels, prefix):
@@ -116,15 +116,15 @@ class ToolchainActions(unittest.TestCase):
         ])
         self.assertEqual(graph[shipped_id]['deps'], graph[producer_id]['deps'])
         one(graph[producer_id]['deps'], 'root//:hirsel-core-ids')
+        for label in graph:
+            self.assertFalse(label.startswith('root//:hirsel-compiler-id-build-script'), label)
 
-        def inputs(identity):
-            script = one(graph[identity]['buck.deps'], 'root//:hirsel-compiler-id-build-script')
-            return graph[script]['input_paths']
-
-        expected = inputs(shipped_id).copy()
-        evidence = expected.pop('.hirsel-native-inputs/foreign-x86-closure')
-        self.assertTrue(evidence.startswith('root//:foreign-x86-closure ('))
-        self.assertEqual(inputs(producer_id), expected)
+        shipped_identity = one(set(graph[shipped_id]['buck.deps']), 'root//:compiler-identity (')
+        producer_identity = one(set(graph[producer_id]['buck.deps']), 'root//:compiler-identity (')
+        self.assertEqual(shipped_identity, producer_identity)
+        closure = one(graph[shipped_id]['buck.deps'], 'root//:compiler-x86-closure (')
+        one(graph[closure]['buck.deps'], 'root//:foreign-x86-closure (')
+        self.assertFalse(any(dep.startswith('root//:compiler-x86-closure (') for dep in graph[producer_id]['buck.deps']))
 
         for profile in ('checked-fault-laws', 'release', 'dist-aarch64'):
             with self.subTest(profile=profile):

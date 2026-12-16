@@ -1,4 +1,108 @@
-"""Closed compiler programs and the independently verified evaluator package."""
+"""Closed compiler programs, compiler identity, and the independently verified evaluator package."""
+
+load("@prelude//:artifacts.bzl", "ArtifactGroupInfo")
+
+def _compiler_identity_impl(ctx):
+    entries = {}
+    for artifact in ctx.attrs.inputs:
+        path = artifact.short_path
+        if path in entries:
+            fail("duplicate compiler source input: " + path)
+        entries[path] = artifact
+    for path, artifact in ctx.attrs.input_files.items():
+        if path in entries:
+            fail("duplicate compiler source input: " + path)
+        entries[path] = artifact
+    for prefix, group in ctx.attrs.input_groups.items():
+        for artifact in group[ArtifactGroupInfo].artifacts:
+            path = prefix + "/" + artifact.short_path
+            if path in entries:
+                fail("duplicate compiler source input: " + path)
+            entries[path] = artifact
+    manifest = ctx.actions.write_json(
+        "compiler-source-manifest.json",
+        [[path, artifact] for path, artifact in sorted(entries.items())],
+        with_inputs = True,
+    )
+    checker = ctx.actions.declare_output("checker.digest")
+    darwin = ctx.actions.declare_output("darwin-aarch64.digest")
+    if ctx.attrs.operator_wire == None or ctx.attrs.bundled == None:
+        fail("compiler-identity requires resolved operator_wire and bundled build scripts for this platform")
+    ctx.actions.run(
+        cmd_args(
+            "/usr/bin/python3",
+            ctx.attrs._script,
+            "--identity",
+            manifest,
+            ctx.attrs.lists,
+            ctx.attrs.operator_wire[DefaultInfo].default_outputs[0],
+            ctx.attrs.bundled[DefaultInfo].default_outputs[0],
+            checker.as_output(),
+            darwin.as_output(),
+        ),
+        category = "compiler_identity",
+        allow_cache_upload = True,
+    )
+    return [DefaultInfo(
+        default_output = checker,
+        sub_targets = {
+            "checker": [DefaultInfo(default_output = checker)],
+            "darwin-aarch64": [DefaultInfo(default_output = darwin)],
+        },
+    )]
+
+_compiler_identity = rule(
+    impl = _compiler_identity_impl,
+    attrs = {
+        "bundled": attrs.option(attrs.dep(), default = None),
+        "input_files": attrs.dict(attrs.string(), attrs.source()),
+        "input_groups": attrs.dict(attrs.string(), attrs.dep(providers = [ArtifactGroupInfo])),
+        "inputs": attrs.list(attrs.source()),
+        "lists": attrs.source(),
+        "operator_wire": attrs.option(attrs.dep(), default = None),
+        "_script": attrs.source(default = "root//tools/buck2:compiler_source.py"),
+    },
+)
+
+def _compiler_x86_closure_impl(ctx):
+    out = ctx.actions.declare_output("x86-closure.digest")
+    ctx.actions.run(
+        cmd_args(
+            "/usr/bin/python3",
+            ctx.attrs._script,
+            "--x86-closure",
+            ctx.attrs.evidence[DefaultInfo].default_outputs[0],
+            out.as_output(),
+        ),
+        category = "compiler_identity",
+        allow_cache_upload = True,
+    )
+    return [DefaultInfo(default_output = out)]
+
+_compiler_x86_closure = rule(
+    impl = _compiler_x86_closure_impl,
+    attrs = {
+        "evidence": attrs.dep(),
+        "_script": attrs.source(default = "root//tools/buck2:compiler_source.py"),
+    },
+)
+
+def hirsel_compiler_identity(name, x86_closure_name, inputs, input_files, input_groups, lists, operator_wire, bundled, foreign_x86_closure):
+    _compiler_identity(
+        name = name,
+        inputs = inputs,
+        input_files = input_files,
+        input_groups = input_groups,
+        lists = lists,
+        operator_wire = operator_wire,
+        bundled = bundled,
+        visibility = ["PUBLIC"],
+    )
+    _compiler_x86_closure(
+        name = x86_closure_name,
+        evidence = foreign_x86_closure,
+        visibility = ["PUBLIC"],
+    )
 
 def _eval_package_impl(ctx):
     tree = ctx.actions.symlinked_dir("inputs", {src.short_path: src for src in ctx.attrs.sources})

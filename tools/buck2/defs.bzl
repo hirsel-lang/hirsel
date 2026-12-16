@@ -9,6 +9,7 @@ Rule families live in cohesive sibling `.bzl` modules under `tools/buck2/`:
 - `ios_gate.bzl`: iOS SDK gate package and symbol fixture rules.
 """
 
+load(":evaluator.bzl", _hirsel_compiler_identity = "hirsel_compiler_identity")
 load(":ios_gate.bzl", _hirsel_ios_gate_inputs = "hirsel_ios_gate_inputs")
 load(":native_tests.bzl",
      _hirsel_core_driver_native_test = "hirsel_core_driver_native_test",
@@ -86,6 +87,7 @@ cargo_platforms = _cargo_platforms
 dist_link_probe = _dist_link_probe
 hirsel_binary = _hirsel_binary
 hirsel_build_script = _hirsel_build_script
+hirsel_compiler_identity = _hirsel_compiler_identity
 hirsel_compiler_pair = _hirsel_compiler_pair
 hirsel_core_driver_native_test = _hirsel_core_driver_native_test
 hirsel_core_image = _hirsel_core_image

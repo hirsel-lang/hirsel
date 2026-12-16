@@ -467,6 +467,29 @@ class Resolution:
         return next((self.label(dep) for _, dep in self.variant(key, platform)['edges']
                      if dep in self.names and self.units[dep]['mode'] == 'run-custom-build'), None)
 
+    def build_script_of(self, root_target, package_name):
+        """Return the build-script label(s) of `package_name` as built in `root_target`'s graph."""
+        root = self.preferred[root_target]
+
+        def resolve(platform=None):
+            pending, seen = [root], set()
+            while pending:
+                key = pending.pop()
+                if key in seen:
+                    continue
+                seen.add(key)
+                unit = self.variant(key, platform)
+                if self.packages[unit['pkg_id']]['name'] == package_name:
+                    script = self.script(key, platform)
+                    if script is not None:
+                        return script
+                pending.extend(dep for _, dep in unit['edges']
+                               if dep in self.names and self.units[dep]['target']['kind'] != ['custom-build'])
+            raise ValueError(f'{root_target} has no build script for {package_name}')
+
+        unit = self.units[root]
+        return platform_value({p: resolve(p) for p in unit['variants']}) if 'variants' in unit else resolve()
+
     def native_kit_aliases(self):
         """Expose the actual Linux shell and compiler units, including their feature sets."""
         linux = {'linux-x86_64': 'x86_64', 'linux-arm64': 'aarch64'}
