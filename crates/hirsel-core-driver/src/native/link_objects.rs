@@ -410,11 +410,15 @@ pub(super) fn link_objects(
         };
         counters.link_patched = u64::from(route.get() == StandaloneLink::Patch);
         counters.standalone_link = standalone.then(|| route.get());
+        let memory = crate::assembly_memory::Probe::enabled();
         let bytes = match bytes {
             Some(patched) => patched.into(),
             None => crate::native_debug::detached::ImageBytes::map(&output)?,
         };
         drop(runtime_sources);
+        if let Some(probe) = &memory {
+            probe.sample("link-done", 0, bytes.len() as u64);
+        }
         crate::native_entry::check_linked_sites(&bytes).map_err(NativeStop::Link)?;
         let rows = match rows.take() {
             Some(rows) => rows,
@@ -424,6 +428,9 @@ pub(super) fn link_objects(
             },
         };
         let private_variants = objects.iter().map(|o| o.private_variants).sum();
+        if let Some(probe) = &memory {
+            probe.sample("finalize-image", 0, bytes.len() as u64);
+        }
         let mut binary = link::finalize_image(
             options.codegen.optimized() && elf,
             options.debug_lines,
@@ -437,6 +444,9 @@ pub(super) fn link_objects(
             entry_plan.remarks,
             private_variants,
         )?;
+        if let Some(probe) = &memory {
+            probe.sample("link-slot-keep", 0, binary.bytes.len() as u64);
+        }
         slots::keep(link_store, slot_key, &mut binary)?;
         if let Some((reuse, reuses)) = reuse {
             reuse.keep(slot_key, &binary, reuses);
@@ -447,6 +457,9 @@ pub(super) fn link_objects(
     match record(link_key)? {
         0 => {}
         written => counters.record_bytes = written,
+    }
+    if let Some(probe) = crate::assembly_memory::Probe::enabled() {
+        probe.sample("deliver", 0, binary.bytes.len() as u64);
     }
     link::deliver(
         &binary,

@@ -175,3 +175,91 @@ fn a_failed_publication_refuses_a_finished_assembly() {
     let failed = refusal.clone();
     assert_eq!(beside_publication(move || Err(failed), || 7), Err(refusal));
 }
+
+#[test]
+fn post_link_executable_commit_streams_phase_samples_and_publishes_without_heap_copy() {
+    use super::commit_assembled_executable;
+    use crate::launcher::admit::Note;
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let compiler = hirsel_compiler_id::IDENTITY;
+    let stores = Stores::open(compiler, state, Duration::from_secs(86400)).unwrap();
+    let records = stores.records();
+    let admission = Admission::open(
+        compiler,
+        state,
+        records.clone(),
+        limits(),
+        1 << 20,
+        Default::default(),
+    )
+    .unwrap();
+
+    let staging = tempfile::tempdir_in(state.join("assemble")).unwrap();
+    let staged = staging.path().join("image");
+    let payload = vec![0xa5u8; 512 * 1024 + 7];
+    fs::write(&staged, &payload).unwrap();
+    let recipe = hirsel_core_ir::release_recipe::ObjectRef {
+        hash: ContentHash([0x21; 32]),
+        len: 0,
+    };
+    let mut hasher = hirsel_core_ids::sha256::Sha256Writer::default();
+    std::io::Write::write_all(&mut hasher, &payload).unwrap();
+    let digest = ContentHash(hasher.finish());
+    let record = AssemblyRecord::with_digest(
+        recipe,
+        ContentHash([0x22; 32]),
+        ContentHash([0x23; 32]),
+        1 << 20,
+        digest,
+        false,
+    );
+
+    let (committed, samples) = hirsel_core_driver::testing::assembly_memory::collect(|| {
+        let probe = hirsel_core_driver::assembly_memory::Probe::enabled().unwrap();
+        commit_assembled_executable(
+            &admission,
+            &record,
+            &staged,
+            Instant::now() + Duration::from_secs(300),
+            &|phase, bytes| probe.sample(phase, 0, bytes),
+            || Ok((None, None)),
+            || {},
+            |record, hub_image, description| {
+                Ok(Note::Assembled {
+                    id: 1,
+                    attempt: crate::launcher::laws::attempt(1),
+                    recovered: None,
+                    hub_image,
+                    description,
+                    key: record.identity.0,
+                    digest: record.digest.0.to_vec(),
+                    fetch: 0,
+                    assembly: 0,
+                    work: Default::default(),
+                    publish: None,
+                })
+            },
+        )
+    });
+    let (note, _guard) = committed.unwrap();
+    assert!(matches!(note, Note::Assembled { .. }));
+    let phases: Vec<&str> = samples.iter().map(|s| s.phase).collect();
+    assert_eq!(
+        phases,
+        vec![
+            "post-link",
+            "describe",
+            "publish-lock",
+            "put-assembly",
+            "note",
+            "assembled"
+        ]
+    );
+    for sample in &samples {
+        assert_eq!(sample.decoded_body_bytes_retained, payload.len() as u64);
+    }
+    records.open_image(record.digest).unwrap();
+}

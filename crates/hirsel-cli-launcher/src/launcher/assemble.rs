@@ -85,6 +85,54 @@ fn check_image_bytes(
     Err(Failure::ImageFull(allowed))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "post-link executable commit context"
+)]
+fn commit_assembled_executable<'a>(
+    ad: &'a Admission,
+    record: &AssemblyRecord,
+    executable: &Path,
+    deadline: Instant,
+    sample: &impl Fn(&'static str, u64),
+    inspect: impl FnOnce() -> Result<(Option<open_publish::Image>, Option<Vec<u8>>), Failure>,
+    release_lease: impl FnOnce(),
+    note: impl FnOnce(
+        &AssemblyRecord,
+        Option<open_publish::Image>,
+        Option<Vec<u8>>,
+    ) -> Result<Note, Failure>,
+) -> Result<(Note, std::sync::MutexGuard<'a, ()>), Failure> {
+    use super::super::objects::AssembledArtifact;
+
+    let within_deadline = || {
+        if Instant::now() >= deadline {
+            return Err(Failure::Invalid(
+                "the admission deadline passed during assembly".into(),
+            ));
+        }
+        Ok(())
+    };
+    let unassembled = |e: &dyn std::fmt::Display| Failure::Unassembled(e.to_string());
+    let staged_bytes = fs::metadata(executable).map_err(|e| unassembled(&e))?.len();
+    sample("post-link", staged_bytes);
+    sample("describe", staged_bytes);
+    let (hub_image, description) = inspect()?;
+    sample("publish-lock", staged_bytes);
+    let guard = ad.publish.lock().unwrap_or_else(|e| e.into_inner());
+    within_deadline()?;
+    sample("put-assembly", staged_bytes);
+    ad.records
+        .put_assembly(record, AssembledArtifact::ExecutableFile(executable))
+        .map_err(|e| unassembled(&e))?;
+    within_deadline()?;
+    release_lease();
+    sample("note", staged_bytes);
+    let result = note(record, hub_image, description)?;
+    sample("assembled", staged_bytes);
+    Ok((result, guard))
+}
+
 fn native_assembly_failure(error: NativeStop) -> Failure {
     match error {
         NativeStop::Pack7 { row, symbol, class } => Failure::Pack7 {
@@ -116,6 +164,13 @@ pub(super) fn assemble<'a>(
 ) -> Result<(Note, std::sync::MutexGuard<'a, ()>), Failure> {
     use super::super::objects::AssembledArtifact;
     use hirsel_core_driver::native::recipe_build::ServingExecutor;
+
+    let memory = hirsel_core_driver::assembly_memory::Probe::enabled();
+    let sample = |phase: &'static str, bytes: u64| {
+        if let Some(probe) = &memory {
+            probe.sample(phase, 0, bytes);
+        }
+    };
 
     if let Some(proof) = recovery
         && let Release::Retained(record) = &proof.release
@@ -256,6 +311,7 @@ pub(super) fn assemble<'a>(
                 (product.file, module, record, None)
             };
         let len = module.bytes.len() as u64;
+        sample("post-link", len);
         verified
             .validate_packed_module(&native, &module.bytes, &ad.limits)
             .map_err(native_assembly_failure)?;
@@ -279,6 +335,7 @@ pub(super) fn assemble<'a>(
                 ad.limits.decoded_bytes as u64,
             )
         };
+        sample("describe", len);
         let hub_image = hub
             .as_ref()
             .map(|hub| {
@@ -288,16 +345,21 @@ pub(super) fn assemble<'a>(
             .transpose()?;
         let description = describe.then(|| inspect(None)).transpose()?;
         let publish_module = guard.is_none();
+        sample("publish-lock", len);
         let guard = guard.unwrap_or_else(|| ad.publish.lock().unwrap_or_else(|e| e.into_inner()));
         within_deadline()?;
         if publish_module {
+            sample("put-assembly", len);
             ad.records
                 .put_assembly(&record, AssembledArtifact::Packed(&module.bytes))
                 .map_err(|e| unassembled(&e))?;
         }
         within_deadline()?;
         drop(lease);
-        return Ok((note(&record, hub_image, description)?, guard));
+        sample("note", len);
+        let result = note(&record, hub_image, description)?;
+        sample("assembled", len);
+        return Ok((result, guard));
     }
 
     if let Some(store) = source_store {
@@ -405,16 +467,16 @@ pub(super) fn assemble<'a>(
                     .require_p3(ad.identity, record.link_closure)
                     .map_err(|e| unassembled(&e))?;
             }
-            let image = fs::read(&product.executable).map_err(|e| unassembled(&e))?;
-            let (hub_image, description) = inspect(&product.executable, record.digest)?;
-            let guard = ad.publish.lock().unwrap_or_else(|e| e.into_inner());
-            within_deadline()?;
-            ad.records
-                .put_assembly(&record, AssembledArtifact::Executable(&image))
-                .map_err(|e| unassembled(&e))?;
-            within_deadline()?;
-            drop(lease);
-            Ok((note(&record, hub_image, description)?, guard))
+            commit_assembled_executable(
+                ad,
+                &record,
+                &product.executable,
+                deadline,
+                &sample,
+                || inspect(&product.executable, record.digest),
+                || drop(lease),
+                note,
+            )
         }
     }
 }

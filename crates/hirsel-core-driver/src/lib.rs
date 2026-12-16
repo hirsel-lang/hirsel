@@ -51,6 +51,7 @@ mod tests;
 use checked::AuthorityReport;
 use foreign_binding::ForeignModules;
 use hirsel_code_admission::placement;
+pub use hirsel_core_check::assembly_memory;
 pub use hirsel_core_check::diagnostics::*;
 pub use hirsel_core_check::source_rows::TripwireRow;
 pub use hirsel_core_check::{
@@ -66,9 +67,9 @@ pub use hirsel_core_check::{
     validation, working_sets,
 };
 use hirsel_core_check::{
-    assembly_memory, body, callable_variants, codec_schema, entry_show, foreign_binding,
-    install_info, instance_record, instance_walk, instances, pass_facts, program_exports,
-    read_only_map, source_delta, source_rows, unsupported_reach,
+    body, callable_variants, codec_schema, entry_show, foreign_binding, install_info,
+    instance_record, instance_walk, instances, pass_facts, program_exports, read_only_map,
+    source_delta, source_rows, unsupported_reach,
 };
 use hirsel_core_ids::{ContentHash, DefPath, PackageId, encoding};
 use hirsel_core_ir::Module;

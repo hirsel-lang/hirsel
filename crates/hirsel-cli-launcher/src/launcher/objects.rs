@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub enum AssembledArtifact<'a> {
     Executable(&'a [u8]),
+    ExecutableFile(&'a Path),
     Packed(&'a [u8]),
 }
 
@@ -56,6 +57,15 @@ impl Records {
             AssembledArtifact::Executable(bytes) => {
                 debug_assert!(!record.packed);
                 write_record(&self.image_path(record.digest), bytes, 0o500, true)?;
+            }
+            AssembledArtifact::ExecutableFile(source) => {
+                debug_assert!(!record.packed);
+                write_record_file(
+                    &self.image_path(record.digest),
+                    source,
+                    record.digest,
+                    0o500,
+                )?;
             }
             AssembledArtifact::Packed(module) => {
                 debug_assert!(record.packed);
@@ -350,6 +360,74 @@ fn write_record(path: &Path, bytes: &[u8], mode: u32, immutable: bool) -> io::Re
     Ok(())
 }
 
+/// Publish an already-staged executable file without reading the full image
+/// into launcher heap memory. Verifies an already-present target by SHA-256
+/// digest before skipping, and otherwise reflinks or streams-copies the staged
+/// file while verifying its digest matches `expected` before durable publish.
+fn write_record_file(
+    path: &Path,
+    source: &Path,
+    expected: ContentHash,
+    mode: u32,
+) -> io::Result<()> {
+    let parent = path.parent().unwrap();
+    let mut src = File::open(source)?;
+    let expected_len = src.metadata()?.len();
+    if record_file_matches(path, expected, expected_len)? {
+        return Ok(());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    if hirsel_host_tools::reflink(file.as_file(), &src) {
+        let mut hash = Sha256Writer::default();
+        io::copy(&mut src, &mut hash)?;
+        if hash.finish() != expected.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged image digest",
+            ));
+        }
+    } else {
+        let mut hash = Sha256Writer::default();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.write_all(&buf[..n])?;
+            file.write_all(&buf[..n])?;
+        }
+        if hash.finish() != expected.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged image digest",
+            ));
+        }
+    }
+    file.as_file()
+        .set_permissions(Permissions::from_mode(mode))?;
+    let (_, staged) = file.into_parts();
+    #[cfg(test)]
+    WRITE_RECORD_SYNC_DIR_CALLS.with(|calls| calls.set(calls.get() + 1));
+    durable_publish(&staged, path)?;
+    staged.keep()?;
+    Ok(())
+}
+
+fn record_file_matches(path: &Path, expected: ContentHash, expected_len: u64) -> io::Result<bool> {
+    let mut existing = match File::open(path) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if existing.metadata()?.len() != expected_len {
+        return Ok(false);
+    }
+    let mut hash = Sha256Writer::default();
+    io::copy(&mut existing, &mut hash)?;
+    Ok(hash.finish() == expected.0)
+}
+
 fn record_matches(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     let mut existing = match File::open(path) {
         Ok(existing) => existing,
@@ -550,6 +628,85 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn executable_file_publish_skips_matching_replaces_tampered_and_refuses_corrupt_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::open(dir.path()).unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let staged = staging.path().join("image");
+        let payload = vec![0x5au8; 256 * 1024 + 13];
+        fs::write(&staged, &payload).unwrap();
+        let recipe = hirsel_core_ir::release_recipe::ObjectRef {
+            hash: ContentHash([0x66; 32]),
+            len: 0,
+        };
+        let mut hasher = Sha256Writer::default();
+        hasher.write_all(&payload).unwrap();
+        let digest = ContentHash(hasher.finish());
+        let record = AssemblyRecord::with_digest(
+            recipe,
+            ContentHash([0x77; 32]),
+            ContentHash([0x88; 32]),
+            1 << 20,
+            digest,
+            false,
+        );
+
+        let _ = take_write_record_sync_dir_calls();
+        records
+            .put_assembly(&record, AssembledArtifact::ExecutableFile(&staged))
+            .unwrap();
+        assert_eq!(
+            take_write_record_sync_dir_calls(),
+            2,
+            "initial executable + assembly publish must sync both files"
+        );
+        let target = records.image_path(record.digest);
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o500);
+        let first_ino = fs::metadata(&target).unwrap().ino();
+
+        // Repeat publish with matching staged file skips durable rewrite.
+        records
+            .put_assembly(&record, AssembledArtifact::ExecutableFile(&staged))
+            .unwrap();
+        assert_eq!(
+            take_write_record_sync_dir_calls(),
+            0,
+            "already-matching immutable executable and assembly must skip sync_dir"
+        );
+        assert_eq!(fs::metadata(&target).unwrap().ino(), first_ino);
+
+        // Tampered target on disk is detected by digest and replaced atomically.
+        fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+        let mut tampered = payload.clone();
+        tampered[4096] ^= 0xff;
+        fs::write(&target, &tampered).unwrap();
+        records
+            .put_assembly(&record, AssembledArtifact::ExecutableFile(&staged))
+            .unwrap();
+        assert_eq!(
+            take_write_record_sync_dir_calls(),
+            1,
+            "tampered executable must be replaced while matching assembly skips sync_dir"
+        );
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert_ne!(fs::metadata(&target).unwrap().ino(), first_ino);
+
+        // Tampered staged file must be refused before publishing a bad image.
+        let bad_staged = staging.path().join("bad-image");
+        fs::write(&bad_staged, &tampered).unwrap();
+        fs::remove_file(&target).unwrap();
+        let err = records
+            .put_assembly(&record, AssembledArtifact::ExecutableFile(&bad_staged))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            !target.exists(),
+            "corrupt staged executable must never be published"
         );
     }
 }

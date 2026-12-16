@@ -398,7 +398,11 @@ impl Publication {
         counters: crate::reach::ReachCounters,
         library: Option<&Path>,
     ) -> Result<BuildProduct, NativeStop> {
+        let memory = crate::assembly_memory::Probe::enabled();
         crate::working_sets::finish_materialisation();
+        if let Some(probe) = &memory {
+            probe.sample("std-side", 0, 0);
+        }
         let std = self.std_side(options, library)?;
         self.assemble_over(options, counters, std, library)
     }
@@ -414,7 +418,11 @@ impl Publication {
         library: Option<&Path>,
         cached: impl FnOnce(ContentHash, ContentHash) -> Result<Option<T>, NativeStop>,
     ) -> Result<Result<T, BuildProduct>, NativeStop> {
+        let memory = crate::assembly_memory::Probe::enabled();
         crate::working_sets::finish_materialisation();
+        if let Some(probe) = &memory {
+            probe.sample("std-side", 0, 0);
+        }
         let std = self.std_side(options, library)?;
         let (launched, _) = self.launch(options)?;
         let setup = dedicated_setup(
@@ -681,6 +689,9 @@ impl Publication {
         let mut release_debug_sites = Vec::new();
         let mut remarks = Vec::new();
         let load = crate::meter::trace::span("unit objects");
+        if let Some(probe) = &memory {
+            probe.sample("unit-objects", self.units.len(), 0);
+        }
         let (mut objects, closed_image, launch_digest_unused) = if let Some(std) = std {
             drop(bound);
             let emitted = release::release_objects(
