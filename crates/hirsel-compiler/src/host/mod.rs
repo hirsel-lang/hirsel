@@ -1,5 +1,5 @@
 //! What a worker process does to itself before it runs, per host.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg(target_os = "macos")]
 mod darwin;
@@ -21,34 +21,4 @@ pub(crate) struct ConfinementSpec<'a> {
     pub(crate) cpu_seconds: u64,
     pub(crate) memory_bytes: u64,
     pub(crate) file_bytes: u64,
-}
-
-/// The installed toolchain prefix that holds `worker`, when it is one: the
-/// worker's directory, the prefix of its `bin`, or the prefix of its
-/// `libexec/hirsel`, as an installed compiler finds its own registration.
-pub(crate) fn installed_toolchain_root(worker: &Path) -> std::io::Result<Option<PathBuf>> {
-    let Some(parent) = worker.parent() else {
-        return Ok(None);
-    };
-    let bin = parent
-        .parent()
-        .filter(|_| parent.file_name().is_some_and(|n| n == "bin"));
-    let libexec = parent
-        .ancestors()
-        .nth(2)
-        .filter(|_| parent.ends_with(hirsel_config_schema::install_layout::LIBEXEC));
-    for root in std::iter::once(parent).chain(bin).chain(libexec) {
-        if registered(root)? {
-            return Ok(Some(root.to_path_buf()));
-        }
-    }
-    Ok(None)
-}
-
-fn registered(root: &Path) -> std::io::Result<bool> {
-    match std::fs::metadata(root.join("hirsel-core-toolchain.json")) {
-        Ok(metadata) => Ok(metadata.is_file()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
 }

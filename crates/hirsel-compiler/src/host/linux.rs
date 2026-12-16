@@ -1,6 +1,7 @@
 //! Linux worker confinement uses a delegated cgroup v2, Landlock and a syscall allowlist.
 
-use super::{ConfinementSpec, installed_toolchain_root};
+use super::ConfinementSpec;
+use hirsel_config_schema::install_layout::installed_toolchain_root;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -682,7 +683,7 @@ fn build_landlock_ruleset(
         & handled_fs;
 
     if let Some(toolchain) = installed_toolchain_root(worker)? {
-        add_path_rule(&ruleset, &toolchain, ro_dir, ro_file)?;
+        add_path_rule(&ruleset, toolchain, ro_dir, ro_file)?;
     } else {
         add_path_rule(&ruleset, worker, ro_dir, ro_file)?;
         if let Some(lib_dir) = worker.parent().map(|p| p.join("lib"))

@@ -1,7 +1,6 @@
 //! The release a `hirsel` runs as: the version stamped into it after linking,
 //! checked against its installation's build record, or a local build.
-use crate::host::installed_toolchain_root;
-use hirsel_config_schema::install_layout::BUILD_RECORD;
+use super::{BUILD_RECORD, installed_toolchain_root};
 use hirsel_core_ids::hirsel_version::HirselVersion;
 use std::io;
 use std::path::Path;
@@ -67,33 +66,28 @@ fn build_record_version(root: &Path) -> io::Result<HirselVersion> {
         .ok_or_else(invalid)
 }
 
-/// The release of the toolchain `root`: its build record's, or a local build
-/// when it has none.
-fn build_version(root: &Path) -> io::Result<HirselVersion> {
-    match build_record_version(root) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(local()),
-        version => version,
-    }
-}
-
 fn local() -> HirselVersion {
     HirselVersion::from_release(None).expect("0.0.0-dev is a version")
 }
 
-/// The release the `hirsel` at `compiler`, this executable, runs as.
-pub fn compiler_version(compiler: &Path) -> io::Result<HirselVersion> {
-    version_at(compiler, embedded_version()?)
+pub fn compiler_installation(compiler: &Path) -> io::Result<(Option<&Path>, HirselVersion)> {
+    let root = installed_toolchain_root(compiler)?;
+    Ok((root, version_at(root, embedded_version()?)?))
 }
 
-fn version_at(compiler: &Path, embedded: Option<HirselVersion>) -> io::Result<HirselVersion> {
-    let Some(root) = installed_toolchain_root(compiler)? else {
+fn version_at(root: Option<&Path>, embedded: Option<HirselVersion>) -> io::Result<HirselVersion> {
+    let Some(root) = root else {
         return Ok(embedded.unwrap_or_else(local));
     };
-    let Some(embedded) = embedded else {
-        return build_version(&root);
+    let record = match build_record_version(root) {
+        Err(error) if embedded.is_none() && error.kind() == io::ErrorKind::NotFound => {
+            return Ok(local());
+        }
+        result => result?,
     };
-    let record = build_record_version(&root)?;
-    if embedded != record {
+    if let Some(embedded) = embedded
+        && embedded != record
+    {
         return Err(io::Error::other(format!(
             "embedded Hirsel version {embedded} differs from {} version {record}",
             root.join(BUILD_RECORD).display()
@@ -135,26 +129,67 @@ fn embedded_release_version_requires_canonical_bytes() {
 #[test]
 fn registered_dev_stamp_requires_a_build_record() {
     let root = tempfile::tempdir().unwrap();
-    let dev = HirselVersion::from_release(None).unwrap();
+    let dev = local();
+    let exe = root.path().join("hirsel");
+    assert_eq!(compiler_installation(&exe).unwrap(), (None, dev.clone()));
+    std::fs::write(root.path().join(super::REGISTRATION), "{}").unwrap();
+    let installed = Some(root.path());
     assert_eq!(
-        version_at(&root.path().join("hirsel"), Some(dev.clone())).unwrap(),
-        dev
+        compiler_installation(&exe).unwrap(),
+        (installed, dev.clone())
     );
-
-    std::fs::write(root.path().join("hirsel-core-toolchain.json"), "{}").unwrap();
-    assert_eq!(version_at(&root.path().join("hirsel"), None).unwrap(), dev);
     assert_eq!(
-        version_at(&root.path().join("hirsel"), Some(dev.clone()))
-            .unwrap_err()
-            .kind(),
+        version_at(installed, Some(dev.clone())).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
-
-    std::fs::write(root.path().join(BUILD_RECORD), r#"{"version":"0.0.0-dev"}"#).unwrap();
+    let record = root.path().join(BUILD_RECORD);
+    std::fs::write(&record, r#"{"version":"0.0.0-dev"}"#).unwrap();
+    assert_eq!(version_at(installed, Some(dev.clone())).unwrap(), dev);
+    std::fs::write(&record, r#"{"version":"0.6.1"}"#).unwrap();
     assert_eq!(
-        version_at(&root.path().join("hirsel"), Some(dev))
-            .unwrap()
-            .as_str(),
-        "0.0.0-dev"
+        version_at(installed, Some(dev)).unwrap_err().to_string(),
+        format!(
+            "embedded Hirsel version 0.0.0-dev differs from {} version 0.6.1",
+            record.display()
+        )
     );
+}
+
+#[cfg(test)]
+#[test]
+fn workers_and_compiler_use_the_nearest_registered_build() {
+    let root = tempfile::tempdir().unwrap();
+    let register = |dir: &Path, version: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(super::REGISTRATION), "{}").unwrap();
+        std::fs::write(
+            dir.join(BUILD_RECORD),
+            format!(r#"{{"version":"{version}"}}"#),
+        )
+        .unwrap();
+    };
+    register(root.path(), "0.6.1");
+    for name in ["bin/hirsel", "libexec/hirsel/hirsel-worker"] {
+        let path = root.path().join(name);
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let (prefix, version) = compiler_installation(&path).unwrap();
+        assert_eq!(prefix, Some(root.path()));
+        assert_eq!(version.as_str(), "0.6.1");
+        register(dir, "0.6.2");
+        let (prefix, version) = compiler_installation(&path).unwrap();
+        assert_eq!(prefix, Some(dir));
+        assert_eq!(version.as_str(), "0.6.2");
+        std::fs::write(
+            dir.join(BUILD_RECORD),
+            r#"{"version":"0.6.2","version":"0.6.1"}"#,
+        )
+        .unwrap();
+        assert!(
+            compiler_installation(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("does not stamp a version")
+        );
+    }
 }

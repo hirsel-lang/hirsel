@@ -13,28 +13,8 @@ use std::{
 
 pub mod registration;
 
-pub const REGISTRATION: &str = "hirsel-core-toolchain.json";
-
-use hirsel_compiler::compiler_version;
-
-pub fn libexec_prefix(directory: &Path) -> Option<&Path> {
-    directory
-        .ancestors()
-        .nth(2)
-        .filter(|_| directory.ends_with(install_layout::LIBEXEC))
-}
-
 pub fn prepared_directory(root: &Path) -> PathBuf {
     root.join(install_layout::PACKAGES).join("prepared")
-}
-
-pub fn registration_roots(directory: &Path) -> impl Iterator<Item = &Path> {
-    let prefix = directory
-        .parent()
-        .filter(|_| directory.file_name().is_some_and(|name| name == "bin"));
-    std::iter::once(directory)
-        .chain(prefix)
-        .chain(libexec_prefix(directory))
 }
 
 pub fn running_version() -> io::Result<&'static HirselVersion> {
@@ -48,7 +28,8 @@ pub fn running_version() -> io::Result<&'static HirselVersion> {
 fn stamped_version() -> io::Result<HirselVersion> {
     let executable = hirsel_host_tools::compiler_executable()?;
     hirsel_host_tools::require_named_compiler(&executable)?;
-    compiler_version(&executable)
+    let (_, version) = install_layout::compiler_installation(&executable)?;
+    Ok(version)
 }
 
 #[derive(Default)]

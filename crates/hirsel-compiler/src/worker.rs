@@ -163,7 +163,9 @@ fn run_with(
         use crate::check_library::wire::{STORE_ENV, TOOLCHAIN_ENV};
         command.env(STORE_ENV, job.0.join("store"));
         let worker = host::canonicalize(&service.worker).map_err(unavailable)?;
-        if let Some(root) = host::installed_toolchain_root(&worker).map_err(unavailable)? {
+        if let Some(root) = hirsel_config_schema::install_layout::installed_toolchain_root(&worker)
+            .map_err(unavailable)?
+        {
             command.env(TOOLCHAIN_ENV, root);
         }
     }

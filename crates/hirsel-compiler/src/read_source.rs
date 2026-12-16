@@ -1,6 +1,6 @@
 //! Supervisor protocol for reading one member of a canonical C archive.
 use crate::{Caps, CheckLibraryCaps, Limit, PinnedWorker, Refusal, Service, unavailable, worker};
-use hirsel_config_schema::install_layout::LIBEXEC;
+use hirsel_config_schema::install_layout::{LIBEXEC, compiler_installation};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ids::hirsel_version::Core;
 use std::io::{self, Write};
@@ -96,16 +96,12 @@ pub(crate) const UNBOUND: &str = "this hirsel pins no __read-source worker";
 /// release its archives are read under: `libexec/hirsel/hirsel-read-source` of
 /// its toolchain root, or of its own directory when it is not installed.
 pub(crate) fn binding(compiler: &Path, digest: ContentHash) -> io::Result<(PinnedWorker, Core)> {
-    let root = match crate::host::installed_toolchain_root(compiler)? {
-        Some(root) => root,
-        None => compiler
-            .parent()
-            .ok_or_else(|| io::Error::other("hirsel has no directory"))?
-            .to_path_buf(),
-    };
-    let running = crate::compiler_version(compiler)?.core();
+    let (installed, version) = compiler_installation(compiler)?;
+    let root = installed
+        .or_else(|| compiler.parent())
+        .ok_or_else(|| io::Error::other("hirsel has no directory"))?;
     let path = root.join(LIBEXEC).join(WORKER_NAME);
-    Ok((PinnedWorker { path, digest }, running))
+    Ok((PinnedWorker { path, digest }, version.core()))
 }
 
 pub(crate) fn answer(reply: worker::Reply) -> Result<(u64, Vec<u8>), Refusal> {

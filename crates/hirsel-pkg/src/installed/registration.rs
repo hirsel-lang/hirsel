@@ -1,4 +1,4 @@
-use super::{REGISTRATION as FILE, registration_roots};
+use hirsel_config_schema::install_layout::{REGISTRATION as FILE, registration_roots};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::{BuildTarget, Target};
 use serde::{Deserialize, Serialize};

@@ -460,7 +460,7 @@ fn check_registered_archive_substitution(
 
     let prefix = app.join("substituted");
     fs::create_dir(&prefix).unwrap();
-    let registration = hirsel_pkg::installed::REGISTRATION;
+    let registration = hirsel_config_schema::install_layout::REGISTRATION;
     fs::copy(install.join(registration), prefix.join(registration)).unwrap();
     fs::copy(install.join("hirsel"), prefix.join("hirsel")).unwrap();
     for path in ["lib", "core-packages", "link", "libexec"] {

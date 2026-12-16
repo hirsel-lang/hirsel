@@ -407,7 +407,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                 "hirsel-host-tools"
                     | "hirsel-config-schema"
                     | "hirsel-bundled"
-                    | "hirsel-compiler"
                     | "hirsel-core-eval"
                     | "hirsel-core-ids"
                     | "hirsel-core-ir"
@@ -787,31 +786,42 @@ fn workspace_edges_respect_the_crate_layering() {
     );
 }
 
-#[test]
-fn the_hirsel_binary_links_no_sqlite() {
+fn check_closure(root: &str, include_build: bool, forbidden: &[&str]) {
     let (_, edges) = edges(&metadata());
     let mut seen = std::collections::BTreeSet::new();
-    let mut linked = vec!["hirsel-cli-bin"];
+    let mut pending = vec![root];
     let mut violations = Vec::new();
-    while let Some(crate_name) = linked.pop() {
+    while let Some(crate_name) = pending.pop() {
         if !seen.insert(crate_name) {
             continue;
         }
-        for edge in edges
-            .iter()
-            .filter(|e| e.from == crate_name && e.kind == Kind::Production)
-        {
-            if edge.workspace {
-                linked.push(edge.to.as_str());
-            } else if NOT_IN_HIRSEL.contains(&edge.to.as_str()) {
+        for edge in edges.iter().filter(|e| {
+            e.from == crate_name
+                && (e.kind == Kind::Production || include_build && e.kind == Kind::Build)
+        }) {
+            if forbidden.contains(&edge.to.as_str()) {
                 violations.push(format!(
-                    "the hirsel binary links {} through {}",
+                    "{root} depends on {} through {}",
                     edge.to, edge.from
                 ));
             }
+            if edge.workspace {
+                pending.push(edge.to.as_str());
+            }
         }
     }
+    assert!(seen.len() > 1, "no workspace dependencies found for {root}");
     assert!(violations.is_empty(), "{violations:#?}");
+}
+
+#[test]
+fn the_hirsel_binary_links_no_sqlite() {
+    check_closure("hirsel-cli-bin", false, NOT_IN_HIRSEL);
+}
+
+#[test]
+fn building_closed_programs_does_not_build_the_worker_supervisor() {
+    check_closure("hirsel-core-check", true, &["hirsel-compiler"]);
 }
 
 #[test]

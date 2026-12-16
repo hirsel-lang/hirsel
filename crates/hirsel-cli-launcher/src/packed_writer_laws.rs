@@ -10,7 +10,7 @@ fn same_user_cannot_offer_a_compiler_socket_or_a_writable_module() {
     let install = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(std::env::var_os("HIRSEL_PLACE_TEST_INSTALL").unwrap());
-    let registration = hirsel_pkg::installed::REGISTRATION;
+    let registration = hirsel_config_schema::install_layout::REGISTRATION;
     std::fs::copy(install.join(registration), dir.path().join(registration)).unwrap();
     let installed = Installed::at(dir.path()).unwrap().unwrap();
     let binary = installed.libexec("pack_host");
