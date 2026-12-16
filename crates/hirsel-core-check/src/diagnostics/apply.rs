@@ -122,13 +122,12 @@ pub struct Candidate {
 
 impl Candidate {
     pub fn of(module: &str, text: &[u8]) -> Self {
-        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let mut hash = hirsel_core_ids::sha256::Sha256Writer::default();
+        hash.write_all(text).expect("in-memory SHA-256");
         Self {
             module: module.to_owned(),
-            sha256: Sha256::digest(text)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            sha256: hirsel_core_ids::ContentHash(hash.finish()).to_string(),
         }
     }
 }

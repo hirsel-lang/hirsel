@@ -1,6 +1,7 @@
 use super::*;
 use hirsel_core_resolve::CorpusManifest;
 use hirsel_pkg::package_dir::MANIFEST;
+use std::io::Write;
 
 fn id_text(id: &PackageId) -> String {
     format!("{}@{}", id.name, id.version)
@@ -29,10 +30,10 @@ pub(super) fn graph(
     let mut graph = Graph::default();
     for pkg in &inputs.packages {
         let member = members.get(&pkg.package).copied().filter(|m| !m.supplied());
-        let mut stamp = Sha256::new();
+        let mut stamp = hirsel_core_ids::sha256::Sha256Writer::default();
         let mut field = |bytes: &[u8]| {
-            stamp.update((bytes.len() as u64).to_le_bytes());
-            stamp.update(bytes)
+            stamp.write_all(&(bytes.len() as u64).to_le_bytes())?;
+            stamp.write_all(bytes)
         };
         if let Some(m) = member {
             let manifest = ws
@@ -59,7 +60,7 @@ pub(super) fn graph(
                     }
                 }
             }
-            field(manifest);
+            field(manifest)?;
         }
         for s in &pkg.sources {
             let capture = s
@@ -85,12 +86,12 @@ pub(super) fn graph(
                 s.signatures,
                 s.foreign,
                 capture.test,
-            ))?);
-            field(&capture.bytes);
+            ))?)?;
+            field(&capture.bytes)?;
         }
         let namespace = pkg.namespace.as_ref();
         if let Some(ns) = namespace {
-            field(&ns.foreign.0);
+            field(&ns.foreign.0)?;
         }
         let mut aliases = namespace.map(|n| n.aliases.clone()).unwrap_or_default();
         for dep in &pkg.dependencies {
@@ -120,7 +121,7 @@ pub(super) fn graph(
         } else if let Some(root) = namespace.and_then(|n| n.root) {
             root.0
         } else if member.is_some() {
-            stamp.finalize().into()
+            stamp.finish()
         } else {
             return Err(io::Error::other("missing checked source identity"));
         };

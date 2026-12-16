@@ -35,6 +35,7 @@ fn check_library_worker_reply_matches_strict_reader() {
     let exact_name = "github.com/acme/wire_exact";
     let floor_name = "github.com/acme/wire_leaf";
     let (exact_root, exact_content) = leaf(exact_name);
+    crate::check_library::wire::tests::refused_history(&service, exact_root, &exact_content);
     let (floor_root, floor_content) = leaf(floor_name);
     let (root, content) = encode_c_v7(
         "github.com/acme/wire",

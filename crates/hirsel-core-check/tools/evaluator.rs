@@ -65,7 +65,7 @@ fn main() -> io::Result<()> {
             ),
         );
         (
-            "hirsel.registry-check.v1",
+            "hirsel.registry-check.v2",
             &["hirsel.ai/registry_check@1/manifest/worker"],
         )
     } else if program == "submission" || program == "module_plan" {

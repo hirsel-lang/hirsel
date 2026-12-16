@@ -2,6 +2,7 @@ use super::*;
 use hirsel_pkg::package_content::{Content, Source};
 use hirsel_pkg::package_workspace::Workspace;
 use hirsel_pkg_registry::package_sources::PackageSources;
+use sha2::{Digest, Sha256};
 use std::fs;
 
 fn field(body: &mut Vec<u8>, bytes: &[u8]) {

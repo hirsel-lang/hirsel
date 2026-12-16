@@ -18,30 +18,6 @@ pub struct Registry {
 }
 
 impl Registry {
-    fn call(&self, input: Vec<u8>, limit: usize) -> Result<Vec<u8>, Failure> {
-        let invalid = || Failure::Unavailable("invalid registry check program".into());
-        let mut bytes = hirsel_core_eval::validate::run_program(
-            "hirsel.registry-check.v1",
-            self.program,
-            self.digest,
-            input,
-        )
-        .map_err(Failure::Unavailable)?;
-        match bytes.first() {
-            Some(0) => {
-                bytes.remove(0);
-                Ok(bytes)
-            }
-            Some(1) => Err(Failure::Rejected(
-                String::from_utf8(bytes.split_off(1)).map_err(|_| invalid())?,
-            )),
-            Some(2) if bytes.len() == 1 => Err(Failure::OutputLimit(format!(
-                "canonical reply exceeds {limit} bytes"
-            ))),
-            _ => Err(invalid()),
-        }
-    }
-
     pub fn serve(&self, compiler: CompilerIdentity) -> i32 {
         if writeln!(
             hirsel_guard::output::stderr().lock(),
@@ -78,10 +54,38 @@ impl Registry {
     fn execute(&self, compiler: CompilerIdentity) -> Result<(Vec<u8>, usize), Failure> {
         hirsel_compiler::check_library::seal_worker()
             .map_err(|e| Failure::Unavailable(e.to_string()))?;
+        let run = hirsel_core_eval::validate::prepare_program(
+            "hirsel.registry-check.v2",
+            self.program,
+            self.digest,
+        )
+        .map_err(Failure::Unavailable)?;
+        let call = |input, limit: usize| {
+            let invalid = || Failure::Unavailable("invalid registry check program".into());
+            let mut bytes = run(input).map_err(Failure::Unavailable)?;
+            match bytes.first() {
+                Some(0) => {
+                    bytes.remove(0);
+                    Ok(bytes)
+                }
+                Some(1) => Err(Failure::Rejected(
+                    String::from_utf8(bytes.split_off(1)).map_err(|_| invalid())?,
+                )),
+                Some(2) if bytes.len() == 1 => Err(Failure::OutputLimit(format!(
+                    "canonical reply exceeds {limit} bytes"
+                ))),
+                Some(3) => Err(Failure::InputLimit(
+                    String::from_utf8(bytes.split_off(1)).map_err(|_| invalid())?,
+                )),
+                _ => Err(invalid()),
+            }
+        };
         let stdin = io::stdin();
         let mut entries = BTreeMap::new();
-        let (head, history, reply_limit) =
-            read_wire_request(BufReader::new(stdin.lock()), |claimed: Root, raw| {
+        let (head, history, reply_limit) = read_wire_request(
+            BufReader::new(stdin.lock()),
+            |input| call(input, 0),
+            |claimed: Root, raw| {
                 let root = Root::of(&raw);
                 if root != claimed {
                     return Err(Failure::Rejected(format!(
@@ -110,7 +114,8 @@ impl Registry {
                     },
                 );
                 Ok(())
-            })?;
+            },
+        )?;
         let mut input = encoding::encode_fixed(&(
             0u64,
             reply_limit,
@@ -156,12 +161,12 @@ impl Registry {
                     canonical,
                     history_text(&row.identity),
                     history_text(&row.version),
-                    ContentHash(row.root.0).to_string(),
+                    row.root.to_string(),
                 ),
             )
             .map_err(input_failure)?;
         }
-        let fields = self.call(input, reply_limit)?;
+        let fields = call(input, reply_limit)?;
         let archive = PackageArchive {
             head,
             entries,
@@ -270,7 +275,7 @@ impl Registry {
                 .map_err(input_failure)?;
             }
         }
-        Ok((self.call(input, reply_limit)?, files))
+        Ok((call(input, reply_limit)?, files))
     }
 }
 

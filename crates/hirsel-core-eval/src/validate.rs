@@ -62,15 +62,31 @@ pub fn run_program(
     digest: &[u8; 32],
     input: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
+    prepare_program(domain, program, digest)?(input)
+}
+
+/// Check the pin and prepare the immutable code once for a stream of
+/// requests. Each call still gets a fresh machine, budget and guest memory.
+pub fn prepare_program(
+    domain: &str,
+    program: &[u8],
+    digest: &[u8; 32],
+) -> Result<impl Fn(Vec<u8>) -> Result<Vec<u8>, String>, String> {
     use hirsel_core_ids::{ContentHash, encoding};
     if ContentHash::of_parts(domain, [program]).0 != *digest {
         return Err(format!("invalid {domain} program"));
     }
     let (entry, module) = encoding::read_compact(program).map_err(|e| e.to_string())?;
-    match evaluate(module, entry, input, u64::MAX - 1, isize::MAX as u64).0 {
-        Evaluated::Returned(bytes) => Ok(bytes),
-        other => Err(format!("{domain} program: {other:?}")),
-    }
+    let module = PureModule::owned(module);
+    let prices = frame_prices(&module);
+    Ok(move |input: Vec<u8>| {
+        let left = remaining(&input, isize::MAX as u64)
+            .ok_or_else(|| format!("{domain} program: Capacity"))?;
+        match run_prepared(&module, &prices, entry, input, u64::MAX - 1, left).0 {
+            Evaluated::Returned(bytes) => Ok(bytes),
+            other => Err(format!("{domain} program: {other:?}")),
+        }
+    })
 }
 
 pub fn evaluate(
@@ -80,16 +96,27 @@ pub fn evaluate(
     steps: u64,
     bytes: u64,
 ) -> (Evaluated, u64) {
-    let size = input.len() as u64;
-    let Some(left) =
-        hirsel_core_layout::charge::seq(size, 1).and_then(|charge| bytes.checked_sub(charge))
-    else {
+    let Some(left) = remaining(&input, bytes) else {
         return (Evaluated::Capacity, 0);
     };
     let module = PureModule::owned(module);
-    let prices = frame_prices(&module);
+    run_prepared(&module, &frame_prices(&module), entry, input, steps, left)
+}
+
+fn remaining(input: &[u8], bytes: u64) -> Option<u64> {
+    bytes.checked_sub(hirsel_core_layout::charge::seq(input.len() as u64, 1)?)
+}
+
+fn run_prepared(
+    module: &PureModule<'_>,
+    prices: &[Option<u64>],
+    entry: FuncId,
+    input: Vec<u8>,
+    steps: u64,
+    left: u64,
+) -> (Evaluated, u64) {
     let account = Account {
-        prices: &prices,
+        prices,
         root: Limit::new(left, None, 0),
     };
     let mut embed = Guest {
@@ -106,7 +133,7 @@ pub fn evaluate(
         unit_work: true,
         ..PureInput::default()
     };
-    let run = run_embedded(&module, entry, run_input, &account, &mut embed);
+    let run = run_embedded(module, entry, run_input, &account, &mut embed);
     let taken = run.instructions.saturating_add(run.steps.saturating_sub(1));
     if taken > steps {
         return (Evaluated::OutOfTime, steps);

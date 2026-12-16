@@ -6,7 +6,6 @@ use hirsel_pkg::package_content::{Id, Root};
 use hirsel_pkg::package_lock::{self, LockSource, RowKind};
 use hirsel_pkg::root_evidence::{Graph, Hash, PinRow, PinUse, Submission};
 use hirsel_pkg_registry::package_resolve::Resolution;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{io, path::Path, sync::Arc};
 

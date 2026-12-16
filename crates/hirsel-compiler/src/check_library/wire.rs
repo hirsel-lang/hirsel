@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Read, Write};
 
 #[cfg(test)]
 #[path = "../tests/library_wire.rs"]
-mod tests;
+pub(crate) mod tests;
 
 pub const WIRE_MAGIC: &[u8; 4] = b"HCL2";
 pub const UNSUPPORTED_PREFIX: &str = "check_library: unsupported: ";
@@ -38,196 +38,98 @@ pub enum Failure {
     Unavailable(String),
 }
 
-pub struct WireHistory<R> {
-    pub origin: String,
-    pub identity: String,
-    pub version: String,
-    pub root: R,
-}
-
-fn read_exact_or_reject(reader: &mut impl Read, buf: &mut [u8], what: &str) -> Result<(), Failure> {
-    reader
-        .read_exact(buf)
-        .map_err(|e| Failure::Rejected(format!("truncated request while reading {what}: {e}")))
-}
-
-fn read_u32(reader: &mut impl Read, what: &str) -> Result<u32, Failure> {
-    let mut buf = [0u8; 4];
-    read_exact_or_reject(reader, &mut buf, what)?;
-    Ok(u32::from_le_bytes(buf))
-}
-
-fn read_u64(reader: &mut impl Read, what: &str) -> Result<u64, Failure> {
-    let mut buf = [0u8; 8];
-    read_exact_or_reject(reader, &mut buf, what)?;
-    Ok(u64::from_le_bytes(buf))
-}
-
-fn read_root<R: From<[u8; 32]>>(reader: &mut impl Read, what: &str) -> Result<R, Failure> {
-    let mut buf = [0u8; 32];
-    read_exact_or_reject(reader, &mut buf, what)?;
-    Ok(R::from(buf))
-}
-
-fn read_bounded_bytes(
-    reader: &mut impl Read,
-    len: u64,
-    per_entry_limit: usize,
-    total: &mut usize,
-    total_limit: usize,
-    what: &str,
-) -> Result<Vec<u8>, Failure> {
-    if len > per_entry_limit as u64 {
-        return Err(Failure::InputLimit(format!(
-            "{what} length {len} exceeds {per_entry_limit} bytes"
-        )));
-    }
-    let len = len as usize;
-    let next_total = total.checked_add(len).ok_or_else(|| {
-        Failure::InputLimit(format!("total input bytes exceed {total_limit} bytes"))
-    })?;
-    if next_total > total_limit {
-        return Err(Failure::InputLimit(format!(
-            "total {what} bytes {next_total} exceed {total_limit} bytes"
-        )));
-    }
-    *total = next_total;
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(len)
-        .map_err(|_| Failure::Unavailable("out of memory while reserving input buffer".into()))?;
-    buf.resize(len, 0);
-    read_exact_or_reject(reader, &mut buf, what)?;
-    Ok(buf)
-}
-
-fn read_history_string(
-    reader: &mut impl Read,
-    history_bytes: &mut usize,
-    history_limit: usize,
-    what: &str,
-) -> Result<String, Failure> {
-    let len = read_u32(reader, what)? as usize;
-    let added = 4usize.checked_add(len).ok_or_else(|| {
-        Failure::InputLimit(format!("history metadata exceeds {history_limit} bytes"))
-    })?;
-    let next = history_bytes.checked_add(added).ok_or_else(|| {
-        Failure::InputLimit(format!("history metadata exceeds {history_limit} bytes"))
-    })?;
-    if next > history_limit {
-        return Err(Failure::InputLimit(format!(
-            "history metadata size {next} exceeds {history_limit} bytes"
-        )));
-    }
-    *history_bytes = next;
-    let mut buf = vec![0u8; len];
-    read_exact_or_reject(reader, &mut buf, what)?;
-    String::from_utf8(buf)
-        .map_err(|_| Failure::Rejected(format!("invalid UTF-8 in history {what}")))
+// The sealed registry program selects the next reads and checks every
+// budget before requesting storage. Its continuation stays off the wire.
+#[derive(serde::Deserialize)]
+enum ReadPlan {
+    Fields(u64, Vec<(String, usize)>),
+    Package(u64, String, usize, [u8; 32]),
+    Text(u64, String, usize),
+    History(u64),
+    End(usize),
 }
 
 pub fn read_wire_request<R: From<[u8; 32]> + Copy>(
     mut reader: impl Read,
+    plan: impl Fn(Vec<u8>) -> Result<Vec<u8>, Failure>,
     mut consume: impl FnMut(R, Vec<u8>) -> Result<(), Failure>,
-) -> Result<(R, Vec<WireHistory<R>>, usize), Failure> {
-    let mut magic = [0u8; 4];
-    read_exact_or_reject(&mut reader, &mut magic, "request magic")?;
-    if &magic != WIRE_MAGIC {
-        return Err(Failure::Rejected(
-            "invalid check_library request magic".into(),
-        ));
-    }
-    let mut size = |field| {
-        usize::try_from(read_u64(&mut reader, field)?)
-            .map_err(|_| Failure::InputLimit(format!("{field} exceeds the address space")))
-    };
-    let content_limit = size("per-package byte limit")?;
-    let archive_limit = size("aggregate byte limit")?;
-    let package_limit = size("package count limit")?;
-    let history_limit = size("history byte limit")?;
-    let reply_limit = size("reply byte limit")?;
-    if content_limit > archive_limit {
-        return Err(Failure::InputLimit(
-            "per-package limit exceeds aggregate limit".into(),
-        ));
-    }
-    let head_root = read_root(&mut reader, "head root")?;
-    let head_len = read_u64(&mut reader, "head length")?;
-    let mut total_content = 0usize;
-    let head_bytes = read_bounded_bytes(
-        &mut reader,
-        head_len,
-        content_limit,
-        &mut total_content,
-        archive_limit,
-        "head content",
-    )?;
-    consume(head_root, head_bytes)?;
-    let closure_count = read_u32(&mut reader, "closure count")? as usize;
-    if closure_count >= package_limit {
-        return Err(Failure::InputLimit(format!(
-            "package count {} exceeds limit of {package_limit}",
-            closure_count.saturating_add(1)
-        )));
-    }
-    for index in 0..closure_count {
-        let root = read_root(&mut reader, "closure root")?;
-        let len = read_u64(&mut reader, "closure content length")?;
-        let bytes = read_bounded_bytes(
-            &mut reader,
-            len,
-            content_limit,
-            &mut total_content,
-            archive_limit,
-            &format!("closure[{index}] content"),
-        )?;
-        consume(root, bytes)?;
-    }
-    let history_count = read_u32(&mut reader, "history count")? as usize;
-    let mut history_bytes = 4usize;
-    let min_row_bytes = history_count.saturating_mul(44);
-    if history_bytes.saturating_add(min_row_bytes) > history_limit {
-        return Err(Failure::InputLimit(format!(
-            "history count {history_count} exceeds {history_limit} byte metadata limit"
-        )));
-    }
-    let mut history = Vec::with_capacity(history_count);
-    for _ in 0..history_count {
-        let origin = read_history_string(&mut reader, &mut history_bytes, history_limit, "origin")?;
-        let identity =
-            read_history_string(&mut reader, &mut history_bytes, history_limit, "identity")?;
-        let version =
-            read_history_string(&mut reader, &mut history_bytes, history_limit, "version")?;
-        history_bytes = history_bytes.checked_add(32).ok_or_else(|| {
-            Failure::InputLimit(format!("history metadata exceeds {history_limit} bytes"))
+) -> Result<(R, Vec<HistoryRow>, usize), Failure> {
+    let invalid = || Failure::Unavailable("invalid registry read plan".into());
+    let mut read = |what: &str, len: usize| -> Result<Vec<u8>, Failure> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| {
+            Failure::Unavailable("out of memory while reserving input buffer".into())
         })?;
-        if history_bytes > history_limit {
-            return Err(Failure::InputLimit(format!(
-                "history metadata exceeds {history_limit} bytes"
-            )));
-        }
-        let root = read_root(&mut reader, "history root")?;
-        history.push(WireHistory {
-            origin,
-            identity,
-            version,
-            root,
-        });
+        buf.resize(len, 0);
+        reader.read_exact(&mut buf).map_err(|e| {
+            Failure::Rejected(format!("truncated request while reading {what}: {e}"))
+        })?;
+        Ok(buf)
+    };
+    let mut head = None;
+    let mut history = Vec::new();
+    let mut text = Vec::new();
+    let mut input = 2u64.to_le_bytes().to_vec();
+    input.extend(read("request magic", 4)?);
+    let reply_limit = loop {
+        let output = plan(input)?;
+        let (step, state) =
+            hirsel_core_ids::encoding::read_fixed_prefix(&output).map_err(|_| invalid())?;
+        let resume = |phase: u64| {
+            let mut input = phase.to_le_bytes().to_vec();
+            input.extend_from_slice(state);
+            input
+        };
+        input =
+            match step {
+                ReadPlan::Fields(next, fields) => {
+                    let mut input = resume(next);
+                    for (name, n) in fields {
+                        input.extend(read(&name, n)?);
+                    }
+                    input
+                }
+                ReadPlan::Package(next, name, n, root) => {
+                    let root = R::from(root);
+                    consume(root, read(&name, n)?)?;
+                    head.get_or_insert(root);
+                    resume(next)
+                }
+                ReadPlan::Text(next, name, n) => {
+                    text.push(String::from_utf8(read(&name, n)?).map_err(|_| {
+                        Failure::Rejected(format!("invalid UTF-8 in history {name}"))
+                    })?);
+                    resume(next)
+                }
+                ReadPlan::History(next) => {
+                    let [origin, identity, version]: [String; 3] = std::mem::take(&mut text)
+                        .try_into()
+                        .map_err(|_| invalid())?;
+                    let root = ContentHash(
+                        read("history root", 32)?
+                            .try_into()
+                            .map_err(|_| invalid())?,
+                    );
+                    history.push(HistoryRow {
+                        origin,
+                        identity,
+                        version,
+                        root,
+                    });
+                    resume(next)
+                }
+                ReadPlan::End(limit) => break limit,
+            };
+    };
+    match reader.read(&mut [0]) {
+        Ok(0) => Ok((head.ok_or_else(invalid)?, history, reply_limit)),
+        Ok(_) => Err(Failure::Rejected(
+            "trailing bytes in check_library request".into(),
+        )),
+        Err(error) => Err(Failure::Rejected(format!(
+            "failed reading end of request: {error}"
+        ))),
     }
-    let mut trailing = [0u8; 1];
-    match reader.read(&mut trailing) {
-        Ok(0) => {}
-        Ok(_) => {
-            return Err(Failure::Rejected(
-                "trailing bytes in check_library request".into(),
-            ));
-        }
-        Err(error) => {
-            return Err(Failure::Rejected(format!(
-                "failed reading end of request: {error}"
-            )));
-        }
-    }
-    Ok((head_root, history, reply_limit))
 }
 
 pub fn write_wire_request(
