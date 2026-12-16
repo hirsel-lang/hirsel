@@ -89,6 +89,18 @@ fn template_default(
     Error(refuse(m, f.default_value, "the field default differs from its declared type"))
 }
 
+fn unique_field(m: source.syntax.Module, first: u64, k: u64) -> Result[(), Refusal] {
+    let n = m.fields[k].name
+    if n != source.syntax.NO_TOKEN {
+        for q in first .. k {
+            if m.fields[q].name != source.syntax.NO_TOKEN && same_name(m, m.fields[q].name, n) {
+                return Error(refuse(m, n, "field named twice"))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn fields(
     m: source.syntax.Module,
     mut c: Ctx,
@@ -96,16 +108,8 @@ fn fields(
     fs: source.syntax.Range,
     scoped_fields: bool,
 ) -> Result[(), Refusal] {
-    let first: u64 = int.widen(fs.start)
-    for k in first .. first + int.widen(fs.len) {
-        let n = m.fields[k].name
-        if n != source.syntax.NO_TOKEN {
-            for q in first .. k {
-                if m.fields[q].name != source.syntax.NO_TOKEN && same_name(m, m.fields[q].name, n) {
-                    return Error(refuse(m, n, "field named twice"))
-                }
-            }
-        }
+    for k in low(fs) .. high(fs) {
+        unique_field(m, low(fs), k)?
         let ft = if scoped_fields {
             signature_type(m, mut c, unit, m.fields[k].ty, false)?
         } else {
@@ -229,12 +233,163 @@ fn context(
     c
 }
 
-// A `@compact(W)` type is region data, whose layout and region the subset does not build.
-fn region_data(m: source.syntax.Module, width: u32) -> Result[(), Refusal] {
-    if width == source.syntax.NO_TOKEN {
-        return Ok(())
+pub const REGION_VALUE: String = "compact values require region operations outside the subset"
+
+// An inline edge contributes its target's extent. A sequence checks the element
+// declaration but ends the inline path, so recursive sequences are finite.
+type Extent: key = Unseen | Visiting | Variable | FixedBytes(u64)
+
+const COMPACT_FIELD: String = "unsupported compact field type"
+
+fn compact_field(
+    m: source.syntax.Module,
+    unit: u32,
+    id: source.syntax.TypeId,
+    element: bool,
+    mut sizes: List[Extent],
+) -> Result[Extent, Refusal] {
+    let at = type_token(m, id)
+    let Some((u, n, args)) = named_in(m, unit, id) else {
+        return Error(refuse(m, at, COMPACT_FIELD))
     }
-    Error(refuse(m, width, "region data (`@compact`) is outside the subset"))
+    if id.anchor != source.syntax.NO_TOKEN {
+        return Error(refuse(m, id.anchor, COMPACT_FIELD))
+    }
+    if let Named(..) = source.syntax.type_expr_of(m, id) {
+        let name = token_text(m, n)
+        if args.len == 0 {
+            if listed(" u8 i8 bool ", name) {
+                return Ok(FixedBytes(1))
+            }
+            if listed(" u16 i16 ", name) {
+                return Ok(FixedBytes(2))
+            }
+            if listed(" u32 i32 f32 char ", name) {
+                return Ok(FixedBytes(4))
+            }
+            if listed(" u64 i64 f64 ", name) {
+                return Ok(FixedBytes(8))
+            }
+        }
+        if record_in(m, u, n) == None && sum_in(m, u, n) == None && alias_in(m, u, n) == None {
+            if name == "Text" && args.len == 0 {
+                return Ok(Variable)
+            }
+            if args.len == 1 && listed(" FixedSpan SeqSpan IndexedSpan ", name) {
+                let item = compact_field(m, unit, m.type_args[low(args)], true, mut sizes)?
+                if name == "FixedSpan" && item == Variable {
+                    return Error(refuse(m, n, "FixedSpan requires a fixed plain element"))
+                }
+                return Ok(Variable)
+            }
+        }
+    }
+    let (index, width, visibility): (u64, u32, u8) = if let Some(r) = record_in(m, u, n) {
+        let row = m.records[int.widen(r)]
+        (int.widen(r), row.compact, row.visibility)
+    } else if let Some(x) = sum_in(m, u, n) {
+        let row = m.sums[int.widen(x)]
+        (list.len(m.records) + int.widen(x), row.compact, row.visibility)
+    } else {
+        return Error(refuse(m, n, COMPACT_FIELD))
+    }
+    if width == source.syntax.NO_TOKEN || args.len != 0 {
+        return Error(refuse(m, n, COMPACT_FIELD))
+    }
+    if !visible(m, visibility, u, unit) {
+        return Error(refuse(m, n, "type is not public"))
+    }
+    if element {
+        return Ok(Variable)
+    }
+    compact_extent(m, index, mut sizes)
+}
+
+fn compact_row(
+    m: source.syntax.Module,
+    unit: u32,
+    fields: source.syntax.Range,
+    tag: u64,
+    mut sizes: List[Extent],
+) -> Result[Extent, Refusal] {
+    let mut bytes_used = tag
+    let mut fixed = true
+    for i in low(fields) .. high(fields) {
+        let f = m.fields[i]
+        unique_field(m, low(fields), i)?
+        if f.wire != source.syntax.NO_TOKEN || f.default_value != source.syntax.NO_TOKEN {
+            return Error(refuse(m, type_token(m, f.ty), "compact fields have no codec attributes"))
+        }
+        if let FixedBytes(n) = compact_field(m, unit, f.ty, false, mut sizes)? {
+            if n > int.U64_MAX - bytes_used {
+                return Error(refuse(m, type_token(m, f.ty), "compact extent overflows u64"))
+            }
+            bytes_used += n
+        } else {
+            fixed = false
+            bytes_used = 0
+        }
+    }
+    if fixed {
+        Ok(FixedBytes(bytes_used))
+    } else {
+        Ok(Variable)
+    }
+}
+
+fn compact_extent(
+    m: source.syntax.Module,
+    index: u64,
+    mut sizes: List[Extent],
+) -> Result[Extent, Refusal] {
+    let records = list.len(m.records)
+    if list.len(sizes) == 0 {
+        list.fill(mut sizes, records + list.len(m.sums), Unseen)
+    }
+    let width = if index < records {
+        m.records[index].compact
+    } else {
+        m.sums[index - records].compact
+    }
+    if sizes[index] == Visiting {
+        return Error(refuse(m, width, "type contains itself"))
+    }
+    if sizes[index] != Unseen {
+        return Ok(sizes[index])
+    }
+    sizes[index] = Visiting
+    let mut size = Unseen
+    if index < records {
+        let r = m.records[index]
+        if r.fields.len == 0 {
+            return Error(refuse(m, r.name, "compact encoding has zero size"))
+        }
+        size = compact_row(m, r.unit, r.fields, 0, mut sizes)?
+    } else {
+        let x = m.sums[index - records]
+        let tag: u64 = if x.variants.len <= 256 {
+            1
+        } else if x.variants.len <= 65536 {
+            2
+        } else {
+            4
+        }
+        for i in low(x.variants) .. high(x.variants) {
+            let row = compact_row(m, x.unit, m.variants[i].fields, tag, mut sizes)?
+            if size == Unseen {
+                size = row
+            } else if size != row {
+                size = Variable
+            }
+        }
+    }
+    if let FixedBytes(n) = size {
+        if spelled(m, width, "u16") && n > 65535 || spelled(m, width, "u32") && n > 4294967295 {
+            return Error(refuse(m, width, "compact extent exceeds its width"))
+        }
+    }
+    sizes[index] = size
+    Ok(size)
 }
 
 // One round of checking every item; the entry and the first local of each function.
@@ -248,9 +403,16 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
         known_bounds(m, m.sums[i].generics)?
     }
     finite_instances(m, c.generic.records, c.generic.sums)?
+    let mut sizes: List[Extent] = list.new()
     for i in 0u64 .. list.len(m.records) {
         let r = m.records[i]
-        region_data(m, r.compact)?
+        if r.compact != source.syntax.NO_TOKEN {
+            if r.generics.len > 0 || r.bounds.len > 0 || r.is_resource || r.is_scoped || r.via != None {
+                return Error(refuse(m, r.compact, "unsupported compact declaration"))
+            }
+            let _ = compact_extent(m, i, mut sizes)?
+            continue
+        }
         for k in low(r.fields) .. high(r.fields) {
             let f = m.fields[k]
             if !r.is_scoped && r.generics.len > 0 {
@@ -305,7 +467,12 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
     }
     for i in 0u64 .. list.len(m.sums) {
         let x = m.sums[i]
-        region_data(m, x.compact)?
+        if x.compact != source.syntax.NO_TOKEN {
+            if x.generics.len > 0 || x.bounds.len > 0 || x.is_scoped || x.via != None {
+                return Error(refuse(m, x.compact, "unsupported compact declaration"))
+            }
+            let _ = compact_extent(m, list.len(m.records) + i, mut sizes)?
+        }
         if x.untagged != source.syntax.NO_TOKEN {
             return Error(refuse(m, x.untagged, "untagged sums are outside the subset"))
         }
@@ -343,12 +510,14 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
                     return Error(refuse(m, m.variants[v].name, "variant named twice"))
                 }
             }
-            fields(m, mut c, x.unit, m.variants[v].fields, false)?
+            if x.compact == source.syntax.NO_TOKEN {
+                fields(m, mut c, x.unit, m.variants[v].fields, false)?
+            }
         }
     }
     leave_items(mut c)
     for i in 0u64 .. list.len(m.records) {
-        if m.records[i].generics.len > 0 {
+        if m.records[i].generics.len > 0 || m.records[i].compact != source.syntax.NO_TOKEN {
             continue
         }
         let t = intern(mut c, types.RecordOf(int.narrow(i)))
@@ -357,7 +526,7 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
         }
     }
     for i in 0u64 .. list.len(m.sums) {
-        if m.sums[i].generics.len > 0 {
+        if m.sums[i].generics.len > 0 || m.sums[i].compact != source.syntax.NO_TOKEN {
             continue
         }
         let t = intern(mut c, types.SumOf(int.narrow(i)))
