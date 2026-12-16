@@ -326,3 +326,58 @@ fn extract_fixture(source: &str, names: &[&str], with_std: bool) -> String {
     assert!(extracted.refusals.is_empty(), "{}", extracted.report);
     extracted.lean
 }
+
+#[test]
+fn prof_residue_publishes_checked_sites_and_preserves_output_on_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("inputs.json");
+    let store = dir.path().join("store");
+    let output = dir.path().join("checks.tsv");
+    let inputs = hirsel_driver_fixtures::request_inputs(
+        "fn divide(x: u64, y: u64) -> u64 {\n    x / y\n}\n",
+        dir.path(),
+    );
+    std::fs::write(&manifest, serde_json::to_vec(&inputs).unwrap()).unwrap();
+    let run = |module: &str| {
+        let args = [
+            "prof",
+            "residue",
+            module,
+            "--inputs",
+            manifest.to_str().unwrap(),
+            "--store",
+            store.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "--",
+            "divide",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        hirsel_guard::output::capture(|| {
+            crate::request::dispatch::run(hirsel_compiler_id::IDENTITY, args)
+        })
+        .0
+        .unwrap()
+    };
+    assert!(matches!(
+        run("app@1/main").unwrap(),
+        crate::request::Outcome::Exit(0)
+    ));
+    let report = std::fs::read_to_string(&output).unwrap();
+    let mut lines = report.lines();
+    assert_eq!(
+        lines.next(),
+        Some("function\tloop_headers\tblock\tinstruction\tsite\tkind\tstatus\tfact")
+    );
+    assert!(lines.any(|line| matches!(line.split('\t').collect::<Vec<_>>().as_slice(),
+        ["app@1/main/divide", "", block, instruction, site, kind, "open", fact]
+        if block.starts_with('b') && instruction.parse::<usize>().is_ok()
+            && site.contains("main.hirsel:2:") && kind.ends_with("arithmetic") && fact.contains("!= 0")
+    )), "{report}");
+    assert_eq!(
+        run("invalid").err().unwrap().to_string(),
+        "divide: invalid definition path"
+    );
+    assert_eq!(std::fs::read_to_string(output).unwrap(), report);
+}

@@ -298,12 +298,7 @@ pub(super) fn render_diagnostics(
     if diagnostics.is_empty() && incomplete.is_empty() && resources.is_empty() {
         return Ok(());
     }
-    let render = hirsel_core_eval::validate::prepare_program(
-        "hirsel.diagnostic.v1",
-        include_bytes!(concat!("../diagnostic.", "ir")),
-        include_bytes!(concat!("../diagnostic.", "digest")),
-    )
-    .map_err(io::Error::other)?;
+    let render = super::output::diagnostic_program().map_err(io::Error::other)?;
     for d in diagnostics.iter().chain(incomplete).chain(resources) {
         let bytes = render(sources.diagnostic_facts(d)?).map_err(io::Error::other)?;
         eprintln!("{}", std::str::from_utf8(&bytes).map_err(io::Error::other)?);

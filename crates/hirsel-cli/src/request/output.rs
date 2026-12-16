@@ -12,6 +12,14 @@ use serde::Serialize;
 
 pub(super) mod fix;
 
+pub(super) fn diagnostic_program() -> Result<impl Fn(Vec<u8>) -> Result<Vec<u8>, String>, String> {
+    hirsel_core_eval::validate::prepare_program(
+        "hirsel.diagnostic.v1",
+        include_bytes!(concat!("../../diagnostic.", "ir")),
+        include_bytes!(concat!("../../diagnostic.", "digest")),
+    )
+}
+
 pub(super) fn build_request_key(
     command: &str,
     variant: (bool, bool, bool),

@@ -18,7 +18,6 @@ mod checks;
 mod coreir;
 mod expr;
 mod probe;
-mod residue;
 mod snapshot;
 mod stmt;
 mod syntax;
@@ -929,7 +928,7 @@ pub(crate) fn run(compiler: hirsel_core_ids::CompilerIdentity, invocation: Reque
     let product = check(compiler, Path::new(inputs), Path::new(store))?;
     let output = Path::new(output.as_deref().ok_or("--output is required")?);
     if invocation.command.name == "prof residue" {
-        return residue::write(&product, module, &invocation.arguments, output);
+        return coreir::write_residue(&product, module, &invocation.arguments, output);
     }
     if coreir {
         let target = target

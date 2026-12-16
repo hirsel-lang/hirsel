@@ -1,5 +1,5 @@
 use super::{CheckProduct, DefPath, R, snapshot::Snapshot};
-use hirsel_core_ir::{FuncId, Identity};
+use hirsel_core_ir::{FuncId, Identity, Module, source::SourceMap};
 use hirsel_core_layout::Target;
 use std::collections::BTreeMap;
 
@@ -9,18 +9,62 @@ pub(super) fn capture(
     names: &[String],
     target: Target,
 ) -> R<Snapshot> {
-    let (module, roots) = link(product, prefix, names)?;
-    let sources = product
-        .native_sources(&module.items)
-        .map_err(|error| error.to_string())?;
+    let (module, roots, sources) = link(product, prefix, names)?;
     Snapshot::capture(module, roots, target, None, &sources)
 }
 
-pub(super) fn link(
+pub(super) fn write_residue(
     product: &CheckProduct,
     prefix: &str,
     names: &[String],
-) -> R<(hirsel_core_ir::Module, Vec<FuncId>)> {
+    output: &std::path::Path,
+) -> R<()> {
+    use hirsel_core_ids::encoding::write_fixed_vec;
+    use hirsel_core_ir::residue;
+    use std::io::Write;
+
+    let (linked, roots, sources) = link(product, prefix, names)?;
+    let positions = sources.positions();
+    let render = crate::request::output::diagnostic_program()?;
+    super::write_output(output, |file| {
+        let mut facts = vec![4, 1];
+        let mut flush = |facts: &mut Vec<u8>, finished: bool| {
+            if !finished && facts.len() < 64 * 1024 {
+                return Ok(());
+            }
+            let bytes = render(std::mem::replace(facts, vec![4, 0]))?;
+            file.write_all(&bytes).map_err(|e| e.to_string())
+        };
+        let mut planned = residue::specialize_with_report(&linked, &roots, |row| {
+            let site = row
+                .anchor
+                .and_then(|a| positions.position(&linked.items[a.item.index()], a.start))
+                .map(|(f, l, c)| (&f.path, u64::from(l), u64::from(c)));
+            let name = linked.render_instance(linked.functions[row.function.index()].instance);
+            let point = (name, row.headers, row.block, row.instruction, site);
+            let check = (row.kind, row.proven, row.fact, row.reason);
+            write_fixed_vec(&mut facts, &(false, point, check)).map_err(|e| e.to_string())?;
+            flush(&mut facts, false)
+        })?;
+        residue::version(&mut planned);
+        for function in &planned.functions {
+            let Some(body) = &function.body else { continue };
+            for (checked, fast) in residue::guarded_loops(body) {
+                let name = planned.render_instance(function.instance);
+                write_fixed_vec(&mut facts, &(true, name, checked, fast))
+                    .map_err(|e| e.to_string())?;
+                flush(&mut facts, false)?;
+            }
+        }
+        flush(&mut facts, true)
+    })
+}
+
+fn link(
+    product: &CheckProduct,
+    prefix: &str,
+    names: &[String],
+) -> R<(Module, Vec<FuncId>, SourceMap)> {
     let roots = names
         .iter()
         .map(|name| {
@@ -57,7 +101,10 @@ pub(super) fn link(
                 .ok_or_else(|| format!("{}: no linked definition", root.definition))
         })
         .collect::<R<Vec<_>>>()?;
-    Ok((module, roots))
+    let sources = product
+        .native_sources(&module.items)
+        .map_err(|error| error.to_string())?;
+    Ok((module, roots, sources))
 }
 
 #[cfg(test)]
