@@ -1,11 +1,8 @@
 use super::calls::CallRecord;
 use super::history::CallJoin;
 use super::history::{DevHistory, Frame, History, Ledger, Source};
-use crate::eval::desk_frame::{
-    Collection as DeskCollection, DeskReply, DeskRequest, Form, Refusal, State,
-};
+use crate::eval::desk::{DeskReply, DeskRequest, Refusal, decode, encode};
 use crate::launcher::session::{DeskBoundary, DeskTarget};
-use hirsel_client::codec::{decode, encode};
 use hirsel_core_ids::hex;
 use std::{
     sync::Arc,
@@ -52,21 +49,11 @@ fn image_of(store: (u64, u64), head: u64, wall_ms: u64, rows: u64, blocks: &[Blo
     out.extend_from_slice(&(rows + 1).to_le_bytes());
     put_bytes(&mut out, b"catalog-key");
     put_bytes(&mut out, b"catalog-record");
-    out.extend(
-        encode(&DeskCollection {
-            name: "t".into(),
-            table: "t".into(),
-            form: Form::Table,
-            state: State::Public,
-            revision: Vec::new(),
-            key: Vec::new(),
-            values: Vec::new(),
-            rows,
-            charge: 0,
-            tiered: false,
-        })
-        .unwrap(),
-    );
+    put_bytes(&mut out, b"t");
+    put_bytes(&mut out, b"t");
+    out.extend_from_slice(&[0; 20]); // Table, Public, empty revision, key and schema list
+    out.extend_from_slice(&rows.to_le_bytes());
+    out.extend_from_slice(&[0; 9]); // zero charge, not tiered
     out.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
     for block in blocks {
         match block {

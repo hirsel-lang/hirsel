@@ -1,9 +1,8 @@
 use super::calls::{CallRecord, MAX_ENTRIES};
 #[path = "dev_history_join.rs"]
 mod join;
-use crate::eval::desk_frame::{DeskReply, Refusal};
+use crate::eval::desk::{DeskReply, Refusal, decode, encode};
 use crate::launcher::session::{DeskBoundary, DeskTarget};
-use hirsel_client::codec::{decode, encode};
 use hirsel_core_ids::hex;
 use join::verify;
 pub(crate) use join::{CallJoin, EntryIdentity};
@@ -769,16 +768,6 @@ fn run_image_worker(input: Vec<u8>) -> Option<Vec<u8>> {
     .ok()
 }
 
-fn run_desk_worker(input: Vec<u8>) -> Option<Vec<u8>> {
-    hirsel_core_eval::validate::run_program(
-        "hirsel.dev-history-desk.v1",
-        include_bytes!(concat!("../dev-history-desk.", "ir")),
-        include_bytes!(concat!("../dev-history-desk.", "digest")),
-        input,
-    )
-    .ok()
-}
-
 fn push_framed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(bytes);
@@ -842,7 +831,7 @@ fn resolve_desk_target(
         DeskTarget::DiffLast => input.push(4),
         DeskTarget::DiffBase => input.push(5),
     }
-    let reply = run_desk_worker(input).ok_or(Refusal::Malformed)?;
+    let reply = crate::eval::desk::run(input).map_err(|_| Refusal::Malformed)?;
     let (&status, rest) = reply.split_first().ok_or(Refusal::Malformed)?;
     if status == 1 {
         return Err(decode::<Refusal>(rest).unwrap_or(Refusal::Malformed));
@@ -882,8 +871,8 @@ fn answer_wire(image: &Image, frame: &[u8]) -> Vec<u8> {
         }
     }
     push_framed(&mut input, frame);
-    run_desk_worker(input)
-        .unwrap_or_else(|| encode(&DeskReply::Refused(Refusal::Malformed)).unwrap_or_default())
+    crate::eval::desk::run(input)
+        .unwrap_or_else(|_| encode(&DeskReply::Refused(Refusal::Malformed)).unwrap_or_default())
 }
 
 fn wall_now() -> u64 {

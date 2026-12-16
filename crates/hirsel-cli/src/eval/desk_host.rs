@@ -1,10 +1,10 @@
-use super::desk_frame::{
+use super::desk::{
     Collection, DeskReply, DeskRequest, DeskWriteOp, Form, KeyBound, PageLimits, Row, State,
+    decode, encode,
 };
 use super::render::render_json;
 use super::wire::OverlayDiffEntry;
 use crate::launcher::session::DeskTarget;
-use hirsel_client::codec::{decode, encode};
 use hirsel_core_eval::PureStop;
 use hirsel_core_eval::eval_host::{EvalHost, EvalHostCall, EvalHostResult};
 use hirsel_core_ids::{DefPath, PackageId, hex};
@@ -142,12 +142,12 @@ impl<'a> DeskState<'a> {
     }
 
     pub(crate) fn fetch_catalog(&mut self) -> Result<(u64, Vec<Collection>), String> {
-        let req = encode(&DeskRequest::Catalog).map_err(|e| e.to_string())?;
+        let req = encode(&DeskRequest::Catalog)?;
         let (answered, reply_bytes) = self.transport.exchange(self.pin, self.target, &req)?;
         if answered != 0 {
             self.pin = answered;
         }
-        match decode::<DeskReply>(&reply_bytes).map_err(|e| e.to_string())? {
+        match decode::<DeskReply>(&reply_bytes)? {
             DeskReply::Cataloged(identity, collections) => Ok((identity.head, collections)),
             DeskReply::Refused(refusal) => Err(format!("desk refused catalog: {refusal:?}")),
             _ => Err("malformed desk catalog reply".into()),
@@ -642,9 +642,9 @@ impl<'a> DeskState<'a> {
                 for ch in changes {
                     delivered_rows = delivered_rows.saturating_add(1);
                     let size = match ch {
-                        super::desk_frame::Change::Upserted(k, v) => k.len() + v.len(),
-                        super::desk_frame::Change::Deleted(k) => k.len(),
-                        super::desk_frame::Change::Trimmed(a, b) => a.len() + b.len(),
+                        super::desk::Change::Upserted(k, v) => k.len() + v.len(),
+                        super::desk::Change::Deleted(k) => k.len(),
+                        super::desk::Change::Trimmed(a, b) => a.len() + b.len(),
                     };
                     delivered_bytes = delivered_bytes.saturating_add(size as u64);
                 }

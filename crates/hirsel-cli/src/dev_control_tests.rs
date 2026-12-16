@@ -305,10 +305,7 @@ fn dev_control_desk_ingress_relays_frames_and_refuses_when_idle() {
     assert_eq!(pin2, 99);
     assert_eq!(reply2, b"reply:p2");
 
-    let no_window = hirsel_client::codec::encode(&crate::eval::desk_frame::DeskReply::Refused(
-        crate::eval::desk_frame::Refusal::Store("NoWindow".into()),
-    ))
-    .unwrap();
+    let no_window = b"\x06\0\0\0\x03\0\0\0\x08\0\0\0NoWindow";
     for target in [
         DeskTarget::Version(0, 5),
         DeskTarget::At(0, 1),

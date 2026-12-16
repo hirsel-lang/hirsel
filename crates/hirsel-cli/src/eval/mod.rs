@@ -1,4 +1,4 @@
-pub(crate) mod desk_frame;
+pub(crate) mod desk;
 pub(crate) mod desk_host;
 pub(crate) mod render;
 pub(crate) mod wire;
@@ -640,7 +640,7 @@ fn diagnostics_reply(product: &CheckProduct, started: Instant, warm: bool) -> Ev
 fn build_check_request(
     req: &EvalWireRequest,
     has_desk: bool,
-    collections: Option<&[desk_frame::Collection]>,
+    collections: Option<&[desk::Collection]>,
     overlays: &BTreeMap<PathBuf, Vec<u8>>,
     store_dir: Option<&Path>,
 ) -> Result<(CheckRequest, DefPath, DefPath, Option<tempfile::TempDir>), String> {

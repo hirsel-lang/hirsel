@@ -1,8 +1,7 @@
-use super::desk_frame::{Collection, DeskReply, DeskRequest, Form, Identity, Row, State};
+use super::desk::{Collection, DeskReply, DeskRequest, Form, Identity, Row, State, decode, encode};
 use super::desk_host::DeskTransport;
 use super::{EvalWireRequest, execute_standalone, execute_warm, execute_with_driver};
 use crate::launcher::session::DeskTarget;
-use hirsel_client::codec::{decode, encode};
 use hirsel_core_driver::{Driver, dev_build::Session};
 use hirsel_core_ids::CompilerIdentity;
 use serde_json::json;
@@ -19,7 +18,7 @@ impl DeskTransport for MockDeskTransport {
         _target: DeskTarget,
         frame: &[u8],
     ) -> Result<(u64, Vec<u8>), String> {
-        let req = decode::<DeskRequest>(frame).map_err(|e| e.to_string())?;
+        let req = decode::<DeskRequest>(frame)?;
         let reply = match req {
             DeskRequest::Catalog => DeskReply::Cataloged(
                 Identity {
@@ -74,7 +73,7 @@ impl DeskTransport for MockDeskTransport {
                 next: None,
             },
         };
-        Ok((1, encode(&reply).map_err(|e| e.to_string())?))
+        Ok((1, encode(&reply)?))
     }
 }
 
@@ -359,4 +358,57 @@ pub fn main(db: desk.Db) -> u64 {
     assert!(reply.value.is_none(), "refused write must emit no value");
     assert!(reply.diff.is_empty());
     assert_eq!(transport.rows, original_rows);
+}
+
+#[test]
+fn desk_catalog_checks_nested_metadata_before_exposing_the_head() {
+    use super::desk_host::DeskState;
+
+    struct Catalog(Vec<u8>);
+    impl DeskTransport for Catalog {
+        fn exchange(
+            &mut self,
+            _: u64,
+            _: DeskTarget,
+            frame: &[u8],
+        ) -> Result<(u64, Vec<u8>), String> {
+            assert_eq!(frame, &[0; 4]);
+            Ok((0, self.0.clone()))
+        }
+    }
+
+    let mut reply = vec![0; 20];
+    reply.extend_from_slice(&u64::MAX.to_le_bytes());
+    reply.extend_from_slice(b"\x01\0\0\0\x01\0\0\0t\x01\0\0\0t");
+    reply.extend_from_slice(b"\x01\0\0\0\x02\0\0\0");
+    reply.extend_from_slice(&[0; 8]);
+    reply.extend_from_slice(b"\x01\0\0\0\x02\x01");
+    reply.extend_from_slice(&42u64.to_le_bytes());
+    reply.extend_from_slice(b"\x02\0\0\0\xff\0");
+    reply.extend_from_slice(&[0; 16]);
+    let read = |bytes: Vec<u8>| {
+        DeskState::new(
+            &mut Catalog(bytes),
+            DeskTarget::Latest,
+            10,
+            1024,
+            false,
+            false,
+        )
+        .fetch_catalog()
+    };
+    assert_eq!(read(reply.clone()).unwrap_err(), "Truncated");
+    reply.push(2);
+    assert_eq!(read(reply.clone()).unwrap_err(), "InvalidTag");
+    *reply.last_mut().unwrap() = 1;
+    let (head, cols) = read(reply.clone()).unwrap();
+    assert_eq!(head, u64::MAX);
+    assert_eq!(cols[0].form, Form::SeqTable);
+    assert_eq!(cols[0].state, State::Failed);
+    assert!(cols[0].tiered);
+    assert_eq!(cols[0].values[0].number, 258);
+    assert_eq!(cols[0].values[0].fingerprint, 42);
+    assert_eq!(cols[0].values[0].schema, [255, 0]);
+    reply.push(0);
+    assert_eq!(read(reply).unwrap_err(), "TrailingBytes");
 }

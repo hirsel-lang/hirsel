@@ -97,7 +97,7 @@ pub(super) fn serve(mut peer: UnixStream, state: &State, body: &[u8]) -> io::Res
 }
 
 fn no_window() -> Vec<u8> {
-    use crate::eval::desk_frame::{DeskReply, Refusal};
-    hirsel_client::codec::encode(&DeskReply::Refused(Refusal::Store("NoWindow".into())))
+    use crate::eval::desk::{DeskReply, Refusal};
+    crate::eval::desk::encode(&DeskReply::Refused(Refusal::Store("NoWindow".into())))
         .unwrap_or_default()
 }
