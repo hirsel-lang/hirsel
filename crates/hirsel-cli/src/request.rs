@@ -1,21 +1,21 @@
 use crate::{definition_path, operator_cli, toolchain};
-use flags::CompilerFlags;
 use hirsel_cli_args::{CompilerOption as Opt, Request};
 use hirsel_core_driver::{
     CheckRequest, Driver, InstanceLimit, Meter, code_store::CodeStore,
     diagnostics::DiagnosticPaths, installation, native::Backend, native::Link,
     native::NativeOptions, prelude::*, product::ProductLibraries, remote::Remote,
 };
-use hirsel_core_layout::OutputKind;
 use hirsel_pkg::package_lock::Mode;
 use hirsel_pkg_registry::package_lock::Lock;
 use packages::{PackageInput, PackageStages};
 use std::path::{Path, PathBuf};
+use {flags::CompilerFlags, hirsel_core_layout::OutputKind};
 mod builtin_rules;
 mod check_against;
 mod debug_bundle;
 pub(crate) mod dispatch;
 mod environment_worker;
+#[path = "request/flags_worker.rs"]
 pub(crate) mod flags;
 pub use dispatch::{is_compiler_worker, main};
 pub(crate) use {dispatch::watch_resident_scratch, release::run_manifest};
