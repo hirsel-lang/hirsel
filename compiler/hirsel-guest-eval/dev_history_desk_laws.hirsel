@@ -1,0 +1,278 @@
+fn push_u32(mut out: Bytes, v: u32) {
+    list.push(mut out, int.truncate(v & 0xFFu32))
+    list.push(mut out, int.truncate((v >> 8u32) & 0xFFu32))
+    list.push(mut out, int.truncate((v >> 16u32) & 0xFFu32))
+    list.push(mut out, int.truncate((v >> 24u32) & 0xFFu32))
+}
+
+fn put_bytes(mut out: Bytes, b: Bytes) {
+    list.put_word_le(mut out, list.len(b))
+    list.append(mut out, b)
+}
+
+fn push_entry(mut out: Bytes, is_gap: bool, id: u64, head: u64, wall_ms: u64) {
+    list.push(mut out, if is_gap { 1u8 } else { 0u8 })
+    list.put_word_le(mut out, id)
+    list.put_word_le(mut out, head)
+    list.put_word_le(mut out, wall_ms)
+}
+
+fn decode_resolve_ok(reply: Bytes) -> (u64, Option[u64]) {
+    let mut c = Cursor(data: clone(reply), at: 0u64)
+    assert(byte(mut c) == 0u8)
+    let at_idx = word(mut c)
+    let has_base = byte(mut c)
+    let base = if has_base == 1u8 {
+        Some(word(mut c))
+    } else {
+        assert(has_base == 0u8)
+        None
+    }
+    assert(c.at == list.len(c.data))
+    (at_idx, base)
+}
+
+fn assert_store_refusal(r: Refusal, expected: String) {
+    match r {
+        Store(msg) => assert(msg == expected),
+        _ => fail("expected Store refusal"),
+    }
+}
+
+fn decode_resolve_err(reply: Bytes) -> Refusal {
+    assert(list.len(reply) >= 1u64)
+    assert(reply[0u64] == 1u8)
+    let rest = clone(list.slice(reply, 1u64, list.len(reply)))
+    let refusal_codec: std.codec.Codec[Refusal] = std.codec.of()
+    let Ok(take r) = std.codec.decode(refusal_codec, rest) else {
+        fail("expected valid Refusal")
+    }
+    take r
+}
+
+fn put_row(mut payload: Bytes, k: Bytes, v: Bytes) {
+    push_u32(mut payload, int.truncate(list.len(k)))
+    list.append(mut payload, k)
+    push_u32(mut payload, int.truncate(list.len(v)))
+    list.append(mut payload, v)
+}
+
+fn encode_req(take req: Request) -> Bytes {
+    let req_codec: std.codec.Codec[Request] = std.codec.of()
+    let mut out: Bytes = list.new()
+    let Ok(_) = std.codec.encode(req_codec, mut out, take req) else {
+        fail("encode request failed")
+    }
+    take out
+}
+
+fn decode_rep(raw: Bytes) -> Reply {
+    let reply_codec: std.codec.Codec[Reply] = std.codec.of()
+    let Ok(take r) = std.codec.decode(reply_codec, raw) else {
+        fail("decode reply failed")
+    }
+    take r
+}
+
+fn make_desk_meta(name: String, rows: u64, charge: u64) -> Bytes {
+    let col = Collection(
+        name: clone(name),
+        table: clone(name),
+        form: Table,
+        state: Public,
+        revision: list.new(),
+        key: list.new(),
+        values: list.new(),
+        rows: rows,
+        charge: charge,
+        tiered: false,
+    )
+    let col_codec: std.codec.Codec[Collection] = std.codec.of()
+    let mut out: Bytes = list.new()
+    let Ok(_) = std.codec.encode(col_codec, mut out, take col) else {
+        fail("encode collection failed")
+    }
+    take out
+}
+
+fn call_answer(store_hi: u64, store_lo: u64, head: u64, name: Bytes, desk: Bytes, blocks: List[Bytes], frame: Bytes) -> Reply {
+    let mut input: Bytes = [1u8]
+    list.put_word_le(mut input, store_hi)
+    list.put_word_le(mut input, store_lo)
+    list.put_word_le(mut input, head)
+    list.put_word_le(mut input, 1u64)
+    put_bytes(mut input, name)
+    put_bytes(mut input, desk)
+    list.put_word_le(mut input, list.len(blocks))
+    for b in blocks {
+        put_bytes(mut input, b)
+    }
+    put_bytes(mut input, frame)
+    decode_rep(worker(input))
+}
+
+@test
+fn dev_history_desk_resolve_version_time_and_gaps() -> Result[(), ()] {
+    // Timeline: Image(id=1, head=10, wall=100), Gap(id=2, head=0, wall=150), Image(id=3, head=20, wall=200), Image(id=4, head=25, wall=250)
+    let mut base: Bytes = [0u8]
+    list.put_word_le(mut base, 4u64)
+    push_entry(mut base, false, 1u64, 10u64, 100u64)
+    push_entry(mut base, true, 2u64, 0u64, 150u64)
+    push_entry(mut base, false, 3u64, 20u64, 200u64)
+    push_entry(mut base, false, 4u64, 25u64, 250u64)
+
+    // Exact version 20 -> idx 2
+    let mut q1 = clone(base)
+    list.push(mut q1, 1u8)
+    push_u32(mut q1, 0u32)
+    list.put_word_le(mut q1, 20u64)
+    let (at1, b1) = decode_resolve_ok(worker(q1))
+    assert(at1 == 2u64)
+    assert(b1 == None)
+
+    // Version 15 between 10 and 20 crosses Gap(id=2) -> Store("Gap")
+    let mut q2 = clone(base)
+    list.push(mut q2, 1u8)
+    push_u32(mut q2, 0u32)
+    list.put_word_le(mut q2, 15u64)
+    assert_store_refusal(decode_resolve_err(worker(q2)), "Gap")
+
+    // Version 22 between 20 and 25 has no gap -> Store("VersionAbsent")
+    let mut q3 = clone(base)
+    list.push(mut q3, 1u8)
+    push_u32(mut q3, 0u32)
+    list.put_word_le(mut q3, 22u64)
+    assert_store_refusal(decode_resolve_err(worker(q3)), "VersionAbsent")
+
+    // Version 5 below floor -> Store("BelowFloor")
+    let mut q4 = clone(base)
+    list.push(mut q4, 1u8)
+    push_u32(mut q4, 0u32)
+    list.put_word_le(mut q4, 5u64)
+    assert_store_refusal(decode_resolve_err(worker(q4)), "BelowFloor")
+
+    // Time 160 lands on Gap(wall=150) -> Store("Gap")
+    let mut q5 = clone(base)
+    list.push(mut q5, 2u8)
+    push_u32(mut q5, 0u32)
+    list.put_word_le(mut q5, 160u64)
+    assert_store_refusal(decode_resolve_err(worker(q5)), "Gap")
+
+    // Time 220 lands on Image(idx=2, wall=200)
+    let mut q6 = clone(base)
+    list.push(mut q6, 2u8)
+    push_u32(mut q6, 0u32)
+    list.put_word_le(mut q6, 220u64)
+    let (at6, _) = decode_resolve_ok(worker(q6))
+    assert(at6 == 2u64)
+
+    // DiffLast -> to=idx 3, from=idx 2
+    let mut q7 = clone(base)
+    list.push(mut q7, 4u8)
+    let (at7, b7) = decode_resolve_ok(worker(q7))
+    assert(at7 == 3u64)
+    assert(b7 == Some(2u64))
+
+    // Diff(Version(0, 5), Latest) -> BelowFloor with floor text
+    let mut q8 = clone(base)
+    list.push(mut q8, 3u8)
+    list.push(mut q8, 1u8)
+    push_u32(mut q8, 0u32)
+    list.put_word_le(mut q8, 5u64)
+    list.push(mut q8, 0u8)
+    assert_store_refusal(decode_resolve_err(worker(q8)), "BelowFloor: oldest pinned version is 10")
+    Ok(())
+}
+
+@test
+fn dev_history_desk_answer_get_page_count_catalog_stats_and_refusals() -> Result[(), ()] {
+    let mut blk1: Bytes = list.new()
+    put_row(mut blk1, b"a", b"1")
+    put_row(mut blk1, b"b", b"22")
+    let mut blk2: Bytes = list.new()
+    put_row(mut blk2, b"c", b"333")
+    let desk = make_desk_meta("items", 3u64, 10u64)
+
+    // Catalog
+    let r_cat = call_answer(7u64, 9u64, 42u64, b"items", clone(desk), [clone(blk1), clone(blk2)], encode_req(Catalog))
+    match r_cat {
+        Cataloged(id, cols) => {
+            assert(id.store_hi == 7u64 && id.store_lo == 9u64 && id.head == 42u64)
+            assert(list.len(cols) == 1u64 && cols[0u64].name == "items" && cols[0u64].rows == 3u64)
+        },
+        _ => fail("expected Cataloged"),
+    }
+
+    // Get
+    let r_get = call_answer(7u64, 9u64, 42u64, b"items", clone(desk), [clone(blk1), clone(blk2)], encode_req(Get(source: "items", keys: [b"b", b"missing", b"c"])))
+    match r_get {
+        Got(vals) => {
+            assert(list.len(vals) == 3u64)
+            assert(vals[0u64] == Some(b"22"))
+            assert(vals[1u64] == None)
+            assert(vals[2u64] == Some(b"333"))
+        },
+        _ => fail("expected Got"),
+    }
+
+    // Page with limit 2 -> returns a, b, next=Some(c)
+    let r_page = call_answer(
+        7u64, 9u64, 42u64, b"items", clone(desk), [clone(blk1), clone(blk2)],
+        encode_req(Page(source: "items", lo: Unbounded, hi: Unbounded, limits: PageLimits(rows: 2u64, byte_limit: 1000u64), resume: None)),
+    )
+    match r_page {
+        Paged(rows: rows, next: next) => {
+            assert(list.len(rows) == 2u64)
+            assert(bytes_eq(rows[0u64].key, b"a"))
+            assert(bytes_eq(rows[1u64].key, b"b"))
+            assert(next == Some(b"c"))
+        },
+        _ => fail("expected Paged"),
+    }
+
+    // Count in (a, c] -> 2
+    let r_cnt = call_answer(
+        7u64, 9u64, 42u64, b"items", clone(desk), [clone(blk1), clone(blk2)],
+        encode_req(Count(source: "items", lo: Excluded(b"a"), hi: Included(b"c"))),
+    )
+    match r_cnt {
+        Counted(n) => assert(n == 2u64),
+        _ => fail("expected Counted"),
+    }
+
+    // ChangesPage -> Store("Foreign")
+    let r_chg = call_answer(
+        7u64, 9u64, 42u64, b"items", clone(desk), [clone(blk1), clone(blk2)],
+        encode_req(ChangesPage(source: "items", lo: Unbounded, hi: Unbounded, limits: PageLimits(rows: 10u64, byte_limit: 1000u64))),
+    )
+    match r_chg {
+        Refused(r) => assert_store_refusal(r, "Foreign"),
+        _ => fail("expected Refused(Store(Foreign))"),
+    }
+
+    // Stats
+    let r_stats = call_answer(7u64, 9u64, 42u64, b"items", clone(desk), [clone(blk1), clone(blk2)], encode_req(Stats))
+    match r_stats {
+        Sized(id, stats, lines) => {
+            assert(id.head == 42u64)
+            assert(list.len(stats) == 1u64 && stats[0u64].name == "items" && stats[0u64].charge == 10u64)
+            assert(list.len(lines) == 0u64)
+        },
+        _ => fail("expected Sized"),
+    }
+
+    // Malformed frame
+    let r_bad = call_answer(7u64, 9u64, 42u64, b"items", clone(desk), [clone(blk1)], b"\xff\xff")
+    match r_bad {
+        Refused(Malformed) => (),
+        _ => fail("expected Refused(Malformed)"),
+    }
+
+    // Unknown collection
+    let r_unk = call_answer(7u64, 9u64, 42u64, b"items", clone(desk), [clone(blk1)], encode_req(Count(source: "nope", lo: Unbounded, hi: Unbounded)))
+    match r_unk {
+        Refused(Unknown(name)) => assert(name == "nope"),
+        _ => fail("expected Refused(Unknown)"),
+    }
+    Ok(())
+}

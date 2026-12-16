@@ -1,10 +1,7 @@
 use super::calls::{CallRecord, MAX_ENTRIES};
 #[path = "dev_history_join.rs"]
 mod join;
-use crate::eval::desk_frame::{
-    Collection as DeskCollection, CollectionStats, DeskReply, DeskRequest, Identity, KeyBound,
-    Refusal, Row,
-};
+use crate::eval::desk_frame::{Collection as DeskCollection, DeskReply, Refusal};
 use crate::launcher::session::{DeskBoundary, DeskTarget};
 use hirsel_client::codec::{Reader, Wire, decode, encode};
 use hirsel_core_ids::hex;
@@ -25,14 +22,11 @@ pub(crate) use crate::launcher::dev::history::{
     Budget, Charge, Frame, History, Ledger, Receipt, Scope, Source,
 };
 
-#[path = "dev_history_desk.rs"]
-mod desk;
 #[path = "dev_history_image.rs"]
 mod image;
 #[path = "dev_history_ingest.rs"]
 mod ingest;
 
-use desk::*;
 pub(crate) use image::Image;
 use image::*;
 
@@ -40,9 +34,6 @@ const LENGTH: usize = 8;
 const IMAGE: u8 = 0;
 const RECEIPT: u8 = 1;
 const GAP: u8 = 2;
-const GET_KEYS_MAX: usize = 1024;
-const ROWS_MAX: u64 = 1024;
-const READ_BYTES_MAX: u64 = 1 << 20;
 const LEASE: Duration = Duration::from_secs(60);
 const AGE: Duration = Duration::from_secs(600);
 const CATCH_UP: Duration = Duration::from_secs(5);
@@ -325,16 +316,15 @@ impl DevHistory {
         let leased = self
             .lock()
             .desk_lease(self.session, &self.member, pin, target, now);
-        let reply = match leased {
-            Ok((pin, image)) => (pin, answer(&image, frame)),
-            Err(refusal) => (0, DeskReply::Refused(refusal)),
-        };
-        (
-            reply.0,
-            encode(&reply.1).unwrap_or_else(|_| {
-                encode(&DeskReply::Refused(Refusal::Malformed)).unwrap_or_default()
-            }),
-        )
+        match leased {
+            Ok((pin, image)) => (pin, answer_wire(&image, frame)),
+            Err(refusal) => (
+                0,
+                encode(&DeskReply::Refused(refusal)).unwrap_or_else(|_| {
+                    encode(&DeskReply::Refused(Refusal::Malformed)).unwrap_or_default()
+                }),
+            ),
+        }
     }
 
     /// Resolves a recorded call to its exact receipt and image and holds a reader lease.
@@ -672,43 +662,129 @@ impl State {
             };
         }
         let line = self.timeline(session, member);
-        let (at, base) = match target {
-            DeskTarget::Version(..) | DeskTarget::At(..) => (resolve(&line, target)?, None),
-            DeskTarget::Diff(from, to) => {
-                let from = resolve_boundary(&line, from)?;
-                (resolve_boundary(&line, to)?, Some(from))
-            }
-            DeskTarget::DiffLast => {
-                let images: Vec<&Arc<Image>> = line
-                    .iter()
-                    .filter_map(|e| match e {
-                        Entry::Image(image) => Some(image),
-                        Entry::Gap(_) => None,
-                    })
-                    .collect();
-                let [.., from, to] = images.as_slice() else {
-                    return Err(match images.first() {
-                        None => store("NoData"),
-                        Some(oldest) => store(format!(
-                            "BelowFloor: oldest pinned version is {}",
-                            oldest.head
-                        )),
-                    });
-                };
-                if !matches!(line.last(), Some(Entry::Image(last)) if Arc::ptr_eq(last, to))
-                    || gap_between(&line, from.id, to.id)
-                {
-                    return Err(store("Gap"));
-                }
-                (Arc::clone(to), Some(Arc::clone(from)))
-            }
-            DeskTarget::Latest | DeskTarget::DiffBase => return Err(Refusal::Malformed),
-        };
+        let (at, base) = resolve_desk_target(&line, target)?;
         let pin = self
             .lease(Holder::Desk, Arc::clone(&at), base, now)
             .map_err(|_| Refusal::Busy)?;
         Ok((pin, at))
     }
+}
+
+fn run_desk_worker(input: Vec<u8>) -> Option<Vec<u8>> {
+    hirsel_core_eval::validate::run_program(
+        "hirsel.dev-history-desk.v1",
+        include_bytes!(concat!("../dev-history-desk.", "ir")),
+        include_bytes!(concat!("../dev-history-desk.", "digest")),
+        input,
+    )
+    .ok()
+}
+
+fn push_framed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn push_boundary(out: &mut Vec<u8>, b: DeskBoundary) {
+    match b {
+        DeskBoundary::Latest => out.push(0),
+        DeskBoundary::Version(branch, v) => {
+            out.push(1);
+            out.extend_from_slice(&branch.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        DeskBoundary::At(branch, ms) => {
+            out.push(2);
+            out.extend_from_slice(&branch.to_le_bytes());
+            out.extend_from_slice(&ms.to_le_bytes());
+        }
+    }
+}
+
+fn resolve_desk_target(
+    line: &[&Entry],
+    target: DeskTarget,
+) -> Result<(Arc<Image>, Option<Arc<Image>>), Refusal> {
+    let mut input = vec![0u8];
+    input.extend_from_slice(&(line.len() as u64).to_le_bytes());
+    for entry in line {
+        match entry {
+            Entry::Image(img) => {
+                input.push(0);
+                input.extend_from_slice(&img.id.to_le_bytes());
+                input.extend_from_slice(&img.head.to_le_bytes());
+                input.extend_from_slice(&img.wall_ms.to_le_bytes());
+            }
+            Entry::Gap(gap) => {
+                input.push(1);
+                input.extend_from_slice(&gap.id.to_le_bytes());
+                input.extend_from_slice(&0u64.to_le_bytes());
+                input.extend_from_slice(&gap.wall_ms.to_le_bytes());
+            }
+        }
+    }
+    match target {
+        DeskTarget::Latest => input.push(0),
+        DeskTarget::Version(branch, v) => {
+            input.push(1);
+            input.extend_from_slice(&branch.to_le_bytes());
+            input.extend_from_slice(&v.to_le_bytes());
+        }
+        DeskTarget::At(branch, ms) => {
+            input.push(2);
+            input.extend_from_slice(&branch.to_le_bytes());
+            input.extend_from_slice(&ms.to_le_bytes());
+        }
+        DeskTarget::Diff(from, to) => {
+            input.push(3);
+            push_boundary(&mut input, from);
+            push_boundary(&mut input, to);
+        }
+        DeskTarget::DiffLast => input.push(4),
+        DeskTarget::DiffBase => input.push(5),
+    }
+    let reply = run_desk_worker(input).ok_or(Refusal::Malformed)?;
+    let (&status, rest) = reply.split_first().ok_or(Refusal::Malformed)?;
+    if status == 1 {
+        return Err(decode::<Refusal>(rest).unwrap_or(Refusal::Malformed));
+    }
+    if status != 0 || rest.len() < 9 {
+        return Err(Refusal::Malformed);
+    }
+    let image_at = |raw: &[u8]| -> Result<Arc<Image>, Refusal> {
+        let idx = usize::try_from(u64::from_le_bytes(raw.try_into().unwrap()))
+            .map_err(|_| Refusal::Malformed)?;
+        match line.get(idx) {
+            Some(Entry::Image(img)) => Ok(Arc::clone(img)),
+            _ => Err(Refusal::Malformed),
+        }
+    };
+    let at = image_at(&rest[..8])?;
+    let base = match (rest[8], rest.get(9..)) {
+        (0, Some([])) => None,
+        (1, Some(b)) if b.len() == 8 => Some(image_at(b)?),
+        _ => return Err(Refusal::Malformed),
+    };
+    Ok((at, base))
+}
+
+fn answer_wire(image: &Image, frame: &[u8]) -> Vec<u8> {
+    let mut input = vec![1u8];
+    input.extend_from_slice(&image.source.store.0.to_le_bytes());
+    input.extend_from_slice(&image.source.store.1.to_le_bytes());
+    input.extend_from_slice(&image.head.to_le_bytes());
+    input.extend_from_slice(&(image.collections.len() as u64).to_le_bytes());
+    for c in &image.collections {
+        push_framed(&mut input, c.name.as_bytes());
+        push_framed(&mut input, &c.desk);
+        input.extend_from_slice(&(c.blocks.len() as u64).to_le_bytes());
+        for b in &c.blocks {
+            push_framed(&mut input, &b.payload);
+        }
+    }
+    push_framed(&mut input, frame);
+    run_desk_worker(input)
+        .unwrap_or_else(|| encode(&DeskReply::Refused(Refusal::Malformed)).unwrap_or_default())
 }
 
 fn wall_now() -> u64 {

@@ -41,19 +41,9 @@ pub(crate) struct Collection {
     next: u64,
     catalog_key: Box<[u8]>,
     catalog_record: Box<[u8]>,
-    desk: Box<[u8]>,
+    pub(super) desk: Box<[u8]>,
     pub(super) name: Box<str>,
     pub(super) blocks: Box<[Arc<Block>]>,
-}
-
-impl Collection {
-    pub(super) fn rows(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        self.blocks.iter().flat_map(|block| block.rows())
-    }
-
-    pub(super) fn metadata(&self) -> Option<DeskCollection> {
-        decode(&self.desk).ok()
-    }
 }
 
 /// One complete logical Store state, owning its full ordered directory.
@@ -75,10 +65,6 @@ impl Image {
 
     pub(crate) fn wall_ms(&self) -> u64 {
         self.wall_ms
-    }
-
-    pub(super) fn named(&self, name: &str) -> Option<&Collection> {
-        self.collections.iter().find(|c| &*c.name == name)
     }
 
     /// The worker form: tag 0 blocks of application collections only.
