@@ -232,6 +232,12 @@ fn emit_release_image(
             message,
         })?;
     }
+    if !joined.toolchain_cursors && hirsel_core_ir::paired_work::uses_cursors(&joined) {
+        return Err(NativeStop::Emit {
+            definition: entry.clone(),
+            message: "untrusted core work cursor".into(),
+        });
+    }
     let modules = [joined];
     let refs = [&modules[0]];
     // The checked body keys identify the source-neutral published modules.
