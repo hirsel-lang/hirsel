@@ -98,37 +98,403 @@ pub fn execution_registration(
     opening: runner.ExecutionOpening,
 ) -> Result[Option[Bytes], Refused] waits {
     let term = view opening.term
-    if h.failed || option.is_some(h.unsynced) || opening.branch != 0 || !term.prior_retired {
+    if opening.branch != 0 || !term.prior_retired {
         return Ok(None)
     }
-    let rd = st(store.reader(h.db))?
-    let snap = store.snapshot(h.db)
-    let Some(reg) = st(store.get(rd, snap, h.t.execution_registrations, term.incarnation))? else {
+    let Some(
+        reg,
+    ) = current_registration(h, group_of(term.group, term.incarnation), term.generation)? else {
         return Ok(None)
     }
-    let Some(g) = st(store.get(rd, snap, h.t.groups, term.group))? else {
-        return Ok(None)
-    }
-    let catalog = store.identity(h.db)
-    if reg.catalog != (catalog.hi, catalog.lo)
-        || reg.instance != h.catalog_instance
-        || reg.group != group_of(term.group, term.incarnation)
-        || term.generation < reg.generation
-        || g.incarnation != term.incarnation
-        || option.is_some(g.retiring)
-        || option.is_some(g.recovery)
-        || reg.original != opening.store_id
-        || g.store_id != Some(reg.original)
+    if reg.original != opening.store_id
         || reg.activation != opening.activation
-        || g.activation != reg.activation
-        || g.assembly != reg.assembly
         || reg.executable != opening.executable
         || reg.release != opening.release
         || reg.binding != opening.binding
         || opening.version < reg.activation {
         return Ok(None)
     }
+    Ok(Some(registration_digest(reg)))
+}
+
+fn current_registration(
+    h: Host,
+    group: launcher.Group,
+    generation: u64,
+) -> Result[Option[ExecutionRegistration], Refused] waits {
+    if h.failed || option.is_some(h.unsynced) {
+        return Ok(None)
+    }
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let Some(reg) = st(store.get(rd, snap, h.t.execution_registrations, group.incarnation))? else {
+        return Ok(None)
+    }
+    let Some(g) = st(store.get(rd, snap, h.t.groups, group.name))? else {
+        return Ok(None)
+    }
+    let catalog = store.identity(h.db)
+    if reg.catalog != (catalog.hi, catalog.lo)
+        || reg.instance != h.catalog_instance
+        || reg.group != group
+        || generation < reg.generation
+        || g.incarnation != group.incarnation
+        || option.is_some(g.retiring)
+        || option.is_some(g.recovery)
+        || g.store_id != Some(reg.original)
+        || g.activation != reg.activation
+        || g.assembly != reg.assembly {
+        return Ok(None)
+    }
+    Ok(Some(take reg))
+}
+
+fn registration_digest(reg: ExecutionRegistration) -> Bytes {
     let mut raw: Bytes = b"hirsel.catalog.execution.registration.v1\x00"
     list.append(mut raw, plan_bytes(reg))
-    Ok(Some(digest_of(raw)))
+    digest_of(raw)
+}
+
+type ExecutionRelay {
+    child: launcher.Child,
+    domain: (u64, u64),
+    nonce: Bytes,
+    custody: Bytes,
+    previous: u64,
+    place: u64,
+    assignment: u64,
+    stage: ExecutionStage,
+}
+
+type ExecutionStage =
+    AwaitOpening
+    | AwaitApproval
+    | AwaitChallenge(runner.ExecutionPolicy)
+    | AwaitCustody(u64, operator.ExecutionRequest)
+    | AwaitReceipt(operator.ExecutionRequest, Option[(u64, u64)])
+
+fn execution_index(h: Host, name: String) -> Option[u64] {
+    for i in 0u64 .. list.len(h.executions) {
+        if h.executions[i].child.group.name == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn forget_execution(mut h: Host, name: String) {
+    if let Some(i) = execution_index(h, name) {
+        let _ = list.remove(mut h.executions, i)
+    }
+}
+
+fn execution_assignment(h: Host, c: launcher.Child) -> Result[Option[(u64, u64)], Refused] waits {
+    let name = view c.group.name
+    let Serving(gen) = c.role else {
+        return Ok(None)
+    }
+    if run_gen(h, name) != Some(gen)
+        || option.is_some(cut_of(h, name))
+        || option.is_some(prep_of(h, name))
+        || option.is_none(enrolled(h))
+        || dev_child(h, c) {
+        return Ok(None)
+    }
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let Some(a) = st(store.get(rd, snap, h.t.assignments, name))? else {
+        return Ok(None)
+    }
+    if a.group_incarnation != c.group.incarnation
+        || a.incarnation != host_incarnation(h)
+        || a.scope
+            != operator.encode_horizon_scope(HorizonGroupScope(clone(name), c.group.incarnation))
+        || option.is_some(st(store.get(rd, snap, h.t.standalone_buckets, c.group.incarnation))?)
+        || option.is_none(group_seat(h, name)?) {
+        return Ok(None)
+    }
+    Ok(Some((a.place, a.generation)))
+}
+
+fn observe_custody(
+    mut h: Host,
+    c: launcher.Child,
+    domain: (u64, u64),
+    nonce: Bytes,
+    custody: Bytes,
+    previous: u64,
+) waits {
+    let Serving(gen) = c.role else {
+        return
+    }
+    let Ok(Some((place, assignment))) = execution_assignment(h, c) else {
+        return
+    }
+    if previous >= gen
+        || domain == (0u64, 0u64)
+        || list.len(nonce) != 32
+        || list.len(custody) != 32
+        || option.is_some(execution_index(h, c.group.name)) {
+        return
+    }
+    list.push(
+        mut h.executions,
+        ExecutionRelay(
+            child: clone(c),
+            domain,
+            nonce: clone(nonce),
+            custody: clone(custody),
+            previous,
+            place,
+            assignment,
+            stage: AwaitOpening,
+        ),
+    )
+}
+
+fn execution_opened(mut h: Host, c: launcher.Child, ready: runner.PlaceReady) waits {
+    let Some(i) = execution_index(h, c.group.name) else {
+        return
+    }
+    if h.executions[i].child != c {
+        return
+    }
+    let AwaitOpening = view h.executions[i].stage else {
+        return
+    }
+    let Ok(reader) = store.reader(h.db) else {
+        return
+    }
+    let Ok(
+        Some(reg),
+    ) = store.get(
+        reader,
+        store.snapshot(h.db),
+        h.t.execution_registrations,
+        c.group.incarnation,
+    ) else {
+        return
+    }
+    let Some(read) = read_place(ready.read) else {
+        return
+    }
+    let Ok(description) = runner.decode_description(ready.describe) else {
+        return
+    }
+    if reg.original == (ready.store_hi, ready.store_lo)
+        && reg.original == (read.store_hi, read.store_lo)
+        && reg.activation == ready.version
+        && reg.release == ready.release
+        && reg.binding == read.binding
+        && reg.executable == description.digest
+        && matches_binding(binding_of(description), read) {
+        h.executions[i].stage = AwaitApproval
+    }
+}
+
+fn execution_candidate(
+    h: Host,
+    relay: ExecutionRelay,
+) -> Result[Option[operator.ExecutionCandidate], Refused] waits {
+    let c = view relay.child
+    if execution_assignment(h, c)? != Some((relay.place, relay.assignment)) {
+        return Ok(None)
+    }
+    let Some(run) = vol_read(h, c.group.name).run else {
+        return Ok(None)
+    }
+    let Ready(_) = run.phase else {
+        return Ok(None)
+    }
+    let Some(reg) = current_registration(h, c.group, run.gen)? else {
+        return Ok(None)
+    }
+    if reg.activation != run.selected.activation || reg.assembly != run.selected.assembly {
+        return Ok(None)
+    }
+    Ok(Some(operator.ExecutionCandidate(
+        group: clone(c.group.name),
+        incarnation: c.group.incarnation,
+        place: relay.place,
+        registration: registration_digest(reg),
+        custody: clone(relay.custody),
+        original: reg.original,
+        activation: reg.activation,
+        binding: clone(reg.binding),
+        release: clone(reg.release),
+        executable: clone(reg.executable),
+    )))
+}
+
+fn execution_need(mut h: Host, approval: bool) -> Result[operator.Answer, Refused] waits {
+    for i in 0u64 .. list.len(h.executions) {
+        let eligible = match h.executions[i].stage {
+            AwaitApproval => approval,
+            AwaitReceipt(..) => !approval,
+            _ => false,
+        }
+        if !eligible {
+            continue
+        }
+        let Some(candidate) = execution_candidate(h, h.executions[i])? else {
+            continue
+        }
+        let row = list.remove(mut h.executions, i)
+        let answer: operator.Answer = match row.stage {
+            AwaitReceipt(request, _) => ExecutionNeedAnswer(Some(plan_bytes(request))),
+            _ => ExecutionApprovalNeedAnswer(Some(plan_bytes(candidate))),
+        }
+        list.push(mut h.executions, take row)
+        return Ok(take answer)
+    }
+    if approval {
+        return Ok(ExecutionApprovalNeedAnswer(None))
+    }
+    Ok(ExecutionNeedAnswer(None))
+}
+
+fn approve_execution(
+    mut h: Host,
+    raw: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, Refused] waits {
+    let codec: std.codec.Codec[operator.ExecutionApproval] = std.codec.of()
+    let Ok(approved) = std.codec.decode(codec, raw) else {
+        return Error(Unknown)
+    }
+    let i = execution_index(h, approved.group) ?=> |_| Unknown
+    let AwaitApproval = view h.executions[i].stage else {
+        return Error(Unknown)
+    }
+    let candidate = execution_candidate(h, h.executions[i])? ?=> |_| Unknown
+    let seed = pinned_seed(h) ?=> |_| Unknown
+    let policy = view approved.policy
+    if approved.incarnation != candidate.incarnation
+        || approved.place != candidate.place
+        || approved.custody != candidate.custody
+        || approved.registration != candidate.registration
+        || policy.authority != seed.fleet_key
+        || policy.original != candidate.original
+        || list.len(policy.namespace) == 0
+        || list.len(policy.all_inside) != 32
+        || operator.execution_creation(candidate.registration, candidate.custody)
+            != Some(clone(policy.creation)) {
+        return Error(Unknown)
+    }
+    let pin = plan_bytes((clone(policy), clone(h.executions[i].nonce)))
+    list.push(mut out, Command(clone(h.executions[i].child), HostExecutionPin(take pin)))
+    h.executions[i].stage = AwaitChallenge(clone(policy))
+    Ok(ExecutionApprovedAnswer)
+}
+
+fn check_execution(
+    mut h: Host,
+    c: launcher.Child,
+    raw: Bytes,
+    mut out: List[launcher.Request],
+) waits {
+    let Some(i) = execution_index(h, c.group.name) else {
+        return
+    }
+    let codec: std.codec.Codec[operator.ExecutionRequest] = std.codec.of()
+    let Ok(take request) = std.codec.decode(codec, raw) else {
+        return
+    }
+    {
+        let opening = view request.opening
+        let relay = view h.executions[i]
+        let AwaitChallenge(policy) = view relay.stage else {
+            return
+        }
+        if relay.child != c
+            || relay.domain != opening.term.domain
+            || opening.nonce != relay.nonce
+            || opening.term.group != c.group.name
+            || opening.term.incarnation != c.group.incarnation
+            || c.role != Serving(opening.term.generation)
+            || request.policy != policy
+            || list.len(request.challenge) != 32 {
+            return
+        }
+        let Ok(Some(_)) = execution_candidate(h, relay) else {
+            return
+        }
+        let Ok(Some(registration)) = execution_registration(h, opening) else {
+            return
+        }
+        if operator.execution_creation(registration, relay.custody)
+            != Some(clone(policy.creation)) {
+            return
+        }
+    }
+    let Some(sequence) = int.checked_add(h.execution_sequence, 1u64) else {
+        return
+    }
+    h.execution_sequence = sequence
+    list.push(mut out, CheckCustody(sequence, clone(request.opening)))
+    h.executions[i].stage = AwaitCustody(sequence, take request)
+}
+
+fn checked_custody(mut h: Host, sequence: u64, coverage: Option[Option[(u64, u64)]]) {
+    for i in 0u64 .. list.len(h.executions) {
+        let saved = match h.executions[i].stage {
+            AwaitCustody(id, request) if id == sequence => clone(request),
+            _ => continue,
+        }
+        let mut relay = list.remove(mut h.executions, i)
+        let Some(gap) = coverage else {
+            return
+        }
+        let next = saved.opening.term.generation
+        if next == relay.previous + 1 {
+            if option.is_some(gap) {
+                return
+            }
+        } else if gap != Some((relay.previous + 1, next - 1)) {
+            return
+        }
+        relay.stage = AwaitReceipt(take saved, gap)
+        list.push(mut h.executions, take relay)
+        return
+    }
+}
+
+fn deliver_execution(
+    mut h: Host,
+    raw: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, Refused] waits {
+    let codec: std.codec.Codec[operator.ExecutionReply] = std.codec.of()
+    let Ok(reply) = std.codec.decode(codec, raw) else {
+        return Error(Unknown)
+    }
+    let history = view reply.history
+    let i = execution_index(h, history.current.term.group) ?=> |_| Unknown
+    {
+        let row = view h.executions[i]
+        let AwaitReceipt(request, gap) = view row.stage else {
+            return Error(Unknown)
+        }
+        let n = list.len(history.earlier)
+        let previous = if n == 0 {
+            0u64
+        } else {
+            history.earlier[n - 1].generation
+        }
+        if request.challenge != reply.challenge
+            || request.opening != history.current
+            || request.policy != history.policy
+            || row.previous != previous
+            || gap != history.vacant
+            || option.is_none(execution_candidate(h, row)?) {
+            return Error(Unknown)
+        }
+        let message = runner.execution_receipt_message(history, reply.challenge) ?=> |_| Unknown
+        if !ed25519.verify(request.policy.authority, message, reply.signature) {
+            return Error(Unknown)
+        }
+        list.push(mut out, Command(clone(row.child), HostExecutionReceipt(clone(raw))))
+    }
+    let _ = list.remove(mut h.executions, i)
+    Ok(ExecutionDeliveredAnswer)
 }

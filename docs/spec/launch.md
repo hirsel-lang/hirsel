@@ -4844,6 +4844,32 @@ for `HostStoreAccepted` before application takeover, orphan-session recovery, ke
 recovery or due triggers. The Runner starts serving once its publisher and Front
 are ready.
 
+For a supervised stream registration the Catalog records the original accepted
+StoreId, registration intent, Catalog identity, first generation and exact
+activation in the transaction that finishes registration. A restored input,
+preexisting group or subsequent open cannot supply this record. The registration
+digest commits to those fields, the assembly, executable, release and binding.
+It identifies the registration without proving that the Store was freshly
+created or that the history has remained continuous.
+
+An exclusive Launcher may report `ExecutionCustody` before `PlaceOpened`. Only
+a current Fleet assignment and a matching accepted opening can then offer a
+candidate over the Fleet link. An independent approval binds the namespace,
+policy and original StoreId to the registration and custody challenge. The
+Catalog compares the authority against its enrolled Fleet key before sending
+`HostExecutionPin` on the accepted child's private lifecycle. The operator
+listener cannot collect or deliver these messages.
+
+For that pin Runner sends one `PlaceExecutionAsk`. The Catalog checks the
+opening with the live Launcher using `CheckCustody` before relaying the request.
+`CustodyChecked` must affirm the exact interval since the last possibly
+populated generation, including an explicit answer for adjacent generations.
+A signed history must agree with that predecessor, vacancy, challenge, policy
+and opening. A changed assignment, replacement or `ExecutionCustodyLost`
+invalidates pending delivery. Only the matching child receives
+`HostExecutionReceipt`. Work requiring this guarantee stays closed until
+Runner publishes the verified decision (RUNNER-SPEC §12).
+
 After the Front idle fence and the serving and head tasks have both joined, the
 managed drain sends one `WakeReport(Option[u64])` on its lifecycle stream and
 waits for the write. The launcher keeps the report on the authenticated serving
