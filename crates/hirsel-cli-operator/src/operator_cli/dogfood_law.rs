@@ -772,8 +772,8 @@ fn pinned_and_published_classes_lower_the_same_valued_ceiling() {
         &[Member::plain("hub"), child],
         &[
             "app.host(hub)".into(),
-            r#"app.class(hub, "fixed", app.pinned(app.template("worker", "child")), app.ClassPolicy(children: 1, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None))"#.into(),
-            r#"app.class(hub, "apps", app.published(app.template("worker", "child"), 2), app.ClassPolicy(children: 1, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None))"#.into(),
+            r#"app.class(hub, "fixed", app.pinned(app.template("worker", "child")), app.ClassPolicy(children: 1, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None))"#.into(),
+            r#"app.class(hub, "apps", app.published(app.template("worker", "child"), 2), app.ClassPolicy(children: 1, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None))"#.into(),
         ],
     );
     let recipe = "a".repeat(64);
@@ -847,7 +847,7 @@ fn unbound_pinned_template_plans_unresolved_and_refuses_delivery() {
         &[Member::plain("hub"), Member::plain("child")],
         &[
             "app.host(hub)".into(),
-            r#"app.class(hub, "fixed", app.pinned(app.template("worker", "child")), app.ClassPolicy(children: 1, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None))"#.into(),
+            r#"app.class(hub, "fixed", app.pinned(app.template("worker", "child")), app.ClassPolicy(children: 1, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None))"#.into(),
         ],
     );
     let hub = [("hub".to_owned(), "a".repeat(64))];

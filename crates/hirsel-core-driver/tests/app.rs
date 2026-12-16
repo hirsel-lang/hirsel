@@ -368,8 +368,8 @@ fn app_routes_templates_and_recipe_identity() {
         http.private_path("sync.example", "/internal", host),
         http.publish(http.site("*.example.org", host)),
         turn.publish(turn.site("turn.example", host, 14400)),
-        app.class(host, "items", app.published(t, 256), app.ClassPolicy(children: 20, memory: 4096, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
-        app.class(host, "pinned", app.pinned(t), app.ClassPolicy(children: 4, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
+        app.class(host, "items", app.published(t, 256), app.ClassPolicy(children: 20, memory: 4096, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),
+        app.class(host, "pinned", app.pinned(t), app.ClassPolicy(children: 4, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),
     ])
 }"#;
     let mut result = p.plan(source, Command::Deploy).unwrap();
@@ -625,8 +625,8 @@ fn app_dev_carries_checked_classes_without_implicit_release() {
     let worker = app.template("worker", "other")
     app.new("dev_classes", [
         app.host(manager),
-        app.class(manager, "items", app.published(worker, 64), app.ClassPolicy(children: 8, memory: 2048, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
-        app.class(manager, "pinned", app.pinned(worker), app.ClassPolicy(children: 2, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
+        app.class(manager, "items", app.published(worker, 64), app.ClassPolicy(children: 8, memory: 2048, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),
+        app.class(manager, "pinned", app.pinned(worker), app.ClassPolicy(children: 2, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),
     ])
 }"#;
     let dev = p.plan(source, Command::Dev).unwrap();
@@ -664,7 +664,7 @@ fn app_dev_carries_checked_classes_without_implicit_release() {
         app.entry(client),
         app.default(client),
         app.host(manager),
-        app.class(manager, "pinned", app.pinned(worker), app.ClassPolicy(children: 2, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
+        app.class(manager, "pinned", app.pinned(worker), app.ClassPolicy(children: 2, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),
     ])
 }"#;
     let dev_unselected = p.plan(unselected, Command::Dev).unwrap();
@@ -887,7 +887,7 @@ fn app_class_ceiling_excludes_store_dir_and_effective_grants_bind_explicitly() {
     let t = app.template("worker", "ceiling")
     app.new("ceilings", [
         app.host(host),
-        app.class(host, "items", app.published(t, 16), app.ClassPolicy(children: 4, memory: 2048, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
+        app.class(host, "items", app.published(t, 16), app.ClassPolicy(children: 4, memory: 2048, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),
     ])
 }"#;
     let mut deploy = p.plan(source, Command::Deploy).unwrap();

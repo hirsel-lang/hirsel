@@ -6,8 +6,14 @@ type CutResolve: codec + send {
 }
 
 fn resolve_name(ask: runner.CutResolveAsk, grant: runner.ForkGrant) -> String {
-    let mut key = plan_bytes(ask)
-    list.append(mut key, plan_bytes(grant))
+    let key = plan_bytes((
+        grant.hub_store,
+        grant.hub_incarnation,
+        grant.class_incarnation,
+        clone(grant.room),
+        clone(grant.issuer),
+        clone(ask.request_id),
+    ))
     runner.place_key_from(grant.class_tag, b"hirsel.cut.resolve", 0, key)
 }
 
@@ -81,13 +87,12 @@ fn resolve_cut_asked(
             return place_tag(PLACE_DENIED)
         }
     }
-    let scope = runner.cut_scope(approval.grant, ask.parent_key)
-    let Some(source) = view ask.source else {
-        return resolve_cut_miss(mut h, approval.grant.tenant, ask.at, scope, ask.mode)
-    }
-    if runner.place_key_tag(source) != Some(clone(approval.grant.class_tag)) {
+    let source = view ask.expected_source
+    if list.len(ask.request_id) != 16u64
+        || runner.place_key_tag(source) != Some(clone(approval.grant.class_tag)) {
         return place_tag(PLACE_DENIED)
     }
+    let scope = runner.cut_scope(approval.grant, ask.parent_key, source)
     let fleet = match h.node.enrolled {
         Some(e) => Some((e.node, clone(e.seed.fleet_key))),
         None => None,
@@ -101,6 +106,8 @@ fn resolve_cut_asked(
         key: b"",
         seed: b"",
         intent: runner.ForkIntent(
+            request_id: clone(ask.request_id),
+            expected_source: string.from(source),
             parent_key: clone(ask.parent_key),
             at: clone(ask.at),
             seed_digest: b"",
@@ -120,6 +127,7 @@ fn resolve_cut_asked(
             take fleet,
             holder,
             store.copy_env(ask.mode),
+            option.is_some(ask.room),
         ),
         fn(
             mut tx: store.Tx,
@@ -131,6 +139,7 @@ fn resolve_cut_asked(
                 Option[(u64, Bytes)],
                 Option[u64],
                 places.CutMode,
+                bool,
             ),
         ) -> Result[(Bytes, Option[(DirectoryFork, ForkJob)]), Refused] {
             let t = view e.0
@@ -142,7 +151,8 @@ fn resolve_cut_asked(
             let Some(line) = st(store.fetch(tx, t.classes, e.1))? else {
                 return Error(Retiring)
             }
-            if line.fork_withdrawal != e.3
+            if !delegated_commit(tx, t, e.1, line, g.issuer, Fork)?
+                || line.fork_withdrawal != e.3
                 || line.retirement_revision != g.revision
                 || line.incarnation != g.class_incarnation
                 || line.fork != Some(true)
@@ -151,18 +161,11 @@ fn resolve_cut_asked(
             }
             let nonce = bytebuf.view_inline(w.intent.attempt, 0, 16)
             if let Some(open) = st(store.fetch(tx, t.cut_resolves, clone(nonce)))? {
-                if plan_bytes(open.job.handoff) != plan_bytes(w) {
+                if plan_bytes(open.job.handoff) != plan_bytes(w)
+                    || plan_bytes(open.mode) != plan_bytes(e.6) {
                     return Error(Exists)
                 }
                 if let Some(answer) = view open.answer {
-                    let gate = if let Cut(_) = w.intent.at {
-                        answer == b"\x0d"
-                    } else {
-                        false
-                    }
-                    if !gate {
-                        let _ = st(store.delete(mut tx, t.cut_resolves, clone(nonce)))?
-                    }
                     return Ok((clone(answer), None))
                 }
                 if option.is_some(open.pin) {
@@ -170,14 +173,14 @@ fn resolve_cut_asked(
                 }
                 if option.is_none(e.4) {
                     let Some(work) = st(store.fetch(tx, t.directory_forks, nonce))? else {
-                        release_cut_resolve(mut tx, t, w.destination)?
-                        return Ok((place_unavailable(), None))
+                        settle_cut_resolve(mut tx, t, w.destination, b"\x19")?
+                        return Ok((b"\x19", None))
                     }
                     return Ok((b"\x0a", Some((take work, clone(open.job)))))
                 }
                 if option.is_none(st(store.fetch(tx, t.bucket_fork_sources, nonce))?) {
-                    release_cut_resolve(mut tx, t, w.destination)?
-                    return Ok((place_unavailable(), None))
+                    settle_cut_resolve(mut tx, t, w.destination, b"\x19")?
+                    return Ok((b"\x19", None))
                 }
                 let Some((incarnation, _)) = open.job.source else {
                     return Error(Unknown)
@@ -189,8 +192,11 @@ fn resolve_cut_asked(
                 if live {
                     return Ok((b"\x0a", None))
                 }
-                release_cut_resolve(mut tx, t, w.destination)?
+                settle_cut_resolve(mut tx, t, w.destination, b"\x0d")?
                 return Ok((b"\x0d", None))
+            }
+            if !e.7 {
+                return Error(Unknown)
             }
             if option.is_some(st(store.fetch(tx, t.fork_cleanup, nonce))?) {
                 return Ok((b"\x0a", None))
@@ -237,6 +243,15 @@ fn resolve_cut_asked(
             u.fork_capture_bytes = capture
             let mut meta = meta_of(tx, t)?
             let job = ForkJob(
+                reservation: reserve_grants(
+                    mut tx,
+                    t,
+                    e.1,
+                    g.issuer,
+                    0u32,
+                    0u32,
+                    budget.job_capture_bytes,
+                )?,
                 handoff: clone(w),
                 source: Some((source.incarnation, store.StoreId(hi, lo))),
                 incarnation: meta.next_incarnation,
@@ -288,6 +303,7 @@ fn resolve_cut_asked(
             }
             take answer
         },
+        Error(Exists) => runner.fork_refused_reply(Conflict),
         Error(Unknown) => resolve_cut_miss(mut h, approval.grant.tenant, ask.at, scope, ask.mode),
         Error(Missing("source Store")) | Error(Missing("source activation")) => b"\x0e",
         Error(Busy(_)) => b"\x0a",
@@ -377,6 +393,7 @@ fn release_cut_resolve(mut tx: store.Tx, t: Tables, name: String) -> Result[(), 
 }
 
 fn release_resolve_charges(mut tx: store.Tx, t: Tables, job: ForkJob) -> Result[(), Refused] {
+    release_grants(mut tx, t, job.reservation)?
     let tenant = view job.handoff.grant.tenant
     let nonce = bytebuf.view_inline(job.handoff.intent.attempt, 0, 16)
     let _ = st(store.delete(mut tx, t.bucket_fork_sources, nonce))?

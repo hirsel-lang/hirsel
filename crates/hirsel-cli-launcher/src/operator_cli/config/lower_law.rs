@@ -182,7 +182,7 @@ fn classes_project(pinned: bool) -> tempfile::TempDir {
         );
     }
     let extra = if pinned {
-        r#", app.class(hub, "fixed", app.pinned(room), app.ClassPolicy(children: 1, memory: 4096u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None))"#
+        r#", app.class(hub, "fixed", app.pinned(room), app.ClassPolicy(children: 1, memory: 4096u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None))"#
     } else {
         ""
     };
@@ -201,9 +201,10 @@ fn classes_project(pinned: bool) -> tempfile::TempDir {
             children: 2, memory: 1048576u64, retire: app.Keep, room: app.Process, fork: false,
             origin: Some(app.Suffix("*.apps.example")), asset_bytes: 4096,
             net_allowances: Some(app.NetAllowances(tcp_kernel_bytes: 8192, udp_kernel_bytes: 128, busy_poll_us: 3u32, hw_timestamps: true)),
+            delegation: Some(app.Delegation(rights: [app.List, app.Ensure], depth: 1u32, births: 2u32, retained_bytes: 2048, templates: 0u32, builds: 0u32)),
         )),
         app.class(hub, "rooms", app.published(room, 4), app.ClassPolicy(
-            children: 3, memory: 2097152u64, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None,
+            children: 3, memory: 2097152u64, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None,
         )){extra}
     ])
 }}
@@ -273,6 +274,19 @@ fn dev_class_lines_are_the_release_lines() {
         (&rooms.origin, rooms.asset_bytes, &rooms.net_allowances),
         (&None, 0, &None)
     );
+    use crate::operator::{Delegation, PlaceRight};
+    assert_eq!(
+        sites.delegation,
+        Some(Delegation {
+            rights: vec![PlaceRight::Ensure, PlaceRight::List],
+            depth: 1,
+            births: 2,
+            retained_bytes: 2048,
+            templates: 0,
+            builds: 0,
+        })
+    );
+    assert_eq!(rooms.delegation, None);
     assert_eq!(sites.ceiling, rooms.ceiling);
     assert_eq!(sites.ceiling.lines().collect::<Vec<_>>(), ["Clock"]);
 

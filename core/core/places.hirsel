@@ -376,6 +376,11 @@ pub type Child: codec + send {
     reach: Reach
 }
 
+pub type Inspection: codec + send {
+    place: PlaceKey,
+    activation: u64
+}
+
 pub type Ensured: codec + send = Created(Reach) | Exists(Reach)
 
 pub type Limit: codec + send =
@@ -412,11 +417,15 @@ pub type DelegateReq: codec + send {
     op: DelegateOp
 }
 
-pub type DelegateOp: codec + send = Ensure(Bytes, Bytes) | List(Option[PlaceKey], u32)
+pub type DelegateOp: codec + send =
+    Ensure(Bytes, Bytes)
+    | List(Option[PlaceKey], u32)
+    | Management(Bytes)
 
 pub type DelegateReply: codec + send =
     EnsuredResult(Result[Ensured, Refused])
     | ListedResult(Result[List[Child], Refused])
+    | ManagedResult(Bytes)
 
 // Physical coordinates of a verified founding base or a frame in its successor chain.
 // `frame_end` is zero for the base and otherwise names the end in the native unit.
@@ -472,6 +481,7 @@ pub type ForkRefused: codec + send =
     | CutExpired
     | UnheldGeneration
     | UnheldBinding
+    | InDoubt
 
 // Fixed 101-byte little-endian wire layout for `CutId`:
 // store_hi[8] || store_lo[8] || branch[4] || source_kind[1] || base_ordinal[8] ||
@@ -722,6 +732,8 @@ pub type MoveRefused: codec + send =
     | Full(Limit)
     | Busy
     | Unavailable
+    | Conflict
+    | InDoubt
 
 // The fates of a deploy (RUNNER-SPEC §14.6): what settles each held run. An `entries`
 // element wins over `all`. `entries` is sorted by `path` and has no duplicates.
@@ -744,7 +756,7 @@ pub type Fates: codec + send {
 // for `ensure_from` and `resolve_cut`, 13–22 are `SourceMissing`, `NoHistory`, `Target`,
 // `Unverified`, `Damaged`, `Unsupported`, `Full(ForkPhysicalBytes)`, `CutMismatch`,
 // `CutExpired`, and `Full(CutBudget)`. Tags 23 and 24 are `UnheldGeneration` and
-// `UnheldBinding`. An excluded call answers 4 before any host effect.
+// `UnheldBinding`. Tag 25 signals an uncertain fork or upgrade.
 fn call(p: Places, request: Bytes, mut reply: Bytes) -> u64 waits
 
 // A narrower designation of `p`, with no host effect. `how` 0 keeps keys that also start
@@ -780,13 +792,31 @@ pub fn ensure(p: Places, key: Bytes, seed: Bytes) -> Result[Ensured, Refused] wa
     Ok(ensured(reply))
 }
 
+pub fn inspect(p: Places, key: Bytes) -> Result[Inspection, Refused] waits {
+    let mut request: Bytes = b"\x0f"
+    put_bytes(mut request, key)
+    let mut reply: Bytes = list.new()
+    let tag = call(p, request, mut reply)
+    if tag != 0 {
+        return Error(refusal(tag, reply))
+    }
+    let mut at = 0u64
+    let place = PlaceKey(text: read_text(reply, mut at))
+    Ok(Inspection(place: take place, activation: word(reply, mut at)))
+}
+
 pub fn ensure_from(
     p: Places,
     key: Bytes,
     seed: Bytes,
     parent_key: Bytes,
+    expected_source: PlaceKey,
     at: ForkAt,
+    request_id: Bytes,
 ) -> Result[Forked, ForkRefused] waits {
+    if list.len(request_id) != 16u64 {
+        return Error(Denied)
+    }
     let mut request: Bytes = list.with_capacity(
         128 + list.len(key) + list.len(seed) + list.len(parent_key),
     )
@@ -794,7 +824,9 @@ pub fn ensure_from(
     put_bytes(mut request, key)
     put_bytes(mut request, seed)
     put_bytes(mut request, parent_key)
+    put_bytes(mut request, string.as_bytes(expected_source.text))
     put_fork_at(mut request, at)
+    put_bytes(mut request, request_id)
     let mut reply: Bytes = list.new()
     let tag = call(p, request, mut reply)
     if tag != 0 {
@@ -814,12 +846,18 @@ pub fn ensure_from(
 pub fn resolve_cut(
     p: Places,
     parent_key: Bytes,
+    expected_source: PlaceKey,
     at: ForkAt,
     mode: CutMode,
+    request_id: Bytes,
 ) -> Result[CutId, ForkRefused] waits {
+    if list.len(request_id) != 16u64 {
+        return Error(Denied)
+    }
     let mut request: Bytes = list.with_capacity(128 + list.len(parent_key))
     list.push(mut request, 7u8)
     put_bytes(mut request, parent_key)
+    put_bytes(mut request, string.as_bytes(expected_source.text))
     put_fork_at(mut request, at)
     match mode {
         EvaluateOnly => list.push(mut request, 0u8),
@@ -829,6 +867,7 @@ pub fn resolve_cut(
             list.put_word_le(mut request, budget_bytes)
         },
     }
+    put_bytes(mut request, request_id)
     let mut reply: Bytes = list.new()
     let tag = call(p, request, mut reply)
     if tag != 0 {
@@ -886,6 +925,7 @@ fn fork_refusal(tag: u64, reply: Bytes) -> ForkRefused noalloc {
         22 => Full(CutBudget),
         23 => UnheldGeneration,
         24 => UnheldBinding,
+        25 => InDoubt,
         _ => Unavailable,
     }
 }
@@ -1064,12 +1104,19 @@ pub fn upgrade(
     p: Places,
     key: Bytes,
     expected: PlaceKey,
+    activation: u64,
+    request_id: Bytes,
     fates: Fates,
 ) -> Result[Moved, MoveRefused] waits {
+    if list.len(request_id) != 16u64 {
+        return Error(Denied)
+    }
     let mut request: Bytes = list.with_capacity(64 + list.len(key))
     list.push(mut request, 6u8)
     put_bytes(mut request, key)
     put_bytes(mut request, string.as_bytes(expected.text))
+    list.put_word_le(mut request, activation)
+    put_bytes(mut request, request_id)
     let mut body: Bytes = list.new()
     list.push(mut body, fate_byte(fates.all))
     list.put_word_le(mut body, list.len(fates.entries))
@@ -1097,6 +1144,8 @@ pub fn upgrade(
         10 => Error(Busy),
         11 => Error(Unsettled(read_bytes(reply, mut at))),
         12 => Error(Failed(read_text(reply, mut at))),
+        2 => Error(Conflict),
+        25 => Error(InDoubt),
         _ => Error(Unavailable),
     }
 }

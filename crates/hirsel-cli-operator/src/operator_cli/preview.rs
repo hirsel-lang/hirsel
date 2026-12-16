@@ -148,7 +148,7 @@ pub(super) fn class_json(
                 "flow": "The child can send anything it can read and receive anything the Hub returns, within the entry's reply limit."
             })),
             GrantKind::Places => calls.push(json!({
-                "parameter": parameter, "hub": app, "class": name, "methods": ["ensure", "list"],
+                "parameter": parameter, "hub": app, "class": name, "rights_from": "target class delegation",
                 "partition": "child birth", "charged_to": name
             })),
             _ => {}
@@ -171,6 +171,14 @@ pub(super) fn class_json(
     }
     if let Some(ClassOrigin::Suffix(name)) = &class.origin {
         shown["origin"] = json!(name);
+    }
+    if let Some(grant) = &class.delegation {
+        shown["delegation"] = json!({
+            "rights": grant.rights.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>(),
+            "depth": grant.depth, "births": grant.births,
+            "retained_bytes": if string_counts { json!(grant.retained_bytes.to_string()) } else { json!(grant.retained_bytes) },
+            "templates": grant.templates, "builds": grant.builds,
+        });
     }
     if let Some(cores) = &class.ceiling.cores {
         shown["cores"] = json!(cores.dedicated);
@@ -323,6 +331,7 @@ mod tests {
     #[test]
     fn class_json_forces_process_and_renders_non_default_net_allowances() {
         let mut class = ClassLine {
+            delegation: None,
             param: "workers".into(),
             code: Code::Pinned([0xaa; 32]),
             ceiling: crate::operator::ClassCeiling {

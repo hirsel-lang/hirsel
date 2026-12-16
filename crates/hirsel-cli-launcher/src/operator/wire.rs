@@ -135,6 +135,7 @@ macro_rules! bounded_list {
         }
     };
 }
+bounded_list!(super::PlaceRight, 8);
 bounded_list!(LifecycleEvent, 64);
 bounded_list!(Workload, 64);
 bounded_list!(StackRoot, 64);

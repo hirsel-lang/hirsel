@@ -670,8 +670,7 @@ impl Link {
         Some(())
     }
 
-    /// The stream is gone: management waiters hear `Unavailable`, a call that never left
-    /// hears `Unavailable` and one that may have left hears `InDoubt`.
+    /// A guarded intent handed to the writer may already have committed.
     pub(super) fn close(&self) {
         let dormant = {
             let mut state = self.lock();
@@ -684,13 +683,14 @@ impl Link {
             if let Some(acceptor) = state.acceptor.take() {
                 acceptor.finish((0, Vec::new()));
             }
-            let jobs: Vec<Job> = state
-                .awaiting
-                .take()
-                .into_iter()
-                .chain(state.management.drain(..))
-                .collect();
-            for job in jobs {
+            if let Some(job) = state.awaiting.take() {
+                let tag = match job.frame.first() {
+                    Some(&op) if super::guarded_intent(op) => super::INTENT_IN_DOUBT,
+                    _ => UNAVAILABLE,
+                };
+                job.waiter.finish((tag, Vec::new()));
+            }
+            for job in state.management.drain(..) {
                 job.waiter.finish((UNAVAILABLE, Vec::new()));
             }
             for (_, flight) in state.flights.drain() {

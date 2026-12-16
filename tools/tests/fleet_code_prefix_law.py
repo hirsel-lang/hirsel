@@ -548,7 +548,7 @@ def law_8c_code_prefix_record(hirsel, work):
             '\n'
             '    app.new("cp-stack", [\n'
             '        app.host(cp_hub),\n'
-            '        app.class(cp_hub, "items", app.pinned(cp_item), app.ClassPolicy(children: 2u64, memory: 268435456u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),\n'
+            '        app.class(cp_hub, "items", app.pinned(cp_item), app.ClassPolicy(children: 2u64, memory: 268435456u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
             '    ])\n'
             '}\n'
         )

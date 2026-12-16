@@ -6,6 +6,7 @@ type ForkJob: codec + send {
     capture_bytes: u64,
     reseal_bytes: u64,
     refusal: Option[DirectoryRefusal],
+    reservation: Option[GrantReservation] = None,
 }
 
 fn begin_catalog_fork(
@@ -35,6 +36,8 @@ fn begin_catalog_fork(
         Error(take why) => return take why,
     }
     if work.grant != grant.grant
+        || list.len(work.intent.request_id) != 16u64
+        || runner.place_key_tag(work.intent.expected_source) != Some(clone(work.grant.class_tag))
         || work.birth == 0
         || work.intent.requested_template != work.grant.template
         || runner.place_key_tag(work.destination) != Some(clone(work.grant.class_tag))
@@ -49,6 +52,7 @@ fn begin_catalog_fork(
         Some(
             name,
         ) => if runner.place_key_tag(name) != Some(clone(work.grant.class_tag))
+            || name != work.intent.expected_source
             || name == work.destination {
             return place_tag(PLACE_DENIED)
         },
@@ -77,7 +81,11 @@ fn begin_catalog_fork(
                     incarnation: h.node.incarnation,
                     tenant: take tenant,
                     cut,
-                    scope: runner.cut_scope(work.grant, work.intent.parent_key),
+                    scope: runner.cut_scope(
+                        work.grant,
+                        work.intent.parent_key,
+                        work.intent.expected_source,
+                    ),
                     nonce: work.intent.attempt,
                 ))
             }
@@ -102,7 +110,8 @@ fn begin_catalog_fork(
             let Some(line) = st(store.fetch(tx, t.classes, e.1))? else {
                 return Error(Retiring)
             }
-            if line.fork_withdrawal != e.3
+            if !delegated_commit(tx, t, e.1, line, g.issuer, Fork)?
+                || line.fork_withdrawal != e.3
                 || line.retirement_revision != g.revision
                 || line.incarnation != g.class_incarnation
                 || line.fork != Some(true)
@@ -200,7 +209,11 @@ fn begin_catalog_fork(
             u.fork_capture_bytes = capture
             u.fork_reseal_bytes = reseal
             let mut meta = meta_of(tx, t)?
+            let storage = int.checked_add(budget.job_capture_bytes, reserve_reseal) ?=> |_| Busy(0)
+            let storage = int.checked_add(storage, list.len(w.key) + list.len(w.seed))
+                ?=> |_| Busy(0)
             let job = ForkJob(
+                reservation: reserve_grants(mut tx, t, e.1, g.issuer, 1u32, 0u32, storage)?,
                 handoff: clone(w),
                 source,
                 incarnation: meta.next_incarnation,
@@ -287,6 +300,7 @@ fn release_queued_fork(mut tx: store.Tx, t: Tables, place: String) -> Result[(),
             let _ = st(store.delete(mut tx, t.fork_jobs, place))?
             return Ok(())
         }
+        release_grants(mut tx, t, job.reservation)?
         let tenant = view job.handoff.grant.tenant
         let mut u = usage_of(tx, t, tenant)?
         u.groups -= 1u64
@@ -441,6 +455,7 @@ fn fork_source_eligible(source: GroupRow, class: ClassId, handoff: runner.ForkHa
     }
     same_class(owner, class)
         && source.tenant == handoff.grant.tenant
+        && (option.is_none(handoff.grant.issuer) || source.issuer == handoff.grant.issuer)
         && source.class_key == handoff.intent.parent_key
         && source.class_template == handoff.grant.template
         && option.is_none(source.retiring)
@@ -616,6 +631,7 @@ fn directory_captured(
                     || source.store_id != Some((e.3.hi, e.3.lo))
                     || !fork_source_eligible(source, found.class, w)
                     || line.incarnation != w.grant.class_incarnation
+                    || !delegated_commit(tx, t, found.class, line, w.grant.issuer, Fork)?
                     || line.retirement_revision != w.grant.revision
                     || line.fork != Some(true)
                     || option.is_some(line.ending) {
@@ -740,6 +756,7 @@ fn directory_fork_ran(
                     != Some((job.handoff.grant.hub_store.hi, job.handoff.grant.hub_store.lo))
                 || option.is_some(hub.retiring)
                 || line.incarnation != job.handoff.grant.class_incarnation
+                || !delegated_commit(tx, t, saved.class, line, job.handoff.grant.issuer, Fork)?
                 || line.retirement_revision != job.handoff.grant.revision
                 || line.fork != Some(true)
                 || option.is_some(line.ending) {
@@ -988,6 +1005,8 @@ fn cache_directory_fork(
                 || hub.store_id != Some((w.grant.hub_store.hi, w.grant.hub_store.lo))
                 || hub.tenant != w.grant.tenant
                 || line.incarnation != w.grant.class_incarnation
+                || line.retirement_revision != w.grant.revision
+                || !delegated_commit(tx, t, e.1, line, w.grant.issuer, Fork)?
                 || option.is_some(hub.retiring)
                 || option.is_some(line.ending)
                 || option.is_some(line.pending)
@@ -1027,6 +1046,7 @@ fn cache_directory_fork(
                 Some(job.incarnation),
             )?
             let fill = runner.ChildFill(
+                issuer: clone(w.grant.issuer),
                 key: clone(w.key),
                 seed: clone(w.seed),
                 digest: clone(w.intent.seed_digest),
@@ -1034,7 +1054,8 @@ fn cache_directory_fork(
                 handed: Same,
                 room: clone(w.grant.room),
             )
-            fill_class_settings(mut tx, t, e.1, fill, hub, mut line, chosen, mut g)?
+            release_grants(mut tx, t, job.reservation)?
+            fill_class_settings(mut tx, t, e.1, fill, Fork, hub, mut line, chosen, mut g)?
             g.store_id = Some((receipt.child.hi, receipt.child.lo))
             g.open_binding = Some(clone(launch.binding))
             st(store.put(mut tx, t.groups, e.2, clone(g)))?

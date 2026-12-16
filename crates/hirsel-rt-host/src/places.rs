@@ -42,11 +42,11 @@ const LIST: u8 = 3;
 const SEED: u8 = 4;
 const PUBLISH: u8 = 5;
 const STAGE_ASSETS: u8 = 14;
+const INSPECT: u8 = 15;
+const INTENT_IN_DOUBT: u8 = 25;
 const UPGRADE: u8 = 6;
 const RESOLVE_CUT: u8 = 7;
 const ENSURE_FROM: u8 = 8;
-/// `narrow`'s `how`: keep a prefix, drop remove and fork, keep a template, drop fork, or
-/// keep a manager partition.
 const NARROW_PREFIX: u64 = 0;
 const NARROW_ENSURE_ONLY: u64 = 1;
 const NARROW_TEMPLATE: u64 = 2;
@@ -58,6 +58,8 @@ mod call;
 mod carrier;
 mod delegate;
 mod fork;
+#[cfg(feature = "unit-check")]
+mod grant_check;
 mod link;
 #[cfg(feature = "unit-check")]
 mod link_check;
@@ -150,8 +152,17 @@ fn exchange(stream: &mut UnixStream, frame: &[u8]) -> std::io::Result<Answer> {
     Ok((tag, reply))
 }
 
+fn guarded_intent(op: u8) -> bool {
+    matches!(op, UPGRADE | RESOLVE_CUT | ENSURE_FROM)
+}
+
 fn valid_management_reply(request: Option<u8>, tag: u8, reply: &[u8]) -> bool {
     match request {
+        Some(UPGRADE) => fork::valid_upgrade_reply(tag, reply),
+        Some(INSPECT) if tag == OK => fork::valid_inspection(reply),
+        Some(REMOVE | INSPECT) if tag != FULL => {
+            matches!(tag, OK | 2..=6 | 10 | 21 | 24) && reply.is_empty()
+        }
         Some(ENSURE_FROM) => fork::valid_fork_reply(tag, reply),
         Some(RESOLVE_CUT) => fork::valid_resolve_cut_reply(tag, reply),
         _ if tag == FULL => valid_full(reply),
@@ -180,13 +191,11 @@ fn take_field<'a>(body: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(value)
 }
 
-/// A `Places` grant: the service, whether removal and fork are kept, every prefix a key
-/// must start with, every template it was narrowed to, and its manager partition.
 pub(crate) struct Designation {
     service: Arc<Service>,
     param: u64,
     slot: Slot,
-    removes: bool,
+    ensure_only: bool,
     forks: bool,
     prefixes: Vec<Vec<u8>>,
     templates: Vec<Vec<u8>>,
@@ -244,16 +253,25 @@ impl Designation {
     }
 
     fn admits(&self, request: &[u8]) -> bool {
-        let keyed = |key: &[u8]| self.prefixes.iter().all(|p| key.starts_with(p));
-        if self.partition == Partition::Contradicted {
+        let keyed = |key: &[u8]| {
+            self.prefixes.iter().all(|p| key.starts_with(p))
+                && match &self.slot {
+                    Slot::Manager => true,
+                    Slot::Called(Some(birth)) => delegate::in_partition(key, birth),
+                    _ => false,
+                }
+        };
+        if self.partition == Partition::Contradicted || matches!(self.slot, Slot::Called(None)) {
             return false;
         }
         match request {
-            [PUBLISH | STAGE_ASSETS, ..] => {
-                self.removes
+            [PUBLISH | STAGE_ASSETS, body @ ..] => {
+                !self.ensure_only
+                    && (self.forks || matches!(self.slot, Slot::Manager))
                     && self.prefixes.is_empty()
                     && self.templates.is_empty()
                     && self.partition == Partition::Any
+                    && single_field(body).is_some()
             }
             [ENSURE_FROM, body @ ..] => {
                 self.forks
@@ -265,11 +283,29 @@ impl Designation {
                     && self.template().is_some()
                     && fork::resolve_cut_key(body).is_some_and(keyed)
             }
-            [ENSURE, ..] => self.template().is_some() && keyed(field(request, 1)),
-            [REMOVE, ..] => self.removes && keyed(field(request, 1)),
+            [ENSURE, body @ ..] => {
+                let mut rest = body;
+                self.template().is_some()
+                    && take_field(&mut rest).is_some_and(keyed)
+                    && single_field(rest).is_some()
+            }
+            [REMOVE, body @ ..] => {
+                let mut rest = body;
+                !self.ensure_only
+                    && take_field(&mut rest).is_some_and(keyed)
+                    && fork::take_birth(&mut rest).is_some()
+                    && rest.is_empty()
+            }
             [LIST, ..] => self.template().is_some(),
-            [UPGRADE, ..] => matches!(self.template(), Some(Some(_))) && keyed(field(request, 1)),
-            _ => true,
+            [INSPECT, body @ ..] => {
+                self.template().is_some() && single_field(body).is_some_and(keyed)
+            }
+            [UPGRADE, body @ ..] => {
+                !self.ensure_only
+                    && matches!(self.template(), Some(Some(_)))
+                    && fork::upgrade_key(body).is_some_and(keyed)
+            }
+            _ => false,
         }
     }
 
@@ -313,11 +349,9 @@ impl Designation {
     }
 }
 
-/// The length-prefixed field at `at`; core builds every request, so it is well formed.
-fn field(bytes: &[u8], at: usize) -> &[u8] {
-    #[expect(clippy::unwrap_used, reason = "an 8-byte slice converts to [u8; 8]")]
-    let len = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
-    &bytes[at + 8..at + 8 + len]
+fn single_field(mut body: &[u8]) -> Option<&[u8]> {
+    let field = take_field(&mut body)?;
+    body.is_empty().then_some(field)
 }
 
 /// The run's own seed, fetched once at startup: seed bytes, application key and
@@ -499,7 +533,7 @@ impl Binding {
                     service,
                     param: 0,
                     slot: Slot::Accept,
-                    removes: false,
+                    ensure_only: true,
                     forks: false,
                     prefixes: Vec::new(),
                     templates: Vec::new(),
@@ -514,7 +548,7 @@ impl Binding {
                         service: service.clone(),
                         param,
                         slot,
-                        removes: true,
+                        ensure_only: false,
                         forks: true,
                         prefixes: Vec::new(),
                         templates: Vec::new(),
@@ -624,11 +658,8 @@ pub unsafe extern "C" fn hirsel_core_places_call(
                 ..Outcome::default()
             };
         }
-        // A delegated call keeps its own wire, so only a contradicted partition stops it.
         let called = matches!(designation.slot, Slot::Called(_));
-        if designation.partition == Partition::Contradicted
-            || (!called && !designation.admits(request))
-        {
+        if !designation.admits(request) {
             return Outcome {
                 value: DENIED,
                 ..Outcome::default()
@@ -638,8 +669,9 @@ pub unsafe extern "C" fn hirsel_core_places_call(
         {
             let provider = *entry::hirsel_core_capability_provider(context, grant);
             if hirsel_rt_kernel::recording::owns(&provider)
-                && (matches!(request.first(), Some(&PUBLISH | &STAGE_ASSETS))
-                    || fork::cut_surface_request(request))
+                && (guarded_intent(request[0])
+                    || matches!(request[0], INSPECT | PUBLISH | STAGE_ASSETS)
+                    || (called && request[0] == REMOVE))
             {
                 return Outcome {
                     value: u64::from(UNAVAILABLE),
@@ -658,7 +690,7 @@ pub unsafe extern "C" fn hirsel_core_places_call(
                 },
                 Err(tag) => {
                     return Outcome {
-                        value: u64::from(tag),
+                        value: delegate::transport_status(request[0], u64::from(tag)),
                         ..Outcome::default()
                     };
                 }
@@ -734,6 +766,17 @@ unsafe fn send_frame(
 ) -> Outcome {
     unsafe {
         let numbered = matches!(outgoing, Outgoing::Numbered { .. });
+        let guarded = match &outgoing {
+            Outgoing::Management(frame) => frame.first().copied().is_some_and(guarded_intent),
+            _ => delegate_op.is_some_and(guarded_intent),
+        };
+        let ambiguous = if guarded {
+            u64::from(INTENT_IN_DOUBT)
+        } else if numbered {
+            24
+        } else {
+            u64::from(UNAVAILABLE)
+        };
         let mut call = Call::new(outgoing);
         let mut row = Request {
             operation: crate::provider::PLACES_CALL,
@@ -755,16 +798,20 @@ unsafe fn send_frame(
         }
         if outcome.error != IoError::OK {
             return Outcome {
-                value: if numbered { 24 } else { u64::from(UNAVAILABLE) },
+                value: ambiguous,
                 ..Outcome::default()
             };
         }
-        if let Some(op) = delegate_op
-            && outcome.value == 0
-        {
+        if let Some(op) = delegate_op {
+            if outcome.value != 0 {
+                return Outcome {
+                    value: delegate::transport_status(op, outcome.value),
+                    ..outcome
+                };
+            }
             let Some((tag, payload)) = delegate::answer(op, &call.reply) else {
                 return Outcome {
-                    value: 24,
+                    value: ambiguous,
                     ..Outcome::default()
                 };
             };
@@ -821,7 +868,7 @@ pub unsafe extern "C" fn hirsel_core_places_scope(
 }
 
 /// A narrower designation of `grant`; no host effect. `how` keeps the key prefix `with`
-/// (0), drops `remove` and `ensure_from` (1), keeps the template whose hash is `with` (2),
+/// (0), keeps only ensure and inspection (1), keeps the template whose hash is `with` (2),
 /// drops only `ensure_from` (3), or keeps the manager partition `with` (4).
 ///
 /// # Safety
@@ -863,7 +910,7 @@ pub unsafe extern "C" fn hirsel_core_places_narrow(
             service: parent.service.clone(),
             param: parent.param,
             slot: parent.slot.clone(),
-            removes: parent.removes && how != NARROW_ENSURE_ONLY,
+            ensure_only: parent.ensure_only || how == NARROW_ENSURE_ONLY,
             forks: parent.forks && !matches!(how, NARROW_ENSURE_ONLY | NARROW_WITHOUT_FORK),
             prefixes,
             templates,

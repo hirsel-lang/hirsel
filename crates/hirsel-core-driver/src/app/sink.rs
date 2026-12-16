@@ -1,6 +1,8 @@
 //! Decode the admitted Projection directly from its layout and borrowed evaluator memory.
 //! No display, JSON, or guest-provided length controls an unbounded allocation.
-use super::{ClassOrigin, ClassPolicy, Fact, Kind, NetAllowances, Protocol};
+use super::{
+    ClassOrigin, ClassPolicy, Delegation, Fact, Kind, NetAllowances, PlaceRight, Protocol,
+};
 use hirsel_core_eval::PureStop;
 use hirsel_core_eval::eval_host::{EvalHost, EvalHostCall, EvalHostResult};
 use hirsel_core_ids::DefPath;
@@ -108,7 +110,10 @@ impl<'a> Value<'a> {
         cases.get(i as usize)
     }
     fn variant<T: for<'de> Deserialize<'de>>(self, name: &str) -> Option<T> {
-        let case = self.field(name)?.case()?;
+        self.field(name)?.tag()
+    }
+    fn tag<T: for<'de> Deserialize<'de>>(self) -> Option<T> {
+        let case = self.case()?;
         T::deserialize(StrDeserializer::<Error>::new(&case.name)).ok()
     }
     fn part(self, p: &Part) -> Self {
@@ -142,6 +147,18 @@ impl<'a> Value<'a> {
                 Some(ClassOrigin::Suffix(v.part(part).string()?))
             })?,
             asset_bytes: self.number("asset_bytes")?,
+            delegation: self.optional("delegation", |v| {
+                let mut rights = v.list("rights", Self::tag::<PlaceRight>)?;
+                rights.sort_unstable();
+                Some(Delegation {
+                    rights,
+                    depth: v.u32("depth")?,
+                    births: v.u32("births")?,
+                    retained_bytes: v.number("retained_bytes")?,
+                    templates: v.u32("templates")?,
+                    builds: v.u32("builds")?,
+                })
+            })?,
             net_allowances: self.optional("net_allowances", |v| {
                 Some(NetAllowances {
                     tcp_kernel_bytes: v.number("tcp_kernel_bytes")?,

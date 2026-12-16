@@ -300,6 +300,7 @@ pub opaque type Seed
 pub opaque type PlaceKey: codec + key + send
 pub type Reach: codec + send { place: PlaceKey, base: String }
 pub type Child: codec + send { key: Bytes, reach: Reach }
+pub type Inspection: codec + send { place: PlaceKey, activation: u64 }
 pub type Ensured: codec + send = Created(Reach) | Exists(Reach)
 pub type Limit: codec + send = Class(u32) | Tenant(u64) | KeyBytes(u32) | SeedBytes(u32) | Templates(u32) | SourceBytes(u64) | ImageBytes(u64) | Memory(u64) | BuildMemory(u64) | TenantBytes(u64) | Cpu | Wall | Rate | Pools(u32) | AssetBytes(u64)
 pub type Refused: codec + send = Full(Limit) | Conflict | Gone | Denied | Unavailable | Unpublished | Busy | InDoubt | RequestTooLarge
@@ -310,7 +311,7 @@ pub type CutMode: codec + send = EvaluateOnly | Promotable(u64, u64)
 pub type ForkAt: codec + send = Latest | Version(u64) | At(u64) | Cut(CutId)
 pub type TargetMiss: codec + send = Past | Future | NoData | InGap | BelowFloor | VersionAbsent
 pub type ForkLimit: codec + send = Limit(Limit) | ForkPhysicalBytes | CutBudget
-pub type ForkRefused: codec + send = Full(ForkLimit) | Conflict | Gone | Denied | Unpublished | Busy | Unavailable | SourceMissing | NoHistory | Target(TargetMiss) | Unverified | Damaged | Unsupported | CutMismatch | CutExpired | UnheldGeneration | UnheldBinding
+pub type ForkRefused: codec + send = Full(ForkLimit) | Conflict | Gone | Denied | Unpublished | Busy | Unavailable | SourceMissing | NoHistory | Target(TargetMiss) | Unverified | Damaged | Unsupported | CutMismatch | CutExpired | UnheldGeneration | UnheldBinding | InDoubt
 pub opaque type Template: codec + key + send
 pub type Tree: codec + send { package: String, grants: List[String], files: List[TreeFile], assets: Option[AssetSet] = None }
 pub type TreeFile: codec + send { path: String, content: Bytes }
@@ -319,7 +320,7 @@ pub type PinRow: codec + send { id: String, root: Inline[u8, 32], usage: PinUse 
 pub type Published: codec + send { template: Template, describe: Bytes, pins: List[PinRow] }
 pub type PublishRefused: codec + send = Uncompiled(String) | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable
 pub type Moved: codec + send = Moved | Current
-pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable
+pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable | Conflict | InDoubt
 pub type HeldFate: codec + key + send = Release | Cancel
 pub type EntryFate: codec + send { path: Bytes, fate: HeldFate }
 pub type Fates: codec + send { all: Option[HeldFate], entries: List[EntryFate] }
@@ -327,14 +328,15 @@ pub type Fates: codec + send { all: Option[HeldFate], entries: List[EntryFate] }
 
 ```hirsel signatures core/places
 pub fn ensure(p: Places, key: Bytes, seed: Bytes) -> Result[Ensured, Refused] waits
-pub fn ensure_from(p: Places, key: Bytes, seed: Bytes, parent_key: Bytes, at: ForkAt) -> Result[Forked, ForkRefused] waits
-pub fn resolve_cut(p: Places, parent_key: Bytes, at: ForkAt, mode: CutMode) -> Result[CutId, ForkRefused] waits
+pub fn inspect(p: Places, key: Bytes) -> Result[Inspection, Refused] waits
+pub fn ensure_from(p: Places, key: Bytes, seed: Bytes, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, request_id: Bytes) -> Result[Forked, ForkRefused] waits
+pub fn resolve_cut(p: Places, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, mode: CutMode, request_id: Bytes) -> Result[CutId, ForkRefused] waits
 pub fn cut_id_bytes(id: CutId) -> Bytes
 pub fn cut_id_of_bytes(raw: Bytes) -> Result[CutId, ForkRefused]
 pub fn remove(p: Places, key: Bytes, expected: PlaceKey) -> Result[(), Refused] waits
 pub fn list(p: Places, after: Option[PlaceKey], limit: u32) -> Result[List[Child], Refused] waits
 pub fn publish(p: Places, tree: Tree) -> Result[Published, PublishRefused] waits
-pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, fates: Fates) -> Result[Moved, MoveRefused] waits
+pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, activation: u64, request_id: Bytes, fates: Fates) -> Result[Moved, MoveRefused] waits
 
 pub fn seed_bytes(s: Seed) -> Bytes
 pub fn seed_key(s: Seed) -> Bytes
@@ -393,10 +395,10 @@ and returns its unlent remainder to its nearest live ancestor. Returning a lent 
 helper spawned with `task.spawn_unit_on` is joined or cleaned is a refund of previously lent
 capacity, never a widening.
 
-`ensure_only` drops both `remove` and `ensure_from`; `without_fork` drops only
-`ensure_from`. An excluded call answers `Error(Denied)` before any frame is sent.
+`ensure_only` excludes removal, copying, upgrade, staging and publication.
+`without_fork` excludes copying and cut resolution. An excluded call answers `Error(Denied)` before any frame is sent.
 `within` keeps only application keys that start with `prefix`. This applies to both the
-new and parent keys of `ensure_from`; it also applies to `ensure`, `remove`, `upgrade`
+new and parent keys of `ensure_from`; it also applies to `inspect`, `resolve_cut`, `ensure`, `remove`, `upgrade`
 and the children returned by `list`. Narrowing twice keeps both prefixes and never
 restores a dropped operation. The prefix is a byte prefix and the test knows nothing of how a
 key was built, so a caller that builds composite keys must make them prefix-free: with

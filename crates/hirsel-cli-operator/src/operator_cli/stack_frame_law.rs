@@ -259,7 +259,7 @@ fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
         ],
         &[
             "app.host(hub)".into(),
-            r#"app.class(hub, "apps", app.pinned(app.template("worker", "child")), app.ClassPolicy(children: 1, memory: 1024, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None))"#.into(),
+            r#"app.class(hub, "apps", app.pinned(app.template("worker", "child")), app.ClassPolicy(children: 1, memory: 1024, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None))"#.into(),
         ],
     );
     let packages = host.root.join("packages");

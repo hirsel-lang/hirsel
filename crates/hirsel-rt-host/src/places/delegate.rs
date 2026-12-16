@@ -1,7 +1,10 @@
 //! Convert the core Places method arguments to the fixed DelegateReq/DelegateReply
 //! value codec used on the Hub lifecycle stream. The request is the argument of a
 //! numbered `09` issue on the called slot.
-use super::{Answer, Designation, ENSURE, LIST, Slot, take_field};
+use super::{
+    Answer, Designation, ENSURE, ENSURE_FROM, INSPECT, INTENT_IN_DOUBT, LIST, PUBLISH, REMOVE,
+    RESOLVE_CUT, STAGE_ASSETS, Slot, UNAVAILABLE, UPGRADE, take_field,
+};
 
 const DENIED: u8 = 4;
 const MALFORMED: u8 = 22;
@@ -17,11 +20,11 @@ fn append_field(out: &mut Vec<u8>, field: &[u8]) -> Result<(), u8> {
     Ok(())
 }
 
-fn in_partition(key: &[u8], partition: &[u8], scope: &[u8]) -> bool {
+pub(super) fn in_partition(key: &[u8], partition: &[u8]) -> bool {
     let Some(mut tail) = key.strip_prefix(partition) else {
         return false;
     };
-    if tail.is_empty() || !key.starts_with(scope) {
+    if tail.is_empty() {
         return false;
     }
     while !tail.is_empty() {
@@ -99,15 +102,17 @@ pub(super) fn frame(d: &Designation, request: &[u8]) -> Result<Vec<u8>, u8> {
     let Some((&op, mut input)) = request.split_first() else {
         return Err(MALFORMED);
     };
-    if !matches!(op, ENSURE | LIST) {
-        return Err(DENIED);
-    }
     let (scope, template) = scope(d, partition)?;
     let mut body = Vec::new();
     append_field(&mut body, scope)?;
     body.extend_from_slice(&u32::from(template.is_some()).to_le_bytes());
     if let Some(t) = template {
         append_field(&mut body, t)?;
+    }
+    if !matches!(op, ENSURE | LIST) {
+        body.extend_from_slice(&2u32.to_le_bytes());
+        append_field(&mut body, request)?;
+        return Ok(body);
     }
     body.extend_from_slice(&u32::from(op == LIST).to_le_bytes());
     if op == ENSURE {
@@ -118,9 +123,6 @@ pub(super) fn frame(d: &Designation, request: &[u8]) -> Result<Vec<u8>, u8> {
         }
         if key.len() > MAX {
             return Err(TOO_LARGE);
-        }
-        if !in_partition(key, partition, scope) {
-            return Err(DENIED);
         }
         append_field(&mut body, key)?;
         append_field(&mut body, seed)?;
@@ -200,7 +202,82 @@ fn refused(input: &mut &[u8]) -> Option<Answer> {
     Some((tag, payload))
 }
 
+// Outer exchange statuses 20..24 overlap the fork protocol's cut and binding refusals.
+pub(super) fn transport_status(op: u8, status: u64) -> u64 {
+    match (op, status) {
+        (ENSURE | LIST, _) | (_, 3..=5 | 10) => status,
+        (_, 22) => u64::from(DENIED),
+        (_, 23 | 24) if super::guarded_intent(op) => u64::from(INTENT_IN_DOUBT),
+        (REMOVE | INSPECT, 23 | 24) => 24,
+        (REMOVE | INSPECT, 21) => 21,
+        _ => u64::from(UNAVAILABLE),
+    }
+}
+
+fn word64(input: &mut &[u8]) -> Option<u64> {
+    let (n, rest) = input.split_first_chunk::<8>()?;
+    *input = rest;
+    Some(u64::from_le_bytes(*n))
+}
+
+fn text(input: &mut &[u8]) -> Option<()> {
+    std::str::from_utf8(take_field(input)?).ok().map(|_| ())
+}
+
+fn publication_reply(op: u8, tag: u8, mut body: &[u8]) -> Option<()> {
+    match tag {
+        0 if op == STAGE_ASSETS => return Some(()),
+        0 => {
+            if take_field(&mut body)?.len() != 32 {
+                return None;
+            }
+            take_field(&mut body)?;
+            for _ in 0..word64(&mut body)? {
+                text(&mut body)?;
+                let [0 | 1, rest @ ..] = body.get(32..)? else {
+                    return None;
+                };
+                body = rest;
+            }
+        }
+        1 => return super::valid_full(body).then_some(()),
+        4 if body.is_empty() => (),
+        4 | 7 | 9 => text(&mut body)?,
+        8 => {
+            for _ in 0..word64(&mut body)? {
+                text(&mut body)?;
+            }
+        }
+        5 | 10 => (),
+        _ => return None,
+    }
+    body.is_empty().then_some(())
+}
+
+fn managed_answer(op: u8, mut input: &[u8]) -> Option<Answer> {
+    if word(&mut input)? != 2 {
+        return None;
+    }
+    let (&tag, payload) = field(&mut input)?.split_first()?;
+    if !input.is_empty() {
+        return None;
+    }
+    match op {
+        PUBLISH | STAGE_ASSETS => publication_reply(op, tag, payload)?,
+        REMOVE | INSPECT | UPGRADE | ENSURE_FROM | RESOLVE_CUT
+            if super::valid_management_reply(Some(op), tag, payload) =>
+        {
+            ()
+        }
+        _ => return None,
+    }
+    Some((tag, payload.to_vec()))
+}
+
 pub(super) fn answer(op: u8, mut input: &[u8]) -> Option<Answer> {
+    if !matches!(op, ENSURE | LIST) {
+        return managed_answer(op, input);
+    }
     if word(&mut input)? != u32::from(op == LIST) {
         return None;
     }

@@ -3315,7 +3315,7 @@ class's selected template, it also selects which admitted recipe the child runs.
 
 #### `ensure_from`
 
-`places.ensure_from(p, key, seed, parent_key, at)` registers a named sibling in the same
+`places.ensure_from(p, key, seed, parent_key, expected_source, at, request_id)` registers a named sibling in the same
 class. The operator must explicitly approve copying retained state between the class's children
 (`fork`, off when omitted). A change holds for approval. A Published class also
 requires `places.on` for the source's current template and the selected historical release.
@@ -3334,8 +3334,9 @@ application data. Its Store and later reclamation are independent of the parent.
 A restore point that attests only the code cannot select a held template with release files.
 `Created` means the child is durably registered with a verified seat, not that it is warm.
 
-The destination name identifies one intent: creation kind, parent key, tagged selector,
-seed digest and requested template. A matching live retry returns `Exists` without
+The caller saves the source birth from scoped `places.inspect(p, parent_key)` and
+a unique 16-byte request ID before issuing the operation. The ID binds both application
+keys, the expected source birth, selector, seed digest and requested template. A matching live retry returns `Exists` without
 opening the parent, even if it was removed. Different intents, ordinary `ensure` against
 a fork, and self-forks conflict. A pending name counts against admission but cannot be
 listed, woken or routed. A removed birth ends permanently. Its application key is free for a new birth,
@@ -3354,14 +3355,16 @@ pinned intent keeps its refusal under the same key and cannot silently select ag
 The caller and native attenuation are defined here; hosts must not enable classes for
 forking until the trusted Hub handoff, Store foundation and seating path are available.
 
-`places.resolve_cut(p, parent_key, at, mode)` (management request tag 7) resolves a
+`places.resolve_cut(p, parent_key, expected_source, at, mode, request_id)` (management request tag 7) resolves a
 selector on `parent_key` into a fixed 101-byte little-endian `CutId` carrying the Store
 identity, branch, `CutBoundary` (`source_kind` 0 backup or 2 Place; 1 is retired) and
 32-byte root commitment over the signed base manifest (`cut_id_bytes` / `cut_id_of_bytes`).
 `EvaluateOnly` resolves without pinning; `Promotable(until_ms, budget_bytes)` requests a
 bounded Fleet GC root (refused with `Unsupported` until GC pins land). `resolve_cut` follows
 the same narrowing as `ensure_from`, and under recording both tag 7 and `ForkAt` selector 3
-fail closed with `Unavailable` before send (G-134; tape format stays at 34).
+fail closed with `Unavailable` before send. Retry an ambiguous answer with the original
+source birth, selector, mode and request ID. The receipt returns the selected cut after
+source retirement. An `EvaluateOnly` receipt does not extend retention.
 
 #### Identity
 
@@ -3580,16 +3583,26 @@ accept one and close one or both sides (mask `1` inbound, `2` outbound, `3` both
 Closing never waits or allocates, and closing a closed side does nothing.
 
 `Places(parameter: "sessions", class: "session_pool")` uses that same call path to
-the Hub's registry. It gives the child `ensure` and `list` for a birth-specific key partition
-of the named class. Every handle shares the target class's existing bounds. The prefix
-returned by `places.delegated_prefix` is the canonical length-prefixed `PlaceKey` of the
+the Hub's registry. The source template needs the reviewed binding and the target
+class must approve the requested operation in its [delegation policy](app.md).
+The first delegated edge consumes one level of depth. A further edge needs
+`Delegate` and cannot add rights. Replacing a birth changes the principal.
+Revoking an issuer fences new work through it. The Hub retains its independent
+children and their charges until it explicitly retires them.
+
+`places.delegated_prefix` returns the canonical length-prefixed `PlaceKey` of the
 calling birth. Keys are absolute and must append at least one complete canonical key
-component ([TEN-1](tenants.md#ten-1-keys)). A replacement birth gets a new prefix.
-`within` and `on` can only narrow the delegated grant. Manager operations through a
-delegated grant answer `Denied` before any effect. A Published target requires an
-admitted template for `ensure`. The registry checks an existing row's selected template
-before it can return `Exists`. `Created` requires a positive durability acknowledgement.
-If a creation may have committed and confirmation is lost, the call reports `InDoubt`.
+component ([TEN-1](tenants.md#ten-1-keys)). Both keys of a copy must satisfy the
+same restrictions. `within` and `on` can only narrow a grant. A Published target
+requires an admitted template for `ensure`. The registry checks an existing row's
+selected template before returning `Exists`. `Created` requires a positive durability
+acknowledgement. Loss of confirmation can leave the outcome `InDoubt`.
+
+`List` also permits scoped inspection. Resolving a cut needs `Fork`, and creating
+a copy needs both `Fork` and `Ensure`. Class-wide staging and publication require
+their own rights and refuse any additional key, partition or template restriction.
+Upload handles and publication reuse are scoped to the issuing birth. A copied
+child receives its own approved bindings.
 
 #### Cold children
 
@@ -3710,7 +3723,7 @@ pub type PinRow: codec + send { id: String, root: Inline[u8, 32], usage: PinUse 
 pub type Published: codec + send { template: Template, describe: Bytes, pins: List[PinRow] }
 pub type PublishRefused: codec + send = Uncompiled(String) | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable
 pub type Moved: codec + send = Moved | Current
-pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable
+pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable | Conflict | InDoubt
 
 pub fn begin_assets(p: Places, manifest: AssetManifest) -> Result[Upload, PublishRefused] waits
 pub type PackageRoot: codec + send { root: Inline[u8, 32], len: u64 }
@@ -3721,7 +3734,7 @@ pub fn put(p: Places, upload: Upload, digest: Inline[u8, 32], offset: u64, chunk
 pub fn finish_assets(p: Places, upload: Upload) -> Result[AssetSet, PublishRefused] waits
 pub fn publish(p: Places, tree: Tree) -> Result[Published, PublishRefused] waits
 pub fn on(p: Places, template: Template) -> Places
-pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, fates: Fates) -> Result[Moved, MoveRefused] waits
+pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, activation: u64, request_id: Bytes, fates: Fates) -> Result[Moved, MoveRefused] waits
 ```
 
 An assetless `Template` names its admitted recipe's 32-byte digest. A template with files
@@ -3757,7 +3770,7 @@ is `01 ‖ kind ‖ u64le(bound)` with kinds 0–14 in declaration order (`Pools
 `on(p, template)` narrows the grant to one template
 ([CAP-7](capabilities.md#cap-7-attenuation)). It asks the host nothing. Through the
 narrowed grant, `ensure` registers children on that template, `upgrade` moves a child to
-it, and `list` names only the children that run it. `remove` is unchanged. `ensure` and
+it, and `list`, `inspect` and `remove` can reach only children that run it. `ensure` and
 `upgrade` through a Published grant that is not narrowed answer `Error(Denied)`, and so does
 every operation through `on` of a Pinned class's grant. `publish` through a Pinned class's
 grant answers `Error(Denied("the class pins its code"))`. Narrowing twice keeps both
@@ -3829,19 +3842,22 @@ part of a child's identity, and `ensure` never moves a child: of an existing key
 answers `Exists` only through the template the child runs and `Denied` through any other,
 as `list` names only that template's children.
 
-**`upgrade`.** `upgrade(on(p, template), key, expected, fates)` moves one child to `template`:
+**`upgrade`.** `upgrade(on(p, template), key, expected, activation, request_id, fates)` moves one child to `template`:
 
 | The catalog has | Answer |
 |---|---|
 | no registered child matching the key and expected PlaceKey | `Error(Gone)` |
 | the template not held | `Error(Unpublished)` |
+| the expected activation changed and no matching receipt exists | `Error(Conflict)` |
 | the child already on the template | `Ok(Current)` |
 | a request of the child to another template that is not terminal | `Error(Busy)` |
 | otherwise | the outcome of the request below |
 
-The move is one deploy request of the child's group. Its D is derived from the child's
-`PlaceKey`, its incarnation and the template, so a caller that lost its answer calls
-again and joins the same request or reads `Current`. The request records the principal
+The request identity combines the class and Hub incarnations with a stable 16-byte
+caller ID scoped to the issuer. The receipt binds the key, expected birth, activation,
+selected target and run fates. Reusing an ID with changed terms gives `Conflict`.
+After a lost reply, retry the same request. A spent receipt cannot move a successor.
+The Catalog checks the predecessor again when selecting the new activation. The request records the principal
 `Hub(class)`. The template is admitted and assembled, so the request starts at Preparing
 and follows the deploy steps of any group (RUNNER-SPEC §14.3). For a cold child,
 `upgrade` starts the Store-control owner at the recorded StoreId and activation. This
@@ -3979,9 +3995,10 @@ build. The Hub's publish step turns one proposal into one template and one move:
 3. **The entries.** It reads `Published.describe` and checks each entry the Hub calls on
    the child: its kind, its identity and both codec fingerprints. A template that lacks
    one, or changes one, settles the proposal Rejected, and no child moves.
-4. **Move.** It calls `places.upgrade(places.on(p, template), key, expected, fates)`. The request's
-   D is derived from the child's `PlaceKey`, its incarnation and the template, so a
-   repeated call joins the same request or reads `Current`.
+4. **Move.** It calls `places.upgrade(places.on(p, template), key, expected, activation, request_id, fates)`. The Hub saves the
+   `place` and `activation` from `places.inspect(p, key)` with a fresh 16-byte request ID.
+   The same request binds both guards, the target and explicit fates. Reusing the ID with
+   changed terms gives `Conflict`. A successful retry cannot move a later activation.
 
 The step settles the proposal in a transaction of the Hub's store:
 
@@ -3990,7 +4007,9 @@ The step settles the proposal in a transaction of the Hub's store:
 | `Moved` or `Current` | Published |
 | from `publish`: `Uncompiled`, `Red`, `Denied`, `Invalid`, or a `Full` that names the request's own size or build cost (`SourceBytes`, `ImageBytes`, `Memory`, `BuildMemory`, `Cpu`, `Wall`) | Rejected, keeping the refusal's text |
 | from `upgrade`: `Failed(detail)`, `Denied` or `Gone` | Rejected, keeping the refusal's text |
-| `Unsettled(report)` | the Hub's fate policy: it names fates and calls again, or settles Rejected |
+| `Unsettled(report)` | Choose explicit fates and start a new intent, or settle Rejected |
+| `Conflict` | Inspect again before proposing a different transition |
+| `InDoubt` | Retry the original request with its saved guards, target and fates |
 | `Unpublished` | outstanding: the step publishes the same tree again and gets the same `Template` |
 | `Busy`, `Unavailable`, or a `Full` that names a rate or a quota (`Rate`, `Templates`, `TenantBytes`) | outstanding: the step runs again |
 

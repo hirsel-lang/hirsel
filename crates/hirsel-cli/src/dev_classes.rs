@@ -107,6 +107,21 @@ pub(super) fn widened(checked: &ClassLine, approved: Option<&ClassLine>) -> Vec<
     if checked.retire != approved.retire {
         fields.push("retire");
     }
+    if let Some(requested) = &checked.delegation
+        && approved.delegation.as_ref().is_none_or(|held| {
+            requested.depth > held.depth
+                || requested.births > held.births
+                || requested.retained_bytes > held.retained_bytes
+                || requested.templates > held.templates
+                || requested.builds > held.builds
+                || requested
+                    .rights
+                    .iter()
+                    .any(|right| !held.rights.contains(right))
+        })
+    {
+        fields.push("delegation");
+    }
     if checked.net_allowances != approved.net_allowances {
         fields.push("net_allowances");
     }
@@ -187,11 +202,12 @@ impl Review {
                     Code::Pinned(_) => (0, 0),
                 };
                 out.push(format!(
-                    "{member}/{}: roots={roots} publications={publications} children={} memory={} retire={:?} room={:?} fork={} origin={:?} asset_bytes={} net_allowances={:?} ceiling=[{}]",
+                    "{member}/{}: roots={roots} publications={publications} children={} memory={} retire={:?} room={:?} fork={} origin={:?} asset_bytes={} net_allowances={:?} delegation={:?} ceiling=[{}]",
                     line.param,
                     line.children,
                     line.memory.map_or("default".into(), |m| m.to_string()),
                     line.retire, line.room, line.fork.unwrap_or(false), line.origin, line.asset_bytes, line.net_allowances,
+                    line.delegation,
                     line.ceiling.lines().collect::<Vec<_>>().join(", "),
                 ));
             }

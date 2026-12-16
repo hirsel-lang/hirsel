@@ -1736,10 +1736,10 @@ A source entry may call `store.mark_version(mut tx, labels, key)` in its transac
 
 ```hirsel signatures runner/runner
 pub type CutAtError: send = Read(store.Error) | Resolve(places.ForkRefused)
-pub fn fork_at[K](p: places.Places, parent_key: Bytes, r: store.Reader, s: store.Snapshot, labels: store.Table[K, store.Position], key: K) -> Result[Option[places.CutId], CutAtError] waits
+pub fn fork_at[K](p: places.Places, parent_key: Bytes, expected_source: places.PlaceKey, request_id: Bytes, r: store.Reader, s: store.Snapshot, labels: store.Table[K, store.Position], key: K) -> Result[Option[places.CutId], CutAtError] waits
 ```
 
-`fork_at` reads the label through the supplied Reader, then resolves that main-branch version of the source Place `parent_key` to its `CutId` with `places.resolve_cut(p, parent_key, Version(v), EvaluateOnly)`. The Hub admits that `RESOLVE_CUT` as it admits a fork of the same parent and relays it to the Catalog, which runs the fork planners with no child and answers the selected point's cut; nothing is minted locally. It returns `None` for an absent key and `Read` with the Store error on a refused read. A label copied from a different Store or naming another branch gives `Read(Foreign)`. A position ahead of the snapshot gives `Read(NotCurrent(v))`. A version not yet captured gives `Resolve(Target(..))`; retry after capture. Pass `Cut(id)` to `places.ensure_from` to found that cut; an `EvaluateOnly` cut is not pinned, so a later fork may get `SourceMissing`.
+`fork_at` reads the label through the supplied Reader, then resolves that main-branch version of the source Place `parent_key` to its `CutId` with `places.resolve_cut(p, parent_key, expected_source, Version(v), EvaluateOnly, request_id)`. The Hub admits that `RESOLVE_CUT` as it admits a fork of the same parent and relays it to the Catalog, which runs the fork planners with no child and answers the selected point's cut; nothing is minted locally. It returns `None` for an absent key and `Read` with the Store error on a refused read. A label copied from a different Store or naming another branch gives `Read(Foreign)`. A position ahead of the snapshot gives `Read(NotCurrent(v))`. A version not yet captured gives `Resolve(Target(..))`; retry after capture. Pass `Cut(id)` to `places.ensure_from` to found that cut; an `EvaluateOnly` cut is not pinned, so a later fork may get `SourceMissing`.
 
 Before reading membership, the Hub asks the Catalog for the current fork approval on
 its launcher-attributed Places stream. This private request uses tag 128, the

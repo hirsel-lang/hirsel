@@ -3,6 +3,8 @@ pub type CutAtError: send = Read(store.Error) | Resolve(places.ForkRefused)
 pub fn fork_at[K](
     p: places.Places,
     parent_key: Bytes,
+    expected_source: places.PlaceKey,
+    request_id: Bytes,
     r: store.Reader,
     s: store.Snapshot,
     labels: store.Table[K, store.Position],
@@ -13,7 +15,7 @@ pub fn fork_at[K](
         Ok(None) => return Ok(None),
         Error(why) => return Error(Read(why)),
     }
-    match places.resolve_cut(p, parent_key, Version(v), EvaluateOnly) {
+    match places.resolve_cut(p, parent_key, expected_source, Version(v), EvaluateOnly, request_id) {
         Ok(cut) => Ok(Some(cut)),
         Error(why) => Error(Resolve(why)),
     }
@@ -38,6 +40,8 @@ fn fork_label_version[K](
 }
 
 pub type ForkGrant: codec + key + send {
+    issuer: Option[String] = None,
+    limit: Option[BirthLimit] = None,
     catalog: Bytes,
     hub_store: store.StoreId,
     hub_incarnation: u64,
@@ -51,6 +55,8 @@ pub type ForkGrant: codec + key + send {
 }
 
 pub type CutScope: codec + send {
+    issuer: Option[String],
+    expected_source: String,
     hub_store: store.StoreId,
     class_tag: Bytes,
     fence: Bytes,
@@ -59,8 +65,10 @@ pub type CutScope: codec + send {
     parent_key: Bytes
 }
 
-pub fn cut_scope(grant: ForkGrant, parent_key: Bytes) -> Inline[u8, 32] {
+pub fn cut_scope(grant: ForkGrant, parent_key: Bytes, expected_source: String) -> Inline[u8, 32] {
     let scope = CutScope(
+        issuer: clone(grant.issuer),
+        expected_source: string.from(expected_source),
         hub_store: grant.hub_store,
         class_tag: clone(grant.class_tag),
         fence: clone(grant.fence),
@@ -81,6 +89,8 @@ pub type ForkApproval: codec + send {
 }
 
 type HubForkRequest: send {
+    expected_source: String,
+    request_id: Bytes,
     destination: Bytes,
     seed: Bytes,
     source: Bytes,
@@ -96,7 +106,15 @@ fn hub_fork_request(frame: Bytes) -> Option[HubForkRequest] {
     let take destination = hub_places_field(frame, mut pos)?
     let take seed = hub_places_field(frame, mut pos)?
     let take source = hub_places_field(frame, mut pos)?
+    let take expected = hub_places_field(frame, mut pos)?
+    let Ok(take expected_source) = string.from_utf8(take expected) else {
+        return None
+    }
     let at = hub_fork_selector(frame, mut pos)?
+    let take request_id = hub_places_field(frame, mut pos)?
+    if list.len(request_id) != 16u64 {
+        return None
+    }
     let (param, take prefixes, take template, take label) = hub_parse_tail(frame, mut pos)?
     let partition: Option[Partition] = match take label {
         Some(take raw) => match string.from_utf8(take raw) {
@@ -106,6 +124,8 @@ fn hub_fork_request(frame: Bytes) -> Option[HubForkRequest] {
         None => None,
     }
     Some(HubForkRequest(
+        expected_source: take expected_source,
+        request_id: take request_id,
         destination: take destination,
         seed: take seed,
         source: take source,
@@ -141,7 +161,15 @@ fn hub_fork_grant(
             list.push(mut approval, 1u8)
             hub_put_bytes(mut approval, string.as_bytes(label))
         },
-        Some(DelegateBirth(_)) => return Error(hub_place_tag_reply(PLACE_REPLY_DENIED)),
+        Some(DelegateBirth(birth)) => {
+            let Some(scope) = view up.delegate else {
+                return Error(hub_place_tag_reply(PLACE_REPLY_DENIED))
+            }
+            if scope.caller != birth {
+                return Error(hub_place_tag_reply(PLACE_REPLY_DENIED))
+            }
+            list.push(mut approval, 0u8)
+        },
     }
     let Some(answer) = hub_exchange_upstream(up, approval) else {
         return Error(hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE))
@@ -176,15 +204,25 @@ fn hub_fork_frame(
     classes: List[PlaceClassBound],
     up: HubUpstream,
 ) -> Bytes waits {
-    let Some(take request) = hub_fork_request(frame) else {
+    let Some(take raw) = hub_fork_request(frame) else {
         return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
     }
+    let mut request = take raw
     let Some(class) = hub_find_class(classes, request.param) else {
         return hub_place_tag_reply(PLACE_REPLY_DENIED)
     }
     let in_scope = match view class.room {
         ScopedPool(..) => true,
         _ => false,
+    }
+    if let Some(scope) = view up.delegate {
+        if option.is_some(request.partition) {
+            return hub_place_tag_reply(PLACE_REPLY_DENIED)
+        }
+        if in_scope {
+            request.partition = Some(DelegateBirth(string.from(scope.caller)))
+        }
+        request.request_id = scoped_request_id(up, request.request_id)
     }
     if in_scope != option.is_some(request.partition) {
         return hub_place_tag_reply(PLACE_REPLY_DENIED)
@@ -228,14 +266,16 @@ fn hub_fork_frame(
             Ok(BeginFork(take handoff)),
         ) => match send_hub_fork(head, up, class, handoff, approval.withdrawal) {
             Some(take reply) => take reply,
-            None => hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE),
+            None => fork_refused_reply(InDoubt),
         },
         _ => hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE),
     }
 }
 
 fn same_fork_request(intent: ForkIntent, request: HubForkRequest) -> bool {
-    if intent.parent_key != request.source
+    if intent.request_id != request.request_id
+        || intent.expected_source != request.expected_source
+        || intent.parent_key != request.source
         || intent.requested_template != request.template
         || intent.seed_digest != sha256_bytes(request.seed) {
         return false
@@ -270,6 +310,8 @@ fn hub_fork_selector(frame: Bytes, mut pos: u64) -> Option[places.ForkAt] {
 
 type HubResolveCutRequest: send {
     source: Bytes,
+    expected_source: String,
+    request_id: Bytes,
     at: places.ForkAt,
     mode: places.CutMode,
     param: u64,
@@ -281,6 +323,10 @@ type HubResolveCutRequest: send {
 fn hub_resolve_cut_request(frame: Bytes) -> Option[HubResolveCutRequest] {
     let mut pos = 1u64
     let take source = hub_places_field(frame, mut pos)?
+    let take expected = hub_places_field(frame, mut pos)?
+    let Ok(take expected_source) = string.from_utf8(take expected) else {
+        return None
+    }
     let at = hub_fork_selector(frame, mut pos)?
     if pos == list.len(frame) {
         return None
@@ -292,9 +338,15 @@ fn hub_resolve_cut_request(frame: Bytes) -> Option[HubResolveCutRequest] {
         1u8 => Promotable(hub_places_word(frame, mut pos)?, hub_places_word(frame, mut pos)?),
         _ => return None,
     }
+    let take request_id = hub_places_field(frame, mut pos)?
+    if list.len(request_id) != 16u64 {
+        return None
+    }
     let (param, take prefixes, take template, take partition) = hub_parse_tail(frame, mut pos)?
     Some(HubResolveCutRequest(
         source: take source,
+        expected_source: take expected_source,
+        request_id: take request_id,
         at,
         mode,
         param,
@@ -305,7 +357,8 @@ fn hub_resolve_cut_request(frame: Bytes) -> Option[HubResolveCutRequest] {
 }
 
 pub type CutResolveAsk: codec + send {
-    source: Option[String],
+    expected_source: String,
+    request_id: Bytes,
     parent_key: Bytes,
     at: places.ForkAt,
     mode: places.CutMode,
@@ -330,19 +383,15 @@ fn hub_resolve_cut_frame(
         ScopedPool(..) => true,
         _ => false,
     }
-    if in_scope != option.is_some(request.partition)
+    let Ok(take partition) = management_partition(up, class, clone(request.partition)) else {
+        return hub_place_tag_reply(PLACE_REPLY_DENIED)
+    }
+    if in_scope != option.is_some(partition)
         || !key_matches_prefixes(request.source, request.prefixes) {
         return hub_place_tag_reply(PLACE_REPLY_DENIED)
     }
     if list.len(request.source) > class.key_bytes {
         return hub_place_full(2u8, class.key_bytes)
-    }
-    let partition: Option[Partition] = match clone(request.partition) {
-        Some(take raw) => match string.from_utf8(take raw) {
-            Ok(text) => Some(Chosen(text)),
-            Error(_) => return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE),
-        },
-        None => None,
     }
     let looked = host_head(
         head,
@@ -359,17 +408,16 @@ fn hub_resolve_cut_frame(
             ))))
         },
     )
-    let (source, room) = match take looked {
-        Some(Ok(CutSourceFound(take name, take room))) => (Some(take name), Some(take room)),
-        Some(Ok(CutSourceAbsent)) => match request.at {
-            Cut(_) => (None, None),
-            _ => return fork_refused_reply(SourceMissing),
-        },
-        Some(Ok(CutSourceRefused)) => return fork_refused_reply(SourceMissing),
+    let room = match take looked {
+        Some(
+            Ok(CutSourceFound(name, take room)),
+        ) if name == request.expected_source => Some(take room),
+        Some(Ok(_)) => None,
         _ => return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE),
     }
     let ask = CutResolveAsk(
-        source: take source,
+        expected_source: clone(request.expected_source),
+        request_id: scoped_request_id(up, request.request_id),
         parent_key: clone(request.source),
         at: clone(request.at),
         mode: clone(request.mode),
@@ -400,7 +448,7 @@ fn hub_resolve_cut_frame(
         _ => list.push(mut resolve, 0u8),
     }
     let Some(take answer) = hub_exchange_upstream(up, resolve) else {
-        return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
+        return fork_refused_reply(InDoubt)
     }
     hub_cut_answer(take answer)
 }
@@ -412,7 +460,11 @@ fn hub_cut_answer(take answer: Bytes) -> Bytes {
         }
         return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
     }
-    if answer == b"\x03" || answer == b"\x0a" || definitive_fork_refusal(answer) {
+    if answer == b"\x02"
+        || answer == b"\x19"
+        || answer == b"\x03"
+        || answer == b"\x0a"
+        || definitive_fork_refusal(answer) {
         return take answer
     }
     hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
@@ -496,7 +548,7 @@ fn existing_fork(
         Pending(i, scope) => (clone(i), clone(scope.catalog)),
         Live(Fork(i, _, owner)) | Failed(i, _, owner) => (clone(i), clone(owner)),
     }
-    if owner != grant.catalog {
+    if owner != grant.catalog || birth_issuer(row) != grant.issuer {
         return ForkAnswered(hub_place_tag_reply(PLACE_REPLY_DENIED))
     }
     if !same_fork_request(intent, request) {
@@ -541,26 +593,6 @@ pub fn fork_attempt(destination: String) -> Inline[u8, 16] {
     attempt
 }
 
-fn removed_fork_key(
-    class: u32,
-    destination: Bytes,
-    source: Bytes,
-    at: places.ForkAt,
-    seed_digest: Bytes,
-    template: Option[Bytes],
-) -> (u32, Bytes) {
-    let identity = (
-        clone(destination),
-        clone(source),
-        clone(at),
-        clone(seed_digest),
-        clone(template),
-    )
-    let mut raw: Bytes = b""
-    result.unwrap(std.codec.encode(std.codec.of(), mut raw, identity))
-    (class, sha256_bytes(raw))
-}
-
 fn reserve_hub_fork(
     mut tx: store.Tx,
     tables: PlaceRegistry,
@@ -599,15 +631,12 @@ fn reserve_hub_fork(
         return Error(ForkDecided(ForkAnswered(hub_place_tag_reply(PLACE_REPLY_DENIED))))
     }
     let digest = sha256_bytes(req.seed)
-    let receipt = removed_fork_key(
-        number,
-        req.destination,
-        req.source,
-        req.at,
-        digest,
-        req.template,
-    )
-    if option.is_some(store.fetch(tx, removed, receipt) ?=> ReadFork) {
+    if place_key_tag(req.expected_source) != Some(clone(class.tag)) {
+        return Error(ForkDecided(ForkAnswered(fork_refused_reply(Denied))))
+    }
+    let receipt = (number, clone(req.request_id))
+    let used = store.fetch(tx, removed, receipt) ?=> ReadFork
+    if used == Some(true) {
         return Error(ForkDecided(ForkAnswered(fork_refused_reply(Gone))))
     }
     let name = (number, clone(req.destination))
@@ -623,6 +652,9 @@ fn reserve_hub_fork(
         }
         return Error(ForkDecided(existing_fork(row, grant, req, dest, birth, class.front_origin)))
     }
+    if option.is_some(used) {
+        return Error(ForkDecided(ForkAnswered(fork_refused_reply(Conflict))))
+    }
     let src = match store.fetch(tx, names, (number, clone(req.source))) ?=> ReadFork {
         None => None,
         Some(parent_birth) => {
@@ -631,9 +663,13 @@ fn reserve_hub_fork(
                 return Error(ReadFork(Conflict("Place name has no child")))
             }
             if source.class != number
+                || (option.is_some(grant.issuer) && birth_issuer(source) != grant.issuer)
                 || !room_reachable(want, source.room)
                 || source.room != grant.room {
                 return Error(ForkDecided(ForkAnswered(hub_place_tag_reply(PLACE_REPLY_DENIED))))
+            }
+            if src != req.expected_source {
+                return Error(ForkDecided(ForkAnswered(fork_refused_reply(Conflict))))
             }
             if source.template != req.template {
                 if let Cut(_) = req.at {
@@ -672,7 +708,30 @@ fn reserve_hub_fork(
         ?=> |_| ReadFork(Conflict("Place incarnation exhausted"))
     let dest = place_key_from(class.tag, record.secret, birth, req.destination)
     let attempt = fork_attempt(dest)
+    let lineage = if let Some(issuer) = view grant.issuer {
+        let Some(limit) = grant.limit else {
+            return Error(ForkDecided(ForkAnswered(fork_refused_reply(Denied))))
+        }
+        let Some(
+            take path,
+        ) = charge_birth(
+            mut tx,
+            tables.1,
+            issuer,
+            number,
+            limit,
+            list.len(req.destination) + list.len(req.seed),
+        )
+            ?=> ReadFork else {
+            return Error(ForkDecided(ForkAnswered(hub_place_full(0u8, int.widen(limit.births)))))
+        }
+        Some(take path)
+    } else {
+        None
+    }
     let intent = ForkIntent(
+        request_id: clone(req.request_id),
+        expected_source: string.from(req.expected_source),
         parent_key: clone(req.source),
         at: clone(req.at),
         seed_digest: take digest,
@@ -684,13 +743,16 @@ fn reserve_hub_fork(
     record.unfinished_forks += 1u32
     record.incarnation = birth
     store.put(mut tx, tables.0, number, take record) ?=> ReadFork
+    store.put(mut tx, removed, receipt, false) ?=> ReadFork
     store.put(mut tx, names, name, birth) ?=> ReadFork
     store.put(
         mut tx,
         tables.1,
         dest,
         ChildRecord(
+            issued: None,
             class: number,
+            lineage: take lineage,
             key: clone(req.destination),
             seed: clone(req.seed),
             digest: clone(intent.seed_digest),
@@ -906,23 +968,23 @@ fn send_hub_fork(
     if list.len(reply) < 42
         || list.slice(reply, 1, 33) != sha256_bytes(body)
         || list.word_le(reply, 33) != withdrawal {
-        return Some(b"\x05")
+        return Some(b"\x19")
     }
     if reply[0u64] == 131u8 || reply[0u64] == 132u8 {
         let payload = list.slice(reply, 41, list.len(reply))
         let outcome: ForkCompletion = if reply[0u64] == 131u8 {
             let co: std.codec.Codec[ForkReceipt] = std.codec.of()
             let Ok(take receipt) = std.codec.decode(co, payload) else {
-                return Some(b"\x05")
+                return Some(b"\x19")
             }
             Seated(take receipt)
         } else {
             let co: std.codec.Codec[places.ForkRefused] = std.codec.of()
             let Ok(take why) = std.codec.decode(co, payload) else {
-                return Some(b"\x05")
+                return Some(b"\x19")
             }
             if !terminal_fork_refusal(why) {
-                return Some(b"\x05")
+                return Some(b"\x19")
             }
             Unseated(take why)
         }
@@ -934,7 +996,7 @@ fn send_hub_fork(
             },
         )
         let Some(Ok(true)) = completed else {
-            return Some(b"\x05")
+            return Some(b"\x19")
         }
         if let Unseated(why) = view outcome {
             let _ = hub_retire_on_upstream(
@@ -947,7 +1009,7 @@ fn send_hub_fork(
             return Some(fork_refused_reply(why))
         }
         let Seated(receipt) = view outcome else {
-            return Some(b"\x05")
+            return Some(b"\x19")
         }
         let mut created: Bytes = b"\x00\x01"
         hub_put_reach(mut created, work.destination, class.front_origin)
@@ -955,11 +1017,11 @@ fn send_hub_fork(
         return Some(take created)
     }
     if reply[0u64] != 130u8 {
-        return Some(b"\x05")
+        return Some(b"\x19")
     }
     let reason = clone(list.slice(reply, 41, list.len(reply)))
     if !definitive_fork_refusal(reason) {
-        return Some(b"\x05")
+        return Some(b"\x19")
     }
     let removed = host_head(
         head,
@@ -978,11 +1040,11 @@ fn send_hub_fork(
         },
     )
     let Some(Ok(RemovedChild(take place, take handed))) = take removed else {
-        return Some(b"\x05")
+        return Some(b"\x19")
     }
     match hub_retire_on_upstream(head, up, class.param, take place, take handed) {
         RetireDone => Some(take reason),
-        _ => Some(b"\x05"),
+        _ => Some(b"\x19"),
     }
 }
 
@@ -1057,6 +1119,7 @@ pub fn fork_refused_reply(why: places.ForkRefused) -> Bytes {
         CutExpired => b"\x15",
         UnheldGeneration => b"\x17",
         UnheldBinding => b"\x18",
+        InDoubt => b"\x19",
     }
 }
 
@@ -1181,6 +1244,8 @@ fn complete_hub_fork(
                 }
                 if grant != w.grant
                     || intent.attempt != w.intent.attempt
+                    || intent.expected_source != w.intent.expected_source
+                    || intent.request_id != w.intent.request_id
                     || intent.source != w.intent.source
                     || intent.parent_key != w.intent.parent_key
                     || intent.requested_template != w.intent.requested_template

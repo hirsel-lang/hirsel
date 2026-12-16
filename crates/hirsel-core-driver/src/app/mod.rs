@@ -134,6 +134,28 @@ pub struct NetAllowances {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Delegation {
+    pub rights: Vec<PlaceRight>,
+    pub depth: u32,
+    pub births: u32,
+    pub retained_bytes: u64,
+    pub templates: u32,
+    pub builds: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PlaceRight {
+    Ensure,
+    List,
+    Fork,
+    Remove,
+    Stage,
+    Publish,
+    Upgrade,
+    Delegate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct ClassPolicy {
     pub children: u64,
     pub memory: u64,
@@ -143,6 +165,7 @@ pub struct ClassPolicy {
     pub origin: Option<ClassOrigin>,
     pub asset_bytes: u64,
     pub net_allowances: Option<NetAllowances>,
+    pub delegation: Option<Delegation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]

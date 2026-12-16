@@ -61,7 +61,7 @@ Instead, multi-Place workflows compose atomic single-Place commits with two patt
 
 Label a parent commit with `store.mark_version(mut tx, labels, key)`. From a read snapshot, call
 `runner.fork_at(p, parent_key, reader, snap, labels, key)` to resolve that label to a `places.CutId`.
-Provision the child with `places.ensure_from(p, child_key, seed, parent_key, Cut(cut))`.
+Provision the child with `places.ensure_from(p, child_key, seed, parent_key, expected_source, Cut(cut), request_id)`.
 `Cut(cut)` selects `ForkAt::Cut`. See [Place Store](/docs/place-store/#cross-place-exact-version-forks) for the return values and selectors.
 
 The child receives a separately resealed copy of the selected data with its own Store identity and commit history. Inherited intents stay inert, so a fork cannot send on or fence its origin's call streams.

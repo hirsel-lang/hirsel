@@ -91,6 +91,7 @@ pub fn compose() -> app.App {
                 tcp_kernel_bytes: 65536, udp_kernel_bytes: 0,
                 busy_poll_us: 0u32, hw_timestamps: false,
             )),
+            delegation: None,
         )),
     ])
 }
@@ -101,6 +102,8 @@ pub fn compose() -> app.App {
 - `origin: None` requests no dedicated origin. A per-birth web origin requires `app.Process` and a canonical lowercase wildcard with at least two suffix labels and space for the birth label. A hosted release requires the same Hub to publish a matching DNS-01 HTTP wildcard. This also applies to code-only web content.
 - `asset_bytes: 0` disables class asset staging. A positive `u64` budget permits data files without requiring a web origin. The release inventory binds each destination to the length and digest of the bytes read during checking.
 - `net_allowances: None` requests no extra resources. The two byte counts are `u64`. Positive `busy_poll_us` or enabled hardware timestamps require `app.Process`. The template's reviewed grants still determine network destinations.
+
+`delegation: None` allows no incoming delegated operations. The target class can instead set `delegation: Some(app.Delegation(rights: [app.Ensure, app.List], depth: 1u32, births: 4u32, retained_bytes: 4096u64, templates: 0u32, builds: 0u32))`. The source template still needs the reviewed Places binding. Rights form a set in the canonical order `Ensure`, `List`, `Fork`, `Remove`, `Stage`, `Publish`, `Upgrade`, `Delegate`. Empty sets and duplicates fail. Depth counts delegated edges starting at one. Births, retained bytes, templates and builds are per-birth budgets shared with descendants, subject to enclosing class and tenant limits. Retirement remains explicit.
 
 ## APP-2: Discovery and selection
 

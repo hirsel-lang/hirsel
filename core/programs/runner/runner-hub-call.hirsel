@@ -1,4 +1,5 @@
 type HubCaller: shareable + send {
+    limit: Option[BirthLimit],
     place: String,
     store_id: store.StoreId,
     source_number: u32,
@@ -51,6 +52,7 @@ fn hub_caller(
         },
     }
     Ok(HubCaller(
+        limit: None,
         place: string.from(caller),
         store_id: destination,
         source_number: place_class_number(tag),
@@ -204,6 +206,7 @@ fn delegate_context(
 
 fn registry_delegated_ensure(
     mut db: store.Db,
+    limit: BirthLimit,
     table: HubBindings,
     classes: List[PlaceClassBound],
     activation: u64,
@@ -212,13 +215,15 @@ fn registry_delegated_ensure(
     fences: Map[u32, Bytes],
 ) -> Result[RegistryEnsure, store.Error] waits {
     let (
-        take caller,
+        take source,
         target,
     ) = match delegate_context(table, classes, activation, invocation, fences) {
         Ok(take checked) => take checked,
         Error(Gone) => return Ok(RegistryGone),
         Error(_) => return Ok(RegistryDenied),
     }
+    let mut caller = take source
+    caller.limit = Some(limit)
     let Ensure(key, seed) = view request.op else {
         return Ok(RegistryDenied)
     }
@@ -305,6 +310,7 @@ fn delegate_row_reached(
     row: ChildRecord,
 ) -> bool {
     row.class == n
+        && visible_to_issuer(row, caller.place)
         && delegate_key_allowed(caller.place, prefix, row.key)
         && (option.is_none(template) || row.template == template)
         && place_key_tag(birth) == Some(clone(target.tag))
@@ -410,6 +416,7 @@ fn delegate_list(
 }
 
 type HubRegistryWork: send {
+    limit: BirthLimit,
     control: HubControl,
     request: places.DelegateReq,
     examined: u64,
@@ -419,6 +426,7 @@ type HubRegistryWork: send {
 
 fn hub_registry_turn(
     mut db: store.Db,
+    grant: BirthLimit,
     fields: ServingFields,
     invocation: HubCallSource,
     request: places.DelegateReq,
@@ -449,6 +457,7 @@ fn hub_registry_turn(
     }
     let answer = registry_delegated_ensure(
         mut db,
+        grant,
         table,
         fields.classes,
         activation,
@@ -574,6 +583,7 @@ fn answer_hub_registry(
             latest.publish(work.control.entered, arc.new(true))
             let ran = hub_registry_turn(
                 mut db,
+                work.limit,
                 control.fields,
                 invocation,
                 work.request,
@@ -592,4 +602,135 @@ fn answer_hub_registry(
     }
     // try_send-drop-ok: a worker that lost the call withholds its reply.
     let _ = channel.try_send(work.answer, take result)
+}
+
+pub type BirthLimit: codec + key + shareable + send {
+    depth: u32,
+    births: u32,
+    retained_bytes: u64,
+    delegate: bool,
+    revision: u64,
+}
+
+pub type GrantLink: codec + send {
+    issuer: String,
+    class: u32,
+    limit: BirthLimit,
+}
+
+pub type GrantCharge: codec + send {
+    class: u32,
+    births: u32,
+    retained: u64,
+}
+
+// A Hub may pre-create a key in the caller's canonical partition. Reading that
+// key leaves its owner and charges unchanged. A sibling's grant is never reused.
+fn visible_to_issuer(row: ChildRecord, caller: String) -> bool {
+    match birth_issuer(row) {
+        None => true,
+        Some(issuer) => issuer == caller,
+    }
+}
+
+fn birth_issuer(child: ChildRecord) -> Option[String] {
+    let Some(path) = view child.lineage else {
+        return None
+    }
+    Some(string.from(path[0].issuer))
+}
+
+fn charge_link(mut source: ChildRecord, link: GrantLink, retained: u64, reserve: bool) -> bool {
+    let mut accounts = option.unwrap_or(replace(mut source.issued, None), list.new())
+    let mut idx = list.len(accounts)
+    for i in 0 .. list.len(accounts) {
+        if accounts[i].class == link.class {
+            idx = i
+            break
+        }
+    }
+    if idx == list.len(accounts) {
+        if !reserve {
+            return false
+        }
+        list.push(mut accounts, GrantCharge(class: link.class, births: 0u32, retained: 0u64))
+    }
+    if reserve {
+        if accounts[idx].births >= link.limit.births
+            || retained > int.saturating_sub(link.limit.retained_bytes, accounts[idx].retained) {
+            return false
+        }
+        accounts[idx].births += 1u32
+        accounts[idx].retained += retained
+    } else {
+        if accounts[idx].births == 0u32 || accounts[idx].retained < retained {
+            return false
+        }
+        accounts[idx].births -= 1u32
+        accounts[idx].retained -= retained
+    }
+    source.issued = Some(take accounts)
+    true
+}
+
+fn charge_birth(
+    mut tx: store.Tx,
+    kids: store.Table[String, ChildRecord],
+    issuer: String,
+    target: u32,
+    limit: BirthLimit,
+    retained: u64,
+) -> Result[Option[List[GrantLink]], store.Error] {
+    let Some(child) = store.fetch(tx, kids, issuer)? else {
+        return Ok(None)
+    }
+    let mut path: List[GrantLink] = list.new()
+    list.push(mut path, GrantLink(issuer: string.from(issuer), class: target, limit))
+    if let Some(parents) = view child.lineage {
+        if list.len(parents) >= int.widen(limit.depth) {
+            return Ok(None)
+        }
+        for link in parents {
+            list.push(mut path, clone(link))
+        }
+    }
+    for i in 0 .. list.len(path) {
+        let link = view path[i]
+        if i >= int.widen(link.limit.depth) || (i != 0 && !link.limit.delegate) {
+            return Ok(None)
+        }
+        let Some(take row) = store.fetch(tx, kids, link.issuer)? else {
+            return Ok(None)
+        }
+        let mut source = take row
+        let Live(_) = view source.fate else {
+            return Ok(None)
+        }
+        if !charge_link(mut source, link, retained, true) {
+            return Ok(None)
+        }
+        store.put(mut tx, kids, link.issuer, take source)?
+    }
+    Ok(Some(take path))
+}
+
+fn discharge_birth(
+    mut tx: store.Tx,
+    kids: store.Table[String, ChildRecord],
+    child: ChildRecord,
+) -> Result[(), store.Error] {
+    let Some(path) = view child.lineage else {
+        return Ok(())
+    }
+    for link in path {
+        let Some(take row) = store.fetch(tx, kids, link.issuer)? else {
+            continue
+        }
+        let mut source = take row
+        if !charge_link(mut source, link, list.len(child.key) + list.len(child.seed), false) {
+            return Error(Conflict("unbalanced delegated birth"))
+        }
+        store.put(mut tx, kids, link.issuer, take source)?
+    }
+    Ok(())
 }

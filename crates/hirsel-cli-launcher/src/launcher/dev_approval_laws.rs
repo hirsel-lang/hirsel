@@ -3,6 +3,7 @@ use crate::operator::{ClassCeiling, Code, Disposal};
 
 pub(in crate::launcher) fn line(param: &str, children: u64, memory: Option<u64>) -> ClassLine {
     ClassLine {
+        delegation: None,
         param: param.into(),
         code: Code::Published(Vec::new(), 2),
         ceiling: ClassCeiling {

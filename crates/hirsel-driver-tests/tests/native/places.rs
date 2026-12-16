@@ -84,16 +84,27 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         _ => return Error(Exit(status: 16)),
     }
     let fates = places.Fates(all: None, entries: list.new())
-    match places.upgrade(n, b"a/x", first.place, fates) {
+    let id = b"upgrade-00000001"
+    let Error(Denied) = places.inspect(n, b"b/x") else { return Error(Exit(status: 52)) }
+    let Ok(before) = places.inspect(n, b"a/x") else { return Error(Exit(status: 53)) }
+    if before.place != first.place || before.activation != 3u64 { return Error(Exit(status: 54)) }
+    match places.upgrade(n, b"a/x", before.place, before.activation, id, fates) {
         Error(Denied) => {},
         _ => return Error(Exit(status: 17)),
     }
     let on_a = places.on(n, a.template)
-    match places.upgrade(on_a, b"b/x", first.place, fates) {
+    let Error(Denied) = places.upgrade(on_a, b"a/x", before.place, before.activation, id, fates) else {
+        return Error(Exit(status: 55))
+    }
+    let target = places.on(places.within(hub, b"a/"), a.template)
+    let Error(Denied) = places.upgrade(target, b"a/x", before.place, before.activation, b"bad", fates) else {
+        return Error(Exit(status: 56))
+    }
+    match places.upgrade(target, b"b/x", before.place, before.activation, id, fates) {
         Error(Denied) => {},
         _ => return Error(Exit(status: 18)),
     }
-    let both = places.on(on_a, b.template)
+    let both = places.on(target, b.template)
     match places.ensure(both, b"a/x", b"seed") {
         Error(Denied) => {},
         _ => return Error(Exit(status: 19)),
@@ -102,13 +113,19 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         Error(Denied) => {},
         _ => return Error(Exit(status: 19)),
     }
-    match places.upgrade(both, b"a/x", first.place, fates) {
+    match places.upgrade(both, b"a/x", before.place, before.activation, id, fates) {
         Error(Denied) => {},
         _ => return Error(Exit(status: 19)),
     }
-    match places.upgrade(on_a, b"a/x", first.place, fates) {
+    match places.upgrade(target, b"a/x", before.place, before.activation, id, fates) {
         Error(Unsettled(report)) if report == b"r" => {},
         _ => return Error(Exit(status: 20)),
+    }
+    let Error(Conflict) = places.upgrade(target, b"a/x", before.place, before.activation, id, fates) else {
+        return Error(Exit(status: 57))
+    }
+    let Error(InDoubt) = places.upgrade(target, b"a/x", before.place, before.activation, id, fates) else {
+        return Error(Exit(status: 58))
     }
     match places.remove(places.on(places.on(hub, a.template), b.template), b"k", first.place) {
         Ok(()) => {},
@@ -141,33 +158,37 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         return Error(Exit(status: 35))
     }
     let narrowed = places.on(places.within(places.within(hub, b"a/"), b"a/y"), a.template)
+    let fork_id = b"fork-00000000001"
+    let Error(Denied) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", before.place, Latest, b"") else {
+        return Error(Exit(status: 59))
+    }
     for pair in [(b"b/y", b"a/y1"), (b"a/x", b"a/y1"), (b"a/y1", b"b/y"), (b"a/y1", b"a/x")] {
-        let Error(Denied) = places.ensure_from(narrowed, pair.0, b"", pair.1, Latest) else {
+        let Error(Denied) = places.ensure_from(narrowed, pair.0, b"", pair.1, before.place, Latest, fork_id) else {
             return Error(Exit(status: 22))
         }
     }
     for p in [on_a, places.without_fork(narrowed), places.on(narrowed, b.template)] {
-        let Error(Denied) = places.ensure_from(p, b"a/y1", b"", b"a/y2", Latest) else {
+        let Error(Denied) = places.ensure_from(p, b"a/y1", b"", b"a/y2", before.place, Latest, fork_id) else {
             return Error(Exit(status: 23))
         }
     }
-    let Ok(places.Forked(ensured: Created(reach), cut: first_cut)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", Latest) else {
+    let Ok(places.Forked(ensured: Created(reach), cut: first_cut)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", before.place, Latest, fork_id) else {
         return Error(Exit(status: 24))
     }
-    let Ok(places.Forked(ensured: Exists(again), cut: again_cut)) = places.ensure_from(narrowed, b"a/y1", b"seed", b"a/y2", Version(773)) else {
+    let Ok(places.Forked(ensured: Exists(again), cut: again_cut)) = places.ensure_from(narrowed, b"a/y1", b"seed", b"a/y2", before.place, Version(773), b"fork-00000000002") else {
         return Error(Exit(status: 25))
     }
     if reach.place != again.place || again.base != "/place/fork/hirsel" || first_cut != again_cut {
         return Error(Exit(status: 26))
     }
-    let Ok(places.Forked(ensured: Exists(by_cut), cut: third_cut)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", Cut(first_cut)) else {
+    let Ok(places.Forked(ensured: Exists(by_cut), cut: third_cut)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", before.place, Cut(first_cut), b"fork-00000000003") else {
         return Error(Exit(status: 36))
     }
     if by_cut.place != reach.place || third_cut != first_cut {
         return Error(Exit(status: 37))
     }
     for i in 0u64 .. 17 {
-        match (i, places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024))) {
+        match (i, places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", before.place, At(1024), b"fork-00000000004")) {
             (0, Error(Full(Limit(KeyBytes(255))))) => {},
             (1, Error(Conflict)) => {},
             (2, Error(Gone)) => {},
@@ -188,26 +209,26 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
             _ => return Error(Exit(status: 27)),
         }
     }
-    let Error(Unsupported) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024)) else {
+    let Error(Unsupported) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", before.place, At(1024), b"fork-00000000004") else {
         return Error(Exit(status: 28))
     }
-    let Error(Full(ForkPhysicalBytes)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024)) else {
+    let Error(Full(ForkPhysicalBytes)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", before.place, At(1024), b"fork-00000000004") else {
         return Error(Exit(status: 29))
     }
-    let Error(CutMismatch) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024)) else {
+    let Error(CutMismatch) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", before.place, At(1024), b"fork-00000000004") else {
         return Error(Exit(status: 38))
     }
-    let Error(CutExpired) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024)) else {
+    let Error(CutExpired) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", before.place, At(1024), b"fork-00000000004") else {
         return Error(Exit(status: 39))
     }
-    let Error(Full(CutBudget)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024)) else {
+    let Error(Full(CutBudget)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", before.place, At(1024), b"fork-00000000004") else {
         return Error(Exit(status: 40))
     }
-    let Error(Unavailable) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024)) else {
+    let Error(InDoubt) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", before.place, At(1024), b"fork-00000000004") else {
         return Error(Exit(status: 30))
     }
     // A malformed success terminates the stream; the next request must not reach it.
-    let Error(Unavailable) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", Latest) else {
+    let Error(Unavailable) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", before.place, Latest, fork_id) else {
         return Error(Exit(status: 31))
     }
     Ok(())
@@ -243,6 +264,7 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     let service = std::thread::spawn(move || {
         let mut frames = Vec::new();
         let mut publishes = 0u8;
+        let mut upgrades = [11, 2, 25].into_iter();
         let mut fork_replies = [
             vec![0, 1],
             vec![0, 0],
@@ -311,9 +333,15 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
                         field(&mut reply, b"t");
                     }
                 }
+                15 => {
+                    field(&mut reply, b"p1");
+                    reply.extend(3u64.to_le_bytes());
+                }
                 6 => {
-                    reply = vec![11];
-                    field(&mut reply, b"r");
+                    reply = vec![upgrades.next().unwrap()];
+                    if reply[0] == 11 {
+                        field(&mut reply, b"r");
+                    }
                 }
                 8 => {
                     reply = fork_replies
@@ -419,9 +447,14 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     selected.extend_from_slice(&tree[8..]);
     field(&mut release, &selected);
     release.extend_from_slice(&suffix(None, None));
+    let mut inspect = vec![15];
+    field(&mut inspect, b"a/x");
+    inspect.extend_from_slice(&suffix(Some(b"a/"), None));
     let mut upgrade = vec![6];
     field(&mut upgrade, b"a/x");
     field(&mut upgrade, b"p1");
+    upgrade.extend(3u64.to_le_bytes());
+    field(&mut upgrade, b"upgrade-00000001");
     let mut fates = vec![0];
     fates.extend_from_slice(&0u64.to_le_bytes());
     field(&mut upgrade, &fates);
@@ -435,7 +468,17 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         field(&mut frame, b"a/y1");
         field(&mut frame, seed);
         field(&mut frame, b"a/y2");
+        field(&mut frame, b"p1");
         frame.extend_from_slice(selector);
+        field(
+            &mut frame,
+            match selector[0] {
+                0 => b"fork-00000000001",
+                1 => b"fork-00000000002",
+                3 => b"fork-00000000003",
+                _ => b"fork-00000000004",
+            },
+        );
         frame.extend_from_slice(&0u64.to_le_bytes());
         frame.extend_from_slice(&2u64.to_le_bytes());
         field(&mut frame, b"a/");
@@ -457,6 +500,9 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         release,
         publish.clone(),
         publish,
+        inspect,
+        upgrade.clone(),
+        upgrade.clone(),
         upgrade,
         remove,
         pool_ensure(Some(b"a/"), b"project-42"),
@@ -497,7 +543,14 @@ pub fn main(sessions: places.Places) -> Result[(), Exit] waits {
     let Error(Denied) = places.ensure(places.in_pool(selected, "project-42"), key, b"seed")
         else { return Error(Exit(status: 8)) }
     let Ok(Created(reach)) = places.ensure(selected, key, b"seed") else { return Error(Exit(status: 5)) }
-    let Error(Denied) = places.remove(selected, key, reach.place) else { return Error(Exit(status: 6)) }
+    let Error(Denied) = places.remove(places.ensure_only(selected), key, reach.place) else { return Error(Exit(status: 6)) }
+    let Error(Denied) = places.inspect(sessions, broken) else { return Error(Exit(status: 9)) }
+    let Error(Denied) = places.ensure_from(sessions, broken, b"", key, reach.place, Latest, b"fork-00000000001") else { return Error(Exit(status: 10)) }
+    let Error(Denied) = places.ensure_from(sessions, key, b"", broken, reach.place, Latest, b"fork-00000000001") else { return Error(Exit(status: 11)) }
+    let Error(Denied(..)) = places.publish(places.within(sessions, partition), places.Tree(package: ".", grants: list.new(), files: list.new(), assets: None)) else { return Error(Exit(status: 12)) }
+    let Ok(found) = places.inspect(selected, key) else { return Error(Exit(status: 13)) }
+    if found.place != reach.place || found.activation != 3u64 { return Error(Exit(status: 14)) }
+    let Error(Denied) = places.remove(selected, key, reach.place) else { return Error(Exit(status: 15)) }
     let Error(InDoubt) = places.ensure(selected, key, b"seed") else { return Error(Exit(status: 7)) }
     Ok(())
 }
@@ -548,7 +601,28 @@ pub fn main(sessions: places.Places) -> Result[(), Exit] waits {
         arg.extend_from_slice(&[0; 8]);
         field(&mut arg, &key);
         field(&mut arg, b"seed");
-        for attempt in 0..2u64 {
+        let birth = b"cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut inspect = vec![15];
+        inspect.extend((key.len() as u64).to_le_bytes());
+        inspect.extend(&key);
+        let mut remove = inspect.clone();
+        remove[0] = 2;
+        remove.extend(41u64.to_le_bytes());
+        remove.extend(birth);
+        let managed = |body: &[u8]| {
+            let mut out = Vec::new();
+            field(&mut out, &key);
+            out.extend(0u32.to_le_bytes());
+            out.extend(2u32.to_le_bytes());
+            field(&mut out, body);
+            out
+        };
+        let mut found = vec![0];
+        found.extend(41u64.to_le_bytes());
+        found.extend(birth);
+        found.extend(3u64.to_le_bytes());
+        for (attempt, arg) in (0u64..).zip([arg.clone(), managed(&inspect), managed(&remove), arg])
+        {
             let mut expected = vec![9];
             expected.extend_from_slice(&(attempt + 1).to_le_bytes());
             expected.extend_from_slice(&0u64.to_le_bytes());
@@ -567,6 +641,14 @@ pub fn main(sessions: places.Places) -> Result[(), Exit] waits {
                 reply.extend_from_slice(&[0; 13]);
                 field(&mut reply, b"cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
                 field(&mut reply, b"/place/session/hirsel");
+                host.write_all(&(reply.len() as u64).to_le_bytes()).unwrap();
+                host.write_all(&reply).unwrap();
+            } else if attempt < 3 {
+                let mut reply = vec![0x80];
+                reply.extend((attempt + 1).to_le_bytes());
+                reply.push(0);
+                reply.extend(2u32.to_le_bytes());
+                field(&mut reply, if attempt == 1 { &found } else { &[4] });
                 host.write_all(&(reply.len() as u64).to_le_bytes()).unwrap();
                 host.write_all(&reply).unwrap();
             }
@@ -742,61 +824,48 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         return Error(Exit(status: 17))
     }
 
-    // Narrowing denies resolve_cut before any frame reaches the service.
     let narrowed = places.within(hub, b"a/")
-    let Error(Denied) = places.resolve_cut(narrowed, b"b/x", Latest, EvaluateOnly) else {
-        return Error(Exit(status: 21))
+    let Ok(source) = places.inspect(narrowed, b"a/x") else { return Error(Exit(status: 18)) }
+    let request = b"resolve-00000001"
+    let Error(Denied) = places.resolve_cut(narrowed, b"b/x", source.place, Latest, EvaluateOnly, request) else { return Error(Exit(status: 21)) }
+    for p in [places.without_fork(narrowed), places.ensure_only(narrowed), places.in_pool(narrowed, "")] {
+        let Error(Denied) = places.resolve_cut(p, b"a/x", source.place, Latest, EvaluateOnly, request) else { return Error(Exit(status: 22)) }
     }
-    let Error(Denied) = places.resolve_cut(places.without_fork(narrowed), b"a/x", Latest, EvaluateOnly) else {
-        return Error(Exit(status: 22))
-    }
-    let Error(Denied) = places.resolve_cut(places.ensure_only(narrowed), b"a/x", Latest, EvaluateOnly) else {
-        return Error(Exit(status: 23))
-    }
-    let Error(Denied) = places.resolve_cut(places.in_pool(narrowed, ""), b"a/x", Latest, EvaluateOnly) else {
-        return Error(Exit(status: 24))
-    }
+    let Error(Denied) = places.resolve_cut(narrowed, b"a/x", source.place, Latest, EvaluateOnly, b"bad") else { return Error(Exit(status: 24)) }
 
-    // Rust service sends the hand-built §1.1 vector; Hirsel decodes and cross-checks it.
-    let Ok(got) = places.resolve_cut(narrowed, b"a/x", Version(773), EvaluateOnly) else {
+    let Ok(got) = places.resolve_cut(narrowed, b"a/x", source.place, Version(773), EvaluateOnly, b"resolve-00000002") else {
         return Error(Exit(status: 31))
     }
     if got != id || places.cut_id_bytes(got) != raw {
         return Error(Exit(status: 32))
     }
     let Error(Unsupported) = places.resolve_cut(
-        narrowed,
-        b"a/x",
-        At(1024),
-        Promotable(1700000000000u64, 4194304u64),
+        narrowed, b"a/x", source.place, At(1024), Promotable(1700000000000u64, 4194304u64), b"resolve-00000004",
     ) else {
         return Error(Exit(status: 33))
     }
-    let Error(SourceMissing) = places.resolve_cut(narrowed, b"a/x", Latest, EvaluateOnly) else {
+    let Error(SourceMissing) = places.resolve_cut(narrowed, b"a/x", source.place, Latest, EvaluateOnly, request) else {
         return Error(Exit(status: 34))
     }
-    let Error(Target(VersionAbsent)) = places.resolve_cut(narrowed, b"a/x", Latest, EvaluateOnly) else {
+    let Error(Target(VersionAbsent)) = places.resolve_cut(narrowed, b"a/x", source.place, Latest, EvaluateOnly, request) else {
         return Error(Exit(status: 35))
     }
-    let Error(CutMismatch) = places.resolve_cut(narrowed, b"a/x", Cut(id), EvaluateOnly) else {
+    let Error(CutMismatch) = places.resolve_cut(narrowed, b"a/x", source.place, Cut(id), EvaluateOnly, b"resolve-00000003") else {
         return Error(Exit(status: 38))
     }
-    let Error(CutExpired) = places.resolve_cut(narrowed, b"a/x", Cut(id), EvaluateOnly) else {
+    let Error(CutExpired) = places.resolve_cut(narrowed, b"a/x", source.place, Cut(id), EvaluateOnly, b"resolve-00000003") else {
         return Error(Exit(status: 39))
     }
     let Error(Full(CutBudget)) = places.resolve_cut(
-        narrowed,
-        b"a/x",
-        Latest,
-        Promotable(1700000000000u64, 4194304u64),
+        narrowed, b"a/x", source.place, Latest, Promotable(1700000000000u64, 4194304u64), b"resolve-00000005",
     ) else {
         return Error(Exit(status: 40))
     }
     // A malformed 100-byte OK reply breaks the stream; the next call must not reach it.
-    let Error(Unavailable) = places.resolve_cut(narrowed, b"a/x", Latest, EvaluateOnly) else {
+    let Error(InDoubt) = places.resolve_cut(narrowed, b"a/x", source.place, Latest, EvaluateOnly, request) else {
         return Error(Exit(status: 36))
     }
-    let Error(Unavailable) = places.resolve_cut(narrowed, b"a/x", Latest, EvaluateOnly) else {
+    let Error(Unavailable) = places.resolve_cut(narrowed, b"a/x", source.place, Latest, EvaluateOnly, request) else {
         return Error(Exit(status: 37))
     }
     Ok(())
@@ -830,9 +899,7 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     vector.extend_from_slice(&0x6162_6364_6566_6768u64.to_le_bytes());
     vector.extend_from_slice(&0x7172_7374_7576_7778u64.to_le_bytes());
     vector.extend_from_slice(&0x8182_8384_8586_8788u64.to_le_bytes());
-    for i in 0u8..32 {
-        vector.push(0xa0 + i);
-    }
+    vector.extend(0xa0..0xc0);
     assert_eq!(vector.len(), 101);
 
     let (mut server, child) = UnixStream::pair().unwrap();
@@ -840,11 +907,15 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         out.extend_from_slice(bytes);
     };
+    let mut inspection = vec![0];
+    field(&mut inspection, b"p1");
+    inspection.extend(3u64.to_le_bytes());
     let ok_reply = [&[0u8][..], &vector].concat();
     let bad_ok_reply = [&[0u8][..], &vector[..100]].concat();
     let service = std::thread::spawn(move || {
         let mut frames = Vec::new();
         let mut replies = [
+            inspection,
             ok_reply,
             vec![18],
             vec![13],
@@ -882,11 +953,13 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         "cut_id_codec_and_resolve_cut_wire failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let resolve_frame = |selector: &[u8], mode: &[u8]| {
+    let resolve_frame = |selector: &[u8], mode: &[u8], request: &[u8]| {
         let mut frame = vec![7];
         field(&mut frame, b"a/x");
+        field(&mut frame, b"p1");
         frame.extend_from_slice(selector);
         frame.extend_from_slice(mode);
+        field(&mut frame, request);
         frame.extend_from_slice(&0u64.to_le_bytes());
         frame.extend_from_slice(&1u64.to_le_bytes());
         field(&mut frame, b"a/");
@@ -899,15 +972,26 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     promotable.extend_from_slice(&4_194_304u64.to_le_bytes());
     let mut cut_sel = vec![3u8];
     cut_sel.extend_from_slice(&vector);
+    let mut inspect = vec![15];
+    field(&mut inspect, b"a/x");
+    inspect.extend(0u64.to_le_bytes());
+    inspect.extend(1u64.to_le_bytes());
+    field(&mut inspect, b"a/");
+    inspect.extend([0; 9]);
     let expected = vec![
-        resolve_frame(&[1, 5, 3, 0, 0, 0, 0, 0, 0], &[0]),
-        resolve_frame(&[2, 0, 4, 0, 0, 0, 0, 0, 0], &promotable),
-        resolve_frame(&[0], &[0]),
-        resolve_frame(&[0], &[0]),
-        resolve_frame(&cut_sel, &[0]),
-        resolve_frame(&cut_sel, &[0]),
-        resolve_frame(&[0], &promotable),
-        resolve_frame(&[0], &[0]),
+        inspect,
+        resolve_frame(&[1, 5, 3, 0, 0, 0, 0, 0, 0], &[0], b"resolve-00000002"),
+        resolve_frame(
+            &[2, 0, 4, 0, 0, 0, 0, 0, 0],
+            &promotable,
+            b"resolve-00000004",
+        ),
+        resolve_frame(&[0], &[0], b"resolve-00000001"),
+        resolve_frame(&[0], &[0], b"resolve-00000001"),
+        resolve_frame(&cut_sel, &[0], b"resolve-00000003"),
+        resolve_frame(&cut_sel, &[0], b"resolve-00000003"),
+        resolve_frame(&[0], &promotable, b"resolve-00000005"),
+        resolve_frame(&[0], &[0], b"resolve-00000001"),
     ];
     assert_eq!(service.join().unwrap(), expected);
 }

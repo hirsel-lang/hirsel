@@ -142,7 +142,7 @@ See the [`effects` module](https://github.com/hirsel-lang/durable/blob/main/tena
   `places.on(p, template)` when the row names a template. `Created` and `Exists` both
   answer `Reached(reach)`. **`Remove`** calls `places.remove(p, key, expected)` and answers
   `Removed`. A refusal answers `Refused(r)`. **`Upgrade(template, fates)`** calls
-  `places.upgrade(places.on(p, template), key, expected, fates)` and answers `Moved(m)` or
+  `places.upgrade(places.on(p, template), key, expected, activation, request_id, fates)` and answers `Moved(m)` or
   `Unmoved(r)` (TEN-8).
 - **The answer is recorded by the fold.** `drive` runs the call as one keyed step and then
   the application's `fold` as one fenced transaction. The fold calls `settle`, which
@@ -193,8 +193,8 @@ When a call requires an active membership, the Hub checks that its directory row
 can name a later birth, so it cannot substitute for that check. Calls over the Front keep
 the callee's application authentication.
 
-A child can also hold delegated `Places(parameter, class)` for `ensure` and `list` in
-another approved class of the same Hub. `places.delegated_prefix` gives the child its
+A child can also hold delegated `Places(parameter, class)` in another approved class
+of the same Hub. Its [rights and budgets](app.md) apply along the entire chain. `places.delegated_prefix` gives the child its
 birth prefix. To name a session, append `keys.join([session])` to that prefix and pass
 the complete key to `ensure`. The registry checks the prefix and any narrower `within`
 or `on` selection. Every delegated creation counts against the target class's ordinary

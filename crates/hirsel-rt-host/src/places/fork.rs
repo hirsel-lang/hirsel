@@ -1,6 +1,6 @@
 //! Fork and cut management wire shapes (`ENSURE_FROM` tag 8, `RESOLVE_CUT` tag 7),
 //! selector-3 (`Cut(CutId)`) admission, and recording refusal checks.
-use super::{ENSURE_FROM, FULL, OK, RESOLVE_CUT, take_field, valid_full};
+use super::{ENSURE_FROM, FULL, INSPECT, OK, RESOLVE_CUT, UPGRADE, take_field, valid_full};
 
 /// Fixed 101-byte LE `CutId` wire representation.
 pub(super) const CUT_ID_BYTES: usize = 101;
@@ -11,7 +11,7 @@ pub(super) fn valid_fork_refusal(tag: u8, body: &[u8]) -> bool {
         FULL => valid_full(body),
         15 => matches!(body, [0..=5]),
         // 20 = CutMismatch, 21 = CutExpired, 22 = Full(CutBudget).
-        2..=6 | 10 | 13 | 14 | 16..=24 => body.is_empty(),
+        2..=6 | 10 | 13 | 14 | 16..=25 => body.is_empty(),
         _ => false,
     }
 }
@@ -55,47 +55,94 @@ pub(super) fn fork_keys(mut body: &[u8]) -> Option<(&[u8], &[u8])> {
     let destination = take_field(&mut body)?;
     let _seed = take_field(&mut body)?;
     let source = take_field(&mut body)?;
-    let _selector = take_fork_selector(&mut body)?;
+    take_birth(&mut body)?;
+    take_fork_selector(&mut body)?;
+    take_intent(&mut body)?;
     body.is_empty().then_some((destination, source))
 }
 
 pub(super) fn resolve_cut_key(mut body: &[u8]) -> Option<&[u8]> {
     let source = take_field(&mut body)?;
-    let _selector = take_fork_selector(&mut body)?;
-    match body {
-        [0] => Some(source),
-        [1, rest @ ..] if rest.len() == 16 => Some(source),
-        _ => None,
-    }
+    take_birth(&mut body)?;
+    take_fork_selector(&mut body)?;
+    body = match body {
+        [0, rest @ ..] => rest,
+        [1, rest @ ..] => rest.get(16..)?,
+        _ => return None,
+    };
+    take_intent(&mut body)?;
+    body.is_empty().then_some(source)
 }
 
-#[cfg(any(feature = "record", feature = "unit-check"))]
-pub(super) fn cut_surface_request(request: &[u8]) -> bool {
-    match request {
-        [RESOLVE_CUT, ..] => true,
-        [ENSURE_FROM, body @ ..] => {
-            let mut body = body;
-            let Some(_) = take_field(&mut body) else {
-                return false;
-            };
-            let Some(_) = take_field(&mut body) else {
-                return false;
-            };
-            let Some(_) = take_field(&mut body) else {
-                return false;
-            };
-            body.first() == Some(&FORK_SELECTOR_CUT)
-        }
+pub(super) fn take_birth(body: &mut &[u8]) -> Option<()> {
+    let birth = take_field(body)?;
+    (!birth.is_empty() && std::str::from_utf8(birth).is_ok()).then_some(())
+}
+
+fn take_intent(body: &mut &[u8]) -> Option<()> {
+    (take_field(body)?.len() == 16).then_some(())
+}
+
+pub(super) fn upgrade_key(mut body: &[u8]) -> Option<&[u8]> {
+    let key = take_field(&mut body)?;
+    take_birth(&mut body)?;
+    body = body.get(8..)?;
+    take_intent(&mut body)?;
+    let fates = take_field(&mut body)?;
+    let [0..=2, rest @ ..] = fates else {
+        return None;
+    };
+    let (count, mut rows) = rest.split_first_chunk::<8>()?;
+    for _ in 0..u64::from_le_bytes(*count) {
+        take_field(&mut rows)?;
+        let [1 | 2, tail @ ..] = rows else {
+            return None;
+        };
+        rows = tail;
+    }
+    (body.is_empty() && rows.is_empty()).then_some(key)
+}
+
+pub(super) fn valid_inspection(mut body: &[u8]) -> bool {
+    take_birth(&mut body).is_some() && body.len() == 8
+}
+
+pub(super) fn valid_upgrade_reply(tag: u8, mut body: &[u8]) -> bool {
+    match tag {
+        OK => matches!(body, [0 | 1]),
+        FULL => valid_full(body),
+        2..=6 | 10 | 25 => body.is_empty(),
+        11 | 12 => take_field(&mut body).is_some_and(|value| {
+            body.is_empty() && (tag == 11 || std::str::from_utf8(value).is_ok())
+        }),
         _ => false,
     }
 }
 
 #[cfg(feature = "unit-check")]
 pub fn check_management_reply_shapes() -> std::io::Result<()> {
-    use super::{ENSURE, LIST, UPGRADE, exchange};
+    use super::{ENSURE, LIST, delegate, exchange};
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
+    for op in [UPGRADE, RESOLVE_CUT, ENSURE_FROM] {
+        assert_eq!(delegate::transport_status(op, 24), 25);
+        assert_eq!(delegate::transport_status(op, 23), 25);
+        assert_eq!(delegate::transport_status(op, 21), 5);
+        assert_eq!(
+            delegate::answer(op, &[2, 0, 0, 0, 1, 0, 0, 0, 25]),
+            Some((25, Vec::new()))
+        );
+        assert!(delegate::answer(op, &[2, 0, 0, 0, 1, 0, 0, 0, 25, 0]).is_none());
+        assert!(delegate::answer(op, &[1, 0, 0, 0, 1, 0, 0, 0, 25]).is_none());
+    }
+    assert_eq!(
+        delegate::answer(ENSURE_FROM, &[2, 0, 0, 0, 1, 0, 0, 0, 24]),
+        Some((24, Vec::new()))
+    );
+    assert_eq!(delegate::transport_status(super::REMOVE, 24), 24);
+    assert!(delegate::answer(super::PUBLISH, &[2, 0, 0, 0, 1, 0, 0, 0, 0]).is_none());
+    super::grant_check::check_intents()?;
     let full = |kind: u8, bound: u64| [&[FULL, kind][..], &bound.to_le_bytes()].concat();
     let ok_cut = [&[OK][..], &[0x42; CUT_ID_BYTES]].concat();
     let short_cut = [&[OK][..], &[0x42; CUT_ID_BYTES - 1]].concat();
@@ -121,7 +168,7 @@ pub fn check_management_reply_shapes() -> std::io::Result<()> {
         (UPGRADE, full(12, 0), true),
         (UPGRADE, full(12, 0)[..9].to_vec(), false),
         // `ENSURE_FROM` OK appends 101 B CutId; `RESOLVE_CUT` (tag 7)
-        // OK carries 101 B CutId. Fork refusals 20 through 24 have an empty body.
+        // OK carries 101 B CutId. Fork refusals 20 through 25 have an empty body.
         (ENSURE_FROM, fork_ok(&[0x42; CUT_ID_BYTES]), true),
         (ENSURE_FROM, fork_ok(&[]), false),
         (ENSURE_FROM, fork_ok(&[0x42; CUT_ID_BYTES - 1]), false),
@@ -136,7 +183,8 @@ pub fn check_management_reply_shapes() -> std::io::Result<()> {
         (RESOLVE_CUT, vec![23], true),
         (RESOLVE_CUT, vec![24], true),
         (RESOLVE_CUT, vec![24, 0], false),
-        (RESOLVE_CUT, vec![25], false),
+        (RESOLVE_CUT, vec![25], true),
+        (RESOLVE_CUT, vec![25, 0], false),
         (ENSURE_FROM, vec![20], true),
         (ENSURE_FROM, vec![21], true),
         (ENSURE_FROM, vec![22], true),
@@ -144,7 +192,25 @@ pub fn check_management_reply_shapes() -> std::io::Result<()> {
         (ENSURE_FROM, vec![23], true),
         (ENSURE_FROM, vec![24], true),
         (ENSURE_FROM, vec![24, 0], false),
-        (ENSURE_FROM, vec![25], false),
+        (ENSURE_FROM, vec![25], true),
+        (ENSURE_FROM, vec![25, 0], false),
+        (UPGRADE, vec![25], true),
+        (UPGRADE, vec![25, 0], false),
+        (UPGRADE, vec![0, 0], true),
+        (UPGRADE, vec![0, 1], true),
+        (UPGRADE, vec![0], false),
+        (UPGRADE, vec![0, 2], false),
+        (INSPECT, vec![0], false),
+        (
+            INSPECT,
+            vec![0, 1, 0, 0, 0, 0, 0, 0, 0, b'p', 2, 0, 0, 0, 0, 0, 0, 0],
+            true,
+        ),
+        (
+            INSPECT,
+            vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 255, 2, 0, 0, 0, 0, 0, 0, 0],
+            false,
+        ),
     ] {
         let (mut client, mut registry) = UnixStream::pair()?;
         registry.write_all(&(payload.len() as u64).to_le_bytes())?;
@@ -167,7 +233,9 @@ pub fn check_management_reply_shapes() -> std::io::Result<()> {
         put_field(&mut body, b"a/dst");
         put_field(&mut body, b"seed");
         put_field(&mut body, b"a/src");
+        put_field(&mut body, b"source");
         body.extend_from_slice(selector);
+        put_field(&mut body, &[7; 16]);
         body
     };
     let mut cut_sel = Vec::with_capacity(1 + CUT_ID_BYTES);
@@ -183,11 +251,24 @@ pub fn check_management_reply_shapes() -> std::io::Result<()> {
     assert_eq!(fork_keys(&build_fork_body(&too_long_sel)), None);
     assert_eq!(fork_keys(&build_fork_body(&[4])), None);
 
+    let mut invalid = build_fork_body(&[0]);
+    invalid.truncate(invalid.len() - 24);
+    for id in [vec![], vec![1; 15], vec![1; 17]] {
+        let mut body = invalid.clone();
+        put_field(&mut body, &id);
+        assert!(fork_keys(&body).is_none());
+    }
+    invalid.truncate(invalid.len() - 15);
+    invalid.push(0);
+    assert!(fork_keys(&invalid).is_none());
+
     let build_resolve_body = |selector: &[u8], mode: &[u8]| {
         let mut body = Vec::new();
         put_field(&mut body, b"a/src");
+        put_field(&mut body, b"source");
         body.extend_from_slice(selector);
         body.extend_from_slice(mode);
+        put_field(&mut body, &[7; 16]);
         body
     };
     assert_eq!(
@@ -198,6 +279,17 @@ pub fn check_management_reply_shapes() -> std::io::Result<()> {
         resolve_cut_key(&build_resolve_body(&cut_sel, &[0])),
         Some(&b"a/src"[..])
     );
+    let mut invalid = build_resolve_body(&[0], &[0]);
+    invalid.pop();
+    assert!(resolve_cut_key(&invalid).is_none());
+    for birth in [&[][..], &[0xff]] {
+        let mut body = Vec::new();
+        put_field(&mut body, b"a/src");
+        put_field(&mut body, birth);
+        body.extend([0, 0]);
+        put_field(&mut body, &[7; 16]);
+        assert!(resolve_cut_key(&body).is_none());
+    }
     let mut promotable = vec![1u8];
     promotable.extend_from_slice(&1_700_000_000_000u64.to_le_bytes());
     promotable.extend_from_slice(&4_194_304u64.to_le_bytes());
@@ -230,8 +322,6 @@ pub fn check_management_reply_shapes() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Under recording (`recording::owns(&provider)`), `RESOLVE_CUT` (tag 7) and
-/// `ENSURE_FROM` with selector 3 (`Cut`) refuse with `Unavailable` before sending any frame.
 #[cfg(all(feature = "unit-check", feature = "record"))]
 pub fn check_cut_recording_refusal(
     taped: hirsel_rt_kernel::provider::Provider,
@@ -248,22 +338,35 @@ pub fn check_cut_recording_refusal(
     use std::os::unix::net::UnixStream;
 
     assert!(hirsel_rt_kernel::recording::owns(&taped));
+    let mut prefix = vec![41];
+    prefix.extend([b'c'; 41]);
     let (mut peer, client) = UnixStream::pair()?;
-    let binding = Binding::start(
+    let mut binding = Binding::start(
         client,
-        vec![(0, Slot::Manager)],
+        vec![
+            (0, Slot::Manager),
+            (1, Slot::Called(Some(prefix.clone().into()))),
+            (0, Slot::Manager),
+            (1, Slot::Called(Some(prefix.clone().into()))),
+        ],
         false,
         exchange::SourceWindow::DEFAULT,
         None,
     )
     .map_err(std::io::Error::other)?;
-    let handle = binding.places[0].handle();
-    let grant = Grant {
-        kind: GrantKind::Places as u8,
-        provider: &raw const taped,
-        handle,
-        terminal: false,
-    };
+    for place in &mut binding.places[2..] {
+        place.templates.push(vec![7; 32]);
+    }
+    let grants: Vec<_> = binding
+        .places
+        .iter()
+        .map(|place| Grant {
+            kind: GrantKind::Places as u8,
+            provider: &raw const taped,
+            handle: place.handle(),
+            terminal: false,
+        })
+        .collect();
     unsafe extern "C" fn nop_diag(_: *mut u8, _: *const u8, _: usize) {}
     let config = Config {
         root_limit: 1 << 20,
@@ -277,8 +380,8 @@ pub fn check_cut_recording_refusal(
         describe: None,
         scheduler: SchedulerProvider::default(),
         stop_fd: -1,
-        capabilities: &raw const grant,
-        capabilities_len: 1,
+        capabilities: grants.as_ptr(),
+        capabilities_len: grants.len(),
         close_grants: None,
         launch: std::ptr::null(),
         describe_output: None,
@@ -290,33 +393,50 @@ pub fn check_cut_recording_refusal(
         out.extend_from_slice(&(value.len() as u64).to_le_bytes());
         out.extend_from_slice(value);
     };
-    let mut resolve_latest = vec![RESOLVE_CUT];
-    put_field(&mut resolve_latest, b"a/src");
-    resolve_latest.push(0);
-    resolve_latest.push(0);
-
-    let mut ensure_cut = vec![ENSURE_FROM];
-    put_field(&mut ensure_cut, b"a/dst");
-    put_field(&mut ensure_cut, b"seed");
-    put_field(&mut ensure_cut, b"a/src");
-    ensure_cut.push(FORK_SELECTOR_CUT);
-    ensure_cut.extend_from_slice(&[0x11; CUT_ID_BYTES]);
-
-    let mut ensure_latest = vec![ENSURE_FROM];
-    put_field(&mut ensure_latest, b"a/dst");
-    put_field(&mut ensure_latest, b"seed");
-    put_field(&mut ensure_latest, b"a/src");
-    ensure_latest.push(0);
-
-    assert!(cut_surface_request(&resolve_latest));
-    assert!(cut_surface_request(&ensure_cut));
-    assert!(!cut_surface_request(&ensure_latest));
-
+    let mut src = prefix.clone();
+    src.extend([1, b's']);
+    let mut dst = prefix;
+    dst.extend([1, b'd']);
+    let mut resolve = vec![RESOLVE_CUT];
+    put_field(&mut resolve, &src);
+    put_field(&mut resolve, b"source");
+    resolve.extend([0, 0]);
+    put_field(&mut resolve, &[6; 16]);
+    let mut inspect = vec![INSPECT];
+    put_field(&mut inspect, &src);
+    let mut remove = vec![super::REMOVE];
+    put_field(&mut remove, &src);
+    put_field(&mut remove, b"source");
+    let mut upgrade = remove.clone();
+    upgrade[0] = UPGRADE;
+    upgrade.extend(3u64.to_le_bytes());
+    put_field(&mut upgrade, &[7; 16]);
+    put_field(&mut upgrade, &[0; 9]);
     let mut publish = vec![super::PUBLISH];
     put_field(&mut publish, &[0; 32]);
     let mut stage = vec![super::STAGE_ASSETS];
     put_field(&mut stage, &[0; 17]);
-    for request in [&resolve_latest, &ensure_cut, &publish, &stage] {
+    let mut requests = vec![resolve, inspect, publish, stage];
+    for selector in 0..=3 {
+        let mut fork = vec![ENSURE_FROM];
+        put_field(&mut fork, &dst);
+        put_field(&mut fork, b"seed");
+        put_field(&mut fork, &src);
+        put_field(&mut fork, b"source");
+        fork.push(selector);
+        match selector {
+            1 | 2 => fork.extend(7u64.to_le_bytes()),
+            3 => fork.extend([0x11; CUT_ID_BYTES]),
+            _ => (),
+        }
+        put_field(&mut fork, &[8; 16]);
+        requests.push(fork);
+    }
+    for (cap, request) in requests.iter().flat_map(|r| [(1, r), (2, r)]).chain([
+        (2, &remove),
+        (3, &upgrade),
+        (4, &upgrade),
+    ]) {
         let view = View {
             data: request.as_ptr(),
             len: request.len(),
@@ -327,7 +447,7 @@ pub fn check_cut_recording_refusal(
             capacity: 0,
         };
         let outcome = unsafe {
-            hirsel_core_places_call(&raw mut context, 1, &raw const view, &raw mut output, 0)
+            hirsel_core_places_call(&raw mut context, cap, &raw const view, &raw mut output, 0)
         };
         assert_eq!(outcome.status, 0);
         assert_eq!(outcome.error, IoError::OK);

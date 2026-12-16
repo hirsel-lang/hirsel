@@ -24,6 +24,10 @@ def render_golden_app(*, include_sidecar=True, published_items=False, allow_fork
     item_code = "app.published(item_worker, 4u64)" if published_items else "app.pinned(item_worker)"
     session_code = "app.published(item_worker, 4u64)" if published_items else "app.pinned(session_worker)"
 
+    sessions = "None" if published_items else (
+        "Some(app.Delegation(rights: [app.Ensure, app.List], depth: 1u32, births: 4u32, "
+        "retained_bytes: 0, templates: 0u32, builds: 0u32))"
+    )
     decls = [
         "        app.host(hub),",
         "        http.publish(hub_api),",
@@ -35,9 +39,9 @@ def render_golden_app(*, include_sidecar=True, published_items=False, allow_fork
     decls.extend([
         "        app.limits(hub, 536870912u64),",
         '        app.placement(hub, "local-eu"),',
-        f'        app.class(hub, "items", {item_code}, app.ClassPolicy(children: 4u64, memory: 268435456u64, retire: app.Keep, room: app.{room}, fork: {str(allow_fork).lower()}, origin: {origin}, asset_bytes: 0, net_allowances: None)),',
-        f'        app.class(hub, "process_items", {item_code}, app.ClassPolicy(children: 4u64, memory: 268435456u64, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),',
-        f'        app.class(hub, "sessions", {session_code}, app.ClassPolicy(children: 4u64, memory: 268435456u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),',
+        f'        app.class(hub, "items", {item_code}, app.ClassPolicy(children: 4u64, memory: 268435456u64, retire: app.Keep, room: app.{room}, fork: {str(allow_fork).lower()}, origin: {origin}, asset_bytes: 0, net_allowances: None, delegation: None)),',
+        f'        app.class(hub, "process_items", {item_code}, app.ClassPolicy(children: 4u64, memory: 268435456u64, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),',
+        f'        app.class(hub, "sessions", {session_code}, app.ClassPolicy(children: 4u64, memory: 268435456u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: {sessions})),',
     ])
     if include_sidecar:
         decls.extend([

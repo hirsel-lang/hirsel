@@ -30,6 +30,7 @@ impl Record for Held {
 
 fn line(param: &str) -> ClassLine {
     ClassLine {
+        delegation: None,
         param: param.into(),
         code: Code::Published(vec![[1; 32], [2; 32]], 4),
         ceiling: ClassCeiling {
@@ -95,6 +96,16 @@ fn each_widening_names_its_field_and_narrowing_stays_inside() {
             l.origin = Some(ClassOrigin::Suffix("*.dev.test".into()))
         }),
         ("retire", |l| l.retire = Disposal::Delete),
+        ("delegation", |l| {
+            l.delegation = Some(crate::operator::Delegation {
+                rights: vec![crate::operator::PlaceRight::List],
+                depth: 1,
+                births: 1,
+                retained_bytes: 0,
+                templates: 0,
+                builds: 0,
+            })
+        }),
         ("net_allowances", |l| {
             l.net_allowances = Some(NetAllowances {
                 tcp_kernel_bytes: 1,

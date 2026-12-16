@@ -299,6 +299,7 @@ fn op_get_await_decision_flattens_plan_drops_uncomputed_and_keeps_u32_numeric() 
             fronts: vec![],
             packages: vec![],
             classes: vec![ClassLine {
+                delegation: None,
                 param: "tenants".into(),
                 code: crate::operator::Code::Pinned([0xab; 32]),
                 ceiling: crate::operator::ClassCeiling {

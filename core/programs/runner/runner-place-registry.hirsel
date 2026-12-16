@@ -10,6 +10,8 @@ pub type ClassRecord: codec + send {
 }
 
 pub type ForkIntent: codec + send {
+    request_id: Bytes,
+    expected_source: String,
     parent_key: Bytes,
     at: places.ForkAt,
     seed_digest: Bytes,
@@ -43,6 +45,8 @@ pub type ChildFate: codec + send =
     | Failed(ForkIntent, places.ForkRefused, Bytes)
 
 pub type ChildRecord: codec + send {
+    lineage: Option[List[GrantLink]] = None,
+    issued: Option[List[GrantCharge]] = None,
     class: u32,
     key: Bytes,
     seed: Bytes,
@@ -609,6 +613,11 @@ fn place_registry_ensure_for(
                         },
                     ))
                 }
+                if let Some(source) = view env.10 {
+                    if !visible_to_issuer(child, source.place) {
+                        return Error(EnsureDone(RegistryDenied))
+                    }
+                }
                 if option.is_some(env.8) && child.template != env.8 {
                     return Error(EnsureDone(RegistryDenied))
                 }
@@ -634,6 +643,27 @@ fn place_registry_ensure_for(
             rec
                 .incarnation = int.checked_add(rec.incarnation, 1u64)
                 ?=> |_| EnsureStore(Conflict("Place incarnation exhausted"))
+            let lineage = if let Some(source) = view env.10 {
+                let Some(limit) = source.limit else {
+                    return Error(EnsureDone(RegistryDenied))
+                }
+                let Some(
+                    take path,
+                ) = charge_birth(
+                    mut tx,
+                    env.1,
+                    source.place,
+                    env.2,
+                    limit,
+                    list.len(env.5) + list.len(env.6),
+                )
+                    ?=> EnsureStore else {
+                    return Error(EnsureDone(RegistryFull(limit.births)))
+                }
+                Some(take path)
+            } else {
+                None
+            }
             let place = place_key_from(env.3, rec.secret, rec.incarnation, env.5)
             store.put(mut tx, env.9, name, rec.incarnation) ?=> EnsureStore
             rec.live += 1u32
@@ -643,7 +673,9 @@ fn place_registry_ensure_for(
                 env.1,
                 place,
                 ChildRecord(
+                    issued: None,
                     class: env.2,
+                    lineage: take lineage,
                     key: clone(env.5),
                     seed: clone(env.6),
                     digest: clone(env.7),
@@ -683,18 +715,28 @@ pub fn place_registry_remove(
     remove_registry_birth(mut db, class, key, expected, None, None)
 }
 
+type RemovalScope: send {
+    partition: Option[Partition],
+    template: Option[Bytes],
+    issuer: Option[String],
+}
+
 fn remove_registry_birth(
     mut db: store.Db,
     class: PlaceClassBound,
     key: Bytes,
     expected: String,
     pending: Option[ForkHandoff],
-    partition: Option[Partition],
+    scope: Option[RemovalScope],
 ) -> Result[RegistryRemove, store.Error] waits {
     let (class_table, child_table) = place_registry(db)?
     let names = store.place_names(db)?
     let owed = store.place_retirements(db)?
     let local_store = store.identity(db)
+    let (partition, template, issuer) = match view scope {
+        Some(s) => (clone(s.partition), clone(s.template), clone(s.issuer)),
+        None => (None, None, None),
+    }
     let want = narrowed_room(class, local_store, partition)
     let removed = store.removed_forks(db)?
     let outcome = store.run(
@@ -712,6 +754,8 @@ fn remove_registry_birth(
             local_store,
             store.copy_env(removed),
             store.copy_env(want),
+            take template,
+            take issuer,
         ),
         fn(mut tx, env) -> Result[(String, Option[Bytes]), RemoveAbort] {
             let Some(found) = store.fetch(tx, env.0, env.2) ?=> RemoveStore else {
@@ -732,7 +776,11 @@ fn remove_registry_birth(
                 }
                 return Error(RemoveDone(RemoveAbsent))
             }
-            if child.class != env.2 || child.key != env.4 || !room_reachable(env.10, child.room) {
+            if child.class != env.2
+                || child.key != env.4
+                || !room_reachable(env.10, child.room)
+                || (option.is_some(env.11) && env.11 != child.template)
+                || (option.is_some(env.12) && env.12 != birth_issuer(child)) {
                 return Error(RemoveDone(RemoveDenied))
             }
             if let Some(work) = view env.7 {
@@ -761,22 +809,19 @@ fn remove_registry_birth(
                     rec.live -= 1u32
                 },
             }
-            if option.is_none(env.7) {
+            if let Some(work) = view env.7 {
+                let receipt = (env.2, clone(work.intent.request_id))
+                let _ = store.delete(mut tx, env.9, receipt) ?=> RemoveStore
+            } else {
                 match view child.fate {
                     Live(Empty(_)) => (),
                     Pending(i, _) | Failed(i, _, _) | Live(Fork(i, _, _)) => {
-                        let receipt = removed_fork_key(
-                            env.2,
-                            child.key,
-                            i.parent_key,
-                            i.at,
-                            i.seed_digest,
-                            i.requested_template,
-                        )
+                        let receipt = (env.2, clone(i.request_id))
                         store.put(mut tx, env.9, receipt, true) ?=> RemoveStore
                     },
                 }
             }
+            discharge_birth(mut tx, env.1, child) ?=> RemoveStore
             let handed = child_owner(child.fate)
             owe_room(mut rec, place, child.room)
             store.put(mut tx, env.0, env.2, rec) ?=> RemoveStore
@@ -827,6 +872,7 @@ pub fn place_registry_host_child(
                         template: clone(child.template),
                         handed: First,
                         room: clone(child.room),
+                        issuer: birth_issuer(child),
                     )
                     store.put(mut tx, env.0, env.1, child) ?=> HostChildStore
                     Ok(ChildLive(take fill))
@@ -844,6 +890,7 @@ pub fn place_registry_host_child(
                         template: clone(child.template),
                         handed,
                         room: clone(child.room),
+                        issuer: birth_issuer(child),
                     ))))
                 },
                 // Only the durable fork job can supply the verified seat and historical
@@ -862,6 +909,7 @@ pub fn place_registry_host_child(
                         template: clone(child.template),
                         handed: Other,
                         room: clone(child.room),
+                        issuer: birth_issuer(child),
                     ))))
                 },
                 Pending(_, _) | Failed(_, _, _) => Error(HostChildDone(ChildNone)),
@@ -1057,7 +1105,7 @@ pub type PlaceRegistryOp: send =
         Bytes,
         String,
         Option[ForkHandoff],
-        Option[Partition],
+        Option[RemovalScope],
         Sender[Result[RegistryRemove, store.Error]],
     )
     | RegistryListOp(
@@ -1373,9 +1421,10 @@ fn serve_hub_places(take job: HubPlacesTask) -> () waits {
         classes: classes,
     ) = take job
     let HubPlacesIo(
-        up: take up,
+        up: take pipe,
         tasks: take io,
     ) = hub_open_places_io(tasks, clock, take local, take upstream, local_to)
+    let mut up = take pipe
     // Only the manager hand-off holds the turn's local sender, so the turns end with it.
     let _ = take local_to
     if let Some(
@@ -1414,7 +1463,26 @@ fn serve_hub_places(take job: HubPlacesTask) -> () waits {
                 }
             },
             DelegateFrame(take ask) => {
-                if !serve_delegated_turn(up, box.unbox(take ask)) {
+                let turn = box.unbox(take ask)
+                {
+                    let FromChild(source) = view turn.control.source else {
+                        let _ = channel.send(turn.answer, Error(Denied))
+                        continue
+                    }
+                    let Some(ticket) = turn.control.ticket else {
+                        let _ = channel.send(turn.answer, Error(Denied))
+                        continue
+                    }
+                    up
+                        .delegate = Some(DelegateScope(
+                        ticket,
+                        param: turn.param,
+                        caller: string.from(source.caller),
+                    ))
+                }
+                let served = serve_delegated_turn(up, classes, take turn)
+                up.delegate = None
+                if !served {
                     break
                 }
             },
@@ -1490,7 +1558,7 @@ fn hub_handle_frame(
         let Some(bound) = hub_find_class(classes, param) else {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
-        let mut part_arg = match hub_narrowing(bound, take partition) {
+        let mut part_arg = match management_partition(up, bound, take partition) {
             Ok(take narrow) => take narrow,
             Error(_) => return hub_place_tag_reply(PLACE_REPLY_DENIED),
         }
@@ -1564,7 +1632,9 @@ fn hub_handle_frame(
         let Ok(expected) = string.from_utf8(take raw) else {
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
         }
-        let Some((param, prefixes, _, take partition)) = hub_parse_tail(frame, mut at) else {
+        let Some(
+            (param, prefixes, take template, take partition),
+        ) = hub_parse_tail(frame, mut at) else {
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
         }
         if !key_matches_prefixes(key, prefixes) {
@@ -1573,10 +1643,18 @@ fn hub_handle_frame(
         let Some(bound) = hub_find_class(classes, param) else {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
-        let mut part_arg = match hub_narrowing(bound, take partition) {
+        let mut part_arg = match management_partition(up, bound, take partition) {
             Ok(take narrow) => take narrow,
             Error(_) => return hub_place_tag_reply(PLACE_REPLY_DENIED),
         }
+        let mut guard = Some(RemovalScope(
+            partition: take part_arg,
+            template: take template,
+            issuer: match view up.delegate {
+                Some(d) => Some(string.from(d.caller)),
+                None => None,
+            },
+        ))
         let mut key_arg = Some(take key)
         let ans = host_head(
             head,
@@ -1589,7 +1667,7 @@ fn hub_handle_frame(
                     option.unwrap(replace(mut key_arg, None)),
                     string.from(expected),
                     None,
-                    replace(mut part_arg, None),
+                    replace(mut guard, None),
                     take done,
                 ))))
             },
@@ -1636,7 +1714,7 @@ fn hub_handle_frame(
         let Some(bound) = hub_find_class(classes, param) else {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
-        let mut part_arg = match hub_narrowing(bound, take partition) {
+        let mut part_arg = match management_partition(up, bound, take partition) {
             Ok(take narrow) => take narrow,
             Error(_) => return hub_place_tag_reply(PLACE_REPLY_DENIED),
         }
@@ -1716,31 +1794,47 @@ fn hub_handle_frame(
             None => hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE),
         }
     }
-    if tag == 6u8 {
+    if tag == 6u8 || tag == 15u8 {
         let Some(take key) = hub_places_field(frame, mut at) else {
-            return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
+            return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
-        let Some(expected) = hub_places_field(frame, mut at) else {
-            return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
-        }
-        let Some(take fates) = hub_places_field(frame, mut at) else {
-            return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
+        let mut intent: Bytes = list.new()
+        let expected = if tag == 6u8 {
+            let Some(take birth) = hub_places_field(frame, mut at) else {
+                return hub_place_tag_reply(PLACE_REPLY_DENIED)
+            }
+            let Some(activation) = hub_places_word(frame, mut at) else {
+                return hub_place_tag_reply(PLACE_REPLY_DENIED)
+            }
+            let Some(id) = hub_places_field(frame, mut at) else {
+                return hub_place_tag_reply(PLACE_REPLY_DENIED)
+            }
+            let Some(fates) = hub_places_field(frame, mut at) else {
+                return hub_place_tag_reply(PLACE_REPLY_DENIED)
+            }
+            if list.len(id) != 16u64 {
+                return hub_place_tag_reply(PLACE_REPLY_DENIED)
+            }
+            hub_put_bytes(mut intent, key)
+            list.put_word_le(mut intent, activation)
+            hub_put_bytes(mut intent, scoped_request_id(up, id))
+            hub_put_bytes(mut intent, fates)
+            take birth
+        } else {
+            b""
         }
         let Some(
             (param, prefixes, take template, take partition),
         ) = hub_parse_tail(frame, mut at) else {
-            return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
-        }
-        if !key_matches_prefixes(key, prefixes) {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
-        let Some(target_template) = view template else {
+        if !key_matches_prefixes(key, prefixes) || (tag == 6u8 && option.is_none(template)) {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
         let Some(bound) = hub_find_class(classes, param) else {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
-        let mut part_arg = match hub_narrowing(bound, take partition) {
+        let mut part_arg = match management_partition(up, bound, take partition) {
             Ok(take narrow) => take narrow,
             Error(_) => return hub_place_tag_reply(PLACE_REPLY_DENIED),
         }
@@ -1762,6 +1856,32 @@ fn hub_handle_frame(
         let Some(Ok(take current)) = take looked else {
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
         }
+        if tag == 15u8 {
+            let KeyLive(name, previous) = view current else {
+                return hub_place_tag_reply(3u8)
+            }
+            if option.is_some(template) && previous != template {
+                return hub_place_tag_reply(PLACE_REPLY_DENIED)
+            }
+            let mut query: Bytes = b"\x0f"
+            hub_put_bytes(mut query, string.as_bytes(name))
+            list.put_word_le(mut query, param)
+            list.put_word_le(mut query, 0u64)
+            if let Some(selected) = view template {
+                list.put_word_le(mut query, 1u64)
+                hub_put_bytes(mut query, selected)
+            } else {
+                list.put_word_le(mut query, 0u64)
+            }
+            list.push(mut query, 0u8)
+            return match hub_exchange_upstream(up, query) {
+                Some(take answer) => take answer,
+                None => hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE),
+            }
+        }
+        let Some(target_template) = view template else {
+            return hub_place_tag_reply(PLACE_REPLY_DENIED)
+        }
         let registered: Option[(String, Option[Bytes])] = match take current {
             KeyLive(
                 take name,
@@ -1776,7 +1896,7 @@ fn hub_handle_frame(
             Some((name, _)) => hub_put_bytes(mut upstream_req, string.as_bytes(name)),
             None => hub_put_bytes(mut upstream_req, b""),
         }
-        hub_put_bytes(mut upstream_req, fates)
+        hub_put_bytes(mut upstream_req, intent)
         list.put_word_le(mut upstream_req, param)
         list.put_word_le(mut upstream_req, 0u64)
         list.put_word_le(mut upstream_req, 1u64)
@@ -1787,11 +1907,14 @@ fn hub_handle_frame(
             _ => hub_put_bytes(mut upstream_req, b""),
         }
         let Some(take reply) = hub_exchange_upstream(up, upstream_req) else {
-            return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
+            return hub_place_tag_reply(25u8)
+        }
+        if reply == b"\x00\x02" {
+            return b"\x00\x01"
         }
         if list.len(reply) == 2u64 && reply[0u64] == PLACE_REPLY_OK && reply[1u64] <= 1u8 {
             let Some((name, _)) = view registered else {
-                return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
+                return hub_place_tag_reply(25u8)
             }
             let mut tpl_set = Some(clone(target_template))
             let saved = host_head(
@@ -1808,7 +1931,7 @@ fn hub_handle_frame(
                 },
             )
             if let Some(Ok(())) = saved {} else {
-                return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
+                return hub_place_tag_reply(25u8)
             }
         }
         return take reply

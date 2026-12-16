@@ -98,7 +98,7 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
     let tmpl = app.template("tmpl", "tmpl")
     app.new("release", [
         app.host(hub),
-        app.class(hub, "apps", app.pinned(tmpl), app.ClassPolicy(children: 4u64, memory: 268435456u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
+        app.class(hub, "apps", app.pinned(tmpl), app.ClassPolicy(children: 4u64, memory: 268435456u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),
     ])
 }
 "#,

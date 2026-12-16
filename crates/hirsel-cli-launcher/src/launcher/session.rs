@@ -147,6 +147,7 @@ pub(crate) struct ChildFill {
     pub template: Option<Vec<u8>>,
     pub handed: Handed,
     pub room: ResolvedRoom,
+    pub issuer: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -969,3 +970,20 @@ pub use frame::{MAX_FRAME, write_frame};
 #[cfg(test)]
 #[path = "session_laws.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+#[test]
+fn child_fill_requires_explicit_issuer_provenance() {
+    let mut wire = vec![
+        1, 0, 0, 0, 0xaa, 2, 0, 0, 0, 0xbb, 0xcc, 1, 0, 0, 0, 0xdd, 1, 0, 0, 0, 1, 0, 0, 0, 0xee,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'p',
+    ];
+    assert!(ChildFill::decode(&wire).is_err());
+    wire.extend([1, 0, 0, 0, 41, 0, 0, 0]);
+    wire.extend([b'c'; 41]);
+    let fill = ChildFill::decode(&wire).unwrap();
+    assert_eq!(fill.issuer, Some("c".repeat(41)));
+    assert_eq!(fill.encode(), wire);
+    wire.pop();
+    assert!(ChildFill::decode(&wire).is_err());
+}

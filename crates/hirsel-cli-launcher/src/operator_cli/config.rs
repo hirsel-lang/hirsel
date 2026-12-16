@@ -290,6 +290,31 @@ fn class_line(class: &Class, code: Code) -> Result<ClassLine, Error> {
         param: class.param.clone(),
         code,
         ceiling: ceiling(grants)?,
+        delegation: class.policy.delegation.as_ref().map(|grant| {
+            use crate::operator::{Delegation, PlaceRight};
+            use hirsel_core_driver::app::PlaceRight as Right;
+            Delegation {
+                rights: grant
+                    .rights
+                    .iter()
+                    .map(|right| match right {
+                        Right::Ensure => PlaceRight::Ensure,
+                        Right::List => PlaceRight::List,
+                        Right::Fork => PlaceRight::Fork,
+                        Right::Remove => PlaceRight::Remove,
+                        Right::Stage => PlaceRight::Stage,
+                        Right::Publish => PlaceRight::Publish,
+                        Right::Upgrade => PlaceRight::Upgrade,
+                        Right::Delegate => PlaceRight::Delegate,
+                    })
+                    .collect(),
+                depth: grant.depth,
+                births: grant.births,
+                retained_bytes: grant.retained_bytes,
+                templates: grant.templates,
+                builds: grant.builds,
+            }
+        }),
         children: class.policy.children,
         memory: Some(class.policy.memory),
         retire: match class.policy.retire {
@@ -911,6 +936,7 @@ fn class_cores_preserve_presence_and_reject_duplicate_grants() {
 #[test]
 fn handover_ceiling_refuses_both_shared_rooms() {
     let mut line = ClassLine {
+        delegation: None,
         param: "workers".into(),
         code: Code::Pinned([0; 32]),
         ceiling: ceiling(vec![G::Handover]).unwrap(),

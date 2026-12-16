@@ -13,6 +13,7 @@ fn app_class_policy_binds_review_and_checks_the_owning_front() {
             children: 2, memory: 4096, retire: app.Keep, room: app.Process, fork: false,
             origin: Some(app.Suffix("*.apps.example")), asset_bytes: 32,
             net_allowances: Some(app.NetAllowances(tcp_kernel_bytes: 16, udp_kernel_bytes: 8, busy_poll_us: 1u32, hw_timestamps: false)),
+            delegation: None,
         )),
     ])
 }"#;
@@ -96,6 +97,42 @@ fn app_class_policy_binds_review_and_checks_the_owning_front() {
             .unwrap_err();
         assert!(err.message.contains(why), "{err}");
         assert_eq!((err.key.as_str(), err.slot.as_str()), ("hub", "sites"));
+    }
+    let delegated = source.replace("delegation: None", "delegation: Some(app.Delegation(rights: [app.List, app.Ensure], depth: 1u32, births: 2u32, retained_bytes: 64, templates: 0u32, builds: 0u32))");
+    let ordered = p.plan(&delegated, Command::Deploy).unwrap();
+    let reversed = p
+        .plan(
+            &delegated.replace("app.List, app.Ensure", "app.Ensure, app.List"),
+            Command::Deploy,
+        )
+        .unwrap();
+    assert_eq!(ordered.desired_bytes(), reversed.desired_bytes());
+    assert_ne!(ordered.desired_bytes(), plan.desired_bytes());
+    for (from, to) in [
+        ("app.List, app.Ensure", "app.List"),
+        ("births: 2u32", "births: 1u32"),
+        ("retained_bytes: 64", "retained_bytes: 32"),
+        ("depth: 1u32", "depth: 2u32"),
+        ("templates: 0u32", "templates: 1u32"),
+        ("builds: 0u32", "builds: 1u32"),
+    ] {
+        let changed = p
+            .plan(&delegated.replace(from, to), Command::Deploy)
+            .unwrap();
+        assert_ne!(
+            ordered.decision_digest(b"allow"),
+            changed.decision_digest(b"allow")
+        );
+    }
+    for (from, to, why) in [
+        ("app.Ensure", "app.List", "duplicate delegation right"),
+        ("app.Ensure", "app.Fork", "contradicts class policy"),
+        ("depth: 1u32", "depth: 0u32", "invalid delegation"),
+    ] {
+        let err = p
+            .plan(&delegated.replace(from, to), Command::Deploy)
+            .unwrap_err();
+        assert!(err.message.contains(why), "{err}");
     }
     for bad in ["asset_bytes: 3, asset_bytes: 4", "other_bytes: 3"] {
         assert!(

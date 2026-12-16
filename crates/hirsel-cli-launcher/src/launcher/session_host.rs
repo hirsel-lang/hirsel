@@ -604,6 +604,7 @@ impl Wire for ChildFill {
         w.option(&self.template, |w, template| w.bytes(template));
         self.handed.put(w);
         self.room.put(w);
+        w.option(&self.issuer, |w, issuer| w.bytes(issuer.as_bytes()));
     }
 
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
@@ -614,6 +615,7 @@ impl Wire for ChildFill {
             template: r.option(Reader::bytes)?,
             handed: Handed::get(r)?,
             room: ResolvedRoom::get(r)?,
+            issuer: r.option(Reader::string)?,
         })
     }
 }
