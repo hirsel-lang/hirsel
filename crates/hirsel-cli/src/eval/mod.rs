@@ -2,13 +2,11 @@ pub(crate) mod desk_frame;
 pub(crate) mod desk_host;
 pub(crate) mod desk_package;
 pub(crate) mod render;
-pub(crate) mod replay;
 pub(crate) mod wire;
 
-pub(crate) use replay::{EvalHistory, EvalReplaySpec};
 pub(crate) use wire::{
-    EvalDiagnostic, EvalReceipt, EvalWireReply, EvalWireRequest, OverlayDiffEntry,
-    reply_to_lsp_json,
+    EvalDiagnostic, EvalHistory, EvalReceipt, EvalReplaySpec, EvalWireReply, EvalWireRequest,
+    OverlayDiffEntry, reply_to_lsp_json,
 };
 
 use crate::launcher::session::DeskTarget;
@@ -766,21 +764,54 @@ fn build_check_request(
     }
 
     let target_module = if let Some(spec) = &req.replay {
-        if has_desk && spec.entry_kind != "Compute" {
+        let need_store_helper = has_desk && spec.entry_kind != "Compute";
+        let (module, wrapper, store_helper) = {
+            let head = check_req
+                .inputs
+                .packages
+                .last()
+                .ok_or_else(|| "missing head package for replay".to_owned())?;
+            plan_eval_replay(head, spec, need_store_helper)?
+        };
+        if !store_helper.is_empty() {
             let desk_id = PackageId::v1("desk");
-            replay::inject_store_replay_helper(&mut check_req.inputs.packages, &desk_id);
+            let store_id = PackageId::v1("store");
+            if let Some(store_pkg) = check_req
+                .inputs
+                .packages
+                .iter_mut()
+                .find(|p| p.package == store_id)
+            {
+                if !store_pkg.dependencies.contains(&desk_id) {
+                    store_pkg.dependencies.push(desk_id.clone());
+                }
+                if let Some(ns) = store_pkg.namespace.as_mut() {
+                    ns.aliases.insert("desk".into(), desk_id);
+                }
+                store_pkg.sources.push(ModuleSource {
+                    file: PathBuf::from("__hirsel_dev_replay_store.hirsel"),
+                    package_path: None,
+                    modules: vec!["store".into()],
+                    signatures: false,
+                    foreign: None,
+                    captured: Some(CapturedSource {
+                        on_disk: false,
+                        bytes: store_helper.into_bytes().into(),
+                        name: Some("__hirsel_dev_replay_store.hirsel".into()),
+                        test: false,
+                    }),
+                });
+            }
         }
         let head = check_req
             .inputs
             .packages
             .last_mut()
             .ok_or_else(|| "missing head package for replay".to_owned())?;
-        let target = replay::discover_replay_target(head, spec)?;
-        let wrapper = replay::build_replay_wrapper(spec, &target, EVAL_ENTRY, EVAL_SINK)?;
         head.sources.push(ModuleSource {
             file: PathBuf::from("__hirsel_replay.hirsel"),
             package_path: None,
-            modules: vec![target.module.clone()],
+            modules: vec![module.clone()],
             signatures: true,
             foreign: None,
             captured: Some(CapturedSource {
@@ -790,7 +821,7 @@ fn build_check_request(
                 test: false,
             }),
         });
-        target.module
+        module
     } else {
         let wrapper = build_wrapper_source(&req.source, req.is_module, has_desk);
         if let Some(head) = check_req.inputs.packages.last_mut() {
@@ -844,6 +875,94 @@ fn build_wrapper_source(source: &str, is_module: bool, has_desk: bool) -> String
             "pub fn {EVAL_SINK}[T](_value: T) {{}}\npub fn {EVAL_ENTRY}() {{\n    {EVAL_SINK}({{\n{source}\n    }})\n}}\n"
         )
     }
+}
+
+fn plan_eval_replay(
+    head: &PackageManifest,
+    spec: &EvalReplaySpec,
+    need_store_helper: bool,
+) -> Result<(String, String, String), String> {
+    let mut input = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    push_str(&mut input, &spec.entry_path);
+    push_str(&mut input, &spec.entry_kind);
+    push_str(&mut input, &spec.args_hex);
+    input.push(spec.caller_issuer);
+    push_str(&mut input, &spec.caller_subject_hex);
+    if let Some(history) = &spec.history {
+        input.push(1);
+        input.extend_from_slice(&history.version.to_le_bytes());
+        input.extend_from_slice(&history.at.to_le_bytes());
+        input.extend_from_slice(&history.seed.to_le_bytes());
+        push_str(&mut input, &history.trace_hex);
+    } else {
+        input.push(0);
+    }
+    push_str(&mut input, EVAL_ENTRY);
+    push_str(&mut input, EVAL_SINK);
+    input.push(u8::from(need_store_helper));
+    let sources: Vec<(String, &str)> = head
+        .sources
+        .iter()
+        .filter_map(|src| {
+            let bytes = &src.captured.as_ref()?.bytes;
+            let text = std::str::from_utf8(bytes).ok()?;
+            Some((src.modules.join("."), text))
+        })
+        .collect();
+    input.extend_from_slice(&(sources.len() as u64).to_le_bytes());
+    for (src_mod, text) in sources {
+        push_str(&mut input, &src_mod);
+        push_str(&mut input, text);
+    }
+    let reply = hirsel_core_eval::validate::run_program(
+        "hirsel.eval-replay.v1",
+        include_bytes!(concat!("../../eval-replay.", "ir")),
+        include_bytes!(concat!("../../eval-replay.", "digest")),
+        input,
+    )
+    .map_err(|err| format!("eval replay planner failed: {err}"))?;
+    let mut at = 0usize;
+    let take_str = |at: &mut usize| -> Result<String, String> {
+        let len_bytes: [u8; 8] = reply
+            .get(*at..*at + 8)
+            .ok_or_else(|| "malformed eval replay reply".to_owned())?
+            .try_into()
+            .map_err(|_| "malformed eval replay reply".to_owned())?;
+        *at += 8;
+        let len = usize::try_from(u64::from_le_bytes(len_bytes))
+            .map_err(|_| "malformed eval replay reply".to_owned())?;
+        let text = std::str::from_utf8(
+            reply
+                .get(*at..*at + len)
+                .ok_or_else(|| "malformed eval replay reply".to_owned())?,
+        )
+        .map_err(|_| "malformed eval replay reply".to_owned())?
+        .to_owned();
+        *at += len;
+        Ok(text)
+    };
+    let status = *reply
+        .first()
+        .ok_or_else(|| "malformed eval replay reply".to_owned())?;
+    at += 1;
+    if status == 1 {
+        let message = take_str(&mut at)?;
+        return Err(message);
+    }
+    if status != 0 {
+        return Err("malformed eval replay reply".to_owned());
+    }
+    let module = take_str(&mut at)?;
+    let wrapper = take_str(&mut at)?;
+    let store_helper = take_str(&mut at)?;
+    if at != reply.len() {
+        return Err("malformed eval replay reply".to_owned());
+    }
+    Ok((module, wrapper, store_helper))
 }
 
 #[cfg(test)]

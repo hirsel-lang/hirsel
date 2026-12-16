@@ -8,6 +8,27 @@ pub(crate) const DEFAULT_READ_BYTES: u64 = 64 << 20;
 pub(crate) const DEFAULT_ACTIVATIONS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct EvalReplaySpec {
+    pub(crate) entry_path: String,
+    pub(crate) entry_kind: String,
+    pub(crate) args_hex: String,
+    pub(crate) caller_issuer: u8,
+    pub(crate) caller_subject_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) history: Option<EvalHistory>,
+}
+
+/// The dev history reader lease a replay reads through, and the call context it replays with.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct EvalHistory {
+    pub(crate) token: u64,
+    pub(crate) version: u64,
+    pub(crate) at: u64,
+    pub(crate) seed: u64,
+    pub(crate) trace_hex: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct EvalWireRequest {
     pub(crate) source: String,
     pub(crate) is_module: bool,
@@ -22,7 +43,7 @@ pub(crate) struct EvalWireRequest {
     #[serde(default)]
     pub(crate) what_if: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) replay: Option<super::replay::EvalReplaySpec>,
+    pub(crate) replay: Option<EvalReplaySpec>,
     pub(crate) libraries: Option<String>,
 }
 
