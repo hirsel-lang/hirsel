@@ -11,7 +11,7 @@ use hirsel_core_layout::OutputKind;
 use serde::Serialize;
 use std::sync::LazyLock;
 
-#[path = "output/fix.rs"]
+#[path = "output/fix_worker.rs"]
 pub(super) mod fix;
 
 #[cfg(test)]

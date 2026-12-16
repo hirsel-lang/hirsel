@@ -2,19 +2,54 @@ use hirsel_core_driver::checked::Checked;
 use hirsel_core_driver::diagnostics::apply::{Admit, Candidate, Reason, Report};
 use hirsel_core_driver::diagnostics::verify::{self, Budget, Inputs, Pass};
 use hirsel_core_driver::{CheckRequest, Diagnostic, Driver, Meter, SourceFiles, working_sets};
+use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
 use hirsel_pkg::fs::WriteError;
 use hirsel_pkg::package_dir::MANIFEST;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 #[cfg(test)]
 #[path = "fix/tests.rs"]
 mod tests;
 
-/// Keep the base check's content-keyed parses and resolutions available to
-/// the candidate checks, even when the fix command runs locally.
+type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
+
+fn call<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> T {
+    static PROGRAM: LazyLock<Box<Program>> = LazyLock::new(|| {
+        Box::new(
+            hirsel_core_eval::validate::prepare_program(
+                "hirsel.request-fix.v1",
+                include_bytes!(concat!("../../../request-fix.", "ir")),
+                include_bytes!(concat!("../../../request-fix.", "digest")),
+            )
+            .expect("sealed request fix"),
+        )
+    });
+    let bytes = encode_fixed(&input).expect("request fix input");
+    read_fixed(&PROGRAM(bytes).expect("request fix worker")).expect("sealed request fix reply")
+}
+
+fn diag_key(d: &Diagnostic) -> Vec<u8> {
+    let fixes: Vec<_> = d
+        .fixes
+        .iter()
+        .map(|f| (f.applicability, &f.edits))
+        .collect();
+    encode_fixed(&(
+        &d.rule,
+        d.code,
+        &d.primary,
+        &d.message,
+        &d.declared,
+        &d.required,
+        fixes,
+    ))
+    .expect("request fix diagnostic key")
+}
+
 pub(in crate::request) fn warm_check(
     driver: &mut Driver,
     request: CheckRequest,
@@ -25,18 +60,13 @@ pub(in crate::request) fn warm_check(
 
 pub(crate) struct Run {
     pub(in crate::request) admit: Admit,
-    /// Check each round's candidate files and write none of them.
     pub(crate) dry_run: bool,
     pub(crate) report: Report,
     pub(in crate::request) again: bool,
-    /// The diagnostics of the last validated candidate, once the run wrote
-    /// it and asked for the check of the files on disk.
     published: Option<Vec<Diagnostic>>,
     terminal: Vec<Diagnostic>,
 }
 
-/// A checked set of files: what the next candidate check starts from, its
-/// diagnostics, and the path and text of each file a fix may edit.
 struct Tree<S> {
     state: S,
     rows: Vec<Diagnostic>,
@@ -60,11 +90,6 @@ impl Run {
         }
     }
 
-    /// Apply rounds of fixes to `tree` until one changes nothing. Each
-    /// round's candidate files are checked together by `check` before any is
-    /// written; a round whose check is inconclusive or introduces a diagnostic
-    /// is refused whole and ends the run. A file whose bytes on disk are no
-    /// longer the bytes the round was checked from is stale as a whole.
     fn settle<S>(
         &mut self,
         mut tree: Tree<S>,
@@ -149,10 +174,6 @@ impl Run {
         request.as_ref().ok().cloned()
     }
 
-    /// Run the fix rounds from the check of the files on disk. Returns true
-    /// when the run wrote files and needs them checked again; otherwise
-    /// `checked` and `sources` describe the files the run leaves, which for a
-    /// dry run are the last validated candidate.
     pub(in crate::request) fn after(
         &mut self,
         checked: &mut io::Result<Checked>,
@@ -229,25 +250,15 @@ impl Run {
     }
 
     pub(in crate::request) fn decorate(&self, diagnostics: &mut [Diagnostic]) {
-        for row in diagnostics {
-            if row.fixes.is_empty() {
-                continue;
-            }
-            if let Some(verified) = self.terminal.iter().find(|candidate| {
-                candidate.rule == row.rule
-                    && candidate.code == row.code
-                    && candidate.primary == row.primary
-                    && candidate.message == row.message
-                    && candidate.declared == row.declared
-                    && candidate.required == row.required
-                    && candidate.fixes.len() == row.fixes.len()
-                    && candidate
-                        .fixes
-                        .iter()
-                        .zip(&row.fixes)
-                        .all(|(a, b)| a.applicability == b.applicability && a.edits == b.edits)
-            }) {
-                for (fix, verified) in row.fixes.iter_mut().zip(&verified.fixes) {
+        let rows: Vec<_> = diagnostics
+            .iter()
+            .map(|row| (!row.fixes.is_empty()).then(|| diag_key(row)))
+            .collect();
+        let terminal: Vec<_> = self.terminal.iter().map(diag_key).collect();
+        let matches: Vec<Option<usize>> = call((1u8, rows, terminal));
+        for (row, matched) in diagnostics.iter_mut().zip(matches) {
+            if let Some(index) = matched {
+                for (fix, verified) in row.fixes.iter_mut().zip(&self.terminal[index].fixes) {
                     fix.verified = verified.verified.clone();
                 }
             }
@@ -255,84 +266,69 @@ impl Run {
     }
 
     fn text(&self) -> String {
-        let mut out = String::new();
-        if self.dry_run {
-            out += "dry run: no file was written\n";
-        }
-        for row in &self.report.applied {
-            out += &format!(
-                "fixed {} in {} (round {})\n",
-                row.rule, row.module, row.round
-            );
-        }
-        for granted in &self.report.grants {
-            let change = &granted.change;
-            let variant = change
-                .variant
-                .as_ref()
-                .map_or(String::new(), |variant| format!(" ({variant})"));
-            out += &format!(
-                "granted in {MANIFEST} {}{variant}: [{}] -> [{}] (round {})\n",
-                change.declaration,
-                change.before.join(", "),
-                change.after.join(", "),
-                granted.round
-            );
-        }
-        if let Some(rejected) = &self.report.rejected {
-            let why = match &rejected.introduced {
-                Some(first) => {
-                    let mut site = first.module.clone().unwrap_or_default();
-                    if let Some(span) = first.span {
-                        site += &format!(" {}..{}", span.start, span.end);
-                    }
-                    format!(
-                        "its candidate check first introduced {} at {site}: {}",
-                        first.rule.as_deref().unwrap_or("a diagnostic"),
-                        first.message
-                    )
-                }
-                None => reason(rejected.reason).to_owned(),
-            };
-            out += &format!("rejected round {} unwritten: {why}\n", rejected.round);
-            for fix in &rejected.fixes {
-                let edits = fix
-                    .edits
-                    .iter()
-                    .map(|edit| format!("{} {}..{}", edit.module, edit.span.start, edit.span.end))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                out += &format!("  tried {} in {}: {edits}\n", fix.rule, fix.module);
-            }
-            for candidate in &rejected.candidates {
-                out += &format!(
-                    "  candidate {} sha256 {}\n",
-                    candidate.module, candidate.sha256
-                );
-            }
-        }
-        for row in &self.report.refused {
-            out += &format!(
-                "not fixed {} in {}: {}\n",
-                row.rule,
-                row.module,
-                reason(row.reason)
-            );
-        }
-        out
-    }
-}
-
-fn reason(reason: Reason) -> &'static str {
-    match reason {
-        Reason::Applicability => "needs --maybe or --placeholder",
-        Reason::Candidates => "several candidate fixes",
-        Reason::Unavailable => "edits a file outside the workspace",
-        Reason::Stale => "the file changed since it was checked",
-        Reason::Overlap => "overlaps another edit",
-        Reason::Introduced => "the round's candidate check introduced a diagnostic",
-        Reason::Inconclusive => "the round's candidate check was inconclusive",
-        Reason::Rounds => "the round cap was reached",
+        let applied: Vec<_> = self
+            .report
+            .applied
+            .iter()
+            .map(|r| (r.round, r.rule.as_str(), r.module.as_str()))
+            .collect();
+        let grants: Vec<_> = self
+            .report
+            .grants
+            .iter()
+            .map(|g| {
+                (
+                    g.round,
+                    g.change.declaration.as_str(),
+                    g.change.variant.as_deref(),
+                    g.change.before.as_slice(),
+                    g.change.after.as_slice(),
+                )
+            })
+            .collect();
+        let rejected = self.report.rejected.as_ref().map(|r| {
+            let intro = r.introduced.as_ref().map(|f| {
+                (
+                    f.module.as_deref(),
+                    f.span.map(|s| (s.start, s.end)),
+                    f.rule.as_deref(),
+                    f.message.as_str(),
+                )
+            });
+            let fixes: Vec<_> = r
+                .fixes
+                .iter()
+                .map(|f| {
+                    let edits: Vec<_> = f
+                        .edits
+                        .iter()
+                        .map(|e| (e.module.as_str(), e.span.start, e.span.end))
+                        .collect();
+                    (f.rule.as_str(), f.module.as_str(), edits)
+                })
+                .collect();
+            let cands: Vec<_> = r
+                .candidates
+                .iter()
+                .map(|c| (c.module.as_str(), c.sha256.as_str()))
+                .collect();
+            (r.round, r.reason, intro, fixes, cands)
+        });
+        let refused: Vec<_> = self
+            .report
+            .refused
+            .iter()
+            .map(|r| (r.rule.as_str(), r.module.as_str(), r.reason))
+            .collect();
+        call((
+            0u8,
+            self.dry_run,
+            MANIFEST,
+            applied,
+            grants,
+            rejected,
+            refused,
+        ))
     }
 }
 
@@ -366,11 +362,6 @@ fn same_rows(a: &[Diagnostic], b: &[Diagnostic]) -> bool {
             .is_none()
 }
 
-/// Write each file of a validated round as `(path, before, after)`, or none
-/// of them when one no longer holds the bytes the round was checked from. A
-/// failed write restores the files the round already wrote, including the
-/// failed one when its rename had replaced it. When restoring fails too, the
-/// error names the failed write's file and error as well.
 fn publish(
     writes: &[(&Path, &[u8], &[u8])],
     write: &mut impl FnMut(&Path, &[u8]) -> Result<(), WriteError>,
