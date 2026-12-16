@@ -402,5 +402,38 @@ class MacCiWorkflowTest(unittest.TestCase):
             )
 
 
+class DarwinAntiRotWorkflowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow_path = mac_native.ROOT / ".github/workflows/darwin-antirot.yml"
+        cls.workflow_data = yaml.safe_load(cls.workflow_path.read_text(encoding="utf-8"))
+
+    def test_corpus_extracts_runtime_from_v2_env_json_envelope(self):
+        step = _find_named_step(self.workflow_data["jobs"]["corpus"], "Cross-link and check Mach-O structure")
+        runtime_lines = [line.strip() for line in step["run"].splitlines() if line.strip().startswith("runtime=$(")]
+        self.assertEqual(len(runtime_lines), 1, f"Expected one runtime=$(...) line, got {runtime_lines!r}")
+        expected_runtime = "/tmp/darwin-corpus/runtime/aarch64-apple-darwin/libhirsel_core_rt.a"
+        with tempfile.TemporaryDirectory() as scratch:
+            prefix = Path(scratch) / "darwin-corpus"
+            prefix.mkdir()
+            fake_hirsel = prefix / "hirsel"
+            fake_hirsel.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'if [[ "$*" != "env --target aarch64-apple-darwin --json" ]]; then exit 2; fi\n'
+                f'printf \'{{"v":2,"command":"env","result":{{"runtime":"{expected_runtime}"}}}}\\n\'\n',
+                encoding="utf-8",
+            )
+            fake_hirsel.chmod(0o755)
+            probe = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f'{runtime_lines[0]}\nprintf "%s" "$runtime"'],
+                check=True,
+                capture_output=True,
+                text=True,
+                env={"PATH": "/usr/bin:/bin", "prefix": str(prefix)},
+            )
+        self.assertEqual(probe.stdout, expected_runtime)
+
+
 if __name__ == "__main__":
     unittest.main()
