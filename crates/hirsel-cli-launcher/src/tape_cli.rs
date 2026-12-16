@@ -60,29 +60,26 @@ pub(crate) fn run_route(
     format::run_route(|buf| read(&mut file, buf)).map_err(replay_header_error)
 }
 
-pub fn skipped_units(path: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
+fn tape_reader(path: &Path) -> io::Result<impl FnMut(u64, &mut [u8]) -> io::Result<usize>> {
+    let mut file = File::open(path)?;
     let mut magic = [0u8; 8];
-    let is_sealed = {
-        let mut f = File::open(path)?;
-        f.read_exact(&mut magic).is_ok() && &magic == b"HTSEAL1\0"
-    };
-    let _scratch;
-    let plain_path = if is_sealed {
+    if file.read_exact(&mut magic).is_ok() && &magic == b"HTSEAL1\0" {
         let dir = tempfile::tempdir()?;
         let (opened, _) = portable::open(path, dir.path())?;
-        _scratch = Some(dir);
-        opened
-    } else {
-        _scratch = None;
-        path.to_path_buf()
-    };
-    let file = File::open(&plain_path)?;
-    let read_at = |offset, buf: &mut [u8]| loop {
-        match file.read_at(buf, offset) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            result => break result,
+        file = File::open(opened)?;
+    }
+    Ok(move |offset, buf: &mut [u8]| {
+        loop {
+            match file.read_at(buf, offset) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                result => break result,
+            }
         }
-    };
+    })
+}
+
+pub fn skipped_units(path: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
+    let read_at = tape_reader(path)?;
     let (index, _) = Index::open(read_at).map_err(block_error)?;
     let mut opaque = Vec::new();
     let mut pruned = Vec::new();
@@ -121,14 +118,150 @@ pub mod telemetry;
 #[path = "tape_prune.rs"]
 mod prune_cli;
 
-#[path = "tape_verify.rs"]
-mod verify_cli;
+#[cfg(test)]
+#[path = "tape_report_laws.rs"]
+mod tape_report_laws;
 
-pub use format::verify::{Verdict, Violation};
+pub use format::verify::Verdict;
 pub use prune_cli::{PruneCliError, PruneOptions, prune_file};
+
+#[derive(Debug)]
+pub enum VerifyCliError {
+    Io(io::Error),
+    UnsupportedFormat(u16),
+}
+
+impl std::fmt::Display for VerifyCliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::UnsupportedFormat(v) => {
+                write!(
+                    f,
+                    "unsupported tape format {v} (expected {})",
+                    format::FORMAT
+                )
+            }
+        }
+    }
+}
+
+pub fn verify_file(path: &Path) -> Result<format::verify::VerifyReport, VerifyCliError> {
+    let read_at = tape_reader(path).map_err(VerifyCliError::Io)?;
+    format::verify::verify(read_at).map_err(|err| match err {
+        format::verify::VerifyError::Source(e) => VerifyCliError::Io(e),
+        format::verify::VerifyError::UnsupportedFormat(v) => VerifyCliError::UnsupportedFormat(v),
+    })
+}
+
+pub fn verification_json(report: &format::verify::VerifyReport) -> io::Result<serde_json::Value> {
+    use format::verify::{RegisterWitness, Violation};
+    use hirsel_core_ids::encoding::{encode_fixed, write_fixed_vec};
+
+    let mut facts = encode_fixed(&(
+        report.verdict().name(),
+        report.sealed,
+        report.opaque,
+        report.pruned,
+        report.blobs,
+    ))?;
+    macro_rules! variants {
+        ($value:expr, $ty:ident, $($case:ident { $($field:ident),+ }),+ ; $($special:tt)*) => {
+            match $value {
+                $($ty::$case { $($field),+ } => {
+                    write_fixed_vec(&mut facts, &(stringify!($case), $($field),+))?;
+                },)+
+                $($special)*
+            }
+        };
+    }
+    for rows in [&report.violations, &report.unproven] {
+        write_fixed_vec(&mut facts, &rows.len())?;
+        for row in rows {
+            write_fixed_vec(&mut facts, &row.to_string())?;
+            variants!(row, Violation,
+                DamagedBlock { block },
+                CorruptStream { unit, stream, frame },
+                MissingBlob { unit, stream, frame, digest },
+                BlobDigestMismatch { digest, actual, block },
+                BlobCycle { cycle },
+                MissingChildStream { parent, spawn_index, child_stream, spawn_frame },
+                SpawnEntryMismatch { parent, spawn_frame, child, child_stream },
+                HelperEndMismatch { parent, take_frame, child, child_end_frame, field },
+                UnmatchedTake { receiver, take_frame, conn, sender, send_seq },
+                FifoOrderViolation { receiver, take_frame, conn, sender, expected_seq, observed_seq },
+                SendTakePayloadMismatch { sender, send_frame, receiver, take_frame, conn, send_seq },
+                DuplicateRelease { kind, home_stream, home_ordinal, first_unit, first_frame, second_unit, second_frame },
+                UnadoptedSurvivorRelease { kind, home_stream, home_ordinal, unit, frame };
+                Violation::CausalCycle { edges } => {
+                    write_fixed_vec(&mut facts, &("CausalCycle", edges.len()))?;
+                    for edge in edges {
+                        let (a, b) = (edge.from, edge.to);
+                        write_fixed_vec(&mut facts, &(a.stream, a.frame, b.stream, b.frame, edge.kind))?;
+                    }
+                }
+                Violation::RegisterViolation(witness) => {
+                    write_fixed_vec(&mut facts, "RegisterViolation")?;
+                    variants!(witness, RegisterWitness,
+                        UnmatchedRead { reader_unit, reader_stream, frame, home_stream, home_reg_ord, version, digest },
+                        NonMonotonicRead { reader_unit, reader_stream, frame, reader_ordinal, home_stream, home_reg_ord, prev_version, observed_version },
+                        InvalidRepeatCount { reader_unit, reader_stream, frame, repeat_count },
+                        DuplicatePublishVersion { home_stream, home_reg_ord, version, first_unit, first_frame, second_unit, second_frame },
+                        StaleReadAfterPublish { publish_unit, publish_frame, publish_version, reader_unit, read_frame, read_version, home_stream, home_reg_ord };
+                    );
+                }
+            );
+        }
+    }
+    write_fixed_vec(&mut facts, &report.gaps.len())?;
+    for gap in &report.gaps {
+        write_fixed_vec(
+            &mut facts,
+            &(
+                gap.to_string(),
+                gap.kind.name(),
+                &gap.unit,
+                gap.stream,
+                gap.frame,
+            ),
+        )?;
+    }
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.tape-report.v1",
+        include_bytes!(concat!("../tape-report.", "ir")),
+        include_bytes!(concat!("../tape-report.", "digest")),
+        facts,
+    )
+    .map_err(io::Error::other)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 #[cfg(feature = "host-test-fixtures")]
-pub use verify_cli::minimal_valid_tape_for_test;
-pub use verify_cli::{VerifyCliError, gap_json, verify_file, violation_json};
+pub fn minimal_valid_tape_for_test() -> Vec<u8> {
+    let tape_id = [0x12u8; 16];
+    let revision = [0x34u8; 32];
+    let header = format::Header {
+        kind: format::TapeKind::Call,
+        tape_id,
+        identity: b"app@1/main/entry".to_vec(),
+        revision,
+        charge_policy: 1,
+        limit: 4096,
+        bound: 1024,
+        chooser: format::Chooser::Fifo,
+        arg: Vec::new(),
+    };
+    let mut bytes = format::block(&tape_id, 0, 0, &header.encode(revision).unwrap());
+    let mut enc = format::Encoder::default();
+    let (frame, _) = enc
+        .frame(&format::Frame::End {
+            gap: 0,
+            ending: format::Ending::returned(&[]),
+        })
+        .unwrap();
+    bytes.extend(format::block(&tape_id, format::END, 1, &frame));
+    bytes
+}
 
 pub(super) fn write_staged_noclobber(
     destination: &Path,

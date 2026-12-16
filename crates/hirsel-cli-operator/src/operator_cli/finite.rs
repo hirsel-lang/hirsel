@@ -225,21 +225,13 @@ fn tape_verify(req: Request<cli::TapeOption>) -> i32 {
                 report.sealed, report.opaque, report.pruned, report.blobs
             );
             if json {
-                let witnesses = |list: &[crate::tape_cli::Violation]| {
-                    list.iter()
-                        .map(crate::tape_cli::violation_json)
-                        .collect::<Vec<_>>()
-                };
-                env.set_result(json!({
-                    "verdict": verdict.name(),
-                    "sealed": report.sealed,
-                    "opaque": report.opaque,
-                    "pruned": report.pruned,
-                    "blobs": report.blobs,
-                    "violations": witnesses(&report.violations),
-                    "unproven": witnesses(&report.unproven),
-                    "gaps": report.gaps.iter().map(crate::tape_cli::gap_json).collect::<Vec<_>>(),
-                }));
+                match crate::tape_cli::verification_json(&report) {
+                    Ok(result) => env.set_result(result),
+                    Err(error) => {
+                        env.fail(Failure::io(error));
+                        return env.render(true);
+                    }
+                }
                 match verdict {
                     Verdict::Consistent => env.set_outcome("Consistent", Effect::None),
                     Verdict::Violated => env.fail(Failure::negative(
