@@ -270,8 +270,14 @@ the range unresolved.
 The `hirsel-perf-nightly` timer starts `tools/perf-nightly run STATE` on the
 controller at 18:30 UTC. One run plans, measures and records one night.
 `STATE/nightly/` is the ledger; the box holds no state. BASE is the head of
-the last `complete` or `rebased` night and HEAD is `origin/main`. A night
-whose HEAD equals BASE records `unchanged` and builds nothing.
+the last `complete` or `rebased` night and HEAD is `origin/main`. Runs are
+single-flight under `STATE/nightly/runner.lock`. Under that lock `run` and
+`qualify` first fast-forward the controller checkout to `origin/main` and,
+when it moved, re-execute from it once: HEAD's kits are always checked by
+validators at least as new as their producer. A night whose HEAD equals BASE
+records `unchanged` and builds nothing. A HEAD whose kit trees are byte-identical to
+BASE's stored kits also records `unchanged`: Kiln serves the unchanged kit
+actions from its cache and the box is not used.
 
 The planner builds the `board-awfy`, `board-langarena`, `board-frames`,
 `board-cross-place` and `board-core-std` kits at release, remote-only, from a worktree of the controller checkout. It
@@ -327,7 +333,12 @@ Each entry carries its support, bound and A/A spread.
 The record counts rows by family: admitted at the start of the night, and,
 on a complete night, measured, stale, failed, retired, and produced without
 admission (uncovered). A night that measured nothing says it has no
-regression verdict. `run` exits 0 for a complete night and for a night with
+regression verdict. Beside it the page shows the newest complete night as
+`Last valid`: its head SHA, the restore time of its last pair receipt, its age,
+and `stale` past 72 hours. The tables reuse that night's values and say so;
+reuse is never a run or a measured row. A newest record more than two days old
+is shown as `Nightly stale`. A flow table maps the profile's user flows to the
+families that measure them, and marks the flows no family measures as `not measured`; they are gaps, never counted as benches. `run` exits 0 for a complete night and for a night with
 no work (`unchanged`, `rebased`, `stale-admission`, `deferred-capacity`, or
 a night another run recorded) and 1 for `producer-failed`, `invalid-input`,
 `timeout` or `infrastructure`, so the timer unit fails.

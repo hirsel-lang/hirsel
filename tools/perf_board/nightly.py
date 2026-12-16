@@ -16,8 +16,8 @@ from perf_board import output, wire
 PAIR_SCHEMA = "hirsel.perf-i9-pair/2"
 RATIO, COUNT, INSTRUCTIONS = "ratio", "count", "instructions"
 INSTRUCTION_PERCENT = 2
-# A measured night compares pairs. A no-work night legitimately compares nothing: HEAD is BASE, HEAD becomes the
-# new BASE, no admitted row fits this environment, or the box had no capacity before the last start. A failed
+# A measured night compares pairs. A no-work night legitimately compares nothing: HEAD's kits have BASE's content
+# (the same commit, or kit trees identical byte for byte), HEAD becomes the new BASE, no admitted row fits this environment, or the box had no capacity before the last start. A failed
 # night had work it could not compare: the scheduler sees it as a failed run.
 MEASURED = ("complete",)
 NO_WORK = ("rebased", "unchanged", "stale-admission", "deferred-capacity")
@@ -462,7 +462,7 @@ def summarize(state, night, base, head, outcome, files, *, reason=None, waits=()
     wire.digest(head, "head", (40,))
     if base is not None:
         wire.digest(base, "base", (40,))
-    wire.require((base == head) == (outcome == "unchanged"),
+    wire.require(base != head or outcome == "unchanged",
                  "a nightly comparison requires distinct revisions, and only an unchanged night has none")
     wire.require(base is not None or outcome not in ("complete", "unchanged"), "a measured night requires a base")
     wire.require(reason is None or bool(wire.text(reason, "night reason")), "invalid night reason")

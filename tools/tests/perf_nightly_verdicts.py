@@ -23,8 +23,9 @@ from unittest import mock
 from uuid import uuid4
 
 from perf_nightly import (
-    BASE, C1, COUNTED, E1, HEAD, HOST, KITS, NIGHT, RATIO, RECOVERED, RESERVATION, ROOT, ROW, WRITE_ARM,
-    Kiln, Night, ShutBox, receipt, sample, suspected, without_release)
+    BASE, C1, COUNTED, E1, HEAD, HOST, KITS, NIGHT, OTHER, RATIO, RECOVERED, RESERVATION, ROOT, ROW, WRITE_ARM,
+    Clock,
+    Kiln, Night, ShutBox, anchor_night, receipt, sample, suspected, without_release)
 from perf_board import nightly, planner, render, vopr_status
 import perf_pair
 
@@ -180,8 +181,9 @@ class NightlyCommandTest(unittest.TestCase):
             path.append(str(Path(git).resolve() / "bin"))
             # The pinned git was built for /usr/lib/git-core; clone and fetch need its own upload-pack.
             pinned = {"GIT_EXEC_PATH": str(Path(git).resolve() / "libexec/git-core")}
+        # As the installed unit runs it: no bytecode, so the controller checkout stays clean for its fast-forward.
         self.env = os.environ | pinned | {"PATH": os.pathsep.join([*path, os.environ.get("PATH", os.defpath)]),
-                                          "HIRSEL_I9_HOST": HOST}
+                                          "HIRSEL_I9_HOST": HOST, "PYTHONDONTWRITEBYTECODE": "1"}
         remote = self.root / "upstream"
         self.git(self.root, "init", "-q", "--template=", "-b", "main", remote)
         for name in ("perf-nightly", "perf_board/planner.py", "perf_board/nightly.py", "perf_board/controller.py",
@@ -206,8 +208,7 @@ class NightlyCommandTest(unittest.TestCase):
     def state(self, anchor, admission):
         state = self.root / f"state-{uuid4()}"
         (state / "nightly/nights").mkdir(parents=True)
-        (state / "nightly/nights/2026-12-07.json").write_text(json.dumps(
-            {"night": "2026-12-07", "base": "a" * 40, "head": anchor, "outcome": "complete", "failures": {}}))
+        (state / "nightly/nights/2026-12-07.json").write_text(json.dumps(anchor_night(anchor)))
         (state / "nightly/admission.json").write_text(json.dumps({
             row: {"contract": C1, "environment": E1, "spreads": dict.fromkeys(RATIO, 0), "bound": 0.03,
                   "controls": ["6" * 64] * 3, "generation": "2026-12-01T20:00:00Z"} for row in admission}))
@@ -242,6 +243,25 @@ class NightlyCommandTest(unittest.TestCase):
                 self.assertEqual((result.returncode, json.loads(result.stdout)["outcome"]), (0, outcome),
                                  result.stderr)
 
+    def test_a_controller_behind_origin_fast_forwards_and_restarts_before_planning(self):
+        # 2026-12-09 and -10: HEAD's kits carried a field this controller's validators predated, and the controller
+        # was only fast-forwarded at dispatch, which a refused self-check never reaches.
+        (self.root / "upstream/tools/marker").write_text("newer validators\n")
+        self.git(self.root / "upstream", "add", ".")
+        tree = self.git(self.root / "upstream", "write-tree")
+        actor = "Fixture <fixture@example.invalid> 1700000001 +0000"
+        newer = self.git(self.root / "upstream", "hash-object", "-t", "commit", "-w", "--stdin",
+                         input=f"tree {tree}\nparent {self.head}\nauthor {actor}\ncommitter {actor}\n\nNewer\n")
+        self.git(self.root / "upstream", "update-ref", "HEAD", newer)
+        state = self.state(BASE, [ROW])
+        result = self.run_night(state)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("controller fast-forwarded; restarting from the refreshed tools", result.stdout)
+        self.assertEqual(self.git(self.controller, "rev-parse", "HEAD"), newer)
+        latest = json.loads((state / "nightly/latest.json").read_text())
+        self.assertEqual((latest["outcome"], latest["head"]), ("producer-failed", newer))
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1]), latest)
+
     def test_an_invalid_head_exits_nonzero(self):
         night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03)})
         (night.state / "deployment.json").write_text(json.dumps({"placements": {"kiln-language": {
@@ -250,12 +270,87 @@ class NightlyCommandTest(unittest.TestCase):
         command = module_from_spec(spec_from_loader(loader.name, loader))
         loader.exec_module(command)
         kiln = Kiln(self, HEAD, alter=without_release)
-        with (mock.patch.object(command, "Kiln", lambda state, scratch: kiln),
+        # In process, this checkout is the controller: the run must not fast-forward it.
+        with (mock.patch.dict(os.environ, {command.REFRESHED: "1"}),
+              mock.patch.object(command, "Kiln", lambda state, scratch: kiln),
               mock.patch.object(command, "Box", ShutBox),
               mock.patch.object(sys, "argv", ["perf-nightly", "run", str(night.state)]),
               redirect_stdout(io.StringIO()) as printed):
             self.assertEqual(command.main(), 1)
         self.assertEqual(json.loads(printed.getvalue())["outcome"], "invalid-input")
+
+
+class RefreshTest(unittest.TestCase):
+    """The incremental refresh and its board: a night after a complete night BASE->HEAD (2026-12-08, last pair
+    restored 20:44Z). Expected outcomes and labels follow from the rules: content decides whether a night has work,
+    and a night that measured nothing shows the newest complete night's values as labelled reuse."""
+
+    NEXT = "d" * 40
+    MEASURED_AT = "2026-12-08 20:44Z"
+
+    def complete(self, head_samples=None):
+        night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03),
+                             OTHER: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03)})
+        for index in range(nightly.PAIR_COUNT):
+            heads = (head_samples or {}).get(index, {ROW: sample(C1, RATIO), OTHER: sample(C1, RATIO)})
+            night.window(index, {ROW: sample(C1, RATIO), OTHER: sample(C1, RATIO)}, heads)
+        night.record()
+        (night.state / "deployment.json").write_text(json.dumps({"placements": {"kiln-language": {
+            "reservation": RESERVATION}}}))
+        return night
+
+    def planner(self, night, kiln, box=None):
+        clock = Clock(datetime(2026, 12, 9, 18, 30, tzinfo=timezone.utc))
+        return planner.Planner(night.state, kiln=kiln, box=box or ShutBox(), clock=clock,
+                               closure=lambda kit, scratch: None)
+
+    def test_no_op_a_head_with_identical_kit_content_reuses_the_last_comparison_and_counts_no_run(self):
+        night = self.complete()
+        self.planner(night, Kiln(self, HEAD)).produce(HEAD, night.root / "evidence/head-build")
+        record = self.planner(night, Kiln(self, self.NEXT, content=HEAD)).run()
+        self.assertEqual((record["outcome"], record["base"], record["head"], record["measured"], record["pairs"]),
+                         ("unchanged", HEAD, self.NEXT, 0, []))
+        self.assertEqual(nightly.anchor(night.root)["head"], HEAD)
+        page = render.nightly(night.state, datetime(2026, 12, 9, 20, 44, tzinfo=timezone.utc))
+        self.assertIn(f"Nightly · unchanged at {self.NEXT[:12]} · 0/2 admitted rows measured", page)
+        self.assertIn(f"Last valid · current · measured at {HEAD[:12]} on {self.MEASURED_AT}, age 1d 0h"
+                      " · 2/2 admitted rows measured · 0 suspects", page)
+        self.assertIn("reuse is not a run", page)
+
+    def test_relevant_change_a_head_whose_kits_differ_proceeds_to_measure_on_the_box(self):
+        night = self.complete()
+        self.planner(night, Kiln(self, HEAD)).produce(HEAD, night.root / "evidence/head-build")
+        with (mock.patch.object(planner.controller, "require_clean"),
+              mock.patch.object(planner.controller, "revision", return_value="f" * 40),
+              self.assertRaisesRegex(AssertionError, "the night reached the box: stage")):
+            self.planner(night, Kiln(self, self.NEXT)).run()
+
+    def test_expiry_old_values_and_a_silent_producer_are_marked_stale(self):
+        night = self.complete()
+        self.planner(night, Kiln(self, self.NEXT, failure="build 1: board-frames")).run()
+        measured = datetime(2026, 12, 8, 20, 44, tzinfo=timezone.utc)
+        self.assertIn("Last valid · current · measured at", render.nightly(night.state, measured + render.VALID_FOR))
+        later = render.nightly(night.state, measured + render.VALID_FOR + timedelta(hours=1))
+        self.assertIn(f"Last valid · stale, older than 72h · measured at {HEAD[:12]} on {self.MEASURED_AT},"
+                      " age 3d 1h · 2/2 admitted rows measured", later)
+        self.assertNotIn("Nightly stale", render.nightly(night.state, datetime(2026, 12, 11, tzinfo=timezone.utc)))
+        self.assertIn("Nightly stale · no night recorded since 2026-12-09, 2d 0h ago",
+                      render.nightly(night.state, datetime(2026, 12, 11, 0, 1, tzinfo=timezone.utc)))
+
+    def test_partial_failure_keeps_the_failed_row_unmeasured_and_shows_last_valid_values_after_a_failed_night(self):
+        failed = {ROW: sample(C1, RATIO), OTHER: sample(C1, outcome="timeout")}
+        night = self.complete({2: failed})
+        complete = nightly.read_json(night.root / "nights" / f"{NIGHT}.json", {})
+        # The four good windows of OTHER are never spliced into a reading.
+        self.assertEqual((sorted(complete["readings"]), complete["coverage"]["awfy"]["failed"]), ([ROW], 1))
+        record = self.planner(night, Kiln(self, self.NEXT, failure="build 1: board-frames")).run()
+        self.assertEqual((record["outcome"], record["measured"]), ("producer-failed", 0))
+        page = render.nightly(night.state, datetime(2026, 12, 9, 20, 44, tzinfo=timezone.utc))
+        self.assertIn(f"Nightly · producer-failed at {self.NEXT[:12]} (failed run) · 0/2 admitted rows measured",
+                      page)
+        self.assertIn(f"Last valid · current · measured at {HEAD[:12]} on {self.MEASURED_AT}, age 1d 0h"
+                      " · 1/2 admitted rows measured", page)
+        self.assertIn("| Native compute and stdlib | arena, awfy, core-std, pool | 2 | 1 | 0 | – |", page)
 
 
 class KitAgreementTest(unittest.TestCase):

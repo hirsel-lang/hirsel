@@ -43,6 +43,15 @@ def reconcile():
     return target
 
 
+def refresh():
+    """Fast-forwards the controller to origin/main; True when its tools changed and the caller must restart.
+
+    The planner preflights HEAD's kits with this checkout's validators, so a controller older than HEAD's producer
+    refuses every kit and never reaches the dispatch that would otherwise update it."""
+    before = revision()
+    return reconcile() != before
+
+
 def dispatch(lock, *, name, plans, expected, staged, last_start, environments, log):
     # Keep the runner lock through the fresh interpreter, including if its parent exits.
     target = reconcile()

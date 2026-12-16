@@ -24,6 +24,8 @@ from perf_board.nightly import (COUNT, PAIR_COUNT, QUALIFY_COUNT, admit, anchor,
 ROOT = Path(__file__).resolve().parents[2]
 KITS = ("awfy", "langarena", "frames", "cross-place", "core-std")
 TARGET = "root//bench/perf-canary:board-"
+# A run that fast-forwarded the controller returns this; the entry point re-executes the refreshed tools.
+RESTART = "restart"
 PREP_DEADLINE = time(20, 0)
 LAST_START = time(23, 35)
 QUALIFY_HOURS = 3
@@ -284,6 +286,11 @@ def write_plans(directory, store, reservation, base, head, orders):
     return plans
 
 
+def same_inputs(base_pins, head_pins):
+    """Whether every kit of HEAD has BASE's content: the tree digest covers every path, mode and byte."""
+    return all(base_pins.get(name, {}).get("tree") == head_pins[name]["tree"] for name in KITS)
+
+
 def record_night(state, night, base, head, fetched, *, kits=None, reason=None):
     """Records a night from the box's evidence: its acquired.json outcome and every fetched pair.
 
@@ -334,8 +341,9 @@ def prune(root):
 
 
 class Planner:
-    def __init__(self, state, *, kiln=None, box=None, clock=None, closure=None):
+    def __init__(self, state, *, kiln=None, box=None, clock=None, closure=None, refresh=None):
         self.state = state
+        self.refresh = refresh
         self.root = state / "nightly"
         self.root.mkdir(parents=True, exist_ok=True)
         self.store = self.root / "kits"
@@ -409,6 +417,8 @@ class Planner:
             if lock is None or (self.root / "nights" / f"{night}.json").exists():
                 print(f"perf-nightly: {night} is recorded or another run holds the runner lock", flush=True)
                 return None
+            if self.refresh and self.refresh():
+                return RESTART
             head = self.kiln.head()
             previous = anchor(self.root)
             base = previous["head"] if previous else None
@@ -430,6 +440,10 @@ class Planner:
                 pins = self.produce(head, evidence / "build")
                 kits = {name: {key: pins[name][key] for key in ("producer", "action", "tree", "manifest")}
                         for name in KITS}
+                if base is not None and same_inputs(read_json(self.store / base / "pins.json", {}), pins):
+                    # Every measured input is byte-identical to BASE's: the last comparison stands, no box time.
+                    return summarize(self.state, night, base, head, "unchanged", [],
+                                     reason=f"kit trees identical to base {base[:12]}", kits=kits)
                 self.self_check(head, evidence)
                 if base is None:
                     raise Ended("rebased", "no base")
@@ -477,6 +491,8 @@ class Planner:
         stamp = now.strftime("%Y-%m-%dT%H%M%SZ")
         with runner_lock(self.root) as lock:
             wire.require(lock is not None, "a nightly run or qualify holds the runner lock")
+            if self.refresh and self.refresh():
+                return RESTART
             head = self.kiln.head()
             evidence = self.root / "evidence" / f"{stamp}-qualify"
             evidence.mkdir(parents=True)

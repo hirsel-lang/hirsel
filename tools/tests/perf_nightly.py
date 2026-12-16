@@ -224,6 +224,12 @@ def receipt(index, base_samples, head_samples, environment=E1, boot=BOOT, night=
                      "head": {"kit_sha256": "8" * 64, "release_platform": PLATFORM, "samples": head_samples}}}
 
 
+def anchor_night(head):
+    """The 2026-12-07 complete night whose head is the next night's base; it measured nothing the tests read."""
+    return {"night": "2026-12-07", "base": "a" * 40, "head": head, "outcome": "complete", "failures": {},
+            "pairs": [], "admitted": 0, "measured": 0, "suspects": [], "readings": {}}
+
+
 class Night:
     """A nightly STATE with an anchor at BASE and an admission ledger."""
 
@@ -233,8 +239,7 @@ class Night:
         self.state = Path(temporary.name)
         self.root = self.state / "nightly"
         (self.root / "nights").mkdir(parents=True)
-        (self.root / "nights/2026-12-07.json").write_text(json.dumps(
-            {"night": "2026-12-07", "base": "a" * 40, "head": BASE, "outcome": "complete", "failures": {}}))
+        (self.root / "nights/2026-12-07.json").write_text(json.dumps(anchor_night(BASE)))
         (self.root / "admission.json").write_text(json.dumps({
             row: {"contract": contract, "environment": environment, "spreads": spreads, "bound": bound,
                   "controls": ["6" * 64] * 3, "generation": "2026-12-01T20:00:00Z"}
@@ -716,11 +721,12 @@ class Clock:
 class Kiln:
     """Kiln for one HEAD: `build` makes the fixture kits for a commit, or ends the night as Kiln would."""
 
-    def __init__(self, test, head, alter=None, failure=None):
+    def __init__(self, test, head, alter=None, failure=None, content=None):
         temporary = tempfile.TemporaryDirectory()
         test.addCleanup(temporary.cleanup)
         self.outputs = Path(temporary.name)
-        self.commit, self.alter, self.failure = head, alter, failure
+        # `content` builds byte-identical kits to that commit's, as a commit that touches no measured input does.
+        self.commit, self.alter, self.failure, self.content = head, alter, failure, content
 
     def head(self):
         return self.commit
@@ -732,7 +738,7 @@ class Kiln:
         for name, make in KITS.items():
             kit = self.outputs / commit / name / "kit"
             kit.mkdir(parents=True)
-            make(kit, commit)
+            make(kit, self.content or commit)
             if self.alter:
                 self.alter(name, kit)
             built[name] = (kit, str(uuid4()), "5" * 64)

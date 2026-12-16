@@ -1,7 +1,7 @@
 """Publish the controller's correctness and nightly performance status."""
 
 from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
@@ -20,6 +20,10 @@ SEVERITY = ("failed", "timed-out", "startup-failed", "refused", "unavailable",
 
 # Each evidence list shows at most this many entries; the night record keeps all of them.
 SHOWN = 10
+# A measured value older than this is shown as stale; a newest night record older than this means the producer
+# stopped recording nights at all.
+VALID_FOR = timedelta(hours=72)
+RECORDS_FOR = timedelta(days=2)
 
 
 def _safe(text, limit=240):
@@ -72,12 +76,35 @@ def correctness(catalog, checks, now=None):
     return "Correctness · " + " · ".join(fields)
 
 
-def nightly(state):
+def last_valid(state):
+    """The newest complete night and the time its last pair was restored, or (None, None).
+
+    The time is read from the retained pair receipts the record names by SHA-256, not from the record; it is None
+    when a receipt is missing."""
+    for path in sorted((state / "nightly/nights").glob("*.json"), reverse=True):
+        record = json.loads(path.read_bytes())
+        if record["outcome"] != "complete":
+            continue
+        receipts = [state / "nightly/pairs" / f"{sha}.json" for sha in record.get("pairs", [])]
+        times = [wire.utc(json.loads(path.read_bytes())["restored_at"]) for path in receipts if path.exists()]
+        return record, (max(times) if times and len(times) == len(receipts) else None)
+    return None, None
+
+
+def _age(delta):
+    hours = max(0, int(delta.total_seconds() // 3600))
+    return f"{hours // 24}d {hours % 24}h"
+
+
+def nightly(state, now=None):
+    """The newest night as it ended, and beside a night that measured nothing the newest complete night's values,
+    labelled as reuse with its measured SHA, time and age. Reuse is never counted as a run or a measured row."""
+    now = now or datetime.now(timezone.utc)
     try:
         report = json.loads((state / "nightly/latest.json").read_bytes())
     except FileNotFoundError:
-        return ("Nightly · 0 rows admitted · awaiting the first qualified run\n\n" + cross_place({})
-                + "\n\n" + core_std({}))
+        return ("Nightly · 0 rows admitted · awaiting the first qualified run\n\n" + flows(None, {}) + "\n\n"
+                + cross_place({}) + "\n\n" + core_std({}))
     admitted = wire.count(report["admitted"], "admitted rows")
     measured = wire.count(report["measured"], "measured rows")
     previous = report["admitted_week_ago"]
@@ -100,7 +127,29 @@ def nightly(state):
         fields.append(_safe(report["reason"]))
     if over := report.get("frames_over"):
         fields.append(f"Frames {wire.count(over['head'], 'head frames over budget')} over budget")
-    sections = [f"Nightly · {' · '.join(fields)} · admitted a week ago {previous}", coverage(report.get("coverage"))]
+    sections = [f"Nightly · {' · '.join(fields)} · admitted a week ago {previous}"]
+    recorded = datetime.combine(date.fromisoformat(report["night"]), datetime.min.time(), timezone.utc)
+    if now - recorded > RECORDS_FOR:
+        sections.append(f"Nightly stale · no night recorded since {report['night']}, {_age(now - recorded)} ago")
+    shown = report
+    if outcome != "complete":
+        valid, measured_at = last_valid(state)
+        if valid is None:
+            sections.append("Last valid · none: no night has completed a comparison")
+        else:
+            moment = None if measured_at is None else datetime.fromisoformat(measured_at)
+            age = None if moment is None else now - moment
+            fresh = age is not None and age <= VALID_FOR
+            when = ("measurement time unknown, a pair receipt is missing" if age is None
+                    else f"on {moment:%Y-%m-%d %H:%M}Z, age {_age(age)}")
+            sections.append(
+                f"Last valid · {'current' if fresh else f'stale, older than {VALID_FOR.days * 24}h'}"
+                f" · measured at {valid['head'][:12]} {when}"
+                f" · {valid['measured']}/{valid['admitted']} admitted rows measured"
+                f" · {len(valid['suspects'])} suspect{'s' if len(valid['suspects']) != 1 else ''}"
+                f" · the tables below reuse `nightly/nights/{valid['night']}.json`; reuse is not a run")
+            shown = valid
+    sections.append(coverage(report.get("coverage")))
     record = f"nightly/nights/{report['night']}.json"
     for title, items, describe in (
             ("Suspects: over the bound in all five pairs, ranked", suspects, _suspect),
@@ -112,7 +161,41 @@ def nightly(state):
             if len(items) > SHOWN:
                 lines.append(f"- {len(items) - SHOWN} more not shown; all {len(items)} are in `{record}`")
             sections.append("\n".join(lines))
-    return "\n\n".join(sections + [cross_place(report.get("cross_place", {})), core_std(report.get("core_std", {}))])
+    return "\n\n".join(sections + [flows(shown, report.get("coverage") or {}),
+                                    cross_place(shown.get("cross_place", {})), core_std(shown.get("core_std", {}))])
+
+
+# The flows of health-20261215 PROFILE.md that decide whether Hirsel feels fast, each with the nightly families
+# that measure it on this board. A flow without a family names the producer that exists elsewhere, or none.
+FLOWS = (
+    ("Native compute and stdlib", ("arena", "awfy", "core-std", "pool"), None),
+    ("Frame pacing", ("frames",), None),
+    ("Cross-Place call latency", ("cross-place",), None),
+    ("Cold install to first runnable app", (), "fresh-bootstrap check (pass or fail, no timing series)"),
+    ("Edit to diagnostic to live response", (), "bench/perf-canary dev rows, not scheduled on this board"),
+    ("Wasm fresh start and reuse", (), "none located"),
+    ("Compile, test and cache cost", (), "build event logs only, no scheduled series"),
+)
+
+
+def flows(shown, families):
+    """One row per flow: admitted, last measured and current failed or stale rows of its nightly families."""
+    lines = ["| Flow | Families | Admitted | Measured at last valid | Failed or stale tonight | Producer elsewhere |",
+             "| --- | --- | ---: | ---: | ---: | --- |"]
+    measured = {}
+    for row in (shown or {}).get("readings", {}):
+        measured[row.split("/", 1)[0]] = measured.get(row.split("/", 1)[0], 0) + 1
+    for name, members, elsewhere in FLOWS:
+        if not members:
+            # A flow without a producer here is a gap, never a bench: no counts that could read as measured zeros.
+            lines.append(f"| {name} | none | not measured | not measured | not measured | {elsewhere} |")
+            continue
+        entries = [families.get(member, {}) for member in members]
+        admitted = sum(entry.get("admitted", 0) for entry in entries)
+        troubled = sum((entry.get("failed") or 0) + (entry.get("stale") or 0) for entry in entries)
+        lines.append(f"| {name} | {', '.join(members)} | {admitted} | {sum(measured.get(m, 0) for m in members)}"
+                     f" | {troubled} | – |")
+    return "\n".join(lines)
 
 
 def coverage(families):
