@@ -16,15 +16,17 @@ export declare class Inbox {
     private buffered;
     private bufferedNum;
     private endedAttempt?;
-    private activePool?;
     private assembling?;
-    private activeAttempt?;
     private recordLimit;
     seal(): void;
     receiver(attempt: number, codec: Codec<Frame>, limit: bigint, record: number, receive: Receive): ({ data }: {
         data: unknown;
     }) => void;
     private drain;
+    private invalid;
+    private resume;
+    private resumeFrame;
+    private resumeCredit;
     private assemble;
 }
 export {};

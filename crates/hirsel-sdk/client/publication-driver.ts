@@ -75,9 +75,7 @@ export class PublicationDriver {
   private readonly seen = new Set<Lane>();
   private adjacentEpoch = 0;
   private adjacentIndex = 0;
-  private pendingVersion?: bigint;
   private pendingFrame?: BatchFrame;
-  private pendingBytes?: number;
   private version?: bigint;
   // The queue progress the Rounds have reported since the last Reset or transport loss, by queue token.
   private progress: Proof = new Map();
@@ -165,21 +163,20 @@ export class PublicationDriver {
     await this.session.incompatible(1009, epoch);
   }
 
-  private clearScratchDeliveries(): void {
-    const used = this.deliveryPoolUsed;
-    if (used !== 0) {
-      for (let i = 0; i < used; i++) {
-        const slot = this.deliveryPool[i];
-        slot.call = undefined as unknown as Waiter;
-        slot.fate.outcome = undefined as unknown as Outcome<Uint8Array>;
-      }
-      this.deliveryPoolUsed = 0;
+  private readonly clearScratchDeliveries = (): void => {
+    this.pendingFrame = undefined;
+    while (this.deliveryPoolUsed) {
+      const slot = this.deliveryPool[--this.deliveryPoolUsed];
+      slot.call = undefined as unknown as Waiter;
+      slot.fate.outcome = undefined as unknown as Outcome<Uint8Array>;
     }
-    if (this.scratchDeliveries.length !== 0) empty(this.scratchDeliveries);
-  }
+    empty(this.scratchDeliveries);
+  };
 
   private readonly commitAdjacentBatch = (): boolean => {
-    return this.publishBatch(this.pendingVersion, emptyContent, emptyEvents, this.scratchDeliveries, this.pendingFrame, undefined, this.pendingBytes);
+    const frame = this.pendingFrame!;
+    return this.publishBatch(frame.values[0], emptyContent, emptyEvents, this.scratchDeliveries, frame, undefined,
+      this.scratchFrameCosts[this.adjacentIndex]);
   };
 
   private readonly publishAdjacentUnit = (frame: BatchFrame): boolean | Promise<boolean> => {
@@ -193,29 +190,18 @@ export class PublicationDriver {
     if (credit.tag === 'Some') this.session.applyCredit(credit.value);
     this.session.publishVersion(epoch, version);
     this.version = version;
-    this.pendingVersion = version;
     this.pendingFrame = frame;
-    this.pendingBytes = this.scratchFrameCosts[this.adjacentIndex++];
+    this.adjacentIndex++;
     const done = this.session.handoff(this.commitAdjacentBatch);
-    if (done !== true && done !== false && done instanceof Promise) {
-      return done.finally(() => {
-        this.clearScratchDeliveries();
-        this.pendingFrame = undefined;
-        this.pendingBytes = undefined;
-      });
-    }
+    if (done instanceof Promise) return done.finally(this.clearScratchDeliveries);
     this.clearScratchDeliveries();
-    this.pendingFrame = undefined;
-    this.pendingBytes = undefined;
     return done;
   };
 
   private finishAdjacent(frames: readonly BatchFrame[], count: number, prior: bigint, epoch: number,
     ok: boolean | undefined): void | Promise<void> {
     this.deliveries = undefined;
-    this.clearScratchDeliveries();
-    this.pendingFrame = undefined;
-    this.pendingBytes = undefined;
+    if (this.scratchDeliveries.length) this.clearScratchDeliveries();
     if (ok === undefined) return this.receiveAdjacentFallback(frames, count, prior, epoch);
     if (!ok) return this.session.incompatible(1008, epoch);
     if (count < frames.length) {
@@ -234,44 +220,39 @@ export class PublicationDriver {
       let count = 0, prior = phase.version;
       const state = this.session.state();
       const costs = this.scratchFrameCosts;
-      for (let i = 0; i < frames.length; i++) {
-        const frame = frames[i];
-        if (frame.values[0] < prior) break;
+      for (; count < frames.length; count++) {
+        const frame = frames[count], version = frame.values[0];
+        if (version < prior) break;
         const bytes = frameFitCost(state, frame);
         if (bytes < 0) break;
         costs[count] = bytes;
-        prior = frame.values[0];
-        count++;
+        prior = version;
       }
-      if (count) {
-        this.adjacentEpoch = epoch;
-        this.adjacentIndex = 0;
+      if (!count) return this.finishAdjacent(frames, count, prior, epoch, true);
+      this.adjacentEpoch = epoch;
+      this.adjacentIndex = -1;
+      this.deliveries = this.scratchDeliveries;
+      let ok: boolean | undefined | Promise<boolean | undefined>;
+      try {
+        ok = this.session.adjacent(count === frames.length ? frames : frames.slice(0, count), this.publishAdjacentUnit);
+      } catch (error) {
+        this.deliveries = undefined;
         this.clearScratchDeliveries();
-        this.deliveries = this.scratchDeliveries;
-        let ok: boolean | undefined | Promise<boolean | undefined>;
-        try {
-          ok = this.session.adjacent(count === frames.length ? frames : frames.slice(0, count), this.publishAdjacentUnit);
-        } catch (error) {
-          this.deliveries = undefined;
-          this.clearScratchDeliveries();
-          this.pendingFrame = undefined;
-          this.pendingBytes = undefined;
-          throw error;
-        }
-        if (ok !== true && ok !== false && ok !== undefined && ok instanceof Promise) {
-          return ok.then(res => this.finishAdjacent(frames, count, prior, epoch, res), error => {
-            this.deliveries = undefined;
-            this.clearScratchDeliveries();
-            this.pendingFrame = undefined;
-            this.pendingBytes = undefined;
-            throw error;
-          });
-        }
-        return this.finishAdjacent(frames, count, prior, epoch, ok);
+        throw error;
       }
-      return this.finishAdjacent(frames, count, prior, epoch, true);
+      if (ok instanceof Promise) return this.waitAdjacent(ok, frames, count, prior, epoch);
+      return this.finishAdjacent(frames, count, prior, epoch, ok);
     }
     return this.receiveAdjacentLegacy(frames, phase, epoch);
+  }
+
+  private waitAdjacent(done: Promise<boolean | undefined>, frames: readonly BatchFrame[], count: number,
+    prior: bigint, epoch: number): Promise<void> {
+    return done.then(ok => this.finishAdjacent(frames, count, prior, epoch, ok), error => {
+      this.deliveries = undefined;
+      this.clearScratchDeliveries();
+      throw error;
+    });
   }
 
   private async receiveAdjacentNotReady(frames: readonly BatchFrame[], epoch: number): Promise<void> {

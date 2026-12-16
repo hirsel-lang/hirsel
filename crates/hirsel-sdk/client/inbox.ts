@@ -26,12 +26,7 @@ class FramePool {
   private creditUsed = 0;
 
   takeBatch(): BatchSlot {
-    if (this.batchUsed < this.batches.length) {
-      const slot = this.batches[this.batchUsed++];
-      empty(slot.frame.values[4]);
-      empty(slot.frame.values[6]);
-      return slot;
-    }
+    if (this.batchUsed < this.batches.length) return this.batches[this.batchUsed++];
     const credit: PooledCreditOption = {tag: 'Some', value: {calls: 0n, byte_count: 0n, share_calls: 0, share_bytes: 0n}};
     const frame: Batch = {tag: 'Batch', values: [0n, holderServer, 0n, emptyList, [], emptyList, [], noCredit, noCredit]};
     const slot: BatchSlot = {frame, credit};
@@ -101,7 +96,11 @@ class FramePool {
   }
 }
 
-type Incoming = {attempt: number; data: unknown[]; bytes: bigint; bytesNum: number; pool: FramePool; drain(): void | Promise<void>};
+interface Incoming {
+  attempt: number; data: unknown[]; bytes: bigint; bytesNum: number;
+  pool: FramePool; adjacent: Batch[]; codec: Codec<Frame>; receive: Receive;
+  drain(): void | Promise<void>;
+}
 interface Receive {
   schedule: (drain: () => void | Promise<void>) => void;
   frame: (frame: Frame) => void | Promise<void>;
@@ -268,9 +267,7 @@ export class Inbox {
   private buffered = 0n;
   private bufferedNum = 0;
   private endedAttempt?: number;
-  private activePool?: FramePool;
   private assembling?: Assembling;
-  private activeAttempt?: number;
   private recordLimit = 0;
 
   seal(): void { this.tail = undefined; }
@@ -287,16 +284,13 @@ export class Inbox {
         else this.buffered -= batch.bytes;
         empty(data); empty(adjacent);
         pool.release();
-        if (this.activePool === pool) this.activePool = undefined;
         spare = batch;
       };
-      const batch: Incoming = {attempt, data, bytes: 0n, bytesNum: 0, pool, drain: () => {
+      const batch: Incoming = {attempt, data, bytes: 0n, bytesNum: 0, pool, adjacent, codec, receive, drain: () => {
         if (this.tail === batch) this.seal();
         if (this.endedAttempt === attempt) { finish(); return; }
-        this.activePool = pool;
-        this.activeAttempt = attempt;
         try {
-          const drained = this.drain(data, adjacent, codec, receive, 0, pool);
+          const drained = this.drain(batch, 0);
           if (drained !== undefined && drained instanceof Promise) return drained.finally(finish);
           finish();
         } catch (error) {
@@ -308,7 +302,7 @@ export class Inbox {
     };
     return ({data}) => {
       if (this.endedAttempt === attempt) return;
-      const length = data instanceof ArrayBuffer || data instanceof Uint8Array ? data.byteLength : 0;
+      const length = data instanceof Uint8Array || data instanceof ArrayBuffer ? data.byteLength : 0;
       const byteCount = length > 0 ? length : 1;
       if (fastLimit >= 0) {
         const required = this.bufferedNum + byteCount;
@@ -355,110 +349,98 @@ export class Inbox {
     };
   }
 
-  private drain(messages: unknown[], adjacent: Batch[], codec: Codec<Frame>, receive: Receive, start = 0, pool = this.activePool!): void | Promise<void> {
+  private drain(batch: Incoming, start: number): void | Promise<void> {
+    const {data, adjacent, pool, codec, receive} = batch;
     const native = codec === Frame;
     const creditFast = native ? receive.credit : undefined;
-    for (let i = start; i < messages.length; i++) {
-      const message = messages[i];
+    for (let i = start; i < data.length; i++) {
+      const message = data[i];
       let bytes: Uint8Array;
-      if (message instanceof ArrayBuffer) bytes = new Uint8Array(message);
-      else if (message instanceof Uint8Array) bytes = message;
-      else {
-        if (adjacent.length) {
-          const settled = receive.settle(adjacent);
-          if (settled !== undefined && settled instanceof Promise) return settled.then(() => receive.invalid());
-        }
-        return receive.invalid();
-      }
-      if (native) {
-        const reply = decodeReplyBatch(bytes, pool);
-        if (reply !== undefined) {
-          if (adjacent.length && (reply.values[6].length > 0) !== (adjacent[0].values[6].length > 0)) {
-            const settled = receive.settle(adjacent);
-            if (settled !== undefined && settled instanceof Promise) {
-              return settled.then(() => {
-                empty(adjacent);
-                adjacent.push(reply);
-                return this.drain(messages, adjacent, codec, receive, i + 1, pool);
-              });
-            }
-            empty(adjacent);
-          }
-          adjacent.push(reply);
-          continue;
-        }
-        if (creditFast && bytes.byteLength === 40 && bytes[0] === 13 && readU32(bytes, 0) === 13) {
+      if (message instanceof Uint8Array) bytes = message;
+      else if (message instanceof ArrayBuffer) bytes = new Uint8Array(message);
+      else return this.invalid(batch);
+
+      let frame: Frame | undefined = native ? decodeReplyBatch(bytes, pool) : undefined;
+      if (frame === undefined) {
+        if (creditFast && bytes.byteLength === 40 && readU32(bytes, 0) === 13) {
           if (adjacent.length) {
             const settled = receive.settle(adjacent);
-            if (settled !== undefined && settled instanceof Promise) {
-              return settled.then(() => {
-                empty(adjacent);
-                if (!creditFast(readU64(bytes, 4), readU64(bytes, 12), readU64(bytes, 20), readU32(bytes, 28), readU64(bytes, 32))) {
-                  const handled = receive.frame(decodeCredit(bytes, pool)!);
-                  if (handled !== undefined && handled instanceof Promise) {
-                    return handled.then(() => this.drain(messages, adjacent, codec, receive, i + 1, pool));
-                  }
-                }
-                return this.drain(messages, adjacent, codec, receive, i + 1, pool);
-              });
-            }
+            if (settled instanceof Promise) return this.resumeCredit(settled, batch, i + 1, creditFast, bytes);
             empty(adjacent);
           }
           if (creditFast(readU64(bytes, 4), readU64(bytes, 12), readU64(bytes, 20), readU32(bytes, 28), readU64(bytes, 32))) continue;
         }
-      }
-      let frame: Frame | undefined;
-      try {
-        frame = (native ? decodeCredit(bytes, pool) : undefined) ?? codec.decode(bytes);
-        frame = this.assemble(frame, bytes.byteLength, codec);
-      } catch {
-        this.assembling = undefined;
-        if (adjacent.length) {
-          const settled = receive.settle(adjacent);
-          if (settled !== undefined && settled instanceof Promise) return settled.then(() => receive.invalid());
+        try {
+          frame = (native ? decodeCredit(bytes, pool) : undefined) ?? codec.decode(bytes);
+          frame = this.assemble(frame, bytes.byteLength, codec, batch.attempt);
+        } catch {
+          this.assembling = undefined;
+          return this.invalid(batch);
         }
-        return receive.invalid();
-      }
-      if (frame === undefined) continue;
-      if (frame.tag === 'Batch' && isAdjacentBatch(frame)) {
-        if (adjacent.length && (frame.values[6].length > 0) !== (adjacent[0].values[6].length > 0)) {
-          const settled = receive.settle(adjacent);
-          if (settled !== undefined && settled instanceof Promise) {
-            return settled.then(() => {
-              empty(adjacent);
-              adjacent.push(frame);
-              return this.drain(messages, adjacent, codec, receive, i + 1, pool);
-            });
+        if (frame === undefined) continue;
+        if (frame.tag !== 'Batch' || !isAdjacentBatch(frame)) {
+          if (adjacent.length) {
+            const settled = receive.settle(adjacent);
+            if (settled instanceof Promise) return this.resumeFrame(settled, batch, i + 1, frame);
+            empty(adjacent);
           }
-          empty(adjacent);
+          const handled = receive.frame(frame);
+          if (handled instanceof Promise) return this.resume(handled, batch, i + 1);
+          continue;
         }
-        adjacent.push(frame);
-      } else {
-        if (adjacent.length) {
-          const settled = receive.settle(adjacent);
-          if (settled !== undefined && settled instanceof Promise) {
-            return settled.then(() => {
-              empty(adjacent);
-              const handled = receive.frame(frame);
-              return handled !== undefined && handled instanceof Promise
-                ? handled.then(() => this.drain(messages, adjacent, codec, receive, i + 1, pool))
-                : this.drain(messages, adjacent, codec, receive, i + 1, pool);
-            });
-          }
-          empty(adjacent);
-        }
-        const handled = receive.frame(frame);
-        if (handled !== undefined && handled instanceof Promise) return handled.then(() => this.drain(messages, adjacent, codec, receive, i + 1, pool));
       }
+      if (adjacent.length && (frame.values[6].length > 0) !== (adjacent[0].values[6].length > 0)) {
+        const settled = receive.settle(adjacent);
+        if (settled instanceof Promise) return this.resume(settled, batch, i + 1, frame);
+        empty(adjacent);
+      }
+      adjacent.push(frame);
     }
     if (adjacent.length) return receive.settle(adjacent);
+  }
+
+  private invalid({adjacent, receive}: Incoming): void | Promise<void> {
+    if (adjacent.length) {
+      const settled = receive.settle(adjacent);
+      if (settled instanceof Promise) return settled.then(() => receive.invalid());
+    }
+    return receive.invalid();
+  }
+
+  private resume(done: Promise<void>, batch: Incoming, next: number, reply?: Batch): Promise<void> {
+    return done.then(() => {
+      if (reply) {
+        empty(batch.adjacent);
+        batch.adjacent.push(reply);
+      }
+      return this.drain(batch, next);
+    });
+  }
+
+  private resumeFrame(done: Promise<void>, batch: Incoming, next: number, frame: Frame): Promise<void> {
+    return done.then(() => {
+      empty(batch.adjacent);
+      const handled = batch.receive.frame(frame);
+      return handled instanceof Promise ? this.resume(handled, batch, next) : this.drain(batch, next);
+    });
+  }
+
+  private resumeCredit(done: Promise<void>, batch: Incoming, next: number, credit: NonNullable<Receive['credit']>,
+    bytes: Uint8Array): Promise<void> {
+    return done.then(() => {
+      empty(batch.adjacent);
+      if (!credit(readU64(bytes, 4), readU64(bytes, 12), readU64(bytes, 20), readU32(bytes, 28), readU64(bytes, 32))) {
+        const handled = batch.receive.frame(decodeCredit(bytes, batch.pool)!);
+        if (handled instanceof Promise) return this.resume(handled, batch, next);
+      }
+      return this.drain(batch, next);
+    });
   }
 
   // A Piece joins the open record and yields its frame only when the record is whole. A Reset
   // discards an open record, and a Batch before its last Piece breaks the publisher's order. A
   // Batch carrying a Complete, whole or assembled, stays within the offer this connection made.
-  private assemble(frame: Frame, size: number, codec: Codec<Frame>): Frame | undefined {
-    const attempt = this.activeAttempt!;
+  private assemble(frame: Frame, size: number, codec: Codec<Frame>, attempt: number): Frame | undefined {
     const open = this.assembling?.attempt === attempt ? this.assembling : undefined;
     if (frame.tag !== 'Piece') {
       if (size > this.recordLimit && carriesComplete(frame)) throw new Error('a Complete outside the record limit');

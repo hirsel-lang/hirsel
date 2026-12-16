@@ -56,9 +56,7 @@ export declare class PublicationDriver {
     private readonly seen;
     private adjacentEpoch;
     private adjacentIndex;
-    private pendingVersion?;
     private pendingFrame?;
-    private pendingBytes?;
     private version?;
     private progress;
     private terminal;
@@ -73,11 +71,12 @@ export declare class PublicationDriver {
     invalidate(keepKept?: boolean, scopeChanged?: boolean): void;
     private capacity;
     rawCapacity(bytes: bigint, epoch: number): Promise<void>;
-    private clearScratchDeliveries;
+    private readonly clearScratchDeliveries;
     private readonly commitAdjacentBatch;
     private readonly publishAdjacentUnit;
     private finishAdjacent;
     receiveAdjacent(frames: readonly BatchFrame[], epoch: number): void | Promise<void>;
+    private waitAdjacent;
     private receiveAdjacentNotReady;
     private receiveAdjacentFallback;
     private receiveAdjacentLegacy;

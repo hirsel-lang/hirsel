@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import {join} from 'node:path';
+import {after, test} from 'node:test';
+import {loadRuntime} from '../../../../core/programs/runner/tests/client.mjs';
+
+const sdk = await loadRuntime();
+after(sdk.dispose);
+const {Inbox} = await import(join(sdk.dir, 'inbox.js'));
+const {Frame} = await import(join(sdk.dir, 'protocol/frame.js'));
+const none = {tag: 'None'};
+const high = 0xfedcba9876543210n;
+const grant = {calls: high, byte_count: high + 1n, share_calls: 32, share_bytes: high + 2n};
+const returned = n => ({tag: 'Returned', value: Uint8Array.of(n)});
+const ordered = (version, ...results) => ({
+  tag: 'Batch', values: [version, {tag: 'Holder'}, high, [], [], [], results.map((n, i) => ({
+    send_id: high + BigInt(i), handle: high + 1n, epoch: high + 2n, position: high + 3n,
+    result: {tag: i % 2 ? 'OnceDecided' : 'Decided', value: returned(n)},
+  })), {tag: 'Some', value: grant}, none],
+});
+
+function receiver(handlers) {
+  const turns = [];
+  const receive = new Inbox().receiver(1, Frame, 65536n, 65536, {
+    schedule: turn => turns.push(turn), invalid: assert.fail, capacity: assert.fail, frame: assert.fail, ...handlers,
+  });
+  return {
+    send(data) { receive({data}); },
+    drain() {
+      assert.equal(turns.length, 1);
+      return turns.shift()();
+    },
+  };
+}
+
+test('one synchronous drain delivers each reply immediately and leaves its payload owned across pool reuse', () => {
+  const outputs = [];
+  let expected;
+  const inbox = receiver({settle(frames) {
+    assert.deepEqual(frames, [expected]);
+    for (const row of frames[0].values[6]) outputs.push(row.result.value.value);
+  }});
+  for (const frame of [ordered(high, 7), ordered(high + 1n, 8, 9, 10, 11), ordered(high + 2n, 12)]) {
+    expected = frame;
+    const raw = Frame.encode(frame);
+    const wire = new Uint8Array(raw.length + 6).fill(255);
+    wire.set(raw, 3);
+    inbox.send(wire.subarray(3, -3));
+    assert.equal(inbox.drain(), undefined);
+    assert.deepEqual(outputs.at(-1), frame.values[6].at(-1).result.value.value);
+    wire.fill(0);
+  }
+  assert.deepEqual(outputs.map(bytes => [...bytes]), [[7], [8], [9], [10], [11], [12]]);
+  for (const bytes of outputs) assert.equal(bytes.buffer.byteLength, 1);
+});
+
+test('async settlement preserves reply boundaries, credit fallback and valid progress before malformed input', async () => {
+  const stream = {stream: {t: high, n: 9n}, p: 2n, outcome: returned(2)};
+  const legacy = {tag: 'Batch', values: [2n, {tag: 'Reader'}, high, [], [stream], [], [], none, none]};
+  const credit = {tag: 'Credit', values: [7n, grant]};
+  const ping = {tag: 'Ping', value: high};
+  const events = [];
+  const inbox = receiver({
+    async settle(frames) {
+      await Promise.resolve();
+      events.push(structuredClone(frames));
+    },
+    credit(...args) { events.push(args); return false; },
+    async frame(frame) {
+      await Promise.resolve();
+      events.push(structuredClone(frame));
+    },
+    invalid() { events.push('invalid'); },
+  });
+  const a = ordered(1n, 1), b = ordered(3n, 3), c = ordered(4n, 4), d = ordered(5n, 5);
+  for (const frame of [a, legacy, b, credit, c, ping, d]) inbox.send(Frame.encode(frame));
+  inbox.send(Frame.encode(ordered(6n, 6)).slice(0, -1));
+  inbox.send(Frame.encode(ordered(7n, 7)));
+  const done = inbox.drain();
+  assert.deepEqual(events, []);
+  await done;
+  assert.deepEqual(events, [[a], [legacy], [b], [7n, high, high + 1n, 32, high + 2n], credit, [c], ping, [d], 'invalid']);
+});

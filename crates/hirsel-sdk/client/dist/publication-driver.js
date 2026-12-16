@@ -109,17 +109,9 @@ export class PublicationDriver {
     adjacentEpoch = 0;
     adjacentIndex = 0;
     /**
-     * @type {(bigint) | undefined}
-     */
-    pendingVersion;
-    /**
      * @type {(BatchFrame) | undefined}
      */
     pendingFrame;
-    /**
-     * @type {(number) | undefined}
-     */
-    pendingBytes;
     /**
      * @type {(bigint) | undefined}
      */
@@ -270,39 +262,39 @@ export class PublicationDriver {
         this.publishPage({ tag: 'Ended', reason: 'Capacity', fates: [] });
         await this.session.incompatible(1009, epoch);
     }
-    /**
+    clearScratchDeliveries = (/**
      * @returns {void}
      */
-    clearScratchDeliveries() {
-        const used = this.deliveryPoolUsed;
-        if (used !== 0) {
-            for (let i = 0; i < used; i++) {
-                const slot = this.deliveryPool[i];
-                slot.call = (/**
-                 * @type {Waiter}
-                 */
-                ((/**
-                 * @type {unknown}
-                 */
-                (undefined))));
-                slot.fate.outcome = (/**
-                 * @type {Outcome<Uint8Array>}
-                 */
-                ((/**
-                 * @type {unknown}
-                 */
-                (undefined))));
-            }
-            this.deliveryPoolUsed = 0;
+    () => {
+        this.pendingFrame = undefined;
+        while (this.deliveryPoolUsed) {
+            const slot = this.deliveryPool[--this.deliveryPoolUsed];
+            slot.call = (/**
+             * @type {Waiter}
+             */
+            ((/**
+             * @type {unknown}
+             */
+            (undefined))));
+            slot.fate.outcome = (/**
+             * @type {Outcome<Uint8Array>}
+             */
+            ((/**
+             * @type {unknown}
+             */
+            (undefined))));
         }
-        if (this.scratchDeliveries.length !== 0)
-            empty(this.scratchDeliveries);
-    }
+        empty(this.scratchDeliveries);
+    });
     commitAdjacentBatch = (/**
      * @returns {boolean}
      */
     () => {
-        return this.publishBatch(this.pendingVersion, emptyContent, emptyEvents, this.scratchDeliveries, this.pendingFrame, undefined, this.pendingBytes);
+        const frame = (/**
+         * @type {{ tag: "Batch"; values: [bigint, import("./protocol/codec.js").Server, bigint, Array<import("./protocol/codec.js").Group>, Array<Done>, Array<LocalDone>, Array<QueueReply>, Option<CallCredit>, Option<Round>]; }}
+         */
+        (this.pendingFrame));
+        return this.publishBatch(frame.values[0], emptyContent, emptyEvents, this.scratchDeliveries, frame, undefined, this.scratchFrameCosts[this.adjacentIndex]);
     });
     publishAdjacentUnit = (/**
      * @param {BatchFrame} frame
@@ -320,20 +312,12 @@ export class PublicationDriver {
             this.session.applyCredit(credit.value);
         this.session.publishVersion(epoch, version);
         this.version = version;
-        this.pendingVersion = version;
         this.pendingFrame = frame;
-        this.pendingBytes = this.scratchFrameCosts[this.adjacentIndex++];
+        this.adjacentIndex++;
         const done = this.session.handoff(this.commitAdjacentBatch);
-        if (done !== true && done !== false && done instanceof Promise) {
-            return done.finally(() => {
-                this.clearScratchDeliveries();
-                this.pendingFrame = undefined;
-                this.pendingBytes = undefined;
-            });
-        }
+        if (done instanceof Promise)
+            return done.finally(this.clearScratchDeliveries);
         this.clearScratchDeliveries();
-        this.pendingFrame = undefined;
-        this.pendingBytes = undefined;
         return done;
     });
     /**
@@ -346,9 +330,8 @@ export class PublicationDriver {
      */
     finishAdjacent(frames, count, prior, epoch, ok) {
         this.deliveries = undefined;
-        this.clearScratchDeliveries();
-        this.pendingFrame = undefined;
-        this.pendingBytes = undefined;
+        if (this.scratchDeliveries.length)
+            this.clearScratchDeliveries();
         if (ok === undefined)
             return this.receiveAdjacentFallback(frames, count, prior, epoch);
         if (!ok)
@@ -376,50 +359,53 @@ export class PublicationDriver {
             let count = 0, prior = phase.version;
             const state = this.session.state();
             const costs = this.scratchFrameCosts;
-            for (let i = 0; i < frames.length; i++) {
-                const frame = frames[i];
-                if (frame.values[0] < prior)
+            for (; count < frames.length; count++) {
+                const frame = frames[count], version = frame.values[0];
+                if (version < prior)
                     break;
                 const bytes = frameFitCost(state, frame);
                 if (bytes < 0)
                     break;
                 costs[count] = bytes;
-                prior = frame.values[0];
-                count++;
+                prior = version;
             }
-            if (count) {
-                this.adjacentEpoch = epoch;
-                this.adjacentIndex = 0;
+            if (!count)
+                return this.finishAdjacent(frames, count, prior, epoch, true);
+            this.adjacentEpoch = epoch;
+            this.adjacentIndex = -1;
+            this.deliveries = this.scratchDeliveries;
+            /**
+             * @type {boolean | undefined | Promise<boolean | undefined>}
+             */
+            let ok;
+            try {
+                ok = this.session.adjacent(count === frames.length ? frames : frames.slice(0, count), this.publishAdjacentUnit);
+            }
+            catch (error) {
+                this.deliveries = undefined;
                 this.clearScratchDeliveries();
-                this.deliveries = this.scratchDeliveries;
-                /**
-                 * @type {boolean | undefined | Promise<boolean | undefined>}
-                 */
-                let ok;
-                try {
-                    ok = this.session.adjacent(count === frames.length ? frames : frames.slice(0, count), this.publishAdjacentUnit);
-                }
-                catch (error) {
-                    this.deliveries = undefined;
-                    this.clearScratchDeliveries();
-                    this.pendingFrame = undefined;
-                    this.pendingBytes = undefined;
-                    throw error;
-                }
-                if (ok !== true && ok !== false && ok !== undefined && ok instanceof Promise) {
-                    return ok.then(res => this.finishAdjacent(frames, count, prior, epoch, res), error => {
-                        this.deliveries = undefined;
-                        this.clearScratchDeliveries();
-                        this.pendingFrame = undefined;
-                        this.pendingBytes = undefined;
-                        throw error;
-                    });
-                }
-                return this.finishAdjacent(frames, count, prior, epoch, ok);
+                throw error;
             }
-            return this.finishAdjacent(frames, count, prior, epoch, true);
+            if (ok instanceof Promise)
+                return this.waitAdjacent(ok, frames, count, prior, epoch);
+            return this.finishAdjacent(frames, count, prior, epoch, ok);
         }
         return this.receiveAdjacentLegacy(frames, phase, epoch);
+    }
+    /**
+     * @param {Promise<boolean | undefined>} done
+     * @param {readonly BatchFrame[]} frames
+     * @param {number} count
+     * @param {bigint} prior
+     * @param {number} epoch
+     * @returns {Promise<void>}
+     */
+    waitAdjacent(done, frames, count, prior, epoch) {
+        return done.then(ok => this.finishAdjacent(frames, count, prior, epoch, ok), error => {
+            this.deliveries = undefined;
+            this.clearScratchDeliveries();
+            throw error;
+        });
     }
     /**
      * @param {readonly BatchFrame[]} frames
