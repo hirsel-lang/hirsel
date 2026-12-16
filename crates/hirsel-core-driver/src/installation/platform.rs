@@ -368,6 +368,7 @@ mod tests {
             .into(),
             bindings: Default::default(),
             foreign: Default::default(),
+            extension: Default::default(),
         };
         let (root, encoded) = content.inventory().unwrap().encode().unwrap();
         let archive = PackageArchive::encode(
