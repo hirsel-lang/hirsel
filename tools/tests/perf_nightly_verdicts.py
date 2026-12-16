@@ -375,34 +375,47 @@ class VoprStatusTest(unittest.TestCase):
 
 
 class FlowIntakeTest(unittest.TestCase):
-    """A producer flow's runs on the board: a row the newest run failed keeps its last valid value, labelled as
-    reuse with that run's commit and age, and a record outside the contract is refused on the page."""
+    """Producer flow reports on the board: a flow the newest report blocked keeps its last valid values, labelled
+    as reuse with that report's kit and age, a blocked flow never shows as measured, and a report outside the
+    contract is refused on the page."""
 
-    def run_record(self, commit, finished, rows):
-        return {"schema": render.FLOW_SCHEMA, "flow": "wasm-start", "commit": commit, "inputs": "1" * 64,
-                "environment": "2" * 64, "started_at": finished.replace("T20", "T19"), "finished_at": finished,
-                "rows": rows}
+    def flow(self, metrics, samples):
+        if samples is None:
+            return {"status": "blocked", "unit": "ms", "runs": 0, "input_digest": "3" * 64, "reused_producer": "x",
+                    "blocked_reason": "no hook for live reply", "upstream_hook_needed": None,
+                    "metrics": {name: {"samples_ms": [], "median_ms": None, "p95_ms": None} for name in metrics}}
+        return {"status": "measured", "unit": "ms", "runs": len(samples), "input_digest": "3" * 64,
+                "reused_producer": "x", "blocked_reason": None, "upstream_hook_needed": None,
+                "metrics": {name: {"samples_ms": samples, "median_ms": sorted(samples)[len(samples) // 2],
+                                   "p95_ms": max(samples)} for name in metrics}}
 
-    def test_a_failed_newest_run_shows_the_last_valid_value_as_reuse_and_a_foreign_record_is_refused(self):
+    def report(self, kit, flows):
+        return {"schema": render.FLOW_SCHEMA, "contract_version": 1, "harness_sha256": "1" * 64, "kit_sha256": kit,
+                "env_fingerprint": {"hostname": "h", "arch": "x86_64", "kernel": "k", "cpu_model": "c", "cpus": 2},
+                "flows": flows}
+
+    def test_a_blocked_newest_report_shows_the_last_valid_values_as_reuse_and_a_foreign_report_is_refused(self):
         state = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, state)
-        runs = state / "flows/wasm-start"
-        runs.mkdir(parents=True)
-        fresh = {"outcome": "ok", "unit": "ms", "samples": [4, 2, 3]}
-        (runs / "1.json").write_text(json.dumps(self.run_record(HEAD, "2026-12-08T20:00:00Z", {
-            "wasm-start/fresh": fresh, "wasm-start/reuse": {"outcome": "ok", "unit": "ms", "samples": [1]}})))
-        (runs / "2.json").write_text(json.dumps(self.run_record("d" * 40, "2026-12-09T20:00:00Z", {
-            "wasm-start/fresh": {"outcome": "timeout", "reason": "no first frame in 60 s"},
-            "wasm-start/reuse": {"outcome": "ok", "unit": "ms", "samples": [0.5, 0.7]}})))
-        (runs / "3.json").write_text(json.dumps(self.run_record(HEAD, "2026-12-09T21:00:00Z", {
-            "cold-install/first": fresh})))
+        (state / "flows").mkdir()
+        wasm, edit = ("fresh_ms", "reused_ms"), ("edit_diag_ms", "live_reply_ms", "total_ms")
+        (state / "flows/2026-12-08T200000Z.json").write_text(json.dumps(self.report("a" * 64, {
+            "wasm_fresh_vs_reused": self.flow(wasm, [4.0, 2.0, 3.0])})))
+        (state / "flows/2026-12-09T200000Z.json").write_text(json.dumps(self.report("b" * 64, {
+            "wasm_fresh_vs_reused": self.flow(wasm, None), "edit_diagnostic_live_reply": self.flow(edit, None)})))
+        uneven = self.flow(wasm, [1.0, 2.0])
+        uneven["runs"] = 3
+        (state / "flows/2026-12-09T210000Z.json").write_text(json.dumps(self.report("c" * 64, {
+            "wasm_fresh_vs_reused": uneven})))
+        (state / "flows/latest.json").write_text("{}")
         page = render.flow_results(state, datetime(2026, 12, 9, 20, 0, tzinfo=timezone.utc))
-        self.assertIn(f"| `wasm-start/fresh` | 3 ms | 3 | {HEAD[:12]} on 2026-12-08 20:00Z | newest run timeout:"
-                      " no first frame in 60 s; last valid, reused; current, age 1d 0h |", page)
-        self.assertIn(f"| `wasm-start/reuse` | 0.6 ms | 2 | {'d' * 12} on 2026-12-09 20:00Z | current, age 0d 0h |",
+        self.assertIn(f"| `wasm_fresh_vs_reused/fresh_ms` | 3 ms | 3 | kit {'a' * 12} on 2026-12-08 20:00Z |"
+                      " newest run blocked: no hook for live reply; last valid, reused; current, age 1d 0h |", page)
+        self.assertIn("| Edit to diagnostic to live response | not measured | – | – | newest run blocked: no hook"
+                      " for live reply; never counted as a bench |", page)
+        self.assertIn("`flows/2026-12-09T210000Z.json` refused: wasm_fresh_vs_reused samples do not match its runs",
                       page)
-        self.assertIn("`flows/wasm-start/3.json` refused: flow row cold-install/first is outside wasm-start/", page)
-        self.assertIn("| Cold install to first runnable app | not measured | – | – | no producer run recorded |", page)
+        self.assertIn("`flows/latest.json` refused: a report is named by its UTC finish time", page)
 
 
 if __name__ == "__main__":

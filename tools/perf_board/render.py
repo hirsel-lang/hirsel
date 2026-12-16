@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
-from statistics import median
+import re
 
 from perf_board import kyber, output, speedtest, wire
 from perf_board.nightly import (COUNT, COVERAGE, CORE_STD, CROSS_PLACE_ARMS, CROSS_PLACE_ROWS, FAILED, OUTCOMES,
@@ -173,78 +173,97 @@ FLOWS = (
     ("Native compute and stdlib", ("arena", "awfy", "core-std", "pool"), None),
     ("Frame pacing", ("frames",), None),
     ("Cross-Place call latency", ("cross-place",), None),
-    ("Cold install to first runnable app", (), "cold-install"),
-    ("Edit to diagnostic to live response", (), "edit-live"),
-    ("Wasm fresh start and reuse", (), "wasm-start"),
-    ("Compile, test and cache cost", (), "compile-cache"),
+    ("Cold install to first runnable app", (), "cold_install_first_runnable"),
+    ("Edit to diagnostic to live response", (), "edit_diagnostic_live_reply"),
+    ("Wasm fresh start and reuse", (), "wasm_fresh_vs_reused"),
+    ("Compile, test and cache cost", (), "compile_test_cache_hits"),
 )
-# A flow without a nightly family is measured by its own producer, which writes one `hirsel.perf-flow/1` record per
-# actual run to `flows/<flow>/` in the state directory; README.md gives the contract.
-FLOW_SCHEMA = "hirsel.perf-flow/1"
-FLOW_UNITS = ("s", "ms", "bytes", "count", "ratio")
-FLOW_OUTCOMES = ("ok", "failed", "timeout", "invalid")
+# A flow without a nightly family is measured by tools/perf_producers/run_flows.py, whose `hirsel-perf-flows/1`
+# reports land in `flows/` in the state directory, named by their UTC finish time; README.md gives the intake.
+FLOW_SCHEMA = "hirsel-perf-flows/1"
+FLOW_METRICS = {"cold_install_first_runnable": ("install_ms", "first_run_ms", "total_ms"),
+                "edit_diagnostic_live_reply": ("edit_diag_ms", "live_reply_ms", "total_ms"),
+                "wasm_fresh_vs_reused": ("fresh_ms", "reused_ms"),
+                "compile_test_cache_hits": ("cold_ms", "warm_after_noop_ms", "warm_after_edit_ms")}
+FLOW_NAME = re.compile(r"(\d{4}-\d\d-\d\dT\d{6}Z)\.json")
+FLOW_FIELDS = {"status", "unit", "runs", "metrics", "input_digest", "reused_producer", "blocked_reason",
+               "upstream_hook_needed"}
 
 
-def flow_record(raw, flow):
-    """One producer run of `flow`, or ValueError with the refusal."""
-    record = wire.decode(raw)
-    wire.object_fields(record, {"schema", "flow", "commit", "inputs", "environment", "started_at", "finished_at",
-                                "rows"})
-    wire.require(record["schema"] == FLOW_SCHEMA and record["flow"] == flow, "foreign flow record")
-    wire.digest(record["commit"], "flow commit", (40,))
-    wire.digest(record["inputs"], "flow inputs")
-    wire.digest(record["environment"], "flow environment")
-    wire.require(wire.utc(record["started_at"]) <= wire.utc(record["finished_at"]), "flow run ends before it starts")
-    wire.require(isinstance(record["rows"], dict) and bool(record["rows"]), "flow run has no rows")
-    for row, result in record["rows"].items():
-        wire.require(wire.identifier(row).startswith(flow + "/"), f"flow row {row} is outside {flow}/")
-        wire.require(isinstance(result, dict) and result.get("outcome") in FLOW_OUTCOMES, "invalid flow outcome")
-        if result["outcome"] != "ok":
-            wire.object_fields(result, {"outcome", "reason"})
-            wire.text(result["reason"], "flow failure")
+def _positive(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def flow_report(raw):
+    """The flows of one producer report, or ValueError with the refusal. A measured flow has `runs` positive
+    samples for each metric; a blocked one has none and a reason."""
+    report = wire.decode(raw)
+    wire.object_fields(report, {"schema", "contract_version", "harness_sha256", "kit_sha256", "env_fingerprint",
+                                "flows"})
+    wire.require(report["schema"] == FLOW_SCHEMA and report["contract_version"] == 1, "foreign flow report")
+    wire.digest(report["harness_sha256"], "flow harness")
+    wire.digest(report["kit_sha256"], "flow kit")
+    wire.require(isinstance(report["flows"], dict) and bool(report["flows"])
+                 and report["flows"].keys() <= FLOW_METRICS.keys(), "unknown or missing flows")
+    for flow, result in report["flows"].items():
+        cache = flow == "compile_test_cache_hits" and result.get("status") == "measured"
+        wire.object_fields(result, FLOW_FIELDS | ({"cache_speedup_ratio"} if cache else set()))
+        wire.require(result["unit"] == "ms" and result["metrics"].keys() >= set(FLOW_METRICS[flow]),
+                     f"{flow} lacks its metrics")
+        wire.digest(result["input_digest"], f"{flow} inputs")
+        if result["status"] == "blocked":
+            wire.require(result["runs"] == 0 and all(not metric["samples_ms"] for metric in result["metrics"].values()),
+                         f"blocked {flow} carries samples")
+            wire.text(result["blocked_reason"], f"{flow} blocked reason")
             continue
-        wire.object_fields(result, {"outcome", "unit", "samples"})
-        wire.require(result["unit"] in FLOW_UNITS, "invalid flow unit")
-        wire.require(isinstance(result["samples"], list) and bool(result["samples"])
-                     and all(type(value) in (int, float) and math.isfinite(value) and value >= 0
-                             for value in result["samples"]), "invalid flow samples")
-    return record
+        wire.require(result["status"] == "measured" and type(result["runs"]) is int and result["runs"] >= 1
+                     and result["blocked_reason"] is None, f"invalid {flow} status")
+        for metric in result["metrics"].values():
+            wire.require(len(metric["samples_ms"]) == result["runs"] and all(map(_positive, metric["samples_ms"]))
+                         and _positive(metric["median_ms"]), f"{flow} samples do not match its runs")
+        if cache:
+            ratio = result["cache_speedup_ratio"]
+            wire.require(len(ratio["samples"]) == result["runs"] and all(map(_positive, ratio["samples"]))
+                         and _positive(ratio["median"]), "invalid cache speedup ratio")
+    return report
 
 
 def flow_results(state, now):
-    """Each producer flow's newest run, and per row the newest run that measured it: a row the newest run did not
-    measure shows its last valid value, labelled with that run's commit, time and age. Reuse is never a run."""
-    lines = ["| Flow row | Median | Samples | Measured at | Status |", "| --- | ---: | ---: | --- | --- |"]
-    notes = []
+    """Each producer flow's metrics from the newest report that measured it, with that report's kit, finish time,
+    age and staleness. A flow the newest report blocked keeps its last valid values, labelled as reuse beside the
+    block; a blocked flow is never a measured bench, and reuse is never a run."""
+    reports, notes = [], []
+    for path in sorted((state / "flows").glob("*.json")):
+        try:
+            name = FLOW_NAME.fullmatch(path.name)
+            wire.require(name is not None, "a report is named by its UTC finish time, YYYY-MM-DDTHHMMSSZ.json")
+            finished = datetime.strptime(name.group(1), "%Y-%m-%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            reports.append((finished, flow_report(path.read_bytes())))
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            notes.append(f"- `flows/{path.name}` refused: {_safe(error)}")
+    lines = ["| Flow metric | Median | Runs | Measured | Status |", "| --- | ---: | ---: | --- | --- |"]
     for title, _, flow in FLOWS[3:]:
-        runs, refused = [], []
-        for path in sorted((state / "flows" / flow).glob("*.json")):
-            try:
-                runs.append(flow_record(path.read_bytes(), flow))
-            except (KeyError, OSError, ValueError) as error:
-                refused.append(f"`flows/{flow}/{path.name}` refused: {_safe(error)}")
-        notes += refused
-        if not runs:
-            lines.append(f"| {title} | not measured | – | – | no producer run recorded |")
+        newest = next((report["flows"][flow] for _, report in reversed(reports) if flow in report["flows"]), None)
+        blocked = ("" if newest is None or newest["status"] == "measured"
+                   else f"newest run blocked: {_safe(newest['blocked_reason'], 120)}; ")
+        found = next(((finished, report) for finished, report in reversed(reports)
+                      if report["flows"].get(flow, {}).get("status") == "measured"), None)
+        if found is None:
+            lines.append(f"| {title} | not measured | – | – | {blocked or 'no producer report recorded; '}"
+                         "never counted as a bench |")
             continue
-        runs.sort(key=lambda run: run["finished_at"])
-        newest = runs[-1]
-        for row in sorted({row for run in runs for row in run["rows"]}):
-            run = next((run for run in reversed(runs) if run["rows"].get(row, {}).get("outcome") == "ok"), None)
-            tonight = newest["rows"].get(row)
-            failed = "" if tonight is None or tonight["outcome"] == "ok" else (
-                f"newest run {tonight['outcome']}: {_safe(tonight['reason'], 120)}; ")
-            if run is None:
-                lines.append(f"| `{row}` | not measured | – | – | {failed}no valid run |")
-                continue
-            result = run["rows"][row]
-            moment = datetime.fromisoformat(wire.utc(run["finished_at"]))
-            fresh = now - moment <= VALID_FOR
-            reused = "" if run is newest else "last valid, reused; "
-            lines.append(f"| `{row}` | {median(result['samples']):g} {result['unit']} | {len(result['samples'])}"
-                         f" | {run['commit'][:12]} on {moment:%Y-%m-%d %H:%MZ} | {failed}{reused}"
-                         f"{'current' if fresh else 'stale'}, age {_age(now - moment)} |")
-    return "\n".join(lines + ([""] + [f"- {note}" for note in notes] if notes else []))
+        finished, report = found
+        result = report["flows"][flow]
+        reused = "last valid, reused; " if result is not newest else ""
+        status = (f"{blocked}{reused}{'current' if now - finished <= VALID_FOR else 'stale'}, "
+                  f"age {_age(now - finished)}")
+        measured = f"kit {report['kit_sha256'][:12]} on {finished:%Y-%m-%d %H:%MZ}"
+        values = [(name, f"{metric['median_ms']:g} ms") for name, metric in sorted(result["metrics"].items())]
+        if "cache_speedup_ratio" in result:
+            values.append(("cache_speedup_ratio", f"{result['cache_speedup_ratio']['median']:g}x"))
+        for name, value in values:
+            lines.append(f"| `{flow}/{name}` | {value} | {result['runs']} | {measured} | {status} |")
+    return "\n".join(lines + ([""] + notes if notes else []))
 
 
 def _admission(state):
@@ -268,7 +287,7 @@ def flows(shown, tonight, admitted):
     for name, members, elsewhere in FLOWS:
         if not members:
             # Not a nightly family: its own producer's runs are in the flow table, never counted as nightly rows.
-            lines.append(f"| {name} | none | not nightly | not nightly | not nightly | `flows/{elsewhere}/` |")
+            lines.append(f"| {name} | none | not nightly | not nightly | not nightly | flow producer `{elsewhere}` |")
             continue
         entries = [families.get(member, {}) for member in members]
         troubled = ("unknown" if tonight is None

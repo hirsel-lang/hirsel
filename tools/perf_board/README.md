@@ -360,27 +360,19 @@ The service reads `HIRSEL_I9_HOST`, `HIRSEL_I9_SCHEDULER_ADDRESS` and
 
 ## Flow producers
 
-Four profile flows have no nightly family: `cold-install` (cold install to
-first runnable app), `edit-live` (edit to diagnostic to live response),
-`wasm-start` (Wasm fresh start and reuse) and `compile-cache` (compile, test
-and cache cost). Each flow's producer writes one record per actual run, by
-atomic rename, to `STATE/flows/<flow>/<name>.json`, and prunes its own old
-runs. A run that reuses earlier results writes nothing; reuse is never a run.
+Four profile flows have no nightly family: cold install to first runnable app,
+edit to diagnostic to live response, Wasm fresh start and reuse, and compile,
+test and cache cost. `tools/perf_producers/run_flows.py` measures them and
+writes one `hirsel-perf-flows/1` report per actual run (see
+`tools/perf_producers/README.md`). Its scheduled run writes the report by atomic
+rename to `STATE/flows/YYYY-MM-DDTHHMMSSZ.json`, named by the run's UTC finish
+time, and prunes its own old reports. A run that reuses earlier results writes
+nothing; reuse is never a run.
 
-```json
-{"schema": "hirsel.perf-flow/1", "flow": "wasm-start",
- "commit": "<40-hex source commit>", "inputs": "<sha256 of the measured inputs>",
- "environment": "<sha256 of the measuring host method>",
- "started_at": "2026-12-16T19:00:00Z", "finished_at": "2026-12-16T19:20:00Z",
- "rows": {"wasm-start/fresh": {"outcome": "ok", "unit": "ms", "samples": [41.2, 40.8]},
-          "wasm-start/reuse": {"outcome": "timeout", "reason": "no first frame in 60 s"}}}
-```
-
-Every row ID starts with `<flow>/`. An `ok` row carries a unit (`s`, `ms`,
-`bytes`, `count` or `ratio`) and at least one finite, non-negative sample. Any
-other outcome (`failed`, `timeout`, `invalid`) carries a one-line reason and no
-samples. The page shows, per row, the median of the newest run that measured it,
-with that run's commit, finish time, age and `stale` past 72 hours. A row the
-newest run did not measure keeps its last valid value, labelled as reused, beside
-the newest run's failure. A record outside this contract is refused on the page
-by file name. Flow values are never counted as nightly rows.
+The page shows each flow's metric medians from the newest report that measured
+it, with the run count, the report's kit digest and finish time, its age, and
+`stale` past 72 hours. A flow the newest report blocked keeps its last valid
+values, labelled as reused, beside the block reason. A blocked flow with no
+earlier measurement shows as not measured and is never counted as a bench. A
+report outside the contract, including one whose sample count differs from its
+runs, is refused on the page by file name. Flow values are never nightly rows.
