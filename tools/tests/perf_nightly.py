@@ -764,9 +764,10 @@ class ShutBox:
 def planned(night, head, **kiln):
     (night.state / "deployment.json").write_text(json.dumps({"placements": {"kiln-language": {
         "reservation": RESERVATION}}}))
+    # A flow producer that writes nothing: these nights are about pairs, and their receipt says it failed.
     return planner.Planner(night.state, kiln=Kiln(night.test, head, **kiln), box=ShutBox(),
                            clock=Clock(datetime(2026, 12, 8, 18, 30, tzinfo=timezone.utc)),
-                           closure=lambda kit, scratch: None)
+                           closure=lambda kit, scratch: None, producer=[sys.executable, "-c", "pass"])
 
 
 def without_release(name, kit):

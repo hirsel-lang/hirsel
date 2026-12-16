@@ -16,6 +16,12 @@ import tempfile
 
 import producers as p
 
+sys.path.insert(0, str(p.HERE.parent))
+try:
+    from lib.atomic import atomic_write_bytes
+finally:
+    sys.path.pop(0)
+
 HERE = p.HERE
 INSTALL = "cold_install_first_runnable"
 LIVE = "edit_diagnostic_live_reply"
@@ -136,7 +142,8 @@ def main(argv=None):
                   flows={name: measure(name, args) for name in names})
     output = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
     if args.out:
-        args.out.write_text(output)
+        # A sibling temp file, fsynced and renamed: an interrupted run leaves the previous file or none.
+        atomic_write_bytes(args.out, output.encode())
     else:
         sys.stdout.write(output)
 

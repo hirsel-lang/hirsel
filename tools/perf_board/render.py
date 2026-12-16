@@ -263,7 +263,29 @@ def flow_results(state, now):
             values.append(("cache_speedup_ratio", f"{result['cache_speedup_ratio']['median']:g}x"))
         for name, value in values:
             lines.append(f"| `{flow}/{name}` | {value} | {result['runs']} | {measured} | {status} |")
-    return "\n".join(lines + ([""] + notes if notes else []))
+    return "\n".join(lines + ["", _flow_run(state)] + ([""] + notes if notes else []))
+
+
+FLOW_RUN_OUTCOMES = ("written", "skipped", "busy", "timeout", "failed", "refused")
+
+
+def _flow_run(state):
+    """The nightly flow run's last receipt: a run that wrote nothing says why, so the table's ages are the only
+    freshness and a failed producer is never hidden behind older values."""
+    path = state / "nightly/flows.json"
+    if not path.exists():
+        return "Flow producer: no nightly run recorded."
+    try:
+        run = wire.decode(path.read_bytes())
+        wire.require(isinstance(run, dict) and run.get("outcome") in FLOW_RUN_OUTCOMES, "unknown outcome")
+        head = wire.digest(run["head"], "flow run head", (40,)) if run.get("head") else None
+        line = (f"Flow producer: night {_safe(run['night'], 20)} at HEAD {head[:12] if head else 'unknown'} "
+                f"{run['outcome']} at {_safe(run['finished'], 24)}")
+        if run["outcome"] == "written":
+            return f"{line} as `{_safe(run['report'], 60)}`."
+        return f"{line}: {_safe(run['reason'], 200)}; no new report, never counted as a run."
+    except (KeyError, TypeError, ValueError) as error:
+        return f"Flow producer: `nightly/flows.json` refused: {_safe(error)}"
 
 
 def _admission(state):

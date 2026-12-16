@@ -32,6 +32,8 @@ QUALIFY_HOURS = 3
 FETCH_SECONDS = 25 * 60
 FETCH_RETRY_SECONDS = 60
 EVIDENCE_KEPT = 14
+# The longest a night's flow producer run may take; before the prep deadline, at most the time left.
+FLOW_SECONDS = 45 * 60
 # The box account's staging area: rsync reads it relative to that home, ssh commands through $HOME.
 BOX_STAGE = ".local/state/hirsel-perf-nightly"
 STAGE = "$HOME/" + BOX_STAGE
@@ -341,8 +343,10 @@ def prune(root):
 
 
 class Planner:
-    def __init__(self, state, *, kiln=None, box=None, clock=None, closure=None, refresh=None):
+    def __init__(self, state, *, kiln=None, box=None, clock=None, closure=None, refresh=None, producer=None):
         self.state = state
+        # The flow producer command (tests substitute one); None runs tools/perf_producers/run_flows.py.
+        self.producer = producer
         self.refresh = refresh
         self.root = state / "nightly"
         self.root.mkdir(parents=True, exist_ok=True)
@@ -409,8 +413,21 @@ class Planner:
             self.box.clean(name)
         return fetched
 
+    def measure_flows(self, night, head, seconds):
+        """The night's one flow run, on the installed toolchain of HEAD's kits; its failure never changes the
+        night's outcome, and its receipt is on the page."""
+        # Imported here: the box dispatch imports this module without the page renderer.
+        from perf_board import flows
+        try:
+            return flows.refresh(self.state, flows.installed_kit(self.store, head), self.clock, night=night,
+                                 head=head, seconds=seconds, command=self.producer)
+        except OSError as error:
+            print(f"perf-nightly: flow run failed: {error}", file=sys.stderr, flush=True)
+            return None
+
     def run(self):
-        """Plans, measures and records today's night. Returns the record, or None when it is not this run's."""
+        """Plans, measures and records today's night. Returns the record, or None when it is not this run's.
+        The flow producer runs once: in the wait before the prep deadline, or when the night ends sooner."""
         now = self.clock.now()
         night = now.date().isoformat()
         with runner_lock(self.root) as lock:
@@ -426,6 +443,7 @@ class Planner:
             remove_tree(evidence)
             evidence.mkdir(parents=True)
             kits = None
+            flows_run = False
             try:
                 if base == head:
                     return summarize(self.state, night, base, head, "unchanged", [])
@@ -464,7 +482,9 @@ class Planner:
                 deadline = datetime.combine(now.date(), PREP_DEADLINE, timezone.utc)
                 if self.clock.now() > deadline:
                     raise Ended("deferred-capacity", "prep-late")
-                self.clock.sleep((deadline - self.clock.now()).total_seconds())
+                flows_run = True
+                self.measure_flows(night, head, min(FLOW_SECONDS, (deadline - self.clock.now()).total_seconds()))
+                self.clock.sleep(max(0, (deadline - self.clock.now()).total_seconds()))
                 environments = {rules["environment"] for rules in eligible.values()}
                 controller.dispatch(lock, name=night, plans=plans, expected=results, staged=staged,
                                     last_start=f"{night}T{LAST_START:%H:%M}:00Z", environments=environments,
@@ -477,6 +497,8 @@ class Planner:
                 return summarize(self.state, night, base, head, "infrastructure", [], reason=_one_line(error),
                                  kits=kits)
             finally:
+                if not flows_run:
+                    self.measure_flows(night, head, FLOW_SECONDS)
                 try:
                     prune(self.root)
                 except OSError as error:

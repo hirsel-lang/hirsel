@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -25,8 +26,8 @@ from uuid import uuid4
 from perf_nightly import (
     BASE, C1, COUNTED, E1, HEAD, HOST, KITS, NIGHT, OTHER, RATIO, RECOVERED, RESERVATION, ROOT, ROW, WRITE_ARM,
     Clock,
-    Kiln, Night, ShutBox, anchor_night, receipt, sample, suspected, without_release)
-from perf_board import nightly, planner, render, vopr_status
+    Kiln, Night, ShutBox, anchor_night, planned, receipt, sample, suspected, without_release)
+from perf_board import flows, nightly, planner, render, vopr_status
 import perf_pair
 
 
@@ -187,7 +188,9 @@ class NightlyCommandTest(unittest.TestCase):
         remote = self.root / "upstream"
         self.git(self.root, "init", "-q", "--template=", "-b", "main", remote)
         for name in ("perf-nightly", "perf_board/planner.py", "perf_board/nightly.py", "perf_board/controller.py",
-                     "perf_board/output.py", "perf_board/wire.py", "lib/__init__.py", "lib/atomic.py"):
+                     "perf_board/output.py", "perf_board/wire.py", "perf_board/flows.py", "perf_board/render.py",
+                     "perf_board/kyber.py", "perf_board/speedtest.py", "perf_board/vopr_status.py",
+                     "lib/__init__.py", "lib/atomic.py"):
             target = remote / "tools" / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / "tools" / name, target)
@@ -417,6 +420,134 @@ class FlowIntakeTest(unittest.TestCase):
                       page)
         self.assertIn("`flows/latest.json` refused: a report is named by its UTC finish time", page)
 
+
+    def producer(self, report=None, sleep=0):
+        """A stand-in run_flows.py: writes `report` to --out, or first starts a grandchild and sleeps."""
+        spec = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, spec)
+        (spec / "spec.json").write_text(json.dumps({"report": report, "sleep": sleep, "pid": str(spec / "pid")}))
+        (spec / "fake.py").write_text(
+            "import json, subprocess, sys, time\n"
+            "spec = json.load(open(sys.argv[1]))\n"
+            "args = sys.argv[2:]\n"
+            "open(spec['pid'] + '.args', 'w').write(json.dumps(args))\n"
+            "if spec['sleep']:\n"
+            "    child = subprocess.Popen(['sleep', '120'])\n"
+            "    open(spec['pid'], 'w').write(str(child.pid))\n"
+            "    time.sleep(spec['sleep'])\n"
+            "open(args[args.index('--out') + 1], 'w').write(json.dumps(spec['report']))\n")
+        return [sys.executable, str(spec / "fake.py"), str(spec / "spec.json")], spec / "pid"
+
+    def tonight(self):
+        wasm, edit = ("fresh_ms", "reused_ms"), ("edit_diag_ms", "live_reply_ms", "total_ms")
+        cache = self.flow(("cold_ms", "warm_after_noop_ms", "warm_after_edit_ms"), [9.0, 8.0, 10.0])
+        cache["cache_speedup_ratio"] = {"samples": [3.0, 2.0, 4.0], "median": 3.0}
+        blocked = self.flow(edit, None)
+        blocked["blocked_reason"] = "stage refused: the candidate has no authorized supplier for this generation"
+        return self.report("d" * 64, {
+            "cold_install_first_runnable": self.flow(("install_ms", "first_run_ms", "total_ms"), [5.0, 6.0, 7.0]),
+            "edit_diagnostic_live_reply": blocked, "compile_test_cache_hits": cache,
+            "wasm_fresh_vs_reused": self.flow(wasm, [2.0, 1.0, 3.0])})
+
+    def kit(self, root):
+        (root / "kit").mkdir(parents=True)
+        (root / "kit/hirsel").write_text("compiler")
+        return root / "kit"
+
+    def test_a_night_publishes_one_report_by_utc_finish_and_keeps_every_flows_last_valid_report(self):
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state)
+        (state / "flows").mkdir()
+        wasm = ("fresh_ms", "reused_ms")
+        # The oldest of 16 reports is the only one that measured Wasm; every newer one blocked it.
+        (state / "flows/2026-11-20T200000Z.json").write_text(json.dumps(self.report("a" * 64, {
+            "wasm_fresh_vs_reused": self.flow(wasm, [4.0, 2.0, 3.0])})))
+        for day in range(21, 36):
+            stamp = (datetime(2026, 11, 1, 20, tzinfo=timezone.utc) + timedelta(days=day - 1))
+            (state / f"flows/{stamp:%Y-%m-%dT%H%M%SZ}.json").write_text(json.dumps(self.report("b" * 64, {
+                "wasm_fresh_vs_reused": self.flow(wasm, None)})))
+        (state / "flows/notes.json").write_text("{}")
+        tonight = self.tonight()
+        tonight["flows"]["wasm_fresh_vs_reused"] = self.flow(wasm, None)
+        command, _ = self.producer(tonight)
+        clock = Clock(datetime(2026, 12, 6, 18, 31, 5, tzinfo=timezone.utc))
+        receipt = flows.refresh(state, self.kit(state), clock, night="2026-12-06", head=HEAD, seconds=600,
+                                command=command)
+        self.assertEqual((receipt["outcome"], receipt["report"]), ("written", "flows/2026-12-06T183105Z.json"))
+        kept = sorted(path.name for path in (state / "flows").iterdir())
+        self.assertEqual(len(kept), flows.KEPT + 2)
+        self.assertIn("2026-11-20T200000Z.json", kept)
+        self.assertIn("notes.json", kept)
+        self.assertNotIn("2026-11-21T200000Z.json", kept)
+        page = render.flow_results(state, datetime(2026, 12, 6, 19, 0, tzinfo=timezone.utc))
+        self.assertIn(f"| `wasm_fresh_vs_reused/fresh_ms` | 3 ms | 3 | kit {'a' * 12} on 2026-11-20 20:00Z |"
+                      " newest run blocked: no hook for live reply; last valid, reused; stale, age 15d 23h |", page)
+        self.assertIn(f"| `compile_test_cache_hits/cache_speedup_ratio` | 3x | 3 | kit {'d' * 12} on 2026-12-06 "
+                      "18:31Z | current, age 0d 0h |", page)
+        self.assertIn("| Edit to diagnostic to live response | not measured | – | – | newest run blocked: stage "
+                      "refused: the candidate has no authorized supplier for this generation; never counted as a "
+                      "bench |", page)
+        self.assertIn(f"Flow producer: night 2026-12-06 at HEAD {HEAD[:12]} written at 2026-12-06T18:31:05Z as "
+                      "`flows/2026-12-06T183105Z.json`.", page)
+
+    def test_a_timed_out_or_failed_producer_publishes_nothing_and_says_so(self):
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state)
+        clock = Clock(datetime(2026, 12, 6, 18, 31, tzinfo=timezone.utc))
+        kit = self.kit(state)
+        command, pid = self.producer(self.tonight(), sleep=60)
+        with mock.patch.object(flows, "MIN_SECONDS", 1):
+            receipt = flows.refresh(state, kit, clock, night="2026-12-06", head=HEAD, seconds=2, command=command)
+        self.assertEqual((receipt["outcome"], receipt["report"]), ("timeout", None))
+        self.assertEqual(list((state / "flows").glob("*")) if (state / "flows").exists() else [], [])
+        # The producer's whole process group died with it: no dev server or compiler outlives the run.
+        stat = Path(f"/proc/{pid.read_text()}/stat")
+        for _ in range(50):
+            if not stat.exists() or stat.read_text().split(") ")[1][0] == "Z":
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the producer's child outlived the timeout")
+        page = render.flow_results(state, datetime(2026, 12, 6, 19, 0, tzinfo=timezone.utc))
+        self.assertIn("timeout at 2026-12-06T18:31:00Z: no report within 2 s; no new report, never counted as a run.",
+                      page)
+        self.assertIn("| Wasm fresh start and reuse | not measured |", page)
+
+        broken = self.tonight()
+        broken["flows"]["wasm_fresh_vs_reused"]["runs"] = 2
+        for report, outcome in ((broken, "refused"), (None, "failed")):
+            command, _ = self.producer(report)
+            if report is None:
+                command = [sys.executable, "-c", "import sys; sys.exit('no compiler')"]
+            receipt = flows.refresh(state, kit, clock, night="2026-12-06", head=HEAD, seconds=600, command=command)
+            self.assertEqual(receipt["outcome"], outcome)
+            self.assertFalse(list((state / "flows").glob("*.json")) if (state / "flows").exists() else [])
+
+    def test_a_held_flow_lock_or_a_missing_kit_never_starts_the_producer(self):
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state)
+        clock = Clock(datetime(2026, 12, 6, 18, 31, tzinfo=timezone.utc))
+        command, pid = self.producer(self.tonight())
+        with flows.single_flight(state / "nightly") as held:
+            self.assertTrue(held)
+            receipt = flows.refresh(state, self.kit(state), clock, night="n", head=HEAD, seconds=600,
+                                    command=command)
+        self.assertEqual(receipt["outcome"], "busy")
+        receipt = flows.refresh(state, state / "absent", clock, night="n", head=HEAD, seconds=600, command=command)
+        self.assertEqual(receipt["outcome"], "skipped")
+        self.assertFalse(Path(str(pid) + ".args").exists())
+
+    def test_a_night_without_work_measures_flows_once_on_heads_installed_toolchain(self):
+        night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03)})
+        night.test = self
+        planned(night, BASE).produce(BASE, night.root / "evidence/base-build")
+        command, pid = self.producer(self.tonight())
+        plan = planned(night, BASE)
+        plan.producer = command
+        self.assertEqual(plan.run()["outcome"], "unchanged")
+        args = json.loads(Path(str(pid) + ".args").read_text())
+        self.assertEqual(args[args.index("--kit") + 1], str(night.root / f"kits/{BASE}/cross-place/kit/toolchain"))
+        self.assertEqual([path.name for path in (night.state / "flows").iterdir()], ["2026-12-08T183000Z.json"])
 
 if __name__ == "__main__":
     unittest.main()

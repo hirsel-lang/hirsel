@@ -364,10 +364,20 @@ Four profile flows have no nightly family: cold install to first runnable app,
 edit to diagnostic to live response, Wasm fresh start and reuse, and compile,
 test and cache cost. `tools/perf_producers/run_flows.py` measures them and
 writes one `hirsel-perf-flows/1` report per actual run (see
-`tools/perf_producers/README.md`). Its scheduled run writes the report by atomic
-rename to `STATE/flows/YYYY-MM-DDTHHMMSSZ.json`, named by the run's UTC finish
-time, and prunes its own old reports. A run that reuses earlier results writes
-nothing; reuse is never a run.
+`tools/perf_producers/README.md`). `perf-nightly run` starts it once per
+night on HEAD's installed toolchain, the one the night's cross-place kit
+carries, so the flows never build a kit of their own. On a measured night it
+runs in the wait before the 20:00 UTC prep deadline, bounded by the time left
+and by 45 minutes; a night that ends sooner runs it before pruning its kits. A
+night with no HEAD kit skips it. The run holds `STATE/nightly/flows.lock`, runs
+three iterations in its own process group and is killed with that group at its
+bound. A valid report is renamed atomically to
+`STATE/flows/YYYY-MM-DDTHHMMSSZ.json`, named by the run's UTC finish time. A
+timed-out, failed or refused run publishes nothing. Pruning keeps the 14 newest
+reports and, for every flow, the newest report that measured it. Every attempt
+writes `STATE/nightly/flows.json`, and the page shows its outcome under the
+flow table. A run that reuses earlier results writes nothing; reuse is never a
+run, and a flow run never changes the night's outcome.
 
 The page shows each flow's metric medians from the newest report that measured
 it, with the run count, the report's kit digest and finish time, its age, and

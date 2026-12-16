@@ -70,6 +70,15 @@ class FlowTests(unittest.TestCase):
         self.assertIn("TimeoutExpired", blocked["blocked_reason"])
         self.assert_blocked(blocked)
 
+    def test_an_interrupted_write_keeps_the_previous_report_and_leaves_no_temporary(self):
+        out = self.root / "flows.json"
+        out.write_text("previous\n")
+        with (patch.object(p, "command", side_effect=["v25", "", json.dumps([{"fresh_ms": 2, "reused_ms": 1}])]),
+              patch("os.fsync", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt)):
+            r.main(["--hirsel", str(self.binary), "--flows", r.WASM, "--runs", "1", "--out", str(out)])
+        self.assertEqual(out.read_text(), "previous\n")
+        self.assertEqual(list(self.root.glob(".flows.json*")), [])
+
     def assert_blocked(self, row):
         self.assertEqual(row["status"], "blocked")
         self.assertEqual(row["runs"], 0)

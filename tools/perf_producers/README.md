@@ -8,7 +8,9 @@ python3 -m unittest discover -s tools/perf_producers -p 'test_*.py'
 ```
 
 Use `--hirsel /path/to/kit/hirsel` to select the binary directly. Omit
-`--out` for stdout. Select one flow or a comma-separated subset to run
+`--out` for stdout. `--out` writes a sibling temporary file, syncs it and
+renames it over the target, so an interrupted run leaves the previous file or
+none. Select one flow or a comma-separated subset to run
 families independently. Allow temporary space for a full kit copy and several
 minutes for the first local Place build. All Hirsel subprocesses use a private
 home, runtime directory and cache, one compiler job and no resident compiler.
