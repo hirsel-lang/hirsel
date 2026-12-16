@@ -428,7 +428,7 @@ fn c3() -> Result[(), ()] {
 #[test]
 fn refusal_cases_keep_their_corpus_rules() {
     let law = PackageLaw::new();
-    let libraries = library_tree(&law, &["claim_rule", "store", "runner"]);
+    let libraries = library_tree(&law, &["claim_rule", "store", "explore", "runner"]);
     let cases = [
         ("refusals/configure-grants.hirsel", "LANG-9", "3:5"),
         ("refusals/configure-triggers.hirsel", "LANG-9", "3:5"),
@@ -436,27 +436,27 @@ fn refusal_cases_keep_their_corpus_rules() {
         ("refusals/ctx-escape.hirsel", "OWN-20", "3:49"),
         ("refusals/ctx-send.hirsel", "CONC-2", "6:46"),
         ("refusals/ctx-store.hirsel", "OWN-19", "4:13"),
+        ("refusals/serving-construct.hirsel", "PROG-2", "3:5"),
+        ("refusals/serving-forged.hirsel", "LANG-11", "5:31"),
+        ("refusals/serving-opening.hirsel", "LANG-11", "3:31"),
+        ("refusals/serving-publish.hirsel", "PROG-2", "3:20"),
+        ("refusals/serving-reader.hirsel", "PROG-2", "3:20"),
+        (
+            "refusals/serving-startup-supervision.hirsel",
+            "LANG-11",
+            "3:32",
+        ),
+        ("refusals/serving-supervision.hirsel", "LANG-11", "3:24"),
     ];
+    let root = "work/programs/runner";
+    let libs = libraries.to_str().unwrap();
+    let run = |a: &str, b: &str| law.run(&["test", root, "--libraries", libs, a, b]);
     let filter = "no test has this name";
-    let (status, _, stderr) = law.run(&[
-        "test",
-        "work/programs/runner",
-        "--libraries",
-        libraries.to_str().unwrap(),
-        "--filter",
-        filter,
-    ]);
+    let (status, _, stderr) = run("--filter", filter);
     assert_eq!(status, Some(2), "{stderr}");
     assert!(stderr.contains(filter), "{stderr}");
     let rows = |expect: Option<i32>| {
-        let (status, text, stderr) = law.run(&[
-            "test",
-            "work/programs/runner",
-            "--libraries",
-            libraries.to_str().unwrap(),
-            "--failed",
-            "--json",
-        ]);
+        let (status, text, stderr) = run("--failed", "--json");
         assert_eq!(status, expect, "{text}\n{stderr}");
         let report = serde_json::from_str::<serde_json::Value>(&text).unwrap()["result"].take();
         let mut rows: Vec<(String, bool)> = report["tests"]
@@ -483,19 +483,20 @@ fn refusal_cases_keep_their_corpus_rules() {
     assert_eq!(rows(Some(0)), all(true));
     let originals: Vec<String> = cases
         .iter()
-        .map(|(path, ..)| {
-            std::fs::read_to_string(law.path(&format!("work/programs/runner/{path}"))).unwrap()
-        })
+        .map(|(path, ..)| std::fs::read_to_string(law.path(root).join(path)).unwrap())
         .collect();
     let edit = |change: &dyn Fn(&str, &str) -> String| {
         for ((path, rule, at), source) in cases.iter().zip(&originals) {
-            let file = format!("work/programs/runner/{path}");
+            let file = format!("{root}/{path}");
             let line = format!("// expect: refuse {rule} at {at}");
             assert!(source.contains(&line), "{path}");
             law.write(&file, source.replacen(&line, &change(rule, at), 1));
         }
     };
-    edit(&|_, at| format!("// expect: refuse PROG-2 at {at}"));
+    edit(&|rule, at| {
+        let wrong = if rule == "PROG-2" { "LANG-9" } else { "PROG-2" };
+        format!("// expect: refuse {wrong} at {at}")
+    });
     assert_eq!(rows(Some(1)), all(false));
     edit(&|rule, at| {
         let (line, column) = at.split_once(':').unwrap();

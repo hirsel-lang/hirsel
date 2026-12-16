@@ -14,7 +14,7 @@ from gate_paths import Changes, ROOT, under
 
 RUSTFMT = 'tools/buck2/toolchains/rust-files/bin/rustfmt'
 SHARED_RUST_MODULES = {
-    'core/front/support/cases.rs', 'core/front/support/refusals.rs',
+    'core/front/support/cases.rs',
     'core/langarena/rust-matched/compress_merge_tests.rs', 'core/langarena/rust-matched/json_tests.rs',
     'core/langarena/rust-matched/support.rs', 'core/tools/store_crash_bridge.rs',
     'core/tools/edit_latency.rs', 'core/tools/foreign_kit.rs',

@@ -628,9 +628,7 @@ fn unreferenced(
     let sources: BTreeSet<_> = product.files.iter().map(|file| file.file).collect();
     let mut paths: Vec<DefPath> = product
         .index
-        .definitions()
-        .filter(|(_, d)| d.kind == hirsel_core_resolve::DefinitionKind::Function)
-        .map(|(id, _)| product.index.definition_path(id))
+        .function_paths()
         .filter(|path| scope.contains(&path.0.package) && !reached.contains(path))
         .filter(|path| {
             product

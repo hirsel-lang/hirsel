@@ -28,7 +28,6 @@ macro_rules! eprintln {
 
 pub mod coverage;
 pub mod property_corpus;
-pub mod refusal_cases;
 mod source_hash;
 pub mod test_run;
 

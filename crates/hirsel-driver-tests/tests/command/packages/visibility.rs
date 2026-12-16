@@ -233,6 +233,44 @@ fn formatter_keeps_pkg_and_refuses_misplaced_modifiers() {
 }
 
 #[test]
+fn refusal_evidence_tracks_module_sites_and_repeated_expectations() {
+    let v = Visibility::new();
+    let path = "workspace/provider/refusals/pkg-item.hirsel";
+    let source = v.read(path);
+    let extra = "// expect: message PROG-2 at 3:24 | private or opaque\n\
+                 // expect: cause PROG-2 at 3:24 from helpers.hirsel\n\
+                 // expect: compared PROG-2 at 3:24 | package-visible definition | public definition across package boundary\n";
+    let check = |status| {
+        let (actual, text, error) =
+            v.law
+                .run(&["test", "workspace/provider", "--failed", "--json"]);
+        assert_eq!(actual, Some(status), "{text}\n{error}");
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        report["result"]["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["definition"] == "refusals/pkg-item.hirsel")
+            .unwrap()
+            .clone()
+    };
+    v.law.write(path, format!("{source}{extra}"));
+    assert_eq!(check(0)["passed"], true);
+    v.law.write(
+        path,
+        format!("{source}{extra}// expect: refuse PROG-2 at 3:24\n"),
+    );
+    let row = check(1);
+    assert_eq!(row["passed"], false);
+    assert_eq!(
+        row["failures"],
+        serde_json::json!([
+            "refusals: want [\"PROG-2 at 3:24\", \"PROG-2 at 3:24\"], got [\"PROG-2 at 3:24: `fixture.test/scope@1/nest/pkg/probe_pkg` is private or opaque\"]"
+        ])
+    );
+}
+
+#[test]
 fn package_visibility_across_workspace_edges() {
     let v = Visibility::new();
     v.pass(&["check", "workspace/consumer", "--source-core"]);

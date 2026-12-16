@@ -59,8 +59,7 @@ fn prog4_request(source: &str, dir: &Path) -> CheckRequest {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut request = source_request(source, dir);
     request.entry = None;
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
+    request.inputs.packages[1] = hirsel_driver_fixtures::core_manifest(&root);
     request
 }
 

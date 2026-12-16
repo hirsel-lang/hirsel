@@ -19,9 +19,6 @@ use fixes::matches_site;
 mod inference;
 mod numeric_cost;
 mod ordered_cost;
-#[path = "../../../core/front/support/refusals.rs"]
-#[allow(dead_code)]
-mod refusal_match;
 mod refusals;
 mod residue;
 mod targets;
@@ -376,7 +373,7 @@ pub(crate) fn run_source_case(path: &Path, source: String) -> Vec<String> {
     }
     let specialized = std::cell::OnceCell::new();
     let found = refusals::found(&refusals, &modules, &index, main);
-    let compared = refusal_match::compare(&source, &found, true);
+    let compared = refusals::compare(&source, &found);
     for e in compared.rest.iter().copied() {
         let words: Vec<&str> = e.split_whitespace().collect();
         match words.as_slice() {

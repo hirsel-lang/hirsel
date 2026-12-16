@@ -1,8 +1,11 @@
 use super::{CheckRequest, Meter, NativeOptions, Outcome, PathBuf, Remote, test_revision};
 use hirsel_cli_args::{CompilerOption as Opt, Request as Invocation};
+use hirsel_core_driver::checked::Checked;
 use hirsel_core_driver::installation::{Flavour, Installed};
-use hirsel_core_driver::{CheckProduct, native::Backend};
+use hirsel_core_driver::request_record::RefusalCaseRecord;
+use hirsel_core_driver::{CheckProduct, native::Backend, package};
 use hirsel_core_ids::{DefPath, PackageId, launch::TestSweep};
+use hirsel_core_resolve::{CapturedSource, ModuleSource, PackageManifest};
 use hirsel_pkg::package_dir::{Grants, TestRuns};
 use hirsel_pkg::package_workspace::RefusalCase;
 use hirsel_test_runner::test_run::{
@@ -558,6 +561,117 @@ impl Cases {
     }
 }
 
+fn check_refusal(
+    driver: &mut hirsel_core_driver::Driver,
+    base: &CheckRequest,
+    dependencies: &[PackageId],
+    record: Option<&RefusalCaseRecord>,
+    case: &RefusalCase,
+) -> std::io::Result<serde_json::Value> {
+    let mut request = base.clone();
+    let file = request
+        .manifest
+        .as_deref()
+        .map_or_else(|| case.path.clone().into(), |root| root.join(&case.path));
+    request.inputs.packages.push(PackageManifest {
+        comptime: Default::default(),
+        namespace: None,
+        package: package("app"),
+        dependencies: dependencies.to_vec(),
+        sources: vec![ModuleSource {
+            package_path: None,
+            foreign: None,
+            captured: Some(CapturedSource {
+                on_disk: true,
+                bytes: case.bytes.clone(),
+                name: Some(case.path.clone()),
+                test: false,
+            }),
+            file,
+            modules: vec!["main".into()],
+            signatures: false,
+        }],
+        toolchain: false,
+    });
+    let checked = driver.check_recorded(
+        request,
+        &mut Meter::new(false),
+        record.map(RefusalCaseRecord::request),
+    )?;
+    let (product, key) = match checked {
+        Checked::Hit(hit) => return refusal_row(case, &hit.render().diagnostics, Vec::new()),
+        Checked::Product(product, key) => (product, key),
+        Checked::DevInputMatch(_) => unreachable!("ordinary check has no dev candidate"),
+    };
+    let diagnostics = product.machine_diagnostics()?;
+    let problems: Vec<_> = product
+        .incomplete
+        .iter()
+        .map(|gap| format!("unbuilt: {}", gap.message))
+        .chain(
+            product
+                .resources
+                .iter()
+                .map(|r| format!("resource refusal: {}", r.message)),
+        )
+        .collect();
+    if let (Some(key), Some(record)) = (key, record) {
+        record.publish(key, &product, &diagnostics)?;
+    }
+    refusal_row(case, &diagnostics, problems)
+}
+
+fn refusal_row(
+    case: &RefusalCase,
+    diagnostics: &[hirsel_core_driver::diagnostics::Diagnostic],
+    problems: Vec<String>,
+) -> std::io::Result<serde_json::Value> {
+    use hirsel_core_ids::encoding::write_fixed_vec;
+    let here = |site: &hirsel_core_driver::diagnostics::SourceSite| match (site.line, site.column) {
+        (Some(line), Some(column)) if site.module == case.path => format!("{line}:{column}"),
+        _ => site.module.clone(),
+    };
+    let mut facts = vec![6];
+    write_fixed_vec(&mut facts, &diagnostics.len())?;
+    for d in diagnostics {
+        write_fixed_vec(
+            &mut facts,
+            &(
+                d.rule.as_deref().unwrap_or_default(),
+                d.primary.as_ref().map_or_else(String::new, here),
+                &d.message,
+                d.secondary
+                    .iter()
+                    .map(|c| here(&c.site))
+                    .collect::<Vec<_>>(),
+                &d.declared,
+                &d.required,
+                d.explain.as_ref().and_then(|e| e.shape.as_deref()),
+            ),
+        )?;
+    }
+    for line in String::from_utf8_lossy(&case.bytes).lines() {
+        if let Some(text) = line.trim().strip_prefix("// expect: ") {
+            write_fixed_vec(&mut facts, text)?;
+        }
+    }
+    type Difference = (String, Option<(Vec<String>, Vec<String>)>);
+    let differences: Vec<Difference> =
+        serde_json::from_slice(&crate::test_output::test_report(facts)?)?;
+    let failures: Vec<_> = differences
+        .into_iter()
+        .map(|(message, pair)| match pair {
+            Some((want, got)) => format!("{message}: want {want:?}, got {got:?}"),
+            None => message,
+        })
+        .chain(problems)
+        .collect();
+    Ok(serde_json::json!({
+        "definition": case.path, "refusal": true, "passed": failures.is_empty(),
+        "source": "checked", "failures": failures,
+    }))
+}
+
 pub(super) fn refusal_rows(
     driver: &mut hirsel_core_driver::Driver,
     cases: Option<Cases>,
@@ -565,7 +679,6 @@ pub(super) fn refusal_rows(
     owner: &Option<PackageId>,
     json: bool,
 ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
-    use hirsel_test_runner::refusal_cases;
     let Some(Cases {
         mut base,
         product_root,
@@ -577,7 +690,18 @@ pub(super) fn refusal_rows(
     };
     let owner = owner.as_ref().expect("a package declares refusal cases");
     let _timing = hirsel_meter::law_report::span("refusal_cases");
-    let dependencies = refusal_cases::dependencies(&mut base, owner);
+    base.entry = None;
+    let mut dependencies = vec![package("core")];
+    for row in &mut base.inputs.packages {
+        if &row.package == owner {
+            row.sources
+                .retain(|source| !source.captured.as_ref().is_some_and(|c| c.test));
+            if row.dependencies.contains(&package("std")) {
+                dependencies.push(package("std"));
+            }
+        }
+    }
+    dependencies.push(owner.clone());
     if let Some(root) = &product_root {
         base = hirsel_core_driver::Driver::prepare_package_product(
             driver.compiler,
@@ -588,9 +712,8 @@ pub(super) fn refusal_rows(
         )?;
     }
     let mut rows = Vec::with_capacity(cases.len());
-    let record = (!driver.verify_body_ir).then(|| {
-        hirsel_core_driver::request_record::RefusalCaseRecord::new(base.store.clone(), remote)
-    });
+    let record =
+        (!driver.verify_body_ir).then(|| RefusalCaseRecord::new(base.store.clone(), remote));
     let first_task = hirsel_meter::law_report::active().map(|report| {
         report.schedule(
             cases
@@ -606,8 +729,7 @@ pub(super) fn refusal_rows(
     for (index, case) in cases.iter().enumerate() {
         let _task = first_task.map(|first| hirsel_meter::law_report::task(first + index));
         hirsel_meter::law_report::event("started");
-        let request = refusal_cases::request(&base, &dependencies, case);
-        let row = refusal_cases::check(driver, request, record.as_ref(), case)?;
+        let row = check_refusal(driver, &base, &dependencies, record.as_ref(), case)?;
         hirsel_meter::law_report::event("checked");
         if !json {
             if row["passed"] == true {

@@ -1,4 +1,5 @@
-use super::{ModuleInput, NameIndex, line_col, refusal_match};
+use super::case_source::{DiagnosticExpectation, expectations};
+use super::{ModuleInput, NameIndex, line_col};
 use hirsel_core_resolve::{ModuleId, Refusal};
 
 pub(super) fn found(
@@ -6,10 +7,10 @@ pub(super) fn found(
     modules: &[ModuleInput],
     index: &NameIndex,
     main: ModuleId,
-) -> Vec<refusal_match::Found> {
+) -> Vec<Found> {
     refusals
         .iter()
-        .map(|r| refusal_match::Found {
+        .map(|r| Found {
             rule: r.rule.clone(),
             at: line_col(modules, &r.primary),
             message: r.message.clone(),
@@ -30,6 +31,114 @@ pub(super) fn found(
             shape: hirsel_core_driver::diagnostics::example_shape(r),
         })
         .collect()
+}
+
+pub(super) struct Found {
+    rule: String,
+    /// Primary site as `LINE:COL`.
+    at: String,
+    message: String,
+    /// Each causal site: `LINE:COL` in the case's own file, else the owning module.
+    causes: Vec<String>,
+    declared: Option<String>,
+    required: Option<String>,
+    shape: Option<String>,
+}
+
+pub(super) struct Compared<'a> {
+    pub(super) failures: Vec<String>,
+    pub(super) expectations: usize,
+    pub(super) rest: Vec<&'a str>,
+}
+
+pub(super) fn compare<'a>(source: &'a str, found: &[Found]) -> Compared<'a> {
+    let mut want_refusals = vec![];
+    let mut want_causes = vec![];
+    let mut want_compared = vec![];
+    let mut failures = vec![];
+    let mut rest = vec![];
+    let mut count = 0;
+    for e in expectations(source) {
+        count += 1;
+        let words: Vec<&str> = e.split_whitespace().collect();
+        match DiagnosticExpectation::parse(e, &words) {
+            Some(DiagnosticExpectation::Refuse { rule, at }) => {
+                want_refusals.push(format!("{rule} at {at}"));
+            }
+            Some(DiagnosticExpectation::Cause { rule, at, from }) => {
+                want_causes.push(format!("{rule} at {at} from {from}"));
+            }
+            Some(DiagnosticExpectation::Compared {
+                head,
+                declared,
+                required,
+            }) => want_compared.push(format!("{head} | {declared} | {required}")),
+            Some(DiagnosticExpectation::Shape { rule, at, shape }) => {
+                if !found.iter().any(|row| {
+                    row.rule == rule && row.at == at && row.shape.as_deref() == Some(shape)
+                }) {
+                    failures.push(format!("missing shape {rule} at {at}: {shape}"));
+                }
+            }
+            Some(DiagnosticExpectation::Message { rule, at, text }) => {
+                if !found
+                    .iter()
+                    .any(|r| r.rule == rule && r.at == at && r.message.contains(&text))
+                {
+                    failures.push(format!("missing message {rule} at {at}: {text}"));
+                }
+            }
+            None => rest.push(e),
+        }
+    }
+    let mut got_refusals: Vec<String> = found
+        .iter()
+        .map(|r| format!("{} at {}", r.rule, r.at))
+        .collect();
+    got_refusals.sort();
+    want_refusals.sort();
+    if got_refusals != want_refusals {
+        let detail: Vec<_> = found
+            .iter()
+            .map(|r| format!("{} at {}: {}", r.rule, r.at, r.message))
+            .collect();
+        failures.push(format!("refusals: want {want_refusals:?}, got {detail:?}"));
+    }
+    let mut got_causes: Vec<String> = found
+        .iter()
+        .filter(|r| !r.causes.is_empty())
+        .map(|r| format!("{} at {} from {}", r.rule, r.at, r.causes.join(" ")))
+        .collect();
+    got_causes.sort();
+    want_causes.sort();
+    if want_causes != got_causes {
+        failures.push(format!("causes: want {want_causes:?}, got {got_causes:?}"));
+    }
+    let mut got_compared: Vec<String> = found
+        .iter()
+        .filter(|r| r.declared.is_some() || r.required.is_some())
+        .map(|r| {
+            format!(
+                "{} at {} | {} | {}",
+                r.rule,
+                r.at,
+                r.declared.as_deref().unwrap_or("-"),
+                r.required.as_deref().unwrap_or("-")
+            )
+        })
+        .collect();
+    got_compared.sort();
+    want_compared.sort();
+    if want_compared != got_compared {
+        failures.push(format!(
+            "compared: want {want_compared:?}, got {got_compared:?}"
+        ));
+    }
+    Compared {
+        failures,
+        expectations: count,
+        rest,
+    }
 }
 
 #[test]

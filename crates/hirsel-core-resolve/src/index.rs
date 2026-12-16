@@ -601,6 +601,11 @@ impl NameIndex {
     pub fn get(&self, id: DefinitionId) -> &Definition {
         &self.definitions[id.0 as usize]
     }
+    pub fn function_paths(&self) -> impl Iterator<Item = DefPath> + '_ {
+        self.definitions()
+            .filter(|(_, d)| d.kind == DefinitionKind::Function)
+            .map(|(id, _)| self.definition_path(id))
+    }
     pub fn definitions(&self) -> impl Iterator<Item = (DefinitionId, &Definition)> {
         self.definitions
             .iter()

@@ -494,6 +494,10 @@ pub fn corpus_files(dir: &Path, tests: bool) -> Vec<hirsel_core_resolve::ModuleS
         .collect()
 }
 
+pub fn core_manifest(root: &Path) -> PackageManifest {
+    PackageManifest::directory(&root.join("core/core"), PackageId::v1("core"), true).unwrap()
+}
+
 pub fn std_manifest(root: &Path) -> PackageManifest {
     let dir = root.join("core/std");
     let mapping = hirsel_config_schema::std_sources(&dir)

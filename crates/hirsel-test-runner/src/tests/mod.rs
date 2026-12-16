@@ -4,7 +4,6 @@ use hirsel_core_driver::{
     native::NativeOptions, package,
 };
 use hirsel_core_ids::{ContentHash, DefPath};
-use hirsel_core_resolve::PackageManifest;
 use hirsel_native_fixtures::PackageLaw;
 use hirsel_pkg::grant::kind as grant_kind;
 use std::{

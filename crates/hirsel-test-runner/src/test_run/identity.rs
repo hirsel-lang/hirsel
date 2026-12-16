@@ -467,12 +467,7 @@ mod tests {
             dir,
         );
         request.entry = None;
-        request.inputs.packages[1] = hirsel_core_resolve::PackageManifest::directory(
-            &root.join("core/core"),
-            hirsel_core_driver::package("core"),
-            true,
-        )
-        .unwrap();
+        request.inputs.packages[1] = hirsel_driver_fixtures::core_manifest(&root);
         let product = Driver::new(hirsel_compiler_id::IDENTITY)
             .check(request, &mut Meter::new(false))
             .unwrap();
