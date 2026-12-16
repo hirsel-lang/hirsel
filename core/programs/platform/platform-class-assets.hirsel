@@ -23,6 +23,7 @@ type ClassAssetUpload {
     attempt: launcher.Attempt,
     deadline: u64,
     selected: ClassAssetSelection,
+    expected: Inline[u8, 32],
     packages: List[Inline[u8, 32]],
     lengths: Map[Bytes, u64],
     needed: List[Bytes],
@@ -172,6 +173,21 @@ fn read_class_manifest(
     Ok((take manifest, total))
 }
 
+fn class_manifest_generation(manifest: operator.AssetManifest) -> Result[Inline[u8, 32], Bytes] {
+    let mut encoded: Bytes = b"hirsel.assets.generation\x00"
+    std.codec.put_u32(mut encoded, int.narrow(list.len(manifest.roots)))
+    for root in manifest.roots {
+        std.codec.put_string(mut encoded, root) ?=> |_| place_unavailable()
+    }
+    std.codec.put_u32(mut encoded, int.narrow(list.len(manifest.files)))
+    for file in manifest.files {
+        std.codec.put_string(mut encoded, file.path) ?=> |_| place_unavailable()
+        list.append(mut encoded, file.digest)
+        std.codec.put_u64(mut encoded, file.len)
+    }
+    Ok(sha256.hash(encoded))
+}
+
 fn asset_owner_upload(
     h: Host,
     class: ClassId,
@@ -306,6 +322,7 @@ fn begin_class_assets(
     let mut lengths: Map[Bytes, u64] = map.new()
     let mut packages: List[Inline[u8, 32]] = list.new()
     let mut selected = empty_release_files()
+    let mut expected = [0u8; 32]
     let req: launcher.Request = if body[0] == 4u8 {
         let (manifest, total) = read_package_manifest(body, h.policy.place_workspace_bytes)?
         if total > available {
@@ -339,6 +356,11 @@ fn begin_class_assets(
         }
         let mut files: List[launcher.ManifestFile] = list.with_capacity(list.len(manifest.files))
         for f in manifest.files {
+            if let Some(len) = map.get(lengths, f.digest) {
+                if len != f.len {
+                    return Error(publish_text(9u8, "a blob digest has conflicting lengths"))
+                }
+            }
             map.insert(mut lengths, clone(f.digest), f.len)
             list.push(
                 mut files,
@@ -349,6 +371,7 @@ fn begin_class_assets(
                 ),
             )
         }
+        expected = class_manifest_generation(manifest)?
         selected.bytes = total
         selected.roots = clone(manifest.roots)
         StageAssets(
@@ -381,6 +404,7 @@ fn begin_class_assets(
             attempt,
             deadline,
             selected: take selected,
+            expected,
             packages: take packages,
             lengths: take lengths,
             needed: list.new(),
@@ -642,17 +666,29 @@ fn class_assets_event(
             answer_asset_call(mut h.asset_uploads[i], place_tag(PLACE_OK), mut out)
         },
         AssetsStaged(_, raw) => {
-            let Some(generation) = inline_hash(raw) else {
-                fail("missing staged generation digest")
+            let expected = h.asset_uploads[i].expected
+            match h.asset_uploads[i].step {
+                Beginning | Finishing => (),
+                _ => return true,
+            }
+            if expected == [0u8; 32] || !hash_is(expected, raw) {
+                remove_asset_upload(mut h, i, place_unavailable(), mut out)
+                return true
             }
             let reply = asset_handle_reply(h.asset_uploads[i].handle)
-            h.asset_uploads[i].selected.generation = generation
+            h.asset_uploads[i].selected.generation = expected
             h.asset_uploads[i].step = Finished
             answer_asset_call(mut h.asset_uploads[i], reply, mut out)
         },
         PackagesStaged(_) => {
-            h.asset_uploads[i].step = Finished
-            answer_asset_call(mut h.asset_uploads[i], place_tag(PLACE_OK), mut out)
+            if let Finishing = h.asset_uploads[i].step {
+                if list.len(h.asset_uploads[i].packages) == 0u64 {
+                    remove_asset_upload(mut h, i, place_unavailable(), mut out)
+                    return true
+                }
+                h.asset_uploads[i].step = Finished
+                answer_asset_call(mut h.asset_uploads[i], place_tag(PLACE_OK), mut out)
+            }
         },
         AssetsFailed(_, why) => remove_asset_upload(mut h, i, publish_text(9u8, why), mut out),
         _ => (),
