@@ -204,3 +204,8 @@ fn deferred_sender_wakes_parked_worker_for_surplus() {
 fn woken_unit_behind_running_sender() {
     check("woken_unit_behind_running_sender");
 }
+
+#[test]
+fn release_wakes_parked_waiters() {
+    check("release_wakes_parked_waiters");
+}

@@ -703,3 +703,24 @@ fn rl8_credit_at_either_fold_preserves_capacity() {
         }
     }
 }
+
+/// Issue #30 two-item same-inbox release order: dropping the last client of
+/// retired connection 0 takes two queued items on connection 1 (ordinal 3).
+/// Each item must be recorded in FIFO order `[11, 22]` (not `[22, 22]`).
+#[test]
+fn rl9_release_takes_two_items_same_inbox_in_fifo_order() {
+    use Act::*;
+    let (got, frames) = record(
+        2,
+        &[
+            DropInbox(0),
+            TrySend(1, 11),
+            TrySend(1, 22),
+            DropClient(0),
+            TryReceive(1),
+            TryReceive(1),
+        ],
+    );
+    assert_eq!(got, [Some(11), Some(22)]);
+    rl9(&frames, 3, &[11, 22]);
+}

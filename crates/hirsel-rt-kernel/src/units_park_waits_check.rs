@@ -509,3 +509,14 @@ pub(super) fn body(_: u32) -> u8 {
     );
     0
 }
+
+pub(super) const CASE: super::Case = super::Case {
+    name: "park_waits",
+    workers: 3,
+    units: 1,
+    body,
+    producers: &[],
+    goals: 0b1,
+    params: |_| {},
+    pct: None,
+};

@@ -83,6 +83,8 @@ use std::collections::{HashMap, VecDeque};
 pub mod conn;
 #[path = "units_park_waits_check.rs"]
 mod park_waits;
+#[path = "units_release_wake_check.rs"]
+mod release_wake;
 use std::fmt::Write as _;
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -883,16 +885,7 @@ pub static CASES: &[Case] = &[
     // a full connection's send, a task join and a helper join, against a real
     // helper unit; what it observes equals the stackful client's
     // (`units_park_waits_check.rs`).
-    Case {
-        name: "park_waits",
-        workers: 3,
-        units: 1,
-        body: park_waits::body,
-        producers: &[],
-        goals: 0b1,
-        params: |_| {},
-        pct: None,
-    },
+    park_waits::CASE,
     Case {
         name: "conn_flat_slot_reuse",
         workers: 3,
@@ -908,6 +901,7 @@ pub static CASES: &[Case] = &[
     },
     dedicated::CASE_L2,
     dedicated::CASE_RESPAWN_L2,
+    release_wake::CASE,
 ];
 
 /// Run one schedule of `case` and exit the process with its verdict.
