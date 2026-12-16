@@ -228,6 +228,7 @@ pub fn gate(
     Some(verdict(
         report,
         &String::from_utf8_lossy(&tested.stderr),
+        tested.peak_rss,
         limits,
         diagnostics_bytes,
     ))
@@ -236,6 +237,7 @@ pub fn gate(
 fn verdict(
     (bytes, report): (u64, serde_json::Result<serde_json::Value>),
     stderr: &str,
+    gate_peak_rss: u64,
     limits: PublishLimits,
     diagnostics_bytes: usize,
 ) -> Result<Verdict, Failure> {
@@ -275,9 +277,10 @@ fn verdict(
                 limits.memory_bytes
             );
             bounded::truncate_diagnostic(&mut detail, diagnostics_bytes);
-            return Err(Failure::Limited(
+            return Err(bounded::memory_refusal(
                 PublishChild::Gate,
-                PublishLimit::Memory(limits.memory_bytes),
+                limits.memory_bytes,
+                gate_peak_rss,
                 detail,
             ));
         }

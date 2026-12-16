@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 pub(in crate::launcher) struct BoundedOutput {
     pub(in crate::launcher) status: ExitStatus,
+    pub(super) peak_rss: u64,
     pub(in crate::launcher) stdout: Vec<u8>,
     pub(in crate::launcher) stderr: Vec<u8>,
 }
@@ -94,6 +95,21 @@ fn peak_rss(usage: &libc::rusage) -> u64 {
         hirsel_core_layout::Os::Linux => n.saturating_mul(1024),
         hirsel_core_layout::Os::Macos | hirsel_core_layout::Os::Ios => n,
     }
+}
+
+// The public BuildMemory reply carries only the configured limit. Log
+// launcher measurements here, before projection, without the source label,
+// law name or child stderr carried in the admission diagnostic.
+pub(super) fn memory_refusal(
+    child: PublishChild,
+    allowed: u64,
+    peak: u64,
+    detail: String,
+) -> Failure {
+    eprintln!(
+        "hirsel launcher: publication refused (BuildMemory, phase {child:?}, child peak RSS {peak} bytes, allowed {allowed} bytes by host.places.publish.memory_bytes)"
+    );
+    Failure::Limited(child, PublishLimit::Memory(allowed), detail)
 }
 
 fn rusage_cpu(usage: &libc::rusage) -> Duration {
@@ -195,6 +211,10 @@ pub(in crate::launcher) fn run(
     // Compiler workers share the publisher's memory allowance. Use the
     // native emitter's 512 MiB per worker and respect narrower job caps.
     if matches!(child_kind, PublishChild::Build | PublishChild::Gate) {
+        // Keep compilation in the process we limit and reap. A resident
+        // retains incremental state while decoding prepared libraries and
+        // its resource usage is invisible to the client's wait4 result.
+        command.env("HIRSEL_NO_RESIDENT", "1");
         let workers = (limits.memory_bytes / (512 << 20)).max(1);
         let requested = command
             .get_envs()
@@ -313,17 +333,33 @@ pub(in crate::launcher) fn run(
             ),
         )));
     }
-    if status.code() == Some(hirsel_guard::EXIT_STATUS) {
-        return Some(Err(Failure::Limited(
+    let peak_rss = peak_rss(&usage);
+    // A one-shot compiler can also stop in the sealed Hirsel frontend
+    // before the Rust allocator guard fires. Match the complete runtime
+    // stop only on build/check, which never execute submitted tests.
+    let compiler_stop = matches!(child_kind, PublishChild::Build | PublishChild::Gate)
+        && command
+            .get_args()
+            .next()
+            .is_some_and(|verb| verb == "build" || verb == "check")
+        && status.code() == Some(102)
+        && stderr == b"run stop: HostMemory\n";
+    if status.code() == Some(hirsel_guard::EXIT_STATUS) || compiler_stop {
+        let limit_source = if compiler_stop {
+            "reached (HIRSEL_MEMORY_LIMIT)"
+        } else {
+            "(HIRSEL_MEMORY_LIMIT)"
+        };
+        return Some(Err(memory_refusal(
             child_kind,
-            PublishLimit::Memory(limits.memory_bytes),
+            limits.memory_bytes,
+            peak_rss,
             format_limit_detail(
                 label,
                 child_kind,
                 &format!(
-                    "host.places.publish.memory_bytes: guard exhausted, peak RSS {} bytes, allowed {} bytes (HIRSEL_MEMORY_LIMIT)",
-                    peak_rss(&usage),
-                    limits.memory_bytes
+                    "host.places.publish.memory_bytes: guard exhausted, peak RSS {} bytes, allowed {} bytes {limit_source}",
+                    peak_rss, limits.memory_bytes
                 ),
                 &stderr,
                 stderr_cap,
@@ -331,6 +367,7 @@ pub(in crate::launcher) fn run(
         )));
     }
     Some(Ok(BoundedOutput {
+        peak_rss,
         status,
         stdout,
         stderr,
