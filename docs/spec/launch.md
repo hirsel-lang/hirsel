@@ -3169,6 +3169,13 @@ The Hub group must declare the matching wildcard as an HTTP `FrontName` using
 DNS-01. A wildcard `FrontName` defaults to DNS-01. Front name matching is ASCII
 case-insensitive.
 
+A Published class serving untrusted web content uses a per-birth origin even
+when its code generates every page. A Published class with an origin runs each
+birth in its own process. An omitted room selects `Process` and an explicit
+`Pool` or `ScopedPool` is refused. Changing the hosted origin requires the
+class to have no live births and no outstanding retirements at review and
+approval. A class can use immutable data files without declaring an origin.
+
 The operator approves the class line in the deploy decision before the host admits
 templates. Changing any of the approved facts holds for a new decision. The CLI's
 `--approve all` stops at that decision so the operator can review the exact plan. An approval
