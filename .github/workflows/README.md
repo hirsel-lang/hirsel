@@ -49,6 +49,8 @@ Additional scheduled workflows on `main` (each also supports `workflow_dispatch`
   `h3spec` step runs h3spec 0.1.15 (`//:core-h3spec`) on the same paths; each
   real red is its own `//:core-h3spec-<slug>` leaf with a known-reds entry.
 
+`arm-pair.yml` runs only on manual dispatch from `main` in the public repository: one targeted run of the synthetic AArch64 post-link binding cases on `ubuntu-24.04-arm` and `macos-26` (`tools/ci/arm_pair.py`). It refuses a commit origin/main does not contain, any non-empty `protected.components` or `protected.qualified`, an empty case set and emulated execution. A case expected to execute passes only when it prints `hirsel-native-executed: <triple>` for its runner. The report states it cannot qualify private or unpublished code and marks host timing, PMU, live pages, hardware breakpoints and physical provenance as not observed.
+
 `store-apfs.yml` accepts an explicit public-repository dispatch. The default runs one cycle. The deep mode runs three 180-minute shards from an exact release ref or through the macOS release call, with all checkouts pinned to the planned source SHA.
 
 Secret scanning runs on pull requests and pushes to `main`. On Linux x86-64,
