@@ -122,8 +122,11 @@ fn installed_packed_std_members(work: &Path) {
             installed.runtime(target, Flavour::PLAIN).unwrap(),
             Link::Installed(installed.link(target).unwrap()),
             member.join("place.mod"),
-            member.join("cas"),
+            work.join("compiler-store"),
         );
+        // As in the packed writer, look up the checked publication in the
+        // publisher's cache while keeping each assembly's objects cold.
+        options.use_place_scratch(member.join("cas"));
         options.backend = Backend::Llvm;
         let tally = hirsel_meter::trace::tally();
         let (build, selection) = capture_installed(None, || {
@@ -218,7 +221,7 @@ fn installed_packed_std_members(work: &Path) {
         let (built_imports, built_denied, built_steps) = observe(&built);
         if name == "first" {
             let mut reference = options.clone();
-            reference.cas = member.join("core-ir-cas");
+            reference.use_place_scratch(member.join("core-ir-cas"));
             reference.output = member.join("core-ir.mod");
             let (reference, trace) =
                 capture_std_only(|| release.assemble_place_module(&host, &lease, &reference));
@@ -266,7 +269,7 @@ fn installed_packed_std_members(work: &Path) {
 
         if name == "second" {
             let mut changed = options.clone();
-            changed.cas = member.join("changed-cas");
+            changed.use_place_scratch(member.join("changed-cas"));
             changed.output = member.join("changed.mod");
             let (partial, trace) = capture_installed(Some(caller.clone()), || {
                 release.assemble_place_module(&host, &lease, &changed)
@@ -374,9 +377,14 @@ fn executable_recipe_links_prepared_dependencies_and_launches() {
             .output()
             .unwrap()
     };
+    // Recipe emission publishes the checked cursor receipt, without
+    // compiling or linking native objects. The first assembly is cold.
+    assert!(!law.path("cold").exists());
     let emitted = run(&[
         "build",
         "app",
+        "--store",
+        "cold",
         "--release",
         "--set",
         "build.root_limit=67108864",
@@ -413,6 +421,25 @@ fn executable_recipe_links_prepared_dependencies_and_launches() {
         "{refused:?}"
     );
     assert!(!law.path("release.manifest").exists() && !law.path("program").exists());
+
+    // Admission of the same recipe in an unrelated cache is insufficient.
+    let unchecked = run(&[
+        "build",
+        "--recipe",
+        root,
+        "--code-store",
+        "code",
+        "--store",
+        "unrelated",
+        "-o",
+        "program",
+    ]);
+    assert!(!unchecked.status.success());
+    assert!(
+        String::from_utf8_lossy(&unchecked.stderr).contains("untrusted core work cursor"),
+        "{unchecked:?}"
+    );
+    assert!(!law.path("program").exists());
 
     let built = run(&[
         "build",
