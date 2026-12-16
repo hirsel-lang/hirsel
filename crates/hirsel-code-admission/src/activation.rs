@@ -56,7 +56,7 @@ pub(super) fn activation(
             .get(&bound.address)
             .ok_or(AdmissionError::Missing(bound.address))?;
         let body = body(at)?;
-        if bound.identity != body.identity {
+        if bound.identity != *body.identity {
             return Err(mismatch());
         }
         Ok((at, body))
@@ -116,7 +116,7 @@ pub(super) fn activation(
         || server.signature
             != hirsel_core_ir::normal::abi_signature(&main_decoded.module, &expected)
         || server.identity.definition.0.package != main.identity.definition.0.package
-        || server.identity != Identity::plain(server.identity.definition.clone())
+        || *server.identity != Identity::plain(server.identity.definition.clone())
     {
         return Err(AdmissionError::Binding(
             "serving factory differs from the entry ABI",

@@ -481,6 +481,7 @@ impl VerifiedRelease {
                 export_decl,
                 ..
             } = body;
+            let identity = Arc::unwrap_or_clone(identity);
             addresses.push((identity.clone(), row.address));
             for builtin in row.builtin_identities.iter() {
                 if !builtin_addresses.contains_key(builtin) {
@@ -490,11 +491,16 @@ impl VerifiedRelease {
                     );
                 }
             }
-            let values: Vec<_> = constant_slots.into_iter().zip(values).collect();
+            let values: Vec<_> = constant_slots.iter().cloned().zip(values).collect();
             let annex = if serve_id.as_ref() == Some(&identity) {
                 AdmittedAnnex::decoded(Arc::clone(&self.serve_entry.1))
             } else if !eager {
-                AdmittedAnnex::stored(Arc::clone(&self.source), code, function_count, export_decl)
+                AdmittedAnnex::stored(
+                    Arc::clone(&self.source),
+                    code,
+                    function_count,
+                    export_decl.as_deref().cloned(),
+                )
             } else {
                 AdmittedAnnex::read(&self.source, &code, function_count)
             };

@@ -123,7 +123,7 @@ pub(super) fn check_bindings(
                         || body.identity.definition.0.name.ends_with("$replay_entry"))
                 {
                     charge_rows::<(&Identity, MemberIndex)>(budget, 4)?;
-                    adapters.insert(&body.identity, MemberIndex { group, member });
+                    adapters.insert(body.identity.as_ref(), MemberIndex { group, member });
                 }
             }
         }
@@ -193,7 +193,7 @@ pub(super) fn check_bindings(
                     reach_body(recipe, ordinal, &mut body_reached, closure)?;
                     record_identity(
                         &mut identities,
-                        (body_ids.body, &body.identity),
+                        (body_ids.body, body.identity.as_ref()),
                         BoundIdentity::Member(indexed.address),
                         &mut conflict,
                         budget,
@@ -233,7 +233,7 @@ pub(super) fn check_bindings(
             let decoded = &bodies[body];
             let body_ids = &ids[body];
             reach_body(recipe, body, &mut body_reached, closure)?;
-            let identity = &decoded.identity;
+            let identity = decoded.identity.as_ref();
             if previous.is_some_and(|prev| prev >= identity) {
                 binding.get_or_insert("group members are not in ascending identity order");
             }
@@ -288,7 +288,7 @@ pub(super) fn check_bindings(
                                 let body = members[target.group][target.member]
                                     .body
                                     .ok_or(AdmissionError::Missing(row.target.address))?;
-                                if bodies[body].identity != row.target.identity {
+                                if *bodies[body].identity != row.target.identity {
                                     binding.get_or_insert(
                                         "an import target's identity differs from its address",
                                     );
@@ -608,8 +608,8 @@ fn check_export(
     load_body: &mut impl FnMut(usize, &Debit<'_>) -> Result<std::sync::Arc<DecodedBody>, AdmissionError>,
     budget: &Debit<'_>,
 ) -> Result<(), AdmissionError> {
-    let declaration = body.export_decl.as_ref();
-    if body.identity != export.identity
+    let declaration = body.export_decl.as_deref();
+    if *body.identity != export.identity
         || Export::signature(body.signature, declaration) != export.signature
     {
         return Err(AdmissionError::Binding("export differs from its member"));

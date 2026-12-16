@@ -206,6 +206,7 @@ pub(super) fn stream_verify_bodies(
                 &members,
                 recipe,
                 budget,
+                prepared,
                 &mut supports_tag,
                 &mut seen_tags,
                 first_engine_err,

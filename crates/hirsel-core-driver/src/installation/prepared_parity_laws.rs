@@ -435,3 +435,185 @@ fn fixed_constants_install_and_changed_values_reverify() {
         "a changed value checks the body it binds"
     );
 }
+
+#[test]
+fn dev_frames_replays_packs_with_installed_members_and_refuses_tampered_pack() {
+    let prefix = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new("entry");
+    let leaf = fixture.body("leaf", "()", "", "return");
+    let leaf_addr = fixture.group(&[(leaf, vec![])], 0);
+    let fixed = fixture.body(
+        "fixed",
+        "()",
+        "inst n1 = app@1/main/leaf [] []\nfn f1 = n1 g0 extern\n",
+        "step\ncall f1 g0 ()\nreturn",
+    );
+    let fixed_addr = fixture.group(&[(fixed, vec![Binding::External(leaf_addr)])], 0);
+    let extra = fixture.body(
+        "extra",
+        "()",
+        "inst n1 = app@1/main/fixed [] []\nfn f1 = n1 g0 extern\n",
+        "step\ncall f1 g0 ()\nreturn",
+    );
+    let extra_addr = fixture.group(&[(extra, vec![Binding::External(fixed_addr)])], 0);
+    let entry = fixture.body(
+        "entry",
+        "()",
+        "inst n1 = app@1/main/extra [] []\nfn f1 = n1 g0 extern\n",
+        "step\ncall f1 g0 ()\nreturn",
+    );
+    let entry_addr = fixture.group(&[(entry, vec![Binding::External(extra_addr)])], 0);
+    fixture.recipe.exports[0].address = entry_addr;
+    fixture.recipe.exports[0].signature = {
+        let debit = hirsel_core_ir::decode::DecodeBudget::fixture();
+        let bytes = &fixture.objects[&ObjectKey {
+            kind: ObjectKind::Body,
+            hash: entry.body.hash,
+        }];
+        let mut decoded = normal::decode(bytes, &debit.debit()).unwrap();
+        decoded
+            .signature(hirsel_core_ir::FuncId(0), &debit.debit())
+            .unwrap()
+    };
+
+    let record = make_install(
+        prefix.path(),
+        &fixture,
+        &[
+            (leaf, super::prepared_laws::UNBOUND),
+            (fixed, super::prepared_laws::UNBOUND),
+        ],
+    );
+    let installed = Installed::at(prefix.path()).unwrap().unwrap();
+    fixture.recipe.prepared = vec![record];
+
+    // Pack 0: fully installed [leaf]; Pack 1: mixed installed + uncovered [fixed, extra].
+    // Entry remains loose.
+    let mut builder_a = PackedClosureBuilder::default();
+    let mut builder_b = PackedClosureBuilder::default();
+    for row in &mut fixture.recipe.bodies {
+        if row.body.hash == leaf.body.hash {
+            row.pack = Some(0);
+            builder_a
+                .add_body(
+                    row.body.hash,
+                    &fixture.objects[&ObjectKey {
+                        kind: ObjectKind::Body,
+                        hash: row.body.hash,
+                    }],
+                    &fixture.objects[&ObjectKey {
+                        kind: ObjectKind::Annex,
+                        hash: row.annex.hash,
+                    }],
+                )
+                .unwrap();
+        } else if row.body.hash == fixed.body.hash || row.body.hash == extra.body.hash {
+            row.pack = Some(1);
+            builder_b
+                .add_body(
+                    row.body.hash,
+                    &fixture.objects[&ObjectKey {
+                        kind: ObjectKind::Body,
+                        hash: row.body.hash,
+                    }],
+                    &fixture.objects[&ObjectKey {
+                        kind: ObjectKind::Annex,
+                        hash: row.annex.hash,
+                    }],
+                )
+                .unwrap();
+        }
+    }
+    let pack_a = fixture.object(
+        ObjectKind::Body,
+        crate::code_admission::packed::compress_pack(&builder_a.encode()).unwrap(),
+    );
+    let pack_b = fixture.object(
+        ObjectKind::Body,
+        crate::code_admission::packed::compress_pack(&builder_b.encode()).unwrap(),
+    );
+    if pack_a.hash <= pack_b.hash {
+        fixture.recipe.packs = vec![pack_a, pack_b];
+    } else {
+        fixture.recipe.packs = vec![pack_b, pack_a];
+        for row in &mut fixture.recipe.bodies {
+            row.pack = row.pack.map(|idx| 1 - idx);
+        }
+    }
+
+    let store = CodeStore::new(prefix.path().join("code"));
+    for (&key, bytes) in &fixture.objects {
+        store.put_addressed(key.kind, key.hash, bytes).unwrap();
+    }
+    let root = store
+        .put(ObjectKind::Recipe, &fixture.recipe.encode())
+        .unwrap()
+        .hash;
+    let mut lim = limits();
+    lim.nesting = hirsel_core_ir::decode::NESTING;
+
+    let mut frames = crate::code_admission::DevFrames::default();
+    let mut admit = |frames: &mut crate::code_admission::DevFrames,
+                     root: ContentHash,
+                     lim: &AdmissionLimits| {
+        crate::meter::trace::begin();
+        let res = frames
+            .admit_installed(COMPILER, &installed, &store, root, lim)
+            .map(|v| v.body_count());
+        let counts = [
+            "admission packs reused",
+            "admission packs decoded",
+            "admission installed pairs",
+            "admission pack bodies unpacked",
+        ]
+        .map(crate::meter::trace::work);
+        (res, counts)
+    };
+
+    // Cold admission decodes both packs; installed pairs are not unpacked.
+    let (res, cold_counts) = admit(&mut frames, root, &lim);
+    assert_eq!(res.unwrap(), 4);
+    assert_eq!(cold_counts, [0, 2, 2, 1]);
+
+    // Warm admission replays both the fully-installed pack and the mixed pack without decoding.
+    let (res, warm_counts) = admit(&mut frames, root, &lim);
+    assert_eq!(res.unwrap(), 4);
+    assert_eq!(
+        warm_counts,
+        [2, 0, 2, 0],
+        "warm DevFrames must replay packs containing installed members"
+    );
+
+    // Durable-store tampering on either reused pack must still be refused with exact Hash error.
+    for pack in [pack_a.hash, pack_b.hash] {
+        let path = store.path(ObjectKind::Body, pack);
+        let original = std::fs::read(&path).unwrap();
+        let mut tampered = original.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, tampered).unwrap();
+        let (res, _) = admit(&mut frames, root, &lim);
+        assert!(
+            matches!(res, Err(AdmissionError::Hash(hash)) if hash == pack),
+            "tampered reused pack {pack} must refuse: {res:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, original).unwrap();
+    }
+
+    // Restored store replays both packs again cleanly.
+    let (res, restored_counts) = admit(&mut frames, root, &lim);
+    assert_eq!(res.unwrap(), 4);
+    assert_eq!(restored_counts, [2, 0, 2, 0]);
+
+    // A shallower nesting budget cannot reuse installed debits and falls back cleanly.
+    let mut shallow = lim;
+    shallow.nesting = hirsel_core_ir::decode::NESTING - 1;
+    let (res, shallow_counts) = admit(&mut frames, root, &shallow);
+    assert_eq!(res.unwrap(), 4);
+    assert_eq!(
+        shallow_counts[0], 0,
+        "shallower nesting must not replay installed packs"
+    );
+    assert_eq!(shallow_counts[1], 2);
+}

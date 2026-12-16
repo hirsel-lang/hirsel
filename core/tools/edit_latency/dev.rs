@@ -136,6 +136,14 @@ impl Dev {
         assert_ne!(*generation, self.active["generation"], "{terminal}");
         let mut selected = attempted.clone();
         selected["generation"] = generation.clone();
+        if expected == "Activated" {
+            let release = &receipt["active"]["release"];
+            assert!(release.is_string(), "{terminal}");
+            selected["release"] = release.clone();
+        } else if let Some(release) = receipt["attempted"].get("release") {
+            assert!(release.is_string(), "{terminal}");
+            selected["release"] = release.clone();
+        }
         assert_eq!(receipt["attempted"], selected, "{terminal}");
         assert_eq!(receipt["state"], expected, "{terminal}\n{notes}");
 
@@ -247,13 +255,32 @@ impl Dev {
 
     fn check_packed(&self) {
         let generation = self.serving["generation"].as_str().unwrap();
-        let image = self
-            .source
-            .parent()
-            .unwrap()
-            .join(".hirsel-dev/gen")
-            .join(generation)
-            .join("place");
+        let project = self.source.parent().unwrap();
+        let direct = project.join(".hirsel-dev/gen").join(generation).join("place");
+        let image = if direct.exists() {
+            direct
+        } else {
+            let mut found = Vec::new();
+            if let Ok(apps) = fs::read_dir(project.join(".hirsel-dev/apps")) {
+                for app in apps.flatten() {
+                    if let Ok(members) = fs::read_dir(app.path().join("members")) {
+                        for member in members.flatten() {
+                            let path = member.path().join("gen").join(generation).join("place");
+                            if path.exists() {
+                                found.push(path);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                found.len(),
+                1,
+                "expected one packed generation {generation} under {}",
+                project.join(".hirsel-dev").display()
+            );
+            found.pop().unwrap()
+        };
         let mut signature = [0; hirsel_mod::MAGIC.len()];
         File::open(&image)
             .unwrap()
@@ -640,7 +667,29 @@ fn serve_edits(run: &mut Run, mut dev: Dev, source_libraries: bool, store: PathB
         credential: String::new(),
         project: dev.source.parent().unwrap().to_owned(),
     };
-    let lock = store.join("fleet/catalog/LOCK");
+    let lock = {
+        let direct = store.join("fleet/catalog/LOCK");
+        if direct.exists() {
+            direct
+        } else {
+            let mut found = Vec::new();
+            if let Ok(apps) = fs::read_dir(probe.project.join(".hirsel-dev/apps")) {
+                for app in apps.flatten() {
+                    let path = app.path().join("catalog/catalog/LOCK");
+                    if path.exists() {
+                        found.push(path);
+                    }
+                }
+            }
+            assert_eq!(
+                found.len(),
+                1,
+                "expected one dev catalog LOCK under {}",
+                probe.project.join(".hirsel-dev").display()
+            );
+            found.pop().unwrap()
+        }
+    };
     let inode = fs::metadata(&lock).unwrap().ino();
     let mut text = fs::read_to_string(&dev.source).unwrap();
     probe.refresh_credential(run);

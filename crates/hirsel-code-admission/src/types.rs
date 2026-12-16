@@ -190,16 +190,16 @@ pub use hirsel_core_ir::normal::SlotContract;
 
 #[derive(Clone)]
 pub struct BodySummary {
-    pub identity: Identity,
+    pub identity: Arc<Identity>,
     pub(super) signature: ContentHash,
     pub slots: Arc<[SlotContract]>,
-    pub constant_slots: Vec<hirsel_core_ids::DefPath>,
+    pub constant_slots: Arc<[hirsel_core_ids::DefPath]>,
     pub(super) pack_export: bool,
     pub has_pack_exports: bool,
     pub function_count: usize,
     pub(super) has_entry_params: bool,
     pub(super) has_error_desc: bool,
-    pub export_decl: Option<hirsel_core_ir::normal::ExportDeclaration>,
+    pub export_decl: Option<Arc<hirsel_core_ir::normal::ExportDeclaration>>,
     pub values: Vec<Arc<hirsel_core_ir::StaticValue>>,
     pub(super) installed: Option<Arc<[(ContentHash, ContentHash)]>>,
 }

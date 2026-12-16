@@ -20,15 +20,15 @@ struct AnnexSummary {
     key: Key,
     has_entry_params: bool,
     has_error_desc: bool,
-    export_decl: Option<hirsel_core_ir::normal::ExportDeclaration>,
+    export_decl: Option<Arc<hirsel_core_ir::normal::ExportDeclaration>>,
 }
 
 struct CachedBody {
     annex: AnnexSummary,
-    identity: Identity,
+    identity: Arc<Identity>,
     signature: ContentHash,
     slots: Arc<[SlotContract]>,
-    constant_slots: Vec<hirsel_core_ids::DefPath>,
+    constant_slots: Arc<[hirsel_core_ids::DefPath]>,
     pack_export: bool,
     has_pack_exports: bool,
     function_count: usize,
@@ -190,14 +190,14 @@ impl<'a> Frames<'a> {
                         let pair_key = (key(&pair.body), key(&pair.annex));
                         let installed = next.installed_bodies.get(&pair_key).and_then(|row| {
                             (Arc::ptr_eq(&row.summary.slots, &summary.slots)
-                                && row.summary.identity == summary.identity)
-                                .then_some(&row.ids)
+                                && Arc::ptr_eq(&row.summary.identity, &summary.identity))
+                            .then_some(&row.ids)
                         });
                         installed.or_else(|| {
                             next.bodies.get(&pair_key.0).and_then(|row| {
                                 (Arc::ptr_eq(&row.slots, &summary.slots)
-                                    && row.identity == summary.identity)
-                                    .then_some(&row.ids)
+                                    && Arc::ptr_eq(&row.identity, &summary.identity))
+                                .then_some(&row.ids)
                             })
                         })
                     })
@@ -579,6 +579,10 @@ impl<'a> Frames<'a> {
             drop((decoded, annex, body_scratch));
         }
 
+        let identity = Arc::new(identity);
+        let constant_slots: Arc<[hirsel_core_ids::DefPath]> = constant_slots.into();
+        let export_decl = export_decl.map(Arc::new);
+
         if self.previous.is_some() {
             self.next.bodies.insert(
                 core_key,
@@ -589,10 +593,10 @@ impl<'a> Frames<'a> {
                         has_error_desc,
                         export_decl: export_decl.clone(),
                     },
-                    identity: identity.clone(),
+                    identity: Arc::clone(&identity),
                     signature,
                     slots: slots.clone(),
-                    constant_slots: constant_slots.clone(),
+                    constant_slots: Arc::clone(&constant_slots),
                     pack_export,
                     has_pack_exports,
                     function_count,
@@ -677,10 +681,10 @@ impl<'a> Frames<'a> {
         let core_key = key(&pair.body);
         self.next.bodies.insert(core_key, Arc::clone(cached));
         Ok(BodySummary {
-            identity: cached.identity.clone(),
+            identity: Arc::clone(&cached.identity),
             signature: cached.signature,
             slots: cached.slots.clone(),
-            constant_slots: cached.constant_slots.clone(),
+            constant_slots: Arc::clone(&cached.constant_slots),
             pack_export: cached.pack_export,
             has_pack_exports: cached.has_pack_exports,
             function_count: cached.function_count,
@@ -716,6 +720,7 @@ impl<'a> Frames<'a> {
         members: &[usize],
         recipe: &Recipe,
         budget: &Debit<'_>,
+        prepared: Option<PreparedEvidence<'_>>,
         supports_tag: &mut impl FnMut(EngineTag) -> bool,
         seen_tags: &mut [u8; engine::ROW],
         first_engine_err: &mut Option<AdmissionError>,
@@ -727,9 +732,11 @@ impl<'a> Frames<'a> {
             return Ok(false);
         };
         if prior.packs.get(&key(pack)) != Some(table)
-            || !members
-                .iter()
-                .all(|&idx| self.reusable(&recipe.bodies[idx]).is_some())
+            || !members.iter().all(|&idx| {
+                let pair = &recipe.bodies[idx];
+                self.reusable_installed(pair, prepared, budget).is_some()
+                    || self.reusable(pair).is_some()
+            })
         {
             return Ok(false);
         }
@@ -737,6 +744,7 @@ impl<'a> Frames<'a> {
             load(ObjectKind::Body, pack, &budget.scratch())
         })
         .map_err(|e| e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pack.hash)))?;
+        let mut replayed_bodies = 0u64;
         for &idx in members {
             let pair = &recipe.bodies[idx];
             budget.check().map_err(|e| {
@@ -746,24 +754,42 @@ impl<'a> Frames<'a> {
                     Some(pair.body.hash),
                 )
             })?;
-            let cached = self
-                .reusable(pair)
-                .expect("checked above against unchanged previous frames");
-            slots[idx] = Some(self.replay(
-                idx,
-                pair,
-                cached,
-                recipe,
-                budget,
-                supports_tag,
-                seen_tags,
-                first_engine_err,
-                entry_candidate,
-            )?);
+            slots[idx] = Some(
+                if let Some(hit) = self.reusable_installed(pair, prepared, budget) {
+                    self.replay_installed(
+                        root,
+                        pair,
+                        hit,
+                        recipe,
+                        budget,
+                        supports_tag,
+                        seen_tags,
+                        first_engine_err,
+                    )?
+                } else {
+                    let cached = self
+                        .reusable(pair)
+                        .expect("checked above against unchanged previous frames");
+                    replayed_bodies += 1;
+                    self.replay(
+                        idx,
+                        pair,
+                        cached,
+                        recipe,
+                        budget,
+                        supports_tag,
+                        seen_tags,
+                        first_engine_err,
+                        entry_candidate,
+                    )?
+                },
+            );
         }
         self.record_pack(pack, table.clone());
         hirsel_meter::trace::count("admission packs reused", 1);
-        hirsel_meter::trace::count("admission pairs reused", members.len() as u64);
+        if replayed_bodies > 0 {
+            hirsel_meter::trace::count("admission pairs reused", replayed_bodies);
+        }
         Ok(true)
     }
 

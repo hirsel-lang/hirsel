@@ -52,6 +52,13 @@ pub(super) fn export_groups(
     let mut exports = Vec::with_capacity(roots.len());
     let mut pending = Vec::new();
     budget.reserve(&mut pending, out.len())?;
+    const CACHE_HEADROOM: usize = 1 << 20;
+    let cache_scratch = budget.scratch();
+    let mut resolved = (roots.len() > 1
+        && prepared.is_some()
+        && cache_scratch.remaining_bytes() >= CACHE_HEADROOM
+        && charge_rows::<Option<Option<Vec<usize>>>>(&cache_scratch, out.len()).is_ok())
+    .then(|| vec![None; out.len()]);
     for (row, root) in roots.into_iter().enumerate() {
         let mut reached = Vec::new();
         let mut add = |group: usize| -> Result<bool, AdmissionError> {
@@ -74,6 +81,63 @@ pub(super) fn export_groups(
         }
         while let Some(group) = pending.pop() {
             budget.check()?;
+            if let Some(cache) = resolved.as_mut() {
+                if let Some(entry) = &cache[group] {
+                    match entry {
+                        Some(indices) => {
+                            for &idx in indices {
+                                budget.check()?;
+                                add(idx)?;
+                            }
+                        }
+                        None => {
+                            for &child in &out[group] {
+                                budget.check()?;
+                                if add(child)? {
+                                    pending.push(child);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(closure) =
+                    prepared.and_then(|inputs| inputs.projected(group_hashes[group]))
+                {
+                    let mut indices = Vec::new();
+                    let mut cache_ok = true;
+                    for hash in closure {
+                        budget.check()?;
+                        let idx = *group_by_hash
+                            .get(&hash)
+                            .ok_or(AdmissionError::Missing(hash))?;
+                        add(idx)?;
+                        if cache_ok {
+                            if cache_scratch.remaining_bytes() >= CACHE_HEADROOM
+                                && cache_scratch.reserve(&mut indices, 1).is_ok()
+                            {
+                                indices.push(idx);
+                            } else {
+                                cache_ok = false;
+                                indices.clear();
+                                indices.shrink_to_fit();
+                            }
+                        }
+                    }
+                    if cache_ok {
+                        cache[group] = Some(Some(indices));
+                    }
+                    continue;
+                }
+                cache[group] = Some(None);
+                for &child in &out[group] {
+                    budget.check()?;
+                    if add(child)? {
+                        pending.push(child);
+                    }
+                }
+                continue;
+            }
             if let Some(closure) = prepared.and_then(|inputs| inputs.projected(group_hashes[group]))
             {
                 for hash in closure {

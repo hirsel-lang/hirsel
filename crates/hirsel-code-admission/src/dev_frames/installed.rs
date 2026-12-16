@@ -1,6 +1,64 @@
 use super::*;
 
-impl Frames<'_> {
+impl<'a> Frames<'a> {
+    pub(super) fn reusable_installed(
+        &self,
+        pair: &BodyRef,
+        prepared: Option<PreparedEvidence<'_>>,
+        budget: &Debit<'_>,
+    ) -> Option<&'a Arc<CachedInstalledBody>> {
+        let prepared = prepared?;
+        let prior = self.previous?;
+        let pair_key = (key(&pair.body), key(&pair.annex));
+        let hit = prior.installed_bodies.get(&pair_key)?;
+        (prepared.member(pair) == Some(&hit.member)
+            && budget.limit_depth() >= hit.member.debits.depth as usize)
+            .then_some(hit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn replay_installed(
+        &mut self,
+        root: ContentHash,
+        pair: &BodyRef,
+        hit: &Arc<CachedInstalledBody>,
+        recipe: &Recipe,
+        budget: &Debit<'_>,
+        supports_tag: &mut impl FnMut(EngineTag) -> bool,
+        seen_tags: &mut [u8; engine::ROW],
+        first_engine_err: &mut Option<AdmissionError>,
+    ) -> Result<BodySummary, AdmissionError> {
+        let ctx = |e: AdmissionError| {
+            e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
+        };
+        let debits = hit.member.debits;
+        let debit = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        budget
+            .charge_members(debit(debits.members))
+            .map_err(|e| ctx(e.into()))?;
+        budget
+            .charge_slots(debit(debits.slots))
+            .map_err(|e| ctx(e.into()))?;
+        budget
+            .charge_bytes(debit(debits.bytes))
+            .map_err(|e| ctx(e.into()))?;
+        self.requirements(
+            &hit.member,
+            &hit.summary.identity,
+            recipe,
+            budget,
+            supports_tag,
+            seen_tags,
+            first_engine_err,
+        )?;
+        let summary = hit.summary.clone();
+        self.next
+            .installed_bodies
+            .insert((key(&pair.body), key(&pair.annex)), Arc::clone(hit));
+        hirsel_meter::trace::count("admission installed pairs", 1);
+        Ok(summary)
+    }
+
     /// The summary of a pair an installed library covers, replaying the
     /// member's recorded debits and engine requirements instead of decoding
     /// its body.
@@ -16,6 +74,20 @@ impl Frames<'_> {
         seen_tags: &mut [u8; engine::ROW],
         first_engine_err: &mut Option<AdmissionError>,
     ) -> Result<Option<BodySummary>, AdmissionError> {
+        if let Some(hit) = self.reusable_installed(pair, prepared, budget) {
+            return self
+                .replay_installed(
+                    root,
+                    pair,
+                    hit,
+                    recipe,
+                    budget,
+                    supports_tag,
+                    seen_tags,
+                    first_engine_err,
+                )
+                .map(Some);
+        }
         let Some(prepared) = prepared else {
             return Ok(None);
         };
@@ -23,39 +95,6 @@ impl Frames<'_> {
             e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
         };
         let pair_key = (key(&pair.body), key(&pair.annex));
-        if let Some(hit) = self
-            .previous
-            .and_then(|prior| prior.installed_bodies.get(&pair_key))
-            && prepared.member(pair) == Some(&hit.member)
-        {
-            let debits = hit.member.debits;
-            if budget.limit_depth() < debits.depth as usize {
-                return Ok(None);
-            }
-            let debit = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
-            budget
-                .charge_members(debit(debits.members))
-                .map_err(|e| ctx(e.into()))?;
-            budget
-                .charge_slots(debit(debits.slots))
-                .map_err(|e| ctx(e.into()))?;
-            budget
-                .charge_bytes(debit(debits.bytes))
-                .map_err(|e| ctx(e.into()))?;
-            self.requirements(
-                &hit.member,
-                &hit.summary.identity,
-                recipe,
-                budget,
-                supports_tag,
-                seen_tags,
-                first_engine_err,
-            )?;
-            let summary = hit.summary.clone();
-            self.next.installed_bodies.insert(pair_key, Arc::clone(hit));
-            hirsel_meter::trace::count("admission installed pairs", 1);
-            return Ok(Some(summary));
-        }
         let Some(installed) = prepared.installed(pair, budget).map_err(ctx)? else {
             return Ok(None);
         };
@@ -71,16 +110,21 @@ impl Frames<'_> {
             first_engine_err,
         )?;
         let summary = BodySummary {
-            identity: abi.identity,
+            identity: Arc::new(abi.identity),
             signature: abi.signature,
             slots: abi.slots.into(),
-            constant_slots: member.constants.iter().map(|c| c.path.clone()).collect(),
+            constant_slots: member
+                .constants
+                .iter()
+                .map(|c| c.path.clone())
+                .collect::<Vec<_>>()
+                .into(),
             pack_export: abi.pack_export,
             has_pack_exports: abi.has_pack_exports,
             function_count: abi.function_count,
             has_entry_params: false,
             has_error_desc: abi.has_error_desc,
-            export_decl: abi.export_decl,
+            export_decl: abi.export_decl.map(Arc::new),
             values: Vec::new(),
             installed: (!member.constants.is_empty()).then(|| {
                 member

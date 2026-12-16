@@ -155,11 +155,15 @@ impl VerifiedRelease {
 
     /// Verified body identity in recipe order.
     pub fn body_identity(&self, index: usize) -> Option<&Identity> {
-        self.bodies.get(index).map(|body| &body.identity)
+        self.bodies.get(index).map(|body| body.identity.as_ref())
     }
 
     pub fn into_parts(self) -> VerifiedParts {
-        let bodies = self.bodies.into_iter().map(|body| body.identity).collect();
+        let bodies = self
+            .bodies
+            .into_iter()
+            .map(|body| std::sync::Arc::unwrap_or_clone(body.identity))
+            .collect();
         (
             self.root,
             self.recipe,
