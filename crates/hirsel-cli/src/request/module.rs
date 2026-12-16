@@ -61,12 +61,24 @@ fn closed_component_worker() -> bool {
 }
 
 /// The product kind a target must admit for this request. The Store retain
-/// and closed component workers take the module request path, but they emit
-/// objects for a linked host executable rather than a PACK-3 module, so their
-/// target admits them as an executable (PACK-5 leaves standalone executables
-/// unchanged).
+/// worker takes the module request path but emits objects for a linked host
+/// executable rather than a PACK-3 module, so its target admits it as an
+/// executable (PACK-5 leaves standalone executables unchanged). The closed
+/// component worker emits one archive member that a host product links, so
+/// its target admits it as a static library, which every target admits,
+/// iOS included.
 pub(super) fn admitted_kind(output: OutputKind) -> OutputKind {
-    if store_retain_worker() || closed_component_worker() {
+    worker_admitted_kind(store_retain_worker(), closed_component_worker(), output)
+}
+
+fn worker_admitted_kind(
+    store_retain: bool,
+    closed_component: bool,
+    output: OutputKind,
+) -> OutputKind {
+    if closed_component {
+        OutputKind::StaticLibrary
+    } else if store_retain {
         OutputKind::Executable
     } else {
         output
@@ -302,6 +314,28 @@ fn publish_release(
 mod tests {
     use super::*;
     use std::io::Read;
+
+    /// The closed component's archive member links into a host product, so
+    /// iOS admits it although `--emit module` asks for a module, while an
+    /// iOS executable still needs an Xcode-signed app bundle.
+    #[test]
+    fn ios_admits_the_closed_component_but_refuses_executables() {
+        for target in ["aarch64-apple-ios", "aarch64-apple-ios-sim"] {
+            let component = worker_admitted_kind(false, true, OutputKind::Module);
+            assert_eq!(output::admit_target(target, component), Ok(()));
+            for executable in [
+                OutputKind::Executable,
+                worker_admitted_kind(true, false, OutputKind::Module),
+            ] {
+                assert_eq!(
+                    output::admit_target(target, executable),
+                    Err(format!(
+                        "{target}: iOS executables require an Xcode-signed app bundle (docs/spec/embed.md)"
+                    ))
+                );
+            }
+        }
+    }
 
     /// Dev opens the recipe the moment its root is announced, so the root is
     /// announced only once the store holds the recipe under it, and a root the
