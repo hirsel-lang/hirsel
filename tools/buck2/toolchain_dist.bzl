@@ -914,6 +914,7 @@ def hirsel_store_retain(hirsel, **kwargs):
         hirsel = hirsel,
         sources = kwargs["sources"],
         runtime = "//:hirsel-core-rt-archives[" + APPLE_TARGETS["macos"]["triple"] + "]",
+        decode = "//:hirsel-data-decode-component[" + APPLE_TARGETS["macos"]["triple"] + "]",
     )
 
 def _store_retain_darwin_program_impl(ctx):
@@ -935,7 +936,15 @@ def _store_retain_darwin_program_impl(ctx):
         env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"},
         category = "store_retain_darwin_program",
     )
-    return [DefaultInfo(default_output = output)]
+    # Keep the pair together even after realpath resolves a Buck output.
+    directory = ctx.actions.copied_dir(
+        "sealed",
+        {
+            output.basename: output,
+            "libhirsel_data_decode_component.a": ctx.attrs.decode[DefaultInfo].default_outputs[0],
+        },
+    )
+    return [DefaultInfo(default_output = directory.project(output.basename).with_associated_artifacts([directory]))]
 
 _store_retain_darwin_program = rule(
     impl = _store_retain_darwin_program_impl,
@@ -943,6 +952,7 @@ _store_retain_darwin_program = rule(
         "hirsel": attrs.dep(),
         "sources": attrs.list(attrs.source()),
         "runtime": attrs.dep(),
+        "decode": attrs.dep(),
         "_hcfg": attrs.source(default = "root//tools/toolchain-dist:hcfg.py"),
         "_hcfg_lib": attrs.list(attrs.source(), default = _HCFG_LIB),
         "_product": attrs.source(default = "root//tools/toolchain-dist:product.hcfg"),
