@@ -435,3 +435,25 @@ fn lean_extraction_keeps_trigger_bindings_out_of_other_modules() {
     );
     assert_eq!(std::fs::read_to_string(output).unwrap(), lean);
 }
+
+#[test]
+fn lean_renders_nested_generic_records_and_variant_arguments() {
+    let lean = extract_fixture(
+        r#"
+type Packet[T] { payload: (T, (u8, bool)) }
+type Message = Data(Packet[u16]) | Empty
+fn echo(take x: Message) -> Message { take x }
+"#,
+        &["echo"],
+        false,
+    );
+    let packet = lean.find("structure Packet (T : Type) where").unwrap();
+    let message = lean.find("inductive Message where").unwrap();
+    assert!(packet < message, "{lean}");
+    assert!(lean.contains("payload : T × (UInt8 × Bool)"), "{lean}");
+    assert!(
+        lean.contains("| Data : (Packet UInt16) → Message"),
+        "{lean}"
+    );
+    assert!(!lean.contains("deriving DecidableEq"), "{lean}");
+}

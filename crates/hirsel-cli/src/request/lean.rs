@@ -17,14 +17,14 @@ mod audit;
 mod coreir;
 mod expr;
 mod probe;
+mod projection;
 mod snapshot;
 mod stmt;
-mod syntax;
 #[cfg(test)]
 mod tests;
 
 use hirsel_cli_args::{LeanOption as Opt, Request};
-use syntax::*;
+use projection::*;
 
 fn check(
     compiler: hirsel_core_ids::CompilerIdentity,
@@ -283,15 +283,16 @@ fn extract(
             .iter()
             .filter(|f| f.module == file.module && f.file != file.file),
     );
+    let mut declarations = Vec::new();
     for (rank, f) in module_files.enumerate() {
         for (i, item) in f.syntax.items().enumerate() {
             let src = Src { item };
             if src.kind(item.root) == K::TypeDecl {
-                let t = type_info(src, item.root, (rank, i))?;
-                m.types.insert(t.name.clone(), t);
+                declarations.push((src, (rank, i)));
             }
         }
     }
+    m.load_types(&declarations)?;
     for (name, path, item) in &items {
         let src = Src { item: *item };
         if src.kind(item.root) != K::Function {
@@ -351,7 +352,7 @@ fn extract(
     let tables: Vec<String> = m
         .types
         .values()
-        .filter(|t| m.is_tables(t))
+        .filter(|t| t.tables)
         .map(|t| t.name.clone())
         .collect();
     if m.fns.values().any(|f| f.prog == Some(State::Tx)) {
@@ -395,19 +396,10 @@ fn extract(
             bail!("recursive type {t}");
         }
         let ti = &m.types[t];
-        let mut deps = BTreeSet::new();
-        match &ti.body {
-            TypeBody::Record(fs) => fs
-                .iter()
-                .for_each(|(_, n)| m.type_refs(ti.src, *n, &mut deps)),
-            TypeBody::Variant(cs) => cs
-                .iter()
-                .flat_map(|(_, ps)| ps)
-                .for_each(|n| m.type_refs(ti.src, *n, &mut deps)),
-        }
+        let mut deps = ti.dependencies.clone();
         if let TypeBody::Record(fields) = &ti.body {
-            for (field, n) in fields {
-                if let Some(dep) = m.projected_field(ti, field, *n).map(|p| p.value.as_str())
+            for (_, n) in fields {
+                if let Some(dep) = m.projected_field(ti, *n).map(|p| p.value.as_str())
                     && dep != "Hirsel.Bytes"
                 {
                     if !m.types.contains_key(dep) {
@@ -676,8 +668,8 @@ fn emit_type(m: &ModuleInfo, t: &TypeInfo, out: &mut String) -> R<()> {
         .iter()
         .map(|g| format!(" ({g} : Type)"))
         .collect();
-    let derive = m.type_plain(t, &mut BTreeSet::new());
-    if m.is_tables(t) {
+    let derive = t.plain;
+    if t.tables {
         let TypeBody::Record(fs) = &t.body else {
             unreachable!()
         };
@@ -689,7 +681,7 @@ fn emit_type(m: &ModuleInfo, t: &TypeInfo, out: &mut String) -> R<()> {
                 let k = src.kids(*n);
                 let key = m.ty(src, k[1], &t.generics)?;
                 let val = m
-                    .projected_field(t, f, *n)
+                    .projected_field(t, *n)
                     .map(|p| p.value.clone())
                     .unwrap_or(m.ty(src, k[2], &t.generics)?);
                 writeln!(
@@ -705,7 +697,7 @@ fn emit_type(m: &ModuleInfo, t: &TypeInfo, out: &mut String) -> R<()> {
         writeln!(out).unwrap();
         writeln!(out, "-- `{header}`\nstructure {} where", t.name).unwrap();
         for (f, n) in fs {
-            let ty = m.field_ty(t, f, *n)?;
+            let ty = m.field_ty(t, *n)?;
             writeln!(out, "  {} : {}", mangle(f), ty).unwrap();
         }
         writeln!(out).unwrap();
@@ -734,11 +726,7 @@ fn emit_type(m: &ModuleInfo, t: &TypeInfo, out: &mut String) -> R<()> {
     writeln!(out, "-- `{header}`").unwrap();
     match &t.body {
         TypeBody::Record(fs) => {
-            let mut deps = BTreeSet::new();
-            for (_, ty) in fs {
-                m.type_refs(src, *ty, &mut deps);
-            }
-            if deps.contains(&t.name) {
+            if t.dependencies.contains(&t.name) {
                 let applied = format!("{}{}", t.name, type_arguments(&t.generics));
                 writeln!(out, "inductive {}{params} where", t.name).unwrap();
                 write!(out, "  | mk").unwrap();
@@ -768,7 +756,7 @@ fn emit_type(m: &ModuleInfo, t: &TypeInfo, out: &mut String) -> R<()> {
             } else {
                 writeln!(out, "structure {}{params} where", t.name).unwrap();
                 for (f, n) in fs {
-                    let ty = m.field_ty(t, f, *n)?;
+                    let ty = m.field_ty(t, *n)?;
                     writeln!(out, "  {} : {}", mangle(f), ty).unwrap();
                 }
             }

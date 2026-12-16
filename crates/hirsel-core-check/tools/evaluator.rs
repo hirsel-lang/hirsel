@@ -173,6 +173,7 @@ fn main() -> io::Result<()> {
             "test_report" => "hirsel.test-report.v1",
             "lean_bindings" => "hirsel.lean-bindings.v1",
             "lean_audit" => "hirsel.lean-audit.v1",
+            "lean_syntax" => "hirsel.lean-syntax.v1",
             "app_image" => "hirsel.app-image.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
             "doc_examples" => "hirsel.doc-examples.v1",
@@ -194,6 +195,7 @@ fn main() -> io::Result<()> {
         let deps: &[&str] = if matches!(
             name,
             "compute_descriptor"
+                | "lean_syntax"
                 | "interface_view"
                 | "show_settings"
                 | "mcp_schema"
