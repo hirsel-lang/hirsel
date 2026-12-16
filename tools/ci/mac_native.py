@@ -121,6 +121,7 @@ COMPILER_IDENTITY_LAW = "a_link_id_is_not_the_compiler"
 LINK_KIT = "root//tools/buck2/native-toolchain:kit"
 MAC_COMPILER = "root//:hirsel-cli-bin-hirsel"
 MAC_RUNTIME = "root//:hirsel-core-rt-archives[aarch64-apple-darwin]"
+DECODE_COMPONENT = "root//:hirsel-data-decode-component[aarch64-apple-darwin]"
 PLACE_PACKAGES = "root//:place-starter-packages"
 WASMTIME_CRATE = "wasmtime-48.0.10"
 WASMTIME_PATCH = ROOT / "third-party/fixups/wasmtime/checkpoints.py"
@@ -502,9 +503,10 @@ def export_driver_inputs(destination, part, release_runtimes=None):
             slot: f"root//:hirsel-core-rt{config['buck_suffix']}-archives[{macos}]"
             for slot, config in runtime_slots(load(), macos).items()
         }
-    built = buck_outputs(LINK_KIT, *dict.fromkeys([*targets.values(), *archives.values()]))
+    built = buck_outputs(LINK_KIT, DECODE_COMPONENT, *dict.fromkeys([*targets.values(), *archives.values()]))
     destination.mkdir(parents=True)
     shutil.copytree(ROOT / built[LINK_KIT], destination / "kit")
+    shutil.copyfile(ROOT / built[DECODE_COMPONENT], destination / "libhirsel_data_decode_component.a")
     for name, target in targets.items():
         shutil.copyfile(ROOT / built[target], destination / f"{name}.a")
     if release_runtimes is not None:

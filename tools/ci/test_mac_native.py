@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import patch
 
 import mac_native
+from test_mac_workflow import DriverInputsExportTest, MacCiWorkflowTest  # noqa: F401
 
 
 HARNESS = """\

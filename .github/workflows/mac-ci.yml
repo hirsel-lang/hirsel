@@ -100,16 +100,31 @@ jobs:
         if: matrix.part != 'apfs'
         env:
           PART: ${{ matrix.part }}
-          SCOPE: ${{ needs.plan.outputs.scope }}
+          NATIVE: ${{ needs.plan.outputs.native }}
         run: |
           options=()
-          if [[ "$SCOPE" != release ]]; then options+=(--images-only); fi
+          if [[ "$NATIVE" != true ]]; then options+=(--images-only); fi
           python3 tools/ci/mac_images.py export "$RUNNER_TEMP/mac-artifacts" --part "$PART" "${options[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.part != 'apfs'
         with:
           name: linux-mac-images-${{ matrix.part }}
           path: ${{ runner.temp }}/mac-artifacts
+          if-no-files-found: error
+          retention-days: 3
+      - name: Stage native Mac Cargo fixtures, decode component, and supervisor
+        if: needs.plan.outputs.native == 'true' && matrix.part == 'contained'
+        run: |
+          mkdir -p "$RUNNER_TEMP/mac-native-inputs"
+          python3 tools/ci/mac_native.py export-mapped-srcs "$RUNNER_TEMP/mac-native-inputs/mapped-srcs"
+          .buck2/bin/buck2 build -j4 'root//:hirsel-data-decode-component[aarch64-apple-darwin]' \
+            --out "$RUNNER_TEMP/mac-native-inputs/libhirsel_data_decode_component.a"
+          python3 tools/ci/mac_native.py export-supervisor "$RUNNER_TEMP/mac-native-inputs/supervisor"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: needs.plan.outputs.native == 'true' && matrix.part == 'contained'
+        with:
+          name: linux-mac-native-inputs
+          path: ${{ runner.temp }}/mac-native-inputs
           if-no-files-found: error
           retention-days: 3
       - name: Cross-link the fast APFS fixture
@@ -167,14 +182,20 @@ jobs:
           pattern: linux-mac-images-*
           merge-multiple: true
           path: ${{ runner.temp }}/mac-artifacts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        id: native_inputs
+        if: needs.plan.outputs.native == 'true' && needs.cross.result == 'success'
+        with:
+          name: linux-mac-native-inputs
+          path: ${{ runner.temp }}/mac-native-inputs
       - name: Verify Linux-image digests
         id: digests
         if: needs.plan.outputs.images == 'true'
         env:
-          SCOPE: ${{ needs.plan.outputs.scope }}
+          NATIVE: ${{ needs.plan.outputs.native }}
         run: |
           options=()
-          if [[ "$SCOPE" != release ]]; then options+=(--images-only); fi
+          if [[ "$NATIVE" != true ]]; then options+=(--images-only); fi
           tools/ci/mac_scrub.sh python3 tools/ci/mac_images.py verify "$RUNNER_TEMP/mac-artifacts" "${options[@]}"
       - name: Bootstrap a throwaway keychain
         id: keychain
@@ -220,6 +241,11 @@ jobs:
         if: needs.plan.outputs.native == 'true'
         env:
           RUSTFLAGS: -C link-arg=-Wl,-rpath,${{ github.workspace }}/tools/buck2/toolchains/llvm-files/lib
+          LLVM_SYS_231_PREFIX: ${{ github.workspace }}/tools/buck2/toolchains/llvm-files
+          HIRSEL_CORE_RT_ARCHIVE: ${{ runner.temp }}/mac-artifacts/libcore_cranelift_fixture.a
+          HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/mac-native-inputs/libhirsel_data_decode_component.a
+          HIRSEL_MAC_MAPPED_SRCS: ${{ runner.temp }}/mac-native-inputs/mapped-srcs
+          HIRSEL_TEST_SUPERVISOR: ${{ runner.temp }}/mac-native-inputs/supervisor
           SCOPE: ${{ needs.plan.outputs.scope }}
         run: |
           apple=$(python3 tools/buck2/apple_records.py macos deployment_env floor)
@@ -233,8 +259,12 @@ jobs:
           clang=$(xcrun --sdk macosx --find clang)
           printf '#!/bin/bash\nexec %q -isysroot %q "$@"\n' "$clang" "$sdk" > "$RUNNER_TEMP/fixture-cc"
           chmod +x "$RUNNER_TEMP/fixture-cc"
+          if [[ -f "$HIRSEL_TEST_SUPERVISOR/supervisor" ]]; then
+            chmod 755 "$HIRSEL_TEST_SUPERVISOR/supervisor"
+          fi
           options=()
           if [[ "$SCOPE" != release ]]; then options+=(--fast); fi
+          if [[ -d "$HIRSEL_MAC_MAPPED_SRCS" ]]; then options+=(--mapped-srcs "$HIRSEL_MAC_MAPPED_SRCS"); fi
           python3 tools/ci/mac_native.py build "$RUNNER_TEMP/native-tests.json" "${options[@]}"
       - name: Run the native Darwin backend laws
         id: laws
@@ -243,10 +273,13 @@ jobs:
           CC: ${{ runner.temp }}/fixture-cc
           LLVM_SYS_231_PREFIX: ${{ github.workspace }}/tools/buck2/toolchains/llvm-files
           HIRSEL_CORE_RT_ARCHIVE: ${{ runner.temp }}/mac-artifacts/libcore_cranelift_fixture.a
+          HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/mac-native-inputs/libhirsel_data_decode_component.a
+          HIRSEL_TEST_SUPERVISOR: ${{ runner.temp }}/mac-native-inputs/supervisor
           SCOPE: ${{ needs.plan.outputs.scope }}
         run: |
           options=()
           if [[ "$SCOPE" != release ]]; then options+=(--fast); fi
+          if [[ -d "$HIRSEL_TEST_SUPERVISOR" ]]; then options+=(--supervisor "$HIRSEL_TEST_SUPERVISOR"); fi
           tools/ci/mac_scrub.sh python3 tools/ci/mac_native.py run "$RUNNER_TEMP/native-tests.json" "${options[@]}"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         id: apfs_download
@@ -336,7 +369,7 @@ jobs:
 
   mac_driver_parts:
     name: Build checked Mac driver binaries (${{ matrix.part }})
-    needs: plan
+    needs: [plan, mac_driver_inputs]
     if: ${{ needs.plan.outputs.mac_driver_parts_reason == '' }}
     runs-on: macos-26
     timeout-minutes: 90
@@ -351,13 +384,22 @@ jobs:
           ref: ${{ inputs.source_commit || github.sha }}
       - name: Assert arm64 macOS 26
         run: tools/ci/mac_assert.sh
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mac-driver-inputs-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/driver-inputs
       - name: Build one checked driver part
         env:
           RUSTFLAGS: -C link-arg=-Wl,-rpath,${{ github.workspace }}/tools/buck2/toolchains/llvm-files/lib
+          HIRSEL_CORE_RT_ARCHIVE: ${{ runner.temp }}/driver-inputs/hirsel-core-rt-archives.a
+          HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/driver-inputs/libhirsel_data_decode_component.a
+          HIRSEL_MAC_MAPPED_SRCS: ${{ runner.temp }}/driver-inputs/mapped-srcs
           PART: ${{ matrix.part }}
         run: |
           source tools/ci/mac_driver_setup.sh
-          python3 tools/ci/mac_native.py build-driver-part "$RUNNER_TEMP/driver-part" --part "$PART"
+          python3 tools/ci/mac_native.py build-driver-part "$RUNNER_TEMP/driver-part" --part "$PART" \
+            --mapped-srcs "$HIRSEL_MAC_MAPPED_SRCS"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mac-driver-part-${{ github.run_attempt }}-${{ matrix.part }}
@@ -392,6 +434,9 @@ jobs:
           path: ${{ runner.temp }}/driver-parts
       - name: Verify the checked binaries and build the native helpers
         id: bundle
+        env:
+          HIRSEL_CORE_RT_ARCHIVE: ${{ runner.temp }}/driver-inputs/hirsel-core-rt-archives.a
+          HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/driver-inputs/libhirsel_data_decode_component.a
         run: |
           source tools/ci/mac_driver_setup.sh
           python3 tools/ci/mac_native.py build-driver "$RUNNER_TEMP/driver-binaries" "$RUNNER_TEMP/driver-inputs" \
@@ -549,6 +594,9 @@ jobs:
         env:
           CC: ${{ runner.temp }}/fixture-cc
           LLVM_SYS_231_PREFIX: ${{ github.workspace }}/tools/buck2/toolchains/llvm-files
+          HIRSEL_CORE_RT_ARCHIVE: ${{ runner.temp }}/driver-inputs/hirsel-core-rt-archives.a
+          HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/driver-inputs/libhirsel_data_decode_component.a
+          HIRSEL_TEST_SUPERVISOR: ${{ runner.temp }}/driver-binaries/supervisor
         run: |
           ulimit -n 65536
           tools/ci/mac_scrub.sh python3 tools/ci/mac_native.py run-driver \
