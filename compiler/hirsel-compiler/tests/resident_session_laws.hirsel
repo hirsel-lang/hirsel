@@ -1,0 +1,577 @@
+type SemCaps: key {
+    entries: u64,
+    exprs: u64,
+    stmts: u64,
+    pats: u64,
+    locals: u64,
+    type_pool: u64,
+    lookups: u64,
+    deps: u64,
+    statics: u64
+}
+
+fn sem_caps(s: check.Session) -> SemCaps {
+    let mut exprs = 0u64
+    let mut stmts = 0u64
+    let mut pats = 0u64
+    let mut locals = 0u64
+    let mut type_pool = 0u64
+    let mut lookups = 0u64
+    let mut deps = 0u64
+    let mut statics = 0u64
+    for i in 0u64 .. list.len(s.entries) {
+        let e = view s.entries[i]
+        exprs += list.capacity(e.exprs)
+        stmts += list.capacity(e.stmt_binds)
+        pats += list.capacity(e.pats)
+        locals += list.capacity(e.local_ty)
+        type_pool += list.capacity(e.type_pool)
+        lookups += list.capacity(e.key.lookups)
+        deps += list.capacity(e.key.deps)
+        statics += list.capacity(e.statics)
+    }
+    SemCaps(
+        entries: list.capacity(s.entries),
+        exprs: exprs,
+        stmts: stmts,
+        pats: pats,
+        locals: locals,
+        type_pool: type_pool,
+        lookups: lookups,
+        deps: deps,
+        statics: statics,
+    )
+}
+
+type BundleCaps: key {
+    units: u64,
+    member_bytes: u64,
+    member_refs: u64,
+    link_image: u64,
+    link_members: u64
+}
+
+fn bundle_caps(s: bundle.Session) -> BundleCaps {
+    let mut member_bytes = 0u64
+    let mut member_refs = 0u64
+    for i in 0u64 .. list.len(s.units) {
+        let u = view s.units[i]
+        member_bytes += list.capacity(u.compiled.member.bytes)
+        member_refs += list.capacity(u.compiled.member.refs)
+    }
+    let (link_image, link_members) = match view s.prev_link {
+        Some(l) => (list.capacity(l.image), list.capacity(l.members)),
+        None => (0u64, 0u64),
+    }
+    BundleCaps(
+        units: list.capacity(s.units),
+        member_bytes: member_bytes,
+        member_refs: member_refs,
+        link_image: link_image,
+        link_members: link_members,
+    )
+}
+
+fn sem_single_body_units(step: u64) -> List[(String, String)] {
+    let k = 1000 + step * 17
+    let lib = "pub fn adjust(x: i64) -> i64 {\n    let s = \"edit-\(k)\"\n    let _ = string.byte_len(s)\n    x + \(k)\n}\npub fn spare(x: i64) -> i64 {\n    x + 7\n}\n"
+    let main =
+        "pub fn answer(x: i64) -> i64 {\n    lib.adjust(x) + 1\n}\npub fn untouched_a(x: i64) -> i64 {\n    lib.spare(x) + 2\n}\npub fn untouched_b(x: i64) -> i64 {\n    x + 3\n}\n"
+    [("lib", lib), ("main", main)]
+}
+
+@test
+fn semantic_and_bundle_sessions_50_edits_retained_capacity_and_metered_memory() -> Result[(), ()] {
+    let plan = inc_plan()
+    let mut s = check.session()
+    let mut base_ret = check.retained(s)
+    let mut settle_caps = sem_caps(s)
+
+    for step in 0u64 .. 51 {
+        let units = sem_single_body_units(step)
+        let mut m = inc_read_units(units)
+        let Ok((c, diag)) = check.check_session(mut s, mut m) else {
+            fail("50-edit semantic step \(step) refused")
+        }
+        if step == 0 {
+            assert(diag.checked == 5 && diag.reused == 0)
+            base_ret = diag.retained
+        } else {
+            assert(diag.checked == 1 && diag.reused == 4)
+            assert(inc_find_body_cause(diag, "lib.adjust") == (true, check.BodyChanged))
+            assert(inc_find_body_cause(diag, "main.answer") == (false, check.Unchanged))
+            assert(inc_find_body_cause(diag, "main.untouched_a") == (false, check.Unchanged))
+            assert(inc_find_body_cause(diag, "main.untouched_b") == (false, check.Unchanged))
+            assert(inc_find_body_cause(diag, "lib.spare") == (false, check.Unchanged))
+            assert(diag.retained.bodies == base_ret.bodies)
+            assert(diag.retained.exprs == base_ret.exprs)
+            assert(diag.retained.stmts == base_ret.stmts)
+            assert(diag.retained.locals == base_ret.locals)
+            assert(diag.retained.patterns == base_ret.patterns)
+        }
+        if step == 0 || step == 1 || step == 25 || step == 50 {
+            let _ = inc_assert_semantic_cold_parity(units, m, c, plan)
+        }
+        // Request roots (`m`, `c`) drop at loop-iteration end; inspect settled resident state.
+        let caps = sem_caps(s)
+        if step == 5 {
+            settle_caps = caps
+        } else if step > 5 {
+            assert(caps == settle_caps)
+        }
+    }
+
+    let metered_sem = bound bytes 1048576 {
+        let mut ms = check.session()
+        for step in 0u64 .. 51 {
+            let units = sem_single_body_units(step)
+            let mut m = inc_read_units(units)
+            let Ok((_, diag)) = check.check_session(mut ms, mut m) else {
+                fail("metered semantic step failed")
+            }
+            if step > 0 {
+                assert(diag.checked == 1 && diag.reused == 4)
+            }
+        }
+        check.retained(ms).bodies
+    }
+    let Ok(final_bodies) = metered_sem else {
+        return Error(())
+    }
+    assert(final_bodies == 5)
+
+    let leaked_sem = isolate(
+        fn() -> Result[u64, Capacity] {
+            bound bytes 1048576 {
+                let mut ms = check.session()
+                let mut history: List[(source.syntax.Module, check.Checked)] = list.new()
+                for step in 0u64 .. 51 {
+                    let units = sem_single_body_units(step)
+                    let mut m = inc_read_units(units)
+                    let Ok((take c, _)) = check.check_session(mut ms, mut m) else {
+                        fail("leaked semantic step failed")
+                    }
+                    list.push(mut history, (take m, take c))
+                }
+                list.len(history)
+            }
+        },
+    )
+    assert(inc_caught_capacity(take leaked_sem))
+
+    let g_caller = inc_two_callee_caller()
+    let g_tail = inc_tail_callee()
+    let mut bs = bundle.session()
+    let mut b_base_ret = bundle.retained(bs)
+    let mut b_settle_caps = bundle_caps(bs)
+    for step in 0u64 .. 51 {
+        let mut req = string.new()
+        string.push(mut req, "bundle v1\nschema bundle-v1 member-v1\ncell 64\nfill 204\n")
+        inc_bundle_append_rev(
+            mut req, "b\(step)",
+            [
+                ("m0", "sym_caller", 0u32, 0u64, clone(g_caller)),
+                ("m1", "sym_callee", 1u32, step, inc_const_callee(1000 + step * 37)),
+                ("m2", "sym_tail", 2u32, 0u64, clone(g_tail)),
+            ],
+        )
+        let Ok(out) = bundle.export_session(mut bs, req) else {
+            fail("50-edit bundle step \(step) refused")
+        }
+        let out_line = inc_lines(out)[0]
+        region rb {
+            let Ok(doc) = std.json.parse(rb, out_line) else {
+                fail("bundle step json")
+            }
+            assert(option.is_none(std.json.pointer(doc, "/layout/equals_clean")))
+            if step == 0 {
+                assert(inc_json_u64(doc, "/compile/compiled") == 3)
+                assert(inc_json_u64(doc, "/compile/reused") == 0)
+            } else {
+                assert(inc_json_u64(doc, "/compile/compiled") == 1)
+                assert(inc_json_u64(doc, "/compile/reused") == 2)
+                assert(inc_json_str(doc, "/compile/causes/0/kind") == "unchanged")
+                assert(inc_json_str(doc, "/compile/causes/1/kind") == "graph_changed")
+                assert(inc_json_str(doc, "/compile/causes/2/kind") == "unchanged")
+                assert(inc_json_u64(doc, "/layout/outcome/rewritten") == 1)
+                assert(inc_json_u64(doc, "/layout/outcome/kept") == 2)
+            }
+        }
+        if step == 0 || step == 1 || step == 25 || step == 50 {
+            inc_assert_bundle_cold_parity(
+                out_line, "b\(step)",
+                [
+                    ("m0", "sym_caller", 0u32, 0u64, clone(g_caller)),
+                    ("m1", "sym_callee", 1u32, step, inc_const_callee(1000 + step * 37)),
+                    ("m2", "sym_tail", 2u32, 0u64, clone(g_tail)),
+                ],
+            )
+        }
+        let ret = bundle.retained(bs)
+        let caps = bundle_caps(bs)
+        if step == 0 {
+            b_base_ret = ret
+        } else {
+            assert(ret.units == b_base_ret.units)
+            assert(ret.member_bytes == b_base_ret.member_bytes)
+        }
+        if step == 5 {
+            b_settle_caps = caps
+        } else if step > 5 {
+            assert(caps == b_settle_caps)
+        }
+    }
+
+    let metered_bundle = bound bytes 65536 {
+        let mut mbs = bundle.session()
+        for step in 0u64 .. 51 {
+            let mut req = string.new()
+            string.push(mut req, "bundle v1\nschema bundle-v1 member-v1\ncell 64\nfill 204\n")
+            inc_bundle_append_rev(
+                mut req, "b\(step)",
+                [
+                    ("m0", "sym_caller", 0u32, 0u64, clone(g_caller)),
+                    ("m1", "sym_callee", 1u32, step, inc_const_callee(1000 + step * 37)),
+                    ("m2", "sym_tail", 2u32, 0u64, clone(g_tail)),
+                ],
+            )
+            let Ok(_) = bundle.export_session(mut mbs, req) else {
+                fail("metered bundle step failed")
+            }
+        }
+        bundle.retained(mbs).units
+    }
+    let Ok(final_units) = metered_bundle else {
+        return Error(())
+    }
+    assert(final_units == 3)
+    Ok(())
+}
+
+fn inc_source_payload(units: List[(String, String)]) -> (String, Bytes) {
+    let mut raw: Bytes = list.new()
+    let mut args = string.new()
+    for i in 0u64 .. list.len(units) {
+        let piece = string.as_bytes(units[i].1)
+        list.append(mut raw, piece)
+        string.push(mut args, " \(units[i].0):\(list.len(piece))")
+    }
+    (take args, take raw)
+}
+
+fn inc_call_source(
+    mut rs: main.ResidentSession,
+    mode: String,
+    units: List[(String, String)],
+) -> main.Reply {
+    let (unit_args, take payload) = inc_source_payload(units)
+    let header = "request \(mode) \(list.len(payload))\(unit_args)"
+    main.handle_request(mut rs, header, take payload)
+}
+
+fn inc_call_bundle(mut rs: main.ResidentSession, text: String) -> main.Reply {
+    let mut payload: Bytes = list.new()
+    list.append(mut payload, string.as_bytes(text))
+    let header = "request bundle \(list.len(payload))"
+    main.handle_request(mut rs, header, take payload)
+}
+
+@test
+fn resident_main_session_source_and_bundle_requests_parity_and_bounds() -> Result[(), ()] {
+    let lib0 =
+        #|pub fn adjust(x: i64) -> i64 { x + 2 }
+        #|pub fn spare(x: i64) -> i64 { x + 7 }
+        #|
+    let main0 =
+        #|pub fn answer(x: i64) -> i64 { lib.adjust(x) + 1 }
+        #|pub fn unused_helper(x: i64) -> i64 { lib.spare(x) + 3 }
+        #|pub fn main() -> i64 { answer(10) }
+        #|
+    let u0: List[(String, String)] = [("lib", clone(lib0)), ("main", clone(main0))]
+    let u_trivia: List[
+        (String, String),
+    ] = [("lib", "// comment\n\n\(lib0)"), ("main", "// main comment\n\(main0)\n")]
+    let u_edit: List[
+        (String, String),
+    ] = [("lib", swap(lib0, "x + 2", "x + 9")), ("main", clone(main0))]
+    let u_bad_sem: List[
+        (String, String),
+    ] = [("lib", swap(lib0, "x + 2", "true")), ("main", clone(main0))]
+    let u_bad_syn: List[
+        (String, String),
+    ] = [("lib", "pub fn adjust(x: i64) -> i64 { x + }\n"), ("main", clone(main0))]
+    let u_recover: List[
+        (String, String),
+    ] = [("lib", swap(lib0, "x + 2", "x + 15")), ("main", clone(main0))]
+
+    let mut rs = main.resident_session()
+
+    let r0_chk = inc_call_source(mut rs, "check", u0)
+    assert(r0_chk.status == 0)
+    assert(r0_chk.body == string.as_bytes("accepted: 5 functions\n"))
+    region m0 {
+        let Ok(doc) = std.json.parse(m0, r0_chk.meta) else {
+            fail("r0 check meta")
+        }
+        assert(inc_json_str(doc, "/mode") == "check")
+        assert(inc_json_u64(doc, "/checked") == 5)
+        assert(inc_json_u64(doc, "/reused") == 0)
+        assert(inc_json_str(doc, "/relink") == "none")
+        assert(inc_json_u64(doc, "/retained/bodies") == 5)
+    }
+
+    let r0_nat = inc_call_source(mut rs, "native", u0)
+    assert(r0_nat.status == 0)
+    assert(list.len(r0_nat.body) > 232)
+    region m0n {
+        let Ok(doc) = std.json.parse(m0n, r0_nat.meta) else {
+            fail("r0 native meta")
+        }
+        assert(inc_json_u64(doc, "/checked") == 0)
+        assert(inc_json_u64(doc, "/reused") == 5)
+        assert(inc_json_str(doc, "/relink") == "full")
+    }
+    let mut cold0 = main.resident_session()
+    let c0_nat = inc_call_source(mut cold0, "native", u0)
+    assert(c0_nat.status == 0 && r0_nat.body == c0_nat.body)
+
+    let r_triv = inc_call_source(mut rs, "check", u_trivia)
+    assert(r_triv.status == 0)
+    region mtriv {
+        let Ok(doc) = std.json.parse(mtriv, r_triv.meta) else {
+            fail("trivia meta")
+        }
+        assert(inc_json_u64(doc, "/checked") == 0)
+        assert(inc_json_u64(doc, "/reused") == 5)
+    }
+
+    let r_edit = inc_call_source(mut rs, "native", u_edit)
+    assert(r_edit.status == 0)
+    assert(r_edit.body != r0_nat.body)
+    region medit {
+        let Ok(doc) = std.json.parse(medit, r_edit.meta) else {
+            fail("edit meta")
+        }
+        assert(inc_json_u64(doc, "/checked") == 1)
+        assert(inc_json_u64(doc, "/reused") == 4)
+        assert(inc_json_str(doc, "/causes/0/name") == "lib.adjust")
+        assert(inc_json_bool(doc, "/causes/0/checked"))
+        assert(inc_json_str(doc, "/causes/0/cause") == "body_changed")
+        assert(!inc_json_bool(doc, "/causes/1/checked"))
+        assert(inc_json_str(doc, "/relink") == "full")
+    }
+    let mut cold_edit = main.resident_session()
+    let c_edit = inc_call_source(mut cold_edit, "native", u_edit)
+    assert(c_edit.status == 0 && r_edit.body == c_edit.body)
+
+    let sem_before_fail = check.retained(rs.sem)
+    let r_bad_sem = inc_call_source(mut rs, "check", u_bad_sem)
+    assert(r_bad_sem.status == 65)
+    assert(check.retained(rs.sem) == sem_before_fail)
+    let mut cold_bad_sem = main.resident_session()
+    let c_bad_sem = inc_call_source(mut cold_bad_sem, "check", u_bad_sem)
+    assert(c_bad_sem.status == 65 && r_bad_sem.body == c_bad_sem.body)
+
+    let r_bad_syn = inc_call_source(mut rs, "check", u_bad_syn)
+    assert(r_bad_syn.status == 65)
+    assert(check.retained(rs.sem) == sem_before_fail)
+
+    let r_rec = inc_call_source(mut rs, "native", u_recover)
+    assert(r_rec.status == 0)
+    region mrec {
+        let Ok(doc) = std.json.parse(mrec, r_rec.meta) else {
+            fail("recover meta")
+        }
+        assert(inc_json_u64(doc, "/checked") == 1)
+        assert(inc_json_u64(doc, "/reused") == 4)
+    }
+    let mut cold_rec = main.resident_session()
+    let c_rec = inc_call_source(mut cold_rec, "native", u_recover)
+    assert(c_rec.status == 0 && r_rec.body == c_rec.body)
+
+    let r_back = inc_call_source(mut rs, "native", u0)
+    assert(r_back.status == 0)
+    assert(r_back.body == r0_nat.body)
+    region mback {
+        let Ok(doc) = std.json.parse(mback, r_back.meta) else {
+            fail("revert meta")
+        }
+        assert(inc_json_u64(doc, "/checked") == 1)
+        assert(inc_json_u64(doc, "/reused") == 4)
+        assert(inc_json_u64(doc, "/retained/bodies") == 5)
+    }
+
+    let g_caller = inc_two_callee_caller()
+    let g_callee_a = callee()
+    let g_callee_sub = swap(callee(), "add", "sub")
+    let g_callee_b = callee_grown()
+    let g_tail = inc_tail_callee()
+
+    let mut b0 = string.new()
+    string.push(mut b0, "bundle v1\nschema bundle-v1 member-v1\ncell 64\nfill 204\n")
+    inc_bundle_append_rev(
+        mut b0,
+        "b0",
+        [
+            ("m0", "sym_caller", 0u32, 0u64, clone(g_caller)),
+            ("m1", "sym_callee", 1u32, 0u64, clone(g_callee_a)),
+            ("m2", "sym_tail", 2u32, 0u64, clone(g_tail)),
+        ],
+    )
+    let rb0 = inc_call_bundle(mut rs, b0)
+    assert(rb0.status == 0)
+    let Ok(rb0_text) = string.from_utf8(clone(rb0.body)) else {
+        fail("rb0 utf8")
+    }
+    let rb0_line = inc_lines(rb0_text)[0]
+    let mut b0_hex = string.new()
+    region mb0 {
+        let Ok(doc) = std.json.parse(mb0, rb0_line) else {
+            fail("rb0 json")
+        }
+        assert(inc_json_u64(doc, "/compile/compiled") == 3)
+        assert(inc_json_u64(doc, "/compile/reused") == 0)
+        assert(inc_json_str(doc, "/layout/mode") == "clean")
+        b0_hex = inc_json_str(doc, "/layout/image_hex")
+    }
+
+    let rb1 = inc_call_bundle(mut rs, b0)
+    assert(rb1.status == 0)
+    let Ok(rb1_text) = string.from_utf8(clone(rb1.body)) else {
+        fail("rb1 utf8")
+    }
+    let rb1_line = inc_lines(rb1_text)[0]
+    region mb1 {
+        let Ok(doc) = std.json.parse(mb1, rb1_line) else {
+            fail("rb1 json")
+        }
+        assert(inc_json_u64(doc, "/compile/compiled") == 0)
+        assert(inc_json_u64(doc, "/compile/reused") == 3)
+        assert(inc_json_str(doc, "/layout/mode") == "repaired")
+        assert(inc_json_u64(doc, "/layout/outcome/rewritten") == 0)
+        assert(inc_json_u64(doc, "/layout/outcome/kept") == 3)
+    }
+
+    let mut b_edit = string.new()
+    string.push(mut b_edit, "bundle v1\nschema bundle-v1 member-v1\ncell 64\nfill 204\n")
+    inc_bundle_append_rev(
+        mut b_edit,
+        "b-edit",
+        [
+            ("m0", "sym_caller", 0u32, 0u64, clone(g_caller)),
+            ("m1", "sym_callee", 1u32, 1u64, clone(g_callee_sub)),
+            ("m2", "sym_tail", 2u32, 0u64, clone(g_tail)),
+        ],
+    )
+    let rbe = inc_call_bundle(mut rs, b_edit)
+    assert(rbe.status == 0)
+    let Ok(rbe_text) = string.from_utf8(clone(rbe.body)) else {
+        fail("rbe utf8")
+    }
+    let rbe_line = inc_lines(rbe_text)[0]
+    region mbe {
+        let Ok(doc) = std.json.parse(mbe, rbe_line) else {
+            fail("rbe json")
+        }
+        assert(inc_json_u64(doc, "/compile/compiled") == 1)
+        assert(inc_json_u64(doc, "/compile/reused") == 2)
+        assert(inc_json_u64(doc, "/layout/outcome/rewritten") == 1)
+        assert(inc_json_u64(doc, "/layout/outcome/kept") == 2)
+    }
+    inc_assert_bundle_cold_parity(
+        rbe_line,
+        "b-edit",
+        [
+            ("m0", "sym_caller", 0u32, 0u64, clone(g_caller)),
+            ("m1", "sym_callee", 1u32, 1u64, clone(g_callee_sub)),
+            ("m2", "sym_tail", 2u32, 0u64, clone(g_tail)),
+        ],
+    )
+
+    let bun_before_fail = bundle.retained(rs.bun)
+    let mut b_bad_cell = string.new()
+    string.push(mut b_bad_cell, "bundle v1\nschema bundle-v1 member-v1\ncell 3\nfill 204\n")
+    inc_bundle_append_rev(
+        mut b_bad_cell,
+        "b-bad-cell",
+        [
+            ("m0", "sym_caller", 0u32, 0u64, clone(g_caller)),
+            ("m1", "sym_callee", 1u32, 2u64, clone(g_callee_b)),
+            ("m2", "sym_tail", 2u32, 0u64, clone(g_tail)),
+        ],
+    )
+    let r_bad_b = inc_call_bundle(mut rs, b_bad_cell)
+    assert(r_bad_b.status == 65)
+    assert(bundle.retained(rs.bun) == bun_before_fail)
+    assert(option.is_some(rs.bun.prev_link))
+
+    let mut b_grow = string.new()
+    string.push(mut b_grow, "bundle v1\nschema bundle-v1 member-v1\ncell 64\nfill 204\n")
+    inc_bundle_append_rev(
+        mut b_grow,
+        "b-grow",
+        [
+            ("m0", "sym_caller", 0u32, 0u64, clone(g_caller)),
+            ("m1", "sym_callee", 1u32, 3u64, clone(g_callee_b)),
+            ("m2", "sym_tail", 2u32, 0u64, clone(g_tail)),
+        ],
+    )
+    let rbg = inc_call_bundle(mut rs, b_grow)
+    assert(rbg.status == 0)
+
+    let rb_back = inc_call_bundle(mut rs, b0)
+    assert(rb_back.status == 0)
+    let Ok(rb_back_text) = string.from_utf8(clone(rb_back.body)) else {
+        fail("rb_back utf8")
+    }
+    let rb_back_line = inc_lines(rb_back_text)[0]
+    region mbb {
+        let Ok(doc) = std.json.parse(mbb, rb_back_line) else {
+            fail("rb_back json")
+        }
+        assert(inc_json_str(doc, "/layout/image_hex") == b0_hex)
+    }
+
+    assert(main.handle_request(mut rs, "bad header", list.new()).status == 64)
+    assert(main.handle_request(mut rs, "request check 5", list.new()).status == 64)
+    assert(main.handle_request(mut rs, "request bogus 0", list.new()).status == 64)
+    assert(main.handle_request(mut rs, "request bundle 0 extra", list.new()).status == 64)
+
+    let metered = bound bytes 1048576 {
+        let mut mrs = main.resident_session()
+        let mut sem_settle = sem_caps(mrs.sem)
+        let mut bun_settle = bundle_caps(mrs.bun)
+        for step in 0u64 .. 51 {
+            let units = sem_single_body_units(step)
+            let r = inc_call_source(mut mrs, "check", units)
+            assert(r.status == 0)
+            let mut breq = string.new()
+            string.push(mut breq, "bundle v1\nschema bundle-v1 member-v1\ncell 64\nfill 204\n")
+            inc_bundle_append_rev(
+                mut breq, "s\(step)",
+                [
+                    ("m0", "sym_caller", 0u32, 0u64, clone(g_caller)),
+                    ("m1", "sym_callee", 1u32, step, inc_const_callee(1000 + step * 37)),
+                    ("m2", "sym_tail", 2u32, 0u64, clone(g_tail)),
+                ],
+            )
+            let br = inc_call_bundle(mut mrs, breq)
+            assert(br.status == 0)
+            let sc = sem_caps(mrs.sem)
+            let bc = bundle_caps(mrs.bun)
+            if step == 5 {
+                sem_settle = sc
+                bun_settle = bc
+            } else if step > 5 {
+                assert(sc == sem_settle)
+                assert(bc == bun_settle)
+            }
+        }
+        mrs.requests
+    }
+    let Ok(total_reqs) = metered else {
+        return Error(())
+    }
+    assert(total_reqs == 102)
+    Ok(())
+}

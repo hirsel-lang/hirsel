@@ -2,8 +2,38 @@
 // live just after every instruction, the capture frame's homes and saved names by
 // site, and the resume plan or its refusal. GRAPH.md describes both formats. Input
 // that starts with `bundle v1` is a bundle request instead, answered as `bundle`
-// describes. Given a mode argument, the input is a Hirsel source module instead: one
-// unit, or the units named by the further `name:bytes` arguments, in order.
+// describes. Input that starts with `session v1` serves framed requests across one
+// resident `check.Session` and `bundle.Session` until clean EOF. Given a mode
+// argument, the input is a Hirsel source module instead: one unit, or the units
+// named by the further `name:bytes` arguments, in order.
+
+pub const SESSION_HEADER: String = "session v1\n"
+
+const MAX_REQUEST_BYTES: u64 = 16777216
+
+const MAX_HEADER_BYTES: u64 = 65536
+
+pub type ResidentSession {
+    sem: check.Session,
+    bun: bundle.Session,
+    requests: u64
+}
+
+pub fn resident_session() -> ResidentSession {
+    ResidentSession(sem: check.session(), bun: bundle.session(), requests: 0)
+}
+
+pub type Reply {
+    status: u8,
+    meta: String,
+    body: Bytes
+}
+
+type StreamReader {
+    buf: Bytes,
+    pos: u64,
+    eof: bool
+}
 
 fn name(mut out: String, values: u64, n: u64) {
     if n < values {
@@ -65,7 +95,9 @@ pub fn report(b: ir.Body) -> Result[String, liveness.LiveError] {
 // `line:column` of byte `at`, both from one, within its unit, after the unit's name when
 // it has one.
 fn position(src: Bytes, units: List[source.syntax.Unit], at: u64) -> String {
-    if at > list.len(src) { return "generated source at byte \(at)" }
+    if at > list.len(src) {
+        return "generated source at byte \(at)"
+    }
     let mut first = 0u64
     let mut prefix = string.new()
     for u in 0u64 .. list.len(units) {
@@ -110,77 +142,61 @@ fn placed(src: Bytes, units: List[source.syntax.Unit], why: String) -> String {
     "\(position(src, units, at))\(rest)"
 }
 
-// The unit names and cumulative ends of `name:bytes` arguments.
-fn split_units(argv: Args, total: u64, first: u64) -> Option[(List[String], List[u64])] {
-    let mut names: List[String] = list.new()
-    let mut ends: List[u64] = list.new()
-    if args.len(argv) == first {
-        list.push(mut names, "")
-        list.push(mut ends, total)
-        return Some((names, ends))
-    }
-    let mut end = 0u64
-    for k in first .. args.len(argv) {
-        let given = clone(option.unwrap(args.get(argv, k)))
-        let arg = string.as_bytes(given)
-        let mut colon = list.len(arg)
-        for i in 0u64 .. list.len(arg) {
-            if arg[i] == 0x3A {
-                colon = i
-            }
-        }
-        if colon == 0 || colon + 1 >= list.len(arg) {
-            return None
-        }
-        let mut n = 0u64
-        for i in colon + 1 .. list.len(arg) {
-            if arg[i] < 0x30 || arg[i] > 0x39 {
-                return None
-            }
-            let d: u64 = int.widen(arg[i] - 0x30)
-            n = n * 10 + d
-        }
-        let Ok(name) = string.from_utf8(clone(list.slice(arg, 0, colon))) else {
-            return None
-        }
-        list.push(mut names, take name)
-        end += n
-        list.push(mut ends, end)
-    }
-    if end != total {
+fn parse_u64(s: String, limit: u64) -> Option[u64] {
+    let b = string.as_bytes(s)
+    let n = string.byte_len(s)
+    if n == 0 || (b[0] == 48 && n > 1) {
         return None
     }
-    Some((names, ends))
+    let mut value = 0u64
+    for i in 0u64 .. n {
+        let d = int.ascii_digit(b[i], 10)?
+        value = int.accumulate_digit(value, 10, d, limit)?
+    }
+    Some(value)
 }
 
-// Check the module on standard input and answer `mode`: `check` reports it accepted,
-// `lower` writes each function's raw graph, `compile` compiles every function to a
-// checked member, `native` writes the executable.
-fn source_mode(take raw: Bytes, argv: Args, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
-    let mode = clone(option.unwrap(args.get(argv, 0)))
-    if mode != "check" && mode != "lower" && mode != "compile" && mode != "native" && mode != "native-object" {
-        let _ = stderr.write(
-            err, "unknown mode `\(mode)`: expected check, lower, compile, native or native-object\n",
-        )
-        return Error(Exit(status: 64))
-    }
-    let mut first = 1u64
-    let mut grants: List[native.Grant] = list.new()
-    while mode == "native-object" && first < args.len(argv) {
-        let flag = clone(option.unwrap(args.get(argv, first)))
-        if flag != "--grant" && flag != "--dir" { break }
-        let Some(value) = args.get(argv, first + 1) else { return Error(Exit(status: 64)) }
-        let spec = if flag == "--dir" { "Dir=\(value)" } else { clone(value) }
-        let Some(take g) = native.grant(spec) else {
-            let _ = stderr.write(err, "invalid entry grant\n")
-            return Error(Exit(status: 64))
+fn split_units(
+    given: List[String],
+    total: u64,
+    first: u64,
+) -> Option[(List[String], List[u64], List[source.syntax.Unit])] {
+    let mut names: List[String] = list.new()
+    let mut ends: List[u64] = list.new()
+    if list.len(given) == first {
+        list.push(mut names, "")
+        list.push(mut ends, total)
+    } else {
+        let mut end = 0u64
+        for k in first .. list.len(given) {
+            let arg = string.as_bytes(given[k])
+            let mut colon = list.len(arg)
+            for i in 0u64 .. list.len(arg) {
+                if arg[i] == 0x3A {
+                    colon = i
+                }
+            }
+            if colon == 0 || colon + 1 >= list.len(arg) {
+                return None
+            }
+            let mut n = 0u64
+            for i in colon + 1 .. list.len(arg) {
+                if arg[i] < 0x30 || arg[i] > 0x39 {
+                    return None
+                }
+                let d: u64 = int.widen(arg[i] - 0x30)
+                n = n * 10 + d
+            }
+            let Ok(name) = string.from_utf8(clone(list.slice(arg, 0, colon))) else {
+                return None
+            }
+            list.push(mut names, take name)
+            end += n
+            list.push(mut ends, end)
         }
-        list.push(mut grants, take g)
-        first += 2
-    }
-    let Some((names, ends)) = split_units(argv, list.len(raw), first) else {
-        let _ = stderr.write(err, "units must be `name:bytes` covering the input\n")
-        return Error(Exit(status: 64))
+        if end != total {
+            return None
+        }
     }
     let mut units: List[source.syntax.Unit] = list.new()
     let mut start = 0u64
@@ -191,17 +207,662 @@ fn source_mode(take raw: Bytes, argv: Args, out: Stdout, err: Stderr) -> Result[
         )
         start = ends[u]
     }
-    let text = clone(raw)
-    let mut m = match check.read_units(take raw, names, ends, 16777216) {
-        Ok(take m) => m,
+    Some((names, ends, units))
+}
+
+fn is_source_mode(mode: String) -> bool {
+    mode == "check"
+        || mode == "lower"
+        || mode == "compile"
+        || mode == "native"
+        || mode == "native-object"
+}
+
+fn parse_source_args(
+    mode: String,
+    extra: List[String],
+    total: u64,
+) -> Result[(List[native.Grant], List[String], List[u64], List[source.syntax.Unit]), String] {
+    if !is_source_mode(mode) {
+        return Error(
+            "unknown mode `\(mode)`: expected check, lower, compile, native or native-object",
+        )
+    }
+    let mut first = 0u64
+    let mut grants: List[native.Grant] = list.new()
+    while mode == "native-object" && first < list.len(extra) {
+        let flag = view extra[first]
+        if flag != "--grant" && flag != "--dir" {
+            break
+        }
+        if first + 1 >= list.len(extra) {
+            return Error("missing entry grant value")
+        }
+        let value = view extra[first + 1]
+        let spec = if flag == "--dir" {
+            "Dir=\(value)"
+        } else {
+            clone(value)
+        }
+        let Some(take g) = native.grant(spec) else {
+            return Error("invalid entry grant")
+        }
+        list.push(mut grants, take g)
+        first += 2
+    }
+    let Some((names, ends, units)) = split_units(extra, total, first) else {
+        return Error("units must be `name:bytes` covering the input")
+    }
+    Ok((grants, names, ends, units))
+}
+
+fn read_source(
+    take raw: Bytes,
+    text: Bytes,
+    names: List[String],
+    ends: List[u64],
+    units: List[source.syntax.Unit],
+) -> Result[source.syntax.Module, String] {
+    match check.read_units(take raw, names, ends, MAX_REQUEST_BYTES) {
+        Ok(take m) => Ok(take m),
         Error(source.syntax.Lexical(r)) => {
             let at = position(text, units, int.widen(r.span.start))
-            let _ = stderr.write(err, "\(at): lexical refusal \(r.code)\n")
-            return Error(Exit(status: 65))
+            Error("\(at): lexical refusal \(r.code)")
         }
         Error(source.syntax.Syntax(code: code, span: span)) => {
             let at = position(text, units, int.widen(span.start))
-            let _ = stderr.write(err, "\(at): \(source.syntax.fault_text(code))\n")
+            Error("\(at): \(source.syntax.fault_text(code))")
+        }
+    }
+}
+
+fn emit_source(
+    mode: String,
+    m: source.syntax.Module,
+    c: check.Checked,
+    text: Bytes,
+    units: List[source.syntax.Unit],
+    grants: List[native.Grant],
+) -> Result[Bytes, String] {
+    if mode == "check" {
+        return Ok(string.into_bytes("accepted: \(list.len(m.functions)) functions\n"))
+    }
+    if mode == "lower" {
+        let bs = match native.bodies(m, c) {
+            Ok(take bs) => bs,
+            Error(why) => return Error(placed(text, units, why)),
+        }
+        let mut graphs = string.new()
+        for i in 0u64 .. list.len(bs) {
+            string.push(mut graphs, "f\(i)\n")
+            string.push(mut graphs, graph.print(bs[i]))
+        }
+        return Ok(string.into_bytes(take graphs))
+    }
+    if mode == "compile" {
+        let (n, imports) = match native.objects(m, c) {
+            Ok(n) => n,
+            Error(why) => return Error(placed(text, units, why)),
+        }
+        let mut out = string.new()
+        string.push(mut out, "compiled: \(n) functions\n")
+        if imports != 0 {
+            string.push(mut out, "unresolved runtime calls: \(imports)\n")
+        }
+        return Ok(string.into_bytes(take out))
+    }
+    let output = if mode == "native-object" {
+        native.entry_object(m, c, grants)
+    } else {
+        match native.image(m, c) {
+            Ok(image) => Ok(native.elf(image, c.statics)),
+            Error(why) => Error(clone(why)),
+        }
+    }
+    match output {
+        Ok(take image) => Ok(take image),
+        Error(why) => Error(placed(text, units, why)),
+    }
+}
+
+fn json_hex_byte(mut out: String, x: u8) {
+    let digits = "0123456789abcdef"
+    let hi: u64 = int.widen(x >> 4)
+    let lo: u64 = int.widen(x & 15)
+    string.push(mut out, string.slice(digits, hi, hi + 1))
+    string.push(mut out, string.slice(digits, lo, lo + 1))
+}
+
+fn json_quoted(mut out: String, s: String) {
+    let b = string.as_bytes(s)
+    let n = string.byte_len(s)
+    string.push(mut out, "\"")
+    let mut start = 0u64
+    for i in 0u64 .. n {
+        let x = b[i]
+        if x == 34 || x == 92 || x < 32 {
+            string.push(mut out, string.slice(s, start, i))
+            if x == 34 {
+                string.push(mut out, "\\\"")
+            } else if x == 92 {
+                string.push(mut out, "\\\\")
+            } else {
+                string.push(mut out, "\\u00")
+                json_hex_byte(mut out, x)
+            }
+            start = i + 1
+        }
+    }
+    string.push(mut out, string.slice(s, start, n))
+    string.push(mut out, "\"")
+}
+
+fn json_key(mut out: String, k: String) {
+    json_quoted(mut out, k)
+    string.push(mut out, ":")
+}
+
+fn sem_retained_json(mut out: String, r: check.Retained) {
+    string.push(mut out, "{")
+    json_key(mut out, "bodies")
+    string.push(mut out, "\(r.bodies),")
+    json_key(mut out, "exprs")
+    string.push(mut out, "\(r.exprs),")
+    json_key(mut out, "stmts")
+    string.push(mut out, "\(r.stmts),")
+    json_key(mut out, "locals")
+    string.push(mut out, "\(r.locals),")
+    json_key(mut out, "patterns")
+    string.push(mut out, "\(r.patterns),")
+    json_key(mut out, "statics_bytes")
+    string.push(mut out, "\(r.statics_bytes)}")
+}
+
+fn body_cause_json(mut out: String, d: check.BodyDiagnosis) {
+    string.push(mut out, "{")
+    json_key(mut out, "name")
+    json_quoted(mut out, d.name)
+    string.push(mut out, ",")
+    json_key(mut out, "checked")
+    string.push(
+        mut out,
+        if d.checked {
+            "true,"
+        } else {
+            "false,"
+        },
+    )
+    json_key(mut out, "cause")
+    match view d.cause {
+        check.Unchanged => json_quoted(mut out, "unchanged"),
+        check.NewBody => json_quoted(mut out, "new_body"),
+        check.SignatureChanged => json_quoted(mut out, "signature_changed"),
+        check.BodyChanged => json_quoted(mut out, "body_changed"),
+        check.DependencyChanged(dep: dep) => {
+            json_quoted(mut out, "dependency_changed")
+            string.push(mut out, ",")
+            json_key(mut out, "detail")
+            json_quoted(mut out, dep)
+        }
+        check.LookupChanged(name: name) => {
+            json_quoted(mut out, "lookup_changed")
+            string.push(mut out, ",")
+            json_key(mut out, "detail")
+            json_quoted(mut out, name)
+        }
+        check.EnvironmentChanged => json_quoted(mut out, "environment_changed"),
+    }
+    string.push(mut out, "}")
+}
+
+fn source_ok_meta(mode: String, req_id: u64, diag: check.RevisionDiagnosis) -> String {
+    let mut out = string.new()
+    string.push(mut out, "{")
+    json_key(mut out, "mode")
+    json_quoted(mut out, mode)
+    string.push(mut out, ",")
+    json_key(mut out, "request")
+    string.push(mut out, "\(req_id),")
+    json_key(mut out, "checked")
+    string.push(mut out, "\(diag.checked),")
+    json_key(mut out, "reused")
+    string.push(mut out, "\(diag.reused),")
+    json_key(mut out, "relink")
+    let relink = if mode == "native" || mode == "native-object" {
+        "full"
+    } else {
+        "none"
+    }
+    json_quoted(mut out, relink)
+    string.push(mut out, ",")
+    json_key(mut out, "causes")
+    string.push(mut out, "[")
+    for i in 0u64 .. list.len(diag.bodies) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        body_cause_json(mut out, diag.bodies[i])
+    }
+    string.push(mut out, "],")
+    json_key(mut out, "retained")
+    sem_retained_json(mut out, diag.retained)
+    string.push(mut out, "}")
+    take out
+}
+
+fn source_err_meta(mode: String, req_id: u64, why: String, r: check.Retained) -> String {
+    let mut out = string.new()
+    string.push(mut out, "{")
+    json_key(mut out, "mode")
+    json_quoted(mut out, mode)
+    string.push(mut out, ",")
+    json_key(mut out, "request")
+    string.push(mut out, "\(req_id),")
+    json_key(mut out, "error")
+    json_quoted(mut out, why)
+    string.push(mut out, ",")
+    json_key(mut out, "retained")
+    sem_retained_json(mut out, r)
+    string.push(mut out, "}")
+    take out
+}
+
+fn bundle_meta(req_id: u64, s: bundle.Session, err_msg: Option[String]) -> String {
+    let ret = bundle.retained(s)
+    let (link_members, link_image_bytes) = match view s.prev_link {
+        Some(l) => {
+            let lr = layout.retained(l)
+            (lr.members, lr.image_bytes)
+        }
+        None => (0u64, 0u64),
+    }
+    let mut out = string.new()
+    string.push(mut out, "{")
+    json_key(mut out, "mode")
+    json_quoted(mut out, "bundle")
+    string.push(mut out, ",")
+    json_key(mut out, "request")
+    string.push(mut out, "\(req_id),")
+    json_key(mut out, "revisions")
+    string.push(mut out, "\(s.revisions),")
+    if let Some(why) = err_msg {
+        json_key(mut out, "error")
+        json_quoted(mut out, why)
+        string.push(mut out, ",")
+    }
+    json_key(mut out, "retained")
+    string.push(mut out, "{")
+    json_key(mut out, "units")
+    string.push(mut out, "\(ret.units),")
+    json_key(mut out, "graph_bytes")
+    string.push(mut out, "\(ret.graph_bytes),")
+    json_key(mut out, "member_bytes")
+    string.push(mut out, "\(ret.member_bytes),")
+    json_key(mut out, "link_members")
+    string.push(mut out, "\(link_members),")
+    json_key(mut out, "link_image_bytes")
+    string.push(mut out, "\(link_image_bytes)}}")
+    take out
+}
+
+fn plain_err_meta(mode: String, req_id: u64, why: String) -> String {
+    let mut out = string.new()
+    string.push(mut out, "{")
+    json_key(mut out, "mode")
+    json_quoted(mut out, mode)
+    string.push(mut out, ",")
+    json_key(mut out, "request")
+    string.push(mut out, "\(req_id),")
+    json_key(mut out, "error")
+    json_quoted(mut out, why)
+    string.push(mut out, "}")
+    take out
+}
+
+fn split_header_words(line: String) -> Result[List[String], String] {
+    let b = string.as_bytes(line)
+    let n = string.byte_len(line)
+    if n == 0 {
+        return Error("empty request header")
+    }
+    let mut words: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n {
+        if b[i] == 32 {
+            if i == start {
+                return Error("malformed request header spacing")
+            }
+            list.push(mut words, string.from(string.slice(line, start, i)))
+            start = i + 1
+        }
+    }
+    if start == n {
+        return Error("malformed request header spacing")
+    }
+    list.push(mut words, string.from(string.slice(line, start, n)))
+    Ok(take words)
+}
+
+fn parse_request_header(line: String) -> Result[(String, u64, List[String]), String] {
+    let words = split_header_words(line)?
+    if list.len(words) < 3 || words[0] != "request" {
+        return Error("expected `request <mode> <bytes> [args...]`")
+    }
+    let Some(payload_len) = parse_u64(words[2], MAX_REQUEST_BYTES) else {
+        return Error("invalid request payload length")
+    }
+    let mut extra: List[String] = list.new()
+    for i in 3u64 .. list.len(words) {
+        list.push(mut extra, clone(words[i]))
+    }
+    Ok((clone(words[1]), payload_len, take extra))
+}
+
+fn handle_source(
+    mut rs: ResidentSession,
+    mode: String,
+    extra: List[String],
+    take raw: Bytes,
+) -> Reply {
+    let req_id = rs.requests
+    let (grants, names, ends, units) = match parse_source_args(mode, extra, list.len(raw)) {
+        Ok(take x) => x,
+        Error(why) => {
+            return Reply(
+                status: 64,
+                meta: source_err_meta(mode, req_id, why, check.retained(rs.sem)),
+                body: string.into_bytes("\(why)\n"),
+            )
+        }
+    }
+    let text = clone(raw)
+    let mut m = match read_source(take raw, text, names, ends, units) {
+        Ok(take m) => m,
+        Error(why) => {
+            return Reply(
+                status: 65,
+                meta: source_err_meta(mode, req_id, why, check.retained(rs.sem)),
+                body: string.into_bytes("\(why)\n"),
+            )
+        }
+    }
+    let (c, diag) = match check.check_session(mut rs.sem, mut m) {
+        Ok(take x) => x,
+        Error(r) => {
+            let at = position(m.source, m.units, int.widen(r.span.start))
+            let why = "\(at): \(r.message)"
+            return Reply(
+                status: 65,
+                meta: source_err_meta(mode, req_id, why, check.retained(rs.sem)),
+                body: string.into_bytes("\(why)\n"),
+            )
+        }
+    }
+    let body = match emit_source(mode, m, c, text, units, grants) {
+        Ok(take b) => b,
+        Error(why) => {
+            return Reply(
+                status: 70,
+                meta: source_err_meta(mode, req_id, why, check.retained(rs.sem)),
+                body: string.into_bytes("\(why)\n"),
+            )
+        }
+    }
+    Reply(status: 0, meta: source_ok_meta(mode, req_id, diag), body: take body)
+}
+
+/// Handle one framed resident request against `rs`, preserving session state on refusal.
+pub fn handle_request(mut rs: ResidentSession, header: String, take payload: Bytes) -> Reply {
+    rs.requests += 1
+    let req_id = rs.requests
+    let (mode, payload_len, extra) = match parse_request_header(header) {
+        Ok(take x) => x,
+        Error(why) => {
+            return Reply(
+                status: 64,
+                meta: plain_err_meta("invalid", req_id, why),
+                body: string.into_bytes("\(why)\n"),
+            )
+        }
+    }
+    if payload_len != list.len(payload) {
+        let why = "request payload length mismatch"
+        return Reply(
+            status: 64,
+            meta: plain_err_meta(mode, req_id, why),
+            body: string.into_bytes("\(why)\n"),
+        )
+    }
+    if is_source_mode(mode) {
+        return handle_source(mut rs, mode, extra, take payload)
+    }
+    if mode == "bundle" {
+        if list.len(extra) != 0 {
+            let why = "bundle request takes no extra arguments"
+            return Reply(
+                status: 64,
+                meta: bundle_meta(req_id, rs.bun, Some(clone(why))),
+                body: string.into_bytes("\(why)\n"),
+            )
+        }
+        let Ok(take text) = string.from_utf8(take payload) else {
+            let why = "bundle payload is not valid UTF-8"
+            return Reply(
+                status: 65,
+                meta: bundle_meta(req_id, rs.bun, Some(clone(why))),
+                body: string.into_bytes("\(why)\n"),
+            )
+        }
+        match bundle.export_session(mut rs.bun, text) {
+            Ok(
+                take json,
+            ) => Reply(
+                status: 0,
+                meta: bundle_meta(req_id, rs.bun, None),
+                body: string.into_bytes(take json),
+            ),
+            Error(
+                why,
+            ) => Reply(
+                status: 65,
+                meta: bundle_meta(req_id, rs.bun, Some(clone(why))),
+                body: string.into_bytes("\(why)\n"),
+            ),
+        }
+    } else if mode == "graph" {
+        if list.len(extra) != 0 {
+            let why = "graph request takes no extra arguments"
+            return Reply(
+                status: 64,
+                meta: plain_err_meta(mode, req_id, why),
+                body: string.into_bytes("\(why)\n"),
+            )
+        }
+        let Ok(take text) = string.from_utf8(take payload) else {
+            let why = "graph payload is not valid UTF-8"
+            return Reply(
+                status: 65,
+                meta: plain_err_meta(mode, req_id, why),
+                body: string.into_bytes("\(why)\n"),
+            )
+        }
+        let b = match graph.parse(text) {
+            Ok(take b) => b,
+            Error(e) => {
+                let why = "raw graph refused at line \(e.line): \(graph.fault_name(e.fault))"
+                return Reply(
+                    status: 65,
+                    meta: plain_err_meta(mode, req_id, why),
+                    body: string.into_bytes("\(why)\n"),
+                )
+            }
+        }
+        let Ok(take out_text) = report(b) else {
+            let why = "liveness did not settle"
+            return Reply(
+                status: 70,
+                meta: plain_err_meta(mode, req_id, why),
+                body: string.into_bytes("\(why)\n"),
+            )
+        }
+        Reply(
+            status: 0,
+            meta: "{\"mode\":\"graph\",\"request\":\(req_id)}",
+            body: string.into_bytes(take out_text),
+        )
+    } else {
+        let why = "unknown mode `\(mode)`: expected check, lower, compile, native, native-object, bundle or graph"
+        Reply(
+            status: 64,
+            meta: plain_err_meta(mode, req_id, why),
+            body: string.into_bytes("\(why)\n"),
+        )
+    }
+}
+
+fn compact_reader(mut r: StreamReader) {
+    if r.pos == 0 {
+        return
+    }
+    let len = list.len(r.buf)
+    if r.pos >= len {
+        list.clear(mut r.buf)
+        r.pos = 0
+        return
+    }
+    let tail = len - r.pos
+    for i in 0u64 .. tail {
+        r.buf[i] = r.buf[r.pos + i]
+    }
+    list.truncate(mut r.buf, tail)
+    r.pos = 0
+}
+
+fn read_more(input: Stdin, mut r: StreamReader, max_chunk: u64) -> Result[bool, Exit] waits {
+    compact_reader(mut r)
+    let mut chunk: Bytes = list.with_capacity(max_chunk)
+    let n = stdin.read(input, mut chunk, Never) ?=> |_| Exit(status: 74)
+    if n == 0 {
+        r.eof = true
+        return Ok(false)
+    }
+    list.append(mut r.buf, list.slice(chunk, 0, n))
+    Ok(true)
+}
+
+fn read_line(input: Stdin, mut r: StreamReader) -> Result[Option[Bytes], Exit] waits {
+    loop {
+        let len = list.len(r.buf)
+        for i in r.pos .. len {
+            if r.buf[i] == 0x0A {
+                let line = clone(list.slice(r.buf, r.pos, i))
+                r.pos = i + 1
+                compact_reader(mut r)
+                return Ok(Some(take line))
+            }
+        }
+        if len - r.pos > MAX_HEADER_BYTES {
+            return Error(Exit(status: 64))
+        }
+        if r.eof {
+            if r.pos == len {
+                return Ok(None)
+            }
+            return Error(Exit(status: 64))
+        }
+        let _ = read_more(input, mut r, 65536)?
+    }
+}
+
+fn read_exact(input: Stdin, mut r: StreamReader, total: u64) -> Result[Bytes, Exit] waits {
+    let mut out: Bytes = list.with_capacity(total)
+    let avail = list.len(r.buf) - r.pos
+    if avail > 0 {
+        let take_n = if avail < total {
+            avail
+        } else {
+            total
+        }
+        list.append(mut out, list.slice(r.buf, r.pos, r.pos + take_n))
+        r.pos += take_n
+        compact_reader(mut r)
+    }
+    while list.len(out) < total {
+        let rem = total - list.len(out)
+        let step = if rem < 65536 {
+            rem
+        } else {
+            65536
+        }
+        let mut chunk: Bytes = list.with_capacity(step)
+        let n = stdin.read(input, mut chunk, Never) ?=> |_| Exit(status: 74)
+        if n == 0 {
+            r.eof = true
+            return Error(Exit(status: 64))
+        }
+        if n <= rem {
+            list.append(mut out, list.slice(chunk, 0, n))
+        } else {
+            list.append(mut out, list.slice(chunk, 0, rem))
+            list.append(mut r.buf, list.slice(chunk, rem, n))
+        }
+    }
+    Ok(take out)
+}
+
+fn serve_session(
+    input: Stdin,
+    mut reader: StreamReader,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let mut rs = resident_session()
+    loop {
+        let Some(take line_bytes) = read_line(input, mut reader)? else {
+            return Ok(())
+        }
+        let Ok(take header) = string.from_utf8(take line_bytes) else {
+            let _ = stderr.write(err, "session header is not valid UTF-8\n")
+            return Error(Exit(status: 64))
+        }
+        let (_, payload_len, _) = match parse_request_header(header) {
+            Ok(take x) => x,
+            Error(why) => {
+                let _ = stderr.write(err, "\(why)\n")
+                return Error(Exit(status: 64))
+            }
+        }
+        let payload = read_exact(input, mut reader, payload_len)?
+        let reply = handle_request(mut rs, header, take payload)
+        let head = "response \(reply.status) \(string.byte_len(reply.meta)) \(list.len(reply.body))\n"
+        stdout.write(out, head) ?=> |_| Exit(status: 74)
+        if string.byte_len(reply.meta) > 0 {
+            stdout.write(out, reply.meta) ?=> |_| Exit(status: 74)
+        }
+        if list.len(reply.body) > 0 {
+            stdout.write_bytes(out, reply.body) ?=> |_| Exit(status: 74)
+        }
+    }
+}
+
+fn source_mode(take raw: Bytes, argv: Args, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let mode = clone(option.unwrap(args.get(argv, 0)))
+    let mut extra: List[String] = list.new()
+    for i in 1u64 .. args.len(argv) {
+        list.push(mut extra, clone(option.unwrap(args.get(argv, i))))
+    }
+    let (grants, names, ends, units) = match parse_source_args(mode, extra, list.len(raw)) {
+        Ok(take x) => x,
+        Error(why) => {
+            let _ = stderr.write(err, "\(why)\n")
+            return Error(Exit(status: 64))
+        }
+    }
+    let text = clone(raw)
+    let mut m = match read_source(take raw, text, names, ends, units) {
+        Ok(take m) => m,
+        Error(why) => {
+            let _ = stderr.write(err, "\(why)\n")
             return Error(Exit(status: 65))
         }
     }
@@ -213,72 +874,58 @@ fn source_mode(take raw: Bytes, argv: Args, out: Stdout, err: Stderr) -> Result[
             return Error(Exit(status: 65))
         }
     }
-    if mode == "check" {
-        stdout.write(out, "accepted: \(list.len(m.functions)) functions\n") ?=> |_| Exit(status: 74)
-        return Ok(())
-    }
-    if mode == "lower" {
-        let bs = match native.bodies(m, c) {
-            Ok(take bs) => bs,
-            Error(why) => {
-                let _ = stderr.write(err, "\(placed(text, units, why))\n")
-                return Error(Exit(status: 70))
-            }
-        }
-        let mut graphs = string.new()
-        for i in 0u64 .. list.len(bs) {
-            string.push(mut graphs, "f\(i)\n")
-            string.push(mut graphs, graph.print(bs[i]))
-        }
-        stdout.write(out, graphs) ?=> |_| Exit(status: 74)
-        return Ok(())
-    }
-    if mode == "compile" {
-        let (n, imports) = match native.objects(m, c) {
-            Ok(n) => n,
-            Error(why) => {
-                let _ = stderr.write(err, "\(placed(text, units, why))\n")
-                return Error(Exit(status: 70))
-            }
-        }
-        stdout.write(out, "compiled: \(n) functions\n") ?=> |_| Exit(status: 74)
-        if imports != 0 {
-            stdout.write(out, "unresolved runtime calls: \(imports)\n") ?=> |_| Exit(status: 74)
-        }
-        return Ok(())
-    }
-    let output = if mode == "native-object" {
-        native.entry_object(m, c, grants)
-    } else {
-        match native.image(m, c) {
-            Ok(image) => Ok(native.elf(image, c.statics)),
-            Error(why) => Error(clone(why)),
-        }
-    }
-    let image = match output {
-        Ok(take i) => i,
+    let body = match emit_source(mode, m, c, text, units, grants) {
+        Ok(take b) => b,
         Error(why) => {
-            let _ = stderr.write(err, "\(placed(text, units, why))\n")
+            let _ = stderr.write(err, "\(why)\n")
             return Error(Exit(status: 70))
         }
     }
-    stdout.write_bytes(out, image) ?=> |_| Exit(status: 74)
+    stdout.write_bytes(out, body) ?=> |_| Exit(status: 74)
     Ok(())
 }
 
-pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
-    let mut raw: Bytes = list.new()
-    loop {
-        let mut chunk: Bytes = list.with_capacity(65536)
-        let n = stdin.read(input, mut chunk, Never) ?=> |_| Exit(status: 74)
-        if n == 0 {
-            break
-        }
-        list.append(mut raw, list.slice(chunk, 0, n))
+fn has_prefix(buf: Bytes, prefix: Bytes) -> bool {
+    let n = list.len(prefix)
+    if list.len(buf) < n {
+        return false
     }
+    for i in 0u64 .. n {
+        if buf[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
     if args.len(argv) > 0 {
+        let mut raw: Bytes = list.new()
+        loop {
+            let mut chunk: Bytes = list.with_capacity(65536)
+            let n = stdin.read(input, mut chunk, Never) ?=> |_| Exit(status: 74)
+            if n == 0 {
+                break
+            }
+            list.append(mut raw, list.slice(chunk, 0, n))
+        }
         return source_mode(take raw, argv, out, err)
     }
+    let mut reader = StreamReader(buf: list.new(), pos: 0, eof: false)
+    let session_prefix = string.as_bytes(SESSION_HEADER)
+    let prefix_len = list.len(session_prefix)
+    while list.len(reader.buf) < prefix_len && !reader.eof {
+        let _ = read_more(input, mut reader, 65536)?
+    }
+    if has_prefix(reader.buf, session_prefix) {
+        reader.pos = prefix_len
+        compact_reader(mut reader)
+        return serve_session(input, mut reader, out, err)
+    }
+    while !reader.eof {
+        let _ = read_more(input, mut reader, 65536)?
+    }
+    let StreamReader(buf: take raw, ..) = take reader
     let Ok(take text) = string.from_utf8(take raw) else {
         return Error(Exit(status: 65))
     }
