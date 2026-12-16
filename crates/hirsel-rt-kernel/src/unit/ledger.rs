@@ -849,9 +849,6 @@ pub struct UnitCtx {
     /// its own `TAKE`s deliver (units_conn_replay.rs).
     #[cfg(feature = "record")]
     pub parking: bool,
-    /// A parked release was the owner's own: its take point follows.
-    #[cfg(feature = "record")]
-    pub released_own: bool,
     join: usize,
     /// Until the end take, this context alone can retire its port's parent pin.
     helper: bool,

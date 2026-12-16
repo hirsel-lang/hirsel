@@ -63,13 +63,12 @@ pub unsafe extern "C" fn hirsel_core_inbox_drop(context: *mut Context, inbox: *m
         }
         // With no client left the cleaning is the owner's own release: it
         // takes through the notice, which refunds the retained charge.
-        let (_, took) = u.ctx.clean(&owned);
+        let (_, release) = u.ctx.clean_for_pump(&owned);
         #[cfg(feature = "record")]
         crate::recording::units::retained(key, h.retained());
         drop(owned);
         #[cfg(feature = "record")]
         if u.ctx.parking {
-            let _ = u.released_own();
             u.last_released = None;
             u.reach();
             pump(u);
@@ -79,8 +78,9 @@ pub unsafe extern "C" fn hirsel_core_inbox_drop(context: *mut Context, inbox: *m
             }
             return 0;
         }
-        if !took.is_empty() || u.released_own() {
-            u.on_released(took);
+        if release.is_some() {
+            u.reach();
+            pump(u);
         }
         u.reach();
         pump(u);
@@ -97,17 +97,17 @@ impl LangUnit {
     pub(super) fn drop_client(&mut self, client: Client) {
         #[cfg(feature = "sim-world")]
         let conn_id = client.0.sim_id();
-        let took = self.ctx.drop_client(client);
+        let release = self.ctx.drop_client_for_pump(client);
+        self.reach();
         #[cfg(feature = "record")]
         if self.ctx.parking {
-            let _ = self.released_own();
-            self.on_released(took);
+            // SAFETY: the drop holds the owner's commit.
+            unsafe { pump(self) };
             return;
         }
-        if took.is_empty() {
-            self.reach();
-        } else {
-            self.on_released(took);
+        if release.is_some() {
+            // SAFETY: the drop holds the owner's commit.
+            unsafe { pump(self) };
         }
         #[cfg(feature = "sim-world")]
         if crate::sim_hooks::is_active() {
@@ -116,22 +116,6 @@ impl LangUnit {
                 Some(conn_id),
             ));
         }
-    }
-
-    /// Every caller holds a commit. A release that took drained the port and
-    /// may have left later arrivals reached but untaken; pump takes them and
-    /// rearms the port, so no task parks on work the unit already holds.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn on_released(&mut self, took: Vec<LedgerTake>) {
-        self.reach();
-        let wake = self.ctx.waits_over(0);
-        for release in took {
-            // SAFETY: a release runs in a commit that owns the unit.
-            unsafe { crate::tasks::host_input::UnitArrival::released(self, release, wake) };
-        }
-        // SAFETY: as above.
-        unsafe { pump(self) };
     }
 }
 

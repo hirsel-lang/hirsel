@@ -37,8 +37,6 @@ impl UnitCtx {
             held: None,
             #[cfg(feature = "record")]
             parking: false,
-            #[cfg(feature = "record")]
-            released_own: false,
             join: 0,
             helper: false,
             #[cfg(feature = "unit-check")]
@@ -773,22 +771,28 @@ impl UnitCtx {
         (t, ident, info)
     }
 
-    /// An owner's own release is a take for its own retirement: take, in
-    /// port order, everything up to and including the retirement notice of
-    /// `conn` just published to this unit. The takes are returned in order
-    /// for the caller to act on, as if it had taken them itself. A notice
-    /// never jumps the queue; a peer's release waits for the next take.
+    /// Make the owner's retirement notice available behind earlier arrivals.
+    /// A guest must dispatch each item while it is still the newest in its
+    /// inbox, so its pump takes the arrivals directly, one at a time.
     #[cold]
-    pub(crate) fn release_take(&mut self, conn: usize) -> Vec<LedgerTake> {
+    pub(super) fn prepare_release(&mut self, conn: usize) -> Option<usize> {
         #[cfg(feature = "record")]
         if self.parking {
-            // Its notice is taken at its recorded `TAKE`, at this take point.
+            // Its notice is taken at its recorded TAKE.
             self.hold_published();
-            self.released_own = true;
-            return Vec::new();
+            return None;
         }
         #[cfg(any(feature = "unit-check", feature = "testing", feature = "sim-world"))]
         self.reach_notice(conn);
+        Some(conn)
+    }
+
+    /// Ledger callers take through their own notice and return the batch.
+    #[cold]
+    pub(super) fn release_take(&mut self, release: Option<usize>) -> Vec<LedgerTake> {
+        let Some(conn) = release else {
+            return Vec::new();
+        };
         let mut took = Vec::new();
         while let Some(arrival) = self.take() {
             let done = arrival.0 == Took::LastRelease && arrival.1 == conn;

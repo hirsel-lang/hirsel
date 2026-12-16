@@ -54,12 +54,6 @@ impl LangUnit {
         unsafe { units::take(group, self.pumping, Arrival::PostedRelease(root)) };
     }
 
-    /// The owner's own release took nothing because the unit replays: the
-    /// take of its notice is due at this take point.
-    pub(super) fn released_own(&mut self) -> bool {
-        std::mem::take(&mut self.ctx.released_own)
-    }
-
     /// Takes from now are at a scheduler pump (point kind 1), or not.
     pub(super) fn set_pumping(&mut self, pumping: bool) {
         self.pumping = pumping;
@@ -72,10 +66,6 @@ impl super::LangUnit {
     pub(crate) fn reach(&mut self) {}
     #[inline(always)]
     pub(super) fn set_pumping(&mut self, _: bool) {}
-    #[inline(always)]
-    pub(super) fn released_own(&mut self) -> bool {
-        false
-    }
     #[inline(always)]
     pub(crate) fn take_due(&self) -> bool {
         false

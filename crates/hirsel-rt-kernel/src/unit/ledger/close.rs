@@ -102,6 +102,12 @@ impl UnitCtx {
     /// no client is left the cleaning is the owner's own release: it takes
     /// through its notice before returning (`release_take`).
     pub fn clean(&mut self, inbox: &Inbox) -> (Vec<Value>, Vec<LedgerTake>) {
+        let (causes, release) = self.clean_for_pump(inbox);
+        (causes, self.release_take(release))
+    }
+
+    /// The caller must pump an own release before leaving this commit.
+    pub(crate) fn clean_for_pump(&mut self, inbox: &Inbox) -> (Vec<Value>, Option<usize>) {
         let c = &*inbox.0;
         let side = c.side();
         assert!(
@@ -130,7 +136,7 @@ impl UnitCtx {
             s.clients == 0
         };
         self.remove_connection(Arc::as_ptr(&inbox.0).addr());
-        let took = if last {
+        let release = if last {
             let own = inbox.0.owner.leads_to(&self.port);
             inbox
                 .0
@@ -138,9 +144,9 @@ impl UnitCtx {
                 .publish_arrival(Self::last_release(&inbox.0), own);
             self.own_release(&inbox.0)
         } else {
-            Vec::new()
+            None
         };
-        (causes, took)
+        (causes, release)
     }
 
     fn last_release(c: &Arc<ConnCore>) -> ArrivalRef {
@@ -153,16 +159,21 @@ impl UnitCtx {
     }
 
     /// Drop a client. The last one closes an unsealed inbox, and retires a
-    /// cleaned connection.
     /// cleaned connection; when this unit owns it, that is its own release
     /// and it takes through the notice before returning.
     pub fn drop_client(&mut self, cl: Client) -> Vec<LedgerTake> {
+        let release = self.drop_client_for_pump(cl);
+        self.release_take(release)
+    }
+
+    /// The caller must pump an own release before leaving this commit.
+    pub(crate) fn drop_client_for_pump(&mut self, cl: Client) -> Option<usize> {
         let c = &*cl.0;
         let (close, last) = {
             let mut s = c.slow.lock().unwrap_or_else(PoisonError::into_inner);
             s.clients -= 1;
             if s.clients > 0 {
-                return Vec::new();
+                return None;
             }
             let sealed = c.hot.word.load(Ordering::Acquire) & SEALED != 0;
             // Cloning requires a live client, so this is the sole transition to zero.
@@ -187,13 +198,13 @@ impl UnitCtx {
                 // Forward links cannot change. Publish in the same port order
                 // and take through our own notice during this Unit's turn.
                 self.port.publish_arrival(notice, true);
-                self.release_take(Arc::as_ptr(&cl.0).addr())
+                self.prepare_release(Arc::as_ptr(&cl.0).addr())
             } else {
                 c.owner.publish(notice);
                 self.own_release(&cl.0)
             }
         } else {
-            Vec::new()
+            None
         }
     }
 
@@ -201,10 +212,10 @@ impl UnitCtx {
     /// (the owner, or a helper whose port now forwards here), this was the
     /// owner's own release and it takes through the notice. A peer's release
     /// takes nothing; its notice waits for the owner's next take.
-    fn own_release(&mut self, c: &Arc<ConnCore>) -> Vec<LedgerTake> {
+    fn own_release(&mut self, c: &Arc<ConnCore>) -> Option<usize> {
         if !c.owner.leads_to(&self.port) {
-            return Vec::new();
+            return None;
         }
-        self.release_take(Arc::as_ptr(c).addr())
+        self.prepare_release(Arc::as_ptr(c).addr())
     }
 }

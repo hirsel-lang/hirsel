@@ -1,5 +1,5 @@
 use crate::tasks::Continuations;
-use crate::unit::ledger::{LedgerTake, Took, conn::ConnCore};
+use crate::unit::ledger::{Took, conn::ConnCore};
 use crate::units_lang::{self, LangUnit};
 
 /// An effective ledger take at the receiving domain's current position.
@@ -29,24 +29,6 @@ impl UnitArrival {
 
     pub(crate) fn into_parts(self) -> (Took, usize, Option<std::ptr::NonNull<ConnCore>>) {
         (self.0, self.1, self.2)
-    }
-
-    /// Apply the takes through a last-release notice under the owner's commit.
-    pub(crate) unsafe fn released(unit: &mut LangUnit, (took, id, info): LedgerTake, wake: bool) {
-        #[cfg(not(feature = "record"))]
-        let _ = info;
-        // SAFETY: the owner pins every handle reached by this release.
-        unsafe {
-            let arrival = Self::admit(
-                unit,
-                took,
-                id,
-                None,
-                #[cfg(feature = "record")]
-                info.send_seq,
-            );
-            units_lang::on_take(unit, arrival, wake, None);
-        }
     }
 
     /// A single item for the active receiver needs no waiter dispatch.

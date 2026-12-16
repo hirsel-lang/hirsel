@@ -16,7 +16,7 @@ use crate::{
     unit::{
         UnitKey,
         ledger::{
-            LedgerTake, Took, UnitCtx, Value,
+            Took, UnitCtx, Value,
             conn::{Client, ConnCore, Inbox},
         },
         sockets::CrossingSockets,

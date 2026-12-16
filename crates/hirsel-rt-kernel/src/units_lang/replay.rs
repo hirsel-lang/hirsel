@@ -377,9 +377,8 @@ pub(crate) unsafe fn departed(u: &mut LangUnit, value: *const u8, rows: &[[u64; 
             let h = unsafe { word(value.add(o[0] as usize)) } as *mut ClientH;
             if !h.is_null() {
                 // SAFETY: as above; the handle leaves with the value. A send or
-                // spawn is not a drop take point, so do not trigger `on_released`.
+                // spawn is not a drop take point, so do not pump.
                 u.ctx.drop_client(unsafe { ClientH::take(h) });
-                let _ = u.released_own();
             }
         } else if o[1] == SHARED {
             // SAFETY: the value owns this `Shared` holder word.
