@@ -373,8 +373,6 @@ fn real_kits_relocate_with_new_mtimes_and_no_relinks() {
 }
 
 fn registered_program(units: &[(&str, &[u8])], grants: &[&str], out: &Path) -> PathBuf {
-    use crate::native_kit::{NativeOutcome, NativeRun, NativeRunRefusal, run_native_operation};
-    use crate::native_kit_laws::{Provider, listing};
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -398,6 +396,12 @@ fn registered_program(units: &[(&str, &[u8])], grants: &[&str], out: &Path) -> P
     let object = compiler.wait_with_output().unwrap();
     assert!(object.status.success(), "{:?}", object.status);
 
+    publish_object(object.stdout, out, 4 * 1024 * 1024)
+}
+
+fn publish_object(object: Vec<u8>, out: &Path, output_limit: u64) -> PathBuf {
+    use crate::native_kit::{NativeOutcome, NativeRun, NativeRunRefusal, run_native_operation};
+    use crate::native_kit_laws::{Provider, listing};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("prefix");
     prefix(&root);
@@ -423,8 +427,8 @@ fn registered_program(units: &[(&str, &[u8])], grants: &[&str], out: &Path) -> P
                 request: 1,
                 sequence: 0,
                 settings: [0; 32],
-                output_limit: 4 * 1024 * 1024,
-                items: vec![object.stdout.clone()],
+                output_limit,
+                items: vec![object.clone()],
             },
             &root,
             &mut provider,
@@ -536,4 +540,114 @@ fn source_capabilities_run_through_registered_shell() {
     assert_eq!(refused.status.code(), Some(103), "{refused:?}");
     assert!(refused.stdout.is_empty());
     assert!(!cwd.path().join("moved/child/never").exists());
+}
+
+#[test]
+#[ignore = "requires the self-compiled entry object and x86-64 standalone kit"]
+fn self_compiled_compiler_runs_through_registered_shell() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let work = PathBuf::from(std::env::var_os("HIRSEL_SELF_COMPILE").unwrap());
+    let object = fs::read(work.join("compiler.o")).unwrap();
+    let out = work.join("published");
+    fs::create_dir(&out).unwrap();
+    let compiler = publish_object(object, &out, 16 * 1024 * 1024);
+    let invoke = |mode: &str, text: &[u8]| {
+        let mut child = Command::new(&compiler)
+            .arg(mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(text).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let source = b"fn twice(x: i64) -> i64 { x + x }\nfn main() -> i64 { twice(21) }\n";
+    let check = invoke("check", source);
+    assert!(check.status.success(), "{check:?}");
+    assert_eq!(check.stdout, b"accepted: 2 functions\n");
+    let refused = invoke("check", b"fn f() -> u8 { 256u8 }\n");
+    assert_eq!(refused.status.code(), Some(65), "{refused:?}");
+    assert!(refused.stdout.is_empty());
+    assert!(refused.stderr.starts_with(b"1:16: "), "{refused:?}");
+    let result = invoke("native", source);
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty());
+    let program = work.join("twice");
+    fs::write(&program, result.stdout).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(Command::new(program).status().unwrap().code(), Some(42));
+}
+
+#[test]
+#[ignore = "requires HIRSEL_DIRECT_COMPILER and the x86-64 standalone kit"]
+fn source_process_runs_through_registered_shell() {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let child = fs::read("../../tools/target-shell/child.hirsel").unwrap();
+    let source = fs::read("../../tools/target-shell/process.hirsel").unwrap();
+    let tool_dir = tempfile::tempdir().unwrap();
+    let tool = registered_program(&[("main", &child)], &["--dir", "."], tool_dir.path());
+    let pin = Sha256::digest(fs::read(&tool).unwrap());
+    let hex = pin.iter().map(|b| format!("{b:02X}")).collect::<String>();
+    let grant = format!("Exec=tool:{hex}");
+    let out = tempfile::tempdir().unwrap();
+    let path = registered_program(
+        &[("main", &source)],
+        &["--grant", "Process", "--grant", &grant],
+        out.path(),
+    );
+    let cwd = tempfile::tempdir().unwrap();
+    let anchor = tempfile::tempdir().unwrap();
+    let runs = anchor.path().join("runs");
+    let launch = |image: &Path| {
+        let slot = |file: &Path| {
+            crate::launcher::above_launch_slots(fs::File::open(file).unwrap().as_raw_fd()).unwrap()
+        };
+        let image = slot(image);
+        let directory = slot(anchor.path());
+        let mut command = Command::new(&path);
+        command
+            .current_dir(cwd.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: descriptors are owned across fork and dup2 is async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                for (file, target) in [(&image, 3), (&directory, 4)] {
+                    if libc::dup2(file.as_raw_fd(), target) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        command
+    };
+    let wrong = launch(&path).output().unwrap();
+    assert_eq!(wrong.status.code(), Some(103), "{wrong:?}");
+    assert!(wrong.stdout.is_empty());
+    assert!(!runs.exists());
+    let mut parent = launch(&tool).spawn().unwrap();
+    let mut observed = [0; 5];
+    if let Err(error) = parent.stdout.as_mut().unwrap().read_exact(&mut observed) {
+        panic!("{error}: {:?}", parent.wait_with_output().unwrap());
+    }
+    assert_eq!(&observed, b"hello");
+    assert_eq!(fs::read(&runs).unwrap(), b"argument");
+    assert!(!cwd.path().join("runs").exists());
+    let pid = parent.id();
+    assert!(parent.try_wait().unwrap().is_none());
+    // SAFETY: this is our own unreaped child, still waiting in host.stopped.
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    let result = parent.wait_with_output().unwrap();
+    assert_eq!(result.status.code(), Some(23), "{result:?}");
+    assert!(result.stdout.is_empty() && result.stderr.is_empty());
 }

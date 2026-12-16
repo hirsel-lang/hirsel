@@ -312,3 +312,748 @@
     mov eax, 11
     syscall
     finish
+
+.macro action number, failure
+    mov edi, \number
+    mov rsi, rsp
+    xor edx, edx
+    mov r10d, 8
+    mov eax, 13
+    syscall
+    test rax, rax
+    js \failure
+.endm
+
+# The last free word before EMPTY_MAP holds the stop latch.
+.equ STOP_LATCH, 0x3fffd0
+.section .text.process_grant,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 32
+    lea rax, [rip+.Lstop]
+    mov [rbp-32], rax
+    mov QWORD PTR [rbp-24], 0x14000000
+    lea rax, [rip+.Lrestore]
+    mov [rbp-16], rax
+    mov QWORD PTR [rbp-8], 0x4002
+    action 2, .Lstop_error
+    action 15, .Lstop_error
+    mov edi, 1
+    lea rsi, [rbp-8]
+    mov eax, 14
+    syscall
+    test rax, rax
+    js .Lstop_error
+    mov eax, STOP_LATCH
+    leave
+    finish
+.Lstop:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 32
+    mov eax, STOP_LATCH
+    mov QWORD PTR [rax], 1
+    xor eax, eax
+    mov [rbp-32], rax
+    mov [rbp-24], rax
+    mov [rbp-16], rax
+    mov [rbp-8], rax
+    action 2, .Lstop_error
+    action 15, .Lstop_error
+    leave
+    ret
+.Lrestore:
+    mov eax, 15
+    syscall
+.Lstop_error:
+    mov edi, 103
+    mov eax, 231
+    syscall
+
+.section .text.process_stopped,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 16
+    mov rbx, rdi
+    mov QWORD PTR [rbp-8], 0x4002
+    xor edi, edi
+    lea rsi, [rbp-8]
+    mov rdx, rsp
+    mov r10d, 8
+    mov eax, 14
+    syscall
+.Lawait_stop:
+    mov rax, [rbx]
+    test rax, rax
+    jnz .Lstopped
+    mov rdi, rsp
+    mov esi, 8
+    mov eax, 130
+    syscall
+    jmp .Lawait_stop
+.Lstopped:
+    mov edi, 2
+    mov rsi, rsp
+    xor edx, edx
+    mov r10d, 8
+    mov eax, 14
+    syscall
+    leave
+    finish
+
+.section .text.exec_init,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 160
+    xor edi, edi
+.Lcheck_stream:
+    mov esi, 1
+    mov eax, 72
+    syscall
+    test rax, rax
+    js .Linit_error
+    add rdi, 1
+    cmp rdi, 3
+    jb .Lcheck_stream
+    mov eax, 102
+    syscall
+    test eax, eax
+    jz .Linit_error
+    mov ebx, eax
+    mov eax, 107
+    syscall
+    cmp ebx, eax
+    jne .Linit_error
+    mov eax, 104
+    syscall
+    mov ebx, eax
+    mov eax, 108
+    syscall
+    cmp ebx, eax
+    jne .Linit_error
+    mov QWORD PTR [rbp-160], 0x20080522
+    mov rdi, rsp
+    lea rsi, [rbp-152]
+    mov eax, 125
+    syscall
+    mov rdx, [rbp-152]
+    or rax, rdx
+    mov rdx, [rbp-144]
+    or rax, rdx
+    mov rdx, [rbp-136]
+    or rax, rdx
+    jnz .Linit_error
+    mov edi, 4
+    xor esi, esi
+    mov eax, 157
+    syscall
+    test rax, rax
+    js .Linit_error
+    mov edi, 4
+    mov rsi, rsp
+    mov eax, 5
+    syscall
+    test rax, rax
+    js .Linit_error
+    mov edx, [rbp-136]
+    and edx, 0xf000
+    cmp edx, 0x4000
+    jne .Linit_error
+    xor eax, eax
+    mov [rbp-160], rax
+    mov [rbp-152], rax
+    mov [rbp-144], rax
+    mov [rbp-136], rax
+    action 17, .Linit_error
+    mov QWORD PTR [rbp-160], 1
+    action 13, .Linit_error
+    leave
+    finish
+.Linit_error:
+    mov edi, 103
+    mov eax, 231
+    syscall
+
+.section .text.exec_image,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 144
+    mov rbx, rdi
+    mov edi, 3
+    mov rsi, rsp
+    mov eax, 5
+    syscall
+    test rax, rax
+    js .Limage_error
+    mov edx, [rbp-120]
+    and edx, 0xf000
+    cmp edx, 0x8000
+    jne .Limage_error
+    mov rsi, [rbp-96]
+    cmp rsi, 64
+    jl .Limage_error
+    xor edi, edi
+    mov edx, 1
+    mov r10d, 2
+    mov r8d, 3
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    test rax, rax
+    js .Limage_error
+    mov edx, [rax]
+    cmp edx, 0x464c457f
+    jne .Lnot_elf
+    mov [rbx], rax
+    add rbx, 8
+    mov [rbx], rsi
+    leave
+    finish
+.Lnot_elf:
+    mov rdi, rax
+    mov eax, 11
+    syscall
+.Limage_error:
+    xor eax, eax
+    leave
+    finish
+
+.section .text.exec_unmap,"ax"
+    mov rsi, rdi
+    add rsi, 8
+    mov rsi, [rsi]
+    mov rdi, [rdi]
+    mov eax, 11
+    syscall
+    finish
+
+.macro fd_close offset
+    mov edi, [rbp-\offset]
+    mov eax, 3
+    syscall
+.endm
+.macro stream mode, parent, child, input
+    mov rax, [rbp-16]
+    add rax, \mode
+    mov rax, [rax]
+    test rax, rax
+    jz .Ldiscard\@
+    lea rdi, [rbp-128]
+    mov esi, 0x80000
+    mov eax, 293
+    syscall
+    test rax, rax
+    js .Lsetup_failed
+    mov eax, [rbp-128]
+    mov edx, [rbp-124]
+.if \input
+    mov [rbp-\child], rax
+    mov [rbp-\parent], rdx
+.else
+    mov [rbp-\parent], rax
+    mov [rbp-\child], rdx
+.endif
+    jmp .Lstream_done\@
+.Ldiscard\@:
+    lea rdi, [rbp-144]
+    mov esi, 0x80102
+    xor edx, edx
+    mov eax, 2
+    syscall
+    test rax, rax
+    js .Lsetup_failed
+    mov [rbp-\child], rax
+.Lstream_done\@:
+.endm
+.macro deliver offset
+    mov rax, [rbp-\offset]
+    test rax, rax
+    js .Ldiscarded\@
+    mov QWORD PTR [rsi], 1
+    add rsi, 8
+    mov [rsi], rax
+    add rsi, 8
+    jmp .Ldelivered\@
+.Ldiscarded\@:
+    add rsi, 16
+.Ldelivered\@:
+.endm
+.macro install offset, fd
+    mov edi, [rbp-\offset]
+    mov esi, \fd
+    mov eax, 33
+    syscall
+    test rax, rax
+    js .Lchild_failure
+.endm
+
+# Input holds the profile followed by Launch. Output is a zeroed Result[Spawned, ExecError].
+.section .text.exec_spawn,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 256
+    mov [rbp-8], rsi
+    mov [rbp-16], rdi
+    mov rbx, rdi
+    add rbx, 24
+    mov rax, [rbx]
+    add rax, 8
+    mov rax, [rax]
+    test rax, rax
+    jnz .Lspawn_denied
+    add rbx, 8
+    mov rax, [rbx]
+    mov rdx, [rax]
+    add rax, 8
+    mov rax, [rax]
+    cmp rax, 4
+    jne .Lspawn_denied
+    mov edx, [rdx]
+    cmp edx, 0x6b726f77
+    jne .Lspawn_denied
+    add rbx, 8
+    mov rax, [rbx]
+    add rax, 8
+    mov rax, [rax]
+    test rax, rax
+    jnz .Lspawn_denied
+    add rbx, 8
+    mov rax, [rbx]
+    test rax, rax
+    jnz .Lspawn_denied
+    add rdi, 16
+    mov rdi, [rdi]
+    mov rbx, [rdi]
+    add rdi, 8
+    mov r9, [rdi]
+    mov ecx, -1
+    cmp r9, rcx
+    ja .Lspawn_denied
+    mov r8, rbx
+    mov esi, 16
+.Lsize_arg:
+    test r9, r9
+    jz .Lmap_args
+    mov rdx, [r8]
+    add rdx, 8
+    mov rdx, [rdx]
+    cmp rdx, rcx
+    ja .Lspawn_denied
+    add rsi, rdx
+    jc .Lspawn_denied
+    add rsi, 9
+    jc .Lspawn_denied
+    add r8, 8
+    sub r9, 1
+    jmp .Lsize_arg
+.Lmap_args:
+    mov [rbp-32], rsi
+    mov r15, r8
+    xor edi, edi
+    mov edx, 3
+    mov r10d, 34
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    test rax, rax
+    js .Lspawn_other
+    mov [rbp-24], rax
+    mov rdx, [rbp-16]
+    mov rdx, [rdx]
+    mov rdx, [rdx]
+    mov [rax], rdx
+    mov r8, r15
+    sub r8, rbx
+    add r8, rax
+    add r8, 16
+    add rax, 8
+.Larg:
+    cmp rbx, r15
+    je .Lprepare
+    mov [rax], r8
+    add rax, 8
+    mov rsi, [rbx]
+    mov rdi, [rsi]
+    add rsi, 8
+    mov rcx, [rsi]
+.Larg_byte:
+    test rcx, rcx
+    jz .Lnext_arg
+    movzx edx, BYTE PTR [rdi]
+    test edx, edx
+    jz .Lbad_arg
+    mov [r8], dl
+    add r8, 1
+    add rdi, 1
+    sub rcx, 1
+    jmp .Larg_byte
+.Lnext_arg:
+    add r8, 1
+    add rbx, 8
+    jmp .Larg
+.Lbad_arg:
+    mov rdi, [rbp-24]
+    mov rsi, [rbp-32]
+    mov eax, 11
+    syscall
+.Lspawn_denied:
+    mov rsi, [rbp-8]
+    mov QWORD PTR [rsi], 1
+    leave
+    finish
+.Lprepare:
+    mov rax, -1
+    mov [rbp-64], rax
+    mov [rbp-72], rax
+    mov [rbp-80], rax
+    mov [rbp-88], rax
+    mov [rbp-96], rax
+    mov [rbp-104], rax
+    mov [rbp-112], rax
+    mov [rbp-120], rax
+    mov rax, 0x6c756e2f7665642f
+    mov [rbp-144], rax
+    mov QWORD PTR [rbp-136], 108
+    stream 56, 80, 104, 1
+    stream 64, 88, 112, 0
+    stream 72, 96, 120, 0
+    lea rdi, [rbp-72]
+    mov esi, 0x80000
+    mov eax, 293
+    syscall
+    test rax, rax
+    js .Lsetup_failed
+    mov eax, 39
+    syscall
+    mov [rbp-48], rax
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, 8
+.Lclone_zero:
+    mov [rdi], rax
+    add rdi, 8
+    sub rcx, 1
+    jnz .Lclone_zero
+    mov QWORD PTR [rbp-256], 4096
+    lea rax, [rbp-64]
+    mov [rbp-248], rax
+    mov QWORD PTR [rbp-224], 17
+    mov rdi, rsp
+    mov esi, 64
+    mov eax, 435
+    syscall
+    test rax, rax
+    js .Lsetup_failed
+    jz .Lchild_setup
+    mov [rbp-40], rax
+    fd_close 68
+    mov DWORD PTR [rbp-68], -1
+.Lerror_read:
+    mov edi, [rbp-72]
+    lea rsi, [rbp-56]
+    mov edx, 8
+    xor eax, eax
+    syscall
+    cmp rax, -4
+    je .Lerror_read
+    test rax, rax
+    jz .Lstarted
+    cmp rax, 8
+    je .Lreap
+    mov QWORD PTR [rbp-56], -5
+    mov rdi, [rbp-40]
+    mov esi, 9
+    mov eax, 62
+    syscall
+.Lreap:
+    mov rdi, [rbp-40]
+    xor esi, esi
+    xor edx, edx
+    xor r10d, r10d
+    mov eax, 61
+    syscall
+    cmp rax, -4
+    je .Lreap
+    jmp .Lclose_all
+.Lsetup_failed:
+    mov [rbp-56], rax
+.Lclose_all:
+    fd_close 80
+    fd_close 88
+    fd_close 96
+    jmp .Lcleanup
+.Lstarted:
+    mov QWORD PTR [rbp-56], 0
+    mov rsi, [rbp-8]
+    add rsi, 16
+    mov rax, [rbp-40]
+    mov [rsi], rax
+    add rsi, 8
+    deliver 80
+    deliver 88
+    deliver 96
+.Lcleanup:
+    fd_close 64
+    fd_close 68
+    fd_close 72
+    fd_close 104
+    fd_close 112
+    fd_close 120
+    mov rdi, [rbp-24]
+    mov rsi, [rbp-32]
+    mov eax, 11
+    syscall
+    mov rax, [rbp-56]
+    test rax, rax
+    jz .Lspawn_done
+.Lspawn_other:
+    mov rsi, [rbp-8]
+    mov QWORD PTR [rsi], 1
+    add rsi, 8
+    mov QWORD PTR [rsi], 3
+    add rsi, 8
+    neg rax
+    mov [rsi], rax
+.Lspawn_done:
+    leave
+    finish
+.Lchild_setup:
+    mov edi, 1
+    mov esi, 9
+    mov eax, 157
+    syscall
+    test rax, rax
+    js .Lchild_failure
+    mov eax, 110
+    syscall
+    mov rdx, [rbp-48]
+    cmp rax, rdx
+    jne .Lchild_exit
+    mov edi, 38
+    mov esi, 1
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    mov eax, 157
+    syscall
+    test rax, rax
+    js .Lchild_failure
+    mov eax, 112
+    syscall
+    test rax, rax
+    js .Lchild_failure
+    mov edi, 4
+    mov eax, 81
+    syscall
+    test rax, rax
+    js .Lchild_failure
+    install 104, 0
+    install 112, 1
+    install 120, 2
+    mov edi, 3
+    mov esi, -1
+    mov edx, 4
+    mov eax, 436
+    syscall
+    test rax, rax
+    js .Lchild_failure
+    xor eax, eax
+    mov [rbp-256], rax
+    mov [rbp-248], rax
+    mov [rbp-240], rax
+    mov [rbp-232], rax
+    mov ebx, 1
+.Lsignals:
+    cmp ebx, 9
+    je .Lnext_signal
+    cmp ebx, 19
+    je .Lnext_signal
+    action ebx, .Lchild_failure
+.Lnext_signal:
+    add rbx, 1
+    cmp rbx, 65
+    jb .Lsignals
+    mov edi, 2
+    mov rsi, rsp
+    xor edx, edx
+    mov r10d, 8
+    mov eax, 14
+    syscall
+    test rax, rax
+    js .Lchild_failure
+    mov edi, 3
+    mov rsi, rsp
+    mov rdx, [rbp-24]
+    mov r10, rsp
+    mov r8d, 4096
+    mov eax, 322
+    syscall
+.Lchild_failure:
+    mov [rbp-56], rax
+.Lreport_failure:
+    mov edi, [rbp-68]
+    lea rsi, [rbp-56]
+    mov edx, 8
+    mov eax, 1
+    syscall
+    cmp rax, -4
+    je .Lreport_failure
+.Lchild_exit:
+    mov edi, 127
+    mov eax, 231
+    syscall
+
+# WNOWAIT keeps the session leader's identity reserved until Proc is released.
+.section .text.exec_wait,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 128
+    mov rbx, rsi
+    mov rsi, [rdi]
+    add rdi, 8
+    mov rdi, [rdi]
+    mov rax, -95
+    test rdi, rdi
+    jnz .Lwait_error
+    mov edi, 1
+    mov rdx, rsp
+    mov r10d, 0x1000004
+    xor r8d, r8d
+.Lwait:
+    mov eax, 247
+    syscall
+    cmp rax, -4
+    je .Lwait
+    test rax, rax
+    js .Lwait_error
+    add rbx, 8
+    mov eax, [rbp-120]
+    cmp eax, 1
+    je .Lexited
+    mov QWORD PTR [rbx], 1
+.Lexited:
+    add rbx, 8
+    mov eax, [rbp-104]
+    mov [rbx], rax
+    leave
+    finish
+.Lwait_error:
+    mov QWORD PTR [rbx], 1
+    add rbx, 8
+    mov QWORD PTR [rbx], 3
+    add rbx, 8
+    neg rax
+    mov [rbx], rax
+    leave
+    finish
+
+.section .text.exec_drop,"ax"
+    mov rbx, rdi
+    neg rdi
+    mov esi, 9
+    mov eax, 62
+    syscall
+    mov rdi, rbx
+    xor esi, esi
+    xor edx, edx
+    xor r10d, r10d
+.Ldrop_wait:
+    mov eax, 61
+    syscall
+    cmp rax, -4
+    je .Ldrop_wait
+    finish
+
+.macro pipe_start error
+    mov rbx, rsi
+    mov r8, rdi
+    add r8, 24
+    mov r8, [r8]
+    mov rax, -95
+    test r8, r8
+    jnz \error
+    mov r8, rdi
+    mov rdi, [r8]
+    add r8, 8
+    mov r9, [r8]
+    add r8, 8
+    mov r8, [r8]
+    mov rsi, [r9]
+    add r9, 8
+    mov rdx, [r9]
+.endm
+.macro pipe_error
+    mov QWORD PTR [rbx], 1
+    add rbx, 8
+    cmp rax, -32
+    jne .Lother\@
+    mov QWORD PTR [rbx], 4
+    finish
+.Lother\@:
+    mov QWORD PTR [rbx], 7
+    add rbx, 8
+    neg rax
+    mov [rbx], rax
+    finish
+.endm
+
+.section .text.pipe_send,"ax"
+    pipe_start .Lsend_error
+    push rbp
+    mov rbp, rsp
+    sub rsp, 32
+    mov [rbp-32], rsi
+    mov [rbp-24], rdx
+    mov rax, [r8]
+    mov [rbp-16], rax
+    add r8, 8
+    mov rax, [r8]
+    mov [rbp-8], rax
+    mov rsi, rsp
+    mov edx, 2
+.Lsend:
+    mov eax, 20
+    syscall
+    cmp rax, -4
+    je .Lsend
+    leave
+    test rax, rax
+    js .Lsend_error
+    add rbx, 8
+    mov [rbx], rax
+    finish
+.Lsend_error:
+    pipe_error
+
+.section .text.pipe_recv,"ax"
+    pipe_start .Lrecv_error
+    test r8, r8
+    jz .Lno_space
+    add rsi, rdx
+    mov rcx, r9
+    add rcx, 8
+    mov rcx, [rcx]
+    sub rcx, rdx
+    jz .Lno_space
+    mov rdx, rcx
+    cmp rdx, r8
+    cmova rdx, r8
+.Lrecv:
+    xor eax, eax
+    syscall
+    cmp rax, -4
+    je .Lrecv
+    test rax, rax
+    js .Lrecv_error
+    add [r9], rax
+    add rbx, 8
+    mov [rbx], rax
+    finish
+.Lno_space:
+    mov QWORD PTR [rbx], 1
+    add rbx, 8
+    mov QWORD PTR [rbx], 12
+    finish
+.Lrecv_error:
+    pipe_error

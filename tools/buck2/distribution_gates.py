@@ -286,7 +286,8 @@ def distribution_gates(out, call, Raw, reads, slots):
                             data=Raw('glob(["compiler/hirsel*.hcfg", "compiler/*.lock", "compiler/*/hirsel.hcfg", '
                                      '"compiler/**/*.hirsel"]) + '
                                      '["crates/hirsel-cli-launcher/Cargo.toml", "//tools/target-shell:identifiers.hirsel", '
-                                     '"//tools/target-shell:capabilities.hirsel"]')))
+                                     '"tools/self-hosting/bootstrap.py", "//tools/target-shell:child.hirsel", '
+                                     '"//tools/target-shell:process.hirsel", "//tools/target-shell:capabilities.hirsel"]')))
     out.append("\n" + call("hirsel_core_driver_native_test", name="installed-native-kits",
                             owner="hirsel-cli-launcher", case_filter="native_kit::installed::laws::real_",
                             data=["crates/hirsel-cli-launcher/Cargo.toml"], files_env=kit_files))

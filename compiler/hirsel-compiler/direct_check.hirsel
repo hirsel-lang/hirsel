@@ -46,8 +46,10 @@ type Group {
 type Ctx {
     locs: u64,
     status: u64,
-    // Entry state of each machine block, `locs` words each, TOP when unreached.
-    states: List[u64],
+    common: List[u64],
+    present: List[u64],
+    exceptions: List[List[(u64, u64)]],
+    reached: List[bool],
     changed: bool
 }
 
@@ -141,17 +143,39 @@ fn invalidate(mut copies: Copies, mut s: List[u64], name: u64) {
 // Join `s` into the entry state of machine block `to`.
 fn join(mut c: Ctx, to: u64, s: List[u64]) {
     let base = to * c.locs
-    for i in 0u64 .. c.locs {
-        let old = c.states[base + i]
-        let new = if old == TOP {
-            s[i]
-        } else if old == s[i] {
-            old
-        } else {
-            UNKNOWN
+    if !c.reached[to] {
+        c.reached[to] = true
+        for i in 0u64 .. c.locs {
+            if s[i] == UNKNOWN { continue }
+            if c.common[i] == UNKNOWN { c.common[i] = s[i] }
+            if s[i] == c.common[i] {
+                let bit = base + i
+                c.present[bit / 64] = c.present[bit / 64] | (1u64 << int.narrow(bit % 64))
+            } else {
+                list.push(mut c.exceptions[to], (i, s[i]))
+            }
         }
-        if new != old {
-            c.states[base + i] = new
+        c.changed = true
+        return
+    }
+    for i in 0u64 .. c.locs {
+        if s[i] != c.common[i] {
+            let bit = base + i
+            let mask = 1u64 << int.narrow(bit % 64)
+            if c.present[bit / 64] & mask != 0 {
+                c.present[bit / 64] = c.present[bit / 64] ^ mask
+                c.changed = true
+            }
+        }
+    }
+    let mut i = 0u64
+    while i < list.len(c.exceptions[to]) {
+        let (loc, tag) = c.exceptions[to][i]
+        if s[loc] == tag {
+            i += 1
+        } else {
+            let last = option.unwrap(list.pop(mut c.exceptions[to]))
+            if i < list.len(c.exceptions[to]) { c.exceptions[to][i] = last }
             c.changed = true
         }
     }
@@ -390,7 +414,14 @@ fn close(b: ir.Body, t: u64, mut g: Group) -> Result[(), CheckFault] {
 
 // Run machine block `i` from its entry state, joining into its successors.
 fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, i: u64) -> Result[(), CheckFault] {
-    let mut s: List[u64] = clone(list.slice(c.states, i * c.locs, i * c.locs + c.locs))
+    if !c.reached[i] { return Ok(()) }
+    let mut s: List[u64] = list.new()
+    list.fill(mut s, c.locs, UNKNOWN)
+    for loc in 0u64 .. c.locs {
+        let bit = i * c.locs + loc
+        if c.present[bit / 64] & (1u64 << int.narrow(bit % 64)) != 0 { s[loc] = c.common[loc] }
+    }
+    for pair in c.exceptions[i] { s[pair.0] = pair.1 }
     let mut copies = Copies(first: list.new(), writes: list.new())
     if c.locs > 256 {
         list.fill(mut copies.first, ir.names(b), UNKNOWN)
@@ -647,27 +678,31 @@ pub fn plan(b: ir.Body, p: machine.Plan) -> Result[(), CheckFault] {
     let Some(cells) = int.checked_mul(nb, locs) else {
         return Error(Shape(block: 0, op: 0))
     }
-    let mut c = Ctx(locs: locs, status: p.status, states: list.new(), changed: false)
-    list.fill(mut c.states, cells, TOP)
-    for i in 0u64 .. locs {
-        c.states[i] = UNKNOWN
-    }
+    let mut c = Ctx(
+        locs: locs, status: p.status, common: list.new(), present: list.new(),
+        exceptions: list.new(), reached: list.new(), changed: false,
+    )
+    list.fill(mut c.common, locs, UNKNOWN)
+    list.fill(mut c.present, cells / 64 + 1, 0)
+    list.fill(mut c.reached, nb, false)
+    for _ in 0u64 .. nb { list.push(mut c.exceptions, list.new()) }
+    let mut initial: List[u64] = list.new()
+    list.fill(mut initial, locs, UNKNOWN)
     let entry = b.blocks[0].params
     if int.widen(entry.len) > machine.ARGS {
         return Error(Shape(block: 0, op: 0))
     }
     for i in 0u64 .. int.widen(entry.len) {
-        c.states[int.widen(machine.arg_reg(i))] = ir.value_name(ir.param(b, 0, i))
+        initial[int.widen(machine.arg_reg(i))] = ir.value_name(ir.param(b, 0, i))
     }
+    join(mut c, 0, initial)
     // Each changing pass lowers some entry word, which can fall at most twice.
     let limit = cells * 2 + 2
     let mut passes = 0u64
     loop {
         c.changed = false
         for i in 0u64 .. nb {
-            if c.states[i * locs] != TOP {
-                run(b, p, mut c, i)?
-            }
+            run(b, p, mut c, i)?
         }
         if !c.changed {
             return Ok(())
@@ -829,6 +864,10 @@ pub fn decode(code: List[u8]) -> Result[List[Insn], RefFault] {
             } else if second != 0x0B && second != 0x05 {
                 return Error(Undecodable(at: at))
             }
+        } else if op == 0x8D && wide && pc < len && code[pc] == 5 {
+            need(code, pc, 5)?
+            rel = Some(read32(code, pc + 1))
+            pc += 5
         } else if op == 0x89
             || op == 0x8B
             || op == 0x8D
@@ -881,10 +920,12 @@ pub fn decode(code: List[u8]) -> Result[List[Insn], RefFault] {
 }
 
 fn find(insns: List[Insn], at: u64) -> Option[u64] {
-    for i in 0u64 .. list.len(insns) {
-        if insns[i].at == at {
-            return Some(i)
-        }
+    let mut lo = 0u64
+    let mut hi = list.len(insns)
+    while lo < hi {
+        let i = lo + (hi - lo) / 2
+        if insns[i].at == at { return Some(i) }
+        if insns[i].at < at { lo = i + 1 } else { hi = i }
     }
     None
 }
