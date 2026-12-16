@@ -10,10 +10,8 @@ use std::sync::atomic::AtomicBool;
 pub const WORKER_ARG: &str = "__read-source";
 /// The source worker's file name in the toolchain's `libexec/hirsel`.
 pub const WORKER_NAME: &str = "hirsel-read-source";
-// A program granted a Compiler supervises the source worker through the
-// runtime it links. tools/toolchain-dist/source_pin.py stamps the digest of
-// the worker a toolchain stages into this record of each runtime archive the
-// toolchain installs. A record of zeros pins no worker: every read is refused.
+// A zero digest leaves the runtime unbound. The source worker itself
+// links that unbound runtime so its digest never depends on its own pin.
 #[repr(C)]
 struct SourcePin {
     marker: [u8; 16],

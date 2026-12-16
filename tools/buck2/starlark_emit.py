@@ -240,7 +240,7 @@ def emit_native_driver_and_llvm_gates(out: list[str], std_schema_vectors: str) -
                        HIRSEL_FAULT_LINK_KIT="//tools/buck2/native-toolchain:kit")
         if selection == ["--kernel-laws"]:
             env.update(HIRSEL_ARM_SOURCE_WORKER="//:hirsel-read-source-arm",
-                       HIRSEL_CORE_RT_ARCHIVE="//:hirsel-read-source-arm[runtime]",
+                       HIRSEL_CORE_RT_ARCHIVE="//:hirsel-read-source-arm-contained-runtime",
                        HIRSEL_ARM_WORKER="//:aarch64-std-worker",
                        HIRSEL_ARM_VM="//tools/buck2/native-toolchain:arm-std-vm")
         emit(out, "hirsel_script_test", name=name, script="core/tools/aarch64.py",
@@ -304,9 +304,17 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
     # The evaluator laws run as 8 shards (gate_evaluator.SHARDS); the compiler-worker laws stay one leaf.
     evaluator_leaves = [(f"core-evaluator-{shard}", ["--shard", f"{shard}/8"]) for shard in range(1, 9)]
     emit(out, "hirsel_read_source_worker", name="hirsel-read-source", hirsel="//:hirsel-cli-bin-hirsel",
-         runtime="//:core-driver-runtime-pic", visibility=["PUBLIC"])
+         base_runtime="//:core-driver-base-runtime-pic", contained_runtime="//:core-driver-runtime-pic",
+         visibility=["PUBLIC"])
     emit(out, "hirsel_read_source_worker", name="hirsel-read-source-arm", hirsel="//:hirsel-cli-bin-hirsel",
-         runtime="//:hirsel-core-rt-archives[aarch64]", arm="//tools/buck2/native-toolchain:arm")
+         base_runtime="//:hirsel-core-rt-base-archives[aarch64]", contained_runtime="//:hirsel-core-rt-archives[aarch64]",
+         arm="//tools/buck2/native-toolchain:arm")
+    emit(out, "hirsel_script_test", name="test-source-worker-pins", script="tools/tests/source_worker_pins.py", data=[],
+         needs_llvm=False, files_env={"SOURCE_BINDER": "//:hirsel-pin-source", "SOURCE_WORKER": "//:hirsel-read-source",
+                                      "BASE": "//:core-driver-base-runtime-pic",
+                                      "CONTAINED": "//:core-driver-runtime-pic",
+                                      "BASE_PINNED": "//:hirsel-read-source-base-runtime",
+                                      "CONTAINED_PINNED": "//:hirsel-read-source-contained-runtime"})
     emit(out, "hirsel_compiler_pair", evaluator="//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval",
          name="hirsel-compiler-pair", hirsel="//:hirsel-cli-bin-hirsel",
          worker="//:hirsel-worker-bin-hirsel-worker", read_source="//:hirsel-read-source", visibility=["PUBLIC"])
@@ -503,7 +511,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
                               "--schedule-runtime", "buck-out/tmp/cargo-bin-exe/" + name + "/schedule-runtime.a", *selection],
              bin_exes=compiler_bins | {"node": "//tools/buck2:sdk-node[bin/node]",
                                        "schedule-runtime.a": "//:core-std-schedule-runtime[x86_64]"},
-             files_env=REVIEWED_HTTP1 | {"HIRSEL_CORE_RT_ARCHIVE": "//:hirsel-read-source[runtime]",
+             files_env=REVIEWED_HTTP1 | {"HIRSEL_CORE_RT_ARCHIVE": "//:hirsel-read-source-contained-runtime",
                         "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
                         "HIRSEL_STD_HOST_RUNTIME": "//:core-std-host-runtime[x86_64]",
                         "HIRSEL_FAULT_TEST_COMPILER": "//:hirsel-cli-fault-laws",
