@@ -589,6 +589,7 @@ export class MemoryStorage implements Storage {
     stream: string, settled: bigint | undefined, shareRequest: boolean): void {
     if (settled !== undefined) this.installation!.streams[stream]!.ordered!.settled = settled;
     this.storeDelivery(slot, delivery, retained, shareRequest);
+    this.noteDelivery(delivery.unit);
   }
 
   private storeDelivery(slot: MemorySlot, delivery: OwedDelivery, retained: Stored['retained'] | undefined, shareRequest: boolean): void {
@@ -602,7 +603,6 @@ export class MemoryStorage implements Storage {
     } else {
       slot.delivery = shareRequest ? delivery : {...delivery, outcome: copyOutcome(delivery.outcome)};
     }
-    this.noteDelivery(delivery.unit);
   }
 
   private applySettle(entries: readonly MemorySettleEntry[], settledStreams: readonly string[], settledPositions: readonly bigint[],
@@ -615,9 +615,16 @@ export class MemoryStorage implements Storage {
     for (let i = 0; i < settledCount; i++) {
       streams[settledStreams[i]]!.ordered!.settled = settledPositions[i];
     }
-    for (let i = 0; i < entryCount; i++) {
-      const {slot, delivery, retained} = entries[i];
-      this.storeDelivery(slot, delivery, retained, shareRequest);
+    let highest = -1n;
+    try {
+      for (let i = 0; i < entryCount; i++) {
+        const {slot, delivery, retained} = entries[i];
+        this.storeDelivery(slot, delivery, retained, shareRequest);
+        this.deliveryCount++;
+        if (delivery.unit > highest) highest = delivery.unit;
+      }
+    } finally {
+      if (highest >= this.deliveryNext) this.deliveryNext = highest + 1n;
     }
   }
 

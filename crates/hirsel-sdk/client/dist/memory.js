@@ -1002,6 +1002,7 @@ export class MemoryStorage {
              */
             (this.installation)).streams[stream])).ordered)).settled = settled;
         this.storeDelivery(slot, delivery, retained, shareRequest);
+        this.noteDelivery(delivery.unit);
     }
     /**
      * @param {MemorySlot} slot
@@ -1022,7 +1023,6 @@ export class MemoryStorage {
         else {
             slot.delivery = shareRequest ? delivery : { ...delivery, outcome: copyOutcome(delivery.outcome) };
         }
-        this.noteDelivery(delivery.unit);
     }
     /**
      * @param {readonly MemorySettleEntry[]} entries
@@ -1055,9 +1055,19 @@ export class MemoryStorage {
              */
             (streams[settledStreams[i]])).ordered)).settled = settledPositions[i];
         }
-        for (let i = 0; i < entryCount; i++) {
-            const { slot, delivery, retained } = entries[i];
-            this.storeDelivery(slot, delivery, retained, shareRequest);
+        let highest = -1n;
+        try {
+            for (let i = 0; i < entryCount; i++) {
+                const { slot, delivery, retained } = entries[i];
+                this.storeDelivery(slot, delivery, retained, shareRequest);
+                this.deliveryCount++;
+                if (delivery.unit > highest)
+                    highest = delivery.unit;
+            }
+        }
+        finally {
+            if (highest >= this.deliveryNext)
+                this.deliveryNext = highest + 1n;
         }
     }
     /**

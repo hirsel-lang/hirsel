@@ -36,7 +36,6 @@ export declare class OrderedDispatch {
     private readonly frameScratch;
     private readonly scratchThrough;
     private readonly scratchRows;
-    private readonly scratchSettleEntries;
     private readonly scratchSettledStreams;
     private readonly scratchSettledPositions;
     private readonly scratchReceiptSlots;

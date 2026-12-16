@@ -321,3 +321,78 @@ test('exceeding either ordered grant leaves both cumulative counters intact', as
   window.spendOrdered(1, 101);
   assert.deepEqual(window.available(), {calls: 0n, bytes: 0n});
 });
+
+test('adjacent settlement publishes each unit before its own receipt, even when an observer submits more work', async t => {
+  const {client, storage, calls, emit} = await openOrdered(t, [want], 8);
+  const submit = n => client.call(want, bytes(n), raw => raw[0]);
+  const pending = [1, 2, 3, 4, 5].map(submit);
+  const snapshots = [];
+  let extra;
+  client.observe(unit => {
+    if (unit.tag !== 'Batch' || !unit.fates.length) return;
+    snapshots.push(storage.read());
+    extra ??= submit(6);
+  });
+  const reply = (version, group) => {
+    const rows = group.map(({handle, epoch, position, send_id, arg}) =>
+      ({handle, epoch, position, send_id, result: {tag: 'Decided', value: {tag: 'Returned', value: arg}}}));
+    emit({tag: 'Batch', values: [version, {tag: 'Holder'}, 0n, [], [], [], rows, none, none]});
+  };
+  await t.waitFor(() => assert.equal(calls.length, 5));
+  reply(1n, calls.slice(0, 2));
+  reply(2n, calls.slice(2, 3));
+  reply(3n, calls.slice(3, 5));
+  assert.deepEqual(await Promise.all(pending), [1, 2, 3, 4, 5].map(value => ({tag: 'Returned', value})));
+  await t.waitFor(() => assert.equal(calls.length, 6));
+  reply(4n, calls.slice(5));
+  assert.deepEqual(await extra, {tag: 'Returned', value: 6});
+  const debts = (await Promise.all(snapshots)).map(state => Object.values(state.queue).filter(row => row.delivery)
+    .map(({delivery: d}) => [d.version, d.unit, d.index, d.outcome.value[0]]));
+  const all = [[1n, 0n, 0, 1], [1n, 0n, 1, 2], [2n, 1n, 0, 3], [3n, 2n, 0, 4], [3n, 2n, 1, 5]];
+  assert.deepEqual(debts, [all, all.slice(2), all.slice(3), [[4n, 0n, 0, 6]]]);
+  assert.deepEqual((await storage.read()).queue, {});
+});
+
+test('batch delivery units follow the largest committed unit through partial receipts and overflow', async () => {
+  const storage = new sdk.MemoryStorage(), state = sdk.fresh();
+  await storage.write(state);
+  const lease = await storage.lock('install', true);
+  try {
+    const ledger = storage[sdk.memoryLedger](state), max = (1n << 64n) - 1n;
+    const entries = [3n, max, 7n, 9n].map((unit, i) => {
+      const row = {queue: 1n, key: 'one', order: BigInt(i), intent: BigInt(i), caller: null, want, args: bytes(i), at: 1};
+      const delivery = {unit, index: 0, stream: 's', epoch: 1n, outcome: {tag: 'Returned', value: bytes(i)}};
+      return {slot: ledger.admitOne(row, true), delivery};
+    });
+    ledger.commitSettle(entries, [], [], true, undefined, 3);
+    assert.equal(entries[3].slot.delivery, undefined);
+    assert.equal(ledger.nextDeliveryUnit(0), max + 1n);
+    ledger.commitReceiptOne(entries[1].slot);
+    assert.equal(ledger.nextDeliveryUnit(0), 8n);
+    ledger.commitReceipt([entries[0].slot, entries[2].slot]);
+    assert.equal(ledger.nextDeliveryUnit(0), 0n);
+    assert.deepEqual(Object.values((await storage.read()).queue).map(row => row.intent), [3n]);
+  } finally { await lease.release(); }
+});
+
+test('a replaced final slot refuses the whole adjacent settlement without publishing the valid prefix', async t => {
+  const {client, storage, calls, emit} = await openOrdered(t, [want], 4);
+  const published = [];
+  client.observe(unit => { if (unit.tag === 'Batch') published.push(...unit.fates); });
+  const pending = [10, 11, 12].map(n => client.call(want, bytes(n), raw => raw[0]));
+  const outcomes = Promise.allSettled(pending);
+  await t.waitFor(() => assert.equal(calls.length, 3));
+  const state = await storage.read();
+  const [key, row] = Object.entries(state.queue).find(([, value]) => value.intent === pending[2].intent);
+  assert.equal(await storage.patch(state, {}, {[key]: {...row, intent: row.intent ^ 1n}}), true);
+  const before = await storage.read();
+  const replies = calls.map(({handle, epoch, position, send_id, arg}) =>
+    ({handle, epoch, position, send_id, result: {tag: 'Decided', value: {tag: 'Returned', value: arg}}}));
+  emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [], replies.slice(0, 2), none, none]});
+  emit({tag: 'Batch', values: [2n, {tag: 'Holder'}, 0n, [], [], [], replies.slice(2), none, none]});
+  await t.waitFor(() => assert.equal(client.state, 'Incompatible'));
+  assert.deepEqual(published, []);
+  assert.deepEqual(await storage.read(), before);
+  await client.close();
+  assert.ok((await outcomes).every(result => result.value?.tag !== 'Returned'));
+});
