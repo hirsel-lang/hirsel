@@ -36,7 +36,7 @@ pub(crate) fn config(
     retired_bytes: u64,
 ) -> Config {
     Config {
-        abi: Config::MODULE_ABI,
+        abi: Config::module_abi(),
         policy,
         mask,
         band_bytes,

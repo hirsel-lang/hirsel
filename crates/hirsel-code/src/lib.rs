@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 mod bindings;
@@ -188,8 +188,10 @@ impl PrelinkedEntry {
 }
 
 impl Config {
-    pub const MODULE_ABI: ContentHash =
-        ContentHash(*include_bytes!(concat!(env!("OUT_DIR"), "/module-abi")));
+    pub fn module_abi() -> ContentHash {
+        static ABI: OnceLock<ContentHash> = OnceLock::new();
+        *ABI.get_or_init(hirsel_mod::abi)
+    }
     pub const BATCH: Duration = Duration::from_micros(250);
 }
 

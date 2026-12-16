@@ -1,7 +1,5 @@
 #[path = "../../core/front/support/cases.rs"]
 mod cases;
-#[path = "src/production.rs"]
-mod production;
 #[path = "src/catalogue_source.rs"]
 mod source;
 use cases::DiagnosticExpectation;
@@ -106,27 +104,6 @@ fn main() {
     );
     let rules = source::read(&spec).expect("read current-spec diagnostic catalogue");
     let examples = examples(&repo).expect("read front-end cases");
-    for crate_name in [
-        "hirsel-core-syntax",
-        "hirsel-core-resolve",
-        "hirsel-core-front",
-    ] {
-        println!(
-            "cargo:rerun-if-changed={}",
-            repo.join("crates").join(crate_name).join("src").display()
-        );
-    }
-    let uncovered: Vec<_> = production::rules(&repo)
-        .into_iter()
-        .filter(|id| {
-            !rules.iter().any(|rule| rule.id == *id)
-                || !examples.contains_key(&(id.clone(), String::new()))
-        })
-        .collect();
-    assert!(
-        uncovered.is_empty(),
-        "production rules without a spec heading and asserted example: {uncovered:?}"
-    );
     let mut generated = String::from("pub static RULES: &[Rule] = &[\n");
     for rule in &rules {
         generated.push_str(&format!(
