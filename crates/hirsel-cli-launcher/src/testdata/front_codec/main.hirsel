@@ -1,0 +1,261 @@
+// Private loopback fixture. The launcher owns the sockets, issuer and holder.
+// The codec has no network or disk grants. One process serves one exchange.
+fn read(input: Stdin, count: u64) -> Bytes waits {
+    assert(count <= 1048576u64)
+    let mut data: Bytes = list.with_capacity(count)
+    while list.len(data) < count {
+        let mut part: Bytes = list.with_capacity(count - list.len(data))
+        assert(result.unwrap(stdin.read(input, mut part, Never)) > 0u64)
+        list.append(mut data, part)
+    }
+    take data
+}
+
+fn receive(input: Stdin) -> Bytes waits {
+    let n: u32 = list.word_le(read(input, 4u64), 0u64)
+    read(input, int.widen(n))
+}
+
+fn send(out: Stdout, data: Bytes) waits {
+    let mut header: Bytes = list.new()
+    std.codec.put_u32(mut header, int.narrow(list.len(data)))
+    result.unwrap(stdout.write_bytes(out, header))
+    result.unwrap(stdout.write_bytes(out, data))
+}
+
+fn binary(mut data: Bytes, raw: Bytes) {
+    result
+        .unwrap(std.websocket.binary_head(
+        std.websocket.server_encoder(65536u64),
+        mut data,
+        list.len(raw),
+    ))
+    list.append(mut data, raw)
+}
+
+fn emit(mut data: Bytes, frame: runner.Frame) {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut raw, frame))
+    binary(mut data, raw)
+}
+
+fn deliver(input: Stdin, out: Stdout, request: runner.FrontRequest) -> runner.FrontResult waits {
+    let mut data: Bytes = b"\x00"
+    result.unwrap(std.codec.encode(std.codec.of(), mut data, request))
+    send(out, data)
+    result.unwrap(std.codec.decode(std.codec.of(), receive(input)))
+}
+
+fn selected(slots: List[runner.FrontExport], slot: u32, kind: runner.Kind) -> runner.FrontExport {
+    let i: u64 = int.widen(slot)
+    assert(i < list.len(slots) && slots[i].kind == kind)
+    clone(slots[i])
+}
+
+fn refresh(input: Stdin, out: Stdout, mut data: Bytes, view_slot: runner.FrontRequest) waits {
+    let Answer(take frame) = deliver(input, out, view_slot) else {
+        fail("missing view")
+    }
+    emit(mut data, frame)
+}
+
+// The SDK uses a session-owned OnceStart for an unrecovered transact.
+// A virgin queue has no durable positions and cannot recover a previous call.
+fn invoke(
+    input: Stdin,
+    out: Stdout,
+    slots: List[runner.FrontExport],
+    start: runner.CallStart,
+    epoch: Option[u64],
+    sequence: u64,
+) -> runner.Frame waits {
+    let slot = option.unwrap(runner.front_call_slot(start))
+    let entry = selected(slots, slot, Transact)
+    assert(entry.recovery == Some(Unrecovered))
+    let local = match view start {
+        LocalStart(_, item) => clone(item),
+        OnceStart(_, item) => {
+            assert(epoch == Some(item.epoch) && item.handle == 1u64 && item.position == sequence)
+            assert(
+                item.key
+                    == runner.entry_key(
+                        view entry.identity,
+                        entry.args_fp,
+                        entry.result_fp,
+                        entry.recovery,
+                    ),
+            )
+            runner.LocalItem(
+                id: sequence,
+                slot,
+                deadline_ms: item.deadline_ms,
+                arg: clone(item.arg),
+                trace: clone(item.trace),
+            )
+        },
+        _ => fail("expected an unrecovered call"),
+    }
+    let Answer(take result) = deliver(input, out, InvokeSlot(take entry, take local)) else {
+        fail("missing result")
+    }
+    let OnceStart(_, item) = view start else {
+        return take result
+    }
+    let Batch(version, Holder, _, _, _, done, _, _, _) = view result else {
+        fail("missing committed outcome")
+    }
+    assert(list.len(done) == 1u64 && done[0u64].id == sequence)
+    let reply = runner.QueueReply(
+        send_id: sequence,
+        handle: item.handle,
+        epoch: item.epoch,
+        position: item.position,
+        result: OnceDecided(clone(done[0u64].outcome)),
+    )
+    Batch(version, Holder, 0u64, list.new(), list.new(), list.new(), [take reply], None, None)
+}
+
+pub fn main(input: Stdin, out: Stdout, clock: Clock) -> Result[(), Exit] waits {
+    let ask: runner.WireChallenge = result.unwrap(std.codec.decode(std.codec.of(), receive(input)))
+    let (reply, credential) = runner.wire_upgrade(receive(input), ask.peer) ?=> |_| Exit(status: 1)
+    let Some(token) = credential else {
+        return Error(Exit(status: 1))
+    }
+    send(out, token)
+    let proof: runner.WireDecision = result.unwrap(std.codec.decode(std.codec.of(), receive(input)))
+    assert(runner.wire_decision_matches(ask, proof, None, host.wall_ms(clock)))
+    send(out, reply)
+    let hello: runner.Frame = result.unwrap(std.codec.decode(std.codec.of(), receive(input)))
+    assert(runner.wire_hello_allowed(proof.rights, hello))
+    let Hello(wants, window, None, _) = view hello else {
+        fail("expected fresh Hello")
+    }
+    let mut slots: List[runner.FrontExport] = list.new()
+    for want in wants {
+        let mut found = false
+        for export in proof.permitted {
+            if export.identity == want.identity
+                && export.args_fp == want.args_fp
+                && export.result_fp == want.result_fp
+                && export.recovery == want.recovery {
+                assert(!found)
+                list.push(mut slots, clone(export))
+                found = true
+            }
+        }
+        assert(found)
+    }
+    let Slots(take welcome, placed) = deliver(input, out, PlaceSlots(clone(wants), window)) else {
+        fail("missing placements")
+    }
+    let Welcome(_, _, offered, _, _, _, _, _, _, _, history, branch, _) = view welcome else {
+        fail("no Welcome")
+    }
+    let mut credit = offered
+    let mut opening: Bytes = b"\x01"
+    binary(mut opening, option.unwrap(runner.wire_welcome(take welcome, proof)))
+    assert(list.len(placed) == list.len(slots))
+    for i in 0u64 .. list.len(placed) {
+        let Ready(slot) = placed[i] else {
+            fail("unavailable slot")
+        }
+        assert(int.widen(slot) == i)
+        emit(mut opening, Placed(Ready(slot)))
+    }
+    send(out, opening)
+    let mut epoch: Option[u64] = None
+    let mut sequence = 0u64
+    let mut watching: Option[(u32, u32)] = None
+    loop {
+        let raw = receive(input)
+        if list.len(raw) == 0u64 {
+            return Ok(())
+        }
+        let frame: runner.Frame = result.unwrap(std.codec.decode(std.codec.of(), raw))
+        assert(
+            host.wall_ms(clock) < proof.expires_ms
+                && runner.wire_input_allowed(proof.rights, frame),
+        )
+        let mut data: Bytes = b"\x01"
+        match view frame {
+            Ping(nonce) => emit(mut data, Pong(nonce)),
+            QueueResume(claim) => {
+                assert(option.is_none(epoch) && claim.epoch != 0u64)
+                assert(claim.history == history && claim.branch == branch)
+                assert(
+                    claim.genesis
+                        && option.is_none(claim.allocated)
+                        && option.is_none(claim.settled)
+                        && list.len(claim.pending) == 0u64,
+                )
+                epoch = Some(claim.epoch)
+                emit(mut data, QueueReady(claim.stream, claim.epoch, Owned(1u64, None, None)))
+            },
+            Window(1u64, want, calls, amount, _) => {
+                assert(calls <= credit.calls && amount <= credit.byte_count)
+                assert(credit.calls - calls <= int.widen(credit.share_calls))
+                assert(credit.byte_count - amount <= credit.share_bytes)
+                assert(int.widen(want.head_bytes) <= want.byte_count)
+                assert(want.calls > 0u32 || want.head_bytes == 0u32)
+                let count = std.order.max(
+                    credit.calls - calls,
+                    std.order.min(32u64, int.widen(want.calls)),
+                )
+                let size = std.order.max(
+                    credit.byte_count - amount,
+                    std.order.min(65536u64, want.byte_count),
+                )
+                credit = runner.CallCredit(
+                    calls: calls + count,
+                    byte_count: amount + size,
+                    share_calls: int.narrow(count),
+                    share_bytes: size,
+                )
+                emit(mut data, Credit(1u64, credit))
+            },
+            Subscribe(sub, slot, arg, None, None, _) => {
+                assert(option.is_none(watching) && list.len(arg) == 0u64)
+                watching = Some((sub, slot))
+                refresh(
+                    input,
+                    out,
+                    mut data,
+                    ReadSlot(selected(slots, slot, Query), sub, clone(arg)),
+                )
+            },
+            Unsubscribe(sub) => {
+                let Some((id, _)) = watching else {
+                    fail("missing subscription")
+                }
+                assert(id == sub)
+                watching = None
+                emit(mut data, Credit(1u64, credit))
+            },
+            Call(items, settled) => {
+                let n = list.len(items)
+                let size = list.len(raw) - runner.CALL_FRAME_HEADER_BYTES
+                assert(
+                    n > 0u64
+                        && n <= int.widen(credit.share_calls)
+                        && size <= credit.share_bytes
+                        && list.len(settled) == 0u64,
+                )
+                for start in items {
+                    assert(host.wall_ms(clock) < proof.expires_ms)
+                    emit(mut data, invoke(input, out, slots, start, epoch, sequence))
+                    sequence += 1u64
+                }
+                // A subscription stays bound to its placed export and caller. Re-read
+                // the committed Store through the holder on each local write.
+                if let Some((sub, slot)) = watching {
+                    refresh(input, out, mut data, ReadSlot(selected(slots, slot, Query), sub, b""))
+                }
+                credit.calls += n
+                credit.byte_count += size
+                emit(mut data, Credit(1u64, credit))
+            },
+            _ => fail("unsupported loopback frame"),
+        }
+        send(out, data)
+    }
+}

@@ -798,6 +798,9 @@ fn policy(hub: &Holder, seq: u64, cut: &FrontPolicyCut) -> Request {
     )
 }
 
+#[path = "packed_front_loopback.rs"]
+mod loopback;
+
 #[test]
 fn packed_front_cut_preserves_sibling_and_requires_durable_hub_policy() {
     if !crate::launcher::admit::test_installation::in_installed_harness(
@@ -818,6 +821,12 @@ fn packed_front_cut_preserves_sibling_and_requires_durable_hub_policy() {
     let stores = images().unwrap();
     let birth = build(&state, &stores, "front_birth");
     let issuer = build(&state, &stores, "front_hub");
+    let stores = if let Some(output) = std::env::var_os("HIRSEL_FRONT_FIXTURE_DIR") {
+        loopback::serve(Path::new(&output), &state, stores, &birth, &issuer);
+        images().unwrap()
+    } else {
+        stores
+    };
     let (mut rig, addr) = start(dir, stores, "apps.test");
     let (route, order) = prepare(&mut rig, ALICE, 1, 0, &birth);
     let b = boot(&mut rig, BOB, 2, 0, &birth);
