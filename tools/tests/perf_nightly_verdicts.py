@@ -350,7 +350,7 @@ class RefreshTest(unittest.TestCase):
                       page)
         self.assertIn(f"Last valid · current · measured at {HEAD[:12]} on {self.MEASURED_AT}, age 1d 0h"
                       " · 1/2 admitted rows measured", page)
-        self.assertIn("| Native compute and stdlib | arena, awfy, core-std, pool | 2 | 1 | 0 | – |", page)
+        self.assertIn("| Native compute and stdlib | arena, awfy, core-std, pool | 2 | 1 | 0 | nightly i9 pairs |", page)
 
 
 class KitAgreementTest(unittest.TestCase):
@@ -372,6 +372,37 @@ class VoprStatusTest(unittest.TestCase):
         self.assertIn("VOPR startup-failed, 0 seeds ·", current)
         stale = render.correctness(catalog, [record], finished + vopr_status.STALE_AFTER + timedelta(seconds=1))
         self.assertIn("VOPR stale, no receipt since 2026-12-07 (last startup-failed, 0 seeds at eeeeeeee) ·", stale)
+
+
+class FlowIntakeTest(unittest.TestCase):
+    """A producer flow's runs on the board: a row the newest run failed keeps its last valid value, labelled as
+    reuse with that run's commit and age, and a record outside the contract is refused on the page."""
+
+    def run_record(self, commit, finished, rows):
+        return {"schema": render.FLOW_SCHEMA, "flow": "wasm-start", "commit": commit, "inputs": "1" * 64,
+                "environment": "2" * 64, "started_at": finished.replace("T20", "T19"), "finished_at": finished,
+                "rows": rows}
+
+    def test_a_failed_newest_run_shows_the_last_valid_value_as_reuse_and_a_foreign_record_is_refused(self):
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state)
+        runs = state / "flows/wasm-start"
+        runs.mkdir(parents=True)
+        fresh = {"outcome": "ok", "unit": "ms", "samples": [4, 2, 3]}
+        (runs / "1.json").write_text(json.dumps(self.run_record(HEAD, "2026-12-08T20:00:00Z", {
+            "wasm-start/fresh": fresh, "wasm-start/reuse": {"outcome": "ok", "unit": "ms", "samples": [1]}})))
+        (runs / "2.json").write_text(json.dumps(self.run_record("d" * 40, "2026-12-09T20:00:00Z", {
+            "wasm-start/fresh": {"outcome": "timeout", "reason": "no first frame in 60 s"},
+            "wasm-start/reuse": {"outcome": "ok", "unit": "ms", "samples": [0.5, 0.7]}})))
+        (runs / "3.json").write_text(json.dumps(self.run_record(HEAD, "2026-12-09T21:00:00Z", {
+            "cold-install/first": fresh})))
+        page = render.flow_results(state, datetime(2026, 12, 9, 20, 0, tzinfo=timezone.utc))
+        self.assertIn(f"| `wasm-start/fresh` | 3 ms | 3 | {HEAD[:12]} on 2026-12-08 20:00Z | newest run timeout:"
+                      " no first frame in 60 s; last valid, reused; current, age 1d 0h |", page)
+        self.assertIn(f"| `wasm-start/reuse` | 0.6 ms | 2 | {'d' * 12} on 2026-12-09 20:00Z | current, age 0d 0h |",
+                      page)
+        self.assertIn("`flows/wasm-start/3.json` refused: flow row cold-install/first is outside wasm-start/", page)
+        self.assertIn("| Cold install to first runnable app | not measured | – | – | no producer run recorded |", page)
 
 
 if __name__ == "__main__":

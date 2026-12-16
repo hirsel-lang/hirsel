@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
+from statistics import median
 
 from perf_board import kyber, output, speedtest, wire
 from perf_board.nightly import (COUNT, COVERAGE, CORE_STD, CROSS_PLACE_ARMS, CROSS_PLACE_ROWS, FAILED, OUTCOMES,
@@ -103,8 +104,9 @@ def nightly(state, now=None):
     try:
         report = json.loads((state / "nightly/latest.json").read_bytes())
     except FileNotFoundError:
-        return ("Nightly · 0 rows admitted · awaiting the first qualified run\n\n" + flows(None, {}, _admission(state)) + "\n\n"
-                + cross_place({}) + "\n\n" + core_std({}))
+        return "\n\n".join(["Nightly · 0 rows admitted · awaiting the first qualified run",
+                            flows(None, {}, _admission(state)), flow_results(state, now), cross_place({}),
+                            core_std({})])
     admitted = wire.count(report["admitted"], "admitted rows")
     measured = wire.count(report["measured"], "measured rows")
     previous = report["admitted_week_ago"]
@@ -161,7 +163,7 @@ def nightly(state, now=None):
             if len(items) > SHOWN:
                 lines.append(f"- {len(items) - SHOWN} more not shown; all {len(items)} are in `{record}`")
             sections.append("\n".join(lines))
-    return "\n\n".join(sections + [flows(shown, report.get("coverage"), _admission(state)),
+    return "\n\n".join(sections + [flows(shown, report.get("coverage"), _admission(state)), flow_results(state, now),
                                     cross_place(shown.get("cross_place", {})), core_std(shown.get("core_std", {}))])
 
 
@@ -171,11 +173,78 @@ FLOWS = (
     ("Native compute and stdlib", ("arena", "awfy", "core-std", "pool"), None),
     ("Frame pacing", ("frames",), None),
     ("Cross-Place call latency", ("cross-place",), None),
-    ("Cold install to first runnable app", (), "fresh-bootstrap check (pass or fail, no timing series)"),
-    ("Edit to diagnostic to live response", (), "bench/perf-canary dev rows, not scheduled on this board"),
-    ("Wasm fresh start and reuse", (), "none located"),
-    ("Compile, test and cache cost", (), "build event logs only, no scheduled series"),
+    ("Cold install to first runnable app", (), "cold-install"),
+    ("Edit to diagnostic to live response", (), "edit-live"),
+    ("Wasm fresh start and reuse", (), "wasm-start"),
+    ("Compile, test and cache cost", (), "compile-cache"),
 )
+# A flow without a nightly family is measured by its own producer, which writes one `hirsel.perf-flow/1` record per
+# actual run to `flows/<flow>/` in the state directory; README.md gives the contract.
+FLOW_SCHEMA = "hirsel.perf-flow/1"
+FLOW_UNITS = ("s", "ms", "bytes", "count", "ratio")
+FLOW_OUTCOMES = ("ok", "failed", "timeout", "invalid")
+
+
+def flow_record(raw, flow):
+    """One producer run of `flow`, or ValueError with the refusal."""
+    record = wire.decode(raw)
+    wire.object_fields(record, {"schema", "flow", "commit", "inputs", "environment", "started_at", "finished_at",
+                                "rows"})
+    wire.require(record["schema"] == FLOW_SCHEMA and record["flow"] == flow, "foreign flow record")
+    wire.digest(record["commit"], "flow commit", (40,))
+    wire.digest(record["inputs"], "flow inputs")
+    wire.digest(record["environment"], "flow environment")
+    wire.require(wire.utc(record["started_at"]) <= wire.utc(record["finished_at"]), "flow run ends before it starts")
+    wire.require(isinstance(record["rows"], dict) and bool(record["rows"]), "flow run has no rows")
+    for row, result in record["rows"].items():
+        wire.require(wire.identifier(row).startswith(flow + "/"), f"flow row {row} is outside {flow}/")
+        wire.require(isinstance(result, dict) and result.get("outcome") in FLOW_OUTCOMES, "invalid flow outcome")
+        if result["outcome"] != "ok":
+            wire.object_fields(result, {"outcome", "reason"})
+            wire.text(result["reason"], "flow failure")
+            continue
+        wire.object_fields(result, {"outcome", "unit", "samples"})
+        wire.require(result["unit"] in FLOW_UNITS, "invalid flow unit")
+        wire.require(isinstance(result["samples"], list) and bool(result["samples"])
+                     and all(type(value) in (int, float) and math.isfinite(value) and value >= 0
+                             for value in result["samples"]), "invalid flow samples")
+    return record
+
+
+def flow_results(state, now):
+    """Each producer flow's newest run, and per row the newest run that measured it: a row the newest run did not
+    measure shows its last valid value, labelled with that run's commit, time and age. Reuse is never a run."""
+    lines = ["| Flow row | Median | Samples | Measured at | Status |", "| --- | ---: | ---: | --- | --- |"]
+    notes = []
+    for title, _, flow in FLOWS[3:]:
+        runs, refused = [], []
+        for path in sorted((state / "flows" / flow).glob("*.json")):
+            try:
+                runs.append(flow_record(path.read_bytes(), flow))
+            except (KeyError, OSError, ValueError) as error:
+                refused.append(f"`flows/{flow}/{path.name}` refused: {_safe(error)}")
+        notes += refused
+        if not runs:
+            lines.append(f"| {title} | not measured | – | – | no producer run recorded |")
+            continue
+        runs.sort(key=lambda run: run["finished_at"])
+        newest = runs[-1]
+        for row in sorted({row for run in runs for row in run["rows"]}):
+            run = next((run for run in reversed(runs) if run["rows"].get(row, {}).get("outcome") == "ok"), None)
+            tonight = newest["rows"].get(row)
+            failed = "" if tonight is None or tonight["outcome"] == "ok" else (
+                f"newest run {tonight['outcome']}: {_safe(tonight['reason'], 120)}; ")
+            if run is None:
+                lines.append(f"| `{row}` | not measured | – | – | {failed}no valid run |")
+                continue
+            result = run["rows"][row]
+            moment = datetime.fromisoformat(wire.utc(run["finished_at"]))
+            fresh = now - moment <= VALID_FOR
+            reused = "" if run is newest else "last valid, reused; "
+            lines.append(f"| `{row}` | {median(result['samples']):g} {result['unit']} | {len(result['samples'])}"
+                         f" | {run['commit'][:12]} on {moment:%Y-%m-%d %H:%MZ} | {failed}{reused}"
+                         f"{'current' if fresh else 'stale'}, age {_age(now - moment)} |")
+    return "\n".join(lines + ([""] + [f"- {note}" for note in notes] if notes else []))
 
 
 def _admission(state):
@@ -191,21 +260,21 @@ def flows(shown, tonight, admitted):
     """One row per flow: admitted rows, rows measured at the shown night, and tonight's failed or stale rows of
     its nightly families. A night that ended before measuring records no coverage: that count is unknown."""
     families = tonight or {}
-    lines = ["| Flow | Families | Admitted | Measured at last valid | Failed or stale tonight | Producer elsewhere |",
+    lines = ["| Flow | Families | Admitted | Measured at last valid | Failed or stale tonight | Producer |",
              "| --- | --- | ---: | ---: | ---: | --- |"]
     measured = {}
     for row in (shown or {}).get("readings", {}):
         measured[row.split("/", 1)[0]] = measured.get(row.split("/", 1)[0], 0) + 1
     for name, members, elsewhere in FLOWS:
         if not members:
-            # A flow without a producer here is a gap, never a bench: no counts that could read as measured zeros.
-            lines.append(f"| {name} | none | not measured | not measured | not measured | {elsewhere} |")
+            # Not a nightly family: its own producer's runs are in the flow table, never counted as nightly rows.
+            lines.append(f"| {name} | none | not nightly | not nightly | not nightly | `flows/{elsewhere}/` |")
             continue
         entries = [families.get(member, {}) for member in members]
         troubled = ("unknown" if tonight is None
                     else sum((entry.get("failed") or 0) + (entry.get("stale") or 0) for entry in entries))
         lines.append(f"| {name} | {', '.join(members)} | {sum(admitted.get(m, 0) for m in members)}"
-                     f" | {sum(measured.get(m, 0) for m in members)} | {troubled} | – |")
+                     f" | {sum(measured.get(m, 0) for m in members)} | {troubled} | nightly i9 pairs |")
     return "\n".join(lines)
 
 

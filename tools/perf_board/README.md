@@ -338,7 +338,9 @@ regression verdict. Beside it the page shows the newest complete night as
 and `stale` past 72 hours. The tables reuse that night's values and say so;
 reuse is never a run or a measured row. A newest record more than two days old
 is shown as `Nightly stale`. A flow table maps the profile's user flows to the
-families that measure them, and marks the flows no family measures as `not measured`; they are gaps, never counted as benches. `run` exits 0 for a complete night and for a night with
+nightly families that measure them; a flow no family measures is `not nightly`
+and names its producer directory (see Flow producers). `run` exits 0 for a
+complete night and for a night with
 no work (`unchanged`, `rebased`, `stale-admission`, `deferred-capacity`, or
 a night another run recorded) and 1 for `producer-failed`, `invalid-input`,
 `timeout` or `infrastructure`, so the timer unit fails.
@@ -355,3 +357,30 @@ advances its failure streak, and the third such night evicts the row.
 The service reads `HIRSEL_I9_HOST`, `HIRSEL_I9_SCHEDULER_ADDRESS` and
 `HIRSEL_I9_LOCK` from its environment file. Templates are in
 `deploy/perf-board/`.
+
+## Flow producers
+
+Four profile flows have no nightly family: `cold-install` (cold install to
+first runnable app), `edit-live` (edit to diagnostic to live response),
+`wasm-start` (Wasm fresh start and reuse) and `compile-cache` (compile, test
+and cache cost). Each flow's producer writes one record per actual run, by
+atomic rename, to `STATE/flows/<flow>/<name>.json`, and prunes its own old
+runs. A run that reuses earlier results writes nothing; reuse is never a run.
+
+```json
+{"schema": "hirsel.perf-flow/1", "flow": "wasm-start",
+ "commit": "<40-hex source commit>", "inputs": "<sha256 of the measured inputs>",
+ "environment": "<sha256 of the measuring host method>",
+ "started_at": "2026-12-16T19:00:00Z", "finished_at": "2026-12-16T19:20:00Z",
+ "rows": {"wasm-start/fresh": {"outcome": "ok", "unit": "ms", "samples": [41.2, 40.8]},
+          "wasm-start/reuse": {"outcome": "timeout", "reason": "no first frame in 60 s"}}}
+```
+
+Every row ID starts with `<flow>/`. An `ok` row carries a unit (`s`, `ms`,
+`bytes`, `count` or `ratio`) and at least one finite, non-negative sample. Any
+other outcome (`failed`, `timeout`, `invalid`) carries a one-line reason and no
+samples. The page shows, per row, the median of the newest run that measured it,
+with that run's commit, finish time, age and `stale` past 72 hours. A row the
+newest run did not measure keeps its last valid value, labelled as reused, beside
+the newest run's failure. A record outside this contract is refused on the page
+by file name. Flow values are never counted as nightly rows.
