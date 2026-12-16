@@ -449,7 +449,7 @@ fn serve(dir: Dir, clock: Clock, random: Random, tasks: Tasks, args: Args, entry
     super::release::RELEASE_PEAK.set(0);
 
     let assemble = |options| {
-        crate::assembly_memory::collect(|| {
+        hirsel_core_driver::testing::assembly_memory::collect(|| {
             let verified = crate::code_admission::admit_local_installed(
                 compiler,
                 &code,
