@@ -580,3 +580,123 @@ fn shared_overflow_stubs_keep_every_branch_site() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn sequential_drop_waves(waves: u64, width: u64, total_values: u64) -> String {
+    let mut out = "graph v1\nvalues \(total_values)\naddr a0 = s0\nb0:\n  address a0\n  v0 = const 0\n"
+    let mut v = 1u64
+    let mut acc = 0u64
+    for w in 0u64 .. waves {
+        let first = v
+        for j in 0u64 .. width {
+            string.push(mut out, "  v\(v) = const \(w * 100 + j + 1)\n")
+            v += 1
+        }
+        string.push(mut out, "  drop a0\n")
+        for j in 0u64 .. width {
+            string.push(mut out, "  v\(v) = add v\(acc), v\(first + j) fail b1\n")
+            acc = v
+            v += 1
+        }
+    }
+    string.push(mut out, "  return v\(acc)\nb1:\n  propagate\n")
+    out
+}
+
+fn failure_overlap_body(total_values: u64) -> String {
+    "graph v1\nvalues \(total_values)\naddr a0 = s0\nb0(v0, v1):\n  address a0\n  store a0, v0\n  v2 = const 7\n  drop a0\n  v3 = add v1, v2 fail b1\n  drop a0\n  v4 = add v3, v2 fail b1\n  return v4\nb1:\n  v5 = add v0, v1 fail b2\n  drop a0\n  return v5\nb2:\n  propagate\n"
+}
+
+@test
+fn sparse_large_bodies_compact_frames_and_keep_sparse_liveness() -> Result[(), ()] {
+    let f1 = compiled(callee(), 1, 0)
+    for n in [17271u64, direct.MAX_NAMES] {
+        let top = n - 1
+        let b = load(
+            "graph v1\nvalues \(n)\nb0:\n  v\(top) = const 42\n  v1 = call f1 (v\(top)) fail b1\n  return v\(top)\nb1:\n  propagate\n",
+        )
+        let Ok((plan, homes, live)) = direct.selection(b) else {
+            return Error(())
+        }
+        assert(exact(live, 1, [top]) && liveness.row_of(live, 0) == None)
+        assert(homes.frame == 32 && plan.frame == 32)
+        assert(homes.locs[top] == machine.Slot(16))
+        let machine.Reg(_) = homes.locs[1] else {
+            return Error(())
+        }
+        assert(direct_check.plan(b, plan) == Ok(()))
+        let m = encoded(plan, 0, 0)
+        assert(direct_check.references(m, [clone(f1)]) == Ok(()))
+    }
+    Ok(())
+}
+
+@test
+fn dense_controls_across_threshold_reuse_disjoint_spills_and_preserve_loops_and_edges() -> Result[(), ()] {
+    let rt = runtime_drop()
+    for total in [1020u64, 1030u64] {
+        let b = load(sequential_drop_waves(20, 10, total))
+        let Ok((plan, homes, _)) = direct.selection(b) else {
+            return Error(())
+        }
+        assert(homes.frame <= 192 && plan.frame == homes.frame)
+        assert(direct_check.plan(b, plan) == Ok(()))
+        let m = encoded(plan, 0, 0)
+        assert(direct_check.references(m, [clone(rt)]) == Ok(()))
+    }
+    let loop_body = load(
+        "graph v1\nvalues 1030\naddr a0 = s0\nb0(v0, v1):\n  address a0\n  store a0, v0\n  jump b1(v0, v1)\nb1(v2, v3):\n  v4 = add v2, v3 fail b2\n  drop a0\n  step fail b2\n  branch v4, b1(v3, v2), b3\nb2:\n  drop a0\n  propagate\nb3:\n  drop a0\n  v5 = add v0, v2 fail b2\n  return v5\n",
+    )
+    let Ok((lp, lh, _)) = direct.selection(loop_body) else {
+        return Error(())
+    }
+    assert(lh.frame <= 128 && lp.frame == lh.frame)
+    assert(lh.locs[0] != lh.locs[2] && lh.locs[0] != lh.locs[3] && lh.locs[0] != lh.locs[4])
+    assert(lh.locs[0] != lh.locs[1030])
+    assert(direct_check.plan(loop_body, lp) == Ok(()))
+    assert(direct_check.references(encoded(lp, 0, 0), [clone(rt)]) == Ok(()))
+    Ok(())
+}
+
+@test
+fn forced_spill_overlap_on_failure_edge_is_refused_by_checker() -> Result[(), ()] {
+    for total in [16u64, 1030u64] {
+        let b = load(failure_overlap_body(total))
+        let Ok((plan, homes, _)) = direct.selection(b) else {
+            return Error(())
+        }
+        let machine.Slot(slot_v0) = homes.locs[0] else {
+            return Error(())
+        }
+        let machine.Slot(slot_v3) = homes.locs[3] else {
+            return Error(())
+        }
+        assert(slot_v0 != slot_v3)
+        assert(direct_check.plan(b, plan) == Ok(()))
+        let mut bad = clone(plan)
+        let b0 = bad.body[0]
+        let mut rewritten = 0u64
+        for j in 0u64 .. list.len(bad.blocks[b0].ops) {
+            match bad.blocks[b0].ops[j] {
+                machine.Move(dst: machine.Slot(o), src: s) => if o == slot_v3 {
+                    bad.blocks[b0].ops[j] = machine.Move(dst: machine.Slot(slot_v0), src: s)
+                    rewritten += 1
+                },
+                machine.Move(dst: d, src: machine.Slot(o)) => if o == slot_v3 {
+                    bad.blocks[b0].ops[j] = machine.Move(dst: d, src: machine.Slot(slot_v0))
+                    rewritten += 1
+                },
+                machine.Define(loc: machine.Slot(o), name: n) => if o == slot_v3 {
+                    bad.blocks[b0].ops[j] = machine.Define(loc: machine.Slot(slot_v0), name: n)
+                    rewritten += 1
+                },
+                _ => {}
+            }
+        }
+        assert(rewritten == 3)
+        let Error(direct_check.Contents(block: blk, want: 0, ..)) = direct_check.plan(b, bad) else {
+            fail("expected failure-edge overlap refusal")
+        }
+        assert(blk == bad.body[1])
+    }
+    Ok(())
+}

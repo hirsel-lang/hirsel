@@ -1736,13 +1736,18 @@ fn direct_aarch64_quad_spills_preserve_both_edge_arguments() -> Result[(), ()] {
     assert(direct_aarch64.quad_word(false, 0, 32, 0) == Error(aarch64.Register(32)))
     assert(direct_aarch64.quad_word(true, 0, 31, 8) == Error(aarch64.Misaligned))
     assert(direct_aarch64.quad_word(false, 0, 31, 65536) == Error(aarch64.Range))
-    for n in [1025u64, 9001u64] {
-        let text = "graph v1\nvalues \(n)\nb0(v1, v2):\n  jump b1(v1, v2)\nb1(v3, v4):\n  return v3, v4\n"
+    for far in [false, true] {
+        let slot_decl = if far { "addr a0 = s8200\n" } else { "" }
+        let slot_use = if far { "  address a0\n" } else { "" }
+        let text = "graph v1\nvalues 6\n\(slot_decl)b0(v1, v2):\n\(slot_use)  step fail b2\n  jump b1(v1, v2)\nb1(v3, v4):\n  step fail b2\n  return v3, v4\nb2:\n  propagate\n"
         let args: List[u64] = [0x0123456789ABCDEFu64, 0xFEDCBA9876543210]
         let x = returned(run_body(text, args, 100, 0))
         assert(x[0] == args[0] && x[1] == 0 && x[2] == args[1])
         let b = load(text)
         let p = arm_plan_of(b)
+        if far {
+            assert(p.frame > 65536)
+        }
         let edge = arm_block(p, machine.Edge(edge: 0))
         let ops = view p.blocks[edge].ops
         let store = list.len(ops) - 2
@@ -1758,7 +1763,7 @@ fn direct_aarch64_quad_spills_preserve_both_edge_arguments() -> Result[(), ()] {
             store
         ] = direct_aarch64.Quad(load: false, rt: rt, rn: rn, offset: off + 8)
         assert(direct_check.arm_plan(b, bad) == Error(direct_check.Shape(block: edge, op: store)))
-        if n == 1025 {
+        if !far {
             let mut lost = clone(p)
             lost.blocks[edge].ops = arm_without(ops, 0)
             assert(direct_check.arm_plan(b, lost) == Error(direct_check.Shape(block: edge, op: 0)))
@@ -1769,9 +1774,10 @@ fn direct_aarch64_quad_spills_preserve_both_edge_arguments() -> Result[(), ()] {
                 direct_check.arm_plan(b, clobbered)
                     == Error(direct_check.Shape(block: edge, op: store + 1)),
             )
+            let status_quad = direct_aarch64.sp_offset(p.frame, p.status) & ~15u64
             bad.blocks[edge].ops[
                 store
-            ] = direct_aarch64.Quad(load: false, rt: rt, rn: rn, offset: p.frame - 32)
+            ] = direct_aarch64.Quad(load: false, rt: rt, rn: rn, offset: status_quad)
             assert(
                 direct_check.arm_plan(b, bad) == Error(direct_check.Status(block: edge, op: store)),
             )
@@ -1840,4 +1846,73 @@ fn direct_aarch64_plan_checks_dense_spills_across_pages() -> Result[(), ()] {
         return Ok(())
     }
     fail("missing second result")
+}
+
+@test
+fn direct_aarch64_compacts_sparse_and_dense_frames_and_rejects_fail_overlap() -> Result[(), ()] {
+    for n in [17271u64, direct.MAX_NAMES] {
+        let top = n - 1
+        let text = "graph v1\nvalues \(n)\nb0:\n  v\(top) = const 42\n  v1 = call f1 (v\(top)) fail b1\n  return v\(top)\nb1:\n  propagate\n"
+        let b = load(text)
+        let p = arm_plan_of(b)
+        assert(p.frame == 32 && direct_check.arm_plan(b, p) == Ok(()))
+        if n == 17271 {
+            let mut members: List[member.Member] = list.new()
+            list.push(mut members, arm_member(text, 0))
+            list.push(mut members, arm_member(callee(), 1))
+            assert(relocations_hold(members))
+            let l = clean(members)
+            let r = returned(execute_on(l.image, [], l.starts[0], [], 100, 64))
+            assert(r[0] == 42 && r[1] == 0)
+        }
+    }
+    for total in [1020u64, 1030u64] {
+        let text = sequential_drop_waves(16, 8, total)
+        let b = load(text)
+        let p = arm_plan_of(b)
+        assert(p.frame <= 160 && direct_check.arm_plan(b, p) == Ok(()))
+        let r = returned(run_body(text, [], 1000, 0))
+        // 16 waves of (w*100 + 1..8): sum_{w=0..15}(8*w*100 + 36) = 96000 + 576 = 96576.
+        assert(r[0] == 96576 && r[1] == 0)
+    }
+    for total in [16u64, 1030u64] {
+        let b = load(failure_overlap_body(total))
+        let Ok(h) = direct_aarch64.homes(b) else { return Error(()) }
+        let machine.Slot(slot_v0) = h.locs[0] else { return Error(()) }
+        let machine.Slot(slot_v3) = h.locs[3] else { return Error(()) }
+        assert(slot_v0 != slot_v3)
+        let p = arm_plan_of(b)
+        assert(direct_check.arm_plan(b, p) == Ok(()))
+        let off_v0 = direct_aarch64.sp_offset(p.frame, slot_v0)
+        let off_v3 = direct_aarch64.sp_offset(p.frame, slot_v3)
+        let mut bad = clone(p)
+        let b0 = bad.body[0]
+        let mut rewritten = 0u64
+        for j in 0u64 .. list.len(bad.blocks[b0].ops) {
+            match bad.blocks[b0].ops[j] {
+                direct_aarch64.Do(
+                    aarch64.Scaled(access: a, size: sz, rt: rt, rn: rn, offset: o),
+                ) => if rn == aarch64.SP && o == off_v3 {
+                    bad.blocks[b0].ops[j] = direct_aarch64.Do(
+                        aarch64.Scaled(access: a, size: sz, rt: rt, rn: rn, offset: off_v0),
+                    )
+                    rewritten += 1
+                },
+                direct_aarch64.Define(loc: machine.Slot(o), name: n) => if o == slot_v3 {
+                    bad.blocks[b0].ops[j] = direct_aarch64.Define(
+                        loc: machine.Slot(slot_v0),
+                        name: n,
+                    )
+                    rewritten += 1
+                },
+                _ => {}
+            }
+        }
+        assert(rewritten == 3)
+        let Error(direct_check.Contents(block: blk, want: 0, ..)) = direct_check.arm_plan(b, bad) else {
+            fail("expected AArch64 failure-edge overlap refusal")
+        }
+        assert(blk == bad.body[1])
+    }
+    Ok(())
 }
