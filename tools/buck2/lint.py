@@ -38,7 +38,7 @@ EDITOR_WORDS = 'crates/hirsel-core-syntax/src/symbols.rs'
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / EDITOR))
 import corpus_manifest
 DOC_INPUTS = (
-    'crates/hirsel-cli-args/src', 'crates/hirsel-distribution/src/lib.rs',
+    'crates/hirsel-cli-args/src', 'compiler/hirsel-guest-eval/package_report.hirsel',
     'core/programs/store', 'tools/doc_constants.py', 'tools/doc_gate.py',
     'tools/check_doc_refs.py', 'tools/check_spec_narration.py', doc_gate.REGISTRY,
 )

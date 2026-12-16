@@ -734,7 +734,7 @@ fn forms_that_fetch_nothing() {
         .map(|path| path.parent().unwrap().display().to_string())
         .collect::<Vec<_>>()
         .join(" or ");
-    let installer = hirsel_distribution::STANDALONE_INSTALLER;
+    let installer = "curl -fsSL https://hirsel.ai/install.sh | sh";
     PackageLaw::refuse(
         invoke(&law, "work/apps/ui", &["std@2"]),
         &format!(

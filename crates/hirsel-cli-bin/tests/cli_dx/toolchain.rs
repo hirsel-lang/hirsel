@@ -6,7 +6,7 @@ fn toolchain_diagnostics_corpus() {
     use serde_json::json;
     use std::fs;
 
-    let installer = hirsel_distribution::STANDALONE_INSTALLER;
+    let installer = "curl -fsSL https://hirsel.ai/install.sh | sh";
     let dir = tempfile::tempdir().unwrap();
     let prefix = dir.path().canonicalize().unwrap();
     let compiler = prefix.join("hirsel");
@@ -79,6 +79,21 @@ fn toolchain_diagnostics_corpus() {
         &compiler,
         &["build", "."],
         format!(
+            "no core runtime archive for {target}. Install the Hirsel toolchain with `{installer}`, or pass --runtime with a core runtime archive."
+        ),
+    );
+    // Runtime selection precedes link selection. Supply the actual archive so
+    // both link failures below exercise the link path.
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").unwrap())
+        .canonicalize()
+        .unwrap();
+    let link_args = ["build", ".", "--runtime", runtime.to_str().unwrap()];
+    refuse(
+        &compiler,
+        &link_args,
+        format!(
             "no link driver for {target}. Install the Hirsel toolchain with `{installer}`, pass --cc /path/to/clang, or set LLVM_SYS_231_PREFIX to an LLVM 23.1 installation with bin/clang."
         ),
     );
@@ -89,7 +104,7 @@ fn toolchain_diagnostics_corpus() {
     );
     refuse(
         &compiler,
-        &["build", "."],
+        &link_args,
         format!(
             "the installed link recipe for {target} is missing at {}. Reinstall the Hirsel toolchain with `{installer}`.",
             prefix.join("link/native.json").display()

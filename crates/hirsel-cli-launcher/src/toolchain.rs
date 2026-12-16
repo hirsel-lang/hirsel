@@ -1,3 +1,5 @@
+pub use hirsel_cli_package::receipt::observe_install;
+use hirsel_cli_package::receipt::{RuntimeArchive, ToolchainRefusal as Refusal, no_supplier};
 use hirsel_core_driver::{
     NativeStop,
     installation::{self, Flavour, Installed, MissingInstalledLinkInput, Observation},
@@ -5,115 +7,19 @@ use hirsel_core_driver::{
 };
 use hirsel_core_ids::launch::TestSweep;
 use hirsel_core_layout::Target;
-use hirsel_distribution::STANDALONE_INSTALLER;
 use hirsel_pkg::installed::PackageRefusal;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 
-enum Refusal<'a> {
-    NoRegistration {
-        request: &'a str,
-        executable: Option<&'a Path>,
-        alternative: &'a str,
-    },
-    MissingInstalledInput {
-        input: &'a str,
-        path: &'a Path,
-    },
-    MissingLinkInput(&'a MissingInstalledLinkInput),
-    NoInstalledLink {
-        target: &'a str,
-        root: &'a Path,
-    },
-    NoLinkDriver(&'a str),
-    MissingLinkDriver(&'a Path),
-    NoRuntime {
-        archive: &'a str,
-        target: &'a str,
-        shipped: bool,
-        allow_override: bool,
-    },
-    MissingExplicitRuntime {
-        archive: &'a str,
-        path: &'a Path,
-    },
-    UnsupportedTarget(&'a str),
+fn no_registration(request: &str, executable: Option<&Path>, alternative: &str) -> String {
+    let paths = executable
+        .into_iter()
+        .flat_map(installation::registration_paths)
+        .map(|path| path.display().to_string())
+        .collect();
+    Refusal::NoRegistration(request, paths, alternative).render()
 }
-
-impl Refusal<'_> {
-    fn render(self) -> String {
-        let install = || format!("Install the Hirsel toolchain with `{STANDALONE_INSTALLER}`");
-        let reinstall = || format!("Reinstall the Hirsel toolchain with `{STANDALONE_INSTALLER}`");
-        match self {
-            Self::NoRegistration {
-                request,
-                executable,
-                alternative,
-            } => {
-                let expected = executable
-                    .into_iter()
-                    .flat_map(installation::registration_paths)
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(" or ");
-                let location = if expected.is_empty() {
-                    " beside the compiler".into()
-                } else {
-                    format!(" at {expected}")
-                };
-                format!(
-                    "{request} needs the toolchain registration{location}. {}{alternative}.",
-                    install()
-                )
-            }
-            Self::MissingInstalledInput { input, path } => format!(
-                "the installed {input} is missing at {}. {}.",
-                path.display(),
-                reinstall(),
-            ),
-            Self::MissingLinkInput(input) => format!("{input}. {}.", reinstall()),
-            Self::NoInstalledLink { target, root } => format!(
-                "the toolchain at {} has no link recipe for {target}. {}.",
-                root.display(),
-                reinstall(),
-            ),
-            Self::NoLinkDriver(target) => format!(
-                "no link driver for {target}. {}, pass --cc /path/to/clang, or set LLVM_SYS_231_PREFIX to an LLVM 23.1 installation with bin/clang.",
-                install(),
-            ),
-            Self::MissingLinkDriver(path) => format!(
-                "the selected link driver {} is missing. Pass --cc with the path to an installed clang.",
-                path.display(),
-            ),
-            Self::NoRuntime {
-                archive,
-                target,
-                shipped,
-                allow_override,
-            } => {
-                let cause = format!("no {archive} for {target}");
-                match (shipped, allow_override) {
-                    (true, true) => format!(
-                        "{cause}. {}, or pass --runtime with a {archive}.",
-                        install()
-                    ),
-                    (true, false) => format!("{cause}. {}.", reinstall()),
-                    (false, true) => format!("{cause}. Pass --runtime with a {archive}."),
-                    (false, false) => cause,
-                }
-            }
-            Self::MissingExplicitRuntime { archive, path } => format!(
-                "the requested {archive} is missing at {}. Pass --runtime with an existing archive.",
-                path.display(),
-            ),
-            Self::UnsupportedTarget(target) => format!("unsupported target `{target}`"),
-        }
-    }
-}
-
-use hirsel_cli_package::toolchain::no_supplier;
-pub use hirsel_cli_package::toolchain::observe_install;
 
 pub fn diagnostic(error: &(dyn Error + 'static)) -> String {
     let inner = match error.downcast_ref::<NativeStop>() {
@@ -123,20 +29,19 @@ pub fn diagnostic(error: &(dyn Error + 'static)) -> String {
             .and_then(io::Error::get_ref),
     };
     if let Some(input) = inner.and_then(|inner| inner.downcast_ref::<MissingInstalledLinkInput>()) {
-        return Refusal::MissingLinkInput(input).render();
+        return Refusal::MissingLinkInput(input.to_string()).render();
     }
     if let Some(refusal) = inner.and_then(|inner| inner.downcast_ref::<PackageRefusal>()) {
         return match refusal {
             PackageRefusal::NoSupplier(package) => no_supplier(package),
-            PackageRefusal::NoRegistration(package) => Refusal::NoRegistration {
-                request: &package.to_string(),
-                executable: hirsel_host_tools::compiler_executable().ok().as_deref(),
-                alternative: "",
-            }
-            .render(),
-            PackageRefusal::MissingArchive { .. } => format!(
-                "{refusal}. Restore the archive from the build that supplied this toolchain."
+            PackageRefusal::NoRegistration(package) => no_registration(
+                &package.to_string(),
+                hirsel_host_tools::compiler_executable().ok().as_deref(),
+                "",
             ),
+            PackageRefusal::MissingArchive { .. } => {
+                Refusal::MissingArchive(refusal.to_string()).render()
+            }
         };
     }
     missing_temp_dir(error, &std::env::temp_dir()).unwrap_or_else(|| error.to_string())
@@ -150,10 +55,7 @@ fn missing_temp_dir(error: &(dyn Error + 'static), temp: &Path) -> Option<String
     if temp.try_exists().unwrap_or(true) || !is_missing_temp_dir_error(os, temp) {
         return None;
     }
-    Some(format!(
-        "{error}: the temporary directory {} does not exist; create it or set TMPDIR to an existing directory",
-        temp.display()
-    ))
+    Some(Refusal::MissingTempDir(error.to_string(), temp.display().to_string()).render())
 }
 
 fn is_missing_temp_dir_error(os: &io::Error, temp: &Path) -> bool {
@@ -194,16 +96,8 @@ pub fn require_installation(
     request: &str,
     alternative: &str,
 ) -> io::Result<Installed> {
-    Installed::discover(executable)?.ok_or_else(|| {
-        io::Error::other(
-            Refusal::NoRegistration {
-                request,
-                executable: Some(executable),
-                alternative,
-            }
-            .render(),
-        )
-    })
+    Installed::discover(executable)?
+        .ok_or_else(|| io::Error::other(no_registration(request, Some(executable), alternative)))
 }
 
 pub fn assembly_options(
@@ -362,7 +256,7 @@ pub fn native_target(target: &str) -> Result<Target, String> {
 
 pub fn installed_input(path: PathBuf, input: &str) -> io::Result<PathBuf> {
     present(&path, || {
-        Refusal::MissingInstalledInput { input, path: &path }.render()
+        Refusal::MissingInstalledInput(input, path.display().to_string()).render()
     })?;
     Ok(path)
 }
@@ -381,11 +275,7 @@ fn present(path: &Path, missing: impl FnOnce() -> String) -> io::Result<()> {
 pub fn installed_link(installed: &Installed, target: &str) -> io::Result<Link> {
     let recipe = installed.link(target).ok_or_else(|| {
         io::Error::other(
-            Refusal::NoInstalledLink {
-                target,
-                root: &installed.root,
-            }
-            .render(),
+            Refusal::NoInstalledLink(target, installed.root.display().to_string()).render(),
         )
     })?;
     installed_input(recipe, &format!("link recipe for {target}")).map(Link::Installed)
@@ -409,7 +299,10 @@ fn link_driver(path: &Path) -> io::Result<Link> {
         .map(Link::Driver)
         .map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
-                io::Error::new(error.kind(), Refusal::MissingLinkDriver(path).render())
+                io::Error::new(
+                    error.kind(),
+                    Refusal::MissingLinkDriver(path.display().to_string()).render(),
+                )
             } else {
                 error
             }
@@ -455,32 +348,18 @@ pub fn runtime(
     explicit_runtime: bool,
     allow_override: bool,
 ) -> io::Result<PathBuf> {
-    let archive = match test_sweep {
-        Some(TestSweep::Admission) => "admission sweep runtime archive",
-        Some(TestSweep::Io) => "I/O sweep runtime archive",
-        None => match (
-            flavour.observation,
-            charge_observation,
-            flavour.record,
-            flavour.embedded,
-        ) {
-            (Observation::Prof, true, _, _) => {
-                "combined profiling and charge observation runtime archive"
-            }
-            (_, true, true, _) => "charge observation runtime archive with recording",
-            (_, true, false, _) => "charge observation runtime archive",
-            (Observation::Prof, false, true, _) => "profiling runtime archive with recording",
-            (Observation::Prof, false, false, _) => "profiling runtime archive",
-            (_, false, true, _) => "recording runtime archive",
-            (_, false, false, true) => "embed runtime archive",
-            (_, false, false, false) => "core runtime archive",
-        },
-    };
     let observe = flavour.observation == Observation::Prof;
+    let archive = || RuntimeArchive {
+        sweep: test_sweep.map_or("", TestSweep::name),
+        prof: observe,
+        charge: charge_observation,
+        record: flavour.record,
+        embedded: flavour.embedded,
+    };
     let runtime = runtime.ok_or_else(|| {
         io::Error::other(
             Refusal::NoRuntime {
-                archive,
+                archive: archive(),
                 target,
                 shipped: !(observe && charge_observation)
                     && installation::check_runtime_slot(target, flavour).is_ok(),
@@ -491,11 +370,7 @@ pub fn runtime(
     })?;
     if explicit_runtime {
         present(runtime, || {
-            Refusal::MissingExplicitRuntime {
-                archive,
-                path: runtime,
-            }
-            .render()
+            Refusal::MissingExplicitRuntime(archive(), runtime.display().to_string()).render()
         })?;
         let bytes = installation::read_runtime_archive(runtime)?;
         installation::check_runtime(runtime, &bytes, flavour.record)?;
@@ -505,34 +380,31 @@ pub fn runtime(
                 TestSweep::Io => b"hirsel_core_test_io_sweep",
             };
             if !installation::archive_defines_symbol(&bytes, symbol) {
-                return Err(io::Error::other(format!(
-                    "--fail-each {} requires a runtime with {} probes: {}",
-                    sweep.name(),
-                    sweep.name(),
-                    runtime.display()
-                )));
+                return Err(io::Error::other(
+                    Refusal::MissingSweepProbes(sweep.name(), runtime.display().to_string())
+                        .render(),
+                ));
             }
         }
         if observe != installation::archive_defines_symbol(&bytes, b"hirsel_core_prof_runtime") {
-            let reason = if observe {
-                "this profile requires a profiling runtime archive"
-            } else {
-                "an unobserved build requires a non-profiling runtime archive"
-            };
-            return Err(io::Error::other(format!("{reason}: {}", runtime.display())));
+            return Err(io::Error::other(
+                Refusal::WrongProfilingMode(observe, runtime.display().to_string()).render(),
+            ));
         }
         if charge_observation
             && !installation::archive_defines_symbol(&bytes, b"hirsel_core_observe_charge")
         {
-            return Err(io::Error::other(format!(
-                "--logical-charge-report requires a charge observation runtime archive: {}",
-                runtime.display()
-            )));
+            return Err(io::Error::other(
+                Refusal::MissingChargeProbe(runtime.display().to_string()).render(),
+            ));
         }
-        Ok(runtime.to_owned())
     } else {
-        installed_input(runtime.to_owned(), &format!("{archive} for {target}"))
+        present(runtime, || {
+            Refusal::MissingInstalledRuntime(archive(), target, runtime.display().to_string())
+                .render()
+        })?;
     }
+    Ok(runtime.to_owned())
 }
 
 #[cfg(test)]

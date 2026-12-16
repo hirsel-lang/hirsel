@@ -88,7 +88,7 @@ pub(super) fn binding(
         }
         Source::Toolchain(id) => {
             if toolchain_major(&id.name) != Some(id.major) {
-                return Err(crate::toolchain::no_supplier(id).into());
+                return Err(crate::receipt::no_supplier(id).into());
             }
             (None, None, 0, Some((id.clone(), None)))
         }

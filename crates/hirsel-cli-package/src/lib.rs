@@ -12,7 +12,6 @@ pub mod progress;
 pub mod receipt;
 pub mod registry_publish;
 pub mod revision;
-pub mod toolchain;
 pub mod vendor;
 
 #[cfg(any(test, feature = "publication-fixtures"))]

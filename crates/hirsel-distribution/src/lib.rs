@@ -46,8 +46,6 @@ pub use release::{Channel, Digest, Plan, Status, Tag, UpgradeFacts, VersionFacts
 pub use transaction::{Barrier, Hooks, Locked};
 pub use transport::ReleaseSource;
 
-pub const STANDALONE_INSTALLER: &str = "curl -fsSL https://hirsel.ai/install.sh | sh";
-
 use serde::Serialize;
 use std::{fmt, io};
 

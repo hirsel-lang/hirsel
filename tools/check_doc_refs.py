@@ -95,8 +95,8 @@ def check(root):
     for hit in packing_terms.stdout.splitlines():
         yield f'{hit} (use the actual Packing grant or native entry name)'
 
-    installer_source = (root / 'crates/hirsel-distribution/src/lib.rs').read_text(encoding='utf-8')
-    installer = re.search(r'^pub const STANDALONE_INSTALLER: &str = "([^"]+)";$', installer_source, re.M)
+    installer_source = (root / 'compiler/hirsel-guest-eval/package_report.hirsel').read_text(encoding='utf-8')
+    installer = re.search(r'^const STANDALONE_INSTALLER: String = "([^"]+)"$', installer_source, re.M)
     building = (root / 'docs/building.md').read_text(encoding='utf-8')
     section = building.partition('## The installation\n')[2].partition('\n## ')[0]
     documented = re.search(r'with `(curl [^`]+)`', section)

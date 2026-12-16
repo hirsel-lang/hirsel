@@ -120,8 +120,8 @@ flags! {
         self.write(root, "crates/hirsel-cli-args/src/parsing.rs", '''
 if name == "--version" {}
 ''')
-        self.write(root, "crates/hirsel-distribution/src/lib.rs",
-                   'pub const STANDALONE_INSTALLER: &str = "curl -fsSL https://hirsel.ai/install.sh | sh";\n')
+        self.write(root, "compiler/hirsel-guest-eval/package_report.hirsel",
+                   'const STANDALONE_INSTALLER: String = "curl -fsSL https://hirsel.ai/install.sh | sh"\n')
         self.write(root, "docs/building.md",
                    "# Build\n\n## The installation\nInstall with `curl -fsSL https://hirsel.ai/install.sh | sh`.\n\n## Next\n")
         for doc in check_doc_refs.DOCS:
