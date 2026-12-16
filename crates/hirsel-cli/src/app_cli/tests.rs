@@ -345,3 +345,60 @@ fn run_delivers_only_the_foregrounds_inputs_to_the_selected_program() {
     assert!(output.status.success());
     assert_eq!(output.stdout, b"unset\nbound\ncaller\nfirst\nsecond\n");
 }
+
+#[test]
+fn app_root_cannot_widen_host_or_release_memory() {
+    let root =
+        |requested, explicit, release| app_root("service", requested, explicit, 8192, release);
+    assert_eq!(root(Some(4096), None, Some(8192)).unwrap(), Some(4096));
+    assert_eq!(root(Some(4096), Some(4096), None).unwrap(), None);
+    for (request, explicit, release, setting) in [
+        (8193, None, None, "build.root_limit"),
+        (4097, Some(4096), None, "build.root_limit"),
+        (4096, None, Some(4095), "app.limits"),
+    ] {
+        let why = root(Some(request), explicit, release)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            why.contains(setting) && why.contains(&format!("{request} bytes")),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn app_run_binds_the_checked_root_before_compilation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut calls = Vec::new();
+    for root in [1 << 20, 128 << 20] {
+        let mut plan = notes(Command::Run, &["editor"]);
+        plan.workspace = dir.path().to_owned();
+        plan.own.foreground = Some("editor".into());
+        plan.ship.slots = vec![fact(Kind::Entry, "editor", ".", "", "main")];
+        plan.root_limits.insert("editor".into(), root);
+        let mut checked = Fixed {
+            plan: Some(plan),
+            stale: false,
+        };
+        let answer = route(request("run", &["editor"]), &mut checked, &mut |request| {
+            calls.push(request.options);
+            Ok(Outcome::Exit(1))
+        });
+        if root == 1 << 20 {
+            assert!(matches!(answer, Ok(Ok(Outcome::Exit(1)))));
+        } else {
+            assert!(
+                answer
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("build.root_limit")
+            );
+        }
+    }
+    assert_eq!(
+        calls,
+        [vec![Opt::Setting("build.root_limit=1048576".into())]]
+    );
+}

@@ -302,7 +302,7 @@ Bounds the seed of `places.ensure`. A longer seed is refused `Full(SeedBytes(n))
 
 ## `host.places.image_bytes`
 
-Accepts a `u64` in bytes from 1 through 9223372036854775807. Defaults to 67108864 bytes.
+Accepts a `u64` in bytes from 1 through 9223372036854775807. Defaults to 134217728 bytes.
 
 Bounds the assembled executable and packed serving module of one open class template.
 

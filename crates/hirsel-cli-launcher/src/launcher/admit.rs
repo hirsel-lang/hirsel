@@ -73,6 +73,7 @@ pub struct Admission {
     pub(super) tree_limits: TreeLimits,
     diagnostics_bytes: u64,
     publish_limits: PublishLimits,
+    image_bytes: u64,
     store: AdmissionStore,
     passes: Verdicts,
     pub(super) writer: Option<crate::packed_writer::Writer>,
@@ -86,6 +87,40 @@ pub struct Admission {
 }
 
 impl Admission {
+    fn publication_limits(
+        &self,
+        hub: Option<&HubSource>,
+        approvals: &Approvals,
+    ) -> Result<PublishLimits, Failure> {
+        use crate::launch_settings::{
+            PLACE_IMAGE_BYTES, PLACE_PUBLISH_CPU, PLACE_PUBLISH_MEMORY, PLACE_PUBLISH_WALL,
+        };
+        let limits = approvals.publish.unwrap_or(self.publish_limits);
+        let host = self.publish_limits;
+        let check = |field: crate::launch_settings::Number, requested, allowed| {
+            field.check(requested).map_err(Failure::Invalid)?;
+            if requested > allowed {
+                return Err(Failure::Denied(format!(
+                    "publish admission: {} requested {requested} {}, host allows {allowed} {}",
+                    field.key, field.unit, field.unit
+                )));
+            }
+            Ok(())
+        };
+        if let Some(hub) = hub {
+            check(PLACE_IMAGE_BYTES, hub.image_bytes, self.image_bytes)?;
+        }
+        check(PLACE_PUBLISH_CPU, limits.cpu_seconds, host.cpu_seconds)?;
+        check(PLACE_PUBLISH_WALL, limits.wall_ms, host.wall_ms)?;
+        check(PLACE_PUBLISH_MEMORY, limits.memory_bytes, host.memory_bytes)?;
+        let envelope = hirsel_rt_kernel::host::envelope::HostEnvelope::observe()
+            .map_err(|why| Failure::Invalid(format!("publish admission: host envelope: {why}")))?;
+        if let Some(bytes) = envelope.memory_limit {
+            check(PLACE_PUBLISH_MEMORY, limits.memory_bytes, bytes)?;
+        }
+        Ok(limits)
+    }
+
     fn compiler_store(&self) -> PathBuf {
         self.state.join("compiler")
     }
@@ -125,6 +160,7 @@ impl Admission {
             identity,
             tree_limits: TreeLimits::from(policy),
             diagnostics_bytes: policy.diagnostics_bytes,
+            image_bytes: policy.place_image_bytes,
             publish_limits: PublishLimits {
                 cpu_seconds: policy.place_publish_cpu_seconds,
                 memory_bytes: policy.place_publish_memory_bytes,
@@ -564,7 +600,7 @@ fn publish<'a>(
 ) -> Option<Result<(ContentHash, Option<Green>, Option<open_publish::Hub<'a>>), Failure>> {
     let unrun =
         |e: &dyn std::fmt::Display| Some(Err(Failure::Invalid(format!("publish source: {e}"))));
-    let limits = match bounded::validate(approvals.publish.unwrap_or(ad.publish_limits)) {
+    let limits = match ad.publication_limits(hub.as_ref(), approvals) {
         Ok(limits) => limits,
         Err(why) => return Some(Err(why)),
     };
@@ -674,7 +710,7 @@ fn publish<'a>(
             "publish source printed no recipe".into(),
         )));
     };
-    let held = match view.hub(root, ad, approvals, cancel, deadline) {
+    let held = match view.hub(root, ad, limits, cancel, deadline) {
         Ok(held) => held,
         Err(why) => return Some(Err(why)),
     };

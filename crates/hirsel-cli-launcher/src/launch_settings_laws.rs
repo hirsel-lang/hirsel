@@ -426,3 +426,76 @@ fn host_policy_refuses_malformed_dns_credential_bindings() {
         );
     }
 }
+
+#[test]
+fn dev_and_host_bind_open_publication_limits() {
+    use hirsel_config_schema::host_v1::DevSession;
+    let values = |policy: HostPolicy| {
+        [
+            policy.place_image_bytes,
+            policy.place_publish_cpu_seconds,
+            policy.place_publish_wall_ms,
+            policy.place_publish_memory_bytes,
+        ]
+    };
+    let defaults = HostPolicy::development(&mut Assignments::default(), None).unwrap();
+    assert_eq!(values(defaults), values(HostPolicy::default()));
+    assert_eq!(defaults.place_image_bytes, 128 << 20);
+    for expected in [
+        [64 << 20, 1, 23, 8 << 20],
+        [192 << 20, 180, 400_000, 2 << 30],
+    ] {
+        let [image, cpu, wall, memory] = expected;
+        let places = format!(
+            "places: Some(PlacesSettings(image_bytes: Some({image}), publish: Some(PlacesPublishSettings(cpu_seconds: Some({cpu}), wall_ms: Some({wall}), memory_bytes: Some({memory})))))"
+        );
+        let file = format!("host_v1.DevSession(host: DevHost({places}))");
+        let dev = DevSession::read(file.as_bytes(), Default::default()).unwrap();
+        let file = format!("host_v1.Host({places})");
+        let host = Host::read(file.as_bytes(), Default::default()).unwrap();
+        assert_eq!(
+            values(HostPolicy::development(&mut Assignments::default(), Some(&dev.host)).unwrap()),
+            expected
+        );
+        assert_eq!(
+            values(HostPolicy::resolve(&mut Assignments::default(), Some(&host)).unwrap()),
+            expected
+        );
+        let mut cli = Assignments::default();
+        for (field, n) in [
+            PLACE_IMAGE_BYTES,
+            PLACE_PUBLISH_CPU,
+            PLACE_PUBLISH_WALL,
+            PLACE_PUBLISH_MEMORY,
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            let pair = format!("{}={n}", field.key);
+            cli.insert(&pair).unwrap();
+            let mut conflict = Assignments::default();
+            conflict.insert(&pair).unwrap();
+            assert!(
+                HostPolicy::development(&mut conflict, Some(&dev.host))
+                    .unwrap_err()
+                    .contains(field.key)
+            );
+            let mut invalid = Assignments::default();
+            invalid.insert(&format!("{}=0", field.key)).unwrap();
+            assert!(
+                HostPolicy::development(&mut invalid, None)
+                    .unwrap_err()
+                    .contains(field.key)
+            );
+        }
+        assert_eq!(
+            values(HostPolicy::resolve(&mut cli.clone(), None).unwrap()),
+            expected
+        );
+        assert_eq!(
+            values(HostPolicy::development(&mut cli, None).unwrap()),
+            expected
+        );
+        cli.finish().unwrap();
+    }
+}

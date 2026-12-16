@@ -16,6 +16,50 @@ use std::path::Path;
 
 type Error = Box<dyn std::error::Error>;
 
+pub(crate) fn app_root(
+    key: &str,
+    requested: Option<u64>,
+    explicit: Option<u64>,
+    default: u64,
+    release: Option<u64>,
+) -> Result<Option<u64>, Error> {
+    let ceiling = explicit.unwrap_or(default);
+    let root = requested.unwrap_or(ceiling);
+    if requested.is_some() && (root > ceiling || explicit.is_some_and(|n| n != root)) {
+        return Err(format!("App admission for {key}: App requests {root} bytes, build.root_limit allows {ceiling} bytes, explicit limits must agree").into());
+    }
+    if let Some(bytes) = release
+        && root > bytes
+    {
+        return Err(format!("App admission for {key}: build.root_limit requests {root} bytes, app.limits allows {bytes} bytes").into());
+    }
+    if requested.is_some()
+        && let Some(bytes) = hirsel_rt_kernel::host::envelope::HostEnvelope::observe()?.memory_limit
+        && root > bytes
+    {
+        return Err(format!(
+            "App admission for {key}: App requests {root} bytes, host envelope allows {bytes} bytes"
+        )
+        .into());
+    }
+    Ok(requested.filter(|_| explicit.is_none()))
+}
+
+pub(crate) fn program_root(
+    plan: &CheckedPlan,
+    key: &str,
+    path: &Path,
+    operator: Option<u64>,
+) -> Result<Option<u64>, Error> {
+    use crate::launch_settings::{self as settings, BUILD_ROOT, DEVELOPMENT_ROOT};
+    let Some(&requested) = plan.root_limits.get(key) else {
+        return Ok(None);
+    };
+    let manifest = hirsel_pkg::package_workspace::launch_settings(path)?;
+    let explicit = settings::merge(BUILD_ROOT.key, operator, manifest.root_limit)?;
+    app_root(key, Some(requested), explicit, DEVELOPMENT_ROOT, None)
+}
+
 pub(crate) enum Planned {
     /// No App applies. The ordinary package command keeps its direct meaning.
     Ordinary,
@@ -391,7 +435,27 @@ pub(crate) fn route(
                 .clone()
                 .ok_or_else(|| refusal("APP-SELECT", "no entry to run", &plan.key, ""))?;
             let (env, arguments, package) = launch_plan(&plan, &foreground, &|_| None)?;
-            request.positional = Some(plan.workspace.join(package).to_string_lossy().into_owned());
+            let path = plan.workspace.join(package);
+            if plan.root_limits.contains_key(&foreground) {
+                use crate::launch_settings::BUILD_ROOT;
+                let operator = request
+                    .options
+                    .iter()
+                    .find_map(|opt| match opt {
+                        Opt::Setting(pair) => pair
+                            .split_once('=')
+                            .filter(|(key, _)| *key == BUILD_ROOT.key)
+                            .map(|(_, v)| BUILD_ROOT.parse(v)),
+                        _ => None,
+                    })
+                    .transpose()?;
+                if let Some(root) = program_root(&plan, &foreground, &path, operator)? {
+                    request
+                        .options
+                        .push(Opt::Setting(format!("{}={root}", BUILD_ROOT.key)));
+                }
+            }
+            request.positional = Some(path.to_string_lossy().into_owned());
             request.arguments.extend(arguments);
             planner.revalidate(&plan)?;
             match ordinary(request)? {

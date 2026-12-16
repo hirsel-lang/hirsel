@@ -270,7 +270,7 @@ fn verdict(
         let test = row["definition"].as_str().unwrap_or("a test");
         if row["status"].as_i64() == Some(i64::from(hirsel_guard::EXIT_STATUS)) {
             let mut detail = format!(
-                "law gate ({}): test {test} passed its {} byte memory limit",
+                "law gate ({}): host.places.publish.memory_bytes: test {test} exited at the memory guard, allowed {} bytes",
                 PublishChild::Gate.label(),
                 limits.memory_bytes
             );
@@ -285,7 +285,7 @@ fn verdict(
             && row["failure"]["detail"].as_str() == Some(sigxcpu.as_str())
         {
             let mut detail = format!(
-                "law gate ({}): test {test} passed its {} s CPU limit",
+                "law gate ({}): host.places.publish.cpu_seconds: test {test} received SIGXCPU, allowed {} s",
                 PublishChild::Gate.label(),
                 limits.cpu_seconds
             );

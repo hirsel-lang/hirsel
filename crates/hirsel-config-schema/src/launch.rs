@@ -6,7 +6,7 @@ pub use handover::HandoverLimits;
 #[derive(Clone, Copy)]
 pub struct Number {
     pub key: &'static str,
-    unit: &'static str,
+    pub unit: &'static str,
     min: u64,
     max: u64,
     pub default: Option<u64>,

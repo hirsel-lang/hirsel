@@ -306,6 +306,8 @@ impl<C: Catalog> DevSession<C> {
                 }
             }
         }
+        crate::request::flags::compiler_settings::check_program_arguments(&argv)
+            .map_err(|why| refusal(checked, key, "", why))?;
         let mut bindings: Vec<(String, Option<Vec<u8>>)> = channel
             .into_iter()
             .map(|(k, v)| (k, Some(v.into_bytes())))

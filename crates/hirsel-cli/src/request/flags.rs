@@ -8,6 +8,7 @@ use hirsel_test_runner::test_run::Engine;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
+pub(crate) mod compiler_settings;
 pub(super) mod sim;
 
 #[derive(Default)]
@@ -91,6 +92,8 @@ impl CompilerFlags {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         use crate::launch_settings as settings;
         let mut settings = settings::Assignments::default();
+        let mut compiler_file = None;
+        let mut assignments = Vec::new();
         let mut flags = Self {
             place_timeout: Duration::from_millis(settings::PLACE_TIMEOUT_MS),
             instance_limit: hirsel_core_driver::DEFAULT_INSTANCE_LIMIT,
@@ -112,20 +115,15 @@ impl CompilerFlags {
                 Opt::CodeStore(value) => flags.code_store = Some(PathBuf::from(value)),
                 Opt::ReleaseManifest(value) => flags.release_manifest = Some(PathBuf::from(value)),
                 Opt::SettingsFile(path) => {
-                    let path = std::fs::canonicalize(path)?;
-                    flags
-                        .compiler_args
-                        .push(format!("--hirsel-compiler-settings={}", path.display()));
+                    if compiler_file
+                        .replace(std::fs::canonicalize(path)?)
+                        .is_some()
+                    {
+                        return Err("repeated --settings for run".into());
+                    }
                 }
-                Opt::Setting(value)
-                    if command == "run"
-                        && (value.starts_with("host.registry.check.")
-                            || value.starts_with("host.compiler.workers=")
-                            || value.starts_with("host.compiler.queue=")) =>
-                {
-                    flags
-                        .compiler_args
-                        .push(format!("--hirsel-compiler-set={value}"));
+                Opt::Setting(value) if command == "run" && compiler_settings::accepts(&value) => {
+                    assignments.push(value);
                 }
                 Opt::Setting(value) => settings.insert(&value)?,
                 Opt::EmbedRuntime(value) => {
@@ -387,6 +385,7 @@ impl CompilerFlags {
                 | Opt::Workspace => unreachable!("CLI early command option"),
             }
         }
+        flags.compiler_args = compiler_settings::arguments(compiler_file.as_deref(), assignments)?;
         if flags.consumer_llvm.is_some()
             && (flags.image_path.is_some()
                 || match (flags.install_root.is_some(), flags.store.is_some()) {
@@ -786,6 +785,7 @@ pub(super) fn run_grants(
     run_args: &mut Vec<String>,
 ) -> Result<(), String> {
     if command == "run" {
+        compiler_settings::check_program_arguments(run_args)?;
         run_args.splice(
             ..0,
             grants

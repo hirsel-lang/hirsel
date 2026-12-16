@@ -690,7 +690,7 @@ Registry binds this `u64` at registry startup. Externally proved scope-bind rows
 
 ## `host.registry.check.cpu_seconds`
 
-Registry binds this `u64` at registry startup. Positive CPU seconds per isolated check, below the signed host counter limit. Defaults to 20.
+Registry binds this `u64` at registry startup. Positive CPU seconds per isolated check, below the signed host counter limit. Defaults to 30.
 
 <a id="host-registry-check-memory-bytes"></a>
 
@@ -702,7 +702,7 @@ Registry binds this `u64` at registry startup. Positive bytes per confined worke
 
 ## `host.registry.check.wall_ms`
 
-Registry binds this `u64` at registry startup. Positive milliseconds before terminating the process group. Conversion to nanoseconds must fit u64. Defaults to 20000.
+Registry binds this `u64` at registry startup. Positive milliseconds before terminating the process group. Conversion to nanoseconds must fit u64. Defaults to 45000.
 
 <a id="host-registry-check-history-bytes"></a>
 

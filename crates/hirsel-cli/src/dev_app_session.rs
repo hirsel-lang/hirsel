@@ -46,22 +46,20 @@ impl Review for Recheck {
 /// package's Exec policy and grants bind exactly as they do for a run.
 struct RunBuild {
     compiler: hirsel_core_ids::CompilerIdentity,
-    packages: BTreeMap<String, PathBuf>,
-    /// The dev invocation's build selection, passed to each run as its own flags.
-    flags: Vec<String>,
+    requests: BTreeMap<String, Vec<String>>,
+    compiler_args: Vec<String>,
     /// Built launches whose scratch keeps their images alive for the session.
     kept: Vec<Launch>,
 }
 
 impl Build for RunBuild {
     fn program(&mut self, key: &str) -> io::Result<Built> {
-        let package = self
-            .packages
+        let args = self
+            .requests
             .get(key)
             .ok_or_else(|| io::Error::other(format!("{key} names no program package")))?;
-        let args = run_args(package, &self.flags);
         let Ok(hirsel_cli_args::Action::Invoke(hirsel_cli_args::Invocation::Compiler(request))) =
-            hirsel_cli_args::parse(args)
+            hirsel_cli_args::parse(args.clone())
         else {
             return Err(io::Error::other(format!("{key}: no run request")));
         };
@@ -73,8 +71,12 @@ impl Build for RunBuild {
         let crate::request::Outcome::Launch(launch) = outcome else {
             return Err(io::Error::other(format!("{key} did not build a program")));
         };
+        let mut argv = launch.argv.clone();
+        if !self.compiler_args.is_empty() && hirsel_launch::services(&launch.image)?.compiler {
+            argv.extend(self.compiler_args.iter().map(std::ffi::OsString::from));
+        }
         let built = Built {
-            argv: launch.argv.clone(),
+            argv,
             env: launch.env.clone(),
             image: launch.image.clone(),
         };
@@ -230,7 +232,11 @@ pub(super) fn run(
     let workspace = std::fs::canonicalize(&app.workspace)?;
     let mut outputs = Vec::new();
     let mut lowered = BTreeMap::new();
-    let mut packages = BTreeMap::new();
+    let mut session = super::super::options::SessionSettings::read(&invocation.options)?;
+    let operator_root = session
+        .settings
+        .number(crate::launch_settings::BUILD_ROOT)?;
+    let mut requests = BTreeMap::new();
     for m in &plan.members {
         if m.runtime == Runtime::Place {
             let member = lower_place(compiler, invocation, app, &workspace, m, &mut outputs)?;
@@ -247,9 +253,10 @@ pub(super) fn run(
         }
     }
     super::single_place_options(lowered.len(), invocation)?;
-    if super::prepare_catalog(invocation, app, capture, &workspace, lowered.values_mut())? {
-        return Ok(0);
+    if lowered.is_empty() {
+        session.settings.finish()?;
     }
+    let flags = build_flags(&invocation.options);
     for (key, package) in plan
         .members
         .iter()
@@ -257,21 +264,29 @@ pub(super) fn run(
         .map(|m| (&m.key, &m.package))
         .chain(plan.tools.iter().map(|t| (&t.tool, &t.package)))
     {
-        packages.insert(key.clone(), workspace.join(package));
+        let path = workspace.join(package);
+        let mut args = run_args(&path, &flags);
+        let root = crate::app_cli::program_root(app, key, &path, operator_root)?;
+        if let Some(root) = root.or(operator_root) {
+            args.extend(["--set".into(), format!("build.root_limit={root}")]);
+        }
+        requests.insert(key.clone(), args);
     }
     let json = lowered.values().any(|m| m.options.json);
-    let flags = build_flags(&invocation.options);
+    if super::prepare_catalog(invocation, app, capture, &workspace, lowered.values_mut())? {
+        return Ok(0);
+    }
     let shared = Reservations::default();
     let mut foreground_build = RunBuild {
         compiler,
-        packages: packages.clone(),
-        flags: flags.clone(),
+        requests: requests.clone(),
+        compiler_args: session.compiler_args.clone(),
         kept: Vec::new(),
     };
     let build = RunBuild {
         compiler,
-        packages,
-        flags,
+        requests,
+        compiler_args: session.compiler_args,
         kept: Vec::new(),
     };
     let mut processes = Processes::new(build, shared.clone());

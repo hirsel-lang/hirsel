@@ -57,7 +57,7 @@ impl View {
         &self,
         recipe: ContentHash,
         ad: &Admission,
-        approvals: &Approvals,
+        limits: super::PublishLimits,
         cancel: &'a AtomicBool,
         deadline: Instant,
     ) -> Result<Option<Hub<'a>>, Failure> {
@@ -67,7 +67,7 @@ impl View {
         Ok(Some(Hub {
             evidence: sealed.evidence(recipe, &ad.identity.0.0)?,
             image_bytes: *image_bytes,
-            limits: approvals.publish.unwrap_or(ad.publish_limits),
+            limits,
             cancel,
             deadline,
         }))

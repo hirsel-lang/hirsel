@@ -1,4 +1,5 @@
 use crate::{definition_path, operator_cli, toolchain};
+use flags::CompilerFlags;
 use hirsel_cli_args::{CompilerOption as Opt, Request};
 use hirsel_core_driver::{
     CheckRequest, Driver, InstanceLimit, Meter, code_store::CodeStore,
@@ -15,7 +16,7 @@ mod check_against;
 mod debug_bundle;
 pub(crate) mod dispatch;
 mod environment;
-mod flags;
+pub(crate) mod flags;
 pub use dispatch::{is_compiler_worker, main};
 pub(crate) use {dispatch::watch_resident_scratch, release::run_manifest};
 mod lean;
@@ -32,7 +33,6 @@ mod remote_runner;
 pub(crate) mod remote_test;
 mod test_command;
 mod test_revision;
-use flags::CompilerFlags;
 #[allow(clippy::too_many_arguments)]
 fn run_compiler_request(
     compiler: hirsel_core_ids::CompilerIdentity,
@@ -543,6 +543,7 @@ fn run_compiler_request(
     if remote_build {
         remote_build::admit_launch(needs_recording, &grants)?;
     }
+    flags::run_grants(command, &grants, compiler_args, &mut run_args)?;
     if let Some((lock, workspace)) = pending_lock.filter(|_| !dry_run) {
         package_stages.measure("lock publication", || lock.commit(&workspace))?;
     }
@@ -565,7 +566,6 @@ fn run_compiler_request(
         test_fixtures,
         remote_test.as_ref(),
     )?;
-    flags::run_grants(command, &grants, compiler_args, &mut run_args)?;
     if test_command && let Some(path) = &mut logical_charge_report {
         *path = std::path::absolute(&*path)?;
     }

@@ -144,8 +144,10 @@ impl GrantSettings {
         )?;
         if evaluate.bytes > check.memory_bytes {
             return Err(format!(
-                "{} exceeds host.registry.check.memory_bytes",
-                launch::MODULE_EVALUATE_BYTES.key
+                "{} requests {} bytes, host.registry.check.memory_bytes allows {} bytes",
+                launch::MODULE_EVALUATE_BYTES.key,
+                evaluate.bytes,
+                check.memory_bytes
             ));
         }
         if check.max_raw_content_bytes > check.max_total_content_bytes {
@@ -153,20 +155,22 @@ impl GrantSettings {
                 "host.registry.check.raw_bytes exceeds host.registry.check.total_bytes".into(),
             );
         }
-        let reserved = check
-            .memory_bytes
-            .checked_add(check.output_bytes)
-            .and_then(|n| n.checked_add(check.diagnostics_bytes as u64))
-            .and_then(|n| n.checked_mul(workers));
+        let per_worker = u128::from(check.memory_bytes)
+            + u128::from(check.output_bytes)
+            + check.diagnostics_bytes as u128;
+        let reserved = per_worker.saturating_mul(workers.into());
         // A single head has a digest, two length words and two empty counts.
-        // Hold its reply reservation until the caller collects or cancels it.
         let one_call = check.max_raw_content_bytes
             + 96
             + check.output_bytes.max(check.diagnostics_bytes as u64);
-        let input_allowance = reserved
-            .and_then(|bytes| memory.checked_sub(bytes))
-            .filter(|bytes| *bytes >= one_call)
-            .ok_or("host.compiler.workers cannot fund host.registry.check.memory_bytes, output_bytes, diagnostics_bytes and one raw_bytes input and reply")?;
+        let needed = reserved.saturating_add(one_call.into());
+        if needed > u128::from(memory) {
+            return Err(format!(
+                "host.compiler.workers={workers}, host.registry.check.memory_bytes={} bytes per worker plus channels and one call require {needed} bytes, host allows {memory} bytes",
+                check.memory_bytes
+            ));
+        }
+        let input_allowance = memory - reserved as u64;
         Ok(Self {
             check,
             images,

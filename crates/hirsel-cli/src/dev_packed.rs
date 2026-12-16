@@ -296,11 +296,13 @@ impl Image {
         exec: Vec<String>,
     ) -> Result<Self, Error> {
         let mut file = fs::File::open(path)?;
-        let exec = if hirsel_launch::read_services(&file).is_ok_and(|services| services.exec) {
-            exec
-        } else {
-            Vec::new()
-        };
+        let services = hirsel_launch::read_services(&file)?;
+        let mut exec = if services.exec { exec } else { Vec::new() };
+        if services.compiler {
+            exec.extend_from_slice(&options.compiler_args);
+        } else if options.app.is_none() && !options.compiler_args.is_empty() {
+            return Err("compiler settings require an existing Compiler grant".into());
+        }
         let (describe, identity) = if hirsel_launch::is_place(&file) {
             let response = crate::sdk_command::describe_at(
                 path,

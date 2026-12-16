@@ -711,3 +711,62 @@ fn run_workspace_program(source: &str, dependencies: &str) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn workspace_child_runs_with_designated_resources() {
+    use crate::{ENGINE_FREE_WORKER, GrantSettings};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let worker = dir.path().join(ENGINE_FREE_WORKER);
+    let bind = |values: &[&str]| {
+        grant::Designation::new(
+            worker.clone(),
+            GrantSettings::read(None, values, 2 << 30).unwrap(),
+        )
+    };
+    std::fs::write(
+        &worker,
+        r#"#!/usr/bin/python3 -S
+import os, resource, sys
+sys.stdin.buffer.read()
+cpu = resource.getrlimit(resource.RLIMIT_CPU)[0]
+sys.stdout.buffer.write(b"\0" + f"{cpu} {os.environ['HIRSEL_MEMORY_LIMIT']}".encode())
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let request = b"HIRSELWS\x00\x00";
+    if let Some(reason) = super::host::missing_confinement() {
+        assert!(std::env::var_os("HIRSEL_TEST_DELEGATED_CGROUP").is_none());
+        assert_eq!(bind(&[]).check(request), (9, reason.as_bytes().to_vec()));
+        return;
+    }
+    for (cpu, memory) in [(4, 256 << 20), (40, 640 << 20)] {
+        let grant = bind(&[
+            &format!("host.registry.check.cpu_seconds={cpu}"),
+            &format!("host.registry.check.memory_bytes={memory}"),
+        ]);
+        assert_eq!(
+            grant.check(request),
+            (0, format!("{cpu} {memory}").into_bytes())
+        );
+    }
+    let grant = bind(&[]);
+    let d = crate::CheckLibraryCaps::REGISTRY;
+    assert_eq!(
+        grant.check(request),
+        (
+            0,
+            format!("{} {}", d.cpu_seconds, d.memory_bytes).into_bytes()
+        )
+    );
+    std::fs::write(
+        &worker,
+        "#!/usr/bin/python3 -S\nimport sys, time\nsys.stdin.buffer.read()\ntime.sleep(10)\n",
+    )
+    .unwrap();
+    assert_eq!(
+        bind(&["host.registry.check.wall_ms=100"]).check(request),
+        (5, vec![])
+    );
+}

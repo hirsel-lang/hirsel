@@ -139,3 +139,52 @@ fn consumer_cross_install_flags_require_valid_product_modes() {
     .expect("--consumer-llvm with both --install and --store must be refused");
     assert!(err.to_string().contains("--consumer-llvm"), "{err}");
 }
+
+#[test]
+fn compiler_grant_requires_operator_settings_and_obeys_the_host() {
+    hirsel_core_eval::validate::install();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = Opt::SettingsFile(file.path().to_str().unwrap().into());
+    let key = "host.registry.check.wall_ms";
+    let override_wall = Opt::Setting(format!("{key}=100"));
+    for (cpu, wall, memory) in [(4, 4000, 256 << 20), (40, 60000, 640 << 20)] {
+        std::fs::write(file.path(), format!("registry.Settings(host: Host(registry: Some(Registry(check: Some(Check(cpu_seconds: Some({cpu}), wall_ms: Some({wall}), memory_bytes: Some({memory})))))))")).unwrap();
+        let flags = CompilerFlags::read(vec![path.clone()], "run").unwrap();
+        assert_eq!(
+            flags.compiler_args,
+            [format!(
+                "--hirsel-compiler-settings={}",
+                file.path().canonicalize().unwrap().display()
+            )]
+        );
+        let error = CompilerFlags::read(vec![path.clone(), override_wall.clone()], "run")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(key), "{error}");
+        let mut args = Vec::new();
+        assert!(
+            run_grants("run", &Default::default(), flags.compiler_args, &mut args)
+                .unwrap_err()
+                .contains("Compiler grant")
+        );
+        assert!(args.is_empty());
+    }
+    for injected in [
+        "--hirsel-compiler-set=host.registry.check.memory_bytes=4294967296",
+        "--hirsel-compiler-settings=/tmp/other",
+    ] {
+        let mut args = vec![injected.to_owned()];
+        assert!(run_grants("run", &Default::default(), Vec::new(), &mut args).is_err());
+        let mut literal = vec!["--label".to_owned(), injected.to_owned()];
+        run_grants("run", &Default::default(), Vec::new(), &mut literal).unwrap();
+        assert_eq!(literal, ["--label", injected]);
+    }
+    let too_large = Opt::Setting("host.registry.check.memory_bytes=18446744073709551615".into());
+    assert!(
+        CompilerFlags::read(vec![too_large], "run")
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("memory_bytes")
+    );
+}

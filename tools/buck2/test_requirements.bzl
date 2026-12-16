@@ -90,6 +90,7 @@ USER_SCOPE_TEST_CASES = {
         "tests::worker_result_tests::file_limit_guest_cache_preserves_worker_output_cap",
         "tests::worker_result_tests::guest_compiles_against_the_pinned_export",
         "tests::worker_result_tests::guest_evaluate_worker_is_confined_to_its_inputs",
+        "tests::worker_result_tests::workspace_child_runs_with_designated_resources",
         "tests::worker_result_tests::workspace_queries_from_hirsel",
     ],
     "hirsel-core-rt-test-compiler_input": ["library_input_queue_custody_and_hcl2"],

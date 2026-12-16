@@ -621,6 +621,21 @@ impl HostPolicy {
         cli: &mut Assignments,
         file: Option<&hirsel_config_schema::host_v1::Host>,
     ) -> Result<Self, String> {
+        Self::bind(cli, file, file.and_then(|host| host.places.as_ref()))
+    }
+
+    pub fn development(
+        cli: &mut Assignments,
+        file: Option<&hirsel_config_schema::host_v1::DevHost>,
+    ) -> Result<Self, String> {
+        Self::bind(cli, None, file.and_then(|host| host.places.as_ref()))
+    }
+
+    fn bind(
+        cli: &mut Assignments,
+        file: Option<&hirsel_config_schema::host_v1::Host>,
+        places: Option<&hirsel_config_schema::host_v1::PlacesSettings>,
+    ) -> Result<Self, String> {
         let handover = HandoverLimits::resolve(cli, file.and_then(|h| h.handover.as_ref()))?;
         let mut number = |field: Number, from_file: Option<u64>| -> Result<u64, String> {
             let value = merge(field.key, cli.number(field)?, from_file)?
@@ -632,7 +647,6 @@ impl HostPolicy {
         let evolve = file.and_then(|f| f.evolve.as_ref());
         let restart = file.and_then(|f| f.restart.as_ref());
         let gc = file.and_then(|f| f.gc.as_ref());
-        let places = file.and_then(|f| f.places.as_ref());
         let fleet = file.and_then(|f| f.fleet.as_ref());
         let edge = file.and_then(|f| f.edge.as_ref());
         if let Some(edge) = edge {

@@ -55,7 +55,7 @@ fn run_source_admit(
         rig.ask(Request::Bind(group(), String::new(), String::new())),
         [Event::Bound(group(), String::new(), String::new())]
     );
-    rig.ask(Request::Admit(
+    let mut seen = rig.ask(Request::Admit(
         group(),
         attempt(1),
         Input::Source(tree, gated),
@@ -66,7 +66,6 @@ fn run_source_admit(
         super::super::admit::fixture_deadline_ms(),
     ));
     let end = Instant::now() + timeout;
-    let mut seen = Vec::new();
     while !seen
         .iter()
         .any(|e| matches!(e, Event::Admitted(..) | Event::AdmissionFailed(..)))
@@ -77,6 +76,37 @@ fn run_source_admit(
     }
     rig.ask(Request::Release(attempt(1)));
     seen
+}
+
+#[test]
+fn open_publish_refuses_wider_limits_before_starting_a_child() {
+    let compiler: super::super::Compiler =
+        Arc::new(|_| panic!("refused publication reached build"));
+    let policy = crate::launch_settings::HostPolicy::default();
+    for field in ["cpu_seconds", "wall_ms", "memory_bytes"] {
+        let mut offered = PublishLimits {
+            cpu_seconds: policy.place_publish_cpu_seconds,
+            memory_bytes: policy.place_publish_memory_bytes,
+            wall_ms: policy.place_publish_wall_ms,
+        };
+        match field {
+            "cpu_seconds" => offered.cpu_seconds += 1,
+            "wall_ms" => offered.wall_ms += 1,
+            _ => offered.memory_bytes += 1,
+        }
+        let events = run_source_admit(
+            compiler.clone(),
+            minimal_source_tree(),
+            false,
+            offered,
+            Duration::from_secs(5),
+        );
+        assert!(
+            matches!(events.as_slice(), [Event::AdmissionFailed(_, Failure::Denied(text))]
+            if text.contains(&format!("host.places.publish.{field} requested")) && text.contains("host allows")),
+            "{events:?}"
+        );
+    }
 }
 
 #[test]
@@ -103,8 +133,8 @@ fn open_publish_cpu_limit_stops_spinning_child() {
             answered.as_slice(),
             [Event::AdmissionFailed(
                 a,
-                Failure::Limited(PublishChild::Build, PublishLimit::Cpu(1), _)
-            )] if *a == attempt(1)
+                Failure::Limited(PublishChild::Build, PublishLimit::Cpu(1), text)
+            )] if *a == attempt(1) && text.contains("host.places.publish.cpu_seconds: used") && text.contains("allowed 1 s")
         ),
         "spinning build child was not stopped with typed CPU limit: {answered:?}"
     );
@@ -215,7 +245,7 @@ fn open_publish_memory_guard_stops_unbounded_allocation() {
             [Event::AdmissionFailed(
                 a,
                 Failure::Limited(PublishChild::Build, PublishLimit::Memory(got), text)
-            )] if *a == attempt(1) && *got == cap && text.contains("reached (HIRSEL_MEMORY_LIMIT)")
+            )] if *a == attempt(1) && *got == cap && text.contains("reached (HIRSEL_MEMORY_LIMIT)") && text.contains("host.places.publish.memory_bytes: guard exhausted, peak RSS")
         ),
         "unbounded build allocation did not report typed memory limit {cap}: {answered:?}"
     );
@@ -242,7 +272,7 @@ fn open_publish_memory_guard_stops_unbounded_allocation() {
             [Event::AdmissionFailed(
                 a,
                 Failure::Limited(PublishChild::Gate, PublishLimit::Memory(got), text)
-            )] if *a == attempt(1) && *got == cap && text.contains("reached (HIRSEL_MEMORY_LIMIT)")
+            )] if *a == attempt(1) && *got == cap && text.contains("reached (HIRSEL_MEMORY_LIMIT)") && text.contains("host.places.publish.memory_bytes: guard exhausted, peak RSS")
         ),
         "unbounded gate allocation did not report typed memory limit {cap}: {answered:?}"
     );
@@ -301,8 +331,8 @@ fn open_publish_wall_limit_kills_whole_process_group() {
             answered.as_slice(),
             [Event::AdmissionFailed(
                 a,
-                Failure::Limited(PublishChild::Build, PublishLimit::Wall(got), _)
-            )] if *a == attempt(1) && *got == wall_ms
+                Failure::Limited(PublishChild::Build, PublishLimit::Wall(got), text)
+            )] if *a == attempt(1) && *got == wall_ms && text.contains("host.places.publish.wall_ms: elapsed") && text.contains("allowed 400 ms")
         ),
         "sleeping build child did not answer with typed wall limit: {answered:?}"
     );
@@ -963,3 +993,6 @@ fn addressless_bind_opens_no_listener_and_listener_arrival_preserves_inflight_ad
     );
     listening.ask(Request::Release(attempt(1)));
 }
+
+#[path = "publication_image_law.rs"]
+mod publication_image_law;

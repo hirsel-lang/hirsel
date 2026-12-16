@@ -14,6 +14,7 @@ pub(super) struct Options {
     pub(super) policy: crate::launch_settings::HostPolicy,
     net: bool,
     pub(super) exec: Vec<String>,
+    pub(super) compiler_args: Vec<String>,
     pub(super) arguments: Vec<String>,
     pub(super) store: Option<PathBuf>,
     pub(super) fresh: bool,
@@ -36,6 +37,73 @@ pub(super) struct Options {
     pub(super) recipes: hirsel_cli_launcher::operator_cli::config::DevRecipes,
 }
 
+pub(super) struct SessionSettings {
+    pub(super) compiler_args: Vec<String>,
+    timing: DevTiming,
+    pub(super) settings: crate::launch_settings::Assignments,
+    policy: crate::launch_settings::HostPolicy,
+}
+
+impl SessionSettings {
+    pub(super) fn read(options: &[Opt]) -> Result<Self, Error> {
+        use crate::launch_settings as settings;
+        use hirsel_config_schema::host_v1::DevSession;
+        let mut settings = settings::Assignments::default();
+        let mut host = settings::Assignments::default();
+        let mut file = None;
+        let mut compiler = Vec::new();
+        for option in options {
+            match option {
+                Opt::SettingsFile(path) => {
+                    if file.is_some() {
+                        return Err("repeated --settings for dev".into());
+                    }
+                    file =
+                        Some(hirsel_config_schema::read_file::<DevSession>(Path::new(path))?.host);
+                }
+                Opt::Setting(assignment) => {
+                    let key = assignment
+                        .split_once('=')
+                        .ok_or("--set requires KEY=VALUE")?
+                        .0;
+                    if key == settings::MODULE_RETIRED.key || key.starts_with("host.places.") {
+                        host.insert(assignment)?;
+                    } else if crate::request::flags::compiler_settings::accepts(assignment) {
+                        compiler.push(assignment.clone());
+                    } else {
+                        settings.insert(assignment)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let policy = settings::HostPolicy::development(&mut host, file.as_ref())?;
+        host.finish()?;
+        if let Some(check) = file
+            .as_ref()
+            .and_then(|h| h.registry.as_ref())
+            .and_then(|r| r.check.as_ref())
+        {
+            for (name, value) in [
+                ("cpu_seconds", check.cpu_seconds),
+                ("wall_ms", check.wall_ms),
+                ("memory_bytes", check.memory_bytes),
+            ] {
+                if let Some(n) = value {
+                    compiler.push(format!("host.registry.check.{name}={n}"));
+                }
+            }
+        }
+        let compiler_args = crate::request::flags::compiler_settings::arguments(None, compiler)?;
+        Ok(Self {
+            compiler_args,
+            timing: DevTiming::resolve(&mut settings, file.as_ref().and_then(|h| h.dev.as_ref()))?,
+            settings,
+            policy,
+        })
+    }
+}
+
 impl Options {
     pub(super) fn read(
         compiler: hirsel_core_ids::CompilerIdentity,
@@ -46,47 +114,25 @@ impl Options {
         manifest: &hirsel_pkg::package_manifest::ManifestLaunch,
     ) -> Result<Self, Error> {
         use crate::launch_settings as settings;
-        let mut settings = settings::Assignments::default();
-        let mut host = settings::Assignments::default();
-        let mut timing_file = None;
+        let SessionSettings {
+            compiler_args,
+            timing,
+            mut settings,
+            policy,
+        } = SessionSettings::read(&invocation.options)?;
         let (mut provider, mut approval) = (None, None);
         for option in &invocation.options {
             match option {
                 Opt::DriverProvider(path) => provider = Some(Path::new(path)),
                 Opt::DriverApproval(text) => approval = Some(text.as_str()),
-                Opt::SettingsFile(path) => {
-                    if timing_file.is_some() {
-                        return Err("repeated --settings for dev".into());
-                    }
-                    timing_file = Some(hirsel_config_schema::read_file::<
-                        hirsel_config_schema::host_v1::DevSession,
-                    >(Path::new(path))?);
-                }
-                Opt::Setting(assignment) => {
-                    let key = assignment.split_once('=').map(|(key, _)| key);
-                    if [
-                        settings::MODULE_RETIRED,
-                        settings::PLACE_IMAGE_BYTES,
-                        settings::PLACE_PUBLISH_MEMORY,
-                    ]
-                    .iter()
-                    .any(|field| Some(field.key) == key)
-                    {
-                        host.insert(assignment)?;
-                    } else {
-                        settings.insert(assignment)?;
-                    }
-                }
                 _ => {}
             }
         }
         let mut options = Self {
+            compiler_args,
             release_memory: None,
-            policy: settings::HostPolicy::resolve(&mut host, None)?,
-            timing: DevTiming::resolve(
-                &mut settings,
-                timing_file.as_ref().and_then(|s| s.host.dev.as_ref()),
-            )?,
+            policy,
+            timing,
             workdir: if workspace {
                 server.clone()
             } else {
@@ -222,7 +268,31 @@ impl Options {
         Ok(options)
     }
 
+    pub(super) fn bind_app_limits(
+        &mut self,
+        app: &hirsel_core_driver::app::CheckedPlan,
+        manifest: &hirsel_pkg::package_manifest::ManifestLaunch,
+    ) -> Result<(), Error> {
+        use crate::launch_settings::{self as settings, BUILD_ROOT, DEV_PLACE_ROOT, PLACE_BYTES};
+        self.release_memory = app.own.memory_for(&self.name);
+        let explicit = settings::merge(BUILD_ROOT.key, self.build_root, manifest.root_limit)?;
+        if let Some(root) = crate::app_cli::app_root(
+            &self.name,
+            app.root_limits.get(&self.name).copied(),
+            explicit,
+            DEV_PLACE_ROOT,
+            self.release_memory,
+        )? {
+            settings::check_bounds(&[(PLACE_BYTES, self.n_place), (BUILD_ROOT, root)])?;
+            self.build_root = Some(root);
+            self.build
+                .extend(["--set".into(), format!("{}={root}", BUILD_ROOT.key).into()]);
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_arguments(&self) -> Result<(), Error> {
+        crate::request::flags::compiler_settings::check_program_arguments(&self.arguments)?;
         if self.arguments.iter().any(|arg| {
             arg == "--hirsel-install"
                 || arg.starts_with("--hirsel-activation=")
@@ -305,5 +375,73 @@ impl Options {
                 .map_err(|_| "dev build arguments must be UTF-8".into())
         })
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_publication_and_compiler_settings_reach_their_owners() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = Opt::SettingsFile(file.path().to_str().unwrap().into());
+        for (cpu, wall, memory, image) in [
+            (3, 3000, 256 << 20, 64 << 20),
+            (40, 60000, 640 << 20, 192 << 20),
+        ] {
+            let config = format!(
+                "host_v1.DevSession(host: DevHost(places: Some(PlacesSettings(image_bytes: Some({image}), publish: Some(PlacesPublishSettings(cpu_seconds: Some({cpu}), wall_ms: Some({wall}), memory_bytes: Some({memory}))))), registry: Some(DevRegistry(check: Some(DevCheck(cpu_seconds: Some({cpu}), wall_ms: Some({wall}), memory_bytes: Some({memory})))))))"
+            );
+            fs::write(file.path(), config).unwrap();
+            let from_file = SessionSettings::read(std::slice::from_ref(&path)).unwrap();
+            let mut cli = vec![Opt::Setting(format!("host.places.image_bytes={image}"))];
+            for prefix in ["host.registry.check", "host.places.publish"] {
+                for (key, value) in [
+                    ("cpu_seconds", cpu),
+                    ("wall_ms", wall),
+                    ("memory_bytes", memory),
+                ] {
+                    let flag = Opt::Setting(format!("{prefix}.{key}={value}"));
+                    assert!(
+                        SessionSettings::read(&[path.clone(), flag.clone()])
+                            .err()
+                            .unwrap()
+                            .to_string()
+                            .contains(key)
+                    );
+                    cli.push(flag);
+                }
+            }
+            let from_cli = SessionSettings::read(&cli).unwrap();
+            for settings in [&from_file, &from_cli] {
+                assert_eq!(settings.policy.place_image_bytes, image);
+                assert_eq!(settings.policy.place_publish_cpu_seconds, cpu);
+                assert_eq!(settings.policy.place_publish_wall_ms, wall);
+                assert_eq!(settings.policy.place_publish_memory_bytes, memory);
+                assert_eq!(
+                    settings.compiler_args,
+                    [
+                        format!("--hirsel-compiler-set=host.registry.check.cpu_seconds={cpu}"),
+                        format!("--hirsel-compiler-set=host.registry.check.wall_ms={wall}"),
+                        format!("--hirsel-compiler-set=host.registry.check.memory_bytes={memory}"),
+                    ]
+                );
+            }
+        }
+        for key in [
+            "host.registry.check.wall_ms",
+            "host.places.publish.cpu_seconds",
+            "host.places.image_bytes",
+            "host.places.unknown",
+        ] {
+            assert!(
+                SessionSettings::read(&[Opt::Setting(format!("{key}=0"))])
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(key)
+            );
+        }
     }
 }

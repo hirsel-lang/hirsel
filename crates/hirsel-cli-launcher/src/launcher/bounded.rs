@@ -88,6 +88,14 @@ fn reap_with_rusage(pid: libc::pid_t) -> io::Result<(ExitStatus, libc::rusage)> 
     }
 }
 
+fn peak_rss(usage: &libc::rusage) -> u64 {
+    let n = u64::try_from(usage.ru_maxrss).unwrap_or_default();
+    match hirsel_core_driver::host::HOST_TARGET.os() {
+        hirsel_core_layout::Os::Linux => n.saturating_mul(1024),
+        hirsel_core_layout::Os::Macos | hirsel_core_layout::Os::Ios => n,
+    }
+}
+
 fn rusage_cpu(usage: &libc::rusage) -> Duration {
     let timeval = |tv: libc::timeval| {
         let secs = u64::try_from(tv.tv_sec).unwrap_or(0);
@@ -157,6 +165,20 @@ pub(in crate::launcher) fn run(
         .checked_add(Duration::from_millis(limits.wall_ms))
         .unwrap_or(admission_deadline);
     let effective_deadline = wall_deadline.min(admission_deadline);
+    let wall_detail = |elapsed: Duration| {
+        let allowed = effective_deadline.saturating_duration_since(now);
+        let source = if admission_deadline < wall_deadline {
+            "host.operator.admission_ms remaining"
+        } else {
+            "host.places.publish.wall_ms"
+        };
+        format!(
+            "{source}: elapsed {} ms, allowed {} ms (host.places.publish.wall_ms={} ms)",
+            elapsed.as_millis(),
+            allowed.as_millis(),
+            limits.wall_ms
+        )
+    };
     if now >= effective_deadline {
         return Some(Err(Failure::Limited(
             child_kind,
@@ -164,7 +186,7 @@ pub(in crate::launcher) fn run(
             format_limit_detail(
                 label,
                 child_kind,
-                &format!("passed its {} ms wall-clock limit", limits.wall_ms),
+                &wall_detail(now.elapsed()),
                 &[],
                 stderr_cap,
             ),
@@ -257,7 +279,7 @@ pub(in crate::launcher) fn run(
             format_limit_detail(
                 label,
                 child_kind,
-                &format!("passed its {} ms wall-clock limit", limits.wall_ms),
+                &wall_detail(now.elapsed()),
                 &stderr,
                 stderr_cap,
             ),
@@ -281,7 +303,11 @@ pub(in crate::launcher) fn run(
             format_limit_detail(
                 label,
                 child_kind,
-                &format!("passed its {} s CPU limit", limits.cpu_seconds),
+                &format!(
+                    "host.places.publish.cpu_seconds: used {:.6} s, allowed {} s",
+                    cpu_used.as_secs_f64(),
+                    limits.cpu_seconds
+                ),
                 &stderr,
                 stderr_cap,
             ),
@@ -294,7 +320,11 @@ pub(in crate::launcher) fn run(
             format_limit_detail(
                 label,
                 child_kind,
-                &format!("passed its {} byte memory limit", limits.memory_bytes),
+                &format!(
+                    "host.places.publish.memory_bytes: guard exhausted, peak RSS {} bytes, allowed {} bytes (HIRSEL_MEMORY_LIMIT)",
+                    peak_rss(&usage),
+                    limits.memory_bytes
+                ),
                 &stderr,
                 stderr_cap,
             ),

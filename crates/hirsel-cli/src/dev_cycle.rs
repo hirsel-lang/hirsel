@@ -332,6 +332,22 @@ impl Supervisor<'_> {
                 return Ok(Cycle::Settled);
             }
         }
+        let root_limit = self
+            .options
+            .build_root
+            .or(inputs.root_limit)
+            .unwrap_or(crate::launch_settings::DEV_PLACE_ROOT);
+        if let Some(bytes) = self.options.release_memory
+            && root_limit > bytes
+        {
+            self.broken(
+                "admission refused",
+                format!(
+                    "build.root_limit requests {root_limit} bytes, app.limits allows {bytes} bytes"
+                ),
+            );
+            return Ok(Cycle::Settled);
+        }
         let generation = self.directory.allocate()?;
         let number = generation.number();
         let path = generation.path().to_path_buf();
@@ -390,11 +406,6 @@ impl Supervisor<'_> {
                 use hirsel_meter::trace;
                 let image = {
                     let _phase = trace::span("assemble/admit");
-                    let root_limit = self
-                        .options
-                        .build_root
-                        .or(inputs.root_limit)
-                        .unwrap_or(crate::launch_settings::DEV_PLACE_ROOT);
                     self.candidate(
                         number,
                         &path,

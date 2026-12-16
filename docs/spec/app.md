@@ -225,6 +225,15 @@ A hosted App release uses the App key as the custom revision name. Hosted `Host`
 
 **External recipe binding.** `hirsel deploy` accepts repeatable `--recipe MEMBER=HASH` (64 lowercase hexadecimal digits) for App releases while preserving single `--recipe HASH` for an ordinary standalone package. Missing required keys, unknown or duplicate keys, malformed hashes, target or package mismatches, and contradictory source/artifact selections are refused. Recipe identity is checked independently of the captured `app.hirsel` fingerprint; authors never edit source to bind build artifacts. Offline planning (`--plan --offline`) performs no network access and distinguishes an absent required binding from a supplied digest whose object is missing locally, reporting the latter as unresolved.
 
+**Local root limits.** `hirsel run` binds the selected program's `app.program_root_limit`.
+`hirsel dev` binds program and Place roots by member key. An App can request a smaller
+development root. A larger one needs an explicit matching
+[`build.root_limit`](../launch-settings.md#build-root-limit) in the package or on the command
+line. Explicit roots must agree and fit the host envelope. A Place's root must also fit
+`app.limits` before compilation. When a new generation replaces a serving one, their combined
+roots must fit that release allowance. None of these declarations grants compiler or
+publication resources.
+
 **Hosted root limits.** A hosted `Host`, `Job` or template takes its root limit from `build.root_limit` in its own package's `hirsel.hcfg`, and the App declares no `app.root_limit`, `app.program_root_limit` or `app.template_root_limit` for it. Declaration and deploy differ here:
 
 - Planning accepts all three declarations. `hirsel inspect` and `hirsel deploy --plan` check each limit against the [`build.root_limit`](../launch-settings.md#build-root-limit) range and record it in the plan.
