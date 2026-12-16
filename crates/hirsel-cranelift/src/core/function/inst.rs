@@ -1,6 +1,20 @@
 use super::*;
 
 impl Function<'_, '_, '_> {
+    pub(super) fn bits(&mut self, t: Ty, bits: u64) -> Value {
+        match ty(t) {
+            types::F32 => self
+                .b
+                .ins()
+                .f32const(ir::immediates::Ieee32::with_bits(bits as u32)),
+            types::F64 => self
+                .b
+                .ins()
+                .f64const(ir::immediates::Ieee64::with_bits(bits)),
+            t => self.b.ins().iconst(t, bits as i64),
+        }
+    }
+
     pub(super) fn emit_address_inst(
         &mut self,
         address: AddressId,
@@ -283,5 +297,139 @@ impl Function<'_, '_, '_> {
         let flags = Self::program_mem_flags();
         self.b.ins().store(flags, code, to, 0);
         self.b.ins().store(flags, env, to, 8);
+    }
+}
+
+fn pure_between_steps(body: &Body, inst: &Inst) -> bool {
+    match *inst {
+        Inst::BuiltinUse { .. }
+        | Inst::Const { .. }
+        | Inst::Compare { .. }
+        | Inst::IntArith { .. }
+        | Inst::Convert { .. }
+        | Inst::SimdExtract { .. }
+        | Inst::SimdShuffle { .. }
+        | Inst::SimdTernary {
+            op: SimdTernaryOp::Select,
+            ..
+        } => true,
+        Inst::Simd { op, .. } => !op.can_fail() && !matches!(op, SimdOp::From | SimdOp::Lanes),
+        Inst::Binary { op, left, .. } => !op.can_fail(body.values[left.index()]),
+        Inst::Unary { op, operand, .. } => {
+            op != UnaryOp::Neg || body.values[operand.index()].is_float()
+        }
+        Inst::ScalarUnary { op, .. } => op != ScalarUnaryOp::Round,
+        _ => false,
+    }
+}
+
+fn operand_uses(body: &Body) -> Vec<usize> {
+    let mut counts = vec![0; body.values.len() + body.addresses.len()];
+    for inst in &body.insts {
+        for i in c::extent::operands(body, inst).0 {
+            counts[i] += 1;
+        }
+    }
+    for i in 0..body.blocks.len() {
+        for v in c::extent::terminator_uses(body, i) {
+            counts[v] += 1;
+        }
+    }
+    counts
+}
+
+impl Function<'_, '_, '_> {
+    pub(super) fn step_run(
+        &mut self,
+        start: usize,
+        rest: &[Inst],
+        fail: Option<BlockId>,
+        remaining: &mut Option<Vec<usize>>,
+    ) -> Result<usize> {
+        let body = self.body;
+        let mut last = 0;
+        let mut count = 1i64;
+        for (i, inst) in rest.iter().enumerate().skip(1) {
+            match inst {
+                Inst::Step { fail: next } if *next == fail => {
+                    count += 1;
+                    last = i;
+                }
+                _ if pure_between_steps(body, inst) => {}
+                _ => break,
+            }
+        }
+        if last == 0 {
+            self.instruction(&rest[0])?;
+            return Ok(1);
+        }
+
+        // All exits share the first Step's cleanup, so none can use a value
+        // defined inside the run. Only pass escaping definitions to the join.
+        let run = &rest[..=last];
+        let counts = remaining.get_or_insert_with(|| operand_uses(body));
+        let mut live = Vec::new();
+        for inst in run {
+            let (inputs, outputs) = c::extent::operands(body, inst);
+            for input in inputs {
+                counts[input] -= 1;
+            }
+            live.extend(outputs);
+        }
+        live.retain(|&v| counts[v] != 0);
+
+        let flags = self.step_mem_flags();
+        let ctx = self.ctx();
+        let field = memory_layout::CONTEXT_STEPS as i32;
+        let before = self.b.ins().load(types::I64, flags, ctx, field);
+        let fits = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThan, before, count);
+        let fast = self.b.create_block();
+        let checked = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.set_cold_block(checked);
+        self.b.ins().brif(fits, fast, &[], checked, &[]);
+        let mut args = Vec::new();
+        for path in [fast, checked] {
+            self.b.switch_to_block(path);
+            if path == fast {
+                let after = self.b.ins().iadd_imm_s(before, -count);
+                self.b.ins().store(flags, after, ctx, field);
+            }
+            for (offset, inst) in run.iter().enumerate() {
+                let step = matches!(inst, Inst::Step { .. });
+                if path == fast && step {
+                    continue;
+                }
+                let index = start + offset;
+                self.at_anchor(
+                    body.inst_anchors.get(index).copied().flatten(),
+                    index as u32 + 1,
+                );
+                self.instruction(inst)?;
+                if step {
+                    let ready = self.b.current_block().unwrap();
+                    self.b.set_cold_block(ready);
+                }
+            }
+            args.clear();
+            for &v in &live {
+                for value in self.parts(ValueId(v as u32)) {
+                    args.push(BlockArg::Value(value));
+                }
+            }
+            self.b.ins().jump(join, &args);
+        }
+        for v in live {
+            let ty = self.b.func.dfg.value_type(self.values[v]);
+            self.values[v] = self.b.append_block_param(join, ty);
+            if simd::two_halves(body.values[v]) {
+                self.high[v] = self.b.append_block_param(join, ty);
+            }
+        }
+        self.b.switch_to_block(join);
+        Ok(run.len())
     }
 }

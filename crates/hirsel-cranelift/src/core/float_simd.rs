@@ -178,6 +178,25 @@ impl Function<'_, '_, '_> {
         let width = shape.lane().size() as usize;
         let per_part = 16 / width;
         let count = lanes.indices().len();
+        if width == 8 {
+            let word = |index: u8| {
+                let operand = if usize::from(index) < count { a } else { b };
+                (operand, usize::from(index) % count / 2, index % 2)
+            };
+            for (part, pair) in lanes.indices().chunks_exact(2).enumerate() {
+                let (a, i, low) = word(pair[0]);
+                let (b, j, high) = word(pair[1]);
+                let value = self.shuffle_words(
+                    self.vector_part(a, i),
+                    low,
+                    self.vector_part(b, j),
+                    high,
+                    native,
+                );
+                self.set_vector_part(result, part, value);
+            }
+            return;
+        }
         let mut input_parts = Vec::with_capacity(count / per_part);
         for part in 0..count / per_part {
             let a = self.vector_part(a, part);
@@ -255,6 +274,23 @@ impl Function<'_, '_, '_> {
         self.b.ins().extractlane(part, index % lanes)
     }
 
+    fn shuffle_words(&mut self, a: Value, low: u8, b: Value, high: u8, to: Type) -> Value {
+        let a = reinterpret(&mut self.b, types::I8X16, a);
+        let b = reinterpret(&mut self.b, types::I8X16, b);
+        let bytes: [u8; 16] = std::array::from_fn(|i| {
+            let base = if i < 8 { low * 8 } else { 16 + high * 8 };
+            base + (i % 8) as u8
+        });
+        let mask = self
+            .b
+            .func
+            .dfg
+            .immediates
+            .push(ir::ConstantData::from(bytes.as_slice()));
+        let packet = self.b.ins().shuffle(a, b, mask);
+        reinterpret(&mut self.b, to, packet)
+    }
+
     fn convert_packet(
         &mut self,
         result: ValueId,
@@ -264,49 +300,82 @@ impl Function<'_, '_, '_> {
     ) {
         use SimdOp::*;
         let Ty::Vector(from) = self.body.values[first.index()] else {
-            unreachable!("float packet conversion requires a vector input in CoreIR")
+            unreachable!("packet conversion requires a vector")
         };
         let result_ty = self.body.values[result.index()];
         let native = ssa_type(result_ty);
-        let target_lane = native.lane_type();
-        let per_part = native.lane_count() as u8;
         for part in 0..=usize::from(super::simd::two_halves(result_ty)) {
-            let mut packet = None;
-            for lane in 0..per_part {
-                let i = part as u8 * per_part + lane;
-                let value = match op {
-                    FWidenHigh => self.extract_packet_lane(first, i + from.lanes() as u8 / 2),
-                    FNarrowPair if u64::from(i) >= from.lanes() => {
-                        self.extract_packet_lane(second.unwrap(), i - from.lanes() as u8)
-                    }
-                    _ => self.extract_packet_lane(first, i),
-                };
-                let value = match op {
-                    FWiden | FWidenLow | FWidenHigh => self.b.ins().fpromote(target_lane, value),
-                    FNarrow | FNarrowPair => self.b.ins().fdemote(target_lane, value),
-                    FromInt => {
-                        let (signed, _) = Ty::Scalar(from.lane()).int().unwrap();
-                        let value = if self.b.func.dfg.value_type(value).bits() < 32 {
-                            self.resize(value, types::I32, signed)
+            let packet = match op {
+                FWiden | FWidenLow | FWidenHigh => {
+                    let pair = part
+                        + if op == FWidenHigh {
+                            from.lanes() as usize / 4
                         } else {
-                            value
+                            0
                         };
-                        if signed {
-                            self.b.ins().fcvt_from_sint(target_lane, value)
-                        } else {
-                            self.b.ins().fcvt_from_uint(target_lane, value)
-                        }
-                    }
-                    _ => unreachable!(
-                        "the conversion dispatcher selected a supported packet width or integer conversion"
-                    ),
+                    let input = self.vector_part(first, pair / 2);
+                    let low = if pair % 2 == 0 {
+                        input
+                    } else {
+                        self.shuffle_words(input, 1, input, 1, types::F32X4)
+                    };
+                    self.b.ins().fvpromote_low(low)
+                }
+                FNarrow | FNarrowPair => {
+                    let (a, b) = if from == Vector::F64x2 {
+                        (self.get(first), self.get(second.unwrap()))
+                    } else {
+                        let input = if part == 0 { first } else { second.unwrap() };
+                        (self.get(input), self.vector_part(input, 1))
+                    };
+                    let low = self.b.ins().fvdemote(a);
+                    let high = self.b.ins().fvdemote(b);
+                    self.shuffle_words(low, 0, high, 0, types::F32X4)
+                }
+                FromInt => self.int_to_packet(first, from, part, native),
+                _ => unreachable!("packet conversion"),
+            };
+            self.set_vector_part(result, part, packet);
+        }
+    }
+
+    fn int_to_packet(&mut self, first: ValueId, from: Vector, part: usize, native: Type) -> Value {
+        let (signed, width) = Ty::Scalar(from.lane()).int().unwrap();
+        // Going through f64 would round some 64-bit integers twice.
+        if width == 64 && native == types::F32X4 {
+            let mut packet = None;
+            for lane in 0..4 {
+                let value = self.extract_packet_lane(first, lane);
+                let value = if signed {
+                    self.b.ins().fcvt_from_sint(types::F32, value)
+                } else {
+                    self.b.ins().fcvt_from_uint(types::F32, value)
                 };
                 packet = Some(match packet {
                     Some(packet) => self.b.ins().insertlane(packet, value, lane),
                     None => self.b.ins().splat(native, value),
                 });
             }
-            self.set_vector_part(result, part, packet.unwrap());
+            return packet.unwrap();
+        }
+        let input = if width == native.lane_bits() {
+            let input = self.vector_part(first, part);
+            reinterpret(&mut self.b, native.as_int(), input)
+        } else {
+            let narrow = native.as_int().split_lanes().unwrap();
+            let input = self.get(first);
+            let input = reinterpret(&mut self.b, narrow, input);
+            match (signed, part) {
+                (true, 0) => self.b.ins().swiden_low(input),
+                (true, _) => self.b.ins().swiden_high(input),
+                (false, 0) => self.b.ins().uwiden_low(input),
+                (false, _) => self.b.ins().uwiden_high(input),
+            }
+        };
+        if signed {
+            self.b.ins().fcvt_from_sint(native, input)
+        } else {
+            self.b.ins().fcvt_from_uint(native, input)
         }
     }
 

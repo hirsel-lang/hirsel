@@ -1,10 +1,7 @@
 use super::float_simd::{reinterpret, ssa_type};
 use super::function::{Address, Function};
 use super::*;
-use cranelift_codegen::ir::{
-    MemFlagsData as MemFlags, StackSlotData, StackSlotKind, Type, Value, condcodes::IntCC,
-};
-use hirsel_core_ids::native_import;
+use cranelift_codegen::ir::{MemFlagsData as MemFlags, Type, Value, condcodes::IntCC};
 
 pub(super) fn two_halves(ty: Ty) -> bool {
     matches!(ty, Ty::Vector(v) if v.size() == 32)
@@ -409,64 +406,100 @@ impl Function<'_, '_, '_> {
         }
     }
 
-    pub(super) fn put_lanes(
-        &mut self,
-        to: AddressId,
-        vector: ValueId,
-        count: ValueId,
-    ) -> Result<()> {
+    pub(super) fn put_lanes(&mut self, to: AddressId, vector: ValueId, count: ValueId) {
         let Ty::Vector(shape) = self.body.values[vector.index()] else {
             unreachable!("CoreIR lane storage checks that its source is a vector")
         };
-        if let Some(n) = self.constants[count.index()] {
-            if n == 0 {
-                return Ok(());
-            }
-            let to = self.addr(to);
-            if n == shape.size() {
-                self.store_vector(vector, to.into());
-                return Ok(());
-            }
-            return self.put_lanes_prefix(to, vector, self.get(count));
-        }
-
+        let known = self.constants[count.index()];
         let count = self.get(count);
-        let nonzero = self.b.ins().icmp_imm_s(IntCC::NotEqual, count, 0);
-        let write = self.b.create_block();
-        let full = self.b.create_block();
-        let prefix = self.b.create_block();
+        if let Some(size) = known {
+            if size != 0 {
+                let to = self.addr(to);
+                if size == shape.size() {
+                    self.store_vector(vector, to.into());
+                } else {
+                    self.store_prefix(to, vector, count, known);
+                }
+            }
+            return;
+        }
         let done = self.b.create_block();
-        self.b.ins().brif(nonzero, write, &[], done, &[]);
+        let write = self.b.create_block();
+        self.b.ins().brif(count, write, &[], done, &[]);
         self.b.switch_to_block(write);
         let to = self.addr(to);
-        let entire =
-            self.b
-                .ins()
-                .icmp_imm_u(IntCC::Equal, count, i64::try_from(shape.size()).unwrap());
+        let full = self.b.create_block();
+        let prefix = self.b.create_block();
+        let entire = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::Equal, count, shape.size() as i64);
         self.b.ins().brif(entire, full, &[], prefix, &[]);
         self.b.switch_to_block(full);
         self.store_vector(vector, to.into());
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(prefix);
-        self.put_lanes_prefix(to, vector, count)?;
+
+        self.store_prefix(to, vector, count, known);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
-        Ok(())
     }
 
-    fn put_lanes_prefix(&mut self, to: Value, vector: ValueId, count: Value) -> Result<()> {
-        let slot = *self.put_lanes_scratch.get_or_insert_with(|| {
-            self.b
-                .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 32, 4))
-        });
-        let from = self.b.ins().stack_addr(types::I64, slot, 0);
-        self.store_vector(vector, from.into());
-        self.c_call(
-            native_import::memcpy,
-            &[RAW_PTR, RAW_PTR, Ty::Scalar(Scalar::U64)],
-            &[RAW_PTR],
-            &[to, from, count],
-        )?;
-        Ok(())
+    fn store_prefix(&mut self, mut to: Value, vector: ValueId, count: Value, known: Option<u64>) {
+        // The verifier bounds the byte count by the packet width. Each
+        // set bit consumes exactly that many bytes from the low end.
+        let low = self.vector_store_part(vector, 0);
+        let mut packet = reinterpret(&mut self.b, types::I64X2, low);
+        for width in [16, 8, 4, 2, 1] {
+            if width == 16 && !two_halves(self.body.values[vector.index()]) {
+                continue;
+            }
+            let bits = if width == 8 {
+                self.b.ins().extractlane(packet, 0)
+            } else {
+                packet
+            };
+            if known.is_some_and(|n| n & width == 0) {
+                packet = bits;
+                continue;
+            }
+            let next = if known.is_none() {
+                let write = self.b.create_block();
+                let next = self.b.create_block();
+                self.b.append_block_param(next, types::I64);
+                let ty = self.b.func.dfg.value_type(bits);
+                self.b.append_block_param(next, ty);
+                let present = self.b.ins().band_imm(count, width as i64);
+                self.b
+                    .ins()
+                    .brif(present, write, &[], next, &[to.into(), bits.into()]);
+                self.b.switch_to_block(write);
+                Some(next)
+            } else {
+                None
+            };
+            let store = match width {
+                16 | 8 => bits,
+                4 => self.b.ins().ireduce(types::I32, bits),
+                2 => self.b.ins().ireduce(types::I16, bits),
+                _ => self.b.ins().ireduce(types::I8, bits),
+            };
+            self.b.ins().store(MemFlags::new(), store, to, 0);
+            to = self.b.ins().iadd_imm_s(to, width as i64);
+            packet = match width {
+                16 => {
+                    let high = self.vector_store_part(vector, 1);
+                    reinterpret(&mut self.b, types::I64X2, high)
+                }
+                8 => self.b.ins().extractlane(packet, 1),
+                _ => self.b.ins().ushr_imm(bits, (width * 8) as i64),
+            };
+            if let Some(next) = next {
+                self.b.ins().jump(next, &[to.into(), packet.into()]);
+                self.b.switch_to_block(next);
+                to = self.b.block_params(next)[0];
+                packet = self.b.block_params(next)[1];
+            }
+        }
     }
 }

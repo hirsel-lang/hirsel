@@ -5,7 +5,7 @@ use cranelift_codegen::ir::{
     InstructionData, MemFlagsData, Opcode, Value, ValueDef, condcodes::IntCC,
 };
 
-// Keep loop-carried values in registers across the cold edge. PreserveAll has
+// Keep live packets and loop-carried floats in registers across the cold edge. PreserveAll has
 // no return registers, so the caller lends one byte of its call scratch.
 pub(super) fn refill(
     object: &mut ObjectModule,
@@ -13,14 +13,13 @@ pub(super) fn refill(
     body: &Body,
     cyclic: bool,
 ) -> Result<Option<cranelift_module::FuncId>> {
-    // Integer-only loops can use callee saves without reserving a status slot.
-    if !cyclic
-        || tables.component
+    // Integer-only functions can use callee saves without reserving a status slot.
+    if tables.component
         || object.isa().flags().opt_level() != settings::OptLevel::Speed
         || !body
             .values
             .iter()
-            .any(|ty| ty.is_float() || matches!(ty, Ty::Vector(_)))
+            .any(|ty| (cyclic && ty.is_float()) || matches!(ty, Ty::Vector(_)))
         || !body
             .insts
             .iter()

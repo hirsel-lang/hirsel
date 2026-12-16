@@ -306,3 +306,178 @@ int main(void) {
         link_run_output(&scratch, &source, false);
     }
 }
+
+#[test]
+fn straight_line_steps_stop_at_each_original_site_across_a_slice() {
+    let module = text::parse(
+        r#"core v1
+item i0 = test@0/context/chain
+sig g0 = (u64, u64) -> (u64)
+inst n0 = test@0/context/chain [] []
+fn f0 = n0 g0 versioned {
+b0(v0: u64, v1: u64):
+  v2: u64 = const 0
+  v3: u64 = const 1
+  jump b1(v2)
+b1(v4: u64):
+  v5: bool = lt v4, v0
+  branch v5, b2, b3
+b2:
+  step
+  v6: u64 = wrapping_add v4, v3
+  jump b1(v6)
+b3:
+  step at i0 10..11
+  v7: u64 = wrapping_mul v1, v1
+  step at i0 20..21
+  v8: u32 = truncate v7
+  v9: v4xu32 = simd splat v8
+  step at i0 30..31
+  v10: v4xf64 = simd from_int v9
+  step at i0 40..41
+  v11: u64 = add v1, v3 at i0 50..51
+  step at i0 60..61
+  v12: v4xf64 = simd sqrt v10
+  step at i0 70..71
+  v13: v4xf64 = simd mul v12, v10
+  step at i0 80..81
+  v14: v4xf64 = simd div v13, v12
+  v15: f64 = simd_extract v14, 3
+  v16: u64 = reinterpret v15
+  v17: u64 = wrapping_add v16, v7
+  v18: u64 = wrapping_add v17, v11
+  return v18
+}
+"#,
+    )
+    .unwrap();
+    wf::module(&module).unwrap();
+    let mut source = String::from(
+        r#"#include "hirsel_core_rt.h"
+#undef NDEBUG
+#include <assert.h>
+#include <stdio.h>
+extern HirselCoreContext *hirsel_core_test_context_new(uint64_t);
+"#,
+    );
+    declare_functions(&mut source, &module, &[1000]);
+    source.push_str(
+        &r#"
+int main(void) {
+    for (uint64_t prefix = 0; prefix <= 65536; prefix += prefix ? 1 : 65529) {
+        for (uint64_t credit = 0; credit <= 8; ++credit) {
+            for (int overflow = 0; overflow <= 1; ++overflow) {
+                HirselCoreContext *ctx = hirsel_core_test_context_new(4096);
+                _Alignas(HIRSEL_CORE_BOUND_SLOT_ALIGN) uint8_t bound[HIRSEL_CORE_BOUND_SLOT_BYTES];
+                assert(hirsel_core_step_enter(ctx, bound, prefix + credit));
+                struct r0 result = ENTRY(ctx, prefix, overflow ? UINT64_MAX : 3, 0);
+                HirselCoreCauseCell *cause = hirsel_core_causes_take(ctx);
+                uint64_t cost = overflow ? 4 : 7;
+                assert(hirsel_core_step_remaining(ctx) == (credit > cost ? credit - cost : 0));
+                if (credit < cost || overflow) {
+                    assert(result.status && cause && !hirsel_core_cause_next(cause));
+                    const HirselCoreCause *value = hirsel_core_cause_value(cause);
+                    assert(hirsel_core_cause_kind(value) == (credit < cost ? 7 : 0));
+                    const uint64_t sites[] = {1010, 1020, 1030, 1040, 1060, 1070, 1080};
+                    assert(value->site == (credit < cost ? sites[credit] : 1050));
+                    hirsel_core_causes_drop(cause);
+                } else {
+                    assert(!result.status && !cause && result.v0 == UINT64_C(0x402200000000000d));
+                }
+                hirsel_core_step_leave(ctx);
+                hirsel_core_context_free(ctx);
+            }
+        }
+    }
+    return 0;
+}
+"#
+        .replace(
+            "ENTRY",
+            &module.identity(module.functions[0].instance).symbol(),
+        ),
+    );
+    for codegen in [
+        hirsel_core_ids::CodegenProfile::Speed,
+        hirsel_core_ids::CodegenProfile::Size,
+    ] {
+        let scratch = NativeArtifacts::new();
+        let object = emit_object_for_test(
+            &module,
+            &[],
+            &Options {
+                target: NATIVE_TARGET,
+                codegen,
+                debug_lines: true,
+            },
+            hirsel_core_ids::ContentHash([0x90; 32]),
+        )
+        .unwrap();
+        fs::write(scratch.path().join("input.o"), object.bytes).unwrap();
+        link_run_output(&scratch, &source, false);
+    }
+}
+
+#[test]
+fn packet_prefix_stores_preserve_unwritten_bytes_and_overlapping_input() {
+    for width in [16, 32] {
+        let module = text::parse(&format!(
+            r#"core v1
+type t0 = own "Buffer" {{ bytes: array 34 u8 }}
+sig g0 = (borrow mut(place t0), u64) -> ()
+inst n0 = test@0/packet/append [] []
+fn f0 = n0 g0 versioned {{
+  addr a0 = v0 : t0
+  addr a1 = a0 byte v2 : u8
+b0(v0: ptr(place t0), v1: u64):
+  v2: u64 = const 1
+  v3: u64 = const {width}
+  address a0
+  address a1
+  v4: bool = le v1, v3
+  v5: v{width}xu8 = simd lanes v0
+  branch v4, b1, b2
+b1:
+  put_lanes a1, v5, v1
+  return
+b2:
+  v6: u64 = const {partial}
+  put_lanes a1, v5, v6
+  return
+}}
+"#,
+            partial = width - 3
+        ))
+        .unwrap();
+        wf::module(&module).unwrap();
+        let name = module.identity(module.functions[0].instance).symbol();
+        let caller = format!(
+            r#"#include "hirsel_core_rt.h"
+#undef NDEBUG
+#include <assert.h>
+#include <string.h>
+extern HirselCoreContext *hirsel_core_test_context_new(uint64_t);
+extern uint8_t {name}(HirselCoreContext *, uint8_t *, uint64_t, uint64_t);
+int main(void) {{
+    HirselCoreContext *ctx = hirsel_core_test_context_new(4096);
+    for (unsigned n = 0; n <= {width} + 1; ++n) {{
+        uint8_t actual[34], expected[34];
+        for (unsigned i = 0; i < 34; ++i) actual[i] = expected[i] = 3 + 7*i;
+        memmove(expected + 1, expected, n <= {width} ? n : {width} - 3);
+        assert(!{name}(ctx, actual, n, 0));
+        assert(!memcmp(expected, actual, sizeof actual));
+    }}
+    hirsel_core_context_free(ctx);
+    return 0;
+}}
+"#
+        );
+        for optimize in [false, true] {
+            let scratch = NativeArtifacts::new();
+            let bytes = module.object(optimize, false, false);
+            assert!(!bytes.windows(6).any(|s| s == b"memcpy"));
+            fs::write(scratch.path().join("input.o"), bytes).unwrap();
+            link_run_output(&scratch, &caller, false);
+        }
+    }
+}

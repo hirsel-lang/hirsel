@@ -1,4 +1,5 @@
 use super::*;
+use hirsel_core_ids::CodegenProfile;
 use std::cell::{Cell, RefCell};
 
 fn fixture_body(object: &ObjectModule, function: cranelift_module::FuncId) -> bool {
@@ -13,7 +14,11 @@ fn fixture_body(object: &ObjectModule, function: cranelift_module::FuncId) -> bo
 }
 
 #[derive(Default)]
-struct Code(RefCell<Vec<u8>>);
+struct Code {
+    bytes: RefCell<Vec<u8>>,
+    clif: RefCell<String>,
+    assembly: RefCell<String>,
+}
 
 impl profile::Observer for Code {
     type Span = ();
@@ -25,9 +30,16 @@ impl profile::Observer for Code {
         isa: &dyn cranelift_codegen::isa::TargetIsa,
         context: &mut cranelift_codegen::Context,
     ) -> cranelift_codegen::CodegenResult<()> {
+        let body = fixture_body(object, function);
+        context.set_disasm(body);
+        if body {
+            *self.clif.borrow_mut() = context.func.display().to_string();
+        }
         profile::Observer::compile(&(), object, function, isa, context)?;
-        if fixture_body(object, function) {
-            *self.0.borrow_mut() = context.compiled_code().unwrap().code_buffer().to_vec();
+        if body {
+            let code = context.compiled_code().unwrap();
+            *self.bytes.borrow_mut() = code.code_buffer().to_vec();
+            *self.assembly.borrow_mut() = code.vcode.clone().unwrap();
         }
         Ok(())
     }
@@ -299,7 +311,7 @@ fn typed_sequence_projections_emit_only_the_memory_offset() {
                         &code,
                     )
                     .unwrap();
-                    code.0.into_inner()
+                    code.bytes.into_inner()
                 };
                 let plain = emit("addr a0 = v0 : u64\naddr a1 = a0 byte v1 : u64");
                 let typed = emit(&format!(
@@ -642,25 +654,6 @@ fn frame_obligation_accesses_pass_the_cranelift_verifier() {
     }
 }
 
-#[derive(Default)]
-struct Clif(RefCell<String>);
-impl profile::Observer for Clif {
-    type Span = ();
-    fn enter(&self, _: &'static str) {}
-    fn compile(
-        &self,
-        object: &ObjectModule,
-        function: cranelift_module::FuncId,
-        isa: &dyn cranelift_codegen::isa::TargetIsa,
-        context: &mut cranelift_codegen::Context,
-    ) -> cranelift_codegen::CodegenResult<()> {
-        if fixture_body(object, function) {
-            *self.0.borrow_mut() = context.func.display().to_string();
-        }
-        profile::Observer::compile(&(), object, function, isa, context)
-    }
-}
-
 fn switch_clif(ty: &str, arms: &[u64]) -> String {
     let arms: Vec<_> = arms.iter().map(|v| format!("{v} -> b1")).collect();
     let source = format!(
@@ -671,20 +664,7 @@ fn switch_clif(ty: &str, arms: &[u64]) -> String {
          b2:\n  v2: u64 = const 2\n  return v2\n}}\n",
         arms.join(", ")
     );
-    let clif = Clif::default();
-    emit_object_profiled(
-        &text::parse(&source).unwrap(),
-        &[],
-        &Options {
-            target: "x86_64-unknown-linux-gnu",
-            codegen: hirsel_core_ids::CodegenProfile::Dev,
-            debug_lines: false,
-        },
-        hirsel_core_ids::ContentHash([0x5c; 32]),
-        &clif,
-    )
-    .unwrap();
-    clif.0.into_inner()
+    body_clif(&source, CodegenProfile::Dev)
 }
 
 /// Bug class: a dense `Switch` lowered as one compare and branch per arm, an arm read
@@ -702,24 +682,30 @@ fn dense_switches_lower_to_a_jump_table() {
     assert!(!sparse.contains("br_table"), "{sparse}");
 }
 
-fn body_clif(source: &str, codegen: hirsel_core_ids::CodegenProfile) -> String {
+fn body_clif(source: &str, codegen: CodegenProfile) -> String {
+    fixture(source, "x86_64-unknown-linux-gnu", codegen)
+        .clif
+        .into_inner()
+}
+
+fn fixture(source: &str, target: &str, codegen: CodegenProfile) -> Code {
     let input = text::parse(source).unwrap();
     c::wf::module(&input).unwrap();
     let layouts = hirsel_core_layout::compute(&input.types).unwrap();
-    let clif = Clif::default();
+    let listing = Code::default();
     emit_object_profiled(
         &input,
         &layouts,
         &Options {
-            target: "x86_64-unknown-linux-gnu",
+            target,
             codegen,
             debug_lines: false,
         },
         hirsel_core_ids::ContentHash([0x5d; 32]),
-        &clif,
+        &listing,
     )
     .unwrap();
-    clif.0.into_inner()
+    listing
 }
 
 #[test]
@@ -926,4 +912,87 @@ b4:
         .unwrap_or_else(|| panic!("{clif}"));
     assert!(check.contains("load.i64 notrap aligned"), "{clif}");
     assert_eq!(settle.matches("call fn").count(), 1, "{clif}");
+}
+
+fn hot_path(source: &str, target: &str, codegen: CodegenProfile) -> String {
+    let code = fixture(source, target, codegen).assembly.into_inner();
+    code.split_once("\n  ret").unwrap().0.to_owned()
+}
+
+fn budget_checks(code: &str) -> usize {
+    code.lines()
+        .map(str::trim_start)
+        .filter(|line| {
+            line.starts_with("b.") || (line.starts_with('j') && !line.starts_with("jmp"))
+        })
+        .count()
+}
+
+#[test]
+fn metered_packet_chain_keeps_packed_values_in_registers() {
+    let source = r#"core v1
+sig g0 = (v4xi32, v4xf32) -> (v4xf32)
+inst n0 = test@0/packet/mix [] []
+fn f0 = n0 g0 versioned {
+b0(v0: v4xi32, v1: v4xf32):
+  step
+  v2: v4xf32 = simd from_int v0
+  step
+  v3: v4xf64 = simd widen v2
+  step
+  v4: v4xf64 = simd widen v1
+  step
+  v5: v4xf64 = simd mul v3, v4
+  step
+  v6: v4xf64 = simd_shuffle v5, v5, [3, 0, 1, 2]
+  step
+  v7: v4xf32 = simd narrow v6
+  return v7
+}
+"#;
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let code = hot_path(source, target, CodegenProfile::Speed);
+        assert_eq!(budget_checks(&code), 1, "{code}");
+        for line in code.lines() {
+            assert!(
+                !(line.contains("%xmm") && line.contains("%rsp")
+                    || line.contains(" q") && line.contains("[sp")),
+                "{code}"
+            );
+        }
+        let conversions = if target.starts_with("x86") {
+            ["cvtdq2ps", "cvtps2pd", "cvtpd2ps"]
+        } else {
+            ["scvtf v", "fcvtl", "fcvtn"]
+        };
+        for (op, count) in conversions.into_iter().zip([1, 4, 2]) {
+            assert_eq!(code.matches(op).count(), count, "{code}");
+        }
+    }
+}
+
+#[test]
+fn straight_line_integer_intrinsics_share_a_debit() {
+    let source = r#"core v1
+sig g0 = (u64, u64) -> (u64)
+inst n0 = test@0/steps/compute [] []
+fn f0 = n0 g0 {
+b0(v0: u64, v1: u64):
+  step
+  v2: u64 = wrapping_mul v0, v1
+  step
+  v3: u32 = truncate v2
+  step
+  v4: u64 = widen v3
+  step
+  v5: u64 = wrapping_add v4, v1
+  return v5
+}
+"#;
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let code = hot_path(source, target, CodegenProfile::Speed);
+        assert_eq!(budget_checks(&code), 1, "{code}");
+        let size = hot_path(source, target, CodegenProfile::Size);
+        assert_eq!(budget_checks(&size), 4, "{size}");
+    }
 }

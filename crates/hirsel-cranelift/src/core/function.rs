@@ -65,7 +65,6 @@ pub(super) struct Function<'a, 'b, 'c> {
     context: abi::Context,
     record_dest: Option<Value>,
     pub constants: &'c [Option<u64>],
-    pub put_lanes_scratch: Option<ir::StackSlot>,
     pub core_signature: &'c c::Signature,
     pub raise_blocks: Vec<PendingRaise>,
     /// Which `address` bases are compared with null (FAIL-15 `Null`).
@@ -446,7 +445,6 @@ pub(super) fn emit(
         result_storage,
         record_dest,
         constants,
-        put_lanes_scratch: None,
         core_signature,
         raise_blocks: Vec::with_capacity(4),
         null_guard: hirsel_core_ir::null_guard::NullGuard::new(input, body, core_signature),
@@ -526,6 +524,9 @@ impl Function<'_, '_, '_> {
     ) -> Result<()> {
         let body = self.body;
         let cursor = (words != 0).then(|| self.own_slot((words * 8) as u32));
+        let combine_steps = !self.calls.component
+            && self.object.isa().flags().opt_level() == settings::OptLevel::Speed;
+        let mut uses = None;
         for &i in order {
             let block = &body.blocks[i];
             if i != 0 {
@@ -581,7 +582,12 @@ impl Function<'_, '_, '_> {
             } else {
                 None
             };
-            for (offset, inst) in block.insts.get(&body.insts).unwrap().iter().enumerate() {
+            let rows = block.insts.get(&body.insts).unwrap();
+            let mut next = 0;
+            while next < rows.len() {
+                let offset = next;
+                next += 1;
+                let inst = &rows[offset];
                 let index = block.insts.start as usize + offset;
                 self.at_anchor(
                     body.inst_anchors.get(index).copied().flatten(),
@@ -619,7 +625,11 @@ impl Function<'_, '_, '_> {
                         .get(&(index - 1))
                         .is_some_and(paired_work::Pair::consumes_next)
                 {
-                    self.instruction(inst)?;
+                    if combine_steps && let Inst::Step { fail } = *inst {
+                        next = offset + self.step_run(index, &rows[offset..], fail, &mut uses)?;
+                    } else {
+                        self.instruction(inst)?;
+                    }
                 }
             }
             if let (Some(fill), Some(index)) = (fill, original_index) {
@@ -798,26 +808,13 @@ impl Function<'_, '_, '_> {
         );
         self.blocks[edge.target.index()]
     }
-    fn bits(&mut self, t: Ty, bits: u64) -> Value {
-        match ty(t) {
-            types::F32 => self
-                .b
-                .ins()
-                .f32const(ir::immediates::Ieee32::with_bits(bits as u32)),
-            types::F64 => self
-                .b
-                .ins()
-                .f64const(ir::immediates::Ieee64::with_bits(bits)),
-            t => self.b.ins().iconst(t, bits as i64),
-        }
-    }
     fn instruction(&mut self, inst: &Inst) -> Result<()> {
         match *inst {
             Inst::Simd { .. }
             | Inst::SimdTernary { .. }
             | Inst::SimdShuffle { .. }
             | Inst::SimdExtract { .. } => self.simd_instruction(inst)?,
-            Inst::PutLanes { to, vector, count } => self.put_lanes(to, vector, count)?,
+            Inst::PutLanes { to, vector, count } => self.put_lanes(to, vector, count),
             Inst::Const { result, bits } => {
                 let v = self.bits(self.body.values[result.index()], bits);
                 self.set(result, v);
