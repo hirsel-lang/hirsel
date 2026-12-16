@@ -164,6 +164,8 @@ impl Unit {
 
 #[path = "cursor_publication.rs"]
 mod cursor_publication;
+#[cfg(test)]
+pub(super) use cursor_publication::clone_recipe;
 
 pub struct Publication {
     // Never serialized. Admission of external CoreIR does not establish

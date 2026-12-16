@@ -37,6 +37,89 @@ impl build::Executor for Producer {
     }
 }
 
+fn depot(dir: &Path) -> impl Fn(&str, bool) -> Remote {
+    let key = key_wrap::ed25519_generate();
+    let path = dir.join("builder.pk8");
+    fs::write(&path, &key).unwrap();
+    let public = hirsel_core_ids::hex::encode(&key_wrap::ed25519_public(&key).unwrap());
+    let endpoint = format!("file://{}", dir.join("depot").display());
+    move |name: &str, sign: bool| {
+        let config = hirsel_config_schema::user_config::decode(format!(
+            "user_v1.Config(routes: [], cache: Some(Remote(url: {endpoint:?}, trusted: [{public:?}], trusted_checkers: [], trusted_testers: [], verdict_epochs: [], settings: Some(RemoteSettings(record_bytes: Some(1048576), blob_bytes: Some(1048576), work_bytes: Some(4194304))))))"
+        ).as_bytes()).unwrap();
+        let mut config = config.cache.unwrap();
+        config.signing_key = sign.then(|| path.to_str().unwrap().to_owned());
+        Remote::new(
+            config,
+            &hirsel_pkg::package_store::Transport::online(),
+            Default::default(),
+            IDENTITY,
+            &dir.join(name),
+        )
+        .unwrap()
+        .unwrap()
+    }
+}
+
+#[test]
+fn checked_clone_cursor_stays_local_and_the_worker_refuses_its_reconstruction() {
+    use crate::code_admission::limits::local_admission_limits;
+    use hirsel_core_ir::paired_work;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut options, store, root) = recipe_build::clone_recipe(&dir, Backend::Llvm);
+    let publication = Publication::open(IDENTITY, &store, root, &local_admission_limits()).unwrap();
+    let module = publication
+        .units
+        .iter()
+        .filter(|(id, _)| id.definition.to_string() == "core@1/core/$clone")
+        .map(|(_, unit)| unit.unbound())
+        .find(|m| paired_work::uses_cursors(m))
+        .unwrap();
+    assert!(!module.toolchain_cursors);
+    // Even an otherwise compatible request cannot delegate cursor authority.
+    let plan = Plan {
+        target: options.target.clone(),
+        profile: options.codegen,
+        llvm: crate::tool_inputs::llvm_library().unwrap(),
+        runtime: hirsel_mod::abi(),
+        std: ContentHash([0; 32]),
+        lent: vec![],
+        entry: FuncId(0),
+        entered: vec![],
+        closed: true,
+        teardown: options.store_teardown,
+        bound: partition_bound(false),
+    };
+    let mut input = Evidence::default();
+    encoding::write_compact(
+        &mut input,
+        &(
+            &plan,
+            &*module,
+            &module.descriptor_revisions,
+            DebugRows::of(&module),
+        ),
+    )
+    .unwrap();
+    let body = hirsel_zstd::encode(&input.0, 3).unwrap();
+    let err = compile(IDENTITY, &[], &body).unwrap_err();
+    assert_eq!(err.to_string(), "untrusted core work cursor");
+    drop(module);
+
+    let session = depot(dir.path());
+    let producer = Arc::new(Producer {
+        signer: session("writer", true),
+        calls: AtomicUsize::new(0),
+    });
+    let remote = Arc::new(session("reader", false));
+    remote.set_executor(producer.clone()).unwrap();
+    options.remote = Some(remote);
+    assert!(eligible(&options));
+    let build = publication.assemble(&options, Default::default()).unwrap();
+    assert_eq!(producer.calls.load(Ordering::SeqCst), 0);
+    assert!(Command::new(build.executable).status().unwrap().success());
+}
+
 #[test]
 fn fresh_builder_reproduces_release_and_a_second_caller_only_reads() {
     if let Ok(bound) = std::env::var(CHILD) {
@@ -52,27 +135,7 @@ fn fresh_builder_reproduces_release_and_a_second_caller_only_reads() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let key = key_wrap::ed25519_generate();
-    let path = dir.path().join("builder.pk8");
-    fs::write(&path, &key).unwrap();
-    let public = hirsel_core_ids::hex::encode(&key_wrap::ed25519_public(&key).unwrap());
-    let endpoint = format!("file://{}", dir.path().join("depot").display());
-    let session = |name: &str, sign: bool| {
-        let config = hirsel_config_schema::user_config::decode(format!(
-            "user_v1.Config(routes: [], cache: Some(Remote(url: {endpoint:?}, trusted: [{public:?}], trusted_checkers: [], trusted_testers: [], verdict_epochs: [], settings: Some(RemoteSettings(record_bytes: Some(1048576), blob_bytes: Some(1048576), work_bytes: Some(4194304))))))"
-        ).as_bytes()).unwrap();
-        let mut config = config.cache.unwrap();
-        config.signing_key = sign.then(|| path.to_str().unwrap().to_owned());
-        Remote::new(
-            config,
-            &hirsel_pkg::package_store::Transport::online(),
-            Default::default(),
-            IDENTITY,
-            &dir.path().join(name),
-        )
-        .unwrap()
-        .unwrap()
-    };
+    let session = depot(dir.path());
     let producer = Arc::new(Producer {
         signer: session("writer", true),
         calls: AtomicUsize::new(0),

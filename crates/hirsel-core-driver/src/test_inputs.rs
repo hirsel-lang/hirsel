@@ -87,6 +87,7 @@ pub fn test_options(options: &NativeOptions) -> impl Serialize + '_ {
         // An object is a function of its key alone, and the image is linked
         // into the session's scratch directory, so neither place changes it.
         cas: _,
+        place_publications: _,
         output: _,
         // The pass key takes the host domain's verdict epoch from these.
         remote: _,

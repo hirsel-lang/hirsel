@@ -30,12 +30,38 @@ pub(super) fn checked(
     Ok(receipts(store, compiler).get_bounded(root, 32)?.as_deref() == Some(&root.0[..]))
 }
 
+impl NativeOptions {
+    /// Isolate packed compilation writes without moving the checked publication
+    /// lookup into the writer's disposable object cache.
+    pub fn use_place_scratch(&mut self, scratch: PathBuf) {
+        let original = std::mem::replace(&mut self.cas, scratch);
+        self.place_publications.get_or_insert(original);
+    }
+
+    pub(super) fn place_store(&self, root: ContentHash) -> io::Result<(Store, bool)> {
+        let store = Store::cas(&self.cas)?;
+        let Some(path) = &self.place_publications else {
+            let authorized = checked(&store, self.compiler, root)?;
+            return Ok((store, authorized));
+        };
+        // Suppress pack forwarding on this read from the publisher's cache.
+        let publications = Store::flat_reader(path).overlay();
+        if !checked(&publications, self.compiler, root)? {
+            return Ok((store, false));
+        }
+        // A session reuses members across recipes. A later request without a
+        // receipt must not hit a cursor object emitted by a checked request.
+        let checked = store.side(ContentHash::of_bytes(b"hirsel.checked-place-scratch.v1"));
+        Ok((checked, true))
+    }
+}
+
 #[cfg(test)]
-#[test]
-fn reopened_cursor_publication_requires_its_checked_source_cache() {
-    use crate::code_admission::limits::local_admission_limits;
+pub(in crate::native) fn clone_recipe(
+    dir: &tempfile::TempDir,
+    backend: Backend,
+) -> (NativeOptions, CodeStore, ContentHash) {
     use std::fs;
-    let dir = tempfile::tempdir().unwrap();
     let app = dir.path().join("app");
     fs::create_dir(&app).unwrap();
     fs::write(
@@ -61,7 +87,10 @@ fn main() -> Result[(), ()] {
     let product = crate::Driver::new(compiler)
         .check(request, &mut crate::Meter::new(false))
         .unwrap();
-    let options = crate::test_fixtures::native_options(compiler, Backend::Cranelift, dir.path());
+    let mut options = crate::test_fixtures::native_options(compiler, backend, dir.path());
+    if backend == Backend::Llvm {
+        options.codegen = hirsel_core_ids::CodegenProfile::Speed;
+    }
     let reached = product.reachable_recipe(&entry, &options).unwrap();
     let store = CodeStore::new(dir.path().join("published"));
     let (root, _) = product
@@ -71,6 +100,16 @@ fn main() -> Result[(), ()] {
     drop(product);
     drop(store);
     let store = CodeStore::new(dir.path().join("published"));
+    (options, store, root)
+}
+
+#[cfg(test)]
+#[test]
+fn reopened_cursor_publication_requires_its_checked_source_cache() {
+    use crate::code_admission::limits::local_admission_limits;
+    let dir = tempfile::tempdir().unwrap();
+    let (options, store, root) = clone_recipe(&dir, Backend::Cranelift);
+    let compiler = options.compiler;
     let reopen = || Publication::open(compiler, &store, root, &local_admission_limits()).unwrap();
     let local = Store::cas(&options.cas).unwrap();
     assert!(checked(&local, compiler, root).unwrap());
@@ -94,4 +133,62 @@ fn main() -> Result[(), ()] {
             .unwrap()
             .success()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn packed_cursor_emission_requires_the_publishers_receipt_even_with_scratch() {
+    use crate::code_admission::limits::local_admission_limits;
+    use place_members::Members;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut options, code, root) = clone_recipe(&dir, Backend::Cranelift);
+    options.output_kind = OutputKind::Module;
+    let emit = |mut options: NativeOptions| {
+        let mut release = admit_local(
+            options.compiler,
+            &code,
+            root,
+            &local_admission_limits(),
+            &NativeSemantics,
+        )
+        .unwrap();
+        let source = release.source();
+        let mut units = release.serving(true, None, |m| m).units;
+        units.retain(|id, unit| {
+            id.definition.to_string() == "core@1/core/$clone"
+                && hirsel_core_ir::paired_work::uses_cursors(&unit.module.transient())
+        });
+        assert!(!units.is_empty());
+        let count = units.len();
+        options.use_place_scratch(dir.path().join("writer"));
+        let (scratch, authorized) = options.place_store(release.root()).unwrap();
+        let mut members = Members::default();
+        let previous = Members::previous(None, &units);
+        let facts = Members::facts_all(&previous, &units, &release.recipe().toolchain).unwrap();
+        let contracts = members.contracts(None, &units, &facts).unwrap();
+        let placed = members.units(
+            None,
+            hirsel_mod::abi(),
+            (&scratch, Some(&source), authorized),
+            (units, &facts, previous),
+            &options,
+            &contracts,
+        )?;
+        assert_eq!(placed.len(), count);
+        Ok::<_, NativeStop>(())
+    };
+    let mut unrelated = options.clone();
+    unrelated.cas = dir.path().join("unrelated");
+    let refuse = || {
+        let error = emit(unrelated.clone()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "emit core@1/core/$clone: untrusted core work cursor"
+        );
+    };
+    refuse();
+    emit(options.clone()).unwrap();
+    let scratch = Store::cas(&dir.path().join("writer")).unwrap();
+    assert!(!checked(&scratch, options.compiler, root).unwrap());
+    refuse();
 }

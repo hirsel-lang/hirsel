@@ -45,9 +45,10 @@ fn every_code_affecting_option_changes_the_identity_and_no_other_option_does() {
         base,
         "installed library"
     );
-    let unchanged: [(&str, fn(&mut NativeOptions)); 8] = [
+    let unchanged: [(&str, fn(&mut NativeOptions)); 9] = [
         ("output", |o| o.output = "/elsewhere".into()),
         ("cas", |o| o.cas = "/other-cas".into()),
+        ("Place scratch", |o| o.use_place_scratch("/scratch".into())),
         ("runtime path", |o| o.runtime = "/moved/runtime.a".into()),
         ("link driver", |o| {
             o.link = Link::Driver("/usr/bin/cc".into())

@@ -223,6 +223,7 @@ pub struct NativeOptions {
     pub(crate) engine: Option<crate::native_entry::Engine>,
     pub link: Link,
     pub cas: PathBuf,
+    pub(crate) place_publications: Option<PathBuf>,
     pub output: PathBuf,
     pub output_kind: OutputKind,
     /// Standalone executable builds refuse entries with missing grants.
@@ -555,6 +556,7 @@ impl NativeOptions {
             engine: None,
             link,
             cas,
+            place_publications: None,
             output,
             output_kind: OutputKind::Executable,
             require_entry_grants: false,

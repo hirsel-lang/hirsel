@@ -501,8 +501,7 @@ fn assemble_place_closure(
         class_install: Some(serving_recipe.install.descriptor.clone()),
         ..Default::default()
     };
-    let store = Store::cas(&options.cas)?;
-    let checked_source = cursor_publication::checked(&store, options.compiler, root)?;
+    let (store, checked_source) = options.place_store(root)?;
     let revisions: Vec<_> = Arc::unwrap_or_clone(export.addresses).into_iter().collect();
     let (objects, symbols, sites, compiled, use_retained) = if options.backend == Backend::Llvm {
         let phase = crate::meter::trace::span("Place partitioned LLVM emission");

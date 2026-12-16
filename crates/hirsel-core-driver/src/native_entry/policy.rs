@@ -74,6 +74,7 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
         manifest_test_grants: _,
         keep_image: _,
         cas: _,
+        place_publications: _,
         output: _,
         remote: _,
         verdict_epochs: _,

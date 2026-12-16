@@ -354,12 +354,12 @@ impl Compiler {
         // temp dir so they are unlinked immediately after assembly.
         let request_cas = match &self.cas {
             Some(shared) => {
-                options.cas = shared.path().to_path_buf();
+                options.use_place_scratch(shared.path().to_path_buf());
                 None
             }
             None => {
                 let cas = tempfile::tempdir()?;
-                options.cas = cas.path().to_path_buf();
+                options.use_place_scratch(cas.path().to_path_buf());
                 Some(cas)
             }
         };

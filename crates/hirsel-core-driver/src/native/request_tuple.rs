@@ -71,6 +71,7 @@ pub(crate) fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
         // An object is a function of its key alone, so where the content
         // store is does not change the executable; the store holds the record.
         cas: _,
+        place_publications: _,
         root_limit,
         sizing,
         default_place_root,

@@ -85,6 +85,7 @@ pub(super) fn code_inputs(
         // Irrelevant to a module's bytes.
         output: _,
         cas: _,
+        place_publications: _,
         keep_image: _,
         remote: _,
         verdict_epochs: _,

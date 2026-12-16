@@ -167,7 +167,16 @@ impl Writer {
                         .current_dir(scratch.path())
                         .stdin(Stdio::from(OwnedFd::from(control.try_clone()?)))
                         .stdout(Stdio::null());
-                    for key in ["HIRSEL_MEMORY_LIMIT", "HIRSEL_JOBS"] {
+                    // Only the launcher's local compiler cache and its authenticating
+                    // state can establish checked publication. Neither comes from a
+                    // build request. HOME and compilation outputs stay in scratch.
+                    if let Some(state) = hirsel_dirs::state_home() {
+                        command.env("XDG_STATE_HOME", state);
+                    }
+                    if let Some(cache) = hirsel_dirs::cache_home() {
+                        command.env("XDG_CACHE_HOME", cache);
+                    }
+                    for key in ["HIRSEL_MEMORY_LIMIT", "HIRSEL_JOBS", "HIRSEL_CACHE_DIR"] {
                         if let Some(value) = std::env::var_os(key) {
                             command.env(key, value);
                         }

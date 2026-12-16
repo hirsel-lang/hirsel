@@ -116,7 +116,7 @@ impl OfflinePreflight {
             Some(dir) => dir,
             None => self.scratch.insert(packed_writer::session_cas()?),
         };
-        options.cas = scratch.path().to_owned();
+        options.use_place_scratch(scratch.path().to_owned());
         let staging = tempfile::tempdir()?;
         let receiver = AdmissionStore::open(staging.path(), control.object_bytes)?;
         let (mut client, server) = UnixStream::pair()?;
