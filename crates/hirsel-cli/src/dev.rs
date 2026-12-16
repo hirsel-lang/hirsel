@@ -98,8 +98,7 @@ extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-#[path = "dev_classes.rs"]
-mod classes;
+use options::classes;
 #[cfg(test)]
 #[path = "dev_classes_tests.rs"]
 mod classes_tests;

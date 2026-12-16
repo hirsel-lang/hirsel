@@ -378,6 +378,274 @@ impl Options {
     }
 }
 
+pub(super) mod classes {
+    use super::super::Error;
+    use crate::launcher::session::Wire;
+    use crate::operator::ClassLine;
+    use std::io::{BufRead, Write};
+    use std::path::PathBuf;
+
+    const FIELDS: [&str; 14] = [
+        "class",
+        "roots",
+        "publications",
+        "recipe",
+        "ceiling",
+        "children",
+        "memory",
+        "asset_bytes",
+        "room",
+        "fork",
+        "origin",
+        "retire",
+        "delegation",
+        "net_allowances",
+    ];
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Widening {
+        pub(crate) member: String,
+        pub(crate) class: String,
+        pub(crate) field: &'static str,
+    }
+
+    pub(crate) trait Record {
+        fn approved(&self, member: &str) -> Result<Vec<ClassLine>, Error>;
+        fn approve(&mut self, member: &str, lines: &[ClassLine]) -> Result<(), Error>;
+    }
+
+    pub(crate) struct CatalogRecord {
+        pub(crate) state: PathBuf,
+        pub(crate) members: u64,
+    }
+
+    impl Record for CatalogRecord {
+        fn approved(&self, member: &str) -> Result<Vec<ClassLine>, Error> {
+            Ok(crate::launcher::dev::dev_class_approval(
+                &self.state,
+                member,
+            )?)
+        }
+        fn approve(&mut self, member: &str, lines: &[ClassLine]) -> Result<(), Error> {
+            crate::launcher::dev::approve_dev_classes(
+                &self.state,
+                self.members,
+                member,
+                lines.to_vec(),
+            )
+            .map_err(|why| refusal(member, &why.to_string()))
+        }
+    }
+
+    fn run_worker(input: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let reply = hirsel_core_eval::validate::run_program(
+            "hirsel.dev-classes.v1",
+            include_bytes!(concat!("../dev-classes.", "ir")),
+            include_bytes!(concat!("../dev-classes.", "digest")),
+            input,
+        )?;
+        (reply.first() == Some(&0))
+            .then_some(reply)
+            .ok_or_else(|| "malformed dev-classes reply".into())
+    }
+
+    fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    fn take_u64(reply: &[u8], at: &mut usize) -> Result<u64, Error> {
+        let raw = reply
+            .get(*at..*at + 8)
+            .ok_or("truncated dev-classes word")?;
+        *at += 8;
+        Ok(u64::from_le_bytes(raw.try_into().unwrap()))
+    }
+
+    fn take_str(reply: &[u8], at: &mut usize) -> Result<String, Error> {
+        let len = usize::try_from(take_u64(reply, at)?)?;
+        let raw = reply
+            .get(*at..*at + len)
+            .ok_or("truncated dev-classes string")?;
+        *at += len;
+        Ok(std::str::from_utf8(raw)?.to_owned())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn widened(checked: &ClassLine, approved: Option<&ClassLine>) -> Vec<&'static str> {
+        let mut input = vec![0u8];
+        push_bytes(&mut input, &checked.encode());
+        input.push(u8::from(approved.is_some()));
+        if let Some(line) = approved {
+            push_bytes(&mut input, &line.encode());
+        }
+        let reply = run_worker(input).expect("dev-classes worker");
+        let mut at = 1;
+        let count = take_u64(&reply, &mut at).expect("widened count") as usize;
+        reply[at..at + count]
+            .iter()
+            .map(|&id| FIELDS[usize::from(id)])
+            .collect()
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct Review {
+        pending: Vec<(String, Vec<ClassLine>)>,
+        pub(crate) widened: Vec<Widening>,
+        has_pinned: bool,
+        pub(crate) digest: String,
+        lines: Vec<String>,
+    }
+
+    impl Review {
+        pub(crate) fn new(
+            record: &impl Record,
+            requests: &[(String, Vec<ClassLine>)],
+        ) -> Result<Self, Error> {
+            let mut input = vec![1u8];
+            input.extend_from_slice(&(requests.len() as u64).to_le_bytes());
+            for (member, lines) in requests {
+                push_bytes(&mut input, member.as_bytes());
+                input.extend_from_slice(&(lines.len() as u64).to_le_bytes());
+                for line in lines {
+                    push_bytes(&mut input, &line.encode());
+                    push_bytes(
+                        &mut input,
+                        line.ceiling
+                            .lines()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                            .as_bytes(),
+                    );
+                }
+                let approved = record.approved(member)?;
+                input.extend_from_slice(&(approved.len() as u64).to_le_bytes());
+                for line in &approved {
+                    push_bytes(&mut input, &line.encode());
+                }
+            }
+            let reply = run_worker(input)?;
+            let mut at = 1;
+            let has_pinned = *reply.get(at).ok_or("truncated dev-classes flag")? == 1;
+            at += 1;
+            let digest = take_str(&reply, &mut at)?;
+            let mut pending = Vec::new();
+            for _ in 0..take_u64(&reply, &mut at)? {
+                let idx = usize::try_from(take_u64(&reply, &mut at)?)?;
+                pending.push(requests.get(idx).ok_or("invalid pending member")?.clone());
+            }
+            let mut widened = Vec::new();
+            for _ in 0..take_u64(&reply, &mut at)? {
+                let idx = usize::try_from(take_u64(&reply, &mut at)?)?;
+                let member = requests.get(idx).ok_or("invalid widened member")?.0.clone();
+                let class = take_str(&reply, &mut at)?;
+                let id = usize::from(*reply.get(at).ok_or("truncated field id")?);
+                at += 1;
+                widened.push(Widening {
+                    member,
+                    class,
+                    field: *FIELDS.get(id).ok_or("invalid field id")?,
+                });
+            }
+            let mut lines = Vec::new();
+            for _ in 0..take_u64(&reply, &mut at)? {
+                lines.push(take_str(&reply, &mut at)?);
+            }
+            if at != reply.len() {
+                return Err("trailing dev-classes reply bytes".into());
+            }
+            Ok(Self {
+                pending,
+                widened,
+                has_pinned,
+                digest,
+                lines,
+            })
+        }
+
+        pub(crate) fn is_clear(&self) -> bool {
+            self.pending.is_empty()
+        }
+
+        pub(crate) fn event(&self) -> serde_json::Value {
+            let pending: Vec<_> = self
+                .widened
+                .iter()
+                .map(
+                    |w| serde_json::json!({"member": w.member, "class": w.class, "field": w.field}),
+                )
+                .collect();
+            serde_json::json!({"event": "class-approval", "digest": self.digest, "pending": pending, "lines": self.lines})
+        }
+    }
+
+    pub(crate) enum Answer<R, W> {
+        Digest(String),
+        Prompt(R, W),
+        None,
+    }
+
+    fn refusal(member: &str, why: &str) -> Error {
+        Box::new(crate::app_cli::refusal("APP-APPROVAL", why, member, ""))
+    }
+
+    pub(crate) fn settle<R: BufRead, W: Write>(
+        review: &Review,
+        record: &mut impl Record,
+        answer: Answer<R, W>,
+        announce: impl FnOnce(&Review) -> std::io::Result<()>,
+    ) -> Result<(), Error> {
+        if review.is_clear() && (!review.has_pinned || !matches!(&answer, Answer::Digest(_))) {
+            return Ok(());
+        }
+        if !review.is_clear() {
+            announce(review)?;
+        }
+        let approved = match answer {
+            Answer::Digest(d) if d == review.digest => true,
+            Answer::Digest(_) => {
+                return Err(refusal(
+                    "",
+                    &format!(
+                        "--approve-classes names another review; this review is {}",
+                        review.digest
+                    ),
+                ));
+            }
+            Answer::Prompt(mut r, mut w) => {
+                for line in &review.lines {
+                    writeln!(w, "{line}")?;
+                }
+                for x in &review.widened {
+                    writeln!(w, "{}/{} widens {}", x.member, x.class, x.field)?;
+                }
+                hirsel_cli_output::input::read_verdict(&mut r, &mut w)?
+                    == hirsel_config_schema::host_v1::Verdict::Approve
+            }
+            Answer::None => false,
+        };
+        if !approved {
+            let named = review
+                .widened
+                .iter()
+                .map(|w| format!("{}/{} {}", w.member, w.class, w.field))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(refusal(
+                "",
+                &format!(
+                    "dev classes exceed the developer's approval ({named}); approve with --approve-classes {} or answer the prompt on a terminal",
+                    review.digest
+                ),
+            ));
+        }
+        for (member, lines) in &review.pending {
+            record.approve(member, lines)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
