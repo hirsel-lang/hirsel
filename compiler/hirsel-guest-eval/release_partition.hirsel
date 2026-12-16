@@ -1,0 +1,288 @@
+const PARTITION_PEAK: u64 = 471859200u64
+const PACKED_BOUND: u64 = 16000u64
+const PACKED_PEAK: u64 = 268435456u64
+const COMPUTE_PARTITION_PEAK: u64 = 201326592u64
+const EXTRA_CODEGEN_PEAK: u64 = 83886080u64
+const STD_MODULE_PEAK: u64 = 201326592u64
+const STD_MODULE_RESERVE: u64 = 536870912u64
+const U64_MAX: u64 = 18446744073709551615u64
+
+type Cursor {
+    data: Bytes,
+    at: u64,
+}
+
+type WidthPair {
+    workers: u64,
+    codegen_jobs: u64,
+}
+
+type Schedule {
+    traced: bool,
+    workers: u64,
+    codegen_jobs: u64,
+    grow_after: List[u64],
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        0u64
+    } else if a > U64_MAX / b {
+        U64_MAX
+    } else {
+        a * b
+    }
+}
+
+fn refuse(message: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, 1u32)
+    list.put_word_le(mut out, string.byte_len(message))
+    list.append(mut out, string.as_bytes(message))
+    take out
+}
+
+fn ok_u64(value: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, 0u32)
+    list.put_word_le(mut out, value)
+    take out
+}
+
+fn ok_schedule(schedule: Schedule) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, 0u32)
+    list.push(mut out, if schedule.traced { 1u8 } else { 0u8 })
+    list.put_word_le(mut out, schedule.workers)
+    list.put_word_le(mut out, schedule.codegen_jobs)
+    list.put_word_le(mut out, list.len(schedule.grow_after))
+    for i in 0u64 .. list.len(schedule.grow_after) {
+        list.put_word_le(mut out, schedule.grow_after[i])
+    }
+    take out
+}
+
+fn read_u8(mut c: Cursor) -> Result[u8, String] {
+    if c.at >= list.len(c.data) {
+        return Error("truncated release partition request")
+    }
+    let b = c.data[c.at]
+    c.at += 1u64
+    Ok(b)
+}
+
+fn read_bool(mut c: Cursor) -> Result[bool, String] {
+    let b = read_u8(mut c)?
+    if b == 0u8 {
+        Ok(false)
+    } else if b == 1u8 {
+        Ok(true)
+    } else {
+        Error("invalid boolean in release partition request")
+    }
+}
+
+fn read_u64(mut c: Cursor) -> Result[u64, String] {
+    if list.len(c.data) - c.at < 8u64 {
+        return Error("truncated release partition request")
+    }
+    let n: u64 = list.word_le(c.data, c.at)
+    c.at += 8u64
+    Ok(n)
+}
+
+fn read_opt_u64(mut c: Cursor) -> Result[Option[u64], String] {
+    if read_bool(mut c)? {
+        Ok(Some(read_u64(mut c)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn finish(c: Cursor) -> Result[(), String] {
+    if c.at != list.len(c.data) {
+        return Error("trailing bytes in release partition request")
+    }
+    Ok(())
+}
+
+fn width(jobs: u64, left: Option[u64], peak: u64) -> u64 {
+    let held = match left {
+        Some(avail) => avail / peak,
+        None => U64_MAX,
+    }
+    max_u64(min_u64(jobs, held), 1u64)
+}
+
+fn packed_width(jobs: u64, left: u64, large: u64) -> WidthPair {
+    let full = min_u64(large, width(jobs, Some(left), PARTITION_PEAK))
+    let spare = sat_sub(left, sat_mul(full, PARTITION_PEAK))
+    let small = if full == large {
+        min_u64(sat_sub(jobs, full), spare / PACKED_PEAK)
+    } else {
+        0u64
+    }
+    let workers = full + small
+    if workers == 0u64 {
+        return WidthPair(workers: 1u64, codegen_jobs: 1u64)
+    }
+    let spare = sat_sub(spare, sat_mul(small, PACKED_PEAK))
+    let extra = (spare / EXTRA_CODEGEN_PEAK) / workers
+    WidthPair(workers: workers, codegen_jobs: min_u64(jobs / workers, sat_add(1u64, extra)))
+}
+
+fn packed_schedule(jobs: u64, left: u64, large: u64) -> Schedule {
+    let initial = packed_width(jobs, left, large)
+    let mut codegen_jobs = initial.codegen_jobs
+    let mut grow_after: List[u64] = list.new()
+    let mut current = initial.workers
+    let cap = width(jobs, Some(left), PARTITION_PEAK)
+    let mut done = if large > cap { large - cap } else { 1u64 }
+    while done <= large && current < jobs {
+        let next = packed_width(jobs, left, large - done)
+        if next.workers > current {
+            list.push(mut grow_after, done)
+            codegen_jobs = 1u64
+            current = next.workers
+        }
+        if done == large {
+            break
+        }
+        done += 1u64
+    }
+    Schedule(
+        traced: true,
+        workers: initial.workers,
+        codegen_jobs: codegen_jobs,
+        grow_after: take grow_after,
+    )
+}
+
+fn program_width(
+    jobs: u64,
+    limit: Option[u64],
+    default_limit: u64,
+    left: Option[u64],
+) -> WidthPair {
+    let workers = width(jobs, left, PARTITION_PEAK)
+    let tight = match limit {
+        Some(cap) => cap < default_limit,
+        None => false,
+    }
+    if !tight {
+        return WidthPair(workers: workers, codegen_jobs: jobs)
+    }
+    let Some(left_bytes) = left else {
+        return WidthPair(workers: workers, codegen_jobs: jobs)
+    }
+    let spare = sat_sub(left_bytes, sat_mul(workers, PARTITION_PEAK))
+    let extra = (spare / EXTRA_CODEGEN_PEAK) / workers
+    WidthPair(workers: workers, codegen_jobs: min_u64(jobs / workers, sat_add(1u64, extra)))
+}
+
+fn std_module_width(jobs: u64, left: Option[u64]) -> u64 {
+    let adjusted = match left {
+        Some(avail) => Some(sat_sub(avail, STD_MODULE_RESERVE)),
+        None => None,
+    }
+    width(jobs, adjusted, STD_MODULE_PEAK)
+}
+
+fn handle_program(mut c: Cursor) -> Result[Bytes, String] {
+    let bound = read_u64(mut c)?
+    let jobs = read_u64(mut c)?
+    let limit = read_opt_u64(mut c)?
+    let default_limit = read_u64(mut c)?
+    let left = read_opt_u64(mut c)?
+    let oversized = read_opt_u64(mut c)?
+    finish(c)?
+    if jobs == 0u64 {
+        return Error("release partition jobs must be positive")
+    }
+    if bound == PACKED_BOUND {
+        if let Some(large) = oversized {
+            if let Some(left_bytes) = left {
+                return Ok(ok_schedule(packed_schedule(jobs, left_bytes, large)))
+            }
+        }
+    }
+    let pair = program_width(jobs, limit, default_limit, left)
+    Ok(ok_schedule(Schedule(
+        traced: false,
+        workers: pair.workers,
+        codegen_jobs: pair.codegen_jobs,
+        grow_after: list.new(),
+    )))
+}
+
+fn handle_compute(mut c: Cursor) -> Result[Bytes, String] {
+    let jobs = read_u64(mut c)?
+    let left = read_opt_u64(mut c)?
+    finish(c)?
+    if jobs == 0u64 {
+        return Error("release partition jobs must be positive")
+    }
+    Ok(ok_u64(width(jobs, left, COMPUTE_PARTITION_PEAK)))
+}
+
+fn handle_std_module(mut c: Cursor) -> Result[Bytes, String] {
+    let jobs = read_u64(mut c)?
+    let left = read_opt_u64(mut c)?
+    finish(c)?
+    if jobs == 0u64 {
+        return Error("release partition jobs must be positive")
+    }
+    Ok(ok_u64(std_module_width(jobs, left)))
+}
+
+fn handle_bound(mut c: Cursor) -> Result[Bytes, String] {
+    let packed = read_bool(mut c)?
+    let override_set = read_bool(mut c)?
+    let llvm_bound = read_u64(mut c)?
+    finish(c)?
+    let bound = if packed && !override_set {
+        min_u64(llvm_bound, PACKED_BOUND)
+    } else {
+        llvm_bound
+    }
+    Ok(ok_u64(bound))
+}
+
+fn dispatch(input: Bytes) -> Result[Bytes, String] {
+    let mut c = Cursor(data: clone(input), at: 0u64)
+    let tag = read_u8(mut c)?
+    if tag == 0u8 {
+        handle_program(mut c)
+    } else if tag == 1u8 {
+        handle_compute(mut c)
+    } else if tag == 2u8 {
+        handle_std_module(mut c)
+    } else if tag == 3u8 {
+        handle_bound(mut c)
+    } else {
+        Error("unknown release partition request tag")
+    }
+}
+
+pub fn worker(input: Bytes) -> Bytes {
+    match dispatch(input) {
+        Ok(reply) => take reply,
+        Error(message) => refuse(take message),
+    }
+}

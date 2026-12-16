@@ -14,23 +14,20 @@ use super::*;
 use hirsel_core_ids::dev_diag::DevDiag;
 #[path = "release_native/offload.rs"]
 pub(crate) mod offload;
-#[path = "release_partitioning.rs"]
-mod partitioning;
 #[path = "release_native/parts.rs"]
 mod parts;
 use super::{recipe_build::Unit, std_release::StdSide};
 use hirsel_core_ir::FuncId;
 #[cfg(any(test, feature = "native-test-fixtures"))]
-pub use partitioning::{
-    PARTITION_PEAK, RELEASE_BUDGET, RELEASE_JOBS, RELEASE_LOWERED, RELEASE_PARTITION, RELEASE_PEAK,
-};
-pub(crate) use partitioning::{compute_partition_workers, std_module_workers};
-use partitioning::{partition_bound, program_workers};
-#[cfg(any(test, feature = "native-test-fixtures"))]
 use parts::PARTS_SCHEMA;
 #[cfg(any(test, feature = "native-test-fixtures"))]
 pub use parts::TAIL_FIXTURES;
-use parts::{Generation, Held, Joined, Parts, load_parts};
+use parts::{Generation, Held, Joined, Parts, load_parts, partition_bound, program_workers};
+#[cfg(any(test, feature = "native-test-fixtures"))]
+pub use parts::{
+    PARTITION_PEAK, RELEASE_BUDGET, RELEASE_JOBS, RELEASE_LOWERED, RELEASE_PARTITION, RELEASE_PEAK,
+};
+pub(crate) use parts::{compute_partition_workers, std_module_workers};
 use serde::{Deserialize, Serialize};
 
 fn unit_key(

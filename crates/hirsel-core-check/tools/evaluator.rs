@@ -161,6 +161,7 @@ fn main() -> io::Result<()> {
             "compute_map" => "hirsel.compute-map.v1",
             "package_report" => "hirsel.package-report.v1",
             "release_manifest" => "hirsel.release-manifest.v1",
+            "release_partition" => "hirsel.release-partition.v1",
             "test_report" => "hirsel.test-report.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
             "foreign_header" => "hirsel.foreign-header.v1",

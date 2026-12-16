@@ -408,3 +408,143 @@ pub(super) fn load_parts(
     }
     Ok(Some((record, held)))
 }
+
+#[cfg(any(test, feature = "native-test-fixtures"))]
+pub const PARTITION_PEAK: u64 = 450 << 20;
+
+#[cfg(any(test, feature = "native-test-fixtures"))]
+std::thread_local! {
+    pub static RELEASE_LOWERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static RELEASE_PARTITION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub static RELEASE_JOBS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub static RELEASE_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    pub static RELEASE_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Deserialize)]
+struct SealedSchedule {
+    traced: bool,
+    workers: u64,
+    codegen_jobs: u64,
+    grow_after: Vec<u64>,
+}
+
+fn run_release_partition<T: serde::de::DeserializeOwned>(request: &impl Serialize) -> T {
+    let facts = encoding::encode_fixed(request).expect("encode release partition request");
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.release-partition.v1",
+        include_bytes!(concat!("../../release-partition.", "ir")),
+        include_bytes!(concat!("../../release-partition.", "digest")),
+        facts,
+    )
+    .expect("sealed release_partition program");
+    encoding::read_fixed::<Result<T, String>>(&bytes)
+        .expect("decode release partition reply")
+        .expect("valid release partition request")
+}
+
+fn budget() -> (usize, Option<u64>) {
+    let jobs = hirsel_guard::jobs();
+    let left = hirsel_guard::limit()
+        .map(|limit| limit.saturating_sub(hirsel_guard::data_used().unwrap_or(0)));
+    #[cfg(any(test, feature = "native-test-fixtures"))]
+    let (jobs, left) = (
+        RELEASE_JOBS.get().unwrap_or(jobs),
+        RELEASE_BUDGET.get().or(left),
+    );
+    (jobs, left)
+}
+
+pub(super) fn program_workers(
+    bound: usize,
+) -> impl FnOnce(Option<usize>) -> hirsel_llvm_lazy::ReleaseSchedule {
+    let (jobs, left) = budget();
+    let limit = hirsel_guard::limit();
+    move |oversized| {
+        let sealed: SealedSchedule = run_release_partition(&(
+            0u8,
+            bound as u64,
+            jobs as u64,
+            limit,
+            hirsel_guard::DEFAULT_LIMIT,
+            left,
+            oversized.map(|n| n as u64),
+        ));
+        let schedule = hirsel_llvm_lazy::ReleaseSchedule {
+            workers: sealed.workers as usize,
+            codegen_jobs: sealed.codegen_jobs as usize,
+            grow_after: sealed.grow_after.into_iter().map(|n| n as usize).collect(),
+        };
+        if sealed.traced {
+            crate::meter::trace::count("LLVM partition workers", schedule.workers as u64);
+            crate::meter::trace::count(
+                "LLVM additional partition workers",
+                schedule.grow_after.len() as u64,
+            );
+            crate::meter::trace::count(
+                "LLVM codegen jobs per partition",
+                schedule.codegen_jobs as u64,
+            );
+        }
+        schedule
+    }
+}
+
+pub(crate) fn compute_partition_workers() -> usize {
+    let (jobs, left) = budget();
+    run_release_partition::<u64>(&(1u8, jobs as u64, left)) as usize
+}
+
+pub(crate) fn std_module_workers() -> usize {
+    let (jobs, left) = budget();
+    run_release_partition::<u64>(&(2u8, jobs as u64, left)) as usize
+}
+
+pub(super) fn partition_bound(packed: bool) -> usize {
+    #[cfg(any(test, feature = "native-test-fixtures"))]
+    if let Some(bound) = RELEASE_PARTITION.get() {
+        return bound;
+    }
+    run_release_partition::<u64>(&(
+        3u8,
+        packed,
+        DevDiag::LlvmPartitionInstructions.is_set(),
+        hirsel_llvm_lazy::core::partition_instructions() as u64,
+    )) as usize
+}
+
+#[cfg(test)]
+mod partition_tests {
+    use super::*;
+
+    #[test]
+    fn sealed_release_partition_plans_program_compute_std_and_bounds() {
+        let prev_jobs = RELEASE_JOBS.replace(Some(8));
+        let prev_budget = RELEASE_BUDGET.replace(Some(5 * (256 << 20)));
+        let prev_partition = RELEASE_PARTITION.replace(None);
+
+        let packed_bound = partition_bound(true);
+        let schedule = program_workers(packed_bound)(Some(2));
+        assert_eq!(schedule.workers, 3);
+        assert_eq!(schedule.codegen_jobs, 1);
+        assert_eq!(schedule.grow_after, vec![1, 2]);
+
+        let fixed = program_workers(partition_bound(false))(None);
+        assert_eq!(fixed.workers, 2);
+        assert!(fixed.grow_after.is_empty());
+
+        assert_eq!(compute_partition_workers(), 6);
+        assert_eq!(std_module_workers(), 4);
+
+        RELEASE_BUDGET.set(Some(512 << 20));
+        assert_eq!(std_module_workers(), 1);
+        assert_eq!(compute_partition_workers(), 2);
+
+        RELEASE_PARTITION.set(Some(77));
+        assert_eq!(partition_bound(true), 77);
+
+        RELEASE_JOBS.set(prev_jobs);
+        RELEASE_BUDGET.set(prev_budget);
+        RELEASE_PARTITION.set(prev_partition);
+    }
+}
