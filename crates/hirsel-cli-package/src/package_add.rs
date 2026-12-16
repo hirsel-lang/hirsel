@@ -19,7 +19,188 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 mod batch;
-pub(crate) mod consent;
+pub(crate) mod consent {
+    use hirsel_cli_output::Failure as EditFailure;
+    use hirsel_core_driver::reachability::authority::{
+        AuthorityViolation,
+        card::{Card, names},
+    };
+    use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
+    use hirsel_pkg::package_content::{Id, Root};
+    use hirsel_pkg::package_manifest::{Dependency, Workspace as SharedWorkspace};
+    use hirsel_pkg::package_workspace::Workspace;
+    use hirsel_pkg_registry::registry_select::ReleaseFacts;
+    use hirsel_pkg_registry::registry_verify::Role;
+    use std::path::Path;
+
+    fn run(input: Vec<u8>) -> Result<Vec<u8>, String> {
+        let bytes = hirsel_core_eval::validate::run_program(
+            "hirsel.package-consent.v1",
+            include_bytes!(concat!("../package-consent.", "ir")),
+            include_bytes!(concat!("../package-consent.", "digest")),
+            input,
+        )?;
+        match bytes.split_first() {
+            Some((0, payload)) => Ok(payload.to_vec()),
+            Some((1, msg)) => Err(String::from_utf8_lossy(msg).into_owned()),
+            _ => Err("invalid package consent result".into()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn card(
+        id: &Id,
+        version: &str,
+        root: Root,
+        facts: ReleaseFacts,
+        card: Option<&Card>,
+        workspace: &Workspace,
+        shared: Option<&SharedWorkspace>,
+        want_text: bool,
+    ) -> Result<(serde_json::Value, String), super::Failure> {
+        let roles: Vec<u8> = facts
+            .binding
+            .iter()
+            .flat_map(|b| &b.grants)
+            .map(|g| match g.role {
+                Role::Owner => 0,
+                Role::Publisher { .. } => 1,
+            })
+            .collect();
+        let bound: Vec<&str> = workspace
+            .members
+            .values()
+            .flat_map(|m| m.edges.keys())
+            .chain(shared.into_iter().flat_map(|s| {
+                s.dependencies.values().filter_map(|d| match d {
+                    Dependency::Published(id, ..)
+                    | Dependency::Member(id, ..)
+                    | Dependency::Toolchain(id) => Some(id),
+                    Dependency::Inherited => None,
+                })
+            }))
+            .map(|id| id.name.as_str())
+            .collect();
+        let advisories: Vec<String> = facts.finding.advisories.into_keys().collect();
+        let reach = card.map_or_else(Vec::new, |c| names(c.reached.kinds));
+        let input = encode_fixed(&(
+            (
+                0u8,
+                id.name.as_str(),
+                version,
+                root.to_string(),
+                facts.release.to_string(),
+                &facts.witnesses,
+                facts.scope.as_str(),
+                facts.binding.map(|b| b.generation.to_string()),
+                roles,
+            ),
+            (
+                reach,
+                card.is_some_and(|c| c.reached.unresolved.is_some()),
+                card.map_or(0u64, |c| c.exports.len() as u64),
+                facts.age,
+                facts.wait,
+                facts.finding.status,
+                advisories,
+                bound,
+                want_text,
+            ),
+        ))
+        .map_err(|e| e.to_string())?;
+        let (json, text): (String, String) = read_fixed(&run(input)?).map_err(|e| e.to_string())?;
+        Ok((serde_json::from_str(&json)?, text))
+    }
+
+    fn needs_allow(id: &Id, reach: u32, allow: u32) -> Option<EditFailure> {
+        if reach & !allow == 0 {
+            return None;
+        }
+        let combined = names(reach | allow);
+        let input = encode_fixed(&(
+            1u8,
+            id.to_string(),
+            names(reach),
+            names(reach & !allow),
+            &combined,
+        ))
+        .ok()?;
+        let (detail, allow_arg): (String, String) =
+            read_fixed::<Option<(String, String)>>(&run(input).ok()?).ok()??;
+        let refusal = hirsel_envelope::Refusal::new(
+            hirsel_envelope::RefusalCode::NeedsAllow,
+            hirsel_envelope::ExitClass::NeedsFlag,
+            detail,
+            hirsel_envelope::RetryPolicy::None,
+            Some("allow".to_owned()),
+        );
+        let mut diag = hirsel_envelope::Diagnostic::from_refusal(&refusal);
+        diag.kind = hirsel_envelope::DiagnosticKind::Authority;
+        diag.repair = Some(hirsel_envelope::RepairFact::NeedsConsentFlag {
+            flag: "--allow".to_owned(),
+            values: combined.into_iter().map(str::to_owned).collect(),
+        });
+        Some(
+            EditFailure::with_diagnostics(refusal, vec![diag])
+                .with_rerun(&["--allow"], vec!["--allow".to_owned(), allow_arg]),
+        )
+    }
+
+    pub(crate) fn authority_denied(
+        detail: &str,
+        violations: &[AuthorityViolation],
+        cwd: &Path,
+    ) -> EditFailure {
+        if violations.is_empty() {
+            return EditFailure::negative(hirsel_envelope::RefusalCode::AuthorityDenied, detail);
+        }
+        let refusal = hirsel_envelope::Refusal::new(
+            hirsel_envelope::RefusalCode::AuthorityDenied,
+            hirsel_envelope::ExitClass::Negative,
+            detail,
+            hirsel_envelope::RetryPolicy::None,
+            None,
+        );
+        let mut edits = Vec::new();
+        let diagnostics = violations
+            .iter()
+            .map(|violation| {
+                let mut diag = violation.to_diagnostic();
+                if let Some(fix) = super::edit::ceiling(cwd, violation) {
+                    diag.fixes.push(fix.clone());
+                    edits.push(hirsel_envelope::NextAction::Edit {
+                        fix,
+                        summary: Some(format!("widen the ceiling of {}", violation.row)),
+                    });
+                }
+                diag
+            })
+            .collect();
+        EditFailure::with_diagnostics(refusal, diagnostics).with_edits(edits)
+    }
+
+    pub(crate) fn refusal(
+        id: &Id,
+        card: Option<&Card>,
+        allow: u32,
+        authority: &[String],
+        violations: &[AuthorityViolation],
+        cwd: &Path,
+    ) -> Box<dyn std::error::Error> {
+        if let Some(mut failure) = card
+            .filter(|c| c.reached.unresolved.is_none())
+            .and_then(|c| needs_allow(id, c.reached.kinds, allow))
+        {
+            if !violations.is_empty() {
+                failure
+                    .diagnostics
+                    .extend(violations.iter().map(|v| v.to_diagnostic()));
+            }
+            return failure.into();
+        }
+        authority_denied(&authority.join("\n"), violations, cwd).into()
+    }
+}
 pub mod edit;
 pub(crate) mod git {
     use super::Failure;
@@ -643,14 +824,17 @@ fn add(
         } else {
             None
         };
-        let names = consent::bound_names(workspace, shared.as_ref());
-        let card_view = consent::Consent::new(&id, version, root, facts, card, &names);
-        let text = if receipt.machine() {
-            String::new()
-        } else {
-            card_view.text()?
-        };
-        receipt.consent(serde_json::to_value(&card_view)?, text);
+        let (card_json, text) = consent::card(
+            &id,
+            &version,
+            root,
+            facts,
+            card,
+            workspace,
+            shared.as_ref(),
+            !receipt.machine(),
+        )?;
+        receipt.consent(card_json, text);
         if !audit.authority.is_empty() {
             let error = consent::refusal(
                 &id,

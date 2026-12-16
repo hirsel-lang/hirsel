@@ -161,6 +161,7 @@ fn main() -> io::Result<()> {
             "ci_oidc" => "hirsel.ci-oidc.v1",
             "git_source" => "hirsel.git-source.v1",
             "graph_delta" => "hirsel.graph-delta.v1",
+            "package_consent" => "hirsel.package-consent.v1",
             "sizing_evidence" => "hirsel.sizing-evidence.v1",
             "suggestions" => "hirsel.suggestions.v1",
             "compute_descriptor" => "hirsel.compute-descriptor.v1",

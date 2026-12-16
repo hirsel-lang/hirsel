@@ -81,10 +81,6 @@ fn allow_mask(value: &str) -> Result<u32, Failure> {
         .map_err(|error| format!("--allow: {error}").into())
 }
 
-pub(crate) fn allow_text(mask: u32) -> String {
-    hirsel_core_driver::reachability::authority::card::names(mask).join(",")
-}
-
 impl Options {
     pub(super) fn read(invocation: Request<Opt>, json: bool) -> Result<Self, Failure> {
         let mut settings = hirsel_config_schema::launch::Assignments::default();
