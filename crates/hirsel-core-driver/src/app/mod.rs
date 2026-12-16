@@ -308,6 +308,7 @@ pub struct CheckedPlan {
 }
 
 mod discovery;
+pub mod distribution;
 mod inventory;
 pub use inventory::{class_grants, grant_text};
 mod plan;
