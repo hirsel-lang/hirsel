@@ -328,6 +328,7 @@ type CtVal: plain + key =
     CtUnit
     | CtBits(u64)
     | CtText
+    | CtBuffer(u64)
     | CtTag(tag: u32, start: u32, len: u32)
     | CtGroup(start: u32, len: u32)
 
@@ -346,6 +347,8 @@ type CtStep: plain =
 
 type CtEval {
     unknown_text: bool,
+    buffers: List[Bytes],
+    byte_count: u64,
     locals: List[u32],
     vals: List[CtVal],
     pool: List[CtVal],
@@ -457,6 +460,10 @@ fn ct_equal(ev: CtEval, a: CtVal, b: CtVal) -> Option[bool] {
             _ => Some(false),
         },
         CtText => None,
+        CtBuffer(i) => match b {
+            CtBuffer(j) => Some(ev.buffers[i] == ev.buffers[j]),
+            _ => None,
+        },
         CtTag(tag: t1, start: s1, len: l1) => match b {
             CtTag(tag: t2, start: s2, len: l2) => {
                 if t1 != t2 || l1 != l2 {
@@ -497,6 +504,7 @@ fn ct_equal(ev: CtEval, a: CtVal, b: CtVal) -> Option[bool] {
                 }
                 Some(true)
             }
+            CtBuffer(_) => None,
             _ => Some(false),
         },
     }
@@ -627,8 +635,7 @@ fn ct_match_pat(
         return true
     }
     if kind == patterns.P_VALUE {
-        // CtText does not carry its bytes. A wildcard following a string
-        // pattern cannot prove a constant assertion in this evaluator.
+        // A wildcard cannot prove a match after an unevaluated string pattern.
         if c.pat_ty[at] == types.STRING { ev.unknown_text = true }
         return match val {
             CtBits(x) => x == c.pat_bits[at],
@@ -708,9 +715,6 @@ fn ct_eval_const(
         return CtOk(CtBits(bits_of(c, e)))
     }
     let at: u64 = int.widen(e.index)
-    if c.types[at] == types.STRING {
-        return CtOk(CtText)
-    }
     if ev.depth >= CT_MAX_DEPTH {
         return CtBudget
     }
@@ -723,6 +727,51 @@ fn ct_eval_const(
     list.truncate(mut ev.vals, ev.frame)
     ev.frame = saved_frame
     res
+}
+
+// Buffer values are immutable snapshots. Charge the whole new value before
+// copying so a growing builder cannot allocate past the evaluation budget.
+fn ct_buffer(mut ev: CtEval, take data: Bytes) -> CtStep {
+    ev.byte_count += list.len(data)
+    if ev.byte_count > CT_MAX_POOL { return CtBudget }
+    let i = list.len(ev.buffers)
+    list.push(mut ev.buffers, take data)
+    CtOk(CtBuffer(i))
+}
+
+fn ct_append(
+    m: source.syntax.Module,
+    c: Ctx,
+    local_base: List[u32],
+    mut ev: CtEval,
+    args: source.syntax.Range,
+    push: bool,
+) -> CtStep {
+    let dst = arg(m, args, 0).value
+    let at: u64 = int.widen(dst.index)
+    if c.kind[at] != LOCAL { return CtNonConst }
+    let local = c.target[at]
+    let value = match ct_eval(m, c, local_base, mut ev, arg(m, args, 1).value) {
+        CtOk(v) => v,
+        other => return other,
+    }
+    let Some(CtBuffer(i)) = ct_get(ev, local) else { return CtNonConst }
+    let n = list.len(ev.buffers[i])
+    let extra = match value {
+        CtBits(x) if push && x <= 255 => 1u64,
+        CtBuffer(j) if !push => list.len(ev.buffers[j]),
+        _ => return CtNonConst,
+    }
+    if ev.byte_count + n + extra > CT_MAX_POOL { return CtBudget }
+    let mut next = clone(ev.buffers[i])
+    match value {
+        CtBits(x) => list.push(mut next, int.narrow(x)),
+        CtBuffer(j) => list.append(mut next, ev.buffers[j]),
+        _ => return CtNonConst,
+    }
+    let CtOk(v) = ct_buffer(mut ev, take next) else { return CtBudget }
+    if !ct_set(mut ev, local, v) { return CtNonConst }
+    CtOk(CtUnit)
 }
 
 fn ct_eval_call(
@@ -847,6 +896,26 @@ fn ct_eval_call(
         if kind == RECORD { return CtOk(CtGroup(start: start, len: len)) }
         return CtOk(CtTag(tag: target, start: start, len: len))
     }
+    if kind == STATIC_TEXT || kind == LIST_NEW && args.len == 0
+        && types.element(c.tys, c.types[at]) == Some(types.U8) {
+        return ct_buffer(mut ev, list.new())
+    }
+    if kind == LIST_APPEND || kind == LIST_PUSH {
+        return ct_append(m, c, local_base, mut ev, args, kind == LIST_PUSH)
+    }
+    if kind == LIST_LEN || kind == LIST_IS_EMPTY {
+        let i = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
+            CtOk(CtBuffer(i)) => i,
+            CtOk(_) => return CtNonConst,
+            other => return other,
+        }
+        let n = list.len(ev.buffers[i])
+        return CtOk(CtBits(if kind == LIST_LEN { n } else if n == 0 { 1 } else { 0 }))
+    }
+    if kind == FREEZE_BYTES || kind == SAME_WORDS && types.element(c.tys, c.types[at]) == Some(types.U8)
+        && c.types[int.widen(arg(m, args, 0).value.index)] == types.STRING {
+        return ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value)
+    }
     if kind == SAME_WORDS {
         if !scalar(c.types[at]) {
             return CtNonConst
@@ -855,9 +924,6 @@ fn ct_eval_call(
     }
     if kind == CLONE {
         return ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value)
-    }
-    if kind == STATIC_TEXT {
-        return CtOk(CtText)
     }
     if kind == NARROW {
         let v = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
@@ -1188,10 +1254,19 @@ fn ct_read(
         } else {
             CtNonConst
         },
-        Literal(..) => if is_constant(c, e) {
+        Literal(token: t) => if is_constant(c, e) {
             CtOk(CtBits(bits_of(c, e)))
         } else if ty == types.STRING {
-            CtOk(CtText)
+            let at = c.bits[at] - STATIC
+            let n: u64 = list.word_le(c.statics, at + 8)
+            if ev.byte_count + n > CT_MAX_POOL { return CtBudget }
+            ct_buffer(mut ev, clone(list.slice(c.statics, at + 24, at + 24 + n)))
+        } else if source.syntax.token(m, t).kind == source.lex.BYTES {
+            let mut data: Bytes = list.new()
+            if !source.lex.decode(m.source, source.syntax.token(m, t), mut data, CT_MAX_POOL - ev.byte_count) {
+                return CtBudget
+            }
+            ct_buffer(mut ev, take data)
         } else {
             CtNonConst
         },
@@ -1679,6 +1754,8 @@ fn asserted(
 fn evaluator() -> CtEval {
     CtEval(
         unknown_text: false,
+        buffers: list.new(),
+        byte_count: 0,
         locals: list.new(),
         vals: list.new(),
         pool: list.new(),
@@ -1714,15 +1791,24 @@ fn ct_words(mut ev: CtEval, v: CtVal, mut out: List[u64]) -> bool {
 
 fn computed_words(
     m: source.syntax.Module,
-    c: Ctx,
+    mut c: Ctx,
     local_base: List[u32],
     k: u64,
 ) -> Result[List[u64], Refusal] {
     let def = m.constants[k]
     let mut ev = evaluator()
     if let CtOk(v) = ct_eval(m, c, local_base, mut ev, def.value) {
+        if ev.unknown_text { return Error(refuse(m, def.name, "constant needs a value known before run time")) }
+        let ty = c.const_ty[k]
+        if ty == types.STRING || c.tys[int.widen(ty)] == types.FrozenBuffer {
+            let CtBuffer(i) = v else {
+                return Error(refuse(m, def.name, "constant needs a value known before run time"))
+            }
+            let capacity = if ty == types.STRING { 0u64 } else { list.len(ev.buffers[i]) }
+            return Ok([store_buffer(m, mut c, def.name, ev.buffers[i], capacity)?])
+        }
         let mut words: List[u64] = list.new()
-        if !ev.unknown_text && ct_words(mut ev, v, mut words) && list.len(words) > 0
+        if ct_words(mut ev, v, mut words) && list.len(words) > 0
             && list.len(words) == types.words(m, c.tys, c.field_ty, c.const_ty[k]) {
             return Ok(take words)
         }
