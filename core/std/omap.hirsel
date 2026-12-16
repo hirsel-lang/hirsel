@@ -69,10 +69,6 @@ pub opaque type Cursor[K: ordered + shareable + send, V: shareable + send]: send
     reverse: bool
 }
 
-fn copied[T: shareable](x: T) -> T {
-    clone(x)
-}
-
 /// Empty, with no allocation.
 pub fn new[K: ordered + shareable + send, V: shareable + send]() -> OMap[K, V] noalloc {
     OMap(head: None)
@@ -148,7 +144,18 @@ pub fn node_key[K: ordered + shareable + send, V: shareable + send](
     n: Arc[Node[K, V]],
     i: u64,
 ) -> Option[View[K]] in n noalloc {
-    node_key_at(n, i)
+    match n.lows {
+        Some(xs) => if i < list.len(xs) {
+            Some(separator_key(xs[i]))
+        } else {
+            None
+        },
+        None => if i < list.len(n.rows) {
+            Some(view n.rows[i].key)
+        } else {
+            None
+        }
+    }
 }
 
 /// Leaf value i. None for branches or outside count.
@@ -206,27 +213,6 @@ fn leaf_storage[K: ordered + shareable + send, V: shareable + send](
     Storage(fixed: 112 + 8 * list.capacity(rows), decoded: 0)
 }
 
-fn branch_storage[K: ordered + shareable + send, V: shareable + send](
-    kids: List[Arc[Node[K, V]]],
-    lows: Option[Arc[List[Separator[K, V]]]],
-) -> Storage noalloc {
-    let mut fixed = 112 + 8 * list.capacity(kids)
-    let mut decoded = 0u64
-    if let Some(keys) = lows {
-        fixed += 32 + 16 * list.capacity(keys)
-        for slot in 0 .. list.len(keys) {
-            if let Decoded(_) = keys[slot] {
-                decoded += 1
-            }
-        }
-    }
-    for kid in kids {
-        fixed = int.saturating_add(fixed, kid.storage.fixed)
-        decoded += kid.storage.decoded
-    }
-    Storage(fixed: fixed, decoded: decoded)
-}
-
 /// Traversal of MEM-24 storage for laws that check the cached total.
 pub fn scan_storage_charge[K: ordered + shareable + send, V: shareable + send](
     m: OMap[K, V],
@@ -277,19 +263,20 @@ pub fn leaf[K: ordered + shareable + send, V: shareable + send](
     keys: List[K],
     values: List[V],
 ) -> Arc[Node[K, V]] {
-    load_leaf(id, keys, values)
-}
-
-fn load_leaf[K: ordered + shareable + send, V: shareable + send](
-    id: u64,
-    keys: List[K],
-    values: List[V],
-) -> Arc[Node[K, V]] {
     let mut rows: List[Arc[Entry[K, V]]] = list.with_capacity(list.len(keys))
     for i in 0 .. list.len(keys) {
         list.push(mut rows, new_entry(keys[i], values[i]))
     }
     pack_leaf(id, take rows)
+}
+
+fn separator_decoded[K: ordered + shareable + send, V: shareable + send](
+    s: Separator[K, V],
+) -> u64 noalloc {
+    match s {
+        Row(_) => 0u64,
+        Decoded(_) => 1u64
+    }
 }
 
 /// Construct a decoded branch with recorded minima and child holders. No tree
@@ -299,30 +286,34 @@ pub fn branch[K: ordered + shareable + send, V: shareable + send](
     low_keys: List[K],
     children: List[Arc[Node[K, V]]],
 ) -> Arc[Node[K, V]] {
-    load_branch(id, low_keys, children)
-}
-
-fn load_branch[K: ordered + shareable + send, V: shareable + send](
-    id: u64,
-    low_keys: List[K],
-    children: List[Arc[Node[K, V]]],
-) -> Arc[Node[K, V]] {
     let mut ks: List[Separator[K, V]] = list.with_capacity(list.len(low_keys))
     let mut cs: List[Arc[Node[K, V]]] = list.with_capacity(list.len(children))
     let mut size: u64 = 0
     let mut depth: u64 = 1
+    let mut fixed = 112 + 8 * list.capacity(cs) + 32 + 16 * list.capacity(ks)
+    let mut decoded = list.len(low_keys)
     for k in low_keys {
-        let key = arc.new(copied(k))
-        list.push(mut ks, Decoded(take key))
+        let key: K = clone(k)
+        list.push(mut ks, Decoded(arc.new(take key)))
     }
     for n in children {
         size += n.size
         depth = n.depth + 1
+        fixed = int.saturating_add(fixed, n.storage.fixed)
+        decoded += n.storage.decoded
         list.push(mut cs, arc.share(n))
     }
     let lows = Some(arc.new(take ks))
-    let storage = branch_storage(cs, lows)
-    arc.new(Node(stamp: id, depth, size, storage, rows: list.new(), kids: take cs, lows: take lows))
+    arc
+        .new(Node(
+        stamp: id,
+        depth,
+        size,
+        storage: Storage(fixed, decoded),
+        rows: list.new(),
+        kids: take cs,
+        lows: take lows,
+    ))
 }
 
 /// Bottom-up build from strictly increasing keys and equally many values.
@@ -396,8 +387,8 @@ fn lookup[K: ordered + shareable + send, V: shareable + send](
     k: K,
 ) -> Option[View[V]] in n noalloc {
     if n.depth == 0 {
-        let i = lower(n.rows, k)
-        if i < list.len(n.rows) && !(k < n.rows[i].key) {
+        let (i, hit) = leaf_find(n.rows, k)
+        if hit {
             Some(view n.rows[i].value)
         } else {
             None
@@ -407,129 +398,64 @@ fn lookup[K: ordered + shareable + send, V: shareable + send](
     }
 }
 
-// Branchless Shar's binary search unrolled for non-root B+ tree nodes (16..32).
-// Eliminating the loop keeps LLVM from converting cmov back into mispredicted branches.
-fn lower[K: ordered + shareable + send, V: shareable + send](
+fn leaf_find[K: ordered + shareable + send, V: shareable + send](
     ks: List[Arc[Entry[K, V]]],
     k: K,
-) -> u64 noalloc {
-    let size = list.len(ks)
-    if size == 0 {
-        return 0
-    }
-    let mut base = 0u64
-    if size >= 16 && size <= 32 {
-        let rem = int.wrapping_sub(size, 16)
-        base = if ks[rem].key < k {
-            rem
-        } else {
-            0u64
-        }
-        let m8 = int.wrapping_add(base, 8)
-        base = if ks[m8].key < k {
-            m8
-        } else {
-            base
-        }
-        let m4 = int.wrapping_add(base, 4)
-        base = if ks[m4].key < k {
-            m4
-        } else {
-            base
-        }
-        let m2 = int.wrapping_add(base, 2)
-        base = if ks[m2].key < k {
-            m2
-        } else {
-            base
-        }
-        let m1 = int.wrapping_add(base, 1)
-        base = if ks[m1].key < k {
-            m1
-        } else {
-            base
-        }
-    } else {
-        let mut rem_size = size
-        while rem_size > 1 {
-            let half = rem_size >> 1
-            let mid = int.wrapping_add(base, half)
-            base = if ks[mid].key < k {
-                mid
-            } else {
-                base
+) -> (u64, bool) noalloc {
+    let mut lo = 0u64
+    let mut hi = list.len(ks)
+    while lo < hi {
+        let mid = int.wrapping_add(lo, hi) >> 1
+        match order.compare(ks[mid].key, k) {
+            Less => {
+                lo = int.wrapping_add(mid, 1)
+            },
+            Equal => return (mid, true),
+            Greater => {
+                hi = mid
             }
-            rem_size = int.wrapping_sub(rem_size, half)
         }
     }
-    if ks[base].key < k {
-        int.wrapping_add(base, 1)
-    } else {
-        base
-    }
+    (lo, false)
 }
 
-// Largest separator index <= k, or 0 when k precedes the first separator.
+// Largest separator index <= k, or 0 when k precedes separator 1.
 fn upper_child[K: ordered + shareable + send, V: shareable + send](
     ks: List[Separator[K, V]],
     k: K,
 ) -> u64 noalloc {
-    let size = list.len(ks)
-    if size <= 1 {
-        return 0
-    }
-    let mut base = 0u64
-    if size >= 16 && size <= 32 {
-        let rem = int.wrapping_sub(size, 16)
-        base = if !(k < separator_key(ks[rem])) {
-            rem
+    let mut lo = 1u64
+    let mut hi = list.len(ks)
+    while lo < hi {
+        let mid = int.wrapping_add(lo, hi) >> 1
+        if k < separator_key(ks[mid]) {
+            hi = mid
         } else {
-            0u64
-        }
-        let m8 = int.wrapping_add(base, 8)
-        base = if !(k < separator_key(ks[m8])) {
-            m8
-        } else {
-            base
-        }
-        let m4 = int.wrapping_add(base, 4)
-        base = if !(k < separator_key(ks[m4])) {
-            m4
-        } else {
-            base
-        }
-        let m2 = int.wrapping_add(base, 2)
-        base = if !(k < separator_key(ks[m2])) {
-            m2
-        } else {
-            base
-        }
-        let m1 = int.wrapping_add(base, 1)
-        return if !(k < separator_key(ks[m1])) {
-            m1
-        } else {
-            base
+            lo = int.wrapping_add(mid, 1)
         }
     }
-    let mut rem_size = size
-    while rem_size > 1 {
-        let half = rem_size >> 1
-        let mid = int.wrapping_add(base, half)
-        base = if !(k < separator_key(ks[mid])) {
-            mid
-        } else {
-            base
-        }
-        rem_size = int.wrapping_sub(rem_size, half)
-    }
-    base
+    int.wrapping_sub(lo, 1)
 }
 
 fn child_index[K: ordered + shareable + send, V: shareable + send](
-    n: Arc[Node[K, V]],
+    n: Node[K, V],
     k: K,
 ) -> u64 noalloc {
-    child_index_node(n, k)
+    match n.lows {
+        Some(xs) => upper_child(xs, k),
+        None => 0
+    }
+}
+
+fn join_root[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    take left: Arc[Node[K, V]],
+    take right: Arc[Node[K, V]],
+) -> Arc[Node[K, V]] {
+    let mut cs: List[Arc[Node[K, V]]] = list.with_capacity(2)
+    list.push(mut cs, take left)
+    list.push(mut cs, take right)
+    fresh_branch(mut ids, take cs)
 }
 
 /// Insert/replace by path copying. ids is the last issued id shared by every
@@ -541,21 +467,14 @@ pub fn insert[K: ordered + shareable + send, V: shareable + send](
     take k: K,
     take v: V,
 ) -> (OMap[K, V], Option[Replaced[K, V]]) {
-    let row = arc.new(Entry(key: take k, value: take v))
-    inserted(mut ids, m, row)
-}
-
-fn inserted[K: ordered + shareable + send, V: shareable + send](
-    mut ids: u64,
-    m: OMap[K, V],
-    incoming: Arc[Entry[K, V]],
-) -> (OMap[K, V], Option[Replaced[K, V]]) {
+    let incoming = arc.new(Entry(key: take k, value: take v))
     let mut replaced: Option[Replaced[K, V]] = None
+    let mut min_changed = false
     let pieces = match m.head {
-        Some(n) => insert_node(mut ids, mut replaced, n, incoming),
+        Some(n) => insert_node(mut ids, mut replaced, mut min_changed, n, incoming),
         None => {
             let mut rows: List[Arc[Entry[K, V]]] = list.with_capacity(1)
-            list.push(mut rows, arc.share(incoming))
+            list.push(mut rows, take incoming)
             ids += 1
             Pieces(first: pack_leaf(ids, take rows), second: None)
         },
@@ -563,12 +482,7 @@ fn inserted[K: ordered + shareable + send, V: shareable + send](
     let Pieces(first: left_node, second: right_node) = take pieces
     let h = match take right_node {
         None => take left_node,
-        Some(take r) => {
-            let mut cs: List[Arc[Node[K, V]]] = list.with_capacity(2)
-            list.push(mut cs, take left_node)
-            list.push(mut cs, take r)
-            fresh_branch(mut ids, take cs)
-        }
+        Some(take r) => join_root(mut ids, take left_node, take r)
     }
     (OMap(head: Some(take h)), take replaced)
 }
@@ -576,15 +490,16 @@ fn inserted[K: ordered + shareable + send, V: shareable + send](
 fn insert_leaf[K: ordered + shareable + send, V: shareable + send](
     mut ids: u64,
     mut replaced: Option[Replaced[K, V]],
+    mut min_changed: bool,
     n: Arc[Node[K, V]],
     incoming: Arc[Entry[K, V]],
 ) -> Pieces[K, V] {
-    let k = view incoming.key
     let old_len = list.len(n.rows)
-    let i = lower(n.rows, k)
-    let hit = i < old_len && !(k < n.rows[i].key)
+    let (i, hit) = leaf_find(n.rows, view incoming.key)
     if hit {
         replaced = Some(Replaced(value: Held(arc.share(n.rows[i]))))
+    } else if i == 0 {
+        min_changed = true
     }
     let total = old_len
         + if hit {
@@ -613,15 +528,12 @@ fn insert_leaf[K: ordered + shareable + send, V: shareable + send](
     let mut a: List[Arc[Entry[K, V]]] = list.with_capacity(cut)
     let mut b: List[Arc[Entry[K, V]]] = list.with_capacity(total - cut)
     for j in 0 .. total {
-        let old = if j > i && !hit {
-            j - 1
-        } else {
-            j
-        }
-        let entry = if j == i {
+        let entry = if j < i {
+            arc.share(n.rows[j])
+        } else if j == i {
             arc.share(incoming)
         } else {
-            arc.share(n.rows[old])
+            arc.share(n.rows[j - 1])
         }
         if j < cut {
             list.push(mut a, take entry)
@@ -636,88 +548,264 @@ fn insert_leaf[K: ordered + shareable + send, V: shareable + send](
     Pieces(first: take left_node, second: Some(take right_node))
 }
 
+fn make_branch[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    depth: u64,
+    size: u64,
+    storage: Storage,
+    take kids: List[Arc[Node[K, V]]],
+    take lows: Option[Arc[List[Separator[K, V]]]],
+) -> Arc[Node[K, V]] {
+    ids += 1
+    arc
+        .new(Node(
+        stamp: ids,
+        depth,
+        size,
+        storage,
+        rows: list.new(),
+        kids: take kids,
+        lows: take lows,
+    ))
+}
+
+fn pack_branch_seps[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    depth: u64,
+    take cs: List[Arc[Node[K, V]]],
+    take ks: List[Separator[K, V]],
+) -> Arc[Node[K, V]] {
+    let mut size = 0u64
+    let mut fixed = 112 + 8 * list.capacity(cs) + 32 + 16 * list.capacity(ks)
+    let mut decoded = 0u64
+    for i in 0 .. list.len(cs) {
+        size += cs[i].size
+        fixed = int.saturating_add(fixed, cs[i].storage.fixed)
+        decoded += cs[i].storage.decoded + separator_decoded(ks[i])
+    }
+    make_branch(mut ids, depth, size, Storage(fixed, decoded), take cs, Some(arc.new(take ks)))
+}
+
+fn split_branch_insert[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    n: Node[K, V],
+    at: u64,
+    child_min: bool,
+    take left_node: Arc[Node[K, V]],
+    take right_node: Arc[Node[K, V]],
+) -> Pieces[K, V] {
+    let total = list.len(n.kids) + 1
+    let cut = total / 2
+    let Some(old_lows) = n.lows else {
+        fail("branch missing separators")
+    }
+    let sep_left = if child_min {
+        minimum(left_node)
+    } else {
+        share_separator(old_lows[at])
+    }
+    let sep_right = minimum(right_node)
+    let mut lk: List[Arc[Node[K, V]]] = list.with_capacity(cut)
+    let mut ls: List[Separator[K, V]] = list.with_capacity(cut)
+    let mut rk: List[Arc[Node[K, V]]] = list.with_capacity(total - cut)
+    let mut rs: List[Separator[K, V]] = list.with_capacity(total - cut)
+    for j in 0 .. total {
+        let (child, sep) = if j < at {
+            (arc.share(n.kids[j]), share_separator(old_lows[j]))
+        } else if j == at {
+            (arc.share(left_node), share_separator(sep_left))
+        } else if j == at + 1 {
+            (arc.share(right_node), share_separator(sep_right))
+        } else {
+            (arc.share(n.kids[j - 1]), share_separator(old_lows[j - 1]))
+        }
+        if j < cut {
+            list.push(mut lk, take child)
+            list.push(mut ls, take sep)
+        } else {
+            list.push(mut rk, take child)
+            list.push(mut rs, take sep)
+        }
+    }
+    let ln = pack_branch_seps(mut ids, n.depth, take lk, take ls)
+    let rn = pack_branch_seps(mut ids, n.depth, take rk, take rs)
+    Pieces(first: take ln, second: Some(take rn))
+}
+
+fn adjust_storage(
+    base: Storage,
+    sub_fixed: u64,
+    add_fixed: u64,
+    sub_dec: u64,
+    add_dec: u64,
+) -> Storage noalloc {
+    Storage(
+        fixed: int.wrapping_add(int.wrapping_sub(base.fixed, sub_fixed), add_fixed),
+        decoded: int.wrapping_add(int.wrapping_sub(base.decoded, sub_dec), add_dec),
+    )
+}
+
+fn replace_child[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    n: Node[K, V],
+    new_size: u64,
+    at: u64,
+    take child: Arc[Node[K, V]],
+) -> Arc[Node[K, V]] {
+    let old_len = list.len(n.kids)
+    let old_s = n.kids[at].storage
+    let new_s = child.storage
+    let mut cs: List[Arc[Node[K, V]]] = list.with_capacity(old_len)
+    for j in 0 .. at {
+        list.push(mut cs, arc.share(n.kids[j]))
+    }
+    list.push(mut cs, take child)
+    for j in at + 1 .. old_len {
+        list.push(mut cs, arc.share(n.kids[j]))
+    }
+    let sub_f = int.wrapping_add(8 * list.capacity(n.kids), old_s.fixed)
+    let add_f = int.wrapping_add(8 * list.capacity(cs), new_s.fixed)
+    let storage = adjust_storage(n.storage, sub_f, add_f, old_s.decoded, new_s.decoded)
+    make_branch(mut ids, n.depth, new_size, storage, take cs, share_lows(n))
+}
+
+// Replace n.kids[start .. start + span] (span 1 or 2) with first and optional second,
+// keeping result length <= 32. Preserves unchanged separators and updates Storage in O(1).
+fn splice_branch[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    n: Node[K, V],
+    new_size: u64,
+    start: u64,
+    span: u64,
+    first_min_changed: bool,
+    take first: Arc[Node[K, V]],
+    take second: Option[Arc[Node[K, V]]],
+) -> Arc[Node[K, V]] {
+    let old_len = list.len(n.kids)
+    let extra = if let Some(_) = second {
+        1u64
+    } else {
+        0u64
+    }
+    let new_len = old_len - span + 1 + extra
+    let mut sub_fixed = int.wrapping_add(8 * list.capacity(n.kids), n.kids[start].storage.fixed)
+    let mut sub_dec = n.kids[start].storage.decoded
+    if span == 2 {
+        sub_fixed = int.wrapping_add(sub_fixed, n.kids[start + 1].storage.fixed)
+        sub_dec = int.wrapping_add(sub_dec, n.kids[start + 1].storage.decoded)
+    }
+    let mut add_fixed = first.storage.fixed
+    let mut add_dec = first.storage.decoded
+    let mut cs: List[Arc[Node[K, V]]] = list.with_capacity(new_len)
+    for j in 0 .. start {
+        list.push(mut cs, arc.share(n.kids[j]))
+    }
+    list.push(mut cs, take first)
+    if let Some(take r) = take second {
+        add_fixed = int.wrapping_add(add_fixed, r.storage.fixed)
+        add_dec = int.wrapping_add(add_dec, r.storage.decoded)
+        list.push(mut cs, take r)
+    }
+    for j in start + span .. old_len {
+        list.push(mut cs, arc.share(n.kids[j]))
+    }
+    add_fixed = int.wrapping_add(add_fixed, 8 * list.capacity(cs))
+    let Some(old_lows) = n.lows else {
+        return fresh_branch(mut ids, take cs)
+    }
+    let mut ks: List[Separator[K, V]] = list.with_capacity(new_len)
+    for j in 0 .. start {
+        list.push(mut ks, share_separator(old_lows[j]))
+    }
+    if first_min_changed || span == 2 {
+        sub_dec = int.wrapping_add(sub_dec, separator_decoded(old_lows[start]))
+        let s0 = minimum(cs[start])
+        add_dec = int.wrapping_add(add_dec, separator_decoded(s0))
+        list.push(mut ks, take s0)
+    } else {
+        list.push(mut ks, share_separator(old_lows[start]))
+    }
+    if span == 2 {
+        sub_dec = int.wrapping_add(sub_dec, separator_decoded(old_lows[start + 1]))
+    }
+    if extra == 1 {
+        let s1 = minimum(cs[start + 1])
+        add_dec = int.wrapping_add(add_dec, separator_decoded(s1))
+        list.push(mut ks, take s1)
+    }
+    for j in start + span .. old_len {
+        list.push(mut ks, share_separator(old_lows[j]))
+    }
+    sub_fixed = int.wrapping_add(sub_fixed, 16 * list.capacity(old_lows))
+    add_fixed = int.wrapping_add(add_fixed, 16 * list.capacity(ks))
+    let storage = adjust_storage(n.storage, sub_fixed, add_fixed, sub_dec, add_dec)
+    make_branch(mut ids, n.depth, new_size, storage, take cs, Some(arc.new(take ks)))
+}
+
+fn update_branch_child[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    n: Node[K, V],
+    new_size: u64,
+    at: u64,
+    child_min: bool,
+    take left_node: Arc[Node[K, V]],
+    take right_node: Option[Arc[Node[K, V]]],
+) -> Pieces[K, V] {
+    match take right_node {
+        None => {
+            let h = if !child_min {
+                replace_child(mut ids, n, new_size, at, take left_node)
+            } else {
+                splice_branch(mut ids, n, new_size, at, 1, true, take left_node, None)
+            }
+            Pieces(first: take h, second: None)
+        },
+        Some(take r) => {
+            if list.len(n.kids) >= 32 {
+                return split_branch_insert(mut ids, n, at, child_min, take left_node, take r)
+            }
+            let h = splice_branch(
+                mut ids,
+                n,
+                new_size,
+                at,
+                1,
+                child_min,
+                take left_node,
+                Some(take r),
+            )
+            Pieces(first: take h, second: None)
+        }
+    }
+}
+
 fn insert_node[K: ordered + shareable + send, V: shareable + send](
     mut ids: u64,
     mut replaced: Option[Replaced[K, V]],
+    mut min_changed: bool,
     n: Arc[Node[K, V]],
     incoming: Arc[Entry[K, V]],
 ) -> Pieces[K, V] {
     let k = view incoming.key
     if n.depth == 0 {
-        insert_leaf(mut ids, mut replaced, n, incoming)
+        insert_leaf(mut ids, mut replaced, mut min_changed, n, incoming)
     } else {
         let at = child_index(n, k)
-        let old_child_storage = n.kids[at].storage
+        let mut child_min = false
         let Pieces(
             first: left_node,
             second: right_node,
-        ) = insert_node(mut ids, mut replaced, n.kids[at], incoming)
-        let extra = if let Some(_) = right_node {
-            1u64
-        } else {
-            0u64
+        ) = insert_node(mut ids, mut replaced, mut child_min, n.kids[at], incoming)
+        if at == 0 && child_min {
+            min_changed = true
         }
-        let same_boundaries = extra == 0 && (at > 0 || !before_minimum(n, k))
-        let new_left_storage = left_node.storage
-        let mut cs: List[Arc[Node[K, V]]] = list.with_capacity(list.len(n.kids) + extra)
-        for j in 0 .. at {
-            list.push(mut cs, arc.share(n.kids[j]))
-        }
-        list.push(mut cs, take left_node)
-        if let Some(take r) = take right_node {
-            list.push(mut cs, take r)
-        }
-        for j in at + 1 .. list.len(n.kids) {
-            list.push(mut cs, arc.share(n.kids[j]))
-        }
-        if list.len(cs) <= 32 {
-            let lows = if same_boundaries {
-                share_lows(n)
+        let size = n.size
+            + if let Some(_) = replaced {
+                0u64
             } else {
-                Some(fresh_keys(cs))
+                1u64
             }
-            let size = n.size
-                + if let Some(_) = replaced {
-                    0u64
-                } else {
-                    1u64
-                }
-            ids += 1
-            let storage = if same_boundaries {
-                Storage(
-                    fixed: int.wrapping_add(
-                        int.wrapping_sub(
-                            int.wrapping_add(
-                                int.wrapping_sub(n.storage.fixed, 8 * list.capacity(n.kids)),
-                                8 * list.capacity(cs),
-                            ),
-                            old_child_storage.fixed,
-                        ),
-                        new_left_storage.fixed,
-                    ),
-                    decoded: int.wrapping_add(
-                        int.wrapping_sub(n.storage.decoded, old_child_storage.decoded),
-                        new_left_storage.decoded,
-                    ),
-                )
-            } else {
-                branch_storage(cs, lows)
-            }
-            let h: Arc[
-                Node[K, V],
-            ] = arc
-                .new(Node(
-                stamp: ids,
-                depth: n.depth,
-                size,
-                storage,
-                rows: list.new(),
-                kids: take cs,
-                lows: take lows,
-            ))
-            return Pieces(first: take h, second: None)
-        }
-        split_branches(mut ids, take cs)
+        update_branch_child(mut ids, n, size, at, child_min, take left_node, take right_node)
     }
 }
 
@@ -734,36 +822,20 @@ fn fresh_branch[K: ordered + shareable + send, V: shareable + send](
     mut ids: u64,
     take cs: List[Arc[Node[K, V]]],
 ) -> Arc[Node[K, V]] {
-    let lows = fresh_keys(cs)
-    pack_branch(mut ids, take cs, Some(take lows))
-}
-
-fn node_key_at[K: ordered + shareable + send, V: shareable + send](
-    n: Node[K, V],
-    i: u64,
-) -> Option[View[K]] in n noalloc {
-    match n.lows {
-        Some(xs) => if i < list.len(xs) {
-            Some(separator_key(xs[i]))
-        } else {
-            None
-        },
-        None => if i < list.len(n.rows) {
-            Some(view n.rows[i].key)
-        } else {
-            None
-        }
+    let mut ks: List[Separator[K, V]] = list.with_capacity(list.len(cs))
+    let mut size: u64 = 0
+    let mut fixed: u64 = 112 + 8 * list.capacity(cs) + 32 + 16 * list.capacity(ks)
+    let mut decoded: u64 = 0
+    let depth = cs[0].depth + 1
+    for c in cs {
+        size += c.size
+        fixed = int.saturating_add(fixed, c.storage.fixed)
+        decoded += c.storage.decoded
+        let sep = minimum(c)
+        decoded += separator_decoded(sep)
+        list.push(mut ks, take sep)
     }
-}
-
-fn before_minimum[K: ordered + shareable + send, V: shareable + send](
-    n: Node[K, V],
-    k: K,
-) -> bool noalloc {
-    match n.lows {
-        Some(xs) => k < separator_key(xs[0]),
-        None => k < n.rows[0].key
-    }
+    make_branch(mut ids, depth, size, Storage(fixed, decoded), take cs, Some(arc.new(take ks)))
 }
 
 fn separator_key[K: ordered + shareable + send, V: shareable + send](
@@ -794,8 +866,8 @@ fn minimum[K: ordered + shareable + send, V: shareable + send](
 }
 
 fn new_entry[K: ordered + shareable + send, V: shareable + send](k: K, v: V) -> Arc[Entry[K, V]] {
-    let key = copied(k)
-    let value = copied(v)
+    let key: K = clone(k)
+    let value: V = clone(v)
     arc.new(Entry(key: take key, value: take value))
 }
 
@@ -809,91 +881,16 @@ fn share_lows[K: ordered + shareable + send, V: shareable + send](
     }
 }
 
-fn fresh_keys[K: ordered + shareable + send, V: shareable + send](
-    cs: List[Arc[Node[K, V]]],
-) -> Arc[List[Separator[K, V]]] {
-    let mut ks: List[Separator[K, V]] = list.with_capacity(list.len(cs))
-    for c in cs {
-        list.push(mut ks, minimum(c))
-    }
-    arc.new(take ks)
-}
-
-fn pack_branch[K: ordered + shareable + send, V: shareable + send](
-    mut ids: u64,
-    take cs: List[Arc[Node[K, V]]],
-    take lows: Option[Arc[List[Separator[K, V]]]],
-) -> Arc[Node[K, V]] {
-    let mut size: u64 = 0
-    let depth = cs[0].depth + 1
-    for c in cs {
-        size += c.size
-    }
-    ids += 1
-    let storage = branch_storage(cs, lows)
-    arc
-        .new(Node(
-        stamp: ids,
-        depth,
-        size,
-        storage,
-        rows: list.new(),
-        kids: take cs,
-        lows: take lows,
-    ))
-}
-
-// Transfer a temporary leaf's entries into the final halves. No payload clone.
-fn split_leaves[K: ordered + shareable + send, V: shareable + send](
-    mut ids: u64,
-    take rows: List[Arc[Entry[K, V]]],
-) -> Pieces[K, V] {
-    let total = list.len(rows)
-    let mut left = take rows
-    if total <= 32 {
-        ids += 1
-        return Pieces(first: pack_leaf(ids, take left), second: None)
-    }
-    let mid = total / 2
-    let mut right: List[Arc[Entry[K, V]]] = list.with_capacity(total - mid)
-    for _ in mid .. total {
-        list.push(mut right, option.unwrap(list.pop(mut left)))
-    }
-    for i in 0 .. (total - mid) / 2 {
-        list.swap(mut right, i, total - mid - 1 - i)
-    }
-    ids += 1
-    let left_node = pack_leaf(ids, take left)
-    ids += 1
-    let right_node = pack_leaf(ids, take right)
-    Pieces(first: take left_node, second: Some(take right_node))
-}
-
-fn split_branches[K: ordered + shareable + send, V: shareable + send](
-    mut ids: u64,
-    take cs: List[Arc[Node[K, V]]],
-) -> Pieces[K, V] {
-    let total = list.len(cs)
-    let mut left = take cs
-    if total <= 32 {
-        return Pieces(first: fresh_branch(mut ids, take left), second: None)
-    }
-    let mid = total / 2
-    let mut right: List[Arc[Node[K, V]]] = list.with_capacity(total - mid)
-    for _ in mid .. total {
-        list.push(mut right, option.unwrap(list.pop(mut left)))
-    }
-    for i in 0 .. (total - mid) / 2 {
-        list.swap(mut right, i, total - mid - 1 - i)
-    }
-    let left_node = fresh_branch(mut ids, take left)
-    let right_node = fresh_branch(mut ids, take right)
-    Pieces(first: take left_node, second: Some(take right_node))
-}
-
 type Pieces[K: ordered + shareable + send, V: shareable + send] {
     first: Arc[Node[K, V]],
     second: Option[Arc[Node[K, V]]]
+}
+
+type OwnedEdit[K: ordered + shareable + send, V: shareable + send] {
+    pending: Option[(K, V)],
+    incoming: Option[Arc[Entry[K, V]]],
+    replaced: Option[Replaced[K, V]],
+    min_changed: bool
 }
 
 /// Consuming update. Unique nodes are edited in place through with_unique;
@@ -906,13 +903,16 @@ pub fn insert_owned[K: ordered + shareable + send, V: shareable + send](
     take k: K,
     take v: V,
 ) -> (OMap[K, V], Option[Replaced[K, V]]) {
-    let mut pending: Option[(K, V)] = Some((take k, take v))
-    let mut incoming: Option[Arc[Entry[K, V]]] = None
-    let mut replaced: Option[Replaced[K, V]] = None
+    let mut ctx = OwnedEdit(
+        pending: Some((take k, take v)),
+        incoming: None,
+        replaced: None,
+        min_changed: false,
+    )
     let OMap(head: old) = take m
     let mut holder = match take old {
         None => {
-            let (take pk, take pv) = option.unwrap(replace(mut pending, None))
+            let (take pk, take pv) = option.unwrap(replace(mut ctx.pending, None))
             let row = arc.new(Entry(key: take pk, value: take pv))
             let mut rows: List[Arc[Entry[K, V]]] = list.with_capacity(32)
             list.push(mut rows, take row)
@@ -921,139 +921,134 @@ pub fn insert_owned[K: ordered + shareable + send, V: shareable + send](
         },
         Some(take h) => take h
     }
-    let right = edit_owned_arc(mut ids, mut replaced, mut holder, mut pending, mut incoming)
+    let right = edit_owned_arc(mut ids, mut ctx, mut holder)
     let new_head = match take right {
         None => take holder,
-        Some(take r) => {
-            let mut cs: List[Arc[Node[K, V]]] = list.with_capacity(2)
-            list.push(mut cs, take holder)
-            list.push(mut cs, take r)
-            fresh_branch(mut ids, take cs)
-        }
+        Some(take r) => join_root(mut ids, take holder, take r)
     }
-    (OMap(head: Some(take new_head)), take replaced)
+    (OMap(head: Some(take new_head)), replace(mut ctx.replaced, None))
 }
 
 fn ensure_incoming[K: ordered + shareable + send, V: shareable + send](
-    mut pending: Option[(K, V)],
-    mut incoming: Option[Arc[Entry[K, V]]],
+    mut ctx: OwnedEdit[K, V],
 ) -> Arc[Entry[K, V]] {
-    if let Some(row) = incoming {
+    if let Some(row) = ctx.incoming {
         return arc.share(row)
     }
-    let (take pk, take pv) = option.unwrap(replace(mut pending, None))
+    let (take pk, take pv) = option.unwrap(replace(mut ctx.pending, None))
     let row = arc.new(Entry(key: take pk, value: take pv))
     let shared = arc.share(row)
-    incoming = Some(take row)
+    ctx.incoming = Some(take row)
     take shared
 }
 
-fn leaf_locate[K: ordered + shareable + send, V: shareable + send](
-    rows: List[Arc[Entry[K, V]]],
-    pending: Option[(K, V)],
-) -> (u64, bool) noalloc {
-    match pending {
-        Some((k, _)) => {
-            let pos = lower(rows, k)
-            let eq = pos < list.len(rows) && !(k < rows[pos].key)
-            (pos, eq)
-        },
-        None => (0u64, false)
-    }
-}
-
-fn branch_locate[K: ordered + shareable + send, V: shareable + send](
-    node: Node[K, V],
-    pending: Option[(K, V)],
-) -> (u64, bool) noalloc {
-    match pending {
-        Some((k, _)) => {
-            let idx = child_index_node(node, k)
-            let min_changed = idx == 0 && before_minimum(node, k)
-            (idx, min_changed)
-        },
-        None => (0u64, false)
-    }
-}
-
-fn update_lows_split[K: ordered + shareable + send, V: shareable + send](
+fn update_lows[K: ordered + shareable + send, V: shareable + send](
     mut node: Node[K, V],
     at: u64,
     new_min: bool,
+    has_split: bool,
+    old_kids_cap: u64,
+    old_s: Storage,
+    new_s: Storage,
 ) {
     let sep0 = if new_min {
         Some(minimum(node.kids[0]))
     } else {
         None
     }
-    let sep_new = minimum(node.kids[at + 1])
-    let updated_lows = match replace(mut node.lows, None) {
-        Some(take lows_arc) => {
-            let mut la = take lows_arc
-            let ok = arc.with_unique(
-                mut la,
-                scoped fn(mut ks: List[Separator[K, V]]) -> bool {
-                    if let Some(s0) = sep0 {
-                        let _ = list.set(mut ks, 0, share_separator(s0))
-                    }
-                    if list.capacity(ks) <= list.len(ks) {
-                        list.reserve(mut ks, 1)
-                    }
-                    push_at(mut ks, at + 1, share_separator(sep_new))
-                    true
-                },
-            )
-            match take ok {
-                Some(_) => Some(take la),
-                None => None
+    let sep_new = if has_split {
+        Some(minimum(node.kids[at + 1]))
+    } else {
+        None
+    }
+    let mut la = option.unwrap(replace(mut node.lows, None))
+    let delta = arc.with_unique(
+        mut la,
+        scoped fn(mut ks: List[Separator[K, V]]) -> (u64, u64, u64, u64) {
+            let old_cap = list.capacity(ks)
+            let mut dec_sub = 0u64
+            let mut dec_add = 0u64
+            if let Some(s0) = sep0 {
+                let prev = list.set(mut ks, 0, share_separator(s0))
+                dec_sub += separator_decoded(prev)
+                dec_add += separator_decoded(s0)
             }
-        },
-        None => None
-    }
-    node.lows = match take updated_lows {
-        Some(take la) => Some(take la),
-        None => Some(fresh_keys(node.kids))
-    }
-}
-
-fn update_lows_min[K: ordered + shareable + send, V: shareable + send](mut node: Node[K, V]) {
-    let sep0 = minimum(node.kids[0])
-    let updated_lows = match replace(mut node.lows, None) {
-        Some(take lows_arc) => {
-            let mut la = take lows_arc
-            let ok = arc.with_unique(
-                mut la,
-                scoped fn(mut ks: List[Separator[K, V]]) -> bool {
-                    let _ = list.set(mut ks, 0, share_separator(sep0))
-                    true
-                },
-            )
-            match take ok {
-                Some(_) => Some(take la),
-                None => None
+            if let Some(sn) = sep_new {
+                if list.capacity(ks) <= list.len(ks) {
+                    list.reserve(mut ks, 1)
+                }
+                dec_add += separator_decoded(sn)
+                push_at(mut ks, at + 1, share_separator(sn))
             }
+            (old_cap, list.capacity(ks), dec_sub, dec_add)
         },
-        None => None
+    )
+    let (old_cap, new_cap, dec_sub, dec_add) = match take delta {
+        Some(d) => {
+            node.lows = Some(take la)
+            d
+        },
+        None => {
+            let old_cap = list.capacity(la)
+            let old_len = list.len(la)
+            let extra = if has_split {
+                1u64
+            } else {
+                0u64
+            }
+            let mut ks: List[Separator[K, V]] = list.with_capacity(old_len + extra)
+            let mut dec_sub = 0u64
+            let mut dec_add = 0u64
+            if let Some(take s0) = take sep0 {
+                dec_sub += separator_decoded(la[0])
+                dec_add += separator_decoded(s0)
+                list.push(mut ks, take s0)
+            } else {
+                list.push(mut ks, share_separator(la[0]))
+            }
+            if let Some(take sn) = take sep_new {
+                for j in 1 .. at + 1 {
+                    list.push(mut ks, share_separator(la[j]))
+                }
+                dec_add += separator_decoded(sn)
+                list.push(mut ks, take sn)
+                for j in at + 1 .. old_len {
+                    list.push(mut ks, share_separator(la[j]))
+                }
+            } else {
+                for j in 1 .. old_len {
+                    list.push(mut ks, share_separator(la[j]))
+                }
+            }
+            let new_cap = list.capacity(ks)
+            node.lows = Some(arc.new(take ks))
+            (old_cap, new_cap, dec_sub, dec_add)
+        }
     }
-    node.lows = match take updated_lows {
-        Some(take la) => Some(take la),
-        None => Some(fresh_keys(node.kids))
-    }
+    let sub_f = int.wrapping_add(int.wrapping_add(8 * old_kids_cap, 16 * old_cap), old_s.fixed)
+    let add_f = int.wrapping_add(
+        int.wrapping_add(8 * list.capacity(node.kids), 16 * new_cap),
+        new_s.fixed,
+    )
+    let sub_d = int.wrapping_add(old_s.decoded, dec_sub)
+    let add_d = int.wrapping_add(new_s.decoded, dec_add)
+    node.storage = adjust_storage(node.storage, sub_f, add_f, sub_d, add_d)
 }
 
 fn edit_owned_leaf[K: ordered + shareable + send, V: shareable + send](
     mut ids: u64,
-    mut replaced: Option[Replaced[K, V]],
+    mut ctx: OwnedEdit[K, V],
     mut node: Node[K, V],
-    mut pending: Option[(K, V)],
-    mut incoming: Option[Arc[Entry[K, V]]],
 ) -> Option[Arc[Node[K, V]]] {
-    let (at, hit) = leaf_locate(node.rows, pending)
+    let (at, hit) = match ctx.pending {
+        Some((k, _)) => leaf_find(node.rows, k),
+        None => (0u64, false)
+    }
     if hit {
         let moved_old = arc.with_unique(
             mut node.rows[at],
             scoped fn(mut data: Entry[K, V]) -> Replaced[K, V] {
-                let (take key, take value) = option.unwrap(replace(mut pending, None))
+                let (take key, take value) = option.unwrap(replace(mut ctx.pending, None))
                 data.key = take key
                 let old = replace(mut data.value, take value)
                 Replaced(value: Moved(take old))
@@ -1061,17 +1056,21 @@ fn edit_owned_leaf[K: ordered + shareable + send, V: shareable + send](
         )
         match take moved_old {
             Some(take r) => {
-                replaced = Some(take r)
+                ctx.replaced = Some(take r)
             },
             None => {
-                let row = ensure_incoming(mut pending, mut incoming)
+                let (take pk, take pv) = option.unwrap(replace(mut ctx.pending, None))
+                let row = arc.new(Entry(key: take pk, value: take pv))
                 let old = list.set(mut node.rows, at, take row)
-                replaced = Some(Replaced(value: Held(take old)))
+                ctx.replaced = Some(Replaced(value: Held(take old)))
             }
         }
         ids += 1
         node.stamp = ids
         return None
+    }
+    if at == 0 {
+        ctx.min_changed = true
     }
     let len = list.len(node.rows)
     let target_cap = if len < 32 {
@@ -1080,11 +1079,11 @@ fn edit_owned_leaf[K: ordered + shareable + send, V: shareable + send](
         33u64
     }
     let row = if list.capacity(node.rows) < target_cap {
-        let shared = ensure_incoming(mut pending, mut incoming)
+        let shared = ensure_incoming(mut ctx)
         list.reserve(mut node.rows, target_cap - len)
         take shared
     } else {
-        let (take pk, take pv) = option.unwrap(replace(mut pending, None))
+        let (take pk, take pv) = option.unwrap(replace(mut ctx.pending, None))
         arc.new(Entry(key: take pk, value: take pv))
     }
     push_at(mut node.rows, at, take row)
@@ -1092,7 +1091,7 @@ fn edit_owned_leaf[K: ordered + shareable + send, V: shareable + send](
     ids += 1
     node.stamp = ids
     if node.size > 32 {
-        return Some(split_owned_node(mut ids, mut node))
+        return Some(split_owned_leaf(mut ids, mut node))
     }
     node.storage = leaf_storage(node.rows)
     None
@@ -1100,20 +1099,26 @@ fn edit_owned_leaf[K: ordered + shareable + send, V: shareable + send](
 
 fn edit_owned_branch[K: ordered + shareable + send, V: shareable + send](
     mut ids: u64,
-    mut replaced: Option[Replaced[K, V]],
+    mut ctx: OwnedEdit[K, V],
     mut node: Node[K, V],
-    mut pending: Option[(K, V)],
-    mut incoming: Option[Arc[Entry[K, V]]],
 ) -> Option[Arc[Node[K, V]]] {
-    let (at, new_min) = branch_locate(node, pending)
+    let at = match ctx.pending {
+        Some((k, _)) => child_index(node, k),
+        None => 0u64
+    }
     let old_size = node.kids[at].size
-    let old_child_storage = node.kids[at].storage
-    let right = edit_owned_arc(mut ids, mut replaced, mut node.kids[at], mut pending, mut incoming)
-    let new_left_storage = node.kids[at].storage
+    let old_s = node.kids[at].storage
+    ctx.min_changed = false
+    let right = edit_owned_arc(mut ids, mut ctx, mut node.kids[at])
+    let new_min = at == 0 && ctx.min_changed
+    ctx.min_changed = new_min
+    let left_s = node.kids[at].storage
     let mut size = node.kids[at].size
+    let old_kids_cap = list.capacity(node.kids)
     if let Some(take r) = take right {
+        let right_s = r.storage
         size += r.size
-        if list.capacity(node.kids) <= list.len(node.kids) {
+        if old_kids_cap <= list.len(node.kids) {
             list.reserve(mut node.kids, 1)
         }
         push_at(mut node.kids, at + 1, take r)
@@ -1121,29 +1126,28 @@ fn edit_owned_branch[K: ordered + shareable + send, V: shareable + send](
         ids += 1
         node.stamp = ids
         if list.len(node.kids) > 32 {
-            return Some(split_owned_node(mut ids, mut node))
+            return Some(split_owned_branch(mut ids, mut node, at, new_min))
         }
-        update_lows_split(mut node, at, new_min)
-        refresh_storage(mut node)
+        let added_s = Storage(
+            fixed: int.wrapping_add(left_s.fixed, right_s.fixed),
+            decoded: int.wrapping_add(left_s.decoded, right_s.decoded),
+        )
+        update_lows(mut node, at, new_min, true, old_kids_cap, old_s, added_s)
         return None
     }
     node.size = node.size - old_size + size
     ids += 1
     node.stamp = ids
     if new_min {
-        update_lows_min(mut node)
-        refresh_storage(mut node)
+        update_lows(mut node, at, true, false, old_kids_cap, old_s, left_s)
     } else {
         node
-            .storage = Storage(
-            fixed: int.wrapping_add(
-                int.wrapping_sub(node.storage.fixed, old_child_storage.fixed),
-                new_left_storage.fixed,
-            ),
-            decoded: int.wrapping_add(
-                int.wrapping_sub(node.storage.decoded, old_child_storage.decoded),
-                new_left_storage.decoded,
-            ),
+            .storage = adjust_storage(
+            node.storage,
+            old_s.fixed,
+            left_s.fixed,
+            old_s.decoded,
+            left_s.decoded,
         )
     }
     None
@@ -1151,26 +1155,28 @@ fn edit_owned_branch[K: ordered + shareable + send, V: shareable + send](
 
 fn edit_owned_arc[K: ordered + shareable + send, V: shareable + send](
     mut ids: u64,
-    mut replaced: Option[Replaced[K, V]],
+    mut ctx: OwnedEdit[K, V],
     mut holder: Arc[Node[K, V]],
-    mut pending: Option[(K, V)],
-    mut incoming: Option[Arc[Entry[K, V]]],
 ) -> Option[Arc[Node[K, V]]] {
     let edited = arc.with_unique(
         mut holder,
         scoped fn(mut node: Node[K, V]) -> Option[Arc[Node[K, V]]] {
             if node.depth == 0 {
-                edit_owned_leaf(mut ids, mut replaced, mut node, mut pending, mut incoming)
+                edit_owned_leaf(mut ids, mut ctx, mut node)
             } else {
-                edit_owned_branch(mut ids, mut replaced, mut node, mut pending, mut incoming)
+                edit_owned_branch(mut ids, mut ctx, mut node)
             }
         },
     )
     match take edited {
         Some(take changed) => take changed,
         None => {
-            let row = ensure_incoming(mut pending, mut incoming)
-            let Pieces(first: left, second: right) = insert_node(mut ids, mut replaced, holder, row)
+            let (take pk, take pv) = option.unwrap(replace(mut ctx.pending, None))
+            let row = arc.new(Entry(key: take pk, value: take pv))
+            let Pieces(
+                first: left,
+                second: right,
+            ) = insert_node(mut ids, mut ctx.replaced, mut ctx.min_changed, holder, row)
             holder = take left
             take right
         },
@@ -1189,90 +1195,100 @@ fn push_at[T](mut xs: List[T], at: u64, take value: T) {
     list.push(mut xs, take carry)
 }
 
-fn split_owned_node[K: ordered + shareable + send, V: shareable + send](
+fn split_owned_leaf[K: ordered + shareable + send, V: shareable + send](
     mut ids: u64,
     mut node: Node[K, V],
 ) -> Arc[Node[K, V]] {
-    let is_leaf = node.depth == 0
-    let total = if is_leaf {
-        list.len(node.rows)
-    } else {
-        list.len(node.kids)
-    }
-    let width = total - total / 2
-    let mut rows: List[Arc[Entry[K, V]]] = list.with_capacity(
-        if is_leaf {
-            32u64
-        } else {
-            0
-        },
-    )
-    let mut kids: List[Arc[Node[K, V]]] = list.with_capacity(
-        if is_leaf {
-            0
-        } else {
-            32u64
-        },
-    )
-    let mut size = 0u64
+    let width = list.len(node.rows) - list.len(node.rows) / 2
+    let mut rows: List[Arc[Entry[K, V]]] = list.with_capacity(32)
     for _ in 0 .. width {
-        if is_leaf {
-            list.push(mut rows, option.unwrap(list.pop(mut node.rows)))
-            size += 1
-        } else {
-            let child = option.unwrap(list.pop(mut node.kids))
-            size += child.size
-            list.push(mut kids, take child)
-        }
+        list.push(mut rows, option.unwrap(list.pop(mut node.rows)))
     }
     for i in 0 .. width / 2 {
-        if is_leaf {
-            list.swap(mut rows, i, width - 1 - i)
-        } else {
-            list.swap(mut kids, i, width - 1 - i)
+        list.swap(mut rows, i, width - 1 - i)
+    }
+    node.size -= width
+    node.storage = leaf_storage(node.rows)
+    ids += 1
+    pack_leaf(ids, take rows)
+}
+
+fn split_sep[K: ordered + shareable + send, V: shareable + send](
+    old_lows: List[Separator[K, V]],
+    sep0: Option[Separator[K, V]],
+    sep_new: Separator[K, V],
+    at: u64,
+    j: u64,
+) -> Separator[K, V] noalloc {
+    if j == 0 {
+        if let Some(s0) = sep0 {
+            return share_separator(s0)
         }
     }
-    node.size -= size
-    let lows: Option[Arc[List[Separator[K, V]]]] = if is_leaf {
-        None
+    if j == at + 1 {
+        share_separator(sep_new)
+    } else if j > at + 1 {
+        share_separator(old_lows[j - 1])
     } else {
-        node.lows = Some(fresh_keys(node.kids))
-        Some(fresh_keys(kids))
+        share_separator(old_lows[j])
     }
-    ids += 1
-    let mut right = Node(
-        stamp: ids,
-        depth: node.depth,
-        size,
-        storage: Storage(fixed: 0, decoded: 0),
-        rows: take rows,
-        kids: take kids,
-        lows: take lows,
-    )
-    refresh_storage(mut node)
-    refresh_storage(mut right)
-    arc.new(take right)
 }
 
-fn refresh_storage[K: ordered + shareable + send, V: shareable + send](
+fn split_owned_branch[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
     mut node: Node[K, V],
-) noalloc {
-    node.storage = if node.depth == 0 {
-        leaf_storage(node.rows)
+    at: u64,
+    new_min: bool,
+) -> Arc[Node[K, V]] {
+    let total = list.len(node.kids)
+    let mid = total / 2
+    let width = total - mid
+    let sep0 = if new_min {
+        Some(minimum(node.kids[0]))
     } else {
-        branch_storage(node.kids, node.lows)
+        None
     }
+    let sep_new = minimum(node.kids[at + 1])
+    let mut rkids: List[Arc[Node[K, V]]] = list.with_capacity(32)
+    for _ in 0 .. width {
+        list.push(mut rkids, option.unwrap(list.pop(mut node.kids)))
+    }
+    for i in 0 .. width / 2 {
+        list.swap(mut rkids, i, width - 1 - i)
+    }
+    let mut lsize = 0u64
+    let mut lfixed_kids = 0u64
+    let mut ldec = 0u64
+    for c in node.kids {
+        lsize += c.size
+        lfixed_kids = int.saturating_add(lfixed_kids, c.storage.fixed)
+        ldec += c.storage.decoded
+    }
+    node.size = lsize
+    let old_lows = option.unwrap(replace(mut node.lows, None))
+    let mut lks: List[Separator[K, V]] = list.with_capacity(mid)
+    for j in 0 .. mid {
+        let s = split_sep(old_lows, sep0, sep_new, at, j)
+        ldec += separator_decoded(s)
+        list.push(mut lks, take s)
+    }
+    let mut rks: List[Separator[K, V]] = list.with_capacity(width)
+    for j in mid .. total {
+        list.push(mut rks, split_sep(old_lows, sep0, sep_new, at, j))
+    }
+    let lfixed = int.saturating_add(
+        112 + 8 * list.capacity(node.kids) + 32 + 16 * list.capacity(lks),
+        lfixed_kids,
+    )
+    node.lows = Some(arc.new(take lks))
+    node.storage = Storage(fixed: lfixed, decoded: ldec)
+    pack_branch_seps(mut ids, node.depth, take rkids, take rks)
 }
 
-fn child_index_node[K: ordered + shareable + send, V: shareable + send](
-    n: Node[K, V],
-    k: K,
-) -> u64 noalloc {
-    match n.lows {
-        Some(xs) => upper_child(xs, k),
-        None => 0
-    }
-}
+type RemoveResult[
+    K: ordered + shareable + send,
+    V: shareable + send,
+] = Missing | Empty | Updated(Arc[Node[K, V]], bool)
 
 /// Remove by path copying and sibling merge/redistribution. Missing keys share
 /// the original root and issue no ids. O(log32 n) nodes; Capacity leaves m valid.
@@ -1285,19 +1301,16 @@ pub fn remove[K: ordered + shareable + send, V: shareable + send](
         None => return new(),
         Some(n) => n,
     }
-    if let None = lookup(head, k) {
-        return snapshot(m)
-    }
-    let changed = remove_node(mut ids, head, k)
-    match take changed {
-        None => new(),
-        Some(take n) => {
+    match remove_node(mut ids, head, k) {
+        Missing => snapshot(m),
+        Empty => new(),
+        Updated(take n, _) => {
             if n.depth > 0 && list.len(n.kids) == 1 {
                 OMap(head: Some(arc.share(n.kids[0])))
             } else {
                 OMap(head: Some(take n))
             }
-        },
+        }
     }
 }
 
@@ -1305,80 +1318,209 @@ fn remove_node[K: ordered + shareable + send, V: shareable + send](
     mut ids: u64,
     n: Arc[Node[K, V]],
     k: K,
-) -> Option[Arc[Node[K, V]]] {
+) -> RemoveResult[K, V] {
     if n.depth == 0 {
-        let at = lower(n.rows, k)
-        let total = list.len(n.rows) - 1
+        let old_len = list.len(n.rows)
+        let (at, hit) = leaf_find(n.rows, k)
+        if !hit {
+            return Missing
+        }
+        let total = old_len - 1
         if total == 0 {
-            return None
+            return Empty
         }
         let mut rows: List[Arc[Entry[K, V]]] = list.with_capacity(total)
-        for i in 0 .. list.len(n.rows) {
-            if i != at {
-                list.push(mut rows, arc.share(n.rows[i]))
-            }
+        for j in 0 .. at {
+            list.push(mut rows, arc.share(n.rows[j]))
+        }
+        for j in at + 1 .. old_len {
+            list.push(mut rows, arc.share(n.rows[j]))
         }
         ids += 1
-        Some(pack_leaf(ids, take rows))
-    } else {
-        let at = child_index(n, k)
-        let changed = remove_node(mut ids, n.kids[at], k)
-        let same_minimum = {
-            match node_key_at(n, at) {
-                Some(low) => low < k,
-                None => false
-            }
-        }
-        let mut cs: List[Arc[Node[K, V]]] = list.with_capacity(list.len(n.kids))
-        for i in 0 .. list.len(n.kids) {
-            if i == at {
-                if let Some(c) = changed {
-                    list.push(mut cs, arc.share(c))
-                }
-            } else {
-                list.push(mut cs, arc.share(n.kids[i]))
-            }
-        }
-        if list.len(cs) == 0 {
-            return None
-        }
-        let short = if at < list.len(cs) {
-            at
-        } else {
-            list.len(cs) - 1
-        }
-        if node_count(cs[short]) < 16 && list.len(cs) > 1 {
-            let a = if short > 0 {
-                short - 1
-            } else {
-                0u64
-            }
-            let Pieces(first: left_node, second: right_node) = merge_pair(mut ids, cs[a], cs[a + 1])
-            let extra = if let Some(_) = right_node {
-                1u64
-            } else {
-                0u64
-            }
-            let mut fixed: List[Arc[Node[K, V]]] = list.with_capacity(list.len(cs) - 1 + extra)
-            for i in 0 .. a {
-                list.push(mut fixed, arc.share(cs[i]))
-            }
-            list.push(mut fixed, take left_node)
-            if let Some(take r) = take right_node {
-                list.push(mut fixed, take r)
-            }
-            for i in a + 2 .. list.len(cs) {
-                list.push(mut fixed, arc.share(cs[i]))
-            }
-            return Some(fresh_branch(mut ids, take fixed))
-        }
-        let lows = if same_minimum && list.len(cs) == list.len(n.kids) {
-            share_lows(n)
-        } else {
-            Some(fresh_keys(cs))
-        }
-        Some(pack_branch(mut ids, take cs, take lows))
+        return Updated(pack_leaf(ids, take rows), at == 0)
     }
+    let at = child_index(n, k)
+    let old_len = list.len(n.kids)
+    match remove_node(mut ids, n.kids[at], k) {
+        Missing => Missing,
+        Empty => {
+            if old_len == 1 {
+                return Empty
+            }
+            let new_len = old_len - 1
+            let mut cs: List[Arc[Node[K, V]]] = list.with_capacity(new_len)
+            for j in 0 .. old_len {
+                if j != at {
+                    list.push(mut cs, arc.share(n.kids[j]))
+                }
+            }
+            let short = if at < new_len {
+                at
+            } else {
+                new_len - 1
+            }
+            if node_count(cs[short]) < 16 && new_len > 1 {
+                let a = int.saturating_sub(short, 1)
+                let Pieces(first: ln, second: rn) = merge_pair(mut ids, cs[a], cs[a + 1])
+                let mut fixed: List[Arc[Node[K, V]]] = list.with_capacity(new_len)
+                for j in 0 .. a {
+                    list.push(mut fixed, arc.share(cs[j]))
+                }
+                list.push(mut fixed, take ln)
+                if let Some(take r) = take rn {
+                    list.push(mut fixed, take r)
+                }
+                for j in a + 2 .. new_len {
+                    list.push(mut fixed, arc.share(cs[j]))
+                }
+                return Updated(fresh_branch(mut ids, take fixed), at == 0)
+            }
+            Updated(fresh_branch(mut ids, take cs), at == 0)
+        },
+        Updated(take c, child_min) => {
+            let min_changed = at == 0 && child_min
+            let new_size = n.size - 1
+            if node_count(c) < 16 && old_len > 1 {
+                let a = int.saturating_sub(at, 1)
+                let Pieces(first: left_node, second: right_node) = if at > 0 {
+                    merge_pair(mut ids, n.kids[a], c)
+                } else {
+                    merge_pair(mut ids, c, n.kids[1])
+                }
+                let h = splice_branch(
+                    mut ids,
+                    n,
+                    new_size,
+                    a,
+                    2,
+                    true,
+                    take left_node,
+                    take right_node,
+                )
+                return Updated(take h, min_changed)
+            }
+            let h = if !child_min {
+                replace_child(mut ids, n, new_size, at, take c)
+            } else {
+                splice_branch(mut ids, n, new_size, at, 1, true, take c, None)
+            }
+            Updated(take h, min_changed)
+        }
+    }
+}
+
+fn merge_leaves[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    a: Arc[Node[K, V]],
+    b: Arc[Node[K, V]],
+) -> Pieces[K, V] {
+    let ac = list.len(a.rows)
+    let bc = list.len(b.rows)
+    let total = ac + bc
+    if total <= 32 {
+        let mut rows: List[Arc[Entry[K, V]]] = list.with_capacity(total)
+        for r in a.rows {
+            list.push(mut rows, arc.share(r))
+        }
+        for r in b.rows {
+            list.push(mut rows, arc.share(r))
+        }
+        ids += 1
+        return Pieces(first: pack_leaf(ids, take rows), second: None)
+    }
+    let mid = total / 2
+    let mut left: List[Arc[Entry[K, V]]] = list.with_capacity(mid)
+    let mut right: List[Arc[Entry[K, V]]] = list.with_capacity(total - mid)
+    for j in 0 .. total {
+        let r = if j < ac {
+            arc.share(a.rows[j])
+        } else {
+            arc.share(b.rows[j - ac])
+        }
+        if j < mid {
+            list.push(mut left, take r)
+        } else {
+            list.push(mut right, take r)
+        }
+    }
+    ids += 1
+    let ln = pack_leaf(ids, take left)
+    ids += 1
+    let rn = pack_leaf(ids, take right)
+    Pieces(first: take ln, second: Some(take rn))
+}
+
+fn merge_branches[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    a: Arc[Node[K, V]],
+    b: Arc[Node[K, V]],
+) -> Pieces[K, V] {
+    let ac = list.len(a.kids)
+    let bc = list.len(b.kids)
+    let total = ac + bc
+    let (Some(al), Some(bl)) = (a.lows, b.lows) else {
+        fail("branch missing separators")
+    }
+    if total <= 32 {
+        let mut kids: List[Arc[Node[K, V]]] = list.with_capacity(total)
+        for c in a.kids {
+            list.push(mut kids, arc.share(c))
+        }
+        for c in b.kids {
+            list.push(mut kids, arc.share(c))
+        }
+        let mut ks: List[Separator[K, V]] = list.with_capacity(total)
+        for i in 0 .. ac {
+            list.push(mut ks, share_separator(al[i]))
+        }
+        for i in 0 .. bc {
+            list.push(mut ks, share_separator(bl[i]))
+        }
+        let old_overhead = 144
+            + 8 * list.capacity(a.kids)
+            + 8 * list.capacity(b.kids)
+            + 16 * list.capacity(al)
+            + 16 * list.capacity(bl)
+        let fixed = int.wrapping_add(
+            int.wrapping_sub(int.wrapping_add(a.storage.fixed, b.storage.fixed), old_overhead),
+            8 * list.capacity(kids) + 16 * list.capacity(ks),
+        )
+        let storage = Storage(
+            fixed,
+            decoded: int.wrapping_add(a.storage.decoded, b.storage.decoded),
+        )
+        let h = make_branch(
+            mut ids,
+            a.depth,
+            a.size + b.size,
+            storage,
+            take kids,
+            Some(arc.new(take ks)),
+        )
+        return Pieces(first: take h, second: None)
+    }
+    let mid = total / 2
+    let mut lk: List[Arc[Node[K, V]]] = list.with_capacity(mid)
+    let mut ls: List[Separator[K, V]] = list.with_capacity(mid)
+    let mut rk: List[Arc[Node[K, V]]] = list.with_capacity(total - mid)
+    let mut rs: List[Separator[K, V]] = list.with_capacity(total - mid)
+    for j in 0 .. total {
+        let (child, sep) = if j < ac {
+            (arc.share(a.kids[j]), share_separator(al[j]))
+        } else {
+            (arc.share(b.kids[j - ac]), share_separator(bl[j - ac]))
+        }
+        if j < mid {
+            list.push(mut lk, take child)
+            list.push(mut ls, take sep)
+        } else {
+            list.push(mut rk, take child)
+            list.push(mut rs, take sep)
+        }
+    }
+    let ln = pack_branch_seps(mut ids, a.depth, take lk, take ls)
+    let rn = pack_branch_seps(mut ids, a.depth, take rk, take rs)
+    Pieces(first: take ln, second: Some(take rn))
 }
 
 fn merge_pair[K: ordered + shareable + send, V: shareable + send](
@@ -1387,24 +1529,9 @@ fn merge_pair[K: ordered + shareable + send, V: shareable + send](
     b: Arc[Node[K, V]],
 ) -> Pieces[K, V] {
     if a.depth == 0 {
-        let total = list.len(a.rows) + list.len(b.rows)
-        let mut rows: List[Arc[Entry[K, V]]] = list.with_capacity(total)
-        for i in 0 .. list.len(a.rows) {
-            list.push(mut rows, arc.share(a.rows[i]))
-        }
-        for i in 0 .. list.len(b.rows) {
-            list.push(mut rows, arc.share(b.rows[i]))
-        }
-        split_leaves(mut ids, take rows)
+        merge_leaves(mut ids, a, b)
     } else {
-        let mut cs: List[Arc[Node[K, V]]] = list.with_capacity(list.len(a.kids) + list.len(b.kids))
-        for c in a.kids {
-            list.push(mut cs, arc.share(c))
-        }
-        for c in b.kids {
-            list.push(mut cs, arc.share(c))
-        }
-        split_branches(mut ids, take cs)
+        merge_branches(mut ids, a, b)
     }
 }
 
@@ -1471,10 +1598,13 @@ fn seek[K: ordered + shareable + send, V: shareable + send](
     let i = if n.depth == 0 {
         match lo {
             Unbounded => 0u64,
-            Included(k) => lower(n.rows, k),
+            Included(k) => {
+                let (j, _) = leaf_find(n.rows, k)
+                j
+            },
             Excluded(k) => {
-                let j = lower(n.rows, k)
-                if j < list.len(n.rows) && !(k < n.rows[j].key) {
+                let (j, hit) = leaf_find(n.rows, k)
+                if hit {
                     j + 1
                 } else {
                     j
@@ -1502,27 +1632,26 @@ fn within_upper[K: ordered + shareable + send](hi: Bound[K], k: K) -> bool noall
     }
 }
 
-// Pop exhausted leaves/ancestors and recursively descend the next subtree.
+// Pop exhausted leaves/ancestors and descend the next subtree.
 // The original seek reserved the maximum path length, so these pushes fit.
 fn ready[K: ordered + shareable + send, V: shareable + send](mut path: List[Frame[K, V]]) -> bool {
-    if list.len(path) == 0 {
-        return false
+    while list.len(path) > 0 {
+        let at = list.len(path) - 1
+        if path[at].position < list.len(path[at].node.rows) {
+            return true
+        }
+        let _ = list.pop(mut path)
+        if list.len(path) == 0 {
+            return false
+        }
+        let p = list.len(path) - 1
+        path[p].position += 1
+        if path[p].position < list.len(path[p].node.kids) {
+            let child = arc.share(path[p].node.kids[path[p].position])
+            seek(child, Unbounded, mut path)
+        }
     }
-    let at = list.len(path) - 1
-    if path[at].node.depth == 0 && path[at].position < list.len(path[at].node.rows) {
-        return true
-    }
-    let _ = list.pop(mut path)
-    if list.len(path) == 0 {
-        return false
-    }
-    let p = list.len(path) - 1
-    path[p].position += 1
-    if path[p].position < list.len(path[p].node.kids) {
-        let child = arc.share(path[p].node.kids[path[p].position])
-        seek(child, Unbounded, mut path)
-    }
-    ready(mut path)
+    false
 }
 
 /// Next owned pair; a refused payload copy raises Capacity with this row unconsumed.
@@ -1539,12 +1668,12 @@ pub fn next[K: ordered + shareable + send, V: shareable + send](
     let at = list.len(c.path) - 1
     let pair = {
         let frame = view c.path[at]
-        let i = frame.position
-        if !within_upper(c.stop, frame.node.rows[i].key) {
+        let row = view frame.node.rows[frame.position]
+        if !within_upper(c.stop, row.key) {
             return None
         }
-        let key: K = clone(frame.node.rows[i].key)
-        let value: V = clone(frame.node.rows[i].value)
+        let key: K = clone(row.key)
+        let value: V = clone(row.value)
         (take key, take value)
     }
     c.path[at].position += 1
@@ -1579,8 +1708,8 @@ fn leaf_rank[K: ordered + shareable + send, V: shareable + send](
     k: K,
     include: bool,
 ) -> u64 noalloc {
-    let at = lower(rows, k)
-    if include && at < list.len(rows) && !(k < rows[at].key) {
+    let (at, hit) = leaf_find(rows, k)
+    if include && hit {
         at + 1
     } else {
         at
@@ -1729,21 +1858,16 @@ pub fn graft[K: ordered + shareable + send, V: shareable + send](
     hi: K,
     replacement: OMap[K, V],
 ) -> OMap[K, V] {
-    let (left, rest) = split_tree(mut ids, base, lo)
-    let (_, right) = split_tree(mut ids, rest, hi)
+    let (left, rest) = match base.head {
+        Some(n) => split_node(mut ids, n, lo),
+        None => (new(), new())
+    }
+    let (_, right) = match rest.head {
+        Some(n) => split_node(mut ids, n, hi),
+        None => (new(), new())
+    }
     let prefix = concat_trees(mut ids, left, replacement)
     concat_trees(mut ids, prefix, right)
-}
-
-fn split_tree[K: ordered + shareable + send, V: shareable + send](
-    mut ids: u64,
-    tree: OMap[K, V],
-    k: K,
-) -> (OMap[K, V], OMap[K, V]) {
-    match tree.head {
-        Some(n) => split_node(mut ids, n, k),
-        None => (new(), new()),
-    }
 }
 
 fn split_node[K: ordered + shareable + send, V: shareable + send](
@@ -1752,7 +1876,7 @@ fn split_node[K: ordered + shareable + send, V: shareable + send](
     k: K,
 ) -> (OMap[K, V], OMap[K, V]) {
     if n.depth == 0 {
-        let at = lower(n.rows, k)
+        let (at, _) = leaf_find(n.rows, k)
         if at == 0 {
             return (new(), from_root(Some(arc.share(n))))
         }
@@ -1765,8 +1889,8 @@ fn split_node[K: ordered + shareable + send, V: shareable + send](
     }
     let at = child_index(n, k)
     let (child_left, child_right) = split_node(mut ids, n.kids[at], k)
-    let left = branch_part(mut ids, n.kids, 0u64, at)
-    let right = branch_part(mut ids, n.kids, at + 1u64, list.len(n.kids))
+    let left = branch_part(mut ids, n, 0u64, at)
+    let right = branch_part(mut ids, n, at + 1u64, list.len(n.kids))
     (concat_trees(mut ids, left, child_left), concat_trees(mut ids, child_right, right))
 }
 
@@ -1786,7 +1910,7 @@ fn leaf_part[K: ordered + shareable + send, V: shareable + send](
 
 fn branch_part[K: ordered + shareable + send, V: shareable + send](
     mut ids: u64,
-    kids: List[Arc[Node[K, V]]],
+    n: Node[K, V],
     lo: u64,
     hi: u64,
 ) -> OMap[K, V] {
@@ -1794,23 +1918,34 @@ fn branch_part[K: ordered + shareable + send, V: shareable + send](
         return new()
     }
     if hi == lo + 1 {
-        return from_root(Some(arc.share(kids[lo])))
+        return from_root(Some(arc.share(n.kids[lo])))
     }
-    let joined_root = build_branch_part(mut ids, kids, lo, hi)
-    from_root(Some(take joined_root))
-}
-
-fn build_branch_part[K: ordered + shareable + send, V: shareable + send](
-    mut ids: u64,
-    kids: List[Arc[Node[K, V]]],
-    lo: u64,
-    hi: u64,
-) -> Arc[Node[K, V]] {
-    let mut part: List[Arc[Node[K, V]]] = list.with_capacity(hi - lo)
+    let Some(old_lows) = n.lows else {
+        fail("branch missing separators")
+    }
+    let width = hi - lo
+    let mut cs: List[Arc[Node[K, V]]] = list.with_capacity(width)
+    let mut ks: List[Separator[K, V]] = list.with_capacity(width)
+    let mut size = 0u64
+    let mut fixed = 112 + 8 * list.capacity(cs) + 32 + 16 * list.capacity(ks)
+    let mut decoded = 0u64
     for i in lo .. hi {
-        list.push(mut part, arc.share(kids[i]))
+        let c = arc.share(n.kids[i])
+        let s = share_separator(old_lows[i])
+        size += c.size
+        fixed = int.saturating_add(fixed, c.storage.fixed)
+        decoded += c.storage.decoded + separator_decoded(s)
+        list.push(mut cs, take c)
+        list.push(mut ks, take s)
     }
-    fresh_branch(mut ids, take part)
+    from_root(Some(make_branch(
+        mut ids,
+        n.depth,
+        size,
+        Storage(fixed, decoded),
+        take cs,
+        Some(arc.new(take ks)),
+    )))
 }
 
 fn concat_trees[K: ordered + shareable + send, V: shareable + send](
@@ -1824,79 +1959,34 @@ fn concat_trees[K: ordered + shareable + send, V: shareable + send](
     let Some(b) = root(right) else {
         return snapshot(left)
     }
-    let joined = join_nodes(mut ids, a, b)
-    let (take leading, take second) = take joined
-    if let Some(take other) = take second {
-        let mut children: List[Arc[Node[K, V]]] = list.with_capacity(2)
-        list.push(mut children, take leading)
-        list.push(mut children, take other)
-        let joined_root = fresh_branch(mut ids, take children)
-        return from_root(Some(take joined_root))
+    let Pieces(first: leading, second: second) = join_nodes(mut ids, a, b)
+    let h = match take second {
+        None => take leading,
+        Some(take other) => join_root(mut ids, take leading, take other)
     }
-    from_root(Some(take leading))
+    from_root(Some(take h))
 }
 
 // Both results have the taller input's depth. At the same depth, combine the
-// two roots if either is too small to become a non-joined_root node.
+// two roots if either is too small to become a non-root node.
 fn join_nodes[K: ordered + shareable + send, V: shareable + send](
     mut ids: u64,
     a: Arc[Node[K, V]],
     b: Arc[Node[K, V]],
-) -> (Arc[Node[K, V]], Option[Arc[Node[K, V]]]) {
+) -> Pieces[K, V] {
     let ac = node_count(a)
     let bc = node_count(b)
-    if a.depth == b.depth && ac >= 16 && bc >= 16 {
-        return (arc.share(a), Some(arc.share(b)))
-    }
-    if a.depth == 0 && b.depth == 0 {
-        let mut rows: List[Arc[Entry[K, V]]] = list.with_capacity(ac + bc)
-        for row in a.rows {
-            list.push(mut rows, arc.share(row))
-        }
-        for row in b.rows {
-            list.push(mut rows, arc.share(row))
-        }
-        let end = list.len(rows)
-        if end <= 32 {
-            ids += 1
-            return (pack_leaf(ids, take rows), None)
-        }
-        let left = leaf_part(mut ids, rows, 0u64, end / 2)
-        let right = leaf_part(mut ids, rows, end / 2, end)
-        return (take left, Some(take right))
-    }
-    let mut kids: List[Arc[Node[K, V]]] = list.with_capacity(64)
     if a.depth == b.depth {
-        for child in a.kids {
-            list.push(mut kids, arc.share(child))
+        if ac >= 16 && bc >= 16 {
+            return Pieces(first: arc.share(a), second: Some(arc.share(b)))
         }
-        for child in b.kids {
-            list.push(mut kids, arc.share(child))
-        }
-    } else if a.depth > b.depth {
-        for i in 0 .. ac - 1u64 {
-            list.push(mut kids, arc.share(a.kids[i]))
-        }
-        let (take leading, take second) = join_nodes(mut ids, a.kids[ac - 1], b)
-        list.push(mut kids, take leading)
-        if let Some(take other) = take second {
-            list.push(mut kids, take other)
-        }
-    } else {
-        let (take leading, take second) = join_nodes(mut ids, a, b.kids[0])
-        list.push(mut kids, take leading)
-        if let Some(take other) = take second {
-            list.push(mut kids, take other)
-        }
-        for i in 1 .. bc {
-            list.push(mut kids, arc.share(b.kids[i]))
-        }
+        return merge_pair(mut ids, a, b)
     }
-    let end = list.len(kids)
-    if end <= 32 {
-        return (fresh_branch(mut ids, take kids), None)
+    let total_size = a.size + b.size
+    if a.depth > b.depth {
+        let Pieces(first: leading, second: second) = join_nodes(mut ids, a.kids[ac - 1], b)
+        return update_branch_child(mut ids, a, total_size, ac - 1, false, take leading, take second)
     }
-    let left = build_branch_part(mut ids, kids, 0u64, end / 2)
-    let right = build_branch_part(mut ids, kids, end / 2, end)
-    (take left, Some(take right))
+    let Pieces(first: leading, second: second) = join_nodes(mut ids, a, b.kids[0])
+    update_branch_child(mut ids, b, total_size, 0, true, take leading, take second)
 }

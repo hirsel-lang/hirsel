@@ -1319,3 +1319,324 @@ fn reverse_ranges_and_counts_match_sorted_keys() -> bool {
     }
     true
 }
+
+fn prefixed_byte_key(i: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(10)
+    for b in 0u64 .. 8 {
+        list.push(mut out, int.narrow(10 + b))
+    }
+    list.push(mut out, int.narrow((i >> 8) & 255))
+    list.push(mut out, int.narrow(i & 255))
+    out
+}
+
+fn has_u64(m: omap.OMap[Bytes, u64], k: Bytes, expected: u64) -> bool {
+    match omap.get(m, k) {
+        Some(v) => v == expected,
+        None => false
+    }
+}
+
+fn missing_u64(m: omap.OMap[Bytes, u64], k: Bytes) -> bool {
+    match omap.get(m, k) {
+        Some(_) => false,
+        None => true
+    }
+}
+
+fn charge_ok[K: ordered + shareable + send, V: shareable + send](
+    m: omap.OMap[K, V],
+    key_bytes: u64,
+    value_bytes: u64,
+) -> bool {
+    omap.storage_charge(m, key_bytes, value_bytes)
+        == omap.scan_storage_charge(m, key_bytes, value_bytes)
+}
+
+// Cached storage matches full scan across from_sorted, decoded branches,
+// insert, insert_owned (unique/shared/splits), remove (merges/redistributions), and graft.
+// expect: run storage_charge_matches_scan() = true
+fn storage_charge_matches_scan() -> bool {
+    let mut ids: u64 = 0
+    let mut keys: List[u64] = list.with_capacity(1050)
+    let mut values: List[u64] = list.with_capacity(1050)
+    for i in 0u64 .. 1050 {
+        list.push(mut keys, i * 2 + 20)
+        list.push(mut values, i + 1)
+    }
+    let built = omap.from_sorted(mut ids, take keys, take values)
+    if !charge_ok(built, 8, 16) {
+        return false
+    }
+    let decoded = omap.from_root(Some(reload(option.unwrap(omap.root(built)))))
+    if !charge_ok(decoded, 8, 16) {
+        return false
+    }
+    // Mutate decoded root: min-key insert, overwrite, middle splits, and shared branch split.
+    let mut m = put(mut ids, decoded, 1, 99)
+    if !charge_ok(m, 8, 16) || !charge_ok(decoded, 8, 16) {
+        return false
+    }
+    for i in 0u64 .. 40 {
+        m = put(mut ids, m, i * 2 + 21, i + 500)
+        if i % 8 == 0 && !charge_ok(m, 8, 16) {
+            return false
+        }
+    }
+    if !charge_ok(m, 8, 16) {
+        return false
+    }
+    // Unique and shared insert_owned updates including new minimum and branch split.
+    let mut owned = omap.from_root(Some(reload(option.unwrap(omap.root(built)))))
+    for i in 0u64 .. 40 {
+        let k = if i == 0 {
+            0u64
+        } else {
+            2120 + i * 2
+        }
+        let (take next_owned, _) = omap.insert_owned(mut ids, take owned, k, k + 7)
+        owned = take next_owned
+        if i % 10 == 0 && !charge_ok(owned, 8, 16) {
+            return false
+        }
+    }
+    let pinned_owned = omap.snapshot(owned)
+    let (take shared_owned, _) = omap.insert_owned(mut ids, take owned, 3, 33)
+    if !charge_ok(shared_owned, 8, 16) || !charge_ok(pinned_owned, 8, 16) {
+        return false
+    }
+    // Missing remove, FIFO min-key pops, middle removes, merges, and root collapse.
+    let mut r = omap.remove(mut ids, m, 0)
+    if !charge_ok(r, 8, 16) {
+        return false
+    }
+    for i in 0u64 .. 220 {
+        let k: u64 = match omap.first(r) {
+            Some((fk, _)) => clone(fk),
+            None => return false
+        }
+        r = omap.remove(mut ids, r, k)
+        if i % 16 == 0 && !charge_ok(r, 8, 16) {
+            return false
+        }
+    }
+    for i in 0u64 .. 400 {
+        r = omap.remove(mut ids, r, 600 + i * 2)
+        if i % 32 == 0 && !charge_ok(r, 8, 16) {
+            return false
+        }
+    }
+    if !charge_ok(r, 8, 16) {
+        return false
+    }
+    // Graft on a decoded root with both smaller and larger replacements.
+    let mut rep_k: List[u64] = list.with_capacity(20)
+    let mut rep_v: List[u64] = list.with_capacity(20)
+    for i in 0u64 .. 20 {
+        list.push(mut rep_k, 500 + i * 2)
+        list.push(mut rep_v, i)
+    }
+    let rep = omap.from_sorted(mut ids, take rep_k, take rep_v)
+    let grafted = omap.graft(mut ids, decoded, 480, 1200, rep)
+    charge_ok(grafted, 8, 16)
+        && charge_ok(decoded, 8, 16)
+        && nodes(option.unwrap(omap.root(grafted)), true)
+        && nodes(option.unwrap(omap.root(r)), true)
+}
+
+// Removing a missing key allocates nothing, issues no ids, and preserves root identity.
+// expect: run remove_missing_preserves_root_and_ids() = true
+fn remove_missing_preserves_root_and_ids() -> bool {
+    let mut ids: u64 = 0
+    let empty: omap.OMap[u64, u64] = omap.new()
+    let empty_res = bound bytes 0 {
+        omap.remove(mut ids, empty, 5)
+    }
+    match empty_res {
+        Ok(after) => if omap.len(after) != 0 || ids != 0 {
+            return false
+        },
+        Error(_) => return false
+    }
+    let sizes: Inline[u64, 4] = [1, 32, 100, 1050]
+    for sz in sizes {
+        let mut keys: List[u64] = list.with_capacity(sz)
+        let mut values: List[u64] = list.with_capacity(sz)
+        for i in 0 .. sz {
+            list.push(mut keys, i * 2 + 2)
+            list.push(mut values, i)
+        }
+        let m = omap.from_sorted(mut ids, take keys, take values)
+        let root_id = omap.node_id(option.unwrap(omap.root(m)))
+        let before_ids = ids
+        let probes: Inline[u64, 6] = [0, 1, 3, sz + 1, sz * 2 - 1, sz * 2 + 4]
+        for k in probes {
+            if k % 2 == 0 && k >= 2 && k <= sz * 2 {
+                continue
+            }
+            let res = bound bytes 0 {
+                omap.remove(mut ids, m, k)
+            }
+            match res {
+                Ok(
+                    after,
+                ) => if ids != before_ids
+                    || omap.node_id(option.unwrap(omap.root(after))) != root_id {
+                    return false
+                },
+                Error(_) => return false
+            }
+        }
+    }
+    true
+}
+
+// Verify leaf_find and upper_child across every leaf size 1..32 and branch fanout 2..32
+// using lexicographic Bytes keys, including exact separator boundaries.
+// expect: run search_all_node_sizes() = true
+fn search_all_node_sizes() -> bool {
+    let mut ids: u64 = 0
+    for sz in 1u64 .. 33 {
+        let mut ks: List[Bytes] = list.with_capacity(sz)
+        let mut vs: List[u64] = list.with_capacity(sz)
+        for i in 0 .. sz {
+            list.push(mut ks, prefixed_byte_key(i * 2 + 2))
+            list.push(mut vs, i + 10)
+        }
+        let m = omap.from_sorted(mut ids, take ks, take vs)
+        if let Some(_) = omap.get(m, prefixed_byte_key(0)) {
+            return false
+        }
+        if let Some(_) = omap.get(m, prefixed_byte_key(1)) {
+            return false
+        }
+        for i in 0 .. sz {
+            let k = i * 2 + 2
+            if !has_u64(m, prefixed_byte_key(k), i + 10) {
+                return false
+            }
+            if !missing_u64(m, prefixed_byte_key(k + 1)) {
+                return false
+            }
+            if omap.count(m, Included(prefixed_byte_key(k)), Included(prefixed_byte_key(k))) != 1 {
+                return false
+            }
+            if omap.count(m, Excluded(prefixed_byte_key(k)), Unbounded) != sz - i - 1 {
+                return false
+            }
+        }
+        let after_first = omap.remove(mut ids, m, prefixed_byte_key(2))
+        let after_last = omap.remove(mut ids, m, prefixed_byte_key(sz * 2))
+        if omap.len(after_first) != sz - 1 || omap.len(after_last) != sz - 1 {
+            return false
+        }
+    }
+    for fanout in 2u64 .. 33 {
+        let total = fanout * 32
+        let mut ks: List[Bytes] = list.with_capacity(total)
+        let mut vs: List[u64] = list.with_capacity(total)
+        for i in 0 .. total {
+            list.push(mut ks, prefixed_byte_key(i * 2 + 2))
+            list.push(mut vs, i)
+        }
+        let m = omap.from_sorted(mut ids, take ks, take vs)
+        let r = option.unwrap(omap.root(m))
+        if omap.node_level(r) != 1 || omap.node_count(r) != fanout {
+            return false
+        }
+        if !missing_u64(m, prefixed_byte_key(1)) {
+            return false
+        }
+        for c in 0 .. fanout {
+            let sep_idx = c * 32
+            let sep_key = sep_idx * 2 + 2
+            if !has_u64(m, prefixed_byte_key(sep_key), sep_idx) {
+                return false
+            }
+            if !missing_u64(m, prefixed_byte_key(sep_key - 1)) {
+                return false
+            }
+            if !missing_u64(m, prefixed_byte_key(sep_key + 1)) {
+                return false
+            }
+        }
+        let last_idx = total - 1
+        if !has_u64(m, prefixed_byte_key(last_idx * 2 + 2), last_idx) {
+            return false
+        }
+        if !missing_u64(m, prefixed_byte_key(last_idx * 2 + 3)) {
+            return false
+        }
+    }
+    true
+}
+
+// Multi-level Bytes mutations across shared roots: FIFO min-key removals,
+// shared-root insert_owned min-key updates/splits, and graft keep all snapshots exact.
+// expect: run shared_byte_multilevel_mutations() = true
+fn shared_byte_multilevel_mutations() -> bool {
+    let mut ids: u64 = 0
+    let mut ks: List[Bytes] = list.with_capacity(600)
+    let mut vs: List[u64] = list.with_capacity(600)
+    for i in 0u64 .. 600 {
+        list.push(mut ks, prefixed_byte_key(i * 2 + 40))
+        list.push(mut vs, i + 1)
+    }
+    let snap0 = omap.from_sorted(mut ids, take ks, take vs)
+    let mut m = omap.snapshot(snap0)
+    for i in 0u64 .. 120 {
+        m = omap.remove(mut ids, m, prefixed_byte_key(i * 2 + 40))
+    }
+    let snap1 = omap.snapshot(m)
+    let mut owned = omap.snapshot(m)
+    for i in 0u64 .. 40 {
+        let k = if i < 20 {
+            38 - i * 2
+        } else {
+            1240 + (i - 20) * 2
+        }
+        let (take next_owned, _) = omap.insert_owned(mut ids, take owned, prefixed_byte_key(k), k)
+        owned = take next_owned
+    }
+    let snap2 = omap.snapshot(owned)
+    let mut rep_k: List[Bytes] = list.with_capacity(12)
+    let mut rep_v: List[u64] = list.with_capacity(12)
+    for i in 0u64 .. 12 {
+        list.push(mut rep_k, prefixed_byte_key(500 + i * 2))
+        list.push(mut rep_v, 9000 + i)
+    }
+    let rep = omap.from_sorted(mut ids, take rep_k, take rep_v)
+    let grafted = omap.graft(mut ids, snap2, prefixed_byte_key(480), prefixed_byte_key(700), rep)
+    if omap.len(snap0) != 600 || omap.len(snap1) != 480 || omap.len(snap2) != 520 {
+        return false
+    }
+    if !charge_ok(snap0, 24, 8)
+        || !charge_ok(snap1, 24, 8)
+        || !charge_ok(snap2, 24, 8)
+        || !charge_ok(grafted, 24, 8) {
+        return false
+    }
+    // Check snap0 untouched, snap1 has [120..600), snap2 has new min 0 and new max 1278.
+    for i in 0u64 .. 600 {
+        if !has_u64(snap0, prefixed_byte_key(i * 2 + 40), i + 1) {
+            return false
+        }
+        if i < 120 {
+            if !missing_u64(snap1, prefixed_byte_key(i * 2 + 40)) {
+                return false
+            }
+        } else if !has_u64(snap1, prefixed_byte_key(i * 2 + 40), i + 1) {
+            return false
+        }
+    }
+    if !has_u64(snap2, prefixed_byte_key(0), 0) || !has_u64(snap2, prefixed_byte_key(1278), 1278) {
+        return false
+    }
+    if !missing_u64(grafted, prefixed_byte_key(480))
+        || !has_u64(grafted, prefixed_byte_key(500), 9000)
+        || !has_u64(grafted, prefixed_byte_key(522), 9011)
+        || !has_u64(grafted, prefixed_byte_key(700), 331) {
+        return false
+    }
+    omap.count(grafted, Included(prefixed_byte_key(480)), Excluded(prefixed_byte_key(700))) == 12
+}
