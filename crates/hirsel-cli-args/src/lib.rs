@@ -215,8 +215,8 @@ commands! {
             Json;
         exits Finite [Interrupted] forwards;
     #[first_day]
-    "deploy", "deploy [DIR|FILE] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]", "Submit a release to a pinned group, or propose its creation.";
-        [Deploy] Deploy(DeployOption), One: HELP, MemberRecipe as Repeatable, SourceDir as Once, CodeStore as Once, Setting as Repeatable, Plan as Once, PlanOut as Once, DeployApprove as Once, Offline as Once, Wait as Once, RequestId as Once, Context as Once, GroupName as Once, Json as Once;
+    "deploy", "deploy [DIR|FILE] [--package-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]", "Submit a release to a pinned group, or propose its creation.";
+        [Deploy] Deploy(DeployOption), One: HELP, MemberRecipe as Repeatable, SourceDir as Once, PackageStore as Once, CodeStore as Once, Setting as Repeatable, Plan as Once, PlanOut as Once, DeployApprove as Once, Offline as Once, Wait as Once, RequestId as Once, Context as Once, GroupName as Once, Json as Once;
         exits Finite [NeedsFlag];
     #[first_day]
     "publish", "publish [DIR] [--workspace] [--key PATH | --agent-key FINGERPRINT] [--json] [--dry-run]", "Check, sign and publish a library under an enrolled registry scope.";
@@ -413,8 +413,8 @@ commands! {
         Simple(NoOption), Namespace: HELP;
     "secret init", "secret init --recovery-recipient HEX [--state DIR | --context NAME]", "Create a machine-sealed root and escrow it to the operator.";
         Secret(SecretOption), None: HELP, RecoveryRecipient as Once, HostState as Once, Context as Once;
-    "secret status", "secret status [--manifest PATH] [--settings FILE] [--state DIR | --context NAME] [--json]", "Verify the machine seal and report host recipients or manifest sealed-secret status.";
-        [SecretRead] Secret(SecretOption), None: HELP, SecretManifest as Once, SettingsFile as Once, HostState as Once, Context as Once, Json as Once;
+    "secret status", "secret status [--manifest PATH [--package-store DIR]] [--settings FILE] [--state DIR | --context NAME] [--json]", "Verify the machine seal and report host recipients or manifest sealed-secret status.";
+        [SecretRead] Secret(SecretOption), None: HELP, SecretManifest as Once, PackageStore as Once, SettingsFile as Once, HostState as Once, Context as Once, Json as Once;
     "secret set", "secret set NAME [--encrypted] [--state DIR | --context NAME]", "Set a new sealed secret from standard input.";
         Secret(SecretOption), One: HELP, Encrypted as Once, HostState as Once, Context as Once;
     "secret rotate", "secret rotate NAME [--encrypted] [--state DIR | --context NAME]", "Verify the next generation and replace the active sealed value.";
@@ -429,8 +429,8 @@ commands! {
         Secret(SecretOption), One: HELP, SecretGeneration as Once, Recipient as Once;
     "front", "front <add>", "Reconcile DNS A and AAAA records for front names using the host's configured DNS provider.";
         Simple(NoOption), Namespace: HELP;
-    "front add", "front add (NAME... | --manifest PATH) --address A[,AAAA] [--ttl N] [--proxied] [--provider NAME] [--settings FILE] [--context NAME | --state DIR] [--json]", "Idempotently upsert A and AAAA DNS records for front names using the host's configured DNS provider.";
-        [FrontEdit] Front(FrontOption), Many: HELP, FrontAddress as Once, FrontTtl as Once, FrontProxied as Once, FrontProvider as Once, FrontManifest as Once, SettingsFile as Once, HostState as Once, Context as Once, Json as Once;
+    "front add", "front add (NAME... | --manifest PATH [--package-store DIR]) --address A[,AAAA] [--ttl N] [--proxied] [--provider NAME] [--settings FILE] [--context NAME | --state DIR] [--json]", "Idempotently upsert A and AAAA DNS records for front names using the host's configured DNS provider.";
+        [FrontEdit] Front(FrontOption), Many: HELP, FrontAddress as Once, FrontTtl as Once, FrontProxied as Once, FrontProvider as Once, FrontManifest as Once, PackageStore as Once, SettingsFile as Once, HostState as Once, Context as Once, Json as Once;
     "up", "up [--state DIR] [--units DIR] [--ports HTTP[,HTTPS[,QUIC]]] [--fleet-listen IP:PORT] [--invitation FILE] [--join TOKEN | --role runner [--runner-profile FILE]]", "Install a serving host or a dedicated test or build runner.";
         Up(UpOption), None: HostState as Once, UpUnits as Once, UpPorts as Once, UpFleetListen as Once, Invitation as Once, Join as Once, HostRole as Once, RunnerProfile as Once, HELP;
     "host test-runner", "host test-runner PROFILE", "Run the installed HTTPS test or build service.";
@@ -455,8 +455,8 @@ commands! {
         [QuotaWrite] HostQuota(QuotaOption), One: HELP, Context as Once, Json as Once;
     "host ready", "host ready [--state DIR] [--fleet-only]", "Wait for the system service's catalog and Fleet controller.";
         HostReady(HostReadyOption), None: HostState as Once, FleetOnly as Once, HELP;
-    "host adopt", "host adopt @RESTORE.json --as hirsel.hcfg [--assembly HEX] [--code-source PATH] [--plan] [--wait] [--context NAME|/FILE] [--json]", "Admit a verified restored child as a new group.";
-        [Deploy] Adopt(AdoptOption), One: HELP, Setting as Repeatable, AdoptSpec as Once, AdoptAssembly as Once, AdoptCodeSource as Once, Plan as Once, Wait as Once, Context as Once, RequestId as Once, Json as Once;
+    "host adopt", "host adopt @RESTORE.json --as PATH [--package-store DIR] [--assembly HEX] [--code-source PATH] [--plan] [--wait] [--context NAME|/FILE] [--json]", "Admit a verified restored child as a new group.";
+        [Deploy] Adopt(AdoptOption), One: HELP, Setting as Repeatable, AdoptSpec as Once, PackageStore as Once, AdoptAssembly as Once, AdoptCodeSource as Once, Plan as Once, Wait as Once, Context as Once, RequestId as Once, Json as Once;
     "host retire", "host retire --group NAME@INCARNATION [--delete-store] [--plan] [--context NAME|/FILE] [--json]", "Propose retiring this exact incarnation, keeping its store unless --delete-store is given.";
         [Retirement] Retire(RetireOption), None: HELP, GroupName as Once, DeleteStore as Once, Plan as Once, Context as Once, RequestId as Once, Json as Once;
     "host show", "host show [--context NAME|/FILE] [--json]", "Read this host's node identity, place slots, reservations and assignments.";
@@ -481,8 +481,8 @@ commands! {
         [Lifecycle] Observe(ObserveOption), None: HELP, Context as Once, GroupName as Once, Follow as Once, After as Once, Json as Once;
     "tail", "tail [--context NAME|/FILE] [--group NAME[@INCARNATION]] [--follow] [--after CURSOR] [--json]", "Read live telemetry records from a serving workload's ring.";
         [TelemetryTail] Observe(ObserveOption), None: HELP, Context as Once, GroupName as Once, Follow as Once, After as Once, Json as Once;
-    "op decide", "op decide OP|@RECEIPT.json [--decision FILE | --approve FILE] [--wait[=DURATION]] [--context NAME|/FILE] [--json]", "Approve or refuse an exact operator plan.";
-        [Decision] Decide(DecideOption), Operation: HELP, DecisionFile as Once, Approve as Once, Wait as Once, Context as Once, Json;
+    "op decide", "op decide OP|@RECEIPT.json [--package-store DIR] [--decision FILE | --approve FILE] [--wait[=DURATION]] [--context NAME|/FILE] [--json]", "Approve or refuse an exact operator plan.";
+        [Decision] Decide(DecideOption), Operation: HELP, DecisionFile as Once, PackageStore as Once, Approve as Once, Wait as Once, Context as Once, Json;
     "dev link", "dev link <hold|open|cut>", "Control this package's dev byte relay.";
         Simple(NoOption), Namespace: HELP;
     "dev link hold", "dev link hold in|out|both [DIR] [--json]", "Hold relayed bytes toward the client, toward the Place, or both.";

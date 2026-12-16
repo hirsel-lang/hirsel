@@ -36,6 +36,7 @@ impl Inputs {
         compiler: hirsel_core_ids::CompilerIdentity,
         bounds: &crate::operator::Bounds,
         saved_digest: Option<&str>,
+        package_store: Option<&Path>,
     ) -> Result<Prepared, Failure> {
         let declaration = config::group(
             compiler,
@@ -43,6 +44,7 @@ impl Inputs {
             self.member.as_deref(),
             &self.settings,
             &self.recipes,
+            package_store,
         )?;
         let submission = self.resolve_submission(&declaration, bounds, saved_digest)?;
         self.prepare_registration(TemplateAudit::Decision, bounds, declaration, submission)
@@ -240,6 +242,7 @@ impl Inputs {
                 &registration,
                 source.as_ref(),
                 upload.as_ref().map(|u| &u.recipe),
+                declaration.package_store.as_ref(),
             )?;
             registration.assets = Some(bundle.manifest.clone());
             Some(bundle)
@@ -286,6 +289,7 @@ fn submit(
     let mut approve: Option<DeployApprove> = None;
     let mut offline = false;
     let mut recipe_args = Vec::new();
+    let mut package_store = None;
     let mut inputs = Inputs {
         package: None,
         rollback: None,
@@ -318,6 +322,7 @@ fn submit(
             O::GroupName(v) => name = Some(v),
             O::RequestId(v) => request = Some(v),
             O::MemberRecipe(v) => recipe_args.push(v),
+            O::PackageStore(v) => package_store = Some(abs(v)?),
             O::CodeStore(v) => inputs.code = Some(abs(v)?),
             O::Setting(v) => inputs.settings.push(v),
             O::SourceDir(v) => inputs.source = Some(abs(v)?),
@@ -441,6 +446,12 @@ fn submit(
             ));
         }
     }
+    if inputs.source.is_some() && package_store.is_some() {
+        return Err(Failure::input(
+            "package-store",
+            "--package-store cannot be combined with --source",
+        ));
+    }
     if inputs.source.is_some() && !bindings.is_absent() {
         return Err(Failure::input(
             "input",
@@ -463,6 +474,7 @@ fn submit(
             &store,
             &directory,
             offline,
+            package_store.as_deref(),
             &bindings,
             &inputs.settings,
         )? {

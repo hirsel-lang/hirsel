@@ -167,11 +167,13 @@ fn propose(
     let (mut spec, mut context, mut request, mut wait, mut assembly) =
         (None, None, None, None, None);
     let mut code_source = None;
+    let mut package_store = None;
     let mut plan = false;
     let mut assignments = Vec::new();
     for opt in req.options {
         match opt {
             O::Setting(v) => assignments.push(v),
+            O::PackageStore(v) => package_store = Some(v),
             O::AdoptSpec(v) => spec = Some(v),
             O::Context(v) => context = Some(v),
             O::RequestId(v) => request = Some(v),
@@ -238,6 +240,7 @@ fn propose(
         None,
         &assignments,
         &Default::default(),
+        package_store.as_deref().map(Path::new),
     )?;
     let reg = declaration.registration;
     match destination {

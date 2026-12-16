@@ -779,6 +779,50 @@ fn secret_status_manifest_reconciliation() {
         b"",
     );
     assert!(!missing_settings.status.success());
+
+    let packages = root.join("packages");
+    crate::operator_cli::test_root::pin_library(&stack_dir, "web", &packages);
+    let path = packages.to_str().unwrap();
+    let status = |args: &[&str]| {
+        let out = Command::new(&binary)
+            .env("HIRSEL_CACHE_DIR", root.join("empty-cache"))
+            .env("XDG_CONFIG_HOME", &host)
+            .args([
+                "secret",
+                "status",
+                "--state",
+                state.to_str().unwrap(),
+                "--json",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_no_plaintext(&out.stdout);
+        assert_no_plaintext(&out.stderr);
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(path));
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["exit"], out.status.code().unwrap());
+        doc
+    };
+    let no_manifest = status(&["--package-store", path]);
+    assert_eq!(
+        no_manifest["error"]["message"],
+        "--package-store requires --manifest"
+    );
+    let manifest = direct_manifest.to_str().unwrap();
+    let missing = status(&["--manifest", manifest]);
+    assert!(
+        missing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("fixture.test/colors"),
+        "{missing}"
+    );
+    let doc = status(&["--manifest", manifest, "--package-store", path]);
+    assert_eq!(doc["exit"], 0, "{doc}");
+    assert_eq!(doc["result"]["summary"]["present"], 2);
+    assert_eq!(doc["result"]["bindings"][0]["name"], "api_token");
+    assert_eq!(doc["result"]["bindings"][0]["generation"], 2);
 }
 
 #[test]

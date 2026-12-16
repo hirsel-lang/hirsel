@@ -11,6 +11,7 @@ use hirsel_core_driver::app::{
     self, Capture, CheckedPlan, Command, Diagnostic, Discovery, Evaluator, Fact, Kind, Protocol,
     Room, Selection,
 };
+use hirsel_pkg_registry::package_sources::PackageSources;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -21,25 +22,36 @@ pub fn open_release(
     store: &Path,
     target: &Path,
     offline: bool,
+    package_store: Option<&Path>,
 ) -> Result<Option<(Evaluator, CheckedPlan)>, Diagnostic> {
+    let store_error = |message: &str| Diagnostic {
+        category: "APP-STORE".into(),
+        message: message.into(),
+        key: String::new(),
+        slot: String::new(),
+        sites: Vec::new(),
+    };
+    let standalone = || match package_store {
+        Some(_) => Err(store_error(
+            "--package-store requires an app.hirsel composition",
+        )),
+        None => Ok(None),
+    };
     let (invocation, position) = if target.is_dir() {
         (target, Path::new("."))
     } else if target.extension().is_some_and(|e| e == "hirsel") && target.is_file() {
         let parent = target.parent().unwrap_or(Path::new("/"));
         (parent, Path::new(target.file_name().unwrap_or_default()))
     } else {
-        return Ok(None);
+        return standalone();
     };
-    let Discovery::Composition(capture) = app::discover(invocation, position)? else {
-        return Ok(None);
+    let sources = PackageSources::new(package_store.map(Path::to_owned)).map_err(store_error)?;
+    let Discovery::Composition(capture) =
+        app::discover_with_sources(invocation, position, sources)?
+    else {
+        return standalone();
     };
-    let mut evaluator = Evaluator::new(compiler, store).map_err(|e| Diagnostic {
-        category: "APP-STORE".into(),
-        message: e.to_string(),
-        key: String::new(),
-        slot: String::new(),
-        sites: Vec::new(),
-    })?;
+    let mut evaluator = Evaluator::new(compiler, store).map_err(|e| store_error(&e.to_string()))?;
     let selection = Selection {
         command: Command::Deploy,
         offline,
@@ -86,11 +98,13 @@ impl Declaration {
         target: &Path,
         assignments: &[String],
         recipes: &BTreeMap<String, String>,
+        package_store: Option<&Path>,
     ) -> Result<Self, Failure> {
         let input = |why: String| Failure::input("manifest", why);
         let store = hirsel_config_schema::user_config::compiler_store().map_err(Failure::io)?;
         let Some((evaluator, mut plan)) =
-            open_release(compiler, &store, target, false).map_err(|d| input(d.to_string()))?
+            open_release(compiler, &store, target, false, package_store)
+                .map_err(|d| input(d.to_string()))?
         else {
             let manifest = if target.is_dir() {
                 target.join("hirsel.hcfg")
@@ -150,6 +164,7 @@ impl Declaration {
             (bytes, digest.0),
             None,
             base,
+            None,
             assignments,
         )
     }
@@ -211,6 +226,7 @@ impl Declaration {
             (plan.desired_bytes(), digest),
             Some(plan.key.clone()),
             capture.root().to_owned(),
+            Some(capture.resolution().store.cache.clone()),
             assignments,
         )
     }

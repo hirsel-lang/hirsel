@@ -414,6 +414,7 @@ pub enum LauncherOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeployOption {
+    PackageStore(String),
     MemberRecipe(String),
     SourceDir(String),
     CodeStore(String),
@@ -442,6 +443,7 @@ pub enum ObserveOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdoptOption {
+    PackageStore(String),
     Setting(String),
     AdoptSpec(String),
     AdoptAssembly(String),
@@ -469,6 +471,7 @@ pub enum InspectOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecideOption {
+    PackageStore(String),
     Approve(String),
     DecisionFile(String),
     Wait(Option<std::time::Duration>),
@@ -847,6 +850,7 @@ pub enum DataCheckOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretOption {
+    PackageStore(String),
     HostState(String),
     Context(String),
     SecretManifest(String),
@@ -860,6 +864,7 @@ pub enum SecretOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrontOption {
+    PackageStore(String),
     FrontAddress(String),
     FrontTtl(String),
     FrontProxied,

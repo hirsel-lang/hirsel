@@ -61,6 +61,7 @@ fn open(root: &Path, offline: bool, recipes: &[&str], settings: &[&str]) -> Resu
         store.path(),
         root,
         offline,
+        None,
         &bindings,
         &settings,
     )

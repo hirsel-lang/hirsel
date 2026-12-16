@@ -604,6 +604,9 @@ fn deployment_rejects_operator_documents_and_creation_switch() {
     for argv in [
         &["deploy", "--spec", "group.hcfg"][..],
         &["deploy", "--create"],
+        &["deploy", "--package-store", "a", "--package-store", "b"],
+        &["rollback", "--revision", "release", "--package-store", "a"],
+        &["secret", "init", "--package-store", "a"],
         &["rollback", "1", "--spec", "group.hcfg"],
         &["ps", "--spec", "group.hcfg"],
         &["status", "--spec", "group.hcfg"],

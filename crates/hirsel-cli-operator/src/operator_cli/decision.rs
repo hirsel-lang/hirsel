@@ -407,6 +407,7 @@ fn apply(
     let op = req.positional.as_deref();
     let mut source = DecisionSource::Terminal;
     let mut approve_plan_reply = None;
+    let mut package_store = None;
     let mut context = None;
     let mut wait = None;
     for option in req.options {
@@ -444,6 +445,7 @@ fn apply(
                     return Err(Failure::input("approve", "--approve requires @PLAN.json"));
                 }
             }
+            O::PackageStore(value) => package_store = Some(PathBuf::from(value)),
             O::Context(value) => context = Some(value),
             O::Wait(value) => {
                 wait = Some(Wait::start(value)?);
@@ -457,7 +459,16 @@ fn apply(
         .map(SavedPlan::parse)
         .transpose()?;
     let saved = saved.or(approve_plan.as_ref());
+    let unused_store = || {
+        Failure::input(
+            "package-store",
+            "--package-store requires a local deployment manifest to approve",
+        )
+    };
     if let Some(op) = op.filter(|s| s.starts_with("store/")) {
+        if package_store.is_some() {
+            return Err(unused_store());
+        }
         if let Some(context) = context {
             return super::restore_decision::decide_host(
                 &context,
@@ -501,6 +512,7 @@ fn apply(
                 compiler,
                 &target.bounds(authority, wait.as_ref().map(Wait::observer))?,
                 Some(&receipt.input_digest),
+                package_store.as_deref(),
             )?;
             if digest(&p.input) != hex::encode(&plan.input_digest)
                 || receipt.intent_digest != hex::encode(&plan.intent_digest)
@@ -522,6 +534,9 @@ fn apply(
                 "the original upload coordinates are required",
             ));
         }
+    }
+    if package_store.is_some() && prepared.is_none() {
+        return Err(unused_store());
     }
     if let Some(approval) = approval {
         approval.write()?;

@@ -56,7 +56,7 @@ flags! {
     RegistryRetireUnexpected ["--retire-unexpected"] => "Retire unexpected releases using an owner signer.";
     PublishSourceCommit ["--source-commit"] "HEX" => "Include this Git object name in each release intent.";
     AddRoot ["--root"] "sha256:HEX" => "Require this archive head root.";
-    AdoptSpec ["--as"] "hirsel.hcfg" => "Read the restored Place deployment declaration.";
+    AdoptSpec ["--as"] "PATH" => "Read the restored Place deployment declaration.";
     AdoptAssembly ["--assembly"] "HEX" => "Pin the assembly for the restored release.";
     AdoptCodeSource ["--code-source"] "PATH" => "Use this host's Place source profile to fetch code.";
     AddAs ["--as"] "ALIAS" => "Bind the dependency under this alias.";

@@ -199,9 +199,14 @@ impl MockHost {
     }
 
     fn existing(&self, name: &str) {
+        self.observe(name, || {});
+    }
+
+    fn observe(&self, name: &str, before_reply: impl FnOnce()) {
         use crate::operator::{Answer, Ask, Precondition};
         let (mut socket, ask, _) = self.accept();
         assert_eq!(ask, Ask::ObserveGroup(name.into()));
+        before_reply();
         Self::write_ans(
             &mut socket,
             Answer::Precondition(Precondition {
@@ -257,6 +262,8 @@ fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
             r#"app.class(hub, "apps", app.pinned(app.template("worker", "child")), 1, 1024, app.Keep, app.Process, false)"#.into(),
         ],
     );
+    let packages = host.root.join("packages");
+    crate::operator_cli::test_root::pin_library(&release, "hub", &packages);
     let inputs = Inputs {
         manifest: release,
         member: Some("hub".into()),
@@ -274,7 +281,7 @@ fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
     bounds.recipe_bytes = size;
     assert_eq!(
         inputs
-            .reopen(hirsel_compiler_id::IDENTITY, &bounds, None)
+            .reopen(hirsel_compiler_id::IDENTITY, &bounds, None, Some(&packages))
             .unwrap()
             .upload
             .unwrap()
@@ -283,7 +290,7 @@ fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
     );
     bounds.recipe_bytes = size - 1;
     let refused = inputs
-        .reopen(hirsel_compiler_id::IDENTITY, &bounds, None)
+        .reopen(hirsel_compiler_id::IDENTITY, &bounds, None, Some(&packages))
         .err()
         .unwrap();
     assert_eq!(refused.field(), Some("template"));
@@ -293,7 +300,7 @@ fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
     fs::remove_file(&template).unwrap();
     fs::copy(store.path(ObjectKind::Recipe, root), &template).unwrap();
     let refused = inputs
-        .reopen(hirsel_compiler_id::IDENTITY, &bounds, None)
+        .reopen(hirsel_compiler_id::IDENTITY, &bounds, None, Some(&packages))
         .err()
         .unwrap();
     assert_eq!(refused.field(), Some("template"));
@@ -642,4 +649,91 @@ fn live_release_refuses_unresolved_and_stale_inputs_before_effects() {
             "the client sent more after a stale review"
         );
     });
+}
+
+#[test]
+fn explicit_package_store_binds_review_and_staging_without_default_fallback() {
+    use crate::operator_cli::{app_fixture, asset_staging_law::isolated_store, submit, test_root};
+    use hirsel_pkg::package_store::PackageStore;
+    use std::{fs, path::Path};
+
+    if !isolated_store() {
+        return;
+    }
+    let host = MockHost::new();
+    let recipe = host.recipe("web", 0).to_string();
+    let release = host.stack(&[("web".into(), recipe.clone())]);
+    let first = host.root.join("first");
+    let second = host.root.join("second");
+    let root = test_root::pin_library(&release.dir, "web", &first);
+    let lock = release.dir.join("hirsel.lock");
+    let frozen = fs::read(&lock).unwrap();
+    let entry = Path::new(&hirsel_driver_fixtures::package_entry(
+        first.to_str().unwrap(),
+        &root.to_string(),
+    ))
+    .to_owned();
+    let bytes = fs::read(&entry).unwrap();
+    let install = |store: &PackageStore| store.install_entry(root, &bytes).unwrap();
+    let default = PackageStore::new(None).unwrap();
+    assert!(!default.path().exists());
+    let plan = |path: Option<&Path>| {
+        let mut args = vec![
+            release.dir.to_str().unwrap(),
+            "--plan",
+            "--offline",
+            "--json",
+            "--code-store",
+            host.code.to_str().unwrap(),
+        ];
+        if let Some(path) = path {
+            args.extend(["--package-store", path.to_str().unwrap()]);
+        }
+        let mut env = Envelope::read("deploy");
+        submit::submit_for_test(app_fixture::deploy(&args, &release.bound), &mut env)?;
+        Ok::<_, Failure>(env.result_ref().clone())
+    };
+    let one = plan(Some(&first)).unwrap();
+    assert_eq!(one["mode"], "offline");
+    assert_eq!(one["roots"][0]["recipe"], recipe);
+    assert_eq!(one["roots"][0]["recipe_resolved"], true);
+    assert_eq!(
+        one["roots"][0]["create"]["package_roots"],
+        serde_json::json!([hirsel_core_ids::hex::encode(&root.0)])
+    );
+    assert!(!one.to_string().contains(first.to_str().unwrap()));
+    assert!(!default.path().exists());
+    install(&PackageStore::new(Some(second.clone())).unwrap());
+    let two = plan(Some(&second)).unwrap();
+    install(&default);
+    let warm = plan(None).unwrap();
+    for field in ["desired_state_digest", "operator_decision_digest"] {
+        assert!(one["app"][field].is_string());
+        assert_eq!(one["app"][field], two["app"][field]);
+        assert_eq!(one["app"][field], warm["app"][field]);
+    }
+
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            host.deploy_and_wake(&release, &["--package-store", first.to_str().unwrap()])
+        });
+        host.observe("web", || fs::write(&entry, b"damaged").unwrap());
+        assert!(host.try_accept().is_none());
+        let (_, result) = client.join().unwrap();
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("APP-STALE") && err.contains("damaged"),
+            "{err}"
+        );
+    });
+    let err = plan(Some(&first)).unwrap_err().to_string();
+    assert!(err.contains("is damaged in the package store"), "{err}");
+    fs::remove_dir_all(&first).unwrap();
+    let err = plan(Some(&first)).unwrap_err().to_string();
+    assert!(err.contains("is not in the package store"), "{err}");
+    assert_eq!(fs::read(&lock).unwrap(), frozen);
+    fs::write(&lock, b"invalid").unwrap();
+    let err = plan(Some(&second)).unwrap_err().to_string();
+    assert!(err.contains("APP-PACKAGE") && err.contains("lock"), "{err}");
+    assert_eq!(fs::read(&lock).unwrap(), b"invalid");
 }

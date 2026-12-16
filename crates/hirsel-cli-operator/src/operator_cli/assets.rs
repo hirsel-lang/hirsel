@@ -31,11 +31,15 @@ struct Libraries<'a> {
     dependencies: BTreeMap<String, Dependency>,
     selections: Selections,
     locked: Option<(&'a Source, &'a Row)>,
-    store: PackageStore,
+    store: &'a PackageStore,
 }
 
 impl<'a> Libraries<'a> {
-    fn new(registration: &Registration, source: Option<&'a Source>) -> Result<Self, String> {
+    fn new(
+        registration: &Registration,
+        source: Option<&'a Source>,
+        store: &'a PackageStore,
+    ) -> Result<Self, String> {
         let package = deployment::member_package(&registration.desired, &registration.name)?;
         let mut dependencies = package_manifest::direct_dependencies(package.dependencies)?;
         let member_selections = package.selections.is_some();
@@ -97,7 +101,7 @@ impl<'a> Libraries<'a> {
             dependencies,
             selections,
             locked,
-            store: PackageStore::new(None)?,
+            store,
         })
     }
 
@@ -166,6 +170,7 @@ impl AssetBundle {
         registration: &Registration,
         source: Option<&Source>,
         recipe: Option<&Recipe>,
+        package_store: Option<&PackageStore>,
     ) -> Result<Self, Failure> {
         let mut roots = Vec::with_capacity(declared.len());
         let mut capture = Capture::default();
@@ -215,8 +220,17 @@ impl AssetBundle {
                     }
                     if libraries.is_none() {
                         libraries = Some(
-                            Libraries::new(registration, source)
-                                .map_err(|e| Failure::input("assets", e))?,
+                            Libraries::new(
+                                registration,
+                                source,
+                                package_store.ok_or_else(|| {
+                                    Failure::input(
+                                        "assets",
+                                        "library assets require a package store",
+                                    )
+                                })?,
+                            )
+                            .map_err(|e| Failure::input("assets", e))?,
                         );
                     }
                     let content = libraries

@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 const JS: &[u8] = b"export const wasm = new URL('./cmd.wasm', import.meta.url);";
 const WASM: &[u8] = b"\0asm\x01\0\0\0";
-fn isolated_store() -> bool {
+pub(super) fn isolated_store() -> bool {
     const CHILD: &str = "HIRSEL_TEST_ASSET_STORE";
     if std::env::var_os(CHILD).is_some() {
         return true;
@@ -13,6 +13,7 @@ fn isolated_store() -> bool {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", std::thread::current().name().unwrap()])
         .env(CHILD, "1")
+        .env("HIRSEL_CACHE_DIR", temp.path().join("cache"))
         .env("XDG_CACHE_HOME", temp.path())
         .env("XDG_STATE_HOME", temp.path())
         .output()
@@ -26,8 +27,7 @@ fn isolated_store() -> bool {
     false
 }
 
-fn libraries() -> (Root, Root) {
-    let store = PackageStore::new(None).unwrap();
+fn libraries(store: &PackageStore) -> (Root, Root) {
     let mut content = Content {
         id: Id {
             name: "fixture.test/leaf".into(),
@@ -215,6 +215,8 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
             r#"app.place_assets(front, "web", "web/build")"#.into(),
         ],
     );
+    let packages = root.join("operator-packages");
+    let library = super::test_root::pin_library(&app_dir, "front", &packages);
     let bound = [("front".to_owned(), recipe_hex.clone())];
 
     let sock_path = state.join("operator.sock");
@@ -244,6 +246,8 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     {
         let args = [
             app_dir.to_str().unwrap(),
+            "--package-store",
+            packages.to_str().unwrap(),
             "--code-store",
             code_dir.to_str().unwrap(),
             "--context",
@@ -304,6 +308,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
+        assert!(!String::from_utf8_lossy(&req.encode()).contains("operator-packages"));
         let Ask::StackSave(plan) = req else {
             panic!("expected StackSave, got {req:?}");
         };
@@ -362,7 +367,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
             ]
         );
 
-        assert_eq!(registration.packages, Vec::<[u8; 32]>::new());
+        assert_eq!(registration.packages, [library.0]);
         let bundle = manifest
             .files
             .iter()
@@ -447,6 +452,8 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
 
     let args = [
         app_dir.to_str().unwrap(),
+        "--package-store",
+        packages.to_str().unwrap(),
         "--code-store",
         code_dir.to_str().unwrap(),
         "--context",
@@ -463,6 +470,19 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     assert_eq!(env.outcome.kind, "StackSaved");
 
     let generation = server.join().unwrap();
+    let operations = hirsel_cli_launcher::operator_cli::receipt::operations_dir().unwrap();
+    let receipt = fs::read_to_string(
+        fs::read_dir(operations)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+    )
+    .unwrap();
+    assert!(!receipt.contains("operator-packages"));
+    let receipt: super::receipt::Receipt = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(receipt.inputs.code.as_deref(), Some(code_dir.as_path()));
     let workdir = root.join("work");
     fs::create_dir_all(&workdir).unwrap();
     let tree = crate::launcher::assets::open_tree(&state, &generation).unwrap();
@@ -548,14 +568,24 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
 #[test]
 fn saved_pre_cutover_desired_rows_still_resolve_library_assets() {
     use crate::operator::Registration;
-    use hirsel_pkg::package_content::Root;
+    use hirsel_config_schema::{Config, Limits, pkg_v1::Package};
     if !isolated_store() {
         return;
     }
-    let (direct, _) = libraries();
-    let desired = include_str!("saved_desired_v1.json")
-        .trim_end()
-        .replace(&Root([0x11; 32]).to_string(), &direct.to_string());
+    let packages = tempfile::tempdir().unwrap();
+    let store = PackageStore::new(Some(packages.path().to_owned())).unwrap();
+    let (direct, _) = libraries(&store);
+    let mut desired: serde_json::Value =
+        serde_json::from_str(include_str!("saved_desired_v1.json")).unwrap();
+    let package = &mut desired[1]["front"]["package"];
+    let template = br#"pkg_v1.Package(name: "local/front", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program(grants: Some([ReadOnlyDir("static")]))))"#;
+    let mut current = hirsel_data::structure(template, &[Package::schema()], Limits::default())
+        .unwrap()
+        .value;
+    current["deploy"] = package["deploy"].take();
+    current["dependencies"] = package["dependencies"].take();
+    current["dependencies"][0][1]["fields"]["root"] = direct.to_string().into();
+    *package = current;
     let registration = Registration {
         stream_listen: String::new(),
         name: "front".into(),
@@ -573,7 +603,7 @@ fn saved_pre_cutover_desired_rows_still_resolve_library_assets() {
         affinity: None,
         net_allowances: None,
         core_allowances: None,
-        desired: desired.into_bytes(),
+        desired: serde_json::to_vec(&desired).unwrap(),
     };
     let declared = [hirsel_config_schema::pkg_v1::Asset::LibraryAssets {
         dependency: "gfx".into(),
@@ -581,9 +611,24 @@ fn saved_pre_cutover_desired_rows_still_resolve_library_assets() {
         to: "static".into(),
     }];
     let temp = tempfile::tempdir().unwrap();
-    let bundle =
-        super::assets::AssetBundle::capture(temp.path(), &declared, &registration, None, None)
-            .unwrap();
+    let capture = || {
+        super::assets::AssetBundle::capture(
+            temp.path(),
+            &declared,
+            &registration,
+            None,
+            None,
+            Some(&store),
+        )
+    };
+    let bundle = capture().unwrap();
+    libraries(&PackageStore::new(None).unwrap());
+    packages.close().unwrap();
+    let refused = capture().err().unwrap();
+    assert!(
+        refused.to_string().contains("missing from package store"),
+        "{refused:?}"
+    );
     let mut output = Vec::new();
     bundle
         .stream_to(

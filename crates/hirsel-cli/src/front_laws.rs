@@ -288,12 +288,27 @@ fn front_add_cloudflare_idempotent_a_aaaa_upsert_and_refusals() {
 }
 "#,
     );
+    let packages = temp.path().join("packages");
+    hirsel_cli_launcher::operator_cli::test_root::pin_library(&manifest, "web", &packages);
+    let (res, _, _) = run_front(
+        &[
+            "front",
+            "add",
+            "web.example.org",
+            "--package-store",
+            packages.to_str().unwrap(),
+        ],
+        &server.base_url,
+    );
+    assert_eq!(res.unwrap_err(), "--package-store requires --manifest");
     let (res, text_out, _) = run_front(
         &[
             "front",
             "add",
             "--manifest",
             manifest.to_str().unwrap(),
+            "--package-store",
+            packages.to_str().unwrap(),
             "--address",
             "203.0.113.55",
             "--state",

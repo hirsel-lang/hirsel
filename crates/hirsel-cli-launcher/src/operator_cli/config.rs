@@ -8,6 +8,7 @@ use hirsel_config_schema::{
     pkg_v1::{self as h, Grant as G, NetRule as N},
 };
 use hirsel_core_ids::hex;
+use hirsel_pkg::package_store::PackageStore;
 use std::path::{Path, PathBuf};
 
 fn cores(grants: &[G]) -> Option<crate::operator::CoreAllowances> {
@@ -227,6 +228,7 @@ pub struct GroupPlan {
     pub assets: Vec<h::Asset>,
     /// Where `assets` directories resolve: the workspace or the package directory.
     pub base: PathBuf,
+    pub package_store: Option<PackageStore>,
     /// Pinned class templates with no bound recipe. Their lines are checked but left out of
     /// `registration`; only [`Declaration::plan_group`] returns a plan with any.
     pub unbound: Vec<String>,
@@ -385,6 +387,7 @@ pub struct Declaration {
     pub previous: Option<Vec<u8>>,
     /// Where `LocalAssets` directories resolve.
     pub base: PathBuf,
+    package_store: Option<PackageStore>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -400,8 +403,9 @@ pub fn group(
     selected: Option<&str>,
     assignments: &[String],
     recipes: &std::collections::BTreeMap<String, String>,
+    package_store: Option<&Path>,
 ) -> Result<GroupPlan, Failure> {
-    let declaration = Declaration::open(compiler, path, assignments, recipes)?;
+    let declaration = Declaration::open(compiler, path, assignments, recipes, package_store)?;
     let names = declaration.members();
     let name = match (selected, names.as_slice()) {
         (Some(name), _) => name,
@@ -426,6 +430,7 @@ impl Declaration {
         (desired, desired_digest): (Vec<u8>, [u8; 32]),
         revision: Option<String>,
         base: PathBuf,
+        package_store: Option<PackageStore>,
         assignments: &[String],
     ) -> Result<Self, Error> {
         use hirsel_config_schema::launch::Assignments;
@@ -543,6 +548,7 @@ impl Declaration {
             revision,
             previous,
             base,
+            package_store,
         })
     }
 
@@ -831,6 +837,7 @@ impl Declaration {
             spread: root.spread.clone(),
             assets: root.assets.clone(),
             base: self.base.clone(),
+            package_store: self.package_store.clone(),
             unbound,
         })
     }

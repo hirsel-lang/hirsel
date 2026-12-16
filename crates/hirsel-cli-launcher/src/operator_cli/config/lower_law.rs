@@ -50,10 +50,15 @@ fn project(memory: u64) -> tempfile::TempDir {
 fn lower(root: &Path, settings: &[&str]) -> Result<Declaration, String> {
     static STORE: OnceLock<tempfile::TempDir> = OnceLock::new();
     let store = STORE.get_or_init(|| tempfile::tempdir().unwrap());
-    let (evaluator, mut plan) =
-        open_release(hirsel_compiler_id::IDENTITY, store.path(), root, false)
-            .map_err(|d| d.to_string())?
-            .ok_or("no composition")?;
+    let (evaluator, mut plan) = open_release(
+        hirsel_compiler_id::IDENTITY,
+        store.path(),
+        root,
+        false,
+        None,
+    )
+    .map_err(|d| d.to_string())?
+    .ok_or("no composition")?;
     settle(&mut plan)?;
     let capture = evaluator.revalidate(&plan).map_err(|d| d.to_string())?;
     let settings = settings.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -215,9 +220,15 @@ fn dev_class_lines_are_the_release_lines() {
         ["Clock", "ReadOnlyDir=assets", "Dir=extra"]
     );
     let store = tempfile::tempdir().unwrap();
-    let (_, review) = open_release(hirsel_compiler_id::IDENTITY, store.path(), p.path(), true)
-        .unwrap()
-        .unwrap();
+    let (_, review) = open_release(
+        hirsel_compiler_id::IDENTITY,
+        store.path(),
+        p.path(),
+        true,
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(review.class_ceilings["site"], ["Clock"]);
     assert_eq!(
         review.class_ceilings["room"],

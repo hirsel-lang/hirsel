@@ -509,8 +509,18 @@ authority, completion, receipt and output properties. Both work offline.
 
 ### Submitting a release
 
-`hirsel deploy [DIR|FILE] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]`
+`hirsel deploy [DIR|FILE] [--package-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]`
 deploys the `app.hirsel` release in `DIR` (the current directory by default) or a direct `app.hirsel` file. A `DIR` without `app.hirsel`, a direct `*.hcfg` manifest file or `--source ROOT` deploys one standalone package.
+
+For an `app.hirsel` composition, `--package-store DIR` selects the operator's verified
+library store for discovery, package-backed assets and revalidation. A missing or
+damaged required entry fails even if the default cache contains a valid copy. Resolution
+stays offline and checks an existing lock against the resolved packages. The compiler
+cache and `--code-store` retain their own locations. The operator neither sends the
+store path to the host nor saves it in a plan or operation receipt. Identical reviewed
+inputs give the same desired and decision digests across stores. Standalone manifests
+and `--source` do not accept this option.
+
 When `DIR` holds an `app.hirsel` composition, deploy checks it once for the deploy selection (every hosted member; it takes no `--group`) and plans from that checked plan. Each hosted root, job and Pinned template is a required recipe slot. `--recipe MEMBER=HASH` repeats over that one namespace; a bare `--recipe HASH` binds the only slot of a one-slot release. Deploy refuses a duplicate, unknown or ambiguous binding and a malformed hash. A bound slot is reported `unverified recipe KEY` and an unbound one `missing required recipe KEY` in `unresolved`; neither is verified until its object is checked. The operator's `--set` assignments form the reviewed inputs of `operator_decision_digest`; they leave `desired_state_digest` unchanged. Immediately before any effect deploy reopens the reviewed inputs and refuses with `APP-STALE` if the composition, a package, its lock or an asset changed. An offline result is the checked plan with `mode: "offline"`; `ship.artifact_digest` stays empty because an offline plan builds nothing. A live deploy checks each bound recipe object against the selected host's target, then refuses while any slot is still unresolved; it saves the release as a Stack revision named by the release key.
 Pass `--plan --offline` (optionally with `--code-store DIR` and `--plan-out FILE`) to lower and validate a declaration locally with no host context or network calls. An offline plan fails when a Place declares `app.placement` over more than one region, because the host seats each Place on its one host. A Pinned class template with no bound recipe does not fail the plan: its root lists it in `unbound_templates`, the root is reported in `unresolved` and the release in `app.unresolved`, and a live deploy refuses it.
 Pass `--plan-out FILE` to write the rendered JSON envelope to `FILE`, and `--approve held|all|@FILE` to approve held trigger decisions (`held`), every decision stage (`all`), or a saved plan/decision file (`@FILE`).
@@ -582,6 +592,10 @@ The plan of a deploy that adds or changes a class shows its class line, with the
 Before submission the client saves the request identity, original precondition, input digest and local input coordinates in a private file under `$XDG_STATE_HOME/hirsel/operations` (default `~/.local/state/hirsel/operations`). It flushes the qualified operation ID on stderr. Resubmission takes the original bytes and request ID.
 
 `hirsel op decide OP [--decision FILE] [--wait[=DURATION]]` reads a `host_v1.Decision`. Use `--decision -` for standard input. Without a decision option the command reads an explicit verdict and any held fates from the controlling terminal. The digest identifies the exact plan returned by the host. For example, a decision with no held entries supplies `verdict: Approve, entries: []` and the plan's `plan_digest`. A refusal has no fates. An approval covers every held path or supplies a single `all: Some(Release)` or `all: Some(Cancel)`.
+
+When approving a held deployment that reopens a local composition, pass
+`--package-store DIR` to `hirsel op decide` to select its library store again.
+Other decisions do not accept this option.
 
 Both `hirsel op get` and `hirsel op decide` accept `@PLAN.json` in place of a host or Store operation ID. The file must be a v2 plan reply with exit 0, effect `none`, an operation ID and a plan digest. Invalid input identifies the field in error. `hirsel op inspect @PLAN.json [--json]` reads the saved reply offline. It shows the operation ID, plan kind and digest, and the review facts for that kind, including the destination, parent, release binding and selected version or boundary for recovery.
 
@@ -2021,6 +2035,9 @@ source, selector and destination. The source and destination are absolute paths 
 the selected host. A path prefixed with `@` names an archive descriptor or Bucket
 destination profile. Use the same context for `op get` and `op decide`.
 
+For a single hosted root declared in an App, `hirsel host adopt --as PATH` accepts
+`--package-store DIR` to resolve that composition locally.
+
 `hirsel host adopt @RESTORE.json --as MANIFEST.hcfg --assembly HEX --context NAME`
 proposes a restored child as a new group. A Directory child must have been restored into the
 new group's directory `STATE/groups/LEAF`; adoption refuses a receipt whose Directory is
@@ -2890,12 +2907,14 @@ bytes on standard input and prints the public recipient in hex. On the target, r
 `hirsel secret init --recovery-recipient HEX --state DIR`. Keep the printed host
 recipient with the target's trusted pin. `hirsel secret status` opens the host seal
 and reports the active mode, host recipient and recovery recipient. With `--manifest PATH`
-(either a directory containing `hirsel.hcfg` or a direct `.hcfg` manifest path),
+(a directory, an `app.hirsel` file or a standalone `.hcfg` manifest),
 `hirsel secret status` compares the manifest's declared sealed secret bindings against the
 host's sealed secret inventory without exposing secret values, reporting each binding as
 `present`, `missing` or `stale` (in a human-readable table by default, or structured JSON
 with `--json`). It exits `0` when every required manifest binding is `present`, and `1`
-when any required binding is `missing`. Commands that access host state accept either
+when any required binding is `missing`. Use `--manifest PATH --package-store DIR` to
+resolve a composition against an explicit local library store.
+Commands that access host state accept either
 `--state DIR` or the selected local operator context.
 
 ```sh
@@ -2938,7 +2957,8 @@ hirsel front add --manifest deploy --address 203.0.113.10 --proxied --context pr
 
 Pass one or more positional front `NAME` arguments (including wildcards such as
 `*.example.org`) or `--manifest PATH` (a directory containing `app.hirsel` or a direct
-`app.hirsel` file) to reconcile every DNS front name the App publishes. `--address`
+`app.hirsel` file) to reconcile every DNS front name the App publishes. Only the
+manifest form accepts `--package-store DIR` to select the local library store. `--address`
 accepts a comma-separated IPv4 (`A`) and/or IPv6 (`AAAA`) address (at most one of each).
 Host settings are read from `--settings FILE`, otherwise `STATE/host.hcfg` (or
 `/etc/hirsel/host.hcfg` for the default host state). When `--provider NAME` is omitted,

@@ -163,11 +163,18 @@ fn render_manifest_status(
     vault: &Vault,
     state: &Path,
     manifest_arg: &Path,
+    package_store: Option<&Path>,
     settings_arg: Option<&Path>,
     json: bool,
 ) -> Result<i32, Error> {
-    let declaration = Declaration::open(compiler, manifest_arg, &[], &Default::default())
-        .map_err(|f| f.to_string())?;
+    let declaration = Declaration::open(
+        compiler,
+        manifest_arg,
+        &[],
+        &Default::default(),
+        package_store,
+    )
+    .map_err(|f| f.to_string())?;
     let required = declaration.sealed_bindings()?;
     let host_bound = host_sealed_bindings(state, settings_arg)?;
     let (host, installed) = vault.inventory()?;
@@ -289,6 +296,7 @@ pub fn run(
     let mut state = None;
     let mut context = None;
     let mut manifest = None;
+    let mut package_store = None;
     let mut settings = None;
     let mut json = false;
     let mut recipient = None;
@@ -299,6 +307,7 @@ pub fn run(
         match opt {
             Opt::HostState(path) => state = Some(PathBuf::from(path)),
             Opt::Context(name) => context = Some(name),
+            Opt::PackageStore(path) => package_store = Some(PathBuf::from(path)),
             Opt::SecretManifest(path) => manifest = Some(PathBuf::from(path)),
             Opt::SettingsFile(path) => settings = Some(PathBuf::from(path)),
             Opt::Json => json = true,
@@ -307,6 +316,9 @@ pub fn run(
             Opt::SecretGeneration(value) => generation = Some(value.parse()?),
             Opt::Encrypted => encrypted = true,
         }
+    }
+    if package_store.is_some() && manifest.is_none() {
+        return Err("--package-store requires --manifest".into());
     }
     let command = request.command.name;
     let name = || request.positional.as_deref().ok_or("sealed name required");
@@ -351,6 +363,7 @@ pub fn run(
                     &vault,
                     &state,
                     manifest_arg,
+                    package_store.as_deref(),
                     settings.as_deref(),
                     json,
                 );

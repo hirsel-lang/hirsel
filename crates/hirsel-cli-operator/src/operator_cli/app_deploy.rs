@@ -98,11 +98,13 @@ impl Review {
         store: &Path,
         target: &Path,
         offline: bool,
+        package_store: Option<&Path>,
         bindings: &Bindings,
         settings: &[String],
     ) -> Result<Option<Self>, Failure> {
         let Some((evaluator, mut plan)) =
-            config::open_release(compiler, store, target, offline).map_err(refusal)?
+            config::open_release(compiler, store, target, offline, package_store)
+                .map_err(refusal)?
         else {
             return Ok(None);
         };

@@ -131,6 +131,7 @@ pub(crate) fn run_with_base_url(
     let mut proxied = false;
     let mut provider_name = None;
     let mut manifest = None;
+    let mut package_store = None;
     let mut settings_path = None;
     let mut state_arg = None;
     let mut context_arg = None;
@@ -141,12 +142,16 @@ pub(crate) fn run_with_base_url(
             Opt::FrontTtl(v) => ttl_raw = Some(v),
             Opt::FrontProxied => proxied = true,
             Opt::FrontProvider(v) => provider_name = Some(v),
+            Opt::PackageStore(path) => package_store = Some(PathBuf::from(path)),
             Opt::FrontManifest(v) => manifest = Some(PathBuf::from(v)),
             Opt::SettingsFile(v) => settings_path = Some(PathBuf::from(v)),
             Opt::HostState(v) => state_arg = Some(PathBuf::from(v)),
             Opt::Context(v) => context_arg = Some(v),
             Opt::Json => json = true,
         }
+    }
+    if package_store.is_some() && manifest.is_none() {
+        return Err("--package-store requires --manifest".into());
     }
     let positional_names: Vec<String> = request
         .positional
@@ -162,8 +167,14 @@ pub(crate) fn run_with_base_url(
         }
         (false, None) => positional_names,
         (true, Some(manifest_arg)) => {
-            let declaration = Declaration::open(compiler, manifest_arg, &[], &Default::default())
-                .map_err(|f| f.to_string())?;
+            let declaration = Declaration::open(
+                compiler,
+                manifest_arg,
+                &[],
+                &Default::default(),
+                package_store.as_deref(),
+            )
+            .map_err(|f| f.to_string())?;
             let names = declaration.front_names();
             if names.is_empty() {
                 return Err(format!(

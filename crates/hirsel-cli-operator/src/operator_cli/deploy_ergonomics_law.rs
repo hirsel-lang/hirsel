@@ -50,7 +50,13 @@ fn release_places_take_member_tenant_trusted_and_scoped_settings() {
     let recipes = bound.iter().cloned().collect();
     let read = |settings: &[&str]| {
         let settings = settings.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        config::Declaration::open(hirsel_compiler_id::IDENTITY, &root, &settings, &recipes)
+        config::Declaration::open(
+            hirsel_compiler_id::IDENTITY,
+            &root,
+            &settings,
+            &recipes,
+            None,
+        )
     };
 
     let decl = read(&[
@@ -588,7 +594,13 @@ fn separate_stream_listener_for_declared_fronts_only() {
         .map(|key| (key.to_owned(), "a".repeat(64)))
         .collect();
     let read = |settings: &[String]| {
-        Declaration::open(hirsel_compiler_id::IDENTITY, &root, settings, &recipes)
+        Declaration::open(
+            hirsel_compiler_id::IDENTITY,
+            &root,
+            settings,
+            &recipes,
+            None,
+        )
     };
     let default = read(&[]).unwrap();
     assert_eq!(

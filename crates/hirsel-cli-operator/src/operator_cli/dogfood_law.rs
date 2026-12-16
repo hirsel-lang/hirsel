@@ -118,6 +118,15 @@ fn dogfood_standalone_source_names_its_package() {
     assert_eq!(source.result_ref()["create"]["name"], "app");
     let err = offline_deploy(&["--source", path, "--code-store", code.to_str().unwrap()]);
     assert_eq!(err.err().unwrap().field(), Some("code-store"));
+    let err = offline_deploy(&["--source", path, "--package-store", path]);
+    assert_eq!(err.err().unwrap().field(), Some("package-store"));
+    let err = offline_deploy(&[path, "--package-store", path])
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string()
+            .contains("--package-store requires an app.hirsel composition")
+    );
 }
 
 #[test]
@@ -771,9 +780,14 @@ fn pinned_and_published_classes_lower_the_same_valued_ceiling() {
     let recipes = [("hub", &recipe), ("worker", &recipe)]
         .map(|(k, v)| (k.to_owned(), v.clone()))
         .into();
-    let declaration =
-        config::Declaration::open(hirsel_compiler_id::IDENTITY, temp.path(), &[], &recipes)
-            .unwrap();
+    let declaration = config::Declaration::open(
+        hirsel_compiler_id::IDENTITY,
+        temp.path(),
+        &[],
+        &recipes,
+        None,
+    )
+    .unwrap();
     let plan = declaration.group("hub").unwrap();
     let [published, pinned] = plan.registration.classes.as_slice() else {
         panic!("expected both classes");
@@ -853,9 +867,14 @@ fn unbound_pinned_template_plans_unresolved_and_refuses_delivery() {
     );
 
     let recipes = hub.into();
-    let declaration =
-        config::Declaration::open(hirsel_compiler_id::IDENTITY, temp.path(), &[], &recipes)
-            .unwrap();
+    let declaration = config::Declaration::open(
+        hirsel_compiler_id::IDENTITY,
+        temp.path(),
+        &[],
+        &recipes,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         declaration.group("hub").err().unwrap().to_string(),
         "Places `fixed`: missing required recipe worker"
