@@ -12,6 +12,7 @@ fn main() {
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let base = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("schemas");
     for path in [
+        rules::LOCK_SCHEMA,
         "../../../core/programs/platform/host-settings.hirsel",
         "../../../core/programs/runner/edge-policy-schema.hirsel",
         "../../../core/programs/registry_policy/policy-schema.hirsel",

@@ -1,0 +1,265 @@
+pub type Local {
+    directory: String,
+    identity: Option[String],
+    exact_root: Option[String],
+}
+
+pub type Pin {
+    root: String,
+    identity: String,
+}
+
+pub type Inventory {
+    locals: List[Local],
+    pins: List[Pin],
+}
+
+pub type InventoryError =
+    Document(data.Report)
+    | MalformedGraph(String)
+    | Duplicate(String)
+    | Missing(String)
+    | Masked(String)
+    | Unavailable(String)
+    | Unexpected(String)
+    | WrongIdentity(String)
+
+fn directory_ok(path: String) -> bool {
+    !string.starts_with(path, "@")
+        && !string.contains(path, "\\")
+        && !string.contains(path, "\x00")
+        && relative_path(path, false)
+}
+
+fn digest(root: String) -> String {
+    string.from(string.slice(root, 7, 71))
+}
+
+fn unique(mut keys: Map[String, ()], key: String) -> Result[(), InventoryError] {
+    if map.contains(keys, key) {
+        return Error(Duplicate(string.from(key)))
+    }
+    map.insert(mut keys, string.from(key), ())
+    Ok(())
+}
+
+fn validate_pin(
+    rows: Map[String, LockRow],
+    id: String,
+    edges: Map[(String, String), ()],
+    source: LockSource,
+    tested: Option[List[TestedOverride]],
+) -> Result[(), InventoryError] {
+    if let Via(parent) = source {
+        let Some(binder) = map.get(rows, parent) else {
+            return Error(Missing(string.from(parent)))
+        }
+        if let Member(version: _, dir: _, exact_root: _) = binder.kind {
+            return Error(MalformedGraph(string.from(parent)))
+        }
+        if !map.contains(edges, (string.from(parent), string.from(id))) {
+            return Error(MalformedGraph(string.from(parent)))
+        }
+    }
+    if let Some(items) = tested {
+        for item in items {
+            let Some(target) = map.get(rows, item.edge) else {
+                return Error(Missing(string.from(item.edge)))
+            }
+            if !map.contains(edges, (string.from(id), string.from(item.edge))) {
+                return Error(MalformedGraph(string.from(item.edge)))
+            }
+            match target.kind {
+                Toolchain => return Error(MalformedGraph(string.from(item.edge))),
+                Published(
+                    version: _,
+                    root: root,
+                    source: _,
+                    tested: _,
+                ) if root == item.root => return Error(MalformedGraph(string.from(item.edge))),
+                Member(
+                    version: _,
+                    dir: _,
+                    exact_root: Some(root),
+                ) if root == item.root => return Error(MalformedGraph(string.from(item.edge))),
+                _ => (),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn closure(rows: Map[String, LockRow]) -> Result[Map[String, ()], InventoryError] {
+    let mut incoming: Map[String, u64] = map.new()
+    let mut reached: Map[String, ()] = map.new()
+    let mut roots: Map[String, ()] = map.new()
+    let mut directories: Map[String, ()] = map.new()
+    let mut edges: Map[(String, String), ()] = map.new()
+    for (id, row) in rows {
+        let Some((name, major)) = lock_identity(id) else {
+            return Error(MalformedGraph(string.from(id)))
+        }
+        if id != "\(name)@\(major)" {
+            return Error(MalformedGraph(string.from(id)))
+        }
+        for edge in row.edges {
+            if !map.contains(rows, edge) {
+                return Error(Missing(string.from(edge)))
+            }
+            map.insert(mut edges, (string.from(id), string.from(edge)), ())
+            let count = map.get_or(incoming, edge, 0u64)
+            map.insert(mut incoming, string.from(edge), count + 1)
+        }
+        match row.kind {
+            Toolchain => (),
+            Member(version: _, dir: dir, exact_root: exact) => {
+                if dir != "." && !directory_ok(dir) {
+                    return Error(MalformedGraph(string.from(dir)))
+                }
+                unique(mut directories, dir)?
+                if let Some(root) = exact {
+                    unique(mut roots, root)?
+                }
+                map.insert(mut reached, string.from(id), ())
+            },
+            Published(version: _, root: root, source: _, tested: _) => unique(mut roots, root)?,
+        }
+    }
+    let mut ready: List[String] = list.new()
+    for (id, row) in rows {
+        if let Published(version: _, root: _, source: source, tested: tested) = row.kind {
+            validate_pin(rows, id, edges, source, tested)?
+        }
+        if !map.contains(incoming, id) {
+            if !map.contains(reached, id) {
+                return Error(MalformedGraph(string.from(id)))
+            }
+            list.push(mut ready, string.from(id))
+        }
+    }
+    let mut visited = 0u64
+    while let Some(id) = list.pop(mut ready) {
+        let row = option.unwrap(map.get(rows, id))
+        let follow = match row.kind {
+            Toolchain => false,
+            _ => map.contains(reached, id),
+        }
+        for edge in row.edges {
+            if follow {
+                map.insert(mut reached, string.from(edge), ())
+            }
+            let left = map.get_or(incoming, edge, 0u64) - 1
+            map.insert(mut incoming, string.from(edge), left)
+            if left == 0 {
+                list.push(mut ready, string.from(edge))
+            }
+        }
+        visited += 1
+    }
+    if visited != map.len(rows) {
+        return Error(MalformedGraph("cycle"))
+    }
+    Ok(take reached)
+}
+
+/// Reads only supplied hirsel.lock bytes. The root directory is ".".
+/// Digests use compiler.LibraryEntry spelling. No content is verified here.
+pub fn inventory(input: Bytes, limits: data.Limits) -> Result[Inventory, InventoryError] {
+    let witness: data.Witness[Lock] = data.witness("pkg_v1")
+    let lock = data.decode(witness, input, limits) ?=> |report| Document(take report)
+    let reached = closure(lock.packages)?
+    let mut locals: List[Local] = list.new()
+    let mut pins: List[Pin] = list.new()
+    let mut root = Local(directory: ".", identity: None, exact_root: None)
+    for (id, row) in lock.packages {
+        match row.kind {
+            Toolchain => (),
+            Member(version: _, dir: dir, exact_root: exact) => {
+                let member = Local(
+                    directory: string.from(dir),
+                    identity: Some(string.from(id)),
+                    exact_root: match exact {
+                        Some(value) => Some(digest(value)),
+                        None => None,
+                    },
+                )
+                if dir == "." {
+                    root = take member
+                } else {
+                    list.push(mut locals, take member)
+                }
+            },
+            Published(version: _, root: pin, source: _, tested: _) => {
+                if map.contains(reached, id) {
+                    list.push(mut pins, Pin(root: digest(pin), identity: string.from(id)))
+                }
+            },
+        }
+    }
+    list.insert(mut locals, 0, take root)
+    Ok(Inventory(locals: take locals, pins: take pins))
+}
+
+/// Check one complete workspace answer against the lock. Masks are explicit
+/// workspace directories, in the same spelling as MemberResult.directory.
+pub fn require_coverage(
+    scope: Inventory,
+    workspace: String,
+    masks: List[String],
+    members: Option[View[List[compiler.MemberResult]]],
+) -> Result[(), InventoryError] {
+    if !directory_ok(workspace) {
+        return Error(MalformedGraph(string.from(workspace)))
+    }
+    if !list.is_empty(masks) {
+        return Error(Masked(string.from(masks[0])))
+    }
+    let Some(rows) = members else {
+        return Error(Unavailable(string.from(workspace)))
+    }
+    let mut actual: Map[String, u64] = map.new()
+    for i in 0 .. list.len(rows) {
+        let path = view rows[i].directory
+        if map.contains(actual, path) {
+            return Error(Duplicate(string.from(path)))
+        }
+        map.insert(mut actual, string.from(path), i)
+    }
+    for local in scope.locals {
+        let path = if local.directory == "." {
+            string.from(workspace)
+        } else {
+            "\(workspace)/\(local.directory)"
+        }
+        let id = match local.identity {
+            None => "",
+            Some(value) => string.from(value),
+        }
+        require_member(mut actual, rows, path, id)?
+    }
+    for pin in scope.pins {
+        require_member(mut actual, rows, "@\(pin.root)", pin.identity)?
+    }
+    for (path, _) in actual {
+        return Error(Unexpected(string.from(path)))
+    }
+    Ok(())
+}
+
+fn require_member(
+    mut actual: Map[String, u64],
+    rows: List[compiler.MemberResult],
+    path: String,
+    id: String,
+) -> Result[(), InventoryError] {
+    let Some(i) = map.remove(mut actual, path) else {
+        return Error(Missing(string.from(path)))
+    }
+    let Complete = rows[i].coverage else {
+        return Error(Unavailable(string.from(path)))
+    }
+    if rows[i].identity != id {
+        return Error(WrongIdentity(string.from(path)))
+    }
+    Ok(())
+}

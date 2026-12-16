@@ -5,58 +5,8 @@ use crate::test_requests::request;
 use crate::{CheckRequest, Driver, Meter, PackageManifest, package};
 use std::path::Path;
 
-fn product(source: &str) -> (tempfile::TempDir, std::sync::Arc<crate::CheckProduct>) {
-    let dir = tempfile::tempdir().unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut req = request(source, dir.path());
-    req.inputs.packages[0]
-        .dependencies
-        .extend([package("core"), package("std")]);
-    req.inputs
-        .packages
-        .push(PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap());
-    req.inputs
-        .packages
-        .push(CheckRequest::source_std(&root.join("core/std")).unwrap());
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(req, &mut Meter::new(false))
-        .unwrap();
-    (dir, product)
-}
-
-fn check(source: &str) -> (Vec<String>, Vec<super::Artifact>) {
-    let (_store, product) = product(source);
-    let refused = product
-        .diagnostics
-        .iter()
-        .map(|d| d.message.clone())
-        .collect();
-    (refused, product.validation.clone())
-}
-
-fn artifact(source: &str) -> super::Artifact {
-    let (refused, validation) = check(source);
-    assert!(refused.is_empty(), "{refused:?}");
-    let [artifact] = validation.as_slice() else {
-        panic!("one hook, found {}", validation.len());
-    };
-    assert!(artifact.digests.iter().all(Option::is_some));
-    artifact.clone()
-}
-
-fn pool(compare: &str, doc: &str) -> String {
-    format!(
-        "fn ordered(low: u64, high: u64) -> bool {{ low {compare} high }}\n\
-         @validate(check_pool)\n\
-         type Pool {{\n{doc}    min_conns: u64,\n    max_conns: u64,\n}}\n\
-         fn check_pool(p: Pool, mut c: std.data.Check[Pool]) -> () {{\n\
-         \x20   if !ordered(p.min_conns, p.max_conns) {{\n\
-         \x20       let low = std.data.path(p, \"min_conns\")\n\
-         \x20       let high = std.data.path(p, \"max_conns\")\n\
-         \x20       std.data.issue(mut c, \"pool.order\", \"min_conns must be at most max_conns\", low, Some(high))\n\
-         \x20   }}\n}}\n"
-    )
-}
+mod fixture;
+use fixture::{app_hook, artifact, check, pool, product};
 
 #[test]
 fn helper_code_changes_the_artifact_and_a_comment_changes_only_the_source_map() {
@@ -445,8 +395,10 @@ mod host_corpus {
     fn adjacent(source: &str, cases: &[(&str, u64, u64, Verdict)]) {
         let (_store, product) = product(source);
         assert!(product.diagnostics.is_empty(), "{:?}", product.diagnostics);
-        assert_eq!(product.validation.len(), 1);
-        assert!(product.validation[0].digests.iter().all(Option::is_some));
+        assert_eq!(
+            app_hook(&product.validation).ty.to_string(),
+            "app@1/main/Input"
+        );
         hirsel_core_eval::validate::install();
         let target = hirsel_core_layout::BuildTarget::Native(crate::host::HOST_TARGET);
         let path = hirsel_core_ids::DefPath::from_full("app@1/main/witness_input").unwrap();

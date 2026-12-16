@@ -324,6 +324,12 @@ reports a cap, the queue or the host is never cached:
 
 ### Compiler workspaces
 
+[`std.lock.inventory(input, limits)`](../../core/std/api/lock.md) lists the
+local directories and published pins required by a supplied lock even when
+the compiler is unavailable. Supply the actual files and canonical pin bytes
+separately. `std.lock.require_coverage` compares a query's member results
+with that inventory and refuses masked, incomplete or mismatched evidence.
+
 `compiler.open_workspace(c, workspace)` returns an owned `compiler.Snapshot`.
 The supplied `compiler.Workspace` names member directories, each member's
 relative file paths and exact bytes, pinned library entries, a target and

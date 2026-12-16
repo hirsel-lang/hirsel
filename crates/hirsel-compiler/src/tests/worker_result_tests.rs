@@ -652,8 +652,6 @@ fn worker_seals_before_reading_a_request(executable: &std::path::Path, arg: &str
 
 #[test]
 fn workspace_queries_from_hirsel() {
-    let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path();
     let (pin, content) = super::encode_c_v7(
         "fixture.test/pinned",
         (1, 0, 0),
@@ -669,11 +667,27 @@ fn workspace_queries_from_hirsel() {
     let source = include_str!("workspace.hirsel")
         .replace("PIN_ROOT", &pin.to_string())
         .replace("PIN_BYTES", &bytes);
+    run_workspace_program(&source, "[]");
+}
+
+#[test]
+fn lock_inventory_survives_workspace_refusal() {
+    run_workspace_program(
+        include_str!("lock_inventory.hirsel"),
+        r#"[("std", Toolchain(package: "std", major: 1, authority: []))]"#,
+    );
+}
+
+fn run_workspace_program(source: &str, dependencies: &str) {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     std::fs::write(root.join("main.hirsel"), source).unwrap();
-    let manifest = r#"pkg_v1.Package(
+    let manifest = format!(
+        r#"pkg_v1.Package(
         name: "local/analysis", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
-        sources: [("main.hirsel", "main")], dependencies: [],
-        program: Some(Program(grants: Some([Compiler]))))"#;
+        sources: [("main.hirsel", "main")], dependencies: {dependencies},
+        program: Some(Program(grants: Some([Compiler]))))"#
+    );
     std::fs::write(root.join("hirsel.hcfg"), manifest).unwrap();
     let out = std::process::Command::new(real_worker_path())
         .current_dir(root)

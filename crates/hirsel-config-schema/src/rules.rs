@@ -39,6 +39,8 @@ pub const MODULES: &[(&str, &[&str], bool)] = &[
 
 pub const ARTIFACT: &str = "hirsel.builtin.rules.v2";
 
+pub const LOCK_SCHEMA: &str = "../../../core/std/lock-schema.hirsel";
+
 pub fn parts(module: &str, with_grants: bool) -> Vec<String> {
     let mut parts = vec![if module == "registry" {
         "../../../core/programs/registry_policy/policy-schema.hirsel".to_owned()
@@ -49,6 +51,7 @@ pub fn parts(module: &str, with_grants: bool) -> Vec<String> {
         parts.push("../../../core/programs/platform/host-settings.hirsel".into());
     }
     if module == "pkg_v1" {
+        parts.push(LOCK_SCHEMA.into());
         parts.push("../../../core/programs/runner/edge-policy-schema.hirsel".into());
     }
     if with_grants {

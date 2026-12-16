@@ -27,7 +27,7 @@ pub fn artifacts(
         let witness = compile(compiler, repo, &root)?;
         out.push((
             crate_dir.join(format!("rules/{}.{}.witness", root.module, root.root)),
-            rules::artifact(&rules::source_digest(&root.source), &witness),
+            rules::artifact(&root.source_digest, &witness),
         ));
     }
     Ok(out)
@@ -40,9 +40,13 @@ fn compile(
 ) -> Result<Vec<u8>, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let file = dir.path().join("schema.hirsel");
+    let ty = match (root.module, root.root) {
+        ("pkg_v1", "Lock") => "std.lock.Lock",
+        _ => root.root,
+    };
     let source = format!(
         "{}\npub fn builtin_witness() -> std.data.Witness[{}] {{ std.data.witness(\"{}\") }}\n",
-        root.source, root.root, root.module
+        root.source, ty, root.module
     );
     std::fs::write(&file, source).map_err(|e| e.to_string())?;
     let io = |e: std::io::Error| e.to_string();

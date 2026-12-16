@@ -22,7 +22,7 @@ DOMAINS = {
         "list map omap option order pool rc result seq set shared simd span tally unique writer"
     ),
     "Data formats and compression": "base64 bits codec codec_mismatch codec_sink codec_source codec_storage codec_walk cursor data flate hex json json_scan json_schema zstd",
-    "Files and configuration": "args config dir env file io path path_pattern stderr stdin stdout",
+    "Files and configuration": "args config dir env file io lock path path_pattern stderr stdin stdout",
     "Networking and HTTP": "conn dns doh host http1 https media_type net packet proxy router sse stream stream_watch tls upgrade uri websocket wsock",
     "Cryptography and credentials": (
         "argon2 argon2_blake argon2_block argon2_kernel crc32 crc32c crc64avro crc64nvme "

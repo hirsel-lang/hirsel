@@ -20,9 +20,9 @@ fn check_input(p: Input, mut c: std.data.Check[Input]) -> () {
 "#,
     );
     assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
-    assert!(p.validation[0].digests.iter().all(Option::is_some));
+    let hook = &super::app_hook(&p.validation).hook;
     let target = hirsel_core_layout::BuildTarget::Native(crate::host::HOST_TARGET);
-    let Ok((_, m, entry)) = p.joined(&p.validation[0].hook, target) else {
+    let Ok((_, m, entry)) = p.joined(hook, target) else {
         panic!("missing hook");
     };
     admit(&m, entry).unwrap();

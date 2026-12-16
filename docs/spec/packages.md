@@ -1146,6 +1146,15 @@ Every string uses the `.hcfg` canonical escapes (`\"`, `\\`, and `\u{...}` for c
 bidirectional-formatting code points). Absent optional fields (`exact_root`, `tested`, `Git.dir`)
 are omitted rather than written as `None`, and lines end with a line feed alone.
 
+**Inert inventory.** [`std.lock.inventory`](../../core/std/api/lock.md) reads
+supplied bytes within the caller's data limits. It checks row validity, canonical
+identities, unique directories and roots, edges, binders, tested overrides and
+acyclic reachability from members. It returns the workspace directory once,
+with absent identity when it has no package, and every other local member.
+Published pins follow paths from any member that never cross a `Toolchain`
+row. Another path through the toolchain does not exclude a shared pin. All
+locators are inert. Inventory alone proves neither freshness nor content.
+
 **Staleness.** Compare the bytes against the derived lock. Commands refuse a TOML
 `hirsel.lock`. Delete that file and run `hirsel lock` to write the current format.
 On a difference between current-format locks, report changed rows in lock order. Prefix each line
