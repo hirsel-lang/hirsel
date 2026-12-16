@@ -1,0 +1,215 @@
+pub type ExecutionPolicy: codec + key + shareable + send {
+    namespace: Bytes,
+    original: (u64, u64),
+    creation: Bytes,
+    all_inside: Bytes,
+    authority: Bytes,
+}
+
+pub type ExecutionAdmission: codec + key + shareable + send {
+    generation: u64,
+    version: u64,
+    nonce: Bytes,
+    vacant: Option[(u64, u64)],
+}
+
+pub type ExecutionHistory: codec + key + shareable + send {
+    policy: ExecutionPolicy,
+    current: ExecutionOpening,
+    earlier: List[ExecutionAdmission],
+    vacant: Option[(u64, u64)],
+}
+
+pub type ExecutionPredecessor: codec + send = Creation(Bytes) | AdmittedThrough(Bytes)
+
+/// The independent authority must certify every omitted generation in the open interval.
+fn covers_vacancy(previous: u64, generation: u64, vacant: Option[(u64, u64)]) -> bool {
+    if generation <= previous {
+        return false
+    }
+    if generation - previous == 1u64 {
+        return option.is_none(vacant)
+    }
+    vacant == Some((previous + 1u64, generation - 1u64))
+}
+
+fn complete_executions(history: ExecutionHistory) -> bool {
+    let current = view history.current
+    if list.len(history.policy.creation) != 32
+        || list.len(history.policy.namespace) == 0
+        || list.len(history.policy.all_inside) != 32
+        || ed25519.weak_point(history.policy.authority)
+        || !current.term.prior_retired
+        || current.activation == 0
+        || current.term.incarnation == 0
+        || current.term.domain == (0u64, 0u64)
+        || current.term.group == ""
+        || list.len(string.as_bytes(current.term.group)) > 127
+        || current.store_id != history.policy.original
+        || current.branch != 0
+        || current.store_id == (0u64, 0u64)
+        || list.len(current.nonce) != 32
+        || list.len(current.binding) != 32
+        || list.len(current.release) != 32
+        || list.len(current.executable) != 32 {
+        return false
+    }
+    let mut previous = 0u64
+    let mut version = current.activation
+    for admitted in history.earlier {
+        if !covers_vacancy(previous, admitted.generation, admitted.vacant)
+            || list.len(admitted.nonce) != 32
+            || admitted.version < version {
+            return false
+        }
+        previous = admitted.generation
+        version = admitted.version
+    }
+    current.version >= version && covers_vacancy(previous, current.term.generation, history.vacant)
+}
+
+pub fn execution_commitment(history: ExecutionHistory) -> Option[Bytes] {
+    if !complete_executions(history) {
+        return None
+    }
+    let mut raw: Bytes = b"hirsel.execution.admission.v1\x00"
+    let codec: std.codec.Codec[ExecutionHistory] = std.codec.of()
+    if let Error(_) = std.codec.encode(codec, mut raw, history) {
+        return None
+    }
+    Some(sha256_bytes(raw))
+}
+
+fn next_execution(
+    prior: Option[ExecutionHistory],
+    expected: ExecutionPredecessor,
+    policy: ExecutionPolicy,
+    opening: ExecutionOpening,
+    vacant: Option[(u64, u64)],
+) -> Option[ExecutionHistory] {
+    let earlier: List[ExecutionAdmission] = match prior {
+        None => {
+            let Creation(id) = expected else {
+                return None
+            }
+            if id != policy.creation {
+                return None
+            }
+            list.new()
+        },
+        Some(old) => {
+            let AdmittedThrough(head) = expected else {
+                return None
+            }
+            if old.policy != policy || execution_commitment(old)? != head {
+                return None
+            }
+            let was = view old.current
+            if was == opening && old.vacant == vacant {
+                return Some(clone(old))
+            }
+            if was.term.domain != opening.term.domain
+                || was.term.group != opening.term.group
+                || was.term.incarnation != opening.term.incarnation
+                || was.store_id != opening.store_id
+                || was.branch != opening.branch
+                || was.activation != opening.activation
+                || was.binding != opening.binding
+                || was.executable != opening.executable
+                || was.release != opening.release {
+                return None
+            }
+            let mut rows = clone(old.earlier)
+            list.push(
+                mut rows,
+                ExecutionAdmission(
+                    generation: was.term.generation,
+                    version: was.version,
+                    nonce: clone(was.nonce),
+                    vacant: old.vacant,
+                ),
+            )
+            take rows
+        },
+    }
+    let history = ExecutionHistory(
+        policy: clone(policy),
+        current: clone(opening),
+        earlier: take earlier,
+        vacant,
+    )
+    if !complete_executions(history) {
+        return None
+    }
+    Some(take history)
+}
+
+/// Only the admission authority calls this in its own serialized transaction.
+/// It must authenticate creation, the previous commitment and any vacancy
+/// independently, then wait for durability and anchor the successor before signing.
+pub fn record_execution(
+    mut tx: store.Tx,
+    records: store.Table[Bytes, ExecutionHistory],
+    expected: ExecutionPredecessor,
+    policy: ExecutionPolicy,
+    opening: ExecutionOpening,
+    vacant: Option[(u64, u64)],
+) -> Result[Option[ExecutionHistory], store.Error] {
+    let prior = store.fetch(tx, records, policy.namespace)?
+    let Some(take history) = next_execution(prior, expected, policy, opening, vacant) else {
+        return Ok(None)
+    }
+    if let Some(old) = view prior {
+        if old.current == opening {
+            return Ok(Some(take history))
+        }
+    }
+    store.put(mut tx, records, policy.namespace, history)?
+    Ok(Some(take history))
+}
+
+/// Sign only after the independent authority has durably advanced its head.
+pub fn execution_receipt_message(history: ExecutionHistory, challenge: Bytes) -> Option[Bytes] {
+    if list.len(challenge) != 32 {
+        return None
+    }
+    let mut message: Bytes = b"hirsel.execution.receipt.v1\x00"
+    list.append(mut message, challenge)
+    list.append(mut message, execution_commitment(history)?)
+    Some(take message)
+}
+
+/// The deployment must pin the authority and policy independently of the reply and service Store.
+pub fn verified_executions(
+    observer: ServingObserver,
+    pinned: ExecutionPolicy,
+    random: Random,
+    admit: scoped fn(ExecutionOpening, Bytes) -> Option[(ExecutionHistory, Bytes)] waits,
+) -> Option[List[SupervisionEvidence]] waits {
+    let opening = supervised_opening(observer)?
+    if opening.store_id != pinned.original || ed25519.weak_point(pinned.authority) {
+        return None
+    }
+    let mut challenge: Bytes = list.with_capacity(32)
+    host.random(random, mut challenge)
+    let (take history, take signature) = admit(opening, challenge)?
+    if pinned != history.policy
+        || history.current != opening
+        || !ed25519.verify(
+            pinned.authority,
+            execution_receipt_message(history, challenge)?,
+            signature,
+        ) {
+        return None
+    }
+    let mut earlier: List[SupervisionEvidence] = list.with_capacity(list.len(history.earlier))
+    for admitted in history.earlier {
+        let mut term = clone(history.current.term)
+        term.generation = admitted.generation
+        list.push(mut earlier, take term)
+    }
+    if supervised_opening(observer)? != opening {
+        return None
+    }
+    Some(take earlier)
+}
