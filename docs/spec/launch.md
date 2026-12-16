@@ -1437,7 +1437,10 @@ explicit `.hirsel` App file ([APP-2](app.md#app-2-discovery-and-selection)).
 The loop also accepts `--set build.root_limit=BYTES` and the build options `--grant`, `--dir`, `--backend`,
 `--libraries`, `--runtime`, `--source-core` and `--source-std`, and passes arguments after `--`
 to the place. [`--set host.compiler.retired_code_bytes=BYTES`](../launch-settings.md#host-compiler-retired-code-bytes)
-sets the pack host's retirement budget. With `program: Some(Program(…))`, dev uses the usual build rules for
+sets the pack host's retirement budget. When the selection includes a hosted Place
+(`app.host`), dev refuses `--grant` and `--dir` before starting the session. The Place declares
+its grants in `Program.grants`. For an ordinary package with `program: Some(Program(…))`,
+dev uses the usual build rules for
 [`Program.grants`](hcfg.md#program) and command-line grants. Otherwise dev puts the
 store's `--dir` first, followed by the user's `--dir` and `--grant`, and adds `Clock`,
 `Random`, `Tasks`, `Process` and `Stderr`. It also adds `Net=Listen 127.0.0.1/32 0-65535`

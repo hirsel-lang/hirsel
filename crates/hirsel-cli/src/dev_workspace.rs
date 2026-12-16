@@ -111,11 +111,28 @@ fn plan(
     invocation: Request<Opt>,
 ) -> Result<Served, Error> {
     let root = fs::canonicalize(invocation.positional.as_deref().unwrap_or("."))?;
-    let file = hirsel_pkg::package_workspace::read_manifest(&fs::File::open(&root)?, &root)?;
-    if let Some(file) = file {
+    if root.is_dir()
+        && let Some(file) =
+            hirsel_pkg::package_workspace::read_manifest(&fs::File::open(&root)?, &root)?
+    {
         Manifest::parse(&file.bytes, &root.join(MANIFEST))?;
     }
     if let Some((app, capture)) = checked_app(compiler, &invocation)? {
+        if invocation
+            .options
+            .iter()
+            .any(|o| matches!(o, Opt::Grant(_) | Opt::Dir(_)))
+            && let Some(host) = app
+                .ship
+                .slots
+                .iter()
+                .find(|f| f.kind == Kind::Host && app.local_group(&f.key).is_some())
+        {
+            return Err(app_refusal(
+                &host.key,
+                "a deployed Place declares grants in Program",
+            ));
+        }
         if app_session::applies(&app)? {
             return Ok(Served::Session(app_session::run(
                 compiler,

@@ -1,4 +1,4 @@
-use super::super::{ALLOWANCE, Fixture, PUBLIC, place_starter};
+use super::super::{ALLOWANCE, Fixture, PUBLIC};
 use hirsel_core_ids::{hex, sha256::Sha256Writer};
 use serde_json::Value;
 use std::{
@@ -91,16 +91,33 @@ fn deployed_place_with_exec_grant_describes_serves_in_dev_and_generates_sdk_ts()
     let (fixture, policy_path, image, sha256) = setup_deployed_exec_fixture();
     let workdir = fixture.law.dir.path().canonicalize().unwrap();
 
-    let refused_grant = place_starter::fixture_command_with_prefix(&fixture, "dev", &[])
-        .args(["--grant", "Exec=profiles.hcfg probe"])
-        .output()
-        .unwrap();
-    assert!(!refused_grant.status.success());
-    let refused_stderr = String::from_utf8_lossy(&refused_grant.stderr);
-    assert!(
-        refused_stderr.contains("a deployed Place declares grants in Program"),
-        "{refused_stderr}"
+    fixture.law.write(
+        "app.hirsel",
+        r#"pub fn compose() -> app.App {
+    let service = app.place("service", "runner")
+    app.new("exec", [app.host(service)])
+}
+"#,
     );
+    for args in [
+        ["dev", ".", "--grant", "Exec=profiles.hcfg probe"],
+        ["dev", "app.hirsel", "--dir", "."],
+    ] {
+        let refused = Command::new(&fixture.compiler)
+            .args(args)
+            .current_dir(&workdir)
+            .env("XDG_CACHE_HOME", fixture.law.path("cache"))
+            .env("XDG_STATE_HOME", fixture.law.path("cache/state"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("a deployed Place declares grants in Program"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!fixture.law.path(".hirsel-dev").exists());
+    }
 
     let built = fixture.law.path("runner-exec-bin");
     let build_output = Command::new(&fixture.compiler)
