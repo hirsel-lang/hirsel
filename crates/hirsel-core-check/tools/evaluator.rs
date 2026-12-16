@@ -178,6 +178,7 @@ fn main() -> io::Result<()> {
             "launch_config" => "hirsel.launch-config.v1",
             "operator_preview" => "hirsel.operator-preview.v1",
             "tape_report" => "hirsel.tape-report.v1",
+            "tape_verdict" => "hirsel.tape-verdict.v1",
             "test_report" => "hirsel.test-report.v1",
             "lean_bindings" => "hirsel.lean-bindings.v1",
             "lean_audit" => "hirsel.lean-audit.v1",
@@ -227,6 +228,7 @@ fn main() -> io::Result<()> {
                 | "suggestions"
                 | "operator_preview"
                 | "tape_report"
+                | "tape_verdict"
                 | "test_report"
                 | "package_report"
                 | "release_manifest"

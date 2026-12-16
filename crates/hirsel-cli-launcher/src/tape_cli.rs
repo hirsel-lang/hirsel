@@ -103,8 +103,9 @@ enum Record<'a> {
     Truncated,
 }
 
-#[path = "tape_guest_verdict.rs"]
-pub mod verdict;
+pub mod verdict {
+    pub use crate::operator_cli::desk::execute;
+}
 
 #[path = "replay_outputs.rs"]
 pub mod outputs;
