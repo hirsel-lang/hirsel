@@ -599,6 +599,145 @@ fn app_bundle_nested_build_bypasses_the_resident_compiler() {
 }
 
 #[test]
+fn runner_driver_place_uses_the_public_producer_and_preserves_directory_order() {
+    crate::openat2_required::require();
+    let p = Project(tempfile::tempdir().unwrap());
+    let driver = hirsel_native_fixtures::workspace().join("core/programs/runner_driver");
+    let example = driver.join("fixtures/example_client");
+    let source = std::fs::read_to_string(example.join("main.hirsel")).unwrap();
+    // Resolve the example from workspace paths without an installed toolchain.
+    let manifest = std::fs::read_to_string(example.join("hirsel.hcfg"))
+        .unwrap()
+        .replace(
+            "driver: Some(Toolchain(",
+            r#"driver: Some(Path(path: "../runner_driver","#,
+        )
+        .replace(r#"package: "runner_driver""#, r#"package: "local/driver""#)
+        .replace(
+            r#"Toolchain(package: "runner""#,
+            r#"Path(path: "../runner", package: "runner""#,
+        )
+        .replace(
+            r#"Toolchain(package: "store""#,
+            r#"Path(path: "../store", package: "store""#,
+        );
+    p.write(
+        "hirsel.hcfg",
+        r#"pkg_v1.Workspace(members: ["site", "runner_driver", "runner", "store"])"#,
+    );
+    let driver_manifest = std::fs::read_to_string(driver.join("hirsel.hcfg"))
+        .unwrap()
+        .replace(
+            r#"name: "runner_driver""#,
+            r#"name: "local/driver", min_hirsel: "0.6.0""#,
+        );
+    p.write("runner_driver/hirsel.hcfg", &driver_manifest);
+    p.write(
+        "runner_driver/runner-driver.hirsel",
+        &std::fs::read_to_string(driver.join("runner-driver.hirsel")).unwrap(),
+    );
+    for (name, provider) in [
+        (
+            "runner",
+            r#", provider: Some(Provider(version: 1, phases: ["serve", "prepare", "install", "class_install", "store", "describe", "preview", "replay"], resources: []))"#,
+        ),
+        ("store", ""),
+    ] {
+        p.write(
+            &format!("{name}/hirsel.hcfg"),
+            &format!(
+                r#"pkg_v1.Package(name: "{name}", version: "1.0.0", charge: ChargeV1,
+                    sources: [("lib.hirsel", "{name}")], dependencies: []{provider})"#
+            ),
+        );
+        p.write(&format!("{name}/lib.hirsel"), "pub fn marker() {}\n");
+    }
+    p.write("site/main.hirsel", &source);
+    p.write("site/hirsel.hcfg", &manifest);
+    p.write("site/web/public/index.html", "page");
+    let compose = r#"pub fn compose() -> app.App {
+    let site = app.place("site", "site")
+    app.new("demo", [app.host(site), app.place_assets(site, "web", "site/web")])
+}
+"#;
+    p.write("app.hirsel", compose);
+    let check = |command| {
+        let Discovery::Composition(capture) = discover(p.0.path(), Path::new(".")).unwrap() else {
+            panic!("expected a composition")
+        };
+        evaluator().check(
+            &capture,
+            &Selection {
+                command,
+                offline: command == Command::Deploy,
+                ..Default::default()
+            },
+        )
+    };
+    let mut plan = check(Command::Build).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let built = write(
+        &evaluator(),
+        &mut plan,
+        out.path(),
+        hirsel_core_net::exec::HOST_TARGET,
+        &mut Fake::new("site"),
+    )
+    .unwrap();
+    assert_eq!(built[0].manifest.role, Role::Place);
+    assert_eq!(
+        std::fs::read(out.path().join("site/assets/web/public/index.html")).unwrap(),
+        b"page"
+    );
+    let deploy = check(Command::Deploy).unwrap();
+    assert_eq!(deploy.release.roots, ["site"]);
+    let refused = |why: &str| {
+        let error = check(Command::Build).err().expect("invalid entry");
+        assert_eq!(error.category, "APP-INPUT");
+        assert_eq!(error.message, why);
+    };
+    p.write("app.hirsel", &compose.replace(r#""web""#, r#""static""#));
+    refused(
+        "missing Dir parameter on `runner_driver_example_client.configure`: app.place_assets slot `static` requires a matching `static: Dir` parameter with a read-only grant",
+    );
+    p.write("app.hirsel", compose);
+    p.write("site/hirsel.hcfg", &manifest.replace("ReadOnlyDir", "Dir"));
+    refused("asset needs a read-only Dir grant");
+    p.write("site/hirsel.hcfg", &manifest);
+    p.write(
+        "app.hirsel",
+        &compose.replace(
+            r#"app.place("site", "site")"#,
+            r#"app.place_entry("site", "site", "site.missing")"#,
+        ),
+    );
+    refused("missing public entry");
+    p.write("app.hirsel", compose);
+    p.write(
+        "site/main.hirsel",
+        &source.replace("pub fn configure", "fn configure"),
+    );
+    refused("missing public entry");
+
+    p.write(
+        "runner_driver/hirsel.hcfg",
+        &driver_manifest.replace("client.configure", "client.api.configure"),
+    );
+    p.write(
+        "site/hirsel.hcfg",
+        &manifest.replace(
+            "sources: [",
+            r#"sources: [("direct.hirsel", "api"), ("nested.hirsel", "runner_driver_example_client.api"), "#,
+        ),
+    );
+    p.write("site/nested.hirsel", "pub fn configure(web: Dir) {}");
+    p.write("site/direct.hirsel", "fn configure(web: Dir) {}");
+    refused("missing public entry");
+    p.write("site/direct.hirsel", "fn other() {}");
+    check(Command::Build).unwrap();
+}
+
+#[test]
 fn root_member_image_never_reenters_app_selection() {
     let unit = Unit {
         key: "checkbox",

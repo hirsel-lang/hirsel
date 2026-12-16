@@ -680,3 +680,32 @@ fn hosted_primary_keeps_execution_resources_out_of_caller_grants() {
         &["--grant Telemetry has no matching parameter"],
     );
 }
+
+#[test]
+fn runner_driver_http_binds_diagnostics_only_in_the_primary() {
+    let law = PackageLaw::new();
+    let example = law
+        .libraries
+        .join("programs/runner_driver/fixtures/example_client");
+    let source = std::fs::read_to_string(example.join("main.hirsel")).unwrap();
+    law.write("site/main.hirsel", &source);
+    law.write(
+        "site/hirsel.hcfg",
+        std::fs::read(example.join("hirsel.hcfg")).unwrap(),
+    );
+    let store = law.libraries.join("vendor");
+    let check = || law.with_store(&["check", "site", "--offline"], store.to_str().unwrap());
+    PackageLaw::pass(check());
+    for (kind, private) in [("Stderr", "host_errors"), ("Process", "host_stop")] {
+        law.write(
+            "site/main.hirsel",
+            source.replace("web: Dir", &format!("web: Dir, extra: {kind}")),
+        );
+        refused_with(
+            check(),
+            &[&format!(
+                "execution input `{private}` must be plain and exclusive to the primary"
+            )],
+        );
+    }
+}

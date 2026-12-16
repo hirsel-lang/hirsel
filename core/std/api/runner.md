@@ -126,6 +126,14 @@ and `runner.installed_worker` gives one generation-owned worker, a `LocalTx` tha
 entries its `service_policy` names as the service principal its credential provider binds
 (`local.call`, `local.settle`; RUNNER-SPEC §3.3).
 
+For `runner_driver@1`, build `DriverHttp[G, H, A]` in `client.configure`. It has the
+same settings as `PlaceHttp` except for `err`. The primary binds the execution's diagnostic
+stream after it takes the configuration. For a fallback-only site, use
+`runner.serve_driver_http(mut config, runner.driver_fallback_http(web, "public", None))`.
+Declare `web: Dir` on `configure` and grant its read-only directory after the Store directory.
+Keep `Stderr` and `Process` in the driver's authority ceiling and out of the producer and
+caller grants.
+
 **Sizing `n_place`.** The serving task builds the place's one Registry under
 `n_place` and every wire session plans against it, so `n_place` counts once in the
 serving budget, not per session. A standalone place has one `n_place`, `PlaceConfig.n_place`: it

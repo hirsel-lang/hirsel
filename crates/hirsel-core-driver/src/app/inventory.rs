@@ -3,8 +3,9 @@ use hirsel_config_schema::{
     Config, Limits,
     pkg_v1::{self as cfg, Grant},
 };
-use hirsel_core_ids::ContentHash;
+use hirsel_core_ids::{ContentHash, DefPath};
 use hirsel_core_net::{AddressDirection, GrantRule};
+use hirsel_core_resolve::DriverProgramEntry;
 use hirsel_pkg::{
     package_content::{Id, Root},
     package_dir::{grants, path_rule},
@@ -76,9 +77,15 @@ impl CapturedFile {
 
 pub(super) type Inventory = BTreeMap<String, CapturedFile>;
 
+type Parameters = Vec<(String, String)>;
+// A private function stops driver selector resolution before any later candidate.
+type Entries = BTreeMap<String, Option<Parameters>>;
+
 pub(super) struct Package {
     pub id: String,
-    pub entries: BTreeMap<String, Vec<(String, String)>>,
+    entries: Entries,
+    default_entry: Option<String>,
+    hosted: Option<(String, Parameters)>,
     pub grants: Vec<Grant>,
     pub files: Inventory,
     pub pins: Vec<String>,
@@ -108,13 +115,45 @@ impl Package {
                 | Kind::ProgramInput
                 | Kind::Bundle
         ) {
-            let parameters = self.entries.get(function).ok_or("missing public entry")?;
+            let (entry, parameters) = if function.is_empty()
+                && matches!(
+                    r.kind,
+                    Kind::Host | Kind::Local | Kind::Job | Kind::PlaceAssets
+                )
+                && let Some((name, params)) = &self.hosted
+            {
+                (name.as_str(), params)
+            } else {
+                let name = if function.is_empty() {
+                    self.default_entry
+                        .as_deref()
+                        .ok_or("missing public entry")?
+                } else {
+                    function
+                };
+                (
+                    name,
+                    self.entries
+                        .get(name)
+                        .and_then(Option::as_ref)
+                        .ok_or("missing public entry")?,
+                )
+            };
             if matches!(r.kind, Kind::Assets | Kind::PlaceAssets) {
                 let index = parameters
                     .iter()
                     .filter(|(_, ty)| ty == "Dir")
                     .position(|(name, _)| name == &r.slot)
-                    .ok_or("missing Dir parameter")?;
+                    .ok_or_else(|| {
+                        if r.kind == Kind::PlaceAssets {
+                            format!(
+                                "missing Dir parameter on `{entry}`: app.place_assets slot `{0}` requires a matching `{0}: Dir` parameter with a read-only grant",
+                                r.slot
+                            )
+                        } else {
+                            "missing Dir parameter".into()
+                        }
+                    })?;
                 let dirs = self.grants.iter().filter(|g| {
                     matches!(
                         g,
@@ -222,7 +261,7 @@ impl Capture {
                 if !other.content.foreign.is_empty() {
                     pins.insert(other.content.foreign_stamp().to_string());
                 }
-                for (dependency, edge) in &other.edges {
+                for (dependency, edge) in other.resolution_edges() {
                     match edge {
                         Edge::Member => pending.push(dependency),
                         Edge::Published(root, _) => {
@@ -233,7 +272,7 @@ impl Capture {
                                     self.resolution
                                         .published
                                         .get(dependency)
-                                        .unwrap_or(root)
+                                        .unwrap_or(&root)
                                         .to_string(),
                                 );
                             }
@@ -255,11 +294,26 @@ impl Capture {
                 .as_ref()
                 .and_then(|p| p.grants.clone())
                 .unwrap_or_default();
+            let mut entries = Entries::new();
+            for source in member.content.files.values() {
+                collect_entries(&source.module, &source.bytes, false, &mut entries);
+            }
+            let (default_entry, hosted) = if member.package.driver.is_some() {
+                let directory = self
+                    .resolution
+                    .package_dir(id, false, crate::installation::installed_packages)
+                    .map_err(|e| e.to_string())?;
+                (None, hosted_parameters(&directory, &entries))
+            } else {
+                (Some(entry_name(&member.package.entry)), None)
+            };
             packages.insert(
                 selector.into(),
                 Package {
                     id: id.to_string(),
-                    entries: entries(member),
+                    entries,
+                    default_entry,
+                    hosted,
                     grants,
                     files,
                     pins: pins.into_iter().collect(),
@@ -358,6 +412,8 @@ impl Capture {
         pins.sort();
         Ok(Package {
             entries: BTreeMap::new(),
+            default_entry: None,
+            hosted: None,
             id: format!("{}@{}", manifest.name, manifest.version),
             grants,
             pins,
@@ -454,54 +510,99 @@ pub(super) fn ship(files: &mut Vec<File>, r: &Fact, inventory: &Inventory) {
     }
 }
 
-fn entries(
-    member: &hirsel_pkg::package_workspace::Member,
-) -> BTreeMap<String, Vec<(String, String)>> {
-    use hirsel_core_syntax::{NodeKind, ParseMode, Symbols, parse_bytes};
-    let mut entries = BTreeMap::new();
-    let main = &member.package.entry.0;
-    for source in member.content.files.values() {
-        let parsed = parse_bytes(&source.bytes, ParseMode::Source, &mut Symbols::default());
-        let syntax = &parsed.syntax;
-        let tree = &syntax.tree;
-        for item in syntax.items() {
-            let node = tree.node(item.root);
-            if node.kind != NodeKind::Function
-                || !tree
-                    .children(item.root)
-                    .iter()
-                    .any(|&id| tree.node(id).kind == NodeKind::Public)
-            {
-                continue;
-            }
-            let Some(token) = node.token else { continue };
-            let name = tree.token_text(item.text, token);
-            let mut params = Vec::new();
-            for &id in tree.children(item.root) {
-                if tree.node(id).kind != NodeKind::Parameters {
-                    continue;
-                }
-                for &param in tree.children(id) {
-                    let Some(token) = tree.node(param).token else {
-                        continue;
-                    };
-                    let Some(&ty) = tree.children(param).first() else {
-                        continue;
-                    };
-                    let span = tree.node(ty).origin.span;
-                    let kind = &item.text[(item.file_offset + span.start) as usize
-                        ..(item.file_offset + span.end) as usize];
-                    params.push((
-                        tree.token_text(item.text, token).to_owned(),
-                        kind.to_owned(),
-                    ));
-                }
-            }
-            if main.modules == source.module && main.name == name {
-                entries.insert(String::new(), params.clone());
-            }
-            entries.insert(format!("{}.{name}", source.module.join(".")), params);
+fn entry_name(path: &DefPath) -> String {
+    format!("{}.{}", path.0.modules.join("."), path.0.name)
+}
+
+fn hosted_parameters(
+    directory: &hirsel_pkg::package_dir::PackageDir,
+    client: &Entries,
+) -> Option<(String, Parameters)> {
+    let driver = directory.package.namespace.as_ref()?.driver.as_ref()?;
+    let DriverProgramEntry::Hosted { key, produce } = &driver.entry else {
+        return None;
+    };
+    let primary = driver.host.get(key)?;
+    let package = directory
+        .dependencies
+        .iter()
+        .find(|p| p.package == primary.0.package)?;
+    let mut entries = Entries::new();
+    for source in &package.sources {
+        if source.modules == primary.0.modules {
+            collect_entries(
+                &source.modules,
+                &source.captured.as_ref()?.bytes,
+                produce.is_some(),
+                &mut entries,
+            );
         }
     }
-    entries
+    let mut name = entry_name(primary);
+    let mut params = entries.remove(&name)??;
+    if let Some(paths) = produce {
+        // The final take is supplied by the producer. Caller grants bind in
+        // primary then producer order, including the Store Dir before assets.
+        let (producer, inputs) = paths
+            .iter()
+            .find_map(|path| client.get_key_value(&entry_name(path)))?;
+        name = producer.clone();
+        params.extend_from_slice(inputs.as_ref()?);
+    }
+    Some((name, params))
+}
+
+fn collect_entries(module: &[String], bytes: &[u8], paired_primary: bool, entries: &mut Entries) {
+    use hirsel_core_syntax::{NodeKind, ParseMode, Symbols, parse_bytes};
+    let parsed = parse_bytes(bytes, ParseMode::Source, &mut Symbols::default());
+    let syntax = &parsed.syntax;
+    let tree = &syntax.tree;
+    'items: for item in syntax.items() {
+        let node = tree.node(item.root);
+        if node.kind != NodeKind::Function {
+            continue;
+        }
+        let Some(token) = node.token else { continue };
+        let name = format!("{}.{}", module.join("."), tree.token_text(item.text, token));
+        if !tree
+            .children(item.root)
+            .iter()
+            .any(|&id| tree.node(id).kind == NodeKind::Public)
+        {
+            entries.insert(name, None);
+            continue;
+        }
+        let mut params = Vec::new();
+        for &id in tree.children(item.root) {
+            if tree.node(id).kind != NodeKind::Parameters {
+                continue;
+            }
+            let mut parameters = tree.children(id);
+            if paired_primary {
+                let Some((&last, inputs)) = parameters.split_last() else {
+                    continue 'items;
+                };
+                if tree.node(last).kind != NodeKind::TakeParameter {
+                    continue 'items;
+                }
+                parameters = inputs;
+            }
+            for &param in parameters {
+                let Some(token) = tree.node(param).token else {
+                    continue;
+                };
+                let Some(&ty) = tree.children(param).first() else {
+                    continue;
+                };
+                let span = tree.node(ty).origin.span;
+                let kind = &item.text[(item.file_offset + span.start) as usize
+                    ..(item.file_offset + span.end) as usize];
+                params.push((
+                    tree.token_text(item.text, token).to_owned(),
+                    kind.to_owned(),
+                ));
+            }
+        }
+        entries.insert(name, Some(params));
+    }
 }
