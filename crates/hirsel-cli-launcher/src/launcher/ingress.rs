@@ -40,7 +40,7 @@ pub(super) enum Notice {
     FrontCapacity(u64, u64, u64),
     Withdrawn(u64),
     Ended(u64),
-    Sought(String),
+    Sought(u64, String),
     RowsRefused(Vec<EdgeRefused>),
     Linked(u64, Vec<u8>),
     Protected(u8, u64, u64, Vec<u8>),
@@ -607,8 +607,8 @@ impl Ingress {
                     }
                     (Some(3), Some(transfer), true) => notices.push(Notice::Withdrawn(transfer)),
                     (Some(4), Some(transfer), true) => notices.push(Notice::Ended(transfer)),
-                    (Some(5), Some(0), false) => match std::str::from_utf8(rest) {
-                        Ok(key) => notices.push(Notice::Sought(key.to_owned())),
+                    (Some(5), Some(ticket), false) => match std::str::from_utf8(rest) {
+                        Ok(key) => notices.push(Notice::Sought(ticket, key.to_owned())),
                         Err(_) => set_lost("invalid UTF-8 in Sought frame from ingress".into()),
                     },
                     (Some(&kind @ (9..=11)), Some(id), false) if rest.len() >= 8 => {

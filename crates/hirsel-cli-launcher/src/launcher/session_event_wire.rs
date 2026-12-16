@@ -483,6 +483,13 @@ session_wire!(Event, "event tag", w, r;
     61 => HandoverClaimLost(c, id) { c.put(w); w.u64(*id); }
         => Self::HandoverClaimLost(Child::get(r)?, r.u64()?),
     67 => Front(event) { event.put(w); } => Self::Front(FrontEvent::get(r)?),
+    68 => PlaceLink(child, key, name, slot) {
+        child.put(w);
+        w.bytes(key.as_bytes());
+        w.bytes(name.as_bytes());
+        w.u64(*slot);
+    }
+        => Self::PlaceLink(Child::get(r)?, r.string()?, r.string()?, r.u64()?),
     3 => Ended(c, end) {
         c.put(w);
         end.put(w);

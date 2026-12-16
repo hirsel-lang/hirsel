@@ -71,6 +71,11 @@ impl Fronts {
             .map(|a| &a.child)
     }
 
+    pub(super) fn link_holder(&self, transfer: u64, birth: &[u8; 41]) -> Option<&Child> {
+        self.holder(transfer)
+            .filter(|child| child.group.name.as_bytes() == birth)
+    }
+
     pub(super) fn link(&mut self, caller: &Child, n: u64, end: u64, key: &[u8]) -> Option<u64> {
         let ticket = self.ingress.as_mut()?.link(end, key)?;
         self.links.insert(ticket, (caller.clone(), n));
@@ -457,9 +462,18 @@ impl ChildSupervisor {
                     continue;
                 }
                 Notice::Linked(..) => continue,
-                Notice::Sought(key) => {
+                Notice::Sought(0, key) => {
                     wake_mark(&key, 0, "launcher_place_sought");
                     out.push(ChildNotice::Event(Event::PlaceSought(key)));
+                    continue;
+                }
+                Notice::Sought(ticket, key) => {
+                    if let Some((child, n)) = self.fronts.links.get(&ticket).cloned()
+                        && let Some(stream) = self.places_of(&child)
+                        && let Some(event) = stream.link_wake(n, ticket, &key, &child)
+                    {
+                        out.push(ChildNotice::Event(event));
+                    }
                     continue;
                 }
                 Notice::RowsRefused(rows) => {

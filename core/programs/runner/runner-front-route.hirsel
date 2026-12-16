@@ -55,7 +55,8 @@ type DirectoryOrder: send =
     | AdmitEdge(EdgeQuotaRequest)
     | StopPlace(Bytes, u64, RouteRole)
     | ResolvePlace(Bytes, Option[u64], Sender[PlaceAnswer])
-    | LinkPlace(Bytes, Sender[PlaceLink])
+    | LinkPlace(Bytes, Sender[PlaceLink], Option[(u64, Sender[IngressEvent])])
+    | CancelLink(Bytes, u64)
     | ResolveLocalHolder(Bytes, Sender[PlaceAnswer])
     | InspectRemoteHolder(Bytes, Sender[Option[u64]])
     | HoldPlace(Bytes, u64, store.ReaderHoldRequest)
@@ -148,11 +149,11 @@ fn local_certs_port(entry: PlaceEntry, holder_only: bool) -> Option[Sender[Front
 type PlaceWaiters {
     asked: bool,
     replies: List[(Option[u64], Sender[PlaceAnswer])],
-    links: List[Sender[PlaceLink]],
+    links: List[(u64, Sender[PlaceLink])],
 }
 
 fn answer_place_waiters(take waiting: PlaceWaiters, stopped: bool, asked: bool) {
-    for link in waiting.links {
+    for (_, link) in waiting.links {
         // try_send-drop-ok: requester-owned reply; failure means it gave up
         let _ = channel.try_send(
             link,
@@ -184,14 +185,14 @@ fn serve_place_waiters(key: Bytes, entry: PlaceEntry, mut waiting: Map[Bytes, Pl
         return
     }
     let mut kept: List[(Option[u64], Sender[PlaceAnswer])] = list.new()
-    let mut links: List[Sender[PlaceLink]] = list.new()
-    for link in parked.links {
+    let mut links: List[(u64, Sender[PlaceLink])] = list.new()
+    for (ticket, link) in parked.links {
         match holder_link(entry) {
             Some(answer) => {
                 // try_send-drop-ok: requester-owned reply; failure means it gave up
                 let _ = channel.try_send(link, answer)
             },
-            None => list.push(mut links, channel.sender(link)),
+            None => list.push(mut links, (ticket, channel.sender(link))),
         }
     }
     for (reader, reply) in parked.replies {
@@ -424,11 +425,17 @@ fn serve_front_directory(take job: (Receiver[DirectoryOrder], Option[PlaceSeek])
                 }
                 map.insert(mut waiting, take key, take parked)
             },
-            LinkPlace(take key, take reply) => {
-                if place_key_label(key) {
-                    // try_send-drop-ok: requester-owned reply
-                    let _ = channel.try_send(reply, LinkRefused(4u8))
-                    continue
+            LinkPlace(take key, take reply, take ingress) => {
+                let approved = match take ingress {
+                    Some((ticket, take events)) if ticket != 0u64 && place_key_label(key) => {
+                        Some((ticket, take events))
+                    },
+                    _ if place_key_label(key) => {
+                        // try_send-drop-ok: requester-owned reply
+                        let _ = channel.try_send(reply, LinkRefused(4u8))
+                        continue
+                    },
+                    _ => None,
                 }
                 if let Some(entry) = map.get(places, key) {
                     if let Some(answer) = holder_link(entry) {
@@ -449,10 +456,25 @@ fn serve_front_directory(take job: (Receiver[DirectoryOrder], Option[PlaceSeek])
                 if list.len(parked.replies) + list.len(parked.links) >= bound.waiters {
                     // try_send-drop-ok: requester-owned reply; failure means it gave up
                     let _ = channel.try_send(reply, LinkRefused(10u8))
-                } else {
-                    list.push(mut parked.links, take reply)
+                    map.insert(mut waiting, take key, take parked)
+                    continue
                 }
-                if !parked.asked {
+                let ticket = match view approved {
+                    Some((id, events)) => {
+                        if let Error(_) = channel.try_send(events, IngressSought(id, clone(key))) {
+                            // try_send-drop-ok: requester-owned reply
+                            let _ = channel.try_send(reply, LinkRefused(5u8))
+                            if list.len(parked.links) != 0u64 {
+                                map.insert(mut waiting, take key, take parked)
+                            }
+                            continue
+                        }
+                        id
+                    },
+                    None => 0u64,
+                }
+                list.push(mut parked.links, (ticket, take reply))
+                if ticket == 0u64 && !parked.asked {
                     if !ask_place_host(seek, key) {
                         answer_place_waiters(take parked, true, false)
                         continue
@@ -460,6 +482,21 @@ fn serve_front_directory(take job: (Receiver[DirectoryOrder], Option[PlaceSeek])
                     parked.asked = true
                 }
                 map.insert(mut waiting, take key, take parked)
+            },
+            CancelLink(take key, ticket) => {
+                let Some(take held) = map.remove(mut waiting, key) else {
+                    continue
+                }
+                let mut parked = take held
+                for i in 0u64 .. list.len(parked.links) {
+                    if parked.links[i].0 == ticket {
+                        let _ = list.remove(mut parked.links, i)
+                        break
+                    }
+                }
+                if list.len(parked.links) != 0u64 || list.len(parked.replies) != 0u64 {
+                    map.insert(mut waiting, take key, take parked)
+                }
             },
             FoundPlace(take key, finding) => {
                 let Some(take parked) = map.remove(mut waiting, key) else {
@@ -531,11 +568,29 @@ pub fn link_front_place(
     clock: Clock,
     end_ns: u64,
 ) -> Bytes waits {
+    directory_link(directory, take key, clock, end_ns, None)
+}
+
+fn directory_link(
+    directory: FrontDirectory,
+    take key: Bytes,
+    clock: Clock,
+    end_ns: u64,
+    take ingress: Option[(u64, Sender[IngressEvent])],
+) -> Bytes waits {
     if host.mono_ns(clock) >= end_ns {
         return b"\x14"
     }
+    let cancel = match view ingress {
+        Some((ticket, _)) if ticket != 0u64 && place_key_label(key) => {
+            Some(CancelLink(clone(key), ticket))
+        },
+        _ => None,
+    }
     let (reply, linking): (Sender[PlaceLink], Receiver[PlaceLink]) = channel.new(1u64)
-    if let Error(_) = channel.send(directory.orders, LinkPlace(take key, take reply)) {
+    if let Error(
+        _,
+    ) = channel.send(directory.orders, LinkPlace(take key, take reply, take ingress)) {
         return b"\x05"
     }
     match channel.receive_until(linking, At(clock, end_ns)) {
@@ -551,7 +606,12 @@ pub fn link_front_place(
             list.push(mut body, status)
             take body
         },
-        Error(Empty) => b"\x14",
+        Error(Empty) => {
+            if let Some(take order) = take cancel {
+                let _ = channel.send(directory.orders, take order)
+            }
+            b"\x14"
+        },
         Error(Closed) => b"\x05",
     }
 }

@@ -3543,7 +3543,12 @@ An origin-free class issues `<front-origin>/place/<PlaceKey>/hirsel`. The origin
 its concrete listener, or empty for an unbound `:0` Hub. An unspecified listener
 address uses loopback. A caller dials an `http(s)` base as `ws(s)`. The Hub registry
 uses the launcher's resolved origin for every Reach it returns. `places.wire` uses the
-issued base verbatim for scope, Net and public fallback.
+issued base verbatim for scope, Net and public fallback. An origin-free class
+publishes no birth route, including on loopback. A native parent can open a
+bound Wire session with `runner.wire_client.place_route` and a resolver that
+calls `places.wire(p, n, reach, AnyHostLink, room)`. The default policy remains
+`PublicOnly`. A private link still performs the ordinary Wire handshake and
+the child's Caller binding.
 
 Front serves `/` and `/hirsel` on the isolated origin for that birth alone. The shared
 `/place/<PlaceKey>/` path remains an inert relay. A route exists from the commit that
@@ -4575,7 +4580,13 @@ as `PlaceSought(key)`. The host answers `PlaceFound(key, finding)`, which the la
 orders as `Found(3, finding, key)`: 1 no Place is registered under the key, 2 the host
 does not wake the Place, 3 the host is waking it. For a non-PublicOnly `0c` the Hub admitted, the launcher orders
 `Link(5, ticket, end_ns, key)`. Its key is the target's birth, and its ticket is never
-reused on an ingress. The ingress answers `Linked(8, ticket, answer)` off its order
+reused on an ingress. On a cold birth the directory sends `Sought(5, ticket, key)`
+with the nonzero link ticket. The launcher checks the live request, birth and
+deadline before sending `PlaceLink(child, key, parameter, position)` to the host.
+The host checks the serving grant and class before looking up or waking the birth.
+A zero-ticket seek cannot wake a class child. The launcher offers a link only to
+the selected holder of that same birth.
+The ingress answers `Linked(8, ticket, answer)` off its order
 loop, so a cold key's wait never holds up the `Found` that ends it. The answer is `00 00`
 for the public route, `00 01 ‖ u64le(transfer)` for the holder attached under that
 transfer, or one status byte: `3` the host found no Place, `5` the host could not be

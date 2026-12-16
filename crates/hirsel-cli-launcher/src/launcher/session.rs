@@ -477,6 +477,7 @@ pub enum Event {
     RecoveredAssembly(Attempt, Vec<u8>, Vec<u8>, u64, u64, Work, Vec<u8>),
     StoreDeleted(String),
     PlacesAsked(Child, u64, String, Vec<u8>),
+    PlaceLink(Child, String, String, u64),
     PlaceSought(String),
     LinkEnded(u64, End),
     JournalConnected(u64),

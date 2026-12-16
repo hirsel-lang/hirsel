@@ -31,8 +31,8 @@ struct Flight {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkStep {
-    Scope([u8; 41], exchange::LinkPolicy),
-    Directory(u64, exchange::LinkPolicy),
+    Scope([u8; 41], exchange::LinkPolicy, u64),
+    Directory(u64, exchange::LinkPolicy, u64, [u8; 41]),
 }
 
 pub(super) struct Scoped {
@@ -45,6 +45,7 @@ pub(super) struct LocalLink {
     policy: exchange::LinkPolicy,
     id: NonZeroU64,
     registration: u64,
+    birth: [u8; 41],
 }
 
 fn directory_reply(reply: &[u8]) -> Option<Result<u64, &[u8]>> {
@@ -257,20 +258,7 @@ impl PlacesStream {
             return self.answer(id, &[BUSY]);
         }
         let param = u64::from_le_bytes(tail[..8].try_into().expect("a checked tail"));
-        let name = self
-            .grants
-            .params
-            .iter()
-            .find(|(at, _)| *at == param)
-            .map(|(_, name)| name.clone())
-            .or_else(|| {
-                self.grants
-                    .called
-                    .iter()
-                    .find(|s| s.position == param && s.source.direction() == HostDirection::ToHub)
-                    .map(|s| s.name.clone())
-            });
-        let Some(name) = name else {
+        let Some(name) = self.link_parameter(param) else {
             return self.answer(id, &[DENIED]);
         };
         if !matches!(child.role, super::super::session::Role::Serving(_)) {
@@ -292,7 +280,7 @@ impl PlacesStream {
             Flight {
                 id,
                 end,
-                link: Some(LinkStep::Scope(*birth, policy)),
+                link: Some(LinkStep::Scope(*birth, policy, param)),
             },
         );
         notices.push(ChildNotice::Event(Event::PlacesAsked(
@@ -301,6 +289,37 @@ impl PlacesStream {
             name,
             packet,
         )));
+    }
+
+    fn link_parameter(&self, param: u64) -> Option<String> {
+        self.grants
+            .params
+            .iter()
+            .find(|(at, _)| *at == param)
+            .map(|(_, name)| name.clone())
+            .or_else(|| {
+                self.grants
+                    .called
+                    .iter()
+                    .find(|s| s.position == param && s.source.direction() == HostDirection::ToHub)
+                    .map(|s| s.name.clone())
+            })
+    }
+
+    pub(super) fn link_wake(&self, n: u64, ticket: u64, key: &str, child: &Child) -> Option<Event> {
+        let flight = self.flights.get(&n)?;
+        let LinkStep::Directory(expected, _, param, birth) = flight.link? else {
+            return None;
+        };
+        if expected != ticket || key.as_bytes() != birth || late(flight.end) {
+            return None;
+        }
+        Some(Event::PlaceLink(
+            child.clone(),
+            key.to_owned(),
+            self.link_parameter(param)?,
+            param,
+        ))
     }
 
     fn source(&self, child: &Child) -> Option<[u8; 41]> {
@@ -442,7 +461,7 @@ impl PlacesStream {
             self.reply(reply);
         } else if let Some(Flight { id, end, link }) = self.flights.remove(&n) {
             if let Some(step) = link {
-                let LinkStep::Scope(birth, policy) = step else {
+                let LinkStep::Scope(birth, policy, _) = step else {
                     self.flights.insert(n, Flight { id, end, link });
                     return None;
                 };
@@ -478,11 +497,11 @@ impl PlacesStream {
         let Some(flight) = self.flights.get_mut(&n) else {
             return;
         };
-        let Some(LinkStep::Scope(_, policy)) = flight.link else {
+        let Some(LinkStep::Scope(birth, policy, param)) = flight.link else {
             return;
         };
         match ticket {
-            Some(ticket) => flight.link = Some(LinkStep::Directory(ticket, policy)),
+            Some(ticket) => flight.link = Some(LinkStep::Directory(ticket, policy, param, birth)),
             None => {
                 let id = flight.id;
                 self.flights.remove(&n);
@@ -500,7 +519,7 @@ impl PlacesStream {
         reply: &[u8],
         notices: &mut Vec<ChildNotice>,
     ) -> Option<LocalLink> {
-        let LinkStep::Directory(expected, policy) = self.flights.get(&n)?.link? else {
+        let LinkStep::Directory(expected, policy, _, birth) = self.flights.get(&n)?.link? else {
             return None;
         };
         if expected != ticket {
@@ -515,6 +534,7 @@ impl PlacesStream {
                 return Some(LocalLink {
                     id,
                     registration,
+                    birth,
                     policy,
                 });
             }
@@ -763,7 +783,7 @@ impl ChildSupervisor {
 
     fn mint_link(&mut self, caller: &Child, local: &LocalLink) -> Minted {
         let registration = local.registration;
-        let Some(holder) = self.fronts.holder(registration).cloned() else {
+        let Some(holder) = self.fronts.link_holder(registration, &local.birth).cloned() else {
             return Minted::Refused(UNAVAILABLE);
         };
         let Some((birth, hub)) = self
@@ -850,7 +870,7 @@ impl ChildSupervisor {
         self.update_places_deadline(child, stream.deadline(), None);
     }
 
-    fn places_of(&mut self, child: &Child) -> Option<&mut PlacesStream> {
+    pub(super) fn places_of(&mut self, child: &Child) -> Option<&mut PlacesStream> {
         if let Some(stream) = super::packed::starting_in(&mut self.named_packs, child)
             .and_then(|prepared| prepared.places.as_mut())
         {

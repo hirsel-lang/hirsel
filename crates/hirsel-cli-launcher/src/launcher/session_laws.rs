@@ -509,6 +509,10 @@ fn session_vectors() {
             "2f0000000100000067030000000000000001000000070000000000000001000000a3".into(),
         ),
         (
+            Event::PlaceLink(serving(), "c".into(), "p".into(), 2),
+            "4400000001000000670300000000000000010000000700000000000000010000006301000000700200000000000000".into(),
+        ),
+        (
             Event::Inventory(
                 vec![
                     ChildState {
@@ -983,17 +987,13 @@ pub(in crate::launcher) fn serve_fixture(activation: u64, candidate: Option<u64>
     }
 }
 
-#[path = "session_journal_law.rs"]
-mod journal;
-
-#[path = "session_hub_laws.rs"]
-mod hub;
-
 #[path = "session_fork_law.rs"]
 mod fork;
-
-#[path = "session_manifest_law.rs"]
-mod manifest;
-
 #[path = "session_handover_laws.rs"]
 mod handover;
+#[path = "session_hub_laws.rs"]
+mod hub;
+#[path = "session_journal_law.rs"]
+mod journal;
+#[path = "session_manifest_law.rs"]
+mod manifest;

@@ -516,7 +516,17 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
         relay.direct(&child, n, ticket, &mut Vec::new());
         scoped
     };
+    let key = std::str::from_utf8(&packet[9..50]).unwrap();
+    assert!(relay.link_wake(n, 1, key, &child).is_none());
     let scoped = admit(&mut relay, n, Some(1));
+    assert!(relay.link_wake(n, 2, key, &child).is_none());
+    assert!(
+        relay
+            .link_wake(n, 1, &format!("c{}", "x".repeat(40)), &child)
+            .is_none()
+    );
+    assert!(matches!(relay.link_wake(n, 1, key, &child),
+        Some(Event::PlaceLink(c, k, name, 3)) if c == child && k == key && name == "sessions"));
     assert_eq!((&scoped.birth[..], scoped.end), (&packet[9..50], end));
     assert!(
         relay
@@ -575,6 +585,11 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
     client.write_all(&cancel.encode().unwrap()).unwrap();
     relay.read(&child, &mut notices);
     assert_eq!(heard(&mut client), answer(fixture_id + 12, &[20]));
+    assert!(
+        relay
+            .link_wake(cancelled, 12, &"c".repeat(41), &child)
+            .is_none()
+    );
     assert!(
         relay
             .linked(&child, cancelled, 12, &local, &mut Vec::new())
@@ -874,6 +889,11 @@ fn withdrawing_holder_refuses_link_and_cutover_hands_new_registration() {
     fronts.set_accepting(target_group, 8, holder_new.clone(), false);
     assert!(fronts.holder(7).is_none());
     assert_eq!(fronts.holder(8), Some(&holder_new));
+    assert!(fronts.link_holder(8, &[b'c'; 41]).is_none());
+    assert_eq!(
+        fronts.link_holder(8, holder_new.group.name.as_bytes().try_into().unwrap()),
+        Some(&holder_new)
+    );
 
     caller_client.write_all(&link_frame(2)).unwrap();
     caller_stream.read(&caller, &mut notices);
