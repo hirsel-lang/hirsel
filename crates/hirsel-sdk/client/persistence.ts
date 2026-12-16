@@ -116,6 +116,9 @@ export interface MemoryLedger {
     stream: string, settled: bigint | undefined, shareRequest: boolean): void;
   commitReceipt(slots: readonly MemorySlot[], count?: number): void;
   commitReceiptOne(slot: MemorySlot): void;
+  commitDirectSettle(slots: readonly MemorySlot[], count: number, settledStreams: readonly string[],
+    settledPositions: readonly bigint[], settledCount: number): void;
+  commitDirectSettleOne(slot: MemorySlot, stream: string, settled: bigint | undefined): void;
 }
 // The installation shell, directory, stream records and pending records are mutable working
 // state between read and write. Nested caller, want, args, http and stream id are immutable once stored.

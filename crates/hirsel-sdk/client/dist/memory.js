@@ -383,6 +383,8 @@ export class MemoryStorage {
             commitSettleOne: (slot, delivery, retained, stream, settled, shareRequest) => this.applySettleOne(slot, delivery, retained, stream, settled, shareRequest),
             commitReceipt: (slots, count = slots.length) => this.applyReceipt(slots, count),
             commitReceiptOne: slot => this.applyReceiptOne(slot),
+            commitDirectSettle: (slots, count, settledStreams, settledPositions, settledCount) => this.applyDirectSettle(slots, count, settledStreams, settledPositions, settledCount),
+            commitDirectSettleOne: (slot, stream, settled) => this.applyDirectSettleOne(slot, stream, settled),
         };
         this.ledgerApi = Object.assign(new LedgerView(() => (/**
          * @type {Installation}
@@ -1097,6 +1099,63 @@ export class MemoryStorage {
     applyReceipt(slots, count) {
         for (let i = 0; i < count; i++)
             this.applyReceiptOne(slots[i]);
+    }
+    /**
+     * @param {MemorySlot} raw
+     * @param {string} stream
+     * @param {bigint | undefined} settled
+     * @returns {void}
+     */
+    applyDirectSettleOne(raw, stream, settled) {
+        if (settled !== undefined)
+            (/**
+             * @type {import("./persistence.js").QueueHeader}
+             */
+            ((/**
+             * @type {StreamRecord}
+             */
+            ((/**
+             * @type {Installation}
+             */
+            (this.installation)).streams[stream])).ordered)).settled = settled;
+        const slot = (/**
+         * @type {OwnedSlot}
+         */
+        (raw)), ledger = slot.ledger;
+        ledger.remove(slot);
+        if (ledger.count === 0 && this.ledgers.size > 64)
+            this.deleteLedger(ledger);
+    }
+    /**
+     * @param {readonly MemorySlot[]} slots
+     * @param {number} count
+     * @param {readonly string[]} settledStreams
+     * @param {readonly bigint[]} settledPositions
+     * @param {number} settledCount
+     * @returns {void}
+     */
+    applyDirectSettle(slots, count, settledStreams, settledPositions, settledCount) {
+        const streams = (/**
+         * @type {Installation}
+         */
+        (this.installation)).streams;
+        for (let i = 0; i < settledCount; i++)
+            (/**
+             * @type {import("./persistence.js").QueueHeader}
+             */
+            ((/**
+             * @type {StreamRecord}
+             */
+            (streams[settledStreams[i]])).ordered)).settled = settledPositions[i];
+        for (let i = 0; i < count; i++) {
+            const slot = (/**
+             * @type {OwnedSlot}
+             */
+            (slots[i])), ledger = slot.ledger;
+            ledger.remove(slot);
+            if (ledger.count === 0 && this.ledgers.size > 64)
+                this.deleteLedger(ledger);
+        }
     }
     /**
      * @param {string} key

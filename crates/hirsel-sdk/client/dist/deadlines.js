@@ -21,6 +21,7 @@ export class Deadlines {
     () => []));
     first = new Float64Array(slots).fill(Infinity);
     next = Infinity;
+    ageNext = Infinity;
     armed = Infinity;
     count = 0;
     /**
@@ -44,7 +45,41 @@ export class Deadlines {
      * @param {Clock} clock
      * @returns {boolean}
      */
-    dueClock(clock) { return this.count !== 0 && this.next <= clock.now(); }
+    dueClock(clock) { return (this.count !== 0 || this.ageNext !== Infinity) && this.next <= clock.now(); }
+    /**
+     * @param {number} at
+     * @returns {void}
+     */
+    watchAge(at) {
+        if (at >= this.ageNext)
+            return;
+        this.ageNext = at;
+        if (at < this.next) {
+            this.next = at;
+            this.arm();
+        }
+    }
+    /**
+     * @param {number} now
+     * @returns {boolean}
+     */
+    takeAge(now) {
+        if (this.ageNext > now)
+            return false;
+        this.ageNext = Infinity;
+        return true;
+    }
+    /**
+     * @param {number} at
+     * @returns {void}
+     */
+    resetAge(at) {
+        this.ageNext = at;
+        if (at < this.next) {
+            this.next = at;
+            this.arm();
+        }
+    }
     /**
      * @param {QueuedCall} call
      * @returns {void}
@@ -118,7 +153,12 @@ export class Deadlines {
          * @type {QueuedCall[]}
          */
         const due = [];
-        this.next = Infinity;
+        if (this.armed <= now && this.timer !== undefined) {
+            this.clock.clear(this.timer);
+            this.timer = undefined;
+            this.armed = Infinity;
+        }
+        this.next = this.ageNext;
         for (let i = 0; i < slots; i++) {
             if (this.first[i] <= now) {
                 this.first[i] = Infinity;
@@ -151,7 +191,7 @@ export class Deadlines {
         if (this.timer !== undefined)
             this.clock.clear(this.timer);
         this.timer = undefined;
-        this.next = this.armed = Infinity;
+        this.next = this.ageNext = this.armed = Infinity;
         this.count = 0;
         for (const rows of this.buckets) {
             for (const call of rows)

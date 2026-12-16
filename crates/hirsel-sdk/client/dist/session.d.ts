@@ -82,6 +82,8 @@ export declare abstract class Session {
     protected readonly stateListeners: Set<(state: State, lastCloseCode?: number) => void>;
     protected readonly intentListeners: Set<() => void>;
     protected nextIntent: bigint;
+    protected nextIntentNum: number;
+    protected mintIntent(): bigint;
     protected makeSubscriptions(): Subscriptions;
     protected calls: Fifo<QueuedCall>;
     protected readonly queues: Queues;

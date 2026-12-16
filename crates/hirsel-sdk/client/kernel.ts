@@ -18,6 +18,7 @@ const none = {tag: 'None'} as const;
 const some = <T>(value: T): Option<T> => ({tag: 'Some', value});
 const queuedPhase: IntentPhase = {tag: 'Queued'};
 const preparingPhase: IntentPhase = {tag: 'Preparing'};
+const sentPhase: IntentPhase = {tag: 'Sent', value: 0n};
 const deferredIntent = new Uint8Array(0);
 const maxU64 = 0xffffffffffffffffn;
 const add = (a: Budget, b: Budget) => ({bytes: a.bytes + b.bytes, work: a.work + b.work});
@@ -45,6 +46,7 @@ interface Operation {
 }
 type IntentKey = bigint | string;
 
+type PendingRow = PendingIntent & {sentPosition?: bigint; directSlot?: number};
 const retained = (row: PendingIntent) => row.phase.tag === 'Retained';
 const slotBits = 6;
 class PendingTable {
@@ -52,14 +54,14 @@ class PendingTable {
   // the full ID alongside each row. Wraparound, gaps and long-lived retained
   // calls can collide, so an occupied slot spills to the general table.
   private readonly keys = new Array<bigint | undefined>(1 << slotBits);
-  private readonly slots = new Array<PendingIntent | undefined>(1 << slotBits);
+  private readonly slots = new Array<PendingRow | undefined>(1 << slotBits);
   private singleKey?: IntentKey;
-  private singleRow?: PendingIntent;
+  private singleRow?: PendingRow;
   private count = 0;
-  private readonly rows = new KeyTable<PendingIntent>();
+  private readonly rows = new KeyTable<PendingRow>();
 
   get size(): number { return this.singleRow ? 1 : this.count + this.rows.size; }
-  snapshotEntries(): Array<readonly [IntentKey, PendingIntent]> {
+  snapshotEntries(): Array<readonly [IntentKey, PendingRow]> {
     if (this.singleRow) return [[this.singleKey!, this.singleRow]];
     const out = this.rows.snapshotEntries();
     for (let i = 0; i < this.keys.length; i++) {
@@ -69,7 +71,7 @@ class PendingTable {
     return out;
   }
 
-  get(key: IntentKey): PendingIntent | undefined {
+  get(key: IntentKey): PendingRow | undefined {
     if (this.singleRow) return this.singleKey === key ? this.singleRow : undefined;
     if (this.count && typeof key === 'bigint') {
       const i = Number(BigInt.asUintN(slotBits, key));
@@ -77,53 +79,108 @@ class PendingTable {
     }
     return this.rows.get(key);
   }
-  add(key: IntentKey, row: PendingIntent): void {
+  add(key: IntentKey, row: PendingRow): void {
     if (this.singleRow) {
       this.insert(this.singleKey!, this.singleRow);
       this.singleKey = this.singleRow = undefined;
     } else if (this.count === 0 && this.rows.size === 0) {
       this.singleKey = key;
       this.singleRow = row;
+      row.directSlot = -1;
       return;
     }
     this.insert(key, row);
   }
-  private insert(key: IntentKey, row: PendingIntent): void {
+  addDirect(key: bigint, row: PendingRow, slot: number): void {
+    if (this.singleRow) {
+      const prev = this.singleRow;
+      const prevKey = this.singleKey!;
+      this.singleKey = this.singleRow = undefined;
+      prev.directSlot = undefined;
+      this.insert(prevKey, prev);
+    } else if (this.count === 0 && this.rows.size === 0) {
+      this.singleKey = key;
+      this.singleRow = row;
+      row.directSlot = -1;
+      return;
+    }
+    if (this.keys[slot] === undefined) {
+      this.keys[slot] = key;
+      this.slots[slot] = row;
+      row.directSlot = slot;
+      this.count++;
+      return;
+    }
+    this.rows.set(key, row);
+  }
+  hasDirect(key: bigint, slot: number): boolean {
+    if (this.singleRow) return this.singleKey === key;
+    if (this.count && this.keys[slot] === key) return true;
+    return this.rows.size !== 0 && this.rows.has(key);
+  }
+  private insert(key: IntentKey, row: PendingRow): void {
     // Keep restored rows in insertion order even when their orders tie.
     if (row.intent === deferredIntent && typeof key === 'bigint') {
       const i = Number(BigInt.asUintN(slotBits, key));
       if (this.keys[i] === undefined) {
         this.keys[i] = key;
         this.slots[i] = row;
+        row.directSlot = i;
         this.count++;
         return;
       }
     }
+    row.directSlot = undefined;
     this.rows.set(key, row);
   }
-  remove(key: IntentKey, keepRetained = false): PendingIntent | undefined {
+  remove(key: IntentKey, keepRetained = false): PendingRow | undefined {
     if (this.singleRow) {
       const row = this.singleRow;
-      if (this.singleKey !== key || (keepRetained && retained(row))) return;
+      if (this.singleKey !== key || (keepRetained && row.phase.tag === 'Retained')) return;
       this.singleKey = this.singleRow = undefined;
+      row.directSlot = undefined;
       return row;
     }
     if (this.count && typeof key === 'bigint') {
       const i = Number(BigInt.asUintN(slotBits, key));
       if (this.keys[i] === key) {
         const row = this.slots[i]!;
-        if (keepRetained && retained(row)) return;
+        if (keepRetained && row.phase.tag === 'Retained') return;
         this.keys[i] = this.slots[i] = undefined;
+        row.directSlot = undefined;
         this.count--;
         return row;
       }
     }
     return this.rows.take(key, keepRetained ? retained : undefined);
   }
+  removeDirect(key: bigint, row?: PendingRow): PendingRow | undefined {
+    if (this.singleRow) {
+      const current = this.singleRow;
+      if (this.singleKey !== key || current.phase.tag === 'Retained') return;
+      this.singleKey = this.singleRow = undefined;
+      current.directSlot = undefined;
+      return current;
+    }
+    const i = row?.directSlot;
+    if (i !== undefined && i >= 0 && this.keys[i] === key) {
+      const current = this.slots[i]!;
+      if (current.phase.tag === 'Retained') return;
+      this.keys[i] = this.slots[i] = undefined;
+      current.directSlot = undefined;
+      this.count--;
+      return current;
+    }
+    return this.remove(key, true);
+  }
   clear(): void {
+    if (this.singleRow) this.singleRow.directSlot = undefined;
     this.singleKey = this.singleRow = undefined;
-    this.keys.fill(undefined);
-    this.slots.fill(undefined);
+    for (let i = 0; i < this.slots.length; i++) {
+      const row = this.slots[i];
+      if (row) row.directSlot = undefined;
+      this.keys[i] = this.slots[i] = undefined;
+    }
     this.count = 0;
     this.rows.clear();
   }
@@ -437,17 +494,21 @@ export function pendingIntents(state: KernelState, includeArguments: boolean) {
   return intents.map(([key, {arguments: bytes, ...record}]) => {
     const id = record.intent.byteLength === 16 ? record.intent.slice()
       : typeof key === 'bigint' ? encodeIntentId(key) : record.intent.slice();
+    const phase: IntentPhase = record.phase === sentPhase
+      ? {tag: 'Sent', value: record.sentPosition!}
+      : structuredClone(record.phase);
     const safe = {intent: id, queue: record.queue.slice(), order: record.order,
-      entry: copyWant(record.entry), phase: structuredClone(record.phase)};
+      entry: copyWant(record.entry), phase};
     return includeArguments ? {...safe, arguments: bytes.slice()} : safe;
   });
 }
 
 // Direct zero-AST call admission for non-tapped live clients. Preserves exact kernel checks and argument isolation.
 export function admitCallDirect(state: KernelState, key: bigint, entry: Want, copyEntry: boolean, args: Uint8Array,
-  queue: Uint8Array): PendingIntent | 'Malformed' | 'Capacity' {
+  queue: Uint8Array, slotHint?: number): PendingIntent | 'Malformed' | 'Capacity' {
+  const slot = slotHint ?? Number(BigInt.asUintN(slotBits, key));
   if (state.order === maxU64 || (queue.byteLength !== 0 && queue.byteLength !== 16) ||
-      !state.open || state.ended || state.pending.get(key)) return 'Malformed';
+      !state.open || state.ended || state.pending.hasDirect(key, slot)) return 'Malformed';
   if (queue.byteLength !== 0) {
     if (!state.stored.admit(args.byteLength, state.bounds)) return 'Capacity';
   } else {
@@ -459,23 +520,30 @@ export function admitCallDirect(state: KernelState, key: bigint, entry: Want, co
   }
   const order = ++state.order;
   // Isolate caller-supplied argument bytes at admission so later caller mutation cannot affect stored/sent bytes.
-  const row: PendingIntent = {intent: deferredIntent, queue, entry: copyEntry ? copyWant(entry) : entry,
-    arguments: new Uint8Array(args), order, phase: queuedPhase};
-  state.pending.add(key, row);
+  const row: PendingRow = {intent: deferredIntent, queue, entry: copyEntry ? copyWant(entry) : entry,
+    arguments: new Uint8Array(args), order, phase: queuedPhase, sentPosition: undefined, directSlot: undefined};
+  state.pending.addDirect(key, row, slot);
   return row;
 }
 
 // The IntentPhases update of a send-once intent on the wire, without the reduction.
 export function setPreparingPhase(state: KernelState, intent: bigint, row?: PendingIntent): void {
-  const target = row ?? state.pending.get(intent);
-  if (target) target.phase = preparingPhase;
+  const target = (row ?? state.pending.get(intent)) as PendingRow | undefined;
+  if (target) { target.phase = preparingPhase; target.sentPosition = undefined; }
 }
 
 export function setSentPhase(state: KernelState, intent: bigint, position: bigint, row?: PendingIntent): void {
-  const target = row ?? state.pending.get(intent);
+  const target = (row ?? state.pending.get(intent)) as PendingRow | undefined;
   if (!target) return;
-  if (target.phase.tag === 'Sent') target.phase.value = position;
-  else target.phase = {tag: 'Sent', value: position};
+  target.phase = sentPhase;
+  target.sentPosition = position;
+}
+
+export function forgetDirect(state: KernelState, key: bigint, row?: PendingIntent): void {
+  const removed = state.pending.removeDirect(key, row as PendingRow | undefined);
+  if (!removed) return;
+  if (removed.queue.byteLength !== 0) state.stored.remove(removed.arguments.byteLength);
+  else state.pendingBytes -= intentBytes(removed);
 }
 
 // Fast-path Offer+Pull+Release for steady-state non-tapped reply batches when the queue is empty and within budget.
@@ -629,7 +697,7 @@ export function step(state: KernelState, input: KernelEvent, callKey?: bigint): 
     case 'IntentPhases': {
       for (const {intent, phase} of input.updates) {
         const row = state.pending.get(intent);
-        if (row) row.phase = phase;
+        if (row) { row.phase = phase; row.sentPosition = undefined; }
       }
       return result(state);
     }

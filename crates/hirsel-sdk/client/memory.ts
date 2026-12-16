@@ -223,6 +223,9 @@ export class MemoryStorage implements Storage {
         this.applySettleOne(slot, delivery, retained, stream, settled, shareRequest),
       commitReceipt: (slots, count = slots.length) => this.applyReceipt(slots, count),
       commitReceiptOne: slot => this.applyReceiptOne(slot),
+      commitDirectSettle: (slots, count, settledStreams, settledPositions, settledCount) =>
+        this.applyDirectSettle(slots, count, settledStreams, settledPositions, settledCount),
+      commitDirectSettleOne: (slot, stream, settled) => this.applyDirectSettleOne(slot, stream, settled),
     };
     this.ledgerApi = Object.assign(new LedgerView(() => this.installation!.caller, () => this.mutationEpoch), methods);
   }
@@ -642,6 +645,24 @@ export class MemoryStorage implements Storage {
 
   private applyReceipt(slots: readonly MemorySlot[], count: number): void {
     for (let i = 0; i < count; i++) this.applyReceiptOne(slots[i]);
+  }
+
+  private applyDirectSettleOne(raw: MemorySlot, stream: string, settled: bigint | undefined): void {
+    if (settled !== undefined) this.installation!.streams[stream]!.ordered!.settled = settled;
+    const slot = raw as OwnedSlot, ledger = slot.ledger;
+    ledger.remove(slot);
+    if (ledger.count === 0 && this.ledgers.size > 64) this.deleteLedger(ledger);
+  }
+
+  private applyDirectSettle(slots: readonly MemorySlot[], count: number, settledStreams: readonly string[],
+    settledPositions: readonly bigint[], settledCount: number): void {
+    const streams = this.installation!.streams;
+    for (let i = 0; i < settledCount; i++) streams[settledStreams[i]]!.ordered!.settled = settledPositions[i];
+    for (let i = 0; i < count; i++) {
+      const slot = slots[i] as OwnedSlot, ledger = slot.ledger;
+      ledger.remove(slot);
+      if (ledger.count === 0 && this.ledgers.size > 64) this.deleteLedger(ledger);
+    }
   }
 
   async image(key: string): Promise<Uint8Array | null> {

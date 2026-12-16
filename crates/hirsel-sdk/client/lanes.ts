@@ -5,7 +5,7 @@ import {ClientError, type EntryKind, type Options} from './client-api.js';
 import {empty} from './fifo.js';
 import type {FindWant} from './bindings.js';
 import {CorruptState, fresh, intact, leaseStreams, maxU64, recover, sameCaller, type Caller, type HttpRequest, type Installation, type Lease, type Pending, type Storage, type StreamId, type StreamRecord} from './persistence.js';
-import {defaultFrameMax, callHeader, callItemBytes, callsMax, localItemBytes, type SendWindow} from './credit.js';
+import {defaultFrameMax, callHeader, callItemBytes, callsMax, entryKey, localItemBytes, type SendWindow} from './credit.js';
 import type {CallItem, CallStart, Done, LocalDone, LocalItem, Want, WindowWant} from './protocol/frame.js';
 import type {Outcome} from './outcome.js';
 import {intentBytes} from './publication-driver.js';
@@ -18,7 +18,7 @@ export interface Waiter {
   resolve: (outcome: Outcome<Uint8Array>) => void; reject: (error: unknown) => void;
   intent: bigint; order: bigint; deadlineAt?: number; validate?: (bytes: Uint8Array) => unknown;
 }
-export interface Binding { readonly slot: number; readonly kind: EntryKind }
+export interface Binding { readonly slot: number; readonly kind: EntryKind; readonly once: boolean; readonly entryKey: Uint8Array }
 export type Leased = readonly [stream: string, lease: Lease, binding?: Binding];
 export interface QueuedCall extends Waiter {
   want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest;
@@ -52,6 +52,7 @@ export class TypedCall<R> implements QueuedCall {
   reject!: (error: unknown) => void;
   private bytes?: Uint8Array = undefined;
   private decodedValue?: R = undefined;
+  private isError = false;
 
   constructor(readonly intent: bigint, readonly pendingRow: PendingIntent, readonly binding: Binding | undefined,
     readonly http: HttpRequest | undefined, private readonly decode: (bytes: Uint8Array) => R) {
@@ -65,16 +66,18 @@ export class TypedCall<R> implements QueuedCall {
       const value = this.decode(bytes);
       this.decodedValue = value;
       this.bytes = bytes;
-      if (domainError(value)) (this.answer as {domainError: () => boolean}).domainError = yesError;
+      const err = domainError(value);
+      this.isError = err;
+      if (err) (this.answer as {domainError: () => boolean}).domainError = yesError;
     }
     return this.decodedValue!;
   }
   validate(bytes: Uint8Array): void { if (!this.http) this.read(bytes); }
-  failed(bytes: Uint8Array): boolean { return domainError(this.read(bytes)); }
+  failed(bytes: Uint8Array): boolean { return this.bytes === bytes ? this.isError : domainError(this.read(bytes)); }
   resolve(outcome: Outcome<Uint8Array>): void {
     try {
       if (outcome.tag === 'Returned') {
-        const value = this.read(outcome.value);
+        const value = this.bytes === outcome.value ? this.decodedValue! : this.read(outcome.value);
         this.bytes = undefined;
         this.decodedValue = undefined;
         this.accept({tag: 'Returned', value});
@@ -100,8 +103,8 @@ export function rejectLaneCall(lane: Lane, error: Error): void {
   call?.reject(error);
 }
 
-export function indexBindings(findWant: FindWant, kinds: readonly EntryKind[]) {
-  const bindings = kinds.map((kind, slot): Binding => ({slot, kind}));
+export function indexBindings(findWant: FindWant, kinds: readonly EntryKind[], wants: readonly Want[]) {
+  const bindings = kinds.map((kind, slot): Binding => ({slot, kind, once: unrecovered(wants[slot]), entryKey: entryKey(wants[slot])}));
   return (want: Want): Binding | undefined => bindings[findWant(want) ?? -1];
 }
 

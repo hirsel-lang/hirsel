@@ -14,6 +14,7 @@ export interface Item {
     readonly key: string;
     readonly queue: Queue;
     readonly call: QueuedCall;
+    readonly once: boolean;
     slotIndex?: number;
     inFlight?: bigint;
     durable: boolean;
@@ -52,6 +53,7 @@ export interface Issued {
     item: Item;
     position: bigint;
     bytes: bigint;
+    bytesNum?: number;
     once: boolean;
     seenStamp: number;
 }
@@ -71,11 +73,13 @@ export declare class OrderedSends {
     private head;
     private count;
     private readonly pool;
-    bytes: bigint;
+    private byteCount;
+    private bigBytes;
+    get bytes(): bigint;
     get size(): number;
     values(): IterableIterator<Issued>;
     clear(): void;
-    add(issued: Issued, charge?: bigint): void;
+    add(issued: Issued, charge?: bigint | number): void;
     private indexRun;
     get(id: bigint, offset?: number): Issued | undefined;
     take(id: bigint, claim: Claim, item: Item, position: bigint, bytes: number, once: boolean): Issued;
@@ -247,6 +251,7 @@ export declare class Queues {
     present(items: readonly Item[], count?: number): void;
     applySettlement(item: Item, edits: QueueEdits): void;
     applyMemorySettlement(item: Item): void;
+    forgetMemoryDirect(item: Item): void;
     private returnedError;
     publish(item: Item, outcome: Outcome<Uint8Array>, deliveryVersion: bigint): void;
     finish(ended: ReadonlyArray<readonly [Item, Outcome<Uint8Array> | RetainedOutcome, bigint?]>): Promise<void>;

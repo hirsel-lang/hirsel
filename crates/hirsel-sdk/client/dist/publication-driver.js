@@ -1,5 +1,5 @@
 /**
- * @import {Item} from './queues.js'
+ * @import {Item, ReplySettlement} from './queues.js'
  */
 /**
  * @import {QueueReply} from './protocol/frame.js'
@@ -13,7 +13,7 @@ import { replyBytes } from './inbox.js';
 /**
  * @import {KernelEvent, KernelState, Transition} from './kernel.js'
  */
-import { frameFitCost, frameFits, publishBatchDirect, releaseBatchDirect } from './kernel.js';
+import { forgetDirect, frameFitCost, frameFits, publishBatchDirect, releaseBatchDirect } from './kernel.js';
 /**
  * @import {Completion, Lane, Waiter} from './lanes.js'
  */
@@ -69,7 +69,9 @@ function codecFate({ intent, deliveryVersion, outcome, localRefusal }, state) {
  * @typedef {{ readonly fate: Fate; readonly call?: Waiter }} Delivery
  */
 /**
- * @typedef {{ readonly plainReduce: boolean; admitted(): boolean; phase(): Phase; state(): KernelState; owed(): RecoveryIdentity[]; run(event: Event): Promise<void>; reduce(event: KernelEvent): Transition; publishVersion(epoch: number, version: bigint): void; inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined; collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void; complete(done: readonly Completion[]): Promise<void>; outcomes(rows: readonly Done[], version: bigint): Promise<void>; adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): boolean | undefined | Promise<boolean | undefined>; handoff(publish: () => boolean): boolean | Promise<boolean>; ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>; finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>; incompatible(code: number, epoch: number): Promise<void>; resubscribe(): Promise<void>; applyCredit(grant: CallCredit): void; pump(): void; queueOf(handle: bigint): bigint | undefined; published(subs: readonly Sub[]): void; suspend(): Promise<void> }} Session
+ * @typedef {{ readonly plainReduce: boolean; readonly managed: boolean; admitted(): boolean; phase(): Phase; state(): KernelState; owed(): RecoveryIdentity[]; run(event: Event): Promise<void>; reduce(event: KernelEvent): Transition; publishVersion(epoch: number, version: bigint): void; inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined; collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void; complete(done: readonly Completion[]): Promise<void>; outcomes(rows: readonly Done[], version: bigint): Promise<void>; adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>,
+    directOne?: (frame: BatchFrame, item: Item, outcome: Outcome<Uint8Array>) => void,
+    directBatch?: (frames: readonly BatchFrame[], rows: readonly ReplySettlement[], count: number) => void): boolean | undefined | Promise<boolean | undefined>; handoff(publish: () => boolean): boolean | Promise<boolean>; ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>; finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>; incompatible(code: number, epoch: number): Promise<void>; resubscribe(): Promise<void>; applyCredit(grant: CallCredit): void; pump(): void; queueOf(handle: bigint): bigint | undefined; published(subs: readonly Sub[]): void; suspend(): Promise<void> }} Session
  */
 export class PublicationDriver {
     subscriptions;
@@ -297,6 +299,44 @@ export class PublicationDriver {
         (this.pendingFrame));
         return this.publishBatch(frame.values[0], emptyContent, emptyEvents, this.scratchDeliveries, frame, undefined, this.scratchFrameCosts[this.adjacentIndex]);
     });
+    publishAdjacentDirectOne = (/**
+     * @param {BatchFrame} frame
+     * @param {Item} item
+     * @param {Outcome<Uint8Array>} outcome
+     * @returns {void}
+     */
+    (frame, item, outcome) => {
+        const epoch = this.adjacentEpoch, version = frame.values[0], credit = frame.values[7], state = this.session.state();
+        if (credit.tag === 'Some')
+            this.session.applyCredit(credit.value);
+        this.session.publishVersion(epoch, version);
+        this.version = version;
+        state.page++;
+        forgetDirect(state, item.record.intent, item.call.pendingRow);
+        item.call.resolve(outcome);
+    });
+    publishAdjacentDirect = (/**
+     * @param {readonly BatchFrame[]} frames
+     * @param {readonly ReplySettlement[]} rows
+     * @param {number} count
+     * @returns {void}
+     */
+    (frames, rows, count) => {
+        const epoch = this.adjacentEpoch, state = this.session.state();
+        for (let i = 0; i < frames.length; i++) {
+            const frame = frames[i], version = frame.values[0], credit = frame.values[7];
+            if (credit.tag === 'Some')
+                this.session.applyCredit(credit.value);
+            this.session.publishVersion(epoch, version);
+            this.version = version;
+            state.page++;
+        }
+        for (let i = 0; i < count; i++) {
+            const { item, outcome } = rows[i], { call } = item;
+            forgetDirect(state, item.record.intent, call.pendingRow);
+            call.resolve(outcome);
+        }
+    });
     publishAdjacentUnit = (/**
      * @param {BatchFrame} frame
      * @returns {boolean | Promise<boolean>}
@@ -379,13 +419,16 @@ export class PublicationDriver {
                 return this.finishAdjacent(frames, count, prior, epoch, true);
             this.adjacentEpoch = epoch;
             this.adjacentIndex = -1;
+            const direct = this.session.plainReduce && !this.session.managed && this.observers.size === 0 &&
+                state.queue.size === 0 && state.charged.bytes === 0n && state.charged.work === 0n &&
+                state.page <= maxU64 - BigInt(count);
             this.deliveries = this.scratchDeliveries;
             /**
              * @type {boolean | undefined | Promise<boolean | undefined>}
              */
             let ok;
             try {
-                ok = this.session.adjacent(count === frames.length ? frames : frames.slice(0, count), this.publishAdjacentUnit);
+                ok = this.session.adjacent(count === frames.length ? frames : frames.slice(0, count), this.publishAdjacentUnit, direct ? this.publishAdjacentDirectOne : undefined, direct ? this.publishAdjacentDirect : undefined);
             }
             catch (error) {
                 this.deliveries = undefined;

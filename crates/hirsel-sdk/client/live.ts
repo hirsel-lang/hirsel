@@ -81,7 +81,7 @@ export class Client extends Session implements EventTransport {
         ['SessionMemory', 'Live', ...(options.storage.durability === 'crash' ? ['CrashDurable' as const] : [])], wants,
         {place: textEncoder.encode(options.url), history: intentBytes(state.installation)},
         {bytes: BigInt(settings.queueBytes), work: BigInt(settings.queueIntents)});
-      const bindingFor = indexBindings(aliasWants(options.wants, kernel.findWant), kinds);
+      const bindingFor = indexBindings(aliasWants(options.wants, kernel.findWant), kinds, wants);
       const refusal = openRefusal(kernel.capabilities, config);
       if (refusal) throw new ClientError(refusal.tag);
       if (options.managed && reset) await options.storage.write(state);
@@ -95,7 +95,7 @@ export class Client extends Session implements EventTransport {
       await lock.release();
       // Calls a previous session left in flight without a stored key end here, in the session stream.
       // A reset installation lost every stored key, so its unknown work has no intent to name.
-      for (const intent of lost) client.publications.record({fate: {intent: intent ?? (client.intentPrefix | ++client.nextIntent),
+      for (const intent of lost) client.publications.record({fate: {intent: intent ?? client.mintIntent(),
         outcome: {tag: 'LocallyUnknown'}}});
       for (const fate of fates) client.publications.record({fate});
       await client.effects(opened.state.phase, opened.actions);
@@ -398,7 +398,12 @@ export class Client extends Session implements EventTransport {
   private queueCall<R>(want: Want, args: Uint8Array, decode: (bytes: Uint8Array) => R, options?: CallOptions,
     http?: HttpRequest): PendingCall<Outcome<R>> {
     const signal = options?.signal, key = options?.queue ?? '';
-    const intent = this.intentPrefix | ++this.nextIntent;
+    let intent: bigint, slotHint: number | undefined;
+    if (this.nextIntentNum < 0x1fffffffffffff) {
+      const seq = ++this.nextIntentNum;
+      intent = this.intentPrefix | BigInt(seq);
+      slotHint = seq & 63;
+    } else intent = this.mintIntent();
     if (this.managed && (http || !this.canCall())) return refused<R>(intent, new ClientError('CallDenied'));
     const binding = http ? undefined : this.bindingFor(want);
     // A transact call is a stored intent: it is accepted with or without a transport.
@@ -416,7 +421,7 @@ export class Client extends Session implements EventTransport {
     const queue = stored ? this.queues.queueFor(key) : undefined, queueBytes = queue ? queue.bytes : emptyBytes;
     let admitted: import('./protocol/step.js').PendingIntent;
     if (this.plainReduce) {
-      const direct = admitCallDirect(this.kernel, intent, entry, !binding, args, queueBytes);
+      const direct = admitCallDirect(this.kernel, intent, entry, !binding, args, queueBytes, slotHint);
       if (typeof direct === 'string') return refused<R>(intent, new ClientError(direct === 'Capacity' ? 'CallQueueFull' : direct));
       admitted = direct;
     } else {
@@ -886,7 +891,7 @@ export class Client extends Session implements EventTransport {
   }
   private finish(lane: Lane, outcome: Outcome<Uint8Array>, deliveryVersion?: bigint, storedIntent = lane.record.pending?.intent): void {
     void this.run({tag: 'CallFinished', epoch: this.phase.epoch, lane: lane.id});
-    const call = lane.call, intent = call?.intent ?? storedIntent ?? (this.intentPrefix | ++this.nextIntent);
+    const call = lane.call, intent = call?.intent ?? storedIntent ?? this.mintIntent();
     lane.call = lane.binding = undefined;
     this.publications.record({call, fate: {intent, outcome, ...(deliveryVersion !== undefined && {deliveryVersion})}});
   }

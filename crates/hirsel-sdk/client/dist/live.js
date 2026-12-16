@@ -137,7 +137,7 @@ export class Client extends Session {
                      * @type {const}
                      */
                     ('CrashDurable'))] : [])], wants, { place: textEncoder.encode(options.url), history: intentBytes(state.installation) }, { bytes: BigInt(settings.queueBytes), work: BigInt(settings.queueIntents) });
-            const bindingFor = indexBindings(aliasWants(options.wants, kernel.findWant), kinds);
+            const bindingFor = indexBindings(aliasWants(options.wants, kernel.findWant), kinds, wants);
             const refusal = openRefusal(kernel.capabilities, config);
             if (refusal)
                 throw new ClientError(refusal.tag);
@@ -156,7 +156,7 @@ export class Client extends Session {
             // Calls a previous session left in flight without a stored key end here, in the session stream.
             // A reset installation lost every stored key, so its unknown work has no intent to name.
             for (const intent of lost)
-                client.publications.record({ fate: { intent: intent ?? (client.intentPrefix | ++client.nextIntent),
+                client.publications.record({ fate: { intent: intent ?? client.mintIntent(),
                         outcome: { tag: 'LocallyUnknown' } } });
             for (const fate of fates)
                 client.publications.record({ fate });
@@ -655,7 +655,21 @@ export class Client extends Session {
      */
     queueCall(want, args, decode, options, http) {
         const signal = options?.signal, key = options?.queue ?? '';
-        const intent = this.intentPrefix | ++this.nextIntent;
+        /**
+         * @type {bigint}
+         */
+        let intent;
+        /**
+         * @type {number | undefined}
+         */
+        let slotHint;
+        if (this.nextIntentNum < 0x1fffffffffffff) {
+            const seq = ++this.nextIntentNum;
+            intent = this.intentPrefix | BigInt(seq);
+            slotHint = seq & 63;
+        }
+        else
+            intent = this.mintIntent();
         if (this.managed && (http || !this.canCall()))
             return (/**
              * @type {typeof refused<R>}
@@ -694,7 +708,7 @@ export class Client extends Session {
          */
         let admitted;
         if (this.plainReduce) {
-            const direct = admitCallDirect(this.kernel, intent, entry, !binding, args, queueBytes);
+            const direct = admitCallDirect(this.kernel, intent, entry, !binding, args, queueBytes, slotHint);
             if (typeof direct === 'string')
                 return (/**
                  * @type {typeof refused<R>}
@@ -712,7 +726,7 @@ export class Client extends Session {
                  */
                 (refused))(intent, new ClientError(host.refusal.value.tag === 'Capacity' ? 'CallQueueFull' : host.refusal.value.tag));
             admitted = (/**
-             * @type {import("./kernel.js").PendingIntent}
+             * @type {import("./kernel.js").PendingIntent & { sentPosition?: bigint; directSlot?: number; }}
              */
             (host.state.pending.get(intent)));
         }
@@ -1599,7 +1613,7 @@ export class Client extends Session {
      */
     finish(lane, outcome, deliveryVersion, storedIntent = lane.record.pending?.intent) {
         void this.run({ tag: 'CallFinished', epoch: this.phase.epoch, lane: lane.id });
-        const call = lane.call, intent = call?.intent ?? storedIntent ?? (this.intentPrefix | ++this.nextIntent);
+        const call = lane.call, intent = call?.intent ?? storedIntent ?? this.mintIntent();
         lane.call = lane.binding = undefined;
         this.publications.record({ call, fate: { intent, outcome, ...(deliveryVersion !== undefined && { deliveryVersion }) } });
     }

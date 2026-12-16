@@ -73,6 +73,8 @@ browser_sources!(
     "publication-driver.d.ts",
     "ordered.js",
     "ordered.d.ts",
+    "ordered-store.js",
+    "ordered-store.d.ts",
     "queues.js",
     "queues.d.ts",
     "recovery-driver.js",

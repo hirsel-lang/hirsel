@@ -598,3 +598,69 @@ test('overriding memory storage sees only the fields in the original submission'
   await client.close();
   await done;
 });
+
+test('direct memory settlement fails closed on a replaced slot without observers and materializes sent phases', async t => {
+  const {client, storage, calls, emit} = await openOrdered(t, [want], 8);
+  const [first, second, third] = [1, 2, 3].map(n => client.call(want, bytes(n), raw => raw[0]));
+  await t.waitFor(() => assert.equal(calls.length, 3));
+  assert.deepEqual(client.pending().map(row => row.phase), [
+    {tag: 'Sent', value: 0n}, {tag: 'Sent', value: 1n}, {tag: 'Sent', value: 2n},
+  ]);
+  const reply = ({handle, epoch, position, send_id, arg}) =>
+    ({handle, epoch, position, send_id, result: {tag: 'Decided', value: {tag: 'Returned', value: arg}}});
+  emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [], [reply(calls[0])], none, none]});
+  assert.deepEqual(await first, {tag: 'Returned', value: 1});
+  assert.deepEqual(client.pending().map(row => row.phase), [{tag: 'Sent', value: 1n}, {tag: 'Sent', value: 2n}]);
+  const fourth = client.call(want, bytes(4), raw => raw[0]);
+  await t.waitFor(() => assert.equal(calls.length, 4));
+  const state = await storage.read();
+  const [key, row] = Object.entries(state.queue).find(([, value]) => value.intent === fourth.intent);
+  assert.equal(await storage.patch(state, {}, {[key]: {...row, intent: row.intent ^ 1n}}), true);
+  const before = await storage.read();
+  const outcomes = Promise.allSettled([second, third, fourth]);
+  emit({tag: 'Batch', values: [2n, {tag: 'Holder'}, 0n, [], [], [], calls.slice(1).map(reply), none, none]});
+  await t.waitFor(() => assert.equal(client.state, 'Incompatible'));
+  assert.deepEqual(await storage.read(), before);
+  await client.close();
+  assert.ok((await outcomes).every(result => result.value?.tag !== 'Returned'));
+});
+
+test('default-age sweep expires waiting intents in order, re-arms for later intents and spares dispatched work', async t => {
+  let now = 100;
+  const timers = new Map();
+  const clock = {
+    now: () => now, random: () => 0.5,
+    set(fn, ms) { const id = Symbol(); timers.set(id, {fn, at: now + ms}); return id; },
+    clear(id) { timers.delete(id); },
+  };
+  const fireDue = () => {
+    for (const [id, entry] of [...timers]) {
+      if (entry.at <= now) { timers.delete(id); entry.fn(); }
+    }
+  };
+  const {client, storage, calls, emit} = await openOrdered(t, [want], 1, {'client.queue.age_ms': 50}, clock);
+  const dispatched = client.call(want, bytes(1), raw => raw[0]);
+  await t.waitFor(() => assert.equal(calls.length, 1));
+  now = 110;
+  const waiting1 = client.call(want, bytes(2), raw => raw[0]);
+  await waiting1.stored;
+  now = 125;
+  const waiting2 = client.call(want, bytes(3), raw => raw[0]);
+  await waiting2.stored;
+  now = 160;
+  fireDue();
+  assert.deepEqual(await waiting1, {tag: 'Refused', value: {tag: 'Deadline'}});
+  let settled2 = false;
+  waiting2.then(() => { settled2 = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled2, false);
+  now = 175;
+  fireDue();
+  assert.deepEqual(await waiting2, {tag: 'Refused', value: {tag: 'Deadline'}});
+  const {handle, epoch, position, send_id, arg} = calls[0];
+  emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [], [{
+    handle, epoch, position, send_id, result: {tag: 'Decided', value: {tag: 'Returned', value: arg}},
+  }], none, none]});
+  assert.deepEqual(await dispatched, {tag: 'Returned', value: 1});
+  assert.equal(Object.keys((await storage.read()).queue).length, 2);
+});

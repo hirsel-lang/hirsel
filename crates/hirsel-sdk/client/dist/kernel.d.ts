@@ -19,6 +19,10 @@ interface Operation {
     readonly epoch: number;
 }
 type IntentKey = bigint | string;
+type PendingRow = PendingIntent & {
+    sentPosition?: bigint;
+    directSlot?: number;
+};
 declare class PendingTable {
     private readonly keys;
     private readonly slots;
@@ -27,11 +31,14 @@ declare class PendingTable {
     private count;
     private readonly rows;
     get size(): number;
-    snapshotEntries(): Array<readonly [IntentKey, PendingIntent]>;
-    get(key: IntentKey): PendingIntent | undefined;
-    add(key: IntentKey, row: PendingIntent): void;
+    snapshotEntries(): Array<readonly [IntentKey, PendingRow]>;
+    get(key: IntentKey): PendingRow | undefined;
+    add(key: IntentKey, row: PendingRow): void;
+    addDirect(key: bigint, row: PendingRow, slot: number): void;
+    hasDirect(key: bigint, slot: number): boolean;
     private insert;
-    remove(key: IntentKey, keepRetained?: boolean): PendingIntent | undefined;
+    remove(key: IntentKey, keepRetained?: boolean): PendingRow | undefined;
+    removeDirect(key: bigint, row?: PendingRow): PendingRow | undefined;
     clear(): void;
 }
 declare class StoredUsage {
@@ -147,9 +154,10 @@ export declare function pendingIntents(state: KernelState, includeArguments: boo
     entry: Want;
     phase: IntentPhase;
 })[];
-export declare function admitCallDirect(state: KernelState, key: bigint, entry: Want, copyEntry: boolean, args: Uint8Array, queue: Uint8Array): PendingIntent | 'Malformed' | 'Capacity';
+export declare function admitCallDirect(state: KernelState, key: bigint, entry: Want, copyEntry: boolean, args: Uint8Array, queue: Uint8Array, slotHint?: number): PendingIntent | 'Malformed' | 'Capacity';
 export declare function setPreparingPhase(state: KernelState, intent: bigint, row?: PendingIntent): void;
 export declare function setSentPhase(state: KernelState, intent: bigint, position: bigint, row?: PendingIntent): void;
+export declare function forgetDirect(state: KernelState, key: bigint, row?: PendingIntent): void;
 export declare function publishBatchDirect(state: KernelState, frame: Frame | undefined, deliveries: readonly {
     readonly fate: {
         readonly intent: bigint;

@@ -37,6 +37,10 @@ const queuedPhase = { tag: 'Queued' };
  * @type {IntentPhase}
  */
 const preparingPhase = { tag: 'Preparing' };
+/**
+ * @type {IntentPhase}
+ */
+const sentPhase = { tag: 'Sent', value: 0n };
 const deferredIntent = new Uint8Array(0);
 const maxU64 = 0xffffffffffffffffn;
 const add = (/**
@@ -77,6 +81,9 @@ function encodeIntentId(intent) {
 /**
  * @typedef {bigint | string} IntentKey
  */
+/**
+ * @typedef {PendingIntent & {sentPosition?: bigint; directSlot?: number}} PendingRow
+ */
 const retained = (/**
  * @param {PendingIntent} row
  */
@@ -91,7 +98,7 @@ class PendingTable {
      */
     (new Array(1 << slotBits)));
     slots = (/**
-     * @type {(PendingIntent | undefined)[]}
+     * @type {(PendingRow | undefined)[]}
      */
     (new Array(1 << slotBits)));
     /**
@@ -99,12 +106,12 @@ class PendingTable {
      */
     singleKey;
     /**
-     * @type {(PendingIntent) | undefined}
+     * @type {(PendingRow) | undefined}
      */
     singleRow;
     count = 0;
     rows = (/**
-     * @type {KeyTable<PendingIntent>}
+     * @type {KeyTable<PendingRow>}
      */
     (new KeyTable()));
     /**
@@ -112,7 +119,7 @@ class PendingTable {
      */
     get size() { return this.singleRow ? 1 : this.count + this.rows.size; }
     /**
-     * @returns {Array<readonly [IntentKey, PendingIntent]>}
+     * @returns {Array<readonly [IntentKey, PendingRow]>}
      */
     snapshotEntries() {
         if (this.singleRow)
@@ -125,7 +132,7 @@ class PendingTable {
             const key = this.keys[i];
             if (key !== undefined)
                 out.push([key, (/**
-                     * @type {PendingIntent}
+                     * @type {PendingRow}
                      */
                     (this.slots[i]))]);
         }
@@ -133,7 +140,7 @@ class PendingTable {
     }
     /**
      * @param {IntentKey} key
-     * @returns {PendingIntent | undefined}
+     * @returns {PendingRow | undefined}
      */
     get(key) {
         if (this.singleRow)
@@ -147,7 +154,7 @@ class PendingTable {
     }
     /**
      * @param {IntentKey} key
-     * @param {PendingIntent} row
+     * @param {PendingRow} row
      * @returns {void}
      */
     add(key, row) {
@@ -161,13 +168,58 @@ class PendingTable {
         else if (this.count === 0 && this.rows.size === 0) {
             this.singleKey = key;
             this.singleRow = row;
+            row.directSlot = -1;
             return;
         }
         this.insert(key, row);
     }
     /**
+     * @param {bigint} key
+     * @param {PendingRow} row
+     * @param {number} slot
+     * @returns {void}
+     */
+    addDirect(key, row, slot) {
+        if (this.singleRow) {
+            const prev = this.singleRow;
+            const prevKey = (/**
+             * @type {IntentKey}
+             */
+            (this.singleKey));
+            this.singleKey = this.singleRow = undefined;
+            prev.directSlot = undefined;
+            this.insert(prevKey, prev);
+        }
+        else if (this.count === 0 && this.rows.size === 0) {
+            this.singleKey = key;
+            this.singleRow = row;
+            row.directSlot = -1;
+            return;
+        }
+        if (this.keys[slot] === undefined) {
+            this.keys[slot] = key;
+            this.slots[slot] = row;
+            row.directSlot = slot;
+            this.count++;
+            return;
+        }
+        this.rows.set(key, row);
+    }
+    /**
+     * @param {bigint} key
+     * @param {number} slot
+     * @returns {boolean}
+     */
+    hasDirect(key, slot) {
+        if (this.singleRow)
+            return this.singleKey === key;
+        if (this.count && this.keys[slot] === key)
+            return true;
+        return this.rows.size !== 0 && this.rows.has(key);
+    }
+    /**
      * @param {IntentKey} key
-     * @param {PendingIntent} row
+     * @param {PendingRow} row
      * @returns {void}
      */
     insert(key, row) {
@@ -177,34 +229,38 @@ class PendingTable {
             if (this.keys[i] === undefined) {
                 this.keys[i] = key;
                 this.slots[i] = row;
+                row.directSlot = i;
                 this.count++;
                 return;
             }
         }
+        row.directSlot = undefined;
         this.rows.set(key, row);
     }
     /**
      * @param {IntentKey} key
-     * @returns {PendingIntent | undefined}
+     * @returns {PendingRow | undefined}
      */
     remove(key, keepRetained = false) {
         if (this.singleRow) {
             const row = this.singleRow;
-            if (this.singleKey !== key || (keepRetained && retained(row)))
+            if (this.singleKey !== key || (keepRetained && row.phase.tag === 'Retained'))
                 return;
             this.singleKey = this.singleRow = undefined;
+            row.directSlot = undefined;
             return row;
         }
         if (this.count && typeof key === 'bigint') {
             const i = Number(BigInt.asUintN(slotBits, key));
             if (this.keys[i] === key) {
                 const row = (/**
-                 * @type {PendingIntent}
+                 * @type {PendingRow}
                  */
                 (this.slots[i]));
-                if (keepRetained && retained(row))
+                if (keepRetained && row.phase.tag === 'Retained')
                     return;
                 this.keys[i] = this.slots[i] = undefined;
+                row.directSlot = undefined;
                 this.count--;
                 return row;
             }
@@ -212,12 +268,47 @@ class PendingTable {
         return this.rows.take(key, keepRetained ? retained : undefined);
     }
     /**
+     * @param {bigint} key
+     * @param {PendingRow} [row]
+     * @returns {PendingRow | undefined}
+     */
+    removeDirect(key, row) {
+        if (this.singleRow) {
+            const current = this.singleRow;
+            if (this.singleKey !== key || current.phase.tag === 'Retained')
+                return;
+            this.singleKey = this.singleRow = undefined;
+            current.directSlot = undefined;
+            return current;
+        }
+        const i = row?.directSlot;
+        if (i !== undefined && i >= 0 && this.keys[i] === key) {
+            const current = (/**
+             * @type {PendingRow}
+             */
+            (this.slots[i]));
+            if (current.phase.tag === 'Retained')
+                return;
+            this.keys[i] = this.slots[i] = undefined;
+            current.directSlot = undefined;
+            this.count--;
+            return current;
+        }
+        return this.remove(key, true);
+    }
+    /**
      * @returns {void}
      */
     clear() {
+        if (this.singleRow)
+            this.singleRow.directSlot = undefined;
         this.singleKey = this.singleRow = undefined;
-        this.keys.fill(undefined);
-        this.slots.fill(undefined);
+        for (let i = 0; i < this.slots.length; i++) {
+            const row = this.slots[i];
+            if (row)
+                row.directSlot = undefined;
+            this.keys[i] = this.slots[i] = undefined;
+        }
         this.count = 0;
         this.rows.clear();
     }
@@ -637,8 +728,17 @@ export function pendingIntents(state, includeArguments) {
     return intents.map(([key, { arguments: bytes, ...record }]) => {
         const id = record.intent.byteLength === 16 ? record.intent.slice()
             : typeof key === 'bigint' ? encodeIntentId(key) : record.intent.slice();
+        /**
+         * @type {IntentPhase}
+         */
+        const phase = record.phase === sentPhase
+            ? { tag: 'Sent', value: (/**
+                 * @type {bigint}
+                 */
+                (record.sentPosition)) }
+            : structuredClone(record.phase);
         const safe = { intent: id, queue: record.queue.slice(), order: record.order,
-            entry: copyWant(record.entry), phase: structuredClone(record.phase) };
+            entry: copyWant(record.entry), phase };
         return includeArguments ? { ...safe, arguments: bytes.slice() } : safe;
     });
 }
@@ -650,11 +750,13 @@ export function pendingIntents(state, includeArguments) {
  * @param {boolean} copyEntry
  * @param {Uint8Array} args
  * @param {Uint8Array} queue
+ * @param {number} [slotHint]
  * @returns {PendingIntent | 'Malformed' | 'Capacity'}
  */
-export function admitCallDirect(state, key, entry, copyEntry, args, queue) {
+export function admitCallDirect(state, key, entry, copyEntry, args, queue, slotHint) {
+    const slot = slotHint ?? Number(BigInt.asUintN(slotBits, key));
     if (state.order === maxU64 || (queue.byteLength !== 0 && queue.byteLength !== 16) ||
-        !state.open || state.ended || state.pending.get(key))
+        !state.open || state.ended || state.pending.hasDirect(key, slot))
         return 'Malformed';
     if (queue.byteLength !== 0) {
         if (!state.stored.admit(args.byteLength, state.bounds))
@@ -671,11 +773,11 @@ export function admitCallDirect(state, key, entry, copyEntry, args, queue) {
     const order = ++state.order;
     // Isolate caller-supplied argument bytes at admission so later caller mutation cannot affect stored/sent bytes.
     /**
-     * @type {PendingIntent}
+     * @type {PendingRow}
      */
     const row = { intent: deferredIntent, queue, entry: copyEntry ? copyWant(entry) : entry,
-        arguments: new Uint8Array(args), order, phase: queuedPhase };
-    state.pending.add(key, row);
+        arguments: new Uint8Array(args), order, phase: queuedPhase, sentPosition: undefined, directSlot: undefined };
+    state.pending.addDirect(key, row, slot);
     return row;
 }
 // The IntentPhases update of a send-once intent on the wire, without the reduction.
@@ -686,9 +788,14 @@ export function admitCallDirect(state, key, entry, copyEntry, args, queue) {
  * @returns {void}
  */
 export function setPreparingPhase(state, intent, row) {
-    const target = row ?? state.pending.get(intent);
-    if (target)
+    const target = (/**
+     * @type {PendingRow | undefined}
+     */
+    ((row ?? state.pending.get(intent))));
+    if (target) {
         target.phase = preparingPhase;
+        target.sentPosition = undefined;
+    }
 }
 /**
  * @param {KernelState} state
@@ -698,13 +805,32 @@ export function setPreparingPhase(state, intent, row) {
  * @returns {void}
  */
 export function setSentPhase(state, intent, position, row) {
-    const target = row ?? state.pending.get(intent);
+    const target = (/**
+     * @type {PendingRow | undefined}
+     */
+    ((row ?? state.pending.get(intent))));
     if (!target)
         return;
-    if (target.phase.tag === 'Sent')
-        target.phase.value = position;
+    target.phase = sentPhase;
+    target.sentPosition = position;
+}
+/**
+ * @param {KernelState} state
+ * @param {bigint} key
+ * @param {PendingIntent} [row]
+ * @returns {void}
+ */
+export function forgetDirect(state, key, row) {
+    const removed = state.pending.removeDirect(key, (/**
+     * @type {PendingRow | undefined}
+     */
+    (row)));
+    if (!removed)
+        return;
+    if (removed.queue.byteLength !== 0)
+        state.stored.remove(removed.arguments.byteLength);
     else
-        target.phase = { tag: 'Sent', value: position };
+        state.pendingBytes -= intentBytes(removed);
 }
 // Fast-path Offer+Pull+Release for steady-state non-tapped reply batches when the queue is empty and within budget.
 /**
@@ -952,8 +1078,10 @@ export function step(state, input, callKey) {
         case 'IntentPhases': {
             for (const { intent, phase } of input.updates) {
                 const row = state.pending.get(intent);
-                if (row)
+                if (row) {
                     row.phase = phase;
+                    row.sentPosition = undefined;
+                }
             }
             return result(state);
         }

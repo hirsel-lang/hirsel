@@ -153,6 +153,8 @@ export interface MemoryLedger {
     commitSettleOne(slot: MemorySlot, delivery: OwedDelivery, retained: Stored['retained'] | undefined, stream: string, settled: bigint | undefined, shareRequest: boolean): void;
     commitReceipt(slots: readonly MemorySlot[], count?: number): void;
     commitReceiptOne(slot: MemorySlot): void;
+    commitDirectSettle(slots: readonly MemorySlot[], count: number, settledStreams: readonly string[], settledPositions: readonly bigint[], settledCount: number): void;
+    commitDirectSettleOne(slot: MemorySlot, stream: string, settled: bigint | undefined): void;
 }
 export declare const runMemoryInstallation: unique symbol;
 export declare const tryMemoryLock: unique symbol;

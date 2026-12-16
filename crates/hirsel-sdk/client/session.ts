@@ -130,6 +130,12 @@ export abstract class Session {
   protected readonly stateListeners = new Set<(state: State, lastCloseCode?: number) => void>();
   protected readonly intentListeners = new Set<() => void>();
   protected nextIntent = 0n;
+  protected nextIntentNum = 0;
+  protected mintIntent(): bigint {
+    if (this.nextIntentNum < 0x1fffffffffffff) return this.intentPrefix | BigInt(++this.nextIntentNum);
+    this.nextIntent = (this.nextIntent || BigInt(this.nextIntentNum)) + 1n;
+    return this.intentPrefix | this.nextIntent;
+  }
   protected makeSubscriptions(): Subscriptions {
     return new Subscriptions(this.kernel.findWant, {
       ready: () => this.phase.tag === 'Ready' && this.socket !== undefined,
@@ -280,6 +286,7 @@ export abstract class Session {
     this.subscriptions = this.makeSubscriptions();
     this.publications = new PublicationDriver(this.subscriptions, {
       plainReduce: this.plainReduce,
+      managed: this.managed,
       admitted: () => !this.managed || this.admission !== undefined,
       phase: () => this.phase, state: () => this.kernel,
       owed: () => owedRecoveries(this.lanes.values(), this.kernel.scope),
@@ -290,7 +297,7 @@ export abstract class Session {
       collectAnswers: (rows, version, seen, out) => collectAnswers(this.streams, rows, version, seen, out, true),
       complete: done => this.completeCalls(done),
       outcomes: (rows, version) => this.outcomes(rows, version),
-      adjacent: (frames, publish) => this.ordered.adjacent(frames, publish),
+      adjacent: (frames, publish, directOne, directBatch) => this.ordered.adjacent(frames, publish, directOne, directBatch),
       handoff: publish => this.ordered.handoff(publish),
       ordered: (rows, version) => this.ordered.answers(rows, version),
       finishLocal: (id, outcome, version) => this.finishLocal(id, outcome, version),

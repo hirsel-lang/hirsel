@@ -34,7 +34,7 @@ import { callsMax } from './credit.js';
  */
 import { intentBytes } from './publication-driver.js';
 /**
- * @typedef {{ record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true; lane?: Lane; local?: bigint; memorySlot?: MemorySlot }} Item
+ * @typedef {{ record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; readonly once: boolean; slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true; lane?: Lane; local?: bigint; memorySlot?: MemorySlot }} Item
  */
 /**
  * @implements {Item}
@@ -44,6 +44,7 @@ class QueueItem {
     queue;
     call;
     durable;
+    once;
     /**
      * @type {(string) | undefined}
      */
@@ -77,13 +78,15 @@ class QueueItem {
      * @param {Queue} queue
      * @param {QueuedCall} call
      * @param {boolean} durable
+     * @param {boolean} once
      * @param {string} [key]
      */
-    constructor(record, queue, call, durable, key) {
+    constructor(record, queue, call, durable, once, key) {
         this.record = record;
         this.queue = queue;
         this.call = call;
         this.durable = durable;
+        this.once = once;
         if (key !== undefined)
             this.keyCache = key;
     }
@@ -96,7 +99,7 @@ class QueueItem {
  * @typedef {{ queue: Queue; record: StreamRecord & {ordered: QueueHeader}; owned: boolean; authLedger?: MemoryLedger; authEpoch: number; authCaller?: Caller | null; authHistory?: StoreId; authBranch: number; handle?: bigint; blocked?: boolean; cursor?: bigint; reported?: bigint; retired?: boolean; unconfirmed?: bigint; issueStamp: number; issueAllocated?: bigint; replyStamp: number; replyThrough?: bigint; dispatched?: Item; onceInFlight?: Item }} Claim
  */
 /**
- * @typedef {{ id: bigint; claim: Claim; item: Item; position: bigint; bytes: bigint; once: boolean; seenStamp: number }} Issued
+ * @typedef {{ id: bigint; claim: Claim; item: Item; position: bigint; bytes: bigint; bytesNum?: number; once: boolean; seenStamp: number }} Issued
  */
 /**
  * @typedef {{ claim: Claim; item: Item; outcome: OwedDelivery['outcome']; version?: bigint; group?: number }} ReplySettlement
@@ -104,6 +107,7 @@ class QueueItem {
 /**
  * @typedef {ReplySettlement & { send: Issued }} AdjacentRow
  */
+const callsMask = callsMax - 1;
 // A partial reply can retire the front of a batch before more sends arrive.
 // Keep the suffix in issue order. Only reordering or overflow needs an index.
 export class OrderedSends {
@@ -121,7 +125,12 @@ export class OrderedSends {
      * @type {Issued[]}
      */
     pool = [];
-    bytes = 0n;
+    byteCount = 0;
+    bigBytes = 0n;
+    /**
+     * @returns {bigint}
+     */
+    get bytes() { return this.bigBytes ? this.bigBytes + BigInt(this.byteCount) : BigInt(this.byteCount); }
     /**
      * @returns {number}
      */
@@ -136,7 +145,7 @@ export class OrderedSends {
             yield (/**
              * @type {Issued}
              */
-            (this.run[(this.head + i) % callsMax]));
+            (this.run[(this.head + i) & callsMask]));
     }
     /**
      * @returns {void}
@@ -147,19 +156,43 @@ export class OrderedSends {
         this.run.fill(undefined);
         this.head = this.count = 0;
         this.indexed.clear();
-        this.bytes = 0n;
+        this.byteCount = 0;
+        this.bigBytes = 0n;
     }
     /**
      * @param {Issued} issued
-     * @param {bigint} [charge]
+     * @param {bigint | number} [charge]
      * @returns {void}
      */
-    add(issued, charge = issued.bytes) {
-        if (charge)
-            this.bytes += charge;
+    add(issued, charge) {
+        if (charge === undefined) {
+            const n = issued.bytesNum;
+            if (n !== undefined) {
+                if (this.byteCount <= Number.MAX_SAFE_INTEGER - n)
+                    this.byteCount += n;
+                else {
+                    this.bigBytes += BigInt(this.byteCount) + BigInt(n);
+                    this.byteCount = 0;
+                }
+            }
+            else if (issued.bytes)
+                this.bigBytes += issued.bytes;
+        }
+        else if (typeof charge === 'number') {
+            if (charge) {
+                if (this.byteCount <= Number.MAX_SAFE_INTEGER - charge)
+                    this.byteCount += charge;
+                else {
+                    this.bigBytes += BigInt(this.byteCount) + BigInt(charge);
+                    this.byteCount = 0;
+                }
+            }
+        }
+        else if (charge)
+            this.bigBytes += charge;
         issued.item.inFlight = issued.id;
         if (this.indexed.size === 0 && this.count < callsMax) {
-            this.run[(this.head + this.count++) % callsMax] = issued;
+            this.run[(this.head + this.count++) & callsMask] = issued;
         }
         else {
             if (this.count)
@@ -182,7 +215,7 @@ export class OrderedSends {
      */
     get(id, offset = 0) {
         if (this.count) {
-            const issued = this.run[(this.head + offset) % callsMax];
+            const issued = this.run[(this.head + offset) & callsMask];
             if (issued?.id === id)
                 return issued;
             this.indexRun();
@@ -201,15 +234,17 @@ export class OrderedSends {
     take(id, claim, item, position, bytes, once) {
         const slot = this.pool.pop();
         if (!slot)
-            return { id, claim, item, position, bytes: BigInt(bytes), once, seenStamp: 0 };
+            return { id, claim, item, position, bytes: BigInt(bytes), bytesNum: bytes, once, seenStamp: 0 };
         slot.id = id;
         slot.claim = claim;
         slot.item = item;
         slot.position = position;
         slot.once = once;
         slot.seenStamp = 0;
-        if (Number(slot.bytes) !== bytes)
+        if (slot.bytesNum !== bytes) {
+            slot.bytesNum = bytes;
             slot.bytes = BigInt(bytes);
+        }
         return slot;
     }
     /**
@@ -246,18 +281,25 @@ export class OrderedSends {
         if (!count || count > this.count)
             return false;
         let head = this.head;
-        if (count === this.count)
-            this.bytes = 0n;
+        if (count === this.count) {
+            this.byteCount = 0;
+            this.bigBytes = 0n;
+        }
         else {
-            for (let i = 0; i < count; i++)
-                this.bytes -= (/**
+            for (let i = 0; i < count; i++) {
+                const row = (/**
                  * @type {Issued}
                  */
-                (this.run[(head + i) % callsMax])).bytes;
+                (this.run[(head + i) & callsMask]));
+                if (row.bytesNum !== undefined)
+                    this.byteCount -= row.bytesNum;
+                else
+                    this.bigBytes -= row.bytes;
+            }
         }
         for (let i = 0; i < count; i++) {
             this.run[head] = undefined;
-            head = (head + 1) % callsMax;
+            head = (head + 1) & callsMask;
         }
         this.count -= count;
         this.head = this.count ? head : 0;
@@ -270,14 +312,28 @@ export class OrderedSends {
     delete(issued) {
         if (this.run[this.head] === issued) {
             this.run[this.head] = undefined;
-            this.head = --this.count ? (this.head + 1) % callsMax : 0;
-            this.bytes = this.count ? this.bytes - issued.bytes : 0n;
+            this.head = --this.count ? (this.head + 1) & callsMask : 0;
+            if (!this.count) {
+                this.byteCount = 0;
+                this.bigBytes = 0n;
+            }
+            else if (issued.bytesNum !== undefined)
+                this.byteCount -= issued.bytesNum;
+            else
+                this.bigBytes -= issued.bytes;
         }
         else {
             if (this.count)
                 this.indexRun();
             this.indexed.delete(issued.id);
-            this.bytes -= issued.bytes;
+            if (this.indexed.size === 0) {
+                this.byteCount = 0;
+                this.bigBytes = 0n;
+            }
+            else if (issued.bytesNum !== undefined)
+                this.byteCount -= issued.bytesNum;
+            else
+                this.bigBytes -= issued.bytes;
         }
     }
 }
@@ -289,7 +345,7 @@ export class OrderedSends {
 export function idle(claim) {
     const { items } = claim.queue, first = items.first;
     return first !== undefined && first.inFlight !== undefined &&
-        (items.size === 1 || (claim.dispatched === undefined && unrecovered(first.record.want)));
+        (items.size === 1 || (claim.dispatched === undefined && first.once));
 }
 /**
  * @typedef {{ readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; width: number; ownKey?: string; lane?: Lane; heldIndex?: number; claim?: Claim }} Queue
@@ -552,7 +608,7 @@ export class Queues {
      */
     tally(queue) {
         const head = queue.items.first;
-        const width = head?.durable ? (unrecovered(head.record.want) ? 1 : queue.items.size) : 0;
+        const width = head?.durable ? (head.once ? 1 : queue.items.size) : 0;
         if (queue.heldIndex !== undefined)
             this.active += width - queue.width;
         queue.width = width;
@@ -647,7 +703,8 @@ export class Queues {
                 : { queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at }
             : { queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at, deadlineMs };
         const managedScope = this.host.managedScope();
-        const item = new QueueItem(managedScope === undefined ? record : { ...record, managedScope }, queue, call, false);
+        const once = call.binding ? call.binding.once : unrecovered(call.want);
+        const item = new QueueItem(managedScope === undefined ? record : { ...record, managedScope }, queue, call, false, once);
         call.queueItem = item;
         queue.records++;
         queue.items.add(item);
@@ -1007,7 +1064,7 @@ export class Queues {
                  */
                 const call = { want: record.want, args: record.args, intent: record.intent, order: record.order,
                     binding, queue: key, resolve: silent, reject: silent };
-                const item = new QueueItem(record, queue, call, true, key);
+                const item = new QueueItem(record, queue, call, true, binding ? binding.once : unrecovered(record.want), key);
                 call.queueItem = item;
                 queue.records++;
                 this.byKey.set(key, item);
@@ -1052,7 +1109,8 @@ export class Queues {
                 noteSent(record.intent, record.position, item.call.pendingRow);
             else
                 notePreparing(record.intent, item.call.pendingRow);
-            this.schedule(item);
+            if (record.deadlineMs !== undefined)
+                this.schedule(item);
             return;
         }
         this.dispatched([item], 1);
@@ -1070,7 +1128,8 @@ export class Queues {
                     noteSent(record.intent, record.position, item.call.pendingRow);
                 else if (record.sent)
                     notePreparing(record.intent, item.call.pendingRow);
-                this.schedule(item);
+                if (record.deadlineMs !== undefined)
+                    this.schedule(item);
             }
             return;
         }
@@ -1089,7 +1148,8 @@ export class Queues {
         }
         this.host.reduce({ tag: 'IntentPhases', updates });
         for (let i = 0; i < count; i++)
-            this.schedule(items[i]);
+            if (items[i].record.deadlineMs !== undefined)
+                this.schedule(items[i]);
     }
     // Attaches a recovered lane to the intent its position is bound to.
     /**
@@ -1235,9 +1295,7 @@ export class Queues {
         const waiting = this.waiting(item);
         if (record.deadlineMs === undefined) {
             if (waiting)
-                this.deadlines.set(call, record.at + this.host.ageMs);
-            else
-                this.deadlines.remove(call);
+                this.deadlines.watchAge(record.at + this.host.ageMs);
             return;
         }
         const own = waiting || call.resolve !== silent ? record.at + record.deadlineMs : Infinity;
@@ -1249,7 +1307,25 @@ export class Queues {
      */
     async sweep() {
         const now = this.host.clock.now();
+        const ageDue = this.deadlines.takeAge(now);
         const due = this.deadlines.take(now);
+        if (ageDue) {
+            let nextAge = Infinity;
+            for (const call of this.intents) {
+                const item = (/**
+                 * @type {Item}
+                 */
+                (call.queueItem));
+                if (item.record.deadlineMs === undefined && this.waiting(item)) {
+                    const at = item.record.at + this.host.ageMs;
+                    if (at <= now)
+                        due.push(call);
+                    else if (at < nextAge)
+                        nextAge = at;
+                }
+            }
+            this.deadlines.resetAge(nextAge);
+        }
         due.sort((a, b) => a.order < b.order ? -1 : a.order > b.order ? 1 : 0);
         /**
          * @type {Array<[Item, RetainedOutcome]>}
@@ -1364,7 +1440,8 @@ export class Queues {
         const { queue } = item;
         queue.items.delete(item);
         this.tally(queue);
-        this.deadlines.remove(item.call);
+        if (item.record.deadlineMs !== undefined)
+            this.deadlines.remove(item.call);
         item.lane = undefined;
         if (remove) {
             if (this.byKey.size)
@@ -1478,6 +1555,15 @@ export class Queues {
         }
         item.local = undefined;
         this.forget(item);
+    }
+    /**
+     * @param {Item} item
+     * @returns {void}
+     */
+    forgetMemoryDirect(item) {
+        item.memorySlot = undefined;
+        item.local = undefined;
+        this.forget(item, true);
     }
     /**
      * @param {Item} arg0

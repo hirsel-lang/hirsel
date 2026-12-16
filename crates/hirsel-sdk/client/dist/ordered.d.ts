@@ -1,6 +1,7 @@
 import type { BatchFrame } from './image.js';
 import { type SendWindow } from './credit.js';
-import { type OrderedHost } from './queues.js';
+import { type OwedDelivery } from './persistence.js';
+import { type Item, type OrderedHost, type ReplySettlement } from './queues.js';
 import type { Frame, QueueLimits, QueueReply, SettledCursor, StoreId, WindowWant } from './protocol/frame.js';
 type Incoming = Extract<Frame, {
     tag: 'QueueReady' | 'Revoked';
@@ -14,11 +15,9 @@ export declare class OrderedDispatch {
     private mayHaveCursors;
     private readonly claimList;
     private readonly sends;
-    private readonly entryKeys;
     private claiming?;
     private opening;
     private readonly stagedItems;
-    private stagedSingle?;
     private stagedCount;
     private mismatch?;
     private adjacentStamp;
@@ -34,6 +33,7 @@ export declare class OrderedDispatch {
     private readonly scratchSettledStreams;
     private readonly scratchSettledPositions;
     private readonly scratchReceiptSlots;
+    private readonly storedAccess;
     constructor(host: OrderedHost, nativeCodec: boolean);
     private setOwner;
     private deleteOwner;
@@ -61,7 +61,6 @@ export declare class OrderedDispatch {
     private issueFailed;
     private issueSingle;
     private issueBatch;
-    private issueStored;
     private authorityMemory;
     private authority;
     control(frame: Incoming): Promise<void>;
@@ -69,15 +68,14 @@ export declare class OrderedDispatch {
     private deliverAdjacent;
     private resumeDelivery;
     private saveRows;
-    adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): boolean | undefined | Promise<boolean | undefined>;
+    adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>, directOne?: (frame: BatchFrame, item: Item, outcome: OwedDelivery['outcome']) => void, directBatch?: (frames: readonly BatchFrame[], rows: readonly ReplySettlement[], count: number) => void): boolean | undefined | Promise<boolean | undefined>;
     private waitForSettlement;
     answers(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
     private forgetSend;
     private releaseSend;
+    private settleDirect;
     private settle;
-    private settleStored;
     handoff(publish: () => boolean): boolean | Promise<boolean>;
-    private receiptSingle;
     private receipt;
 }
 export {};

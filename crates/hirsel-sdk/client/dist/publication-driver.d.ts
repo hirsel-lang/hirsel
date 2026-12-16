@@ -1,4 +1,4 @@
-import type { Item } from './queues.js';
+import type { Item, ReplySettlement } from './queues.js';
 import type { QueueReply } from './protocol/frame.js';
 import type { BatchFrame, Sub } from './image.js';
 import { type KernelEvent, type KernelState, type Transition } from './kernel.js';
@@ -19,6 +19,7 @@ interface Delivery {
 }
 interface Session {
     readonly plainReduce: boolean;
+    readonly managed: boolean;
     admitted(): boolean;
     phase(): Phase;
     state(): KernelState;
@@ -30,7 +31,7 @@ interface Session {
     collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void;
     complete(done: readonly Completion[]): Promise<void>;
     outcomes(rows: readonly Done[], version: bigint): Promise<void>;
-    adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): boolean | undefined | Promise<boolean | undefined>;
+    adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>, directOne?: (frame: BatchFrame, item: Item, outcome: Outcome<Uint8Array>) => void, directBatch?: (frames: readonly BatchFrame[], rows: readonly ReplySettlement[], count: number) => void): boolean | undefined | Promise<boolean | undefined>;
     handoff(publish: () => boolean): boolean | Promise<boolean>;
     ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
     finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>;
@@ -73,6 +74,8 @@ export declare class PublicationDriver {
     rawCapacity(bytes: bigint, epoch: number): Promise<void>;
     private readonly clearScratchDeliveries;
     private readonly commitAdjacentBatch;
+    private readonly publishAdjacentDirectOne;
+    private readonly publishAdjacentDirect;
     private readonly publishAdjacentUnit;
     private finishAdjacent;
     receiveAdjacent(frames: readonly BatchFrame[], epoch: number): void | Promise<void>;

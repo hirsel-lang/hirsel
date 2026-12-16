@@ -59,6 +59,8 @@ export declare class MemoryStorage implements Storage {
     private applySettle;
     private applyReceiptOne;
     private applyReceipt;
+    private applyDirectSettleOne;
+    private applyDirectSettle;
     image(key: string): Promise<Uint8Array | null>;
     putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void>;
     clearImages(): Promise<void>;

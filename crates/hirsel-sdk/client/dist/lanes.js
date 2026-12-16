@@ -22,7 +22,7 @@ import { CorruptState, fresh, intact, leaseStreams, maxU64, recover } from './pe
 /**
  * @import {SendWindow} from './credit.js'
  */
-import { defaultFrameMax, callHeader, callItemBytes, callsMax, localItemBytes } from './credit.js';
+import { defaultFrameMax, callHeader, callItemBytes, callsMax, entryKey, localItemBytes } from './credit.js';
 /**
  * @import {CallItem, CallStart, Done, LocalDone, LocalItem, Want, WindowWant} from './protocol/frame.js'
  */
@@ -44,7 +44,7 @@ import { laneAttempt } from './state.js';
  * @typedef {{ resolve: (outcome: Outcome<Uint8Array>) => void; reject: (error: unknown) => void; intent: bigint; order: bigint; deadlineAt?: number; validate?: (bytes: Uint8Array) => unknown }} Waiter
  */
 /**
- * @typedef {{ readonly slot: number; readonly kind: EntryKind }} Binding
+ * @typedef {{ readonly slot: number; readonly kind: EntryKind; readonly once: boolean; readonly entryKey: Uint8Array }} Binding
  */
 /**
  * @typedef {readonly [stream: string, lease: Lease, binding?: Binding]} Leased
@@ -153,6 +153,7 @@ export class TypedCall {
      * @type {(R) | undefined}
      */
     decodedValue = undefined;
+    isError = false;
     /**
      * @param {bigint} intent
      * @param {PendingIntent} pendingRow
@@ -186,7 +187,9 @@ export class TypedCall {
             const value = this.decode(bytes);
             this.decodedValue = value;
             this.bytes = bytes;
-            if (domainError(value))
+            const err = domainError(value);
+            this.isError = err;
+            if (err)
                 ((/**
                  * @type {{domainError: () => boolean}}
                  */
@@ -207,7 +210,7 @@ export class TypedCall {
      * @param {Uint8Array} bytes
      * @returns {boolean}
      */
-    failed(bytes) { return domainError(this.read(bytes)); }
+    failed(bytes) { return this.bytes === bytes ? this.isError : domainError(this.read(bytes)); }
     /**
      * @param {Outcome<Uint8Array>} outcome
      * @returns {void}
@@ -215,7 +218,10 @@ export class TypedCall {
     resolve(outcome) {
         try {
             if (outcome.tag === 'Returned') {
-                const value = this.read(outcome.value);
+                const value = this.bytes === outcome.value ? (/**
+                 * @type {NonNullable<R>}
+                 */
+                (this.decodedValue)) : this.read(outcome.value);
                 this.bytes = undefined;
                 this.decodedValue = undefined;
                 this.accept({ tag: 'Returned', value });
@@ -248,12 +254,13 @@ export function rejectLaneCall(lane, error) {
 /**
  * @param {FindWant} findWant
  * @param {readonly EntryKind[]} kinds
+ * @param {readonly Want[]} wants
  */
-export function indexBindings(findWant, kinds) {
+export function indexBindings(findWant, kinds, wants) {
     const bindings = kinds.map((/**
      * @returns {Binding}
      */
-    (kind, slot) => ({ slot, kind })));
+    (kind, slot) => ({ slot, kind, once: unrecovered(wants[slot]), entryKey: entryKey(wants[slot]) })));
     return (/**
      * @param {Want} want
      * @returns {Binding | undefined}

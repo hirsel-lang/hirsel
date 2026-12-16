@@ -21,6 +21,8 @@ export interface Waiter {
 export interface Binding {
     readonly slot: number;
     readonly kind: EntryKind;
+    readonly once: boolean;
+    readonly entryKey: Uint8Array;
 }
 export type Leased = readonly [stream: string, lease: Lease, binding?: Binding];
 export interface QueuedCall extends Waiter {
@@ -57,6 +59,7 @@ export declare class TypedCall<R> implements QueuedCall {
     reject: (error: unknown) => void;
     private bytes?;
     private decodedValue?;
+    private isError;
     constructor(intent: bigint, pendingRow: PendingIntent, binding: Binding | undefined, http: HttpRequest | undefined, decode: (bytes: Uint8Array) => R);
     private read;
     validate(bytes: Uint8Array): void;
@@ -84,7 +87,7 @@ export interface Completion {
     deliveryVersion?: bigint;
 }
 export declare function rejectLaneCall(lane: Lane, error: Error): void;
-export declare function indexBindings(findWant: FindWant, kinds: readonly EntryKind[]): (want: Want) => Binding | undefined;
+export declare function indexBindings(findWant: FindWant, kinds: readonly EntryKind[], wants: readonly Want[]): (want: Want) => Binding | undefined;
 export type FindBinding = ReturnType<typeof indexBindings>;
 export declare function readInstallation(storage: Storage): Promise<{
     state: Installation;

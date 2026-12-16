@@ -7,10 +7,7 @@ import { empty } from './fifo.js';
  * @import {SendWindow} from './credit.js'
  */
 import { callHeader, callsMax, entryKey, OrderedFrameScratch, startCost } from './credit.js';
-/**
- * @import {Binding} from './lanes.js'
- */
-import { mintStream, unrecovered } from './lanes.js';
+import { mintStream } from './lanes.js';
 /**
  * @import {InstallationRows, MemoryLedger, MemorySettleEntry, MemorySlot, OwedDelivery, QueueHeader, Stored, StreamRecord} from './persistence.js'
  */
@@ -20,6 +17,10 @@ import { intentBytes } from './publication-driver.js';
  * @import {AdjacentRow, Claim, Issued, Item, OrderedHost, Queue, ReplySettlement} from './queues.js'
  */
 import { idle, OrderedSends } from './queues.js';
+/**
+ * @import {StoredOrderedAccess} from './ordered-store.js'
+ */
+import { issueStored, receiptStored, settleStored } from './ordered-store.js';
 /**
  * @import {CallStart, Frame, QueueBinding, QueueLimits, QueueReply, SettledCursor, StoreId, WindowWant} from './protocol/frame.js'
  */
@@ -81,10 +82,6 @@ export class OrderedDispatch {
      */
     claimList = [];
     sends = new OrderedSends();
-    entryKeys = (/**
-     * @type {WeakMap<Binding, Uint8Array<ArrayBufferLike>>}
-     */
-    (new WeakMap()));
     /**
      * @type {(Claim) | undefined}
      */
@@ -97,10 +94,6 @@ export class OrderedDispatch {
      * @type {Item[]}
      */
     stagedItems = [];
-    /**
-     * @type {(Item) | undefined}
-     */
-    stagedSingle;
     stagedCount = 0;
     /**
      * @type {(Issued) | undefined}
@@ -150,12 +143,36 @@ export class OrderedDispatch {
      */
     scratchReceiptSlots = [];
     /**
+     * @type {StoredOrderedAccess}
+     */
+    storedAccess = {
+        host: (/**
+         * @type {OrderedHost}
+         */
+        ((/**
+         * @type {unknown}
+         */
+        (undefined)))),
+        sends: this.sends,
+        authority: (state, claim, localRetirement) => this.authority(state, claim, localRetirement),
+        key: item => this.key(item),
+        setOnce: (claim, item) => this.setOnce(claim, item),
+        cursors: (limit, defer) => this.cursors(limit, defer),
+        markCursors: () => { this.mayHaveCursors = true; },
+        takeMismatch: () => { const m = this.mismatch; this.mismatch = undefined; return m; },
+        peekMismatch: () => this.mismatch,
+    };
+    /**
      * @param {OrderedHost} host
      * @param {boolean} nativeCodec
      */
     constructor(host, nativeCodec) {
         this.host = host;
         this.nativeCodec = nativeCodec;
+        ((/**
+         * @type {{host: OrderedHost}}
+         */
+        (this.storedAccess))).host = host;
     }
     /**
      * @param {Queue} queue
@@ -249,7 +266,6 @@ export class OrderedDispatch {
         this.mayHaveCursors = false;
         this.claimList.length = 0;
         this.stagedItems.length = this.stagedCount = 0;
-        this.stagedSingle = undefined;
         this.mismatch = undefined;
         this.opening.clear();
         this.claiming = undefined;
@@ -367,12 +383,7 @@ export class OrderedDispatch {
      */
     key(item) {
         const binding = item.call.binding;
-        if (!this.nativeCodec || !binding)
-            return entryKey(item.record.want);
-        let key = this.entryKeys.get(binding);
-        if (!key)
-            this.entryKeys.set(binding, key = entryKey(item.record.want));
-        return key;
+        return this.nativeCodec && binding ? binding.entryKey : entryKey(item.record.want);
     }
     /**
      * @param {Claim} claim
@@ -394,7 +405,7 @@ export class OrderedDispatch {
         for (; item && out.length < limit; item = items.next(item)) {
             if (!item.durable || item.record.delivery || item.record.retained)
                 break;
-            if (unrecovered(item.record.want)) {
+            if (item.once) {
                 if (item === first && item.inFlight === undefined && !item.record.sent)
                     out.push(item);
                 break;
@@ -459,7 +470,8 @@ export class OrderedDispatch {
             empty(candidates);
             for (let ci = 0; ci < list.length && calls < callsMax; ci++) {
                 const claim = list[ci];
-                if (claim.onceInFlight || claim.queue.items.first === undefined || idle(claim))
+                if (claim.onceInFlight || claim.queue.items.first === undefined || idle(claim) ||
+                    (claim.dispatched !== undefined && claim.queue.items.next(claim.dispatched) === undefined))
                     continue;
                 this.eligible(claim, candidates, callsMax - calls);
                 for (let i = 0; i < candidates.length; i++) {
@@ -577,23 +589,40 @@ export class OrderedDispatch {
             }
             else if (!first.record.delivery) {
                 const claim = queue.claim;
-                if (claim && !claim.retired && claim.handle !== undefined && !claim.blocked && this.limits && queue.items.size === 1) {
-                    if (first.inFlight !== undefined || first.record.retained)
-                        return;
-                    const once = unrecovered(first.record.want);
-                    if (once ? !first.record.sent : claim.dispatched !== first) {
-                        const slot = first.call.binding?.slot;
-                        if (!(first.record.position === undefined && slot !== undefined && this.host.gone(slot))) {
-                            const price = this.cost(first, window);
-                            if (first.record.args.length <= window.argumentMax && price <= window.itemMax) {
-                                const h = claim.record.ordered;
-                                if (once || first.record.position !== undefined || Number((h.allocated ?? -1n) - (h.settled ?? -1n)) < Math.min(64, this.limits.positions)) {
-                                    if (window.availableCallsNum < 1 || window.availableBytesNum < price)
-                                        return;
-                                    const issued = this.issueSingle(claim, first, price, window, once);
-                                    return issued !== true && issued !== false && issued instanceof Promise ? issued.then(() => { }) : undefined;
+                if (claim && !claim.retired && claim.handle !== undefined && !claim.blocked && this.limits) {
+                    /**
+                     * @type {Item | undefined}
+                     */
+                    let target;
+                    if (queue.items.size === 1) {
+                        if (first.inFlight !== undefined || first.record.retained)
+                            return;
+                        target = first;
+                    }
+                    else if (claim.dispatched !== undefined && claim.unconfirmed === undefined) {
+                        const next = queue.items.next(claim.dispatched);
+                        if (next === undefined)
+                            return;
+                        if (next.durable && !next.record.delivery && !next.record.retained && next.inFlight === undefined && !next.once && queue.items.next(next) === undefined) {
+                            target = next;
+                        }
+                    }
+                    if (target) {
+                        const once = target.once;
+                        if (once ? !target.record.sent : claim.dispatched !== target) {
+                            const slot = target.call.binding?.slot;
+                            if (!(target.record.position === undefined && slot !== undefined && this.host.gone(slot))) {
+                                const price = this.cost(target, window);
+                                if (target.record.args.length <= window.argumentMax && price <= window.itemMax) {
+                                    const h = claim.record.ordered;
+                                    if (once || target.record.position !== undefined || Number((h.allocated ?? -1n) - (h.settled ?? -1n)) < Math.min(64, this.limits.positions)) {
+                                        if (window.availableCallsNum < 1 || window.availableBytesNum < price)
+                                            return;
+                                        const issued = this.issueSingle(claim, target, price, window, once);
+                                        return issued !== true && issued !== false && issued instanceof Promise ? issued.then(() => { }) : undefined;
+                                    }
+                                    return;
                                 }
-                                return;
                             }
                         }
                     }
@@ -861,7 +890,7 @@ export class OrderedDispatch {
      * @param {boolean} [once]
      * @returns {boolean | Promise<boolean>}
      */
-    issueSingle(claim, item, price, window, once = unrecovered(item.record.want)) {
+    issueSingle(claim, item, price, window, once = item.once) {
         const sendOne = this.host.sendOrderedOne;
         if (!sendOne)
             return this.issueBatch([claim], [item], [price], 1, price, window);
@@ -965,7 +994,7 @@ export class OrderedDispatch {
                         claim.issueAllocated = claim.record.ordered.allocated;
                     }
                     const allocated = claim.issueAllocated;
-                    const r = item.record, once = unrecovered(r.want);
+                    const r = item.record, once = item.once;
                     if (i)
                         sendId++;
                     const position = once ? sendId : r.position ?? sequence(allocated);
@@ -1029,7 +1058,7 @@ export class OrderedDispatch {
                             (item.record))).sent = true;
                         }
                         const issued = this.sends.take(e.sendId, claim, item, e.position, prices[i], e.once);
-                        this.sends.add(issued, i === 0 ? BigInt(totalCost) : 0n);
+                        this.sends.add(issued, i === 0 ? totalCost : 0);
                     }
                     this.host.queues.dispatched(items, count);
                 }
@@ -1076,100 +1105,7 @@ export class OrderedDispatch {
                 this.host.send(frame);
             return true;
         }
-        return this.issueStored(claims, items, prices, count, window);
-    }
-    /**
-     * @param {readonly Claim[]} claims
-     * @param {readonly Item[]} items
-     * @param {readonly number[]} prices
-     * @param {number} count
-     * @param {SendWindow} window
-     * @returns {boolean | Promise<boolean>}
-     */
-    issueStored(claims, items, prices, count, window) {
-        const batchItems = items === this.scratchBatchItems ? items.slice(0, count) : items;
-        const batchClaims = claims === this.scratchBatchClaims ? claims.slice(0, count) : claims;
-        const batchPrices = prices === this.scratchBatchPrices ? prices.slice(0, count) : prices;
-        const save = this.host.rows(state => {
-            /**
-             * @type {Record<string, Stored>}
-             */
-            const edits = {};
-            /**
-             * @type {Record<string, Claim['record']>}
-             */
-            const records = {};
-            /**
-             * @type {CallStart[]}
-             */
-            const starts = [];
-            /**
-             * @type {Issued[]}
-             */
-            const issued = [];
-            let positionInFrame = window.nextSend;
-            for (let i = 0; i < count; i++) {
-                const claim = batchClaims[i], item = batchItems[i], price = batchPrices[i], name = (/**
-                 * @type {string}
-                 */
-                (claim.queue.stream));
-                if (!records[name]) {
-                    if (!this.authority(state, claim))
-                        return;
-                    records[name] = { ...claim.record, sent: true, ordered: { ...claim.record.ordered } };
-                }
-                const ordered = records[name].ordered, r = item.record, once = unrecovered(r.want);
-                const position = once ? positionInFrame : r.position ?? sequence(ordered.allocated);
-                const stored = state.intent(item.key);
-                if (position > maxU64 || !stored || stored.intent !== r.intent || stored.managedScope !== r.managedScope ||
-                    !sameCaller(stored.caller, this.host.caller()))
-                    return;
-                if (!once && r.position === undefined)
-                    ordered.allocated = position;
-                edits[item.key] = once ? { ...r, sent: true } : { ...r, position };
-                const remaining = r.deadlineMs === undefined ? this.host.deadline() : Math.max(0, Math.min(this.host.deadline(), r.at + r.deadlineMs - this.host.clock()));
-                starts.push({ tag: once ? 'OnceStart' : 'NumberedStart', values: [r.args.length, {
-                            handle: (/**
-                             * @type {bigint}
-                             */
-                            (claim.handle)), epoch: ordered.epoch, key: this.key(item), position, slot: item.call.binding?.slot ?? 0xffffffff,
-                            deadline_ms: remaining, arg: r.args, trace: { tag: 'None' }
-                        }] });
-                issued.push({ id: positionInFrame++, claim, item, position, bytes: BigInt(price), once, seenStamp: 0 });
-            }
-            const commit = () => {
-                for (const entry of issued) {
-                    const { item, claim } = entry;
-                    claim.record = records[(/**
-                     * @type {string}
-                     */
-                    (claim.queue.stream))];
-                    if (entry.once)
-                        this.setOnce(claim, item);
-                    else
-                        claim.dispatched = item;
-                    item.record = edits[item.key];
-                    this.sends.add(entry);
-                }
-                this.host.queues.dispatched(batchItems, count);
-                return starts;
-            };
-            const committed = this.host.patch(records, edits);
-            return committed === true ? commit() : committed.then(ok => ok ? commit() : undefined);
-        });
-        const send = (/**
-         * @param {CallStart[] | undefined} saved
-         */
-        (saved) => {
-            if (!this.host.current())
-                return false;
-            if (!saved)
-                return this.host.fail().then(() => false);
-            for (const frame of window.frames(saved, room => this.cursors(room, false)))
-                this.host.send(frame);
-            return true;
-        });
-        return save instanceof Promise ? save.then(send) : send(save);
+        return issueStored(this.storedAccess, claims === this.scratchBatchClaims ? claims.slice(0, count) : claims, items === this.scratchBatchItems ? items.slice(0, count) : items, prices === this.scratchBatchPrices ? prices.slice(0, count) : prices, count, window);
     }
     /**
      * @param {MemoryLedger} ledger
@@ -1345,16 +1281,13 @@ export class OrderedDispatch {
     deliverAdjacent(frames, publish, rows, count, start = 0, at = 0) {
         for (let group = start; group < frames.length; group++) {
             const first = at;
-            const single = at < count && rows[at].group === group && (at + 1 === count || rows[at + 1].group !== group) && !this.mismatch;
-            this.stagedSingle = single ? rows[at].item : undefined;
             for (; at < count && rows[at].group === group; at++) {
                 const { item, outcome, version } = rows[at];
                 this.host.queues.publish(item, outcome, (/**
                  * @type {bigint}
                  */
                 (version)));
-                if (!single)
-                    this.stagedItems[at - first] = item;
+                this.stagedItems[at - first] = item;
             }
             this.stagedCount = at - first;
             const published = publish(frames[group]);
@@ -1404,9 +1337,11 @@ export class OrderedDispatch {
     /**
      * @param {readonly BatchFrame[]} frames
      * @param {(frame: BatchFrame) => boolean | Promise<boolean>} publish
+     * @param {(frame: BatchFrame, item: Item, outcome: OwedDelivery['outcome']) => void} [directOne]
+     * @param {(frames: readonly BatchFrame[], rows: readonly ReplySettlement[], count: number) => void} [directBatch]
      * @returns {boolean | undefined | Promise<boolean | undefined>}
      */
-    adjacent(frames, publish) {
+    adjacent(frames, publish, directOne, directBatch) {
         const unitCount = frames.length;
         if (unitCount === 1 && frames[0].values[6].length === 1) {
             const frame = frames[0], row = frame.values[6][0], send = this.sends.get(row.send_id);
@@ -1432,39 +1367,52 @@ export class OrderedDispatch {
                 if (acquired instanceof Promise)
                     return acquired.then(() => false);
                 const ledger = acquired, version = frame.values[0];
-                let ok = false;
+                let ok = false, direct = false;
                 try {
                     if (this.authorityMemory(ledger, claim)) {
-                        const unit = ledger.nextDeliveryUnit(0);
-                        if (unit <= maxU64) {
-                            const slot = ledger.slot(item.record.queue, item.record.order, item.memorySlot);
-                            if (slot && !slot.delivery && slot.intent === item.record.intent && (slot.caller === ledger.caller || sameCaller(slot.caller, ledger.caller))) {
-                                const retained = this.host.queues.retainedFailure(item, outcome, version);
-                                if (retained !== undefined) {
-                                    item.memorySlot = slot;
-                                    /**
-                                     * @type {OwedDelivery}
-                                     */
-                                    const delivery = { unit, index: 0, version, outcome, stream: (/**
-                                         * @type {string}
-                                         */
-                                        (claim.queue.stream)), epoch: claim.record.ordered.epoch };
-                                    ledger.commitSettleOne(slot, delivery, retained === null ? undefined : retained, (/**
+                        const slot = ledger.slot(item.record.queue, item.record.order, item.memorySlot);
+                        if (slot && !slot.delivery && slot.intent === item.record.intent && (slot.caller === ledger.caller || sameCaller(slot.caller, ledger.caller))) {
+                            const retained = this.host.queues.retainedFailure(item, outcome, version);
+                            if (retained !== undefined) {
+                                if (directOne && !this.mismatch && retained === null) {
+                                    ledger.commitDirectSettleOne(slot, (/**
                                      * @type {string}
                                      */
-                                    (claim.queue.stream)), once ? undefined : position, this.host.shareRequest());
+                                    (claim.queue.stream)), once ? undefined : position);
                                     if (!once) {
                                         claim.record.ordered.settled = claim.cursor = position;
                                         this.mayHaveCursors = true;
                                     }
-                                    const record = (/**
-                                     * @type {{delivery?: OwedDelivery; retained?: Stored['retained']}}
-                                     */
-                                    (item.record));
-                                    record.delivery = delivery;
-                                    if (retained !== null)
-                                        record.retained = retained;
-                                    ok = true;
+                                    ok = direct = true;
+                                }
+                                else {
+                                    const unit = ledger.nextDeliveryUnit(0);
+                                    if (unit <= maxU64) {
+                                        item.memorySlot = slot;
+                                        /**
+                                         * @type {OwedDelivery}
+                                         */
+                                        const delivery = { unit, index: 0, version, outcome, stream: (/**
+                                             * @type {string}
+                                             */
+                                            (claim.queue.stream)), epoch: claim.record.ordered.epoch };
+                                        ledger.commitSettleOne(slot, delivery, retained === null ? undefined : retained, (/**
+                                         * @type {string}
+                                         */
+                                        (claim.queue.stream)), once ? undefined : position, this.host.shareRequest());
+                                        if (!once) {
+                                            claim.record.ordered.settled = claim.cursor = position;
+                                            this.mayHaveCursors = true;
+                                        }
+                                        const record = (/**
+                                         * @type {{delivery?: OwedDelivery; retained?: Stored['retained']}}
+                                         */
+                                        (item.record));
+                                        record.delivery = delivery;
+                                        if (retained !== null)
+                                            record.retained = retained;
+                                        ok = true;
+                                    }
                                 }
                             }
                         }
@@ -1476,8 +1424,18 @@ export class OrderedDispatch {
                 if (!ok)
                     return false;
                 this.forgetSend(send);
+                if (direct) {
+                    if (claim.dispatched === item)
+                        claim.dispatched = undefined;
+                    this.host.queues.forgetMemoryDirect(item);
+                    (/**
+                     * @type {(frame: BatchFrame, item: Item, outcome: OwedDelivery["outcome"]) => void}
+                     */
+                    (directOne))(frame, item, outcome);
+                    return true;
+                }
                 this.host.queues.publish(item, outcome, version);
-                this.stagedSingle = item;
+                this.stagedItems[0] = item;
                 this.stagedCount = 1;
                 return publish(frame);
             }
@@ -1531,6 +1489,29 @@ export class OrderedDispatch {
                             slot: undefined, delivery: undefined, retained: undefined });
                     rowCount++;
                 }
+            }
+            if (directBatch && !this.mismatch) {
+                const direct = this.settleDirect(rows, through, rowCount);
+                if (direct === true) {
+                    if (this.sends.retireRun(rowCount)) {
+                        for (let i = 0; i < rowCount; i++)
+                            this.releaseSend(rows[i].send);
+                    }
+                    else {
+                        for (let i = 0; i < rowCount; i++)
+                            this.forgetSend(rows[i].send);
+                    }
+                    for (let i = 0; i < rowCount; i++) {
+                        const { claim, item } = rows[i];
+                        if (claim.dispatched === item)
+                            claim.dispatched = undefined;
+                        this.host.queues.forgetMemoryDirect(item);
+                    }
+                    directBatch(frames, rows, rowCount);
+                    return true;
+                }
+                if (direct !== undefined)
+                    return direct;
             }
             const settled = this.settle(rows, through, undefined, undefined, rowCount);
             if (settled === false)
@@ -1607,7 +1588,6 @@ export class OrderedDispatch {
         const terminal = [];
         empty(this.stagedItems);
         this.stagedCount = 0;
-        this.stagedSingle = undefined;
         try {
             for (const row of rows) {
                 const send = this.sends.get(row.send_id);
@@ -1619,7 +1599,7 @@ export class OrderedDispatch {
                     return false;
                 if (!claim.owned || claim.queue.claim !== claim)
                     continue;
-                const once = unrecovered(item.record.want);
+                const once = item.once;
                 if (result.tag === 'Settled') {
                     if (once || row.position > (claim.record.ordered.settled ?? -1n) || row.position > result.value)
                         return false;
@@ -1702,6 +1682,69 @@ export class OrderedDispatch {
             issued.item.inFlight = undefined;
         if (issued !== this.mismatch)
             this.sends.recycle(issued);
+    }
+    /**
+     * @param {readonly (ReplySettlement & Partial<MemorySettleEntry>)[]} rows
+     * @param {readonly Claim[]} through
+     * @param {number} count
+     * @returns {boolean | undefined | Promise<boolean>}
+     */
+    settleDirect(rows, through, count) {
+        const acquired = this.host.acquireLedger();
+        if (acquired === undefined)
+            return undefined;
+        if (acquired instanceof Promise)
+            return acquired.then(() => false);
+        const ledger = acquired, slots = this.scratchReceiptSlots;
+        const settledStreams = this.scratchSettledStreams, settledPositions = this.scratchSettledPositions;
+        try {
+            /**
+             * @type {Claim | undefined}
+             */
+            let checked;
+            for (let i = 0; i < count; i++) {
+                const { claim, item, outcome, version } = rows[i];
+                if (claim !== checked) {
+                    if (!this.authorityMemory(ledger, claim))
+                        return false;
+                    checked = claim;
+                }
+                const slot = ledger.slot(item.record.queue, item.record.order, item.memorySlot);
+                if (!slot || slot.delivery || slot.intent !== item.record.intent || (slot.caller !== ledger.caller && !sameCaller(slot.caller, ledger.caller)))
+                    return false;
+                const retained = this.host.queues.retainedFailure(item, outcome, version);
+                if (retained === undefined)
+                    return false;
+                if (retained !== null)
+                    return undefined;
+                slots[i] = slot;
+            }
+            const settledCount = through.length;
+            for (let i = 0; i < settledCount; i++) {
+                const claim = through[i];
+                settledStreams[i] = (/**
+                 * @type {string}
+                 */
+                (claim.queue.stream));
+                settledPositions[i] = (/**
+                 * @type {bigint}
+                 */
+                (claim.replyThrough));
+            }
+            ledger.commitDirectSettle(slots, count, settledStreams, settledPositions, settledCount);
+            for (let i = 0; i < settledCount; i++) {
+                const claim = through[i];
+                claim.record.ordered.settled = claim.cursor = settledPositions[i];
+                this.mayHaveCursors = true;
+            }
+            return true;
+        }
+        finally {
+            empty(slots);
+            empty(settledStreams);
+            empty(settledPositions);
+            this.host.releaseLedger();
+        }
     }
     /**
      * @param {readonly (ReplySettlement & Partial<MemorySettleEntry>)[]} rows
@@ -1804,109 +1847,10 @@ export class OrderedDispatch {
                 this.host.releaseLedger();
             }
         }
-        return this.settleStored(rows, through, version, retiring, count);
-    }
-    /**
-     * @param {readonly ReplySettlement[]} rows
-     * @param {Map<Claim, bigint> | readonly Claim[]} through
-     * @param {bigint | undefined} version
-     * @param {Claim | undefined} retiring
-     * @param {number} count
-     * @returns {boolean | Promise<boolean>}
-     */
-    settleStored(rows, through, version, retiring, count) {
-        const savedRows = rows === this.scratchRows ? this.saveRows(rows, 0, count) : rows;
-        const savedThrough = through instanceof Map ? through : new Map(through.map(claim => [claim, (/**
+        return settleStored(this.storedAccess, rows === this.scratchRows ? this.saveRows(rows, 0, count) : rows, through instanceof Map ? through : new Map(through.map(claim => [claim, (/**
              * @type {bigint}
              */
-            (claim.replyThrough))]));
-        const write = this.host.rows(state => {
-            /**
-             * @type {Record<string, Stored | null>}
-             */
-            const edits = {};
-            /**
-             * @type {Record<string, StreamRecord>}
-             */
-            const records = {};
-            if (retiring) {
-                if (!this.authority(state, retiring, true))
-                    return false;
-                records[(/**
-                 * @type {string}
-                 */
-                (retiring.queue.stream))] = { ...retiring.record, retired: true };
-            }
-            const unit = state.nextDeliveryUnit(savedRows.at(-1)?.group ?? 0);
-            if (unit > maxU64)
-                return false;
-            let groupUnit = unit;
-            let lastGroup = 0;
-            let index = 0;
-            /**
-             * @type {Claim | undefined}
-             */
-            let checked;
-            for (const { claim, item, outcome, group = 0, version: frameVersion = version } of savedRows) {
-                if (group !== lastGroup) {
-                    groupUnit = unit + BigInt(group);
-                    if (groupUnit > maxU64)
-                        return false;
-                    index = 0;
-                    lastGroup = group;
-                }
-                if (claim !== checked) {
-                    if (!this.authority(state, claim, claim === retiring))
-                        return false;
-                    checked = claim;
-                }
-                const stored = state.intent(item.key);
-                if (!stored || stored.delivery || stored.intent !== item.record.intent || stored.managedScope !== item.record.managedScope ||
-                    !sameCaller(stored.caller, this.host.caller()) ||
-                    !this.host.queues.settleItem(edits, item, outcome, frameVersion))
-                    return false;
-                edits[item.key] = { ...(edits[item.key] ?? item.record), delivery: { unit: groupUnit, index: index++, version: frameVersion, outcome,
-                        stream: (/**
-                         * @type {string}
-                         */
-                        (claim.queue.stream)), epoch: claim.record.ordered.epoch } };
-            }
-            for (const [claim, settled] of savedThrough)
-                records[(/**
-                 * @type {string}
-                 */
-                (claim.queue.stream))] = { ...claim.record, ordered: { ...claim.record.ordered, settled } };
-            const commit = () => {
-                if (retiring)
-                    retiring.record = (/**
-                     * @type {Claim['record']}
-                     */
-                    (records[(/**
-                     * @type {string}
-                     */
-                    (retiring.queue.stream))]));
-                for (const [claim, settled] of savedThrough) {
-                    claim.record = (/**
-                     * @type {Claim['record']}
-                     */
-                    (records[(/**
-                     * @type {string}
-                     */
-                    (claim.queue.stream))]));
-                    claim.cursor = settled;
-                    this.mayHaveCursors = true;
-                }
-                for (const { item } of savedRows)
-                    item.record = (/**
-                     * @type {Stored}
-                     */
-                    (edits[item.key]));
-                return true;
-            };
-            const committed = this.host.patch(records, edits);
-            return committed === true ? commit() : committed.then(ok => ok && commit());
-        });
-        return write instanceof Promise ? write.then(ok => ok === true) : write === true;
+            (claim.replyThrough))])), version, retiring);
     }
     /**
      * @param {() => boolean} publish
@@ -1917,47 +1861,7 @@ export class OrderedDispatch {
         this.stagedCount = 0;
         if (count === 0 && !this.mismatch)
             return publish();
-        if (count === 1 && !this.mismatch && this.stagedSingle !== undefined) {
-            const item = this.stagedSingle;
-            this.stagedSingle = undefined;
-            return this.receiptSingle(item, publish);
-        }
-        this.stagedSingle = undefined;
         return this.receipt(this.stagedItems, count, publish);
-    }
-    /**
-     * @param {Item} item
-     * @param {() => boolean} publish
-     * @returns {boolean | Promise<boolean>}
-     */
-    receiptSingle(item, publish) {
-        const acquired = this.host.acquireLedger();
-        if (acquired === undefined)
-            return this.receipt([item], 1, publish);
-        if (acquired instanceof Promise)
-            return acquired.then(() => false);
-        const ledger = acquired;
-        try {
-            const claim = item.queue.claim, slot = ledger.slot(item.record.queue, item.record.order, item.memorySlot), debt = slot?.delivery;
-            if (!claim || (!claim.retired && claim.handle === undefined) || !this.authorityMemory(ledger, claim, true) || !slot || !debt ||
-                slot.intent !== item.record.intent || (slot.caller !== ledger.caller && !sameCaller(slot.caller, ledger.caller)) ||
-                debt.stream !== claim.queue.stream || debt.epoch > claim.record.ordered.epoch ||
-                debt.unit !== item.record.delivery?.unit || debt.index !== item.record.delivery.index)
-                return false;
-            if (item.record.retained)
-                this.host.queues.present([item], 1);
-            if (!publish())
-                return false;
-            ledger.commitReceiptOne(slot);
-            if (claim.dispatched === item)
-                claim.dispatched = undefined;
-            this.host.queues.applyMemorySettlement(item);
-            this.host.pump();
-            return true;
-        }
-        finally {
-            this.host.releaseLedger();
-        }
     }
     /**
      * @param {readonly Item[]} items
@@ -2029,48 +1933,6 @@ export class OrderedDispatch {
         const savedItems = items.slice(0, count);
         if (items === this.stagedItems)
             empty(this.stagedItems);
-        const write = this.host.rows(state => {
-            /**
-             * @type {Record<string, Stored | null>}
-             */
-            const edits = {};
-            for (const item of savedItems) {
-                const claim = item.queue.claim, stored = state.intent(item.key), debt = stored?.delivery;
-                if (!claim || (!claim.retired && claim.handle === undefined) || !this.authority(state, claim, true) || !debt ||
-                    stored.intent !== item.record.intent || stored.managedScope !== item.record.managedScope || !sameCaller(stored.caller, this.host.caller()) ||
-                    debt.stream !== claim.queue.stream || debt.epoch > claim.record.ordered.epoch ||
-                    debt.unit !== item.record.delivery?.unit || debt.index !== item.record.delivery.index)
-                    return false;
-                if (item.record.retained) {
-                    const { delivery, ...retained } = item.record;
-                    edits[item.key] = retained;
-                }
-                else
-                    edits[item.key] = null;
-            }
-            const mismatch = this.mismatch;
-            if (mismatch && (!this.authority(state, mismatch.claim) || state.intent(mismatch.item.key)?.position !== mismatch.position))
-                return false;
-            this.host.queues.present(savedItems);
-            if (!publish())
-                return false;
-            if (mismatch) {
-                this.mismatch = undefined;
-                return this.host.fence().then(() => true);
-            }
-            const commit = () => {
-                for (const item of savedItems) {
-                    const owner = item.queue.claim;
-                    if (owner?.dispatched === item)
-                        owner.dispatched = undefined;
-                    this.host.queues.applySettlement(item, edits);
-                }
-                this.host.pump();
-                return true;
-            };
-            const committed = this.host.patch({}, edits);
-            return committed === true ? commit() : committed.then(ok => ok && commit());
-        });
-        return write instanceof Promise ? write.then(ok => ok === true) : write === true;
+        return receiptStored(this.storedAccess, savedItems, publish);
     }
 }
