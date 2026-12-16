@@ -36,7 +36,7 @@ _eval_package = rule(
 )
 
 def evaluator_packages(scratch_sh):
-    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["app_image", "submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "aws_endpoint", "fleet_settings", "git_source", "diagnostic", "doc_examples", "docs_library", "lean_bindings", "lean_audit", "foreign_header", "interface_view", "internal_route", "lsp_format", "mcp_schema", "place_url", "resident_route", "show_settings", "sim_flags", "sizing_evidence", "suggestions", "test_report", "package_report", "release_manifest", "release_partition", "std_record_select", "std_side_select", "launch_config"]}
+    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["app_image", "submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "aws_endpoint", "fleet_settings", "net_allowances", "git_source", "diagnostic", "doc_examples", "docs_library", "lean_bindings", "lean_audit", "foreign_header", "interface_view", "internal_route", "lsp_format", "mcp_schema", "place_url", "resident_route", "show_settings", "sim_flags", "sizing_evidence", "suggestions", "test_report", "package_report", "release_manifest", "release_partition", "std_record_select", "std_side_select", "launch_config"]}
     common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel"]
     std = ["core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     tests = ["core/core/tests/**", "core/std/tests/**"]

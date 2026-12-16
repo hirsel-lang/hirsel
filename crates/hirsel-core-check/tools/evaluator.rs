@@ -157,6 +157,7 @@ fn main() -> io::Result<()> {
         let domain = match name {
             "aws_endpoint" => "hirsel.aws-endpoint.v1",
             "fleet_settings" => "hirsel.fleet-settings.v1",
+            "net_allowances" => "hirsel.net-allowances.v1",
             "git_source" => "hirsel.git-source.v1",
             "sizing_evidence" => "hirsel.sizing-evidence.v1",
             "suggestions" => "hirsel.suggestions.v1",

@@ -31,7 +31,6 @@ mod lifecycle;
 mod link;
 mod local_opener;
 pub(crate) mod loopback;
-mod net_allowances;
 pub mod objects;
 mod operator_remote;
 pub mod pack_host;

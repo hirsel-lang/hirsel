@@ -581,7 +581,7 @@ pub(super) fn spawn_child(
             let (place, _) = launch.place.expect("validated reader Place");
             let (seat, _) = launch.seat.as_ref().expect("validated reader seat");
             let mut resolver = image.services.resolver.clone();
-            super::net_allowances::apply_child_network_settings(
+            crate::apply_child_network_settings(
                 &mut command,
                 scratch,
                 launch.net_allowances.as_ref(),
@@ -665,7 +665,7 @@ pub(super) fn spawn_child(
                 &launch.args,
             );
             std::fs::create_dir_all(scratch)?;
-            super::net_allowances::apply_child_network_settings(
+            crate::apply_child_network_settings(
                 &mut command,
                 scratch,
                 launch.net_allowances.as_ref(),
@@ -945,7 +945,7 @@ pub(super) fn spawn_child(
 mod inspection;
 use inspection::spawn_packed_inspection;
 
-pub(crate) use super::net_allowances::write_child_network_settings;
+pub(crate) use crate::write_child_network_settings;
 
 #[cfg(test)]
 #[path = "spawn_laws.rs"]

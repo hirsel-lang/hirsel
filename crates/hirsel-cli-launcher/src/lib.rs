@@ -56,6 +56,97 @@ pub(crate) fn aws_endpoint_class(endpoint: &str, aws_region: &str) -> io::Result
     }
 }
 
+pub(crate) fn apply_child_network_settings(
+    command: &mut std::process::Command,
+    scratch: &std::path::Path,
+    allowances: Option<&crate::operator::NetAllowances>,
+) -> io::Result<()> {
+    if let Some(a) = allowances
+        && (a.tcp_kernel_bytes > 0
+            || a.udp_kernel_bytes > 0
+            || a.busy_poll_us > 0
+            || a.hw_timestamps)
+    {
+        let path = write_child_network_settings(
+            scratch,
+            std::env::var_os("HIRSEL_NETWORK_SETTINGS").as_deref(),
+            a,
+        )?;
+        command.env("HIRSEL_NETWORK_SETTINGS", path);
+    }
+    Ok(())
+}
+
+pub(crate) fn write_child_network_settings(
+    scratch: &std::path::Path,
+    inherited: Option<&std::ffi::OsStr>,
+    allowances: &crate::operator::NetAllowances,
+) -> io::Result<std::path::PathBuf> {
+    use hirsel_config_schema::{Config, Limits, host_v1};
+    let doc = match inherited {
+        Some(path) => host_v1::Network::read(&std::fs::read(path)?, Limits::default())
+            .map_err(|err| io::Error::other(format!("read HIRSEL_NETWORK_SETTINGS: {err}")))?,
+        None => host_v1::Network {
+            net: None,
+            credentials: None,
+            tls: None,
+            udp: None,
+            tcp: None,
+        },
+    };
+    let facts = encoding::encode_fixed(&(
+        doc.net.as_ref().map(|n| {
+            (
+                n.udp_batch,
+                n.udp_bytes,
+                n.completions,
+                n.poll_order.as_ref().map(|p| match p {
+                    host_v1::PollOrder::Rotating => 0u8,
+                    host_v1::PollOrder::RotatingGroupsFirst => 1u8,
+                }),
+                n.busy_poll_us,
+                n.hw_timestamps,
+                n.tx_stamp_queue,
+                n.tx_stamp_batch,
+            )
+        }),
+        doc.credentials.as_ref().map(|c| c.imds_ttl_s),
+        doc.tls
+            .as_ref()
+            .map(|t| (t.alpn_count, t.ticket_cache, t.committed_ciphertext)),
+        doc.udp.as_ref().map(|u| {
+            (
+                u.kernel_bytes,
+                u.backend.as_ref().map(|b| match b {
+                    host_v1::UdpBackend::Auto => 0u8,
+                    host_v1::UdpBackend::Epoll => 1u8,
+                    host_v1::UdpBackend::IoUring => 2u8,
+                    host_v1::UdpBackend::Kqueue => 3u8,
+                }),
+                u.ingress_measure,
+                u.group_measure,
+            )
+        }),
+        doc.tcp.as_ref().map(|t| t.kernel_bytes),
+        (
+            allowances.tcp_kernel_bytes,
+            allowances.udp_kernel_bytes,
+            allowances.busy_poll_us,
+            allowances.hw_timestamps,
+        ),
+    ))?;
+    let rendered = hirsel_core_eval::validate::run_program(
+        "hirsel.net-allowances.v1",
+        include_bytes!(concat!("../net-allowances.", "ir")),
+        include_bytes!(concat!("../net-allowances.", "digest")),
+        facts,
+    )
+    .map_err(io::Error::other)?;
+    let path = scratch.join("network-settings.hcfg");
+    std::fs::write(&path, rendered)?;
+    Ok(path)
+}
+
 pub(crate) mod fleet_settings {
     use hirsel_core_ids::encoding;
     use std::env;
