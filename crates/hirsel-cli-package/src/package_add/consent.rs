@@ -2,7 +2,7 @@ use super::options::allow_text;
 use hirsel_cli_output::Failure as EditFailure;
 use hirsel_core_driver::reachability::authority::card::{Card, names};
 use hirsel_pkg::package_content::{Id, Root};
-use hirsel_pkg_registry::registry_select::{ReleaseFacts, age_text};
+use hirsel_pkg_registry::registry_select::ReleaseFacts;
 use hirsel_pkg_registry::registry_verify::Role;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -111,72 +111,28 @@ impl Consent {
         }
     }
 
-    pub(crate) fn text(&self) -> String {
-        use std::fmt::Write;
-        let mut out = String::new();
-        let mode = if self.witnesses.is_empty() {
-            "preview · unwitnessed".to_owned()
-        } else {
-            format!("witnessed by {}", self.witnesses.join(", "))
-        };
-        let _ = writeln!(
-            out,
-            "{} {}   {}   release #{} ({mode})",
-            self.name, self.version, self.root, self.release
-        );
-        let grants = self
-            .scope
-            .grants
-            .iter()
-            .map(|(role, count)| format!("{count} {role}"))
-            .collect::<Vec<_>>();
-        let generation = self.scope.generation.as_ref().map_or_else(
-            || "not bound in this log".to_owned(),
-            |g| format!("generation {g}"),
-        );
-        let grants = if grants.is_empty() {
-            "none".to_owned()
-        } else {
-            grants.join(", ")
-        };
-        let _ = writeln!(
-            out,
-            "  scope      {} · {} · {generation} · grants: {grants}",
-            self.scope.name, self.scope.proof.channel
-        );
-        let reach = if self.card.unresolved {
-            "reach unresolved".to_owned()
-        } else if self.card.reach.is_empty() {
-            "reaches nothing".to_owned()
-        } else {
-            format!("reaches {}", self.card.reach.join(", "))
-        };
-        let _ = writeln!(out, "  card       {} exports · {reach}", self.card.exports);
-        let wait = age_text(self.min_age_seconds);
-        let note = if self.age_seconds >= self.min_age_seconds {
-            format!("≥ {wait}")
-        } else {
-            format!("< {wait}, named exactly")
-        };
-        let advisories = if self.advisories.is_empty() {
-            "none".to_owned()
-        } else {
-            self.advisories.join(", ")
-        };
-        let _ = writeln!(
-            out,
-            "  age        {} ({note})   status {}   advisories {advisories}",
-            age_text(self.age_seconds),
-            self.status
-        );
-        for other in &self.confusable {
-            let _ = writeln!(
-                out,
-                "warning    confusable: {} looks like {other}",
-                self.name
-            );
-        }
-        out
+    pub(crate) fn text(&self) -> Result<String, String> {
+        crate::receipt::render(
+            "consent",
+            (
+                (
+                    &self.name,
+                    &self.version,
+                    &self.root,
+                    &self.release,
+                    &self.witnesses,
+                ),
+                &self.scope,
+                (self.card.exports, self.card.unresolved, &self.card.reach),
+                (
+                    self.age_seconds,
+                    self.min_age_seconds,
+                    self.status,
+                    &self.advisories,
+                    &self.confusable,
+                ),
+            ),
+        )
     }
 }
 
@@ -322,4 +278,43 @@ pub(crate) fn refusal(
         return failure.into();
     }
     authority_denied(&authority.join("\n"), violations, cwd).into()
+}
+
+#[cfg(test)]
+#[test]
+fn consent_text_keeps_scope_witnesses_and_the_exact_version_warning() {
+    let card = Consent {
+        name: "fixture.test/json".into(),
+        version: "1.2.3".into(),
+        root: "root".into(),
+        release: "7".into(),
+        mode: "witnessed",
+        witnesses: vec!["first".into(), "second".into()],
+        scope: Scope {
+            name: "fixture.test".into(),
+            generation: Some("3".into()),
+            proof: Proof { channel: "https" },
+            grants: [("owner", 1), ("publisher", 2)].into(),
+        },
+        card: Summary {
+            reach: vec!["fs", "net"],
+            unresolved: false,
+            exports: 4,
+        },
+        age_seconds: 3599,
+        min_age_seconds: 3600,
+        status: "active",
+        advisories: vec!["one".into(), "two".into()],
+        confusable: vec!["fixture.test/js0n".into()],
+    };
+    assert_eq!(
+        card.text().unwrap(),
+        concat!(
+            "fixture.test/json 1.2.3   root   release #7 (witnessed by first, second)\n",
+            "  scope      fixture.test · https · generation 3 · grants: 1 owner, 2 publisher\n",
+            "  card       4 exports · reaches fs, net\n",
+            "  age        3599 s (< 1 h, named exactly)   status active   advisories one, two\n",
+            "warning    confusable: fixture.test/json looks like fixture.test/js0n\n",
+        )
+    );
 }

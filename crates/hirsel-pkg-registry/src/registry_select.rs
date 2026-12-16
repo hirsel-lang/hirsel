@@ -45,14 +45,6 @@ impl std::fmt::Display for RegistryCooldown {
 }
 impl std::error::Error for RegistryCooldown {}
 
-pub fn age_text(seconds: u64) -> String {
-    if seconds >= 3600 {
-        format!("{} h", seconds / 3600)
-    } else {
-        format!("{seconds} s")
-    }
-}
-
 pub fn wait_text(seconds: u64) -> String {
     if seconds.is_multiple_of(3600) {
         format!("{} h", seconds / 3600)
@@ -203,18 +195,17 @@ fn minimum_edit(bound: &MinimumBound, required: Core) -> String {
     }
 }
 
-impl std::fmt::Display for HeldRelease {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} held at {}: {} requires Hirsel {}, and {} sets min_hirsel {}\n  to take it, {}",
-            self.id,
-            self.selected,
-            self.held,
-            self.requires,
+impl HeldRelease {
+    /// Include the contextual minimum and remedy only in terminal reports.
+    pub fn report_fields(&self) -> impl Serialize + '_ {
+        (
+            &self.id,
+            &self.selected,
+            &self.held,
+            &self.requires,
             bound_owner(&self.bound),
-            self.bound.minimum,
-            minimum_edit(&self.bound, self.required)
+            self.bound.minimum.to_string(),
+            minimum_edit(&self.bound, self.required),
         )
     }
 }
@@ -449,11 +440,10 @@ impl Registry {
         &mut self,
         query: &Query,
         libs: &Libraries,
-        options_alias: Option<&str>,
+        alias: &str,
         shared: bool,
         workspace: &Workspace,
     ) -> Result<Selected, Failure> {
-        let alias = options_alias.unwrap_or_else(|| hirsel_core_resolve::short_name(&query.name));
         let constraints = Constraints::from_graph(workspace, libs, |id, a| {
             a == alias
                 && (workspace.member.as_ref() == Some(id)

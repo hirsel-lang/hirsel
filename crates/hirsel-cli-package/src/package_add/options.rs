@@ -182,27 +182,35 @@ impl Options {
         })
     }
 
+    pub(super) fn alias_for<'a>(&'a self, name: &'a str) -> &'a str {
+        self.alias
+            .as_deref()
+            .unwrap_or_else(|| hirsel_core_resolve::short_name(name))
+    }
+
     pub(super) fn cooldown(&self, error: Failure) -> Failure {
-        use hirsel_pkg_registry::registry_select::{RegistryCooldown, age_text};
+        use hirsel_pkg_registry::registry_select::RegistryCooldown;
         let Some(young) = error.downcast_ref::<RegistryCooldown>() else {
             return error;
         };
         let (version, age) = &young.youngest;
-        let mut command = format!("hirsel add {}@{version}", young.package);
-        if let Some(alias) = &self.alias {
-            command.push_str(&format!(" --as {alias}"));
-        }
-        if self.workspace {
-            command.push_str(" --workspace");
-        }
-        hirsel_cli_output::Failure::blocked(
-            hirsel_envelope::RefusalCode::RegistryCooldown,
-            &format!(
-                "{young}.\n{} {version} was published {} ago.\nTo take it now: {command}",
-                young.package,
-                age_text(*age)
+        match crate::receipt::render(
+            "cooldown",
+            (
+                young.to_string(),
+                &young.package,
+                version.to_string(),
+                age,
+                &self.alias,
+                self.workspace,
             ),
-        )
-        .into()
+        ) {
+            Ok(text) => hirsel_cli_output::Failure::blocked(
+                hirsel_envelope::RefusalCode::RegistryCooldown,
+                &text,
+            )
+            .into(),
+            Err(error) => error.into(),
+        }
     }
 }

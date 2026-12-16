@@ -27,14 +27,62 @@ mod laws_registry;
 pub(crate) mod options;
 pub(crate) mod paths;
 mod prepare;
-mod report;
 use hirsel_pkg_registry::registry_select;
 
 use options::{Options, Source};
 use paths::{find_member, lock_scope_for, relative_to, root_relative};
-use report::ClosureRow;
+use serde::Serialize;
 
 type Failure = Box<dyn std::error::Error>;
+
+#[derive(Serialize)]
+struct ClosureRow {
+    id: String,
+    root: String,
+    new: bool,
+}
+
+#[derive(Serialize)]
+struct Report {
+    #[serde(skip)]
+    result: &'static str,
+    alias: String,
+    id: String,
+    root: Option<String>,
+    source: String,
+    previous_root: Option<String>,
+    cache: &'static str,
+    fetched: BTreeSet<String>,
+    closure: Vec<ClosureRow>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    registry: BTreeMap<String, registry_select::Finding>,
+    chose: Option<String>,
+}
+
+impl Report {
+    fn summaries(reports: &[&Self], options: &Options, manifest: &Path) -> Result<String, String> {
+        let rows = reports
+            .iter()
+            .map(|r| {
+                let root = r.root.as_ref().unwrap_or(&r.source);
+                (r.result, &r.alias, &r.id, root, &r.previous_root, &r.chose)
+            })
+            .collect::<Vec<_>>();
+        let flags = (options.plan, options.alias.is_some());
+        crate::receipt::render("add", (flags, manifest.to_string_lossy(), rows))
+    }
+
+    fn with_fetches(&self, error: Failure) -> Failure {
+        if self.fetched.is_empty() {
+            error
+        } else {
+            match crate::receipt::render("fetches", (error.to_string(), &self.fetched)) {
+                Ok(text) => text.into(),
+                Err(why) => format!("{error} (package report failed: {why})").into(),
+            }
+        }
+    }
+}
 
 struct Capture {
     archive: PackageArchive,
@@ -417,7 +465,12 @@ fn add(
         };
         let names = consent::bound_names(workspace, shared.as_ref());
         let card_view = consent::Consent::new(&id, version, root, facts, card, &names);
-        receipt.consent(serde_json::to_value(&card_view)?, card_view.text());
+        let text = if receipt.machine() {
+            String::new()
+        } else {
+            card_view.text()?
+        };
+        receipt.consent(serde_json::to_value(&card_view)?, text);
         if !audit.authority.is_empty() {
             let error = consent::refusal(
                 &id,
@@ -514,7 +567,9 @@ fn add(
         }
     }
     receipt.describe(report.result, &plan, serde_json::to_value(&report)?)?;
-    receipt.summary(report.summary(options, &writes[0].path()));
+    if !receipt.machine() {
+        receipt.summary(Report::summaries(&[&report], options, &writes[0].path())?);
+    }
     if let Some(denial) = denial {
         return Err(denial);
     }

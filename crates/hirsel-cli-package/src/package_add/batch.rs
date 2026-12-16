@@ -186,13 +186,9 @@ pub(super) fn add(
         serde_json::json!({"bindings": reports, "fetched": fetched}),
     )?;
     let manifest = writes.keys().next().expect("batch has a manifest");
-    receipt.summary(
-        reports
-            .iter()
-            .map(|report| report.summary(options, manifest))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
+    if !receipt.machine() {
+        receipt.summary(Report::summaries(&reports, options, manifest)?);
+    }
     if options.plan {
         return Ok(Attempt::Complete);
     }

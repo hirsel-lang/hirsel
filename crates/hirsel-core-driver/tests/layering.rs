@@ -135,7 +135,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-config-schema"
                         | "hirsel-core-ids"
                         | "hirsel-core-net"
-                        | "hirsel-core-resolve"
                         | "hirsel-guard"
                         | "hirsel-host-tools"
                         | "hirsel-http"

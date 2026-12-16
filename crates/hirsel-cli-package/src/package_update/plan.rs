@@ -342,10 +342,18 @@ impl Plan {
         expanded
     }
 
-    pub(crate) fn print_graph_delta(&self) {
-        if let (Some(member), Some(delta)) = (&self.member, &self.graph_delta) {
-            delta.print(member);
-        }
+    pub(crate) fn terminal(&self) -> Result<String, String> {
+        let graph = self
+            .member
+            .as_ref()
+            .zip(self.graph_delta.as_ref())
+            .map(|(member, delta)| (member, delta.report_fields()));
+        let held = self
+            .held
+            .iter()
+            .map(|h| h.report_fields())
+            .collect::<Vec<_>>();
+        crate::receipt::render("plan", (graph, held))
     }
 }
 

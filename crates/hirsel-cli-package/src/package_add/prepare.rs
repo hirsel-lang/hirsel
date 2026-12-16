@@ -1,4 +1,3 @@
-use super::report::Report;
 use super::*;
 use hirsel_host_tools::fd_path;
 use hirsel_pkg::{package_content::Id, package_files::open_directory};
@@ -73,7 +72,7 @@ pub(super) fn binding(
                 .add_candidate(
                     query,
                     &libs,
-                    options.alias.as_deref(),
+                    options.alias_for(&query.name),
                     options.workspace,
                     workspace,
                 )
@@ -124,10 +123,7 @@ pub(super) fn binding(
     if local.is_none() && hirsel_pkg::package_manifest::name::local(&id.name) {
         return Err(format!("{id} has a local name; only a workspace member can have one").into());
     }
-    let alias = options
-        .alias
-        .as_deref()
-        .unwrap_or_else(|| hirsel_core_resolve::short_name(&id.name));
+    let alias = options.alias_for(&id.name);
     if matches!(source, Source::Toolchain(_)) && alias != id.name {
         return Err(format!("a toolchain package must use its bare name {id}").into());
     }

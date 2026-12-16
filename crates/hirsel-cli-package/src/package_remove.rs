@@ -37,31 +37,8 @@ struct Report {
 }
 
 impl Report {
-    fn summary(&self, plan: bool) -> String {
-        let verb = if plan { "would remove" } else { "removed" };
-        let binding = match &self.id {
-            Some(id) => format!("{} = {id}", self.alias),
-            None => self.alias.clone(),
-        };
-        let mut lines = vec![format!(
-            "hirsel: {verb} {binding} from {}",
-            self.manifest.display()
-        )];
-        for row in &self.pruned {
-            let detail = [row.version.as_deref(), row.root.as_deref()]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" ");
-            lines.push(format!("dropped {} {detail} from hirsel.lock", row.id));
-        }
-        for id in &self.selections {
-            lines.push(format!("removed selection {id}"));
-        }
-        for source in &self.fetched {
-            lines.push(format!("hirsel: fetched {source}"));
-        }
-        lines.join("\n")
+    fn summary(&self, plan: bool) -> Result<String, String> {
+        crate::receipt::render("remove", (plan, self))
     }
 }
 
@@ -253,7 +230,9 @@ pub(crate) fn execute(
         fetched,
     };
     receipt.describe("removed", &plan, serde_json::to_value(&report)?)?;
-    receipt.summary(report.summary(plan_only));
+    if !receipt.machine() {
+        receipt.summary(report.summary(plan_only)?);
+    }
     if !checked.authority.is_empty() {
         return Err(crate::package_add::consent::authority_denied(
             &checked.authority.join("\nhirsel: "),

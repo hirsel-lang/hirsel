@@ -11,6 +11,20 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 
+/// Only presentation facts cross this boundary. JSON receipts and their
+/// digest inputs are independent of terminal wording.
+pub(crate) fn render(kind: &str, facts: impl Serialize) -> Result<String, String> {
+    let input =
+        hirsel_core_ids::encoding::encode_fixed(&(kind, facts)).map_err(|e| e.to_string())?;
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.package-report.v1",
+        include_bytes!(concat!("../package-report.", "ir")),
+        include_bytes!(concat!("../package-report.", "digest")),
+        input,
+    )?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
 pub(crate) struct EditReceipt {
     envelope: Envelope,
     json: bool,
@@ -68,10 +82,8 @@ impl EditReceipt {
         evidence: Value,
     ) -> Result<(), Failure> {
         if !self.json {
-            plan.print_graph_delta();
-            for held in &plan.held {
-                println!("{held}");
-            }
+            let text = plan.terminal().map_err(|e| Failure::input("plan", e))?;
+            print!("{text}");
         }
         let plan = serde_json::to_value(plan).map_err(|e| Failure::input("plan", e))?;
         let intent = serde_json::to_value(&self.intent).map_err(|e| Failure::input("intent", e))?;

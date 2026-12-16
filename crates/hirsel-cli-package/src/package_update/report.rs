@@ -396,7 +396,9 @@ impl Report {
     }
 }
 
-pub(super) fn cooldown(retired: hirsel_pkg_registry::registry_select::RetiredRelease) -> String {
+pub(super) fn cooldown(
+    retired: hirsel_pkg_registry::registry_select::RetiredRelease,
+) -> Result<String, String> {
     let hirsel_pkg_registry::registry_select::RetiredRelease {
         alias,
         previous,
@@ -406,14 +408,15 @@ pub(super) fn cooldown(retired: hirsel_pkg_registry::registry_select::RetiredRel
         wait_seconds,
     } = retired;
     let wait = hirsel_pkg_registry::registry_select::wait_text(wait_seconds);
-    let status = format!("{alias} {previous} is retired ({reason}: {message}).");
-    match only_replacement {
-        Some((fix, seconds)) => {
-            let age = hirsel_pkg_registry::registry_select::age_text(seconds);
-            format!(
-                "{status}\n{alias} {fix} was published {age} ago, inside the {wait} wait.\nTo take it now: hirsel update {alias}@{fix}"
-            )
-        }
-        None => format!("{status} No eligible release is outside the {wait} wait."),
-    }
+    crate::receipt::render(
+        "retired",
+        (
+            alias,
+            previous.to_string(),
+            reason,
+            message,
+            wait,
+            only_replacement.map(|(version, age)| (version.to_string(), age)),
+        ),
+    )
 }

@@ -747,7 +747,7 @@ pub(crate) fn execute(
             refusals.push(
                 EditFailure::blocked(
                     hirsel_envelope::RefusalCode::RegistryCooldown,
-                    &report::cooldown(hint),
+                    &report::cooldown(hint)?,
                 )
                 .into(),
             );
@@ -769,7 +769,7 @@ pub(crate) fn execute(
     if let Some(hint) = young.reason() {
         return Err(EditFailure::blocked(
             hirsel_envelope::RefusalCode::RegistryCooldown,
-            &report::cooldown(hint),
+            &report::cooldown(hint)?,
         )
         .into());
     }

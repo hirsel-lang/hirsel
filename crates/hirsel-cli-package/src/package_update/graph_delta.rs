@@ -187,28 +187,17 @@ impl GraphDelta {
         })
     }
 
-    pub(super) fn print(&self, member: &str) {
-        println!(
-            "{member} dependency changes ({} outside packages added)",
-            self.outside.len()
-        );
-        for (distance, added, removed) in [
-            ("direct", &self.added.direct, &self.removed.direct),
-            (
-                "transitive",
-                &self.added.transitive,
-                &self.removed.transitive,
-            ),
-        ] {
-            for addition in added {
-                println!("  + {distance}: {}", addition.path.join(" -> "));
-            }
-            for id in removed {
-                println!("  - {distance}: {id}");
-            }
+    pub(super) fn report_fields(&self) -> impl Serialize + '_ {
+        fn paths(rows: &[Addition]) -> Vec<&[String]> {
+            rows.iter().map(|r| r.path.as_slice()).collect()
         }
-        if !self.outside.is_empty() {
-            println!("  outside: {}", self.outside.join(", "));
-        }
+        (
+            self.outside.len(),
+            paths(&self.added.direct),
+            &self.removed.direct,
+            paths(&self.added.transitive),
+            &self.removed.transitive,
+            &self.outside,
+        )
     }
 }
