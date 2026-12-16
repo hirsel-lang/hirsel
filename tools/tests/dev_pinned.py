@@ -1,15 +1,21 @@
 """Run with a complete native toolchain prefix, including code_publish and local_bucket."""
 
+import base64
 import http.client
 import json
 from pathlib import Path
 import re
 import shutil
+import socket
 from string import Template
+import struct
 import subprocess
 import sys
 import tempfile
 from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.tests import core_embed_place_laws as wire
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -86,6 +92,17 @@ def stage(root, hirsel):
     )
     member("hub", [(name, "places.Places") for name in (*PINS, "open")], probe='''    let class = match std.http.field(req, b"x-class") {
         Some(v) if v == b"checks" => app.checks,
+        Some(v) if v == b"retire" => {
+            let prior = result.unwrap(places.inspect(app.checks, b"item"))
+            result.unwrap(places.remove(app.checks, b"item", prior.place))
+            return Ok(Reply(std.http.response(200u16, b"retired", false)?))
+        },
+        Some(v) if v == b"listed" => {
+            let rows = result.unwrap(places.list(app.open, None, 2u32))
+            assert(list.len(rows) == 1u64 && rows[0].key == b"item")
+            let base = clone(string.as_bytes(rows[0].reach.base))
+            return Ok(Reply(std.http.response(200u16, take base, false)?))
+        },
         Some(v) if v == b"open" => {
             let tree = places.Tree(package: ".", grants: [], files: [''' + files + '''], assets: None)
             let publication = match places.publish(app.open, tree) {
@@ -99,7 +116,15 @@ def stage(root, hirsel):
                 Error(Denied(why)) => {
                     return Ok(Reply(std.http.response(500u16, clone(string.as_bytes(why)), false)?))
                 },
-                Error(_) => return Ok(Reply(std.http.response(500u16, b"publication failed", false)?)),
+                Error(Red(rows)) => {
+                    return Ok(Reply(std.http.response(500u16, clone(string.as_bytes(rows[0u64])), false)?))
+                },
+                Error(Full(BuildMemory(_))) => return Ok(Reply(std.http.response(500u16, b"build memory", false)?)),
+                Error(Full(ImageBytes(_))) => return Ok(Reply(std.http.response(500u16, b"image bytes", false)?)),
+                Error(Full(Wall)) => return Ok(Reply(std.http.response(500u16, b"wall limit", false)?)),
+                Error(Full(_)) => return Ok(Reply(std.http.response(500u16, b"publication full", false)?)),
+                Error(Busy) => return Ok(Reply(std.http.response(500u16, b"publication busy", false)?)),
+                Error(Unavailable) => return Ok(Reply(std.http.response(500u16, b"publication unavailable", false)?)),
             }
             places.on(app.open, publication.template)
         },
@@ -108,13 +133,17 @@ def stage(root, hirsel):
 ''' + ensure("class", 'b"item"'))
 
 
-def probe(port, host="127.0.0.1", kind=""):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=300 if kind == "open" else 60)
+def probe(port, host="127.0.0.1", kind="", *, refused=False):
+    connection = http.client.HTTPConnection(host, port, timeout=300 if kind == "open" else 60)
     try:
         connection.request("GET", "/probe", headers={"Host": f"{host}:{port}", "x-class": kind, "Connection": "close"})
         reply = connection.getresponse()
         body = reply.read().decode()
-        assert reply.status == 200, (host, kind, reply.status, body)
+        print("GET", host, port, kind, reply.status, body, flush=True)
+        if refused:
+            assert reply.status in (403, 404, 410, 421), (host, reply.status, body)
+        else:
+            assert reply.status == 200, (host, kind, reply.status, body)
         return body
     finally:
         connection.close()
@@ -129,7 +158,40 @@ def child(base):
     return probe(address.port, address.hostname)
 
 
-def exercise(prefix, work):
+def native(base, delta=None, expected=None):
+    address = urlsplit(base)
+    connection = http.client.HTTPConnection(address.hostname, address.port, timeout=30)
+    try:
+        if delta is not None:
+            connection.request("GET", address.path + "/manifest.json", headers={"Connection": "close"})
+            manifest = connection.getresponse()
+            assert manifest.status == 200, (base, manifest.status)
+            entries = json.loads(manifest.read())["entries"]
+            bump, = [e for e in entries if e["name"] == "bump" and e["module"] == ["main"]]
+        connection.request("GET", address.path, headers={
+            "Connection": "Upgrade", "Upgrade": "websocket",
+            "Sec-WebSocket-Version": "13", "Sec-WebSocket-Protocol": "hirsel.17",
+            "Sec-WebSocket-Key": base64.b64encode(b"the sample nonce").decode("ascii"),
+        })
+        with connection.sock.dup() as sock, connection.getresponse() as reply:
+            print("Upgrade", base, reply.status, flush=True)
+            assert reply.status == 101 and reply.getheader("Sec-WebSocket-Protocol") == "hirsel.17", base
+            assert reply.getheader("Sec-WebSocket-Accept") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+            if delta is None:
+                return
+            argument = struct.pack("<Q", delta)
+            wire.ws_send_binary(sock, wire.enc_hello({"entries": [bump]}, [48 + len(argument)]))
+            now = wire.parse_welcome_now_ms(wire.ws_recv_binary(sock))
+            assert struct.unpack_from("<I", wire.ws_recv_binary(sock))[0] == 5
+            wire.ws_send_binary(sock, wire.enc_call(now, 1, 0, 0, 5000, argument))
+            result = wire.recv_batch_outcome(sock)
+            print("bump", base, delta, result, flush=True)
+            assert result == struct.pack("<IIIQ", 0, 12, 0, expected).hex(), (base, result, expected)
+    finally:
+        connection.close()
+
+
+def setup(prefix, work):
     hirsel = prefix / "hirsel"
     root, store = work / "workspace", work / "code"
     stage(root, hirsel)
@@ -140,7 +202,18 @@ def exercise(prefix, work):
         ).strip()
         for key in PINS
     }
-    command = [hirsel, "dev", "app.hirsel", "--json", "--backend", "cranelift", "--no-reload", "--code-store", store,
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    (work / "inputs.json").write_text(json.dumps([roots, port]))
+    print(roots, port, flush=True)
+
+
+def exercise(prefix, work, phase):
+    hirsel = prefix / "hirsel"
+    root, store = work / "workspace", work / "code"
+    roots, fixed = json.loads((work / "inputs.json").read_text())
+    command = [hirsel, "dev", "app.hirsel", "--json", "--backend", "cranelift", "--no-reload", "--code-store", store, "--port", str(fixed),
                "--set", "host.places.image_bytes=536870912", "--set", "host.places.publish.memory_bytes=2147483648"]
     platform = prefix / "libexec/hirsel/platform_main"
     if platform.is_file():
@@ -154,71 +227,122 @@ def exercise(prefix, work):
         assert p.returncode and message in p.stdout, (p.returncode, p.stdout, p.stderr)
         rows = [json.loads(line)["payload"] for line in p.stdout.splitlines()]
         assert not any(row.get("state") == "Serving" for row in rows)
+        print("refused", message, flush=True)
         return rows[0]
 
-    refusal("does not support --record", *bindings(), "--record")
-    refusal("missing attested recipe")
-    refusal("recipe " + "0" * 64, *bindings(manager="0" * 64))
-    refusal("recipe does not serve Place package", *bindings(manager=roots["pieces"]))
-    review = refusal("APP-APPROVAL", *bindings())
-    assert review["event"] == "class-approval" and len(review["pending"]) == 4, review
-    assert all(value in str(review["lines"]) for value in roots.values()), review
-    assert "Places:parts=pieces" in str(review["lines"]), review
-    manifest = root / "manager/hirsel.hcfg"
-    original = manifest.read_text()
-    manifest.write_text(original.replace('class: "pieces"', 'class: "checks"'))
-    refusal("names another review", *bindings(), "--approve-classes", review["digest"])
-    manifest.write_text(original)
+    digest_file = work / "digest"
+    if phase == "review":
+        refusal("cannot be combined with --fresh", *bindings(), "--prepare", "--fresh")
+        refusal("cannot be combined with --prepare-class", *bindings(), "--prepare", "--prepare-class", "hub/manager")
+        refusal("does not support --record", *bindings(), "--prepare", "--record")
+        refusal("cannot be combined with --fresh", *bindings(), "--prepare-class", "hub/manager", "--fresh")
+        refusal("expected a selected", *bindings(), "--prepare-class", "unknown/manager")
+        refusal("is Published", *bindings(), "--prepare-class", "hub/open")
+        refusal("missing attested recipe", "--prepare-class", "hub/manager", "--recipe", "manager=" + roots["manager"])
+        assert not (root / ".hirsel-dev").exists()
+        refusal("does not support --record", *bindings(), "--record")
+        refusal("missing attested recipe")
+        refusal("recipe " + "0" * 64, *bindings(manager="0" * 64))
+        refusal("recipe does not serve Place package", *bindings(manager=roots["pieces"]))
+        review = refusal("APP-APPROVAL", *bindings(), "--prepare")
+        assert review["event"] == "class-approval" and len(review["pending"]) == 4, review
+        assert all(value in str(review["lines"]) for value in roots.values()), review
+        assert "Places:parts=pieces" in str(review["lines"]), review
+        assert refusal("APP-APPROVAL", *bindings()) == review
+        manifest = root / "manager/hirsel.hcfg"
+        original = manifest.read_text()
+        manifest.write_text(original.replace('class: "pieces"', 'class: "checks"'))
+        refusal("names another review", *bindings(), "--approve-classes", review["digest"])
+        manifest.write_text(original)
 
-    # A store entry under the approved name still has to hash to that name.
-    altered = work / "altered/recipes"
-    altered.mkdir(parents=True)
-    for name, digest in roots.items():
-        source = roots["pieces"] if name == "manager" else digest
-        shutil.copyfile(store / "recipes" / source, altered / digest)
-    command[command.index(store)] = altered.parent
-    refusal(f"Hash({roots['manager']})", *bindings(), "--approve-classes", review["digest"])
-    command[command.index(altered.parent)] = store
+        # A store entry under the approved name still has to hash to that name.
+        altered = work / "altered/recipes"
+        altered.mkdir(parents=True)
+        for name, digest in roots.items():
+            source = roots["pieces"] if name == "manager" else digest
+            shutil.copyfile(store / "recipes" / source, altered / digest)
+        command[command.index(store)] = altered.parent
+        refusal(f"Hash({roots['manager']})", *bindings(), "--approve-classes", review["digest"])
+        command[command.index(altered.parent)] = store
 
-    # A new approval cannot add a missing binding or conceal excess authority.
-    service = root / "checks/hirsel.hcfg"
-    spec = service.read_text()
-    for grants, expected in (
-        ("Stderr, Stdin, Compiler", "missing grant: Stdin"),
-        ("Stderr", "unapproved grant: Compiler"),
-    ):
-        service.write_text(spec.replace("Stderr, Compiler", grants))
-        changed = refusal("APP-APPROVAL", *bindings())
-        assert changed["digest"] != review["digest"]
-        with subprocess.Popen([*command, *bindings(), "--approve-classes", changed["digest"]],
-                              cwd=root, text=True, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as dev:
-            try:
-                refused = False
-                for line in dev.stdout:
-                    print(line, end="", flush=True)
-                    refused |= f"Places `checks`: {expected}" in line
-                    if line.startswith("{"):
-                        row = json.loads(line)["payload"]
-                        assert row.get("state") != "Serving" and row.get("phase") != "started", row
-                        if row.get("state") == "Failed":
-                            assert refused, row
-                            break
-                else:
-                    raise AssertionError(dev.wait())
-            finally:
-                if dev.poll() is None:
-                    subprocess.run([hirsel, "dev", "stop", root / "hub"], check=True, cwd=root)
-                    dev.communicate()
-                service.write_text(spec)
+        digest_file.write_text(review["digest"])
+        print("review", review, flush=True)
+        return
+    digest = digest_file.read_text()
+    approved = [*command, *bindings(), "--approve-classes", digest]
+    if phase in PINS or phase == "prepare":
+        if phase == "pieces":
+            # The manager's successful preparation grants no authority over an absent pin.
+            refusal("missing attested recipe", "--recipe", "manager=" + roots["manager"], "--approve-classes", digest)
+        selection = ["--prepare"] if phase == "prepare" else ["--prepare-class", f"hub/{phase}"]
+        p = subprocess.run([*approved, *selection], cwd=root,
+                           text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        print(p.stdout, end="", flush=True)
+        assert p.returncode == 0
+        rows = [json.loads(line)["payload"] for line in p.stdout.splitlines()]
+        pins = sorted(PINS) if phase == "prepare" else [phase]
+        assert sorted((row for row in rows if row.get("event") == "class-prepared"), key=lambda row: row["class"]) == [
+            {"event": "class-prepared", "member": "hub", "class": pin, "recipe": roots[pin]} for pin in pins
+        ]
+        assert rows[-1]["outcome"]["kind"] == ("ClassesPrepared" if phase == "prepare" else "ClassPrepared")
+        assert not any(row.get("state") or row.get("event") in ("child", "address") for row in rows)
+        return
+    if phase == "collision":
+        reaches = json.loads((work / "reaches.json").read_text())
+        port = urlsplit(reaches["manager"]).port
+        with socket.socket() as held:
+            held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            held.bind(("127.0.0.1", port))
+            held.listen()
+            refusal(f"class listener 127.0.0.1:{port}", *bindings(), "--approve-classes", digest)
+        return
+    if phase == "refusals":
+        refusal("names another review", *bindings(), "--approve-classes", "0" * 64)
+        refusal("missing attested recipe", "--recipe", "manager=" + roots["manager"])
+        command[command.index(store)] = work / "altered"
+        refusal(f"Hash({roots['manager']})", *bindings(), "--approve-classes", digest)
+        command[command.index(work / "altered")] = store
+        # A new approval cannot add a missing binding or conceal excess authority.
+        service = root / "checks/hirsel.hcfg"
+        spec = service.read_text()
+        for grants, expected in (
+            ("Stderr, Stdin, Compiler", "missing grant: Stdin"),
+            ("Stderr", "unapproved grant: Compiler"),
+        ):
+            service.write_text(spec.replace("Stderr, Compiler", grants))
+            changed = refusal("APP-APPROVAL", *bindings())
+            assert changed["digest"] != digest
+            with subprocess.Popen([*command, *bindings(), "--approve-classes", changed["digest"]],
+                                  cwd=root, text=True, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as dev:
+                try:
+                    refused = False
+                    for line in dev.stdout:
+                        print(line, end="", flush=True)
+                        refused |= f"Places `checks`: {expected}" in line
+                        if line.startswith("{"):
+                            row = json.loads(line)["payload"]
+                            assert row.get("state") != "Serving" and row.get("phase") != "started", row
+                            if row.get("state") == "Failed":
+                                assert refused, row
+                                break
+                    else:
+                        raise AssertionError(dev.wait())
+                finally:
+                    if dev.poll() is None:
+                        subprocess.run([hirsel, "dev", "stop", root / "hub"], check=True, cwd=root)
+                        dev.communicate()
+                    service.write_text(spec)
 
-    with subprocess.Popen([*command, *bindings(), "--approve-classes", review["digest"]],
+        return
+    assert phase in ("launch", "publish", "restart")
+    with subprocess.Popen(approved,
                           cwd=root, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as dev:
         try:
             for line in dev.stdout:
                 print(line, end="", flush=True)
                 row = json.loads(line)["payload"]
-                assert not row.get("error") and not row.get("cause"), row
+                assert not row.get("error") and not row.get("cause") and row.get("state") != "Failed", row
                 if row.get("state") == "Serving":
                     ip, number = row["listen"].split(":")
                     assert ip == "127.0.0.1"
@@ -226,14 +350,36 @@ def exercise(prefix, work):
                     break
             else:
                 raise AssertionError(dev.wait())
+            assert port == fixed
+            path = work / "reaches.json"
+            original = json.loads(path.read_text()) if phase != "launch" else {}
             manager = probe(port, kind="manager")
             piece = child(manager)
-            assert child(piece) == "piece"
             checks = probe(port, kind="checks")
-            assert child(checks) == "compiler"
-            published = probe(port, kind="open")
-            assert child(published) == "piece"
-            assert len({manager, piece, checks, published}) == 4
+            current = {"manager": manager, "pieces": piece, "checks": checks}
+            if phase != "launch":
+                current["open"] = probe(port, kind="open" if phase == "publish" else "listed")
+            assert len(set(current.values())) == len(current)
+            for name, old in original.items():
+                assert current[name] == old, (current, original)
+            for index, (name, base) in enumerate(current.items(), 1):
+                address = original.get(name, base)
+                if phase == "launch":
+                    native(address)
+                else:
+                    native(address, index, index if phase == "publish" else 2 * index)
+                assert child(address) == {"manager": piece, "checks": "compiler"}.get(name, "piece")
+            if phase == "restart":
+                old = urlsplit(original["checks"])
+                probe(old.port, "c" + "a" * 40 + ".localhost", refused=True)
+                assert probe(port, kind="retire") == "retired"
+                replacement = probe(port, kind="checks")
+                assert urlsplit(replacement).hostname != old.hostname
+                assert child(replacement) == "compiler"
+                probe(old.port, old.hostname, refused=True)
+            else:
+                path.write_text(json.dumps(current))
+            print(phase, "passed", current, flush=True)
         finally:
             if dev.poll() is None:
                 subprocess.run([hirsel, "dev", "stop", root / "hub"], check=True, cwd=root)
@@ -241,5 +387,16 @@ def exercise(prefix, work):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as directory:
-        exercise(Path(sys.argv[1]).resolve(), Path(directory))
+    prefix = Path(sys.argv[1]).resolve()
+    if len(sys.argv) == 4:
+        work = Path(sys.argv[2]).resolve()
+        phase = sys.argv[3]
+        if phase == "setup":
+            setup(prefix, work)
+        else:
+            exercise(prefix, work, phase)
+    else:
+        with tempfile.TemporaryDirectory() as directory:
+            setup(prefix, Path(directory))
+            for phase in ("review", "prepare", "launch", "publish", "collision", "restart", "refusals"):
+                exercise(prefix, Path(directory), phase)

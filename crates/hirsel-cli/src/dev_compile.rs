@@ -211,6 +211,18 @@ impl Compiler {
         }
     }
 
+    pub(super) fn prepare_hub(timing: DevTiming, args: &[String]) -> io::Result<()> {
+        let mut worker = Self::start(timing)?;
+        match worker.request(args, RequestKind::Build(None), |_| {
+            Err(io::Error::other("unexpected module during Hub compilation"))
+        })? {
+            ResultKind::Built(_) => Ok(()),
+            _ => Err(io::Error::other(
+                "the compiler did not build the Hub executable",
+            )),
+        }
+    }
+
     fn request(
         &mut self,
         args: &[String],

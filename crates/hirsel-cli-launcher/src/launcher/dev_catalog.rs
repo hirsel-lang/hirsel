@@ -25,6 +25,7 @@ struct Member {
 #[derive(Default)]
 pub(in crate::launcher) struct CatalogLink {
     members: BTreeMap<String, Member>,
+    pub(in crate::launcher) preparing: bool,
     observed: Vec<Event>,
     running: BTreeSet<Child>,
     pub(in crate::launcher) reply: Option<(u64, DevReply)>,

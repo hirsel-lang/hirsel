@@ -261,6 +261,16 @@ fn pinned_review_binds_the_recipe_and_delegated_target() {
             .unwrap()
             .is_clear()
     );
+    let held = Review::new(&record, &requests(vec![manager.clone()])).unwrap();
+    let stale = Answer::<Empty, Sink>::Digest("0".repeat(64));
+    assert!(
+        settle(&held, &mut record, stale, quiet)
+            .unwrap_err()
+            .to_string()
+            .contains("names another review")
+    );
+    let same = Answer::<Empty, Sink>::Digest(review.digest.clone());
+    settle(&held, &mut record, same, quiet).unwrap();
     for field in ["recipe", "ceiling"] {
         let mut changed = manager.clone();
         if field == "recipe" {
@@ -280,4 +290,25 @@ fn pinned_review_binds_the_recipe_and_delegated_target() {
         assert_eq!(record.lines["hub"], [manager.clone()]);
         assert_eq!(record.approvals, 1);
     }
+}
+
+#[test]
+fn preparation_selects_exactly_one_pinned_class_of_one_hub() {
+    use super::workspace::prepare_target;
+    let open = line("open");
+    let mut pinned = line("worker");
+    pinned.code = Code::Pinned([5; 32]);
+    let lines = [
+        (0, "api", &open),
+        (1, "api", &pinned),
+        (2, "other", &pinned),
+    ];
+    assert_eq!(
+        prepare_target("api/worker", lines.into_iter()).unwrap(),
+        (1, "worker".to_owned(), [5; 32])
+    );
+    for target in ["worker", "unknown/worker", "api/open", "api/worker/"] {
+        assert!(prepare_target(target, lines.into_iter()).is_err());
+    }
+    assert!(prepare_target("api/worker", [lines[1], lines[1]].into_iter()).is_err());
 }

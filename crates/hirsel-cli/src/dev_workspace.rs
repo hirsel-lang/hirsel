@@ -10,7 +10,7 @@ use hirsel_core_driver::app::{
 use hirsel_pkg::{package_dir::MANIFEST, package_manifest::Manifest};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, io,
     net::{SocketAddr, TcpListener},
     path::{Component, Path, PathBuf},
     sync::{Arc, atomic::Ordering},
@@ -110,6 +110,17 @@ fn plan(
     compiler: hirsel_core_ids::CompilerIdentity,
     invocation: Request<Opt>,
 ) -> Result<Served, Error> {
+    let all = invocation.options.contains(&Opt::DevPrepare);
+    let single = invocation
+        .options
+        .iter()
+        .any(|o| matches!(o, Opt::DevPrepareClass(_)));
+    if all && single {
+        return Err("--prepare cannot be combined with --prepare-class".into());
+    }
+    if (all || single) && invocation.options.contains(&Opt::Fresh) {
+        return Err("preparation cannot be combined with --fresh".into());
+    }
     let root = fs::canonicalize(invocation.positional.as_deref().unwrap_or("."))?;
     if root.is_dir()
         && let Some(file) =
@@ -141,7 +152,7 @@ fn plan(
                 &capture,
             )?));
         }
-        return app_plan(compiler, &invocation, &app, &capture).map(Served::Places);
+        return app_plan(compiler, &invocation, &app, &capture);
     }
     let mut selected = BTreeSet::new();
     for flag in &invocation.options {
@@ -246,6 +257,13 @@ fn refuse_app_inputs(invocation: &Request<Opt>) -> Result<(), Error> {
     if invocation
         .options
         .iter()
+        .any(|o| matches!(o, Opt::DevPrepare | Opt::DevPrepareClass(_)))
+    {
+        return Err("preparation requires an App with selected classes".into());
+    }
+    if invocation
+        .options
+        .iter()
         .any(|o| matches!(o, Opt::DevAttach(_) | Opt::DevDisconnected))
     {
         return Err("--attach and --disconnected bind the inputs of an App (app.hirsel)".into());
@@ -275,7 +293,7 @@ fn app_plan(
     invocation: &Request<Opt>,
     app: &CheckedPlan,
     capture: &Capture,
-) -> Result<Plan, Error> {
+) -> Result<Served, Error> {
     use crate::app_dev::{ServiceArg, SessionPlan};
     let session = SessionPlan::from_checked(app, &BTreeSet::new())?;
     let workspace = fs::canonicalize(&app.workspace)?;
@@ -329,11 +347,13 @@ fn app_plan(
         }
     }
     single_place_options(members.len(), invocation)?;
-    prepare_catalog(invocation, app, capture, &workspace, &mut members)?;
-    Ok(Plan {
+    if prepare_catalog(invocation, app, capture, &workspace, &mut members)? {
+        return Ok(Served::Session(0));
+    }
+    Ok(Served::Places(Plan {
         members,
         edges: Vec::new(),
-    })
+    }))
 }
 
 /// Bind and review all selected Place classes before starting any Place, program or tool.
@@ -343,7 +363,7 @@ fn prepare_catalog<'a>(
     capture: &Capture,
     workspace: &Path,
     members: impl IntoIterator<Item = &'a mut Member>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let bindings = invocation.options.iter().filter_map(|o| match o {
         Opt::MemberRecipe(text) => Some(text.as_str()),
         _ => None,
@@ -366,11 +386,155 @@ fn prepare_catalog<'a>(
         )
         .map_err(|why| app_refusal(&member.options.name, &why.to_string()))?;
     }
+    let target = invocation
+        .options
+        .iter()
+        .find_map(|o| match o {
+            Opt::DevPrepareClass(target) => Some(target.as_str()),
+            _ => None,
+        })
+        .map(|target| {
+            let lines = members.iter().enumerate().flat_map(|(i, m)| {
+                m.options
+                    .classes
+                    .iter()
+                    .map(move |line| (i, m.options.name.as_str(), line))
+            });
+            prepare_target(target, lines)
+        })
+        .transpose()?;
+    let all = invocation.options.contains(&Opt::DevPrepare);
+    if all
+        && members
+            .iter()
+            .all(|member| member.options.classes.is_empty())
+    {
+        return Err("--prepare requires an App with selected classes".into());
+    }
     if members.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let state = share_catalog(workspace, &app.key, &mut members)?;
-    approve_classes(invocation, &members, state)
+    approve_classes(invocation, &members, state.clone())?;
+    if !all && target.is_none() {
+        return Ok(false);
+    }
+    let options = &members[0].options;
+    let trace = tempfile::tempdir()?;
+    let telemetry = super::telemetry::Session::start(
+        trace.path(),
+        "prepare".into(),
+        options.name.clone(),
+        options.json,
+    )?;
+    let mut catalog = super::Packed::start(
+        options.compiler,
+        &state,
+        members.len() as u64,
+        options.platform_host.as_deref(),
+        options.timing,
+        options.policy,
+        telemetry,
+    )?;
+    if let Some((index, param, root)) = target {
+        let options = &members[index].options;
+        prepare_classes(&mut catalog, options, Some(&param))?;
+        control::announce_prepared(options.json, &options.name, &param, &root)?;
+    } else {
+        for member in members {
+            let options = &member.options;
+            if !options.classes.is_empty() {
+                prepare_hub(&mut catalog, options)?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn prepare_classes(
+    catalog: &mut super::Packed,
+    options: &Options,
+    target: Option<&str>,
+) -> io::Result<()> {
+    catalog.prepare_classes(
+        &options.name,
+        target,
+        &options.classes,
+        &options.recipes,
+        super::stopped,
+    )
+}
+
+fn prepare_hub(catalog: &mut super::Packed, options: &Options) -> Result<(), Error> {
+    let inputs = super::sources(&options.server)?;
+    let limit = options
+        .build_root
+        .or(inputs.root_limit)
+        .unwrap_or(crate::launch_settings::DEV_PLACE_ROOT);
+    if options.release_memory.is_some_and(|memory| limit > memory) {
+        return Err(app_refusal(
+            &options.name,
+            "the Hub exceeds the release memory",
+        ));
+    }
+    let app = options.app.as_ref().expect("selected App Hub");
+    let directory = directory::Directory::open_in(
+        &app.root,
+        &options.server,
+        options.store.as_deref(),
+        false,
+        Some(&inputs.protected),
+    )?;
+    directory.verify(&inputs.protected)?;
+    let generation = directory.allocate()?;
+    let args = options.build_args(&directory, generation.path(), &inputs)?;
+    let timing = options.timing;
+    thread::scope(|scope| -> io::Result<()> {
+        let build = scope.spawn(move || super::compiler::Compiler::prepare_hub(timing, &args));
+        let admitted = prepare_classes(catalog, options, None);
+        let built = build
+            .join()
+            .map_err(|_| io::Error::other("dev Hub build failed"))?;
+        admitted?;
+        built
+    })?;
+    if !hirsel_launch::is_place(&fs::File::open(generation.path())?) {
+        return Err(app_refusal(&options.name, "a class Hub must serve a Place"));
+    }
+    let host = crate::launcher::Image::dev_executable(
+        generation.path(),
+        options.n_place,
+        options.exec_args(&inputs),
+    )?;
+    super::packed::class_slots(options, &host)?;
+    for line in &options.classes {
+        if let crate::operator::Code::Pinned(root) = &line.code {
+            control::announce_prepared(options.json, &options.name, &line.param, root)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_target<'a>(
+    target: &str,
+    lines: impl Iterator<Item = (usize, &'a str, &'a crate::operator::ClassLine)>,
+) -> Result<(usize, String, [u8; 32]), Error> {
+    let mut found = lines.filter(|(_, hub, line)| format!("{hub}/{}", line.param) == target);
+    let Some((index, _, line)) = found.next() else {
+        return Err(format!(
+            "--prepare-class expected a selected HUB_KEY/CLASS_PARAMETER, got {target:?}"
+        )
+        .into());
+    };
+    if found.next().is_some() {
+        return Err(format!("ambiguous --prepare-class target {target:?}").into());
+    }
+    let crate::operator::Code::Pinned(root) = line.code else {
+        return Err(
+            format!("--prepare-class requires a pinned class, {target:?} is Published").into(),
+        );
+    };
+    Ok((index, line.param.clone(), root))
 }
 
 /// Review every selected Hub member's requested class lines against the developer's approval
@@ -563,6 +727,58 @@ fn lower_place(
     Ok(Member { options, arguments })
 }
 
+fn class_listener(root: &Path, public: u16) -> io::Result<TcpListener> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let path = crate::launcher::private_dir(root.to_owned())?.join(format!("class-port-{public}"));
+    let held = match fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected a regular class port file",
+                ));
+            }
+            let mut text = String::new();
+            file.take(6).read_to_string(&mut text)?;
+            let port = text
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0 && p.to_string() == text)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid saved class listener port",
+                    )
+                })?;
+            Some(port)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let address = SocketAddr::new(LOOPBACK.ip(), held.unwrap_or(0));
+    let listener = TcpListener::bind(address)
+        .map_err(|why| io::Error::new(why.kind(), format!("class listener {address}: {why}")))?;
+    if held.is_none() {
+        hirsel_pkg::fs::atomic_write(&path, listener.local_addr()?.port().to_string().as_bytes())
+            .map_err(io::Error::other)?;
+    }
+    Ok(listener)
+}
+
+fn backend_listener(options: &Options) -> std::io::Result<TcpListener> {
+    if options.port != 0
+        && !options.classes.is_empty()
+        && let Some(app) = &options.app
+    {
+        return class_listener(&app.root, options.port);
+    }
+    TcpListener::bind(LOOPBACK)
+}
+
 pub(super) fn run(
     compiler: hirsel_core_ids::CompilerIdentity,
     invocation: Request<Opt>,
@@ -582,7 +798,7 @@ pub(super) fn run(
     for member in members {
         let options = &member.options;
         let public = bind(&options.name, options.port)?;
-        let backend = bind(&options.name, 0)?;
+        let backend = backend_listener(options)?;
         let current = session::Releases::for_member(&options.name);
         let channel = DevChannel::new();
         let route_channel = (!options.no_reload).then(|| channel.clone());
@@ -749,4 +965,28 @@ fn run_member(
         edges.into(),
     )
     .map_err(|error| (error.is::<super::HeldStore>(), format!("{name}: {error}")))
+}
+
+#[test]
+fn fixed_class_listener_rebinds_exactly_or_refuses() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("member");
+    let listener = class_listener(&root, 8080).unwrap();
+    let original = listener.local_addr().unwrap();
+    assert!(original.ip().is_loopback());
+    assert_eq!(
+        class_listener(&root, 8080).unwrap_err().kind(),
+        io::ErrorKind::AddrInUse
+    );
+    let other = class_listener(&root, 9090).unwrap();
+    assert_ne!(other.local_addr().unwrap(), original);
+    drop(listener);
+    let reopened = class_listener(&root, 8080).unwrap();
+    assert_eq!(reopened.local_addr().unwrap(), original);
+    drop(reopened);
+    fs::write(root.join("class-port-8080"), b"0").unwrap();
+    assert_eq!(
+        class_listener(&root, 8080).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
 }

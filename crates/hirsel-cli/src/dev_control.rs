@@ -714,6 +714,27 @@ pub(super) fn announce_classes(json: bool, review: &super::classes::Review) -> i
     stderr.flush()
 }
 
+pub(super) fn announce_prepared(
+    json: bool,
+    member: &str,
+    param: &str,
+    root: &[u8; 32],
+) -> io::Result<()> {
+    let recipe = hirsel_core_ids::hex::encode(root);
+    if json {
+        return write_record(
+            json!({"kind":"dev"}),
+            StreamKind::Event,
+            None,
+            json!({"event":"class-prepared", "member":member, "class":param, "recipe":recipe}),
+        );
+    }
+    writeln!(
+        io::stderr().lock(),
+        "hirsel dev class-prepared {member}/{param} recipe={recipe}"
+    )
+}
+
 /// Announce each class child's start, with the directory its Store is kept in, or its end:
 /// a `child` event, or one line on stderr.
 pub(super) fn announce_children(

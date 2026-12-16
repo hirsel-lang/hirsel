@@ -679,6 +679,19 @@ session_wire!(Event, "event tag", w, r;
     45 => DevEdit(sequence, child, command) {
         w.u64(*sequence); child.put(w); command.put(w);
     } => Self::DevEdit(r.u64()?, Child::get(r)?, HostCommand::get(r)?),
+    66 => DevPrepare(sequence, member, param, checked, approved) {
+        w.u64(*sequence); w.bytes(member.as_bytes()); w.option(param, |w, v| w.bytes(v.as_bytes()));
+        for lines in [checked, approved] {
+            w.len(lines.len());
+            for line in lines { line.put(w); }
+        }
+    } => {
+        let (sequence, member, param) = (r.u64()?, r.string()?, r.option(|r| r.string())?);
+        let mut lines = || (0..r.count(8)?)
+            .map(|_| crate::operator::ClassLine::get(r))
+            .collect::<io::Result<Vec<_>>>();
+        Self::DevPrepare(sequence, member, param, lines()?, lines()?)
+    },
     62 => DevClasses(sequence, member, assembly, checked, approved) {
         w.u64(*sequence); w.bytes(member.as_bytes()); w.bytes(assembly);
         w.len(checked.len());

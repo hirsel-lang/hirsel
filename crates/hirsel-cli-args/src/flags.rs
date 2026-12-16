@@ -390,6 +390,8 @@ flags! {
     DevPort ["--port"] "PORT" => "Bind the public listener for one Place on 127.0.0.1 (default port 0).";
     DevMember ["--member"] "KEY" => "Select this App member key. dev and build accept it repeated.";
     DevAttach ["--attach"] "CONSUMER/SLOT=ADDRESS" => "Deliver a running service at ADDRESS (http://, tcp:// or udp:// HOST:PORT) to this declared App input instead of starting its provider. Repeat for more inputs.";
+    DevPrepare ["--prepare"] => "Compile selected Hubs and prepare their reviewed pinned classes without starting the App.";
+    DevPrepareClass ["--prepare-class"] "HUB_KEY/CLASS_PARAMETER" => "Admit and describe one reviewed pinned class without starting the App.";
     DevApproveClasses ["--approve-classes"] "DIGEST" => "Approve the App classes of the pending class review with this digest: their recipes, package roots, grant ceilings, delegation and limits.";
     DevDisconnected ["--disconnected"] => "Start no local provider for App inputs: optional inputs stay unbound and a required one refuses.";
     Place ["--place"] => "Create a Runner Place with a local issuer, blobs, and a browser client.";

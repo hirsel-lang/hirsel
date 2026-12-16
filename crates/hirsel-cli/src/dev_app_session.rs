@@ -162,7 +162,7 @@ impl Places for ServedPlaces {
             .validate_arguments()
             .map_err(|e| io::Error::other(e.to_string()))?;
         let ready = options.timing.ready;
-        let backend = TcpListener::bind(LOOPBACK)?;
+        let backend = super::backend_listener(&options)?;
         let current = session::Releases::for_member(key);
         let worker = (
             Member {
@@ -247,7 +247,9 @@ pub(super) fn run(
         }
     }
     super::single_place_options(lowered.len(), invocation)?;
-    super::prepare_catalog(invocation, app, capture, &workspace, lowered.values_mut())?;
+    if super::prepare_catalog(invocation, app, capture, &workspace, lowered.values_mut())? {
+        return Ok(0);
+    }
     for (key, package) in plan
         .members
         .iter()

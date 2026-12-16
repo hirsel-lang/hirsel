@@ -127,6 +127,8 @@ impl Options {
                 | Opt::DriverApproval(_)
                 | Opt::MemberRecipe(_)
                 | Opt::CodeStore(_)
+                | Opt::DevPrepare
+                | Opt::DevPrepareClass(_)
                 | Opt::DevApproveClasses(_) => {
                     continue;
                 }

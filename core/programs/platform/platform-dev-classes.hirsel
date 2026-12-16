@@ -4,12 +4,14 @@ type DevTemplate {
     summary: Option[launcher.Summary],
 }
 
+type DevPurpose = PreparePin | AwaitHub(Bytes) | BoundHub(Bytes, List[(u32, operator.ClassLine)])
+
 type DevCheck {
     id: u64,
     pending: Option[DevTemplate],
     images: List[(String, ClassImage)],
-    assembly: Bytes,
-    lines: List[(u32, operator.ClassLine)],
+    purpose: DevPurpose,
+    templates: List[operator.ClassLine],
 }
 
 fn dev_excess(line: operator.ClassLine, limit: operator.ClassLine) -> Option[String] {
@@ -126,37 +128,33 @@ fn dev_scope(lines: List[operator.ClassLine]) -> Result[(), Refused] {
     Ok(())
 }
 
-fn dev_classes(
+fn dev_clear_check(
     mut h: Host,
-    id: u64,
     key: String,
-    assembly: Bytes,
-    take checked: List[(u32, operator.ClassLine)],
-    approved: List[operator.ClassLine],
-    now: Now,
     mut out: List[launcher.Request],
-) -> Result[(), Refused] waits {
+) -> Result[Option[DevCheck], Refused] {
     if !dev_group(h, key) {
         return Error(Denied("invalid package dev class selection"))
     }
-    if let Some(Some(prior)) = map.get(h.dev_checks, key) {
-        if let Some(pending) = view prior.pending {
+    let prior = map.remove(mut h.dev_checks, key)
+    map.insert(mut h.dev_checks, string.from(key), None)
+    if let Some(Some(take review)) = take prior {
+        if let Some(pending) = view review.pending {
             list.push(mut out, Release(pending.attempt))
         }
+        return Ok(Some(take review))
     }
-    map.insert(mut h.dev_checks, string.from(key), None)
-    if list.len(assembly) != 32u64 {
-        return Error(Denied("invalid package dev class selection"))
-    }
+    Ok(None)
+}
+
+fn dev_validate_classes(
+    h: Host,
+    key: String,
+    lines: List[operator.ClassLine],
+    approved: List[operator.ClassLine],
+) -> Result[(), Refused] waits {
     dev_scope(approved)?
-    let mut lines: List[operator.ClassLine] = list.new()
-    for i in 0 .. list.len(checked) {
-        let (slot, line) = view checked[i]
-        for j in 0 .. i {
-            if checked[j].0 == slot {
-                return Error(Denied("a package dev class is bound twice"))
-            }
-        }
+    for line in lines {
         let mut excess = Some(string.from("class"))
         for limit in approved {
             if line.param == limit.param {
@@ -167,7 +165,6 @@ fn dev_classes(
         if let Some(field) = excess {
             return Error(Denied("package dev class `\(line.param)` exceeds approval for \(field)"))
         }
-        list.push(mut lines, clone(line))
     }
     dev_scope(lines)?
     for (name, _) in live_classes(h, key)? {
@@ -180,12 +177,89 @@ fn dev_classes(
             return Error(Denied("package dev cannot implicitly retire class `\(name)`"))
         }
     }
+    Ok(())
+}
+
+fn dev_prepare(
+    mut h: Host,
+    id: u64,
+    key: String,
+    target: Option[String],
+    checked: List[operator.ClassLine],
+    approved: List[operator.ClassLine],
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let _ = dev_clear_check(mut h, key, mut out)?
+    dev_validate_classes(h, key, checked, approved)?
+    let Some(param) = view target else {
+        let review = DevCheck(
+            id,
+            purpose: AwaitHub(plan_bytes(approved)),
+            templates: clone(checked),
+            pending: None,
+            images: [],
+        )
+        return dev_next_template(mut h, key, take review, now, mut out)
+    }
+    let mut selected: List[operator.ClassLine] = list.new()
+    for line in checked {
+        if line.param == param {
+            let Pinned(_) = view line.code else {
+                return Error(Denied("only a pinned dev class can be prepared"))
+            }
+            list.push(mut selected, clone(line))
+        }
+    }
+    if list.len(selected) != 1u64 {
+        return Error(Denied("expected exactly one pinned dev class"))
+    }
+    let review = DevCheck(id, purpose: PreparePin, templates: take selected, pending: None, images: [])
+    dev_next_template(mut h, key, take review, now, mut out)
+}
+
+fn dev_classes(
+    mut h: Host,
+    id: u64,
+    key: String,
+    assembly: Bytes,
+    take checked: List[(u32, operator.ClassLine)],
+    approved: List[operator.ClassLine],
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let prior = dev_clear_check(mut h, key, mut out)?
+    if list.len(assembly) != 32u64 {
+        return Error(Denied("invalid package dev class selection"))
+    }
+    let mut lines: List[operator.ClassLine] = list.new()
+    for i in 0 .. list.len(checked) {
+        let (slot, line) = view checked[i]
+        for j in 0 .. i {
+            if checked[j].0 == slot {
+                return Error(Denied("a package dev class is bound twice"))
+            }
+        }
+        list.push(mut lines, clone(line))
+    }
+    dev_validate_classes(h, key, lines, approved)?
+    let mut images: List[(String, ClassImage)] = list.new()
+    if let Some(take previous) = take prior {
+        if let AwaitHub(limits) = view previous.purpose {
+            if option.is_some(previous.pending)
+                || limits != plan_bytes(approved)
+                || plan_bytes(previous.templates) != plan_bytes(lines) {
+                return Error(Denied("package dev class admission changed during the Hub build"))
+            }
+            images = clone(previous.images)
+        }
+    }
     let review = DevCheck(
         id,
-        assembly: clone(assembly),
-        lines: take checked,
+        purpose: BoundHub(clone(assembly), take checked),
+        templates: take lines,
         pending: None,
-        images: list.new(),
+        images: take images,
     )
     dev_next_template(mut h, key, take review, now, mut out)
 }
@@ -199,8 +273,8 @@ fn dev_next_template(
 ) -> Result[(), Refused] waits {
     let mut next = take review
     next.pending = None
-    for i in 0 .. list.len(next.lines) {
-        let line = view next.lines[i].1
+    for i in 0 .. list.len(next.templates) {
+        let line = view next.templates[i]
         let Pinned(root) = view line.code else {
             continue
         }
@@ -346,7 +420,7 @@ fn dev_admitted(
         dev_template_failed(mut h, key, "duplicate pinned admission", mut out)
         return
     }
-    let line = view review.lines[pending.index].1
+    let line = view review.templates[pending.index]
     if let Some(why) = dev_template_refusal(line, root, summary) {
         let text = "Places `\(line.param)`: \(why)"
         dev_template_failed(mut h, key, text, mut out)
@@ -398,6 +472,12 @@ fn dev_assembled(
         dev_template_failed(mut h, key, "pinned Describe does not match admission", mut out)
         return
     }
+    if let PreparePin = view review.purpose {
+        list.push(mut out, Release(pending.attempt))
+        map.insert(mut h.dev_checks, string.from(key), None)
+        dev_finish(h, review.id, key, Ok(None), mut out)
+        return
+    }
     let built = template_image(
         assembly,
         pending.attempt,
@@ -408,7 +488,7 @@ fn dev_assembled(
     )
     let id = review.id
     let mut next = clone(review)
-    list.push(mut next.images, (string.from(review.lines[pending.index].1.param), take built))
+    list.push(mut next.images, (string.from(review.templates[pending.index].param), take built))
     list.push(mut out, Release(pending.attempt))
     map.insert(mut h.dev_checks, string.from(key), None)
     if let Error(why) = dev_next_template(mut h, key, take next, now, mut out) {
@@ -428,10 +508,13 @@ fn dev_class_selection(
         if option.is_some(review.pending) {
             return Error(Denied("package dev pinned admission is incomplete"))
         }
-        if review.assembly != digest {
+        let BoundHub(assembly, lines) = view review.purpose else {
+            return Error(Denied("package dev classes require approval"))
+        }
+        if assembly != digest {
             return Error(Denied("package dev class selection names another image"))
         }
-        return Ok(clone(review.lines))
+        return Ok(clone(lines))
     }
     if list.len(live_classes(h, key)?) != 0u64 {
         return Error(Denied("package dev classes require approval"))

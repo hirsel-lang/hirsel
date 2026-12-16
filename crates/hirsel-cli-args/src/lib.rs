@@ -193,7 +193,7 @@ commands! {
         " [--attach CONSUMER/SLOT=ADDRESS]"
         " [--disconnected]"
         " [--recipe MEMBER=HASH] [--code-store DIR]"
-        " [--approve-classes DIGEST]"
+        " [--approve-classes DIGEST] [--prepare | --prepare-class HUB_KEY/CLASS_PARAMETER]"
         " [--port PORT]"
         " [--link]"
         " [--no-reload]"
@@ -203,7 +203,7 @@ commands! {
         [DevStream] Dev(DevOption), Tail:
             DevMember as Repeatable,
             DevAttach as Repeatable, DevDisconnected as Once,
-            DevApproveClasses as Once, MemberRecipe as Repeatable, CodeStore as Once,
+            DevApproveClasses as Once, DevPrepare as Once, DevPrepareClass as Once, MemberRecipe as Repeatable, CodeStore as Once,
             DevPort as Once,
             Setting as Repeatable, SettingsFile as Once,
             HELP, SourceCore, SourceStd, Dir as Repeatable, Grant as Repeatable, Backend, Runtime, Libraries, Fresh,

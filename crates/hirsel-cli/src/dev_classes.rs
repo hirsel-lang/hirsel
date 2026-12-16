@@ -144,7 +144,8 @@ pub(super) struct Review {
     /// Each member with a widened line, and every line it requests.
     pending: Vec<(String, Vec<ClassLine>)>,
     pub(super) widened: Vec<Widening>,
-    /// What an approval of this review names: every pending member and its lines.
+    /// A pinned review binds the full selection across preparation and launch.
+    selected: Option<Vec<(String, Vec<ClassLine>)>>,
     pub(super) digest: String,
 }
 
@@ -172,8 +173,16 @@ impl Review {
                 pending.push((member.clone(), lines.clone()));
             }
         }
+        let selected = requests
+            .iter()
+            .any(|(_, lines)| {
+                lines
+                    .iter()
+                    .any(|line| matches!(line.code, Code::Pinned(_)))
+            })
+            .then(|| requests.to_vec());
         let mut hash = Sha256::new();
-        for (member, lines) in &pending {
+        for (member, lines) in selected.as_ref().unwrap_or(&pending) {
             for part in
                 std::iter::once(member.as_bytes().to_vec()).chain(lines.iter().map(Wire::encode))
             {
@@ -183,6 +192,7 @@ impl Review {
             hash.update(u64::MAX.to_le_bytes());
         }
         Ok(Self {
+            selected,
             pending,
             widened: widenings,
             digest: hirsel_core_ids::hex::encode(&hash.finalize()),
@@ -205,7 +215,7 @@ impl Review {
 
     fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for (member, lines) in &self.pending {
+        for (member, lines) in self.selected.as_ref().unwrap_or(&self.pending) {
             for line in lines {
                 let code = match &line.code {
                     Code::Published(roots, n) => format!("roots={} publications={n}", roots.len()),
@@ -252,9 +262,12 @@ pub(super) fn settle<R: BufRead, W: Write>(
     announce: impl FnOnce(&Review) -> std::io::Result<()>,
 ) -> Result<(), Error> {
     if review.is_clear() {
-        return Ok(());
+        if review.selected.is_none() || !matches!(&answer, Answer::Digest(_)) {
+            return Ok(());
+        }
+    } else {
+        announce(review)?;
     }
-    announce(review)?;
     let approved = match answer {
         Answer::Digest(digest) if digest == review.digest => true,
         Answer::Digest(_) => {

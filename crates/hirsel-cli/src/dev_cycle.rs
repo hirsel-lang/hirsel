@@ -345,6 +345,7 @@ impl Supervisor<'_> {
             .active
             .as_ref()
             .and_then(|active| active.image.reference.build);
+        let pins = self.check_pins()?;
         let mut answer = match active {
             Some(key)
                 if self
@@ -359,7 +360,9 @@ impl Supervisor<'_> {
         if stopped() {
             return Ok(Cycle::Settled);
         }
-        self.reap()?;
+        if pins.is_none() {
+            self.reap()?;
+        }
         if matches!(answer, Ok((ResultKind::Changed, _)))
             || matches!(answer, Ok((ResultKind::Unchanged, _))) && self.active.is_none()
         {
@@ -402,6 +405,12 @@ impl Supervisor<'_> {
                     )
                 };
                 if stopped() {
+                    return Ok(Cycle::Settled);
+                }
+                if let Some(pins) = pins
+                    && let Err(error) = pins.recv()?
+                {
+                    self.broken("class admission refused", error);
                     return Ok(Cycle::Settled);
                 }
                 if let Ok(candidate) = &image {

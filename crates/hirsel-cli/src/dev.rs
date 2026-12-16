@@ -790,6 +790,11 @@ pub(in crate::request) fn run(
     invocation: Request<Opt>,
 ) -> Result<i32, Error> {
     let structured = invocation.options.contains(&Opt::Json);
+    let all = invocation.options.contains(&Opt::DevPrepare);
+    let preparing = invocation
+        .options
+        .iter()
+        .any(|o| matches!(o, Opt::DevPrepareClass(_)));
     let result = supervise(compiler, invocation);
     if !structured {
         return result;
@@ -798,6 +803,8 @@ pub(in crate::request) fn run(
     let mut env = Envelope::read("dev");
     env.contract = ContractMode::Execute;
     match result {
+        Ok(0) if all => env.set_outcome("ClassesPrepared", Effect::Committed),
+        Ok(0) if preparing => env.set_outcome("ClassPrepared", Effect::Committed),
         Ok(0) => env.set_outcome("Stopped", Effect::Committed),
         Ok(_) => env.fail(Failure::negative(
             RefusalCode::DevFailed,

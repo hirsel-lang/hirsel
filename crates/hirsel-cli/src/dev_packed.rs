@@ -93,6 +93,10 @@ struct Owner {
 
 type Job = Box<dyn FnOnce(&mut Held) + Send>;
 
+fn catalog_stopped() -> io::Error {
+    io::Error::other("the session's Catalog stopped")
+}
+
 /// An App member's share of its session: its own dev state root in the App's home, the
 /// session's Catalog, and the directory its control socket is keyed by.
 pub(super) struct AppMember {
@@ -168,13 +172,13 @@ impl Catalog {
         }
     }
 
-    /// Run `job` on the owning thread, starting it when `start` asks; `None` when it is
-    /// not running or stopped before answering.
-    fn run<R: Send + 'static>(
+    /// Queue a job on the Catalog thread. It owns every launcher operation even
+    /// while a member's compiler is running.
+    fn submit<R: Send + 'static>(
         &self,
         start: bool,
         job: impl FnOnce(&mut Held) -> R + Send + 'static,
-    ) -> io::Result<Option<R>> {
+    ) -> io::Result<Option<mpsc::Receiver<R>>> {
         let jobs = {
             let mut owner = self
                 .owner
@@ -204,7 +208,7 @@ impl Catalog {
         if jobs.send(job).is_err() {
             return Ok(None);
         }
-        Ok(answer.recv().ok())
+        Ok(Some(answer))
     }
 
     /// `job`'s answer from the Catalog, once some member started it.
@@ -212,8 +216,8 @@ impl Catalog {
         &self,
         job: impl FnOnce(&mut Packed) -> R + Send + 'static,
     ) -> Option<R> {
-        let answer = self.run(false, move |held| held.packed.as_mut().map(job));
-        answer.ok().flatten().flatten()
+        let answer = self.submit(false, move |held| held.packed.as_mut().map(job));
+        answer.ok()??.recv().ok()?
     }
 
     /// Stop the Catalog, its launcher and Fleet, when no other member shares it.
@@ -221,7 +225,9 @@ impl Catalog {
         if self.places != 1 {
             return Err("the session's other Places share its Catalog".into());
         }
-        self.run(false, |held| *held = Held::default())?;
+        if let Some(done) = self.submit(false, |held| *held = Held::default())? {
+            done.recv()?;
+        }
         Ok(())
     }
 }
@@ -398,6 +404,24 @@ impl Image {
     }
 }
 
+pub(super) fn class_slots(
+    options: &Options,
+    host: &crate::launcher::Image,
+) -> Result<Vec<(u32, crate::operator::ClassLine)>, Error> {
+    options
+        .classes
+        .iter()
+        .map(|line| match host.places_slot(&line.param) {
+            Some(slot) => Ok((slot, line.clone())),
+            None => Err(format!(
+                "Places `{}`: the Hub's image has no such Places parameter",
+                line.param
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
 impl<'a> Supervisor<'a> {
     pub(super) fn reap(&mut self) -> Result<(), Error> {
         let (packed_end, children) = self
@@ -516,6 +540,15 @@ impl<'a> Supervisor<'a> {
         &self,
         job: impl FnOnce(&mut Packed) -> io::Result<R> + Send + 'static,
     ) -> io::Result<R> {
+        self.submit_packed(job)?
+            .recv()
+            .map_err(|_| catalog_stopped())?
+    }
+
+    fn submit_packed<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Packed) -> io::Result<R> + Send + 'static,
+    ) -> io::Result<mpsc::Receiver<io::Result<R>>> {
         self.directory
             .verify_path()
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -534,7 +567,7 @@ impl<'a> Supervisor<'a> {
             self.directory.store.join("app"),
         );
         let history = self.history.clone();
-        let answer = self.catalog.run(true, move |held| {
+        let answer = self.catalog.submit(true, move |held| {
             if held.packed.is_none() {
                 let (compiler, state, places, program, (timing, policy), telemetry) = start;
                 let started = Packed::start(
@@ -558,7 +591,26 @@ impl<'a> Supervisor<'a> {
             }
             job(packed)
         })?;
-        answer.unwrap_or_else(|| Err(io::Error::other("the session's Catalog stopped")))
+        answer.ok_or_else(catalog_stopped)
+    }
+
+    pub(super) fn check_pins(&self) -> io::Result<Option<mpsc::Receiver<io::Result<()>>>> {
+        if self.active.is_some()
+            || !self
+                .options
+                .classes
+                .iter()
+                .any(|line| matches!(line.code, crate::operator::Code::Pinned(_)))
+        {
+            return Ok(None);
+        }
+        let name = self.options.name.clone();
+        let checked = self.options.classes.clone();
+        let recipes = self.options.recipes.clone();
+        self.submit_packed(move |packed| {
+            packed.validate_classes(&name, None, &checked, &recipes, stopped)
+        })
+        .map(Some)
     }
 
     /// Hand this member's checked class lines to the Catalog, each with its Places slot in
@@ -567,18 +619,7 @@ impl<'a> Supervisor<'a> {
         if self.options.classes.is_empty() {
             return Ok(());
         }
-        let checked = self
-            .options
-            .classes
-            .iter()
-            .map(|line| match host.places_slot(&line.param) {
-                Some(slot) => Ok((slot, line.clone())),
-                None => Err(format!(
-                    "Places `{}`: the Hub's image has no such Places parameter",
-                    line.param
-                )),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let checked = class_slots(self.options, host)?;
         let (name, assembly) = (self.options.name.clone(), host.assembly);
         let recipes = self.options.recipes.clone();
         self.packed(move |packed| packed.classes(&name, assembly, &checked, &recipes, stopped))?;

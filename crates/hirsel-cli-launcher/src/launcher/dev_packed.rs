@@ -160,6 +160,66 @@ impl Packed {
         recipes: &crate::operator_cli::config::DevRecipes,
         stopped: impl Fn() -> bool,
     ) -> io::Result<()> {
+        let timing = self.bind_recipes(checked.iter().map(|(_, line)| line), recipes, None)?;
+        let approval = &self.approval;
+        let request = |id| approval.request(id, member, &assembly, checked);
+        self.launcher
+            .ask_package_catalog(member, request, timing, &stopped)?;
+        Ok(())
+    }
+
+    pub fn prepare_classes(
+        &mut self,
+        member: &str,
+        param: Option<&str>,
+        checked: &[crate::operator::ClassLine],
+        recipes: &crate::operator_cli::config::DevRecipes,
+        stopped: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        self.launcher
+            .dev
+            .as_mut()
+            .expect("package dev Catalog")
+            .preparing = true;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        self.launcher
+            .register_package_member(member, &listener, self.timing, &stopped)?;
+        self.validate_classes(member, param, checked, recipes, stopped)
+    }
+
+    pub fn validate_classes(
+        &mut self,
+        member: &str,
+        param: Option<&str>,
+        checked: &[crate::operator::ClassLine],
+        recipes: &crate::operator_cli::config::DevRecipes,
+        stopped: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        let timing = self.bind_recipes(checked.iter(), recipes, param)?;
+        let approved = self.approval.lines(member);
+        self.launcher.ask_package_catalog(
+            member,
+            |id| {
+                Event::DevPrepare(
+                    id,
+                    member.to_owned(),
+                    param.map(str::to_owned),
+                    checked.to_vec(),
+                    approved.to_vec(),
+                )
+            },
+            timing,
+            &stopped,
+        )?;
+        Ok(())
+    }
+
+    fn bind_recipes<'a>(
+        &self,
+        checked: impl Iterator<Item = &'a crate::operator::ClassLine>,
+        recipes: &crate::operator_cli::config::DevRecipes,
+        prepare: Option<&str>,
+    ) -> io::Result<DevTiming> {
         let admission = self
             .launcher
             .admitting
@@ -167,33 +227,26 @@ impl Packed {
             .expect("package dev admission")
             .admission();
         let held = admission.dev_recipes.get_or_init(|| recipes.clone());
-        for (_, line) in checked {
-            if let crate::operator::Code::Pinned(root) = line.code
-                && !held.contains(hirsel_core_ids::ContentHash(root))
-            {
+        let mut timing = self.timing;
+        let per_pin = Duration::from_millis(hirsel_config_schema::host_v1::DEFAULT_ADMISSION_MS);
+        for line in checked {
+            let crate::operator::Code::Pinned(root) = line.code else {
+                continue;
+            };
+            if !held.contains(hirsel_core_ids::ContentHash(root)) {
                 return Err(io::Error::other(format!(
                     "Places `{}`: missing dev recipe",
                     line.param
                 )));
             }
-        }
-        let approval = &self.approval;
-        let request = |id| approval.request(id, member, &assembly, checked);
-        // DevClasses admits templates sequentially. Each one has the Catalog's
-        // admission deadline, independent of the later Place open handshake.
-        let mut timing = self.timing;
-        let per_pin = Duration::from_millis(hirsel_config_schema::host_v1::DEFAULT_ADMISSION_MS);
-        for (_, line) in checked {
-            if matches!(line.code, crate::operator::Code::Pinned(_)) {
+            if prepare.is_none_or(|param| param == line.param) {
                 timing.ready = timing
                     .ready
                     .checked_add(per_pin)
                     .ok_or_else(|| io::Error::other("dev class admission deadline overflow"))?;
             }
         }
-        self.launcher
-            .ask_package_catalog(member, request, timing, &stopped)?;
-        Ok(())
+        Ok(timing)
     }
 
     /// Register `member`, whose group serves on `listener` and whose Place runs in `workdir`
