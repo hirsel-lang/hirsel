@@ -3,7 +3,7 @@
 [API overview](../API.md). [Operations and contracts](../dir.hirsel).
 
 Paths resolve below the supplied Dir capability and cannot leave its tree.
-`create_dir`, `remove_all` and `create_temp` use host primitives with replay points
+`create_dir`, `create_dir_all`, `remove_all` and `create_temp` use host primitives with replay points
 at issue and delivery. Their source contracts state which host effects remain
 when cancellation arrives at delivery.
 
@@ -55,6 +55,41 @@ a caller-narrowed Dir). It matches Rust cap-std's `Dir::open_dir` and WASI's
   delivery (the new Dir's ordinal, or the error). On replay the child's operations are
   checked and supplied through that ordinal. A cancellation observed at delivery leaves
   nothing on the host to undo.
+
+### Creating parents
+
+```
+pub fn dir.create_dir_all(d: Dir, p: String) -> Result[Dir, IoError] waits
+```
+
+`dir.create_dir_all(d, p)` creates `p` and every missing directory above it below `d`,
+then returns `dir.narrow(d, p)`. A directory that already exists is kept. It is the
+capability-scoped form of Rust's `fs::create_dir_all` and Go's `os.MkdirAll` (cap-std's
+`Dir::create_dir_all`), and it also returns the narrowed `Dir`, so a save into a nested
+directory takes one call before `file.replace`:
+
+```hirsel
+let state = std.dir.create_dir_all(d, "app/state") ?=> NotReplaced   // once, at startup
+std.file.replace(state, "cursor.json", payload)?                     // each save
+```
+
+It calls `host.mkdir(d, prefix)` for each leading prefix of `p` in turn, then the whole of
+`p`, treating `Exists` as done, and then `host.open_dir(d, p)`. Every call resolves from `d`
+with the host's confinement, so no component ever leaves `d`.
+
+- **Authority.** `d` alone, writable to create anything. The returned `Dir` has `d`'s rights.
+- **Failures.** `Denied` before any host call when `p` is not a valid path: empty, absolute,
+  an empty, `.` or `..` component, or a NUL byte. Nothing is created then, not even a valid
+  leading component. `Denied` from the host for a read-only `d`, for a symbolic link that
+  leaves `d` at any component, and when `p` itself is a symbolic link (the final open does
+  not follow it). A non-directory in the chain fails with the host's error for the next
+  step, `Denied`, `NotFound` or `Other(errno)`. `Other(errno)` for any other host error.
+- **Prefix.** Directories created before a failure stay created. A cancellation observed at
+  the delivery of a `mkdir` leaves that directory created.
+- **Charging.** Nothing is admitted: each prefix is a view of `p`. The returned `Dir`'s
+  descriptor is run-owned and stays open until the run ends, as for `dir.narrow`. A program
+  creates the chain once and keeps the `Dir`.
+- **Replay.** Each `host.mkdir` and the final `host.open_dir` pass their own replay points.
 
 ## Listing
 
@@ -155,15 +190,17 @@ pub fn dir.skip(mut w: Walker)
 ```
 
 ```hirsel
-let mut w = std.dir.walk(d, Some("src"))
-loop {
-    match std.dir.next(mut w) {
-        Ok(Some(e)) => match e.kind {
-            Directory => if std.path.name(e.name) == ".git" { std.dir.skip(mut w) } else { visit(e) },
-            _ => visit(e),
-        },
-        Ok(None) => break,
-        Error(problem) => report(problem),
+fn visit_sources(d: Dir) waits {
+    let mut w = std.dir.walk(d, Some("src"))
+    loop {
+        match std.dir.next(mut w) {
+            Ok(Some(e)) => match e.kind {
+                Directory if std.path.name(e.name) == ".git" => std.dir.skip(mut w),
+                _ => visit(e),
+            },
+            Ok(None) => break,
+            Error(problem) => report(problem),
+        }
     }
 }
 ```

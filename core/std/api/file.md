@@ -104,7 +104,8 @@ std.file.replace(state_dir, "cursor.json", payload)?         // each save
 ```
 
 `name` is one component, so the file is directly in `d`'s root. A program that saves into
-a subdirectory narrows to it once (`dir.narrow`) and keeps that `Dir`. The directory sync
+a subdirectory narrows to it once (`dir.narrow`, or `dir.create_dir_all` when the
+directories may not exist yet, [Dir, Creating parents](dir.md#creating-parents)) and keeps that `Dir`. The directory sync
 covers only the names in a `Dir`'s root (core.md, `host.sync_dir`), and a narrowed `Dir`'s
 descriptor stays open until the run ends (dir.md, Narrowing), so narrowing inside every
 call would cost one descriptor per call.
