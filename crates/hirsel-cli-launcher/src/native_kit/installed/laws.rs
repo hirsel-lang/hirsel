@@ -609,12 +609,15 @@ fn self_compiled_compiler_runs_through_registered_shell() {
     );
 
     registered_source_reader(&compiler, &work.join("reference-reader"));
+    registered_workers(&compiler, &work);
 }
 
-fn registered_source_reader(compiler: &Path, reference: &Path) {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
+fn compile_with_source(
+    compiler: &Path,
+    worker: &[(&str, &str)],
+    main: &[u8],
+    out: &Path,
+) -> PathBuf {
     // The path dependency first, then the worker, in manifest order.
     let sources = [
         ("source.lex", "source/lex"),
@@ -624,22 +627,49 @@ fn registered_source_reader(compiler: &Path, reference: &Path) {
         ("source.syntax", "source/syntax"),
         ("source.syntax", "source/syntax_items"),
         ("source.syntax", "source/syntax_copy"),
-        ("content", "read-source/content"),
-        ("exports", "read-source/exports"),
-        ("query", "read-source/query"),
-        ("main", "read-source/main"),
     ]
-    .map(|(name, file)| {
+    .iter()
+    .chain(worker)
+    .map(|&(name, file)| {
         (
             name,
             fs::read(format!("../../compiler/hirsel-{file}.hirsel")).unwrap(),
         )
-    });
-    let units = sources
-        .each_ref()
-        .map(|(name, data)| (*name, data.as_slice()));
+    })
+    .collect::<Vec<_>>();
+    let mut units: Vec<_> = sources
+        .iter()
+        .map(|(name, data)| (*name, data.as_slice()))
+        .collect();
+    units.push(("main", main));
+    compile_registered(compiler, &units, &[], out)
+}
+
+fn registered_workers(compiler: &Path, work: &Path) {
+    let sources = [
+        ("registry.manifest", "registry-check/manifest"),
+        ("registry.manifest", "registry-check/closure"),
+        ("registry.manifest", "registry-check/reply"),
+        ("guest.submission", "guest-eval/submission"),
+    ];
+    let main = fs::read("../../tools/self-hosting/worker-shell/main.hirsel").unwrap();
+    let dest = work.join("published-workers");
+    fs::create_dir(&dest).unwrap();
+    compile_with_source(compiler, &sources, &main, &dest);
+}
+
+fn registered_source_reader(compiler: &Path, reference: &Path) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let sources = [
+        ("content", "read-source/content"),
+        ("exports", "read-source/exports"),
+        ("query", "read-source/query"),
+    ];
+    let main = fs::read("../../compiler/hirsel-read-source/main.hirsel").unwrap();
     let dest = tempfile::tempdir().unwrap();
-    let reader = compile_registered(compiler, &units, &[], dest.path());
+    let reader = compile_with_source(compiler, &sources, &main, dest.path());
 
     // Encoding 7, two ordered members sharing a directory. Only the second has text.
     let text = "// 猫\n// α\n".as_bytes();
