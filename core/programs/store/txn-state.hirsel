@@ -20,7 +20,7 @@ pub opaque scoped type TxState[Event: inert + shareable + send] {
     store: types.StoreKey,
     base: View[pages.Roots],
     shared: Option[View[capture.SharedState]],
-    roots: Option[pages.Roots],
+    roots: Option[Box[pages.Roots]],
     base_collection: Option[TxCollection],
     bank: Option[View[head_directory.Bank]],
     bases: pages.TailBases,
@@ -30,8 +30,7 @@ pub opaque scoped type TxState[Event: inert + shareable + send] {
     retain_old: bool,
     frame_tail: u64,
     reads: Option[View[core.Log[Event]]],
-    issued: View[core.Cell[u64]],
-    observed_info: View[core.Cell[bool]],
+    track: View[core.Cell[TxTrack]],
     // The attempt record and the pin map it reads (§13.3, v2.81). The call's
     // driver owns both, outside the body's isolation and step bound.
     attempt: View[Option[core.Cell[pager.TieredTouchSet]]],
@@ -49,14 +48,12 @@ pub opaque scoped type TxState[Event: inert + shareable + send] {
     ops: pages.DataOps,
     cell_priors: Map[u32, u32],
     tiered_writes: Option[TieredWrites],
-    view_tree: core.Cell[Option[TxView]],
-    catalog_cache: core.Cell[TxCatalogCache],
-    path_cache: core.Cell[TxPathCache],
+    local_cache: TxCacheRef,
     // The streams section's ops (§1.8). `extra_bytes` is that section with
     // its 5-byte head, when it has ops, plus the CALL section's bytes.
     stream_ops: pages.DataOps,
     window_commit: Option[WindowCommit],
-    keyed: Option[format.KeyedDraft],
+    keyed: Option[Box[format.KeyedDraft]],
     extra_bytes: u64,
     // Layers beneath `ops`, oldest first. The last `own` are this Tx's own
     // staged writes, frozen when it entered a callback; the rest are shared
@@ -87,313 +84,44 @@ pub type TxViewDirty: shareable + send {
     slots: Map[u64, ()]
 }
 
-const TX_INLINE_KEY_MAX: u64 = 32
-
-type TxInlineKey: plain {
-    len: u8,
-    words: Inline[u64, 4]
-}
-
-const EMPTY_INLINE_KEY: TxInlineKey = TxInlineKey(len: 0, words: [0u64; 4])
-
-fn pack_tail_u64(raw: Bytes, start: u64, rem: u64) -> u64 noalloc {
-    let mut out = 0u64
-    let mut at = start
-    let mut shift = 0u64
-    let mut left = rem
-    if left >= 4 {
-        let w: u32 = list.word_le(raw, at)
-        out = int.widen(w)
-        at += 4
-        shift = 32
-        left -= 4
-    }
-    if left >= 2 {
-        let w: u16 = list.word_le(raw, at)
-        let widened: u64 = int.widen(w)
-        out |= widened << shift
-        at += 2
-        shift += 16
-        left -= 2
-    }
-    if left == 1 {
-        let b: u64 = int.widen(raw[at])
-        out |= b << shift
-    }
-    out
-}
-
-fn pack_inline_key(raw: Bytes) -> Option[TxInlineKey] noalloc {
-    let n = list.len(raw)
-    if n > TX_INLINE_KEY_MAX {
-        return None
-    }
-    let mut words: Inline[u64, 4] = [0u64; 4]
-    if n == 12 {
-        words[0] = list.word_le(raw, 0)
-        let tail: u32 = list.word_le(raw, 8)
-        words[1] = int.widen(tail)
-        return Some(TxInlineKey(len: 12, words: words))
-    }
-    if n == 8 {
-        words[0] = list.word_le(raw, 0)
-        return Some(TxInlineKey(len: 8, words: words))
-    }
-    if n <= 8 {
-        words[0] = pack_tail_u64(raw, 0, n)
-        return Some(TxInlineKey(len: int.truncate(n), words: words))
-    }
-    words[0] = list.word_le(raw, 0)
-    if n == 16 {
-        words[1] = list.word_le(raw, 8)
-        return Some(TxInlineKey(len: 16, words: words))
-    }
-    if n < 16 {
-        words[1] = pack_tail_u64(raw, 8, n - 8)
-        return Some(TxInlineKey(len: int.truncate(n), words: words))
-    }
-    words[1] = list.word_le(raw, 8)
-    if n == 24 {
-        words[2] = list.word_le(raw, 16)
-        return Some(TxInlineKey(len: 24, words: words))
-    }
-    if n < 24 {
-        words[2] = pack_tail_u64(raw, 16, n - 16)
-        return Some(TxInlineKey(len: int.truncate(n), words: words))
-    }
-    words[2] = list.word_le(raw, 16)
-    if n == 32 {
-        words[3] = list.word_le(raw, 24)
-    } else {
-        words[3] = pack_tail_u64(raw, 24, n - 24)
-    }
-    Some(TxInlineKey(len: int.truncate(n), words: words))
-}
-
-fn inline_key_matches(held: TxInlineKey, raw: Bytes) -> bool noalloc {
-    let n: u64 = int.widen(held.len)
-    if n != list.len(raw) {
-        return false
-    }
-    if n == 12 {
-        let w0: u64 = list.word_le(raw, 0)
-        let tail: u32 = list.word_le(raw, 8)
-        return held.words[0] == w0 && held.words[1] == int.widen(tail)
-    }
-    if n == 8 {
-        let w0: u64 = list.word_le(raw, 0)
-        return held.words[0] == w0
-    }
-    if n <= 8 {
-        return held.words[0] == pack_tail_u64(raw, 0, n)
-    }
-    let w0: u64 = list.word_le(raw, 0)
-    if held.words[0] != w0 {
-        return false
-    }
-    if n == 16 {
-        let w1: u64 = list.word_le(raw, 8)
-        return held.words[1] == w1
-    }
-    if n < 16 {
-        return held.words[1] == pack_tail_u64(raw, 8, n - 8)
-    }
-    let w1: u64 = list.word_le(raw, 8)
-    if held.words[1] != w1 {
-        return false
-    }
-    if n == 24 {
-        let w2: u64 = list.word_le(raw, 16)
-        return held.words[2] == w2
-    }
-    if n < 24 {
-        return held.words[2] == pack_tail_u64(raw, 16, n - 16)
-    }
-    let w2: u64 = list.word_le(raw, 16)
-    if held.words[2] != w2 {
-        return false
-    }
-    if n == 32 {
-        let w3: u64 = list.word_le(raw, 24)
-        held.words[3] == w3
-    } else {
-        held.words[3] == pack_tail_u64(raw, 24, n - 24)
-    }
-}
-
-pub type TableAccess: key = CheckIndexes | NoIndexes
-
-type TxCatalogCacheEntry: plain {
-    id: u32,
-    readable: bool,
-    key: TxInlineKey,
-    access: TableAccess
-}
-
-const EMPTY_CATALOG_ENTRY: TxCatalogCacheEntry = TxCatalogCacheEntry(
-    id: 0,
-    key: EMPTY_INLINE_KEY,
-    readable: false,
-    access: CheckIndexes,
-)
-
-type TxCatalogCache: plain {
-    stamp: u64,
-    count: u8,
-    next: u8,
-    e0: TxCatalogCacheEntry,
-    e1: TxCatalogCacheEntry
-}
-
-const EMPTY_CATALOG_CACHE: TxCatalogCache = TxCatalogCache(
-    stamp: 0,
-    count: 0,
-    next: 0,
-    e0: EMPTY_CATALOG_ENTRY,
-    e1: EMPTY_CATALOG_ENTRY,
-)
-
-type TxRowPath: plain {
-    prior: u32,
-    path: head_directory.Location,
-    child_depth: u8
-}
-
-type TxPathCacheEntry: plain {
-    key: TxInlineKey,
-    row: Option[TxRowPath]
-}
-
-const EMPTY_PATH_ENTRY: TxPathCacheEntry = TxPathCacheEntry(key: EMPTY_INLINE_KEY, row: None)
-
-type TxPathCache: plain {
-    stamp: u64,
-    next: u8,
-    e0: TxPathCacheEntry,
-    e1: TxPathCacheEntry
-}
-
-const EMPTY_PATH_CACHE: TxPathCache = TxPathCache(
-    stamp: 0,
-    next: 0,
-    e0: EMPTY_PATH_ENTRY,
-    e1: EMPTY_PATH_ENTRY,
-)
-
-fn cache_catalog_entry(mut state: TxCatalogCache, take input: (u64, TxCatalogCacheEntry)) {
-    let (stamp, entry) = view input
-    if state.stamp != stamp {
-        state.stamp = stamp
-        state.count = 0
-        state.next = 0
-    }
-    if state.count > 0 && state.e0.id == entry.id {
-        update_catalog_entry(mut state.e0, entry)
-    } else if state.count > 1 && state.e1.id == entry.id {
-        update_catalog_entry(mut state.e1, entry)
-    } else if state.count == 0 {
-        state.e0 = entry
-        state.count = 1
-    } else if state.count == 1 {
-        state.e1 = entry
-        state.count = 2
-    } else if state.next == 0 {
-        state.e0 = entry
-        state.next = 1
-    } else {
-        state.e1 = entry
-        state.next = 0
-    }
-}
-
-fn update_catalog_entry(mut held: TxCatalogCacheEntry, entry: TxCatalogCacheEntry) {
-    if entry.readable {
-        held.key = entry.key
-        held.readable = true
-    } else {
-        held.access = entry.access
-    }
-}
-
-fn exchange_row_path[Event: inert + shareable + send](
-    tx: TxState[Event],
-    stamp: u64,
-    key: Bytes,
-    row: Option[TxRowPath],
-) -> Option[TxRowPath] {
-    if stamp == 0 {
-        return None
-    }
-    let n = list.len(key)
-    let packed = if n == 8 {
-        TxInlineKey(len: 8, words: [list.word_le(key, 0), 0u64, 0u64, 0u64])
-    } else if n == 12 {
-        let tail: u32 = list.word_le(key, 8)
-        TxInlineKey(len: 12, words: [list.word_le(key, 0), int.widen(tail), 0u64, 0u64])
-    } else {
-        pack_inline_key(key)?
-    }
-    cell.with(tx.path_cache, (stamp, TxPathCacheEntry(key: packed, row: row)), swap_row_path)
-}
-
-fn swap_row_path(mut state: TxPathCache, take input: (u64, TxPathCacheEntry)) -> Option[TxRowPath] {
-    let (stamp, entry) = view input
-    if state.stamp != stamp {
-        if option.is_some(entry.row) {
-            state.stamp = stamp
-            state.e0 = entry
-            state.e1.row = None
-            state.next = 1
-        }
-        return None
-    }
-    let key = view entry.key
-    if option.is_some(state.e0.row)
-        && state.e0.key.len == key.len
-        && state.e0.key.words[0] == key.words[0]
-        && state.e0.key.words[1] == key.words[1]
-        && state.e0.key.words[2] == key.words[2]
-        && state.e0.key.words[3] == key.words[3] {
-        return replace(mut state.e0.row, entry.row)
-    }
-    if option.is_some(state.e1.row)
-        && state.e1.key.len == key.len
-        && state.e1.key.words[0] == key.words[0]
-        && state.e1.key.words[1] == key.words[1]
-        && state.e1.key.words[2] == key.words[2]
-        && state.e1.key.words[3] == key.words[3] {
-        return replace(mut state.e1.row, entry.row)
-    }
-    if option.is_some(entry.row) {
-        if option.is_none(state.e0.row) || (option.is_some(state.e1.row) && state.next == 0) {
-            state.e0 = entry
-            state.next = 1
-        } else {
-            state.e1 = entry
-            state.next = 0
-        }
-    }
-    None
-}
-
 fn invalidate_row_paths[Event: inert + shareable + send](mut tx: TxState[Event]) {
-    let _ = cell.replace(tx.path_cache, EMPTY_PATH_CACHE)
+    cell.with(
+        tx_local_cache(tx),
+        (),
+        fn(mut local: TxLocalCache, take _unit: ()) {
+            local.path.stamp = 0u64
+            local.path.next = 0u8
+            local.path.e0.row = None
+            local.path.e1.row = None
+        },
+    )
     tx.ops.rows.paths = [None, None]
 }
 
 fn invalidate_tx_roots_cache[Event: inert + shareable + send](mut tx: TxState[Event]) {
     tx.base_collection = None
     tx.ops.rows.paths = [None, None]
-    let _ = cell.replace(tx.catalog_cache, EMPTY_CATALOG_CACHE)
-    let _ = cell.replace(tx.path_cache, EMPTY_PATH_CACHE)
+    cell.with(
+        tx_local_cache(tx),
+        (),
+        fn(mut local: TxLocalCache, take _unit: ()) {
+            local.catalog.stamp = 0u64
+            local.catalog.count = 0u8
+            local.catalog.next = 0u8
+            local.path.stamp = 0u64
+            local.path.next = 0u8
+            local.path.e0.row = None
+            local.path.e1.row = None
+        },
+    )
 }
 
-fn share_tx_view(cache: core.Cell[Option[TxView]]) -> Option[TxView] {
+fn share_tx_view(cache: core.Cell[TxLocalCache]) -> Option[TxView] {
     cell.with(
         cache,
         (),
-        fn(mut state: Option[TxView], take _unit: ()) -> Option[TxView] {
-            let Some(v) = view state else {
+        fn(mut local: TxLocalCache, take _unit: ()) -> Option[TxView] {
+            let Some(v) = view local.view_tree else {
                 return None
             }
             Some(TxView(
@@ -413,7 +141,13 @@ pub fn set_tx_view[Event: inert + shareable + send](
     tx: TxState[Event],
     take value: Option[TxView],
 ) {
-    cell.set(tx.view_tree, take value)
+    cell.with(
+        tx_local_cache(tx),
+        take value,
+        fn(mut local: TxLocalCache, take next: Option[TxView]) {
+            local.view_tree = take next
+        },
+    )
 }
 
 fn completed_tx_view(take state: Option[TxView], layers: u64, rows: u64) -> Option[TxView] {
@@ -428,15 +162,15 @@ fn completed_tx_view(take state: Option[TxView], layers: u64, rows: u64) -> Opti
     None
 }
 
-fn mark_tx_view_slot(cache: core.Cell[Option[TxView]], layer: u64, slot: Option[u64]) {
+fn mark_tx_view_slot(cache: core.Cell[TxLocalCache], layer: u64, slot: Option[u64]) {
     let Some(at) = slot else {
         return
     }
     cell.with(
         cache,
         (layer, at),
-        fn(mut state: Option[TxView], take edit: (u64, u64)) -> () {
-            let Some(take held) = replace(mut state, None) else {
+        fn(mut local: TxLocalCache, take edit: (u64, u64)) -> () {
+            let Some(take held) = replace(mut local.view_tree, None) else {
                 return
             }
             let mut v = take held
@@ -462,7 +196,7 @@ fn mark_tx_view_slot(cache: core.Cell[Option[TxView]], layer: u64, slot: Option[
                     v.dirty = Some(arc.new(TxViewDirty(slots: take slots)))
                 }
             }
-            state = Some(take v)
+            local.view_tree = Some(take v)
         },
     )
 }
@@ -478,7 +212,7 @@ fn add_tx_view_slot(mut slots: Map[u64, ()], at: u64) -> Result[(), Capacity] {
 pub fn require_resident_collections[Event: inert + shareable + send](
     tx: TxState[Event],
 ) -> Result[(), types.Failure] {
-    if option.is_some(tx_roots(tx).collections.checkpoint) {
+    if option.is_some(tx_collections(tx).checkpoint) {
         if let Some(attempt) = tx.attempt {
             pager.tiered_request_hydrate(attempt)
         }
@@ -502,14 +236,21 @@ pub fn current_tx_view[Event: inert + shareable + send](
 ) -> Result[TxView, types.Failure] {
     // Take the cache out while editing it. An error or an interrupted bound
     // can discard the working tree without leaving a partially applied view.
-    let mut v = match cell.replace(tx.view_tree, None) {
+    let existing = cell.with(
+        tx_local_cache(tx),
+        (),
+        fn(mut local: TxLocalCache, take _unit: ()) -> Option[TxView] {
+            replace(mut local.view_tree, None)
+        },
+    )
+    let mut v = match take existing {
         Some(take ready) => take ready,
         None => {
             let Some(first) = int.checked_add(tx.ids, 1) else {
                 return Error(Limit(Ids))
             }
             TxView(
-                tree: pages.share_page_tree(tx_roots(tx).collections),
+                tree: pages.share_page_tree(tx_collections(tx)),
                 first: first,
                 draw: first,
                 layer: 0,
@@ -566,7 +307,7 @@ fn advance_tx_view(
 }
 
 pub type Drafted[R, E] {
-    roots: Option[pages.Roots],
+    roots: Option[Box[pages.Roots]],
     ids: u64,
     resident: u64,
     frame_tail: u64,
@@ -578,7 +319,7 @@ pub type Drafted[R, E] {
     ops: pages.DataOps,
     cell_priors: Map[u32, u32],
     tiered_writes: Option[TieredWrites],
-    view_tree: core.Cell[Option[TxView]],
+    view_tree: Option[TxView],
     stream_ops: pages.DataOps,
     window_commit: Option[WindowCommit],
     extra_bytes: u64,
@@ -608,7 +349,7 @@ pub fn drafted_tx[Event: inert + shareable + send, R, E](
         ops: take ops,
         cell_priors: take cell_priors,
         tiered_writes: take tiered_writes,
-        view_tree: take cached,
+        local_cache: take local_cache,
         stream_ops: take stream_ops,
         window_commit: take window_commit,
         extra_bytes: extra_bytes,
@@ -618,6 +359,21 @@ pub fn drafted_tx[Event: inert + shareable + send, R, E](
         streams: streams,
         ..,
     ) = take draft
+    let cached = match take local_cache {
+        BorrowedCache(
+            c,
+        ) => cell.with(
+            c,
+            (),
+            fn(mut local: TxLocalCache, take _unit: ()) -> Option[TxView] {
+                replace(mut local.view_tree, None)
+            },
+        ),
+        OwnedCache(take c) => {
+            let TxLocalCache(view_tree: take v, ..) = cell.into_inner(take c)
+            take v
+        },
+    }
     Drafted(
         roots: take roots,
         ids: ids,
@@ -709,7 +465,7 @@ fn fold_ops(
     mut ops: pages.DataOps,
     below: List[Arc[pages.Staged]],
     streams: bool,
-    cache: Option[View[core.Cell[Option[TxView]]]],
+    cache: Option[View[core.Cell[TxLocalCache]]],
     take newer: pages.DataOps,
 ) {
     let pages.DataOps(rows: take rows, cells: take cells, logs: take logs, ..) = take newer
@@ -810,19 +566,15 @@ pub fn install[Event: inert + shareable + send, R, E](
             invalidate_tx_roots_cache(mut tx)
         }
         let layers = list.len(tx.below)
-        let complete = completed_tx_view(
-            cell.into_inner(take cached),
-            layers + 1,
-            pages.data_row_count(ops.rows),
-        )
+        let complete = completed_tx_view(take cached, layers + 1, pages.data_row_count(ops.rows))
         if let Some(take ready) = take complete {
             fold_ops(mut tx.ops, tx.below, false, None, take ops)
             let mut view_tree = take ready
             view_tree.layer = layers
             view_tree.row = pages.data_row_count(tx.ops.rows)
-            cell.set(tx.view_tree, Some(take view_tree))
+            set_tx_view(tx, Some(take view_tree))
         } else {
-            fold_ops(mut tx.ops, tx.below, false, Some(view tx.view_tree), take ops)
+            fold_ops(mut tx.ops, tx.below, false, Some(cache_ref_view(tx.local_cache)), take ops)
         }
         tx.cell_priors = take cell_priors
         tx.tiered_writes = take tiered_writes
@@ -945,7 +697,7 @@ pub fn apply_put[Event: inert + shareable + send](
     tail: bool,
 ) -> Result[(), types.Failure] {
     let val_len = list.len(val)
-    let inline_limit = tx_roots(tx).collections.inline
+    let inline_limit = tx_collections_inline(tx)
     let charge = memory_data_charge(tx, p, val)
     let (old_charge, height, prior, path) = put_charge(mut tx, p)?
     let _ = reserve_ids(mut tx, height)?
@@ -963,7 +715,7 @@ pub fn apply_put[Event: inert + shareable + send](
     } else {
         invalidate_row_paths(mut tx)
     }
-    mark_tx_view_slot(tx.view_tree, list.len(tx.below), replaced)
+    mark_tx_view_slot(tx_local_cache(tx), list.len(tx.below), replaced)
     if tail {
         tx.frame_tail = slot_order
     }
@@ -1010,7 +762,7 @@ pub fn stage_chunk[Event: inert + shareable + send](
     ) = save_table_op(mut tx, take key, Some(PendingChunk(arc.new(take stored))), prior)?
     pages.mark_chunk_rows(mut tx.ops.rows)
     invalidate_row_paths(mut tx)
-    mark_tx_view_slot(tx.view_tree, list.len(tx.below), replaced)
+    mark_tx_view_slot(tx_local_cache(tx), list.len(tx.below), replaced)
     if tail {
         tx.frame_tail = slot
     }
@@ -1032,7 +784,7 @@ fn cache_collection[Event: inert + shareable + send](
     key: Bytes,
 ) -> Result[(), types.Failure] {
     let id: u32 = list.word_be(key, 0)
-    let stamp = pages.tree_stamp(tx_roots(tx).collections)
+    let stamp = pages.tree_stamp(tx_collections(tx))
     if let Some(held) = view tx.base_collection {
         if held.id == id && held.map_stamp == stamp {
             return Ok(())
@@ -1042,10 +794,7 @@ fn cache_collection[Event: inert + shareable + send](
     let collection = {
         let Some(
             (root, descriptor),
-        ) = page_layout.collection_entry(
-            tx_roots(tx).collections.root,
-            list.slice(key, 0, 4),
-        ) else {
+        ) = page_layout.collection_entry(tx_collections(tx).root, list.slice(key, 0, 4)) else {
             return Error(Stale(id))
         }
         TxCollection(
@@ -1064,7 +813,7 @@ fn cached_write_height[Event: inert + shareable + send](
     held: TxCollection,
 ) -> u64 {
     let child_depth: u64 = int.widen(page_layout.level(page_layout.image_of(held.root)))
-    tree_height(tx_roots(tx).collections) + child_depth + 1
+    tx_collections_height(tx) + child_depth + 1
 }
 
 fn put_charge[Event: inert + shareable + send](
@@ -1072,11 +821,8 @@ fn put_charge[Event: inert + shareable + send](
     key: Bytes,
 ) -> Result[(u64, u64, Option[u32], Option[head_directory.Location]), types.Failure] {
     if option.is_none(tx.shared) {
-        let held = tx_roots(tx)
-        let collections = view held.collections
-        if option.is_none(collections.checkpoint) {
+        if let Some((stamp, map_height)) = tx_collections_resident_info(tx) {
             if let None = staged_op(tx, key) {
-                let stamp = pages.tree_stamp(collections)
                 if let Some(hit) = exchange_row_path(tx, stamp, key, None) {
                     let stored = hit.prior
                     let price = if tx.retain_old || stored == 0 {
@@ -1084,7 +830,7 @@ fn put_charge[Event: inert + shareable + send](
                     } else {
                         capture.stored_row_charge(list.len(key), int.widen(stored - 1))
                     }
-                    let height = tree_height(collections) + int.widen(hit.child_depth) + 1
+                    let height = map_height + int.widen(hit.child_depth) + 1
                     return Ok((price, height, Some(stored), Some(hit.path)))
                 }
             }
@@ -1094,12 +840,11 @@ fn put_charge[Event: inert + shareable + send](
         // A Tiered put reads no row: its prior and charge come from the
         // plan's pins at the deciding root (§13.3 "The plan comes before
         // the encode").
-        if pager.tiered_data_key(tx_roots(tx).collections, key) {
+        let collections = tx_collections(tx)
+        if pager.tiered_data_key(collections, key) {
             let height = transaction_write_height(tx, key)?
             return Ok((0u64, height, None, None))
         }
-        let held = tx_roots(tx)
-        let collections = view held.collections
         if let Some(checkpoint) = view collections.checkpoint {
             let id: u32 = list.word_be(key, 0)
             let Some(
@@ -1373,10 +1118,10 @@ fn stage_delete[Event: inert + shareable + send](
             // The primary is already absent from the working tree. Index
             // removals staged before it may still need to be applied.
             cell.with(
-                tx.view_tree,
+                tx_local_cache(tx),
                 pages.data_row_count(tx.ops.rows) - 1,
-                fn(mut state: Option[TxView], take slot: u64) -> () {
-                    if let Some(mut cached) = state {
+                fn(mut local: TxLocalCache, take slot: u64) -> () {
+                    if let Some(mut cached) = local.view_tree {
                         if cached.row == slot {
                             cached.row += 1
                         } else {
@@ -1387,7 +1132,7 @@ fn stage_delete[Event: inert + shareable + send](
             )
         }
     } else {
-        mark_tx_view_slot(tx.view_tree, list.len(tx.below), replaced)
+        mark_tx_view_slot(tx_local_cache(tx), list.len(tx.below), replaced)
     }
     tx.resident = int.saturating_sub(tx.resident, refund.charge)
     Ok(())
@@ -1557,10 +1302,15 @@ pub fn reserve_ids[Event: inert + shareable + send](
     let Some(end) = int.checked_add(tx.ids, 6 * height + 2) else {
         return Error(Limit(Ids))
     }
-    let high = cell.replace(tx.issued, end)
-    if high > end {
-        let _ = cell.replace(tx.issued, high)
-    }
+    cell.with(
+        tx.track,
+        end,
+        fn(mut state: TxTrack, take candidate: u64) {
+            if candidate > state.issued {
+                state.issued = candidate
+            }
+        },
+    )
     let first = tx.ids + 1
     tx.ids = end
     Ok(first)
@@ -1601,8 +1351,8 @@ pub scoped type TxViews[Event: inert + shareable + send] {
     base: View[pages.Roots],
     shared: Option[View[capture.SharedState]],
     reads: Option[View[core.Log[Event]]],
-    issued: View[core.Cell[u64]],
-    observed_info: View[core.Cell[bool]],
+    track: View[core.Cell[TxTrack]],
+    local_cache: Option[View[core.Cell[TxLocalCache]]],
     attempt: View[Option[core.Cell[pager.TieredTouchSet]]],
     pins: View[Map[pager.TieredCacheKey, Arc[format.TieredFrame]]],
 }
@@ -1627,6 +1377,10 @@ pub fn begin_tx[Event: inert + shareable + send](
     } else {
         (None, pages.NO_FRAME_TAIL)
     }
+    let cache = match scope.local_cache {
+        Some(c) => BorrowedCache(c),
+        None => OwnedCache(new_tx_local_cache()),
+    }
     TxState(
         store: start.store,
         base: scope.base,
@@ -1641,8 +1395,7 @@ pub fn begin_tx[Event: inert + shareable + send](
         retain_old: start.retain_old,
         frame_tail: frame_tail,
         reads: scope.reads,
-        issued: scope.issued,
-        observed_info: scope.observed_info,
+        track: scope.track,
         attempt: scope.attempt,
         pins: scope.pins,
         refusal: None,
@@ -1654,9 +1407,7 @@ pub fn begin_tx[Event: inert + shareable + send](
         ops: pages.empty_ops(),
         cell_priors: map.new(),
         tiered_writes: None,
-        view_tree: cell.new(None),
-        catalog_cache: cell.new(EMPTY_CATALOG_CACHE),
-        path_cache: cell.new(EMPTY_PATH_CACHE),
+        local_cache: take cache,
         stream_ops: pages.empty_ops(),
         window_commit: None,
         keyed: None,
@@ -1689,8 +1440,7 @@ pub fn fork_tx[Event: inert + shareable + send](tx: TxState[Event]) -> TxState[E
         retain_old: tx.retain_old,
         frame_tail: tx.frame_tail,
         reads: tx.reads,
-        issued: tx.issued,
-        observed_info: tx.observed_info,
+        track: tx.track,
         attempt: tx.attempt,
         pins: tx.pins,
         refusal: tx.refusal,
@@ -1702,9 +1452,12 @@ pub fn fork_tx[Event: inert + shareable + send](tx: TxState[Event]) -> TxState[E
         ops: pages.empty_ops(),
         cell_priors: clone(tx.cell_priors),
         tiered_writes: take tiered_writes,
-        view_tree: cell.new(share_tx_view(tx.view_tree)),
-        catalog_cache: cell.new(EMPTY_CATALOG_CACHE),
-        path_cache: cell.new(EMPTY_PATH_CACHE),
+        local_cache: OwnedCache(cell
+            .new(TxLocalCache(
+            view_tree: share_tx_view(tx_local_cache(tx)),
+            catalog: EMPTY_CATALOG_CACHE,
+            path: EMPTY_PATH_CACHE,
+        ))),
         stream_ops: pages.empty_ops(),
         window_commit: None,
         keyed: None,
@@ -1725,6 +1478,93 @@ pub fn tx_roots[Event: inert + shareable + send](tx: TxState[Event]) -> View[pag
     }
 }
 
+pub fn tx_collections[Event: inert + shareable + send](
+    tx: TxState[Event],
+) -> View[pages.PageTree] in tx {
+    match view tx.roots {
+        Some(held) => view held.collections,
+        None => view tx.base.collections,
+    }
+}
+
+fn tx_collections_inline[Event: inert + shareable + send](tx: TxState[Event]) -> u64 noalloc {
+    match view tx.roots {
+        Some(held) => held.collections.inline,
+        None => tx.base.collections.inline,
+    }
+}
+
+fn tx_collections_height[Event: inert + shareable + send](tx: TxState[Event]) -> u64 noalloc {
+    match view tx.roots {
+        Some(held) => int.widen(page_layout.level(page_layout.image_of(held.collections.root))) + 1,
+        None => int.widen(page_layout.level(page_layout.image_of(tx.base.collections.root))) + 1,
+    }
+}
+
+fn tx_collections_resident_info[Event: inert + shareable + send](
+    tx: TxState[Event],
+) -> Option[(u64, u64)] noalloc {
+    match view tx.roots {
+        Some(held) => if option.is_some(held.collections.checkpoint) {
+            None
+        } else {
+            let image = page_layout.image_of(held.collections.root)
+            Some((page_layout.stamp(image), int.widen(page_layout.level(image)) + 1))
+        },
+        None => if option.is_some(tx.base.collections.checkpoint) {
+            None
+        } else {
+            let image = page_layout.image_of(tx.base.collections.root)
+            Some((page_layout.stamp(image), int.widen(page_layout.level(image)) + 1))
+        },
+    }
+}
+
+fn tx_streams[Event: inert + shareable + send](tx: TxState[Event]) -> View[pages.PageTree] in tx {
+    match view tx.roots {
+        Some(held) => view held.streams,
+        None => view tx.base.streams,
+    }
+}
+
+fn tx_streams_height[Event: inert + shareable + send](tx: TxState[Event]) -> u64 noalloc {
+    match view tx.roots {
+        Some(held) => int.widen(page_layout.level(page_layout.image_of(held.streams.root))) + 1,
+        None => int.widen(page_layout.level(page_layout.image_of(tx.base.streams.root))) + 1,
+    }
+}
+
+fn tx_streams_inline[Event: inert + shareable + send](tx: TxState[Event]) -> u64 noalloc {
+    match view tx.roots {
+        Some(held) => held.streams.inline,
+        None => tx.base.streams.inline,
+    }
+}
+
+fn tx_catalog[Event: inert + shareable + send](tx: TxState[Event]) -> View[pages.PageTree] in tx {
+    match view tx.roots {
+        Some(held) => view held.catalog,
+        None => view tx.base.catalog,
+    }
+}
+
+fn tx_catalog_resident_stamp[Event: inert + shareable + send](
+    tx: TxState[Event],
+) -> Option[u64] noalloc {
+    match view tx.roots {
+        Some(held) => if option.is_some(held.catalog.checkpoint) {
+            None
+        } else {
+            Some(page_layout.stamp(page_layout.image_of(held.catalog.root)))
+        },
+        None => if option.is_some(tx.base.catalog.checkpoint) {
+            None
+        } else {
+            Some(page_layout.stamp(page_layout.image_of(tx.base.catalog.root)))
+        },
+    }
+}
+
 pub fn tx_shared[Event: inert + shareable + send](
     tx: TxState[Event],
 ) -> Option[View[capture.SharedState]] in tx {
@@ -1734,7 +1574,7 @@ pub fn tx_shared[Event: inert + shareable + send](
 fn own_tx_roots[Event: inert + shareable + send](mut tx: TxState[Event]) {
     tx.bank = None
     if let None = tx.roots {
-        tx.roots = Some(pages.share_roots(tx.base))
+        tx.roots = Some(box.new(pages.share_roots(tx.base)))
     }
     invalidate_tx_roots_cache(mut tx)
 }
@@ -1815,12 +1655,6 @@ pub fn tx_index_conflict[Event: inert + shareable + send](
     view tx.index_conflict
 }
 
-pub fn tx_observed_info[Event: inert + shareable + send](
-    tx: TxState[Event],
-) -> View[core.Cell[bool]] in tx {
-    tx.observed_info
-}
-
 // What a body's driver recorded against the body before the store drafts its
 // reply: its byte bound ran out, or its reply passed the Plan's reply_max.
 pub type BodyRefusal = Memory(Capacity) | Reply(Capacity)
@@ -1836,7 +1670,10 @@ pub fn set_tx_keyed[Event: inert + shareable + send](
     mut tx: TxState[Event],
     take value: Option[format.KeyedDraft],
 ) {
-    tx.keyed = take value
+    tx.keyed = match take value {
+        Some(take draft) => Some(box.new(take draft)),
+        None => None,
+    }
 }
 
 pub fn take_tx_refusal[Event: inert + shareable + send](

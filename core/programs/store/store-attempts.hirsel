@@ -668,7 +668,7 @@ fn draft_call_with(
     ] = scoped fn() -> Result[CallDraft, Capacity] {
         let keep: Option[fn(ServeReply) -> bool] = Some(keep_terminal_reply)
         let draft = bound bytes plan.n_e {
-            let issued: core.Cell[u64] = cell.new(0)
+            let track = txn.new_tx_track()
             let mut staged = draft_with(
                 tx_start(db),
                 pages.holder_bases(db.holders),
@@ -679,7 +679,7 @@ fn draft_call_with(
                 ci,
                 keep,
                 None,
-                issued,
+                track,
                 attempt,
                 pins,
                 scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, ServeReply] {
@@ -699,7 +699,7 @@ fn draft_call_with(
                 prepare_writer_pages(
                     db,
                     pages.holder_heads(db.holders)[0].roots,
-                    issued,
+                    track,
                     attempt,
                     pins,
                     mut prepared,
@@ -713,7 +713,7 @@ fn draft_call_with(
                     take problem => DraftFault(take problem),
                 }
             }
-            CallDraft(finished: take staged, issued: take issued)
+            CallDraft(finished: take staged, track: take track)
         }
         let mut pending = (take draft)?
         // Encoding spends the call's steps and the head's frame bytes.
@@ -748,8 +748,8 @@ fn draft_call_with(
         Ok(Ok(Error(limit))) => Over(Stopped(OutOfTime(steps: plan.s_e, site: limit.site))),
         Ok(Ok(Ok(Error(problem)))) => Over(Refused(Allocation(problem))),
         Ok(Ok(Ok(Ok(take draft)))) => {
-            let CallDraft(finished: take result, issued: take issued) = take draft
-            let high = cell.into_inner(take issued)
+            let CallDraft(finished: take result, track: take track) = take draft
+            let high = cell.into_inner(take track).issued
             if high > next_id {
                 next_id = high
             }
@@ -766,7 +766,7 @@ fn draft_call_with(
 
 type CallDraft {
     finished: Finished[Bytes, ServeReply],
-    issued: core.Cell[u64]
+    track: core.Cell[txn.TxTrack]
 }
 
 type DraftedCall {
@@ -822,125 +822,18 @@ fn metered_draft_with(
     Ok(draft_call_with(db, complete, ci, plan, grant.steps, attempt, pins, body))
 }
 
-fn draft_ordered_with(
-    db: Db,
-    stream: Bytes,
-    p: u64,
-    digest: RequestDigest,
-    entry: Bytes,
-    bound: u64,
-    window: txn.WindowGrant,
-    ci: CallInfo,
-    plan: Plan,
-    remaining_steps: u64,
-    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
-) -> DraftedCall {
-    let no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
-    let perform: scoped[view] fn() -> Result[
-        CallDraft,
-        Capacity,
-    ] = scoped fn() -> Result[CallDraft, Capacity] {
-        let keep: Option[fn(ServeReply) -> bool] = Some(keep_terminal_reply)
-        let draft = bound bytes plan.n_e {
-            let issued: core.Cell[u64] = cell.new(0)
-            let mut staged = draft_with(
-                tx_start(db),
-                pages.holder_bases(db.holders),
-                db.accounting.tiered,
-                indexes.index_registry(db.indexes),
-                pages.holder_heads(db.holders)[0].roots,
-                pages.holder_heads(db.holders)[0].bank,
-                ci,
-                keep,
-                None,
-                issued,
-                None,
-                no_pins,
-                scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, ServeReply] {
-                    draft.sink = plan_sink(plan)
-                    stage_ordered_reply(
-                        mut draft,
-                        writes,
-                        stream,
-                        p,
-                        digest,
-                        entry,
-                        bound,
-                        window,
-                        plan.reply_max,
-                        body,
-                    )
-                },
-            )
-            let result = if let Prepared(_, mut prepared) = staged {
-                prepare_writer_pages(
-                    db,
-                    pages.holder_heads(db.holders)[0].roots,
-                    issued,
-                    None,
-                    no_pins,
-                    mut prepared,
-                )
-            } else {
-                Ok(())
-            }
-            if let Error(take failure) = take result {
-                staged = match take failure {
-                    Full(problem) => RolledBack(Refused(problem)),
-                    take problem => DraftFault(take problem),
-                }
-            }
-            CallDraft(finished: take staged, issued: take issued)
-        }
-        let mut pending = (take draft)?
-        let result = if let Prepared(_, mut prepared) = pending.finished {
-            frame_draft(
-                db,
-                pages.holder_heads(db.holders)[0].roots.collections,
-                ci,
-                false,
-                mut prepared,
-            )
-        } else {
-            Ok(())
-        }
-        if let Error(problem) = result {
-            pending
-                .finished = RolledBack(Aborted(Undone(
-                value: StoreFailure(Full(Allocation(problem))),
-                ticket: None,
-            )))
-        }
-        Ok(take pending)
-    }
-    let (take caught, unused) = run_attempt_steps(Some(remaining_steps), perform)
-    let mut next_id = pages.holder_next_node(db.holders)
-    let staged: Stage[Bytes, ServeReply] = match take caught {
-        Error(problem) => Over(Refused(Allocation(problem))),
-        Ok(Error(take causes)) => match manifest.raised_capacity(causes) {
-            Some(problem) => Over(Refused(Allocation(problem))),
-            None => Over(Failed(Raised(take causes))),
-        },
-        Ok(Ok(Error(limit))) => Over(Stopped(OutOfTime(steps: plan.s_e, site: limit.site))),
-        Ok(Ok(Ok(Error(problem)))) => Over(Refused(Allocation(problem))),
-        Ok(Ok(Ok(Ok(take draft)))) => {
-            let CallDraft(finished: take result, issued: take issued) = take draft
-            let high = cell.into_inner(take issued)
-            if high > next_id {
-                next_id = high
-            }
-            txn.finish_stage(
-                CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None),
-                take result,
-                list.new(),
-            )
-        },
-    }
-    DraftedCall(stage: take staged, next_id: next_id, remaining_steps: unused)
-}
+// Outcome of drafting an ordered call in place: `OrderedRan` has already
+// committed via `finish_ordered_in_turn`; `OrderedRetryExact` asks the caller
+// to flush `TurnBatch` and rerun without deferred streams.
+type OrderedTurnStep =
+    OrderedDone(Result[TurnOrderedResult, ServeError])
+    | OrderedRetryExact
+    | OrderedStop(Stop)
+    | OrderedNoRoom(StoreCapacity)
+    | OrderedBefore(Error)
 
-fn metered_draft_ordered(
-    db: Db,
+fn run_ordered_in_turn_once(
+    mut db: Db,
     stream: Bytes,
     p: u64,
     digest: RequestDigest,
@@ -950,15 +843,234 @@ fn metered_draft_ordered(
     ci: CallInfo,
     plan: Plan,
     grant: CallReserve,
+    allow_retry_exact: bool,
+    take span: Option[AttemptSpan],
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
-) -> Result[DraftedCall, DraftRefusal] {
+) -> OrderedTurnStep waits {
     let admitted = bound bytes grant.retained {
         ()
     }
     if let Error(problem) = admitted {
-        return Error(AdmissionBytes(problem))
+        if option.is_some(span) {
+            end_attempt(take span, Stopped, 0u64)
+        }
+        return OrderedBefore(Full(Allocation(problem)))
     }
-    Ok(draft_ordered_with(db, stream, p, digest, entry, bound, window, ci, plan, grant.steps, body))
+    let no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
+    if option.is_none(db.turn_batch.tx_track) {
+        db.turn_batch.tx_track = Some(txn.new_tx_track())
+    }
+    if option.is_none(db.turn_batch.tx_local_cache) {
+        db.turn_batch.tx_local_cache = Some(txn.new_tx_local_cache())
+    }
+    let (take caught, _) = {
+        let Some(track) = view db.turn_batch.tx_track else {
+            fail("store: ordered turn track cell missing")
+        }
+        let Some(local_cache) = view db.turn_batch.tx_local_cache else {
+            fail("store: ordered turn local cache cell missing")
+        }
+        txn.reset_tx_track(track)
+        txn.reset_tx_local_cache(local_cache)
+        let perform: scoped[view] fn() -> Result[
+            (Finished[Bytes, ServeReply], u64),
+            Capacity,
+        ] = scoped fn() -> Result[(Finished[Bytes, ServeReply], u64), Capacity] {
+            let keep: Option[fn(ServeReply) -> bool] = Some(keep_terminal_reply)
+            let draft = bound bytes plan.n_e {
+                let mut staged = draft_with_cache(
+                    tx_start(db),
+                    pages.holder_bases(db.holders),
+                    db.accounting.tiered,
+                    indexes.index_registry(db.indexes),
+                    pages.holder_heads(db.holders)[0].roots,
+                    pages.holder_heads(db.holders)[0].bank,
+                    ci,
+                    keep,
+                    None,
+                    track,
+                    Some(local_cache),
+                    None,
+                    no_pins,
+                    scoped fn(
+                        mut draft: BodyDraft,
+                        writes: WriteIndexes,
+                    ) -> Result[Bytes, ServeReply] {
+                        draft.sink = plan_sink(plan)
+                        stage_ordered_reply(
+                            mut draft,
+                            writes,
+                            stream,
+                            p,
+                            digest,
+                            entry,
+                            bound,
+                            window,
+                            plan.reply_max,
+                            body,
+                        )
+                    },
+                )
+                let result = if let Prepared(_, mut prepared) = staged {
+                    prepare_writer_pages(
+                        db,
+                        pages.holder_heads(db.holders)[0].roots,
+                        track,
+                        None,
+                        no_pins,
+                        mut prepared,
+                    )
+                } else {
+                    Ok(())
+                }
+                if let Error(take failure) = take result {
+                    staged = match take failure {
+                        Full(problem) => RolledBack(Refused(problem)),
+                        take problem => DraftFault(take problem),
+                    }
+                }
+                (take staged, txn.tx_track_issued(track))
+            }
+            let (take staged0, high) = (take draft)?
+            let mut staged = take staged0
+            let result = if let Prepared(_, mut prepared) = staged {
+                frame_draft(
+                    db,
+                    pages.holder_heads(db.holders)[0].roots.collections,
+                    ci,
+                    false,
+                    mut prepared,
+                )
+            } else {
+                Ok(())
+            }
+            if let Error(problem) = result {
+                staged = RolledBack(Aborted(Undone(
+                    value: StoreFailure(Full(Allocation(problem))),
+                    ticket: None,
+                )))
+            }
+            Ok((take staged, high))
+        }
+        let ran = run_attempt_steps(Some(grant.steps), perform)
+        txn.reset_tx_local_cache(local_cache)
+        take ran
+    }
+    let mut next_id = pages.holder_next_node(db.holders)
+    let failed_outcome: Outcome[Bytes, ServeReply] = match take caught {
+        Error(problem) => Refused(Allocation(problem)),
+        Ok(Error(take causes)) => match manifest.raised_capacity(causes) {
+            Some(problem) => Refused(Allocation(problem)),
+            None => Failed(Raised(take causes)),
+        },
+        Ok(Ok(Error(limit))) => Stopped(OutOfTime(steps: plan.s_e, site: limit.site)),
+        Ok(Ok(Ok(Error(problem)))) => Refused(Allocation(problem)),
+        Ok(Ok(Ok(Ok((take result, high))))) => {
+            if high > next_id {
+                next_id = high
+            }
+            match take result {
+                Prepared(take outcome, take prepared) => {
+                    pages.set_next_node(mut db.holders, next_id)
+                    let mut accepted: Ran[
+                        Bytes,
+                        ServeReply,
+                    ] = txn.prepared_into_ran(
+                        CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None),
+                        take outcome,
+                        take prepared,
+                        list.new(),
+                    )
+                    return OrderedDone(finish_ordered_in_turn(mut db, mut accepted, take span))
+                },
+                RolledBack(take o) => take o,
+                DraftFault(take problem) => {
+                    pages.set_next_node(mut db.holders, next_id)
+                    if option.is_some(span) {
+                        end_attempt(take span, Stopped, 0u64)
+                    }
+                    return OrderedBefore(take problem)
+                },
+                Drifted(take name, take seen) => {
+                    pages.set_next_node(mut db.holders, next_id)
+                    if let Error(take problem) = flush_turn_batch(mut db) {
+                        if option.is_some(span) {
+                            end_attempt(take span, Stopped, 0u64)
+                        }
+                        return OrderedDone(Error(Before(take problem, None)))
+                    }
+                    if let Error(take problem) = trip_drift(mut db, 0u64, take seen) {
+                        if option.is_some(span) {
+                            end_attempt(take span, Stopped, 0u64)
+                        }
+                        return OrderedDone(Error(Before(take problem, None)))
+                    }
+                    if option.is_some(span) {
+                        end_attempt(take span, Stopped, 0u64)
+                    }
+                    return OrderedDone(Error(Before(Drift(take name), None)))
+                },
+            }
+        },
+    }
+    if allow_retry_exact {
+        if let Refused(Allocation(_)) = view failed_outcome {
+            if option.is_some(span) {
+                end_attempt(take span, Stopped, 0u64)
+            }
+            return OrderedRetryExact
+        }
+    }
+    pages.set_next_node(mut db.holders, next_id)
+    match take failed_outcome {
+        Refused(Allocation(problem)) => {
+            if option.is_some(span) {
+                end_attempt(take span, Stopped, 0u64)
+            }
+            OrderedStop(OutOfBytes(problem))
+        },
+        Refused(take problem) => {
+            if option.is_some(span) {
+                end_attempt(take span, Stopped, 0u64)
+            }
+            OrderedNoRoom(take problem)
+        },
+        Stopped(limit) => {
+            if option.is_some(span) {
+                end_attempt(take span, Stopped, 0u64)
+            }
+            OrderedStop(OutOfSteps(limit.steps))
+        },
+        Failed(Raised(causes)) => {
+            if option.is_some(span) {
+                end_attempt(take span, Stopped, 0u64)
+            }
+            OrderedStop(Raised(txn.cause_number(causes)))
+        },
+        Failed(Conflict(take name)) => {
+            if option.is_some(span) {
+                end_attempt(take span, Conflict, 0u64)
+            }
+            OrderedStop(Conflict(take name))
+        },
+        Aborted(Undone(value: BodyStop(take stop), ..)) => {
+            if option.is_some(span) {
+                let tag = match view stop {
+                    Conflict(_) => Conflict,
+                    _ => Stopped,
+                }
+                end_attempt(take span, tag, 0u64)
+            }
+            OrderedStop(take stop)
+        },
+        Aborted(Undone(value: StoreFailure(take problem), ..)) => {
+            if option.is_some(span) {
+                end_attempt(take span, Stopped, 0u64)
+            }
+            OrderedBefore(take problem)
+        },
+        _ => fail("store: missing staged ordered reply"),
+    }
 }
 
 /// Run a main-branch transaction with a caller-borrowed body.
@@ -1224,8 +1336,7 @@ fn look_attempt_scoped[R](
     app: bool,
 ) -> (Looked[R], u64) {
     let reads: core.Log[Read] = log.new()
-    let issued: core.Cell[u64] = cell.new(0)
-    let observed_info: core.Cell[bool] = cell.new(false)
+    let track = txn.new_tx_track()
     let perform: scoped[view] fn() -> R = scoped fn() -> R {
         let scope = txn.TxViews(
             bank: None,
@@ -1235,8 +1346,8 @@ fn look_attempt_scoped[R](
                 None => None,
             },
             reads: Some(view reads),
-            issued: view issued,
-            observed_info: view observed_info,
+            track: view track,
+            local_cache: None,
             attempt: view attempt,
             pins: view pins,
         )
@@ -1269,8 +1380,7 @@ fn look_attempt_scoped[R](
         body(tx)
     }
     let (take caught, unused) = run_attempt_steps(steps, perform)
-    let _ = cell.into_inner(take observed_info)
-    let _ = cell.into_inner(take issued)
+    let _ = cell.into_inner(take track)
     let seen = log.finish(take reads)
     let result = match take caught {
         Error(c) => Refused(Allocation(c), take seen),
@@ -1316,7 +1426,9 @@ fn draft_body[R, A](
     pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
     body: scoped[view] fn(mut Tx) -> Result[R, A],
 ) -> Finished[R, A] {
-    draft_with(
+    let track = txn.new_tx_track()
+    txn.tx_track_raise_issued(track, cell.get(issued))
+    let finished = draft_with(
         tx_start(db),
         pages.holder_bases(db.holders),
         db.accounting.tiered,
@@ -1326,13 +1438,15 @@ fn draft_body[R, A](
         ci,
         keep_reply,
         reads,
-        issued,
+        track,
         attempt,
         pins,
         scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[R, A] {
             apply_body(mut draft, writes, body)
         },
     )
+    cell.set(issued, txn.tx_track_issued(track))
+    take finished
 }
 
 fn draft_with[R, A](
@@ -1345,53 +1459,87 @@ fn draft_with[R, A](
     ci: CallInfo,
     keep_reply: Option[fn(A) -> bool],
     reads: Option[View[core.Log[Read]]],
-    issued: core.Cell[u64],
+    track: core.Cell[txn.TxTrack],
     attempt: Option[core.Cell[pager.TieredTouchSet]],
     pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Finished[R, A] {
-    let observed_info: core.Cell[bool] = cell.new(false)
+    draft_with_cache(
+        start,
+        bases,
+        tiered_bytes,
+        registry,
+        base,
+        bank,
+        ci,
+        keep_reply,
+        reads,
+        track,
+        None,
+        attempt,
+        pins,
+        body,
+    )
+}
+
+fn draft_with_cache[R, A](
+    start: txn.TxStart,
+    bases: pages.TailBases,
+    tiered_bytes: u64,
+    registry: indexes.IndexRegistry,
+    base: pages.Roots,
+    bank: head_directory.Bank,
+    ci: CallInfo,
+    keep_reply: Option[fn(A) -> bool],
+    reads: Option[View[core.Log[Read]]],
+    track: core.Cell[txn.TxTrack],
+    local_cache: Option[View[core.Cell[txn.TxLocalCache]]],
+    attempt: Option[core.Cell[pager.TieredTouchSet]],
+    pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
+) -> Finished[R, A] {
     let scope = txn.TxViews(
         bank: Some(view bank),
         base: view base,
         shared: None,
         reads: reads,
-        issued: view issued,
-        observed_info: view observed_info,
+        track: view track,
+        local_cache: local_cache,
         attempt: view attempt,
         pins: view pins,
     )
     let writes = write_index_service(registry)
-    let overlay = start.overlay
     let mut draft = BodyDraft(
         state: Some(txn.begin_tx(scope, bases, start)),
         info: ci,
         sink: None,
-        overlay: overlay,
+        overlay: start.overlay,
     )
     let outcome = body(mut draft, writes)
-    let BodyDraft(state: take completed, ..) = take draft
-    let state = option.unwrap(take completed)
-    match txn.finish_body(
-        take state,
-        take outcome,
-        keep_reply,
-        base,
-        start.resident,
-        tiered_bytes,
-        if let Some(_) = attempt {
-            true
-        } else {
-            false
-        },
-        observed_info,
-    ) {
-        BodyPrepared(take value, take prepared) => Prepared(take value, take prepared),
-        OutOfRoom(problem) => RolledBack(Refused(capacity_from_rep(problem))),
-        BodyAborted(take value) => RolledBack(Aborted(Undone(value: take value, ticket: None))),
-        DuplicateIndex(take name) => RolledBack(Failed(Conflict(take name))),
-        BodyDrifted(take name, take evidence) => Drifted(take name, take evidence),
-        BodyFault(take problem) => DraftFault(failure_from_rep(take problem)),
+    if let Some(mut state) = draft.state {
+        match txn.check_body_outcome(mut state, take outcome, keep_reply, base, start.resident) {
+            BodyReady(
+                take value,
+                returned_ok,
+            ) => match txn.seal_prepared(
+                mut state,
+                base,
+                tiered_bytes,
+                option.is_some(attempt),
+                track,
+                returned_ok,
+            ) {
+                Ok(take prepared) => Prepared(take value, take prepared),
+                Error(Full(problem)) => RolledBack(Refused(capacity_from_rep(problem))),
+                Error(take problem) => DraftFault(failure_from_rep(take problem)),
+            },
+            OutOfRoom(problem) => RolledBack(Refused(capacity_from_rep(problem))),
+            BodyAborted(take value) => RolledBack(Aborted(Undone(value: take value, ticket: None))),
+            DuplicateIndex(take name) => RolledBack(Failed(Conflict(take name))),
+            BodyDrifted(take name, take evidence) => Drifted(take name, take evidence),
+        }
+    } else {
+        fail("store: transaction body has no active draft")
     }
 }
 

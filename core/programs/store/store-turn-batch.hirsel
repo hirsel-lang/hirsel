@@ -24,7 +24,9 @@ type TurnBatch {
     staged_frames: u32,
     staged_bytes: u64,
     staged_last_seq: u64,
-    follower_dirty: bool
+    follower_dirty: bool,
+    tx_track: Option[core.Cell[txn.TxTrack]],
+    tx_local_cache: Option[core.Cell[txn.TxLocalCache]]
 }
 
 fn empty_turn_batch() -> TurnBatch {
@@ -44,6 +46,8 @@ fn empty_turn_batch() -> TurnBatch {
         staged_bytes: 0u64,
         staged_last_seq: 0u64,
         follower_dirty: false,
+        tx_track: None,
+        tx_local_cache: None,
     )
 }
 
@@ -261,19 +265,20 @@ fn flush_turn_streams(mut db: Db) -> Result[(), Error] {
         order,
         mut next_stamp,
     ))?
+    let mut stream_reserve = page_layout.empty_inline_reserve()
     failure_result_from_rep(types
         .capacity(pages.edit_head_streams(
         mut db.holders,
         0u64,
         scoped fn(mut tree: pages.PageTree) -> Result[(), Capacity] {
-            txn.reserve_stream_pages(mut tree, mut planned)
+            txn.reserve_stream_pages(mut tree, planned, mut stream_reserve)
         },
     )))?
     pages.edit_head_streams(
         mut db.holders,
         0u64,
         scoped fn(mut tree: pages.PageTree) {
-            txn.install_stream_pages(mut tree, mut planned, rows)
+            txn.install_stream_pages(mut tree, planned, mut stream_reserve, rows)
         },
     )
     if next_stamp > first {
@@ -414,16 +419,21 @@ fn resolve_deferred_streams[R, A](mut db: Db, mut ran: Ran[R, A]) -> Result[(), 
         stream_order,
         mut next_stamp,
     ))?
-    if let Some(mut plan) = ran.inline_plan {
-        plan.streams = take planned
-    } else if let Some(mut roots) = ran.roots {
-        let mut streams_tree = pages.share_page_tree(
-            pages.holder_heads(db.holders)[0u64].roots.streams,
-        )
-        failure_result_from_rep(types
-            .capacity(txn.reserve_stream_pages(mut streams_tree, mut planned)))?
-        txn.install_stream_pages(mut streams_tree, mut planned, ran.replies)
-        roots.streams = take streams_tree
+    match ran.pages {
+        InlineRan(mut plan) => {
+            plan.streams = take planned
+        },
+        MaterializedRan(mut roots) => {
+            let mut streams_tree = pages.share_page_tree(
+                pages.holder_heads(db.holders)[0u64].roots.streams,
+            )
+            let mut stream_reserve = page_layout.empty_inline_reserve()
+            failure_result_from_rep(types
+                .capacity(txn.reserve_stream_pages(mut streams_tree, planned, mut stream_reserve)))?
+            txn.install_stream_pages(mut streams_tree, planned, mut stream_reserve, ran.replies)
+            roots.streams = take streams_tree
+        },
+        NoRanPages => (),
     }
     if next_stamp > first {
         pages.set_next_node(mut db.holders, next_stamp - 1u64)
@@ -477,14 +487,15 @@ fn materialize_ordered_completion(
 
 fn finish_ordered_in_turn(
     mut db: Db,
-    take staged: Ran[Bytes, ServeReply],
+    mut accepted: Ran[Bytes, ServeReply],
     take span: Option[AttemptSpan],
 ) -> Result[TurnOrderedResult, ServeError] waits {
-    let mut accepted = take staged
-    let ready = serve_before(settle_and_prepare(mut db, 0u64, mut accepted))?
+    let mut reserves = empty_inline_reserves()
+    let ready = serve_before(settle_and_prepare(mut db, 0u64, mut accepted, mut reserves))?
     let res: Result[TurnOrderedResult, ServeError] = match take ready {
         OverLimit(problem) => {
-            drop(take accepted)
+            let _ = replace(mut accepted.pages, NoRanPages)
+            let _ = replace(mut accepted.frame, None)
             serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
             match problem {
                 Journal(room) => Error(Before(Full(Journal(room)), None)),
@@ -506,7 +517,7 @@ fn finish_ordered_in_turn(
                 serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
                 return Ok(TurnNoRoom(problem))
             }
-            match secure_direct_writes(mut db, accepted.edits, accepted.roots) {
+            match secure_direct_writes(mut db, accepted.edits, accepted.pages) {
                 Ok(()) => (),
                 Error(Full(problem)) => {
                     serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
@@ -523,7 +534,7 @@ fn finish_ordered_in_turn(
             let (
                 take committed,
                 take frame,
-            ) = commit_prepared(mut db, 0u64, take accepted, take publication)
+            ) = commit_prepared(mut db, 0u64, mut accepted, take publication, mut reserves)
             if db.turn_batch.active && db.turn_batch.dir_journal {
                 let frame_len = match frame {
                     Some(raw) => format.frame_length(raw),
@@ -783,8 +794,8 @@ pub fn serve_ordered_in_turn(
     } else {
         None
     }
-    let mut metered = metered_draft_ordered(
-        db,
+    let mut step = run_ordered_in_turn_once(
+        mut db,
         stream,
         p,
         digest,
@@ -794,100 +805,47 @@ pub fn serve_ordered_in_turn(
         ci,
         plan,
         reserve,
+        db.turn_batch.active,
+        take span,
         body,
     )
     // Exact n_e boundary parity: if conservative stream_copy_bound caused OutOfBytes
     // inside TurnBatch, flush 1..k-1 and re-run call k on exact plan_inline_draft.
-    if db.turn_batch.active {
-        let retry_exact = match view metered {
-            Ok(DraftedCall(stage: Over(Refused(Allocation(_))), ..)) => true,
-            _ => false,
+    if let OrderedRetryExact = view step {
+        serve_before(flush_turn_batch(mut db))?
+        let retry_span = if option.is_some(plan.trace) {
+            open_attempt(plan, ci.trace, 1u64)
+        } else {
+            None
         }
-        if retry_exact {
-            serve_before(flush_turn_batch(mut db))?
-            metered = metered_draft_ordered(
-                db,
-                stream,
-                p,
-                digest,
-                entry,
-                reply_max,
-                grant,
-                ci,
-                plan,
-                reserve,
-                body,
-            )
-        }
+        step = run_ordered_in_turn_once(
+            mut db,
+            stream,
+            p,
+            digest,
+            entry,
+            reply_max,
+            grant,
+            ci,
+            plan,
+            reserve,
+            false,
+            take retry_span,
+            body,
+        )
     }
-    let DraftedCall(stage: take draft, next_id: next_id, ..) = match take metered {
-        Error(AdmissionBytes(problem)) => {
+    match take step {
+        OrderedDone(take result) => take result,
+        OrderedRetryExact => fail("store: unexpected second exact retry"),
+        OrderedBefore(take problem) => {
             serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
-            if option.is_some(span) {
-                end_attempt(take span, Stopped, 0u64)
-            }
-            return Error(Before(Full(Allocation(problem)), None))
-        },
-        Error(DraftStopped(take stop)) => {
-            serve_before(flush_turn_batch(mut db))?
-            let complete = serve_before(materialize_ordered_completion(
-                mut db,
-                stream,
-                p,
-                digest,
-                entry,
-                reply_max,
-                take grant,
-            ))?
-            if option.is_some(span) {
-                end_attempt(take span, Stopped, 0u64)
-            }
-            return Ok(TurnFailed(untried(take complete), take stop))
-        },
-        Ok(take drafted) => take drafted,
-    }
-    pages.set_next_node(mut db.holders, next_id)
-    match take draft {
-        Ran(take staged) => finish_ordered_in_turn(mut db, take staged, take span),
-        DraftError(take problem) => {
-            serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
-            if option.is_some(span) {
-                end_attempt(take span, Stopped, 0u64)
-            }
             Error(Before(take problem, None))
         },
-        DriftStop(take name, take seen) => {
-            serve_before(flush_turn_batch(mut db))?
-            serve_before(trip_drift(mut db, 0u64, take seen))?
-            if option.is_some(span) {
-                end_attempt(take span, Stopped, 0u64)
-            }
-            Error(Before(Drift(take name), None))
-        },
-        Over(Refused(Allocation(problem))) => {
-            serve_before(flush_turn_batch(mut db))?
-            let complete = serve_before(materialize_ordered_completion(
-                mut db,
-                stream,
-                p,
-                digest,
-                entry,
-                reply_max,
-                take grant,
-            ))?
-            if option.is_some(span) {
-                end_attempt(take span, Stopped, 0u64)
-            }
-            Ok(TurnFailed(untried(take complete), OutOfBytes(problem)))
-        },
-        Over(Refused(take problem)) => {
+        OrderedNoRoom(take problem) => {
             serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
-            if option.is_some(span) {
-                end_attempt(take span, Stopped, 0u64)
-            }
             Ok(TurnNoRoom(take problem))
         },
-        Over(Stopped(limit)) => {
+        OrderedStop(take stop) => {
             serve_before(flush_turn_batch(mut db))?
             let complete = serve_before(materialize_ordered_completion(
                 mut db,
@@ -898,70 +856,7 @@ pub fn serve_ordered_in_turn(
                 reply_max,
                 take grant,
             ))?
-            if option.is_some(span) {
-                end_attempt(take span, Stopped, 0u64)
-            }
-            Ok(TurnFailed(untried(take complete), OutOfSteps(limit.steps)))
-        },
-        Over(Failed(Raised(causes))) => {
-            serve_before(flush_turn_batch(mut db))?
-            let complete = serve_before(materialize_ordered_completion(
-                mut db,
-                stream,
-                p,
-                digest,
-                entry,
-                reply_max,
-                take grant,
-            ))?
-            if option.is_some(span) {
-                end_attempt(take span, Stopped, 0u64)
-            }
-            Ok(TurnFailed(untried(take complete), Raised(txn.cause_number(causes))))
-        },
-        Over(Failed(Conflict(take name))) => {
-            serve_before(flush_turn_batch(mut db))?
-            let complete = serve_before(materialize_ordered_completion(
-                mut db,
-                stream,
-                p,
-                digest,
-                entry,
-                reply_max,
-                take grant,
-            ))?
-            if option.is_some(span) {
-                end_attempt(take span, Conflict, 0u64)
-            }
-            Ok(TurnFailed(untried(take complete), Conflict(take name)))
-        },
-        Over(Aborted(Undone(value: BodyStop(take stop), ..))) => {
-            serve_before(flush_turn_batch(mut db))?
-            let complete = serve_before(materialize_ordered_completion(
-                mut db,
-                stream,
-                p,
-                digest,
-                entry,
-                reply_max,
-                take grant,
-            ))?
-            if option.is_some(span) {
-                let tag = match view stop {
-                    Conflict(_) => Conflict,
-                    _ => Stopped,
-                }
-                end_attempt(take span, tag, 0u64)
-            }
             Ok(TurnFailed(untried(take complete), take stop))
         },
-        Over(Aborted(Undone(value: StoreFailure(take problem), ..))) => {
-            serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
-            if option.is_some(span) {
-                end_attempt(take span, Stopped, 0u64)
-            }
-            Error(Before(take problem, None))
-        },
-        _ => fail("store: missing staged ordered reply"),
     }
 }

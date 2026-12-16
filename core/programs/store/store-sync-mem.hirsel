@@ -254,8 +254,7 @@ pub fn memory_look[E: inert, R](
     }
     if target.arch == (Wasm32 : target.Arch) {
         let reads: core.Log[Read] = log.new()
-        let issued: core.Cell[u64] = cell.new(0)
-        let observed_info: core.Cell[bool] = cell.new(false)
+        let track = txn.new_tx_track()
         let pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
         let attempt: Option[core.Cell[pager.TieredTouchSet]] = None
         let ran: Result[R, OutOfTime] = {
@@ -264,8 +263,8 @@ pub fn memory_look[E: inert, R](
                 base: view s.roots,
                 shared: None,
                 reads: Some(view reads),
-                issued: view issued,
-                observed_info: view observed_info,
+                track: view track,
+                local_cache: None,
                 attempt: view attempt,
                 pins: view pins,
             )
@@ -321,8 +320,7 @@ pub fn memory_look[E: inert, R](
                 },
             }
         }
-        let _ = cell.into_inner(take observed_info)
-        let _ = cell.into_inner(take issued)
+        let _ = cell.into_inner(take track)
         let seen = log.finish(take reads)
         return Ok(
             match take ran {
@@ -370,62 +368,54 @@ fn memory_run_direct[E: inert, R, A](
     ci: CallInfo,
     framed: bool,
     reads: View[core.Log[Read]],
-    issued: core.Cell[u64],
+    track: core.Cell[txn.TxTrack],
     env: E,
     body: fn(mut Tx, E) -> Result[R, A],
 ) -> Finished[R, A] {
     let head = pages.holder_heads(db.holders)[0]
     let start = memory_tx_start(db, framed)
-    let observed_info: core.Cell[bool] = cell.new(false)
     let attempt: Option[core.Cell[pager.TieredTouchSet]] = None
     let pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
-    let (take outcome, take state) = {
-        let scope = txn.TxViews(
-            bank: Some(view head.bank),
-            base: view head.roots,
-            shared: None,
-            reads: Some(reads),
-            issued: view issued,
-            observed_info: view observed_info,
-            attempt: view attempt,
-            pins: view pins,
-        )
-        let writes = write_index_service(indexes.index_registry(db.indexes))
-        let mut tx = Tx(
-            inner: txn.begin_tx(scope, pages.holder_bases(db.holders), start),
-            indexes: Some(writes),
-            info: ci,
-            reply_room: None,
-            sent_by: None,
-            clock: Some(ci.at),
-            sink: None,
-            faults: None,
-            app: false,
-            overlay: false,
-        )
-        let res = body(mut tx, env)
-        let Tx(inner: take completed, ..) = take tx
-        (take res, take completed)
-    }
+    let scope = txn.TxViews(
+        bank: Some(view head.bank),
+        base: view head.roots,
+        shared: None,
+        reads: Some(reads),
+        track: view track,
+        local_cache: None,
+        attempt: view attempt,
+        pins: view pins,
+    )
+    let writes = write_index_service(indexes.index_registry(db.indexes))
+    let mut tx = Tx(
+        inner: txn.begin_tx(scope, pages.holder_bases(db.holders), start),
+        indexes: Some(writes),
+        info: ci,
+        reply_room: None,
+        sent_by: None,
+        clock: Some(ci.at),
+        sink: None,
+        faults: None,
+        app: false,
+        overlay: false,
+    )
+    let outcome = body(mut tx, env)
     let mut staged: Finished[
         R,
         A,
-    ] = match txn.finish_body(
-        take state,
-        take outcome,
-        None,
-        head.roots,
-        start.resident,
-        0,
-        false,
-        observed_info,
-    ) {
-        BodyPrepared(take value, take prepared) => Prepared(take value, take prepared),
+    ] = match txn.check_body_outcome(mut tx.inner, take outcome, None, head.roots, start.resident) {
+        BodyReady(
+            take value,
+            returned_ok,
+        ) => match txn.seal_prepared(mut tx.inner, head.roots, 0, false, track, returned_ok) {
+            Ok(take prepared) => Prepared(take value, take prepared),
+            Error(Full(problem)) => RolledBack(Refused(capacity_from_rep(problem))),
+            Error(take problem) => DraftFault(failure_from_rep(take problem)),
+        },
         OutOfRoom(problem) => RolledBack(Refused(capacity_from_rep(problem))),
         BodyAborted(take value) => RolledBack(Aborted(Undone(value: take value, ticket: None))),
         DuplicateIndex(take name) => RolledBack(Failed(Conflict(take name))),
         BodyDrifted(take name, take evidence) => Drifted(take name, take evidence),
-        BodyFault(take problem) => DraftFault(failure_from_rep(take problem)),
     }
     if let Prepared(_, mut prepared) = staged {
         if pages.draft_has_chunks(prepared.ops) {
@@ -433,7 +423,7 @@ fn memory_run_direct[E: inert, R, A](
         }
         match failure_result_from_rep(txn.prepare_metered_pages(
             head.roots,
-            issued,
+            track,
             None,
             map.new(),
             mut prepared,
@@ -450,20 +440,7 @@ fn memory_run_direct[E: inert, R, A](
             && option.is_none(prepared.keyed)
         prepared.skipped = skipped
         if !skipped && framed {
-            match encode_staged(
-                ci,
-                Some(view head.roots.collections),
-                Some(prepared.base_stamp),
-                None,
-                mut prepared.ops,
-                prepared.order,
-                prepared.frame_tail,
-                prepared.stream_ops,
-                prepared.keyed,
-                db.journal_seq,
-                SYNC_JOURNAL_HEADER_BYTES,
-                db.limits.frame,
-            ) {
+            match encode_memory_prepared_frame(db, head.roots.collections, ci, mut prepared) {
                 Ok(take raw) => {
                     prepared.frame = Some(Detached(take raw))
                 },
@@ -472,6 +449,32 @@ fn memory_run_direct[E: inert, R, A](
         }
     }
     take staged
+}
+
+fn encode_memory_prepared_frame(
+    db: MemoryDb,
+    base: pages.PageTree,
+    ci: CallInfo,
+    mut prepared: txn.Prepared,
+) -> Result[Bytes, Capacity] {
+    let keyed_view: Option[View[format.KeyedDraft]] = match view prepared.keyed {
+        Some(draft) => Some(view draft),
+        None => None,
+    }
+    encode_staged(
+        ci,
+        Some(view base),
+        Some(prepared.base_stamp),
+        None,
+        mut prepared.ops,
+        prepared.order,
+        prepared.frame_tail,
+        prepared.stream_ops,
+        keyed_view,
+        db.journal_seq,
+        SYNC_JOURNAL_HEADER_BYTES,
+        db.limits.frame,
+    )
 }
 
 fn memory_run_inner[E: inert, R, A](
@@ -483,7 +486,7 @@ fn memory_run_inner[E: inert, R, A](
     body: fn(mut Tx, E) -> Result[R, A],
 ) -> Result[MemoryCommit[R, A], Error] {
     let reads: core.Log[Read] = log.new()
-    let issued: core.Cell[u64] = cell.new(0)
+    let track = txn.new_tx_track()
     let ci = call_info(
         db.store,
         0,
@@ -494,11 +497,11 @@ fn memory_run_inner[E: inert, R, A](
     if target.arch == (Wasm32 : target.Arch) {
         let ran: Result[Finished[R, A], OutOfTime] = match steps {
             Some(n) => bound steps n {
-                memory_run_direct(db, ci, framed, view reads, issued, env, body)
+                memory_run_direct(db, ci, framed, view reads, track, env, body)
             },
-            None => Ok(memory_run_direct(db, ci, framed, view reads, issued, env, body)),
+            None => Ok(memory_run_direct(db, ci, framed, view reads, track, env, body)),
         }
-        let high = cell.into_inner(take issued)
+        let high = cell.into_inner(take track).issued
         if high > pages.holder_next_node(db.holders) {
             pages.set_next_node(mut db.holders, high)
         }
@@ -526,11 +529,11 @@ fn memory_run_inner[E: inert, R, A](
     }
     let (take caught, _) = {
         let perform: scoped[view] fn() -> Finished[R, A] = scoped fn() -> Finished[R, A] {
-            memory_run_direct(db, ci, framed, view reads, issued, env, body)
+            memory_run_direct(db, ci, framed, view reads, track, env, body)
         }
         run_attempt_steps(steps, perform)
     }
-    let high = cell.into_inner(take issued)
+    let high = cell.into_inner(take track).issued
     if high > pages.holder_next_node(db.holders) {
         pages.set_next_node(mut db.holders, high)
     }
@@ -560,7 +563,7 @@ fn memory_run_inner[E: inert, R, A](
 }
 
 fn memory_materialize_inline[R, A](mut db: MemoryDb, mut draft: Ran[R, A]) -> Result[(), Error] {
-    if let Some(_) = draft.roots {
+    if let MaterializedRan(_) = view draft.pages {
         return Ok(())
     }
     let base = pages.holder_heads(db.holders)[0].roots
@@ -570,31 +573,54 @@ fn memory_materialize_inline[R, A](mut db: MemoryDb, mut draft: Ran[R, A]) -> Re
             pages.share_roots(base)
         },
     ))?
-    let Some(take inline_plan) = replace(mut draft.inline_plan, None) else {
-        draft.roots = Some(take roots)
+    let InlineRan(take inline_plan) = replace(mut draft.pages, NoRanPages) else {
+        draft.pages = MaterializedRan(box.new(take roots))
         return Ok(())
     }
-    let mut plan = take inline_plan
-    draft.keep_slots = page_layout.inline_preserves_slots(plan.data)
+    let mut reserves = empty_inline_reserves()
+    draft.keep_slots = page_layout.inline_preserves_slots(inline_plan.data)
     failure_result_from_rep(types
-        .capacity(txn.reserve_inline_tree(mut roots.collections, mut plan.data)))?
+        .capacity(txn.reserve_inline_tree(
+        mut roots.collections,
+        inline_plan.data,
+        mut reserves.data,
+    )))?
     failure_result_from_rep(types
-        .capacity(txn.reserve_stream_pages(mut roots.streams, mut plan.streams)))?
-    txn.install_inline_tree(mut roots.collections, mut plan.data, draft.edits, draft.order)
-    txn.install_stream_pages(mut roots.streams, mut plan.streams, draft.replies)
-    draft.roots = Some(take roots)
+        .capacity(txn.reserve_stream_pages(
+        mut roots.streams,
+        inline_plan.streams,
+        mut reserves.streams,
+    )))?
+    txn.install_inline_tree(
+        mut roots.collections,
+        inline_plan.data,
+        mut reserves.data,
+        draft.edits,
+        draft.order,
+    )
+    txn.install_stream_pages(
+        mut roots.streams,
+        inline_plan.streams,
+        mut reserves.streams,
+        draft.replies,
+    )
+    draft.pages = MaterializedRan(box.new(take roots))
     Ok(())
 }
 
-fn memory_prepare_directory[R, A](mut db: MemoryDb, mut draft: Ran[R, A]) -> Result[(), Error] {
-    let insert = match draft.inline_plan {
-        Some(plan) => !page_layout.inline_preserves_slots(plan.data),
-        None => false,
+fn memory_prepare_directory[R, A](
+    mut db: MemoryDb,
+    mut draft: Ran[R, A],
+    mut reserves: InlineReserves,
+) -> Result[(), Error] {
+    let insert = match view draft.pages {
+        InlineRan(plan) => !page_layout.inline_preserves_slots(plan.data),
+        _ => false,
     }
     if insert {
         memory_materialize_inline(mut db, mut draft)?
     }
-    if let Some(roots) = draft.roots {
+    if let MaterializedRan(roots) = view draft.pages {
         if !draft.keep_slots && pages.data_row_count(draft.edits) != 0 {
             let head = pages.holder_heads(db.holders)[0]
             let patched = disk_allocation(
@@ -615,13 +641,13 @@ fn memory_prepare_directory[R, A](mut db: MemoryDb, mut draft: Ran[R, A]) -> Res
             }
         }
     }
-    if let Some(mut plan) = draft.inline_plan {
+    if let InlineRan(plan) = view draft.pages {
         failure_result_from_rep(types
             .capacity(pages.edit_inline_collection(
             mut db.holders,
             0,
             scoped fn(mut tree: pages.PageTree) -> Result[(), Capacity] {
-                txn.reserve_inline_tree(mut tree, mut plan.data)
+                txn.reserve_inline_tree(mut tree, plan.data, mut reserves.data)
             },
         )))?
         failure_result_from_rep(types
@@ -629,7 +655,7 @@ fn memory_prepare_directory[R, A](mut db: MemoryDb, mut draft: Ran[R, A]) -> Res
             mut db.holders,
             0,
             scoped fn(mut tree: pages.PageTree) -> Result[(), Capacity] {
-                txn.reserve_stream_pages(mut tree, mut plan.streams)
+                txn.reserve_stream_pages(mut tree, plan.streams, mut reserves.streams)
             },
         )))?
     }
@@ -653,7 +679,7 @@ fn memory_commit_ran[R, A](
             open: 0,
             mark: Journal(seq, 0, pages.holder_heads(db.holders)[0].head),
         )
-        let outcome: Outcome[R, A] = match take value {
+        let outcome: Outcome[R, A] = match option.unwrap(take value) {
             Ok(
                 take v,
             ) => Committed(Done(value: take v, ticket: ticket, info: None, reads: take seen)),
@@ -671,7 +697,8 @@ fn memory_commit_ran[R, A](
         ))
     }
     let mut draft = take ran
-    match memory_prepare_directory(mut db, mut draft) {
+    let mut reserves = empty_inline_reserves()
+    match memory_prepare_directory(mut db, mut draft, mut reserves) {
         Ok(()) => (),
         Error(Full(problem)) => return Ok(MemoryCommit(outcome: Refused(problem), frame: None)),
         Error(take problem) => return Error(take problem),
@@ -707,33 +734,44 @@ fn memory_commit_ran[R, A](
     } else {
         None
     }
-    if let Some(take inline_plan) = replace(mut draft.inline_plan, None) {
-        let mut plan = take inline_plan
+    if let InlineRan(plan) = view draft.pages {
         pages.edit_inline_collection(
             mut db.holders,
             0,
             scoped fn(mut tree: pages.PageTree) {
-                txn.install_inline_tree(mut tree, mut plan.data, draft.edits, draft.order)
+                txn.install_inline_tree(
+                    mut tree,
+                    plan.data,
+                    mut reserves.data,
+                    draft.edits,
+                    draft.order,
+                )
             },
         )
         pages.edit_head_streams(
             mut db.holders,
             0,
             scoped fn(mut tree: pages.PageTree) {
-                txn.install_stream_pages(mut tree, mut plan.streams, draft.replies)
+                txn.install_stream_pages(
+                    mut tree,
+                    plan.streams,
+                    mut reserves.streams,
+                    draft.replies,
+                )
             },
         )
     }
     let txn.Ran(
         value: take value,
-        roots: take roots,
+        pages: take ran_pages,
         directory: take directory,
         live: live_bytes,
         info: ci,
         reads: take seen,
         ..,
     ) = take draft
-    if let Some(take candidate) = take roots {
+    if let MaterializedRan(take candidate_box) = take ran_pages {
+        let candidate = box.unbox(take candidate_box)
         let old_bytes = manifest.keyed_root_record_bytes(
             pages.holder_heads(db.holders)[0u64].roots.keyed,
         )
@@ -763,7 +801,7 @@ fn memory_commit_ran[R, A](
         open: 0,
         mark: Journal(sent_sequence, 0, pages.holder_heads(db.holders)[0].head),
     )
-    let outcome: Outcome[R, A] = match take value {
+    let outcome: Outcome[R, A] = match option.unwrap(take value) {
         Ok(
             take v,
         ) => Committed(Done(

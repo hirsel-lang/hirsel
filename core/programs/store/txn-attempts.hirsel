@@ -65,3 +65,423 @@ pub fn cause_number(causes: Causes) -> u32 {
 }
 // AD1: the CALL revision check. A Some that is not code.revision's 32 bytes is refused
 // before anything is committed.
+
+pub type TxTrack: plain {
+    issued: u64,
+    observed_info: bool
+}
+
+pub fn new_tx_track() -> core.Cell[TxTrack] {
+    cell.new(TxTrack(issued: 0u64, observed_info: false))
+}
+
+pub fn reset_tx_track(track: core.Cell[TxTrack]) {
+    cell.with(
+        track,
+        (),
+        fn(mut state: TxTrack, take _unit: ()) {
+            state.issued = 0u64
+            state.observed_info = false
+        },
+    )
+}
+
+pub fn tx_track_issued(track: core.Cell[TxTrack]) -> u64 {
+    cell.get(track).issued
+}
+
+pub fn tx_track_raise_issued(track: core.Cell[TxTrack], high: u64) {
+    cell.with(
+        track,
+        high,
+        fn(mut state: TxTrack, take candidate: u64) {
+            if candidate > state.issued {
+                state.issued = candidate
+            }
+        },
+    )
+}
+
+pub fn tx_track_take_observed(track: core.Cell[TxTrack]) -> bool {
+    cell.with(
+        track,
+        (),
+        fn(mut state: TxTrack, take _unit: ()) -> bool {
+            let saw = state.observed_info
+            state.observed_info = false
+            saw
+        },
+    )
+}
+
+pub fn tx_mark_observed_info[Event: inert + shareable + send](tx: TxState[Event]) {
+    cell.with(
+        tx.track,
+        (),
+        fn(mut state: TxTrack, take _unit: ()) {
+            state.observed_info = true
+        },
+    )
+}
+
+pub opaque type TxLocalCache {
+    view_tree: Option[TxView],
+    catalog: TxCatalogCache,
+    path: TxPathCache
+}
+
+fn empty_local_cache() -> TxLocalCache {
+    TxLocalCache(view_tree: None, catalog: EMPTY_CATALOG_CACHE, path: EMPTY_PATH_CACHE)
+}
+
+pub fn new_tx_local_cache() -> core.Cell[TxLocalCache] {
+    cell.new(empty_local_cache())
+}
+
+pub fn reset_tx_local_cache(cache: core.Cell[TxLocalCache]) {
+    cell.with(
+        cache,
+        (),
+        fn(mut local: TxLocalCache, take _unit: ()) {
+            local.view_tree = None
+            local.catalog.stamp = 0u64
+            local.catalog.count = 0u8
+            local.catalog.next = 0u8
+            local.path.stamp = 0u64
+            local.path.next = 0u8
+            local.path.e0.row = None
+            local.path.e1.row = None
+        },
+    )
+}
+
+pub scoped type TxCacheRef =
+    BorrowedCache(View[core.Cell[TxLocalCache]])
+    | OwnedCache(core.Cell[TxLocalCache])
+
+fn cache_ref_view(cache: TxCacheRef) -> View[core.Cell[TxLocalCache]] in cache noalloc {
+    match view cache {
+        BorrowedCache(c) => c,
+        OwnedCache(c) => view c,
+    }
+}
+
+fn tx_local_cache[Event: inert + shareable + send](
+    tx: TxState[Event],
+) -> View[core.Cell[TxLocalCache]] in tx noalloc {
+    cache_ref_view(tx.local_cache)
+}
+
+const TX_INLINE_KEY_MAX: u64 = 32
+
+type TxInlineKey: plain {
+    len: u8,
+    words: Inline[u64, 4]
+}
+
+const EMPTY_INLINE_KEY: TxInlineKey = TxInlineKey(len: 0, words: [0u64; 4])
+
+fn pack_tail_u64(raw: Bytes, start: u64, rem: u64) -> u64 noalloc {
+    let mut out = 0u64
+    let mut at = start
+    let mut shift = 0u64
+    let mut left = rem
+    if left >= 4 {
+        let w: u32 = list.word_le(raw, at)
+        out = int.widen(w)
+        at += 4
+        shift = 32
+        left -= 4
+    }
+    if left >= 2 {
+        let w: u16 = list.word_le(raw, at)
+        let widened: u64 = int.widen(w)
+        out |= widened << shift
+        at += 2
+        shift += 16
+        left -= 2
+    }
+    if left == 1 {
+        let b: u64 = int.widen(raw[at])
+        out |= b << shift
+    }
+    out
+}
+
+fn pack_inline_key(raw: Bytes) -> Option[TxInlineKey] noalloc {
+    let n = list.len(raw)
+    if n > TX_INLINE_KEY_MAX {
+        return None
+    }
+    let mut words: Inline[u64, 4] = [0u64; 4]
+    if n == 12 {
+        words[0] = list.word_le(raw, 0)
+        let tail: u32 = list.word_le(raw, 8)
+        words[1] = int.widen(tail)
+        return Some(TxInlineKey(len: 12, words: words))
+    }
+    if n == 8 {
+        words[0] = list.word_le(raw, 0)
+        return Some(TxInlineKey(len: 8, words: words))
+    }
+    if n <= 8 {
+        words[0] = pack_tail_u64(raw, 0, n)
+        return Some(TxInlineKey(len: int.truncate(n), words: words))
+    }
+    words[0] = list.word_le(raw, 0)
+    if n == 16 {
+        words[1] = list.word_le(raw, 8)
+        return Some(TxInlineKey(len: 16, words: words))
+    }
+    if n < 16 {
+        words[1] = pack_tail_u64(raw, 8, n - 8)
+        return Some(TxInlineKey(len: int.truncate(n), words: words))
+    }
+    words[1] = list.word_le(raw, 8)
+    if n == 24 {
+        words[2] = list.word_le(raw, 16)
+        return Some(TxInlineKey(len: 24, words: words))
+    }
+    if n < 24 {
+        words[2] = pack_tail_u64(raw, 16, n - 16)
+        return Some(TxInlineKey(len: int.truncate(n), words: words))
+    }
+    words[2] = list.word_le(raw, 16)
+    if n == 32 {
+        words[3] = list.word_le(raw, 24)
+    } else {
+        words[3] = pack_tail_u64(raw, 24, n - 24)
+    }
+    Some(TxInlineKey(len: int.truncate(n), words: words))
+}
+
+pub type TableAccess: key = CheckIndexes | NoIndexes
+
+type TxCatalogCacheEntry: plain {
+    id: u32,
+    readable: bool,
+    key: TxInlineKey,
+    access: TableAccess
+}
+
+const EMPTY_CATALOG_ENTRY: TxCatalogCacheEntry = TxCatalogCacheEntry(
+    id: 0,
+    key: EMPTY_INLINE_KEY,
+    readable: false,
+    access: CheckIndexes,
+)
+
+type TxCatalogCache: plain {
+    stamp: u64,
+    count: u8,
+    next: u8,
+    e0: TxCatalogCacheEntry,
+    e1: TxCatalogCacheEntry
+}
+
+const EMPTY_CATALOG_CACHE: TxCatalogCache = TxCatalogCache(
+    stamp: 0,
+    count: 0,
+    next: 0,
+    e0: EMPTY_CATALOG_ENTRY,
+    e1: EMPTY_CATALOG_ENTRY,
+)
+
+type TxRowPath: plain {
+    prior: u32,
+    path: head_directory.Location,
+    child_depth: u8
+}
+
+type TxPathCacheEntry: plain {
+    key: TxInlineKey,
+    row: Option[TxRowPath]
+}
+
+const EMPTY_PATH_ENTRY: TxPathCacheEntry = TxPathCacheEntry(key: EMPTY_INLINE_KEY, row: None)
+
+type TxPathCache: plain {
+    stamp: u64,
+    next: u8,
+    e0: TxPathCacheEntry,
+    e1: TxPathCacheEntry
+}
+
+const EMPTY_PATH_CACHE: TxPathCache = TxPathCache(
+    stamp: 0,
+    next: 0,
+    e0: EMPTY_PATH_ENTRY,
+    e1: EMPTY_PATH_ENTRY,
+)
+
+fn cache_catalog_entry(mut local: TxLocalCache, take input: (u64, TxCatalogCacheEntry)) {
+    let (stamp, entry) = view input
+    cache_catalog_into(mut local.catalog, stamp, entry)
+}
+
+fn cache_catalog_into(mut state: TxCatalogCache, stamp: u64, entry: TxCatalogCacheEntry) {
+    if state.stamp != stamp {
+        state.stamp = stamp
+        state.count = 0
+        state.next = 0
+    }
+    if state.count > 0 && state.e0.id == entry.id {
+        update_catalog_entry(mut state.e0, entry)
+    } else if state.count > 1 && state.e1.id == entry.id {
+        update_catalog_entry(mut state.e1, entry)
+    } else if state.count == 0 {
+        state.e0 = entry
+        state.count = 1
+    } else if state.count == 1 {
+        state.e1 = entry
+        state.count = 2
+    } else if state.next == 0 {
+        state.e0 = entry
+        state.next = 1
+    } else {
+        state.e1 = entry
+        state.next = 0
+    }
+}
+
+fn inline_keys_equal(a: TxInlineKey, b: TxInlineKey) -> bool noalloc {
+    a.len == b.len
+        && a.words[0] == b.words[0]
+        && a.words[1] == b.words[1]
+        && a.words[2] == b.words[2]
+        && a.words[3] == b.words[3]
+}
+
+fn lookup_catalog_entry(
+    mut local: TxLocalCache,
+    take query: (u64, u32, TxInlineKey),
+) -> Option[TableAccess] {
+    let cached = view local.catalog
+    if cached.stamp != query.0 || cached.count == 0 {
+        return None
+    }
+    if cached.e0.id == query.1 && cached.e0.readable && inline_keys_equal(cached.e0.key, query.2) {
+        return Some(cached.e0.access)
+    }
+    if cached.count > 1
+        && cached.e1.id == query.1
+        && cached.e1.readable
+        && inline_keys_equal(cached.e1.key, query.2) {
+        return Some(cached.e1.access)
+    }
+    None
+}
+
+fn lookup_cached_catalog_read[Event: inert + shareable + send](
+    tx: TxState[Event],
+    stamp: u64,
+    id: u32,
+    key: Bytes,
+) -> Option[TableAccess] {
+    let Some(packed) = pack_inline_key(key) else {
+        return None
+    }
+    cell.with(tx_local_cache(tx), (stamp, id, packed), lookup_catalog_entry)
+}
+
+fn lookup_cached_no_indexes[Event: inert + shareable + send](
+    tx: TxState[Event],
+    stamp: u64,
+    table_id: u32,
+) -> bool {
+    cell.with(
+        tx_local_cache(tx),
+        (stamp, table_id),
+        fn(mut local: TxLocalCache, take query: (u64, u32)) -> bool {
+            let cached = view local.catalog
+            if cached.stamp != query.0 || cached.count == 0 {
+                return false
+            }
+            if cached.e0.id == query.1 && cached.e0.access == NoIndexes {
+                return true
+            }
+            cached.count > 1 && cached.e1.id == query.1 && cached.e1.access == NoIndexes
+        },
+    )
+}
+
+fn update_catalog_entry(mut held: TxCatalogCacheEntry, entry: TxCatalogCacheEntry) {
+    if entry.readable {
+        held.key = entry.key
+        held.readable = true
+    } else {
+        held.access = entry.access
+    }
+}
+
+fn exchange_row_path[Event: inert + shareable + send](
+    tx: TxState[Event],
+    stamp: u64,
+    key: Bytes,
+    row: Option[TxRowPath],
+) -> Option[TxRowPath] {
+    if stamp == 0 {
+        return None
+    }
+    let n = list.len(key)
+    let packed = if n == 8 {
+        TxInlineKey(len: 8, words: [list.word_le(key, 0), 0u64, 0u64, 0u64])
+    } else if n == 12 {
+        let tail: u32 = list.word_le(key, 8)
+        TxInlineKey(len: 12, words: [list.word_le(key, 0), int.widen(tail), 0u64, 0u64])
+    } else {
+        pack_inline_key(key)?
+    }
+    cell.with(tx_local_cache(tx), (stamp, TxPathCacheEntry(key: packed, row: row)), swap_row_path)
+}
+
+fn swap_row_path(
+    mut local: TxLocalCache,
+    take input: (u64, TxPathCacheEntry),
+) -> Option[TxRowPath] {
+    let (stamp, entry) = view input
+    swap_row_path_into(mut local.path, stamp, entry)
+}
+
+fn swap_row_path_into(
+    mut state: TxPathCache,
+    stamp: u64,
+    entry: TxPathCacheEntry,
+) -> Option[TxRowPath] {
+    if state.stamp != stamp {
+        if option.is_some(entry.row) {
+            state.stamp = stamp
+            state.e0 = entry
+            state.e1.row = None
+            state.next = 1
+        }
+        return None
+    }
+    let key = view entry.key
+    if option.is_some(state.e0.row)
+        && state.e0.key.len == key.len
+        && state.e0.key.words[0] == key.words[0]
+        && state.e0.key.words[1] == key.words[1]
+        && state.e0.key.words[2] == key.words[2]
+        && state.e0.key.words[3] == key.words[3] {
+        return replace(mut state.e0.row, entry.row)
+    }
+    if option.is_some(state.e1.row)
+        && state.e1.key.len == key.len
+        && state.e1.key.words[0] == key.words[0]
+        && state.e1.key.words[1] == key.words[1]
+        && state.e1.key.words[2] == key.words[2]
+        && state.e1.key.words[3] == key.words[3] {
+        return replace(mut state.e1.row, entry.row)
+    }
+    if option.is_some(entry.row) {
+        if option.is_none(state.e0.row) || (option.is_some(state.e1.row) && state.next == 0) {
+            state.e0 = entry
+            state.next = 1
+        } else {
+            state.e1 = entry
+            state.next = 0
+        }
+    }
+    None
+}

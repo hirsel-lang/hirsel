@@ -403,11 +403,29 @@ fn visit_materialized_edit(
     ))
 }
 
+pub type MaterializedPages {
+    roots: Option[pages.Roots],
+    plan: Option[pager.TieredWritePlan]
+}
+
+pub type PreparedPages =
+    NoPreparedPages
+    | InlinePrepared(InlineDraft)
+    | MaterializedPrepared(Box[MaterializedPages])
+
+pub type RanPages = NoRanPages | InlineRan(InlineDraft) | MaterializedRan(Box[pages.Roots])
+
+pub fn is_inline_ran(pages_state: RanPages) -> bool noalloc {
+    match view pages_state {
+        InlineRan(_) => true,
+        _ => false,
+    }
+}
+
 // Storage edits and publication state for a body whose outcome can commit.
 pub type Prepared {
-    roots: Option[pages.Roots],
+    pages: PreparedPages,
     tiered: Option[u64],
-    plan: Option[pager.TieredWritePlan],
     live: u64,
     frame: Option[format.DraftFrame],
     ops: pages.DataRows,
@@ -417,36 +435,42 @@ pub type Prepared {
     stream_ops: pages.DataRows,
     window_commit: Option[WindowCommit],
     deferred_streams: bool,
-    keyed: Option[format.KeyedDraft],
+    keyed: Option[Box[format.KeyedDraft]],
     first_stamp: u64,
-    inline_plan: Option[InlineDraft],
     admits_data: bool,
     can_skip: bool,
     skipped: bool
 }
 
-pub type BodyDraft[
+pub fn prepared_plan_deltas(
+    pages_state: PreparedPages,
+) -> Option[View[List[Option[format.TieredDataDelta]]]] in pages_state noalloc {
+    match view pages_state {
+        MaterializedPrepared(held) => match view held.plan {
+            Some(plan) => Some(view plan.deltas),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+pub type BodyDecision[
     R,
     A,
 ] =
-    BodyPrepared(Result[R, A], Prepared)
+    BodyReady(Result[R, A], bool)
     | OutOfRoom(types.CapacityRep)
     | BodyAborted(A)
     | DuplicateIndex(String)
     | BodyDrifted(String, List[(u32, u32)])
-    | BodyFault(types.Failure)
 
-pub fn finish_body[Event: inert + shareable + send, R, A](
-    take state: TxState[Event],
+pub fn check_body_outcome[Event: inert + shareable + send, R, A](
+    mut tx: TxState[Event],
     take outcome: Result[R, A],
     keep_reply: Option[fn(A) -> bool],
     base: pages.Roots,
     resident: u64,
-    tiered_bytes: u64,
-    tiered: bool,
-    observed: core.Cell[bool],
-) -> BodyDraft[R, A] {
-    let mut tx = take state
+) -> BodyDecision[R, A] {
     if tx.own != 0 {
         fold_own(mut tx)
     }
@@ -461,12 +485,12 @@ pub fn finish_body[Event: inert + shareable + send, R, A](
     if let Some((take name, take evidence)) = take_drift(mut tx) {
         return BodyDrifted(take name, take evidence)
     }
-    let (take value, returned_ok): (Result[R, A], bool) = match take outcome {
+    match take outcome {
         Ok(take v) => {
             if let Some(Duplicate(take name)) = replace(mut tx.index_conflict, None) {
                 return DuplicateIndex(take name)
             }
-            (Ok(take v), true)
+            BodyReady(Ok(take v), true)
         },
         Error(take a) => {
             let keep = match keep_reply {
@@ -493,25 +517,19 @@ pub fn finish_body[Event: inert + shareable + send, R, A](
             tx.ops = pages.empty_ops()
             tx.rows = 0
             tx.frame_tail = pages.NO_FRAME_TAIL
-            (Error(take a), false)
+            BodyReady(Error(take a), false)
         }
-    }
-    match seal_prepared(take tx, base, tiered_bytes, tiered, observed, returned_ok) {
-        Ok(take prepared) => BodyPrepared(take value, take prepared),
-        Error(Full(problem)) => OutOfRoom(problem),
-        Error(take problem) => BodyFault(take problem),
     }
 }
 
-fn seal_prepared[Event: inert + shareable + send](
-    take state: TxState[Event],
+pub fn seal_prepared[Event: inert + shareable + send](
+    mut tx: TxState[Event],
     base: pages.Roots,
     tiered_bytes: u64,
     tiered: bool,
-    observed: core.Cell[bool],
+    track: core.Cell[TxTrack],
     returned_ok: bool,
-) -> Result[Prepared, types.Failure] {
-    let mut tx = take state
+) -> Result[Box[Prepared], types.Failure] {
     let mut first_stamp = tx.private_from
     if map.len(tx.ops.logs) != 0 {
         match seal_log_trims(mut tx, mut first_stamp) {
@@ -522,29 +540,25 @@ fn seal_prepared[Event: inert + shareable + send](
             Error(_) => fail("store: invalid staged Log trim"),
         }
     }
-    if let Some(keyed) = tx.keyed {
-        tx.resident = keyed_draft_live(base, keyed.edits, tx.retain_old, tx.resident)
+    let live_bytes = match view tx.keyed {
+        Some(keyed) => keyed_draft_live(base, keyed.edits, tx.retain_old, tx.resident),
+        None => tx.resident,
     }
-    let TxState(
-        roots: take roots,
-        resident: live_bytes,
-        frame_tail: frame_tail,
-        ops: take ops,
-        cell_priors: take cell_priors,
-        stream_ops: take stream_ops,
-        window_commit: take window_commit,
-        keyed: take keyed,
-        ..,
-    ) = take tx
-    let saw_info = cell.replace(observed, false)
-    let pages.DataOps(rows: take data, cells: take cells, ..) = take ops
-    let mut rows = take data
+    tx.resident = live_bytes
+    let roots = replace(mut tx.roots, None)
+    let frame_tail = tx.frame_tail
+    let mut rows = replace(mut tx.ops.rows, pages.new_data_rows())
+    let cells = replace(mut tx.ops.cells, map.new())
+    let cell_priors = replace(mut tx.cell_priors, map.new())
+    let stream_rows = replace(mut tx.stream_ops.rows, pages.new_data_rows())
+    let window_commit = replace(mut tx.window_commit, None)
+    let keyed = replace(mut tx.keyed, None)
+    let saw_info = tx_track_take_observed(track)
     seal_cell_edits_with_priors(mut rows, cells, cell_priors)
     let order = match pages.data_order(rows) {
         Ok(take sorted) => take sorted,
         Error(problem) => return Error(Full(Allocation(problem))),
     }
-    let pages.DataOps(rows: take stream_rows, ..) = take stream_ops
     let tiered_total = if tiered {
         Some(tiered_bytes)
     } else {
@@ -561,10 +575,17 @@ fn seal_prepared[Event: inert + shareable + send](
             break
         }
     }
-    Ok(Prepared(
-        roots: take roots,
+    let pages_state = match take roots {
+        Some(
+            take r,
+        ) => MaterializedPrepared(box
+            .new(MaterializedPages(roots: Some(box.unbox(take r)), plan: None))),
+        None => NoPreparedPages,
+    }
+    Ok(box
+        .new(Prepared(
+        pages: take pages_state,
         tiered: tiered_total,
-        plan: None,
         live: live_bytes,
         frame: None,
         ops: take rows,
@@ -576,11 +597,10 @@ fn seal_prepared[Event: inert + shareable + send](
         deferred_streams: false,
         keyed: take keyed,
         first_stamp: first_stamp,
-        inline_plan: None,
         admits_data: admits_data,
         can_skip: returned_ok && !saw_info,
         skipped: false,
-    ))
+    )))
 }
 
 // A body whose commit the admission bound decides (section 1.11): one that
@@ -589,21 +609,20 @@ fn seal_prepared[Event: inert + shareable + send](
 pub type DirectoryEdit = KeepDirectory | ReplaceDirectory(head_directory.Bank)
 
 pub type Ran[R, A, Info, Event] {
-    value: Result[R, A],
-    roots: Option[pages.Roots],
+    value: Option[Result[R, A]],
+    pages: RanPages,
     edits: pages.DataRows,
     order: format.DataOrder,
     replies: pages.DataRows,
     window_commit: Option[WindowCommit],
     deferred_streams: bool,
     stream_callers: List[Bytes],
-    keyed: Option[format.KeyedDraft],
+    keyed: Option[Box[format.KeyedDraft]],
     first_stamp: u64,
     directory: DirectoryEdit,
     keep_slots: bool,
-    inline_plan: Option[InlineDraft],
     tiered: Option[u64],
-    freed: Option[pager.TieredFreed],
+    freed: Option[Box[pager.TieredFreed]],
     live: u64,
     exact: bool,
     admits_rows: bool,
@@ -630,9 +649,80 @@ pub type Finished[
     Failure,
 ] =
     RolledBack(Outcome)
-    | Prepared(Result[R, A], Prepared)
+    | Prepared(Result[R, A], Box[Prepared])
     | DraftFault(Failure)
     | Drifted(String, List[(u32, u32)])
+
+pub fn prepared_into_ran[R, A, Info, Event](
+    take ci: Info,
+    take outcome: Result[R, A],
+    take prepared_box: Box[Prepared],
+    take seen: List[Event],
+) -> Ran[R, A, Info, Event] {
+    let Prepared(
+        pages: take pages_state,
+        tiered: tiered,
+        live: live_bytes,
+        frame: take frame,
+        ops: take operations,
+        order: take order,
+        stream_ops: take stream_edits,
+        window_commit: take window_commit,
+        deferred_streams: deferred_streams,
+        keyed: take keyed,
+        first_stamp: first_stamp,
+        admits_data: admits_data,
+        skipped: skipped,
+        ..,
+    ) = box.unbox(take prepared_box)
+    let (
+        take ran_pages,
+        take freed,
+    ): (RanPages, Option[Box[pager.TieredFreed]]) = match take pages_state {
+        NoPreparedPages => (NoRanPages, None),
+        InlinePrepared(take inline_plan) => (InlineRan(take inline_plan), None),
+        MaterializedPrepared(take held) => {
+            let MaterializedPages(roots: take roots, plan: take plan) = box.unbox(take held)
+            let ran_roots = match take roots {
+                Some(take r) => MaterializedRan(box.new(take r)),
+                None => NoRanPages,
+            }
+            let plan_freed = match take plan {
+                Some(take written) => {
+                    let pager.TieredWritePlan(freed: take pf, ..) = take written
+                    Some(box.new(take pf))
+                },
+                None => None,
+            }
+            (take ran_roots, take plan_freed)
+        },
+    }
+    let keyed_writes = option.is_some(keyed)
+    let admits_rows = stream_edits.count_word != 0 || keyed_writes || admits_data
+    Ran(
+        value: Some(take outcome),
+        pages: take ran_pages,
+        edits: take operations,
+        order: take order,
+        replies: take stream_edits,
+        window_commit: take window_commit,
+        deferred_streams: deferred_streams,
+        stream_callers: list.new(),
+        keyed: take keyed,
+        first_stamp: first_stamp,
+        directory: KeepDirectory,
+        keep_slots: false,
+        tiered: tiered,
+        freed: take freed,
+        live: live_bytes,
+        exact: false,
+        admits_rows: admits_rows,
+        skipped: skipped,
+        frame: take frame,
+        info: take ci,
+        reads: take seen,
+    )
+}
 
 pub fn finish_stage[R, A, Info, Event, Outcome, Failure](
     take ci: Info,
@@ -645,61 +735,8 @@ pub fn finish_stage[R, A, Info, Event, Outcome, Failure](
         Drifted(take name, take evidence) => DriftStop(take name, take evidence),
         Prepared(
             take outcome,
-            Prepared(
-                roots: take roots,
-                tiered: tiered,
-                plan: take plan,
-                live: live_bytes,
-                frame: take frame,
-                ops: take operations,
-                order: take order,
-                stream_ops: take stream_edits,
-                window_commit: take window_commit,
-                deferred_streams: deferred_streams,
-                keyed: take keyed,
-                first_stamp: first_stamp,
-                inline_plan: take inline_plan,
-                admits_data: admits_data,
-                skipped: skipped,
-                ..,
-            ),
-        ) => {
-            // A draft without a Tiered plan makes one call here, option.is_some: the
-            // draft's step overhead is fixed (§13.3 call reserves).
-            let freed = match take plan {
-                Some(take written) => {
-                    let pager.TieredWritePlan(freed: take plan_freed, ..) = take written
-                    Some(take plan_freed)
-                },
-                None => None,
-            }
-            let keyed_writes = option.is_some(keyed)
-            let admits_rows = stream_edits.count_word != 0 || keyed_writes || admits_data
-            Ran(Ran(
-                value: take outcome,
-                roots: take roots,
-                edits: take operations,
-                order: take order,
-                replies: take stream_edits,
-                window_commit: take window_commit,
-                deferred_streams: deferred_streams,
-                stream_callers: list.new(),
-                keyed: take keyed,
-                first_stamp: first_stamp,
-                directory: KeepDirectory,
-                keep_slots: false,
-                inline_plan: take inline_plan,
-                tiered: tiered,
-                freed: take freed,
-                live: live_bytes,
-                exact: false,
-                admits_rows: admits_rows,
-                skipped: skipped,
-                frame: take frame,
-                info: take ci,
-                reads: take seen,
-            ))
-        },
+            take prepared,
+        ) => Ran(prepared_into_ran(take ci, take outcome, take prepared, take seen)),
     }
 }
 
@@ -707,10 +744,10 @@ pub fn finish_stage[R, A, Info, Event, Outcome, Failure](
 // supplied a byte or step grant. Only application is outside that scope.
 // Memory rows apply first; the Tiered plan then stages its collections over
 // that tree, and its tree is the commit's collection map. Every stamp drawn
-// here is raised into `issued`, so the watermark covers it.
+// here is raised into `track`, so the watermark covers it.
 pub fn prepare_metered_pages(
     base: pages.Roots,
-    issued: core.Cell[u64],
+    track: core.Cell[TxTrack],
     attempt: Option[core.Cell[pager.TieredTouchSet]],
     pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
     mut prepared: Prepared,
@@ -725,31 +762,59 @@ pub fn prepare_metered_pages(
     let first = prepared.first_stamp
     let mut draw = first
     let memory_only = option.is_some(attempt)
+    let has_roots = match view prepared.pages {
+        MaterializedPrepared(_) => true,
+        _ => false,
+    }
     let defer = defer_streams
         && option.is_some(prepared.window_commit)
-        && option.is_none(prepared.roots)
+        && !has_roots
         && option.is_none(prepared.keyed)
-    let can_inline = !pages.draft_has_chunks(prepared.ops)
+    let can_inline = !has_roots
+        && option.is_none(prepared.keyed)
+        && !pages.draft_has_chunks(prepared.ops)
         && match attempt {
             Some(record) => !pager.tiered_stopped(record),
             None => true,
         }
+    let mut planned_inline = false
     if can_inline {
-        prepared
-            .inline_plan = plan_inline_draft(
-            prepared,
-            base,
-            attempt,
-            mut draw,
-            defer,
-            stream_copy_bound,
-        )?
-        if option.is_some(prepared.inline_plan) && defer {
-            prepared.deferred_streams = true
+        prepared.pages = InlinePrepared(empty_inline_draft())
+        let fit = match prepared.pages {
+            InlinePrepared(
+                mut draft,
+            ) => plan_inline_draft_into(
+                prepared.ops,
+                prepared.order,
+                prepared.stream_ops,
+                prepared.first_stamp,
+                base,
+                attempt,
+                mut draw,
+                defer,
+                stream_copy_bound,
+                mut draft,
+            )?,
+            _ => false,
+        }
+        if fit {
+            planned_inline = true
+            if defer {
+                prepared.deferred_streams = true
+            }
+        } else {
+            prepared.pages = NoPreparedPages
         }
     }
-    if let None = prepared.inline_plan {
-        let mut roots = match replace(mut prepared.roots, None) {
+    if !planned_inline {
+        let existing_roots = match replace(mut prepared.pages, NoPreparedPages) {
+            MaterializedPrepared(take held) => {
+                let MaterializedPages(roots: take r, ..) = box.unbox(take held)
+                take r
+            },
+            _ => None,
+        }
+        let mut roots = match take existing_roots {
             Some(take private_roots) => take private_roots,
             None => pages.share_roots(base),
         }
@@ -810,6 +875,7 @@ pub fn prepare_metered_pages(
                 mut draw,
             )?
         }
+        let mut tiered_write_plan: Option[pager.TieredWritePlan] = None
         if let Some(record) = attempt {
             if let Some(
                 take tiered_plan,
@@ -823,10 +889,10 @@ pub fn prepare_metered_pages(
             )? {
                 roots.collections = pages.share_page_tree(tiered_plan.tree)
                 draw = tiered_plan.next_stamp
-                prepared.plan = Some(take tiered_plan)
+                tiered_write_plan = Some(take tiered_plan)
             }
         }
-        if let Some(keyed) = prepared.keyed {
+        if let Some(keyed) = view prepared.keyed {
             pages.materialize_keyed_edits(mut roots, keyed.edits, first, mut draw)?
         }
         if defer {
@@ -834,12 +900,11 @@ pub fn prepare_metered_pages(
         } else {
             pages.canonical_roots(mut roots)?
         }
-        prepared.roots = Some(take roots)
+        prepared
+            .pages = MaterializedPrepared(box
+            .new(MaterializedPages(roots: Some(take roots), plan: take tiered_write_plan)))
     }
     let drawn = draw - 1
-    let high = cell.replace(issued, drawn)
-    if high > drawn {
-        let _ = cell.replace(issued, high)
-    }
+    tx_track_raise_issued(track, drawn)
     Ok(())
 }

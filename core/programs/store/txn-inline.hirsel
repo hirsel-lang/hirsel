@@ -11,12 +11,17 @@ pub type StreamPages =
     | MaterializedStreams(Arc[page_layout.Page])
     | DeferredStreams
 
+pub fn empty_inline_draft() -> InlineDraft noalloc {
+    InlineDraft(data: page_layout.inline_plan(0), streams: DeferredStreams)
+}
+
 pub fn reserve_stream_pages(
     mut tree: pages.PageTree,
-    mut streams: StreamPages,
+    streams: StreamPages,
+    mut reserve: page_layout.InlineReserve,
 ) -> Result[(), Capacity] {
     match streams {
-        InlineStreams(mut plan, _) => reserve_inline_tree(mut tree, mut plan),
+        InlineStreams(plan, _) => reserve_inline_tree(mut tree, plan, mut reserve),
         MaterializedStreams(_) => Ok(()),
         DeferredStreams => Ok(()),
     }
@@ -24,11 +29,12 @@ pub fn reserve_stream_pages(
 
 pub fn install_stream_pages(
     mut tree: pages.PageTree,
-    mut streams: StreamPages,
+    streams: StreamPages,
+    mut reserve: page_layout.InlineReserve,
     rows: pages.DataRows,
 ) {
     match streams {
-        InlineStreams(mut plan, order) => install_inline_tree(mut tree, mut plan, rows, order),
+        InlineStreams(plan, order) => install_inline_tree(mut tree, plan, mut reserve, rows, order),
         MaterializedStreams(root) => {
             tree.root = arc.share(root)
         },
@@ -203,62 +209,71 @@ pub fn inline_needs_directory_update(
     )
 }
 
-fn plan_inline_draft(
-    prepared: Prepared,
+fn plan_inline_draft_into(
+    ops: pages.DataRows,
+    order: format.DataOrder,
+    stream_ops: pages.DataRows,
+    first_stamp: u64,
     base: pages.Roots,
     attempt: Option[core.Cell[pager.TieredTouchSet]],
     mut next: u64,
     defer_streams: bool,
     stream_copy_bound: u64,
-) -> Result[Option[InlineDraft], types.Failure] {
-    if let Some(_) = prepared.roots {
-        return Ok(None)
-    }
-    if let Some(_) = prepared.keyed {
-        return Ok(None)
-    }
-    let mut data = page_layout.inline_plan(0)
+    mut out: InlineDraft,
+) -> Result[bool, types.Failure] {
     let mut charge_bytes = 0u64
-    if !inline_rows(base.collections, prepared.ops, prepared.order, mut data, mut charge_bytes) {
-        return Ok(None)
+    if !inline_rows(base.collections, ops, order, mut out.data, mut charge_bytes) {
+        return Ok(false)
     }
     if let Some(record) = attempt {
-        if !touch_inline_tiered_pages(base.collections.root, data, record) {
-            return Ok(None)
+        if !touch_inline_tiered_pages(base.collections.root, out.data, record) {
+            return Ok(false)
         }
     }
-    pages.page_result(page_layout.stamp_inline_plan(mut data, mut next))?
-    let prepared_streams = if defer_streams {
+    pages.page_result(page_layout.stamp_inline_plan(mut out.data, mut next))?
+    if defer_streams {
         charge_bytes = int.saturating_add(charge_bytes, stream_copy_bound)
-        DeferredStreams
+        out.streams = DeferredStreams
     } else {
-        let stream_order = types.capacity(pages.data_order(prepared.stream_ops))?
-        let mut streams = page_layout.inline_plan(0)
+        let stream_order = types.capacity(pages.data_order(stream_ops))?
+        out.streams = InlineStreams(page_layout.inline_plan(0), take stream_order)
         // A first reply can create caller and quota rows. Their tree can change shape
         // while the account edits still preserve every collection key and slot.
         let data_charge = charge_bytes
-        if inline_rows(
-            base.streams,
-            prepared.stream_ops,
-            stream_order,
-            mut streams,
-            mut charge_bytes,
-        ) {
-            pages.page_result(page_layout.stamp_inline_plan(mut streams, mut next))?
-            InlineStreams(take streams, take stream_order)
-        } else {
-            streams = page_layout.inline_plan(0)
+        let fit_streams = match out.streams {
+            InlineStreams(
+                mut streams,
+                ref_order,
+            ) => if inline_rows(
+                base.streams,
+                stream_ops,
+                ref_order,
+                mut streams,
+                mut charge_bytes,
+            ) {
+                pages.page_result(page_layout.stamp_inline_plan(mut streams, mut next))?
+                true
+            } else {
+                false
+            },
+            _ => false,
+        }
+        if !fit_streams {
+            let stream_order_fallback = match replace(mut out.streams, DeferredStreams) {
+                InlineStreams(_, take ord) => take ord,
+                _ => types.capacity(pages.data_order(stream_ops))?,
+            }
             charge_bytes = data_charge
             let mut tree = pages.share_page_tree(base.streams)
             materialize_stream_rows(
                 mut tree,
-                prepared.stream_ops,
-                stream_order,
-                prepared.first_stamp,
+                stream_ops,
+                stream_order_fallback,
+                first_stamp,
                 mut next,
             )?
             pages.canonical_tree(mut tree)?
-            MaterializedStreams(arc.share(tree.root))
+            out.streams = MaterializedStreams(arc.share(tree.root))
         }
     }
     types.capacity(
@@ -266,19 +281,21 @@ fn plan_inline_draft(
             ()
         },
     )?
-    Ok(Some(InlineDraft(data: take data, streams: take prepared_streams)))
+    Ok(true)
 }
 
 pub fn reserve_inline_tree(
     mut tree: pages.PageTree,
-    mut node: page_layout.InlinePlan,
+    node: page_layout.InlinePlan,
+    mut reserve: page_layout.InlineReserve,
 ) -> Result[(), Capacity] {
-    page_layout.reserve_inline_plan(mut tree.root, mut node)
+    page_layout.reserve_inline_plan(mut tree.root, node, mut reserve)
 }
 
 pub fn install_inline_tree(
     mut tree: pages.PageTree,
-    mut node: page_layout.InlinePlan,
+    node: page_layout.InlinePlan,
+    mut reserve: page_layout.InlineReserve,
     rows: pages.DataRows,
     order: format.DataOrder,
 ) {
@@ -289,7 +306,8 @@ pub fn install_inline_tree(
     }
     page_layout.apply_inline_plan(
         mut tree.root,
-        mut node,
+        node,
+        mut reserve,
         scoped fn(slot: u64, visit: scoped fn(Bytes, Bytes)) {
             let row = pager.ordered_row(rows, order, slot)
             let Some(raw) = view row.value else {

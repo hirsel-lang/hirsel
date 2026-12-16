@@ -1,3 +1,15 @@
+type InlineReserves {
+    data: page_layout.InlineReserve,
+    streams: page_layout.InlineReserve
+}
+
+fn empty_inline_reserves() -> InlineReserves noalloc {
+    InlineReserves(
+        data: page_layout.empty_inline_reserve(),
+        streams: page_layout.empty_inline_reserve(),
+    )
+}
+
 // The admission bound, then the commit on branch `i` (section 1.11, run step 4).
 type CommitAdmission = Ready(CommitPublication) | OverLimit(StoreCapacity)
 
@@ -52,7 +64,7 @@ fn prepare_commit_publication(
 // A follower publication or a retained-root settle needs the proposed roots
 // before admission. Apply the same plan to a private holder for that case.
 fn candidate_for_admission[R, A](mut db: Db, i: u64, mut draft: Ran[R, A]) -> Result[(), Error] {
-    if let Some(_) = draft.roots {
+    if let MaterializedRan(_) = view draft.pages {
         return Ok(())
     }
     let base = pages.holder_heads(db.holders)[i].roots
@@ -62,38 +74,62 @@ fn candidate_for_admission[R, A](mut db: Db, i: u64, mut draft: Ran[R, A]) -> Re
             pages.share_roots(base)
         },
     ))?
-    let Some(take inline_plan) = replace(mut draft.inline_plan, None) else {
-        draft.roots = Some(take roots)
+    let InlineRan(take inline_plan) = replace(mut draft.pages, NoRanPages) else {
+        draft.pages = MaterializedRan(box.new(take roots))
         return Ok(())
     }
-    let mut plan = take inline_plan
-    draft.keep_slots = page_layout.inline_preserves_slots(plan.data)
+    let mut reserves = empty_inline_reserves()
+    draft.keep_slots = page_layout.inline_preserves_slots(inline_plan.data)
     failure_result_from_rep(types
-        .capacity(txn.reserve_inline_tree(mut roots.collections, mut plan.data)))?
+        .capacity(txn.reserve_inline_tree(
+        mut roots.collections,
+        inline_plan.data,
+        mut reserves.data,
+    )))?
     failure_result_from_rep(types
-        .capacity(txn.reserve_stream_pages(mut roots.streams, mut plan.streams)))?
-    txn.install_inline_tree(mut roots.collections, mut plan.data, draft.edits, draft.order)
-    txn.install_stream_pages(mut roots.streams, mut plan.streams, draft.replies)
-    draft.roots = Some(take roots)
+        .capacity(txn.reserve_stream_pages(
+        mut roots.streams,
+        inline_plan.streams,
+        mut reserves.streams,
+    )))?
+    txn.install_inline_tree(
+        mut roots.collections,
+        inline_plan.data,
+        mut reserves.data,
+        draft.edits,
+        draft.order,
+    )
+    txn.install_stream_pages(
+        mut roots.streams,
+        inline_plan.streams,
+        mut reserves.streams,
+        draft.replies,
+    )
+    draft.pages = MaterializedRan(box.new(take roots))
     Ok(())
 }
 
-fn prepare_draft_directory[R, A](mut db: Db, i: u64, mut draft: Ran[R, A]) -> Result[(), Error] {
+fn prepare_draft_directory[R, A](
+    mut db: Db,
+    i: u64,
+    mut draft: Ran[R, A],
+    mut reserves: InlineReserves,
+) -> Result[(), Error] {
     // A Memory insert adds a key to the directory even when its row fits in the existing leaf.
     // Tiered collections are not indexed in the head directory bank.
-    let insert = match draft.inline_plan {
-        Some(
+    let insert = match view draft.pages {
+        InlineRan(
             plan,
         ) => txn.inline_needs_directory_update(
             pages.holder_heads(db.holders)[i].roots.collections.root,
             plan.data,
         ),
-        None => false,
+        _ => false,
     }
     if insert {
         candidate_for_admission(mut db, i, mut draft)?
     }
-    if let Some(roots) = draft.roots {
+    if let MaterializedRan(roots) = view draft.pages {
         if !draft.keep_slots && pages.data_row_count(draft.edits) != 0 {
             if let Some(
                 take bank,
@@ -102,13 +138,13 @@ fn prepare_draft_directory[R, A](mut db: Db, i: u64, mut draft: Ran[R, A]) -> Re
             }
         }
     }
-    if let Some(mut plan) = draft.inline_plan {
+    if let InlineRan(plan) = view draft.pages {
         failure_result_from_rep(types
             .capacity(pages.edit_inline_collection(
             mut db.holders,
             i,
             scoped fn(mut tree: pages.PageTree) -> Result[(), Capacity] {
-                txn.reserve_inline_tree(mut tree, mut plan.data)
+                txn.reserve_inline_tree(mut tree, plan.data, mut reserves.data)
             },
         )))?
         let deferred = match view plan.streams {
@@ -121,7 +157,7 @@ fn prepare_draft_directory[R, A](mut db: Db, i: u64, mut draft: Ran[R, A]) -> Re
                 mut db.holders,
                 i,
                 scoped fn(mut tree: pages.PageTree) -> Result[(), Capacity] {
-                    txn.reserve_stream_pages(mut tree, mut plan.streams)
+                    txn.reserve_stream_pages(mut tree, plan.streams, mut reserves.streams)
                 },
             )))?
         }
@@ -133,6 +169,7 @@ fn prepare_run_commit[R, A](
     mut db: Db,
     i: u64,
     mut draft: Ran[R, A],
+    mut reserves: InlineReserves,
 ) -> Result[CommitAdmission, Error] {
     if over_bound(db, draft) {
         let needed = draft.live
@@ -151,7 +188,7 @@ fn prepare_run_commit[R, A](
             Error(take problem) => return Error(take problem),
         }
     }
-    match prepare_draft_directory(mut db, i, mut draft) {
+    match prepare_draft_directory(mut db, i, mut draft, mut reserves) {
         Ok(()) => (),
         Error(Full(problem)) => return Ok(OverLimit(problem)),
         Error(take problem) => return Error(take problem),
@@ -170,7 +207,7 @@ fn prepare_run_commit[R, A](
             }
         }
     }
-    if let Some(roots) = draft.roots {
+    if let MaterializedRan(roots) = view draft.pages {
         let extra = int.saturating_sub(
             manifest.keyed_root_record_bytes(roots.keyed),
             manifest.keyed_root_record_bytes(pages.holder_heads(db.holders)[i].roots.keyed),
@@ -178,8 +215,8 @@ fn prepare_run_commit[R, A](
         check_manifest_addition(db, extra)?
     }
     if let Some(_) = draft.tiered {
-        let total = match draft.roots {
-            Some(
+        let total = match view draft.pages {
+            MaterializedRan(
                 roots,
             ) => failure_result_from_rep(txn.settled_tiered_bytes(
                 db.accounting.tiered,
@@ -188,18 +225,16 @@ fn prepare_run_commit[R, A](
                 roots.collections,
                 draft.edits,
             )),
-            None => match draft.inline_plan {
-                Some(
-                    plan,
-                ) => failure_result_from_rep(txn.settled_inline_tiered_bytes(
-                    db.accounting.tiered,
-                    retaining(db),
-                    pages.holder_heads(db.holders)[i].roots.collections,
-                    plan.data,
-                    draft.edits,
-                )),
-                None => Ok(db.accounting.tiered),
-            },
+            InlineRan(
+                plan,
+            ) => failure_result_from_rep(txn.settled_inline_tiered_bytes(
+                db.accounting.tiered,
+                retaining(db),
+                pages.holder_heads(db.holders)[i].roots.collections,
+                plan.data,
+                draft.edits,
+            )),
+            NoRanPages => Ok(db.accounting.tiered),
         }
         match total {
             Ok(n) => {
@@ -257,88 +292,89 @@ fn reserve_tiered_freed[R, A](mut db: Db, ran: Ran[R, A]) -> Option[StoreCapacit
 fn commit_prepared[R, A](
     mut db: Db,
     i: u64,
-    take ran: Ran[R, A],
+    mut ran: Ran[R, A],
     take publication: CommitPublication,
+    mut reserves: InlineReserves,
 ) -> (Outcome[R, A], Option[format.DraftFrame]) {
     db.call_streams.keyed_credit = txn.draft_credit(db.call_streams.keyed_credit, ran.keyed)
-    let txn.Ran(
-        value: take value,
-        roots: take roots,
-        replies: take replies,
-        deferred_streams: deferred_streams,
-        directory: take directory,
-        live: live_bytes,
-        tiered: tiered,
-        freed: take freed,
-        exact: exact,
-        frame: take frame,
-        info: ci,
-        reads: take seen,
-        edits: take edits,
-        order: take order,
-        window_commit: take window_commit,
-        stream_callers: take stream_callers,
-        inline_plan: take inline_plan,
-        ..,
-    ) = take ran
-    let had_stream_ops = i == 0u64 && pages.data_row_count(replies) != 0u64
-    let had_general_stream_ops = had_stream_ops && option.is_none(window_commit)
+    let had_stream_ops = i == 0u64 && pages.data_row_count(ran.replies) != 0u64
+    let had_general_stream_ops = had_stream_ops && option.is_none(ran.window_commit)
     if had_stream_ops {
-        apply_stream_cache_commit(mut db, take window_commit, replies, take stream_callers)
+        let wc = replace(mut ran.window_commit, None)
+        let callers = replace(mut ran.stream_callers, list.new())
+        apply_stream_cache_commit(mut db, take wc, ran.replies, take callers)
     }
     let is_lazy = has_lazy_checkpoint(db)
-    let mut old_lazy_root: Option[
-        (u64, Arc[page_layout.Page]),
-    ] = if let Some(take inline_plan) = take inline_plan {
-        let mut plan = take inline_plan
-        let saved = pages.edit_inline_collection(
-            mut db.holders,
-            i,
-            scoped fn(mut tree: pages.PageTree) -> Option[(u64, Arc[page_layout.Page])] {
-                let prev = if is_lazy && option.is_some(tree.checkpoint) {
-                    let unique = option
-                        .is_some(arc.with_unique(mut tree.root, fn(mut _page: page_layout.Page) {}))
-                    if !unique {
-                        Some((pages.tree_stamp(tree), arc.share(tree.root)))
+    let mut old_lazy_root: Option[(u64, Arc[page_layout.Page])] = match view ran.pages {
+        InlineRan(plan) => {
+            let saved = pages.edit_inline_collection(
+                mut db.holders,
+                i,
+                scoped fn(mut tree: pages.PageTree) -> Option[(u64, Arc[page_layout.Page])] {
+                    let prev = if is_lazy && option.is_some(tree.checkpoint) {
+                        let unique = option
+                            .is_some(arc.with_unique(
+                            mut tree.root,
+                            fn(mut _page: page_layout.Page) {},
+                        ))
+                        if !unique {
+                            Some((pages.tree_stamp(tree), arc.share(tree.root)))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
-                } else {
-                    None
-                }
-                txn.install_inline_tree(mut tree, mut plan.data, edits, order)
-                take prev
-            },
-        )
-        let deferred = match view plan.streams {
-            DeferredStreams => true,
-            _ => false,
-        }
-        if !deferred {
-            pages.edit_head_streams(
-                mut db.holders,
-                i,
-                scoped fn(mut tree: pages.PageTree) {
-                    txn.install_stream_pages(mut tree, mut plan.streams, replies)
+                    txn.install_inline_tree(
+                        mut tree,
+                        plan.data,
+                        mut reserves.data,
+                        ran.edits,
+                        ran.order,
+                    )
+                    take prev
                 },
             )
-        }
-        take saved
-    } else if is_lazy {
-        let head = pages.holder_heads(db.holders)[i]
-        if option.is_some(head.roots.collections.checkpoint) {
-            Some((pages.tree_stamp(head.roots.collections), arc.share(head.roots.collections.root)))
+            let deferred = match view plan.streams {
+                DeferredStreams => true,
+                _ => false,
+            }
+            if !deferred {
+                pages.edit_head_streams(
+                    mut db.holders,
+                    i,
+                    scoped fn(mut tree: pages.PageTree) {
+                        txn.install_stream_pages(
+                            mut tree,
+                            plan.streams,
+                            mut reserves.streams,
+                            ran.replies,
+                        )
+                    },
+                )
+            }
+            take saved
+        },
+        _ => if is_lazy {
+            let head = pages.holder_heads(db.holders)[i]
+            if option.is_some(head.roots.collections.checkpoint) {
+                Some((
+                    pages.tree_stamp(head.roots.collections),
+                    arc.share(head.roots.collections.root),
+                ))
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
+        },
     }
     let branch_id = pages.holder_heads(db.holders)[i].id
+    let frame = replace(mut ran.frame, None)
     match db.disk {
         Some(mut state) => {
-            if let Some(take written) = take freed {
-                pager.admit_dirty(mut state.tiered, branch_id, take written)
+            if let Some(take written_box) = replace(mut ran.freed, None) {
+                pager.admit_dirty(mut state.tiered, branch_id, box.unbox(take written_box))
             }
             let size = match frame {
                 Some(raw) => format.frame_length(raw),
@@ -349,12 +385,13 @@ fn commit_prepared[R, A](
         },
         None => (),
     }
-    if let Some(take candidate) = take roots {
+    if let MaterializedRan(take candidate_box) = replace(mut ran.pages, NoRanPages) {
+        let candidate = box.unbox(take candidate_box)
         let old_bytes = manifest.keyed_root_record_bytes(
             pages.holder_heads(db.holders)[i].roots.keyed,
         )
         let count_bytes = manifest.keyed_root_record_bytes(candidate.keyed)
-        let bank = match take directory {
+        let bank = match replace(mut ran.directory, KeepDirectory) {
             ReplaceDirectory(take built) => Some(take built),
             _ => None,
         }
@@ -372,18 +409,20 @@ fn commit_prepared[R, A](
             }
         }
     }
-    if deferred_streams {
+    if ran.deferred_streams {
+        let replies = replace(mut ran.replies, pages.new_data_rows())
         coalesce_turn_stream_edits(mut db.turn_batch, take replies)
     } else if had_general_stream_ops && map.len(db.call_streams.queues) != 0u64 {
-        refresh_live_queues_after_stream_ops(mut db, replies)
+        refresh_live_queues_after_stream_ops(mut db, ran.replies)
     }
-    db.accounting.resident = live_bytes
-    if let Some(n) = tiered {
+    db.accounting.resident = ran.live
+    if let Some(n) = ran.tiered {
         db.accounting.tiered = n
     }
+    let ci = ran.info
     pages.advance_head(mut db.holders, i, ci.at)
     db.accounting.changes += 1
-    if exact {
+    if ran.exact {
         db.accounting.settled = db.accounting.changes
     }
     if db.turn_batch.active && i == 0u64 && db.turn_batch.has_followers {
@@ -405,7 +444,8 @@ fn commit_prepared[R, A](
             pages.holder_heads(db.holders)[i].head,
         ),
     )
-    let outcome: Outcome[R, A] = match take value {
+    let seen = replace(mut ran.reads, list.new())
+    let outcome: Outcome[R, A] = match option.unwrap(replace(mut ran.value, None)) {
         Ok(
             take v,
         ) => Committed(Done(
@@ -435,35 +475,12 @@ fn commit_skipped[R, A](db: Db, i: u64, take ran: Ran[R, A]) -> Outcome[R, A] {
             pages.holder_heads(db.holders)[i].head,
         ),
     )
-    match take value {
+    match option.unwrap(take value) {
         Ok(
             take v,
         ) => Committed(Done(value: take v, ticket: commit_ticket, info: None, reads: take seen)),
         Error(_) => fail("store: skipped commit must return Ok"),
     }
-}
-
-fn keyed_draft_empty(db: Db, keyed: Option[format.KeyedDraft]) -> bool {
-    match keyed {
-        None => true,
-        Some(
-            draft,
-        ) => list.len(draft.edits) == 0
-            && txn.keyed_credit_equal(draft.after, db.call_streams.keyed_credit),
-    }
-}
-
-fn draft_is_empty(db: Db, force_frame: bool, prepared: txn.Prepared) -> bool {
-    if force_frame || !prepared.can_skip {
-        return false
-    }
-    if pages.data_row_count(prepared.ops) != 0 || pages.data_row_count(prepared.stream_ops) != 0 {
-        return false
-    }
-    if !keyed_draft_empty(db, prepared.keyed) {
-        return false
-    }
-    true
 }
 
 fn draft_row_account(db: Db, i: u64, proposed: pages.Roots) -> Result[u64, Error] {
@@ -496,6 +513,7 @@ fn settle_draft[R, A](
     mut db: Db,
     i: u64,
     mut ran: Ran[R, A],
+    mut reserves: InlineReserves,
 ) -> Result[CommitAdmission, Error] waits {
     if ran.skipped {
         return Ok(Ready(NoSnapshot))
@@ -568,7 +586,7 @@ fn settle_draft[R, A](
         if !db.turn_batch.active {
             wait_for_frame_room(mut db, ran.frame)?
         }
-        return prepare_run_commit(mut db, i, mut ran)
+        return prepare_run_commit(mut db, i, mut ran, mut reserves)
     }
     match candidate_for_admission(mut db, i, mut ran) {
         Ok(()) => (),
@@ -577,7 +595,7 @@ fn settle_draft[R, A](
     }
     if has_lazy_checkpoint(db) {
         hydrate_checkpoint_holders(mut db)?
-        if let Some(mut roots) = ran.roots {
+        if let MaterializedRan(mut roots) = ran.pages {
             if option.is_some(roots.collections.checkpoint) {
                 let hydrated = failure_result_from_rep(manifest.hydrate_page_tree(
                     log_directory(db)?,
@@ -588,7 +606,7 @@ fn settle_draft[R, A](
         }
     }
     let counted = {
-        let Some(roots) = view ran.roots else {
+        let MaterializedRan(roots) = view ran.pages else {
             fail("store: settled draft has no roots")
         }
         draft_row_account(db, i, roots)
@@ -600,7 +618,7 @@ fn settle_draft[R, A](
     }
     ran.live = live_bytes
     ran.exact = true
-    let checked = prepare_run_commit(mut db, i, mut ran)?
+    let checked = prepare_run_commit(mut db, i, mut ran, mut reserves)?
     if let Ready(_) = checked {
         wait_for_frame_room(mut db, ran.frame)?
     }
@@ -621,8 +639,9 @@ fn settle_and_prepare[R, A](
     mut db: Db,
     i: u64,
     mut draft: Ran[R, A],
+    mut reserves: InlineReserves,
 ) -> Result[CommitAdmission, Error] waits {
-    let checked = settle_draft(mut db, i, mut draft)?
+    let checked = settle_draft(mut db, i, mut draft, mut reserves)?
     if (db.turn_batch.active && i == 0u64) || !directory_journal(db) {
         return Ok(take checked)
     }
@@ -645,7 +664,8 @@ fn settle_admit[R, A](
     take ran: Ran[R, A],
 ) -> Result[Outcome[R, A], Error] waits {
     let mut draft = take ran
-    let checked = settle_and_prepare(mut db, i, mut draft)?
+    let mut reserves = empty_inline_reserves()
+    let checked = settle_and_prepare(mut db, i, mut draft, mut reserves)?
     match take checked {
         Ready(take publication) => {
             if draft.skipped {
@@ -663,7 +683,7 @@ fn settle_admit[R, A](
             if let Some(problem) = reserve_tiered_freed(mut db, draft) {
                 return Ok(Refused(problem))
             }
-            match secure_direct_writes(mut db, draft.edits, draft.roots) {
+            match secure_direct_writes(mut db, draft.edits, draft.pages) {
                 Ok(()) => (),
                 Error(Full(problem)) => return Ok(Refused(problem)),
                 Error(take problem) => return Error(take problem),
@@ -672,7 +692,7 @@ fn settle_admit[R, A](
             let (
                 take outcome,
                 take frame,
-            ) = commit_prepared(mut db, i, take draft, take publication)
+            ) = commit_prepared(mut db, i, mut draft, take publication, mut reserves)
             handoff(mut db, take frame, take room)?
             Ok(take outcome)
         },
