@@ -191,6 +191,7 @@ fn main() -> io::Result<()> {
             "lean_expr_emit" => "hirsel.lean-expr-emit.v1",
             "lean_extract" => "hirsel.lean-extract.v1",
             "app_image" => "hirsel.app-image.v1",
+            "cache_cli" => "hirsel.cache-cli.v1",
             "dev_classes" => "hirsel.dev-classes.v1",
             "dev_history_desk" => "hirsel.dev-history-desk.v1",
             "dev_history_image" => "hirsel.dev-history-image.v1",
