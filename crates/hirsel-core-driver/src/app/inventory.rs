@@ -100,7 +100,7 @@ impl Package {
         class_grants(&self.grants).map(grant_text).collect()
     }
 
-    pub fn check(&self, r: &Fact, function: &str) -> Result<(), String> {
+    pub fn check(&self, r: &Fact, function: &str, dev: bool) -> Result<(), String> {
         if matches!(
             r.kind,
             Kind::Entry
@@ -163,10 +163,19 @@ impl Package {
                             | Grant::ScopedDir { .. }
                     )
                 });
-                if !matches!(
-                    dirs.into_iter().nth(index),
-                    Some(Grant::ReadOnlyDir(_) | Grant::InstalledDir(_))
-                ) {
+                let grant = dirs.into_iter().nth(index);
+                // The hosted runtime resolves staged roots by grant path. A different
+                // path would silently fall back to the workdir, or bind another slot.
+                if dev
+                    && r.kind == Kind::PlaceAssets
+                    && !matches!(grant, Some(Grant::ReadOnlyDir(path)) if path == &r.slot)
+                {
+                    return Err(format!(
+                        "app.place_assets needs ReadOnlyDir({:?}) on its named Dir parameter",
+                        r.slot
+                    ));
+                }
+                if !matches!(grant, Some(Grant::ReadOnlyDir(_) | Grant::InstalledDir(_))) {
                     return Err("asset needs a read-only Dir grant".into());
                 }
             }

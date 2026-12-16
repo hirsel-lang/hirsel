@@ -124,6 +124,8 @@ pub(super) struct InstalledCalls {
 pub(in crate::launcher) struct DevDirs {
     pub(in crate::launcher) workdir: PathBuf,
     pub(in crate::launcher) store: PathBuf,
+    /// The checked member's slot tree, held across restarts and code edits.
+    pub(in crate::launcher) assets: Option<std::sync::Arc<super::dev::DevAssets>>,
 }
 
 pub(super) struct ChildSupervisor {

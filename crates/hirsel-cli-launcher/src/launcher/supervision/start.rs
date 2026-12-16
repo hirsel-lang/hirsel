@@ -436,7 +436,18 @@ impl ChildSupervisor {
                 Self::apply_launched_recipe(&mut launch, &image);
                 let assets = match &launch.mode {
                     Mode::Describe(_) | Mode::Preview(..) | Mode::Prepare(..) => None,
-                    _ if launch.generation == [0; 32] => None,
+                    _ if launch.generation == [0; 32] => {
+                        let tree = self
+                            .dev_dirs(&launch.group.name)
+                            .and_then(|d| d.assets.as_ref());
+                        match tree
+                            .map(|t| t.root.as_fd().try_clone_to_owned())
+                            .transpose()
+                        {
+                            Ok(fd) => fd,
+                            Err(error) => return Some(Err(error)),
+                        }
+                    }
                     _ => {
                         let state = self.scratch.parent().expect("host state contains scratch");
                         match crate::launcher::assets::open_tree(state, &launch.generation) {

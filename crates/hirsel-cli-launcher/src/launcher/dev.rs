@@ -29,6 +29,8 @@ pub use desk::{DeskEndpoint, DevEndpoint};
 use images::DevImages;
 pub use images::DevPolicy;
 
+pub use super::assets::DevAssets;
+
 pub enum Open {
     Ready(Option<DevChild>, Option<PlaceReady>),
     Refused(HostReply),

@@ -252,6 +252,7 @@ DEV_TEST_CASES = ["native::tests::dev_laws::" + case for case in [
     "loopback_law::package_dev_loopback_serves_a_streamed_store",
     "place_starter::app_secrets_provision_before_first_boot",
     "place_starter::dev_compiles_guest_after_dependency_edit",
+    "place_starter::dev_place_assets_bind_only_the_declared_read_only_subtree",
     "place_starter::dev_serves_new_mapped_asset_after_edit",
     "place_starter::generated_place_serves_authenticated_rows",
     "place_starter::nested_exec_dies_with_its_caller",

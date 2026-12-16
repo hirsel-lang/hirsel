@@ -242,6 +242,9 @@ impl<'a> Supervisor<'a> {
         if image.is_place() {
             return self.open_catalogued(image, store, version);
         }
+        if self.options.assets.is_some() {
+            return Err("app.place_assets requires a serving Place".into());
+        }
         let executable = self.directory.image(image.reference.number);
         let mut args = image.exec.clone();
         args.extend(self.options.arguments.iter().cloned());

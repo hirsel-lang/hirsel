@@ -388,7 +388,12 @@ impl Host<'_> {
             )
             .with_wake(serve.idle)
             .with_serving_generation(*generation)
-            .with_asset_generation(assets.as_ref().map(|_| start.launch.generation))
+            .with_asset_generation(
+                assets
+                    .as_ref()
+                    .map(|_| start.launch.generation)
+                    .filter(|g| *g != [0; 32]),
+            )
             .with_store_id(serve.store_id)
             .with_witness(serve.witness)
             .with_move_envelope(serve.move_envelope.clone())

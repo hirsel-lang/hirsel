@@ -7,6 +7,7 @@ pub(super) struct Options {
     pub(super) timing: DevTiming,
     pub(super) server: PathBuf,
     pub(super) workdir: PathBuf,
+    pub(super) assets: Option<Arc<launcher::DevAssets>>,
     build: Vec<OsString>,
     pub(super) build_root: Option<u64>,
     /// The release memory a checked App's `app.limits` admits for this Place.
@@ -140,6 +141,7 @@ impl Options {
             name,
             workspace,
             sdk: Vec::new(),
+            assets: None,
             build: Vec::new(),
             build_root: None,
             net: false,

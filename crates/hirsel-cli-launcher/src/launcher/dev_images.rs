@@ -411,6 +411,7 @@ mod tests {
             DevDirs {
                 workdir: rig.dir.path().into(),
                 store: rig.dir.path().into(),
+                assets: None,
             },
         );
         assert!(

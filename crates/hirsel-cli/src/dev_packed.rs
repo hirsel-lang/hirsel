@@ -580,6 +580,7 @@ impl<'a> Supervisor<'a> {
         );
         let name = self.options.name.clone();
         let listener = self.listener.try_clone()?;
+        let assets = self.options.assets.clone();
         let (workdir, app_dir) = (
             self.options.workdir.clone(),
             self.directory.store.join("app"),
@@ -607,7 +608,7 @@ impl<'a> Supervisor<'a> {
                 if let Some(history) = history {
                     packed.set_history(&name, history);
                 }
-                packed.register(&name, &listener, (&workdir, &app_dir), stopped)?;
+                packed.register(&name, &listener, (&workdir, &app_dir), assets, stopped)?;
                 held.registered.insert(name);
             }
             job(packed)

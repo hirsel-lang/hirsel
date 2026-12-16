@@ -14,6 +14,42 @@ mod generation;
 use generation::materialize;
 pub use generation::open_tree;
 
+/// A dev member's private snapshot, pinned once for all its serving starts.
+/// Keep the read-only tree beneath a private temporary directory.
+#[derive(Debug)]
+pub struct DevAssets {
+    directory: tempfile::TempDir,
+    pub(super) root: File,
+}
+
+impl DevAssets {
+    pub fn stage(
+        populate: impl FnOnce(&Path) -> Result<(), Box<dyn std::error::Error>>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let directory = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let tree = directory.path().join("tree");
+        fs::create_dir(&tree)?;
+        populate(&tree)?;
+        let staged = Self {
+            root: File::open(&tree)?,
+            directory,
+        };
+        make_tree_readonly(&tree)?;
+        Ok(staged)
+    }
+}
+
+impl Drop for DevAssets {
+    fn drop(&mut self) {
+        use std::os::fd::AsFd;
+        if let Ok(parent) = File::open(self.directory.path()) {
+            let _ = super::group_dir::remove_entry(parent.as_fd(), "tree".as_ref());
+        }
+    }
+}
+
 const NEED_PART: usize = 4096;
 
 pub const MAX_ASSET_BYTES: u64 = 512 << 20;
@@ -524,6 +560,31 @@ mod tests {
     use super::generation::FAIL_AT;
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn dev_assets_keep_empty_roots_read_only_and_remove_the_snapshot() {
+        let staged = DevAssets::stage(|tree| {
+            fs::create_dir(tree.join("empty"))?;
+            fs::create_dir(tree.join("static"))?;
+            fs::write(tree.join("static/page"), b"checked")?;
+            Ok(())
+        })
+        .unwrap();
+        let private = staged.directory.path().to_owned();
+        assert_eq!(
+            fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let tree = private.join("tree");
+        for (path, mode) in [("empty", 0o555), ("static", 0o555), ("static/page", 0o444)] {
+            assert_eq!(
+                fs::metadata(tree.join(path)).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+        drop(staged);
+        assert!(!private.exists());
+    }
 
     #[test]
     fn oversized_asset_manifest_reports_requested_bytes_and_limit() {

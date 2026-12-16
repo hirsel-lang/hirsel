@@ -278,7 +278,11 @@ impl Evaluator {
                 narrowed_grants.insert(r.key.clone(), deduped);
             }
             owner
-                .check(r, functions.get(&r.key).copied().unwrap_or(""))
+                .check(
+                    r,
+                    functions.get(&r.key).copied().unwrap_or(""),
+                    selection.command == super::Command::Dev && plan.selected.contains(&r.key),
+                )
                 .map_err(fail)?;
             if matches!(
                 r.kind,

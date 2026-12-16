@@ -134,6 +134,22 @@ fn app_secrets_provision_before_first_boot() {
 }
 
 #[test]
+fn dev_place_assets_bind_only_the_declared_read_only_subtree() {
+    let law = PackageLaw::new();
+    law.write(
+        "assets.py",
+        include_str!("../../testdata/dev_place_assets.py"),
+    );
+    checked(
+        Command::new("python3")
+            .arg(law.path("assets.py"))
+            .arg(install_path().join("hirsel"))
+            .arg(platform_host())
+            .current_dir(law.dir.path()),
+    );
+}
+
+#[test]
 fn workspace_serves_edits_and_restarts() {
     let law = PackageLaw::new();
     let hirsel = installed(&law);

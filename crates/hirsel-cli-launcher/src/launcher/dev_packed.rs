@@ -272,6 +272,7 @@ impl Packed {
         member: &str,
         listener: &TcpListener,
         (workdir, app_dir): (&Path, &Path),
+        assets: Option<Arc<DevAssets>>,
         stopped: impl Fn() -> bool,
     ) -> io::Result<u64> {
         self.launcher.supervisor.add_dev_member(
@@ -279,6 +280,7 @@ impl Packed {
             DevDirs {
                 workdir: workdir.to_owned(),
                 store: app_dir.to_owned(),
+                assets,
             },
         );
         let place =
