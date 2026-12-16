@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import subprocess
 import sys
@@ -728,6 +729,53 @@ class EvidenceTest(unittest.TestCase):
             self.assertEqual(recorded[3], "v0.4.6-pre")
             self.assertEqual(recorded[4], build["hirsel_sha256"])
             self.assertEqual(recorded[5], str(manifest))
+
+    def test_pack_release_enforces_host_archive_size_limit(self):
+        pack_release = runpy.run_path(str(HERE / "pack-release"))
+        self.assertEqual(pack_release["MAX_HOST_ARCHIVE_BYTES"], 2 << 30)
+        verify_size = pack_release["verify_archive_size"]
+        pack_asset = pack_release["pack_asset"]
+        asset = pack_release["ASSET"]
+        fixture_asset = pack_release["FIXTURE_ASSET"]
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            prefix = root / "prefix"
+            (prefix / "bin").mkdir(parents=True)
+            (prefix / "bin/tool").write_bytes(b"hirsel-tool-payload" * 32)
+            cache = root / "cache"
+
+            for target, use_cache in (
+                ("x86_64-unknown-linux-gnu", True),
+                ("aarch64-unknown-linux-gnu", False),
+            ):
+                archive = root / f"hirsel-v0.6.0-pre-{target}.tar.gz"
+                pack_asset(
+                    prefix,
+                    archive,
+                    asset,
+                    target,
+                    archive_cache=cache if use_cache else None,
+                    limit=1 << 20,
+                )
+                actual = archive.stat().st_size
+                self.assertEqual(verify_size(archive, target, limit=actual), actual)
+                with self.assertRaisesRegex(
+                    ValueError,
+                    rf"{re.escape(target)}: {re.escape(archive.name)} is {actual} bytes, "
+                    rf"exceeding the {actual - 1} byte archive limit \(\+1 bytes\)",
+                ):
+                    pack_asset(
+                        prefix,
+                        archive,
+                        asset,
+                        target,
+                        archive_cache=cache if use_cache else None,
+                        limit=actual - 1,
+                    )
+
+            fixture = root / "hirsel-fixtures-v0.6.0-pre-x86_64-unknown-linux-gnu.tar.gz"
+            pack_asset(prefix, fixture, fixture_asset, "x86_64-unknown-linux-gnu", limit=1)
+            self.assertGreater(fixture.stat().st_size, 1)
 
 
 if __name__ == "__main__":
