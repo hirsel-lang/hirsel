@@ -195,6 +195,7 @@ fn main() -> io::Result<()> {
             "rebind_plan" => "hirsel.rebind-plan.v1",
             "remote_build_plan" => "hirsel.remote-build-plan.v1",
             "environment_plan" => "hirsel.environment-plan.v1",
+            "compute_parity_plan" => "hirsel.compute-parity-plan.v1",
             "internal_route" => "hirsel.internal-route.v1",
             "show_settings" => "hirsel.show-settings.v1",
             "sim_flags" => "hirsel.sim-flags.v1",

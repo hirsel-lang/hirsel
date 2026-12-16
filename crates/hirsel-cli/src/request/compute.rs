@@ -361,8 +361,11 @@ fn build_wasm(
     )?)
 }
 
-#[path = "compute_parity.rs"]
+#[path = "compute_parity_worker.rs"]
 mod parity;
+#[cfg(test)]
+#[path = "compute_parity_tests.rs"]
+mod parity_tests;
 pub(super) use parity::parity;
 
 fn write_sdk(out: &Path, wasm: &[u8], package_name: Option<&str>) -> Result<(), Error> {
