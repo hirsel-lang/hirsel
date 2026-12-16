@@ -222,8 +222,47 @@ class PendingTable {
         this.rows.clear();
     }
 }
+// Count is bounded by the pending table. Restores can exceed today's byte
+// limit, so promote the sum before it loses integer precision.
+class StoredUsage {
+    count = 0;
+    /**
+     * @type {number | bigint}
+     */
+    size = 0;
+    /**
+     * @returns {bigint}
+     */
+    get work() { return BigInt(this.count); }
+    /**
+     * @returns {bigint}
+     */
+    get bytes() { return BigInt(this.size); }
+    /**
+     * @param {number} length
+     * @param {Budget} [bounds]
+     * @returns {boolean}
+     */
+    admit(length, bounds) {
+        const next = typeof this.size === 'number' && this.size <= Number.MAX_SAFE_INTEGER - length
+            ? this.size + length : this.bytes + BigInt(length);
+        if (bounds && (next > bounds.bytes || this.count + 1 > bounds.work))
+            return false;
+        this.size = next;
+        this.count++;
+        return true;
+    }
+    /**
+     * @param {number} length
+     * @returns {void}
+     */
+    remove(length) {
+        this.size = typeof this.size === 'number' ? this.size - length : this.size - BigInt(length);
+        this.count--;
+    }
+}
 /**
- * @typedef {{ readonly bindings: StepContext; readonly identity: Pick<Scope, 'place' | 'history'>; readonly capabilities: readonly Capability['tag'][]; phase: Phase; positionDomain?: Omit<StorePosition, 'version'>; bookmark?: StorePosition; readonly queue: Fifo<Head>; readonly held: Map<bigint, Budget>; charged: Budget; page: bigint; operation: bigint; readonly operations: Map<bigint, Operation>; attempt?: bigint; lease?: bigint; scope?: Scope; streams: readonly StreamState[]; open?: Open; ended: boolean; order: bigint; readonly wants: Want[]; readonly findWant: FindWant; demand: WindowWant; readonly handles: Map<number, {id?: number; slot: number; args: Uint8Array}>; nextWire: number; readonly pending: PendingTable; pendingBytes: bigint; stored: Budget; readonly bounds: Budget; latest?: StreamId }} KernelState
+ * @typedef {{ readonly bindings: StepContext; readonly identity: Pick<Scope, 'place' | 'history'>; readonly capabilities: readonly Capability['tag'][]; phase: Phase; positionDomain?: Omit<StorePosition, 'version'>; bookmark?: StorePosition; readonly queue: Fifo<Head>; readonly held: Map<bigint, Budget>; charged: Budget; page: bigint; operation: bigint; readonly operations: Map<bigint, Operation>; attempt?: bigint; lease?: bigint; scope?: Scope; streams: readonly StreamState[]; open?: Open; ended: boolean; order: bigint; readonly wants: Want[]; readonly findWant: FindWant; demand: WindowWant; readonly handles: Map<number, {id?: number; slot: number; args: Uint8Array}>; nextWire: number; readonly pending: PendingTable; pendingBytes: bigint; stored: StoredUsage; readonly bounds: Budget; latest?: StreamId }} KernelState
  */
 /**
  * @type {Budget}
@@ -244,7 +283,7 @@ export function initialState(bindings, capabilities, wants = [], identity = { pl
         (new Fifo())), held: new Map(), charged: { bytes: 0n, work: 0n },
         page: 0n, operation: 0n, operations: new Map(), ended: false,
         order: 0n, wants, findWant: indexWants(wants), demand: { calls: 0, byte_count: 0n, head_bytes: 0 },
-        handles: new Map(), nextWire: 0, pending: new PendingTable(), pendingBytes: 0n, stored: { bytes: 0n, work: 0n }, bounds, streams: [] };
+        handles: new Map(), nextWire: 0, pending: new PendingTable(), pendingBytes: 0n, stored: new StoredUsage(), bounds, streams: [] };
 }
 /**
  * @typedef {| StepInput
@@ -617,18 +656,14 @@ export function admitCallDirect(state, key, entry, copyEntry, args, queue) {
     if (state.order === maxU64 || (queue.byteLength !== 0 && queue.byteLength !== 16) ||
         !state.open || state.ended || state.pending.get(key))
         return 'Malformed';
-    const argLen = BigInt(args.byteLength);
     if (queue.byteLength !== 0) {
-        const nextBytes = state.stored.bytes + argLen, nextWork = state.stored.work + 1n;
-        if (nextBytes > state.bounds.bytes || nextWork > state.bounds.work)
+        if (!state.stored.admit(args.byteLength, state.bounds))
             return 'Capacity';
-        state.stored.bytes = nextBytes;
-        state.stored.work = nextWork;
     }
     else {
         const { hard, reserve } = state.open;
-        const bytes = state.pendingBytes + 16n + BigInt(entry.identity.byteLength) + argLen;
-        const count = BigInt(state.pending.size + 1) - state.stored.work;
+        const bytes = state.pendingBytes + 16n + BigInt(entry.identity.byteLength) + BigInt(args.byteLength);
+        const count = BigInt(state.pending.size + 1 - state.stored.count);
         if (bytes > hard.bytes - reserve.bytes || count > hard.work - reserve.work)
             return 'Capacity';
         state.pendingBytes = bytes;
@@ -699,15 +734,7 @@ export function publishBatchDirect(state, frame, deliveries, withObservers, prec
         throw new RangeError('Page IDs exhausted');
     state.page++;
     for (let i = 0; i < deliveries.length; i++) {
-        const intent = state.pending.remove(deliveries[i].fate.intent, true);
-        if (intent) {
-            if (isStored(intent)) {
-                state.stored.bytes -= BigInt(intent.arguments.byteLength);
-                state.stored.work -= 1n;
-            }
-            else
-                state.pendingBytes -= intentBytes(intent);
-        }
+        forget(state, deliveries[i].fate.intent, true);
     }
     if (!withObservers)
         return true;
@@ -737,16 +764,15 @@ function enqueueIntent(state, intent, bounded, key = intentKey(intent.intent)) {
         return result(state, [], [], none, some({ tag: 'Malformed' }));
     const order = intent.order > state.order ? intent.order : state.order;
     if (isStored(intent)) {
-        const stored = add(state.stored, { bytes: BigInt(intent.arguments.byteLength), work: 1n });
-        if (bounded && !fits(stored, state.bounds)) {
-            return result(state, [], [], none, some({ tag: 'Capacity', value: { required: stored, hard: state.bounds, owed: [] } }));
+        const length = intent.arguments.byteLength;
+        if (!state.stored.admit(length, bounded ? state.bounds : undefined)) {
+            const required = add(state.stored, { bytes: BigInt(length), work: 1n });
+            return result(state, [], [], none, some({ tag: 'Capacity', value: { required, hard: state.bounds, owed: [] } }));
         }
-        state.stored.bytes = stored.bytes;
-        state.stored.work = stored.work;
     }
     else {
         const { hard, reserve } = state.open;
-        const bytes = state.pendingBytes + intentBytes(intent), count = BigInt(state.pending.size + 1) - state.stored.work;
+        const bytes = state.pendingBytes + intentBytes(intent), count = BigInt(state.pending.size + 1 - state.stored.count);
         if (bounded && (bytes > hard.bytes - reserve.bytes || count > hard.work - reserve.work)) {
             /**
              * @type {EndReason}
@@ -765,14 +791,12 @@ function enqueueIntent(state, intent, bounded, key = intentKey(intent.intent)) {
  * @param {IntentKey} key
  * @returns {void}
  */
-function forget(state, key) {
-    const intent = state.pending.remove(key);
+function forget(state, key, keepRetained = false) {
+    const intent = state.pending.remove(key, keepRetained);
     if (!intent)
         return;
-    if (isStored(intent)) {
-        state.stored.bytes -= BigInt(intent.arguments.byteLength);
-        state.stored.work -= 1n;
-    }
+    if (isStored(intent))
+        state.stored.remove(intent.arguments.byteLength);
     else
         state.pendingBytes -= intentBytes(intent);
 }
@@ -844,8 +868,7 @@ function pull(state, budget) {
     state.held.set(id, head.cost);
     for (const fate of head.fates ?? fatesOf(head.unit)) {
         const key = typeof fate.intent === 'bigint' ? fate.intent : intentKey(fate.intent);
-        if (state.pending.get(key)?.phase.tag !== 'Retained')
-            forget(state, key);
+        forget(state, key, true);
     }
     return result(state, [], [], some({ tag: 'Page', value: { id, unit: head.unit } }));
 }
@@ -922,8 +945,7 @@ export function step(state, input, callKey) {
             else {
                 state.pending.clear();
                 state.pendingBytes = 0n;
-                state.stored.bytes = 0n;
-                state.stored.work = 0n;
+                state.stored = new StoredUsage();
             }
             return result(state);
         }

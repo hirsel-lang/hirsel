@@ -39,13 +39,13 @@ export interface QueuedCall extends Waiter {
 export declare function refused<R>(intent: bigint, error: unknown): PendingCall<Outcome<R>>;
 export declare class TypedCall<R> implements QueuedCall {
     readonly intent: bigint;
+    readonly pendingRow: PendingIntent;
     readonly binding: Binding | undefined;
     readonly http: HttpRequest | undefined;
     private readonly decode;
-    readonly want: Want;
-    readonly args: Uint8Array;
-    readonly order: bigint;
-    readonly pendingRow: PendingIntent;
+    get want(): Want;
+    get args(): Uint8Array;
+    get order(): bigint;
     readonly answer: PendingCall<Outcome<R>>;
     slotIndex?: number;
     alarmAt?: number;
@@ -57,7 +57,7 @@ export declare class TypedCall<R> implements QueuedCall {
     reject: (error: unknown) => void;
     private bytes?;
     private decodedValue?;
-    constructor(intent: bigint, row: PendingIntent, binding: Binding | undefined, http: HttpRequest | undefined, decode: (bytes: Uint8Array) => R);
+    constructor(intent: bigint, pendingRow: PendingIntent, binding: Binding | undefined, http: HttpRequest | undefined, decode: (bytes: Uint8Array) => R);
     private read;
     validate(bytes: Uint8Array): void;
     failed(bytes: Uint8Array): boolean;

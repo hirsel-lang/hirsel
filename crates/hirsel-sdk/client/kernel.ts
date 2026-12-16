@@ -128,6 +128,29 @@ class PendingTable {
     this.rows.clear();
   }
 }
+
+// Count is bounded by the pending table. Restores can exceed today's byte
+// limit, so promote the sum before it loses integer precision.
+class StoredUsage {
+  count = 0;
+  private size: number | bigint = 0;
+
+  get work(): bigint { return BigInt(this.count); }
+  get bytes(): bigint { return BigInt(this.size); }
+
+  admit(length: number, bounds?: Budget): boolean {
+    const next = typeof this.size === 'number' && this.size <= Number.MAX_SAFE_INTEGER - length
+      ? this.size + length : this.bytes + BigInt(length);
+    if (bounds && (next > bounds.bytes || this.count + 1 > bounds.work)) return false;
+    this.size = next;
+    this.count++;
+    return true;
+  }
+  remove(length: number): void {
+    this.size = typeof this.size === 'number' ? this.size - length : this.size - BigInt(length);
+    this.count--;
+  }
+}
 export interface KernelState {
   readonly bindings: StepContext;
   readonly identity: Pick<Scope, 'place' | 'history'>;
@@ -158,7 +181,7 @@ export interface KernelState {
   pendingBytes: bigint;
   // The session Caller's stored intents, waiting, dispatched and retained: their count as `work`
   // and their argument bytes. `bounds` limits both (CLIENT-SPEC §6 "Bounds").
-  stored: Budget;
+  stored: StoredUsage;
   readonly bounds: Budget;
   // The stream whose latest position the host asked for and has no answer to yet. The `Latest`
   // frame goes out when the session is `Ready`, again after each reconnect (CLIENT-SPEC §4).
@@ -172,7 +195,7 @@ export function initialState(bindings: StepContext, capabilities: readonly Capab
   return {bindings, identity, capabilities, phase: initialPhase, queue: new Fifo<Head>(), held: new Map(), charged: {bytes: 0n, work: 0n},
     page: 0n, operation: 0n, operations: new Map(), ended: false,
     order: 0n, wants, findWant: indexWants(wants), demand: {calls: 0, byte_count: 0n, head_bytes: 0},
-    handles: new Map(), nextWire: 0, pending: new PendingTable(), pendingBytes: 0n, stored: {bytes: 0n, work: 0n}, bounds, streams: []};
+    handles: new Map(), nextWire: 0, pending: new PendingTable(), pendingBytes: 0n, stored: new StoredUsage(), bounds, streams: []};
 }
 
 // These internal inputs carry results of domain validation and session bookkeeping.
@@ -425,16 +448,12 @@ export function admitCallDirect(state: KernelState, key: bigint, entry: Want, co
   queue: Uint8Array): PendingIntent | 'Malformed' | 'Capacity' {
   if (state.order === maxU64 || (queue.byteLength !== 0 && queue.byteLength !== 16) ||
       !state.open || state.ended || state.pending.get(key)) return 'Malformed';
-  const argLen = BigInt(args.byteLength);
   if (queue.byteLength !== 0) {
-    const nextBytes = state.stored.bytes + argLen, nextWork = state.stored.work + 1n;
-    if (nextBytes > state.bounds.bytes || nextWork > state.bounds.work) return 'Capacity';
-    state.stored.bytes = nextBytes;
-    state.stored.work = nextWork;
+    if (!state.stored.admit(args.byteLength, state.bounds)) return 'Capacity';
   } else {
     const {hard, reserve} = state.open;
-    const bytes = state.pendingBytes + 16n + BigInt(entry.identity.byteLength) + argLen;
-    const count = BigInt(state.pending.size + 1) - state.stored.work;
+    const bytes = state.pendingBytes + 16n + BigInt(entry.identity.byteLength) + BigInt(args.byteLength);
+    const count = BigInt(state.pending.size + 1 - state.stored.count);
     if (bytes > hard.bytes - reserve.bytes || count > hard.work - reserve.work) return 'Capacity';
     state.pendingBytes = bytes;
   }
@@ -477,13 +496,7 @@ export function publishBatchDirect(state: KernelState, frame: Frame | undefined,
   if (state.page === maxU64) throw new RangeError('Page IDs exhausted');
   state.page++;
   for (let i = 0; i < deliveries.length; i++) {
-    const intent = state.pending.remove(deliveries[i].fate.intent, true);
-    if (intent) {
-      if (isStored(intent)) {
-        state.stored.bytes -= BigInt(intent.arguments.byteLength);
-        state.stored.work -= 1n;
-      } else state.pendingBytes -= intentBytes(intent);
-    }
+    forget(state, deliveries[i].fate.intent, true);
   }
   if (!withObservers) return true;
   state.charged.bytes += costBytes;
@@ -501,15 +514,14 @@ function enqueueIntent(state: KernelState, intent: PendingIntent, bounded: boole
   if (!state.open || state.ended || state.pending.get(key)) return result(state, [], [], none, some({tag: 'Malformed'}));
   const order = intent.order > state.order ? intent.order : state.order;
   if (isStored(intent)) {
-    const stored = add(state.stored, {bytes: BigInt(intent.arguments.byteLength), work: 1n});
-    if (bounded && !fits(stored, state.bounds)) {
-      return result(state, [], [], none, some({tag: 'Capacity', value: {required: stored, hard: state.bounds, owed: []}}));
+    const length = intent.arguments.byteLength;
+    if (!state.stored.admit(length, bounded ? state.bounds : undefined)) {
+      const required = add(state.stored, {bytes: BigInt(length), work: 1n});
+      return result(state, [], [], none, some({tag: 'Capacity', value: {required, hard: state.bounds, owed: []}}));
     }
-    state.stored.bytes = stored.bytes;
-    state.stored.work = stored.work;
   } else {
     const {hard, reserve} = state.open;
-    const bytes = state.pendingBytes + intentBytes(intent), count = BigInt(state.pending.size + 1) - state.stored.work;
+    const bytes = state.pendingBytes + intentBytes(intent), count = BigInt(state.pending.size + 1 - state.stored.count);
     if (bounded && (bytes > hard.bytes - reserve.bytes || count > hard.work - reserve.work)) {
       const reason: EndReason = {tag: 'Capacity', value: {required: {bytes, work: count}, hard, owed: []}};
       return result(state, [], [], none, some(reason));
@@ -520,13 +532,11 @@ function enqueueIntent(state: KernelState, intent: PendingIntent, bounded: boole
   state.pending.add(key, intent);
   return result(state);
 }
-function forget(state: KernelState, key: IntentKey): void {
-  const intent = state.pending.remove(key);
+function forget(state: KernelState, key: IntentKey, keepRetained = false): void {
+  const intent = state.pending.remove(key, keepRetained);
   if (!intent) return;
-  if (isStored(intent)) {
-    state.stored.bytes -= BigInt(intent.arguments.byteLength);
-    state.stored.work -= 1n;
-  } else state.pendingBytes -= intentBytes(intent);
+  if (isStored(intent)) state.stored.remove(intent.arguments.byteLength);
+  else state.pendingBytes -= intentBytes(intent);
 }
 function capacityEnd(state: KernelState, required: Budget, owed?: RecoveryIdentity[]): Transition {
   if (!state.open || state.ended) return result(state);
@@ -567,7 +577,7 @@ function pull(state: KernelState, budget: Budget): Transition {
   state.held.set(id, head.cost);
   for (const fate of head.fates ?? fatesOf(head.unit)) {
     const key = typeof fate.intent === 'bigint' ? fate.intent : intentKey(fate.intent);
-    if (state.pending.get(key)?.phase.tag !== 'Retained') forget(state, key);
+    forget(state, key, true);
   }
   return result(state, [], [], some({tag: 'Page', value: {id, unit: head.unit}}));
 }
@@ -612,8 +622,7 @@ export function step(state: KernelState, input: KernelEvent, callKey?: bigint): 
       else {
         state.pending.clear();
         state.pendingBytes = 0n;
-        state.stored.bytes = 0n;
-        state.stored.work = 0n;
+        state.stored = new StoredUsage();
       }
       return result(state);
     }

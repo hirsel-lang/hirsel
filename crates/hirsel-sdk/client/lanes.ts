@@ -38,10 +38,9 @@ export function refused<R>(intent: bigint, error: unknown): PendingCall<Outcome<
 // The validation pass and the completion read the same decoded value. The
 // bytes remain owned by this call through validation and publication.
 export class TypedCall<R> implements QueuedCall {
-  readonly want: Want;
-  readonly args: Uint8Array;
-  readonly order: bigint;
-  readonly pendingRow: PendingIntent;
+  get want(): Want { return this.pendingRow.entry; }
+  get args(): Uint8Array { return this.pendingRow.arguments; }
+  get order(): bigint { return this.pendingRow.order; }
   readonly answer: PendingCall<Outcome<R>>;
   slotIndex?: number = undefined;
   alarmAt?: number = undefined;
@@ -54,12 +53,8 @@ export class TypedCall<R> implements QueuedCall {
   private bytes?: Uint8Array = undefined;
   private decodedValue?: R = undefined;
 
-  constructor(readonly intent: bigint, row: PendingIntent, readonly binding: Binding | undefined,
+  constructor(readonly intent: bigint, readonly pendingRow: PendingIntent, readonly binding: Binding | undefined,
     readonly http: HttpRequest | undefined, private readonly decode: (bytes: Uint8Array) => R) {
-    this.want = row.entry;
-    this.args = row.arguments;
-    this.order = row.order;
-    this.pendingRow = row;
     const answer = new Promise<Outcome<R>>((ok, fail) => { this.accept = ok; this.reject = fail; }) as PendingCall<Outcome<R>> & {intent: bigint; domainError: () => boolean};
     answer.intent = intent;
     answer.domainError = noError;

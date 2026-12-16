@@ -723,7 +723,7 @@ export abstract class Session {
     const queued = this.queues.width;
     if (queued > 1) afterTurn(this.enqueuePump);
     else if (this.window) {
-      const depth = this.kernel.pending.size - Number(this.kernel.stored.work) + queued;
+      const depth = this.kernel.pending.size - this.kernel.stored.count + queued;
       const waiting = this.calls.size + this.pendingLanes.unsent + Math.max(0, queued - this.ordered.inFlight);
       this.window.flush(depth === 1 && waiting === 0 ? 0 : depth, this.clock, this.enqueuePump);
     } else this.enqueuePump();

@@ -34,6 +34,14 @@ declare class PendingTable {
     remove(key: IntentKey, keepRetained?: boolean): PendingIntent | undefined;
     clear(): void;
 }
+declare class StoredUsage {
+    count: number;
+    private size;
+    get work(): bigint;
+    get bytes(): bigint;
+    admit(length: number, bounds?: Budget): boolean;
+    remove(length: number): void;
+}
 export interface KernelState {
     readonly bindings: StepContext;
     readonly identity: Pick<Scope, 'place' | 'history'>;
@@ -65,7 +73,7 @@ export interface KernelState {
     nextWire: number;
     readonly pending: PendingTable;
     pendingBytes: bigint;
-    stored: Budget;
+    stored: StoredUsage;
     readonly bounds: Budget;
     latest?: StreamId;
 }

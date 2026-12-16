@@ -81,25 +81,22 @@ export function refused(intent, error) {
  */
 export class TypedCall {
     intent;
+    pendingRow;
     binding;
     http;
     decode;
     /**
-     * @type {Want}
+     * @returns {Want}
      */
-    want;
+    get want() { return this.pendingRow.entry; }
     /**
-     * @type {Uint8Array}
+     * @returns {Uint8Array}
      */
-    args;
+    get args() { return this.pendingRow.arguments; }
     /**
-     * @type {bigint}
+     * @returns {bigint}
      */
-    order;
-    /**
-     * @type {PendingIntent}
-     */
-    pendingRow;
+    get order() { return this.pendingRow.order; }
     /**
      * @type {PendingCall<Outcome<R>>}
      */
@@ -158,20 +155,17 @@ export class TypedCall {
     decodedValue = undefined;
     /**
      * @param {bigint} intent
-     * @param {PendingIntent} row
+     * @param {PendingIntent} pendingRow
      * @param {Binding | undefined} binding
      * @param {HttpRequest | undefined} http
      * @param {(bytes: Uint8Array) => R} decode
      */
-    constructor(intent, row, binding, http, decode) {
+    constructor(intent, pendingRow, binding, http, decode) {
         this.intent = intent;
+        this.pendingRow = pendingRow;
         this.binding = binding;
         this.http = http;
         this.decode = decode;
-        this.want = row.entry;
-        this.args = row.arguments;
-        this.order = row.order;
-        this.pendingRow = row;
         const answer = (/**
          * @type {PendingCall<Outcome<R>> & {intent: bigint; domainError: () => boolean}}
          */

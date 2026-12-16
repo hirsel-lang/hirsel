@@ -105,11 +105,11 @@ test('memory ledger isolates colliding queues, replacement slots and retained re
 });
 
 const none = {tag: 'None'};
-async function openOrdered(t, wants, credit) {
+async function openOrdered(t, wants, credit, settings) {
   const storage = new sdk.MemoryStorage(), calls = [], windows = [];
   let emit, handle = 0n;
   const client = await sdk.Client.open({
-    storage, url: 'wss://service.invalid/', wants, kinds: wants.map(() => 'transact'),
+    storage, settings, url: 'wss://service.invalid/', wants, kinds: wants.map(() => 'transact'),
     socket() {
       const link = {close() {}, bufferedAmount: 0, send(raw) {
         const frame = Frame.decode(raw);
@@ -137,6 +137,56 @@ async function openOrdered(t, wants, credit) {
   await client.whenReady();
   return {client, storage, calls, windows, emit};
 }
+
+test('stored count and bytes refill on success but stay charged for a retained error until acknowledgement', async t => {
+  const {client, storage, calls, emit} = await openOrdered(t, [want], 8,
+    {'client.queue.intents_max': 2, 'client.queue.bytes_max': 3});
+  const submit = arg => client.call(want, arg, raw => raw[0] === 1 ? {tag: 'Error'} : raw[0]);
+  const arg = bytes(1, 2), first = submit(arg);
+  arg.fill(99);
+  await assert.rejects(submit(bytes(3, 4)), {code: 'CallQueueFull'});
+  const second = submit(bytes(5));
+  await assert.rejects(submit(bytes()), {code: 'CallQueueFull'});
+  await t.waitFor(() => assert.equal(calls.length, 2));
+  const reply = ({handle, epoch, position, send_id, arg}) =>
+    ({handle, epoch, position, send_id, result: {tag: 'Decided', value: {tag: 'Returned', value: arg}}});
+  emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [], calls.map(reply), none, none]});
+  assert.deepEqual(await first, {tag: 'Returned', value: {tag: 'Error'}});
+  assert.deepEqual(await second, {tag: 'Returned', value: 5});
+  await assert.rejects(submit(bytes(6, 7)), {code: 'CallQueueFull'});
+  assert.deepEqual(Object.values((await storage.read()).queue).map(row => row.intent), [first.intent]);
+  const third = submit(bytes(8));
+  await client.acknowledge(first.intent);
+  const fourth = submit(bytes(9, 10));
+  await t.waitFor(() => assert.equal(calls.length, 4));
+  assert.deepEqual(calls.map(c => [c.position, ...c.arg]), [[0n, 1, 2], [1n, 5], [2n, 8], [3n, 9, 10]]);
+  emit({tag: 'Batch', values: [2n, {tag: 'Holder'}, 0n, [], [], [], calls.slice(2).map(reply), none, none]});
+  assert.deepEqual(await Promise.all([third, fourth]), [8, 9].map(value => ({tag: 'Returned', value})));
+  assert.deepEqual((await storage.read()).queue, {});
+});
+
+test('restoring above the safe integer range reports exact capacity and frees exactly the restored bytes', async () => {
+  const {initialState, step} = await import(`${sdk.dir}/kernel.js`);
+  const limit = BigInt(Number.MAX_SAFE_INTEGER);
+  const state = initialState({wants: 1, hasCredentialSource: false}, [], [want], undefined, {bytes: limit, work: 3n});
+  const host = value => step(state, {tag: 'Host', value}).refusal;
+  assert.deepEqual(host({tag: 'Open', value: {required: [], hard: {bytes: 4096n, work: 64n},
+    reserve: {bytes: 64n, work: 1n}}}), none);
+  // Seed the aggregate without allocating petabytes of arguments.
+  state.stored.admit(Number.MAX_SAFE_INTEGER);
+  const queue = new Uint8Array(16), id = new Uint8Array(16);
+  step(state, {tag: 'Restore', intent: {intent: id, order: 1n, entry: want, queue,
+    arguments: bytes(1, 2), phase: {tag: 'Queued'}}});
+  const call = {tag: 'Call', values: [new Uint8Array(16).fill(3), want, bytes(), none, queue]};
+  assert.deepEqual(host(call), {tag: 'Some', value: {tag: 'Capacity', value: {
+    required: {bytes: limit + 2n, work: 3n}, hard: {bytes: limit, work: 3n}, owed: []}}});
+  step(state, {tag: 'Forget', intents: [0n]});
+  assert.equal(state.stored.bytes, limit);
+  assert.deepEqual(host(call), none);
+  step(state, {tag: 'Forget'});
+  assert.equal(state.stored.bytes, 0n);
+  assert.equal(state.stored.work, 0n);
+});
 
 test('interleaved ordered replies advance each durable prefix through its last row', async t => {
   const {client, storage, calls, emit} = await openOrdered(t, [want], 64);
