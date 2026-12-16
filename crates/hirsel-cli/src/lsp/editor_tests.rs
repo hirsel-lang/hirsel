@@ -6,7 +6,7 @@ mod package_mode_tests;
 #[test]
 fn stdio_shadow_references_and_rename_select_one_declaration() {
     let app_source = format!("{P1_APP}fn shadow(n: u64) -> u64 {{ let n = n + 1; n }}\n");
-    p1(&app_source, LIB_GOOD, |client, app, _, source| {
+    p1(&app_source, LIB_GOOD, |client, app, lib, source| {
         let row = source.lines().count() - 1;
         let line = source.lines().last().unwrap();
         let starts = |sites: &Value| {
@@ -17,7 +17,24 @@ fn stdio_shadow_references_and_rename_select_one_declaration() {
                 .map(|s| s["range"]["start"]["character"].as_u64().unwrap() as usize)
                 .collect::<Vec<_>>()
         };
-        for (id, used, decl) in [(2, "n +", "n:"), (3, "n }", "n =")] {
+        let files = BTreeMap::from([
+            (app.to_owned(), (Some(1), source.to_owned())),
+            (lib.to_owned(), (Some(1), LIB_GOOD.to_owned())),
+        ]);
+        for (id, used, decl, expected_line) in [
+            (
+                2,
+                "n +",
+                "n:",
+                "fn shadow(fresh: u64) -> u64 { let n = fresh + 1; n }",
+            ),
+            (
+                3,
+                "n }",
+                "n =",
+                "fn shadow(n: u64) -> u64 { let fresh = n + 1; fresh }",
+            ),
+        ] {
             let expected = [line.find(decl).unwrap(), line.find(used).unwrap()];
             let mut query = at(app, source, row, used);
             query["context"] = json!({"includeDeclaration": true});
@@ -26,10 +43,12 @@ fn stdio_shadow_references_and_rename_select_one_declaration() {
             let mut query = at(app, source, row, used);
             query["newName"] = json!("fresh");
             client.request(id + 10, "textDocument/rename", query);
-            assert_eq!(
-                starts(&client.response(id + 10)["result"]["documentChanges"][0]["edits"]),
-                expected
-            );
+            let reply = client.response(id + 10);
+            let (edited, after) =
+                rename_tests::apply_workspace_edits(&reply["result"], &files, "utf-16");
+            assert_eq!(edited, std::collections::BTreeSet::from([app.to_owned()]));
+            assert_eq!(after[app], format!("{P1_APP}{expected_line}\n"));
+            assert_eq!(after[lib], LIB_GOOD);
         }
     });
 }
@@ -580,7 +599,7 @@ fn references_require_complete_members_and_follow_repairs() {
                 .contains("app/main.hirsel")
         );
         client.request(3, "textDocument/rename", rename);
-        assert_eq!(client.response(3)["error"]["code"], -32602);
+        rename_tests::assert_rename_refused(&client.response(3));
         client.change(app, 3, json!([{"text": source}]));
         client.request(4, "textDocument/references", refs.clone());
         assert_eq!(client.response(4)["result"].as_array().unwrap().len(), 3);

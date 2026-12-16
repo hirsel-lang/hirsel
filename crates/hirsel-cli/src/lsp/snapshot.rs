@@ -280,7 +280,7 @@ impl EditorSnapshot {
             files: product.files.clone(),
             paths: context.files.clone(),
             resolutions: check.resolutions.clone(),
-            complete: analysis::complete(product, check),
+            complete: Graph::complete(product, check),
             callables: check.callables.clone(),
             field_types: check.field_types.clone(),
         });

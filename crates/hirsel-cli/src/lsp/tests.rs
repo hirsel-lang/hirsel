@@ -8,6 +8,8 @@ mod formatting_tests;
 mod hcfg_tests;
 #[path = "image_navigation.rs"]
 mod image_navigation;
+#[path = "rename_tests.rs"]
+mod rename_tests;
 #[path = "workspace_tests.rs"]
 mod workspace_tests;
 
@@ -194,7 +196,7 @@ fn stdio_editor_queries() {
     let mut rename = query(&app, 3, archived_call);
     rename["newName"] = json!("different");
     client.request(17, "textDocument/rename", rename);
-    assert_eq!(client.response(17)["error"]["code"], -32602);
+    rename_tests::assert_rename_refused(&client.response(17));
     client.open(&target, archive_source);
     client.request(15, "textDocument/hover", query(&target, 1, 7));
     let archived_hover = client.response(15);
@@ -781,7 +783,7 @@ pub(super) fn point(line: &str, offset: usize, row: usize, encoding: &str) -> Va
     json!({"line": row, "character": character})
 }
 
-fn range_text(line: &str, text: &str, row: usize, encoding: &str) -> Value {
+pub(super) fn range_text(line: &str, text: &str, row: usize, encoding: &str) -> Value {
     let start = line.find(text).unwrap();
     json!({"start": point(line, start, row, encoding), "end": point(line, start + text.len(), row, encoding)})
 }
@@ -936,52 +938,5 @@ fn stdio_references_follow_bindings_across_files() {
             .unwrap_or_else(|| panic!("{reply}"));
         assert_eq!(hits.len(), 3);
         assert!(hits.iter().all(|hit| hit["uri"] == file_uri(app)));
-    });
-}
-
-#[test]
-fn stdio_rename_rejects_capture_and_versions_workspace_edits() {
-    p1(P1_APP, LIB_GOOD, |client, app, lib, source| {
-        let mut query = at(lib, LIB_GOOD, 0, "value");
-        client.request(2, "textDocument/prepareRename", query.clone());
-        assert_eq!(client.response(2)["result"]["placeholder"], "value");
-        query["newName"] = json!("quantity");
-        client.request(3, "textDocument/rename", query);
-        let reply = client.response(3);
-        let changes = reply["result"]["documentChanges"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{reply}"));
-        assert_eq!(changes.len(), 2);
-        assert_eq!(
-            changes[0]["textDocument"],
-            json!({"uri": file_uri(app), "version": 1})
-        );
-        assert_eq!(changes[0]["edits"].as_array().unwrap().len(), 3);
-        assert_eq!(
-            changes[1]["textDocument"],
-            json!({"uri": file_uri(lib), "version": 1})
-        );
-        let mut query = at(app, source, 5, "item }");
-        query["newName"] = json!("answer");
-        client.request(4, "textDocument/rename", query);
-        let reply = client.response(4);
-        let edits = reply["result"]["documentChanges"][0]["edits"]
-            .as_array()
-            .unwrap();
-        let line = source.lines().nth(5).unwrap();
-        let positions = edits
-            .iter()
-            .map(|e| e["range"]["start"]["character"].as_u64().unwrap() as usize)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            positions,
-            [line.find("item =").unwrap(), line.rfind("item }").unwrap()]
-        );
-        for (id, name) in [(5, "let"), (6, "dep")] {
-            let mut query = at(app, source, 5, "item }");
-            query["newName"] = json!(name);
-            client.request(id, "textDocument/rename", query);
-            assert_eq!(client.response(id)["error"]["code"], -32602);
-        }
     });
 }

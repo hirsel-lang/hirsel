@@ -2,9 +2,9 @@ use super::diagnostics::uri;
 use super::navigation::range;
 use super::snapshot::EditorSnapshot;
 use super::text::{Encoding, Position};
-use hirsel_core_driver::FileProduct;
 use hirsel_core_driver::analysis::Key;
-use hirsel_core_driver::editor_cache::Callable;
+use hirsel_core_driver::editor_cache::{Callable, Check};
+use hirsel_core_driver::{CheckProduct, FileProduct};
 use hirsel_core_resolve::{NameIndex, Resolution, ResolutionScratch};
 use hirsel_core_syntax::{ParseMode, Span, Symbols, SyntaxFile, TokenKind, lex, parse_bytes};
 use serde_json::{Value, json};
@@ -32,6 +32,24 @@ pub(super) struct Graph {
 }
 
 impl Graph {
+    pub(super) fn complete(product: &CheckProduct, check: &Check) -> bool {
+        product.index.diagnostics.is_empty()
+            && product.resources.is_empty()
+            && product.incomplete.is_empty()
+            && product.files.len() == check.resolutions.len()
+            && product
+                .files
+                .iter()
+                .zip(&check.resolutions)
+                .all(|(file, rows)| {
+                    file.syntax.items.len() == rows.len()
+                        && file.syntax.items.iter().all(|item| !item.has_errors)
+                        && rows
+                            .iter()
+                            .all(|row| row.diagnostics.is_empty() && row.resource_refusal.is_none())
+                })
+    }
+
     fn validates(&self, changed: &BTreeMap<PathBuf, String>) -> bool {
         if !self.paths.values().any(|path| changed.contains_key(path)) {
             return true;
@@ -136,7 +154,7 @@ impl EditorSnapshot {
         position: Position,
         encoding: Encoding,
     ) -> Option<Value> {
-        let (_, span, name) = self.rename_target(path, position, encoding)?;
+        let (_, span, name) = self.rename_target(path, position, encoding).ok()?;
         Some(json!({"range": range(self.origins.get(path)?, span, encoding)?, "placeholder": name}))
     }
 
@@ -150,9 +168,7 @@ impl EditorSnapshot {
         if !identifier(new_name) {
             return Err("The new name must be a Hirsel identifier");
         }
-        let (key, _, original) = self
-            .rename_target(path, position, encoding)
-            .ok_or("Rename requires a writable, unambiguous binding and complete scope")?;
+        let (key, _, original) = self.rename_target(path, position, encoding)?;
         let mut edits = Edits::new();
         for site in self.references.occurrences(key) {
             let source = self
@@ -176,7 +192,8 @@ impl EditorSnapshot {
             let mut source = std::str::from_utf8(&source.bytes)
                 .map_err(|_| "Rename source is invalid UTF-8")?
                 .to_owned();
-            for edit in edits.iter().rev() {
+            let ordered = ordered_edits(edits).ok_or("Rename edits overlap")?;
+            for edit in ordered.into_iter().rev() {
                 source.replace_range(edit.span.start as usize..edit.span.end as usize, &edit.text);
             }
             changed.insert(path.clone(), source);
@@ -188,20 +205,32 @@ impl EditorSnapshot {
             .ok_or("Rename source changed")
     }
 
+    fn has_generated_declarations(&self, path: &Path) -> bool {
+        self.graphs.iter().any(|graph| {
+            graph.files.iter().any(|file| {
+                !file.syntax.generated_origins.is_empty()
+                    && graph.paths.get(&file.file).is_some_and(|p| p == path)
+            })
+        })
+    }
+
     fn rename_target(
         &self,
         path: &Path,
         position: Position,
         encoding: Encoding,
-    ) -> Option<(&Key, Span, &str)> {
+    ) -> Result<(&Key, Span, &str), &'static str> {
+        let unsupported = "Rename requires a writable, unambiguous binding and complete scope";
         let (key, span) = self
-            .references
-            .at(path, self.offset(path, position, encoding)?)?;
+            .offset(path, position, encoding)
+            .and_then(|offset| self.references.at(path, offset))
+            .ok_or(unsupported)?;
         let declaration = self
             .references
             .occurrences(key)
-            .find(|site| site.declaration)?;
-        self.editable(&declaration.path)?;
+            .find(|site| site.declaration)
+            .ok_or(unsupported)?;
+        self.editable(&declaration.path).ok_or(unsupported)?;
         let supported = match key {
             Key::Definition(def, _) => !matches!(def.0.name.as_str(), "main" | "_"),
             Key::Binder(..) => true,
@@ -217,17 +246,23 @@ impl EditorSnapshot {
                 graph.paths.values().any(|path| path == &declaration.path) && !graph.complete
             })
         {
-            return None;
+            return Err(unsupported);
+        }
+        if self
+            .references
+            .occurrences(key)
+            .any(|site| self.has_generated_declarations(&site.path))
+        {
+            return Err("Rename is not supported in files with generated declarations");
         }
         let written = self
             .origins
-            .get(path)?
-            .bytes
-            .get(span.start as usize..span.end as usize)?;
-        let written = std::str::from_utf8(written)
-            .ok()
-            .filter(|name| identifier(name))?;
-        Some((key, span, written))
+            .get(path)
+            .and_then(|text| text.bytes.get(span.start as usize..span.end as usize))
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .filter(|name| identifier(name))
+            .ok_or(unsupported)?;
+        Ok((key, span, written))
     }
 
     pub(super) fn workspace_edit(&self, edits: &Edits, encoding: Encoding) -> Option<Value> {
@@ -235,13 +270,7 @@ impl EditorSnapshot {
         for (path, edits) in edits {
             let text = self.editable(path)?;
             let version = self.inputs.overlay.get(path).map(|doc| doc.version);
-            let mut ordered = edits.iter().collect::<Vec<_>>();
-            ordered.sort_by_key(|edit| (edit.span.start, edit.span.end));
-            if ordered.windows(2).any(|pair| {
-                pair[0].span.end > pair[1].span.start || pair[0].span.start == pair[1].span.start
-            }) {
-                return None;
-            }
+            let ordered = ordered_edits(edits)?;
             let encoded = ordered
                 .into_iter()
                 .map(|edit| {
@@ -257,6 +286,17 @@ impl EditorSnapshot {
         }
         Some(json!({"documentChanges": changes}))
     }
+}
+
+fn ordered_edits(edits: &[Edit]) -> Option<Vec<&Edit>> {
+    let mut ordered = edits.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|edit| (edit.span.start, edit.span.end));
+    if ordered.windows(2).any(|pair| {
+        pair[0].span.end > pair[1].span.start || pair[0].span.start == pair[1].span.start
+    }) {
+        return None;
+    }
+    Some(ordered)
 }
 
 fn identifier(name: &str) -> bool {

@@ -1,4 +1,6 @@
-use super::{Client, capture, cli, driver, file_uri, folder, has_rule, manifest, point, write};
+use super::{
+    Client, capture, cli, driver, file_uri, folder, has_rule, manifest, point, rename_tests, write,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -61,9 +63,16 @@ fn detached_buffers_use_the_toolchain_without_a_disk_file() {
     query["newName"] = json!("length");
     client.request(5, "textDocument/rename", query);
     let rename = client.response(5);
-    let edits = &rename["result"]["documentChanges"][0]["edits"];
-    assert_eq!(edits.as_array().map(Vec::len), Some(2), "{rename}");
-    assert_eq!(edits[0]["newText"], "length");
+    let before_files = BTreeMap::from([(path.clone(), (Some(1), source.clone()))]);
+    let (edited, after_files) =
+        rename_tests::apply_workspace_edits(&rename["result"], &before_files, "utf-16");
+    assert_eq!(edited, std::collections::BTreeSet::from([path.clone()]));
+    assert_eq!(
+        after_files[&path],
+        format!(
+            "fn collect() -> u64 {{ let _ = std.string.starts_with(\"hirsel\", \"hir\"); let length = 1u64; length }}\n{bad}\n"
+        )
+    );
     client.shutdown(6);
 
     let mut client = Client::start(&driver, &root, &cache);

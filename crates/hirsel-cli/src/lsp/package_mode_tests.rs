@@ -561,11 +561,25 @@ fn d6_stdio_lsp_editable_vs_pinned_read_only_packages() {
         let mut ed_rename = ed_val_pos;
         ed_rename["newName"] = json!("amount");
         client.request(6, "textDocument/rename", ed_rename);
-        let ed_changes = client.response(6)["result"]["documentChanges"]
-            .as_array()
-            .unwrap()
-            .clone();
-        assert_eq!(ed_changes.len(), 2);
+        let ed_reply = client.response(6);
+        let before_files = BTreeMap::from([
+            (app_file.clone(), (Some(1), app_source.to_owned())),
+            (editable_file.clone(), (Some(1), dep_source.to_owned())),
+        ]);
+        let (edited, after_files) =
+            rename_tests::apply_workspace_edits(&ed_reply["result"], &before_files, encoding);
+        assert_eq!(
+            edited,
+            std::collections::BTreeSet::from([app_file.clone(), editable_file.clone()])
+        );
+        assert_eq!(
+            after_files[&app_file],
+            app_source.replace("editable.value()", "editable.amount()")
+        );
+        assert_eq!(
+            after_files[&editable_file],
+            dep_source.replace("pub fn value()", "pub fn amount()")
+        );
 
         let pin_val_pos = json!({
             "textDocument": {"uri": file_uri(&app_file)},
@@ -576,7 +590,7 @@ fn d6_stdio_lsp_editable_vs_pinned_read_only_packages() {
         let mut pin_rename = pin_val_pos;
         pin_rename["newName"] = json!("amount");
         client.request(8, "textDocument/rename", pin_rename);
-        assert_eq!(client.response(8)["error"]["code"], -32602);
+        rename_tests::assert_rename_refused(&client.response(8));
 
         let ca_params = |path: &Path, row: usize| {
             json!({
