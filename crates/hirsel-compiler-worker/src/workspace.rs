@@ -568,6 +568,9 @@ impl Member {
         {
             return Ok(Prepared::Facts(rows));
         }
+        if request.library.image().is_none() {
+            toolchain.images.release_composition();
+        }
         // Image stamps include diagnostic names. Keep the package-relative names
         // through image selection so an exact pin shared with the toolchain
         // doesn't invalidate every installed image above it. Only sources still

@@ -875,6 +875,25 @@ impl DiskIndex {
         }
         Ok(None)
     }
+    /// Verify the section directory and just the pages already demanded
+    /// when a workspace reopens this image from its installation.
+    pub(crate) fn recheck(&self, store: &Store) -> bool {
+        let Some(pages) = self.pages.get() else {
+            return true;
+        };
+        let Some(&(_, hash)) = self.root.get() else {
+            return false;
+        };
+        matches!(store.get_shared(hash), Ok(Some(_)))
+            && pages
+                .pages
+                .iter()
+                .zip(&pages.sections.pages)
+                .all(|(page, &key)| {
+                    page.get().is_none() || matches!(store.get_shared(key), Ok(Some(_)))
+                })
+    }
+
     pub fn checked_pages(&self) -> usize {
         self.checked.load(Ordering::Relaxed)
     }

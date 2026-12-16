@@ -255,7 +255,11 @@ impl Images<'_> {
         }
         let mut files = 0;
         if image.is_none() {
-            let base = CoreImage::compose(self.toolchain, &images(done, &below))?;
+            let layers = images(done, &below);
+            let base = match &mut workspace {
+                Some(build) => build.memo.compose(self.toolchain, &layers, true)?,
+                None => CoreImage::compose(self.toolchain, &layers)?,
+            };
             input.store = path.clone();
             files = input.inputs.packages[0].sources.len();
             // Checked as the checker: no record names a host's code generator.
@@ -420,6 +424,7 @@ pub(super) type Projection<'a> =
 #[derive(Default)]
 pub struct WorkspaceImages {
     produced: BTreeMap<ContentHash, Arc<PackageImage>>,
+    prefix: Option<Box<Prefix>>,
 }
 
 struct WorkspaceBuild<'a, 'p> {
@@ -429,6 +434,23 @@ struct WorkspaceBuild<'a, 'p> {
 }
 
 impl WorkspaceImages {
+    /// An owner checked from source needs no previous composition. Keep
+    /// individual verified packages available for later owners.
+    pub fn release_composition(&mut self) {
+        self.prefix = None;
+    }
+
+    fn compose(
+        &mut self,
+        base: &Arc<CoreImage>,
+        images: &[Arc<PackageImage>],
+        producing: bool,
+    ) -> io::Result<Arc<CoreImage>> {
+        hirsel_core_ids::published::catch_io(|| {
+            super::compose(base, images, Some((&mut self.prefix, producing)))
+        })
+    }
+
     /// Prepare exactly the images required by this request. A returned key
     /// identifies the owner's completed source projection. Otherwise the
     /// owner must still be checked over the prepared dependencies.
@@ -445,7 +467,7 @@ impl WorkspaceImages {
             project,
             selected: None,
         };
-        prepare_images(
+        let outcome = prepare_images(
             compiler,
             request,
             Some(owner),
@@ -454,6 +476,9 @@ impl WorkspaceImages {
             &mut Meter::new(false),
             Some(&mut build),
         )?;
+        if !matches!(outcome, PackageImagesOutcome::Used(_)) {
+            build.memo.release_composition();
+        }
         Ok(build.selected)
     }
 }
@@ -476,7 +501,7 @@ fn prepare_images(
     stores: &ImageStores<'_>,
     remote: Option<&dyn crate::remote_access::ImageRemote>,
     meter: &mut Meter,
-    workspace: Option<&mut WorkspaceBuild<'_, '_>>,
+    mut workspace: Option<&mut WorkspaceBuild<'_, '_>>,
 ) -> io::Result<PackageImagesOutcome> {
     let (toolchain, reachable) = match &request.library {
         LibraryInput::Image(image) => (Arc::clone(image), false),
@@ -514,7 +539,7 @@ fn prepare_images(
             root
         })
         .collect();
-    let done = if let Some(workspace) = workspace {
+    let done = if let Some(workspace) = workspace.as_deref_mut() {
         // Only a published owner can supply an image. Local members (and
         // their test sources) always go through the ordinary consumer check.
         let selected = member.cloned().map(|id| plan.visit(id));
@@ -572,7 +597,10 @@ fn prepare_images(
             .collect();
         remote.rests_on(&builders);
     }
-    let composed = CoreImage::compose(&toolchain, &composed_images)?;
+    let composed = match workspace {
+        Some(build) => build.memo.compose(&toolchain, &composed_images, false)?,
+        None => CoreImage::compose(&toolchain, &composed_images)?,
+    };
     for package in &mut request.inputs.packages {
         if order.contains(&package.package) {
             package.sources.clear();
@@ -584,4 +612,70 @@ fn prepare_images(
         LibraryInput::Image(composed)
     };
     Ok(PackageImagesOutcome::Used(files))
+}
+
+#[test]
+fn workspace_extends_only_an_identical_ordered_image_prefix() {
+    let compiler = hirsel_compiler_id::IDENTITY;
+    let temp = tempfile::tempdir().unwrap();
+    let core = PackageProduct::bundled(compiler, temp.path(), &mut Meter::new(false))
+        .unwrap()
+        .image;
+    let build = |name: &str| {
+        let mut request =
+            crate::test_requests::request("pub fn value() -> u64 { 7u64 }", temp.path());
+        request.inputs.packages[0].package = package(name);
+        request.store = temp.path().join(name);
+        let key = ContentHash::of_bytes(name.as_bytes());
+        let image = Driver::new(compiler.checker())
+            .produce_package_image(request, &core, key, &mut Meter::new(false), None)
+            .unwrap();
+        let ProducedPackageImage::Image(Some(image)) = image else {
+            panic!("expected an image");
+        };
+        image
+    };
+    let a = build("first");
+    let b = build("second");
+    let mut workspace = WorkspaceImages::default();
+    let one = workspace
+        .compose(&core, std::slice::from_ref(&a), true)
+        .unwrap();
+    let rows = a.indexed.decoded_rows();
+    assert!(rows > 0);
+    drop(one);
+    let layers = [a.clone(), b.clone()];
+    let both = workspace.compose(&core, &layers, false).unwrap();
+    assert_eq!(a.indexed.decoded_rows(), rows);
+    let fresh = CoreImage::compose(&core, &layers).unwrap();
+    assert_eq!(both.identity, fresh.identity);
+    let paths = |image: &CoreImage| {
+        let directory = image.directory().unwrap();
+        directory
+            .index
+            .definitions()
+            .map(|(id, _)| directory.index.definition_path(id))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(&both), paths(&fresh));
+    let reopen = |image: &PackageImage| {
+        PackageImage::open(
+            compiler,
+            image.store.root(),
+            image.root.source_stamp,
+            vec![],
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let again = workspace
+        .compose(&core, &[reopen(&a), reopen(&b)], false)
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &both.directory().unwrap(),
+        &again.directory().unwrap()
+    ));
+    let reversed = workspace.compose(&core, &[b, a], false).unwrap();
+    assert_ne!(reversed.identity, both.identity);
+    assert_ne!(paths(&reversed), paths(&both));
 }

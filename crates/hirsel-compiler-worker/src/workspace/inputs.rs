@@ -131,7 +131,7 @@ type Captured = Result<(Content, [u8; 32]), String>;
 
 pub(super) struct Toolchain {
     compiler: CompilerIdentity,
-    images: image::WorkspaceImages,
+    pub(super) images: image::WorkspaceImages,
     projections: BTreeMap<ContentHash, Facts>,
     kit: Result<Option<InstalledCheck>, String>,
     core: Option<Arc<CoreImage>>,

@@ -22,6 +22,7 @@ pub(crate) struct Layer {
     package: PackageId,
     store: Store,
     reader: Arc<Reader>,
+    declarations: ContentHash,
     files: std::ops::Range<usize>,
     sources: std::ops::Range<u32>,
 }
@@ -240,42 +241,145 @@ impl CoreImage {
             parts.iter().map(Vec::as_slice),
         );
         crate::working_sets::COMPOSED_IMAGES.get_or(Some(key), || {
-            hirsel_core_ids::published::catch_io(|| compose(toolchain, images))
+            hirsel_core_ids::published::catch_io(|| compose(toolchain, images, None))
         })
     }
 }
-fn compose(toolchain: &Arc<CoreImage>, images: &[Arc<PackageImage>]) -> io::Result<Arc<CoreImage>> {
+
+// A workspace checks images children first. Keep only the last composition,
+// never a chain of snapshots. A prefix can be extended only before sealing:
+// sealing merges extensions and assigns table descriptors for the whole set.
+struct Prefix {
+    images: Vec<Arc<PackageImage>>,
+    view: CoreImage,
+    pending: Option<Pending>,
+}
+
+type Ordinals = rustc_hash::FxHashMap<DefPath, u32>;
+
+struct Pending {
+    index: NameIndex,
+    library: Library,
+    decls: Ordinals,
+    functions: Ordinals,
+    constants: Ordinals,
+    named_definitions: Ordinals,
+}
+
+impl Prefix {
+    fn matches(&self, base: &Arc<CoreImage>, images: &[Arc<PackageImage>]) -> bool {
+        let Some(composition) = &self.view.composition else {
+            return false;
+        };
+        Arc::ptr_eq(&composition.toolchain, base)
+            && self.images.len() <= images.len()
+            && self
+                .images
+                .iter()
+                .zip(images)
+                .zip(&composition.layers)
+                .all(|((old, new), layer)| {
+                    if Arc::ptr_eq(old, new) {
+                        return true;
+                    }
+                    // A shipped image was reopened by key (root and imports
+                    // checked). Require the same store and recheck all records
+                    // used to build this layer. On a miss let ordinary composition
+                    // report the first failing read in its original order.
+                    old.identity == new.identity
+                        && old.builders == new.builders
+                        && old.store.root() == new.store.root()
+                        && matches!(new.store.get_shared(new.root.directory), Ok(Some(_)))
+                        && matches!(new.store.get_shared(layer.declarations), Ok(Some(_)))
+                        && old.indexed.recheck(&new.store)
+                })
+    }
+
+    fn resume(self) -> Option<(Pending, ImageDirectory, Vec<Layer>)> {
+        // Only move the directory back when the last check has let go.
+        let pending = self.pending?;
+        let directory = Arc::try_unwrap(self.view.directory.into_inner()?).ok()?;
+        Some((pending, directory, self.view.composition?.layers))
+    }
+}
+
+fn compose(
+    toolchain: &Arc<CoreImage>,
+    images: &[Arc<PackageImage>],
+    mut workspace: Option<(&mut Option<Box<Prefix>>, bool)>,
+) -> io::Result<Arc<CoreImage>> {
     let base = toolchain.directory()?;
     let base_library = toolchain.declarations()?;
     let shared = counts(&base.index, &base_library, 0);
-    let mut index = base.index.as_ref().clone();
-    let mut library = base_library.as_ref().clone();
-    let mut headers = base.headers.as_ref().clone();
-    let mut types = Types::overlay(Arc::clone(&base_library.types));
-    let mut inputs = base.inputs.clone();
-    let mut stamps: BTreeMap<PackageId, PackageStamp> = base
-        .stamps
-        .iter()
-        .map(|(package, stamp)| (package.clone(), stamp.clone()))
-        .collect();
-    let mut test_sources = base.test_sources.clone();
-    let mut files = base.files.clone();
-    let mut sources = base.sources.clone();
-    let mut anchors = base.anchors.clone();
-    let mut offsets = base.offsets.clone();
-    let mut definitions = base.definitions.clone();
-    let mut columns = base.columns.clone();
-    let mut values = base.values.clone();
-    let mut authority = base.authority.clone();
-    let mut decls = rustc_hash::FxHashMap::<DefPath, u32>::default();
-    let mut functions = rustc_hash::FxHashMap::<DefPath, u32>::default();
-    let mut constants = rustc_hash::FxHashMap::<DefPath, u32>::default();
-    let mut named_definitions = rustc_hash::FxHashMap::<DefPath, u32>::default();
-    let mut layers = vec![];
-    let mut identities = vec![toolchain.identity];
-    let mut builders = BTreeSet::new();
+    let mut previous = None;
+    let mut retained = Vec::new();
+    if let Some((slot, producing)) = &mut workspace
+        && let Some(mut prefix) = slot.take().filter(|p| p.matches(toolchain, images))
+    {
+        if prefix.images.len() == images.len() {
+            if !*producing {
+                prefix.pending = None;
+            }
+            let reader = prefix.view.prebuild_reader();
+            **slot = Some(prefix);
+            return Ok(Arc::new(reader));
+        }
+        // Preserve the actual readers' page histories even when the caller
+        // reopened the same installed images while extending this prefix.
+        retained = std::mem::take(&mut prefix.images);
+        previous = prefix.resume();
+        if previous.is_none() {
+            retained.clear();
+        }
+    }
+    let (pending, directory, mut layers) = previous.unwrap_or_else(|| {
+        let mut library = base_library.as_ref().clone();
+        library.types = Arc::new(Types::overlay(Arc::clone(&base_library.types)));
+        (
+            Pending {
+                index: base.index.as_ref().clone(),
+                library,
+                decls: Ordinals::default(),
+                functions: Ordinals::default(),
+                constants: Ordinals::default(),
+                named_definitions: Ordinals::default(),
+            },
+            base.as_ref().clone(),
+            vec![],
+        )
+    });
+    let Pending {
+        mut index,
+        mut library,
+        mut decls,
+        mut functions,
+        mut constants,
+        mut named_definitions,
+    } = pending;
+    let mut types = Arc::unwrap_or_clone(std::mem::replace(
+        &mut library.types,
+        Arc::clone(&base_library.types),
+    ));
+    let ImageDirectory {
+        index: sealed,
+        mut inputs,
+        mut stamps,
+        mut test_sources,
+        headers,
+        mut files,
+        mut sources,
+        mut anchors,
+        mut offsets,
+        mut definitions,
+        mut columns,
+        mut values,
+        mut authority,
+        ..
+    } = directory;
+    drop(sealed);
+    let mut headers = Arc::unwrap_or_clone(headers);
     let content = toolchain.content()?;
-    for image in images {
+    for image in &images[layers.len()..] {
         let imports = &image.imports;
         if imports.toolchain != content {
             return Err(io::Error::new(
@@ -430,22 +534,31 @@ fn compose(toolchain: &Arc<CoreImage>, images: &[Arc<PackageImage>]) -> io::Resu
             package,
             store: image.store.clone(),
             reader,
+            declarations: own.declarations,
             files: own_files,
             sources: at[s]..at[s] + imports.own[s],
         });
-        identities.push(image.identity);
-        builders.extend(image.builders.iter().copied());
     }
     library.types = Arc::new(types);
     // A composition over received images is keyed apart by their builders,
     // and so is every check, record and object keyed by it.
+    let identities = std::iter::once(&toolchain.identity).chain(images.iter().map(|i| &i.identity));
+    let builders: BTreeSet<_> = images
+        .iter()
+        .flat_map(|i| i.builders.iter().copied())
+        .collect();
     let identity = ContentHash::of_parts(
         "hirsel.composed-image.v1",
-        identities
-            .iter()
-            .chain(&builders)
-            .map(|identity| &identity.0[..]),
+        identities.chain(&builders).map(|identity| &identity.0[..]),
     );
+    let pending = matches!(workspace, Some((_, true))).then(|| Pending {
+        index: index.clone(),
+        library: library.clone(),
+        decls,
+        functions,
+        constants,
+        named_definitions,
+    });
     let mut table = 0;
     index.seal(identity, &mut table);
     library.seal(identity, &mut table);
@@ -487,6 +600,15 @@ fn compose(toolchain: &Arc<CoreImage>, images: &[Arc<PackageImage>]) -> io::Resu
     };
     let _ = image.directory.set(Arc::new(directory));
     let _ = image.declarations.set(Arc::new(library));
+    if let Some((slot, _)) = workspace {
+        // Keep file and body head caches private to each check.
+        retained.extend_from_slice(&images[retained.len()..]);
+        *slot = Some(Box::new(Prefix {
+            images: retained,
+            view: image.prebuild_reader(),
+            pending,
+        }));
+    }
     Ok(Arc::new(image))
 }
 

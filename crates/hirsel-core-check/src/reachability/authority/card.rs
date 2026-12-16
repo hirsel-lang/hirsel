@@ -170,11 +170,13 @@ pub fn carried(
         })
         .map(|p| (p.package.clone(), Card::default()))
         .collect();
+    let selected = crate::analysis::in_packages(program.index, cards.keys());
     let public: BTreeSet<_> = program
         .index
         .definitions()
-        .filter(|(_, def)| {
+        .filter(move |(_, def)| {
             def.visibility.is_public()
+                && selected(def.site.module)
                 && !def.site.source.is_some_and(|s| test_sources.contains(&s))
         })
         .map(|(key, _)| program.index.definition_path(key))

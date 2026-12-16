@@ -146,17 +146,31 @@ impl References {
     }
 }
 
+/// Filter definitions by package before allocating their full module and
+/// item paths. Match both components of the same identity as definition_path.
+pub(crate) fn in_packages<'a>(
+    index: &'a hirsel_core_resolve::NameIndex,
+    packages: impl Iterator<Item = &'a PackageId>,
+) -> impl Fn(hirsel_core_resolve::ModuleId) -> bool + 'a {
+    let names: BTreeSet<_> = packages
+        .map(|p| (p.name.as_str(), p.version.as_str()))
+        .collect();
+    move |module| {
+        let p = &index.packages[index.module_package(module).0 as usize];
+        names.contains(&(index.symbols.text(p.name), index.symbols.text(p.version)))
+    }
+}
+
 pub fn reads<'a>(
     product: &'a CheckProduct,
     owner: &'a PackageId,
 ) -> impl Iterator<Item = (DefPath, DefPath)> + 'a {
+    let selected = in_packages(&product.index, std::iter::once(owner));
     product
         .index
         .definitions()
-        .filter_map(move |(id, _)| {
-            let path = product.index.definition_path(id);
-            (path.0.package == *owner).then_some((id, path))
-        })
+        .filter(move |(_, def)| selected(def.site.module))
+        .map(move |(id, _)| (id, product.index.definition_path(id)))
         .flat_map(move |(id, path)| {
             product
                 .definition_reads(id)

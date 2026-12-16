@@ -137,7 +137,7 @@ pub struct ImageFile {
     pub names: Vec<Definition>,
     pub row: ContentHash,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ImageDirectory {
     pub compiler: ContentHash,
     pub inputs: CorpusManifest,

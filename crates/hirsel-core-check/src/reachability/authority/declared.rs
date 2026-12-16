@@ -392,15 +392,35 @@ pub(super) fn collect(
         constants: BTreeSet::new(),
         declarations: BTreeMap::new(),
     };
+    let image = product
+        .image
+        .as_ref()
+        .map(|image| image.directory())
+        .transpose()?;
+    // collect_packages takes verified image facts before looking up export
+    // roots. Calls from source still need imported constants and containment.
+    let verified = crate::analysis::in_packages(
+        &product.index,
+        image.iter().flat_map(|image| image.authority.keys()),
+    );
     let mut candidates = BTreeMap::new();
     let mut codecs = BTreeMap::new();
     for (key, def) in product.index.definitions() {
+        let containment = product.index.module_containment(def.site.module);
+        let imported =
+            product.authority_report == AuthorityReport::Workspace && verified(def.site.module);
+        if imported && containment.is_none() && def.kind != DefinitionKind::Constant {
+            continue;
+        }
         let path = product.index.definition_path(key);
-        if let Some(how) = product.index.module_containment(def.site.module) {
+        if let Some(how) = containment {
             source.contained.insert(path.clone(), how);
         }
         if def.kind == DefinitionKind::Constant {
             source.constants.insert(path.clone());
+        }
+        if imported {
+            continue;
         }
         if (path.0.package.name_is("core") || path.0.package.name_is("std"))
             && !cards
@@ -423,11 +443,6 @@ pub(super) fn collect(
             candidates.insert(path, def.kind);
         }
     }
-    let image = product
-        .image
-        .as_ref()
-        .map(|image| image.directory())
-        .transpose()?;
     let mut exports = BTreeMap::<PackageId, Exports>::new();
     for (path, kind) in candidates {
         let roots = match kind {

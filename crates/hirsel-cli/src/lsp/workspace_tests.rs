@@ -564,6 +564,34 @@ fn workspace_shared_pin_closure_rechecks_edits_and_consumer_authority() {
     let revised = run(edit(&state, &[("0app", "main.hirsel", changed)])).0;
     assert_ne!(state, revised);
     assert_eq!(revised, run(frame("Clock", changed, &leaf.1)).0);
+    // Two new consumers of the same ordered layers in a single open.
+    // Reusing the directory must not carry a previous consumer's ceiling.
+    let shared = run(edit(
+        &state,
+        &[
+            (
+                "one",
+                "hirsel.hcfg",
+                &app("").replace("local/app", "local/one"),
+            ),
+            ("one", "main.hirsel", &source.replace("sample", "denied")),
+            ("one", "test.hirsel", test),
+            (
+                "two",
+                "hirsel.hcfg",
+                &app("Clock").replace("local/app", "local/two"),
+            ),
+            ("two", "main.hirsel", &source.replace("sample", "allowed")),
+            ("two", "test.hirsel", test),
+        ],
+    ))
+    .0;
+    for (name, granted) in [("denied", false), ("allowed", true)] {
+        let (tag, result) = ask(&shared, 5, name, 0);
+        assert_eq!(tag, 0);
+        assert_eq!(status(&result), (vec![0; 6], 0));
+        assert_eq!(result.windows(5).any(|p| p == b"Clock"), granted);
+    }
     let mut invalid = edit(&state, &[]);
     invalid.truncate(invalid.len() - 8);
     invalid.extend(1u64.to_le_bytes());

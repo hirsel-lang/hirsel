@@ -159,6 +159,12 @@ fn section_lookups_agree_with_a_linear_scan_of_the_rows() {
         assert_eq!(outward_map.get(&key), Some(&value));
     }
     assert_eq!(outward_map.get(&1), None);
+    assert!(index.recheck(&store));
+    // A reopening with only the right section directory cannot validate
+    // previously loaded rows without the pages themselves.
+    let incomplete = Store::for_package_check();
+    assert_eq!(incomplete.put(&sections.encode().unwrap()).unwrap(), hash);
+    assert!(!index.recheck(&incomplete));
 }
 
 #[test]
