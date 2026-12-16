@@ -9,11 +9,43 @@ mod window;
 use neutral_runtime::neutral_runtime;
 pub(super) use regions::{Region, batch};
 
+fn instructions(body: &Body) -> impl Iterator<Item = &Inst> {
+    body.blocks
+        .iter()
+        .flat_map(|b| b.insts.get(&body.insts).unwrap())
+}
+
 pub(super) fn many_checks(body: &Body) -> bool {
-    body.blocks.iter().flat_map(|b| b.insts.get(&body.insts).unwrap()).filter(|i| {
+    instructions(body).filter(|i| {
         matches!(i, Inst::Step { .. })
             || matches!(i, Inst::Call { call } if body.calls[call.index()].callee == Callee::Runtime(RtOp::WorkSteps))
     }).nth(1).is_some()
+}
+
+pub(super) fn heavy(body: &Body, inline: &[Option<Inline>]) -> bool {
+    many_checks(body) && !tiny(body, inline)
+}
+
+fn tiny(body: &Body, inline: &[Option<Inline>]) -> bool {
+    let mut steps = 0;
+    expose::price(body) <= 40
+        && !body
+            .terminators
+            .iter()
+            .any(|t| matches!(t, Terminator::Switch { .. }))
+        && instructions(body).all(|inst| match *inst {
+            Inst::Step { .. } => {
+                steps += 1;
+                steps <= 3
+            }
+            Inst::Call { call } => match body.calls[call.index()].callee {
+                Callee::Direct(f) => inline[f.index()] == Some(Inline::Always),
+                Callee::Runtime(op) => neutral_runtime(op),
+                Callee::Indirect(_) | Callee::Closure(_) | Callee::PackExport(_) => false,
+            },
+            _ => true,
+        })
+        && empty::loop_free(body)
 }
 
 fn next(body: &Body, block: usize) -> Option<Vec<usize>> {

@@ -1,6 +1,6 @@
 //! LLVM inlining policy for CoreIR definitions and direct callback calls.
 
-use super::{empty, sink::Inline};
+use super::{empty, sink::Inline, steps};
 use hirsel_core_ir::*;
 
 #[derive(Clone)]
@@ -79,29 +79,77 @@ impl CallbackSites {
 #[cfg(hirsel_lazy_core)]
 pub(super) const PARTITION_ALWAYS_LIMIT: usize = 96;
 
-pub(super) fn specialized(module: &Module, function: FuncId) -> bool {
+fn specialized(module: &Module, function: FuncId) -> bool {
     module.code_variants.contains_key(&function)
 }
 
-pub(super) fn definition(
-    definition: &str,
+pub(super) fn definitions(
     module: &Module,
-    function: &Function,
+    recipes: &[hirsel_core_layout::RecipeRow],
+    batch_steps: bool,
+) -> Vec<Option<Inline>> {
+    let called_in_loop = empty::called_in_loop(module);
+    let mut inline = vec![None; module.functions.len()];
+    let mut pending = Vec::new();
+    for (i, function) in module.functions.iter().enumerate() {
+        let Some(body) = &function.body else { continue };
+        // FAIL-17: inlining must not merge checked frames past the reservation.
+        if function.cold
+            || (body
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::StackCheck { .. }))
+                && hirsel_core_ir::native_frame_bytes(body, &module.types, recipes)
+                    > hirsel_core_ir::STACK_LEAF_SLOT_BYTES)
+        {
+            inline[i] = Some(Inline::Never);
+            continue;
+        }
+        let decision = definition(
+            module,
+            FuncId(i as u32),
+            body,
+            batch_steps,
+            called_in_loop[i],
+        );
+        if decision.is_none() {
+            pending.push((i, body));
+        }
+        inline[i] = decision;
+    }
+    // Only an already admitted callee can unlock its callers. A cycle cannot seed itself.
+    loop {
+        let before = pending.len();
+        pending.retain(|&(i, body)| {
+            if steps::heavy(body, &inline) {
+                return true;
+            }
+            inline[i] = Some(Inline::Always);
+            false
+        });
+        if pending.len() == before {
+            for (i, _) in pending {
+                inline[i] = Some(Inline::Never);
+            }
+            return inline;
+        }
+    }
+}
+
+// Defer metered candidates until the callees' inline decisions are known.
+fn definition(
+    module: &Module,
+    id: FuncId,
     body: &Body,
     batch_steps: bool,
     called_in_loop: bool,
-    specialized: bool,
-) -> Inline {
+) -> Option<Inline> {
+    let function = &module.functions[id.index()];
     let sig = &module.signatures[function.signature.index()];
-    // Inline the reserved ASCII append; `cold fn` (LANG-8) keeps a body out of line.
-    // A loop-free callable variant exists only to bind its call site's
-    // closure, so it is inlined there unless that site is cold. A variant
-    // with a loop amortizes its call and stays out of line. Single-call adapters
-    // expose their result staging and cleanup to the caller's optimizer.
-    match definition {
-        // LANG-8: a cold function is never inlined, wherever it is defined.
-        _ if function.cold => Inline::Never,
-        _ if super::steps::many_checks(body) => Inline::Never,
+    let name = module.instances[function.instance.index()]
+        .definition
+        .to_string();
+    Some(match name.as_str() {
         "core@1/string/push_char" => Inline::Always,
         "core@1/map/placement" | "core@1/map/probe" => Inline::Always,
         "std@1/codec/need"
@@ -131,8 +179,9 @@ pub(super) fn definition(
         | "std@1/codec/take_with"
         | "std@1/codec/take_payload"
         | "std@1/codec/encode_octets" => Inline::Always,
-        "core@1/list/median3_rec" => Inline::Default,
         "std@1/float/shortest64" | "std@1/float/push_fixed64" => Inline::Always,
+        _ if steps::many_checks(body) => return None,
+        "core@1/list/median3_rec" => Inline::Default,
         // Small mutable loops, and larger ones a caller runs in a loop, carry their scopes in.
         _ if batch_steps
             && (body.insts.len() <= 256 || (body.insts.len() <= 4096 && called_in_loop))
@@ -167,11 +216,11 @@ pub(super) fn definition(
         {
             Inline::Always
         }
-        _ if (specialized || body.calls.len() <= 1)
+        _ if (specialized(module, id) || body.calls.len() <= 1)
             && empty::loop_free(body) =>
         {
             Inline::Always
         }
         _ => Inline::Default,
-    }
+    })
 }

@@ -67,7 +67,6 @@ impl Analyses {
             .then(|| inlining::CallbackSites::new(module));
         let descriptors = Descriptors::new(module, &items);
         let failures = failure::Failures::native(module, recipes, provided.component);
-        let called_in_loop = empty::called_in_loop(module);
         let noreturn = module
             .functions
             .iter()
@@ -90,35 +89,6 @@ impl Analyses {
                     })
             })
             .collect();
-        let inline = module
-            .functions
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let body = f.body.as_ref()?;
-                let definition = module.instances[f.instance.index()].definition.to_string();
-                // FAIL-17: a checked body with more than a leaf's frame stays out of
-                // line, so inlining cannot merge frames into one past the reservation.
-                if body
-                    .insts
-                    .iter()
-                    .any(|i| matches!(i, Inst::StackCheck { .. }))
-                    && hirsel_core_ir::native_frame_bytes(body, &module.types, recipes)
-                        > hirsel_core_ir::STACK_LEAF_SLOT_BYTES
-                {
-                    return Some(Inline::Never);
-                }
-                Some(inlining::definition(
-                    &definition,
-                    module,
-                    f,
-                    body,
-                    source.batch_steps,
-                    called_in_loop[i],
-                    inlining::specialized(module, FuncId(i as u32)),
-                ))
-            })
-            .collect();
         Self {
             items,
             byte_scopes: hirsel_core_ir::byte_scopes::native_rows(
@@ -127,7 +97,7 @@ impl Analyses {
             ),
             failures,
             result_cases: hirsel_core_ir::result_cases::ResultCases::new(module, recipes),
-            inline,
+            inline: inlining::definitions(module, recipes, source.batch_steps),
             noreturn,
             step_neutral: steps::neutral_functions(module, provided.neutral),
             call_layouts: hirsel_core_ir::native_layout::CallLayouts::new(&module.types, recipes),
@@ -219,7 +189,7 @@ impl Analyses {
             inline: self.inline[i].expect("a defined body has an inline decision"),
             // Checked continuations and their failure edges survive release
             // optimization. Limit duplication in functions with many sites.
-            minsize: steps::many_checks(body),
+            minsize: steps::heavy(body, &self.inline),
             cold: f.cold,
             noreturn: facts && self.noreturn[i],
             // Core and the runtime ABI report failure as a status, without unwinding.

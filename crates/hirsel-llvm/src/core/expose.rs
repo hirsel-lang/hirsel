@@ -611,7 +611,7 @@ fn literal_recursive_entries(module: &Module) -> Vec<bool> {
 
 /// A body's size for exposure: its instructions, less its `StorageDead`s. A
 /// slot's storage is priced once, at its `StorageLive`; ending it emits no code.
-fn price(b: &Body) -> usize {
+pub(super) fn price(b: &Body) -> usize {
     b.insts
         .iter()
         .map(|i| match i {
@@ -668,6 +668,7 @@ pub(super) fn module<'m>(
     let covered = (0..module.functions.len())
         .map(|i| hirsel_core_ir::coverage::in_scope(&module, FuncId(i as u32)))
         .collect::<Vec<_>>();
+    let inline = inlining::definitions(&module, recipes, true);
     let eligible = module
         .functions
         .iter()
@@ -676,7 +677,8 @@ pub(super) fn module<'m>(
             f.body.as_ref().is_some_and(|b| {
                 !step_entry(i)
                     && !paired_work::cursor_call(&module, FuncId(i as u32))
-                    && !steps::many_checks(b)
+                    && !f.cold
+                    && !steps::heavy(b, &inline)
                     && !covered[i]
                     && !(module.law_observation
                         && hirsel_core_ir::law::observes(

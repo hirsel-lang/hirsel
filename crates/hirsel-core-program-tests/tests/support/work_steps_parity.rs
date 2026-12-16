@@ -1,4 +1,34 @@
 #[test]
+fn release_inlines_std_word_decoder() {
+    let source = r#"// library: std
+fn decode(raw: Bytes) -> u64 {
+    let mut at = 0u64
+    match std.codec.take_u64(raw, mut at) {
+        Ok(word) => word,
+        Error(_) => 0u64,
+    }
+}
+"#;
+    let (module, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);
+    let reader = module
+        .functions
+        .iter()
+        .position(|f| {
+            module.instances[f.instance.index()].definition.to_string() == "std@1/codec/take_u64"
+        })
+        .unwrap();
+    let ir = emit_optimized_ir_for_test(&module, Target::X86_64Linux).unwrap();
+    let body = emitted_body(&ir, &symbol(&module, names["decode"]));
+    let reader = symbol(&module, FuncId(reader as u32));
+    assert!(!body.contains(&format!("@{reader}")), "{body}");
+    assert!(
+        body.lines()
+            .any(|line| line.contains("load i64,") && line.contains("align 1,")),
+        "{body}"
+    );
+}
+
+#[test]
 fn work_steps_and_partition_imports_match_cranelift_at_every_opt_level() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../core/core");
     let source = r#"
@@ -11,6 +41,23 @@ fn view_word(xs: Bytes, at: u64) -> u64 {
     let a: u64 = int.widen(xs[at])
     let b: u64 = int.widen(xs[at + 1u64])
     (a << 8u64) | b
+}
+fn u16_at(xs: Bytes, at: u64) -> u64 {
+    let word: u16 = list.word_be(xs, at)
+    int.widen(word)
+}
+fn read_words(budget: u64) -> u64 {
+    let raw = b"abc"
+    match (bound steps budget {
+        let mut acc = 0u64
+        for i in 0u64 .. 2u64 {
+            acc += u16_at(raw, i)
+        }
+        acc
+    }) {
+        Ok(v) => v,
+        Error(e) => e.steps,
+    }
 }
 fn unbounded_then_bounded(budget: u64, n: u64) -> u64 {
     // Runs WorkSteps with step_bounds.is_empty(): must not decrement or distort
@@ -197,6 +244,15 @@ fn composite_map_hash(seed: u64) -> u64 {
             });
         }
     }
+    // Each iteration charges the call, the word load, the widening and the back edge.
+    for budget in 0..=9 {
+        cases.push(Case {
+            function: names["read_words"],
+            args: vec![budget],
+            limit: 1 << 20,
+            injection: None,
+        });
+    }
     // One source step and ceil(4097 * 3 / 4096) COPY steps.
     assert_eq!(find_threshold(names["repeat_budget"], &[], 12, 100000), 5);
     for budget in [4, 5] {
@@ -239,7 +295,20 @@ fn composite_map_hash(seed: u64) -> u64 {
         .map(|case| eval::run(&module, case.function, &case.args, case.limit).outcome)
         .collect();
 
+    for (case, outcome) in cases.iter().zip(&expected) {
+        if case.function == names["read_words"] {
+            let budget = case.args[0];
+            let value = if budget < 8 { budget } else { 0x6162 + 0x6263 };
+            assert_eq!(
+                outcome,
+                &eval::Outcome::Returned(vec![value]),
+                "budget={budget}"
+            );
+        }
+    }
+
     let exports: Vec<_> = [
+        "read_words",
         "unbounded_then_bounded",
         "work_exact",
         "work_across_slice",
@@ -255,6 +324,12 @@ fn composite_map_hash(seed: u64) -> u64 {
     let llvm_o0 = hirsel_llvm_lazy::compile_ir(&ir_facts, false).unwrap();
     let llvm_o3 = hirsel_llvm_lazy::compile_ir(&ir_facts, true).unwrap();
     let llvm_release = module.llvm_program(Target::X86_64Linux, false, false, &exports);
+
+    let optimized = emit_optimized_ir_for_test(&module, Target::X86_64Linux).unwrap();
+    let caller = emitted_body(&optimized, &symbol(&module, names["read_words"]));
+    let reader = symbol(&module, names["u16_at"]);
+    assert!(!caller.contains(&format!("@{reader}")), "{caller}");
+    assert!(caller.contains("load i16,"), "{caller}");
 
     let target = Target::X86_64Linux;
     let facts = hirsel_core_ir::roles::Facts::new(&module);

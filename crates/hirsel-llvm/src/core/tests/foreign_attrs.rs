@@ -89,6 +89,46 @@ b0(v0: ptr(place t0)):
     assert_eq!(declaration, definition);
 }
 
+#[test]
+fn release_inlines_metered_codec_reader() {
+    let module = text::parse(
+        "core v1
+sig g0 = (u64) -> (u64)
+inst n0 = std@1/codec/take_u64 [] []
+inst n1 = tests@0/codec/decode [] []
+fn f0 = n0 g0 {
+b0(v0: u64):
+  step
+  step
+  v1: u64 = swap_bytes v0
+  step
+  step
+  return v1
+}
+fn f1 = n1 g0 {
+b0(v0: u64):
+  step
+  v1: u64 = call f0 g0 (v0)
+  return v1
+}
+",
+    )
+    .unwrap();
+    wf::module(&module).unwrap();
+    let ir = emit_optimized_ir_for_test(&module, Target::X86_64Linux).unwrap();
+    let reader = symbol(&module, FuncId(0));
+    let decoder = symbol(&module, FuncId(1));
+    let mut decoded = false;
+    for definition in ir.split("\ndefine ").skip(1) {
+        let (body, _) = definition.split_once("\n}").unwrap();
+        if body.lines().next().unwrap().contains(&decoder) {
+            assert!(!body.contains(&format!("@{reader}")), "{body}");
+            decoded |= body.contains("@llvm.bswap.i64(");
+        }
+    }
+    assert!(decoded, "{ir}");
+}
+
 fn partition_imports() -> Module {
     let module = text::parse(
         "core v1
