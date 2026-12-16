@@ -39,11 +39,12 @@ use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::Target;
 use hirsel_host_tools::compiler_executable;
 use hirsel_pkg::installed::{REGISTRATION as FILE, registration_roots};
-use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+mod environment;
+pub use environment::{CachePaths, Environment, ProductEnvironment, environment};
 mod exec_helper;
 mod platform;
 pub(crate) mod prepared;
@@ -123,14 +124,44 @@ impl Installed {
             .map(|path| self.root.join(path))
     }
 
-    /// Refuse a registered runtime archive whose bytes no longer have the
-    /// digest its registration recorded.
+    /// Refuse a runtime slot this installation does not register, and a
+    /// registered runtime archive whose bytes no longer have the digest its
+    /// registration recorded.
     pub fn check_registered_runtime(&self, target: &str, flavour: Flavour) -> io::Result<()> {
-        if let Some(path) = self.runtime(target, flavour)
-            && let Some(digest) = self.registered_runtime_digest(target, flavour)?
-        {
-            crate::tool_inputs::check_registered(&path, digest)?;
-        }
+        let (Some(path), Some(digest)) = (
+            self.runtime(target, flavour),
+            self.registered_runtime_digest(target, flavour)?,
+        ) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "the installation registers no {} runtime for {target}",
+                    slot_name(flavour)
+                ),
+            ));
+        };
+        crate::tool_inputs::check_registered(&path, digest)?;
+        Ok(())
+    }
+
+    /// Bind a request's registered runtime archive for `flavour`.
+    pub fn bind_runtime(
+        &self,
+        options: &mut crate::native::NativeOptions,
+        target: &str,
+        flavour: Flavour,
+    ) -> io::Result<()> {
+        let base = self.runtime(target, flavour).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "the installation registers no {} runtime for {target}",
+                    slot_name(flavour)
+                ),
+            )
+        })?;
+        options.runtime = base;
+        options.registered_runtime_digest = self.registered_runtime_digest(target, flavour)?;
         Ok(())
     }
 
@@ -250,11 +281,8 @@ fn stage_product<'a>(
             .to_owned(),
     );
     for (flavour, (bytes, target, component)) in runtimes {
-        let hash = ContentHash::of_bytes(bytes).to_string();
-        let relative = Path::new("runtime")
-            .join(target)
-            .join(hash)
-            .join("libhirsel_core_rt.a");
+        let relative =
+            hirsel_pkg::installed::registration::runtime_path(target, ContentHash::of_bytes(bytes));
         let path = root.join(&relative);
         let parent = path.parent().expect("runtime path has a parent");
         std::fs::create_dir_all(parent)?;
@@ -287,105 +315,6 @@ fn stage_product<'a>(
             .insert(target.to_owned(), recipe.to_owned());
     }
     Ok(Installed { root, registration })
-}
-#[derive(Serialize)]
-pub struct ProductEnvironment {
-    pub directory: PathBuf,
-    pub image: Option<String>,
-    pub registered: bool,
-}
-pub struct CachePaths<'a> {
-    pub store: &'a Path,
-    pub test_cache: &'a Path,
-    pub core_product: &'a Path,
-    pub packages: &'a Path,
-    pub guest_archives: &'a Path,
-}
-
-#[derive(Serialize)]
-pub struct Environment {
-    pub version: &'static str,
-    pub docs: &'static str,
-    pub executable: PathBuf,
-    pub installed_root: Option<PathBuf>,
-    pub store: PathBuf,
-    pub test_cache: PathBuf,
-    pub core_product: PathBuf,
-    pub packages: PathBuf,
-    pub guest_archives: PathBuf,
-    pub package_cache: PathBuf,
-    pub products: BTreeMap<&'static str, ProductEnvironment>,
-    pub target: String,
-    pub runtime: Option<PathBuf>,
-    pub recording_runtime: Option<PathBuf>,
-    pub prof_runtime: Option<PathBuf>,
-    pub prof_recording_runtime: Option<PathBuf>,
-    pub observed_runtime: Option<PathBuf>,
-    pub observed_recording_runtime: Option<PathBuf>,
-    pub exec_helper: Option<PathBuf>,
-}
-pub fn environment(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    executable: &Path,
-    installed: Option<&Installed>,
-    caches: &CachePaths<'_>,
-    target: &str,
-    runtime: Option<&Path>,
-    recording_runtime: Option<&Path>,
-) -> io::Result<Environment> {
-    let mut products = BTreeMap::new();
-    for name in ["core", "std"] {
-        let directory =
-            PackageProduct::cache_directory(compiler, caches.core_product, name == "std")?;
-        let image = if directory.is_dir() {
-            CoreImage::open(compiler, &directory)?.map(|image| image.identity.to_string())
-        } else {
-            None
-        };
-        let registered = installed.is_some_and(|installed| {
-            installed
-                .registration
-                .products
-                .get(name)
-                .is_some_and(|path| {
-                    crate::product::normalized(&installed.root.join(path))
-                        == crate::product::normalized(&directory)
-                })
-        });
-        products.insert(
-            name,
-            ProductEnvironment {
-                directory,
-                image,
-                registered,
-            },
-        );
-    }
-    let core_product = crate::product::normalized(caches.core_product);
-    Ok(Environment {
-        version: version()?,
-        docs: DOCS_URL,
-        executable: executable.to_owned(),
-        installed_root: installed.map(|i| i.root.clone()),
-        store: crate::product::normalized(caches.store),
-        test_cache: crate::product::normalized(caches.test_cache),
-        core_product: core_product.clone(),
-        packages: crate::product::normalized(caches.packages),
-        guest_archives: crate::product::normalized(caches.guest_archives),
-        package_cache: core_product,
-        products,
-        target: target.to_owned(),
-        runtime: runtime.map(Path::to_owned),
-        recording_runtime: recording_runtime.map(Path::to_owned),
-        prof_runtime: installed.and_then(|installed| installed.runtime(target, Flavour::PROF)),
-        prof_recording_runtime: installed
-            .and_then(|installed| installed.runtime(target, Flavour::PROF_RECORDING)),
-        observed_runtime: installed
-            .and_then(|installed| installed.runtime(target, Flavour::OBSERVED)),
-        observed_recording_runtime: installed
-            .and_then(|installed| installed.runtime(target, Flavour::OBSERVED_RECORDING)),
-        exec_helper: installed.and_then(|installed| installed.exec_helper(target)),
-    })
 }
 
 pub fn read_runtime_archive(path: &Path) -> io::Result<Vec<u8>> {
@@ -490,10 +419,21 @@ fn archive_has_symbol(bytes: &[u8], matches: impl Fn(&[u8]) -> bool) -> bool {
     false
 }
 
-/// Keep base and contained archives in their own slots: an archive
-/// implements the contained module engine exactly when it defines the
-/// contained call entry. This checks an archive against the slot it was
-/// given for; a link's requirement comes from its checked reach alone.
+/// The slot option a flavour is installed by, for diagnostics.
+pub fn slot_name(flavour: Flavour) -> String {
+    let slot = match (flavour.embedded, flavour.observation, flavour.record) {
+        (true, ..) => "embed-runtime",
+        (false, Observation::None, false) => "runtime",
+        (false, Observation::None, true) => "recording-runtime",
+        (false, Observation::Prof, false) => "prof-runtime",
+        (false, Observation::Prof, true) => "prof-recording-runtime",
+        (false, Observation::Observed, false) => "observed-runtime",
+        (false, Observation::Observed, true) => "observed-recording-runtime",
+    };
+    slot.to_owned()
+}
+
+/// Validate the supplied slot. Checked reach determines which slot to link.
 pub fn check_runtime_engine(path: &Path, bytes: &[u8], engine: Engine) -> io::Result<()> {
     let call = hirsel_core_layout::abi_layout::contained_v4::CALL_SYMBOL;
     let valid = match engine {
@@ -886,17 +826,20 @@ pub(crate) fn install_file(bytes: &[u8], path: &Path, mode: u32) -> io::Result<(
 #[test]
 fn ios_installation_has_only_embed_runtime_slots() {
     let prefix = tempfile::tempdir().unwrap();
-    let archive = PathBuf::from("embed/libhirsel_core_rt.a");
+    let archive = |target: &str| {
+        hirsel_pkg::installed::registration::runtime_path(target, ContentHash::of_bytes(b"embed"))
+    };
     let mut registration = Registration::default();
     for target in ["aarch64-apple-ios", "aarch64-apple-ios-sim"] {
         registration
             .runtimes
-            .insert((Flavour::EMBEDDED, target.to_string()), archive.clone());
+            .insert((Flavour::EMBEDDED, target.to_string()), archive(target));
     }
     registration.write(prefix.path()).unwrap();
 
     let installed = Installed::at(prefix.path()).unwrap().unwrap();
     for target in ["aarch64-apple-ios", "aarch64-apple-ios-sim"] {
+        let archive = archive(target);
         assert_eq!(
             installed.runtime(target, Flavour::EMBEDDED),
             Some(prefix.path().join(&archive))

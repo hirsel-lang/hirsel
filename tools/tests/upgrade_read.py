@@ -164,7 +164,7 @@ def register(tree, target):
                            layout="form-wasm32-v1" if arch == "Wasm32" else "form-le64-v1")
                       for triple, os_, arch in targets]
     runtimes = [dict(target=target, observation="none", record=False, embedded=False,
-                     path="runtime/test-runtime-identity/libhirsel_core_rt.a")]
+                     path=f"runtime/{target}/{'0' * 64}/libhirsel_core_rt.a")]
     write_json(tree / "hirsel-core-toolchain.json",
                dict(version=12, platform={}, prepared={}, source_targets=source_targets, products={}, runtimes=runtimes,
                     exec_helpers={}, links={}))
@@ -246,7 +246,7 @@ def ownership_laws(run, driver, root, source, target, current, prefix, tree):
     assert legacy.returncode == 0 and not legacy.stderr
     assert legacy.stdout.decode() == (
         f"hirsel {current}\ncompiler {source}\ndocs https://hirsel.ai\n"
-        f"runtime {target} test-runtime-identity\n"
+        f"runtime {target} {'0' * 64}\n"
     )
     # `env` reads user configuration by design; the poisoned one is for the updater laws.
     clean_home = root / "clean-home"

@@ -224,9 +224,13 @@ fn an_explicit_driver_archive_is_refused_like_a_named_driver_package() {
     use hirsel_pkg::package_manifest::DriverEntry;
     let prefix = tempfile::tempdir().unwrap();
     let mut registration = Registration::default();
-    (registration.runtimes).insert((Flavour::PLAIN, TARGET.to_owned()), "runtime.a".into());
+    let runtime =
+        hirsel_pkg::installed::registration::runtime_path(TARGET, ContentHash::of_bytes(b""));
+    (registration.runtimes).insert((Flavour::PLAIN, TARGET.to_owned()), runtime.clone());
     registration.write(prefix.path()).unwrap();
-    std::fs::write(prefix.path().join("runtime.a"), b"").unwrap();
+    let runtime_file = prefix.path().join(&runtime);
+    std::fs::create_dir_all(runtime_file.parent().unwrap()).unwrap();
+    std::fs::write(&runtime_file, b"").unwrap();
     let libraries = tempfile::tempdir().unwrap();
     let std_dir = libraries.path().join("std");
     std::fs::create_dir_all(libraries.path().join("core")).unwrap();

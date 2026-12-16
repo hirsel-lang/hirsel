@@ -53,8 +53,7 @@ impl Flavour {
 
     pub const PROF: Self = Self {
         observation: Observation::Prof,
-        record: false,
-        embedded: false,
+        ..Self::PLAIN
     };
 
     pub const PROF_RECORDING: Self = Self {
@@ -64,8 +63,7 @@ impl Flavour {
 
     pub const OBSERVED: Self = Self {
         observation: Observation::Observed,
-        record: false,
-        embedded: false,
+        ..Self::PLAIN
     };
 
     pub const OBSERVED_RECORDING: Self = Self {
@@ -242,18 +240,16 @@ impl Registration {
             ));
         }
         check_native_kits(&file.native_kits)?;
-        let mut runtimes = BTreeMap::new();
-        for row in file.runtimes {
-            check_runtime_slot(&row.target, row.flavour)?;
-            if runtimes
-                .insert((row.flavour, row.target), row.path)
-                .is_some()
-            {
-                return Err(io::Error::other(
-                    "duplicate runtime in core toolchain registration",
-                ));
-            }
-        }
+        check_runtime_rows(
+            file.runtimes
+                .iter()
+                .map(|row| (row.flavour, row.target.as_str(), row.path.as_path())),
+        )?;
+        let runtimes = file
+            .runtimes
+            .into_iter()
+            .map(|row| ((row.flavour, row.target), row.path))
+            .collect();
         Ok(Some(Self {
             products: file.products,
             platform: file.platform,
@@ -267,6 +263,11 @@ impl Registration {
 
     pub fn write(self, root: &Path) -> io::Result<()> {
         check_native_kits(&self.native_kits)?;
+        check_runtime_rows(
+            self.runtimes
+                .iter()
+                .map(|((flavour, target), path)| (*flavour, target.as_str(), path.as_path())),
+        )?;
         let file = RegistrationFile {
             version: VERSION,
             source_targets: source_targets(),
@@ -314,4 +315,157 @@ pub fn check_runtime_slot(target: &str, flavour: Flavour) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The installed path of a runtime archive: under its own target, in the
+/// directory its content digest names.
+pub fn runtime_path(target: &str, digest: ContentHash) -> PathBuf {
+    Path::new("runtime")
+        .join(target)
+        .join(digest.to_string())
+        .join("libhirsel_core_rt.a")
+}
+
+/// Check a registration's runtime rows as a list, before any map collapses
+/// them: each slot is valid for its target and given once, and each row has
+/// its own digest-addressed path.
+pub fn check_runtime_rows<'a>(
+    rows: impl IntoIterator<Item = (Flavour, &'a str, &'a Path)>,
+) -> io::Result<()> {
+    let rows: Vec<_> = rows.into_iter().collect();
+    let mut slots = std::collections::BTreeSet::new();
+    let mut paths = std::collections::BTreeSet::new();
+    for &(flavour, target, path) in &rows {
+        check_runtime_slot(target, flavour)?;
+        if !slots.insert((flavour, target)) {
+            return Err(io::Error::other(
+                "duplicate runtime in core toolchain registration",
+            ));
+        }
+        if !paths.insert(path) {
+            return Err(io::Error::other(format!(
+                "one runtime archive registered under two slots: {}",
+                path.display()
+            )));
+        }
+        let addressed = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(hirsel_core_ids::hex::decode_lower_32)
+            .is_some_and(|digest| path == runtime_path(target, ContentHash(digest)));
+        if !addressed {
+            return Err(io::Error::other(format!(
+                "runtime archive {} is not at runtime/{target}/<digest>/libhirsel_core_rt.a",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod laws {
+    use super::*;
+
+    const FLAVOURS: [Flavour; 7] = [
+        Flavour::PLAIN,
+        Flavour::RECORDING,
+        Flavour::PROF,
+        Flavour::PROF_RECORDING,
+        Flavour::OBSERVED,
+        Flavour::OBSERVED_RECORDING,
+        Flavour::EMBEDDED,
+    ];
+
+    fn row(flavour: Flavour, target: Target, tag: &str) -> (Flavour, &'static str, PathBuf) {
+        let triple = target.triple();
+        let digest = ContentHash::of_bytes(format!("{triple}/{tag}").as_bytes());
+        (flavour, triple, runtime_path(triple, digest))
+    }
+
+    fn inventory() -> Vec<(Flavour, &'static str, PathBuf)> {
+        let mut rows = Vec::new();
+        for target in Target::ALL {
+            let desktop = match target {
+                Target::X86_64Linux | Target::Aarch64Linux | Target::Aarch64Darwin => true,
+                Target::Aarch64Ios | Target::Aarch64IosSim => false,
+            };
+            for (n, flavour) in FLAVOURS.into_iter().enumerate() {
+                if !desktop && flavour != Flavour::EMBEDDED {
+                    continue;
+                }
+                rows.push(row(flavour, target, &format!("base{n}")));
+            }
+        }
+        rows
+    }
+
+    fn check(rows: &[(Flavour, &'static str, PathBuf)]) -> Result<(), String> {
+        check_runtime_rows(rows.iter().map(|(f, t, p)| (*f, *t, p.as_path())))
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn the_full_inventory_registers_and_each_broken_row_is_refused() {
+        let rows = inventory();
+        assert_eq!(rows.len(), 23);
+        assert_eq!(check(&rows), Ok(()));
+
+        let darwin = Target::Aarch64Darwin;
+        let ios = Target::Aarch64Ios;
+
+        let mut aliased = rows.clone();
+        let first = aliased
+            .iter()
+            .position(|(f, t, _)| *f == Flavour::PLAIN && *t == darwin.triple())
+            .unwrap();
+        let second = aliased
+            .iter()
+            .position(|(f, t, _)| *f == Flavour::RECORDING && *t == darwin.triple())
+            .unwrap();
+        aliased[second].2 = aliased[first].2.clone();
+        assert!(
+            check(&aliased)
+                .unwrap_err()
+                .starts_with("one runtime archive registered under two slots")
+        );
+
+        let mut duplicated = rows.clone();
+        duplicated.push(row(Flavour::PLAIN, darwin, "again"));
+        assert_eq!(
+            check(&duplicated),
+            Err("duplicate runtime in core toolchain registration".into())
+        );
+
+        let mut misplaced = rows.clone();
+        misplaced[0].2 = Path::new("runtime")
+            .join(misplaced[0].1)
+            .join("libhirsel_core_rt.a");
+        assert!(
+            check(&misplaced)
+                .unwrap_err()
+                .ends_with("<digest>/libhirsel_core_rt.a")
+        );
+
+        let mut cross_target = rows.clone();
+        let linux = Target::X86_64Linux.triple();
+        let linux = cross_target
+            .iter()
+            .position(|(_, t, _)| *t == linux)
+            .unwrap();
+        cross_target[linux].2 = runtime_path(darwin.triple(), ContentHash::of_bytes(b"elsewhere"));
+        assert!(
+            check(&cross_target)
+                .unwrap_err()
+                .ends_with("<digest>/libhirsel_core_rt.a")
+        );
+
+        let mut ios_plain = rows;
+        ios_plain.push(row(Flavour::PLAIN, ios, "plain"));
+        assert_eq!(
+            check(&ios_plain),
+            Err("iOS targets have only an embed runtime slot".into())
+        );
+    }
 }

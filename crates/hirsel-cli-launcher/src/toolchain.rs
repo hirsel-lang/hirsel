@@ -125,8 +125,8 @@ pub fn assembly_options(
         output,
         hirsel_store::collect::user().map_err(text)?,
     );
-    native.registered_runtime_digest = installed
-        .registered_runtime_digest(target, flavour)
+    installed
+        .bind_runtime(&mut native, target, flavour)
         .map_err(text)?;
     native.platform = installed.platform_pack(identity, target).map_err(text)?;
     native.codegen = hirsel_core_ids::CodegenProfile::native_default(

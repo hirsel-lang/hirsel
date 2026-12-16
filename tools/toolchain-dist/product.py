@@ -105,7 +105,7 @@ def host_inventory(product, target, files, registration, recipe):
         roles['certificates'].update(packages)
     pack, = roles['serving-pack']
     rows = [row for row in registration['runtimes'] if row['target'] == target]
-    runtimes = {(row['observation'], row['record'], row['embedded']): row['path'] for row in rows}
+    runtimes = {row_flavour(row): row['path'] for row in rows}
     expected = {runtime_flavour(row) for row in runtime_slots(product, target).values()}
     if len(rows) != len(expected) or runtimes.keys() != expected or len(set(runtimes.values())) != len(expected):
         raise ValueError(f'{target}: incomplete host runtime archive inventory')
@@ -234,6 +234,11 @@ def verify_docs_sidecar_at(prefix, build, release_tag, compiler_sha256):
     verify_docs_sidecar(docs_files, build, release_tag, compiler_sha256)
 
 
+def contained_target(target):
+    """Targets with a contained runtime, as hirsel-code-admission's supported_target."""
+    return target.endswith(('-unknown-linux-gnu', '-apple-darwin'))
+
+
 def runtime_slots(product, target):
     slots = product['runtime_slots']
     return {slot: slots[slot] for slot in product['runtime_targets'][target].get('slots', slots)
@@ -244,6 +249,10 @@ def runtime_flavour(config):
     return config['observation'], 'record' in config['features'], 'standalone' not in config['features']
 
 
+def row_flavour(row):
+    return row['observation'], row['record'], row['embedded']
+
+
 def bundled_runtimes(prefix, target, slots):
     by_flavour = {runtime_flavour(config): slot for slot, config in slots.items()}
     registration = json.loads((prefix / 'hirsel-core-toolchain.json').read_text())
@@ -251,7 +260,7 @@ def bundled_runtimes(prefix, target, slots):
     for row in registration['runtimes']:
         if row['target'] != target:
             continue
-        flavour = row['observation'], row['record'], row['embedded']
+        flavour = row_flavour(row)
         slot = by_flavour.get(flavour)
         if slot is None or slot in archives:
             raise ValueError(f'{prefix}: unexpected or duplicate {target} runtime registration {flavour}')

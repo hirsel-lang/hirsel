@@ -20,6 +20,21 @@ pub fn record_runtime(workspace: &Path) -> PathBuf {
         .expect("recording runtime archive")
 }
 
+/// The contained twin of the recording runtime archive.
+pub fn contained_record_runtime(workspace: &Path) -> PathBuf {
+    archive(workspace, "HIRSEL_CORE_RT_CONTAINED_RECORD_ARCHIVE")
+        .canonicalize()
+        .expect("contained recording runtime archive")
+}
+
+/// The contained twin of a test's base runtime archive variable, when the
+/// test declares one: `HIRSEL_CORE_RT_ARCHIVE` pairs with
+/// `HIRSEL_CORE_RT_CONTAINED_ARCHIVE`.
+fn contained_twin(workspace: &Path, base: &str) -> Option<PathBuf> {
+    let twin = base.replacen("HIRSEL_CORE_RT_", "HIRSEL_CORE_RT_CONTAINED_", 1);
+    std::env::var_os(&twin).map(|path| workspace.join(path).canonicalize().unwrap())
+}
+
 pub fn request_inputs(source: &str, dir: &Path) -> CorpusManifest {
     let source_file = dir.join("main.hirsel");
     std::fs::write(&source_file, source).unwrap();
@@ -183,18 +198,22 @@ impl<C: PackageCommand> PackageLaw<C> {
             ]);
         }
         if matches!(arguments[0], "run" | "test" | "build") {
-            let runtime = if arguments
+            let variable = if arguments
                 .iter()
                 .any(|arg| matches!(*arg, "--laws" | "--debug"))
             {
-                record_runtime(&self.workspace)
+                "HIRSEL_CORE_RT_RECORD_ARCHIVE"
             } else {
-                archive(&self.workspace, "HIRSEL_CORE_RT_ARCHIVE")
+                "HIRSEL_CORE_RT_ARCHIVE"
             };
+            let runtime = archive(&self.workspace, variable);
             args.extend([
                 "--runtime".into(),
                 runtime.canonicalize().unwrap().to_str().unwrap().into(),
             ]);
+            if let Some(twin) = contained_twin(&self.workspace, variable) {
+                args.extend(["--contained-runtime".into(), twin.to_str().unwrap().into()]);
+            }
         }
         args
     }

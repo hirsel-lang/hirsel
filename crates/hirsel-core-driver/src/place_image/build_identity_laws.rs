@@ -45,11 +45,20 @@ fn every_code_affecting_option_changes_the_identity_and_no_other_option_does() {
         base,
         "installed library"
     );
-    let unchanged: [(&str, fn(&mut NativeOptions)); 9] = [
+    let unchanged: [(&str, fn(&mut NativeOptions)); 10] = [
         ("output", |o| o.output = "/elsewhere".into()),
         ("cas", |o| o.cas = "/other-cas".into()),
         ("Place scratch", |o| o.use_place_scratch("/scratch".into())),
         ("runtime path", |o| o.runtime = "/moved/runtime.a".into()),
+        ("contained runtime", |o| {
+            o.bind_runtime_pair(
+                crate::native::RuntimeArchive::explicit("/runtime.a".into()),
+                Some(crate::native::RuntimeArchive {
+                    path: "/contained.a".into(),
+                    registered: Some(ContentHash([5; 32])),
+                }),
+            )
+        }),
         ("link driver", |o| {
             o.link = Link::Driver("/usr/bin/cc".into())
         }),

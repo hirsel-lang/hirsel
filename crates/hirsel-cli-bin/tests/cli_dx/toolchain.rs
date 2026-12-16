@@ -112,11 +112,12 @@ fn toolchain_diagnostics_corpus() {
     );
     fs::create_dir(prefix.join("link")).unwrap();
     fs::write(prefix.join("link/native.json"), "{}").unwrap();
+    let runtime = format!("runtime/{target}/{}/libhirsel_core_rt.a", "0".repeat(64));
     write_registration(
         &registration,
         json!([{
             "target": target, "observation": "none", "record": false, "embedded": false,
-            "path": "runtime/native.a"
+            "path": &runtime
         }]),
         json!({ (target): "link/native.json" }),
     );
@@ -125,7 +126,7 @@ fn toolchain_diagnostics_corpus() {
         &["build", "."],
         format!(
             "the installed core runtime archive for {target} is missing at {}. Reinstall the Hirsel toolchain with `{installer}`.",
-            prefix.join("runtime/native.a").display()
+            prefix.join(&runtime).display()
         ),
     );
     refuse(
