@@ -624,7 +624,13 @@ with `runner.granted_attempt` uses that context with `trigger_call` to
 invoke a fenced transaction and with `trigger_boundary` to check its attempt and
 any committed cancel request before an outside step. `trigger_snapshot` returns a
 read-only store snapshot for the current attempt, with a `store.Reader` to read it through, so the run can read rows off
-the write lock; a stale or cancelled attempt gets an error instead. `trigger_hold` commits a
+the write lock with zero bucket round trips; a stale or cancelled attempt gets an error instead.
+Prefer `trigger_snapshot` over a read-only `trigger_call` (`register_attempt`) for reading immutable
+artifacts or rows that do not need a per-read bucket ownership probe: on `objects@1` and attached
+host-stream stores, a read-only `trigger_call` skips the `COMMIT` frame and `PUT head` but still
+performs a conditional `GET head` (`ObjectSkipFence`, one bucket round trip on the head) whenever
+no prior write frame is in flight (and wire reads without fencing should use `query` / `query_as`
+rather than a read-only `transact`). `trigger_hold` commits a
 request fingerprint hold. A program's own entry may use
 `triggers.request_cancel` or `triggers.release` in a transaction. Passing a
 revision to release changes the stamp and clears the hold together. The next

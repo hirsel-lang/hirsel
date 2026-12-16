@@ -1,0 +1,687 @@
+fn skip_fence_count_head_ops(report: s3.sim.Report) -> (u64, u64, u64, u64) {
+    let mut gets_304 = 0u64
+    let mut gets_200 = 0u64
+    let mut gets_403 = 0u64
+    let mut puts = 0u64
+    for req in report.requests {
+        if req.key == "head" {
+            if req.method == "GET" {
+                if req.status == 304 {
+                    gets_304 += 1
+                } else if req.status == 200 {
+                    gets_200 += 1
+                } else if req.status == 403 {
+                    gets_403 += 1
+                }
+            } else if req.method == "PUT" {
+                puts += 1
+            }
+        }
+    }
+    (gets_304, gets_200, gets_403, puts)
+}
+
+fn skip_fence_marker(mut client: s3.Client, key: String) waits {
+    let due = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
+    let _ = s3.fetch(mut client, key, list.new(), due)
+}
+
+fn skip_fence_open_worker_fixture(
+    tasks: Tasks,
+    r: Random,
+    sim: s3.bucket.Bucket,
+    cap: u64,
+    track_health: bool,
+) -> Result[
+    (
+        history.HistoryHead,
+        Sender[object_writer.ObjectJournalStart],
+        Sender[object_writer.JournalMsg],
+        Receiver[object_writer.ObjectAck],
+        Task[Result[(), types.Failure]],
+        Option[Latest[types.Health]],
+        Option[Latest[object_writer.JournalOwed]],
+        s3.Requests,
+        history.HistoryRegister,
+        Bytes,
+        history.HistoryBuffers,
+        Option[s3.Workers],
+    ),
+    Error,
+] waits {
+    let first_client = bucket_law_client_with(sim, tasks, "s3.test", 1, true)?
+    let mut source = history.history_reader(take first_client, 0, Own)
+    let mut workspace = failure_result_from_rep(history.history_buffers(1024))?
+    let metadata = failure_result_from_rep(history.history_config_bytes(
+        history.object_history_config(s3.bucket_config(source.client), Own, "bucket"),
+    ))?
+    let (
+        take held,
+        _,
+    ) = history_open_register(
+        mut source,
+        sim.time,
+        r,
+        object_law_options(0),
+        "bucket",
+        mut workspace,
+        BUCKET_LAW_OP_MS,
+    )?
+    let initial_head = history.register_head(held)
+    let (
+        take init,
+        take send_to,
+        take delivered,
+        _observed,
+        _woken,
+        take actor,
+        take health_view,
+        take owed_view,
+    ) = object_writer.skip_fence_law_worker(tasks, cap, track_health)
+    let history.ObjectPackRead(client: take client, ..) = take source
+    let (take requests, take lifetime) = s3.split(take client)
+    Ok((
+        initial_head,
+        take init,
+        take send_to,
+        take delivered,
+        take actor,
+        take health_view,
+        take owed_view,
+        take requests,
+        take held,
+        take metadata,
+        take workspace,
+        take lifetime,
+    ))
+}
+
+// Coalesces N already-queued ObjectSkipFence waiters into 1 conditional
+// GET head 304 and clears an owed HeadPoll on success (§1.3 F1, §1.16 O2).
+@test
+fn bucket_test_skip_fence_coalesces_queued_waiters(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    // Genesis performs 1 GET head (404); the first IdleCheck is GET head #2
+    // (denied 403 to mark HeadPoll owed); the coalesced 8-waiter ObjectSkipFence
+    // wave is GET head #3 (304) and must clear HeadPoll.
+    let mut holds: List[s3.sim.Hold] = list.with_capacity(1)
+    list.push(
+        mut holds,
+        s3.sim.Hold(method: "GET", key: "head", from: 2, count: 1, until: At(0), then: DenyAccess),
+    )
+    let mut spec = s3.bucket.spec(9381)
+    spec.holds = take holds
+    let sim = s3.bucket.start(tasks, c, take spec)
+    let (
+        _,
+        take init,
+        take send_to,
+        _delivered,
+        take actor,
+        take health_opt,
+        take owed_opt,
+        take requests,
+        take held,
+        take metadata,
+        take workspace,
+        take lifetime,
+    ) = skip_fence_open_worker_fixture(tasks, r, sim, 16, true)?
+    let owed_view = option.unwrap(take owed_opt)
+    let health_view = option.unwrap(take health_opt)
+    object_writer.start_group_law_worker(
+        init,
+        take requests,
+        take held,
+        take metadata,
+        take workspace,
+        BUCKET_LAW_OP_MS,
+    )
+    // Trigger one denied IdleCheck so HeadPoll becomes owed.
+    result.unwrap(channel.send(send_to, IdleCheck))
+    let (
+        pause_tx,
+        pause_rx,
+    ): (
+        Sender[object_writer.ObjectJournalStart],
+        Receiver[object_writer.ObjectJournalStart],
+    ) = channel.new(1)
+    let (
+        resume_tx,
+        resume_rx,
+    ): (
+        Sender[object_writer.ObjectJournalStart],
+        Receiver[object_writer.ObjectJournalStart],
+    ) = channel.new(1)
+    result.unwrap(channel.send(send_to, ObjectPause(take pause_tx, take resume_rx)))
+    let parked = result.unwrap(channel.receive(pause_rx))
+    if option.is_none(latest.read(owed_view).head_poll) {
+        fail("skip fence coalesce: denied IdleCheck did not mark HeadPoll owed")
+    }
+    // Queue 8 ObjectSkipFence waiters while paused, then resume as one wave.
+    let n = 8u64
+    let mut receivers: List[Receiver[Result[(), types.Failure]]] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        let (
+            tx,
+            rx,
+        ): (Sender[Result[(), types.Failure]], Receiver[Result[(), types.Failure]]) = channel.new(1)
+        result.unwrap(channel.send(send_to, ObjectSkipFence(take tx)))
+        list.push(mut receivers, take rx)
+    }
+    result.unwrap(channel.send(resume_tx, take parked))
+    for take rx in take receivers {
+        match result.unwrap(channel.receive(rx)) {
+            Ok(()) => (),
+            Error(_) => fail("skip fence coalesce: coalesced waiter failed"),
+        }
+    }
+    if option.is_some(latest.read(owed_view).head_poll) {
+        fail("skip fence coalesce: successful ObjectSkipFence did not clear owed HeadPoll")
+    }
+    if let Ok(()) = object_writer.health_result(latest.read(health_view)) {} else {
+        fail("skip fence coalesce: healthy worker changed health state")
+    }
+    result.unwrap(channel.send(send_to, ObjectStop))
+    result.unwrap(task.join(take actor)) ?=> failure_from_rep
+    let _ = take lifetime
+    let report = bucket_law_finish(take sim)
+    let (gets_304, gets_200, gets_403, _) = skip_fence_count_head_ops(report)
+    if gets_403 != 1 || gets_304 != 1 || gets_200 != 0 {
+        fail(
+            "skip fence coalesce: expected 1 denied IdleCheck and 1 coalesced 304 GET head, got 403=\(gets_403) 304=\(gets_304) 200=\(gets_200)",
+        )
+    }
+    Ok(())
+}
+
+// Strict wave linearizability + stale-owner Fenced fan-out:
+// Wave 1 (4 waiters) starts probe #1 (held in flight). Wave 2 (3 waiters)
+// arrives while probe #1 is in flight and MUST NOT share probe #1. Wave 1
+// finishes Ok(()) on 304; probe #2 starts and holds; writer B claims the
+// store; probe #2 completes on 200 and fans Error(Fenced(1)) to all 3 Wave 2
+// waiters, latches health, and terminates the worker.
+@test
+fn bucket_test_skip_fence_wave_linearizability_and_stale_owner(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    // Genesis uses GET head #1 (404). Wave 1's probe is GET head #2.
+    // Wave 2's probe is GET head #3.
+    let wave1_get = 2u64
+    let wave2_get = 3u64
+    let mut holds: List[s3.sim.Hold] = list.with_capacity(2)
+    list.push(
+        mut holds,
+        s3.sim.Hold(
+            method: "GET",
+            key: "head",
+            from: wave1_get,
+            count: 1,
+            until: Requested("GET", "skip-fence-wave1-release", 1),
+            then: Apply,
+        ),
+    )
+    list.push(
+        mut holds,
+        s3.sim.Hold(
+            method: "GET",
+            key: "head",
+            from: wave2_get,
+            count: 1,
+            until: Requested("GET", "skip-fence-wave2-release", 1),
+            then: Apply,
+        ),
+    )
+    let mut spec = s3.bucket.spec(9382)
+    spec.holds = take holds
+    let sim = s3.bucket.start(tasks, c, take spec)
+    let (
+        _,
+        take init,
+        take send_to,
+        take delivered,
+        take actor,
+        take health_opt,
+        _,
+        take requests,
+        take held,
+        take metadata,
+        take workspace,
+        take lifetime,
+    ) = skip_fence_open_worker_fixture(tasks, r, sim, 16, true)?
+    let health_view = option.unwrap(take health_opt)
+    let mut marker_client = bucket_law_client_with(sim, tasks, "s3.test", 99, true)?
+    // Enqueue Wave 1 (4 waiters) before starting worker.
+    let mut wave1: List[Receiver[Result[(), types.Failure]]] = list.with_capacity(4)
+    for _ in 0u64 .. 4u64 {
+        let (
+            tx,
+            rx,
+        ): (Sender[Result[(), types.Failure]], Receiver[Result[(), types.Failure]]) = channel.new(1)
+        result.unwrap(channel.send(send_to, ObjectSkipFence(take tx)))
+        list.push(mut wave1, take rx)
+    }
+    object_writer.start_group_law_worker(
+        init,
+        take requests,
+        take held,
+        take metadata,
+        take workspace,
+        BUCKET_LAW_OP_MS,
+    )
+    // Wait until Wave 1's probe is deterministically in flight at the bucket.
+    result.unwrap(s3.sim.requested(sim.endpoint, "GET", "head", wave1_get))
+    // Enqueue Wave 2 (3 waiters) WHILE probe #1 is in flight.
+    let mut wave2: List[Receiver[Result[(), types.Failure]]] = list.with_capacity(3)
+    for _ in 0u64 .. 3u64 {
+        let (
+            tx,
+            rx,
+        ): (Sender[Result[(), types.Failure]], Receiver[Result[(), types.Failure]]) = channel.new(1)
+        result.unwrap(channel.send(send_to, ObjectSkipFence(take tx)))
+        list.push(mut wave2, take rx)
+    }
+    // Release Wave 1's probe: all 4 Wave 1 waiters must succeed.
+    skip_fence_marker(mut marker_client, "skip-fence-wave1-release")
+    for take rx in take wave1 {
+        match result.unwrap(channel.receive(rx)) {
+            Ok(()) => (),
+            Error(_) => fail("skip fence wave1: waiter failed before depose"),
+        }
+    }
+    // Wave 2 MUST NOT have reused Wave 1's probe; wait for Wave 2's probe #2.
+    result.unwrap(s3.sim.requested(sim.endpoint, "GET", "head", wave2_get))
+    // Depose holder A with holder B while Wave 2's probe is held.
+    let next_client = bucket_law_client_with(sim, tasks, "s3.test", 2, true)?
+    let mut successor = history.history_reader(take next_client, 0, Own)
+    let mut next_buffers = failure_result_from_rep(history.history_buffers(1024))?
+    let (
+        _,
+        _,
+    ) = history_open_register(
+        mut successor,
+        sim.time,
+        r,
+        object_law_options(0),
+        "bucket",
+        mut next_buffers,
+        BUCKET_LAW_OP_MS,
+    )?
+    // Release Wave 2's probe: B's claim has updated head, so ALL 3 Wave 2
+    // waiters must receive Error(Fenced(1)).
+    skip_fence_marker(mut marker_client, "skip-fence-wave2-release")
+    for take rx in take wave2 {
+        match result.unwrap(channel.receive(rx)) {
+            Error(Fenced(1)) => (),
+            Ok(()) => fail("skip fence wave2: deposed holder answered Ok (stale read)"),
+            Error(_) => fail("skip fence wave2: expected Fenced(1)"),
+        }
+    }
+    match latest.read(health_view) {
+        Fenced(1) => (),
+        _ => fail("skip fence wave2: Fenced(1) not emitted to health signal"),
+    }
+    let ObjectBroken(Fenced(1)) = result.unwrap(channel.receive(delivered)) else {
+        fail("skip fence wave2: ObjectBroken(Fenced(1)) not sent on acks")
+    }
+    match result.unwrap(task.join(take actor)) {
+        Error(Fenced(1)) => (),
+        _ => fail("skip fence wave2: worker did not exit Error(Fenced(1))"),
+    }
+    drop(take marker_client)
+    drop(take successor)
+    let _ = take lifetime
+    let report = bucket_law_finish(take sim)
+    let (gets_304, gets_200, _, _) = skip_fence_count_head_ops(report)
+    // Wave 1 issued exactly 1 conditional 304 GET head; Wave 2 issued 1 GET head
+    // that saw 200 (B's claim also issued GET head 200).
+    if gets_304 != 1 || gets_200 < 2 {
+        fail(
+            "skip fence wave linearizability: expected gets_304=1 and gets_200>=2, got 304=\(gets_304) 200=\(gets_200)",
+        )
+    }
+    Ok(())
+}
+
+// FIFO ordering with interleaved Frame: [SkipFence1, SkipFence2, Frame1, SkipFence3]
+// runs probe #1 (304, answering 1+2), then PUT head for Frame1, then probe #2
+// (304, answering 3) in exact request order.
+@test
+fn bucket_test_skip_fence_preserves_frame_fifo_order(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(9383))
+    let (
+        initial_head,
+        take init,
+        take send_to,
+        take delivered,
+        take actor,
+        _,
+        _,
+        take requests,
+        take held,
+        take metadata,
+        take workspace0,
+        take lifetime,
+    ) = skip_fence_open_worker_fixture(tasks, r, sim, 16, false)?
+    let mut workspace = take workspace0
+    let (
+        tx1,
+        rx1,
+    ): (Sender[Result[(), types.Failure]], Receiver[Result[(), types.Failure]]) = channel.new(1)
+    let (
+        tx2,
+        rx2,
+    ): (Sender[Result[(), types.Failure]], Receiver[Result[(), types.Failure]]) = channel.new(1)
+    let (
+        tx3,
+        rx3,
+    ): (Sender[Result[(), types.Failure]], Receiver[Result[(), types.Failure]]) = channel.new(1)
+    bucket_m2_law_commit_packet(mut workspace.packet, initial_head, 1u64)?
+    let frame = failure_result_from_rep(types
+        .copied(list.slice(workspace.packet, 112, list.len(workspace.packet))))?
+    result.unwrap(channel.send(send_to, ObjectSkipFence(take tx1)))
+    result.unwrap(channel.send(send_to, ObjectSkipFence(take tx2)))
+    result.unwrap(channel.send(send_to, Frame(take frame, 1u64, None)))
+    result.unwrap(channel.send(send_to, ObjectSkipFence(take tx3)))
+    object_writer.start_group_law_worker(
+        init,
+        take requests,
+        take held,
+        take metadata,
+        take workspace,
+        BUCKET_LAW_OP_MS,
+    )
+    if let Ok(()) = result.unwrap(channel.receive(rx1)) {} else {
+        fail("skip fence fifo: waiter 1 failed")
+    }
+    if let Ok(()) = result.unwrap(channel.receive(rx2)) {} else {
+        fail("skip fence fifo: waiter 2 failed")
+    }
+    let ObjectJournaled(1, _, _) = result.unwrap(channel.receive(delivered)) else {
+        fail("skip fence fifo: interleaved Frame did not commit")
+    }
+    if let Ok(()) = result.unwrap(channel.receive(rx3)) {} else {
+        fail("skip fence fifo: waiter 3 failed")
+    }
+    result.unwrap(channel.send(send_to, ObjectStop))
+    result.unwrap(task.join(take actor)) ?=> failure_from_rep
+    let _ = take lifetime
+    let report = bucket_law_finish(take sim)
+    // Verify exact sequence on "head" after genesis PUT:
+    // GET 304 (waiters 1+2), then PUT 200 (Frame 1), then GET 304 (waiter 3).
+    let mut stage = 0u64
+    let mut gets_304 = 0u64
+    for req in report.requests {
+        if req.key == "head" {
+            if req.method == "GET" && req.status == 304 {
+                gets_304 += 1
+                if stage == 0u64 {
+                    stage = 1u64
+                } else if stage == 2u64 {
+                    stage = 3u64
+                }
+            } else if req.method == "PUT" && stage == 1u64 {
+                stage = 2u64
+            }
+        }
+    }
+    if gets_304 != 2 || stage != 3u64 {
+        fail(
+            "skip fence fifo: expected GET304 -> PUT -> GET304 ordering, got gets_304=\(gets_304) stage=\(stage)",
+        )
+    }
+    Ok(())
+}
+
+// Non-terminal bucket error (403 DenyAccess) on a coalesced wave fans the error
+// to all 4 waiters without falsely latching Fenced, and the next wave succeeds.
+@test
+fn bucket_test_skip_fence_transient_failure_fans_out_without_latch(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let mut holds: List[s3.sim.Hold] = list.with_capacity(1)
+    list.push(
+        mut holds,
+        s3.sim.Hold(method: "GET", key: "head", from: 2, count: 1, until: At(0), then: DenyAccess),
+    )
+    let mut spec = s3.bucket.spec(9384)
+    spec.holds = take holds
+    let sim = s3.bucket.start(tasks, c, take spec)
+    let (
+        _,
+        take init,
+        take send_to,
+        _delivered,
+        take actor,
+        take health_opt,
+        _,
+        take requests,
+        take held,
+        take metadata,
+        take workspace,
+        take lifetime,
+    ) = skip_fence_open_worker_fixture(tasks, r, sim, 16, true)?
+    let health_view = option.unwrap(take health_opt)
+    let mut wave1: List[Receiver[Result[(), types.Failure]]] = list.with_capacity(4)
+    for _ in 0u64 .. 4u64 {
+        let (
+            tx,
+            rx,
+        ): (Sender[Result[(), types.Failure]], Receiver[Result[(), types.Failure]]) = channel.new(1)
+        result.unwrap(channel.send(send_to, ObjectSkipFence(take tx)))
+        list.push(mut wave1, take rx)
+    }
+    object_writer.start_group_law_worker(
+        init,
+        take requests,
+        take held,
+        take metadata,
+        take workspace,
+        BUCKET_LAW_OP_MS,
+    )
+    for take rx in take wave1 {
+        match result.unwrap(channel.receive(rx)) {
+            Error(Remote(Fatal(_))) => (),
+            Ok(()) => fail("skip fence transient: denied wave unexpectedly returned Ok"),
+            Error(Fenced(_)) => fail("skip fence transient: 403 falsely returned Fenced"),
+            Error(_) => fail("skip fence transient: unexpected error kind"),
+        }
+    }
+    if let Ok(()) = object_writer.health_result(latest.read(health_view)) {} else {
+        fail("skip fence transient: non-terminal 403 latched worker health")
+    }
+    // Pause, enqueue 4 more waiters, resume: next wave must succeed in 1 304 GET.
+    let (
+        pause_tx,
+        pause_rx,
+    ): (
+        Sender[object_writer.ObjectJournalStart],
+        Receiver[object_writer.ObjectJournalStart],
+    ) = channel.new(1)
+    let (
+        resume_tx,
+        resume_rx,
+    ): (
+        Sender[object_writer.ObjectJournalStart],
+        Receiver[object_writer.ObjectJournalStart],
+    ) = channel.new(1)
+    result.unwrap(channel.send(send_to, ObjectPause(take pause_tx, take resume_rx)))
+    let parked = result.unwrap(channel.receive(pause_rx))
+    let mut wave2: List[Receiver[Result[(), types.Failure]]] = list.with_capacity(4)
+    for _ in 0u64 .. 4u64 {
+        let (
+            tx,
+            rx,
+        ): (Sender[Result[(), types.Failure]], Receiver[Result[(), types.Failure]]) = channel.new(1)
+        result.unwrap(channel.send(send_to, ObjectSkipFence(take tx)))
+        list.push(mut wave2, take rx)
+    }
+    result.unwrap(channel.send(resume_tx, take parked))
+    for take rx in take wave2 {
+        match result.unwrap(channel.receive(rx)) {
+            Ok(()) => (),
+            Error(_) => fail("skip fence transient: recovery wave failed"),
+        }
+    }
+    result.unwrap(channel.send(send_to, ObjectStop))
+    result.unwrap(task.join(take actor)) ?=> failure_from_rep
+    let _ = take lifetime
+    let report = bucket_law_finish(take sim)
+    let (gets_304, _, gets_403, _) = skip_fence_count_head_ops(report)
+    if gets_403 != 1 || gets_304 != 1 {
+        fail(
+            "skip fence transient: expected 1 denied GET and 1 recovery 304 GET, got 403=\(gets_403) 304=\(gets_304)",
+        )
+    }
+    Ok(())
+}
+
+// Db-level F1 contrast:
+// 1. While a write frame is in flight behind a held PUT head, 4 skipped
+//    read-only runs emit 0 GET head 304 and keep ticket_acknowledged == false
+//    until the write's PUT head completes.
+// 2. Once idle (journaled >= frame_seq), 4 local snapshot+get reads emit 0
+//    GET head 304, whereas 1 idle read-only run emits exactly 1 GET head 304.
+@test
+fn bucket_test_skip_fence_inflight_piggyback_and_snapshot_contrast(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    // Genesis PUT head is #1, CLAIM is #2, law_table schema commit is #3,
+    // first row put is #4 (held until released).
+    let mut holds: List[s3.sim.Hold] = list.with_capacity(1)
+    list.push(
+        mut holds,
+        s3.sim.Hold(
+            method: "PUT",
+            key: "head",
+            from: 4,
+            count: 1,
+            until: Requested("GET", "skip-fence-put-release", 1),
+            then: Apply,
+        ),
+    )
+    let mut spec = s3.bucket.spec(9385)
+    spec.holds = take holds
+    let sim = s3.bucket.start(tasks, c, take spec)
+    let mut db = bucket_order_open(tasks, r, sim.time, sim.endpoint, 1, true)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let mut marker_client = bucket_law_client_with(sim, tasks, "s3.test", 99, true)?
+    let Committed(w1) = run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx, t) -> Result[(), Error] {
+            put(mut tx, t, 1u64, 77u64)
+        },
+    )? else {
+        fail("skip fence db contrast: initial write failed")
+    }
+    // Wait until w1's PUT head is in flight and held.
+    result.unwrap(s3.sim.requested(sim.endpoint, "PUT", "head", 4))
+    skip_fence_marker(mut marker_client, "skip-fence-inflight-start")
+    // 4 read-only runs while w1 is in flight must piggyback with 0 GET head.
+    let mut read_tickets: List[Ticket] = list.with_capacity(4)
+    for _ in 0u64 .. 4u64 {
+        let Committed(
+            r_in,
+        ) = run(
+            mut db,
+            None,
+            copy_env(rows),
+            fn(mut tx, t) -> Result[Option[u64], Error] {
+                fetch(tx, t, 1u64)
+            },
+        )? else {
+            fail("skip fence db contrast: in-flight read-only run failed")
+        }
+        if r_in.value != Some(77u64) {
+            fail("skip fence db contrast: in-flight read-only run saw wrong value")
+        }
+        acknowledge(mut db)?
+        if ticket_acknowledged(db, r_in.ticket)? {
+            fail("skip fence db contrast: in-flight skipped ticket acknowledged before PUT head")
+        }
+        list.push(mut read_tickets, r_in.ticket)
+    }
+    // Release the held PUT head and await durability of all skipped tickets.
+    skip_fence_marker(mut marker_client, "skip-fence-put-release")
+    for tkt in read_tickets {
+        durable(mut db, tkt)?
+    }
+    durable(mut db, w1.ticket)?
+    // Now idle: 4 local snapshot+get reads do 0 GET head; 1 idle read-only run
+    // does exactly 1 GET head 304 (F1).
+    let rdr = reader(db)?
+    for _ in 0u64 .. 4u64 {
+        let s = snapshot(db)
+        if get(rdr, s, rows, 1u64)? != Some(77u64) {
+            fail("skip fence db contrast: local snapshot get saw wrong value")
+        }
+    }
+    skip_fence_marker(mut marker_client, "skip-fence-before-idle")
+    let Committed(
+        r_idle,
+    ) = run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx, t) -> Result[Option[u64], Error] {
+            fetch(tx, t, 1u64)
+        },
+    )? else {
+        fail("skip fence db contrast: idle read-only run failed")
+    }
+    if r_idle.value != Some(77u64) {
+        fail("skip fence db contrast: idle read-only run saw wrong value")
+    }
+    skip_fence_marker(mut marker_client, "skip-fence-after-idle")
+    drop(take marker_client)
+    close(take db)?
+    let report = bucket_law_finish(take sim)
+    // Verify exact GET head 304 counts per phase:
+    // phase 1 (4 in-flight skips before release): 0
+    // phase 2 (4 local snapshot+get reads): 0
+    // phase 3 (1 idle read-only run): 1
+    let mut phase = 0u64
+    let mut inflight_304 = 0u64
+    let mut snapshot_304 = 0u64
+    let mut idle_run_304 = 0u64
+    for req in report.requests {
+        if req.method == "GET" && req.key == "skip-fence-inflight-start" {
+            phase = 1u64
+        } else if req.method == "GET" && req.key == "skip-fence-put-release" {
+            phase = 2u64
+        } else if req.method == "GET" && req.key == "skip-fence-before-idle" {
+            phase = 3u64
+        } else if req.method == "GET" && req.key == "skip-fence-after-idle" {
+            phase = 4u64
+        } else if req.method == "GET" && req.key == "head" && req.status == 304 {
+            if phase == 1u64 {
+                inflight_304 += 1
+            } else if phase == 2u64 {
+                snapshot_304 += 1
+            } else if phase == 3u64 {
+                idle_run_304 += 1
+            }
+        }
+    }
+    if inflight_304 != 0 || snapshot_304 != 0 || idle_run_304 != 1 {
+        fail(
+            "skip fence db contrast: expected (inflight=0, snapshot=0, idle_run=1) GET head 304, got (\(inflight_304), \(snapshot_304), \(idle_run_304))",
+        )
+    }
+    Ok(())
+}

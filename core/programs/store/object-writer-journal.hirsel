@@ -338,6 +338,10 @@ fn give_back_page(page: Option[(u64, Latest[u64])]) {
     }
 }
 
+// Bounded coalescing batch for queued ObjectSkipFence waiters in one
+// conditional head GET wave (STORE-SPEC §1.3 F1).
+const SKIP_FENCE_COALESCE_MAX: u64 = 64
+
 fn object_journal_loop(
     input: ObjectJournalTask,
     take initial: ObjectJournalStart,
@@ -763,7 +767,32 @@ fn object_journal_loop(
                     return Error(Fenced(e))
                 }
             },
-            ObjectSkipFence(take destination) => {
+            ObjectSkipFence(take first) => {
+                // Coalesce immediately-queued ObjectSkipFence waiters already
+                // in `input.receive` before issuing the conditional head GET
+                // (STORE-SPEC §1.3 F1). Only waiters queued before the probe
+                // starts share it; arrivals while the probe is in flight remain
+                // in `input.receive` for the next wave so ownership fencing
+                // stays linearizable. Any non-skip-fence message stops the
+                // drain and is held in `deferred` in exact FIFO order.
+                let mut extra: List[Sender[Result[(), types.Failure]]] = list.new()
+                for _ in 1u64 .. SKIP_FENCE_COALESCE_MAX {
+                    match channel.try_receive(input.receive) {
+                        Ok(ObjectSkipFence(take next)) => {
+                            if let Ok(()) = list.try_reserve(mut extra, list.len(extra) + 1u64) {
+                                list.push(mut extra, take next)
+                            } else {
+                                deferred = Some(ObjectSkipFence(take next))
+                                break
+                            }
+                        },
+                        Ok(take control) => {
+                            deferred = Some(take control)
+                            break
+                        },
+                        Error(_) => break,
+                    }
+                }
                 let observed: Result[(), types.Failure] = if stream_awaiting_fence {
                     let fenced: types.Failure = Fenced(
                         history.register_head(lane.register).pair.epoch,
@@ -783,12 +812,27 @@ fn object_journal_loop(
                     Error(Fenced(e)) => Some(e),
                     _ => None
                 }
+                // A probe that answers confirms the head (§1.16 O2); its
+                // failure is the caller's, so it records nothing.
+                if let Ok(()) = observed {
+                    owe_head_poll(input.owed, None)
+                }
                 if let Some(e) = terminal {
                     if let Some(signal) = input.health_signal {
                         emit_health(signal, health_failure(Fenced(e)))
                     }
                 }
-                let _ = channel.send(destination, take observed)
+                if list.len(extra) == 0u64 {
+                    let _ = channel.send(first, take observed)
+                } else {
+                    let _ = channel.send(first, clone(observed))
+                    let mut remaining = take extra
+                    let last = option.unwrap(list.pop(mut remaining))
+                    for take destination in take remaining {
+                        let _ = channel.send(destination, clone(observed))
+                    }
+                    let _ = channel.send(last, take observed)
+                }
                 if let Some(e) = terminal {
                     return Error(Fenced(e))
                 }

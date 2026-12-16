@@ -61,7 +61,16 @@ Keys are written with `std.codec.key_of[K]()` ([codec.md](codec.md)), which cove
 
 `run` and `run_on` execute the callback under `isolate`. A successful body publishes
 one set of roots after resident admission. A memory store encodes no COMMIT;
-a store with a journal encodes it before admission. An abort, fault or
+a store with a journal encodes it before admission, except that a zero-mutation
+`Ok` body without `info(mut tx)` skips the COMMIT frame and `PUT head`. On
+head-fenced stores (`objects@1`, `sim@1`, and attached host-stream stores), an
+idle zero-mutation `run` (`journaled >= frame_seq`) still executes one
+conditional `GET head` (`ObjectSkipFence`) before returning to prove continuing
+ownership (piggybacking with zero extra bucket requests when a prior write frame
+is already in flight). For local reads that do not need a bucket ownership
+probe, use `snapshot(db)` + `reader(db)` (`get`, `scan`, `look`), wire `query` /
+`query_as`, or `runner.trigger_snapshot`; use `fresh_snapshot(mut db, deadline_ns)`
+when an explicit linearizable head check is required. An abort, fault or
 refusal publishes nothing. An abort with no reply writes returns `Undone {
 value, ticket: None }`; an abort that wrote a reply keeps that reply on the base data
 (below).
