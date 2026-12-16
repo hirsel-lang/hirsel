@@ -33,25 +33,45 @@ pub(super) fn stage_native_handoff(
     if !can_handoff {
         return (false, None);
     }
+    let share = units.len() > 1
+        && units.iter().any(|unit| {
+            matches!(
+                unit.engine,
+                Engine::Native(hirsel_core_driver::native::Backend::Cranelift)
+            )
+        });
+    let mut stage = || {
+        crate::test_run::progress::watch(units.len(), |progress| {
+            stage_units(units, prepare, first_task, progress)
+        })
+    };
+    if share {
+        hirsel_core_driver::link_batch::share_batch_links(stage)
+    } else {
+        stage()
+    }
+}
+
+fn stage_units(
+    units: &mut [Unit],
+    prepare: &Prepare,
+    first_task: Option<usize>,
+    progress: &crate::test_run::progress::Progress,
+) -> (bool, Option<hirsel_core_driver::native::StagedObjects>) {
     let recorded =
         (prepare.laws || prepare.debug.is_some()).then_some(prepare.plain_runtime.as_deref());
     let mut all_staged = true;
     let batch = units.len() > 1;
-    let mut staged = crate::test_run::StagedBatch::default();
+    let mut staged = crate::test_run::StagedBatch {
+        profiles: prepare.output.is_some().then(Default::default),
+        ..Default::default()
+    };
     let total = units.len();
     let mut cached = 0;
-    let mut update = std::time::Instant::now();
+    let start = std::time::Instant::now();
     eprintln!("hirsel test: checking pass cache and preparing native tests ({total} selected)");
     for (index, unit) in units.iter_mut().enumerate() {
         let _task = first_task.map(|first| law_report::task(first + index));
-        if update.elapsed() >= Duration::from_secs(5) {
-            eprintln!(
-                "hirsel test: preparing {}/{total} ({cached} cached) {}",
-                index + 1,
-                unit.test
-            );
-            update = std::time::Instant::now();
-        }
         let options = match std::mem::replace(&mut unit.phase, Phase::Done) {
             Phase::Start(Ok(options)) => options,
             other => {
@@ -59,6 +79,7 @@ pub(super) fn stage_native_handoff(
                 continue;
             }
         };
+        progress.subject(&unit.test, index + 1, cached);
         match crate::test_run::TestProduct(&prepare.product).prepare_test_launch(
             &unit.test,
             &options,
@@ -70,7 +91,7 @@ pub(super) fn stage_native_handoff(
             prepare.laws,
             prepare.timeout,
             true,
-            true,
+            Some(progress),
             batch.then_some(&mut staged),
             prepare.rebound.as_ref().map(|dirs| &dirs.rebindings),
         ) {
@@ -98,7 +119,10 @@ pub(super) fn stage_native_handoff(
     if pending == 0 {
         eprintln!("hirsel test: {cached}/{total} cached");
     } else {
-        eprintln!("hirsel test: {cached}/{total} cached, building harnesses ({pending} pending)");
+        eprintln!(
+            "hirsel test: {cached}/{total} cached, staged {pending} in {:.1}s, building harnesses",
+            start.elapsed().as_secs_f64()
+        );
     }
     staged.objects.finish_staging();
     (all_staged, batch.then_some(staged.objects))

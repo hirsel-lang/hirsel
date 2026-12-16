@@ -17,6 +17,7 @@ mod launch;
 pub use launch::capture;
 mod laws;
 pub mod link_only;
+mod progress;
 mod rebind_dir;
 mod replay;
 mod selection;
@@ -308,6 +309,7 @@ enum Published {
 #[derive(Default)]
 pub(crate) struct StagedBatch {
     recipes: Option<CodeStore>,
+    profiles: Option<std::collections::BTreeSet<hirsel_core_ids::ContentHash>>,
     objects: hirsel_core_driver::native::StagedObjects,
 }
 
@@ -339,40 +341,9 @@ impl ReleaseLaunch {
     }
 }
 
-impl Published {
-    fn open(
-        self,
-        compiler: hirsel_core_ids::CompilerIdentity,
-    ) -> Result<hirsel_core_driver::native::recipe_build::Publication, NativeStop> {
-        Ok(match self {
-            Published::Ready(publication) => publication,
-            Published::Stored(root, store) => {
-                hirsel_core_driver::native::recipe_build::Publication::open(
-                    compiler,
-                    &store,
-                    root,
-                    &hirsel_core_driver::code_admission::limits::local_admission_limits(),
-                )
-                .map_err(|error| NativeStop::Link(error.to_string()))?
-            }
-        })
-    }
-}
-
 enum StagedBuild {
     Release(ReleaseLaunch),
     Objects(hirsel_core_driver::native::StagedObjectBuild),
-}
-
-impl StagedBuild {
-    fn assemble_with_options(
-        self,
-    ) -> Result<(hirsel_core_driver::BuildProduct, NativeOptions), NativeStop> {
-        match self {
-            Self::Release(release) => release.assemble_with_options(),
-            Self::Objects(objects) => objects.build_with_options(),
-        }
-    }
 }
 
 struct StagedLaunch {
@@ -614,7 +585,7 @@ impl<'product> TestProduct<'product> {
         rebindings: Option<&DirRebindings>,
     ) -> Result<TestLaunch, NativeStop> {
         match self.prepare_test_launch(
-            test, options, runner, cache, rerun, seed, recorded, laws, timeout, schedule, false,
+            test, options, runner, cache, rerun, seed, recorded, laws, timeout, schedule, None,
             None, rebindings,
         )? {
             PreparedTestLaunch::Cached(outcome) => Ok(TestLaunch::Cached(outcome)),
@@ -636,7 +607,7 @@ impl<'product> TestProduct<'product> {
         laws: bool,
         timeout: Option<Duration>,
         schedule: bool,
-        stage_native: bool,
+        progress: Option<&progress::Progress>,
         batch: Option<&mut StagedBatch>,
         rebindings: Option<&DirRebindings>,
     ) -> Result<PreparedTestLaunch, NativeStop> {
@@ -657,7 +628,13 @@ impl<'product> TestProduct<'product> {
         if let Some(pass) = proxy_hit {
             return Ok(PreparedTestLaunch::Cached(cached_outcome(test, pass)));
         }
+        if let Some(progress) = progress {
+            progress.phase("checking dependencies (compile_check)");
+        }
         let mut checked = self.checked_test_launch(test, options, recorded, false)?;
+        if let Some(progress) = progress {
+            progress.phase("checking test inputs");
+        }
         checked.options.keep_image = cache.is_some_and(|cache| cache.attempt);
         let plan = if cache.is_some() || schedule && seed.is_some() {
             Some(checked.plan(self.0, test, runner, laws, recorded.is_some(), None)?)
@@ -682,11 +659,22 @@ impl<'product> TestProduct<'product> {
             Some(Err(execution)) => execution,
             None => None,
         };
-        let profile = if batch.is_some() && seed.is_none() && recorded.is_none() {
+        let profiles = batch.as_ref().and_then(|b| b.profiles.as_ref());
+        let profile = if profiles.is_some() && seed.is_none() && recorded.is_none() {
             harness::profile(self.0, test, options, &checked)?
         } else {
             None
         };
+        if let Some(progress) = progress {
+            progress.phase("staging native code (test_staging)");
+        }
+        if let (Some(profiles), Some(profile), Some(reach)) =
+            (profiles, profile, &mut checked.reached.reach)
+            && profiles.contains(&profile)
+        {
+            // A shared image cannot publish a single-entry reach record.
+            reach.draft = None;
+        }
         let recipe = checked.recipe();
         let CheckedLaunch {
             mut options,
@@ -705,10 +693,21 @@ impl<'product> TestProduct<'product> {
         let collection = cache.as_ref().and_then(|cache| cache.collection.clone());
         if options.coverage.is_none()
             && (recipe
-                || stage_native
+                || progress.is_some()
                 || matches!(options.backend, hirsel_core_driver::native::Backend::Llvm))
         {
-            let build = self.stage_native(test, reached, native, options, recipe, batch)?;
+            let mut batch = batch;
+            let build =
+                self.stage_native(test, reached, native, options, recipe, batch.as_deref_mut())?;
+            if let (Some(profiles), Some(profile)) =
+                (batch.and_then(|b| b.profiles.as_mut()), profile)
+                && matches!(
+                    options.backend,
+                    hirsel_core_driver::native::Backend::Cranelift
+                )
+            {
+                profiles.insert(profile);
+            }
             return Ok(PreparedTestLaunch::Staged(Box::new(StagedLaunch {
                 test: test.clone(),
                 build: harness::Build::Single(build),

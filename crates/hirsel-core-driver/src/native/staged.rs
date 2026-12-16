@@ -729,7 +729,7 @@ impl StagedProduct for CheckProduct {
             sources,
             entry: entry.clone(),
             options,
-            inputs,
+            inputs: pool.link_inputs(inputs),
             link_archives,
             foreign_modules,
             opaque_spawns,

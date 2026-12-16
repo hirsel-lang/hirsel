@@ -125,3 +125,34 @@ impl Build {
         }
     }
 }
+
+impl super::Published {
+    pub(super) fn open(
+        self,
+        compiler: hirsel_core_ids::CompilerIdentity,
+    ) -> Result<hirsel_core_driver::native::recipe_build::Publication, NativeStop> {
+        Ok(match self {
+            Self::Ready(publication) => publication,
+            Self::Stored(root, store) => {
+                hirsel_core_driver::native::recipe_build::Publication::open(
+                    compiler,
+                    &store,
+                    root,
+                    &hirsel_core_driver::code_admission::limits::local_admission_limits(),
+                )
+                .map_err(|error| NativeStop::Link(error.to_string()))?
+            }
+        })
+    }
+}
+
+impl StagedBuild {
+    pub(super) fn assemble_with_options(
+        self,
+    ) -> Result<(hirsel_core_driver::BuildProduct, NativeOptions), NativeStop> {
+        match self {
+            Self::Release(release) => release.assemble_with_options(),
+            Self::Objects(objects) => objects.build_with_options(),
+        }
+    }
+}

@@ -561,3 +561,67 @@ fn writes(out: Stdout) -> Result[(), ()] waits {
         assert_eq!(row("writes")["passed"], true, "{report}");
     }
 }
+
+#[test]
+fn shared_native_tests_fit_a_bounded_descriptor_table() {
+    use std::os::unix::process::CommandExt;
+
+    let law = PackageLaw::new();
+    let driver = hirsel_native_fixtures::ClosedTestDriver::install(&law);
+    law.manifest(
+        "app",
+        "local/app",
+        "1.0.0",
+        r#"sources: [("main.hirsel", "main")], dependencies: [],
+tests: Some(Tests(sources: [], root_limit: Some(1048576), grants: [], runs: [])),"#,
+    );
+    let mut source = String::from("fn id[T](take x: T) -> T { x }\n");
+    for i in 0..96 {
+        source.push_str(&format!(
+            "@test\nfn check{i}() -> Result[(), ()] {{ assert(id({i}u64) == {i}u64); Ok(()) }}\n"
+        ));
+    }
+    law.write("app/main.hirsel", &source);
+    let mut command = std::process::Command::new(driver.executable());
+    command
+        .args(law.request_args(
+            &["test", "app", "--backend", "cranelift", "--json"],
+            "packages",
+        ))
+        .current_dir(law.dir.path())
+        .env("XDG_CACHE_HOME", law.path("cache"))
+        .env("HIRSEL_NO_RESIDENT", "1")
+        .env_remove("LD_LIBRARY_PATH");
+    // SAFETY: setrlimit is async-signal-safe and affects only this child.
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 192,
+                rlim_max: 192,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{stderr} {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = report["result"]["tests"].as_array().unwrap();
+    assert_eq!(rows.len(), 96);
+    assert!(
+        rows.iter()
+            .all(|row| row["source"] == "executed" && row["passed"] == true)
+    );
+    assert_eq!(
+        stderr.matches("shared harness for 96 tests").count(),
+        1,
+        "{stderr}"
+    );
+}

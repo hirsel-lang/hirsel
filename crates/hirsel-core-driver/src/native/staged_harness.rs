@@ -102,3 +102,19 @@ impl StagedObjectBuild {
         Ok(adapters)
     }
 }
+
+impl SharedRows {
+    pub(super) fn link_inputs(&mut self, mut inputs: NativeInputs) -> NativeInputs {
+        // The walk is complete. Retaining its record reader and a separate
+        // library pin per entry exhausts file descriptors before linking.
+        inputs.records = None;
+        if let Some(lib) = &mut inputs.library {
+            if let Some(held) = self.stores.iter().find(|store| store.same_entries(lib)) {
+                *lib = held.clone();
+            } else {
+                self.stores.push(lib.clone());
+            }
+        }
+        inputs
+    }
+}

@@ -329,14 +329,6 @@ impl StagedCraneliftSteps for CheckProduct {
         {
             pool.stores.push(store);
         }
-        if let Some(lib) = library_store
-            && !pool
-                .stores
-                .iter()
-                .any(|existing| existing.same_entries(lib))
-        {
-            pool.stores.push(lib.clone());
-        }
         let pre_rows: Vec<u32> = objects
             .into_iter()
             .map(|object| {
@@ -381,7 +373,7 @@ impl StagedCraneliftSteps for CheckProduct {
             sources,
             entry: entry.clone(),
             options,
-            inputs,
+            inputs: pool.link_inputs(inputs),
             link_archives,
             foreign_modules,
             opaque_spawns,
