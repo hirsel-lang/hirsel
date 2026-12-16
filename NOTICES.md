@@ -272,7 +272,7 @@ Every registry package in Cargo.lock that the shipped files' workspace packages 
 | signature-3.0.0 | Apache-2.0 OR MIT | `hirsel`, `hirsel-worker`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5` |
 | simd-adler32-0.3.10 | MIT | `libexec/hirsel/prof` | `3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea` |
 | slab-0.4.12 | MIT | `hirsel` | `0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5` |
-| smallvec-1.16.3 | MIT OR Apache-2.0 | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b` |
+| smallvec-1.16.3 | MIT OR Apache-2.0 | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/libhirsel_core_rt.a` | `5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b` |
 | socket2-0.6.5 | MIT OR Apache-2.0 | `hirsel` | `c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4` |
 | spki-0.8.1 | Apache-2.0 OR MIT | `hirsel`, `hirsel-worker`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9` |
 | stable_deref_trait-1.2.1 | MIT OR Apache-2.0 | `libexec/hirsel/prof` | `6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596` |
@@ -2319,7 +2319,6 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
     "hirsel",
     "hirsel-worker",
     "libexec/hirsel/prof",
-    "runtime/*/*/hirsel-exec-helper",
     "runtime/*/*/libhirsel_core_rt.a"
    ]
   },
