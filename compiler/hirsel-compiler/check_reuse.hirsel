@@ -1,0 +1,1078 @@
+fn compute_body_key(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    i: u64,
+    entry: Option[u32],
+) -> (BodyKey, BodyNodes) {
+    let f = m.functions[i]
+    let name = clone(idx.fn_names[i])
+    let mut env_buf: Bytes = list.new()
+    put_u8(mut env_buf, 0x01)
+    put_str(mut env_buf, m.units[int.widen(f.unit)].name)
+    put_bool(mut env_buf, entry == Some(int.narrow(i)))
+    put_bool(mut env_buf, prelude(m) != None)
+    let env_hash = digest_bytes(env_buf)
+
+    let sig = view c.signatures[i]
+    let mut sig_buf: Bytes = list.new()
+    put_u8(mut sig_buf, 0x02)
+    put_bool(mut sig_buf, f.waits)
+    put_bool(mut sig_buf, f.noalloc)
+    put_bool(mut sig_buf, f.codec_value)
+    put_bool(mut sig_buf, c.inline_builders[i])
+    put_u64(mut sig_buf, list.len(sig.params))
+    for k in 0u64 .. list.len(sig.params) {
+        let p = m.params[low(f.params) + k]
+        put_tok(mut sig_buf, m, p.name)
+        put_u8(mut sig_buf, sig.modes[k])
+        put_tok(mut sig_buf, m, p.ty.anchor)
+        put_str(mut sig_buf, canonical_type_key(m, c, sig.params[k], 0))
+    }
+    match f.result {
+        Some(rt) => put_tok(mut sig_buf, m, rt.anchor),
+        None => put_u8(mut sig_buf, 0),
+    }
+    put_str(mut sig_buf, canonical_type_key(m, c, sig.result, 0))
+    let self_sig_hash = digest_bytes(sig_buf)
+
+    let mut body_buf: Bytes = list.new()
+    hash_expr_structure(mut body_buf, m, f.body)
+    let body_hash = digest_bytes(body_buf)
+
+    let mut dc = DepCollector(
+        unit: f.unit,
+        lookup_seen: map.new(),
+        lookups: list.new(),
+        dep_seen: map.new(),
+        deps: list.new(),
+    )
+    let mut seen_rec: List[u32] = list.new()
+    let mut seen_sum: List[u32] = list.new()
+    for k in 0u64 .. list.len(sig.params) {
+        collect_type_deps(m, c, mut idx, mut dc, sig.params[k], mut seen_rec, mut seen_sum)
+    }
+    collect_type_deps(m, c, mut idx, mut dc, sig.result, mut seen_rec, mut seen_sum)
+
+    let mut nodes = BodyNodes(
+        first_token: token_of(m, f.body),
+        exprs: list.new(),
+        stmts: list.new(),
+        pats: list.new(),
+        pat_fields: list.new(),
+        args: list.new(),
+    )
+    walk_expr(m, c, mut idx, mut dc, mut nodes, f.body)
+    let DepCollector(lookups: take lookups, deps: take deps, ..) = take dc
+    let key = BodyKey(
+        name: name,
+        env_hash: env_hash,
+        self_sig_hash: self_sig_hash,
+        body_hash: body_hash,
+        lookups: take lookups,
+        deps: take deps,
+    )
+    (key, nodes)
+}
+
+fn first_pair_diff(a: List[(String, Digest)], b: List[(String, Digest)]) -> Option[String] {
+    let na = list.len(a)
+    let nb = list.len(b)
+    let lim = if na < nb { na } else { nb }
+    for i in 0u64 .. lim {
+        if a[i].0 != b[i].0 {
+            return Some(clone(b[i].0))
+        }
+        if a[i].1 != b[i].1 {
+            return Some(clone(b[i].0))
+        }
+    }
+    if nb > na {
+        return Some(clone(b[na].0))
+    }
+    if na > nb {
+        return Some(clone(a[nb].0))
+    }
+    None
+}
+
+fn diagnose_body(s: Session, key: BodyKey) -> (Option[u64], BodyCause) {
+    let Some(slot) = option.copied(map.get(s.index, key.name)) else {
+        return (None, NewBody)
+    }
+    let prev = view s.entries[slot].key
+    if prev.env_hash != key.env_hash {
+        return (Some(slot), EnvironmentChanged)
+    }
+    if prev.self_sig_hash != key.self_sig_hash {
+        return (Some(slot), SignatureChanged)
+    }
+    if prev.body_hash != key.body_hash {
+        return (Some(slot), BodyChanged)
+    }
+    if let Some(name) = first_pair_diff(prev.lookups, key.lookups) {
+        return (Some(slot), LookupChanged(name: name))
+    }
+    if let Some(dep) = first_pair_diff(prev.deps, key.deps) {
+        return (Some(slot), DependencyChanged(dep: dep))
+    }
+    (Some(slot), Unchanged)
+}
+
+type TypeSaver {
+    map_id: Map[u32, u32],
+    pool: List[SavedTypeRow],
+    ok: bool
+}
+
+fn save_type(m: source.syntax.Module, c: Ctx, idx: RevIndex, mut ts: TypeSaver, t: u32) -> u32 {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return t
+    }
+    if let Some(saved) = option.copied(map.get(ts.map_id, t)) {
+        return saved
+    }
+    let row = match c.tys[int.widen(t)] {
+        types.Fixed => SRFixed(t),
+        types.RecordOf(r) => SRRecord(clone(idx.rec_names[int.widen(r)])),
+        types.SumOf(x) => SRSum(clone(idx.sum_names[int.widen(x)])),
+        types.ServedOf(e) => SRServed(save_type(m, c, idx, mut ts, e)),
+        types.CallOf(e) => SRCall(save_type(m, c, idx, mut ts, e)),
+        types.StaticFnOf(e) => SRStaticFn(save_type(m, c, idx, mut ts, e)),
+        types.ViewParamOf(e) => SRViewParam(save_type(m, c, idx, mut ts, e)),
+        types.SenderOf(e) => SRSender(save_type(m, c, idx, mut ts, e)),
+        types.ReceiverOf(e) => SRReceiver(save_type(m, c, idx, mut ts, e)),
+        types.SharedOf(e) => SRShared(save_type(m, c, idx, mut ts, e)),
+        types.RegionParam => SRRegionParam,
+        types.CellOf(e) => SRCell(save_type(m, c, idx, mut ts, e)),
+        types.BoxOf(e) => SRBox(save_type(m, c, idx, mut ts, e)),
+        types.ArcOf(e) => SRArc(save_type(m, c, idx, mut ts, e)),
+        types.ClientOf(e) => SRClient(save_type(m, c, idx, mut ts, e)),
+        types.InboxOf(e) => SRInbox(save_type(m, c, idx, mut ts, e)),
+        types.TaskOf(e) => SRTask(save_type(m, c, idx, mut ts, e)),
+        types.LatestOf(e) => SRLatest(save_type(m, c, idx, mut ts, e)),
+        types.PublisherOf(e) => SRPublisher(save_type(m, c, idx, mut ts, e)),
+        types.ReaderOf(e) => SRReader(save_type(m, c, idx, mut ts, e)),
+        types.FrozenBuffer => SRFrozenBuffer,
+        types.ListOf(e) => SRList(save_type(m, c, idx, mut ts, e)),
+        types.DequeOf(e) => SRDeque(save_type(m, c, idx, mut ts, e)),
+        types.MapOf(k: k, v: v) => {
+            SRMap(k: save_type(m, c, idx, mut ts, k), v: save_type(m, c, idx, mut ts, v))
+        }
+        types.ColumnsOf(e) => SRColumns(save_type(m, c, idx, mut ts, e)),
+        types.SimdOf(lane: l, count: n) => {
+            SRSimd(lane: save_type(m, c, idx, mut ts, l), count: n)
+        }
+        types.InlineOf(element: e, count: n) => {
+            SRInline(element: save_type(m, c, idx, mut ts, e), count: n)
+        }
+        types.OptionOf(e) => SROption(save_type(m, c, idx, mut ts, e)),
+        types.OptionViewOf(payload: p, tuple_views: tv) => {
+            SROptionView(payload: save_type(m, c, idx, mut ts, p), tuple_views: tv)
+        }
+        types.ResultOf(ok: o, err: e) => {
+            SRResult(ok: save_type(m, c, idx, mut ts, o), err: save_type(m, c, idx, mut ts, e))
+        }
+        types.TupleOf(head: h, rest: r) => {
+            SRTuple(head: save_type(m, c, idx, mut ts, h), rest: save_type(m, c, idx, mut ts, r))
+        }
+        types.CallableOf(
+            scope: sc,
+            params: ps,
+            muts: ms,
+            takes: tk,
+            result: res,
+            waits: w,
+            noalloc: na,
+        ) => {
+            SRCallable(
+                scope: sc,
+                params: save_type(m, c, idx, mut ts, ps),
+                muts: ms,
+                takes: tk,
+                result: save_type(m, c, idx, mut ts, res),
+                waits: w,
+                noalloc: na,
+            )
+        }
+        types.Formal(..) | types.Applied(..) | types.CompactRef(..) => {
+            ts.ok = false
+            SRFixed(types.NO_TYPE)
+        }
+    }
+    let id: u32 = int.narrow(types.FIRST_COMPOSITE + list.len(ts.pool))
+    list.push(mut ts.pool, take row)
+    map.insert(mut ts.map_id, t, id)
+    id
+}
+
+fn restore_type_pool(
+    mut c: Ctx,
+    idx: RevIndex,
+    pool: List[SavedTypeRow],
+) -> Option[List[u32]] {
+    let mut remapped: List[u32] = list.new()
+    for i in 0u64 .. list.len(pool) {
+        let row = match view pool[i] {
+            SRFixed(_) => return None,
+            SRRecord(name) => {
+                let r = option.copied(map.get(idx.rec_by_name, name))?
+                types.RecordOf(r)
+            }
+            SRSum(name) => {
+                let x = option.copied(map.get(idx.sum_by_name, name))?
+                types.SumOf(x)
+            }
+            SRServed(e) => types.ServedOf(remap_saved_type(remapped, e)),
+            SRCall(e) => types.CallOf(remap_saved_type(remapped, e)),
+            SRStaticFn(e) => types.StaticFnOf(remap_saved_type(remapped, e)),
+            SRViewParam(e) => types.ViewParamOf(remap_saved_type(remapped, e)),
+            SRSender(e) => types.SenderOf(remap_saved_type(remapped, e)),
+            SRReceiver(e) => types.ReceiverOf(remap_saved_type(remapped, e)),
+            SRShared(e) => types.SharedOf(remap_saved_type(remapped, e)),
+            SRRegionParam => types.RegionParam,
+            SRCell(e) => types.CellOf(remap_saved_type(remapped, e)),
+            SRBox(e) => types.BoxOf(remap_saved_type(remapped, e)),
+            SRArc(e) => types.ArcOf(remap_saved_type(remapped, e)),
+            SRClient(e) => types.ClientOf(remap_saved_type(remapped, e)),
+            SRInbox(e) => types.InboxOf(remap_saved_type(remapped, e)),
+            SRTask(e) => types.TaskOf(remap_saved_type(remapped, e)),
+            SRLatest(e) => types.LatestOf(remap_saved_type(remapped, e)),
+            SRPublisher(e) => types.PublisherOf(remap_saved_type(remapped, e)),
+            SRReader(e) => types.ReaderOf(remap_saved_type(remapped, e)),
+            SRFrozenBuffer => types.FrozenBuffer,
+            SRList(e) => types.ListOf(remap_saved_type(remapped, e)),
+            SRDeque(e) => types.DequeOf(remap_saved_type(remapped, e)),
+            SRMap(k: k, v: v) => {
+                types.MapOf(k: remap_saved_type(remapped, k), v: remap_saved_type(remapped, v))
+            }
+            SRColumns(e) => types.ColumnsOf(remap_saved_type(remapped, e)),
+            SRSimd(lane: l, count: n) => {
+                types.SimdOf(lane: remap_saved_type(remapped, l), count: n)
+            }
+            SRInline(element: e, count: n) => {
+                types.InlineOf(element: remap_saved_type(remapped, e), count: n)
+            }
+            SROption(e) => types.OptionOf(remap_saved_type(remapped, e)),
+            SROptionView(payload: p, tuple_views: tv) => {
+                types.OptionViewOf(payload: remap_saved_type(remapped, p), tuple_views: tv)
+            }
+            SRResult(ok: o, err: e) => {
+                types.ResultOf(ok: remap_saved_type(remapped, o), err: remap_saved_type(remapped, e))
+            }
+            SRTuple(head: h, rest: r) => {
+                types.TupleOf(head: remap_saved_type(remapped, h), rest: remap_saved_type(remapped, r))
+            }
+            SRCallable(
+                scope: sc,
+                params: ps,
+                muts: ms,
+                takes: tk,
+                result: res,
+                waits: w,
+                noalloc: na,
+            ) => {
+                types.CallableOf(
+                    scope: sc,
+                    params: remap_saved_type(remapped, ps),
+                    muts: ms,
+                    takes: tk,
+                    result: remap_saved_type(remapped, res),
+                    waits: w,
+                    noalloc: na,
+                )
+            }
+        }
+        list.push(mut remapped, intern(mut c, row))
+    }
+    Some(remapped)
+}
+
+fn remap_saved_type(remapped: List[u32], t: u32) -> u32 {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        t
+    } else {
+        remapped[int.widen(t) - types.FIRST_COMPOSITE]
+    }
+}
+
+fn is_static_expr(m: source.syntax.Module, c: Ctx, e: u32, start: u64, end: u64) -> bool {
+    let at: u64 = int.widen(e)
+    let bits = c.bits[at]
+    if start == end || bits < STATIC + start || bits >= STATIC + end {
+        return false
+    }
+    if c.kind[at] == STATIC_TEXT {
+        return true
+    }
+    match source.syntax.expr(m, source.syntax.ExprId(index: e)) {
+        Literal(token: t) => {
+            let k = source.syntax.token(m, t).kind
+            k == source.lex.STRING || k == source.lex.RAW_LINE
+        }
+        _ => false,
+    }
+}
+
+fn find_expr_ord(nodes: BodyNodes, target: u32) -> Option[u32] {
+    for i in 0u64 .. list.len(nodes.exprs) {
+        if nodes.exprs[i] == target {
+            return Some(int.narrow(i))
+        }
+    }
+    None
+}
+
+fn note_generic_instance(
+    m: source.syntax.Module,
+    c: Ctx,
+    idx: RevIndex,
+    mut ts: TypeSaver,
+    mut reqs: List[SavedGenericReq],
+    mut seen: Map[(u8, u32), bool],
+    kind: u8,
+    id: u32,
+) {
+    if map.get(seen, (kind, id)) != None {
+        return
+    }
+    let Some((tmpl, args)) = instanced(c, kind, id) else {
+        return
+    }
+    map.insert(mut seen, (kind, id), true)
+    let tmpl_name = if kind == GENERIC_FUNCTION {
+        clone(idx.fn_names[int.widen(tmpl)])
+    } else if kind == GENERIC_RECORD {
+        clone(idx.rec_names[int.widen(tmpl)])
+    } else {
+        clone(idx.sum_names[int.widen(tmpl)])
+    }
+    let mut sargs: List[u32] = list.new()
+    for q in 0u64 .. list.len(args) {
+        list.push(mut sargs, save_type(m, c, idx, mut ts, args[q]))
+    }
+    list.push(
+        mut reqs,
+        SavedGenericReq(
+            kind: kind,
+            template: take tmpl_name,
+            args: take sargs,
+            at_off: 0,
+        ),
+    )
+}
+
+fn capture_body(
+    m: source.syntax.Module,
+    c: Ctx,
+    idx: RevIndex,
+    cap: PendingCapture,
+) -> Option[CachedBody] {
+    let mut ts = TypeSaver(map_id: map.new(), pool: list.new(), ok: true)
+    let mut generic_reqs: List[SavedGenericReq] = list.new()
+    let mut seen_inst: Map[(u8, u32), bool] = map.new()
+    let mut exprs: List[SavedExpr] = list.new()
+    for j in 0u64 .. list.len(cap.nodes.exprs) {
+        let e = cap.nodes.exprs[j]
+        let at: u64 = int.widen(e)
+        let k = c.kind[at]
+        let raw_t = c.target[at]
+        let is_local_expr = k == LOCAL
+            || match source.syntax.expr(m, source.syntax.ExprId(index: e)) {
+                RegionBlock(..) => raw_t != NONE,
+                TryMap(..) => raw_t != NONE,
+                _ => false,
+            }
+        let (tk, tr, sym): (u8, u32, String) = if is_local_expr {
+            if int.widen(raw_t) < cap.local_base || int.widen(raw_t) >= cap.local_end {
+                return None
+            }
+            (TGT_LOCAL, int.narrow(int.widen(raw_t) - cap.local_base), string.new())
+        } else if k == CLOSURE {
+            if int.widen(raw_t) < cap.lifted_start || int.widen(raw_t) >= cap.lifted_end {
+                return None
+            }
+            (TGT_CLOSURE, int.narrow(int.widen(raw_t) - cap.lifted_start), string.new())
+        } else if k == FUNCTION || k == FUNCTION_VALUE {
+            if int.widen(raw_t) >= list.len(idx.fn_names) {
+                return None
+            }
+            if int.widen(raw_t) >= c.generic.functions {
+                note_generic_instance(
+                    m, c, idx, mut ts, mut generic_reqs, mut seen_inst, GENERIC_FUNCTION, raw_t,
+                )
+            }
+            (TGT_FUNCTION, 0u32, clone(idx.fn_names[int.widen(raw_t)]))
+        } else if k == CONSTANT {
+            if int.widen(raw_t) >= list.len(idx.const_names) {
+                return None
+            }
+            (TGT_CONSTANT, 0u32, clone(idx.const_names[int.widen(raw_t)]))
+        } else if k == RECORD {
+            if int.widen(raw_t) >= list.len(idx.rec_names) {
+                return None
+            }
+            if int.widen(raw_t) >= c.generic.records {
+                note_generic_instance(
+                    m, c, idx, mut ts, mut generic_reqs, mut seen_inst, GENERIC_RECORD, raw_t,
+                )
+            }
+            (TGT_RECORD, 0u32, clone(idx.rec_names[int.widen(raw_t)]))
+        } else if k == CALL_VALUE {
+            (TGT_TYPE, save_type(m, c, idx, mut ts, raw_t), string.new())
+        } else {
+            (TGT_RAW, raw_t, string.new())
+        }
+        let static_bits = is_static_expr(m, c, e, cap.statics_start, cap.statics_end)
+        let bits = if static_bits {
+            c.bits[at] - (STATIC + cap.statics_start)
+        } else {
+            c.bits[at]
+        }
+        list.push(
+            mut exprs,
+            SavedExpr(
+                ty: save_type(m, c, idx, mut ts, c.types[at]),
+                kind: k,
+                target_kind: tk,
+                target_raw: tr,
+                target_sym: take sym,
+                constant: c.constant[at],
+                bits: bits,
+                is_static_bits: static_bits,
+            ),
+        )
+    }
+    let mut stmt_binds: List[u32] = list.new()
+    for j in 0u64 .. list.len(cap.nodes.stmts) {
+        let s: u64 = int.widen(cap.nodes.stmts[j])
+        let b = c.binds[s]
+        if b == NONE {
+            list.push(mut stmt_binds, NONE)
+        } else {
+            if int.widen(b) < cap.local_base || int.widen(b) >= cap.local_end {
+                return None
+            }
+            list.push(mut stmt_binds, int.narrow(int.widen(b) - cap.local_base))
+        }
+    }
+    let mut pats: List[SavedPat] = list.new()
+    for j in 0u64 .. list.len(cap.nodes.pats) {
+        let p: u64 = int.widen(cap.nodes.pats[j])
+        let pk = c.pat_kind[p]
+        let pt = c.pat_target[p]
+        let (tk, tr, sym): (u8, u32, String) = if pk == patterns.P_BIND {
+            if int.widen(pt) < cap.local_base || int.widen(pt) >= cap.local_end {
+                return None
+            }
+            (TGT_LOCAL, int.narrow(int.widen(pt) - cap.local_base), string.new())
+        } else if pk == patterns.P_RECORD && pt != NONE {
+            if int.widen(pt) >= list.len(idx.rec_names) {
+                return None
+            }
+            (TGT_RECORD, 0u32, clone(idx.rec_names[int.widen(pt)]))
+        } else {
+            (TGT_RAW, pt, string.new())
+        }
+        let pb = c.pat_bits[p]
+        let static_bits = pk == patterns.P_VALUE
+            && c.pat_ty[p] == types.STRING
+            && cap.statics_end > cap.statics_start
+            && pb >= STATIC + cap.statics_start
+            && pb < STATIC + cap.statics_end
+        let bits = if static_bits {
+            pb - (STATIC + cap.statics_start)
+        } else {
+            pb
+        }
+        list.push(
+            mut pats,
+            SavedPat(
+                ty: save_type(m, c, idx, mut ts, c.pat_ty[p]),
+                kind: pk,
+                target_kind: tk,
+                target_raw: tr,
+                target_sym: take sym,
+                bits: bits,
+                is_static_bits: static_bits,
+            ),
+        )
+    }
+    let mut pat_fields: List[u32] = list.new()
+    for j in 0u64 .. list.len(cap.nodes.pat_fields) {
+        list.push(mut pat_fields, c.pat_field[int.widen(cap.nodes.pat_fields[j])])
+    }
+    let mut arg_fields: List[u32] = list.new()
+    for j in 0u64 .. list.len(cap.nodes.args) {
+        list.push(mut arg_fields, c.arg_field[int.widen(cap.nodes.args[j])])
+    }
+    let mut local_ty: List[u32] = list.new()
+    let mut local_mut: List[bool] = list.new()
+    for l in cap.local_base .. cap.local_end {
+        list.push(mut local_ty, save_type(m, c, idx, mut ts, c.local_ty[l]))
+        list.push(mut local_mut, c.local_mut[l])
+    }
+    let nf = list.len(m.functions)
+    let mut lifted: List[SavedLifted] = list.new()
+    for k in cap.lifted_start .. cap.lifted_end {
+        let row = view c.lifted[k]
+        let body_ord = find_expr_ord(cap.nodes, row.body.index)?
+        if row.token < cap.nodes.first_token {
+            return None
+        }
+        let tok_off = row.token - cap.nodes.first_token
+        if int.widen(row.first) < cap.local_base || int.widen(row.first) > cap.local_end {
+            return None
+        }
+        let mut caps_off: List[u32] = list.new()
+        for q in 0u64 .. list.len(row.captures) {
+            if int.widen(row.captures[q]) < cap.local_base {
+                return None
+            }
+            list.push(mut caps_off, int.narrow(int.widen(row.captures[q]) - cap.local_base))
+        }
+        let mut writes_off: List[u32] = list.new()
+        for q in 0u64 .. list.len(row.writes) {
+            if int.widen(row.writes[q]) < cap.local_base {
+                return None
+            }
+            list.push(mut writes_off, int.narrow(int.widen(row.writes[q]) - cap.local_base))
+        }
+        let sig = view c.signatures[nf + k]
+        let mut sig_params: List[u32] = list.new()
+        for q in 0u64 .. list.len(sig.params) {
+            list.push(mut sig_params, save_type(m, c, idx, mut ts, sig.params[q]))
+        }
+        list.push(
+            mut lifted,
+            SavedLifted(
+                body_ord: body_ord,
+                token_off: tok_off,
+                first_off: int.narrow(int.widen(row.first) - cap.local_base),
+                captures_off: take caps_off,
+                writes_off: take writes_off,
+                ty: save_type(m, c, idx, mut ts, row.ty),
+                sig_params: take sig_params,
+                sig_modes: clone(sig.modes),
+                sig_result: save_type(m, c, idx, mut ts, sig.result),
+            ),
+        )
+    }
+    let mut called: List[(String, u32)] = list.new()
+    for k in cap.called_start .. cap.called_end {
+        let (f_id, ty) = c.called[k]
+        if int.widen(f_id) >= list.len(idx.fn_names) {
+            return None
+        }
+        list.push(mut called, (clone(idx.fn_names[int.widen(f_id)]), save_type(m, c, idx, mut ts, ty)))
+    }
+    let statics = clone(list.slice(c.statics, cap.statics_start, cap.statics_end))
+    let prelude_res = if cap.prelude_resource != NONE {
+        if cap.prelude_resource < cap.nodes.first_token {
+            return None
+        }
+        Some(cap.prelude_resource - cap.nodes.first_token)
+    } else {
+        None
+    }
+    let noalloc_l = if cap.noalloc_list != NONE {
+        if cap.noalloc_list < cap.nodes.first_token {
+            return None
+        }
+        Some(cap.noalloc_list - cap.nodes.first_token)
+    } else {
+        None
+    }
+    let pool_len = list.len(ts.pool)
+    for j in 0u64 .. pool_len {
+        let mut rec_inst: Option[u32] = None
+        let mut sum_inst: Option[u32] = None
+        match view ts.pool[j] {
+            SRRecord(name) => {
+                if let Some(r) = option.copied(map.get(idx.rec_by_name, name)) {
+                    if int.widen(r) >= c.generic.records {
+                        rec_inst = Some(r)
+                    }
+                }
+            }
+            SRSum(name) => {
+                if let Some(x) = option.copied(map.get(idx.sum_by_name, name)) {
+                    if int.widen(x) >= c.generic.sums {
+                        sum_inst = Some(x)
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(r) = rec_inst {
+            note_generic_instance(
+                m, c, idx, mut ts, mut generic_reqs, mut seen_inst, GENERIC_RECORD, r,
+            )
+        }
+        if let Some(x) = sum_inst {
+            note_generic_instance(
+                m, c, idx, mut ts, mut generic_reqs, mut seen_inst, GENERIC_SUM, x,
+            )
+        }
+    }
+    if !ts.ok {
+        return None
+    }
+    let TypeSaver(pool: take type_pool, ..) = take ts
+    Some(CachedBody(
+        key: clone(cap.key),
+        type_pool: take type_pool,
+        exprs: take exprs,
+        stmt_binds: take stmt_binds,
+        pats: take pats,
+        pat_fields: take pat_fields,
+        arg_fields: take arg_fields,
+        local_ty: take local_ty,
+        local_mut: take local_mut,
+        lifted: take lifted,
+        called: take called,
+        statics: take statics,
+        prelude_resource_off: prelude_res,
+        noalloc_list_off: noalloc_l,
+        program_box: cap.program_box,
+        generic_reqs: take generic_reqs,
+    ))
+}
+
+fn replay_body(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    idx: RevIndex,
+    nodes: BodyNodes,
+    cached: CachedBody,
+    local_base: u64,
+) -> Result[bool, Refusal] {
+    if list.len(nodes.exprs) != list.len(cached.exprs)
+        || list.len(nodes.stmts) != list.len(cached.stmt_binds)
+        || list.len(nodes.pats) != list.len(cached.pats)
+        || list.len(nodes.pat_fields) != list.len(cached.pat_fields)
+        || list.len(nodes.args) != list.len(cached.arg_fields) {
+        return Ok(false)
+    }
+    let Some(remapped) = restore_type_pool(mut c, idx, cached.type_pool) else {
+        return Ok(false)
+    }
+    // Replay any generic requests first; if an instance has no copy yet, the outer
+    // round loop will instantiate it before the final replay.
+    let mut needs_round = false
+    for q in 0u64 .. list.len(cached.generic_reqs) {
+        let req = view cached.generic_reqs[q]
+        let tmpl_opt = if req.kind == GENERIC_FUNCTION {
+            option.copied(map.get(idx.fn_by_name, req.template))
+        } else if req.kind == GENERIC_RECORD {
+            option.copied(map.get(idx.rec_by_name, req.template))
+        } else {
+            option.copied(map.get(idx.sum_by_name, req.template))
+        }
+        let Some(tmpl) = tmpl_opt else {
+            return Ok(false)
+        }
+        let mut args: List[u32] = list.new()
+        for j in 0u64 .. list.len(req.args) {
+            list.push(mut args, remap_saved_type(remapped, req.args[j]))
+        }
+        if instance_of(m, mut c, req.kind, tmpl, args, nodes.first_token + req.at_off)? == None {
+            needs_round = true
+        }
+    }
+    if needs_round {
+        return Ok(true)
+    }
+    let statics_base = list.len(c.statics)
+    let statics_len = list.len(cached.statics)
+    if statics_base + statics_len > STATIC_ROOM {
+        return Error(refuse(m, nodes.first_token, "static text over its segment"))
+    }
+    let lifted_base = list.len(c.lifted)
+    // Validate all symbol targets before mutating `c` so a missing target falls back cleanly.
+    let mut expr_targets: List[u32] = list.new()
+    for j in 0u64 .. list.len(cached.exprs) {
+        let se = view cached.exprs[j]
+        let target = if se.target_kind == TGT_RAW {
+            se.target_raw
+        } else if se.target_kind == TGT_LOCAL {
+            int.narrow(local_base + int.widen(se.target_raw))
+        } else if se.target_kind == TGT_CLOSURE {
+            int.narrow(lifted_base + int.widen(se.target_raw))
+        } else if se.target_kind == TGT_TYPE {
+            remap_saved_type(remapped, se.target_raw)
+        } else if se.target_kind == TGT_FUNCTION {
+            let Some(fn_id) = option.copied(map.get(idx.fn_by_name, se.target_sym)) else {
+                return Ok(false)
+            }
+            fn_id
+        } else if se.target_kind == TGT_CONSTANT {
+            let Some(cid) = option.copied(map.get(idx.const_by_name, se.target_sym)) else {
+                return Ok(false)
+            }
+            cid
+        } else {
+            let Some(rid) = option.copied(map.get(idx.rec_by_name, se.target_sym)) else {
+                return Ok(false)
+            }
+            rid
+        }
+        list.push(mut expr_targets, target)
+    }
+    let mut pat_targets: List[u32] = list.new()
+    for j in 0u64 .. list.len(cached.pats) {
+        let sp = view cached.pats[j]
+        let target = if sp.target_kind == TGT_RAW {
+            sp.target_raw
+        } else if sp.target_kind == TGT_LOCAL {
+            int.narrow(local_base + int.widen(sp.target_raw))
+        } else {
+            let Some(rid) = option.copied(map.get(idx.rec_by_name, sp.target_sym)) else {
+                return Ok(false)
+            }
+            rid
+        }
+        list.push(mut pat_targets, target)
+    }
+    let mut called_ids: List[(u32, u32)] = list.new()
+    for j in 0u64 .. list.len(cached.called) {
+        let Some(fn_id) = option.copied(map.get(idx.fn_by_name, cached.called[j].0)) else {
+            return Ok(false)
+        }
+        list.push(mut called_ids, (fn_id, remap_saved_type(remapped, cached.called[j].1)))
+    }
+    if statics_len > 0 {
+        list.append(mut c.statics, cached.statics)
+        let mut off = 0u64
+        while off + 24 <= statics_len {
+            let at = statics_base + off
+            write_u64_le(mut c.statics, at, STATIC + at + 24)
+            let data_len = read_u64_le(c.statics, at + 8)
+            let padded = (data_len + 7) / 8 * 8
+            off += 24 + padded
+        }
+    }
+    for j in 0u64 .. list.len(cached.local_ty) {
+        list.push(mut c.local_ty, remap_saved_type(remapped, cached.local_ty[j]))
+        list.push(mut c.local_mut, cached.local_mut[j])
+        list.push(mut c.local_view, false)
+    }
+    for j in 0u64 .. list.len(cached.exprs) {
+        let se = view cached.exprs[j]
+        let at: u64 = int.widen(nodes.exprs[j])
+        c.types[at] = remap_saved_type(remapped, se.ty)
+        c.kind[at] = se.kind
+        c.target[at] = expr_targets[j]
+        c.constant[at] = se.constant
+        c.bits[at] = if se.is_static_bits {
+            STATIC + statics_base + se.bits
+        } else {
+            se.bits
+        }
+    }
+    for j in 0u64 .. list.len(cached.stmt_binds) {
+        let s: u64 = int.widen(nodes.stmts[j])
+        let b = cached.stmt_binds[j]
+        c.binds[s] = if b == NONE {
+            NONE
+        } else {
+            int.narrow(local_base + int.widen(b))
+        }
+    }
+    for j in 0u64 .. list.len(cached.pats) {
+        let sp = view cached.pats[j]
+        let p: u64 = int.widen(nodes.pats[j])
+        c.pat_ty[p] = remap_saved_type(remapped, sp.ty)
+        c.pat_kind[p] = sp.kind
+        c.pat_target[p] = pat_targets[j]
+        c.pat_bits[p] = if sp.is_static_bits {
+            STATIC + statics_base + sp.bits
+        } else {
+            sp.bits
+        }
+    }
+    for j in 0u64 .. list.len(cached.pat_fields) {
+        c.pat_field[int.widen(nodes.pat_fields[j])] = cached.pat_fields[j]
+    }
+    for j in 0u64 .. list.len(cached.arg_fields) {
+        c.arg_field[int.widen(nodes.args[j])] = cached.arg_fields[j]
+    }
+    for j in 0u64 .. list.len(cached.lifted) {
+        let sl = view cached.lifted[j]
+        let mut caps: List[u32] = list.new()
+        for q in 0u64 .. list.len(sl.captures_off) {
+            list.push(mut caps, int.narrow(local_base + int.widen(sl.captures_off[q])))
+        }
+        let mut writes: List[u32] = list.new()
+        for q in 0u64 .. list.len(sl.writes_off) {
+            list.push(mut writes, int.narrow(local_base + int.widen(sl.writes_off[q])))
+        }
+        let mut sig_params: List[u32] = list.new()
+        for q in 0u64 .. list.len(sl.sig_params) {
+            list.push(mut sig_params, remap_saved_type(remapped, sl.sig_params[q]))
+        }
+        list.push(
+            mut c.signatures,
+            Signature(
+                params: take sig_params,
+                modes: clone(sl.sig_modes),
+                result: remap_saved_type(remapped, sl.sig_result),
+            ),
+        )
+        list.push(
+            mut c.lifted,
+            Lifted(
+                body: source.syntax.ExprId(index: nodes.exprs[int.widen(sl.body_ord)]),
+                token: nodes.first_token + sl.token_off,
+                first: int.narrow(local_base + int.widen(sl.first_off)),
+                captures: take caps,
+                writes: take writes,
+                ty: remap_saved_type(remapped, sl.ty),
+            ),
+        )
+    }
+    for j in 0u64 .. list.len(called_ids) {
+        let pair = called_ids[j]
+        let mut present = false
+        for q in 0u64 .. list.len(c.called) {
+            if c.called[q] == pair {
+                present = true
+                break
+            }
+        }
+        if !present {
+            list.push(mut c.called, pair)
+        }
+    }
+    if c.prelude_resource == NONE {
+        if let Some(off) = cached.prelude_resource_off {
+            c.prelude_resource = nodes.first_token + off
+        }
+    }
+    if c.noalloc_list == NONE {
+        if let Some(off) = cached.noalloc_list_off {
+            c.noalloc_list = nodes.first_token + off
+        }
+    }
+    if cached.program_box {
+        c.program_box = true
+    }
+    Ok(true)
+}
+
+fn same_body_set(s: Session, live_names: List[String]) -> bool {
+    if list.len(live_names) != list.len(s.entries) {
+        return false
+    }
+    for i in 0u64 .. list.len(live_names) {
+        if map.get(s.index, live_names[i]) == None {
+            return false
+        }
+    }
+    true
+}
+
+fn commit_session(
+    mut s: Session,
+    m: source.syntax.Module,
+    c: Ctx,
+    idx: RevIndex,
+    live_names: List[String],
+    take captures: List[PendingCapture],
+) {
+    let mut captured_map: Map[String, u64] = map.new()
+    let mut built: List[CachedBody] = list.new()
+    for i in 0u64 .. list.len(captures) {
+        if let Some(take entry) = capture_body(m, c, idx, clone(captures[i])) {
+            map.insert(mut captured_map, clone(entry.key.name), list.len(built))
+            list.push(mut built, take entry)
+        }
+    }
+    if same_body_set(s, live_names) {
+        for i in 0u64 .. list.len(built) {
+            let name = clone(built[i].key.name)
+            if let Some(slot) = option.copied(map.get(s.index, name)) {
+                s.entries[slot] = clone(built[i])
+            }
+        }
+        s.revision += 1
+        return
+    }
+    let old_entries = replace(mut s.entries, list.new())
+    let old_index = replace(mut s.index, map.new())
+    let mut next_entries = take old_entries
+    let mut kept: List[CachedBody] = list.new()
+    let mut next_index: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(live_names) {
+        let name = view live_names[i]
+        if map.get(next_index, name) != None {
+            continue
+        }
+        if let Some(ci) = option.copied(map.get(captured_map, name)) {
+            map.insert(mut next_index, clone(name), list.len(kept))
+            list.push(mut kept, clone(built[ci]))
+        } else if let Some(old_slot) = option.copied(map.get(old_index, name)) {
+            map.insert(mut next_index, clone(name), list.len(kept))
+            list.push(mut kept, clone(next_entries[old_slot]))
+        }
+    }
+    let live = list.len(kept)
+    for i in 0u64 .. live {
+        if i < list.len(next_entries) {
+            next_entries[i] = clone(kept[i])
+        } else {
+            list.push(mut next_entries, clone(kept[i]))
+        }
+    }
+    list.truncate(mut next_entries, live)
+    s.entries = take next_entries
+    s.index = take next_index
+    s.revision += 1
+}
+
+fn round_with_session(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    schemas: List[source.syntax.Range],
+    mut s: Session,
+) -> Result[(Option[u32], List[u32], RevisionDiagnosis), Refusal] {
+    let (entry, constant_end) = round_headers(m, mut c, schemas)?
+    let mut rev_idx = build_rev_index(m, c)
+    let mut local_base: List[u32] = list.new()
+    let mut reused_flags: List[bool] = list.new()
+    let mut body_diags: List[BodyDiagnosis] = list.new()
+    let mut live_names: List[String] = list.new()
+    let mut captures: List[PendingCapture] = list.new()
+    let mut checked_count = 0u64
+    let mut reused_count = 0u64
+    for i in 0u64 .. list.len(m.functions) {
+        let f = m.functions[i]
+        let base = list.len(c.local_ty)
+        list.push(mut local_base, int.narrow(base))
+        if f.generics.len > 0 && !f.codec_value {
+            list.push(mut reused_flags, false)
+            continue
+        }
+        let (key, nodes) = compute_body_key(m, c, mut rev_idx, i, entry)
+        list.push(mut live_names, clone(key.name))
+        let (slot_opt, cause) = diagnose_body(s, key)
+        let mut did_reuse = false
+        if cause == Unchanged {
+            if let Some(slot) = slot_opt {
+                if replay_body(m, mut c, rev_idx, nodes, s.entries[slot], base)? {
+                    did_reuse = true
+                }
+            }
+        }
+        if did_reuse {
+            reused_count += 1
+            list.push(mut reused_flags, true)
+            list.push(
+                mut body_diags,
+                BodyDiagnosis(name: clone(key.name), checked: false, cause: Unchanged),
+            )
+            continue
+        }
+        checked_count += 1
+        list.push(mut reused_flags, false)
+        list.push(
+            mut body_diags,
+            BodyDiagnosis(name: clone(key.name), checked: true, cause: cause),
+        )
+        let lifted_start = list.len(c.lifted)
+        let called_start = list.len(c.called)
+        let statics_start = list.len(c.statics)
+        let inst_start = list.len(c.generic.instances.rows)
+        let pre_res_before = c.prelude_resource
+        let noalloc_before = c.noalloc_list
+        let box_before = c.program_box
+        check_function_body(m, mut c, i, entry)?
+        let pre_res = if pre_res_before == NONE && c.prelude_resource != NONE {
+            c.prelude_resource
+        } else {
+            NONE
+        }
+        let noalloc_l = if noalloc_before == NONE && c.noalloc_list != NONE {
+            c.noalloc_list
+        } else {
+            NONE
+        }
+        list.push(
+            mut captures,
+            PendingCapture(
+                fn_index: i,
+                key: take key,
+                nodes: take nodes,
+                local_base: base,
+                local_end: list.len(c.local_ty),
+                lifted_start: lifted_start,
+                lifted_end: list.len(c.lifted),
+                called_start: called_start,
+                called_end: list.len(c.called),
+                statics_start: statics_start,
+                statics_end: list.len(c.statics),
+                inst_start: inst_start,
+                inst_end: list.len(c.generic.instances.rows),
+                prelude_resource: pre_res,
+                noalloc_list: noalloc_l,
+                program_box: !box_before && c.program_box,
+            ),
+        )
+    }
+    if !requested(c) {
+        for i in 0u64 .. list.len(m.functions) {
+            if (m.functions[i].generics.len == 0 || m.functions[i].codec_value) && !reused_flags[i] {
+                c.unit = m.functions[i].unit
+                let end: u64 = if i + 1 == list.len(local_base) {
+                    list.len(c.local_ty)
+                } else {
+                    int.widen(local_base[i + 1])
+                }
+                moves(m, mut c, i, int.widen(local_base[i]), end)?
+            }
+        }
+        round_tail(m, mut c, local_base, constant_end)?
+        if !requested(c) {
+            commit_session(mut s, m, c, rev_idx, live_names, take captures)
+        }
+    }
+    let diag = RevisionDiagnosis(
+        checked: checked_count,
+        reused: reused_count,
+        bodies: take body_diags,
+        retained: retained(s),
+    )
+    Ok((entry, local_base, diag))
+}
+
+/// Check every item of `m` against resident `s`, reusing unchanged function bodies and
+/// reporting exact per-body causes and retained counts.
+pub fn check_session(
+    mut s: Session,
+    mut m: source.syntax.Module,
+) -> Result[(Checked, RevisionDiagnosis), Refusal] {
+    payload_anchors(mut m)
+    env_types(mut m)?
+    let schemas = schema_variants(mut m)?
+    schema_paths(m, schemas)?
+    let own = (list.len(m.functions), list.len(m.records), list.len(m.sums))
+    let mut tys: List[types.TypeRow] = list.new()
+    list.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
+    let mut generic = no_instances()
+    loop {
+        let mut c = context(
+            m,
+            replace(mut tys, list.new()),
+            replace(mut generic, no_instances()),
+            own,
+        )
+        let outcome = round_with_session(m, mut c, schemas, mut s)
+        if !requested(c) {
+            let (entry, local_base, diag) = outcome?
+            return Ok((finish(take c, entry, take local_base), diag))
+        }
+        instantiate(mut m, mut c.generic.instances)?
+        tys = replace(mut c.tys, list.new())
+        generic = replace(mut c.generic.instances, no_instances())
+    }
+}

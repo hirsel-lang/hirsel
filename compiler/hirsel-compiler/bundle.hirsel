@@ -42,13 +42,57 @@ type Request {
     revisions: List[Revision]
 }
 
-// A member with the body and plan it was compiled from.
-type Compiled {
+pub type Compiled {
     body: ir.Body,
     plan: machine.Plan,
     homes: direct.Homes,
     live: liveness.Live,
     member: member.Member
+}
+
+pub type UnitCause: key =
+    Unchanged
+    | NewUnit
+    | FunctionChanged(was: u32, now: u32)
+    | GraphChanged
+
+pub type CompileRetained: key {
+    units: u64,
+    graph_bytes: u64,
+    member_bytes: u64
+}
+
+pub type CachedUnit {
+    id: String,
+    function: u32,
+    text: String,
+    compiled: Compiled
+}
+
+pub type Session {
+    prev_link: Option[layout.Link],
+    units: List[CachedUnit],
+    index: Map[String, u64],
+    revisions: u64
+}
+
+pub fn session() -> Session {
+    Session(prev_link: None, units: list.new(), index: map.new(), revisions: 0)
+}
+
+pub fn retained(s: Session) -> CompileRetained {
+    let mut graph_bytes = 0u64
+    let mut member_bytes = 0u64
+    for i in 0u64 .. list.len(s.units) {
+        let u = view s.units[i]
+        graph_bytes += string.byte_len(u.text)
+        member_bytes += list.len(u.compiled.member.bytes)
+    }
+    CompileRetained(
+        units: list.len(s.units),
+        graph_bytes: graph_bytes,
+        member_bytes: member_bytes,
+    )
 }
 
 // The words of `s[lo .. hi]`, split at each space.
@@ -1220,17 +1264,190 @@ fn layout_json(
     string.push(mut out, "}")
 }
 
-// The bundles of a request, one JSON line per revision, or why it was refused.
-pub fn export(text: String) -> Result[String, String] {
+fn unit_cause_json(mut out: String, units: List[Unit], i: u64, cause: UnitCause) {
+    comma(mut out, i)
+    string.push(mut out, "{")
+    key(mut out, "member_id")
+    quoted(mut out, units[i].id)
+    string.push(mut out, ",")
+    key(mut out, "kind")
+    match cause {
+        Unchanged => quoted(mut out, "unchanged"),
+        NewUnit => quoted(mut out, "new_unit"),
+        FunctionChanged(was: w, now: n) => {
+            quoted(mut out, "function_changed")
+            string.push(mut out, ",")
+            key(mut out, "was")
+            string.push(mut out, "\(w)")
+            string.push(mut out, ",")
+            key(mut out, "now")
+            string.push(mut out, "\(n)")
+        }
+        GraphChanged => quoted(mut out, "graph_changed"),
+    }
+    string.push(mut out, "}")
+}
+
+fn compile_retained_json(mut out: String, r: CompileRetained) {
+    string.push(mut out, "{")
+    key(mut out, "units")
+    string.push(mut out, "\(r.units)")
+    string.push(mut out, ",")
+    key(mut out, "graph_bytes")
+    string.push(mut out, "\(r.graph_bytes)")
+    string.push(mut out, ",")
+    key(mut out, "member_bytes")
+    string.push(mut out, "\(r.member_bytes)")
+    string.push(mut out, "}")
+}
+
+fn compile_json(
+    mut out: String,
+    units: List[Unit],
+    compiled_count: u64,
+    reused_count: u64,
+    causes: List[UnitCause],
+    ret: CompileRetained,
+) {
+    string.push(mut out, "{")
+    key(mut out, "compiled")
+    string.push(mut out, "\(compiled_count)")
+    string.push(mut out, ",")
+    key(mut out, "reused")
+    string.push(mut out, "\(reused_count)")
+    string.push(mut out, ",")
+    key(mut out, "causes")
+    string.push(mut out, "[")
+    for i in 0u64 .. list.len(causes) {
+        unit_cause_json(mut out, units, i, causes[i])
+    }
+    string.push(mut out, "],")
+    key(mut out, "retained")
+    compile_retained_json(mut out, ret)
+    string.push(mut out, "}")
+}
+
+fn with_revision(take c: Compiled, revision: u64) -> Compiled {
+    let mut out = take c
+    if out.member.header.revision != revision {
+        out.member.header.revision = revision
+        for d in 0u64 .. list.len(out.member.defs) {
+            out.member.defs[d].revision = revision
+        }
+    }
+    out
+}
+
+fn has_duplicate_ids(units: List[Unit]) -> bool {
+    let mut seen: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(units) {
+        if map.get(seen, units[i].id) != None {
+            return true
+        }
+        map.insert(mut seen, clone(units[i].id), i)
+    }
+    false
+}
+
+fn same_unit_set(s: Session, units: List[Unit]) -> bool {
+    if list.len(units) != list.len(s.units) || has_duplicate_ids(units) {
+        return false
+    }
+    for i in 0u64 .. list.len(units) {
+        if map.get(s.index, units[i].id) == None {
+            return false
+        }
+    }
+    true
+}
+
+fn commit_units(
+    mut s: Session,
+    units: List[Unit],
+    built: List[Compiled],
+    causes: List[UnitCause],
+) {
+    let n = list.len(units)
+    if same_unit_set(s, units) {
+        for i in 0u64 .. n {
+            let Some(slot) = option.copied(map.get(s.index, units[i].id)) else {
+                continue
+            }
+            if causes[i] != Unchanged {
+                s.units[slot] = CachedUnit(
+                    id: clone(units[i].id),
+                    function: units[i].function,
+                    text: clone(units[i].text),
+                    compiled: clone(built[i]),
+                )
+            } else if s.units[slot].compiled.member.header.revision != units[i].revision {
+                s.units[slot].compiled.member.header.revision = units[i].revision
+                for d in 0u64 .. list.len(s.units[slot].compiled.member.defs) {
+                    s.units[slot].compiled.member.defs[d].revision = units[i].revision
+                }
+            }
+        }
+        return
+    }
+    let mut next_index: Map[String, u64] = map.new()
+    let mut live = 0u64
+    for i in 0u64 .. n {
+        if map.get(next_index, units[i].id) != None {
+            continue
+        }
+        let entry = CachedUnit(
+            id: clone(units[i].id),
+            function: units[i].function,
+            text: clone(units[i].text),
+            compiled: clone(built[i]),
+        )
+        if live < list.len(s.units) {
+            s.units[live] = take entry
+        } else {
+            list.push(mut s.units, take entry)
+        }
+        map.insert(mut next_index, clone(units[i].id), live)
+        live += 1
+    }
+    list.truncate(mut s.units, live)
+    s.index = take next_index
+}
+
+// The bundles of a request, one JSON line per revision, reusing unchanged units across revisions.
+pub fn export_session(mut s: Session, text: String) -> Result[String, String] {
     let req = parse(text)?
     let mut out = string.new()
-    let mut prev: Option[layout.Link] = None
     for v in 0u64 .. list.len(req.revisions) {
         let rev = view req.revisions[v]
         let mut built: List[Compiled] = list.new()
         let mut members: List[member.Member] = list.new()
+        let mut causes: List[UnitCause] = list.new()
+        let mut compiled_count = 0u64
+        let mut reused_count = 0u64
         for i in 0u64 .. list.len(rev.units) {
-            let c = compile(rev.units[i])?
+            let u = view rev.units[i]
+            let cause = match option.copied(map.get(s.index, u.id)) {
+                None => NewUnit,
+                Some(slot) => {
+                    let prev_u = view s.units[slot]
+                    if prev_u.function != u.function {
+                        FunctionChanged(was: prev_u.function, now: u.function)
+                    } else if prev_u.text != u.text {
+                        GraphChanged
+                    } else {
+                        Unchanged
+                    }
+                }
+            }
+            let c = if cause == Unchanged {
+                let slot = option.unwrap(option.copied(map.get(s.index, u.id)))
+                reused_count += 1
+                with_revision(clone(s.units[slot].compiled), u.revision)
+            } else {
+                compiled_count += 1
+                compile(u)?
+            }
+            list.push(mut causes, cause)
             list.push(mut members, clone(c.member))
             list.push(mut built, take c)
         }
@@ -1242,7 +1459,8 @@ pub fn export(text: String) -> Result[String, String] {
         let Ok(take fresh) = layout.link(req.plan, members) else {
             return Error("revision \(rev.name): link refused")
         }
-        let (linked, mode, diagnosis) = match take prev {
+        let prev_link = replace(mut s.prev_link, None)
+        let (linked, mode, diagnosis) = match take prev_link {
             Some(take p) => {
                 let Ok((take l, take d)) = layout.repair(take p, req.plan, members) else {
                     return Error("revision \(rev.name): repair refused")
@@ -1254,6 +1472,8 @@ pub fn export(text: String) -> Result[String, String] {
         let equals = linked.image == fresh.image
             && linked.starts == fresh.starts
             && linked.cells == fresh.cells
+        commit_units(mut s, rev.units, built, causes)
+        let ret = retained(s)
         string.push(mut out, "{")
         key(mut out, "schema")
         quoted(mut out, req.schema)
@@ -1274,10 +1494,20 @@ pub fn export(text: String) -> Result[String, String] {
             member_json(mut out, req, rev.units, built, members, i)
         }
         string.push(mut out, "],")
+        key(mut out, "compile")
+        compile_json(mut out, rev.units, compiled_count, reused_count, causes, ret)
+        string.push(mut out, ",")
         key(mut out, "layout")
         layout_json(mut out, rev.units, members, linked, mode, diagnosis, equals)
         string.push(mut out, "}\n")
-        prev = Some(linked)
+        s.prev_link = Some(take linked)
+        s.revisions += 1
     }
     Ok(take out)
+}
+
+// The bundles of a request, one JSON line per revision, or why it was refused.
+pub fn export(text: String) -> Result[String, String] {
+    let mut s = session()
+    export_session(mut s, text)
 }
