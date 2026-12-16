@@ -1,0 +1,302 @@
+fn sibling_turn(
+    p: Progress,
+    _caller: runner.Caller,
+    take value: u64,
+) -> Result[u64, Capacity] waits {
+    let (release, wait): (Client[u64], Inbox[u64]) = conn.new(1u64, bytes 0u64)?
+    result.unwrap(conn.try_send(p.events, Turn(take release)))
+    let until = core.At(p.clock, std.clock.deadline_after_ms(host.mono_ns(p.clock), 20000u64))
+    let Ok(token) = conn.receive_until(wait, until) else {
+        fail("sibling turn did not receive its release")
+    }
+    Ok(value + token)
+}
+
+fn sibling_entries() -> runner.triggers.Entries {
+    let mut entries = runner.triggers.empty_entries()
+    result
+        .unwrap(runner.triggers.allow(
+        mut entries,
+        result.unwrap(runner.triggers.granted(sibling_turn)),
+    ))
+    take entries
+}
+
+fn start_turn(
+    mut tx: store.Tx,
+    h: Hd,
+    _caller: runner.Caller,
+    take value: u64,
+) -> Result[runner.triggers.Id, u32] {
+    let target = result.unwrap(runner.triggers.granted(sibling_turn))
+    let id = runner.triggers.write(
+        mut tx,
+        ping_tables(h),
+        sibling_entries(),
+        target,
+        value,
+        AfterCommit,
+    )
+        ?=> |_| 1u32
+    Ok(id)
+}
+
+fn turn_result(
+    tx: store.Tx,
+    h: Hd,
+    take id: runner.triggers.Id,
+) -> Result[runner.Answer[Option[u64]], Capacity] {
+    let value = match result.unwrap(runner.triggers.fetch_outcome(tx, ping_tables(h), id)) {
+        None => None,
+        Some(Returned(raw)) => Some(result.unwrap(std.codec.decode(std.codec.of_u64(), raw))),
+        _ => fail("sibling turn failed"),
+    }
+    Ok(runner.Answer(value: value, covers: runner.covers()))
+}
+
+fn sibling_registry(mut reg: runner.Registry[Progress, Hd]) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut reg,
+        fn(h: Hd) -> runner.triggers.Tables {
+            ping_tables(h)
+        },
+    )
+    runner.transact_recovered(mut reg, small_put, 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut reg, kept, 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut reg, start_turn, 131072u64, runner.DEFAULT_STEPS)?
+    runner.query(mut reg, turn_result, runner.slots(), 131072u64, runner.DEFAULT_STEPS)?
+    runner.granted(mut reg, sibling_turn, 65536u64, runner.DEFAULT_STEPS)
+}
+
+fn sibling_mint(p: Progress, _h: Hd, _ctx: runner.TriggerContext) -> Result[Progress, Capacity] {
+    Ok(copy_progress(p))
+}
+
+fn sibling_settings(
+    take s: local.Supplied,
+    p: Progress,
+) -> Result[runner.PlaceConfig[Progress, Hd, Progress, ()], Capacity] {
+    let mut cfg = progress_settings(take s, p)?
+    cfg.place = code.describe(sibling_registry)
+    cfg.schema = code.describe(ping_schema)
+    cfg
+        .triggers = Some(runner.TriggerConfig(
+        entries: sibling_entries(),
+        author: store.Caller(issuer: 0u8, subject: list.new()),
+    ))
+    let mut grants = option.unwrap(replace(mut cfg.grants, None))
+    grants.call = None
+    grants
+        .attempt = Some(runner.Mint(
+        seed: copy_progress(p),
+        mint: sibling_mint,
+        mint_bytes: 65536u64,
+        mint_steps: runner.DEFAULT_STEPS,
+    ))
+    cfg.grants = Some(take grants)
+    Ok(take cfg)
+}
+
+type SiblingCase: send {
+    root: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    sink: Telemetry,
+    units: u64,
+    idle: bool,
+}
+
+fn sibling_client(s: SiblingCase, lease: local.Lease) -> runner.client.Client waits {
+    let source = runner.credential.fixed(local_test_credential(s.random))
+    result
+        .unwrap(runner.client.open(
+        s.tasks,
+        runner.client.client_cost(source),
+        InProcess(option.unwrap(local.dialer(lease))),
+        1u32,
+        s.clock,
+        s.random,
+        result.unwrap(runner.client.entry_keys(sibling_registry)),
+        local_wire().socket,
+        take source,
+        None,
+        5000u64,
+    ))
+}
+
+fn sibling_overlap(
+    s: SiblingCase,
+    d: local.Door,
+    reports: Inbox[ProgressEvent],
+) -> Result[(), String] waits {
+    let a = create_shard_session(d, b"a")
+    let b = create_shard_session(d, b"b")
+    let first = result.unwrap(local.route(d, a))
+    let mut writer = sibling_client(s, first)
+    let write = runner.client.transact_entry(small_put)
+    let Returned(
+        Ok(7u64),
+    ) = result.unwrap(runner.client.call(mut writer, write, 7u64, 5000u32)).answer else {
+        return Error("sibling A did not commit its initial value")
+    }
+    let live = result.unwrap(local.route(d, b))
+    let mut subscriber = sibling_client(s, live)
+    let arm = runner.client.transact_entry(start_turn)
+    let Returned(
+        Ok(id),
+    ) = result.unwrap(runner.client.call(mut subscriber, arm, 40u64, 5000u32)).answer else {
+        return Error("sibling B did not schedule its turn")
+    }
+    let until = core.At(s.clock, std.clock.deadline_after_ms(host.mono_ns(s.clock), 5000u64))
+    let Ok(Turn(take release)) = conn.receive_until(reports, until) else {
+        return Error("sibling B did not enter its turn")
+    }
+    let query = runner.client.query_entry(turn_result, runner.slots())
+    let sub = runner.client.subscribe(mut subscriber, query, id, 5000u64)
+        ?=> |_| "sibling B subscription failed"
+    let before = option.unwrap(result.unwrap(runner.client.current(subscriber, sub, 0u64)))
+    assert(before.value == None)
+    let active = local.marks(d, b)
+    assert(active.ups == 1u64 && active.downs == 0u64)
+    let up = local.marks(d, a)
+    assert(up.ups == 1u64 && up.downs == 0u64)
+    runner.client.close(take writer)
+    drop(take first)
+    if s.idle {
+        assert(result.unwrap(local.await_down(d, a, 0u64)) == 1u64)
+    } else {
+        let Ok(Stopped(_)) = result.unwrap(local.unload(d, a)).ended else {
+            return Error("sibling A did not stop cleanly")
+        }
+    }
+    let Error(Busy) = local.peek(d, a) else {
+        return Error("sibling A was not evicted")
+    }
+    let parked = local.marks(d, a)
+    assert(parked.ups == 1u64 && parked.downs == 1u64)
+    result.unwrap(conn.try_send(release, 2u64))
+    let after = match runner.client.changed(mut subscriber, sub, before.version, 5000u64) {
+        Ok(take image) => take image,
+        Error(Deadline(_)) => return Error("sibling B changed timed out after release"),
+        Error(_) => return Error("sibling B subscription failed after release"),
+    }
+    if after.version != before.version + 1u64 || after.value != Some(42u64) {
+        return Error("sibling B published the wrong commit or value")
+    }
+    let mut fresh = sibling_client(s, result.unwrap(local.peek(d, b)))
+    let seen = result.unwrap(runner.client.fence(mut fresh, query, id, s.tasks, 5000u64))
+    assert(seen.version == after.version && seen.value == after.value)
+    let still_parked = local.marks(d, a)
+    assert(still_parked.ups == 1u64 && still_parked.downs == 1u64)
+    let woke = local.route(d, a) ?=> |_| "sibling A could not wake"
+    let mut reader = sibling_client(s, woke)
+    let read = runner.client.transact_entry(kept)
+    let Returned(
+        Ok(1007u64),
+    ) = result.unwrap(runner.client.call(mut reader, read, 7u64, 5000u32)).answer else {
+        return Error("sibling A lost its committed value on wake")
+    }
+    let resumed = local.marks(d, a)
+    assert(resumed.ups == 2u64 && resumed.downs == 1u64)
+    let marks = local.marks(d, b)
+    assert(marks.ups == 1u64 && marks.downs == 0u64)
+    runner.client.close(take fresh)
+    runner.client.close(take subscriber)
+    runner.client.close(take reader)
+    Ok(())
+}
+
+fn run_siblings(s: SiblingCase) -> Result[(), String] waits {
+    let mut path = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(host.mkdtemp(s.root, mut path))
+    let (
+        events,
+        reports,
+    ): (Client[ProgressEvent], Inbox[ProgressEvent]) = result.unwrap(conn.new(1u64, bytes 128u64))
+    let idle_ms = if s.idle {
+        500u64
+    } else {
+        60000u64
+    }
+    let settings = local.Settings(
+        shards: None,
+        backing: Some(DiskBacking),
+        place_bytes: Some(134217728u64),
+        front_bytes: Some(law_front_bytes(2u64, 2u64)),
+        units: Some(s.units),
+        sessions: Some(2u64),
+        journal: Some(Standalone),
+        host: platform.settings(Some(2u64), Some(idle_ms)),
+    )
+    let cfg = local.Config(
+        root: root,
+        options: disk_options(),
+        factory: local.seeded_factory(sibling_settings, copy_progress),
+        seed: Progress(events: take events, clock: s.clock),
+        tasks: s.tasks,
+        clock: s.clock,
+        random: s.random,
+        net: s.net,
+        telemetry: s.sink,
+    )
+    let made = result.unwrap(local.local(local.doorway(), take settings, take cfg))
+    let door = local.door(made)
+    let outcome = sibling_overlap(s, door, reports)
+    let stopped = end_local(
+        s.root,
+        LocalRun(local: take made, door: take door, dir_name: take path),
+    )
+    outcome?
+    assert(stopped)
+    Ok(())
+}
+
+fn report_siblings(take job: (SiblingCase, Sender[Result[(), String]])) -> () waits {
+    let (s, done) = take job
+    let _ = channel.try_send(done, run_siblings(s))
+}
+
+@test
+fn test_local_sibling_turn_survives_unload(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    for (units, idle) in [(1u64, false), (1u64, true), (2u64, false)] {
+        let s = SiblingCase(root: parent, clock, random, tasks, net, sink: trace_sink, units, idle)
+        let (
+            done,
+            results,
+        ): (Sender[Result[(), String]], Receiver[Result[(), String]]) = channel.new(1u64)
+        let job = task.spawn(tasks, bytes 268435456u64, (take s, take done), report_siblings)
+        let until = core.At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 30000u64))
+        let outcome = match channel.receive_until(results, until) {
+            Ok(take reported) => {
+                result.unwrap(task.join(take job))
+                take reported
+            },
+            Error(Closed) => match task.join(take job) {
+                Error(Failed(causes)) => Error(task.causes_text(causes)),
+                _ => Error("sibling case ended without a result"),
+            },
+            Error(Empty) => {
+                let _ = task.cancel_join(take job)
+                Error("sibling unload or wake did not finish")
+            },
+        }
+        if let Error(why) = outcome {
+            let mode = if idle {
+                "idle"
+            } else {
+                "explicit"
+            }
+            return Error("units=\(units) \(mode): \(why)")
+        }
+    }
+    Ok(())
+}
