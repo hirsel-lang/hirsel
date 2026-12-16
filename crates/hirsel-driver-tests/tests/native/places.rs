@@ -63,6 +63,19 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     let Ok(a) = places.publish(hub, release) else {
         return Error(Exit(status: 16))
     }
+    for limited in [
+        places.within(hub, b"a/"),
+        places.within(hub, b""),
+        places.ensure_only(hub),
+        places.on(hub, a.template),
+        places.within(places.ensure_only(hub), b"a/"),
+    ] {
+        let Error(Denied(..)) = places.publish(limited, tree) else { return Error(Exit(status: 47)) }
+        let Error(Denied(..)) = places.begin_assets(limited, manifest) else { return Error(Exit(status: 48)) }
+        let Error(Denied(..)) = places.need(limited, upload, 0) else { return Error(Exit(status: 49)) }
+        let Error(Denied(..)) = places.put(limited, upload, digest, 0, b"abc") else { return Error(Exit(status: 50)) }
+        let Error(Denied(..)) = places.finish_assets(limited, upload) else { return Error(Exit(status: 51)) }
+    }
     let Ok(b) = places.publish(hub, tree) else {
         return Error(Exit(status: 16))
     }

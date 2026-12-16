@@ -10,8 +10,8 @@
 //! payload`. All words are little-endian. A designation refuses with `Denied` before any
 //! frame is written: either key outside its prefixes, `remove` or `ensure_from` when
 //! ensure-only, `ensure_from` when fork was dropped, `upgrade` with no template,
-//! incompatible templates for `ensure`, `ensure_from`, `list` and `upgrade`, `publish`
-//! through a partition, or any call once the partition was contradicted.
+//! incompatible templates for `ensure`, `ensure_from`, `list` and `upgrade`, class-wide
+//! operations through a scoped grant, or any call once the partition was contradicted.
 use crate::{entry, host_file};
 use hirsel_core_ids::launch::{GrantKind, exchange};
 use hirsel_rt_kernel::{
@@ -245,14 +245,16 @@ impl Designation {
 
     fn admits(&self, request: &[u8]) -> bool {
         let keyed = |key: &[u8]| self.prefixes.iter().all(|p| key.starts_with(p));
-        match self.partition {
-            Partition::Contradicted => return false,
-            Partition::Label(_) if matches!(request.first(), Some(&PUBLISH | &STAGE_ASSETS)) => {
-                return false;
-            }
-            _ => {}
+        if self.partition == Partition::Contradicted {
+            return false;
         }
         match request {
+            [PUBLISH | STAGE_ASSETS, ..] => {
+                self.removes
+                    && self.prefixes.is_empty()
+                    && self.templates.is_empty()
+                    && self.partition == Partition::Any
+            }
             [ENSURE_FROM, body @ ..] => {
                 self.forks
                     && self.template().is_some()
@@ -279,9 +281,6 @@ impl Designation {
             frame.extend_from_slice(&(prefix.len() as u64).to_le_bytes());
             frame.extend_from_slice(prefix);
         }
-        // Any template tells the server the grant is narrowed. A call that two different
-        // templates leave nothing to act on never gets here, and `remove` and `publish`
-        // ignore which template it is.
         let template = self.templates.first();
         frame.extend_from_slice(&u64::from(template.is_some()).to_le_bytes());
         if let Some(t) = template {
@@ -846,7 +845,7 @@ pub unsafe extern "C" fn hirsel_core_places_narrow(
         let mut templates = parent.templates.clone();
         let mut partition = parent.partition.clone();
         match how {
-            NARROW_PREFIX if !with.is_empty() => prefixes.push(with),
+            NARROW_PREFIX => prefixes.push(with),
             NARROW_TEMPLATE => templates.push(with),
             NARROW_PARTITION => {
                 // A delegated grant's Room comes from its caller, never from a label.
