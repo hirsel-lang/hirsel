@@ -585,3 +585,28 @@ impl Diagnostic {
         diag
     }
 }
+
+/// Edit distance with a cost of one for an adjacent transposition.
+pub fn spelling_distance(written: &str, name: &str) -> usize {
+    let written: Vec<_> = written.chars().collect();
+    let mut previous: Vec<_> = (0..=written.len()).collect();
+    let mut before_previous = previous.clone();
+    let mut row = previous.clone();
+    let mut previous_ch = None;
+    for (i, ch) in name.chars().enumerate() {
+        row[0] = i + 1;
+        for (j, &other) in written.iter().enumerate() {
+            let edit =
+                (previous[j] + usize::from(ch != other)).min(1 + previous[j + 1].min(row[j]));
+            row[j + 1] = if j > 0 && previous_ch == Some(other) && ch == written[j - 1] {
+                edit.min(before_previous[j - 1] + 1)
+            } else {
+                edit
+            };
+        }
+        previous_ch = Some(ch);
+        std::mem::swap(&mut before_previous, &mut previous);
+        std::mem::swap(&mut previous, &mut row);
+    }
+    previous[written.len()]
+}

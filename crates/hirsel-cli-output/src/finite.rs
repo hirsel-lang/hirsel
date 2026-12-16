@@ -681,7 +681,7 @@ pub fn invalid_parse(name: &str, error: ParseError, json: bool) -> i32 {
 }
 
 fn unknown_command(name: &str) -> (String, Option<&'static str>) {
-    use hirsel_core_driver::diagnostics::spelling_distance;
+    use hirsel_envelope::spelling_distance;
 
     let qualified = name.contains(' ');
     let nearest = cli::COMMANDS.iter().min_by_key(|command| {

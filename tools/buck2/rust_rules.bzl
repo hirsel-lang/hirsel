@@ -275,7 +275,7 @@ def _rust(rule, name, component = None, **attrs):
     root = attrs.get("crate_root", "")
     programs = {
         "crates/hirsel-core-driver/src/lib.rs": ["module-plan"],
-        "crates/hirsel-cli/src/lib.rs": ["submission", "diagnostic", "foreign-header"],
+        "crates/hirsel-cli/src/lib.rs": ["submission", "diagnostic", "foreign-header", "interface-view"],
         "crates/hirsel-worker/src/main.rs": ["submission", "registry"],
     }.get(root)
     if programs:
@@ -385,30 +385,28 @@ def _eval_producer(deps):
         exec_compatible_with = _compile_constraints("eval-package-producer"),
         target_compatible_with = ["root//tools/buck2:eval_generator"],
     )
-    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "diagnostic", "foreign_header"]}
+    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "diagnostic", "foreign_header", "interface_view"]}
+    common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel"]
+    std = ["core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
+    tests = ["core/core/tests/**", "core/std/tests/**"]
     _eval_package(
         name = "eval-package",
         producer = ":eval-package-producer",
-        sources = native.glob([
-            "core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg",
-            "compiler/hirsel-guest-eval/*.hirsel", "compiler/hirsel-source/*.hirsel",
-        ], exclude = ["core/core/tests/**", "core/std/tests/**", "compiler/**/*_laws.hirsel"] + workers.values()),
+        sources = native.glob(common + std + ["compiler/hirsel-guest-eval/*.hirsel"], exclude = tests + ["compiler/**/*_laws.hirsel"] + workers.values()),
     )
     for name, source in workers.items():
+        inputs = common + [source] + (std if name == "interface_view" else [])
         _eval_package(
             name = name.replace("_", "-") + "-package",
             program = name,
             producer = ":eval-package-producer",
-            sources = native.glob(["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel", source], exclude = ["core/core/tests/**"]),
+            sources = native.glob(inputs, exclude = tests),
         )
     _eval_package(
         name = "registry-package",
         program = "registry",
         producer = ":eval-package-producer",
-        sources = native.glob([
-            "core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel",
-            "compiler/hirsel-registry-check/*.hirsel",
-        ], exclude = ["core/core/tests/**", "compiler/**/*_law.hirsel"]),
+        sources = native.glob(common + ["compiler/hirsel-registry-check/*.hirsel"], exclude = tests + ["compiler/**/*_law.hirsel"]),
     )
 
 def _pool_opener_impl(ctx):

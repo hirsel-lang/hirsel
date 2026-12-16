@@ -119,9 +119,16 @@ fn main() -> io::Result<()> {
         let domain = match name {
             "diagnostic" => "hirsel.diagnostic.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
+            "interface_view" => "hirsel.interface-view.v1",
             "submission" => "hirsel.guest-submission.v4",
             "module_plan" => "hirsel.module-plan.v2",
             _ => return Err(io::Error::other("unknown closed program")),
+        };
+        let deps: &[&str] = if name == "interface_view" {
+            packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
+            &["core", "std"]
+        } else {
+            &["core"]
         };
         packages.insert(
             0,
@@ -129,7 +136,7 @@ fn main() -> io::Result<()> {
                 &sources.join("compiler/hirsel-guest-eval"),
                 "hirsel.ai/guest_eval",
                 &[(name, name)],
-                &["core"],
+                deps,
             ),
         );
         worker = format!("hirsel.ai/guest_eval@1/{name}/worker");

@@ -12,10 +12,9 @@ pub mod apply;
 mod call_fixes;
 mod comparison;
 mod name_candidates;
-pub mod verify;
-pub use name_candidates::spelling_distance;
 mod ownership_fixes;
 mod refusal_fixes;
+pub mod verify;
 
 mod render;
 pub use render::{example_shape, render_frame, render_suggestions};

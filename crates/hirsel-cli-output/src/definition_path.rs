@@ -1,5 +1,5 @@
-use hirsel_core_driver::diagnostics::spelling_distance;
 use hirsel_core_ids::DefPath;
+use hirsel_envelope::spelling_distance;
 use std::io;
 
 pub fn parse(written: &str) -> Option<DefPath> {

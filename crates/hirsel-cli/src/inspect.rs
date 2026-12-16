@@ -3,7 +3,7 @@ pub(crate) mod driver;
 
 use hirsel_cli_args::{CompilerOption as Opt, Request};
 use hirsel_core_driver::CheckProduct;
-use hirsel_core_driver::diagnostics::interface::{Interface, interface};
+use hirsel_core_driver::diagnostics::interface::{Interface, unfiltered_interface};
 use hirsel_core_driver::prelude::*;
 use hirsel_core_ids::{DefPath, PackageId};
 use hirsel_core_resolve::{DefinitionId, DefinitionKind};
@@ -196,12 +196,9 @@ impl Inspection {
             );
             if matches!(self.query, Query::Interface) {
                 return write_interface(
-                    interface(
-                        product,
-                        package,
-                        self.module.as_deref(),
-                        self.filter.as_deref(),
-                    )?,
+                    unfiltered_interface(product, package)?,
+                    self.module.as_deref(),
+                    self.filter.as_deref(),
                     minimum,
                     json,
                 );
@@ -342,51 +339,64 @@ fn walk<I: IntoIterator<Item = DefinitionId>>(
 }
 
 fn write_interface(
-    interface: Interface<'_>,
+    mut interface: Interface<'_>,
+    module: Option<&str>,
+    filter: Option<&str>,
     minimum: Option<hirsel_core_ids::hirsel_version::Core>,
     json: bool,
 ) -> io::Result<()> {
+    use hirsel_core_ids::encoding::{encode_fixed, write_fixed_vec};
+    let minimum = minimum.map(|v| v.to_string());
+    let mut facts = encode_fixed(&(
+        json,
+        &interface.package.name,
+        &interface.package.version,
+        module,
+        filter,
+        &minimum,
+        interface.modules.len(),
+    ))?;
+    for m in &interface.modules {
+        write_fixed_vec(&mut facts, &(&m.path, &m.doc, m.items.len()))?;
+        for item in &m.items {
+            write_fixed_vec(
+                &mut facts,
+                &(&item.definition, &item.name, item.signature, &item.doc),
+            )?;
+        }
+    }
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.interface-view.v1",
+        include_bytes!(concat!("../interface-view.", "ir")),
+        include_bytes!(concat!("../interface-view.", "digest")),
+        facts,
+    )
+    .map_err(io::Error::other)?;
+    let (status, data) = bytes.split_first().expect("interface view status");
+    if *status != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            std::str::from_utf8(data)
+                .map_err(io::Error::other)?
+                .to_owned(),
+        ));
+    }
     if json {
+        let mut mask = data.iter();
+        interface.modules.retain_mut(|m| {
+            let selected = mask.next().unwrap();
+            m.items.retain(|_| *mask.next().unwrap() != 0);
+            *selected != 0
+        });
         let mut env = hirsel_cli_output::Envelope::read("inspect");
         let mut result = serde_json::to_value(&interface)?;
         if let Some(minimum) = minimum {
-            result["min_hirsel"] = minimum.to_string().into();
+            result["min_hirsel"] = minimum.into();
         }
         env.set_result(result);
         env.render(true);
     } else {
-        if let Some(minimum) = minimum {
-            println!("min_hirsel: {minimum}");
-        }
-        for module in interface.modules {
-            if let Some(doc) = module.doc {
-                println!(
-                    "{}@{}/{}",
-                    interface.package.name,
-                    interface.package.version,
-                    module.path.join("/")
-                );
-                for line in doc.lines() {
-                    if line.is_empty() {
-                        println!("  //!");
-                    } else {
-                        println!("  //! {line}");
-                    }
-                }
-            }
-            for item in module.items {
-                println!("{}\t{}", item.definition, item.signature);
-                if let Some(doc) = item.doc {
-                    for line in doc.lines() {
-                        if line.is_empty() {
-                            println!("  ///");
-                        } else {
-                            println!("  /// {line}");
-                        }
-                    }
-                }
-            }
-        }
+        print!("{}", std::str::from_utf8(data).map_err(io::Error::other)?);
     }
     Ok(())
 }

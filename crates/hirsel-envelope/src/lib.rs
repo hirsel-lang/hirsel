@@ -12,7 +12,7 @@ pub use diagnostic::{
     Applicability, AvailableMember, BudgetAmount, Call, CauseLink, CauseLinkKind, Comparison,
     ComparisonKind, ComparisonOrigin, ComparisonPath, ComparisonSide, Diagnostic, DiagnosticKind,
     DiagnosticSeverity, Edit, ExplainRef, Fix, Introduced, OriginKind, RepairFact, SecondaryRole,
-    SecondarySpan, SiteRef, SourceSite, Span, Verified,
+    SecondarySpan, SiteRef, SourceSite, Span, Verified, spelling_distance,
 };
 
 pub const SCHEMA_VERSION: u8 = 2;

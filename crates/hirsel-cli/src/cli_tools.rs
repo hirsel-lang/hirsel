@@ -247,7 +247,7 @@ fn nearest_rule(written: &str) -> Option<&'static str> {
         if written.chars().count().abs_diff(id.chars().count()) > limit {
             continue;
         }
-        let distance = hirsel_core_driver::diagnostics::spelling_distance(&written, &id);
+        let distance = hirsel_envelope::spelling_distance(&written, &id);
         if distance <= limit && best.is_none_or(|(best, _)| distance < best) {
             best = Some((distance, rule.id));
         }

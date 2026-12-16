@@ -35,67 +35,10 @@ pub fn unfiltered_interface<'a>(
     product: &'a CheckProduct,
     package: PackageId,
 ) -> io::Result<Interface<'a>> {
-    interface(product, package, None, None)
-}
-
-fn module_matches(path: &[String], requested: &[&str], package_name: &str) -> bool {
-    let matches_prefix = |target: &[&str]| {
-        !target.is_empty()
-            && path.len() >= target.len()
-            && path
-                .iter()
-                .map(String::as_str)
-                .zip(target)
-                .all(|(a, b)| a == *b)
-    };
-    if matches_prefix(requested) {
-        return true;
-    }
-    if requested.len() > 1 && requested[0] == package_name {
-        return matches_prefix(&requested[1..]);
-    }
-    false
-}
-
-fn declaration_matches_filter(item: &Declaration<'_>, needle: &str) -> bool {
-    item.definition.to_ascii_lowercase().contains(needle)
-        || item.name.to_ascii_lowercase().contains(needle)
-        || item.signature.to_ascii_lowercase().contains(needle)
-        || item
-            .doc
-            .as_deref()
-            .is_some_and(|doc| doc.to_ascii_lowercase().contains(needle))
-}
-
-pub fn interface<'a>(
-    product: &'a CheckProduct,
-    package: PackageId,
-    module_filter: Option<&str>,
-    text_filter: Option<&str>,
-) -> io::Result<Interface<'a>> {
-    let requested_module: Option<Vec<&str>> = module_filter.map(|value| {
-        value
-            .split(['/', '.'])
-            .filter(|segment| !segment.is_empty())
-            .collect()
-    });
-    if let Some(segments) = &requested_module
-        && segments.is_empty()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "inspect --module requires a non-empty module name",
-        ));
-    }
     let mut modules = BTreeMap::new();
     for file in &product.files {
         let path = product.index.module_path(file.module);
         if path.package != package {
-            continue;
-        }
-        if let Some(requested) = &requested_module
-            && !module_matches(&path.modules, requested, &package.name)
-        {
             continue;
         }
         let module = modules
@@ -138,37 +81,10 @@ pub fn interface<'a>(
             });
         }
     }
-    if let Some(requested) = module_filter
-        && modules.is_empty()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "unknown module `{requested}` in {}@{}",
-                package.name, package.version
-            ),
-        ));
-    }
-    let mut modules: Vec<_> = modules.into_values().collect();
-    if let Some(filter) = text_filter {
-        let needle = filter.to_ascii_lowercase();
-        for module in &mut modules {
-            module
-                .items
-                .retain(|item| declaration_matches_filter(item, &needle));
-        }
-        modules.retain(|module| {
-            !module.items.is_empty()
-                || module
-                    .doc
-                    .as_ref()
-                    .is_some_and(|doc| doc.to_ascii_lowercase().contains(&needle))
-        });
-    }
     Ok(Interface {
         version: 1,
         package,
-        modules,
+        modules: modules.into_values().collect(),
     })
 }
 

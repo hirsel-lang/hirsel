@@ -198,7 +198,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-rt-host"
                         | "hirsel-rt-kernel"
                         | "hirsel-sdk"
-                        | "hirsel-tape-format"
                         | "hirsel-dirs"
                         | "hirsel-zstd"
                         | "hirsel-meter"
@@ -304,7 +303,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     to,
                     "hirsel-cli-args"
                         | "hirsel-config-schema"
-                        | "hirsel-core-driver"
                         | "hirsel-core-ids"
                         | "hirsel-distribution"
                         | "hirsel-envelope"

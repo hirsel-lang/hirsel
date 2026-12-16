@@ -6,7 +6,7 @@ use hirsel_cli_output::{
     ContractMode, Diagnostic, DiagnosticKind, Effect, Envelope, Failure, NextAction, RefusalCode,
     RetryPolicy,
 };
-use hirsel_core_driver::diagnostics::spelling_distance;
+use hirsel_envelope::spelling_distance;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeSet;
