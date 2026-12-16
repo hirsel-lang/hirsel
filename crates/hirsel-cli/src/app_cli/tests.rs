@@ -90,36 +90,37 @@ fn notes(command: Command, selected: &[&str]) -> CheckedPlan {
 #[test]
 fn run_inputs_clear_absent_optional_and_refuse_absent_required() {
     let mut plan = notes(Command::Run, &["editor", "import"]);
+    plan.ship.slots = vec![fact(Kind::Entry, "editor", "desktop", "", "main")];
     plan.connect.bindings = vec![
         binding("editor", "NOTES_SYNC", false, Binding::Absent, ""),
         binding("import", "NOTES_SYNC", true, Binding::Absent, ""),
     ];
-    let editor = launch::inputs(&plan, "editor", &|_| None).unwrap();
+    let (editor, _, _) = launch_plan(&plan, "editor", &|_| None).unwrap();
     let env = vec![
         ("NOTES_SYNC".into(), "http://shell.example".into()),
         ("KEEP".into(), "1".into()),
     ];
     assert_eq!(
-        launched(&env, &editor.env),
+        launched(&env, &editor),
         vec![
             ("KEEP".into(), Some("1".into())),
             ("NOTES_SYNC".into(), None)
         ]
     );
-    let refused = launch::inputs(&plan, "import", &|_| None).unwrap_err();
+    let refused = launch_plan(&plan, "import", &|_| None).unwrap_err();
     assert_eq!(
         (refused.category.as_str(), refused.slot.as_str()),
         ("APP-BIND", "NOTES_SYNC")
     );
 
     plan.connect.bindings = vec![binding("editor", "NOTES_SYNC", false, Binding::Session, "")];
-    let bound = launch::inputs(&plan, "editor", &|b| {
+    let (bound, _, _) = launch_plan(&plan, "editor", &|b| {
         (b.provider == "sync").then(|| "http://127.0.0.1:4100".into())
     })
     .unwrap();
     let env = vec![("NOTES_SYNC".into(), "http://shell.example".into())];
     assert_eq!(
-        launched(&env, &bound.env),
+        launched(&env, &bound),
         vec![("NOTES_SYNC".into(), Some("http://127.0.0.1:4100".into()))]
     );
 
@@ -132,8 +133,8 @@ fn run_inputs_clear_absent_optional_and_refuse_absent_required() {
         argument("peer", 2, "127.0.0.1:4200"),
         argument("sync", 1, "127.0.0.1:4100"),
     ];
-    let ordered = launch::inputs(&plan, "editor", &|_| None).unwrap();
-    assert_eq!(ordered.arguments, ["127.0.0.1:4100", "127.0.0.1:4200"]);
+    let (_, ordered, _) = launch_plan(&plan, "editor", &|_| None).unwrap();
+    assert_eq!(ordered, ["127.0.0.1:4100", "127.0.0.1:4200"]);
 }
 
 /// The environment changes the launched command carries, sorted by name: `None` is a removal.
@@ -277,4 +278,70 @@ fn inspect_distinguishes_missing_and_unverified_recipes() {
         text.contains("recipe worker supplied, unverified\n"),
         "{text}"
     );
+}
+
+#[test]
+fn run_delivers_only_the_foregrounds_inputs_to_the_selected_program() {
+    let mut plan = notes(Command::Run, &["editor", "sync"]);
+    plan.own.foreground = Some("editor".into());
+    plan.ship.slots = vec![
+        fact(Kind::Entry, "sync", "other", "", ""),
+        fact(Kind::Host, "editor", "service", "", ""),
+        fact(Kind::LocalProgram, "editor", "desktop", "", ""),
+    ];
+    let argument = |index, address| EndpointValue {
+        argv_index: Some(index),
+        delivery: Kind::Argument,
+        ..binding("editor", "endpoint", true, Binding::External, address)
+    };
+    plan.connect.bindings = vec![
+        binding("sync", "OTHER", true, Binding::Absent, ""),
+        argument(2, "second"),
+        EndpointValue {
+            delivery: Kind::PrivateEnv,
+            ..binding("editor", "CLEAR_ME", false, Binding::Absent, "")
+        },
+        argument(1, "first"),
+        EndpointValue {
+            delivery: Kind::ProgramInput,
+            ..binding("editor", "ENDPOINT", true, Binding::Session, "bound")
+        },
+    ];
+    let mut run = request("run", &["editor"]);
+    run.arguments.push("caller".into());
+    let mut planner = Fixed {
+        plan: Some(plan),
+        stale: false,
+    };
+    let result = route(run, &mut planner, &mut |request| {
+        assert_eq!(request.positional.as_deref(), Some("desktop"));
+        let mut argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"printf '%s\n' "${CLEAR_ME-unset}" "$ENDPOINT" "$@""#.into(),
+            "editor".into(),
+        ];
+        argv.extend(request.arguments.into_iter().map(std::ffi::OsString::from));
+        Ok(Outcome::Launch(crate::request::Launch {
+            argv,
+            env: vec![
+                ("CLEAR_ME".into(), "shell".into()),
+                ("ENDPOINT".into(), "shell".into()),
+            ],
+            reserved: hirsel_core_net::ReservedEnv::EMPTY,
+            image: "/bin/sh".into(),
+            mode: Default::default(),
+            keep: None,
+            json_helper: None,
+        }))
+    })
+    .unwrap();
+    let Ok(Outcome::Launch(launch)) = result else {
+        panic!("no App launch")
+    };
+    let output = crate::request::Launch::command(&launch.argv, &launch.env, &launch.reserved)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"unset\nbound\ncaller\nfirst\nsecond\n");
 }

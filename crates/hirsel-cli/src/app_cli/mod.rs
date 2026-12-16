@@ -5,7 +5,6 @@
 //! exactly what it selected. `build` writes one movable installation per selected member
 //! through the target bundle writer ([`crate::app_bundle`]). This module never evaluates composition, never rediscovers
 //! members and never widens a selection.
-mod launch;
 #[cfg(test)]
 mod tests;
 
@@ -252,6 +251,77 @@ pub(crate) fn selection(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct LaunchPlan {
+    environment: Vec<(String, Option<Vec<u8>>)>,
+    arguments: Vec<String>,
+    package: String,
+}
+
+fn launch_plan(
+    plan: &CheckedPlan,
+    consumer: &str,
+    session: &dyn Fn(&EndpointValue) -> Option<String>,
+) -> Result<(hirsel_core_net::ReservedEnv, Vec<String>, String), Diagnostic> {
+    use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
+    use hirsel_core_net::{ReservedEnv, ReservedEnvRefusal};
+
+    let slots = plan
+        .ship
+        .slots
+        .iter()
+        .filter(|s| s.key == consumer)
+        .map(|s| (s.kind, &s.package))
+        .collect::<Vec<_>>();
+    let bindings = plan
+        .connect
+        .bindings
+        .iter()
+        .filter(|b| b.consumer == consumer)
+        .map(|b| {
+            let allocated = if b.source == Binding::Session {
+                session(b)
+            } else {
+                None
+            };
+            (
+                &b.slot,
+                b.delivery,
+                b.source,
+                b.required,
+                &b.address,
+                allocated,
+                b.argv_index,
+            )
+        })
+        .collect::<Vec<_>>();
+    let fail = |message: &str| refusal("APP-BIND", message, consumer, "");
+    let input = encode_fixed(&(
+        6u8,
+        Kind::Entry,
+        Kind::LocalProgram,
+        Kind::Link,
+        Kind::ProgramInput,
+        Kind::PrivateEnv,
+        slots,
+        bindings,
+    ))
+    .map_err(|e| fail(&e.to_string()))?;
+    let response = crate::request::run_manifest(input).map_err(|e| fail(&e))?;
+    let launch = read_fixed::<Result<LaunchPlan, (String, String, String)>>(&response)
+        .map_err(|e| fail(&e.to_string()))?
+        .map_err(|(category, slot, message)| refusal(&category, &message, consumer, &slot))?;
+    let env = ReservedEnv::new(launch.environment).map_err(|error| {
+        let slot = match &error {
+            ReservedEnvRefusal::Name(n)
+            | ReservedEnvRefusal::Value(n)
+            | ReservedEnvRefusal::Conflict(n) => n,
+        };
+        refusal("APP-BIND", &error.to_string(), consumer, slot)
+    })?;
+    Ok((env, launch.arguments, launch.package))
+}
+
 /// Route an App request, or hand the request back unchanged for the ordinary command.
 pub(crate) fn route(
     mut request: Request<Opt>,
@@ -320,14 +390,13 @@ pub(crate) fn route(
                 .foreground
                 .clone()
                 .ok_or_else(|| refusal("APP-SELECT", "no entry to run", &plan.key, ""))?;
-            let inputs = launch::inputs(&plan, &foreground, &|_| None)?;
-            let package = launch::package_of(&plan, &foreground)?;
+            let (env, arguments, package) = launch_plan(&plan, &foreground, &|_| None)?;
             request.positional = Some(plan.workspace.join(package).to_string_lossy().into_owned());
-            request.arguments.extend(inputs.arguments);
+            request.arguments.extend(arguments);
             planner.revalidate(&plan)?;
             match ordinary(request)? {
                 Outcome::Launch(mut launch) => {
-                    launch.reserved = inputs.env;
+                    launch.reserved = env;
                     Ok(Ok(Outcome::Launch(launch)))
                 }
                 Outcome::Exit(code) if code != 0 => Ok(Ok(Outcome::Exit(code))),
