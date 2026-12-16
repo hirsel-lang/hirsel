@@ -118,7 +118,7 @@ pub(super) fn run(
             return conclude(Outcome::Exit(hirsel_cli_output::schema_help(help, json)));
         }
         hirsel_cli_args::Action::Version => {
-            crate::request::environment::print_version(compiler)?;
+            crate::request::environment_worker::print_version(compiler)?;
             return conclude(Outcome::Exit(0));
         }
         hirsel_cli_args::Action::Invoke(invocation) => invocation,
@@ -827,7 +827,7 @@ pub(in crate::request) fn run_compiler(
     }
     let config = hirsel_config_schema::user_config::load()?;
     if let Some(config) = &config {
-        environment::configure_source(&mut invocation, command, config);
+        environment_worker::configure_source(&mut invocation, command, config);
     }
     if command == "run" {
         flags::foreign_arguments(
@@ -836,7 +836,7 @@ pub(in crate::request) fn run_compiler(
         )?;
     }
     if show_settings {
-        return environment::show_settings(
+        return environment_worker::show_settings(
             invocation,
             package_mode,
             package_store,

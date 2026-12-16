@@ -54,7 +54,7 @@ pub(super) fn run(compiler: CompilerIdentity, request: Request<Opt>) -> Result<i
         .map_err(|e| format!("ReplayStampedBackup: {e}"))?;
     let compiler_path = hirsel_host_tools::compiler_executable()?;
     let installed = Installed::discover(&compiler_path)?;
-    let (cache, store) = super::super::environment::store("replay", cache, None)?;
+    let (cache, store) = super::super::environment_worker::store("replay", cache, None)?;
     let scratch = store.scratch()?;
     let (recipe, code) = if let Some(candidate) = candidate {
         let path = scratch.path().join("code");

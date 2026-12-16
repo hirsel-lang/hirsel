@@ -280,7 +280,7 @@ def _rust(rule, name, component = None, **attrs):
         "crates/hirsel-core-driver/src/lib.rs": ["module-plan", "release-partition", "std-record-select", "std-side-select", "launch-config"],
         "crates/hirsel-cli-package/src/lib.rs": ["package-report", "git-source", "ci-oidc", "graph-delta", "package-consent"],
         "crates/hirsel-cli-launcher/src/lib.rs": ["aws-endpoint", "fleet-settings", "net-allowances", "sizing-evidence", "suggestions"],
-        "crates/hirsel-cli/src/lib.rs": ["app-image", "submission", "dev-classes", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "lean-bindings", "lean-audit", "lean-syntax", "foreign-header", "interface-view", "internal-route", "request-envelope", "rebind-plan", "remote-build-plan", "lsp-format", "mcp-schema", "place-url", "resident-route", "show-settings", "sim-flags", "release-manifest", "test-report"],
+        "crates/hirsel-cli/src/lib.rs": ["app-image", "submission", "dev-classes", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "lean-bindings", "lean-audit", "lean-syntax", "foreign-header", "interface-view", "internal-route", "request-envelope", "rebind-plan", "remote-build-plan", "environment-plan", "lsp-format", "mcp-schema", "place-url", "resident-route", "show-settings", "sim-flags", "release-manifest", "test-report"],
         "crates/hirsel-worker/src/main.rs": ["submission", "registry"],
     }.get(root)
     if programs:

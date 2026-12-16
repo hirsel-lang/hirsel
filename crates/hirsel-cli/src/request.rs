@@ -15,7 +15,7 @@ mod builtin_rules;
 mod check_against;
 mod debug_bundle;
 pub(crate) mod dispatch;
-mod environment;
+mod environment_worker;
 pub(crate) mod flags;
 pub use dispatch::{is_compiler_worker, main};
 pub(crate) use {dispatch::watch_resident_scratch, release::run_manifest};
@@ -192,7 +192,7 @@ fn run_compiler_request(
             (mode, Some(Ok(store)), None)
         }
     };
-    let env_package_store = environment::package_store_path(command, package_store.as_ref());
+    let env_package_store = environment_worker::package_store_path(command, package_store.as_ref());
     let pack_check = workspace_app.is_some() && !test_schedule.doc;
     let mut package_stages = PackageStages::new(metrics.is_some());
     let mut symbol_prefix = None;
@@ -235,7 +235,7 @@ fn run_compiler_request(
             })? {
                 let selected = packages::selected(&workspace, dependency)?;
                 let library_root =
-                    environment::libraries(libraries.as_deref(), source_core || source_std);
+                    environment_worker::libraries(libraries.as_deref(), source_core || source_std);
                 let include_tests = test_schedule.includes_test_sources(command)
                     || inspection
                         .as_ref()
@@ -351,7 +351,7 @@ fn run_compiler_request(
     )?;
     let (source_tree, checkout) = (libraries.is_some(), source_core || source_std);
     let source_libraries = checkout || source_tree || inspect_library.is_some();
-    environment::apply_installed(
+    environment_worker::apply_installed(
         installed.as_ref(),
         (source_tree, observe && charge_observation, &target, flavour),
         (&mut core_product, &mut runtime),
@@ -370,16 +370,15 @@ fn run_compiler_request(
         &mut runtime,
     )?;
     if command == "env" {
-        let caches = (
-            store,
-            install_root.as_deref(),
-            test_cache.dir,
-            core_product,
-            env_package_store,
-        );
-        environment::report(
+        environment_worker::report(
             (compiler, &executable, installed.as_ref()),
-            caches,
+            (
+                store,
+                install_root.as_deref(),
+                test_cache.dir,
+                core_product,
+                env_package_store,
+            ),
             (&target, runtime.as_deref(), json),
         )?;
         return conclude(Outcome::Exit(0));
@@ -399,8 +398,9 @@ fn run_compiler_request(
         dev.as_deref_mut(),
     )?;
     let bundled = installed.is_some() || inspect_library.is_some();
-    let libraries = environment::libraries(libraries.as_deref(), checkout || !bundled);
-    let (store, request_store) = environment::store(command, store, install_root.as_deref())?;
+    let libraries = environment_worker::libraries(libraries.as_deref(), checkout || !bundled);
+    let (store, request_store) =
+        environment_worker::store(command, store, install_root.as_deref())?;
     test_cache.dir.get_or_insert_with(|| store.clone());
     let code_store = CodeStore::for_request(command, emit_recipe, code_store, &store)?;
     let native_options = |output, store, needs_runtime| -> std::io::Result<NativeOptions> {
