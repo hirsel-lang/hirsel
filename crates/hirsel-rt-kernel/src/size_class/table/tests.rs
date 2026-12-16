@@ -66,7 +66,7 @@ fn malformed_tables_refuse_with_their_own_fault() {
     assert_eq!(refused(&b), Fault::Coverage);
 
     let mut b = table();
-    set_row(&mut b, DIRECT_WORDS, (MIN_PAGE_BYTES + 8) as u16, 24);
+    set_row(&mut b, DIRECT_WORDS, (MIN_PAGE_BYTES + 8) as u16, 28);
     assert_eq!(refused(&b), Fault::Representable);
 
     let mut b = table();
@@ -90,10 +90,10 @@ fn malformed_tables_refuse_with_their_own_fault() {
     set_row(&mut b, 10, 96, 9);
     assert_eq!(refused(&b), Fault::Loose);
 
-    // Every total past 1 KiB in a 1,280-byte class instead of the exceptional slot.
+    // Every total past 1,040 bytes in a 1,280-byte class instead of the exceptional slot.
     let mut b = table();
-    for words in 129..=DIRECT_WORDS {
-        set_row(&mut b, words, 1280, 24);
+    for words in 131..=DIRECT_WORDS {
+        set_row(&mut b, words, 1280, 28);
     }
     assert_eq!(refused(&b), Fault::Slot);
 
@@ -138,19 +138,21 @@ fn stale_digest_refuses_a_well_formed_table() {
 // slot and the first computed class past it.
 #[test]
 fn direct_classes_at_thresholds() {
-    let cases: [(usize, usize, u8); 12] = [
+    let cases: [(usize, usize, u8); 14] = [
         (63, 64, 7),
         (64, 64, 7),
         (65, 80, 8),
-        (1023, 1024, 23),
-        (1024, 1024, 23),
-        (1025, 1088, 24),
-        (1087, 1088, 24),
-        (1088, 1088, 24),
-        (1089, 1280, 25),
-        (16383, 16384, 40),
-        (16384, 16384, 40),
-        (16385, 20480, 41),
+        (1023, 1024, 26),
+        (1024, 1024, 26),
+        (1025, 1040, 27),
+        (1040, 1040, 27),
+        (1041, 1088, 28),
+        (1087, 1088, 28),
+        (1088, 1088, 28),
+        (1089, 1280, 29),
+        (16383, 16384, 44),
+        (16384, 16384, 44),
+        (16385, 20480, 45),
     ];
     let kinds = [
         abi_layout::NATIVE_PLAIN,
@@ -189,9 +191,9 @@ fn direct_classes_at_thresholds() {
         assert!(Class::direct(DIRECT_MAX_BYTES, 16, kind, false).is_none());
     }
     // The slab limit: a plain block whose 8-byte payer word brings it to 32 KiB is the
-    // last slab class (bin 44); one byte more rounds to 40 KiB and goes dedicated.
+    // last slab class (bin 48); one byte more rounds to 40 KiB and goes dedicated.
     let last = Class::for_block(32760, 8, abi_layout::NATIVE_PLAIN, true).expect("slab");
-    assert_eq!((last.stride, last.bin, last.slab), (32768, 44, true));
+    assert_eq!((last.stride, last.bin, last.slab), (32768, 48, true));
     assert_eq!(usize::from(last.bin) + 1, crate::size_class::SLAB_BINS);
     let past = Class::for_block(32761, 8, abi_layout::NATIVE_PLAIN, true).expect("dedicated");
     assert_eq!(

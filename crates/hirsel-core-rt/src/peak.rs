@@ -290,6 +290,33 @@ mod tests {
         drop(run);
     }
     #[test]
+    fn small_buffer_peaks_include_only_the_padded_payer_and_exact_charge() {
+        use hirsel_rt_kernel::block::Block;
+
+        const COUNT: u64 = 256;
+        for bytes in [256, 260, 512, 516, 768, 772, 1024] {
+            let limit = COUNT * bytes;
+            let context = context::new(limit);
+            let _run = Run::start(&context);
+            for _ in 0..2 {
+                let buffers: Vec<_> = (0..COUNT)
+                    .map(|_| Block::new(&context, Some(bytes), bytes as usize, 8).unwrap())
+                    .collect();
+                assert_eq!(context.available(), 0);
+                assert!(Block::new(&context, Some(1), 1, 8).is_err());
+                // Both counters reach their peaks together with the whole bank live.
+                let peak = figures();
+                assert_eq!(peak.charged, limit);
+                let gap = if bytes % 256 == 0 { 16 } else { 12 };
+                assert_eq!(peak.retained - peak.charged, COUNT * gap, "{bytes} bytes");
+                drop(buffers);
+                assert_eq!(context.available(), limit);
+                assert_eq!(figures(), Figures::default());
+            }
+        }
+    }
+
+    #[test]
     fn consuming_growth_observes_full_new_charge_and_only_live_backing() {
         #[repr(C)]
         struct Carrier {
@@ -340,10 +367,14 @@ mod tests {
                 (carrier.data, carrier.len, carrier.cap),
                 (replacement.as_ptr(), 1, 2048)
             );
-            // In both layouts the 1 KiB payload and its prefix and payer word
-            // share the 1088-byte kilobyte slot; 2 KiB plus its payer word
-            // crosses into the 2560-byte class.
-            let (old_slot, new_slot) = (1088, 2560);
+            // The graph prefix needs the wider slot. Both layouts cross
+            // into the 2,560-byte class when the payload doubles.
+            let old_slot = if kind == hirsel_rt_kernel::block::PLAIN {
+                1040
+            } else {
+                1088
+            };
+            let new_slot = 2560;
             assert_eq!(
                 figures(),
                 Figures {

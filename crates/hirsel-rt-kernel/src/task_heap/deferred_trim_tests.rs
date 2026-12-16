@@ -7,15 +7,17 @@ static DEFERRED_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn make_pending_spread_slab(ctx: &crate::Context) -> NonNull<u8> {
     const SLOT_BYTES: usize = 512;
-    const COUNT: usize = 100;
-    let blocks: Vec<_> = (0..COUNT)
-        .map(|_| {
-            let b = block::Block::new(ctx, Some(SLOT_BYTES as u64), SLOT_BYTES, 8).unwrap();
-            // SAFETY: freshly allocated writable block of `SLOT_BYTES`.
-            unsafe { b.pointer().as_ptr().write_bytes(0x5a, SLOT_BYTES) };
-            b
-        })
-        .collect();
+    let allocate = || {
+        let b = block::Block::new(ctx, Some(SLOT_BYTES as u64), SLOT_BYTES, 8).unwrap();
+        // SAFETY: freshly allocated writable block of `SLOT_BYTES`.
+        unsafe { b.pointer().as_ptr().write_bytes(0x5a, SLOT_BYTES) };
+        b
+    };
+    // The cap fixture counts whole slabs, independent of the slot stride.
+    let mut blocks = vec![allocate()];
+    // SAFETY: the first block pins this slab under exclusive context custody.
+    let limit = unsafe { (*release::page_of(blocks[0].pointer()).as_ref().slots.get()).limit };
+    blocks.resize_with(limit, allocate);
     let probe_addr = (blocks[0].pointer().addr().get() & !(SLAB - 1)) + page_bytes();
     let probe = NonNull::new(ptr::with_exposed_provenance_mut(probe_addr)).unwrap();
     for b in blocks {
@@ -124,6 +126,7 @@ fn cap_overflow_trims_immediately_and_never_exceeds_cap() {
         // SAFETY: sole custodian of this test context's open heap.
         let before = deferred_trim_bytes();
         let expected = unsafe { heap.check_trim_bytes() };
+        assert_eq!(expected, per_slab);
         let due = unsafe { heap.park_trim() };
         assert_eq!(due.is_some(), before + expected <= DEFERRED_TRIM_CAP_BYTES);
         assert_eq!(
@@ -324,6 +327,7 @@ fn trim_totals_follow_holes_refill_spare_rebinding_and_detachment() {
     let ctx = context::new(4 << 20);
     let alloc = |align| {
         let b = block::Block::new(&ctx, Some(512), 512, align).unwrap();
+        assert!(b.pointer().addr().get().is_multiple_of(align));
         // SAFETY: this test is the sole custodian.
         unsafe { ctx.existing_heap().unwrap().check_trim_bytes() };
         b

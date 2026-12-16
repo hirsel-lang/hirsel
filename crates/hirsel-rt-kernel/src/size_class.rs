@@ -17,19 +17,19 @@ const _: () = assert!(
 const KIB_PAYLOAD_SLOT: usize = 1088;
 /// Largest payload size routed directly to a slab head without `allocate_slow`.
 pub const DIRECT_MAX_BYTES: usize = 16 * 1024;
-pub const SLAB_BINS: usize = size_bin(SLAB / 2) as usize + 1;
+// The generated bins are contiguous. Validation checks the transition to
+// the four computed classes per doubling starting with the 1,280-byte slot.
+const FIRST_COMPUTED_BIN: usize = 29;
+pub const SLAB_BINS: usize = computed(SLAB / 2).1 as usize + 1;
 // The most native pages a slab spans.
 const _: () = assert!(SLAB / MIN_PAGE_BYTES <= u16::BITS as usize);
 
 const fn size_bin(stride: usize) -> u8 {
-    if stride <= 64 {
-        return (stride / 8 - 1) as u8;
+    if stride <= KIB_PAYLOAD_SLOT {
+        DIRECT_BIN[stride / 8]
+    } else {
+        computed(stride).1
     }
-    // Four classes per doubling above 64 bytes. Subtract one so the
-    // power-of-two endpoint belongs to the preceding group.
-    let group = (stride - 1).ilog2();
-    let lane = ((stride - 1) >> (group - 2)) & 3;
-    (8 + (group as usize - 6) * 4 + lane + (stride > KIB_PAYLOAD_SLOT) as usize) as u8
 }
 
 // Word-aligned totals through DIRECT_WORDS words take their stride and bin from
@@ -54,9 +54,15 @@ const MAX_DIRECT_PREFIX: usize = {
     max + PAYER_BYTES
 };
 
-// The 1088-byte lane is usable at alignments through 64. Above it the
-// ordinary four lanes per doubling keep each slot aligned to its payload.
+// Slots just past a 256-byte boundary hold the payer word and up to
+// another word of metadata. Larger alignments must skip these strides.
 const fn class_stride(bytes: usize, align: usize) -> Option<usize> {
+    if align <= 16 && bytes > 256 && bytes <= 1040 {
+        let boundary = (bytes - 1) & !255;
+        if bytes <= boundary + 16 {
+            return Some(boundary + 16);
+        }
+    }
     if bytes > 1024 && bytes <= KIB_PAYLOAD_SLOT && align <= 64 {
         return Some(KIB_PAYLOAD_SLOT);
     }
@@ -91,7 +97,7 @@ const fn computed(total: usize) -> (usize, u8) {
     let q = n >> shift;
     (
         (q + 1) << shift,
-        (9 + (group as usize - 6) * 4 + (q & 3)) as u8,
+        (FIRST_COMPUTED_BIN + (group as usize - 10) * 4 + (q & 3)) as u8,
     )
 }
 
