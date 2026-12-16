@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build the Hirsel compiler once and exercise registered Direct entries."""
+import base64
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -24,10 +26,8 @@ def worker_units(work):
     root = Path("compiler/hirsel-guest-eval")
     declared = {module for file, module in sources
                 if re.search(r"^pub fn worker\(", (root / f"{file}.hirsel").read_text(), re.M)}
-    # Compact JSON regions still lack native layouts.
-    pending = {"ci_oidc", "mcp_schema", "show_settings"}
-    if declared != workers | pending or workers & pending:
-        raise SystemExit(f"unexpected worker inventory: {declared ^ (workers | pending)}")
+    if declared != workers:
+        raise SystemExit(f"unexpected worker inventory: {declared ^ workers}")
     # Keep each published program inside the same 4 MiB output budget.
     # Split only the wrapper dispatch. Compile each selected source verbatim.
     reports = {"compute_descriptor", "release_manifest", "package_report", "interface_view",
@@ -37,26 +37,37 @@ def worker_units(work):
         raise SystemExit(f"unexpected report workers: {reports - workers}")
     audits = {"lean_audit", "test_report", "lean_syntax", "request_envelope", "eval_desk_package"}
     plans = {"dev_session_plan", "graph_delta", "rebind_plan", "dev_classes"}
-    groups = {"workers": workers - reports - audits - plans, "reports": reports, "audits": audits, "plans": plans}
+    documents = {"ci_oidc", "mcp_schema", "show_settings"}
+    requests = {"dev_history_desk", "remote_build_plan", "package_consent",
+                "dev_history_image", "environment_plan", "package_add_options", "elf_strip"}
+    groups = {"workers": workers - reports - audits - plans - documents - requests,
+              "reports": reports, "requests": requests,
+              "audits": audits, "plans": plans, "documents": documents}
     (work / "worker-groups").write_text("\n".join(groups) + "\ngraph\n")
-    graph = ["core.sha3 sha3", "std.sha256 sha256", "std.float float", "std.float float-ieee", "std.float float-math"]
+    floats = ["std.float float", "std.float float-ieee", "std.float float-math"]
+    graph = ["core.sha3 sha3", "std.sha256 sha256", *floats]
     graph.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module not in declared)
     (work / "graph.units").write_text("\n".join(graph) + "\n")
     # The graph entry needs no registry, verifier or worker dispatch.
     entry = shell[shell.index("pub fn main("):]
     entry = entry[:entry.index("    let response =")] + "    let response = graph(frame)\n" + entry[entry.index("    stdout.write_bytes"):]
-    graph_shell = shell[:shell.index("fn evaluate(")] + shell[shell.index("fn admit("):shell.index("fn dispatch(")]
+    graph_shell = shell[:shell.index("fn evaluate(")] + shell[shell.index("fn admit("):shell.index("fn region_exit(")]
     (work / "graph.hirsel").write_text(graph_shell + entry)
-    shell = shell[:shell.index("fn admit(")] + shell[shell.index("fn dispatch("):]
+    shell = shell[:shell.index("fn admit(")] + shell[shell.index("fn region_exit("):]
     shell = shell.replace('        "graph" => graph(frame),', "")
     for group, members in groups.items():
         selected = members | {"meter", "exec", "guest", "ml_verify"}
         units = ["core.sha3 sha3"]
-        if "dev_classes" in members:
+        if group == "documents":
+            units.extend([*floats, "std.base64 base64-decode"])
+        if "dev_classes" in members or group == "requests":
             units.append("std.sha256 sha256")
         units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
         (work / f"{group}.units").write_text("\n".join(units) + "\n")
         main = arm.sub(lambda match: match[0] if match[1] in members else "", shell)
+        if group != "documents":
+            main = main[:main.index("fn region_exit(")] + main[main.index("fn dispatch("):]
+            main = main.replace('        "regions" => regions(frame),', "")
         (work / f"{group}.hirsel").write_text(main)
     return {name: group for group, members in groups.items() for name in members}
 
@@ -94,6 +105,8 @@ def check_workers(work, workers):
         if args:
             exercised.add(args[0])
         group = workers.get(args[0], "workers") if args else "workers"
+        if args == ("regions",):
+            group = "documents"
         if args == ("graph",):
             group = "graph"
         for program in (work / "reference-workers", work / f"published-{group}/item-0"):
@@ -170,6 +183,88 @@ def check_workers(work, workers):
     compare("doc_examples", b"\0" + words(1, 1) + fields(b"module") + b"\1" + fields(b"foo.hirsel") + b"\0")
     compare("eval_replay", fields(b"app@1/math/double", b"Compute", b"01ff") + b"\0" + fields(b"")
             + b"\0" + fields(b"__hirsel_eval_entry", b"__hirsel_eval_sink") + b"\0" + words(0))
+
+    observe(b"\0" + fields(b"build") + b"\1", b"\1", "remote_build_plan")
+    compare("remote_build_plan", b"\3\1" + fields(b"https://example.test") + words(1) + fields(b"A1" * 32))
+    compare("remote_build_plan", b"\4" + words(43, 42))
+    compare("remote_build_plan", b"\7" + struct.pack("<H", 422) + fields(b" bad\tinput\n"))
+    compare("package_consent", b"\1" + fields(b"demo") + (words(1) + fields(b"Clock")) * 3)
+    compare("package_consent", b"\0" + fields(b"demo", b"1", b"abc", b"def") + words(0)
+            + fields(b"scope") + b"\0" + words(0, 0) + b"\0" + words(0, 60, 90)
+            + fields(b"active") + words(0, 1) + fields(b"dem0") + b"\1")
+    compare("package_consent", b"\0")
+    desk = "dev_history_desk"
+    observe(b"\0" + words(0) + b"\0", b"\1" + tags(2), desk)
+    observe(b"\0" + words(1) + b"\0" + words(1, 4, 17) + b"\1" + tags(0) + words(4),
+            b"\0" + words(0) + b"\0", desk)
+    identity = words(1, 2, 3)
+    answer = b"\1" + identity
+    observe(answer + words(0) + fields(tags(0)), tags(0) + identity + tags(0), desk)
+    for malformed in (b"", tags(6), tags(5) + b"x", tags(1, 1) + b"\xff", tags(1, 0, 0xffffffff)):
+        observe(answer + words(0) + fields(malformed), tags(6, 2), desk)
+    name = tags(1) + b"a"
+    meta = name * 2 + tags(0, 0, 0, 0, 1) + struct.pack("<HQI", 1, 17, 0) + words(1, 4) + b"\1"
+    rows = tags(1) + b"k" + tags(1) + b"v"
+    store = answer + words(1) + fields(b"a", meta) + words(1) + fields(rows)
+    observe(store + fields(tags(0)), tags(0) + identity + tags(1) + meta, desk)
+    compare(desk, store + fields(tags(5)))
+    compare(desk, store + fields(tags(1) + name + tags(2, 1) + b"k" + tags(1) + b"z"))
+    compare(desk, store + fields(tags(2) + name + tags(0, 0) + words(1, 500) + tags(0)))
+    compare(desk, store + fields(tags(3) + name + tags(0, 0)))
+    compare(desk, store + fields(tags(4) + name + tags(0, 0) + words(1, 500)))
+
+    image = b"\0" + words(1, 2) + tags(0) + words(3, 10, 1)
+    image += b"\0" + tags(1, 2, 0) + words(0, 0) + tags(0, 0) + meta + words(0)
+    compare("dev_history_image", image)
+    observe(image[:-1], b"\1", "dev_history_image")
+    observe(b"\1" + words(0, 0), b"\0", "dev_history_image")
+    observe(b"\0\1\1", b"\1", "environment_plan")
+    compare("environment_plan", b"\1" + fields(b"image") + bytes(2))
+    compare("environment_plan", b"\3" + fields(b"1", b"2", b"3") + words(0))
+
+    for source in (b"example.test/pkg@1.2.3", b"std@1", b"sha256:abcd", b"github:owner/repo@main"):
+        compare("package_add_options", b"\0" + fields(source))
+    observe(b"\1" + words(0) + b"\0" + words(0), b"\1add requires SOURCE", "package_add_options")
+    compare("package_add_options", b"\1" + words(1) + b"\2" + fields(b"sha256:" + b"0" * 64)
+            + b"\1" + fields(b"demo.hpkg") + words(0))
+
+    def document(data):
+        return json.dumps(data, separators=(",", ":")).encode()
+
+    def token(data):
+        return b"a." + base64.urlsafe_b64encode(document(data)).rstrip(b"=") + b".b"
+
+    observe(b'[null,"ok"]', words(512), "regions")
+    schema = {"root": [19, 0], "definitions": [{"kind": 0, "body": [
+        {"name": name, "type": [3], "removed": False} for name in ('z', 'a"', 'a')]}]}
+    observe(b"\0" + document({"root": [0], "definitions": []}),
+            b'\0{"type":"object","properties":{},"required":[],"additionalProperties":false}', "mcp_schema")
+    compare("mcp_schema", b"\0" + document(schema))
+    compare("mcp_schema", b"\1" + document({**schema, "arguments": {"a": [1, False, None, "猫😀"]}}))
+    observe(b'\1{"root":[3],"definitions":[],"arguments":{"arg":[1.20e-2,{"x":true,"x":null}]}}',
+            b'\0[1.20e-2,{"x":true,"x":null}]', "mcp_schema")
+    for bad in (b'[0,]', b'"\\ud800"', b'"\\udfff"', b'1e999', b'01', b'{}x', b'[' * 129 + b']' * 129):
+        observe(b"\0" + bad, b"\1invalid mcp schema request", "mcp_schema")
+    facts = dict.fromkeys(("manifest recipe_root positional libraries core_product installed_cache image_path "
+                           "workspace target codegen entry grants store package_store workers instance_limit "
+                           "n_place stack_reserve recording_build schema_limits").split())
+    facts.update(dict.fromkeys("emit_recipe release locked offline source_core source_std remote_test".split(), False))
+    facts.update(kind="Executable", engines=[], native="direct", checkout="lib", root_limit=4096)
+    compare("show_settings", document(facts))
+    facts.update(engines=["A", "B"], release=True, positional="a\\b", libraries=["α"], schema_limits={"max": 8})
+    compare("show_settings", document(facts))
+    issuer = "https://example.test"
+    gh = token(dict(repository="org/repo", workflow_ref="org/repo/build.yml@main", iss=issuer,
+                    repository_id="7", environment="test"))
+    observe(b"\0" + fields(gh), b"\0" + fields(issuer.encode(), b"7", b"build.yml") + b"\1" + fields(b"test"), "ci_oidc")
+    gl = token(dict(project_path="org/repo", ci_config_ref_uri="example.test/org/repo//ci.yml@main",
+                    iss=issuer, project_id="8"))
+    observe(b"\1" + fields(gl), b"\0" + fields(issuer.encode(), b"8", b"ci.yml") + b"\0", "ci_oidc")
+    for value in ("a", "ab", "abc", "猫😀"):
+        observe(b"\2" + fields(token({"aud": value})), b"\0\1" + fields(value.encode()), "ci_oidc")
+    for bad in (b"a.e31.b", b"a.A.b", b"a._w.b", b"a.e30=.b"):
+        observe(b"\2" + fields(bad), b"\1the CI ID token is not a compact JWS with a JSON claims object", "ci_oidc")
+    observe(b"\4" + fields(document({"value": gh.decode()})), b"\0" + gh, "ci_oidc")
     compare("fleet_settings", b"\x04")
     compare("internal_route", fields(b"build", b"dev", b"compile", b"publish") + words(1, 1) + fields(b"dev"))
     compare("release_manifest", b"\x03" + fields(b"reason"))
@@ -238,6 +333,22 @@ def check_workers(work, workers):
     interface = (b"\0" + fields(b"pkg", b"1") + b"\1" + fields(b"a.b") + b"\1" + fields(b"DOC")
                  + b"\0" + words(1, 2) + fields(b"a", b"b") + b"\1" + fields(b"doc\r\n\nend\r") + words(0))
     compare("interface_view", interface)
+    header = bytearray(64)
+    header[:6] = b"\x7fELF\2\1"
+    observe(words(64) + b"\0" + header, tags(0), "elf_strip")
+    struct.pack_into("<Q", header, 40, 64)
+    struct.pack_into("<HH", header, 58, 64, 2)
+    metadata = words(192) + b"\0" + header
+    observe(metadata, tags(1) + words(64, 192), "elf_strip")
+    sections = bytearray(128)
+    struct.pack_into("<I", sections, 68, 2)
+    compare("elf_strip", metadata + sections)
+    compare("elf_strip", words(128) + metadata[8:])
+    outline = b"\3" + words(3)
+    for depth, tag, name in ((0, b"TypeDecl", b"Choice"), (1, b"Variants", b""), (2, b"Variant", b"One")):
+        outline += words(depth) + fields(tag, name) + b"\0"
+    observe(outline, b"\0" + words(1, 0) + bytes([10]) + words(1, 2) + bytes([22]) + words(0), "lsp_format")
+    observe(outline[:-1], b"\1", "lsp_format")
     compare("lsp_format", bytes(17) + fields(b"x", b"y") + words(0, 0))
     compare("place_url", b"wss://example.org:443/room")
     compare("resident_route", bytes(6))
@@ -284,7 +395,7 @@ def check_workers(work, workers):
             valid = fields(b"port.range", b"Use at most 100") in reply and reply.endswith(fields(b"n"))
         if not valid:
             raise SystemExit(f"unexpected validation outcome: {reply!r}")
-    expected = workers.keys() | {"evaluate", "graph", "shake", "ml_verify", "words"}
+    expected = workers.keys() | {"evaluate", "graph", "shake", "ml_verify", "words", "regions"}
     if exercised != expected:
         raise SystemExit(f"worker coverage mismatch: {exercised ^ expected}")
     print(f"registered Direct: {len(workers)} guest workers, evaluator, SHAKE and verifier, {comparisons} matches")
@@ -321,9 +432,10 @@ def run():
              "native_kit::installed::laws::source_capabilities_run_through_registered_shell",
              "native_kit::installed::laws::source_process_runs_through_registered_shell",
              "native_kit::installed::laws::self_compiled_compiler_runs_through_registered_shell"],
-            cwd="crates/hirsel-cli-launcher", check=True, text=True, stdout=subprocess.PIPE,
+            cwd="crates/hirsel-cli-launcher", text=True, stdout=subprocess.PIPE,
             env=dict(os.environ, HIRSEL_DIRECT_COMPILER=str(compiler), HIRSEL_SELF_COMPILE=str(work)))
         print(result.stdout)
+        result.check_returncode()
         if "test result: ok. 4 passed;" not in result.stdout:
             raise SystemExit("registered Direct program coverage incomplete")
         check_workers(work, workers)

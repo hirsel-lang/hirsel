@@ -259,7 +259,7 @@ pub const ILOG2: u8 = 100
 pub const INTO_BYTES: u8 = 101
 
 pub fn borrows_first(kind: u8) -> bool {
-    kind == VIEW_UTF8 || kind == INDEXED_GET || kind == MAP_GET || kind == SPLIT_BYTE || kind == NEXT_LINE || kind == RSPLIT_BYTE
+    kind == LOCAL_TEXT || kind == COMPACT_TEXT || kind == COMPACT_DATA || kind == COMPACT_CHILD || kind == VIEW_UTF8 || kind == INDEXED_GET || kind == MAP_GET || kind == SPLIT_BYTE || kind == NEXT_LINE || kind == RSPLIT_BYTE
 }
 
 pub const MAP_CALL: u8 = 79
@@ -1028,10 +1028,21 @@ pub fn expr(
         }
         Block(stmts: stmts, tail: tail, ..) => block(m, mut c, stmts, tail, want)?,
         StepBound(token: t, ..) => return Error(refuse(m, t, "step limits are outside the subset")),
-        RegionBlock(
-            token: t,
-            ..,
-        ) => return Error(refuse(m, t, "region blocks are outside the subset")),
+        RegionBlock(name: n, body: b, token: t) => {
+            no_alloc(m, c, t)?
+            patterns.binding_name(m, c, n)?
+            let mark = list.len(c.scope.names)
+            let arena = intern(mut c, types.RegionParam)
+            let slot = bind(mut c, n, arena, false)
+            c.target[int.widen(e.index)] = slot
+            let result = expr(m, mut c, b, want)?
+            list.truncate(mut c.scope.names, mark)
+            list.truncate(mut c.scope.locals, mark)
+            if scoped_reader(m, c, result) || is_view_option(c, result) || types.scoped_callable(c.tys, result) {
+                return Error(refuse(m, t, REGION_VALUE))
+            }
+            result
+        }
         Bound(size: s, body: b, token: t) => bound(m, mut c, s, b, t, want)?,
         Entered(body: b, ..) => expr(m, mut c, b, want)?,
         Return(value: v, token: t) => {
@@ -1087,6 +1098,9 @@ pub fn expr(
                     let lt = expr(m, mut c, it, types.NO_TYPE)?
                     if let Some((k, v)) = types.map_parts(c.tys, lt) {
                         tuple_of(mut c, [k, v])
+                    } else if let types.CompactRef(name: name, indexed: true, region: r) = c.tys[int.widen(lt)] {
+                        if r != source.syntax.NO_TOKEN { return Error(refuse(m, t, REGION_VALUE)) }
+                        intern(mut c, types.CompactRef(name: name, indexed: false, region: r))
                     } else if let Some(el) = types.element(c.tys, lt) {
                         el
                     } else if let Some((el, _)) = types.inline_parts(c.tys, lt) {
@@ -1781,6 +1795,7 @@ fn binary(
         )
     }
     if order {
+        if ty == types.STRING { return Ok(types.BOOL) }
         if let types.BoxOf(_) = c.tys[int.widen(ty)] {
             let mut seen: List[u32] = list.new()
             if has_bound(m, c, ty, "ordered", mut seen) {
@@ -1858,140 +1873,4 @@ fn binary(
             ty
         },
     )
-}
-
-fn loop_limit(
-    m: source.syntax.Module,
-    mut c: Ctx,
-    n: Option[source.syntax.ExprId],
-) -> Result[(), Refusal] {
-    let Some(x) = n else {
-        return Ok(())
-    }
-    let got = expr(m, mut c, x, types.U64)?
-    expect(m, c, x, got, types.U64)
-}
-
-fn assigned(m: source.syntax.Module, x: source.syntax.ExprId) -> Option[u32] {
-    match source.syntax.expr(m, x) {
-        Name(token: n) => Some(n),
-        Field(base: b, ..) => assigned(m, b),
-        Index(base: b, ..) => assigned(m, b),
-        _ => None,
-    }
-}
-
-fn block(
-    m: source.syntax.Module,
-    mut c: Ctx,
-    stmts: source.syntax.Range,
-    tail: Option[source.syntax.ExprId],
-    want: u32,
-) -> Result[u32, Refusal] {
-    let mark = list.len(c.scope.names)
-    let freeze_mark = list.len(c.frozen)
-    let mut diverges = false
-    for i in 0u64 .. int.widen(stmts.len) {
-        let s = int.widen(stmts.start) + i
-        match m.stmts[s] {
-            Let(name: n, mutable: mutable, ty: ty, last_anchor: a, value: v) => {
-                patterns.binding_name(m, c, n)?
-                if a != source.syntax.NO_TOKEN {
-                    return Error(refuse(m, a, "multiple slot anchors are outside the subset"))
-                }
-                let declared = match ty {
-                    Some(tt) => slot_type(m, mut c, c.unit, tt)?,
-                    None => types.NO_TYPE,
-                }
-                let got = expr(m, mut c, v, declared)?
-                if got == types.NEVER {
-                    return Error(refuse(m, n, "a binding needs a value"))
-                }
-                let projected = declared == types.NO_TYPE && projected_view(m, c, v)
-                let bound = if declared == types.NO_TYPE { got } else { declared }
-                let local = bind(mut c, n, bound, mutable && !projected)
-                c.local_view[int.widen(local)] = projected
-                if projected {
-                    if let Moved(..) = source.syntax.expr(m, v) {
-                        c.kind[int.widen(v.index)] = VIEW_BINDING
-                    }
-                }
-                c.binds[s] = local
-                freeze_binding(m, mut c, v)?
-            }
-            Eval(x) => {
-                let got = expr(m, mut c, x, types.NO_TYPE)?
-                if got == types.NEVER {
-                    diverges = true
-                } else if types.result_parts(c.tys, got) != None {
-                    return Error(refuse(
-                        m,
-                        token_of(m, x),
-                        "an unused Result is discarded explicitly with `let _`",
-                    ))
-                } else if c.noalloc {
-                    cleanup_bound(m, c, token_of(m, x), got)?
-                }
-            }
-            Assign(op: op, target: x, value: v, token: t) => {
-                let Some(n) = assigned(m, x) else {
-                    return Error(refuse(
-                        m,
-                        t,
-                        "assignment outside the subset: only to a local, its fields or elements",
-                    ))
-                }
-                let Some(local) = local_of(m, c, n) else {
-                    return Error(refuse(m, n, "unknown name"))
-                }
-                if !c.local_mut[int.widen(local)] {
-                    return Error(refuse(m, n, "assignment to an immutable binding"))
-                }
-                unfrozen(m, c, x)?
-                written(mut c, local)
-                let lt = expr(m, mut c, x, types.NO_TYPE)?
-                if c.noalloc { cleanup_bound(m, c, n, lt)? }
-                let float_arithmetic = types.is_float(lt)
-                    && (
-                        op == source.syntax.ADD
-                            || op == source.syntax.SUB
-                            || op == source.syntax.MUL
-                            || op == source.syntax.DIV
-                    )
-                let vector = op >= source.syntax.SHL
-                    && op <= source.syntax.BIT_OR
-                    && integer_vector(c, lt)
-                if op != source.syntax.SET
-                    && !types.is_integer(lt)
-                    && !float_arithmetic
-                    && !vector {
-                    return Error(refuse(m, t, "compound assignment needs an integer"))
-                }
-                let rhs = match types.simd_parts(c.tys, lt) {
-                    Some((lane, _)) if op == source.syntax.SHL || op == source.syntax.SHR => lane,
-                    _ => lt,
-                }
-                let got = expr(m, mut c, v, rhs)?
-                expect(m, c, v, got, rhs)?
-                if reader_borrow(m, c, x) && !(op == source.syntax.SET && preserves_reader_anchor(m, c, x, v)) {
-                    return Error(refuse(m, token_of(m, x), "cannot replace a scoped borrow"))
-                }
-                if got == types.NEVER {
-                    diverges = true
-                }
-            }
-        }
-    }
-    let out = match tail {
-        Some(x) => expr(m, mut c, x, want)?,
-        None => if diverges {
-            types.NEVER
-        } else {
-            types.UNIT
-        },
-    }
-    list.truncate(mut c.scope.names, mark)
-    list.truncate(mut c.scope.locals, mark)
-    list.truncate(mut c.frozen, freeze_mark)
-    Ok(out)
 }

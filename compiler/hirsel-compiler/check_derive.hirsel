@@ -1,0 +1,255 @@
+// Specialize the two calls in the built-in codec entry points. Only a function
+// parsed beyond the program units can implement an implicit derived call.
+fn derived_function(m: source.syntax.Module, c: Ctx, n: u32) -> Option[u32] {
+    if list.len(c.generic.types) != 1 { return None }
+    let (u, t) = match c.tys[int.widen(c.generic.types[0])] {
+        types.RecordOf(r) => (m.records[int.widen(r)].unit, m.records[int.widen(r)].name),
+        types.SumOf(s) => (m.sums[int.widen(s)].unit, m.sums[int.widen(s)].name),
+        _ => return None,
+    }
+    let prefix = if spelled(m, n, "derived_put") { "put" } else { "read" }
+    let name = "codec_\(prefix)_\(t)"
+    let start = m.units[int.widen(program_units(m))].start
+    for i in 0u64 .. list.len(m.functions) {
+        let f = m.functions[i]
+        if f.unit == u && spelled(m, f.name, name) && int.widen(source.syntax.token(m, f.name).span.start) >= start {
+            return Some(int.narrow(i))
+        }
+    }
+    None
+}
+
+type Wire {
+    ty: String,
+    put: String,
+    read: String,
+    least: u64,
+}
+
+type Derivation {
+    unit: u32,
+    code: String,
+    seen: List[Wire],
+    path: List[u32],
+}
+
+fn methods(ty: String, key: String, least: u64) -> Wire {
+    Wire(ty: clone(ty), put: "codec_put_\(key)", read: "codec_read_\(key)", least: least)
+}
+
+fn emit_methods(mut d: Derivation, w: Wire, put: String, read: String) {
+    string.push(mut d.code,
+        "fn \(w.put)(mut out: Bytes, x: \(w.ty)) -> Result[(), std.codec.EncodeError] {\n\(put)Ok(())\n}\n")
+    string.push(mut d.code,
+        "fn \(w.read)(b: Bytes, mut at: u64) -> Result[\(w.ty), std.codec.DecodeError] {\n\(read)\n}\n")
+    list.push(mut d.seen, clone(w))
+}
+
+fn wire_type(m: source.syntax.Module, mut d: Derivation, id: source.syntax.TypeId) -> Option[Wire] {
+    let Named(name: t, args: args) = source.syntax.type_expr_of(m, id) else { return None }
+    let name = token_text(m, t)
+    if args.len == 0 {
+        for w in d.seen {
+            if w.ty == name { return Some(clone(w)) }
+        }
+        let size = match name {
+            "bool" | "u8" | "i8" => 1u64,
+            "u16" | "i16" => 2u64,
+            "u32" | "i32" | "String" | "Bytes" => 4u64,
+            "u64" | "i64" => 8u64,
+            _ => return nominal_wire(m, mut d, t),
+        }
+        let w = methods(name, name, size)
+        if name == "String" || name == "Bytes" {
+            let octets = if name == "String" { "string.as_bytes(x)" } else { "x" }
+            emit_methods(mut d, w, "std.codec.put_bytes(mut out, \(octets))?\n", "std.codec.read_\(name)(b, mut at)")
+        } else if name == "bool" {
+            emit_methods(mut d, w, "list.push(mut out, if x { 1u8 } else { 0u8 })\n", "std.codec.read_bool(b, mut at)")
+        } else {
+            let put = if size == 1 { "list.push(mut out, int.truncate(x))\n" } else { "list.put_word_le(mut out, x)\n" }
+            let value = if size == 1 { "int.truncate(b[at])" } else { "list.word_le(b, at)" }
+            emit_methods(mut d, w, put,
+                "if list.len(b) - at < \(size) { return Error(Truncated(at)) }\nlet v: \(name) = \(value)\nat += \(size)\nOk(v)")
+        }
+        return Some(take w)
+    }
+    if args.len != 1 || name != "List" && name != "Option" { return None }
+    let item = wire_type(m, mut d, m.type_args[low(args)])?
+    let ty = "\(name)[\(item.ty)]"
+    for w in d.seen {
+        if w.ty == ty { return Some(clone(w)) }
+    }
+    let w = methods(ty, "seq_\(t)", 4)
+    if name == "Option" {
+        emit_methods(mut d, w,
+            "match x { None => list.put_word_le(mut out, 0u32), Some(v) => {\nlist.put_word_le(mut out, 1u32)\n\(item.put)(mut out, v)?\n}, }\n",
+            "let tag = std.codec.read_tag(b, mut at, 2)?\nif tag == 0 { return Ok(None) }\nlet v = \(item.read)(b, mut at)?\nOk(Some(take v))")
+    } else {
+        if item.least == 0 { return None }
+        emit_methods(mut d, w,
+            "std.codec.put_count(mut out, list.len(x))?\nfor v in x { \(item.put)(mut out, v)? }\n",
+            "let n = std.codec.read_count(b, mut at, \(item.least))?\nlet mut xs: \(ty) = list.with_capacity(n)\nfor _ in 0u64 .. n {\nlet v = \(item.read)(b, mut at)?\nlist.push(mut xs, take v)\n}\nOk(take xs)")
+    }
+    Some(take w)
+}
+
+fn nominal_wire(m: source.syntax.Module, mut d: Derivation, t: u32) -> Option[Wire] {
+    let name = token_text(m, t)
+    let (root, cases, sum) = if let Some(i) = record_in(m, d.unit, t) {
+        let r = m.records[int.widen(i)]
+        if r.generics.len != 0 || r.via != None || !declares(m, r.bounds, "codec") { return None }
+        (r.name, r.fields, false)
+    } else {
+        let i = sum_in(m, d.unit, t)?
+        let s = m.sums[int.widen(i)]
+        if s.generics.len != 0 || s.via != None || s.previous != None || s.variants.len == 0
+            || !declares(m, s.bounds, "codec") { return None }
+        (s.name, s.variants, true)
+    }
+    for p in d.path { if p == root { return None } }
+    list.push(mut d.path, root)
+    let mut put = string.new()
+    let mut read = string.new()
+    let mut least = 0u64
+    let count: u64 = if sum { int.widen(cases.len) } else { 1u64 }
+    if sum {
+        string.push(mut put, "match x {\n")
+        string.push(mut read, "let tag = std.codec.read_tag(b, mut at, \(count))?\n")
+    }
+    for k in 0u64 .. count {
+        let (ctor, fields) = if sum {
+            let v = m.variants[low(cases) + k]
+            if v.removed != source.syntax.NO_TOKEN { return None }
+            (token_text(m, v.name), v.fields)
+        } else { (clone(name), cases) }
+        let mut pattern = clone(ctor)
+        let mut build = clone(ctor)
+        let mut body = string.new()
+        let mut size = if sum { 4u64 } else { 0u64 }
+        if sum { string.push(mut body, "list.put_word_le(mut out, \(k)u32)\n") }
+        if k + 1 < count { string.push(mut read, "if tag == \(k) {\n") }
+        if fields.len > 0 || !sum {
+            string.push(mut pattern, "(")
+            string.push(mut build, "(")
+            for i in low(fields) .. high(fields) {
+                let f = m.fields[i]
+                let w = wire_type(m, mut d, f.ty)?
+                size = int.checked_add(size, w.least)?
+                let label = if f.name == source.syntax.NO_TOKEN { "" } else { "\(token_text(m, f.name)): " }
+                let arg = if sum { "v\(i)" } else { "x.\(token_text(m, f.name))" }
+                string.push(mut pattern, "\(label)v\(i), ")
+                string.push(mut body, "\(w.put)(mut out, \(arg))?\n")
+                string.push(mut read, "let v\(i) = \(w.read)(b, mut at)?\n")
+                string.push(mut build, "\(label)take v\(i), ")
+            }
+            string.push(mut pattern, ")")
+            string.push(mut build, ")")
+        }
+        if k == 0 || size < least { least = size }
+        if sum { string.push(mut put, "\(pattern) => {\n\(body)},\n") } else { string.push(mut put, body) }
+        if k + 1 < count { string.push(mut read, "return Ok(\(build))\n}\n") }
+        else { string.push(mut read, "Ok(\(build))") }
+    }
+    if sum { string.push(mut put, "}\n") }
+    let _ = list.pop(mut d.path)
+    let w = methods(name, "\(root)", least)
+    emit_methods(mut d, w, put, read)
+    Some(take w)
+}
+
+fn derive_units(m: source.syntax.Module, mut all: Bytes, mut names: List[String], mut ends: List[u64]) {
+    for u in 0u64 .. list.len(m.units) {
+        let unit = m.units[u]
+        let mut d = Derivation(unit: int.narrow(u), code: string.new(), seen: list.new(), path: list.new())
+        for ty in m.types {
+            let Qualified(name: n, args: args, ..) = ty else { continue }
+            if !spelled(m, n, "Codec") || args.len != 1 { continue }
+            let pos: u64 = int.widen(source.syntax.token(m, n).span.start)
+            if pos < unit.start || pos >= unit.start + unit.len { continue }
+            let _ = wire_type(m, mut d, m.type_args[low(args)])
+            list.clear(mut d.path)
+        }
+        if !string.is_empty(d.code) {
+            list.append(mut all, string.as_bytes(d.code))
+            list.push(mut names, clone(unit.name))
+            list.push(mut ends, list.len(all))
+        }
+    }
+}
+
+const CODEC_SOURCE: String =
+    #|pub opaque type Codec[T: codec]: shareable + send { structural: bool }
+    #|pub fn of[T: codec]() -> Codec[T] noalloc { Codec(structural: true) }
+    #|pub fn encode[T: codec](c: Codec[T], mut out: Bytes, x: T) -> Result[(), EncodeError] {
+    #|    derived_put(mut out, x)
+    #|}
+    #|pub fn decode[T: codec](c: Codec[T], b: Bytes) -> Result[T, DecodeError] {
+    #|    let mut at = 0u64
+    #|    let x = derived_read(b, mut at)?
+    #|    if at != list.len(b) { return Error(Trailing(at)) }
+    #|    Ok(take x)
+    #|}
+    #|pub fn take_with[T: codec](b: Bytes, mut at: u64, c: Codec[T]) -> Result[T, DecodeError] {
+    #|    if at > list.len(b) { return Error(Truncated(list.len(b))) }
+    #|    derived_read(b, mut at)
+    #|}
+    #|pub fn put_count(mut out: Bytes, n: u64) -> Result[(), EncodeError] {
+    #|    if n > 4294967295 { return Error(CountOverflow(n)) }
+    #|    let count: u32 = int.narrow(n)
+    #|    list.put_word_le(mut out, count)
+    #|    Ok(())
+    #|}
+    #|pub fn put_bytes(mut out: Bytes, b: Bytes) -> Result[(), EncodeError] {
+    #|    put_count(mut out, list.len(b))?
+    #|    list.append(mut out, b)
+    #|    Ok(())
+    #|}
+    #|pub fn read_bool(b: Bytes, mut at: u64) -> Result[bool, DecodeError] {
+    #|    if at >= list.len(b) { return Error(Truncated(at)) }
+    #|    let x = b[at]
+    #|    if x > 1 { return Error(Invalid(at)) }
+    #|    at += 1
+    #|    Ok(x == 1)
+    #|}
+    #|fn read_word(b: Bytes, mut at: u64) -> Result[u32, DecodeError] {
+    #|    if at > list.len(b) || list.len(b) - at < 4 { return Error(Truncated(at)) }
+    #|    let x: u32 = list.word_le(b, at)
+    #|    at += 4
+    #|    Ok(x)
+    #|}
+    #|pub fn read_tag(b: Bytes, mut at: u64, count: u32) -> Result[u32, DecodeError] {
+    #|    let start = at
+    #|    let tag = read_word(b, mut at)?
+    #|    if tag >= count { return Error(Invalid(start)) }
+    #|    Ok(tag)
+    #|}
+    #|pub fn read_count(b: Bytes, mut at: u64, size: u64) -> Result[u64, DecodeError] {
+    #|    let start = at
+    #|    let n: u64 = int.widen(read_word(b, mut at)?)
+    #|    if size != 0 && n > (list.len(b) - at) / size { return Error(Truncated(start)) }
+    #|    Ok(n)
+    #|}
+    #|pub fn read_Bytes(b: Bytes, mut at: u64) -> Result[Bytes, DecodeError] {
+    #|    let n = read_count(b, mut at, 1)?
+    #|    let start = at
+    #|    at += n
+    #|    Ok(clone(list.slice(b, start, at)))
+    #|}
+    #|pub fn read_String(b: Bytes, mut at: u64) -> Result[String, DecodeError] {
+    #|    let raw = read_Bytes(b, mut at)?
+    #|    let start = at - list.len(raw)
+    #|    match string.from_utf8(take raw) {
+    #|        Ok(take s) => Ok(take s),
+    #|        Error(octets) => {
+    #|            let mut i = 0u64
+    #|            while i < list.len(octets) {
+    #|                let Some(h) = string.utf8_head(octets[i]) else { break }
+    #|                if list.len(octets) - i < h.width { break }
+    #|                let Some(_) = string.view_utf8(list.slice(octets, i, i + h.width)) else { break }
+    #|                i += h.width
+    #|            }
+    #|            Error(Utf8(start + i))
+    #|        },
+    #|    }
+    #|}
+    #|
