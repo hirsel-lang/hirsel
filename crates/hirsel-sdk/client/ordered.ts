@@ -20,8 +20,7 @@ const makeClaim = (queue: Queue, record: StreamRecord & {ordered: QueueHeader}, 
   ({queue, record, owned: false, authEpoch: -1, authBranch: -1, reported, retired, onceInFlight: undefined,
     issueStamp: 0, issueAllocated: undefined, replyStamp: 0, replyThrough: undefined});
 export class OrderedDispatch {
-  private history?: StoreId; private branch = 0; private limits?: QueueLimits;
-  private mayHaveCursors = false;
+  private history?: StoreId; private branch = 0; private limits?: QueueLimits; private mayHaveCursors = false;
   private readonly claimList: Claim[] = []; private readonly sends = new KeyTable<Issued>();
   private hasSingleSend = false; private singleSendId = -1n; private singleSend?: Issued;
   private readonly entryKeys = new WeakMap<Binding, Uint8Array>(); private sentBytes = 0n;
@@ -32,8 +31,7 @@ export class OrderedDispatch {
   private readonly scratchBatchClaims: Claim[] = []; private readonly scratchBatchItems: Item[] = [];
   private readonly scratchBatchPrices: number[] = []; private readonly scratchIssueEntries: (MemoryIssueEntry & {sendId: bigint})[] = [];
   private readonly frameScratch = new OrderedFrameScratch();
-  private readonly scratchThrough: Claim[] = [];
-  private readonly scratchRows: AdjacentRow[] = [];
+  private readonly scratchThrough: Claim[] = []; private readonly scratchRows: AdjacentRow[] = [];
   private readonly scratchSettleEntries: MemorySettleEntry[] = [];
   private readonly scratchSettledStreams: string[] = []; private readonly scratchSettledPositions: bigint[] = [];
   private readonly scratchReceiptSlots: MemorySlot[] = []; private readonly issuedPool: Issued[] = [];
@@ -66,13 +64,15 @@ export class OrderedDispatch {
     if (this.hasSingleSend) { this.hasSingleSend = false; this.sends.set(this.singleSendId, this.singleSend!); this.singleSend = undefined; }
     this.sends.set(id, issued);
   }
-  private getSend(id: bigint): Issued | undefined {
-    return this.hasSingleSend ? (this.singleSendId === id ? this.singleSend : undefined) : this.sends.get(id);
+  private getSend(id: bigint, offset = 0): Issued | undefined {
+    return this.hasSingleSend ? (this.singleSendId === id ? this.singleSend : undefined) : this.sends.get(id, offset);
   }
-  private takeIssued(claim: Claim, item: Item, position: bigint, bytes: bigint, once: boolean): Issued {
+  private takeIssued(claim: Claim, item: Item, position: bigint, bytes: number, once: boolean): Issued {
     const slot = this.issuedPool.pop();
-    if (slot) { slot.claim = claim; slot.item = item; slot.position = position; slot.bytes = bytes; slot.once = once; slot.seenStamp = 0; return slot; }
-    return {claim, item, position, bytes, once, seenStamp: 0};
+    if (!slot) return {claim, item, position, bytes: BigInt(bytes), once, seenStamp: 0};
+    slot.claim = claim; slot.item = item; slot.position = position; slot.once = once; slot.seenStamp = 0;
+    if (Number(slot.bytes) !== bytes) slot.bytes = BigInt(bytes);
+    return slot;
   }
 
   get inFlight(): number { return this.hasSingleSend ? 1 : this.sends.size; }
@@ -100,8 +100,7 @@ export class OrderedDispatch {
     if (!history || !caller) return;
     const prepared = await this.host.transact(async state => {
       if ((!this.host.managed && !sameCaller(state.caller, caller)) || !queue.lease) return;
-      const name = queue.stream;
-      let record: StreamRecord, stream: string;
+      const name = queue.stream; let record: StreamRecord, stream: string;
       if (name) {
         stream = name; record = state.streams[stream];
         if (!record?.ordered || record.ordered.token !== queue.token || !sameCaller(record.caller, caller)) return;
@@ -176,8 +175,7 @@ export class OrderedDispatch {
   }
   demandInto(want: WindowWant, window?: SendWindow): WindowWant {
     if (!window) return want;
-    let {calls, byte_count, head_bytes} = want;
-    const sendCount = this.inFlight;
+    let {calls, byte_count, head_bytes} = want; const sendCount = this.inFlight;
     if (calls + sendCount <= callsMax) { calls += sendCount; byte_count += this.sentBytes; }
     else if (this.hasSingleSend) { if (calls < callsMax) { calls++; byte_count += this.singleSend!.bytes; } }
     else for (const {bytes} of this.sends.values()) { if (calls === callsMax) break; calls++; byte_count += bytes; }
@@ -420,8 +418,8 @@ export class OrderedDispatch {
           if (allocate) claim.record.ordered.allocated = position;
           if (!once) { claim.dispatched = item; (r as {position?: bigint}).position = position; }
           else { this.setOnce(claim, item); (r as {sent?: true}).sent = true; }
-          const bytes = BigInt(price);
-          item.inFlight = id; this.putSend(id, this.takeIssued(claim, item, position, bytes, once)); this.sentBytes += bytes;
+          const issued = this.takeIssued(claim, item, position, price, once);
+          item.inFlight = id; this.putSend(id, issued); this.sentBytes += issued.bytes;
           this.host.queues.dispatchedOne(item); ok = true;
         }
       }
@@ -443,9 +441,8 @@ export class OrderedDispatch {
     if (acquired) {
       const ledger = acquired, entries = this.scratchIssueEntries, fs = this.frameScratch;
       const {handles, epochs, keys, positions, slots, deadlines, args, onces} = fs, stamp = ++this.issueStamp;
-      let ok = true, physical = callHeader, positionInFrame = window.nextSend;
-      const defaultDeadline = this.host.deadline();
-      let nowClock: number | undefined;
+      let ok = true, physical = callHeader, sendId = window.nextSend;
+      const defaultDeadline = this.host.deadline(); let nowClock: number | undefined;
       try {
         for (let i = 0; i < count; i++) {
           const claim = claims[i], item = items[i], name = claim.queue.stream!;
@@ -453,8 +450,8 @@ export class OrderedDispatch {
             if (!this.authorityMemory(ledger, claim)) { ok = false; break; }
             claim.issueStamp = stamp; claim.issueAllocated = claim.record.ordered.allocated;
           }
-          const allocated = claim.issueAllocated;
-          const r = item.record, once = unrecovered(r.want), sendId = positionInFrame++;
+          const allocated = claim.issueAllocated; const r = item.record, once = unrecovered(r.want);
+          if (i) sendId++;
           const position = once ? sendId : r.position ?? sequence(allocated);
           if (position > maxU64) { ok = false; break; }
           const slot = ledger.slot(r.queue, r.order, item.memorySlot);
@@ -473,15 +470,14 @@ export class OrderedDispatch {
         if (ok) {
           ledger.commitIssue(entries, count);
           for (let i = 0; i < count; i++) {
-            const claim = claims[i], item = items[i], e = entries[i], bytes = BigInt(prices[i]);
+            const claim = claims[i], item = items[i], e = entries[i];
             claim.record.sent = true;
             if (e.allocate) claim.record.ordered.allocated = e.position;
             if (!e.once) { claim.dispatched = item; (item.record as {position?: bigint}).position = e.position; }
             else { this.setOnce(claim, item); (item.record as {sent?: true}).sent = true; }
-            item.inFlight = e.sendId; this.putSend(e.sendId, this.takeIssued(claim, item, e.position, bytes, e.once));
+            item.inFlight = e.sendId; this.putSend(e.sendId, this.takeIssued(claim, item, e.position, prices[i], e.once));
           }
-          this.sentBytes += BigInt(totalCost);
-          this.host.queues.dispatched(items, count);
+          this.sentBytes += BigInt(totalCost); this.host.queues.dispatched(items, count);
         }
       } finally {
         for (let i = 0; i < count && i < entries.length; i++) entries[i].slot = undefined as unknown as MemorySlot;
@@ -502,6 +498,10 @@ export class OrderedDispatch {
       for (const frame of window.frames(starts, room => this.cursors(room, false))) this.host.send(frame);
       return true;
     }
+    return this.issueStored(claims, items, prices, count, window);
+  }
+  private issueStored(claims: readonly Claim[], items: readonly Item[], prices: readonly number[], count: number,
+    window: SendWindow): boolean | Promise<boolean> {
     const batchItems = items === this.scratchBatchItems ? items.slice(0, count) : items;
     const batchClaims = claims === this.scratchBatchClaims ? claims.slice(0, count) : claims;
     const batchPrices = prices === this.scratchBatchPrices ? prices.slice(0, count) : prices;
@@ -685,8 +685,7 @@ export class OrderedDispatch {
       const acquired = this.host.acquireLedger();
       if (acquired !== undefined) {
         if (acquired instanceof Promise) return acquired.then(() => false);
-        const ledger = acquired, version = frame.values[0];
-        let ok = false;
+        const ledger = acquired, version = frame.values[0]; let ok = false;
         try {
           if (this.authorityMemory(ledger, claim)) {
             const unit = ledger.nextDeliveryUnit(0);
@@ -709,8 +708,7 @@ export class OrderedDispatch {
         } finally { this.host.releaseLedger(); }
         if (!ok) return false;
         this.forgetSend(row.send_id, send); this.host.queues.publish(item, outcome, version);
-        this.stagedSingle = item; this.stagedCount = 1;
-        return publish(frame);
+        this.stagedSingle = item; this.stagedCount = 1; return publish(frame);
       }
     }
     const through = this.scratchThrough, rows = this.scratchRows, stamp = ++this.adjacentStamp;
@@ -719,7 +717,7 @@ export class OrderedDispatch {
       for (let group = 0; group < unitCount; group++) {
         const frame = frames[group], frameRows = frame.values[6];
         for (let r = 0; r < frameRows.length; r++) {
-          const row = frameRows[r], send = this.getSend(row.send_id);
+          const row = frameRows[r], send = this.getSend(row.send_id, rowCount);
           if (!send || send.seenStamp === stamp) return undefined;
           const {claim, item, position, once} = send;
           if (row.result.tag !== (once ? 'OnceDecided' : 'Decided')) return undefined;
@@ -876,6 +874,10 @@ export class OrderedDispatch {
       }
       return ok;
     }
+    return this.settleStored(rows, through, version, retiring, count);
+  }
+  private settleStored(rows: readonly ReplySettlement[], through: Map<Claim, bigint> | readonly Claim[],
+    version: bigint | undefined, retiring: Claim | undefined, count: number): boolean | Promise<boolean> {
     const savedRows = rows === this.scratchRows ? this.saveRows(rows, 0, count) : rows;
     const savedThrough = through instanceof Map ? through : new Map(through.map(claim => [claim, claim.replyThrough!]));
     const write = this.host.rows(state => {
@@ -913,8 +915,7 @@ export class OrderedDispatch {
       const item = this.stagedSingle; this.stagedSingle = undefined;
       return this.receiptSingle(item, publish);
     }
-    this.stagedSingle = undefined;
-    return this.receipt(this.stagedItems, count, publish);
+    this.stagedSingle = undefined; return this.receipt(this.stagedItems, count, publish);
   }
   private receiptSingle(item: Item, publish: () => boolean): boolean | Promise<boolean> {
     const acquired = this.host.acquireLedger();
@@ -931,8 +932,7 @@ export class OrderedDispatch {
       if (!publish()) return false;
       ledger.commitReceiptOne(slot);
       if (claim.dispatched === item) claim.dispatched = undefined;
-      this.host.queues.applyMemorySettlement(item);
-      this.host.pump(); return true;
+      this.host.queues.applyMemorySettlement(item); this.host.pump(); return true;
     } finally { this.host.releaseLedger(); }
   }
   private receipt(items: readonly Item[], count: number, publish: () => boolean): boolean | Promise<boolean> {

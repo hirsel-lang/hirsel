@@ -11,7 +11,7 @@ export declare class KeyTable<V> {
     private shift;
     get size(): number;
     has(key: TableKey): boolean;
-    get(key: TableKey): V | undefined;
+    get(key: TableKey, offset?: number): V | undefined;
     set(key: TableKey, value: V): void;
     private append;
     delete(key: TableKey): boolean;

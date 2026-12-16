@@ -15,8 +15,10 @@ const hashKey = (/**
  * @returns {number}
  */
 (key) => {
-    if (typeof key === 'bigint')
-        return Math.imul(Number(BigInt.asUintN(32, key)), 0x9e3779b1) >>> 2;
+    if (typeof key === 'bigint') {
+        const n = Number(key);
+        return Math.imul(Number.isSafeInteger(n) ? n : Number(BigInt.asUintN(32, key)), 0x9e3779b1) >>> 2;
+    }
     let h = 0x811c9dc5;
     for (let i = 0; i < key.length; i++)
         h = Math.imul(h ^ key.charCodeAt(i), 0x01000193);
@@ -55,11 +57,13 @@ export class KeyTable {
      * @param {TableKey} key
      * @returns {V | undefined}
      */
-    get(key) {
+    get(key, offset = 0) {
         if (this.count === 0)
             return undefined;
-        if (this.keys[this.head] === key)
-            return this.items[this.head];
+        // A reply run often follows insertion order. Holes or reordering just miss the hint.
+        const expected = (this.head + offset) & (this.keys.length - 1);
+        if (this.keys[expected] === key)
+            return this.items[expected];
         const at = this.find(key, hashKey(key));
         return at < 0 ? undefined : this.items[this.index[at] - 1];
     }

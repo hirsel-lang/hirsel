@@ -432,12 +432,12 @@ export class SendWindow {
         this.shareBytes = shareBytes;
         const calls = grantCalls - this.spentCalls, bytes = grantBytes - this.spentBytes;
         const head = this.hasWant ? this.wantHead : 0;
-        const minCalls = BigInt(head ? (shareCalls > 1 ? shareCalls : 1) : shareCalls);
+        const minCalls = head ? Math.max(shareCalls, 1) : shareCalls;
         // Both dimensions need room before the pump can spend a new grant. A
         // smaller item on another queue can fit before the reported head does.
         // A share withdrawal may still require a forfeit without grant growth.
         return (grew && head > 0 && calls > 0n && bytes >= 32n) ||
-            calls > minCalls || (bytes > shareBytes && bytes > BigInt(head));
+            calls > minCalls || (bytes > shareBytes && bytes > head);
     }
     /**
      * @returns {bigint}
@@ -485,12 +485,11 @@ export class SendWindow {
      * @returns {void}
      */
     spendOrdered(count, cost) {
-        const countB = BigInt(count), costB = BigInt(cost);
-        if (countB > this.grantCalls - this.spentCalls || costB > this.grantBytes - this.spentBytes) {
+        const calls = this.spentCalls + BigInt(count), bytes = this.spentBytes + BigInt(cost);
+        if (calls > this.grantCalls || bytes > this.grantBytes)
             throw new RangeError('Call credit exceeded');
-        }
-        this.spentCalls += countB;
-        this.spentBytes += costB;
+        this.spentCalls = calls;
+        this.spentBytes = bytes;
         this.smallCallFrame = count < pipelineBatch;
     }
     /**

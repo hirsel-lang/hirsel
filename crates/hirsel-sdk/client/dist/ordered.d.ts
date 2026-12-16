@@ -69,6 +69,7 @@ export declare class OrderedDispatch {
     private pumpContinue;
     private issueSingle;
     private issueBatch;
+    private issueStored;
     private authorityMemory;
     private authority;
     control(frame: Incoming): Promise<void>;
@@ -81,6 +82,7 @@ export declare class OrderedDispatch {
     answers(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
     private forgetSend;
     private settle;
+    private settleStored;
     handoff(publish: () => boolean): boolean | Promise<boolean>;
     private receiptSingle;
     private receipt;

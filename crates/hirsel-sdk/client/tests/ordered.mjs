@@ -283,3 +283,41 @@ test('uneven adjacent replies keep their own receipts across smaller drains and 
   }
   assert.deepEqual(seen.map(unit => [unit.version, unit.fates.map(f => [f.intent, f.deliveryVersion, f.outcome.value[0]])]), expected);
 });
+
+test('out-of-order replies release the exact byte charge after send slots are reused', async t => {
+  const once = {...want, recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+  const {client, storage, calls, windows, emit} = await openOrdered(t, [once], 8);
+  const wave = lengths => lengths.map((length, i) =>
+    client.call(once, new Uint8Array(length).fill(i), raw => raw[0], {queue: String(i)}));
+  const reply = (version, indices) => emit({tag: 'Batch', values: [version, {tag: 'Holder'}, 0n, [], [], [],
+    indices.map(index => {
+      const {handle, epoch, position, send_id, arg} = calls[index];
+      return {handle, epoch, position, send_id, result: {tag: 'OnceDecided', value: {tag: 'Returned', value: arg}}};
+    }), none, none]});
+  const first = wave([1, 1, 1, 1]);
+  await t.waitFor(() => assert.equal(calls.length, 4));
+  reply(1n, [0, 1, 2, 3]);
+  const expected = [0, 1, 2, 3].map(value => ({tag: 'Returned', value}));
+  assert.deepEqual(await Promise.all(first), expected);
+  const second = wave([3, 5, 7, 11]);
+  await t.waitFor(() => assert.equal(calls.length, 8));
+  assert.deepEqual(calls.slice(4).map(c => [c.position, c.arg.length]), [[4n, 3], [5n, 5], [6n, 7], [7n, 11]]);
+  reply(2n, [6, 4]);
+  await t.waitFor(() => assert.deepEqual(windows.at(-1), {calls: 2, byte_count: 156n, head_bytes: 0}));
+  reply(3n, [7, 5]);
+  assert.deepEqual(await Promise.all(second), expected);
+  assert.deepEqual((await storage.read()).queue, {});
+});
+
+test('exceeding either ordered grant leaves both cumulative counters intact', async () => {
+  const {SendWindow} = await import(`${sdk.dir}/credit.js`);
+  const grant = {calls: 3n, byte_count: 301n, share_calls: 3, share_bytes: 301n};
+  const window = new SendWindow(1n, grant, 65536, 65524, 65536);
+  window.spendOrdered(2, 200);
+  for (const [count, cost] of [[2, 100], [1, 102]]) {
+    assert.throws(() => window.spendOrdered(count, cost), {name: 'RangeError', message: 'Call credit exceeded'});
+    assert.deepEqual(window.available(), {calls: 1n, bytes: 101n});
+  }
+  window.spendOrdered(1, 101);
+  assert.deepEqual(window.available(), {calls: 0n, bytes: 0n});
+});

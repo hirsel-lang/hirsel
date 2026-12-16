@@ -130,12 +130,14 @@ const emptyOutcome: ReturnedOutcome = {tag: 'Returned', value: new Uint8Array(0)
 const decidedTags: readonly DecidedTag[] = ['Decided', 'OnceDecided'];
 
 // Nearby replies often repeat counters, handles and credit. Cache only immutable integers.
+const smallValues = Array.from({length: 256}, (_, i) => BigInt(i));
 const lowWords = new Uint32Array(256);
 const lowValues = new Array<bigint>(lowWords.length).fill(0n);
 
 function readU64(b: DataView, at: number): bigint {
   if (b.getUint32(at + 4, true) !== 0) return b.getBigUint64(at, true);
   const lo = b.getUint32(at, true);
+  if (lo < smallValues.length) return smallValues[lo];
   const index = lo & (lowWords.length - 1);
   if (lowWords[index] === lo) return lowValues[index];
   const value = BigInt(lo);
