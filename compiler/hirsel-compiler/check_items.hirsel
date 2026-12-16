@@ -669,7 +669,8 @@ fn round(m: source.syntax.Module, mut c: Ctx, schemas: List[source.syntax.Range]
             continue
         }
         let def = m.aliases[i]
-        if scoped_record(m, def.unit, def.ty) != None || reader_result(m, def.unit, def.ty) {
+        if scoped_record(m, def.unit, def.ty) != None || reader_result(m, def.unit, def.ty)
+            || scoped_function(m, def.unit, def.ty) {
             let _ = signature_type(m, mut c, def.unit, def.ty, false)?
         } else {
             let _ = resolve_type(m, mut c, def.unit, def.ty)?
@@ -703,7 +704,15 @@ fn round(m: source.syntax.Module, mut c: Ctx, schemas: List[source.syntax.Range]
                     return Error(refuse(m, p.name, "parameter named twice"))
                 }
             }
-            let pt = signature_type(m, mut c, f.unit, p.ty, false)?
+            let compact = if !list.is_empty(sizes) && p.mode == source.syntax.PLAIN {
+                compact_signature(m, mut c, f, p.ty, false)?
+            } else {
+                None
+            }
+            let pt = match compact {
+                Some(t) => t,
+                None => signature_type(m, mut c, f.unit, p.ty, false)?,
+            }
             if p.mode == source.syntax.BYTE_COUNT && pt != types.U64 {
                 return Error(refuse(m, p.name, "a `bytes` parameter must be u64"))
             }
@@ -713,7 +722,13 @@ fn round(m: source.syntax.Module, mut c: Ctx, schemas: List[source.syntax.Range]
         let anchor = view_parameter(m, f)?
         let result = match f.result {
             Some(r) => {
-                signature_type(m, mut c, f.unit, r, true)?
+                let compact = if list.is_empty(sizes) { None } else {
+                    compact_signature(m, mut c, f, r, true)?
+                }
+                match compact {
+                    Some(t) => t,
+                    None => signature_type(m, mut c, f.unit, r, true)?,
+                }
             }
             None => types.UNIT,
         }
@@ -1112,6 +1127,69 @@ fn region_name(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> 
     }
 }
 
+fn compact_name(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> Option[u32] {
+    let Some((u, n, args)) = named_in(m, unit, id) else { return None }
+    if args.len != 0 { return None }
+    if let Some(i) = record_in(m, u, n) {
+        let r = m.records[int.widen(i)]
+        if r.compact != source.syntax.NO_TOKEN && visible(m, r.visibility, u, unit) {
+            return Some(r.name)
+        }
+    } else if let Some(i) = sum_in(m, u, n) {
+        let x = m.sums[int.widen(i)]
+        if x.compact != source.syntax.NO_TOKEN && visible(m, x.visibility, u, unit) {
+            return Some(x.name)
+        }
+    }
+    None
+}
+
+fn compact_signature(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    f: source.syntax.Function,
+    id: source.syntax.TypeId,
+    result: bool,
+) -> Result[Option[u32], Refusal] {
+    if result && id.anchor == source.syntax.NO_TOKEN {
+        if let Named(name: n, args: a) = source.syntax.type_expr_of(m, id) {
+            if a.len == 1 && spelled(m, n, "Option") || a.len == 2 && spelled(m, n, "Result") {
+                let Some(t) = compact_signature(m, mut c, f, m.type_args[low(a)], true)? else {
+                    return Ok(None)
+                }
+                if a.len == 1 {
+                    return Ok(Some(intern(mut c, types.OptionOf(t))))
+                }
+                let err = resolve_type(m, mut c, f.unit, m.type_args[low(a) + 1])?
+                return Ok(Some(intern(mut c, types.ResultOf(ok: t, err: err))))
+            }
+        }
+        return Ok(None)
+    }
+    if type_parameter(m, c, type_token(m, id)) != None { return Ok(None) }
+    let Some(name) = compact_name(m, f.unit, id) else { return Ok(None) }
+    if id.anchor == source.syntax.NO_TOKEN {
+        return Ok(Some(intern(mut c, types.CompactRef(name: name, region: source.syntax.NO_TOKEN))))
+    }
+    for i in low(f.params) .. high(f.params) {
+        let p = m.params[i]
+        if same_name(m, p.name, id.anchor) && !spelled(m, p.name, "_")
+            && p.mode == source.syntax.PLAIN && region_name(m, f.unit, p.ty) {
+            return Ok(Some(intern(mut c, types.CompactRef(name: name, region: p.name))))
+        }
+    }
+    Error(refuse(m, id.anchor, "unknown region parameter"))
+}
+
+fn compact_result(c: Ctx, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE || t == types.NO_TYPE { return false }
+    match c.tys[int.widen(t)] {
+        types.CompactRef(..) => true,
+        types.OptionOf(x) | types.ResultOf(ok: x, ..) => compact_result(c, x),
+        _ => false,
+    }
+}
+
 fn region_slot(m: source.syntax.Module, mut c: Ctx, id: source.syntax.TypeId) -> Result[u32, Refusal] {
     match source.syntax.type_expr_of(m, id) {
         Named(args: a, ..) | Qualified(args: a, ..) => if a.len != 0 {
@@ -1139,11 +1217,12 @@ fn scoped_payload(m: source.syntax.Module, mut c: Ctx, i: u64, v: u64) -> Result
             return Error(refuse(m, type_token(m, t), "expected a direct view payload"))
         }
         if x.generics.len == 0 {
-            let ty = resolve_type(m, mut c, x.unit, t)?
+            let ty = slot_type(m, mut c, x.unit, t)?
             c.field_ty[j] = ty
         } else {
             c.generic.schema = true
-            let _ = resolve_template_type(m, mut c, x.unit, x.generics, t, x.bounds)?
+            let args = formal_arguments(mut c, x.generics, x.bounds)
+            let _ = substituted(m, mut c, x.generics, args, x.unit, t, scoped_function(m, x.unit, t))?
             c.generic.schema = false
         }
     }
@@ -1163,7 +1242,7 @@ fn reader_fields(m: source.syntax.Module, i: u64) -> Result[(), Refusal] {
             continue
         }
         if !mentions_view(m, t) {
-            has_slot = has_slot || scoped_result(m, r.unit, t)
+            has_slot = has_slot || scoped_result(m, r.unit, t) || scoped_function(m, r.unit, t)
             continue
         }
         if !reader_view(m, t) {
@@ -1175,13 +1254,6 @@ fn reader_fields(m: source.syntax.Module, i: u64) -> Result[(), Refusal] {
         return Error(refuse(m, r.name, "a scoped record is outside the subset"))
     }
     Ok(())
-}
-
-fn scoped_function(m: source.syntax.Module, id: source.syntax.TypeId) -> bool {
-    match source.syntax.type_expr_of(m, id) {
-        FnType(scope: s, ..) => s == source.syntax.SCOPED || s == source.syntax.VIEW,
-        _ => false,
-    }
 }
 
 fn reader_result(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> bool {
@@ -1216,7 +1288,7 @@ fn signature_type(
         }
         if !result && u == unit && spelled(m, n, "Option") && a.len == 1
             && (scoped_result(m, unit, m.type_args[low(a)])
-                || scoped_function(m, m.type_args[low(a)])) {
+                || scoped_function(m, unit, m.type_args[low(a)])) {
             let t = signature_type(m, mut c, unit, m.type_args[low(a)], false)?
             return Ok(intern(mut c, types.OptionOf(t)))
         }
