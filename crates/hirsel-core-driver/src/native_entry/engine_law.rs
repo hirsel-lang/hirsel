@@ -23,6 +23,39 @@ fn engine(leaves: &[ForeignLeaf]) -> Engine {
 }
 
 #[test]
+fn foreign_handle_constructor_requires_a_reached_release() {
+    use cranelift_module::Module as _;
+    use hirsel_core_ir::{Identity, release_recipe::ForeignFunction};
+
+    let mut native = leaf(
+        "native",
+        ForeignCode::Native {
+            thread: ForeignThread::Any,
+            targets: vec![],
+        },
+    );
+    native.functions.push(ForeignFunction {
+        identity: Identity::plain(DefPath::from_full("fixture@1/native/m/make").unwrap()),
+        header: "(core@1/core/Foreign[fixture@1/api/I])->core@1/core/Option[core@1/foreign/Ptr[fixture@1/api/Obj]]".into(),
+    });
+    let (functions, _, modules) = foreign::Function::collect([&native], None);
+    let target = crate::host::HOST_TARGET;
+    let mut object = super::object(target).unwrap();
+    let mut unwind = super::Unwind::new(object.isa()).unwrap();
+    assert_eq!(
+        foreign::emit(
+            &mut object,
+            &mut unwind,
+            target.c_abi(),
+            &functions,
+            &modules
+        )
+        .unwrap_err(),
+        "FFI-5: no reached release for fixture@1/api/Obj"
+    );
+}
+
+#[test]
 fn only_a_reached_contained_module_selects_the_contained_archive() {
     let native = |name| {
         leaf(

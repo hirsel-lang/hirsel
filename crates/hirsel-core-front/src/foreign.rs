@@ -99,7 +99,7 @@ struct CallShape {
     instantiate: bool,
     params: Vec<AbiType>,
     result: AbiType,
-    release: Option<usize>,
+    releases: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -157,11 +157,14 @@ struct KindUse {
 }
 
 impl Program<'_> {
-    pub(crate) fn foreign_release_for(&self, make: usize) -> Option<usize> {
-        if !self.index.module_is_foreign(self.fns[make].site.module) {
-            return None;
+    pub(crate) fn foreign_releases_for(&self, function: usize) -> &[usize] {
+        if !self.index.module_is_foreign(self.fns[function].site.module) {
+            return &[];
         }
-        self.checked_foreign_headers().calls.get(&make)?.release
+        self.checked_foreign_headers()
+            .calls
+            .get(&function)
+            .map_or(&[], |shape| &shape.releases)
     }
 
     pub fn foreign_function_header(&self, function: &FnDecl) -> Option<(DefPath, String)> {
@@ -308,7 +311,7 @@ impl Program<'_> {
                     .map(|p| self.foreign_parameter(p))
                     .collect(),
                 result: self.foreign_result(fd.result, contained),
-                release: None,
+                releases: Vec::new(),
             });
             let Some(first) = fd.params.first() else {
                 refusals.push(refusal(
@@ -515,9 +518,21 @@ impl Program<'_> {
                 ));
             }
         }
+        // The entry object gets each handle kind's descriptor from its release.
+        // A borrow can be reached even when no constructor is in this entry's
+        // closure. A take already reaches the release by calling it directly.
         for shape in headers.calls.values_mut() {
-            if let AbiType::New(kind) = shape.result {
-                shape.release = releases.get(&kind).copied();
+            for &abi in shape.params.iter().chain([&shape.result]) {
+                if let AbiType::New(kind)
+                | AbiType::Handle {
+                    kind,
+                    release: false,
+                } = abi
+                    && let Some(&release) = releases.get(&kind)
+                    && !shape.releases.contains(&release)
+                {
+                    shape.releases.push(release);
+                }
             }
         }
         (headers, refusals)

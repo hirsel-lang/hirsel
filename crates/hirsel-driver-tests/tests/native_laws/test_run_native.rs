@@ -335,13 +335,7 @@ hfl_release waits (take local%2Fffi_laws@1/laws/Obj) -> i32\n"
     );
 }
 
-#[test]
-fn foreign_publication_pins_grants_and_walks_only_reached_functions() {
-    use crate::code_admission::{NativeSemantics, admit_local, limits::local_admission_limits};
-    use crate::code_store::{CodeStore, ObjectKind};
-    use hirsel_compiler_id::IDENTITY;
-    use hirsel_core_ids::launch::GrantKind;
-    use hirsel_core_ir::{decode::DecodeBudget, release_recipe::Recipe};
+fn foreign_handle_package() -> (PackageLaw, ContentHash, Vec<u8>) {
     use sha2::{Digest, Sha256};
 
     let law = PackageLaw::new();
@@ -355,9 +349,11 @@ fn foreign_publication_pins_grants_and_walks_only_reached_functions() {
 unsigned long long hfl_value(void) { return 1; }
 static unsigned char cell;
 void *hfl_make(void) { return &cell; }
+void hfl_reset(void *p) { (void)p; }
 void hfl_free(void *p) { (void)p; }
 #define ABI "hfl_value stack () -> u64\n" \
             "hfl_make stack () -> new local%2Fapp@1/main/Obj\n" \
+            "hfl_reset stack (handle local%2Fapp@1/main/Obj) -> ()\n" \
             "hfl_free waits (take local%2Fapp@1/main/Obj) -> ()\n"
 __attribute__((used, section(".hirsel_abi")))
 static const char abi[sizeof(ABI) - 1] = ABI;
@@ -398,8 +394,74 @@ static const char abi[sizeof(ABI) - 1] = ABI;
         "\
 pub fn value(f: Foreign[main.I]) -> u64\n\
 pub fn make(f: Foreign[main.I]) -> Option[foreign.Ptr[main.Obj]]\n\
+pub fn reset(f: Foreign[main.I], p: foreign.Ptr[main.Obj])\n\
 pub fn free(f: Foreign[main.I], take p: foreign.Ptr[main.Obj]) waits\n",
     );
+    (law, pin, bytes)
+}
+
+#[test]
+fn foreign_handle_use_without_make_links_and_runs() {
+    let (law, _, _) = foreign_handle_package();
+    law.write(
+        "app/main.hirsel",
+        r#"
+pub opaque type I {}
+pub opaque type Obj {}
+resource type Handle {
+    f: Foreign[I],
+    p: foreign.Ptr[Obj]
+} drop(h) {}
+type Wrapper { handles: List[Handle] }
+type State { current: Option[Wrapper] }
+
+fn reset(mut state: State) {
+    match state.current {
+        Some(mut wrapper) => {
+            native.reset(wrapper.handles[0].f, wrapper.handles[0].p)
+        },
+        None => (),
+    }
+}
+
+pub fn main(f: Foreign[I]) -> Result[(), Exit] {
+    let mut state = State(current: None)
+    reset(mut state)
+    Ok(())
+}
+"#,
+    );
+    PackageLaw::pass(law.run(&["run", "app", "--grant", "Foreign=local/app@1/main/I"]));
+}
+
+#[test]
+fn foreign_handle_make_without_release_refuses_ffi5() {
+    let (law, _, _) = foreign_handle_package();
+    law.write(
+        "app/native.hirsel",
+        "pub fn make(f: Foreign[main.I]) -> Option[foreign.Ptr[main.Obj]]\n",
+    );
+    law.write(
+        "app/main.hirsel",
+        "pub opaque type I {}\npub opaque type Obj {}\n\
+         pub fn main(f: Foreign[I]) -> Result[(), Exit] { let _ = native.make(f); Ok(()) }\n",
+    );
+    let (status, out, err) = law.run(&["check", "app"]);
+    assert_eq!(status, Some(1), "{out} {err}");
+    assert!(
+        err.contains("FFI-5 a made foreign handle kind has exactly one release"),
+        "{out} {err}"
+    );
+}
+
+#[test]
+fn foreign_publication_pins_grants_and_walks_only_reached_functions() {
+    use crate::code_admission::{NativeSemantics, admit_local, limits::local_admission_limits};
+    use crate::code_store::{CodeStore, ObjectKind};
+    use hirsel_compiler_id::IDENTITY;
+    use hirsel_core_ids::launch::GrantKind;
+    use hirsel_core_ir::{decode::DecodeBudget, release_recipe::Recipe};
+    let (law, pin, bytes) = foreign_handle_package();
     let main = |body| {
         law.write("app/main.hirsel", format!(
         "pub opaque type I {{}}\npub opaque type Obj {{}}\npub fn main(f: Foreign[I]) -> Result[(), Exit] {{ {body} }}\n"
