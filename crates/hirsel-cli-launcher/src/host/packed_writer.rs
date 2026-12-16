@@ -217,9 +217,31 @@ impl Writer {
     }
 
     pub(crate) fn connect(&self) -> io::Result<UnixStream> {
+        self.connect_for_source(None)
+    }
+
+    // Only the launcher's private control socket can pair a source compiler
+    // store with a connection. The build request never selects a cache.
+    pub(crate) fn connect_for_source(
+        &self,
+        store: Option<&std::path::Path>,
+    ) -> io::Result<UnixStream> {
+        use std::os::unix::fs::OpenOptionsExt;
         let (stream, peer) = UnixStream::pair()?;
         let mut channel = self.channel.lock().unwrap_or_else(|e| e.into_inner());
-        write_message(&mut channel, &[], &[peer.as_raw_fd()])?;
+        if let Some(path) = store {
+            let directory = File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)?;
+            write_message(
+                &mut channel,
+                &[],
+                &[peer.as_raw_fd(), directory.as_raw_fd()],
+            )?;
+        } else {
+            write_message(&mut channel, &[], &[peer.as_raw_fd()])?;
+        }
         Ok(stream)
     }
 }
@@ -271,18 +293,19 @@ pub fn run_packed_writer(
     });
     let slots = hirsel_config_schema::host_v1::LAUNCHER_ADMISSION_SLOTS as usize;
     while let Some(private) = poll(&control, listener.as_ref())? {
-        let stream = if private {
-            let (_, files) = read_bounded(&mut control, 0)?;
+        let (stream, source_store) = if private {
+            let (_, mut files) = read_bounded(&mut control, 0)?;
+            let store = if files.len() == 2 { files.pop() } else { None };
             let [file]: [OwnedFd; 1] = files
                 .try_into()
                 .map_err(|_| invalid("expected compiler channel"))?;
-            UnixStream::from(file)
+            (UnixStream::from(file), store)
         } else {
             let (stream, _) = listener.as_ref().unwrap().accept()?;
             if hirsel_host_tools::peer_uid(&stream)? != crate::operator::operator_uid() {
                 continue;
             }
-            stream
+            (stream, None)
         };
         if Arc::strong_count(&compiler) > slots {
             continue;
@@ -295,7 +318,7 @@ pub fn run_packed_writer(
                 if trace {
                     hirsel_meter::trace::begin();
                 }
-                let requested = compiler.request(stream, private);
+                let requested = compiler.request(stream, private, source_store);
                 if trace {
                     if let Err(why) = requested {
                         eprintln!("packed compiler request: {why}");

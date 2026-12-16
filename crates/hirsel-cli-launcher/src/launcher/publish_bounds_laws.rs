@@ -487,6 +487,115 @@ fn bound_launcher(
 }
 
 #[test]
+fn cold_managed_place_requires_its_own_clone_receipt() {
+    use hirsel_core_ids::ContentHash;
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path();
+    let exe = isolated_install(work).join("hirsel");
+    let app = work.join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(
+        app.join("hirsel.hcfg"),
+        include_str!("../testdata/hosted_open_place/hirsel.hcfg")
+            .replace(r#"Dir("."), Clock, Random, Tasks"#, "Clock"),
+    )
+    .unwrap();
+    let source = include_str!("../testdata/packed_describe.hirsel").replace(
+        "    Ok(value + 1u64)",
+        r#"    let mut xs: List[u64] = list.with_capacity(1025)
+    list.fill(mut xs, 1025, value)
+    let other: List[u64] = clone(xs)
+    Ok(other[1024] + 1u64)"#,
+    );
+    fs::write(app.join("main.hirsel"), &source).unwrap();
+    let command = || {
+        let mut command = Command::new(&exe);
+        command
+            .current_dir(&app)
+            .env("XDG_RUNTIME_DIR", work.join("run"))
+            .env("HIRSEL_CACHE_DIR", work.join("cache"));
+        command
+    };
+    let locked = command().args(["lock", ".", "--offline"]).output().unwrap();
+    assert!(locked.status.success(), "{locked:?}");
+    let lock = fs::read(app.join("hirsel.lock")).unwrap();
+    let approvals = Approvals {
+        packages: hirsel_pkg::package_lock::pinned_roots(&lock)
+            .unwrap()
+            .into_iter()
+            .map(|(_, root, _)| root.0)
+            .collect(),
+        ..Default::default()
+    };
+    let admit = |name: &str, increment: &str| {
+        let state = super::super::private_dir(work.join(name)).unwrap();
+        let tree = Tree {
+            package: ".".into(),
+            files: vec![
+                (
+                    "hirsel.hcfg".into(),
+                    fs::read(app.join("hirsel.hcfg")).unwrap(),
+                ),
+                ("hirsel.lock".into(), lock.clone()),
+                (
+                    "main.hirsel".into(),
+                    source.replace("1u64", increment).into_bytes(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let (launcher, mut session) = bound_launcher(command(), &state);
+        let id = attempt(1);
+        let admitted = ask(
+            &mut session,
+            Request::Admit(
+                group(),
+                id,
+                Input::HubSource(tree.encode(), 64 << 20, vec![]),
+                approvals.clone(),
+                super::super::admit::fixture_deadline_ms(),
+            ),
+        );
+        let Event::PublishAdmitted(owner, root, summary, evidence) = admitted else {
+            panic!("{admitted:?}")
+        };
+        assert_eq!(owner, id);
+        assert_eq!(root, evidence.inputs.recipe);
+        assert!(summary.dedicated.is_none());
+        (state, launcher, session, root)
+    };
+
+    let (state, launcher, mut session, root) = admit("first", "1u64");
+    let id = attempt(1);
+    let assembled = ask(&mut session, Request::Assemble(id, None));
+    let Event::PublishAssembled(owner, key, ..) = assembled else {
+        panic!("{assembled:?}")
+    };
+    assert_eq!(owner, id);
+    let records = super::super::objects::Records::read_only(&state.join("objects")).unwrap();
+    let record = records
+        .assembly(ContentHash(key.try_into().unwrap()))
+        .unwrap();
+    assert!(record.packed);
+    assert_eq!(root, record.recipe.0);
+    drop((session, launcher));
+
+    // Substitute an authentic store for a different root after admission.
+    // The second launcher has neither a retained assembly nor a writer hit.
+    let (other, _launcher, mut session, other_root) = admit("second", "2u64");
+    assert_ne!(root, other_root);
+    let compiler = other.join("compiler");
+    fs::rename(&compiler, other.join("removed")).unwrap();
+    fs::rename(state.join("compiler"), &compiler).unwrap();
+    let refused = ask(&mut session, Request::Assemble(id, None));
+    assert!(
+        matches!(&refused, Event::AdmissionFailed(a, Failure::Unassembled(why))
+            if *a == id && why.contains("emit core@1/core/$clone: untrusted core work cursor")),
+        "{refused:?}"
+    );
+}
+
+#[test]
 fn open_publish_assembly_refuses_pack7_violation() {
     use hirsel_pkg::package_content::{Id, toolchain_supply};
     let dir = tempfile::tempdir().unwrap();

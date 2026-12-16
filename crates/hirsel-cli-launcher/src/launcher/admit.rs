@@ -85,6 +85,10 @@ pub struct Admission {
 }
 
 impl Admission {
+    fn compiler_store(&self) -> PathBuf {
+        self.state.join("compiler")
+    }
+
     pub(super) fn recipe_limit(&self) -> usize {
         self.limits.recipe_bytes
     }
@@ -295,6 +299,8 @@ impl Worker {
         std::thread::Builder::new()
             .name("hirsel-admit".into())
             .spawn(move || {
+                let source_store = matches!(&local, Some((Local::Tree(..), _)))
+                    .then(|| admission.compiler_store());
                 let mut green = None;
                 let mut recovered = None;
                 let mut hub = None;
@@ -353,6 +359,7 @@ impl Worker {
                     theirs,
                     attested,
                     publication,
+                    source_store,
                     recovered,
                     green,
                     &approvals,
@@ -586,7 +593,7 @@ fn publish<'a>(
         tree.package.clone(),
         hirsel_pkg::package_lock::FROZEN_FLAG.into(),
         "--store".into(),
-        path("compiler"),
+        ad.compiler_store().to_string_lossy().into_owned(),
         "--package-store".into(),
         packages.to_string_lossy().into_owned(),
         "--code-store".into(),

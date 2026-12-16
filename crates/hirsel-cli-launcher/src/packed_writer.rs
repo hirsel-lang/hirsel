@@ -294,7 +294,12 @@ struct Compiler {
 }
 
 impl Compiler {
-    fn request(&self, mut stream: UnixStream, private: bool) -> io::Result<()> {
+    fn request(
+        &self,
+        mut stream: UnixStream,
+        private: bool,
+        source_store: Option<OwnedFd>,
+    ) -> io::Result<()> {
         let timeout = Duration::from_millis(hirsel_config_schema::host_v1::DEFAULT_ADMISSION_MS);
         stream.set_read_timeout(Some(timeout))?;
         let (bytes, fds) = read_bounded(&mut stream, std::mem::size_of::<Request>())?;
@@ -347,6 +352,11 @@ impl Compiler {
             PathBuf::new(),
         )
         .map_err(io::Error::other)?;
+        // Keep the directory open through emission. use_place_scratch retains
+        // this cache solely for authenticated, exact-root receipt reads.
+        if let Some(store) = &source_store {
+            options.cas = hirsel_host_tools::fd_path(store)?;
+        }
         // A private Session compiler reuses one bounded compile cache across
         // its requests so shared compiled units carry from one template to the
         // next and are reclaimed when the Session closes. A long-lived resident

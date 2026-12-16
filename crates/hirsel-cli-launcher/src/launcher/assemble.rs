@@ -82,6 +82,7 @@ pub(super) fn assemble<'a>(
     admitted: AdmittedRelease<'_, RuntimeRelease>,
     recording: bool,
     executor: hirsel_core_driver::native::recipe_build::ServingExecutor,
+    source_store: Option<PathBuf>,
     hub: Option<open_publish::Hub<'_>>,
     deadline: Instant,
     recovery: Option<&super::super::recovery::Verified>,
@@ -141,7 +142,7 @@ pub(super) fn assemble<'a>(
         ..hirsel_core_driver::installation::Flavour::PLAIN
     };
     let staging = tempfile::tempdir_in(ad.state.join("assemble")).map_err(|e| unassembled(&e))?;
-    let (installed, native) = crate::toolchain::assembly_options(
+    let (installed, mut native) = crate::toolchain::assembly_options(
         ad.identity,
         "launcher assembly",
         &launch_target,
@@ -191,7 +192,7 @@ pub(super) fn assemble<'a>(
                         .as_ref()
                         .ok_or_else(|| io::Error::other("no installed packed compiler"))?;
                     crate::packed_writer::build(
-                        writer.connect()?,
+                        writer.connect_for_source(source_store.as_deref())?,
                         root,
                         &ad.limits,
                         deadline,
@@ -281,6 +282,9 @@ pub(super) fn assemble<'a>(
         return Ok((note(&record, hub_image, description)?, guard));
     }
 
+    if let Some(store) = source_store {
+        native.cas = store;
+    }
     let executable = hub
         .as_ref()
         .map(|_| verified.describe_executable(&lease))
