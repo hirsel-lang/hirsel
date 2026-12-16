@@ -402,9 +402,7 @@ fn units(
     let mut requires = required_sockets;
     let mut bucket_environment = String::new();
     if let Some(listen) = fleet_listen {
-        let names = crate::operator_cli::fleet_settings::CONTROLLER_SETTINGS
-            .map(|(_, name, _)| name)
-            .join(" ");
+        let names = crate::fleet_settings::controller_env_names()?;
         bucket_environment = format!("PassEnvironment={names}\n");
         let fleet_body = format!(
             r#"{MANAGED_HEADER}[Unit]

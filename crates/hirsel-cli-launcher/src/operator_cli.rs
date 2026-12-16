@@ -16,7 +16,6 @@ pub mod class_history;
 pub mod config;
 pub mod context;
 pub(crate) mod control_bucket;
-pub(crate) mod fleet_settings;
 
 pub fn secret_state(selected: Option<&str>) -> Result<PathBuf, hirsel_cli_output::Failure> {
     Ok(context::Target::resolve(selected)?.state()?.to_owned())

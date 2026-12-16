@@ -124,7 +124,7 @@ pub(crate) fn profile(settings: &mut Assignments) -> Result<LocalFleetProfile, E
     crate::launch_settings::require_loopback_cache_off(settings)?;
     let profile = LocalFleetProfile {
         nodes: 1,
-        recover_days: crate::operator_cli::fleet_settings::recover_days()?,
+        recover_days: crate::fleet_settings::count(0, "HIRSEL_FLEET_BUCKET_RECOVER_DAYS")?,
         ..LocalFleetProfile::default()
     };
     fleet_dev::validate_profile(&profile, "http://127.0.0.1", None, None)?;

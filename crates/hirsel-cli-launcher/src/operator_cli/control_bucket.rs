@@ -1,7 +1,4 @@
-use super::{
-    bucket::{Coordinates, bucket_access_key},
-    fleet_settings::CONTROLLER_SETTINGS,
-};
+use super::bucket::{Coordinates, bucket_access_key};
 use crate::sealed_store::{FLEET_CONTROL, FLEET_WORKER, Vault};
 use hirsel_core_net::{
     host_envelope::PrivateBytes,
@@ -10,7 +7,6 @@ use hirsel_core_net::{
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::{
-    env,
     fs::{self, File},
     io,
     path::Path,
@@ -20,17 +16,10 @@ use std::{
 type Error = Box<dyn std::error::Error>;
 
 pub(crate) fn configured() -> Result<Option<Coordinates>, Error> {
-    let settings =
-        CONTROLLER_SETTINGS.map(|(_, name, _)| env::var(name).ok().filter(|v| !v.is_empty()));
-    if settings.iter().all(Option::is_none) {
+    let Some([endpoint, region, bucket, prefix]) = crate::fleet_settings::controller_bucket()?
+    else {
         return Ok(None);
-    }
-    let missing = |index: usize| format!("Missing(\"{}\")", CONTROLLER_SETTINGS[index].0);
-    let [endpoint, region, bucket, prefix] = settings;
-    let endpoint = endpoint.ok_or_else(|| missing(0))?;
-    let region = region.ok_or_else(|| missing(1))?;
-    let bucket = bucket.ok_or_else(|| missing(2))?;
-    let prefix = prefix.unwrap_or_default();
+    };
     let coordinates = Coordinates::fleet(&endpoint, &region, &bucket, &prefix)?;
     if crate::aws_endpoint_class(&coordinates.endpoint, &coordinates.region)?
         == crate::AwsEndpointClass::Refused

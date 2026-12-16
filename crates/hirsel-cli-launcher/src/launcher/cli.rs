@@ -417,7 +417,7 @@ pub fn run(
                 )
                 .into());
             }
-            let place_batch = crate::operator_cli::fleet_settings::place_batch()?;
+            let place_batch = crate::fleet_settings::count(3, "HIRSEL_FLEET_PLACE_BATCH")?;
             launcher.supervise_link(super::link::Link::new(
                 Some((link, listen.parse()?, place_batch)),
                 state.clone(),

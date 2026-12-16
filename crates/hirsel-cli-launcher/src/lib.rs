@@ -56,6 +56,132 @@ pub(crate) fn aws_endpoint_class(endpoint: &str, aws_region: &str) -> io::Result
     }
 }
 
+pub(crate) mod fleet_settings {
+    use hirsel_core_ids::encoding;
+    use std::env;
+
+    type Error = Box<dyn std::error::Error>;
+
+    fn run(facts: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let bytes = hirsel_core_eval::validate::run_program(
+            "hirsel.fleet-settings.v1",
+            include_bytes!(concat!("../fleet-settings.", "ir")),
+            include_bytes!(concat!("../fleet-settings.", "digest")),
+            facts,
+        )
+        .map_err(|error| -> Error { error.into() })?;
+        match bytes.split_first() {
+            Some((0, payload)) => Ok(payload.to_vec()),
+            Some((1, message)) => Err(std::str::from_utf8(message)?.to_owned().into()),
+            _ => Err("invalid fleet settings result".into()),
+        }
+    }
+
+    pub(crate) fn count(id: u8, var: &str) -> Result<u32, Error> {
+        let text = env::var(var).ok();
+        Ok(encoding::read_fixed(&run(encoding::encode_fixed(&(
+            0u8,
+            id,
+            text.as_deref(),
+        ))?)?)?)
+    }
+
+    pub(crate) fn controller_env_names() -> Result<String, Error> {
+        Ok(encoding::read_fixed(&run(vec![4u8])?)?)
+    }
+
+    pub(crate) fn controller_bucket() -> Result<Option<[String; 4]>, Error> {
+        let vars = [
+            "HIRSEL_FLEET_BUCKET_ENDPOINT",
+            "HIRSEL_FLEET_BUCKET_REGION",
+            "HIRSEL_FLEET_BUCKET_NAME",
+            "HIRSEL_FLEET_BUCKET_PREFIX",
+        ]
+        .map(|name| env::var(name).ok());
+        Ok(encoding::read_fixed(&run(encoding::encode_fixed(&(
+            3u8, vars,
+        ))?)?)?)
+    }
+
+    pub(crate) fn score_thresholds() -> Result<(u32, u32), Error> {
+        let prefer = env::var("HIRSEL_FLEET_PLACE_SCORE_PREFER_PPM").ok();
+        let max = env::var("HIRSEL_FLEET_PLACE_SCORE_MAX_PPM").ok();
+        Ok(encoding::read_fixed(&run(encoding::encode_fixed(&(
+            1u8,
+            prefer.as_deref(),
+            max.as_deref(),
+        ))?)?)?)
+    }
+
+    pub(crate) fn move_limits() -> Result<[Option<u32>; 2], Error> {
+        let read = |name| match env::var(name) {
+            Ok(text) => (1u8, text),
+            Err(env::VarError::NotPresent) => (0u8, String::new()),
+            Err(env::VarError::NotUnicode(_)) => (2u8, String::new()),
+        };
+        let outbox = read("HIRSEL_PLACE_MOVE_MAX_OUTBOX");
+        let history = read("HIRSEL_PLACE_MOVE_MAX_HISTORY");
+        Ok(encoding::read_fixed(&run(encoding::encode_fixed(&(
+            2u8, outbox, history,
+        ))?)?)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parse_move_limit(slot: u8, text: &str) -> Result<u32, Error> {
+        let (outbox, history) = if slot == 0 {
+            ((1u8, text), (0u8, ""))
+        } else {
+            ((0u8, ""), (1u8, text))
+        };
+        let [o, h]: [Option<u32>; 2] =
+            encoding::read_fixed(&run(encoding::encode_fixed(&(2u8, outbox, history))?)?)?;
+        Ok(if slot == 0 { o } else { h }.unwrap())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sealed_fleet_settings_enforces_counts_and_thresholds() {
+            for (id, default, min, max) in [
+                (0u8, 7u32, 1u32, 3650u32),
+                (1, 64, 1, 1_048_576),
+                (2, 64, 1, 1_048_576),
+                (3, 64, 1, 1024),
+                (4, 64, 1, 4096),
+                (5, 1, 1, 64),
+                (6, 10, 0, 1000),
+                (7, 10_000, 1, 600_000),
+                (8, 3600, 60, 86_400),
+            ] {
+                let eval = |v: Option<&str>| -> Result<u32, Error> {
+                    Ok(encoding::read_fixed(&run(encoding::encode_fixed(&(
+                        0u8, id, v,
+                    ))?)?)?)
+                };
+                assert_eq!(eval(None).unwrap(), default);
+                assert_eq!(eval(Some("")).unwrap(), default);
+                assert_eq!(eval(Some(&min.to_string())).unwrap(), min);
+                assert_eq!(eval(Some(&max.to_string())).unwrap(), max);
+                assert!(eval(Some(&(max + 1).to_string())).is_err());
+            }
+            let (prefer, max): (u32, u32) = encoding::read_fixed(
+                &run(encoding::encode_fixed(&(1u8, None::<&str>, None::<&str>)).unwrap()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!((prefer, max), (1_000_000, 2_000_000));
+            assert!(
+                run(encoding::encode_fixed(&(1u8, Some("500"), Some("499"))).unwrap()).is_err()
+            );
+            assert_eq!(
+                controller_env_names().unwrap(),
+                "HIRSEL_FLEET_BUCKET_ENDPOINT HIRSEL_FLEET_BUCKET_REGION HIRSEL_FLEET_BUCKET_NAME HIRSEL_FLEET_BUCKET_PREFIX"
+            );
+        }
+    }
+}
+
 // Both replay and compiler requests use this pinned program. Only a
 // successful library lookup returns a record. All misses return a message.
 fn suggestion(facts: Vec<u8>) -> io::Result<Vec<u8>> {

@@ -147,7 +147,7 @@ pub(super) fn command(
         shared,
         local,
         resolver,
-        crate::operator_cli::fleet_settings::move_limits()?,
+        crate::fleet_settings::move_limits()?,
     )
 }
 
@@ -169,13 +169,17 @@ fn command_with_move_limits(
     } else {
         String::new()
     });
-    cmd.arg(crate::operator_cli::fleet_settings::place_host_max()?.to_string());
-    cmd.arg(crate::operator_cli::fleet_settings::place_batch()?.to_string());
-    cmd.arg(crate::operator_cli::fleet_settings::control_head_clients()?.to_string());
-    cmd.arg(crate::operator_cli::fleet_settings::control_background()?.to_string());
-    cmd.arg(crate::operator_cli::fleet_settings::control_cold_heads_per_s()?.to_string());
-    cmd.arg(crate::operator_cli::fleet_settings::horizon_time_reserve_ms()?.to_string());
-    cmd.arg(crate::operator_cli::fleet_settings::place_host_retained_max()?.to_string());
+    for (id, var) in [
+        (1, "HIRSEL_FLEET_PLACE_HOST_MAX"),
+        (3, "HIRSEL_FLEET_PLACE_BATCH"),
+        (4, "HIRSEL_FLEET_CONTROL_HEAD_CLIENTS"),
+        (5, "HIRSEL_FLEET_CONTROL_BACKGROUND"),
+        (6, "HIRSEL_FLEET_CONTROL_COLD_HEADS_PER_S"),
+        (7, "HIRSEL_FLEET_HORIZON_TIME_RESERVE_MS"),
+        (2, "HIRSEL_FLEET_PLACE_HOST_RETAINED_MAX"),
+    ] {
+        cmd.arg(crate::fleet_settings::count(id, var)?.to_string());
+    }
     if let Some(local) = local {
         cmd.arg("single");
         rights.extend(local.control_rights(resolver)?);
@@ -190,8 +194,8 @@ fn command_with_move_limits(
         )?);
         rights.push(writer);
     }
-    cmd.arg(crate::operator_cli::fleet_settings::recover_days()?.to_string());
-    let (prefer, max) = crate::operator_cli::fleet_settings::score_thresholds()?;
+    cmd.arg(crate::fleet_settings::count(0, "HIRSEL_FLEET_BUCKET_RECOVER_DAYS")?.to_string());
+    let (prefer, max) = crate::fleet_settings::score_thresholds()?;
     cmd.arg(prefer.to_string()).arg(max.to_string());
     cmd.args(move_limits.map(|limit| limit.map_or_else(String::new, |n| n.to_string())));
     Ok((cmd, rights))

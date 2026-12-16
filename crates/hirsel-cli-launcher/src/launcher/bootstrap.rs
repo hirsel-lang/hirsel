@@ -141,7 +141,7 @@ impl<I: super::Images> super::Launcher<I> {
             "-"
         }));
         args.push(OsString::from(policy.fleet_background.to_string()));
-        let score_window_s = crate::operator_cli::fleet_settings::score_window_s()?;
+        let score_window_s = crate::fleet_settings::count(8, "HIRSEL_FLEET_SCORE_WINDOW_S")?;
         args.push(OsString::from(score_window_s.to_string()));
         args.push(OsString::from(
             crate::host::host_memory_capacity_bytes().to_string(),

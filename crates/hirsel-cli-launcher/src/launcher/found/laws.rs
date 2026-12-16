@@ -56,10 +56,8 @@ fn first_boot_publishes_and_preserves_a_matching_fleet_identity() {
 
 #[test]
 fn move_limits_travel_in_both_controller_bootstraps() {
+    use crate::fleet_settings::parse_move_limit;
     use crate::operator_cli::control_bucket::Bootstrap;
-    use crate::operator_cli::fleet_settings::{
-        MOVE_MAX_HISTORY, MOVE_MAX_OUTBOX, parse_move_limit,
-    };
     use crate::sealed_store::{self, FLEET_CONTROL, FLEET_WORKER, Vault};
     let local_state = tempfile::tempdir().unwrap();
     let helper = local_state.path().join("local_bucket");
@@ -117,11 +115,11 @@ fn move_limits_travel_in_both_controller_bootstraps() {
             assert_eq!(args[argc - 2..], suffix);
         }
     }
-    assert_eq!(parse_move_limit(MOVE_MAX_HISTORY.0, "0", 0).unwrap(), 0);
+    assert_eq!(parse_move_limit(1, "0").unwrap(), 0);
     for text in ["", "-1", "4294967296", "garbage"] {
-        let error = parse_move_limit(MOVE_MAX_HISTORY.0, text, 0).unwrap_err();
-        assert!(error.to_string().contains(MOVE_MAX_HISTORY.0));
+        let error = parse_move_limit(1, text).unwrap_err();
+        assert!(error.to_string().contains("place.move.max_history"));
     }
-    let error = parse_move_limit(MOVE_MAX_OUTBOX.0, "1", 2).unwrap_err();
-    assert!(error.to_string().contains(MOVE_MAX_OUTBOX.0));
+    let error = parse_move_limit(0, "1").unwrap_err();
+    assert!(error.to_string().contains("place.move.max_outbox"));
 }
