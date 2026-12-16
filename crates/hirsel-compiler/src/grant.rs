@@ -455,13 +455,14 @@ fn refusal(error: Refusal) -> (u64, Vec<u8>) {
     }
 }
 
-struct Reply {
-    bytes: Vec<u8>,
-    limit: usize,
+/// Bounded binary reply shared by the compiler grant and its workers.
+pub struct Reply {
+    pub bytes: Vec<u8>,
+    pub limit: usize,
 }
 
 impl Reply {
-    fn write(&mut self, data: &[u8]) -> Result<(), Refusal> {
+    pub fn write(&mut self, data: &[u8]) -> Result<(), Refusal> {
         let size = self
             .bytes
             .len()
@@ -472,30 +473,32 @@ impl Reply {
             let target = size
                 .max(self.bytes.capacity().saturating_mul(2))
                 .min(self.limit);
-            self.bytes.reserve_exact(target - self.bytes.len());
+            self.bytes
+                .try_reserve_exact(target - self.bytes.len())
+                .map_err(|_| Refusal::Limit(Limit::Memory))?;
         }
         self.bytes.extend_from_slice(data);
         Ok(())
     }
-    fn count(&mut self, n: usize) -> Result<(), Refusal> {
+    pub fn count(&mut self, n: usize) -> Result<(), Refusal> {
         self.write(
             &u32::try_from(n)
                 .map_err(|_| Refusal::Limit(Limit::Output))?
                 .to_le_bytes(),
         )
     }
-    fn text(&mut self, s: &str) -> Result<(), Refusal> {
+    pub fn text(&mut self, s: &str) -> Result<(), Refusal> {
         self.count(s.len())?;
         self.write(s.as_bytes())
     }
-    fn optional(&mut self, s: Option<&str>) -> Result<(), Refusal> {
+    pub fn optional(&mut self, s: Option<&str>) -> Result<(), Refusal> {
         self.write(&[u8::from(s.is_some())])?;
         if let Some(s) = s {
             self.text(s)?;
         }
         Ok(())
     }
-    fn strings(
+    pub fn strings(
         &mut self,
         strings: impl ExactSizeIterator<Item = impl AsRef<str>>,
     ) -> Result<(), Refusal> {

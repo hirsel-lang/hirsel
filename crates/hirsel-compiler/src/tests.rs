@@ -9,6 +9,21 @@ use std::time::{Duration, Instant};
 
 const FILES: &[(&str, &[u8])] = &[("main.hirsel", b"pub fn main() {}")];
 
+#[test]
+fn compiler_reply_enforces_the_encoded_byte_budget() {
+    let mut reply = grant::Reply {
+        bytes: Vec::new(),
+        limit: 17,
+    };
+    reply.strings(["a", "β"].into_iter()).unwrap();
+    reply.optional(None).unwrap();
+    reply.write(&[42]).unwrap();
+    assert_eq!(reply.bytes, b"\x02\0\0\0\x01\0\0\0a\x02\0\0\0\xce\xb2\0*");
+    assert_eq!(reply.write(&[0]), Err(Refusal::Limit(Limit::Output)));
+    assert_eq!(reply.count(usize::MAX), Err(Refusal::Limit(Limit::Output)));
+    assert_eq!(reply.bytes.len(), 17);
+}
+
 fn request(target: Target) -> Request<'static> {
     Request {
         files: FILES,
