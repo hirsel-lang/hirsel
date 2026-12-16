@@ -1084,3 +1084,266 @@ fn law_stale_store_format_reports_actionable_error(
     }
     Ok(())
 }
+
+fn make_long_key(prefix: String, idx: u64, pad_len: u64) -> String {
+    let mut key = string.with_capacity(string.byte_len(prefix) + pad_len + 24u64)
+    string.push(mut key, prefix)
+    string.push(mut key, "\(idx)/")
+    for _ in 0 .. pad_len {
+        string.push_char(mut key, 'x')
+    }
+    take key
+}
+
+@test
+fn law_bounded_state_and_late_hold_installs(
+    root: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let dir = make_dir(root, "lb-bounded-")
+    let ak = "AKIABND1"
+    let key = make_secret("local-bucket-secret-key-bnd-0001")
+    let mut cfg = local_bucket.default_config("bkt", "us-east-1", ak, secret.share(key))
+    cfg.fsync = false
+    let mut eng = result.unwrap(local_bucket.open(tasks, dir, c, r, take cfg))
+
+    // High-cardinality long keys must keep both ledger and recent hold state within byte bounds.
+    let mut total_reqs = 0u64
+    for i in 0 .. 1600u64 {
+        let mut target = string.from("/bkt/")
+        string.push(mut target, make_long_key("miss/", i, 900u64))
+        let resp = result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "HEAD", take target, list.new(), list.new()),
+        ))
+        assert(resp.status == 404u16)
+        total_reqs += 1u64
+    }
+    assert(local_bucket.ledger_count(eng) == total_reqs)
+    let long_count = local_bucket.ledger_retained_count(eng)
+    assert(long_count > 0u64 && long_count <= local_bucket.DEFAULT_LEDGER_MAX_ENTRIES)
+    assert(long_count < 400u64)
+    assert(local_bucket.ledger_retained_bytes(eng) <= local_bucket.DEFAULT_LEDGER_MAX_BYTES)
+    assert(local_bucket.hold_count_entries(eng) <= local_bucket.DEFAULT_HOLD_RECENT_MAX_ENTRIES)
+    assert(local_bucket.hold_recent_bytes(eng) <= local_bucket.DEFAULT_HOLD_RECENT_MAX_BYTES)
+    let long_entries = local_bucket.ledger(eng)
+    assert(list.len(long_entries) == long_count)
+    assert(long_entries[0u64].seq > 1u64)
+    assert(long_entries[long_count - 1u64].seq == total_reqs)
+    for i in 1 .. long_count {
+        assert(long_entries[i].seq == long_entries[i - 1u64].seq + 1u64)
+    }
+
+    // Switching from byte-evicted long keys to short keys linearizes and caps at entry count.
+    for i in 0 .. 1300u64 {
+        let mut target = string.from("/bkt/short/")
+        string.push(mut target, "\(i)")
+        let resp = result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "HEAD", take target, list.new(), list.new()),
+        ))
+        assert(resp.status == 404u16)
+        total_reqs += 1u64
+    }
+    assert(local_bucket.ledger_count(eng) == total_reqs)
+    assert(local_bucket.ledger_retained_count(eng) == local_bucket.DEFAULT_LEDGER_MAX_ENTRIES)
+    assert(local_bucket.ledger_retained_bytes(eng) <= local_bucket.DEFAULT_LEDGER_MAX_BYTES)
+    let short_entries = local_bucket.ledger(eng)
+    assert(list.len(short_entries) == local_bucket.DEFAULT_LEDGER_MAX_ENTRIES)
+    assert(short_entries[0u64].seq == total_reqs - local_bucket.DEFAULT_LEDGER_MAX_ENTRIES + 1u64)
+    assert(short_entries[local_bucket.DEFAULT_LEDGER_MAX_ENTRIES - 1u64].seq == total_reqs)
+    for i in 1 .. local_bucket.DEFAULT_LEDGER_MAX_ENTRIES {
+        assert(short_entries[i].seq == short_entries[i - 1u64].seq + 1u64)
+    }
+
+    // Steady repeated traffic: exact per-key count survives past ledger window for late hold install.
+    let put_steady = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(
+            ak,
+            key,
+            "us-east-1",
+            "PUT",
+            "/bkt/steady/key",
+            list.new(),
+            string.into_bytes(string.from("ok")),
+        ),
+    ))
+    assert(put_steady.status == 200u16)
+    for _ in 0 .. 1200u64 {
+        let g = result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "GET", "/bkt/steady/key", list.new(), list.new()),
+        ))
+        assert(g.status == 200u16)
+    }
+    local_bucket.add_hold(
+        mut eng,
+        local_bucket.HoldRule(
+            method: string.from("GET"),
+            key: string.from("steady/key"),
+            from: 1201u64,
+            count: 2u64,
+            action: HoldDenyAccess,
+        ),
+    )
+    assert(
+        result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "GET", "/bkt/steady/key", list.new(), list.new()),
+        ))
+            .status
+            == 403u16,
+    )
+    assert(
+        result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "GET", "/bkt/steady/key", list.new(), list.new()),
+        ))
+            .status
+            == 403u16,
+    )
+    assert(
+        result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "GET", "/bkt/steady/key", list.new(), list.new()),
+        ))
+            .status
+            == 200u16,
+    )
+
+    // Active hold counter is pinned and cannot be evicted by subsequent high-cardinality traffic.
+    let put_pinned = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(
+            ak,
+            key,
+            "us-east-1",
+            "PUT",
+            "/bkt/pinned/key",
+            list.new(),
+            string.into_bytes(string.from("pin")),
+        ),
+    ))
+    assert(put_pinned.status == 200u16)
+    local_bucket.add_hold(
+        mut eng,
+        local_bucket.HoldRule(
+            method: string.from("GET"),
+            key: string.from("pinned/key"),
+            from: 2u64,
+            count: 1u64,
+            action: HoldDenyAccess,
+        ),
+    )
+    assert(
+        result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "GET", "/bkt/pinned/key", list.new(), list.new()),
+        ))
+            .status
+            == 200u16,
+    )
+    for i in 0 .. 600u64 {
+        let mut target = string.from("/bkt/")
+        string.push(mut target, make_long_key("flood-a/", i, 900u64))
+        let _ = result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "HEAD", take target, list.new(), list.new()),
+        ))
+    }
+    assert(
+        result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "GET", "/bkt/pinned/key", list.new(), list.new()),
+        ))
+            .status
+            == 403u16,
+    )
+    assert(
+        result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "GET", "/bkt/pinned/key", list.new(), list.new()),
+        ))
+            .status
+            == 200u16,
+    )
+
+    // Late install during high-cardinality traffic promotes recent count and stays pinned through another flood.
+    let put_late = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(
+            ak,
+            key,
+            "us-east-1",
+            "PUT",
+            "/bkt/late/key",
+            list.new(),
+            string.into_bytes(string.from("late")),
+        ),
+    ))
+    assert(put_late.status == 200u16)
+    assert(
+        result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "GET", "/bkt/late/key", list.new(), list.new()),
+        ))
+            .status
+            == 200u16,
+    )
+    local_bucket.add_hold(
+        mut eng,
+        local_bucket.HoldRule(
+            method: string.from("GET"),
+            key: string.from("late/key"),
+            from: 2u64,
+            count: 1u64,
+            action: HoldDenyAccess,
+        ),
+    )
+    for i in 0 .. 600u64 {
+        let mut target = string.from("/bkt/")
+        string.push(mut target, make_long_key("flood-b/", i, 900u64))
+        let _ = result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "HEAD", take target, list.new(), list.new()),
+        ))
+    }
+    assert(
+        result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(ak, key, "us-east-1", "GET", "/bkt/late/key", list.new(), list.new()),
+        ))
+            .status
+            == 403u16,
+    )
+
+    local_bucket.clear_faults(mut eng)
+    assert(local_bucket.hold_count_entries(eng) == 0u64)
+    assert(local_bucket.hold_recent_bytes(eng) == 0u64)
+    local_bucket.clear_ledger(mut eng)
+    assert(local_bucket.ledger_count(eng) == 0u64)
+    assert(local_bucket.ledger_retained_count(eng) == 0u64)
+    assert(local_bucket.ledger_retained_bytes(eng) == 0u64)
+    assert(list.len(local_bucket.ledger(eng)) == 0u64)
+    result.unwrap(local_bucket.close(take eng))
+    Ok(())
+}

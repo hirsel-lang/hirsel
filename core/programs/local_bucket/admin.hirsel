@@ -17,22 +17,86 @@ fn pop_fault(mut engine: Engine) -> s3.sim.Fault {
     list.remove(mut engine.faults, 0u64)
 }
 
-fn match_hold(mut engine: Engine, method: String, key: String) -> Option[HoldAction] {
-    let hk = HoldCountKey(method: string.from(method), key: string.from(key))
-    let nth = match map.get(engine.hold_counts, hk) {
-        Some(prev) => prev + 1u64,
-        None => 1u64,
+fn evict_oldest_recent_hold(mut engine: Engine) -> bool {
+    let mut oldest: Option[HoldCountKey] = None
+    for (k, _) in engine.recent_hold_counts {
+        oldest = Some(HoldCountKey(method: string.from(k.method), key: string.from(k.key)))
+        break
     }
-    map.insert(mut engine.hold_counts, take hk, nth)
-    for rule in engine.holds {
-        if rule.method == method
-            && rule.key == key
-            && nth >= rule.from
-            && nth - rule.from < rule.count {
-            return Some(rule.action)
+    let Some(take victim) = take oldest else {
+        return false
+    }
+    let victim_bytes = hold_key_bytes(victim.method, victim.key)
+    let _ = map.remove(mut engine.recent_hold_counts, victim)
+    engine.recent_hold_bytes = int.saturating_sub(engine.recent_hold_bytes, victim_bytes)
+    true
+}
+
+fn record_recent_hold(mut engine: Engine, method: String, key: String) {
+    let entry_bytes = hold_key_bytes(method, key)
+    if entry_bytes > DEFAULT_HOLD_RECENT_MAX_BYTES {
+        return
+    }
+    let hk = HoldCountKey(method: string.from(method), key: string.from(key))
+    if let Some(prev) = map.remove(mut engine.recent_hold_counts, hk) {
+        map.insert(mut engine.recent_hold_counts, take hk, prev + 1u64)
+        return
+    }
+    while map.len(engine.recent_hold_counts) >= DEFAULT_HOLD_RECENT_MAX_ENTRIES
+        || engine.recent_hold_bytes + entry_bytes > DEFAULT_HOLD_RECENT_MAX_BYTES {
+        if !evict_oldest_recent_hold(mut engine) {
+            break
         }
     }
+    map.insert(mut engine.recent_hold_counts, take hk, 1u64)
+    engine.recent_hold_bytes += entry_bytes
+}
+
+fn match_hold(mut engine: Engine, method: String, key: String) -> Option[HoldAction] {
+    if !map.is_empty(engine.active_hold_counts) {
+        let hk = HoldCountKey(method: string.from(method), key: string.from(key))
+        if let Some(
+            nth,
+        ) = map.update(
+            mut engine.active_hold_counts,
+            hk,
+            scoped fn(mut count: u64) -> u64 {
+                count += 1u64
+                count
+            },
+        ) {
+            for rule in engine.holds {
+                if rule.method == method
+                    && rule.key == key
+                    && nth >= rule.from
+                    && nth - rule.from < rule.count {
+                    return Some(rule.action)
+                }
+            }
+            return None
+        }
+    }
+    record_recent_hold(mut engine, method, key)
     None
+}
+
+fn evict_oldest_ledger_entry(mut engine: Engine) {
+    let slots = list.len(engine.ledger)
+    if engine.ledger_len == 0u64 || slots == 0u64 {
+        engine.ledger_head = 0u64
+        engine.ledger_len = 0u64
+        engine.ledger_bytes = 0u64
+        return
+    }
+    let evicted = list.set(mut engine.ledger, engine.ledger_head, empty_ledger_entry())
+    let evicted_bytes = ledger_entry_bytes(evicted)
+    engine.ledger_bytes = int.saturating_sub(engine.ledger_bytes, evicted_bytes)
+    engine.ledger_len -= 1u64
+    if engine.ledger_len == 0u64 {
+        engine.ledger_head = 0u64
+    } else {
+        engine.ledger_head = (engine.ledger_head + 1u64) % slots
+    }
 }
 
 fn record_ledger(
@@ -50,23 +114,53 @@ fn record_ledger(
 ) {
     let seq = engine.next_req_seq
     engine.next_req_seq += 1
-    list.push(
-        mut engine.ledger,
-        LedgerEntry(
-            seq: seq,
-            access_key: take access_key,
-            bucket: take bucket,
-            method: take method,
-            op: take op,
-            key: take key,
-            class: class,
-            status: status,
-            bytes_in: bytes_in,
-            bytes_out: bytes_out,
-            applied: applied,
-            at_ns: host.mono_ns(engine.clock),
-        ),
+    engine.ledger_total += 1u64
+    let entry = LedgerEntry(
+        seq: seq,
+        access_key: take access_key,
+        bucket: take bucket,
+        method: take method,
+        op: take op,
+        key: take key,
+        class: class,
+        status: status,
+        bytes_in: bytes_in,
+        bytes_out: bytes_out,
+        applied: applied,
+        at_ns: host.mono_ns(engine.clock),
     )
+    let entry_bytes = ledger_entry_bytes(entry)
+    if entry_bytes > DEFAULT_LEDGER_MAX_BYTES {
+        return
+    }
+    while engine.ledger_len > 0u64
+        && (
+            engine.ledger_len >= DEFAULT_LEDGER_MAX_ENTRIES
+                || engine.ledger_bytes + entry_bytes > DEFAULT_LEDGER_MAX_BYTES
+        ) {
+        evict_oldest_ledger_entry(mut engine)
+    }
+    let slots = list.len(engine.ledger)
+    if engine.ledger_len == slots && slots < DEFAULT_LEDGER_MAX_ENTRIES {
+        if engine.ledger_head == 0u64 {
+            list.push(mut engine.ledger, take entry)
+        } else {
+            let cap = order.min(order.max(slots * 2u64, 1u64), DEFAULT_LEDGER_MAX_ENTRIES)
+            let mut next: List[LedgerEntry] = list.with_capacity(cap)
+            for i in 0 .. engine.ledger_len {
+                let idx = (engine.ledger_head + i) % slots
+                list.push(mut next, list.set(mut engine.ledger, idx, empty_ledger_entry()))
+            }
+            list.push(mut next, take entry)
+            engine.ledger = take next
+            engine.ledger_head = 0u64
+        }
+    } else {
+        let tail = (engine.ledger_head + engine.ledger_len) % slots
+        let _ = list.set(mut engine.ledger, tail, take entry)
+    }
+    engine.ledger_len += 1u64
+    engine.ledger_bytes += entry_bytes
 }
 
 fn is_known_list_query_key(name: String) -> bool noalloc {

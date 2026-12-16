@@ -1,0 +1,281 @@
+fn collect_stdout_n(take served: Served[StreamOp], expected: u64) -> String waits {
+    let mut port = take served
+    let mut out: Bytes = list.new()
+    for _ in 0 .. expected {
+        let Some(take req) = provide.next(mut port) else {
+            break
+        }
+        let mut chunk: Bytes = list.with_capacity(4096u64)
+        provide.payload(req, 0u64, mut chunk)
+        list.append(mut out, chunk)
+        let _ = provide.reply(mut port, take req, provide.stream_reply(Done))
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => take s,
+        Error(_) => string.new(),
+    }
+}
+
+type DownBridgeJob: send {
+    down_rx: Receiver[String],
+    events_tx: Sender[local_bucket_main.CliEvent],
+}
+
+fn bridge_down_for_law(take job: DownBridgeJob) waits {
+    let DownBridgeJob(down_rx: take down_rx, events_tx: take events_tx) = take job
+    if let Ok(take why) = channel.receive(down_rx) {
+        let _ = channel.send(events_tx, CliServerFailed(take why))
+    }
+}
+
+@test
+fn law_http_bounded_traffic_late_holds_and_dead_engine_health(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), String] waits {
+    let mut dir_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(host.mkdtemp(parent, mut dir_name))
+    let key = http_seal("bounded-http-secret-000000000000")
+
+    let mut engine_cfg = local_bucket.default_config(
+        "bnd-bucket",
+        "us-east-1",
+        "AKIABNDHTTP",
+        secret.share(key),
+    )
+    engine_cfg.fsync = false
+    engine_cfg.store_share = 50331648u64
+    engine_cfg.max_body = 1048576u64
+    let server = result
+        .unwrap(local_bucket.start_server(
+        tasks,
+        net,
+        root,
+        clock,
+        random,
+        http_server_cfg(take engine_cfg, 4u64),
+        std.net.localhost(0u16),
+    ))
+    let endpoint = local_bucket.server_endpoint(server)
+    let mut client = http_make_client(
+        net,
+        tasks,
+        clock,
+        random,
+        endpoint,
+        "bnd-bucket",
+        "",
+        "AKIABNDHTTP",
+        secret.share(key),
+        1u64,
+    )
+    let opener = s3.opener(client)
+    let due = http_deadline(clock, 30000u64)
+
+    for i in 0 .. 600u64 {
+        let k = make_long_key("miss/", i, 900u64)
+        if let Error(NotFound) = s3.stat(opener, k, due) {} else {
+            return Error("expected NotFound on unique missing key \(i)")
+        }
+    }
+    result.unwrap(local_bucket.server_ping(server))
+    let total_count = result.unwrap(local_bucket.server_ledger_count(server))
+    if total_count != 600u64 {
+        return Error("expected exact total ledger count 600, got \(total_count)")
+    }
+    let retained_entries = result.unwrap(local_bucket.server_ledger(server))
+    let retained_count = list.len(retained_entries)
+    if retained_count == 0u64 || retained_count >= 400u64 {
+        return Error("expected byte-bounded retained ledger after 600 long keys, got \(retained_count)")
+    }
+
+    let (
+        put_res,
+        _,
+    ) = s3.store(mut client, "work/item", string.into_bytes(string.from("payload-v1")), due)
+    let _ = result.unwrap(take put_res)
+    for _ in 0 .. 40u64 {
+        let _ = result.unwrap(s3.stat(opener, "work/item", due))
+    }
+    result
+        .unwrap(local_bucket.server_add_hold(
+        server,
+        local_bucket.HoldRule(
+            method: string.from("HEAD"),
+            key: string.from("work/item"),
+            from: 41u64,
+            count: 1u64,
+            action: HoldDenyAccess,
+        ),
+    ))
+    if let Error(Fatal(Status(403u16, _))) = s3.stat(opener, "work/item", due) {} else {
+        return Error("late-installed HEAD hold did not fire on occurrence 41")
+    }
+    let _ = result.unwrap(s3.stat(opener, "work/item", due))
+
+    result.unwrap(local_bucket.server_push_fault(server, SlowDown))
+    let (
+        got_meta,
+        got_bytes,
+    ) = s3.fetch(mut client, "work/item", list.with_capacity(4096u64), due)
+    let _ = result.unwrap(take got_meta)
+    if got_bytes != string.as_bytes("payload-v1") {
+        return Error("fault-injected SlowDown retry did not return payload")
+    }
+    let _ = take client
+    result.unwrap(local_bucket.stop_server(take server))
+
+    let mut dir_name2 = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root2 = result.unwrap(host.mkdtemp(parent, mut dir_name2))
+    let mut cfg2 = local_bucket.default_config(
+        "dead-bucket",
+        "us-east-1",
+        "AKIADEAD",
+        secret.share(key),
+    )
+    cfg2.fsync = false
+    cfg2.store_share = 50331648u64
+    cfg2.max_body = 1048576u64
+    let mut srv2 = result
+        .unwrap(local_bucket.start_server(
+        tasks,
+        net,
+        root2,
+        clock,
+        random,
+        http_server_cfg(take cfg2, 4u64),
+        std.net.localhost(0u16),
+    ))
+    let addr2 = local_bucket.server_addr(srv2)
+    let Some(take down_rx) = local_bucket.server_take_down(mut srv2) else {
+        return Error("server_take_down returned None")
+    }
+    result.unwrap(local_bucket.server_ping(srv2))
+
+    let (out0, take served0) = provide.stdout(bytes 4096, None)
+    let collector0 = task.spawn(
+        tasks,
+        bytes 65536u64,
+        (take served0, 2u64),
+        fn(take arg: (Served[StreamOp], u64)) -> String waits {
+            let (take s, n) = take arg
+            collect_stdout_n(take s, n)
+        },
+    )
+    let (
+        ev_tx0,
+        ev_rx0,
+    ): (
+        Sender[local_bucket_main.CliEvent],
+        Receiver[local_bucket_main.CliEvent],
+    ) = channel.new(4u64)
+    let _ = channel.send(ev_tx0, CliLine(string.from("PING")))
+    let _ = channel.send(ev_tx0, CliLine(string.from("LEDGER_COUNT")))
+    let _ = channel.send(ev_tx0, CliEof)
+    let loop_res0 = local_bucket_main.run_control_loop(srv2, take ev_rx0, out0)
+    let stdout0 = result.unwrap(task.join(take collector0))
+    let _ = take ev_tx0
+    match take loop_res0 {
+        Ok(ControlEof) => {},
+        _ => return Error("healthy CLI control loop did not end cleanly on EOF"),
+    }
+    if stdout0 != "OK PONG\nOK 0\n" {
+        return Error("healthy CLI PING/LEDGER_COUNT reply mismatch: \(stdout0)")
+    }
+
+    let (out1, take served1) = provide.stdout(bytes 4096, None)
+    let (
+        ev_tx1,
+        ev_rx1,
+    ): (
+        Sender[local_bucket_main.CliEvent],
+        Receiver[local_bucket_main.CliEvent],
+    ) = channel.new(8u64)
+    let down_task = task.spawn(
+        tasks,
+        bytes 65536u64,
+        DownBridgeJob(down_rx: take down_rx, events_tx: channel.sender(ev_tx1)),
+        bridge_down_for_law,
+    )
+    local_bucket.server_abort_engine_for_law(srv2)
+    let loop_res1 = local_bucket_main.run_control_loop(srv2, take ev_rx1, out1)
+    let _ = std.task.cancel_join(take down_task)
+    let _ = take ev_tx1
+    drop(take served1)
+    match take loop_res1 {
+        Ok(ControlFatal(why)) => {
+            if !string.contains(why, "injected engine failure") {
+                return Error("unexpected fatal reason from CLI loop: \(why)")
+            }
+        },
+        _ => return Error("idle CLI control loop did not exit fatally when engine died"),
+    }
+
+    let Error(EngineStopped(_)) = local_bucket.server_ping(srv2) else {
+        return Error("server_ping succeeded on dead engine")
+    }
+    let Error(EngineStopped(_)) = local_bucket.server_ledger_count(srv2) else {
+        return Error("server_ledger_count succeeded on dead engine")
+    }
+    let Error(EngineStopped(_)) = local_bucket.server_ledger(srv2) else {
+        return Error("server_ledger succeeded on dead engine")
+    }
+
+    for cmd in ["PING", "LEDGER_COUNT"] {
+        let (out_c, take served_c) = provide.stdout(bytes 4096, None)
+        let collector_c = task.spawn(
+            tasks,
+            bytes 65536u64,
+            (take served_c, 1u64),
+            fn(take arg: (Served[StreamOp], u64)) -> String waits {
+                let (take s, n) = take arg
+                collect_stdout_n(take s, n)
+            },
+        )
+        let (
+            ev_tx_c,
+            ev_rx_c,
+        ): (
+            Sender[local_bucket_main.CliEvent],
+            Receiver[local_bucket_main.CliEvent],
+        ) = channel.new(4u64)
+        let _ = channel.send(ev_tx_c, CliLine(string.from(cmd)))
+        let res_c = local_bucket_main.run_control_loop(srv2, take ev_rx_c, out_c)
+        let stdout_c = result.unwrap(task.join(take collector_c))
+        let _ = take ev_tx_c
+        match take res_c {
+            Ok(ControlFatal(_)) => {},
+            _ => return Error("CLI \(cmd) on dead engine did not return ControlFatal"),
+        }
+        if !string.starts_with(stdout_c, "ERR ") || string.contains(stdout_c, "OK ") {
+            return Error("CLI \(cmd) on dead engine answered unexpectedly: \(stdout_c)")
+        }
+    }
+
+    let mut refused = false
+    for _ in 0 .. 40u64 {
+        match host.connect(net, addr2, At(clock, http_deadline(clock, 200u64))) {
+            Error(_) => {
+                refused = true
+                break
+            },
+            Ok(take conn) => {
+                let _ = take conn
+                host.sleep_until(clock, http_deadline(clock, 50u64))
+            },
+        }
+    }
+    if !refused {
+        return Error("HTTP listener stayed open after engine death instead of shutting down")
+    }
+
+    let Error(EngineStopped(_)) = local_bucket.stop_server(take srv2) else {
+        return Error("stop_server did not surface dead engine failure")
+    }
+    let _ = std.dir.remove_all(parent, dir_name)
+    let _ = std.dir.remove_all(parent, dir_name2)
+    Ok(())
+}

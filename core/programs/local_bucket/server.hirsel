@@ -22,7 +22,9 @@ pub fn default_server_config(take engine: Config) -> ServerConfig {
 
 type ServerCmd: send =
     CmdDispatch(WireRequest, Sender[Result[WireResponse, EngineError]])
+    | CmdPing(Sender[()])
     | CmdLedger(Sender[List[LedgerEntry]])
+    | CmdLedgerCount(Sender[u64])
     | CmdClearLedger(Sender[()])
     | CmdPushFault(s3.sim.Fault, Sender[()])
     | CmdSetFaults(List[s3.sim.Fault], Sender[()])
@@ -39,6 +41,7 @@ type ServerCmd: send =
     | CmdGcOrphanBlobs(List[String], Sender[Result[GcStats, EngineError]])
     | CmdForkGrant(String, Secret, ForkGrantRequest, Sender[Result[(), EngineError]])
     | CmdRevokeGrant(String, Inline[u8, 16], Sender[bool])
+    | CmdAbortForLaw
     | CmdShutdown(Sender[Result[(), EngineError]])
 
 pub opaque type ServerHandle {
@@ -46,13 +49,16 @@ pub opaque type ServerHandle {
     endpoint: String,
     cmd_tx: Sender[ServerCmd],
     stop_tx: Sender[u64],
-    http_task: Task[Result[(), std.http.ServeError]],
-    engine_task: Task[Result[(), EngineError]],
+    http_watcher: Task[Result[(), EngineError]],
+    engine_watcher: Task[Result[(), EngineError]],
+    down_rx: Option[Receiver[String]],
     clock: Clock,
 }
 
 type ConnState: send {
     cmd_tx: Sender[ServerCmd],
+    stop_tx: Sender[u64],
+    clock: Clock,
     blobs_dir: Dir,
 }
 
@@ -74,31 +80,108 @@ type HttpJob: send {
     http_cfg: std.http.Config,
     routes: std.router.Router[ConnState],
     cmd_tx: Sender[ServerCmd],
+    stop_tx: Sender[u64],
     stop_rx: Receiver[u64],
 }
 
-fn clone_ledger_entries(entries: List[LedgerEntry]) -> List[LedgerEntry] {
-    let mut out: List[LedgerEntry] = list.with_capacity(list.len(entries))
-    for e in entries {
-        list.push(
-            mut out,
-            LedgerEntry(
-                seq: e.seq,
-                access_key: string.from(e.access_key),
-                bucket: string.from(e.bucket),
-                method: string.from(e.method),
-                op: string.from(e.op),
-                key: string.from(e.key),
-                class: e.class,
-                status: e.status,
-                bytes_in: e.bytes_in,
-                bytes_out: e.bytes_out,
-                applied: e.applied,
-                at_ns: e.at_ns,
-            ),
-        )
+type EngineWatchJob: send {
+    tasks: Tasks,
+    engine_budget: u64,
+    engine_job: EngineJob,
+    stop_tx: Sender[u64],
+    down_tx: Sender[String],
+    clock: Clock,
+}
+
+type HttpWatchJob: send {
+    tasks: Tasks,
+    http_budget: u64,
+    http_job: HttpJob,
+    cmd_tx: Sender[ServerCmd],
+    down_tx: Sender[String],
+}
+
+fn join_task_error(label: String, err: JoinError) -> EngineError {
+    match err {
+        Failed(cs) => {
+            let mut msg = string.from(label)
+            string.push(mut msg, " failed: ")
+            string.push(mut msg, std.task.causes_text(cs))
+            EngineStopped(take msg)
+        },
+        Cancelled(cs) => {
+            let mut msg = string.from(label)
+            string.push(mut msg, " cancelled: ")
+            string.push(mut msg, std.task.causes_text(cs))
+            EngineStopped(take msg)
+        },
     }
-    take out
+}
+
+fn watch_engine(take job: EngineWatchJob) -> Result[(), EngineError] waits {
+    let EngineWatchJob(
+        tasks,
+        engine_budget,
+        engine_job: take engine_job,
+        stop_tx: take stop_tx,
+        down_tx: take down_tx,
+        clock,
+    ) = take job
+    let Ok(
+        take engine_task,
+    ) = task.try_spawn(tasks, bytes engine_budget, take engine_job, run_engine_owner) else {
+        let err = InvalidConfig(string.from("store_share_bytes: engine task grant cannot be funded"))
+        let _ = channel.try_send(down_tx, engine_error_text(err))
+        let _ = channel.try_send(stop_tx, host.mono_ns(clock))
+        return Error(take err)
+    }
+    let res: Result[(), EngineError] = match task.join(take engine_task) {
+        Ok(take inner) => take inner,
+        Error(take err) => Error(join_task_error("engine task", take err)),
+    }
+    let why = match view res {
+        Ok(()) => string.from("engine task exited"),
+        Error(e) => engine_error_text(e),
+    }
+    // Publish the root cause before closing HTTP admission so down_rx sees it first.
+    let _ = channel.try_send(down_tx, take why)
+    let _ = channel.try_send(stop_tx, host.mono_ns(clock))
+    take res
+}
+
+fn watch_http(take job: HttpWatchJob) -> Result[(), EngineError] waits {
+    let HttpWatchJob(
+        tasks,
+        http_budget,
+        http_job: take http_job,
+        cmd_tx: take cmd_tx,
+        down_tx: take down_tx,
+    ) = take job
+    let Ok(
+        take http_task,
+    ) = task.try_spawn(tasks, bytes http_budget, take http_job, run_http_server) else {
+        let err = InvalidConfig(string.from(
+            "max_connections and handler_bytes: HTTP task grant cannot be funded",
+        ))
+        let _ = channel.try_send(down_tx, engine_error_text(err))
+        return Error(take err)
+    }
+    let res: Result[(), EngineError] = match task.join(take http_task) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Error(_)) => Error(EngineStopped(string.from("HTTP server exited with serve error"))),
+        Error(take err) => Error(join_task_error("HTTP server", take err)),
+    }
+    let why = match view res {
+        Ok(()) => string.from("HTTP server exited"),
+        Error(e) => engine_error_text(e),
+    }
+    let _ = channel.try_send(down_tx, take why)
+    let (
+        reply_tx,
+        _reply_rx,
+    ): (Sender[Result[(), EngineError]], Receiver[Result[(), EngineError]]) = channel.new(1u64)
+    let _ = channel.send(cmd_tx, CmdShutdown(take reply_tx))
+    take res
 }
 
 fn run_engine_owner(take job: EngineJob) -> Result[(), EngineError] waits {
@@ -133,9 +216,15 @@ fn run_engine_owner(take job: EngineJob) -> Result[(), EngineError] waits {
                 let res = dispatch(mut engine, take req)
                 let _ = channel.send(reply, take res)
             },
+            CmdPing(take reply) => {
+                let _ = channel.send(reply, ())
+            },
             CmdLedger(take reply) => {
-                let entries = clone_ledger_entries(ledger(engine))
+                let entries = ledger(engine)
                 let _ = channel.send(reply, take entries)
+            },
+            CmdLedgerCount(take reply) => {
+                let _ = channel.send(reply, ledger_count(engine))
             },
             CmdClearLedger(take reply) => {
                 clear_ledger(mut engine)
@@ -217,6 +306,9 @@ fn run_engine_owner(take job: EngineJob) -> Result[(), EngineError] waits {
             CmdRevokeGrant(take id, attempt, take reply) => {
                 let removed = revoke_fork_grant(mut engine, id, attempt)
                 let _ = channel.send(reply, removed)
+            },
+            CmdAbortForLaw => {
+                fail("injected engine failure")
             },
             CmdShutdown(take reply) => {
                 shutdown_reply = Some(take reply)
@@ -471,11 +563,16 @@ fn s3_http_handler(
         Receiver[Result[WireResponse, EngineError]],
     ) = channel.new(1u64)
     if let Error(_) = channel.send(state.cmd_tx, CmdDispatch(take wire_req, take reply_tx)) {
+        let _ = channel.try_send(state.stop_tx, host.mono_ns(state.clock))
         return xml_error_reply(503u16, "ServiceUnavailable", true)
     }
     let wire_resp = match channel.receive(reply_rx) {
         Ok(Ok(take r)) => take r,
-        _ => return xml_error_reply(500u16, "InternalError", true),
+        Ok(Error(_)) => return xml_error_reply(500u16, "InternalError", true),
+        Error(_) => {
+            let _ = channel.try_send(state.stop_tx, host.mono_ns(state.clock))
+            return xml_error_reply(500u16, "InternalError", true)
+        },
     }
     build_http_response(take wire_resp, state.blobs_dir, streaming_refusal)
 }
@@ -499,6 +596,7 @@ fn run_http_server(take job: HttpJob) -> Result[(), std.http.ServeError] waits {
         http_cfg: take http_cfg,
         routes: take routes,
         cmd_tx: take cmd_tx,
+        stop_tx: take stop_tx,
         stop_rx: take stop_rx,
     ) = take job
     let Ok((take listener, blobs_dir)) = channel.receive(start) else {
@@ -507,7 +605,12 @@ fn run_http_server(take job: HttpJob) -> Result[(), std.http.ServeError] waits {
     let mut listeners: List[Listener] = list.with_capacity(1u64)
     list.push(mut listeners, take listener)
     let make: scoped[view] fn() -> ConnState = fn() -> ConnState {
-        ConnState(cmd_tx: channel.sender(cmd_tx), blobs_dir: blobs_dir)
+        ConnState(
+            cmd_tx: channel.sender(cmd_tx),
+            stop_tx: channel.sender(stop_tx),
+            clock: clock,
+            blobs_dir: blobs_dir,
+        )
     }
     let (err, _) = provide.stderr(bytes 0, None)
     std.http.serve_with_factory(
@@ -573,6 +676,11 @@ pub fn start_server(
             "store_share_bytes overflows the engine task grant",
         )))
     }
+    let Some(engine_watch_budget) = int.checked_add(engine_budget, 131072u64) else {
+        return Error(InvalidConfig(string.from(
+            "store_share_bytes overflows the engine task grant",
+        )))
+    }
     let Some(handler_budget) = int.checked_add(eff_handler_bytes, 131072u64) else {
         return Error(InvalidConfig(string.from("handler_bytes overflows the HTTP task grant")))
     }
@@ -586,28 +694,42 @@ pub fn start_server(
             "max_connections and handler_bytes overflow the HTTP task grant",
         )))
     }
+    let Some(http_watch_budget) = int.checked_add(http_budget, 131072u64) else {
+        return Error(InvalidConfig(string.from(
+            "max_connections and handler_bytes overflow the HTTP task grant",
+        )))
+    }
     let (cmd_tx, cmd_rx): (Sender[ServerCmd], Receiver[ServerCmd]) = channel.new(64u64)
+    let (stop_tx, stop_rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let (down_tx, down_rx): (Sender[String], Receiver[String]) = channel.new(2u64)
     let (engine_start, engine_wait): (Sender[()], Receiver[()]) = channel.new(1u64)
     let (
         ready_tx,
         ready_rx,
     ): (Sender[Result[Dir, EngineError]], Receiver[Result[Dir, EngineError]]) = channel.new(1u64)
     let Ok(
-        take engine_task,
+        take engine_watcher,
     ) = task.try_spawn(
         tasks,
-        bytes engine_budget,
-        EngineJob(
+        bytes engine_watch_budget,
+        EngineWatchJob(
             tasks: tasks,
-            root: root,
+            engine_budget: engine_budget,
+            engine_job: EngineJob(
+                tasks: tasks,
+                root: root,
+                clock: clock,
+                random: random,
+                config: take engine_cfg,
+                cmd_rx: take cmd_rx,
+                ready_tx: take ready_tx,
+                start: take engine_wait,
+            ),
+            stop_tx: channel.sender(stop_tx),
+            down_tx: channel.sender(down_tx),
             clock: clock,
-            random: random,
-            config: take engine_cfg,
-            cmd_rx: take cmd_rx,
-            ready_tx: take ready_tx,
-            start: take engine_wait,
         ),
-        run_engine_owner,
+        watch_engine,
     ) else {
         return Error(InvalidConfig(string.from(
             "store_share_bytes: engine task grant cannot be funded",
@@ -641,29 +763,35 @@ pub fn start_server(
     http_cfg.linger_ms = 2000u64
 
     let routes = build_s3_router(body_cap)
-    let (stop_tx, stop_rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
     let (
         http_start,
         http_wait,
     ): (Sender[(Listener, Dir)], Receiver[(Listener, Dir)]) = channel.new(1u64)
     let Ok(
-        take http_task,
+        take http_watcher,
     ) = task.try_spawn(
         tasks,
-        bytes http_budget,
-        HttpJob(
-            start: take http_wait,
-            clock: clock,
+        bytes http_watch_budget,
+        HttpWatchJob(
             tasks: tasks,
-            http_cfg: take http_cfg,
-            routes: take routes,
+            http_budget: http_budget,
+            http_job: HttpJob(
+                start: take http_wait,
+                clock: clock,
+                tasks: tasks,
+                http_cfg: take http_cfg,
+                routes: take routes,
+                cmd_tx: channel.sender(cmd_tx),
+                stop_tx: channel.sender(stop_tx),
+                stop_rx: take stop_rx,
+            ),
             cmd_tx: channel.sender(cmd_tx),
-            stop_rx: take stop_rx,
+            down_tx: take down_tx,
         ),
-        run_http_server,
+        watch_http,
     ) else {
         drop(take engine_start)
-        let _ = task.join(take engine_task)
+        let _ = task.join(take engine_watcher)
         return Error(InvalidConfig(string.from(
             "max_connections and handler_bytes: HTTP task grant cannot be funded",
         )))
@@ -671,8 +799,8 @@ pub fn start_server(
     let Ok((take listener, at)) = host.listen(net, bind_addr, 128u16) else {
         drop(take engine_start)
         drop(take http_start)
-        let _ = task.join(take engine_task)
-        let _ = task.join(take http_task)
+        let _ = task.join(take engine_watcher)
+        let _ = task.join(take http_watcher)
         return Error(InvalidConfig(string.from("failed to listen on bind_addr")))
     }
     let _ = channel.send(engine_start, ())
@@ -680,8 +808,8 @@ pub fn start_server(
         Ok(Ok(dir)) => dir,
         outcome => {
             drop(take http_start)
-            let _ = task.join(take engine_task)
-            let _ = task.join(take http_task)
+            let _ = task.join(take engine_watcher)
+            let _ = task.join(take http_watcher)
             match take outcome {
                 Ok(Error(take error)) => return Error(take error),
                 _ => return Error(InvalidConfig(string.from("engine task exited before ready"))),
@@ -689,8 +817,8 @@ pub fn start_server(
         },
     }
     if let Error(_) = channel.send(http_start, (take listener, blobs_dir)) {
-        let _ = task.join(take http_task)
-        let _ = stop_engine(cmd_tx, take engine_task)
+        let _ = task.join(take http_watcher)
+        let _ = stop_engine(cmd_tx, take engine_watcher)
         return Error(InvalidConfig(string.from("HTTP task exited before ready")))
     }
     Ok(ServerHandle(
@@ -698,8 +826,9 @@ pub fn start_server(
         endpoint: format_loopback_endpoint(at.port),
         cmd_tx: take cmd_tx,
         stop_tx: take stop_tx,
-        http_task: take http_task,
-        engine_task: take engine_task,
+        http_watcher: take http_watcher,
+        engine_watcher: take engine_watcher,
+        down_rx: Some(take down_rx),
         clock: clock,
     ))
 }
@@ -708,8 +837,8 @@ pub fn stop_server(take handle: ServerHandle) -> Result[(), EngineError] waits {
     let ServerHandle(
         cmd_tx: take cmd_tx,
         stop_tx: take stop_tx,
-        http_task: take http_task,
-        engine_task: take engine_task,
+        http_watcher: take http_watcher,
+        engine_watcher: take engine_watcher,
         clock,
         ..,
     ) = take handle
@@ -717,24 +846,36 @@ pub fn stop_server(take handle: ServerHandle) -> Result[(), EngineError] waits {
     // try_send-drop-ok: the sole send into this fresh cap-1 queue cannot find it full, and
     // Closed means the http task already exited, so the join below has nothing left to drain.
     let _ = channel.try_send(stop_tx, deadline)
-    let _ = task.join(take http_task)
-    stop_engine(cmd_tx, take engine_task)
+    let http_res = match task.join(take http_watcher) {
+        Ok(take res) => take res,
+        Error(take err) => Error(join_task_error("HTTP server", take err)),
+    }
+    let engine_res = stop_engine(cmd_tx, take engine_watcher)
+    match take engine_res {
+        Error(take e) => Error(take e),
+        Ok(()) => take http_res,
+    }
 }
 
 fn stop_engine(
     cmd_tx: Sender[ServerCmd],
-    take engine_task: Task[Result[(), EngineError]],
+    take engine_watcher: Task[Result[(), EngineError]],
 ) -> Result[(), EngineError] waits {
     let (
         reply_tx,
         reply_rx,
     ): (Sender[Result[(), EngineError]], Receiver[Result[(), EngineError]]) = channel.new(1u64)
-    let _ = channel.send(cmd_tx, CmdShutdown(take reply_tx))
-    let _ = channel.receive(reply_rx)
-    match task.join(take engine_task) {
-        Ok(res) => take res,
-        Error(_) => Error(InvalidConfig(string.from("engine task join failed"))),
+    if let Ok(()) = channel.send(cmd_tx, CmdShutdown(take reply_tx)) {
+        let _ = channel.receive(reply_rx)
     }
+    match task.join(take engine_watcher) {
+        Ok(res) => take res,
+        Error(take err) => Error(join_task_error("engine watcher", take err)),
+    }
+}
+
+fn engine_stopped_error() -> EngineError {
+    EngineStopped(string.from("engine task stopped"))
 }
 
 pub fn server_addr(h: ServerHandle) -> Addr noalloc {
@@ -745,55 +886,128 @@ pub fn server_endpoint(h: ServerHandle) -> String {
     string.from(h.endpoint)
 }
 
-pub fn server_ledger(h: ServerHandle) -> List[LedgerEntry] waits {
-    let (tx, rx): (Sender[List[LedgerEntry]], Receiver[List[LedgerEntry]]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdLedger(take tx))
+pub fn server_take_down(mut h: ServerHandle) -> Option[Receiver[String]] noalloc {
+    replace(mut h.down_rx, None)
+}
+
+pub fn server_ping(h: ServerHandle) -> Result[(), EngineError] waits {
+    let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    if let Error(_) = channel.send(h.cmd_tx, CmdPing(take tx)) {
+        return Error(engine_stopped_error())
+    }
     match channel.receive(rx) {
-        Ok(take entries) => take entries,
-        Error(_) => list.new(),
+        Ok(()) => Ok(()),
+        Error(_) => Error(engine_stopped_error()),
     }
 }
 
-pub fn server_clear_ledger(h: ServerHandle) waits {
-    let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdClearLedger(take tx))
-    let _ = channel.receive(rx)
+pub fn server_ledger(h: ServerHandle) -> Result[List[LedgerEntry], EngineError] waits {
+    let (tx, rx): (Sender[List[LedgerEntry]], Receiver[List[LedgerEntry]]) = channel.new(1u64)
+    if let Error(_) = channel.send(h.cmd_tx, CmdLedger(take tx)) {
+        return Error(engine_stopped_error())
+    }
+    match channel.receive(rx) {
+        Ok(take entries) => Ok(take entries),
+        Error(_) => Error(engine_stopped_error()),
+    }
 }
 
-pub fn server_push_fault(h: ServerHandle, fault: s3.sim.Fault) waits {
-    let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdPushFault(fault, take tx))
-    let _ = channel.receive(rx)
+pub fn server_ledger_count(h: ServerHandle) -> Result[u64, EngineError] waits {
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    if let Error(_) = channel.send(h.cmd_tx, CmdLedgerCount(take tx)) {
+        return Error(engine_stopped_error())
+    }
+    match channel.receive(rx) {
+        Ok(count) => Ok(count),
+        Error(_) => Error(engine_stopped_error()),
+    }
 }
 
-pub fn server_set_faults(h: ServerHandle, take faults: List[s3.sim.Fault]) waits {
+pub fn server_clear_ledger(h: ServerHandle) -> Result[(), EngineError] waits {
     let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdSetFaults(take faults, take tx))
-    let _ = channel.receive(rx)
+    if let Error(_) = channel.send(h.cmd_tx, CmdClearLedger(take tx)) {
+        return Error(engine_stopped_error())
+    }
+    match channel.receive(rx) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(engine_stopped_error()),
+    }
 }
 
-pub fn server_add_hold(h: ServerHandle, take rule: HoldRule) waits {
+pub fn server_push_fault(h: ServerHandle, fault: s3.sim.Fault) -> Result[(), EngineError] waits {
     let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdAddHold(take rule, take tx))
-    let _ = channel.receive(rx)
+    if let Error(_) = channel.send(h.cmd_tx, CmdPushFault(fault, take tx)) {
+        return Error(engine_stopped_error())
+    }
+    match channel.receive(rx) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(engine_stopped_error()),
+    }
 }
 
-pub fn server_clear_faults(h: ServerHandle) waits {
+pub fn server_set_faults(
+    h: ServerHandle,
+    take faults: List[s3.sim.Fault],
+) -> Result[(), EngineError] waits {
     let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdClearFaults(take tx))
-    let _ = channel.receive(rx)
+    if let Error(_) = channel.send(h.cmd_tx, CmdSetFaults(take faults, take tx)) {
+        return Error(engine_stopped_error())
+    }
+    match channel.receive(rx) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(engine_stopped_error()),
+    }
 }
 
-pub fn server_set_latency(h: ServerHandle, latency: LatencyModel) waits {
+pub fn server_add_hold(h: ServerHandle, take rule: HoldRule) -> Result[(), EngineError] waits {
     let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdSetLatency(latency, take tx))
-    let _ = channel.receive(rx)
+    if let Error(_) = channel.send(h.cmd_tx, CmdAddHold(take rule, take tx)) {
+        return Error(engine_stopped_error())
+    }
+    match channel.receive(rx) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(engine_stopped_error()),
+    }
 }
 
-pub fn server_set_protection(h: ServerHandle, protection: BucketProtection) waits {
+pub fn server_clear_faults(h: ServerHandle) -> Result[(), EngineError] waits {
     let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdSetProtection(protection, take tx))
-    let _ = channel.receive(rx)
+    if let Error(_) = channel.send(h.cmd_tx, CmdClearFaults(take tx)) {
+        return Error(engine_stopped_error())
+    }
+    match channel.receive(rx) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(engine_stopped_error()),
+    }
+}
+
+pub fn server_set_latency(h: ServerHandle, latency: LatencyModel) -> Result[(), EngineError] waits {
+    let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    if let Error(_) = channel.send(h.cmd_tx, CmdSetLatency(latency, take tx)) {
+        return Error(engine_stopped_error())
+    }
+    match channel.receive(rx) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(engine_stopped_error()),
+    }
+}
+
+pub fn server_set_protection(
+    h: ServerHandle,
+    protection: BucketProtection,
+) -> Result[(), EngineError] waits {
+    let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    if let Error(_) = channel.send(h.cmd_tx, CmdSetProtection(protection, take tx)) {
+        return Error(engine_stopped_error())
+    }
+    match channel.receive(rx) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(engine_stopped_error()),
+    }
+}
+
+pkg fn server_abort_engine_for_law(h: ServerHandle) waits {
+    let _ = channel.send(h.cmd_tx, CmdAbortForLaw)
 }
 
 pub fn server_snapshot(h: ServerHandle, name: String) -> Result[(), EngineError] waits {
@@ -801,10 +1015,12 @@ pub fn server_snapshot(h: ServerHandle, name: String) -> Result[(), EngineError]
         tx,
         rx,
     ): (Sender[Result[(), EngineError]], Receiver[Result[(), EngineError]]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdSnapshot(string.from(name), take tx))
+    if let Error(_) = channel.send(h.cmd_tx, CmdSnapshot(string.from(name), take tx)) {
+        return Error(engine_stopped_error())
+    }
     match channel.receive(rx) {
         Ok(take res) => take res,
-        Error(_) => Error(InvalidConfig(string.from("server stopped"))),
+        Error(_) => Error(engine_stopped_error()),
     }
 }
 
@@ -817,13 +1033,15 @@ pub fn server_fork_branch(
         tx,
         rx,
     ): (Sender[Result[(), EngineError]], Receiver[Result[(), EngineError]]) = channel.new(1u64)
-    let _ = channel.send(
+    if let Error(_) = channel.send(
         h.cmd_tx,
         CmdForkBranch(string.from(from_name), string.from(new_branch), take tx),
-    )
+    ) {
+        return Error(engine_stopped_error())
+    }
     match channel.receive(rx) {
         Ok(take res) => take res,
-        Error(_) => Error(InvalidConfig(string.from("server stopped"))),
+        Error(_) => Error(engine_stopped_error()),
     }
 }
 
@@ -832,10 +1050,12 @@ pub fn server_use_branch(h: ServerHandle, name: String) -> Result[(), EngineErro
         tx,
         rx,
     ): (Sender[Result[(), EngineError]], Receiver[Result[(), EngineError]]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdUseBranch(string.from(name), take tx))
+    if let Error(_) = channel.send(h.cmd_tx, CmdUseBranch(string.from(name), take tx)) {
+        return Error(engine_stopped_error())
+    }
     match channel.receive(rx) {
         Ok(take res) => take res,
-        Error(_) => Error(InvalidConfig(string.from("server stopped"))),
+        Error(_) => Error(engine_stopped_error()),
     }
 }
 
@@ -844,10 +1064,12 @@ pub fn server_rewind(h: ServerHandle, snapshot_name: String) -> Result[(), Engin
         tx,
         rx,
     ): (Sender[Result[(), EngineError]], Receiver[Result[(), EngineError]]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdRewind(string.from(snapshot_name), take tx))
+    if let Error(_) = channel.send(h.cmd_tx, CmdRewind(string.from(snapshot_name), take tx)) {
+        return Error(engine_stopped_error())
+    }
     match channel.receive(rx) {
         Ok(take res) => take res,
-        Error(_) => Error(InvalidConfig(string.from("server stopped"))),
+        Error(_) => Error(engine_stopped_error()),
     }
 }
 
@@ -856,10 +1078,12 @@ pub fn server_delete_snapshot(h: ServerHandle, name: String) -> Result[(), Engin
         tx,
         rx,
     ): (Sender[Result[(), EngineError]], Receiver[Result[(), EngineError]]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdDeleteSnapshot(string.from(name), take tx))
+    if let Error(_) = channel.send(h.cmd_tx, CmdDeleteSnapshot(string.from(name), take tx)) {
+        return Error(engine_stopped_error())
+    }
     match channel.receive(rx) {
         Ok(take res) => take res,
-        Error(_) => Error(InvalidConfig(string.from("server stopped"))),
+        Error(_) => Error(engine_stopped_error()),
     }
 }
 
@@ -875,10 +1099,15 @@ pub fn server_expire_noncurrent(
         Sender[Result[ExpireStats, EngineError]],
         Receiver[Result[ExpireStats, EngineError]],
     ) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdExpireNoncurrent(now_ms, take preserve_branches, take tx))
+    if let Error(_) = channel.send(
+        h.cmd_tx,
+        CmdExpireNoncurrent(now_ms, take preserve_branches, take tx),
+    ) {
+        return Error(engine_stopped_error())
+    }
     match channel.receive(rx) {
         Ok(take res) => take res,
-        Error(_) => Error(InvalidConfig(string.from("server stopped"))),
+        Error(_) => Error(engine_stopped_error()),
     }
 }
 
@@ -893,10 +1122,12 @@ pub fn server_gc_orphan_blobs(
         Sender[Result[GcStats, EngineError]],
         Receiver[Result[GcStats, EngineError]],
     ) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdGcOrphanBlobs(take preserve_branches, take tx))
+    if let Error(_) = channel.send(h.cmd_tx, CmdGcOrphanBlobs(take preserve_branches, take tx)) {
+        return Error(engine_stopped_error())
+    }
     match channel.receive(rx) {
         Ok(take res) => take res,
-        Error(_) => Error(InvalidConfig(string.from("server stopped"))),
+        Error(_) => Error(engine_stopped_error()),
     }
 }
 
@@ -910,18 +1141,29 @@ pub fn server_fork_grant(
         tx,
         rx,
     ): (Sender[Result[(), EngineError]], Receiver[Result[(), EngineError]]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdForkGrant(string.from(id), take key, take request, take tx))
+    if let Error(_) = channel.send(
+        h.cmd_tx,
+        CmdForkGrant(string.from(id), take key, take request, take tx),
+    ) {
+        return Error(engine_stopped_error())
+    }
     match channel.receive(rx) {
         Ok(take res) => take res,
-        Error(_) => Error(InvalidConfig("server stopped")),
+        Error(_) => Error(engine_stopped_error()),
     }
 }
 
-pub fn server_revoke_grant(h: ServerHandle, id: String, attempt: Inline[u8, 16]) -> bool waits {
+pub fn server_revoke_grant(
+    h: ServerHandle,
+    id: String,
+    attempt: Inline[u8, 16],
+) -> Result[bool, EngineError] waits {
     let (tx, rx): (Sender[bool], Receiver[bool]) = channel.new(1u64)
-    let _ = channel.send(h.cmd_tx, CmdRevokeGrant(string.from(id), attempt, take tx))
+    if let Error(_) = channel.send(h.cmd_tx, CmdRevokeGrant(string.from(id), attempt, take tx)) {
+        return Error(engine_stopped_error())
+    }
     match channel.receive(rx) {
-        Ok(removed) => removed,
-        Error(_) => false
+        Ok(removed) => Ok(removed),
+        Error(_) => Error(engine_stopped_error()),
     }
 }
