@@ -2,13 +2,15 @@
 //! stable listeners, register and launch each local member in its own keyed group, and start
 //! plain programs through the ordinary process path, which keeps argument zero, signals and
 //! the guest exit outcome.
-use super::plan::{EnvValue, Member, Predicate, Runtime, SessionPlan, refusal};
 use super::ready::ReadyGate;
 use super::wire::{Catalog, EndpointArg, ServiceArg};
-use hirsel_core_driver::app::{Binding, Capture, CheckedPlan, Diagnostic, Evaluator, Protocol};
+use hirsel_core_driver::app::{
+    Binding, Capture, CheckedPlan, Command, Diagnostic, Evaluator, Kind, Protocol,
+};
 use hirsel_core_net::ReservedEnv;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::PathBuf;
 
 /// Reopen the reviewed inputs. Implemented by the W1 [`Evaluator`].
 pub trait Review {
@@ -394,4 +396,335 @@ pub fn resolve(
             address
         },
     ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runtime {
+    Place,
+    Program,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Predicate {
+    Started,
+    Healthy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Export {
+    pub name: String,
+    pub protocol: Protocol,
+    pub fixed: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnvValue {
+    Endpoint(EndpointArg),
+    Clear,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub key: String,
+    pub runtime: Runtime,
+    pub package: String,
+    pub foreground: bool,
+    pub exports: Vec<Export>,
+    pub args: Vec<ServiceArg>,
+    pub env: Vec<(String, EnvValue)>,
+    pub waits: Vec<(String, Predicate)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tool {
+    pub tool: String,
+    pub package: String,
+    pub input: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionPlan {
+    pub workspace: PathBuf,
+    pub app: String,
+    pub members: Vec<Member>,
+    pub tools: Vec<Tool>,
+    pub disconnected: bool,
+}
+
+pub(super) fn route_input(host: &str, path: &str) -> String {
+    format!("route:{host}{path}")
+}
+
+pub(super) fn refusal(plan: &CheckedPlan, key: &str, slot: &str, message: String) -> Diagnostic {
+    let sites = plan
+        .provenance
+        .iter()
+        .find(|(f, _)| f.key == key && (slot.is_empty() || f.slot == slot))
+        .map(|(_, s)| vec![s.clone()])
+        .unwrap_or_default();
+    Diagnostic {
+        category: "APP-DEV".into(),
+        message,
+        key: key.into(),
+        slot: slot.into(),
+        sites,
+    }
+}
+
+const PROTOS: [Protocol; 5] = [
+    Protocol::Http,
+    Protocol::Stream,
+    Protocol::Datagram,
+    Protocol::Runner,
+    Protocol::Turn,
+];
+const BINDINGS: [Binding; 4] = [
+    Binding::Absent,
+    Binding::External,
+    Binding::Session,
+    Binding::Contract,
+];
+
+fn kind_tag(k: Kind) -> u8 {
+    use Kind as K;
+    const KINDS: [Kind; 12] = [
+        K::Entry,
+        K::LocalProgram,
+        K::Local,
+        K::Host,
+        K::Argument,
+        K::ProgramInput,
+        K::PrivateEnv,
+        K::Link,
+        K::Export,
+        K::ProgramExport,
+        K::Publish,
+        K::RouteTool,
+    ];
+    KINDS
+        .iter()
+        .position(|&x| x == k)
+        .map_or(0, |i| i as u8 + 1)
+}
+fn pos<T: PartialEq>(xs: &[T], x: &T) -> u8 {
+    xs.iter().position(|v| v == x).unwrap() as u8
+}
+
+impl SessionPlan {
+    pub fn from_checked(
+        plan: &CheckedPlan,
+        receipts: &BTreeSet<String>,
+    ) -> Result<Self, Diagnostic> {
+        let mut buf = Vec::new();
+        let put_u64 = |b: &mut Vec<u8>, v: u64| b.extend_from_slice(&v.to_le_bytes());
+        let put_str = |b: &mut Vec<u8>, s: &str| {
+            put_u64(b, s.len() as u64);
+            b.extend_from_slice(s.as_bytes());
+        };
+        buf.extend([
+            u8::from(plan.selection.command == Command::Dev),
+            u8::from(plan.selection.offline),
+            u8::from(plan.selection.disconnected),
+        ]);
+        put_str(&mut buf, &plan.key);
+        for list in [&plan.selected, &plan.own.providers] {
+            put_u64(&mut buf, list.len() as u64);
+            list.iter().for_each(|s| put_str(&mut buf, s));
+        }
+        buf.push(u8::from(plan.own.foreground.is_some()));
+        if let Some(fg) = &plan.own.foreground {
+            put_str(&mut buf, fg);
+        }
+        put_u64(&mut buf, plan.own.tools.len() as u64);
+        for t in &plan.own.tools {
+            buf.push(u8::from(t.kind == Kind::RouteTool));
+            [&t.peer, &t.selector, &t.key, &t.slot, &t.value]
+                .into_iter()
+                .for_each(|s| put_str(&mut buf, s));
+        }
+        put_u64(&mut buf, plan.own.readiness.len() as u64);
+        for r in &plan.own.readiness {
+            [&r.key, &r.peer, &r.slot, &r.value]
+                .into_iter()
+                .for_each(|s| put_str(&mut buf, s));
+        }
+        put_u64(&mut buf, plan.provenance.len() as u64);
+        for (f, _) in &plan.provenance {
+            buf.push(kind_tag(f.kind));
+            [&f.key, &f.slot, &f.package]
+                .into_iter()
+                .for_each(|s| put_str(&mut buf, s));
+        }
+        put_u64(&mut buf, plan.connect.bindings.len() as u64);
+        for b in &plan.connect.bindings {
+            put_str(&mut buf, &b.consumer);
+            buf.push(u8::from(b.argv_index.is_some()));
+            if let Some(idx) = b.argv_index {
+                put_u64(&mut buf, idx);
+            }
+            [&b.slot, &b.provider, &b.export, &b.address]
+                .into_iter()
+                .for_each(|s| put_str(&mut buf, s));
+            buf.extend([
+                pos(&PROTOS, &b.protocol),
+                kind_tag(b.delivery),
+                u8::from(b.required),
+                pos(&BINDINGS, &b.source),
+            ]);
+        }
+        put_u64(&mut buf, plan.connect.exports.len() as u64);
+        for e in &plan.connect.exports {
+            buf.push(kind_tag(e.kind));
+            put_str(&mut buf, &e.key);
+            put_str(&mut buf, &e.slot);
+            buf.push(pos(&PROTOS, &e.protocol));
+            put_str(&mut buf, &e.address);
+        }
+        put_u64(&mut buf, receipts.len() as u64);
+        receipts.iter().for_each(|r| put_str(&mut buf, r));
+        let reply = hirsel_core_eval::validate::run_program(
+            "hirsel.dev-session-plan.v1",
+            include_bytes!(concat!("../../dev-session-plan.", "ir")),
+            include_bytes!(concat!("../../dev-session-plan.", "digest")),
+            buf,
+        )
+        .map_err(|e| {
+            refusal(
+                plan,
+                &plan.key,
+                "",
+                format!("dev session planner failed: {e}"),
+            )
+        })?;
+        decode_session_plan(plan, &reply).ok_or_else(|| {
+            refusal(
+                plan,
+                &plan.key,
+                "",
+                "malformed dev session plan reply".into(),
+            )
+        })?
+    }
+}
+
+fn decode_session_plan(
+    plan: &CheckedPlan,
+    reply: &[u8],
+) -> Option<Result<SessionPlan, Diagnostic>> {
+    let mut at = 0usize;
+    let byte = |at: &mut usize| -> Option<u8> {
+        let v = *reply.get(*at)?;
+        *at += 1;
+        Some(v)
+    };
+    let flag = |at: &mut usize| match byte(at)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let word = |at: &mut usize| -> Option<usize> {
+        let v = u64::from_le_bytes(reply.get(*at..*at + 8)?.try_into().ok()?);
+        *at += 8;
+        usize::try_from(v).ok()
+    };
+    let text = |at: &mut usize| -> Option<String> {
+        let n = word(at)?;
+        let s = std::str::from_utf8(reply.get(*at..*at + n)?)
+            .ok()?
+            .to_owned();
+        *at += n;
+        Some(s)
+    };
+    let ep = |at: &mut usize| -> Option<EndpointArg> {
+        Some(EndpointArg {
+            consumer: text(at)?,
+            slot: text(at)?,
+            provider: text(at)?,
+            export: text(at)?,
+            address: text(at)?,
+            protocol: *PROTOS.get(byte(at)? as usize)?,
+            required: flag(at)?,
+            source: *BINDINGS.get(byte(at)? as usize)?,
+        })
+    };
+    match byte(&mut at)? {
+        1 => {
+            let (key, slot, msg) = (text(&mut at)?, text(&mut at)?, text(&mut at)?);
+            (at == reply.len()).then(|| Err(refusal(plan, &key, &slot, msg)))
+        }
+        0 => {
+            let members = (0..word(&mut at)?)
+                .map(|_| {
+                    let key = text(&mut at)?;
+                    let runtime = if flag(&mut at)? {
+                        Runtime::Program
+                    } else {
+                        Runtime::Place
+                    };
+                    let (package, foreground) = (text(&mut at)?, flag(&mut at)?);
+                    let exports = (0..word(&mut at)?)
+                        .map(|_| {
+                            Some(Export {
+                                name: text(&mut at)?,
+                                protocol: *PROTOS.get(byte(&mut at)? as usize)?,
+                                fixed: text(&mut at)?,
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    let args = (0..word(&mut at)?)
+                        .map(|_| Some(ServiceArg::ArgEndpoint(ep(&mut at)?)))
+                        .collect::<Option<Vec<_>>>()?;
+                    let env = (0..word(&mut at)?)
+                        .map(|_| {
+                            let name = text(&mut at)?;
+                            let v = if flag(&mut at)? {
+                                EnvValue::Endpoint(ep(&mut at)?)
+                            } else {
+                                EnvValue::Clear
+                            };
+                            Some((name, v))
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    let waits = (0..word(&mut at)?)
+                        .map(|_| {
+                            let peer = text(&mut at)?;
+                            let p = if flag(&mut at)? {
+                                Predicate::Healthy
+                            } else {
+                                Predicate::Started
+                            };
+                            Some((peer, p))
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    Some(Member {
+                        key,
+                        runtime,
+                        package,
+                        foreground,
+                        exports,
+                        args,
+                        env,
+                        waits,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let tools = (0..word(&mut at)?)
+                .map(|_| {
+                    Some(Tool {
+                        tool: text(&mut at)?,
+                        package: text(&mut at)?,
+                        input: text(&mut at)?,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (at == reply.len()).then_some(Ok(SessionPlan {
+                workspace: plan.workspace.clone(),
+                app: plan.key.clone(),
+                members,
+                tools,
+                disconnected: plan.selection.disconnected,
+            }))
+        }
+        _ => None,
+    }
 }

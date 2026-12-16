@@ -176,6 +176,7 @@ fn main() -> io::Result<()> {
             "lean_audit" => "hirsel.lean-audit.v1",
             "lean_syntax" => "hirsel.lean-syntax.v1",
             "app_image" => "hirsel.app-image.v1",
+            "dev_session_plan" => "hirsel.dev-session-plan.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
             "doc_examples" => "hirsel.doc-examples.v1",
             "docs_library" => "hirsel.docs-library.v1",

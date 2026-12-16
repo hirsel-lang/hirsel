@@ -78,7 +78,7 @@ impl Front {
             .map(|f| Route {
                 host: f.slot.to_ascii_lowercase(),
                 prefix: f.value.clone(),
-                input: super::plan::route_input(&f.slot, &f.value),
+                input: super::session::route_input(&f.slot, &f.value),
             })
             .collect();
         let private = plan

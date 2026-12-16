@@ -6,7 +6,6 @@
 //! order, and starts declared development tools behind the [`ready`] channel.
 pub mod attach;
 mod places;
-mod plan;
 pub mod proxy;
 pub mod ready;
 mod session;
@@ -14,9 +13,11 @@ mod supervise;
 mod wire;
 
 pub use places::{PlaceCatalog, Places};
-pub use plan::{EnvValue, Export, Member, Predicate, Runtime, SessionPlan, Tool};
 pub use proxy::Front;
-pub use session::{DevSession, Error, Local, Options, ProgramLaunch, Reload, Review, resolve};
+pub use session::{
+    DevSession, EnvValue, Error, Export, Local, Member, Options, Predicate, ProgramLaunch, Reload,
+    Review, Runtime, SessionPlan, Tool, resolve,
+};
 pub use supervise::{
     Build, Built, Event, Processes, ReadyChannel, Reservations, Restarts, Shared, TOOL_STARTS,
     command, turn,

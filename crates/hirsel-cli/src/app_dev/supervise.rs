@@ -7,8 +7,8 @@
 //! every group it started when the session ends. [`turn`] is one supervision step: answer
 //! ready announcements, reap ended children and start the next generation of a tool that
 //! ended.
-use super::plan::Predicate;
 use super::ready::{self, ReadyGate};
+use super::session::Predicate;
 use super::session::{DevSession, Error, Local, ProgramLaunch};
 use super::wire::Catalog;
 use hirsel_core_driver::app::{CheckedPlan, Protocol};
