@@ -105,7 +105,6 @@ pub mod prelude {
     pub use crate::native::staged::StagedProduct;
     pub use crate::native::staged::cranelift::StagedCraneliftProduct;
     pub(crate) use crate::native::std_release::StdReleaseProduct;
-    pub(crate) use crate::native::std_release::image::ImageProduct;
     pub use crate::native::variant_publish::VariantPublishVariant;
     pub use crate::native_debug::bundle::BundleProduct;
     pub(crate) use crate::native_entry::NativeEntryProduct;

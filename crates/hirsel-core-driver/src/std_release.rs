@@ -53,10 +53,10 @@ pub(super) use adjacency_laws::residual_roots;
 use finish::finish;
 #[path = "std_release/held.rs"]
 mod held;
-#[path = "std_release/image.rs"]
-pub(crate) mod image;
 #[path = "std_release/prebuild.rs"]
 mod prebuild;
+#[path = "std_release/stage.rs"]
+mod stage;
 use prebuild::lower;
 #[path = "std_release/objects.rs"]
 mod objects;
@@ -639,7 +639,7 @@ impl StdReleaseProduct for CheckProduct {
     ) -> Result<PrebuiltStd, NativeStop> {
         let build = hirsel_core_layout::Target::from_triple(target)
             .ok_or_else(|| NativeStop::Entry(format!("`target` names no target {target}")))?;
-        let (units, modules) = self.image_side(build, roots, &store, false)?;
+        let (units, modules) = stage::units(self, build, roots, &store, false)?;
         Ok(PrebuiltStd {
             compiler: self.compiler,
             target: target.to_owned(),
@@ -658,7 +658,7 @@ impl StdReleaseProduct for CheckProduct {
     ) -> Result<PrebuiltStd, NativeStop> {
         let roots = self.fixed_library_roots(|_| true)?;
         let store = Store::cas_artifact(&directory.join(PREBUILT))?;
-        let (units, modules) = self.image_side(target, roots, &store, true)?;
+        let (units, modules) = stage::units(self, target, roots, &store, true)?;
         Ok(PrebuiltStd {
             compiler: self.compiler,
             target: target.triple().to_owned(),
