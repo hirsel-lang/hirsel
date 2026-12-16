@@ -119,6 +119,14 @@ pub fn finish_materialisation() {
     release_unused_pages();
 }
 
+pub fn release_frontend() {
+    if serving() {
+        let (id, _) = current();
+        PARSED.release(&|owner, _| owner == id);
+        RESOLVED.release(&|owner, _| owner == id);
+    }
+}
+
 pub fn release_materialisation() {
     if retaining() || workspace() {
         let (id, _) = current();

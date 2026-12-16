@@ -10,7 +10,7 @@ pub trait VariantPublishVariant {
     /// Publish *this* product: neither a customer recipe nor a receipt from another
     /// source of the same recipe may supply the template hash.
     fn publish(
-        &self,
+        self,
         gate: &VariantEvidence,
         tree: &Submission<'_>,
         options: &NativeOptions,
@@ -22,7 +22,7 @@ pub trait VariantPublishVariant {
 
 impl VariantPublishVariant for Variant {
     fn publish(
-        &self,
+        mut self,
         gate: &VariantEvidence,
         tree: &Submission<'_>,
         options: &NativeOptions,
@@ -52,6 +52,19 @@ impl VariantPublishVariant for Variant {
             ));
         }
         let rows = production.pin_rows(gate, approved)?;
+        // Both variants have proved their pins. Recipe sites use source text and
+        // item offsets, so the parse trees can leave before specialization.
+        crate::working_sets::release_frontend();
+        if let Some(product) = std::sync::Arc::get_mut(&mut self.product) {
+            for file in &mut product.files {
+                if let Some(file) = std::sync::Arc::get_mut(file)
+                    && let Some(syntax) = std::sync::Arc::get_mut(&mut file.syntax)
+                {
+                    syntax.tree = Default::default();
+                }
+            }
+        }
+        crate::working_sets::release_unused_pages();
         let reached = self.product.reachable_recipe(&production.entry, options)?;
         let (root, recipe) = self
             .product

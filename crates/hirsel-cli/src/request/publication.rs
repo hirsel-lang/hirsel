@@ -9,7 +9,7 @@ use hirsel_pkg::root_evidence::Submission;
 use hirsel_pkg_registry::package_resolve::Resolution;
 use hirsel_pkg_registry::package_sources::PackageSources;
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub(super) struct Request {
     dir: PathBuf,
@@ -46,7 +46,6 @@ impl Request {
         directory: &Option<PathBuf>,
         mut options: NativeOptions,
         (code, n_place): (&CodeStore, Option<u64>),
-        store: &Path,
         meter: &mut Meter,
     ) -> Result<ContentHash, Box<dyn Error>> {
         let directory = directory.as_deref().ok_or("publication needs a package")?;
@@ -74,6 +73,7 @@ impl Request {
             (false, false, false),
             Some(&mut options),
         )?;
+        let store = &options.cas;
         let mut driver = Driver::new(compiler);
         let gate = {
             let gate = Resolution::resolve_tests(workspace()?, self.store, true)?;
@@ -83,10 +83,10 @@ impl Request {
                 .map(Variant::into_evidence)
         };
         hirsel_core_driver::working_sets::release_unused_pages();
-        let production =
+        let checked =
             driver.check_publication_variant(&tree, &production, &selected, false, store, meter)?;
-        let (root, evidence) =
-            production.publish(&gate?, &tree, &options, code, n_place, approved)?;
+        drop(production);
+        let (root, evidence) = checked.publish(&gate?, &tree, &options, code, n_place, approved)?;
         std::fs::write(self.dir.join(PUBLISH_RECEIPT), evidence.encode()?)?;
         Ok(root)
     }

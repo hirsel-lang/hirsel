@@ -9,6 +9,100 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 #[test]
+fn cold_hosted_place_publishes_within_one_gib() {
+    let test = concat!(
+        module_path!(),
+        "::cold_hosted_place_publishes_within_one_gib"
+    );
+    if !test_installation::in_installed_harness(test.split_once("::").unwrap().1) {
+        return;
+    }
+    hirsel_core_eval::validate::install();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let app = dir.join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(
+        app.join("hirsel.hcfg"),
+        include_bytes!("../testdata/hosted_open_place/hirsel.hcfg"),
+    )
+    .unwrap();
+    fs::write(
+        app.join("main.hirsel"),
+        include_bytes!("../testdata/hosted_open_place/main.hirsel"),
+    )
+    .unwrap();
+    hirsel_pkg_registry::package_lock::scaffold(&app).unwrap();
+    let lock = fs::read(app.join("hirsel.lock")).unwrap();
+    let tree = Tree {
+        package: ".".into(),
+        files: ["hirsel.hcfg", "hirsel.lock", "main.hirsel"]
+            .map(|name| (name.to_owned(), fs::read(app.join(name)).unwrap()))
+            .into(),
+        ..Tree::default()
+    };
+    let approvals = Approvals {
+        packages: hirsel_pkg::package_lock::pinned_roots(&lock)
+            .unwrap()
+            .into_iter()
+            .map(|(_, root, _)| root.0)
+            .collect(),
+        ..Default::default()
+    };
+    let compiler = compiler_at(test_installation::path().join("hirsel"));
+    let runtime = dir.join("run");
+    let cache = dir.join("cache");
+    let identity = hirsel_compiler_id::IDENTITY;
+    let stores =
+        super::super::stores::Stores::open(identity, dir, Duration::from_secs(86400)).unwrap();
+    let admission = Admission::open(
+        identity,
+        dir,
+        stores.records(),
+        super::super::limits(),
+        64 << 20,
+        Default::default(),
+    )
+    .unwrap()
+    .compile_with(Arc::new(move |args| {
+        let mut command = compiler(args)?;
+        command
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("HIRSEL_CACHE_DIR", &cache)
+            .env("HIRSEL_JOBS", "2");
+        Ok(command)
+    }));
+    assert_eq!(admission.publish_limits.memory_bytes, 1 << 30);
+    let cancel = AtomicBool::new(false);
+    let outcome = publish(
+        &admission,
+        &tree,
+        Some(HubSource {
+            image_bytes: 64 << 20,
+            supplied: vec![],
+        }),
+        None,
+        &approvals,
+        &cancel,
+        Instant::now() + Duration::from_millis(admission.publish_limits.wall_ms),
+    );
+    let mut stop = (admission.compiler)(&["serve".into(), "--stop".into()]).unwrap();
+    assert!(stop.status().unwrap().success());
+    let (root, _, hub) = outcome.unwrap().unwrap();
+    let evidence = hub.unwrap().evidence;
+    assert_eq!(evidence.inputs.recipe, root.0);
+    assert_eq!(evidence.inputs.lock, <[u8; 32]>::from(Sha256::digest(lock)));
+    let mut bytes = Vec::new();
+    admission
+        .code
+        .open(ObjectKind::Recipe, root)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(ObjectKind::Recipe.hash(&bytes), root);
+}
+
+#[test]
 fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
     let test = concat!(
         module_path!(),

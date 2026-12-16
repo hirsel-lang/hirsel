@@ -579,11 +579,12 @@ fn run_compiler_request(
     request.capture_for_build(observe)?;
     let mut driver = launch::driver(compiler, diagnostic_paths.clone());
     test_command::configure_grants(&mut driver, test_runs.as_ref(), test_sim, &corpus_path);
-    if recipe_command && let Some(install) = &installed {
+    let prepare_library = recipe_command && publication.is_none();
+    if prepare_library && let Some(install) = &installed {
         driver.select_prepared_library(install, &target, &mut request)?;
     }
     let mut sources = hirsel_core_driver::SourceFiles::of(&request, diagnostic_paths);
-    if command != "image" && inspect_library.is_none() {
+    if command != "image" && inspect_library.is_none() && publication.is_none() {
         let product = core_product
             .clone()
             .unwrap_or_else(|| request.store.join("products"));
@@ -668,11 +669,10 @@ fn run_compiler_request(
     let record = request_key
         .as_ref()
         .filter(|_| recordable && !launch::repairing_damaged_body());
-    if let Some(publication) = publication {
+    if let Some(sealed) = publication {
         let options = prepared.ok_or("a recipe build prepares native options")??;
-        let code = (&code_store, n_place);
-        let root =
-            publication.publish(compiler, &dir, options, code, &request.store, &mut meter)?;
+        drop((request, sources, installed_std));
+        let root = sealed.publish(compiler, &dir, options, (&code_store, n_place), &mut meter)?;
         return conclude(release::published(root, json, &meter, metrics)?);
     }
     driver.schema_limits = schema_limits.unwrap_or_default();
