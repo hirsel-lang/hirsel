@@ -172,6 +172,7 @@ fn main() -> io::Result<()> {
             "lean_bindings" => "hirsel.lean-bindings.v1",
             "app_image" => "hirsel.app-image.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
+            "doc_examples" => "hirsel.doc-examples.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
             "interface_view" => "hirsel.interface-view.v1",
             "show_settings" => "hirsel.show-settings.v1",

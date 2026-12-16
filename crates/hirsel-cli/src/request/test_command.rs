@@ -15,7 +15,7 @@ use hirsel_test_runner::{test_run, test_run::Runner};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-#[path = "test_docs.rs"]
+#[path = "doc_examples.rs"]
 mod docs;
 pub(super) use docs::examples;
 
