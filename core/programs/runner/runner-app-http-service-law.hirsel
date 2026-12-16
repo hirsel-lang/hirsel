@@ -231,6 +231,18 @@ fn svc_callback(
     tx: LocalTx,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let path = std.http.path(req)
+    if path == b"/deadline" {
+        std.clock.sleep_ns(tx.clock, 20000000u64)
+        let Ok(Refused(Deadline)) = local.call(tx, svc_add_entry(), 100u32, 10u32) else {
+            return std.http.empty_reply(500u16, false)
+        }
+        let key = client.entry_key(svc_who_entry())
+        let arg = result.unwrap(client.callee_argument(svc_who_entry(), ()))
+        let Refused(Deadline) = ctx.call_unrecovered(context, take key, take arg, 10u32) else {
+            return std.http.empty_reply(500u16, false)
+        }
+        return svc_text(200u16, b"expired")
+    }
     if path == b"/who" || path == b"/missing" {
         let answer = local.call(tx, svc_who_entry(), (), 1000u32)
         if let Ok(Returned(Ok(subject))) = view answer {
@@ -379,6 +391,17 @@ fn svc_work(mut app: SvcApp, stop: WorkerStop, tx: LocalTx) -> WorkerPass waits 
     let action = order % 10u32
     let (status, value) = if action == 1u32 {
         let answer = local.call(tx, svc_add_entry(), 1u32, 1000u32)
+        (svc_status(answer), svc_total(answer))
+    } else if action == 4u32 {
+        std.clock.sleep_ns(tx.clock, 600000000u64)
+        let Ok(Refused(Deadline)) = local.call(tx, svc_add_entry(), 100u32, 0u32) else {
+            fail("the worker accepted a zero deadline")
+        }
+        let Ok(Returned(Ok(subject))) = local.call(tx, svc_who_entry(), (), 500u32) else {
+            fail("a late unrecovered call lost its own deadline")
+        }
+        assert(subject == b"service")
+        let answer = local.call(tx, svc_add_entry(), 1u32, 500u32)
         (svc_status(answer), svc_total(answer))
     } else if action == 2u32 {
         let answer = local.call(tx, svc_revoking_entry(), 1u32, 1000u32)
@@ -531,6 +554,7 @@ fn svc_config(
     let mut app = svc_http(take seed, take managed)
     for path in [
         "/add",
+        "/deadline",
         "/who",
         "/revoke",
         "/release",
@@ -550,6 +574,9 @@ fn svc_config(
         }
         let policy = service_policy(r, provider, svc_service(), svc_callees())
         let mut calls: List[Bytes] = list.new()
+        if path == "/deadline" {
+            list.push(mut calls, client.entry_key(svc_who_entry()))
+        }
         if path == "/latch" {
             list.push(mut calls, svc_restore_key())
         }
@@ -676,6 +703,7 @@ fn app_http_service_callback_authority(
     svc_expect(n, c, addr, "/who", "guest", 200u16, b"service")
     svc_expect(n, c, addr, "/sibling", "guest", 200u16, b"guest")
     svc_expect(n, c, addr, "/sibling", "member", 200u16, b"member")
+    svc_expect(n, c, addr, "/deadline", "guest", 200u16, b"expired")
     svc_expect(n, c, addr, "/add", "guest", 200u16, b"total=5")
     for path in ["/unlisted", "/ingress", "/kind", "/mode", "/missing"] {
         svc_expect(n, c, addr, path, "guest", 403u16, b"")
@@ -763,6 +791,65 @@ fn svc_order_expect(
 }
 
 @test
+fn app_http_service_worker_deadlines(tasks: Tasks) -> Result[(), ()] waits {
+    let (take world, clock) = std.sim.world.new(1u64, 600000000u64, 600u64)
+    let driver = task.spawn(tasks, bytes 65536u64, take world, std.sim.world.drive_until_cancelled)
+    let reg = http_reg_data(result.unwrap(placed(svc_place, HTTP_LAW_PLACE_BYTES)))
+    let service = Some(admitted(svc_service(), None, list.new(), 0, 0, 65536, 65536))
+    let callees = svc_callees()
+    let (inbox, posts): (Sender[RelayEvent], Receiver[RelayEvent]) = channel.new(2u64)
+    let (credit, _credits): (Sender[()], Receiver[()]) = channel.new(2u64)
+    let (head, _requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let route = ServiceRoute(
+        relay: Relay(
+            inbox: take inbox,
+            end_credit: channel.sender(credit),
+            credit: take credit,
+            head: take head,
+        ),
+        clock,
+        tasks,
+        activation: None,
+        request_arrived: None,
+        deadline: 60000000000u64,
+        watch: None,
+        expires: None,
+    )
+    let denied: core.Cell[bool] = cell.new(false)
+    let live: scoped fn() -> bool waits = scoped fn() -> bool {
+        true
+    }
+    let call = scoped fn(deadline_ms: u32) -> LocalAnswer waits {
+        let ask = LocalAsk(
+            key: client.entry_key(svc_who_entry()),
+            kind: Transact,
+            local: true,
+            arg: result.unwrap(client.callee_argument(svc_who_entry(), ())),
+            deadline_ms,
+            at: None,
+        )
+        service_dispatch(reg, service, callees, route, denied, live, take ask)
+    }
+    for (ms, end) in [(500u32, 1100000000u64), (60000u32, 60000000000u64)] {
+        let LocalUnknown = call(ms) else {
+            fail("an unanswered local post must be unknown")
+        }
+        let Ok(LocalAsk(sent, _, _)) = channel.try_receive(posts) else {
+            fail("missing service post")
+        }
+        assert(sent.deadline == end && host.mono_ns(clock) == end)
+    }
+    let LocalRefused(Deadline) = call(500u32) else {
+        fail("a new call extended the expired pass")
+    }
+    let Error(Empty) = channel.try_receive(posts) else {
+        fail("the expired pass posted a call")
+    }
+    let _ = std.task.cancel_join(take driver)
+    Ok(())
+}
+
+@test
 fn app_http_service_installed_worker(
     c: Clock,
     r: Random,
@@ -792,6 +879,7 @@ fn app_http_service_installed_worker(
     svc_order_expect(c, orders, reports, 63u32, 200u16, 1u32, true)
     svc_order_expect(c, orders, reports, 73u32, 200u16, 1u32, true)
     svc_order_expect(c, orders, reports, 81u32, 200u16, 3u32, true)
+    svc_order_expect(c, orders, reports, 94u32, 200u16, 4u32, true)
     svc_end(take served, take sources)
     loop {
         match channel.try_receive(reports) {
