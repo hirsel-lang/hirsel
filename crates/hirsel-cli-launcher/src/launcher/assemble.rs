@@ -65,6 +65,26 @@ fn cached_assembly<T>(
 #[path = "assembly_collection_law.rs"]
 mod collection_law;
 
+fn check_image_bytes(
+    executor: ServingExecutor,
+    actual: u64,
+    allowed: u64,
+    mut diagnostic: impl Write,
+) -> Result<(), Failure> {
+    if actual <= allowed {
+        return Ok(());
+    }
+    let stage = match executor {
+        ServingExecutor::Packed => "packed module",
+        ServingExecutor::Dedicated(_) => "dedicated executable",
+    };
+    let _ = writeln!(
+        diagnostic,
+        "hirsel launcher: publication refused during {stage} assembly (ImageBytes, actual {actual} bytes, allowed {allowed} bytes by host.places.image_bytes)"
+    );
+    Err(Failure::ImageFull(allowed))
+}
+
 fn native_assembly_failure(error: NativeStop) -> Failure {
     match error {
         NativeStop::Pack7 { row, symbol, class } => Failure::Pack7 {
@@ -262,9 +282,7 @@ pub(super) fn assemble<'a>(
         let hub_image = hub
             .as_ref()
             .map(|hub| {
-                if len > hub.image_bytes {
-                    return Err(Failure::ImageFull(hub.image_bytes));
-                }
+                check_image_bytes(executor, len, hub.image_bytes, io::stderr())?;
                 Ok((len, recipe_bytes, inspect(Some(hub))?))
             })
             .transpose()?;
@@ -294,10 +312,8 @@ pub(super) fn assemble<'a>(
             return Ok((None, None));
         };
         let len = image.metadata().map_err(|why| unassembled(&why))?.len();
-        if let Some(hub) = &hub
-            && len > hub.image_bytes
-        {
-            return Err(Failure::ImageFull(hub.image_bytes));
+        if let Some(hub) = &hub {
+            check_image_bytes(executor, len, hub.image_bytes, io::stderr())?;
         }
         let answer = describe_template(
             bind(digest),

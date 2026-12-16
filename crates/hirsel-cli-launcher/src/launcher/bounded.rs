@@ -170,6 +170,23 @@ pub(in crate::launcher) fn run(
             ),
         )));
     }
+    // Compiler workers share the publisher's memory allowance. Use the
+    // native emitter's 512 MiB per worker and respect narrower job caps.
+    if matches!(child_kind, PublishChild::Build | PublishChild::Gate) {
+        let workers = (limits.memory_bytes / (512 << 20)).max(1);
+        let requested = command
+            .get_envs()
+            .find(|(name, _)| *name == "HIRSEL_JOBS")
+            .and_then(|(_, value)| value);
+        if requested.is_none_or(|value| {
+            value
+                .to_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|n| n > workers)
+        }) {
+            command.env("HIRSEL_JOBS", workers.to_string());
+        }
+    }
     command
         .env("HIRSEL_MEMORY_LIMIT", limits.memory_bytes.to_string())
         .process_group(0)

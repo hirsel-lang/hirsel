@@ -662,12 +662,22 @@ impl Publication {
                     ));
                 }
             }
+            // Read packed bodies together without retaining a decoded closure.
+            // The join and the link must still see canonical identity order.
+            let mut views: Vec<_> = self.units.iter().collect();
+            if views
+                .iter()
+                .any(|(_, u)| matches!(u.module, UnitModule::Admitted(_)) && u.pack().is_some())
+            {
+                views.sort_by_key(|(_, unit)| unit.pack());
+                views.retain(|(_, unit)| defines_view(&unit.unbound()));
+                views.sort_unstable_by_key(|(id, _)| *id);
+            }
             let contracts = recipe_contracts(
                 candidates
                     .into_iter()
-                    .chain(self.units.iter().map(|(id, u)| (id, u.unbound()))),
+                    .chain(views.into_iter().map(|(id, u)| (id, u.unbound()))),
             )?;
-            // Every unit in identity order, as one map of them gives it.
             let mut all = self
                 .units
                 .into_iter()
@@ -681,7 +691,7 @@ impl Publication {
                         .map(|(identity, hit)| (identity, Err(hit))),
                 )
                 .collect::<Vec<_>>();
-            all.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            all.sort_by_key(|(_, unit)| unit.as_ref().ok().and_then(|(unit, _)| unit.pack()));
             let results = unit::assemble_in_order(&options, all, |(identity, unit)| {
                 match unit {
                     Ok((
@@ -798,6 +808,7 @@ impl Publication {
                 objects.push(object);
                 kept.extend(record);
             }
+            objects.sort_unstable_by(|a, b| a.instance.cmp(&b.instance));
             if let Some(index) = &self.index
                 && kept != index.read.units
             {

@@ -19,7 +19,7 @@ pub(super) fn dedicated_setup(
     recipe: &Recipe,
     link_archives: &LinkArchives,
     is_place: bool,
-    options: NativeOptions,
+    mut options: NativeOptions,
     std: Option<&StdSide>,
 ) -> Result<DedicatedSetup, NativeStop> {
     let target = hirsel_core_layout::Target::from_triple(&options.target)
@@ -27,6 +27,16 @@ pub(super) fn dedicated_setup(
         .ok_or_else(|| {
             NativeStop::Entry(format!("unsupported recipe target {}", options.target))
         })?;
+    // A dedicated Place carries the whole serving closure in its executable.
+    // Select the compact profile before deriving both the object keys and
+    // the assembly fingerprint, including for the launcher's early lookup.
+    if is_place
+        && options.output_kind == OutputKind::Executable
+        && options.backend == Backend::Cranelift
+        && !options.codegen.optimized()
+    {
+        options.codegen = hirsel_core_ids::CodegenProfile::Size;
+    }
     let (tools, link) = match &options.observed {
         Some(observed) => observed.as_ref().clone(),
         None => crate::tool_inputs::native_toolchain(&options)?,
@@ -104,7 +114,7 @@ pub(super) fn dedicated_setup(
 }
 
 impl crate::code_admission::RuntimeRelease {
-    /// For non-optimised (Cranelift) Dedicated builds, compute `(toolchain, link_closure)`
+    /// For dedicated builds without release std, compute `(toolchain, link_closure)`
     /// directly from the admitted closure without reading any bodies. Returns `Ok(None)`
     /// for optimised LLVM builds, which resolve `std_side` in `assemble_image_or_cached`.
     pub fn dedicated_assembly_key(

@@ -12,6 +12,78 @@ use hirsel_core_ids::ContentHash;
 use std::{fs, time::Duration};
 
 #[test]
+fn publication_uses_the_resolved_host_image_allowance() {
+    use super::{ServingExecutor, check_image_bytes};
+    use crate::launch_settings::{Assignments, HostPolicy, PLACE_IMAGE_BYTES};
+
+    let policy = |limit: u64| {
+        let mut settings = Assignments::default();
+        settings
+            .insert(&format!("host.places.image_bytes={limit}"))
+            .unwrap();
+        let host = HostPolicy::resolve(&mut settings, None).unwrap();
+        settings.finish().unwrap();
+        host
+    };
+    let strict = policy(64 << 20);
+    let default = HostPolicy::default();
+    let raised = policy(192 << 20);
+    for form in [
+        ServingExecutor::Packed,
+        ServingExecutor::Dedicated("approved Room"),
+    ] {
+        for actual in [107_588_232, 110_050_088] {
+            let check = |host: HostPolicy| {
+                check_image_bytes(form, actual, host.place_image_bytes, std::io::sink())
+            };
+            assert_eq!(check(strict), Err(Failure::ImageFull(64 << 20)));
+            assert_eq!(check(raised), Ok(()));
+            let expected = PLACE_IMAGE_BYTES.default.unwrap();
+            assert_eq!(
+                check(default),
+                if expected >= actual {
+                    Ok(())
+                } else {
+                    Err(Failure::ImageFull(expected))
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn publication_image_refusal_reports_stage_and_exact_lengths() {
+    use super::{ServingExecutor, check_image_bytes};
+
+    for (executor, stage) in [
+        (ServingExecutor::Packed, "packed module"),
+        (
+            ServingExecutor::Dedicated("approved Room"),
+            "dedicated executable",
+        ),
+    ] {
+        let mut diagnostic = Vec::new();
+        let limit = 64 << 20;
+        check_image_bytes(executor, limit, limit, &mut diagnostic).unwrap();
+        assert!(diagnostic.is_empty());
+        assert_eq!(
+            check_image_bytes(executor, limit + 1, limit, &mut diagnostic),
+            Err(Failure::ImageFull(limit))
+        );
+        assert_eq!(
+            String::from_utf8(diagnostic).unwrap(),
+            format!(
+                "hirsel launcher: publication refused during {stage} assembly (ImageBytes, actual 67108865 bytes, allowed 67108864 bytes by host.places.image_bytes)\n"
+            )
+        );
+        assert_eq!(
+            check_image_bytes(executor, limit + 1, limit, &mut [][..]),
+            Err(Failure::ImageFull(limit))
+        );
+    }
+}
+
+#[test]
 fn cached_assembly_survives_collection_until_it_can_be_reserved() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();

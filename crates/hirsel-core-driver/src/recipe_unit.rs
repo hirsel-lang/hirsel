@@ -9,10 +9,7 @@ pub(super) fn assemble_in_order<T: Send, R: Send>(
     emit: impl Fn(T) -> Result<R, NativeStop> + Sync,
 ) -> Result<Vec<R>, NativeStop> {
     use crate::meter::law_report;
-    if options.backend != Backend::Cranelift
-        || options.codegen.optimized()
-        || options.remote.is_some()
-    {
+    if options.backend != Backend::Cranelift || options.remote.is_some() {
         return units.into_iter().map(emit).collect();
     }
     let pool = hirsel_guard::Pool {
@@ -279,9 +276,12 @@ impl Publication {
         source: Arc<crate::code_admission::BodySource>,
     ) -> Result<Self, AdmissionError> {
         let entry = &recipe.serve().expect("verified main").identity;
-        let units = export
-            .units
-            .iter()
+        // Lazy annexes share a small decoded pack cache. Visit neighbours
+        // together and use the current lease even for retained verdicts.
+        let mut ordered: Vec<_> = export.units.iter().collect();
+        ordered.sort_by_key(|(_, unit)| unit.code.pack);
+        let units = ordered
+            .into_iter()
             .map(|(identity, unit)| {
                 let values: crate::instances::Bindings = (!unit.values.is_empty()).then(|| {
                     unit.values
@@ -309,7 +309,7 @@ impl Publication {
                         code: unit.code,
                         module,
                         values,
-                        annex: Arc::clone(unit.annex.shared()),
+                        annex: Arc::clone(unit.annex.shared_from(&source)),
                         builtins: unit.builtins.clone(),
                         memo: None,
                         coverage: None,
