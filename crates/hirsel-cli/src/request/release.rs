@@ -375,12 +375,17 @@ pub(super) fn published(
 type ManifestError = Box<dyn std::error::Error>;
 
 fn manifest_program(facts: impl serde::Serialize) -> Result<Vec<u8>, ManifestError> {
-    Ok(hirsel_core_eval::validate::run_program(
+    let input = hirsel_core_ids::encoding::encode_fixed(&facts)?;
+    Ok(run_manifest(input)?)
+}
+
+pub(crate) fn run_manifest(input: Vec<u8>) -> Result<Vec<u8>, String> {
+    hirsel_core_eval::validate::run_program(
         "hirsel.release-manifest.v1",
         include_bytes!(concat!("../../release-manifest.", "ir")),
         include_bytes!(concat!("../../release-manifest.", "digest")),
-        hirsel_core_ids::encoding::encode_fixed(&facts)?,
-    )?)
+        input,
+    )
 }
 
 fn manifest_suffix(

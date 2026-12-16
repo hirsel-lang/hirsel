@@ -77,7 +77,7 @@ impl Project {
         p.write(
             "desktop/exec.hcfg",
             &format!(
-                r#"exec_v1.Policy(install: None, profiles: [("index", Profile(image: "/usr/bin/indexer", sha256: "{}", argv0: "indexer", args: [[Lit("--scan"), Any]], env: [("LANG", Caller)], dirs: [("work", "/var/empty")]))])"#,
+                r#"exec_v1.Policy(install: None, profiles: [("index", Profile(image: "/usr/bin/indexer", sha256: "{}", argv0: "indexer", args: [[Lit("--scan"), Any], [Lit("--files"), Rest]], env: [("LANG", Caller), ("MODE", Fixed("a\"b\\c"))], dirs: [("work", "/var/empty")], terminal: true))])"#,
                 "0".repeat(64)
             ),
         );
@@ -213,6 +213,15 @@ fn app_bundle_default_build_installs_every_built_member() {
     assert_eq!(install.target, target);
     assert!(install.files.contains_key("libexec/index"));
     assert!(install.files.contains_key("assets/themes/base.css"));
+    let index = &before.profiles["index"];
+    assert_eq!(index.argv0, "indexer");
+    assert_eq!(index.fixed["MODE"], "a\"b\\c");
+    assert_eq!(Path::new(&index.dirs["work"]), root);
+    let rules = before.rules();
+    assert!(rules.permits("index", &[b"--scan", b"x"], &["LANG"], "work", true));
+    assert!(rules.permits("index", &[b"--files", b"x", b"y"], &[], "work", false));
+    assert!(!rules.permits("index", &[b"--scan", b"x", b"y"], &[], "work", false));
+    assert!(!rules.permits("index", &[b"--scan", b"x"], &["MODE"], "work", false));
     let digest = before.digest;
     before.pin_images().unwrap();
 

@@ -23,7 +23,6 @@
 //! job keeps its `ReadOnlyDir` and the manifest records its slot with no installed grant.
 mod layout;
 mod native;
-mod policy;
 #[cfg(test)]
 mod tests;
 
@@ -290,6 +289,48 @@ struct Read {
     profiles: BTreeMap<String, exec_v1::Profile>,
     /// The paths of the member's `InstalledDir` grants.
     installed: Vec<String>,
+}
+
+impl Read {
+    fn install_policy(
+        &self,
+        target: &str,
+        files: &BTreeMap<String, String>,
+        pins: Vec<(&str, String, String)>,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        use exec_v1::{Arg, EnvValue};
+        use hirsel_core_ids::encoding::{encode_fixed, write_fixed_vec as put};
+
+        let mut input = encode_fixed(&(4u8, target, files, pins.len()))?;
+        for (name, image, sha256) in pins {
+            let p = &self.profiles[name];
+            put(&mut input, &(name, image, sha256, &p.argv0, p.args.len()))?;
+            for form in &p.args {
+                put(&mut input, &form.len())?;
+                for arg in form {
+                    match arg {
+                        Arg::Lit(text) => put(&mut input, &(0u8, text))?,
+                        Arg::Any => input.push(1),
+                        Arg::Rest => input.push(2),
+                    }
+                }
+            }
+            put(&mut input, &p.env.len())?;
+            for (key, value) in &p.env {
+                let fixed = match value {
+                    EnvValue::Fixed(text) => Some(text),
+                    EnvValue::Caller => None,
+                };
+                put(&mut input, &(key, fixed))?;
+            }
+            put(&mut input, &p.dirs.len())?;
+            for (label, _) in &p.dirs {
+                put(&mut input, label)?;
+            }
+            put(&mut input, &p.terminal)?;
+        }
+        Ok(crate::request::run_manifest(input)?)
+    }
 }
 
 impl Member {
@@ -565,23 +606,16 @@ impl Member {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        let profiles = pins
-            .iter()
-            .map(|(name, image, sha256)| policy::Installed {
-                name,
-                source: &read.profiles[*name],
-                image: image.clone(),
-                sha256: sha256.clone(),
-            })
-            .collect::<Vec<_>>();
         let names = pins.iter().map(|(n, ..)| n.to_string()).collect::<Vec<_>>();
-        let text = policy::render(target, &put.files, &profiles);
-        put.raw(POLICY, text.as_bytes(), false)?;
+        let policy = read
+            .install_policy(target, &put.files, pins)
+            .map_err(|error| format!("{POLICY}: {error}"))?;
+        put.raw(POLICY, &policy, false)?;
         // Read the policy back as every launch will, so a record the launcher would refuse
         // never ships.
         if names.is_empty() {
-            exec_v1::Policy::read(text.as_bytes(), Limits::default())
-                .map_err(|e| format!("{POLICY}: {}", e.render(None, text.as_bytes())))?;
+            exec_v1::Policy::read(&policy, Limits::default())
+                .map_err(|e| format!("{POLICY}: {}", e.render(None, &policy)))?;
         } else {
             let file = root.join(POLICY).to_string_lossy().into_owned();
             hirsel_core_net::exec::Request::new(file, names.clone())
