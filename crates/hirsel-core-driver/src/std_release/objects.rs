@@ -109,7 +109,7 @@ impl StdSide {
             ))
         };
         let mut linked = BTreeMap::new();
-        let (mut installed_reads, mut installed_bytes) = (0u64, 0u64);
+        let mut installed = BTreeMap::<_, Vec<_>>::new();
         while !next.is_empty() {
             let mut named = Vec::new();
             let mut missed = Vec::new();
@@ -121,15 +121,16 @@ impl StdSide {
                     .expect("a std side with parts has a store");
                 let part = &parts.parts[i];
                 if let Some(object) = &part.object {
-                    let native = stored::read_prebuilt_object(store, object)?;
-                    installed_reads += 1;
-                    installed_bytes += object.length;
                     named.extend(object.adjacency.referenced.iter().cloned());
-                    let bare = Bare {
-                        check: crate::store::checksum(&native.bytes),
-                        ..object.frame
-                    };
-                    linked.insert((source, i), product(store, part.key, bare, native)?);
+                    installed
+                        .entry((
+                            source,
+                            object.frame.address,
+                            object.frame.check,
+                            object.length,
+                        ))
+                        .or_default()
+                        .push((i, part.key, object));
                     continue;
                 }
                 if parts.prebuilt {
@@ -164,6 +165,19 @@ impl StdSide {
             } else {
                 reach(named)?
             };
+        }
+        // Walk adjacency first. Then inflate each reached block once, staging
+        // only selected objects in the same link order as individually stored parts.
+        let (mut installed_reads, mut installed_bytes) = (0u64, 0u64);
+        for ((source, _, _, length), parts) in installed {
+            let store = self.parts[source].store.as_ref().expect("installed store");
+            let block = parts[0].2.block(store)?;
+            installed_bytes += length;
+            for (i, key, object) in parts {
+                let (bare, native) = object.read(&block)?;
+                linked.insert((source, i), product(store, key, bare, native)?);
+                installed_reads += 1;
+            }
         }
         let products: Vec<_> = linked.into_values().collect();
         #[cfg(any(test, feature = "native-test-fixtures"))]

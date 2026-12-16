@@ -68,7 +68,7 @@ mod selection;
 mod stored;
 use stored::{code_name, load_record, named_rows, record_files, whole};
 
-const STD_SCHEMA: u32 = 21;
+const STD_SCHEMA: u32 = 22;
 
 /// The largest body, in LLVM instructions after the std's optimiser, the std
 /// lends a program's inliner. LLVM's inline cost decides each call site; this
@@ -138,6 +138,9 @@ enum Edge {
 struct PartObject {
     frame: Bare,
     length: u64,
+    start: u32,
+    size: u32,
+    check: u64,
     adjacency: Adjacency,
 }
 
@@ -448,7 +451,7 @@ fn installed_record(
     };
     let key = decode::<ContentHash>(&bytes)
         .ok_or_else(|| io::Error::other("an installed release std names no record"))?;
-    let record = load_record(store, key, kin)?
+    let record = load_record(store, key, kin, true)?
         .ok_or_else(|| io::Error::other("an installed release std record is missing"))?;
     if record.prepared != prepared {
         return Err(io::Error::other(

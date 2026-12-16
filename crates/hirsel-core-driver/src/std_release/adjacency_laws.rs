@@ -327,9 +327,9 @@ fn write_part(side: &mut StdSide, source: usize, i: usize, callee: Option<&str>)
     let store = parts.store.clone().unwrap();
     let key = part.key;
     if parts.prebuilt {
-        let frame = stored::object_frame(&object).unwrap();
-        side.parts[source].parts[i].object =
-            Some(stored::put_prebuilt_object(&store, &frame, names).unwrap());
+        let spool = crate::native::object_product::Spool::new(&store);
+        let staged = stored::StagedObject::new(&spool, &object, names).unwrap();
+        stored::put_objects(&store, vec![(&mut side.parts[source].parts[i], staged)]).unwrap();
     } else {
         native_object::publish_std(&store, key, &object, &names).unwrap();
     }
