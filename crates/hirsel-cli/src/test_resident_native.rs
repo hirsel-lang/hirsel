@@ -288,6 +288,70 @@ fn memory_scoped(command: std::process::Command) -> Option<std::process::Command
     Some(scoped)
 }
 
+/// A server the memory guard ends mid-request answers its client `Exceeded`, so the client
+/// exits with the guard's status, which a bounded launcher reads as a memory limit. A server
+/// that ends any other way leaves its client a plain failure, never the guard's status.
+#[test]
+fn resident_memory_refusal_gives_the_guard_status_and_a_crash_does_not() {
+    let law = PackageLaw::new();
+    law.manifest("app", "local/app", "1.0.0", "sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Stdout]))),");
+    law.write(
+        "app/main.hirsel",
+        "pub fn main(out: Stdout) -> Result[(), Exit] waits {\n    result.unwrap(stdout.write(out, \"app\\n\"))\n    Ok(())\n}\n",
+    );
+    let options = native_options(
+        hirsel_compiler_id::IDENTITY,
+        Backend::Cranelift,
+        law.dir.path(),
+    );
+    let Link::Driver(cc) = options.link else {
+        unreachable!()
+    };
+    let path = |path: PathBuf| path.canonicalize().unwrap().to_str().unwrap().to_owned();
+    // `--cc` makes the request one the client never retries on a lost connection.
+    let args: Vec<String> = vec![
+        "build".into(),
+        "app".into(),
+        "--output".into(),
+        "program".into(),
+        "--libraries".into(),
+        law.libraries.to_str().unwrap().into(),
+        "--runtime".into(),
+        path(options.runtime),
+        "--cc".into(),
+        path(cc),
+    ];
+    let elsewhere = law.path("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let ended = |runtime: &str, hook: &str| {
+        let runtime = law.path(runtime);
+        let shared = |command: &mut std::process::Command| {
+            command
+                .env("XDG_CACHE_HOME", law.path("cache"))
+                .env("XDG_RUNTIME_DIR", &runtime);
+        };
+        let mut server = start_resident(&runtime, &elsewhere, shared);
+        let mut request =
+            hirsel_native_fixtures::process::tape_request_command(&args, law.dir.path());
+        shared(&mut request);
+        request
+            .env("PWD", law.dir.path())
+            .env("HIRSEL_NO_RESIDENT", "0")
+            .env(hook, "1");
+        let (status, _, stderr) = hirsel_native_fixtures::process::tape_request_output(request);
+        let server = server.wait().unwrap();
+        (status, server.code(), stderr)
+    };
+
+    let (status, server, stderr) = ended("runtime-exhaust", "HIRSEL_RESIDENT_LAW_EXHAUST");
+    assert_eq!(server, Some(hirsel_guard::EXIT_STATUS), "{stderr}");
+    assert_eq!(status, Some(hirsel_guard::EXIT_STATUS), "{stderr}");
+
+    let (status, server, stderr) = ended("runtime-crash", "HIRSEL_RESIDENT_LAW_CRASH");
+    assert_eq!(server, Some(1), "{stderr}");
+    assert_eq!(status, Some(2), "{stderr}");
+}
+
 #[test]
 fn resident_server_stops_a_request_over_its_budget_and_serves_the_others() {
     let law = PackageLaw::new();

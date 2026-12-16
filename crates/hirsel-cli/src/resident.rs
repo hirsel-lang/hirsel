@@ -353,6 +353,18 @@ fn try_submit(route: &Route, mode: Mode, args: &[String]) -> io::Result<Option<i
     }
 }
 
+/// The answer the memory guard sends its requester when the server's memory limit ends
+/// it mid-request (`hirsel_guard::notify_limit`), framed as `write_message` frames it.
+static MEMORY_EXCEEDED: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let answer = serde_json::to_vec(&Answer::Exceeded(
+        "the server reached its memory limit (HIRSEL_MEMORY_LIMIT) and stopped".into(),
+    ))
+    .expect("an answer encodes");
+    let mut framed = (answer.len() as u32).to_le_bytes().to_vec();
+    framed.extend_from_slice(&answer);
+    framed
+});
+
 fn exceeded(why: &str) -> i32 {
     eprintln!("hirsel: resident compiler: {why}");
     hirsel_guard::EXIT_STATUS
@@ -499,6 +511,8 @@ pub(crate) fn answer(outcome: &Outcome) {
     let Some(mut stream) = CLIENT.with_borrow_mut(Option::take) else {
         return;
     };
+    // The client stops reading at its answer; a later refusal ends only the server.
+    hirsel_guard::notify_limit(None);
     let answer = match outcome {
         Outcome::Exit(code) => Answer::Exit(*code),
         Outcome::Test(_) => unreachable!("a session answers as its client steps it"),
@@ -744,6 +758,7 @@ fn serve_requests(
         drop(fds);
         let cwd = PathBuf::from(OsString::from_vec(request.cwd));
         CLIENT.with_borrow_mut(|client| *client = stream.try_clone().ok());
+        hirsel_guard::notify_limit(Some((stream.as_raw_fd(), MEMORY_EXCEEDED.as_slice())));
         if hirsel_meter::trace::enabled() {
             hirsel_meter::trace::begin();
         }
@@ -760,6 +775,15 @@ fn serve_requests(
                 #[cfg(test)]
                 if std::env::var_os("HIRSEL_RESIDENT_LAW_PANIC").is_some() {
                     panic!("the law's request panics");
+                }
+                #[cfg(test)]
+                if std::env::var_os("HIRSEL_RESIDENT_LAW_EXHAUST").is_some() {
+                    hirsel_guard::foreign_exhausted(b"the law", b"its request exhausts");
+                }
+                #[cfg(test)]
+                if std::env::var_os("HIRSEL_RESIDENT_LAW_CRASH").is_some() {
+                    // SAFETY: _exit ends the server without running its exit handlers.
+                    unsafe { libc::_exit(1) }
                 }
                 #[cfg(test)]
                 if let Some(ms) = std::env::var_os("HIRSEL_RESIDENT_LAW_DELAY_MS") {
@@ -785,6 +809,7 @@ fn serve_requests(
             Ok(outcome) => (Some(outcome), false),
             Err(_) => (Some(Outcome::Exit(101)), true),
         };
+        hirsel_guard::notify_limit(None);
         if let Some(outcome) = &outcome {
             answer(outcome);
         }

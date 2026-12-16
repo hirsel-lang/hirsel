@@ -32,6 +32,44 @@ static PROCESS_CONTEXT: std::sync::Mutex<Line> = std::sync::Mutex::new(Line::new
 static PROCESS_CONTEXT_USED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Where a refusal that exits with [`EXIT_STATUS`] reports itself before the process ends:
+/// a stream socket and the bytes to send on it. A process that serves another's request
+/// (the resident compiler) sets it, so the requester learns the limit stopped the request
+/// from a structured answer rather than from a closed connection.
+static LIMIT_NOTICE: std::sync::Mutex<Option<(i32, &'static [u8])>> = std::sync::Mutex::new(None);
+/// Whether LIMIT_NOTICE has been locked, as PROCESS_CONTEXT_USED.
+static LIMIT_NOTICE_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sends `notice` on the stream socket `fd` when a memory refusal ends this process, until
+/// it is replaced or cleared with `None`. The caller keeps `fd` open while it is set.
+pub fn notify_limit(to: Option<(std::os::fd::RawFd, &'static [u8])>) {
+    let mut notice = LIMIT_NOTICE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    LIMIT_NOTICE_USED.store(true, Ordering::Release);
+    *notice = to;
+}
+
+fn send_limit_notice() {
+    if !LIMIT_NOTICE_USED.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(notice) = LIMIT_NOTICE.try_lock() else {
+        return;
+    };
+    let Some((fd, mut bytes)) = *notice else {
+        return;
+    };
+    while !bytes.is_empty() {
+        // SAFETY: send reads `bytes`, which is 'static, from a descriptor the setter keeps open.
+        let n = unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL) };
+        if n <= 0 {
+            break;
+        }
+        bytes = &bytes[n as usize..];
+    }
+}
+
 pub fn with_memory_context<R>(doing: String, work: impl FnOnce() -> R) -> R {
     struct Restore(String);
     impl Drop for Restore {
@@ -584,6 +622,7 @@ fn owner_exhausted(owner: admission::OwnerKind, bytes: usize) -> ! {
         .text(b" reserved; retained growth was refused\n");
     line.emit();
     budget_table(budget);
+    send_limit_notice();
     Line::new().exit(EXIT_STATUS)
 }
 
@@ -698,7 +737,9 @@ fn limit_reached(failed: impl FnOnce(&mut Line)) -> ! {
         b". Under Buck2 the limit is the test's measured reservation \
               (tools/buck2/test_sizes.bzl); report the program that grew rather than raising it.\n",
     )
-    .exit(EXIT_STATUS)
+    .emit();
+    send_limit_notice();
+    Line::new().exit(EXIT_STATUS)
 }
 
 #[cold]
