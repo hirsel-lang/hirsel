@@ -66,6 +66,8 @@ fn observe_serving(
 
 fn check_serving_end(checks: ServingChecks, served: bool) {
     assert(option.is_none(serving_status(checks.observer)))
+    assert(option.is_none(startup_supervision(checks.observer)))
+    assert(option.is_none(supervision(checks.observer)))
     assert(result.unwrap(channel.try_receive(checks.cleaned)) == served)
     assert(result.unwrap(channel.try_receive(checks.other)))
     let Error(Closed) = channel.try_receive(checks.cleaned) else {
@@ -87,6 +89,15 @@ type ServingTrial: send =
     | EarlyReturn
     | ReadyReturn
     | ReadyFailure
+    | ProcessReady
+    | ProcessWorker
+    | LifecycleDrain
+
+type ServingStop: send = Direct(Receiver[()]) | Designated(Process)
+
+type ServingResult: send =
+    DirectResult(Result[Ended, MainError])
+    | DesignatedResult(Result[(), Exit])
 
 fn exit_serving_worker(take input: (Receiver[bool], ServingObserver)) waits {
     let (take trigger, take observer) = take input
@@ -101,20 +112,31 @@ type ServingLaunch: send {
     to: Sender[ServingChecks],
     side: ServingStore[(), ()],
     startup: ServingStartup,
-    stop: Receiver[()],
+    stop: ServingStop,
+    members: Option[Sender[RoomHandles]],
 }
 
-fn launch_serving_trial(take launch: ServingLaunch) -> Result[Ended, MainError] waits {
+fn launch_serving_trial(take launch: ServingLaunch) -> ServingResult waits {
     let ServingLaunch(
         trigger: take trigger,
         to: take to,
         side: take side,
         startup: take startup,
         stop: take stop,
+        members: take members,
     ) = take launch
     let mut config: ServingConfig[(), (), (), ()] = result.unwrap(attached())
     let mut session = wire_defaults(65536u64, std.http_origin.native_origin())
     session.n_pool = 4194304u64
+    let place = if let Some(take to_pool) = take members {
+        session.local_members = 1u64
+        session.n_relay = 4194304u64
+        serve_members(mut config, local_members(local_law_caller(), take to_pool))
+        serve_stop(mut config, Stop(lag_ms: 1u64, grace_ms: 1000u64))
+        code.describe(local_law_entries)
+    } else {
+        code.describe(empty_place)
+    }
     serve_session(mut config, take session)
     serve_max_sessions(mut config, 1u64)
     serve_publisher_bytes(mut config, Some(1048576u64))
@@ -137,10 +159,24 @@ fn launch_serving_trial(take launch: ServingLaunch) -> Result[Ended, MainError] 
         ))
     }
     result.unwrap(channel.send(to, take checks))
-    let mut image = activate_place(code.describe(empty_place), side.policy.allowance)
+    let mut image = activate_place(place, side.policy.allowance)
     let activation = result.unwrap(activation_owners(mut image))
     let entry = ServingInputs(startup: take startup, activation: take activation, flight: None)
-    let ended = serve_store(take entry, take side, take config, Some(InUnit(take stop)), None)
+    let ended: ServingResult = match take stop {
+        Direct(
+            take from,
+        ) => DirectResult(serve_store(
+            take entry,
+            take side,
+            take config,
+            Some(InUnit(take from)),
+            None,
+        )),
+        Designated(signal) => {
+            let (errors, _) = provide.stderr(bytes 4096u64, None)
+            DesignatedResult(serve_designated(take entry, take side, take config, signal, errors))
+        },
+    }
     release_activation(take image)
     take ended
 }
@@ -168,11 +204,17 @@ fn serving_trial(d: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, trial: Servi
     )
     let mut sizes = store.default_settings()
     sizes.limits = Some(store.small_place_limits())
+    let designated = match trial {
+        ProcessReady | ProcessWorker | LifecycleDrain => true,
+        _ => false,
+    }
     let side = ServingStore(
         backing: memory_backing(),
         selection: Reopen,
         place: if let WrongRegistration = trial {
             code.describe(other_place)
+        } else if designated {
+            code.describe(local_law_entries)
         } else {
             code.describe(empty_place)
         },
@@ -191,8 +233,15 @@ fn serving_trial(d: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, trial: Servi
         result.unwrap(channel.send(halt, ()))
     }
     let (quit, trigger): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let (signal, interrupt) = provide.process()
+    let (members, handles): (Sender[RoomHandles], Receiver[RoomHandles]) = channel.new(1u64)
     let online = match trial {
-        WhileReady | ReadyReturn | ReadyFailure => true,
+        WhileReady
+            | ReadyReturn
+            | ReadyFailure
+            | ProcessReady
+            | ProcessWorker
+            | LifecycleDrain => true,
         _ => false,
     }
     let running = task.spawn(
@@ -200,21 +249,36 @@ fn serving_trial(d: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, trial: Servi
         bytes 134217728u64,
         ServingLaunch(
             trigger: match trial {
-                EarlyReturn | ReadyReturn | ReadyFailure => Some(take trigger),
+                EarlyReturn | ReadyReturn | ReadyFailure | ProcessWorker => Some(take trigger),
                 _ => None,
             },
             to: take to,
             side: take side,
             startup: take startup,
-            stop: take stop,
+            members: if designated {
+                Some(take members)
+            } else {
+                None
+            },
+            stop: match trial {
+                ProcessReady | ProcessWorker | LifecycleDrain => Designated(signal),
+                _ => Direct(take stop),
+            },
         ),
         launch_serving_trial,
     )
     let checks = result.unwrap(channel.receive(from))
     match trial {
-        WhileReady | DuringStartup | EarlyReturn | ReadyReturn | ReadyFailure => {
+        WhileReady
+            | DuringStartup
+            | EarlyReturn
+            | ReadyReturn
+            | ReadyFailure
+            | ProcessReady
+            | ProcessWorker
+            | LifecycleDrain => {
             let Some(PlaceOpened(_)) = deploy_law_receive(mut lifecycle, c) else {
-                if let Ok(Error(Start(why))) = task.join(take running) {
+                if let Ok(DirectResult(Error(Start(why)))) = task.join(take running) {
                     fail(start_text(why))
                 }
                 fail("missing PlaceOpened")
@@ -231,8 +295,18 @@ fn serving_trial(d: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, trial: Servi
                     fail("ready not shared across observers")
                 }
             }
+            if designated {
+                let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000u64))
+                let pool = result.unwrap(channel.receive_until(handles, until))
+                let handle = result.unwrap(local_handle(pool, until))
+                drop(take handle)
+            }
             match trial {
-                EarlyReturn | ReadyReturn => result.unwrap(channel.send(quit, false)),
+                ProcessReady => process.trigger(take interrupt),
+                LifecycleDrain => deploy_law_send(mut commands, HostDrain),
+                EarlyReturn
+                    | ReadyReturn
+                    | ProcessWorker => result.unwrap(channel.send(quit, false)),
                 ReadyFailure => result.unwrap(channel.send(quit, true)),
                 _ => result.unwrap(channel.send(halt, ())),
             }
@@ -254,7 +328,18 @@ fn serving_trial(d: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, trial: Servi
         check_serving_end(checks, true)
         return
     }
-    let ended = result.unwrap(take joined)
+    let ended = match result.unwrap(take joined) {
+        DirectResult(take result) => take result,
+        DesignatedResult(take answer) => {
+            match (trial, take answer) {
+                (ProcessReady, Ok(())) | (LifecycleDrain, Ok(())) => (),
+                (ProcessWorker, Error(exit)) => assert(exit.status == 1u8),
+                _ => fail("unexpected designated exit"),
+            }
+            check_serving_end(checks, true)
+            return
+        },
+    }
     match (trial, take ended) {
         (
             WrongRegistration,
@@ -280,6 +365,9 @@ fn serving_application_lifecycle(d: Dir, c: Clock, r: Random, tasks: Tasks, n: N
     serving_trial(d, c, r, tasks, n, EarlyReturn)
     serving_trial(d, c, r, tasks, n, ReadyReturn)
     serving_trial(d, c, r, tasks, n, ReadyFailure)
+    serving_trial(d, c, r, tasks, n, ProcessReady)
+    serving_trial(d, c, r, tasks, n, ProcessWorker)
+    serving_trial(d, c, r, tasks, n, LifecycleDrain)
 }
 
 type PendingServing: send {

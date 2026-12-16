@@ -1612,8 +1612,8 @@ So an idle stop never cuts a run, a hold or a lease that started before it was d
 **Serving inputs.** The launcher supplies the designated factory with the
 ordinary parameters of `main` followed by `entry: places.ServingEntry`.
 Only that serving launch receives the opaque entry. Pass it first to
-`serve_installed`, `serve_hosted`, `serve` or `serve_configured`. The next
-argument, `Args`, selects ordinary launch options. Neither `PlaceSetup` nor
+`serve_installed`, `serve_hosted`, `serve`, `serve_with_process` or
+`serve_configured`. The next argument, `Args`, selects ordinary launch options. Neither `PlaceSetup` nor
 `PlaceConfig` carries startup authority.
 
 Runner takes the connected Front, installed activation, lifecycle stream,
@@ -1623,6 +1623,15 @@ A registration or allowance mismatch refuses startup before Store open or
 Front delivery. `serve_configured` takes these inputs before its configuration
 callback. Prepare has a separate row exchange and a staging task receives
 only its candidate activation. Neither receives a serving entry.
+
+`serve_with_process` takes the arguments of `serve` with the factory's
+`Process` between `Tasks` and `Stderr`. It watches for process stop while
+serving the selected Store and joins the watcher on exit. A process stop
+requests a normal drain. An early background worker exit requests a drain
+and reports failure. The config owns the observers and worker joins.
+`startup_supervision` can observe installed startup before Store acceptance.
+Use `supervision` for a fresh Ready observation. Neither a saved observation
+nor withdrawal proves that an external owner has retired.
 
 A Hub with management rights and installed classes also needs both private
 Places streams at startup. Its broker uses only that pair. A dedicated reader
