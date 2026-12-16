@@ -277,7 +277,7 @@ def _rust(rule, name, component = None, **attrs):
         "crates/hirsel-core-driver/src/lib.rs": ["module-plan"],
         "crates/hirsel-cli-package/src/lib.rs": ["package-report"],
         "crates/hirsel-cli-launcher/src/lib.rs": ["suggestions"],
-        "crates/hirsel-cli/src/lib.rs": ["submission", "diagnostic", "foreign-header", "interface-view", "test-report"],
+        "crates/hirsel-cli/src/lib.rs": ["submission", "diagnostic", "foreign-header", "interface-view", "release-manifest", "test-report"],
         "crates/hirsel-worker/src/main.rs": ["submission", "registry"],
     }.get(root)
     if programs:
@@ -387,7 +387,7 @@ def _eval_producer(deps):
         exec_compatible_with = _compile_constraints("eval-package-producer"),
         target_compatible_with = ["root//tools/buck2:eval_generator"],
     )
-    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "diagnostic", "foreign_header", "interface_view", "suggestions", "test_report", "package_report"]}
+    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "diagnostic", "foreign_header", "interface_view", "suggestions", "test_report", "package_report", "release_manifest"]}
     common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel"]
     std = ["core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     tests = ["core/core/tests/**", "core/std/tests/**"]
@@ -397,7 +397,7 @@ def _eval_producer(deps):
         sources = native.glob(common + std + ["compiler/hirsel-guest-eval/*.hirsel"], exclude = tests + ["compiler/**/*_laws.hirsel"] + workers.values()),
     )
     for name, source in workers.items():
-        inputs = common + [source] + (std if name in ["interface_view", "suggestions", "test_report", "package_report"] else [])
+        inputs = common + [source] + (std if name in ["interface_view", "suggestions", "test_report", "package_report", "release_manifest"] else [])
         _eval_package(
             name = name.replace("_", "-") + "-package",
             program = name,

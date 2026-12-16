@@ -499,40 +499,6 @@ fn bindings(
     Ok(bound)
 }
 
-pub fn display_grants(recipe: &Recipe) -> Vec<String> {
-    let mut grants = Vec::new();
-    for grant in &recipe.launch.grants {
-        match grant.kind {
-            GrantKind::Exec => {
-                if let [file, names @ ..] = grant.values.as_slice() {
-                    grants.push(format!("Exec={file} {}", names.join(",")));
-                }
-            }
-            GrantKind::Dir => grants.extend(grant.values.iter().map(|v| directory_grant(v))),
-            GrantKind::Net | GrantKind::Env | GrantKind::Foreign | GrantKind::Loader => grants
-                .extend(
-                    grant
-                        .values
-                        .iter()
-                        .map(|v| format!("{}={v}", grant_name(grant.kind))),
-                ),
-            GrantKind::Secret if !grant.values.is_empty() => grants.push("Secret".into()),
-            GrantKind::Cred => {
-                if let [source, _] = grant.values.as_slice() {
-                    grants.push(format!("Cred={source}"));
-                }
-            }
-            GrantKind::Cores => {
-                grants.extend(grant.values.iter().map(|v| format!("Cores={v}")));
-            }
-            GrantKind::Args => {}
-            _ => grants.extend(grant.values.iter().cloned()),
-        }
-    }
-    grants.sort();
-    grants
-}
-
 pub fn foreign_grant_refusal(recipe: &Recipe, approved: &BTreeSet<String>) -> Option<String> {
     let interface = unapproved_foreign(recipe, approved)?;
     Some(format!(

@@ -119,6 +119,7 @@ fn main() -> io::Result<()> {
         let domain = match name {
             "suggestions" => "hirsel.suggestions.v1",
             "package_report" => "hirsel.package-report.v1",
+            "release_manifest" => "hirsel.release-manifest.v1",
             "test_report" => "hirsel.test-report.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
@@ -129,7 +130,11 @@ fn main() -> io::Result<()> {
         };
         let deps: &[&str] = if matches!(
             name,
-            "interface_view" | "suggestions" | "test_report" | "package_report"
+            "interface_view"
+                | "suggestions"
+                | "test_report"
+                | "package_report"
+                | "release_manifest"
         ) {
             packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
             &["core", "std"]

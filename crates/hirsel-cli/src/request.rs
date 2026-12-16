@@ -459,13 +459,7 @@ fn run_compiler_request(
         let product =
             publication.assemble_with(&options, Default::default(), library.as_deref())?;
         if let (Some(path), Some(recipe)) = (release_manifest, recipe) {
-            crate::release_manifest::write(
-                &path,
-                &product.executable,
-                root,
-                &recipe,
-                place_timeout,
-            )?;
+            release::write_manifest(&path, &product.executable, root, &recipe, place_timeout)?;
         }
         if json {
             release::built(&product);

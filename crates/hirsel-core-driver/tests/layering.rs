@@ -323,7 +323,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-core-ir"
                         | "hirsel-core-resolve"
                         | "hirsel-distribution"
-                        | "hirsel-envelope"
                         | "hirsel-guard"
                         | "hirsel-host-tools"
                         | "hirsel-intern"

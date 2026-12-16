@@ -36,7 +36,6 @@ mod inspect;
 mod link_only;
 mod lsp;
 mod prof_command;
-mod release_manifest;
 pub mod request;
 mod resident;
 pub mod sdk_command;

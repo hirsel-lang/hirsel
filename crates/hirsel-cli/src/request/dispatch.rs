@@ -402,7 +402,7 @@ pub(super) fn run(
             )?))
         }
         Invocation::Simple(request) if request.command.name == "manifest show" => {
-            crate::release_manifest::show(Path::new(
+            release::show_manifest(Path::new(
                 request
                     .positional
                     .as_deref()

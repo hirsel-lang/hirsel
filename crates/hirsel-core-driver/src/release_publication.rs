@@ -1,5 +1,5 @@
 //! Publish a checked program's typed export directory and code closure.
-use super::recipe_grants::{directory_grant, grant_name, net_rule};
+use super::recipe_grants::{grant_name, net_rule};
 use super::std_release::{StdSide, std_side};
 use super::*;
 use crate::code_admission::{
@@ -31,7 +31,7 @@ pub use dispatch::run_publication_worker;
 pub(crate) mod foreign;
 #[path = "replay_dispatch.rs"]
 mod replay_dispatch;
-pub use foreign::{display_grants, foreign_grant_lines, foreign_grant_refusal, unapproved_foreign};
+pub use foreign::{foreign_grant_lines, foreign_grant_refusal, unapproved_foreign};
 #[path = "recipe_binding.rs"]
 pub(in crate::native) mod binding;
 use binding::{Bindings, bind_module, source_bindings};
