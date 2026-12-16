@@ -99,7 +99,7 @@ pub fn scoped_result(m: source.syntax.Module, unit: u32, t: source.syntax.TypeId
             }
             args
         }
-        Qualified(..) => return scoped_record(m, unit, t) != None,
+        Qualified(..) => return scoped_record(m, unit, t) != None || scoped_sum(m, unit, t) != None,
         TupleType(items: items, ..) => items,
         _ => return false,
     }
@@ -218,6 +218,33 @@ fn template_binding(
     false
 }
 
+fn template_call(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    f: source.syntax.Function,
+    mut locals: List[TemplateLocal],
+    e: source.syntax.ExprId,
+    target: source.syntax.ExprId,
+    r: source.syntax.Range,
+    returning: bool,
+) -> Result[bool, Refusal] {
+    template_drop(m, mut c, f, locals, target, r)?
+    if let Some((x, tag)) = template_variant(m, c, f, locals, target)? {
+        template_payload(m, f, x, tag, r, returning)?
+    } else {
+        template_operators(m, mut c, f, mut locals, target)?
+    }
+    if list.is_empty(c.generic.scoped_sums) { return Ok(false) }
+    let Name(token: n) = source.syntax.expr(m, target) else { return Ok(false) }
+    if !returning && spelled(m, n, "clone") {
+        template_transfer(m, mut c, f, locals, e)?
+    }
+    if returning && spelled(m, n, "Some") {
+        if let Some(t) = f.result { return Ok(sum_slot(m, f.unit, t) != None) }
+    }
+    Ok(false)
+}
+
 // A template may have no concrete instance. Its explicit core drop moves the
 // argument as a returned value would, so it is refused here on the same terms.
 fn template_drop(
@@ -248,31 +275,99 @@ fn template_drop(
     template_transfer(m, mut c, f, locals, arg(m, args, 0).value)
 }
 
-// Uninstantiated bodies do not reach ordinary variant resolution. A bare
-// constructor can introduce a scoped value even without a type annotation.
 fn template_variant(
     m: source.syntax.Module,
     c: Ctx,
     f: source.syntax.Function,
     locals: List[TemplateLocal],
     e: source.syntax.ExprId,
-) -> Result[(), Refusal] {
+) -> Result[Option[(u32, u32)], Refusal] {
+    if list.is_empty(c.generic.scoped_sums) { return Ok(None) }
     let (unit, n) = match source.syntax.expr(m, e) {
         Name(token: n) => {
-            if template_binding(m, f, locals, n) { return Ok(()) }
+            if template_binding(m, f, locals, n) { return Ok(None) }
             (f.unit, n)
         }
         Field(base: b, name: n) => {
-            let Some(q) = namespace(m, c, b) else { return Ok(()) }
-            if template_binding(m, f, locals, q.0) { return Ok(()) }
-            let Some(u) = constructor_unit(m, f.unit, q, n)? else { return Ok(()) }
+            let Some(q) = namespace(m, c, b) else { return Ok(None) }
+            if template_binding(m, f, locals, q.0) { return Ok(None) }
+            let Some(u) = constructor_unit(m, f.unit, q, n)? else { return Ok(None) }
             (u, n)
         }
-        _ => return Ok(()),
+        _ => return Ok(None),
     }
     for i in c.generic.scoped_sums {
-        if m.sums[int.widen(i)].unit == unit && tag_in(m, i, n) != None {
-            return Error(refuse(m, n, SCOPED_SUM_VALUE))
+        if m.sums[int.widen(i)].unit == unit {
+            if let Some(tag) = tag_in(m, i, n) {
+                if record_in(m, unit, n) != None || function_in(m, unit, n) != None { return Ok(None) }
+                let def = m.sums[int.widen(i)]
+                if !visible(m, def.visibility, unit, f.unit) {
+                    return Error(refuse(m, n, "type is not public"))
+                }
+                if def.sealed && unit != f.unit { return Error(refuse(m, n, OPAQUE)) }
+                return Ok(Some((i, tag)))
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn template_payload(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    x: u32,
+    tag: u32,
+    args: source.syntax.Range,
+    returning: bool,
+) -> Result[(), Refusal] {
+    let v = m.variants[low(m.sums[int.widen(x)].variants) + int.widen(tag)]
+    if args.len != v.fields.len { return Error(refuse(m, v.name, "wrong payload arity")) }
+    for i in 0u64 .. int.widen(args.len) {
+        let a = arg(m, args, i)
+        let mut j = low(v.fields) + i
+        if m.fields[j].name != source.syntax.NO_TOKEN {
+            j = low(v.fields)
+            while j < high(v.fields) && !field_label(m, a, m.fields[j].name) { j += 1 }
+            if j == high(v.fields) { return Error(refuse(m, token_of(m, a.value), "unknown payload label")) }
+        } else if a.label != source.syntax.NO_TOKEN {
+            return Error(refuse(m, a.label, "unexpected payload label"))
+        }
+        if !direct_view(m, m.fields[j].ty) {
+            if a.mode == source.syntax.VIEW {
+                return Error(refuse(m, token_of(m, a.value), "unexpected view payload"))
+            }
+            continue
+        }
+        let mut source_place = a.value
+        if a.mode != source.syntax.VIEW {
+            let projected = match source.syntax.expr(m, a.value) {
+                Try(..) => true,
+                Call(callee: target, args: r, ..) if r.len == 3 => {
+                    let Field(base: b, name: n) = source.syntax.expr(m, target) else {
+                        return Error(refuse(m, token_of(m, a.value), SCOPED_SUM_VALUE))
+                    }
+                    source_place = arg(m, r, 0).value
+                    match source.syntax.expr(m, b) {
+                        Name(token: q) => spelled(m, n, "slice") && (spelled(m, q, "list") || spelled(m, q, "string")),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+            if !projected || a.mode != source.syntax.PLAIN {
+                return Error(refuse(m, token_of(m, a.value), SCOPED_SUM_VALUE))
+            }
+        }
+        if returning {
+            let Some(t) = f.result else { return Error(refuse(m, v.name, SCOPED_SUM_VALUE)) }
+            if sum_slot(m, f.unit, t) != Some(x) {
+                return Error(refuse(m, v.name, SCOPED_SUM_VALUE))
+            }
+            if let Some(root) = assigned(m, source_place) {
+                if !same_name(m, t.anchor, root) {
+                    return Error(refuse(m, root, "returned view is not derived from its anchor"))
+                }
+            }
         }
     }
     Ok(())
@@ -310,6 +405,9 @@ fn template_transfer(
     for i in low(f.params) .. high(f.params) {
         let p = m.params[i]
         if !same_name(m, p.name, n) { continue }
+        if sum_slot(m, f.unit, p.ty) != None {
+            return Error(refuse(m, n, SCOPED_SUM_VALUE))
+        }
         let Named(name: ty, args: a) = source.syntax.type_expr_of(m, p.ty) else { return Ok(()) }
         if a.len != 0 { return Ok(()) }
         for j in low(f.generics) .. high(f.generics) {
@@ -515,10 +613,14 @@ fn walk(
             for i in low(r) .. high(r) {
                 w.state = clone(before)
                 let a = m.arms[i]
-                if list.len(w.anchored) > 0 && anchored(m, c, w, x) {
-                    anchor_pattern(m, c, mut w, a.pattern)
-                }
                 let at: u64 = int.widen(x.index)
+                if list.len(w.anchored) > 0 {
+                    let parameter = c.kind[at] == LOCAL && int.widen(c.target[at]) - w.base < int.widen(w.params.len)
+                        && w.anchored[int.widen(c.target[at]) - w.base]
+                    if parameter || anchored(m, c, w, x) {
+                        anchor_pattern(m, c, mut w, a.pattern)
+                    }
+                }
                 let frozen = list.len(c.frozen)
                 let subject: Option[u32] = if c.kind[at] == SPLIT_BYTE || is_view_option(c, c.types[at])
                     || scoped_reader(m, c, c.types[at]) {
@@ -748,6 +850,19 @@ fn moved_place(
     Ok(())
 }
 
+fn sum_view(m: source.syntax.Module, c: Ctx, at: u64, r: source.syntax.Range, i: u64) -> bool {
+    let types.SumOf(x) = c.tys[int.widen(c.types[at])] else { return false }
+    let pos = c.arg_field[low(r) + i]
+    variant_view(m, x, c.target[at], if pos == NONE { i } else { int.widen(pos) })
+}
+
+pub fn variant_view(m: source.syntax.Module, x: u32, tag: u32, field: u64) -> bool {
+    let def = m.sums[int.widen(x)]
+    if !def.is_scoped { return false }
+    let fields = m.variants[low(def.variants) + int.widen(tag)].fields
+    direct_view(m, m.fields[low(fields) + field].ty)
+}
+
 // A call `e` of `f` with arguments `r`.
 fn moving_call(
     m: source.syntax.Module,
@@ -800,6 +915,17 @@ fn moving_call(
             if !walk_payload(m, mut c, mut w, a.value)? {
                 return Ok(false)
             }
+            continue
+        }
+        if kind == VARIANT && sum_view(m, c, at, r, i) {
+            let projected = match source.syntax.expr(m, a.value) {
+                Try(value: v, ..) => is_view_option(c, c.types[int.widen(v.index)]),
+                _ => view_value(m, c, w, a.value),
+            }
+            if a.mode != source.syntax.VIEW && !(a.mode == source.syntax.PLAIN && projected) {
+                return Error(refuse(m, token_of(m, a.value), "expected a view payload"))
+            }
+            if !walk(m, mut c, mut w, a.value, false)? { return Ok(false) }
             continue
         }
         let nested = kind == RECORD && scoped_reader(m, c, c.types[at])
@@ -946,6 +1072,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             let by_view = projected || reborrow || indexed || match source.syntax.expr(m, v) {
                 Moved(mode: md, ..) => md == source.syntax.VIEW,
                 Call(..) => borrowed(m, c, w, v) || scoped_reader(m, c, c.types[at]),
+                Name(..) | Field(..) => c.kind[at] == VARIANT && scoped_reader(m, c, c.types[at]),
                 _ => false,
             }
             if !walk(m, mut c, mut w, v, !by_view)? {
@@ -1223,6 +1350,10 @@ fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -
                 if k == RECORD && !borrowed_field(m, c, c.types[at], i - low(r)) {
                     continue
                 }
+                if k == VARIANT && sum_view(m, c, at, r, i - low(r)) {
+                    if !anchored(m, c, w, x) { return false }
+                    continue
+                }
                 if (k == RECORD || is_view_option(c, c.types[at]) || is_view_option(c, t)
                     || owning_type(m, c, t) || scoped_reader(m, c, t) || view_value(m, c, w, x)
                     || types.callable_parts(c.tys, t) != None) && !anchored(m, c, w, x) {
@@ -1243,6 +1374,7 @@ fn scoped_reader(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
         types.RegionParam => true,
         types.CompactRef(region: r, ..) => r == source.syntax.NO_TOKEN,
         types.RecordOf(i) => m.records[int.widen(i)].is_scoped,
+        types.SumOf(i) => m.sums[int.widen(i)].is_scoped,
         types.ResultOf(ok: o, err: e) => scoped_reader(m, c, o) || scoped_reader(m, c, e),
         types.OptionOf(x) => types.scoped_callable(c.tys, x) || scoped_reader(m, c, x),
         _ => false,
@@ -1349,6 +1481,7 @@ fn forbidden_storage(m: source.syntax.Module, c: Ctx, t: u32, use: StorageUse) -
                 | types.SenderOf(_) | types.ReceiverOf(_) | types.ClientOf(_) | types.InboxOf(_)
                 | types.TaskOf(_) | types.LatestOf(_) | types.PublisherOf(_) | types.ReaderOf(_) => return true,
             types.CallableOf(scope: sc, ..) if sc != source.syntax.PLAIN => return true,
+            types.SumOf(x) if m.sums[int.widen(x)].is_scoped => return true,
             types.RecordOf(r) if m.records[int.widen(r)].is_resource
                 || m.records[int.widen(r)].is_scoped => return true,
             types.BoxOf(el) | types.ListOf(el) | types.DequeOf(el) | types.ColumnsOf(el)
