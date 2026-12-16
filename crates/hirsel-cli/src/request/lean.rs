@@ -19,6 +19,7 @@ mod expr;
 mod probe;
 mod projection;
 mod snapshot;
+#[path = "lean/stmt_worker.rs"]
 mod stmt;
 #[cfg(test)]
 mod tests;
@@ -238,10 +239,6 @@ enum Tail {
     Result,
     Pure,
     Unit,
-}
-
-fn pad(n: usize) -> String {
-    " ".repeat(n)
 }
 
 struct Extraction {
