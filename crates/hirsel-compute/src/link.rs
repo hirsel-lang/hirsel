@@ -465,7 +465,7 @@ pub fn link(
     let failures = hirsel_core_ir::failure::Failures::with_recipes(
         module,
         &recipes,
-        super::operations::may_return_failure,
+        super::may_return_failure,
     );
     let roots = exports
         .iter()

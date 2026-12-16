@@ -13,11 +13,11 @@ mod calls;
 use crate::codec_schema as schema;
 mod walk;
 
+use hirsel_compute::Units;
 pub use hirsel_compute::{
     ComputeDescriptor, ComputeExport, ComputeIndirect, ComputeKit, ComputeProfile, EngineDepth,
     ModuleBuild, ModuleLink, ObjectCache, Observe, RetainedSymbol, Role, has_f,
 };
-use hirsel_compute::{Units, operations};
 
 const LINK_TOOLS: hirsel_compute::LinkTools = hirsel_compute::LinkTools {
     linker: crate::tool_inputs::INSTALLED_LINKER,

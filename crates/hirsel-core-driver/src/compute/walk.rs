@@ -1,5 +1,5 @@
 use super::*;
-use hirsel_core_ir::Module;
+use hirsel_core_ir::{Module, Terminator};
 use hirsel_core_materialize::{Published, Resolver};
 
 pub(super) struct Refused {
@@ -211,10 +211,11 @@ fn inspect(
     target: BuildTarget,
     packet_grants: bool,
 ) -> Result<(), Refused> {
+    let plan = hirsel_compute::OperationPlan::for_target(target, packet_grants);
     for fun in &module.functions {
         let Some(body) = &fun.body else { continue };
         for (i, inst) in body.insts.iter().enumerate() {
-            let mut checked = operations::instruction(inst, body, target, packet_grants);
+            let mut checked = plan.instruction(inst, body);
             if let hirsel_core_ir::Inst::Call { call } = inst
                 && let hirsel_core_ir::Callee::Direct(target) = body.calls[call.index()].callee
             {
@@ -239,7 +240,15 @@ fn inspect(
             }
         }
         for term in &body.terminators {
-            operations::terminator(term);
+            match term {
+                Terminator::Jump(_)
+                | Terminator::Branch { .. }
+                | Terminator::Switch { .. }
+                | Terminator::Return(_)
+                | Terminator::Unreachable
+                | Terminator::Raise { .. }
+                | Terminator::Propagate => {}
+            }
         }
     }
     Ok(())

@@ -149,7 +149,7 @@ impl Calls {
         for (index, fun) in module.functions.iter().enumerate() {
             let Some(body) = &fun.body else { continue };
             let own = module.code_identity(FuncId(index as u32));
-            if super::operations::body_uses_map_key(body) {
+            if hirsel_compute::body_uses_map_key(body) {
                 self.map_users.insert(own);
             }
             let signature = &module.signatures[fun.signature.index()];

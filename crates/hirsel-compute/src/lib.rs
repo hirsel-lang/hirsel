@@ -2,16 +2,19 @@
 //! checks sources, proves authority and supplies the host tool inputs.
 use hirsel_core_front::Mode;
 use hirsel_core_ids::{ContentHash, DefPath, PackageId, encoding};
-use hirsel_core_ir::{FuncId, Identity, Module};
+use hirsel_core_ir::{AllocPlace, Body, Callee, FuncId, Identity, Inst, Module, RtOp, normal};
+use hirsel_core_layout::BuildTarget;
 use hirsel_core_resolve::{
     CapturedSource, CorpusManifest, ModuleSource, PackageManifest, PackageNamespace,
 };
 use hirsel_sdk::Schema;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::sync::LazyLock;
 
 mod link;
-pub mod operations;
+#[cfg(test)]
+mod operation_tests;
 
 pub use hirsel_core_layout::{
     COMPUTE_WIRE_BYTES_DEFAULT as DEFAULT_WIRE_BYTES, COMPUTE_WIRE_BYTES_MAX as MAX_WIRE_BYTES,
@@ -23,6 +26,169 @@ pub use link::{
 
 #[cfg(test)]
 hirsel_guard::install!();
+
+#[derive(serde::Deserialize)]
+pub struct OperationPlan {
+    runtime: Vec<u8>,
+    host: Vec<u8>,
+    closed: Vec<u8>,
+    reserved_isolate: u8,
+    ordinary: String,
+    pack_export: String,
+    file: String,
+    private: String,
+}
+
+static WASM: LazyLock<OperationPlan> = LazyLock::new(|| OperationPlan::load(false, false));
+static PACKET: LazyLock<OperationPlan> = LazyLock::new(|| OperationPlan::load(false, true));
+static NATIVE: LazyLock<OperationPlan> = LazyLock::new(|| OperationPlan::load(true, false));
+
+impl OperationPlan {
+    fn load(native: bool, packets: bool) -> Self {
+        let mut input = vec![native as u8, packets as u8];
+        for name in hirsel_core_ir::CLOSED {
+            input.extend_from_slice(name.as_bytes());
+            input.push(0);
+        }
+        let bytes = hirsel_core_eval::validate::run_program(
+            "hirsel.compute-operations.v1",
+            include_bytes!(concat!("../compute-operations.", "ir")),
+            include_bytes!(concat!("../compute-operations.", "digest")),
+            input,
+        )
+        .expect("sealed compute operations");
+        encoding::read_fixed(&bytes).expect("compute operation plan")
+    }
+
+    pub fn for_target(target: BuildTarget, packet_grants: bool) -> &'static Self {
+        match (target, packet_grants) {
+            (BuildTarget::Native(_), _) => &NATIVE,
+            (BuildTarget::Wasm32, true) => &PACKET,
+            (BuildTarget::Wasm32, false) => &WASM,
+        }
+    }
+
+    fn runtime(&self, op: RtOp) -> u8 {
+        match op {
+            RtOp::Host(host) => self.host[usize::from(normal::host_tag(&host))],
+            RtOp::Closed(index) => self.closed[usize::from(index)],
+            RtOp::IsolateEnter { reserve: true }
+            | RtOp::IsolateLeave { reserve: true }
+            | RtOp::IsolateCatch { reserve: true } => self.reserved_isolate,
+            _ => self.runtime[usize::from(normal::runtime_tag(&op))],
+        }
+    }
+
+    fn check_runtime(&self, op: RtOp) -> Result<(), String> {
+        match self.runtime(op) {
+            b'P' | b'M' | b'F' => Ok(()),
+            _ => match op {
+                RtOp::Closed(index) => {
+                    let name = hirsel_core_ir::CLOSED
+                        .get(usize::from(index))
+                        .copied()
+                        .unwrap_or("unknown closed operation");
+                    Err(format!("unavailable runtime operation {name}"))
+                }
+                _ => Err(format!("unavailable runtime operation {op:?}")),
+            },
+        }
+    }
+
+    pub fn instruction(&self, inst: &Inst, body: &Body) -> Result<(), String> {
+        let row = match inst {
+            Inst::Call { call } => match body.calls[call.index()].callee {
+                Callee::Runtime(op) => return self.check_runtime(op),
+                Callee::PackExport(_) => &self.pack_export,
+                Callee::Direct(_) | Callee::Indirect(_) | Callee::Closure(_) => &self.ordinary,
+            },
+            Inst::Alloc { place, .. } => match place {
+                AllocPlace::PrivateBytes => &self.private,
+                AllocPlace::FileBuffer | AllocPlace::FilePartner(_) => &self.file,
+                AllocPlace::Current
+                | AllocPlace::Like(_)
+                | AllocPlace::Region(_)
+                | AllocPlace::LentFrame(_)
+                | AllocPlace::ByteHead
+                | AllocPlace::ByteTail(_)
+                | AllocPlace::ConstantCharge => &self.ordinary,
+            },
+            Inst::Simd { .. }
+            | Inst::SimdTernary { .. }
+            | Inst::SimdShuffle { .. }
+            | Inst::SimdExtract { .. }
+            | Inst::PutLanes { .. }
+            | Inst::DescriptorRef { .. }
+            | Inst::Const { .. }
+            | Inst::ReadStatic { .. }
+            | Inst::FunctionRef { .. }
+            | Inst::Unary { .. }
+            | Inst::Binary { .. }
+            | Inst::Compare { .. }
+            | Inst::Convert { .. }
+            | Inst::IntArith { .. }
+            | Inst::MulAdd { .. }
+            | Inst::ScalarUnary { .. }
+            | Inst::Address { .. }
+            | Inst::Read { .. }
+            | Inst::Store { .. }
+            | Inst::StorageLive { .. }
+            | Inst::StorageDead { .. }
+            | Inst::UpdateMask { .. }
+            | Inst::Pointer { .. }
+            | Inst::Free { .. }
+            | Inst::FrameAdmit { .. }
+            | Inst::FrameActive { .. }
+            | Inst::FrameRefund { .. }
+            | Inst::Copy { .. }
+            | Inst::Grow { .. }
+            | Inst::Case { .. }
+            | Inst::SetCase { .. }
+            | Inst::RegionOpen { .. }
+            | Inst::RegionClose { .. }
+            | Inst::Trim { .. }
+            | Inst::LimitEnter { .. }
+            | Inst::LimitExit
+            | Inst::Drop { .. }
+            | Inst::Share { .. }
+            | Inst::Release { .. }
+            | Inst::TryUnwrap { .. }
+            | Inst::SeqPush { .. }
+            | Inst::SeqPop { .. }
+            | Inst::SeqTruncate { .. }
+            | Inst::Exchange { .. }
+            | Inst::Step { .. }
+            | Inst::PromoteFrame { .. }
+            | Inst::LayoutConst { .. }
+            | Inst::CompactWidth { .. }
+            | Inst::BuiltinUse { .. }
+            | Inst::LoopIteration
+            | Inst::Move { .. }
+            | Inst::Prefetch { .. }
+            | Inst::Closure { .. }
+            | Inst::Carrier { .. }
+            | Inst::StackCheck { .. } => &self.ordinary,
+        };
+        if row.is_empty() {
+            Ok(())
+        } else {
+            Err(row.clone())
+        }
+    }
+}
+
+fn may_return_failure(op: RtOp) -> bool {
+    !matches!(WASM.runtime(op), b'P' | b'M')
+}
+
+pub fn body_uses_map_key(body: &Body) -> bool {
+    body.insts.iter().any(|inst| {
+        let Inst::Call { call } = inst else {
+            return false;
+        };
+        matches!(body.calls[call.index()].callee, Callee::Runtime(op) if WASM.runtime(op) == b'M')
+    })
+}
 
 /// What an export does with the artifact's state, read from its signature.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
