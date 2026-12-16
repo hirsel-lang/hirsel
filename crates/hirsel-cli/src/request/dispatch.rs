@@ -556,7 +556,7 @@ pub(super) fn run(
         }
         Invocation::Lsp(_) => conclude(Outcome::Exit(crate::lsp::run(compiler)?)),
         Invocation::Eval(request) => conclude(Outcome::Exit(crate::eval::run(compiler, request)?)),
-        Invocation::Compiler(request) if remote_build::requested(&request) => {
+        Invocation::Compiler(request) if remote_build_worker::requested(&request) => {
             crate::app_cli::refuse_remote(&request, &std::env::current_dir()?)?;
             run_compiler(compiler, request, None, sdk_describe)
         }
@@ -707,7 +707,7 @@ pub(in crate::request) fn run_compiler(
     dev: Option<compiler::BuildRequest<'_, '_>>,
     sdk_describe: bool,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
-    let remote_build = remote_build::admit(&invocation)?;
+    let remote_build = remote_build_worker::admit(&invocation)?;
     let show_settings = invocation.options.contains(&Opt::ShowSettings);
     if invocation.command.name == "replay" {
         return conclude(Outcome::Exit(replay::run(compiler, invocation)?));
@@ -847,7 +847,7 @@ pub(in crate::request) fn run_compiler(
     let cache = super::remote_test::leaf_reader(config.and_then(|c| c.cache))?;
     let builder = remote_build
         .as_ref()
-        .map(|_| remote_build::builder(cache.as_ref()))
+        .map(|_| remote_build_worker::builder(cache.as_ref()))
         .transpose()?;
     let (remote, verdict_epochs) = flags::remote_session(
         &transport,
@@ -857,7 +857,7 @@ pub(in crate::request) fn run_compiler(
         compiler,
     )?;
     if let (Some(origin), Some(builder)) = (&remote_build, builder) {
-        remote_build::install(origin, builder, remote.as_deref(), compiler)?;
+        remote_build_worker::install(origin, builder, remote.as_deref(), compiler)?;
     }
     let name = invocation.command.name;
     let store = PackageSources::with_transport;
@@ -957,7 +957,7 @@ pub(in crate::request) fn run_compiler(
         )
     };
     let result = match remote_build {
-        Some(_) => remote_build::outcome(result, json),
+        Some(_) => remote_build_worker::outcome(result, json),
         None => result,
     };
     envelope::compiler_result(name, json, result)

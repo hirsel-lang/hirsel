@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
-pub(in crate::request::remote_test) use crate::request::remote_build::{
+pub(in crate::request::remote_test) use crate::request::remote_build_worker::{
     CONTENT_TYPE, DIAGNOSTIC_BYTES, ROUTE,
 };
 pub(in crate::request::remote_test) use hirsel_core_driver::remote::build::{

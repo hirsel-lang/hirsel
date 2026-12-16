@@ -1,0 +1,312 @@
+type Cursor {
+    data: Bytes,
+    at: u64,
+}
+
+fn byte(mut c: Cursor) -> u8 {
+    if c.at >= list.len(c.data) { fail("truncated remote build input") }
+    let b = c.data[c.at]
+    c.at += 1u64
+    b
+}
+
+fn flag(mut c: Cursor) -> bool {
+    let b = byte(mut c)
+    if b > 1u8 { fail("invalid remote build flag") }
+    b == 1u8
+}
+
+fn status_u16(mut c: Cursor) -> u16 {
+    if c.at + 2u64 > list.len(c.data) { fail("truncated remote build status") }
+    let n: u16 = list.word_le(c.data, c.at)
+    c.at += 2u64
+    n
+}
+
+fn word(mut c: Cursor) -> u64 {
+    if c.at + 8u64 > list.len(c.data) { fail("truncated remote build count") }
+    let n: u64 = list.word_le(c.data, c.at)
+    c.at += 8u64
+    n
+}
+
+fn text(mut c: Cursor) -> String {
+    let n = word(mut c)
+    if n > list.len(c.data) - c.at { fail("truncated remote build text") }
+    let start = c.at
+    c.at += n
+    let Some(s) = string.view_utf8(list.slice(c.data, start, c.at)) else {
+        fail("invalid remote build utf8")
+    }
+    clone(s)
+}
+
+fn put_str(mut out: Bytes, s: String) {
+    list.put_word_le(mut out, string.byte_len(s))
+    list.append(mut out, string.as_bytes(s))
+}
+
+fn ok_unit() -> Bytes {
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, 0u32)
+    take out
+}
+
+fn err_msg(message: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, 1u32)
+    put_str(mut out, message)
+    take out
+}
+
+fn reply(tag: u8, message: String) -> Bytes {
+    let mut out: Bytes = [tag]
+    put_str(mut out, message)
+    take out
+}
+
+fn http_reply(status: u16) -> Bytes {
+    if status == 429u16 || (status >= 502u16 && status <= 504u16) {
+        reply(2u8, "HTTP \(status)")
+    } else {
+        reply(3u8, "remote build runner replied HTTP \(status)")
+    }
+}
+
+fn has_prefix(s: Bytes, prefix: Bytes) -> bool {
+    let n = list.len(prefix)
+    if list.len(s) < n { return false }
+    for i in 0u64 .. n {
+        if s[i] != prefix[i] { return false }
+    }
+    true
+}
+
+fn requested(mut c: Cursor) -> Bytes {
+    let command = text(mut c)
+    let has_remote = flag(mut c)
+    if command == "build" && has_remote { [1u8] } else { [0u8] }
+}
+
+fn admit(mut c: Cursor) -> Bytes {
+    let command = text(mut c)
+    let has_remote = flag(mut c)
+    let n = word(mut c)
+    let mut origin: Option[String] = None
+    let mut release = false
+    let mut error: Option[String] = None
+    for _ in 0u64 .. n {
+        let tag = byte(mut c)
+        let value = text(mut c)
+        let word0 = text(mut c)
+        if error == None && command == "build" && has_remote {
+            match tag {
+                1u8 => { origin = Some(take value) },
+                2u8 => { release = true },
+                3u8 => (),
+                4u8 => {
+                    if has_prefix(string.as_bytes(value), b"Foreign=") {
+                        error = Some("\(word0) is unavailable with build --remote")
+                    }
+                },
+                5u8 => {
+                    let raw = string.as_bytes(value)
+                    if !has_prefix(raw, b"host.remote.")
+                        && !has_prefix(raw, b"build.root_limit=")
+                    {
+                        error = Some("\(word0) is unavailable with build --remote")
+                    }
+                },
+                _ => { error = Some("\(word0) is unavailable with build --remote") },
+            }
+        }
+    }
+    if command != "build" || !has_remote {
+        let mut out = ok_unit()
+        list.push(mut out, 0u8)
+        return take out
+    }
+    match error {
+        Some(message) => err_msg(message),
+        None => {
+            if !release {
+                return err_msg("build --remote requires --release")
+            }
+            let mut out = ok_unit()
+            match origin {
+                Some(value) => {
+                    list.push(mut out, 1u8)
+                    put_str(mut out, value)
+                },
+                None => list.push(mut out, 0u8),
+            }
+            take out
+        },
+    }
+}
+
+fn admit_launch(mut c: Cursor) -> Bytes {
+    let recording = flag(mut c)
+    let has_foreign = flag(mut c)
+    if recording {
+        err_msg("build --remote refuses recording builds")
+    } else if has_foreign {
+        err_msg("build --remote refuses Foreign grants")
+    } else {
+        ok_unit()
+    }
+}
+
+fn lower_hex_64(key: String) -> Option[String] {
+    let raw = string.as_bytes(key)
+    if list.len(raw) != 64u64 { return None }
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. 64u64 {
+        let b = raw[i]
+        if (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') {
+            list.push(mut out, b)
+        } else if b >= b'A' && b <= b'F' {
+            list.push(mut out, b + 32u8)
+        } else {
+            return None
+        }
+    }
+    let Some(s) = string.view_utf8(out) else { return None }
+    Some(clone(s))
+}
+
+fn builder_key(mut c: Cursor) -> Bytes {
+    let present = flag(mut c)
+    if !present {
+        return err_msg("build --remote requires a configured [cache.remote]")
+    }
+    let url = text(mut c)
+    let count = word(mut c)
+    let mut first = ""
+    for i in 0u64 .. count {
+        let k = text(mut c)
+        if i == 0u64 { first = take k }
+    }
+    if !has_prefix(string.as_bytes(url), b"https://") {
+        return err_msg("build --remote requires an https:// cache url")
+    }
+    if count != 1u64 {
+        return err_msg("build --remote requires exactly one trusted builder key")
+    }
+    match lower_hex_64(first) {
+        Some(key) => {
+            let mut out = ok_unit()
+            put_str(mut out, key)
+            take out
+        },
+        None => err_msg("build --remote requires exactly one trusted builder key"),
+    }
+}
+
+fn request_size(mut c: Cursor) -> Bytes {
+    let len = word(mut c)
+    let max = word(mut c)
+    if len > max {
+        err_msg("remote build request is \(len) bytes; the builder accepts at most \(max)")
+    } else {
+        ok_unit()
+    }
+}
+
+fn admission_reply(mut c: Cursor) -> Bytes {
+    let status = status_u16(mut c)
+    let body = text(mut c)
+    if status == 204u16 {
+        reply(0u8, "")
+    } else if status == 412u16 {
+        let what = if body == "compiler" || body == "target" {
+            body
+        } else if body == "builder" {
+            "builder key"
+        } else {
+            "compiler, target or builder key"
+        }
+        reply(3u8, "the remote builder serves a different \(what)")
+    } else {
+        http_reply(status)
+    }
+}
+
+fn upload_reply(mut c: Cursor) -> Bytes {
+    let status = status_u16(mut c)
+    let has_custody = flag(mut c)
+    if status != 202u16 {
+        http_reply(status)
+    } else if !has_custody {
+        reply(3u8, "remote builder omitted its custody deadline")
+    } else {
+        reply(0u8, "")
+    }
+}
+
+fn is_ascii_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 11u8 || b == 12u8
+}
+
+fn sanitize_diagnostic(body: String) -> String {
+    let raw = string.as_bytes(body)
+    let n = list.len(raw)
+    let mut filtered: Bytes = list.new()
+    let mut i = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
+            i += 2u64
+        } else if (b < 0x20u8 && b != b'\n') || b == 0x7Fu8 {
+            i += 1u64
+        } else {
+            list.push(mut filtered, b)
+            i += 1u64
+        }
+    }
+    let mut a = 0u64
+    let mut b = list.len(filtered)
+    while a < b && is_ascii_space(filtered[a]) { a += 1u64 }
+    while b > a && is_ascii_space(filtered[b - 1u64]) { b -= 1u64 }
+    let Some(s) = string.view_utf8(list.slice(filtered, a, b)) else {
+        fail("invalid sanitized remote build diagnostic")
+    }
+    clone(s)
+}
+
+fn poll_reply(mut c: Cursor) -> Bytes {
+    let status = status_u16(mut c)
+    let body = text(mut c)
+    if status == 202u16 {
+        reply(1u8, "")
+    } else if status == 200u16 {
+        if string.byte_len(body) != 0u64 {
+            reply(3u8, "remote builder success carried a body")
+        } else {
+            reply(0u8, "")
+        }
+    } else if status == 422u16 {
+        let clean = sanitize_diagnostic(body)
+        reply(3u8, "remote builder failed: \(clean)")
+    } else {
+        http_reply(status)
+    }
+}
+
+pub fn worker(input: Bytes) -> Bytes {
+    let mut c = Cursor(data: clone(input), at: 0u64)
+    let op = byte(mut c)
+    let out = match op {
+        0u8 => requested(mut c),
+        1u8 => admit(mut c),
+        2u8 => admit_launch(mut c),
+        3u8 => builder_key(mut c),
+        4u8 => request_size(mut c),
+        5u8 => admission_reply(mut c),
+        6u8 => upload_reply(mut c),
+        7u8 => poll_reply(mut c),
+        _ => fail("unknown remote build operation"),
+    }
+    if c.at != list.len(c.data) { fail("trailing remote build input") }
+    take out
+}

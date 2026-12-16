@@ -28,7 +28,7 @@ mod packages;
 mod publication;
 mod rebind_worker;
 mod release;
-mod remote_build;
+mod remote_build_worker;
 mod remote_runner;
 pub(crate) mod remote_test;
 mod test_command;
@@ -545,7 +545,7 @@ fn run_compiler_request(
     let host_driver = module::host_driver(&request, driver_content, command)?;
     let test_exact = test_schedule.resolve(&mut request, &mut package_owner, entry, test_exact)?;
     if remote_build {
-        remote_build::admit_launch(needs_recording, &grants)?;
+        remote_build_worker::admit_launch(needs_recording, &grants)?;
     }
     let compiler_args = flags::run_grants(command, &grants, compiler_args, &mut run_args)?;
     if let Some((lock, workspace)) = pending_lock.filter(|_| !dry_run) {
