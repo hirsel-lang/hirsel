@@ -425,6 +425,29 @@ class Planner:
             print(f"perf-nightly: flow run failed: {error}", file=sys.stderr, flush=True)
             return None
 
+    def observe(self, night, phase, **data):
+        # Keep imports, validation, replay and even a crashing observer outside the scoring process.
+        try:
+            now = self.clock.now()
+            budget = (datetime.combine(now.date(), PREP_DEADLINE, timezone.utc) - now).total_seconds()
+            request = {"night": night, "phase": phase, "now": now.isoformat(), **data}
+            result = subprocess.run([sys.executable, "-B", "-m", "perf_board.shadow", str(self.state.resolve())],
+                                    cwd=ROOT / "tools", input=wire.canonical(request), capture_output=True,
+                                    timeout=min(120, max(0, budget)) if phase == "freeze" else 120)
+            wire.require(result.returncode == 0, f"observer exited {result.returncode}: "
+                         f"{_last_line(result.stderr.decode(errors='replace'))}")
+            if phase == "freeze":
+                return wire.digest(result.stdout.decode().strip(), "shadow snapshot")
+        except Exception as error:
+            try:
+                directory = self.state / "nightly-shadow"
+                if not directory.is_symlink():
+                    atomic_write_json(directory / "failure.json", {"phase": phase, "night": night,
+                                      "error": _one_line(error), "recommendation": "FULL"})
+            except Exception:
+                pass
+            return False
+
     def run(self):
         """Plans, measures and records today's night. Returns the record, or None when it is not this run's.
         The flow producer runs once: in the wait before the prep deadline, or when the night ends sooner."""
@@ -444,6 +467,8 @@ class Planner:
             evidence.mkdir(parents=True)
             kits = None
             flows_run = False
+            shadow = os.environ.get("HIRSEL_PERF_NIGHTLY_SHADOW") == "1"
+            token = dispatched = None
             try:
                 if base == head:
                     return summarize(self.state, night, base, head, "unchanged", [])
@@ -484,11 +509,13 @@ class Planner:
                     raise Ended("deferred-capacity", "prep-late")
                 flows_run = True
                 self.measure_flows(night, head, min(FLOW_SECONDS, (deadline - self.clock.now()).total_seconds()))
+                if shadow:
+                    token = self.observe(night, "freeze", base=base, head=head, staged=staged, expected=results)
                 self.clock.sleep(max(0, (deadline - self.clock.now()).total_seconds()))
                 environments = {rules["environment"] for rules in eligible.values()}
-                controller.dispatch(lock, name=night, plans=plans, expected=results, staged=staged,
-                                    last_start=f"{night}T{LAST_START:%H:%M}:00Z", environments=environments,
-                                    log=evidence / "session.log")
+                dispatched = controller.dispatch(lock, name=night, plans=plans, expected=results, staged=staged,
+                                                 last_start=f"{night}T{LAST_START:%H:%M}:00Z",
+                                                 environments=environments, log=evidence / "session.log")
                 return record_night(self.state, night, base, head, self.finish(night, evidence), kits=kits)
             except Ended as end:
                 return summarize(self.state, night, base, head, end.outcome, [], reason=end.reason, kits=kits)
@@ -499,6 +526,8 @@ class Planner:
             finally:
                 if not flows_run:
                     self.measure_flows(night, head, FLOW_SECONDS)
+                if shadow and token is not False:
+                    self.observe(night, "finish", token=token, dispatch=dispatched)
                 try:
                     prune(self.root)
                 except OSError as error:

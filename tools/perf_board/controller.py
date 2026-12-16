@@ -65,6 +65,7 @@ def dispatch(lock, *, name, plans, expected, staged, last_start, environments, l
                             pass_fds=(lock,), env=os.environ | {"PYTHONDONTWRITEBYTECODE": "1"})
     if status.returncode:
         raise ValueError(f"controller dispatch failed: {status.stderr.decode(errors='replace').strip()}")
+    return target
 
 
 def run_dispatch():

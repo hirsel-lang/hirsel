@@ -265,6 +265,40 @@ producer namespace. The tool reads staged data and does not request builds,
 launch Boat or write to a remote cache. A missing original or output leaves
 the range unresolved.
 
+## Passive nightly comparison
+
+Set `HIRSEL_PERF_NIGHTLY_SHADOW=1` on the existing scheduled run to opt in.
+Its command is `HIRSEL_PERF_NIGHTLY_SHADOW=1 tools/perf-nightly run STATE`.
+Do not start a second run. Unset the variable to disable observation.
+Qualification and manual admission ignore it.
+
+On a changed-input night the observer uses time remaining before dispatch to
+freeze a hypothetical change mask, reasons, source fingerprints, plans,
+policy and history in `STATE/nightly-shadow/observation.json`. A separate
+process checks that snapshot's digest after scoring and atomically adds the
+comparison to the same file. Check the night and phase. A frozen file alone
+is incomplete. Observer failures go to `STATE/nightly-shadow/failure.json`
+when writable. Neither file is a ledger input.
+
+The scheduled five-kit run remains authoritative. Missing evidence forces
+`FULL`. In particular, current pair v2 and build receipts lack attestations
+for the generated input closure and the measurement host's external tools
+and libraries. Expect a FULL-only, inconclusive comparison with those
+receipts. The observer never obtains additional measurements or builds.
+
+`actual_work` counts build invocations and leases evidenced locally, sealed
+pairs and measured rows. `projected_savings` counts hypothetical skipped
+eligible rows only. A skip refers to the original HEAD, receipts and restore
+time. It earns no credit and cannot update the ledger. `reference_diffs`
+compares a private full replay to the actual record. `field_diffs` compares
+the candidate with that authoritative night. `selected_diffs` checks the
+selected comparator outputs separately. Empty and FULL masks, non-complete
+nights and missing proof cannot establish subset equivalence.
+
+Run `python3 tools/tests/perf_shadow.py` for the offline 32 masks and controls.
+The offline fixtures supply the missing input evidence. Even clean skipped
+rows change measurement counts, freshness or provenance.
+
 ## Nightly i9 pairs
 
 The `hirsel-perf-nightly` timer starts `tools/perf-nightly run STATE` on the
