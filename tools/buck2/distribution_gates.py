@@ -634,7 +634,10 @@ def distribution_gates(out, call, Raw, reads, slots):
                             files_env={"HIRSEL_CONFIG_EXPORTER": "//:hirsel-config-export-bin-hirsel-config-export"}))
     out.append("\n" + call("hirsel_script_test", name="gate-distribution-notices", script="tools/tests/distribution_notices.py",
                             args=["--present", *adapted_citations_present(reads)],
-                            data=["tools/tests/distribution_notices.py", TOOLCHAIN_MANIFEST, "//tools/toolchain-dist:build",
+                            data=["tools/tests/distribution_notices.py", TOOLCHAIN_MANIFEST,
+                                  # darwin_host.py reads each toolchain package's manifest for its closed example.
+                                  *(f"core/programs/{name}/hirsel.hcfg" for name in toolchain_packages(reads, reads.root)),
+                                  "//tools/toolchain-dist:build",
                                   "//tools/toolchain-dist:darwin_host.py", "//tools/toolchain-dist:darwin_foreign.py",
                                   "//tools/toolchain-dist:toolchain_programs.py",
                                   "//tools/toolchain-dist:compute_smoke.py",
