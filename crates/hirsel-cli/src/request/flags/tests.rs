@@ -188,3 +188,136 @@ fn compiler_grant_requires_operator_settings_and_obeys_the_host() {
             .contains("memory_bytes")
     );
 }
+
+mod simulation {
+    use super::Opt;
+    use super::sim::*;
+    use hirsel_core_ids::sim_token::{SimRunConfig, SimScheduleToken};
+
+    fn config(flags: &SimCliFlags) -> SimRunConfig {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sim.a");
+        std::fs::write(&path, b"archive:hirsel_core_sim_world_runtime!").unwrap();
+        let (config, replace) =
+            resolve_sim_world(flags, &Default::default(), true, true, &mut Some(path)).unwrap();
+        assert!(!replace);
+        config.unwrap()
+    }
+
+    #[test]
+    fn sim_starvation_requires_world_and_mixed_replay_is_refused() {
+        let mut flags = SimCliFlags::default();
+        flags.handle(Opt::SimFailOnStarvation).unwrap();
+        assert!(flags.validate(false, &mut None, None, None).is_err());
+        assert!(flags.validate(true, &mut None, None, None).unwrap());
+        let strict = config(&flags);
+        assert_ne!(
+            strict.cache_key_tuple(),
+            config(&SimCliFlags::default()).cache_key_tuple()
+        );
+        let token = SimScheduleToken {
+            root_seed: 7,
+            build_digest_short: "1234567890abcdef".to_owned(),
+            skew_mode: "off".into(),
+            payload: Default::default(),
+        };
+        flags.handle(Opt::SimReplay(token.encode())).unwrap();
+        flags.handle(Opt::AllowHostGrants).unwrap();
+        assert!(
+            flags
+                .validate(true, &mut None, None, None)
+                .unwrap_err()
+                .contains("--allow-host-grants conflicts with --sim-replay")
+        );
+    }
+
+    #[test]
+    fn sim_replay_supplies_seed_and_default_skew_without_overriding_explicit_skew() {
+        let mut flags = SimCliFlags::default();
+        let token = SimScheduleToken {
+            root_seed: u64::MAX,
+            build_digest_short: "1234567890abcdef".to_owned(),
+            skew_mode: "bounded".into(),
+            payload: Default::default(),
+        };
+        flags.handle(Opt::SimReplay(token.encode())).unwrap();
+        flags.handle(Opt::AllowBuildDrift).unwrap();
+        let mut seed = None;
+        assert!(flags.validate(false, &mut seed, None, None).unwrap());
+        assert_eq!(seed, Some(u64::MAX));
+        let replay = config(&flags);
+        assert!(replay.sim_world && replay.minimize && replay.allow_build_drift);
+        assert_eq!(replay.skew.as_deref(), Some("bounded"));
+        flags.handle(Opt::SimSkew("off".into())).unwrap();
+        flags.handle(Opt::SimStrategy("pct4".into())).unwrap();
+        flags.handle(Opt::NoSimMinimize).unwrap();
+        let explicit = config(&flags);
+        assert_eq!(explicit.skew.as_deref(), Some("off"));
+        assert_eq!(explicit.strategy.as_deref(), Some("pct4"));
+        assert!(!explicit.minimize);
+        for (mut seed, seeds, base) in [
+            (Some(0), None, None),
+            (None, Some(1), None),
+            (None, None, Some(0)),
+        ] {
+            let before = seed;
+            assert!(
+                flags
+                    .validate(true, &mut seed, seeds, base)
+                    .unwrap_err()
+                    .starts_with("--sim-replay supplies its own seed")
+            );
+            assert_eq!(seed, before);
+        }
+    }
+
+    #[test]
+    fn sim_refuses_invalid_settings_at_the_option_and_preserves_prior_values() {
+        let mut flags = SimCliFlags::default();
+        flags.handle(Opt::SimSkew("bounded".into())).unwrap();
+        assert_eq!(
+            flags.handle(Opt::SimSkew("ά".into())).unwrap_err(),
+            "--sim-skew expects off, bounded, or adversarial (got `ά`)"
+        );
+        assert!(
+            flags
+                .handle(Opt::SimStrategy("pct0".into()))
+                .unwrap_err()
+                .starts_with("--sim-strategy expects")
+        );
+        flags.handle(Opt::SimMinimize).unwrap();
+        flags.handle(Opt::SimMinimize).unwrap();
+        assert_eq!(
+            flags.handle(Opt::NoSimMinimize).unwrap_err(),
+            "choose one of --sim-minimize and --no-sim-minimize"
+        );
+        assert!(flags.handle(Opt::SimReplay("invalid".into())).is_err());
+        assert_eq!(config(&flags).skew.as_deref(), Some("bounded"));
+    }
+
+    #[test]
+    fn sim_runtime_requires_a_marker_for_explicit_archives_and_respects_providers() {
+        let flags = SimCliFlags::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.a");
+        std::fs::write(&path, b"normal runtime").unwrap();
+        let mut runtime = Some(path.clone());
+        let mut providers = hirsel_pkg::grant::SimProviders::default();
+        assert_eq!(
+            resolve_sim_world(&flags, &providers, true, true, &mut runtime).unwrap(),
+            (None, false)
+        );
+        providers.fs = Some(hirsel_pkg::grant::SimFs);
+        assert!(
+            resolve_sim_world(&flags, &providers, true, true, &mut runtime)
+                .unwrap_err()
+                .contains("require a sim-world runtime archive")
+        );
+        assert!(
+            resolve_sim_world(&flags, &providers, false, true, &mut runtime)
+                .unwrap_err()
+                .starts_with("cross-Unit")
+        );
+        assert_eq!(runtime, Some(path));
+    }
+}

@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 pub(crate) mod compiler_settings;
+#[path = "flags/sim_worker.rs"]
 pub(super) mod sim;
 
 #[derive(Default)]
