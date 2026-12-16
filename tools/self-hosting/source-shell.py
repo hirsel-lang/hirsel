@@ -2,6 +2,7 @@
 """Build the Hirsel compiler once and exercise registered Direct entries."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,13 @@ def run():
                        env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
         reference = work / "reference-reader"
         subprocess.run([driver, "build", "compiler/hirsel-read-source", "-o", reference],
+                       env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
+        # The pin tool is a standalone package outside the compiler workspace membership.
+        pin = work / "hirsel-pin-source"
+        pin.mkdir()
+        for name in ("hirsel.hcfg", "hirsel.lock", "main.hirsel"):
+            shutil.copyfile(Path("compiler/hirsel-pin-source") / name, pin / name)
+        subprocess.run([driver, "build", pin, "-o", work / "reference-pin"],
                        env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
         inputs = bootstrap.freeze_input(Path("compiler/hirsel-compiler"), work)
         with open(inputs["stream"], "rb") as source, (work / "compiler.o").open("wb") as output:

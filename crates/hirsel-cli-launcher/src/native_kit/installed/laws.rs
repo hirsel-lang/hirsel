@@ -694,6 +694,78 @@ fn registered_source_reader(compiler: &Path, reference: &Path) {
     invalid[first] = b's';
     invalid[first + 4] = b'z'; // Members out of byte order.
     observe(&member(path, 13, &invalid), 76, b"");
+
+    registered_source_pin(
+        compiler,
+        &reader,
+        &reference.with_file_name("reference-pin"),
+    );
+}
+
+fn registered_source_pin(compiler: &Path, reader: &Path, reference: &Path) {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let sha = fs::read("../../core/std/sha256.hirsel").unwrap();
+    let main = fs::read("../../compiler/hirsel-pin-source/main.hirsel").unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let pin = compile_registered(
+        compiler,
+        &[("std.sha256", &sha), ("main", &main)],
+        &[],
+        dest.path(),
+    );
+    let marker = b"HIRSEL-SRC-PIN\0\x01";
+    let empty = [marker.as_slice(), &[0; 32]].concat();
+    let observe =
+        |worker: &[u8], binary: &[u8], size: usize, code: i32, stdout: &[u8], stderr: &[u8]| {
+            for program in [reference, &pin] {
+                let mut child = Command::new(program)
+                    .arg(worker.len().to_string())
+                    .arg(size.to_string())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut input = child.stdin.take().unwrap();
+                input.write_all(worker).unwrap();
+                input.write_all(binary).unwrap();
+                drop(input);
+                let result = child.wait_with_output().unwrap();
+                assert_eq!(result.status.code(), Some(code), "{program:?}: {result:?}");
+                assert_eq!(result.stdout, stdout, "{program:?}");
+                assert_eq!(result.stderr, stderr, "{program:?}");
+            }
+        };
+    // Frame length is 32 bytes. Cross both padding and block boundaries,
+    // then bind the actual registered source reader, spanning stdin reads.
+    let reader = fs::read(reader).unwrap();
+    for worker in [&reader[..23], &reader[..24], &reader[..32], &empty, &reader] {
+        let digest = Sha256::new()
+            .chain_update(16u64.to_le_bytes())
+            .chain_update(b"hirsel.worker.v1")
+            .chain_update((worker.len() as u64).to_le_bytes())
+            .chain_update(worker)
+            .finalize();
+        let image =
+            |slot: &[u8]| [b"\x7fELFH".as_slice(), marker, slot, b"\xff", marker, slot].concat();
+        let binary = image(&[0; 32]);
+        let stamped = image(&digest);
+        observe(worker, &binary, binary.len(), 0, &stamped, b"");
+    }
+    let diagnostic = b"expected source worker pins, all empty\n";
+    let mut dirty = empty.clone();
+    *dirty.last_mut().unwrap() = 1;
+    let mixed = [empty.as_slice(), &dirty].concat();
+    for bad in [b"none".as_slice(), &empty[..empty.len() - 1], &mixed] {
+        observe(b"x", bad, bad.len(), 65, b"", diagnostic);
+    }
+    for size in [empty.len() - 1, empty.len() + 1] {
+        observe(b"x", &empty, size, 65, b"", b"");
+    }
+    observe(b"", b"", 1, 64, b"", b"");
 }
 
 #[test]
