@@ -14,7 +14,6 @@ pub(crate) mod contained;
 mod imports {
     mod tests;
 }
-pub mod late_load;
 #[cfg(test)]
 mod macho;
 
@@ -310,6 +309,300 @@ impl ForeignDefinitions<'_> {
             _ => Err(AdmissionError::Refused(
                 String::from_utf8_lossy(&reply).into_owned(),
             )),
+        }
+    }
+}
+
+pub mod late_load {
+    use crate::code_admission::AdmissionError;
+    use crate::installation::{Flavour, Installed};
+    use hirsel_core_ids::{CompilerIdentity, ContentHash, encoding, hex::decode_lower_32};
+    use hirsel_core_ir::release_recipe::Recipe;
+    use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+    pub(crate) use crate::tool_inputs::link_closure;
+
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    struct Review {
+        archive: String,
+        target: String,
+        direct_loads: Vec<String>,
+        transitive_loads: Vec<String>,
+        indirect_loads: Vec<String>,
+        executable_allocations: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, Serialize)]
+    pub struct ArchiveAudit {
+        archive: ContentHash,
+        target: String,
+        review: Option<Review>,
+    }
+
+    #[derive(Deserialize)]
+    enum ReplyError {
+        Refused(String),
+        Binding(String),
+    }
+
+    impl From<ReplyError> for AdmissionError {
+        fn from(error: ReplyError) -> Self {
+            match error {
+                ReplyError::Refused(msg) => Self::Refused(msg),
+                ReplyError::Binding(msg) if msg == "missing native archive target" => {
+                    Self::Binding("missing native archive target")
+                }
+                ReplyError::Binding(msg) => Self::Refused(msg),
+            }
+        }
+    }
+
+    fn eval<T: DeserializeOwned>(request: &impl Serialize) -> T {
+        let reply = hirsel_core_eval::validate::run_program(
+            "hirsel.foreign-late-load.v1",
+            include_bytes!(concat!("../foreign-late-load.", "ir")),
+            include_bytes!(concat!("../foreign-late-load.", "digest")),
+            encoding::encode_fixed(request).expect("late-load request encodes"),
+        )
+        .expect("sealed late-load worker succeeds");
+        encoding::read_fixed(&reply).expect("sealed late-load reply decodes")
+    }
+
+    impl ArchiveAudit {
+        pub(super) fn admitted(target: &str, archive: ContentHash) -> Self {
+            Self {
+                review: eval(&(0u8, target, archive.to_string())),
+                target: target.to_owned(),
+                archive,
+            }
+        }
+
+        pub fn require_p3(
+            &self,
+            compiler: CompilerIdentity,
+            closure: ContentHash,
+        ) -> Result<(), AdmissionError> {
+            let reviewed = compiler.reviewed_x86_closure().map(|h| h.to_string());
+            let reply: Result<(), ReplyError> = eval(&(
+                1u8,
+                &self.target,
+                self.archive.to_string(),
+                reviewed,
+                closure.to_string(),
+            ));
+            reply.map_err(Into::into)
+        }
+    }
+
+    pub fn selected(recipe: &Recipe) -> Result<Option<ArchiveAudit>, AdmissionError> {
+        let system: Vec<&str> =
+            crate::tool_inputs::system::declared(&recipe.launch.target, &recipe.foreign_modules)
+                .into_iter()
+                .collect();
+        let leaves: Vec<Option<String>> = recipe
+            .foreign_modules
+            .iter()
+            .filter(|leaf| leaf.wasm().is_none())
+            .map(|leaf| {
+                leaf.targets()
+                    .iter()
+                    .find(|row| row.target == recipe.launch.target)
+                    .map(|row| row.archive.hash.to_string())
+            })
+            .collect();
+        let reply: Result<Option<Review>, ReplyError> =
+            eval(&(2u8, &recipe.launch.target, system, leaves));
+        Ok(reply?.map(|review| ArchiveAudit {
+            archive: ContentHash(decode_lower_32(&review.archive).expect("reviewed archive hash")),
+            target: review.target.clone(),
+            review: Some(review),
+        }))
+    }
+
+    impl super::LinkArchives {
+        pub(crate) fn require_place_p3(
+            &self,
+            compiler: CompilerIdentity,
+            recipe: &crate::tool_inputs::LinkRecipe,
+            runtime: ContentHash,
+        ) -> Result<(), AdmissionError> {
+            let archives: Vec<(&str, String)> = self
+                .closure_audits()
+                .map(|a| (a.target.as_str(), a.archive.to_string()))
+                .collect();
+            let reviewed = compiler.reviewed_x86_closure().map(|h| h.to_string());
+            let closure = link_closure(recipe.identity, runtime).to_string();
+            let reply: Result<(), ReplyError> = eval(&(
+                3u8,
+                &recipe.target,
+                self.has_archives(),
+                archives,
+                reviewed,
+                closure,
+            ));
+            reply.map_err(Into::into)
+        }
+    }
+
+    pub(crate) fn require_installed_p3(
+        compiler: CompilerIdentity,
+        recipe: &Recipe,
+        recording: bool,
+    ) -> Result<(), AdmissionError> {
+        let Some(audit) = selected(recipe)? else {
+            return Ok(());
+        };
+        let missing = || {
+            AdmissionError::Refused(format!(
+                "FFI-3: P3 refuses native archive sha256 {} for {}: the launcher has no qualified installed link closure",
+                audit.archive, audit.target
+            ))
+        };
+        let executable = hirsel_host_tools::compiler_executable()?;
+        let installed = Installed::discover(&executable)?.ok_or_else(missing)?;
+        let flavour = Flavour {
+            record: recording,
+            ..Flavour::PLAIN
+        };
+        let runtime = installed
+            .runtime(&audit.target, flavour)
+            .ok_or_else(missing)?;
+        let link = installed.link(&audit.target).ok_or_else(missing)?;
+        let (tools, recipe) = crate::tool_inputs::toolchain_for_runtime(
+            &crate::native::Link::Installed(link),
+            &audit.target,
+            &runtime,
+            installed.registered_runtime_digest(&audit.target, flavour)?,
+        )?;
+        audit.require_p3(compiler, link_closure(recipe.identity, tools.runtime))
+    }
+
+    pub fn require_stored_p3(
+        compiler: CompilerIdentity,
+        recipe: &Recipe,
+        closure: ContentHash,
+    ) -> Result<(), AdmissionError> {
+        if let Some(audit) = selected(recipe)? {
+            audit.require_p3(compiler, closure)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reviewed_pins(target: &str) -> Vec<String> {
+        eval(&(4u8, target))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use hirsel_core_ids::DefPath;
+        use hirsel_core_ir::release_recipe::{
+            Backend, ForeignCode, ForeignLeaf, ForeignTarget, Launch, ObjectRef,
+        };
+
+        #[test]
+        fn sealed_late_load_admits_reviewed_pin_and_refuses_unqualified() {
+            let x86 = "x86_64-unknown-linux-gnu";
+            let pins = reviewed_pins(x86);
+            assert_eq!(pins.len(), 2);
+            assert!(reviewed_pins("aarch64-apple-darwin").is_empty());
+
+            let pin1 = ContentHash(decode_lower_32(&pins[0]).unwrap());
+            let pin2 = ContentHash(decode_lower_32(&pins[1]).unwrap());
+            let audit = ArchiveAudit::admitted(x86, pin1);
+            let value = serde_json::to_value(&audit).unwrap();
+            assert_eq!(value["review"]["archive"], pins[0]);
+            assert_eq!(value["review"]["target"], x86);
+
+            let closure = ContentHash([7u8; 32]);
+            let compiler = CompilerIdentity::new(ContentHash([1u8; 32])).reviewing(Some(closure));
+            audit.require_p3(compiler, closure).unwrap();
+            let err = audit
+                .require_p3(compiler, ContentHash([8u8; 32]))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("the selected link closure is unqualified"));
+
+            let unknown = ArchiveAudit::admitted(x86, ContentHash([0u8; 32]));
+            let err = unknown
+                .require_p3(compiler, closure)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("no qualified late-load closure audit"));
+
+            let leaf = |hash: ContentHash, system: Vec<String>| ForeignLeaf {
+                module: DefPath::from_full("test@1/native").unwrap(),
+                symbols: "t_".into(),
+                code: ForeignCode::Native {
+                    thread: hirsel_core_ids::ForeignThread::Any,
+                    targets: vec![ForeignTarget {
+                        target: x86.into(),
+                        archive: ObjectRef { hash, len: 16 },
+                        system,
+                    }],
+                },
+                functions: vec![],
+            };
+            let recipe_with = |target: &str, leaves: Vec<ForeignLeaf>| Recipe {
+                exports: vec![],
+                groups: vec![],
+                inline_groups: vec![],
+                packs: vec![],
+                bodies: vec![],
+                sources: vec![],
+                values: vec![],
+                foreign_modules: leaves,
+                foreign_archives: vec![],
+                root_reaches_native: false,
+                opaque_spawns: vec![],
+                toolchain: vec![],
+                prepared: vec![],
+                launch: Launch {
+                    backend: Backend::Cranelift,
+                    target: target.into(),
+                    root_limit: 0,
+                    n_place: 0,
+                    unit: false,
+                    exit_status: false,
+                    accepts_place_links: false,
+                    sizing: None,
+                    grants: vec![],
+                },
+            };
+
+            let picked = selected(&recipe_with(x86, vec![leaf(pin1, vec![])]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(picked.archive, pin1);
+            require_stored_p3(
+                compiler,
+                &recipe_with(x86, vec![leaf(pin1, vec![])]),
+                closure,
+            )
+            .unwrap();
+
+            assert!(
+                selected(&recipe_with(
+                    "aarch64-apple-darwin",
+                    vec![leaf(pin1, vec!["CoreFoundation".into()])]
+                ))
+                .unwrap()
+                .is_none()
+            );
+
+            let sys_err = selected(&recipe_with(x86, vec![leaf(pin1, vec!["vulkan".into()])]))
+                .unwrap_err()
+                .to_string();
+            assert!(sys_err.contains("declares system library vulkan"));
+
+            let comb_err = selected(&recipe_with(
+                x86,
+                vec![leaf(pin1, vec![]), leaf(pin2, vec![])],
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(comb_err.contains("the combined archive set is unqualified"));
         }
     }
 }

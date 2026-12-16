@@ -200,6 +200,7 @@ fn main() -> io::Result<()> {
             "eval_replay" => "hirsel.eval-replay.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
             "foreign_imports" => "hirsel.foreign-imports.v1",
+            "foreign_late_load" => "hirsel.foreign-late-load.v1",
             "interface_view" => "hirsel.interface-view.v1",
             "request_envelope" => "hirsel.request-envelope.v1",
             "request_output_plan" => "hirsel.request-output-plan.v1",
