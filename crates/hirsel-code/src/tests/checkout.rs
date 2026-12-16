@@ -136,8 +136,12 @@ fn serving_mask_applies_before_interning() {
     let installer = ServingInstaller::new(Config {
         mask: Mask::of(&[Class::Launch]),
         ..config()
-    })
-    .unwrap();
+    });
+    if !host::slab() {
+        assert_eq!(installer.err(), Some(Refusal::Unsupported));
+        return;
+    }
+    let installer = installer.unwrap();
     let row = hirsel_mod::row("hirsel_core_launch_word").unwrap();
     let mut module = image(1);
     module.imports[0] = row;
@@ -161,8 +165,12 @@ fn guest_loaders_refuse_private_runner_rows() {
     let installer = ServingInstaller::new(Config {
         mask: Mask::of(&[Class::Pure, Class::Metered, Class::Task, Class::Provider]),
         ..config()
-    })
-    .unwrap();
+    });
+    if !host::slab() {
+        assert_eq!(installer.err(), Some(Refusal::Unsupported));
+        return;
+    }
+    let installer = installer.unwrap();
     let loader = installer.loader();
     let rows = hirsel_mod::ROWS
         .iter()

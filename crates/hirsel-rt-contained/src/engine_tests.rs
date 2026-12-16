@@ -8,7 +8,7 @@ use std::process::Command;
 )]
 fn child() -> Command {
     let executable = std::env::current_exe().unwrap();
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     {
         let runner = std::env::var_os("HIRSEL_QEMU_AARCH64")
             .expect("ARM runtime tests require an explicit HIRSEL_QEMU_AARCH64");
@@ -18,7 +18,7 @@ fn child() -> Command {
         command.arg("-L").arg(sysroot).arg(executable);
         command
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
     Command::new(executable)
 }
 

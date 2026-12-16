@@ -138,7 +138,11 @@ fn net_permits_connect_import_refuses_a_no_host_loader() {
     let row = hirsel_mod::row("hirsel_core_net_permits_connect").unwrap();
     let mut module = image(2000);
     module.imports[0] = row;
-    let loader = Loader::new(config()).unwrap();
+    let loader = Loader::new(Config {
+        band_bytes: if host::slab() { config().band_bytes } else { 0 },
+        ..config()
+    })
+    .unwrap();
     assert_eq!(
         load(&loader, &module.encode()).err(),
         Some(Refusal::Import(row))
@@ -148,7 +152,11 @@ fn net_permits_connect_import_refuses_a_no_host_loader() {
 
 #[test]
 fn pure_loader_refuses_staged_compiler_socket_imports() {
-    let loader = Loader::new(config()).unwrap();
+    let loader = Loader::new(Config {
+        band_bytes: if host::slab() { config().band_bytes } else { 0 },
+        ..config()
+    })
+    .unwrap();
     for symbol in [
         "hirsel_core_compiler_library_pipe",
         "hirsel_core_compiler_check_library_input",
@@ -772,6 +780,21 @@ fn a_loader_without_a_slab_gives_prelinked_code_and_refuses_every_other_key() {
         loader.prelinked(&key(&held)).err(),
         Some(Refusal::Quarantined)
     );
+    assert_eq!(
+        ServingInstaller::new(Config {
+            band_bytes: 0,
+            ..config()
+        })
+        .err(),
+        Some(Refusal::Unsupported)
+    );
+    if !host::slab() {
+        assert_eq!(Loader::new(config()).err(), Some(Refusal::Unsupported));
+        assert_eq!(
+            ServingInstaller::new(config()).err(),
+            Some(Refusal::Unsupported)
+        );
+    }
 }
 
 #[test]

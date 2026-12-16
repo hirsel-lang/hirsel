@@ -102,7 +102,12 @@ fn loaded_module() {
         prelinked: &[],
         cause_data: None,
     })
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "Loader::new({} slab) refused: {error:?} (PACK-5 requires a per-thread JIT write window on macOS)",
+            TARGET.triple()
+        )
+    });
     let (text, data) = (loader.text_band(), loader.data_band());
     assert_eq!(text.1, data.0);
     for address in [text.0, text.1, data.1] {
@@ -158,6 +163,112 @@ fn loaded_module() {
         eprintln!("{backend:?} module loaded and called");
     });
     executed();
+}
+
+unsafe extern "C" fn prelinked_increment(_ctx: *mut (), out: *mut u64, value: u64) -> u8 {
+    // SAFETY: `Increment` passes a live, aligned result slot for this leaf.
+    unsafe { out.write(value.wrapping_add(1)) };
+    0
+}
+
+#[test]
+fn prelinked_module() {
+    let page = host_page();
+    let mut linked = Vec::new();
+    objects(TARGET, |backend, symbol, bytes| {
+        let identity = ContentHash::of_bytes(symbol.as_bytes());
+        let header = Header {
+            target: TARGET,
+            backend,
+            policy: 0,
+            abi: hirsel_mod::abi(),
+            compiler: ContentHash::of_bytes(b"synthetic"),
+            coreir: ContentHash::of_bytes(SOURCE.as_bytes()),
+            text_align: 0,
+            data_align: 0,
+            density: Density::Packed,
+        };
+        let root = Root {
+            role: EntryRole::Callable,
+            identity: Some(identity),
+            symbol,
+            descriptor: None,
+            signature: Increment::DIGEST,
+            waits: false,
+        };
+        let image = module_link::link(header, &[&bytes], &[root], vec![], None).unwrap();
+        assert!((image.header.text_align as usize) <= page);
+        assert!((image.header.data_align as usize) <= page);
+        let key = image.header.key();
+        let encoded = image.encode();
+        let digest = hirsel_mod::digest(&encoded);
+        hirsel_mod::Module::parse(&encoded).unwrap();
+        linked.push((backend, identity, key, digest, encoded));
+    });
+    assert_eq!(linked.len(), 2);
+    let (backend, identity, key, digest, ref encoded) = linked[0];
+    let (_, other_identity, other_key, _, ref other_encoded) = linked[1];
+    assert_ne!(key, other_key);
+    let entries = vec![hirsel_code::PrelinkedEntry {
+        role: EntryRole::Callable,
+        identity,
+        signature: Increment::DIGEST,
+        waits: false,
+        address: prelinked_increment as *const () as usize,
+        descriptor: 0,
+    }];
+    let prelinked = vec![hirsel_code::Prelinked {
+        key,
+        digest,
+        imports: &[],
+        text: prelinked_increment as *const () as usize,
+        text_bytes: 1,
+        data: 0,
+        data_bytes: 0,
+        entries: entries.leak(),
+    }];
+    let loader = Loader::new(hirsel_code::Config {
+        abi: hirsel_mod::abi(),
+        policy: 0,
+        mask: hirsel_mod::Mask::PURE,
+        band_bytes: 0,
+        installed_bytes: 0,
+        retired_bytes: 0,
+        batch: hirsel_code::Config::BATCH,
+        row: Box::new(|_| None),
+        prelinked: prelinked.leak(),
+        cause_data: None,
+    })
+    .unwrap();
+    assert_eq!(loader.text_band(), (0, 0));
+    assert_eq!(loader.data_band(), (0, 0));
+    assert_eq!(
+        loader
+            .load::<Increment>(other_encoded, &other_identity, true)
+            .err(),
+        Some(hirsel_code::Refusal::NotPrelinked)
+    );
+    let code = loader.load::<Increment>(encoded, &identity, true).unwrap();
+    assert_eq!(loader.installed(), 0);
+    let slot = loader.slot::<Increment>();
+    assert_eq!(slot.activate(0, code.clone()), Ok(1));
+    let mut worker = loader.worker();
+    for value in [41, u64::MAX] {
+        let mut direct = 0;
+        // SAFETY: `prelinked_increment` initializes `direct` under the live handle.
+        let status =
+            code.with_entry(|entry| unsafe { (entry.0)(std::ptr::null_mut(), &mut direct, value) });
+        assert_eq!((status, direct), (0, value.wrapping_add(1)));
+        let mut dispatched = 0;
+        // SAFETY: `prelinked_increment` initializes `dispatched` under the worker borrow.
+        let status = worker
+            .dispatch(&slot, |entry| unsafe {
+                (entry.0)(std::ptr::null_mut(), &mut dispatched, value)
+            })
+            .unwrap();
+        assert_eq!((status, dispatched), (0, value.wrapping_add(1)));
+    }
+    eprintln!("{backend:?} prelinked module loaded and called without a slab");
 }
 
 fn tool(name: &str) -> Command {
