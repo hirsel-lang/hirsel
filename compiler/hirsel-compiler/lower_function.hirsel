@@ -10,7 +10,21 @@ fn unit(mut l: Lower, all: List[ir.ValueId], regs: u64, i: u64) -> ir.ValueId {
     read_word(mut l, all[list.len(all) - 1], int.narrow(i - regs))
 }
 
-fn fresh(c: check.Checked, result: u32, take helpers: List[(u8, u32)]) -> Lower {
+/// What lowering one body reads about the whole program and adds to it. `helpers` are the
+/// release and copy bodies the bodies so far name. `known[f]` lists the result words, by
+/// index and bits, that every return of function `f` gives as the same constant; `f`
+/// returns only its other words, and its callers rebuild the listed ones.
+pub type Program {
+    helpers: List[(u8, u32)],
+    known: List[List[(u32, u64)]]
+}
+
+pub fn blank() -> Program {
+    Program(helpers: list.new(), known: list.new())
+}
+
+fn fresh(c: check.Checked, result: u32, take p: Program) -> Lower {
+    let Program(helpers: take helpers, known: take known) = take p
     let mut l = Lower(
         values: 0,
         drafts: list.new(),
@@ -45,6 +59,8 @@ fn fresh(c: check.Checked, result: u32, take helpers: List[(u8, u32)]) -> Lower 
         taken: list.new(),
         need: list.new(),
         helpers: take helpers,
+        known: take known,
+        own: list.new(),
         first_helper: list.len(c.signatures),
         returns: OWN,
     )
@@ -67,25 +83,55 @@ fn fresh(c: check.Checked, result: u32, take helpers: List[(u8, u32)]) -> Lower 
 }
 
 /// The body of function `index` of a checked module, or why it is outside the subset; the
-/// types whose release and copy bodies it names are added to `helpers`.
+/// types whose release and copy bodies it names are added to `p.helpers`.
 pub fn function(
     m: source.syntax.Module,
     c: check.Checked,
     index: u64,
-    mut helpers: List[(u8, u32)],
+    mut p: Program,
 ) -> Result[ir.Body, String] {
+    lowered(m, c, index, false, mut p)
+}
+
+// With `whole`, the body returns every result word itself, as planning reads them.
+fn lowered(
+    m: source.syntax.Module,
+    c: check.Checked,
+    index: u64,
+    whole: bool,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let mut l = fresh(c, c.signatures[index].result, replace(mut p, blank()))
+    let built = build(m, c, index, whole, mut l)
+    let b = assemble(take l, mut p)?
+    built?
+    Ok(b)
+}
+
+fn build(
+    m: source.syntax.Module,
+    c: check.Checked,
+    index: u64,
+    whole: bool,
+    mut l: Lower,
+) -> Result[(), String] {
     let nf = list.len(m.functions)
     let sig = view c.signatures[index]
-    let mut l = fresh(c, sig.result, replace(mut helpers, list.new()))
     if index < nf && m.functions[index].generics.len > 0 {
-        return unreached(take l, mut helpers)
+        // Only instances of a generic template are ever called.
+        let entry = block(mut l, 0)
+        l.cur = Some(entry)
+        return Ok(())
     }
     l.unwind = needs_unwind(c)
     if view_result(m, c, index) {
         l.returns = PASS
     }
+    if index < list.len(l.known) {
+        l.own = clone(l.known[index])
+    }
     let owning = owns_params(m, c, index)
-    let hidden = words(m, c, sig.result) > 2
+    let hidden = !whole && list.len(l.own) == 0 && words(m, c, sig.result) > 2
     let mut fixed: u64 = if hidden {
         1
     } else {
@@ -166,10 +212,190 @@ pub fn function(
     }
     ret(m, c, mut l, r)
     close_to(m, c, mut l, 0)
-    assemble(take l, mut helpers)
+    Ok(())
 }
 
-fn assemble(take l: Lower, mut helpers: List[(u8, u32)]) -> Result[ir.Body, String] {
+/// The `known` result words of every function of a checked module, with no helpers yet.
+/// A function qualifies when only direct calls in this module reach it and its result is
+/// below the size whose words travel by address. Its body is
+/// lowered returning every word; a word it returns as one constant on every return is
+/// known when at most two words remain to return. A function whose callee becomes known
+/// later is lowered again, since rebuilt constants can reach its own returns.
+pub fn program(m: source.syntax.Module, c: check.Checked) -> Program {
+    let n = list.len(c.signatures)
+    let mut p = blank()
+    let mut open: List[bool] = list.new()
+    let mut queued: List[bool] = list.new()
+    let mut users: List[List[u64]] = list.new()
+    let mut queue: List[u64] = list.new()
+    for i in 0u64 .. n {
+        let e = eligible(m, c, i)
+        list.push(mut p.known, list.new())
+        list.push(mut open, e)
+        list.push(mut queued, e)
+        list.push(mut users, list.new())
+        if e {
+            list.push(mut queue, i)
+        }
+    }
+    let mut next = 0u64
+    while next < list.len(queue) {
+        let i = queue[next]
+        next += 1
+        queued[i] = false
+        let probe = lowered(m, c, i, true, mut p)
+        p.helpers = list.new()
+        let Ok(b) = probe else {
+            continue
+        }
+        let words = agreed(b, words(m, c, c.signatures[i].result))
+        if list.len(words) == 0 {
+            for k in 0u64 .. list.len(b.calls) {
+                if let ir.Direct(f) = b.calls[k].callee {
+                    let callee: u64 = int.widen(f)
+                    if callee < n && open[callee] {
+                        list.push(mut users[callee], i)
+                    }
+                }
+            }
+            continue
+        }
+        p.known[i] = words
+        open[i] = false
+        let waiting = replace(mut users[i], list.new())
+        for k in 0u64 .. list.len(waiting) {
+            let u = waiting[k]
+            if open[u] && !queued[u] {
+                queued[u] = true
+                list.push(mut queue, u)
+            }
+        }
+    }
+    p
+}
+
+fn eligible(m: source.syntax.Module, c: check.Checked, i: u64) -> bool {
+    if i >= list.len(m.functions) || !owns_params(m, c, i) || c.entry == Some(int.narrow(i)) {
+        return false
+    }
+    let f = view m.functions[i]
+    let r = c.signatures[i].result
+    if f.visibility == source.syntax.PUBLIC || f.test || f.codec_value || f.waits
+        || f.generics.len > 0 || r == types.NEVER {
+        return false
+    }
+    let n = words(m, c, r)
+    n > 2 && n < LARGE_ARGUMENT
+}
+
+const UNSEEN: u8 = 0
+
+const SAME: u8 = 1
+
+const VARIES: u8 = 2
+
+// The result words, of `n`, that every return of `b` gives as one constant, when at most
+// two others remain; otherwise none. A block parameter is constant when every edge into
+// it passes that constant. The entry's parameters and those of blocks a failure or a
+// raise continues in vary. A value nothing defines on a path to a return varies there.
+fn agreed(b: ir.Body, n: u64) -> List[(u32, u64)] {
+    let count: u64 = int.widen(b.values)
+    let mut state: List[u8] = list.new()
+    let mut bits: List[u64] = list.new()
+    list.fill(mut state, count, UNSEEN)
+    list.fill(mut bits, count, 0u64)
+    vary_params(b, 0, mut state)
+    for k in 0u64 .. list.len(b.insts) {
+        let inst = b.insts[k]
+        if let ir.Const(result: r, bits: x) = inst {
+            state[ir.value_name(r)] = SAME
+            bits[ir.value_name(r)] = x
+        } else {
+            let mut uses: List[u64] = list.new()
+            let mut defs: List[u64] = list.new()
+            ir.operands(b, inst, mut uses, mut defs)
+            for d in defs {
+                if d < count {
+                    state[d] = VARIES
+                }
+            }
+        }
+        if let Some(t) = ir.fail_of(b, inst) {
+            vary_params(b, int.widen(t.id), mut state)
+        }
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        if let ir.Raise(cleanup: Some(x), ..) = b.blocks[t].term {
+            vary_params(b, int.widen(x.id), mut state)
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for e in 0u64 .. list.len(b.edges) {
+            let edge = b.edges[e]
+            let params = b.blocks[int.widen(edge.target.id)].params
+            for i in 0u64 .. int.widen(edge.args.len) {
+                let a = ir.value_name(b.pool[int.widen(edge.args.start) + i])
+                let q = ir.value_name(b.pool[int.widen(params.start) + i])
+                if state[a] == UNSEEN || state[q] == VARIES {
+                    continue
+                }
+                if state[a] == VARIES || state[q] == SAME && bits[q] != bits[a] {
+                    state[q] = VARIES
+                } else if state[q] == UNSEEN {
+                    state[q] = SAME
+                    bits[q] = bits[a]
+                } else {
+                    continue
+                }
+                changed = true
+            }
+        }
+    }
+    let mut word: List[u8] = list.new()
+    let mut word_bits: List[u64] = list.new()
+    list.fill(mut word, n, UNSEEN)
+    list.fill(mut word_bits, n, 0u64)
+    let mut returns = 0u64
+    for t in 0u64 .. list.len(b.blocks) {
+        let ir.Return(r) = b.blocks[t].term else {
+            continue
+        }
+        if int.widen(r.len) != n {
+            return list.new()
+        }
+        returns += 1
+        for j in 0u64 .. n {
+            let v = ir.value_name(b.pool[int.widen(r.start) + j])
+            if state[v] != SAME || word[j] == SAME && word_bits[j] != bits[v] {
+                word[j] = VARIES
+            } else if word[j] == UNSEEN {
+                word[j] = SAME
+                word_bits[j] = bits[v]
+            }
+        }
+    }
+    let mut out: List[(u32, u64)] = list.new()
+    for j in 0u64 .. n {
+        if word[j] == SAME {
+            list.push(mut out, (int.narrow(j), word_bits[j]))
+        }
+    }
+    if returns == 0 || n - list.len(out) > 2 {
+        return list.new()
+    }
+    out
+}
+
+fn vary_params(b: ir.Body, block: u64, mut state: List[u8]) {
+    let r = b.blocks[block].params
+    for i in int.widen(r.start) .. ir.end(r) {
+        state[ir.value_name(b.pool[i])] = VARIES
+    }
+}
+
+fn assemble(take l: Lower, mut p: Program) -> Result[ir.Body, String] {
     let mut b = ir.empty()
     b.values = l.values
     for i in 0u64 .. list.len(l.drafts) {
@@ -197,10 +423,11 @@ fn assemble(take l: Lower, mut helpers: List[(u8, u32)]) -> Result[ir.Body, Stri
         steps: take steps,
         spelling: take spelling,
         out: out,
-        helpers: take held,
+        helpers: take helpers,
+        known: take known,
         ..,
     ) = take l
-    helpers = take held
+    p = Program(helpers: take helpers, known: take known)
     b.calls = take calls
     b.edges = take edges
     b.arms = take arms
