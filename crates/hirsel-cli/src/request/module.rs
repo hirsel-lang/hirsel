@@ -157,7 +157,7 @@ pub(super) fn build(
             ) => ModuleBuild::Unsupported(reason),
             Err(hirsel_core_driver::NativeStop::Resource(refusal)) => {
                 let resources = product.resources_for([&refusal])?;
-                super::launch::render_diagnostics(sources, &[], &[], &resources);
+                super::launch::render_diagnostics(sources, &[], &[], &resources)?;
                 ModuleBuild::ToolRefusal
             }
             Err(stop) => {

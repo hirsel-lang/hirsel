@@ -306,8 +306,7 @@ pub(super) fn render_check_diagnostics(
         &product.machine_diagnostics()?,
         &product.machine_incomplete()?,
         &product.machine_resources()?,
-    );
-    Ok(())
+    )
 }
 
 pub(super) fn check_result(
@@ -666,4 +665,46 @@ pub(super) fn recipe_backend(
         return Err("--backend differs from the recipe".into());
     }
     Ok(backend)
+}
+
+#[test]
+fn terminal_diagnostics_preserve_order_and_scalar_columns() {
+    use hirsel_core_driver::{
+        CheckRequest, Diagnostic, DiagnosticKind, RefusalCode, SourceFiles, SourceSite,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let request = CheckRequest::library_request(None, temp.path()).unwrap();
+    let files = SourceFiles::of(&request, Default::default());
+    let row = |kind, line: &str| {
+        let mut d = Diagnostic::error(kind, RefusalCode::CheckRefused, "message");
+        d.rule = Some("R".into());
+        d.primary = Some(SourceSite {
+            module: "test".into(),
+            span: hirsel_envelope::Span { start: 4, end: 6 },
+            line: Some(12),
+            column: Some(3),
+            end_line: Some(12),
+            end_column: Some(5),
+            line_text: Some(line.into()),
+        });
+        d
+    };
+    let (result, printed) = hirsel_guard::output::capture(|| {
+        super::launch::render_diagnostics(
+            &files,
+            &[row(DiagnosticKind::Refusal, "猫\tab\r\n")],
+            &[row(DiagnosticKind::Gap, " \u{2003}\t")],
+            &[row(DiagnosticKind::Resource, "x")],
+        )
+    });
+    result.unwrap().unwrap();
+    assert!(printed.out.is_empty());
+    assert_eq!(
+        String::from_utf8(printed.err).unwrap(),
+        concat!(
+            "test 4..6: R message\n  12 | 猫   ab\n     |     ^~\n",
+            "test 4..6: incomplete message\n",
+            "test 4..6: resource message\n  12 | x\n     |  ^\n",
+        )
+    );
 }

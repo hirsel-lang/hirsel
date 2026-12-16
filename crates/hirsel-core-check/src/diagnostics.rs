@@ -18,7 +18,7 @@ mod ownership_fixes;
 mod refusal_fixes;
 
 mod render;
-pub use render::{example_shape, render_diagnostic_text, render_frame, render_suggestions};
+pub use render::{example_shape, render_frame, render_suggestions};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Incomplete {

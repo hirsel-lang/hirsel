@@ -68,8 +68,14 @@ fn main() -> io::Result<()> {
             "hirsel.registry-check.v2",
             &["hirsel.ai/registry_check@1/manifest/worker"],
         )
-    } else if program == "submission" || program == "module_plan" {
-        let (name, domain, root) = if program == "submission" {
+    } else if program == "submission" || program == "module_plan" || program == "diagnostic" {
+        let (name, domain, root) = if program == "diagnostic" {
+            (
+                "diagnostic",
+                "hirsel.diagnostic.v1",
+                &["hirsel.ai/guest_eval@1/diagnostic/worker"],
+            )
+        } else if program == "submission" {
             (
                 "submission",
                 "hirsel.guest-submission.v4",
