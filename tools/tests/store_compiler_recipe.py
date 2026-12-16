@@ -1,4 +1,4 @@
-"""Publish a native helper and restore its actual compiler-emitted code closure through Store."""
+"""Restore compiler-emitted native and contained code closures through Store."""
 
 import json
 import os
@@ -21,31 +21,45 @@ pub fn main(tasks: Tasks, f: Foreign[laws.Laws]) -> Result[(), Exit] waits {
 """
 
 
-def contract(hirsel, work):
-    # Reuse the pinned native archive. Both the root and a spawned unit call it.
-    package = work / "ffi"
-    shutil.copytree("core/programs/ffi_laws", package)
-    (package / "main.hirsel").write_text(MAIN)
+def published(hirsel, work, package, *grants):
     code = work / "code"
     recipe = subprocess.check_output([
-        hirsel, "build", package, "--entry", "hirsel.ai/ffi_laws@1/main/main",
-        "--grant", "Tasks", "--grant", "Foreign=hirsel.ai/ffi_laws@1/laws/Laws",
+        hirsel, "build", work / package, "--entry", f"hirsel.ai/{package}@1/main/main",
+        *(arg for grant in grants for arg in ("--grant", grant)),
         "--backend", "cranelift", "--code-store", code, "--emit", "recipe",
     ], cwd=work, text=True).strip()
     raw = (code / "recipes" / recipe).read_bytes()
-    # The worker identity is absent from the exports. Require it in the opacity table.
-    assert b"/main/worker" in raw
+    if package == "ffi_laws":
+        # The worker identity is absent from the exports. Require it in the opacity table.
+        assert b"/main/worker" in raw
+    else:
+        assert b"wasi_snapshot_preview1" in raw
     kinds = {"groups": "group", "bodies": "body", "annexes": "annex", "values": "value", "archives": "archive"}
     members = [(kinds[path.parent.name], path) for path in sorted(code.glob("*/*"))
                if path.is_file() and path.parent.name != "recipes" and not path.name.startswith(".")]
     assert {"body", "archive"} <= {kind for kind, _ in members}
     rows = ",\n".join(f'("{kind}", "{path.name}", b6_hex_bytes(b"{path.read_bytes().hex()}"))'
                       for kind, path in members)
+    return f'b6_check_emitted_recipe(c, tasks, "{recipe}", b6_hex_bytes(b"{raw.hex()}"), [{rows}])'
+
+
+def contract(hirsel, work):
+    package = work / "ffi_laws"
+    shutil.copytree("core/programs/ffi_laws", package)
+    (package / "main.hirsel").write_text(MAIN)
+    native = published(hirsel, work, "ffi_laws", "Tasks", "Foreign=hirsel.ai/ffi_laws@1/laws/Laws")
+    wasm = work / "contained"
+    members = ["wasm_laws", "checkbox_rules", "wasm_numbers"]
+    for member in members:
+        shutil.copytree(Path("core/programs") / member, wasm / member)
+    (wasm / "hirsel.hcfg").write_text(f"pkg_v1.Workspace(members: {json.dumps(members)})\n")
+    contained = published(hirsel, wasm, "wasm_laws", "Foreign=hirsel.ai/wasm_laws@1/laws/Box")
     # Inject only fixture data into a private copy. The Store law runs with its usual package grants.
     return f"""
 @test
 fn compiler_recipe(c: Clock, tasks: Tasks) -> Result[(), DeployError] waits {{
-    b6_check_emitted_recipe(c, tasks, "{recipe}", b6_hex_bytes(b"{raw.hex()}"), [{rows}])
+    {native}?
+    {contained}
 }}
 """
 

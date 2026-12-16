@@ -430,6 +430,7 @@ def distribution_gates(out, call, Raw, reads, slots):
             if dep not in land_packages:
                 land_packages.add(dep)
                 pending.append(dep)
+    land_packages.add("explore")  # Runner's test-only workspace dependency.
     land_sources = ["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     land_sources += [f"core/programs/{package}/**/{pattern}" for package in sorted(land_packages)
                      for pattern in ("*.hirsel", "*.hcfg")]
@@ -441,10 +442,13 @@ def distribution_gates(out, call, Raw, reads, slots):
         cmd=f'python3 "$SRCDIR/{land_driver}" stage "$SRCDIR/core" "$OUT" ' + " ".join(sorted(land_packages))))
     land_env = {"HIRSEL_LAND_TREE": ":land-combined-tree-inputs",
                 "HIRSEL_RUNNER_TEST_INSTALL": "//:runner-places-test-install"}
+    recipe_sources = ["core/programs/ffi_laws/*.a", "core/programs/wasm_laws/box.wasm"]
+    recipe_sources += [f"core/programs/{package}/{pattern}"
+                       for package in ("ffi_laws", "wasm_laws", "checkbox_rules", "wasm_numbers")
+                       for pattern in ("*.hirsel", "hirsel.hcfg")]
     out.append("\n" + call("hirsel_script_test", name="store-compiler-recipe", host=True,
                             script="tools/tests/store_compiler_recipe.py", files_env=land_env, needs_llvm=False,
-                            data=Raw('glob(["core/programs/ffi_laws/*.hirsel", "core/programs/ffi_laws/*.a", '
-                                     '"core/programs/ffi_laws/hirsel.hcfg"])')))
+                            data=Raw(f'glob({recipe_sources!r})')))
     land_leaves = {
         "check-runner": ["check", "runner"],
         "check-platform": ["check", "platform"],

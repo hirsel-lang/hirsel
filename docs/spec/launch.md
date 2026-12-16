@@ -536,7 +536,8 @@ version and these parts:
   without app-bound constant slots can reuse the recorded Core check. Before publishing the
   recipe the host copies every imported body into its durable store;
 - the launch inputs: the backend (Cranelift or LLVM release), the target, the root limit,
-  `n_place`, and the **grant bindings**.
+  `n_place`, three one-byte booleans (`unit`, `exit_status` and `accepts_place_links`),
+  and the **grant bindings**. A unit entry cannot carry an exit status.
 
 **Exports.** An export is a member of the program that the recipe declares invocable under a
 **role**. The role fixes the export's required signature, who may invoke it, and which
@@ -613,8 +614,8 @@ So exchanging the paths given to two `Dir` parameters changes R. The
 manifest's sorted `grants` strings are derived from the bindings for display and comparison;
 nothing is assembled or launched from them.
 
-Its root is `R = H("hirsel.release-recipe.v16", recipe)`. The header is `HIRRECIP`, a zero
-byte, the 16-bit little-endian version 16 and the 16-bit normal-form version. The export
+Its root is `R = H("hirsel.release-recipe.v17", recipe)`. The header is `HIRRECIP`, a zero
+byte, the 16-bit little-endian version 17 and the 16-bit normal-form version. The export
 directory starts with its unsigned LEB128 row count. A row encodes the name as
 length-prefixed UTF-8, the role as one byte (0 Serve, 1 Replay, 2 Publish), the role data, the
 member's PROG-10 identity, its 32-byte address and its 32-byte signature digest. Serve
