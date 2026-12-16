@@ -15,6 +15,7 @@ macro_rules! bail {
 
 mod audit;
 mod coreir;
+#[path = "lean/expr_worker.rs"]
 mod expr;
 mod probe;
 mod projection;

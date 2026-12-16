@@ -187,6 +187,7 @@ fn main() -> io::Result<()> {
             "lean_audit" => "hirsel.lean-audit.v1",
             "lean_syntax" => "hirsel.lean-syntax.v1",
             "lean_stmt_emit" => "hirsel.lean-stmt-emit.v1",
+            "lean_expr_emit" => "hirsel.lean-expr-emit.v1",
             "app_image" => "hirsel.app-image.v1",
             "dev_classes" => "hirsel.dev-classes.v1",
             "dev_history_desk" => "hirsel.dev-history-desk.v1",

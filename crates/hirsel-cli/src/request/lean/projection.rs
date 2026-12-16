@@ -138,7 +138,7 @@ pub(super) struct Bindings {
     pub(super) builtins: BTreeMap<String, String>,
     pub(super) constructors: Vec<(String, String, usize)>,
     pub(super) functions: Vec<PreludeFn>,
-    local: Vec<(Vec<String>, PreludeFn)>,
+    pub(super) local: Vec<(Vec<String>, PreludeFn)>,
     fields: Vec<Projection>,
     pub(super) constructor: Option<(String, String, String, String)>,
     pub(super) parameter: Option<(String, String, String, String)>,
