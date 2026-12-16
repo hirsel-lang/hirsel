@@ -747,6 +747,159 @@ public:
     }
 };
 
+// Follow the latch's window back through diamonds of the form
+//   after = window - 1; if (after > 0) join; else refill or leave;
+//   join: window = phi(after, refilled)
+// A strictly larger starting window proves every taken prefix, including
+// early exits. Keep the debits themselves and the entire short-window loop.
+class CountedWindowPass : public OptionalPassInfoMixin<CountedWindowPass> {
+    static bool debits(Loop &loop, PHINode &window, SmallVectorImpl<CondBrInst *> &checks) {
+        using namespace PatternMatch;
+        Value *v = window.getIncomingValueForBlock(loop.getLoopLatch());
+        while (v != &window) {
+            auto *join = dyn_cast<PHINode>(v);
+            if (!join || join->getNumIncomingValues() != 2 || !loop.contains(join) ||
+                join->getParent() == loop.getHeader() || checks.size() == 8) return false;
+            bool found = false;
+            for (unsigned i = 0; i != 2; ++i) {
+                auto *from = join->getIncomingBlock(i);
+                auto *other = join->getIncomingBlock(1 - i);
+                auto *branch = dyn_cast<CondBrInst>(from->getTerminator());
+                auto *after = join->getIncomingValue(i);
+                Value *before;
+                auto *test = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
+                if (!branch || branch->getSuccessor(0) != join->getParent() ||
+                    branch->getSuccessor(1) != other || other->getSinglePredecessor() != from ||
+                    !match(after, m_Add(m_Value(before), m_AllOnes())) ||
+                    !test || test->getPredicate() != ICmpInst::ICMP_SGT ||
+                    test->getOperand(0) != after || !match(test->getOperand(1), m_Zero()) ||
+                    !any_of(*other, [](Instruction &i) {
+                        auto *call = dyn_cast<CallBase>(&i);
+                        return call && hirsel_llvm::stepPoll(*call);
+                    })) continue;
+                checks.push_back(branch);
+                v = before;
+                found = true;
+                break;
+            }
+            if (!found) return false;
+        }
+        return !checks.empty();
+    }
+
+    static bool version(Loop &loop, LoopInfo &loops, DominatorTree &tree, ScalarEvolution &se) {
+        using namespace PatternMatch;
+        auto *ph = loop.getLoopPreheader(), *latch = loop.getLoopLatch();
+        auto *back = latch ? dyn_cast<CondBrInst>(latch->getTerminator()) : nullptr;
+        if (!ph || !back || !loop.isLoopExiting(latch) || !loop.isInnermost() || loop.getNumBlocks() > 16 ||
+            !loop.isSafeToClone()) return false;
+        auto *cmp = dyn_cast<ICmpInst>(back->getCondition());
+        if (!cmp || !cmp->isEquality() ||
+            back->getSuccessor(cmp->getPredicate() == ICmpInst::ICMP_NE ? 0 : 1) != loop.getHeader())
+            return false;
+        Value *iv, *count = cmp->getOperand(1);
+        if (!loop.isLoopInvariant(count) || !count->getType()->isIntegerTy() ||
+            count->getType()->getIntegerBitWidth() > 64 ||
+            !match(cmp->getOperand(0), m_Add(m_Value(iv), m_One()))) return false;
+        auto *index = dyn_cast<PHINode>(iv);
+        if (!index || index->getParent() != loop.getHeader() ||
+            !match(index->getIncomingValueForBlock(ph), m_Zero()) ||
+            index->getIncomingValueForBlock(latch) != cmp->getOperand(0)) return false;
+
+        PHINode *window = nullptr;
+        SmallVector<CondBrInst *, 4> checks;
+        for (PHINode &phi : loop.getHeader()->phis()) {
+            checks.clear();
+            if (phi.getType()->isIntegerTy(64) && debits(loop, phi, checks)) {
+                window = &phi;
+                break;
+            }
+        }
+        if (!window) return false;
+
+        // A descending index base-i stays in [0, bound] for all i in
+        // [0, count) when count-1 <= base <= bound.
+        Value *base = nullptr;
+        ConstantInt *bound = nullptr;
+        SmallVector<CondBrInst *, 4> ranges;
+        unsigned cost = 0;
+        for (auto *block : loop.blocks()) {
+            cost += block->size();
+            if (cost > 96 || block->isEHPad()) return false;
+            // A runtime event can suspend the task and replace its slice.
+            // Only clone calls on the refill edges proved unreachable below.
+            for (auto &i : *block) {
+                auto *call = dyn_cast<CallBase>(&i);
+                if (!call || isa<IntrinsicInst>(i)) continue;
+                if (!hirsel_llvm::stepPoll(*call) || none_of(checks, [block](CondBrInst *check) {
+                        return check->getSuccessor(1) == block;
+                    })) return false;
+            }
+            auto *branch = dyn_cast<CondBrInst>(block->getTerminator());
+            if (!branch || loop.contains(branch->getSuccessor(0))) continue;
+            auto *test = dyn_cast<ICmpInst>(branch->getCondition());
+            Value *start;
+            if (!base && test && test->getPredicate() == ICmpInst::ICMP_UGT &&
+                match(test->getOperand(0), m_Sub(m_Value(start), m_Specific(iv))) &&
+                loop.isLoopInvariant(start) && isa<ConstantInt>(test->getOperand(1))) {
+                base = start;
+                bound = cast<ConstantInt>(test->getOperand(1));
+                ranges.push_back(branch);
+            }
+        }
+        if (!base && (checks.size() < 2 || !isa<ConstantInt>(count))) return false;
+        if (base == count) return false;
+        if (base) {
+            for (auto *block : loop.blocks()) {
+                auto *branch = dyn_cast<CondBrInst>(block->getTerminator());
+                if (!branch || loop.contains(branch->getSuccessor(0))) continue;
+                auto *test = dyn_cast<ICmpInst>(branch->getCondition());
+                if (!test) continue;
+                if ((test->getPredicate() == ICmpInst::ICMP_ULT &&
+                     test->getOperand(0) == base && test->getOperand(1) == iv) ||
+                    (test->getPredicate() == ICmpInst::ICMP_EQ && test->getOperand(0) == iv &&
+                     isa<ConstantInt>(test->getOperand(1)) &&
+                     cast<ConstantInt>(test->getOperand(1))->getValue().ugt(bound->getValue())))
+                    ranges.push_back(branch);
+            }
+        }
+        IRBuilder<> b(ph->getTerminator());
+        auto freeze = [&](Value *v) -> Value * {
+            if (isa<ConstantInt>(v)) return v;
+            Value *fixed = b.CreateFreeze(v);
+            for (auto *block : loop.blocks())
+                for (auto &i : *block) i.replaceUsesOfWith(v, fixed);
+            return fixed;
+        };
+        auto *initial = b.CreateFreeze(window->getIncomingValueForBlock(ph));
+        window->setIncomingValueForBlock(ph, initial);
+        Value *n = b.CreateZExtOrTrunc(freeze(count), b.getInt64Ty());
+        Value *last = b.CreateSub(n, b.getInt64(1));
+        Value *safe = b.CreateICmpULT(last, b.getInt64(INT64_MAX / checks.size()));
+        if (base) {
+            Value *start = b.CreateZExtOrTrunc(freeze(base), b.getInt64Ty());
+            safe = b.CreateAnd(safe, b.CreateICmpULE(last, start));
+            safe = b.CreateAnd(safe, b.CreateICmpULE(start, b.getInt64(bound->getZExtValue())));
+        }
+        safe = b.CreateAnd(safe, b.CreateICmpSGT(initial, b.CreateMul(n, b.getInt64(checks.size()))));
+        hirsel_llvm::versionLoop(loop, safe, loops, tree, se, "window.ph", ".refill");
+        for (auto *check : checks) check->setCondition(b.getTrue());
+        for (auto *range : ranges) range->setCondition(b.getFalse());
+        return true;
+    }
+
+public:
+    PreservedAnalyses run(Function &f, FunctionAnalysisManager &analyses) {
+        auto &loops = analyses.getResult<LoopAnalysis>(f);
+        if (loops.empty()) return PreservedAnalyses::all();
+        auto &tree = analyses.getResult<DominatorTreeAnalysis>(f);
+        auto &se = analyses.getResult<ScalarEvolutionAnalysis>(f);
+        for (auto *loop : loops.getLoopsInPreorder())
+            if (version(*loop, loops, tree, se)) return PreservedAnalyses::none();
+        return PreservedAnalyses::all();
+    }
+};
+
 // Unroll an innermost single-exit call-free loop by C (power of two in [2, 16])
 // when every static-alloca access indexes by `(P + k) & (C - 1)` for a unit-step
 // header phi P starting at a multiple of C (<= 64 insts, <= 320 unrolled), so
@@ -991,6 +1144,10 @@ void registerReleasePasses(PassBuilder &builder, CounterRangeReport report, hirs
                 passes.addPass(BulkCopyUnrollLimitPass());
                 return true;
             }
+            if (name == "counted-window") {
+                passes.addPass(CountedWindowPass());
+                return true;
+            }
             if (name == "masked-cell-unroll") {
                 passes.addPass(MaskedCellUnrollPass());
                 return true;
@@ -1222,7 +1379,7 @@ std::string releasePartitionFunctionPasses(bool size, bool jump_threading) {
            "drop-unnecessary-assumes<drop-deref>,infer-alignment,loop-load-elim,"
            "simplifycfg<forward-switch-cond;switch-range-to-icmp;switch-to-arithmetic;"
                        "switch-to-lookup;no-keep-loops;hoist-common-insts;sink-common-insts>,"
-            + growth("slp-vectorizer,vector-combine,loop-unroll<O3>,") +
+            + growth("slp-vectorizer,vector-combine,loop-unroll<O3>,counted-window,") +
            "instcombine<no-verify-fixpoint>,loop-mssa(licm<allowspeculation>),alignment-from-assumptions,"
            "loop-sink,instsimplify,div-rem-pairs,mergeicmps,expand-memcmp,"
            "simplifycfg<switch-range-to-icmp;switch-to-arithmetic;"
@@ -1259,7 +1416,7 @@ std::string releaseLateFunctionPasses(bool size, bool defer_specialized_unroll) 
            "simplifycfg<forward-switch-cond;switch-range-to-icmp;switch-to-arithmetic;"
                        "switch-to-lookup;no-keep-loops;hoist-common-insts;sink-common-insts>,"
             + growth("slp-vectorizer,vector-combine,") + "instcombine<no-verify-fixpoint>,"
-            + growth(unroll) +
+            + growth(unroll) + growth("counted-window,") +
            "sroa<preserve-cfg;aggregate-to-vector>,instcombine<no-verify-fixpoint>,"
            "loop-mssa(licm<allowspeculation>),alignment-from-assumptions,"
            "loop-sink,instsimplify,div-rem-pairs,mergeicmps,expand-memcmp,tailcallelim,frame-check-hoist,"

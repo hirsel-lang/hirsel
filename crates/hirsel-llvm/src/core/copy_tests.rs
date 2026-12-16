@@ -14,6 +14,183 @@ fn optimized(source: &str) -> (String, Vec<u8>) {
     (module.text(), module.emit_object(&machine).unwrap())
 }
 
+fn run_object(object: Vec<u8>, source: &str) {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    std::fs::write(dir.join("copy.o"), object).unwrap();
+    std::fs::write(dir.join("test.c"), source).unwrap();
+    let prefix = PathBuf::from(std::env::var_os("LLVM_SYS_231_PREFIX").unwrap());
+    let result = Command::new(prefix.join("bin/clang"))
+        .arg(format!("--ld-path={}", prefix.join("bin/ld.lld").display()))
+        .args(["-std=c11", "-O2", "-no-pie"])
+        .arg(dir.join("test.c"))
+        .arg(dir.join("copy.o"))
+        .arg("-o")
+        .arg(dir.join("test"))
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let result = Command::new(dir.join("test")).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn fixed_link_projections_preserve_windows_and_bounds_failures() {
+    use hirsel_core_layout::{PhysicalLayout, TypeRef, writer::projection};
+    let module = hirsel_core_ir::text::parse(
+        r#"core v1
+type t0 = compact u64 "Leaf" { value: u8 }
+type t1 = compact u64 "Parent" | Empty { } | Full { a: link t0, b: link t0 }
+type t2 = own "Input" { value: locator t1 }
+type t3 = own "Output" { value: locator t0 }
+"#,
+    )
+    .unwrap();
+    let recipes = PhysicalLayout::Native64.recipes(&module.types).unwrap();
+    let table = projection::table(&module.types, &recipes, TypeRef(2), TypeRef(3), 1, 1).unwrap();
+    let bytes = table.iter().fold(String::new(), |mut s, byte| {
+        write!(s, "\\{byte:02X}").unwrap();
+        s
+    });
+    let n = table.len();
+    let source = format!(
+        r#"
+@table = private constant [{n} x i8] c"{bytes}"
+declare zeroext i8 @hirsel_core_locator_field(ptr, ptr, ptr, ptr, i64, i64)
+define zeroext i8 @project(ptr %ctx, ptr %out, ptr %src, i64 %site) {{
+  %status = call zeroext i8 @hirsel_core_locator_field(ptr %ctx, ptr %out, ptr %src, ptr @table, i64 {n}, i64 %site)
+  ret i8 %status
+}}"#
+    );
+    let (ir, object) = optimized(&source);
+    assert!(
+        !ir.contains("call zeroext i8 @hirsel_core_locator_field"),
+        "{ir}"
+    );
+    run_object(
+        object,
+        r#"
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+extern uint8_t project(void *, uint64_t *, const uint64_t *, uint64_t);
+void hirsel_core_raise_builtin(int *n, uint8_t kind, uint64_t site) {
+    assert(kind == 1 && site == 0x123456789ULL);
+    ++*n;
+}
+static void check(uint64_t *src, int bad) {
+    uint64_t result[4] = {10,11,12,13};
+    int raised = 0;
+    assert(project(&raised, result, src, 0x123456789ULL) == bad);
+    assert(raised == bad);
+    if (bad) {
+        assert(!memcmp(result, (uint64_t[]){10,11,12,13}, sizeof result));
+    } else {
+        assert(!memcmp(result, (uint64_t[]){src[0],src[1],1,src[3]}, sizeof result));
+    }
+}
+int main(void) {
+    uint8_t bytes[32] = {0};
+    for (unsigned w=2; w<=8; w*=2) {
+        uint64_t src[] = {(uintptr_t)bytes, 4+2*w, 3, w};
+        bytes[3]=1;
+        bytes[4+w]=3+w;
+        check(src, 0);
+        --src[1]; check(src, 1); ++src[1];
+        bytes[3]=0; check(src, 1); bytes[3]=1;
+        bytes[4+w]=0; check(src, 1);
+        bytes[4+w]=5+w; check(src, 1);
+        bytes[4+w]=0;
+        src[2]=UINT64_MAX; check(src, 1);
+        src[2]=3; src[0]=UINT64_MAX; check(src, 1);
+    }
+    check((uint64_t[]){0,32,1,3}, 1);
+}
+"#,
+    );
+}
+
+#[test]
+fn counted_window_keeps_early_exits_and_refill_sites() {
+    let source = r#"
+declare zeroext i8 @hirsel_core_step_out(ptr, i64) cold
+define i64 @counted(ptr %ctx, i64 %start, i64 %stop) {
+entry:
+  br label %header
+header:
+  %i = phi i64 [0, %entry], [%next, %latch]
+  %w = phi i64 [%start, %entry], [%end, %latch]
+  %a = add i64 %w, -1
+  %ok1 = icmp sgt i64 %a, 0
+  br i1 %ok1, label %body, label %poll1
+poll1:
+  %s1 = call zeroext i8 @hirsel_core_step_out(ptr %ctx, i64 11)
+  %refill1 = load i64, ptr %ctx, align 8
+  %pass1 = icmp eq i8 %s1, 0
+  br i1 %pass1, label %body, label %failed
+body:
+  %window = phi i64 [%a, %header], [%refill1, %poll1]
+  %early = icmp eq i64 %i, %stop
+  br i1 %early, label %done, label %second
+second:
+  %b = add i64 %window, -1
+  %ok2 = icmp sgt i64 %b, 0
+  br i1 %ok2, label %latch, label %poll2
+poll2:
+  %s2 = call zeroext i8 @hirsel_core_step_out(ptr %ctx, i64 22)
+  %refill2 = load i64, ptr %ctx, align 8
+  %pass2 = icmp eq i8 %s2, 0
+  br i1 %pass2, label %latch, label %failed
+latch:
+  %end = phi i64 [%b, %second], [%refill2, %poll2]
+  %next = add nuw i64 %i, 1
+  %last = icmp eq i64 %next, 64
+  br i1 %last, label %done, label %header
+failed:
+  ret i64 -1
+done:
+  %left = phi i64 [%window, %body], [%end, %latch]
+  ret i64 %left
+}
+"#;
+    let guarded = |ir: &str| {
+        ir.lines()
+            .any(|line| line.contains("icmp sgt i64") && line.ends_with(", 128"))
+    };
+    let event = source.replace("  %early =", "  call void @event(ptr %ctx)\n  %early =")
+        + "\ndeclare void @event(ptr)\n";
+    let (ir, _) = optimized(&event);
+    assert!(!guarded(&ir), "{ir}");
+    let (ir, object) = optimized(source);
+    assert!(guarded(&ir), "{ir}");
+    run_object(
+        object,
+        r#"
+#include <assert.h>
+#include <stdint.h>
+extern int64_t counted(void *, int64_t, uint64_t);
+static unsigned polls, refuse, first;
+uint8_t hirsel_core_step_out(void *ctx, uint64_t site) {
+    assert(site == ((first + 7*polls)%2 ? 11 : 22));
+    *(int64_t *)ctx = 7;
+    return ++polls == refuse;
+}
+int main(void) {
+    for (first=1; first<=130; first++) for (unsigned stop=0; stop<=64; stop++)
+    for (refuse=0; refuse<=2; refuse++) {
+        unsigned steps = stop==64 ? 128 : 2*stop+1;
+        unsigned expected = steps<first ? 0 : (steps-first)/7+1;
+        int failed = refuse && expected>=refuse;
+        polls=0;
+        int64_t window, result=counted(&window,first,stop);
+        assert(polls==(failed ? refuse : expected));
+        assert(result==(failed ? -1 : (int64_t)first+7*expected-steps));
+    }
+}
+"#,
+    );
+}
+
 #[test]
 fn fixed_width_check_rewrites_all_admitted_widths() {
     let mut source = String::new();
@@ -121,11 +298,8 @@ fn guarded_copy_preserves_partial_writes_and_first_failure() {
     assert!(ir.contains("vector.body"), "{ir}");
     assert!(ir.contains(".copy.checked"), "{ir}");
     assert_eq!(object, hirsel_llvm_lazy::compile_ir(COPY, true).unwrap());
-    let scratch = tempfile::tempdir().unwrap();
-    let dir = scratch.path();
-    std::fs::write(dir.join("copy.o"), object).unwrap();
-    std::fs::write(
-        dir.join("test.c"),
+    run_object(
+        object,
         r#"
 #include <assert.h>
 #include <stdint.h>
@@ -157,21 +331,7 @@ int main(void) {
     return 0;
 }
 "#,
-    )
-    .unwrap();
-    let prefix = PathBuf::from(std::env::var_os("LLVM_SYS_231_PREFIX").unwrap());
-    let result = Command::new(prefix.join("bin/clang"))
-        .arg(format!("--ld-path={}", prefix.join("bin/ld.lld").display()))
-        .args(["-std=c11", "-O2", "-no-pie"])
-        .arg(dir.join("test.c"))
-        .arg(dir.join("copy.o"))
-        .arg("-o")
-        .arg(dir.join("test"))
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    let result = Command::new(dir.join("test")).output().unwrap();
-    assert!(result.status.success(), "{result:?}");
+    );
 }
 
 #[test]

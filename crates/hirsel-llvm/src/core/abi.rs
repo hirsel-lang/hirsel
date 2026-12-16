@@ -104,6 +104,16 @@ impl Return {
         self.ok.filter(|_| self.record.is_none())
     }
 
+    // A byte-array temporary splits even a single widened word into byte
+    // slices in SROA. Only packed or indirect results need memory coercion.
+    fn register_fields(&self) -> bool {
+        self.fields
+            .iter()
+            .copied()
+            .map(ty)
+            .eq(self.regs.iter().cloned())
+    }
+
     pub fn core_record(
         target: Target,
         fields: &[Ty],
@@ -651,7 +661,7 @@ impl FunctionEmitter<'_> {
             }
             return;
         }
-        if self.abi.record.is_some() || self.abi.ok.is_some() {
+        if self.abi.register_fields() {
             let regs = self.abi.regs.clone();
             let mut result = Value::Poison;
             for (i, (t, value)) in regs.iter().zip(values).enumerate() {
@@ -790,7 +800,7 @@ impl FunctionEmitter<'_> {
         mut args: Vec<CArg>,
         attrs: &CallAttrs,
     ) -> Vec<Value> {
-        let registers = abi.record.is_some() || abi.ok.is_some();
+        let registers = abi.register_fields();
         let scratch = if abi.fields.len() > 1 && !registers {
             Some(self.temp(abi.storage.clone()))
         } else {

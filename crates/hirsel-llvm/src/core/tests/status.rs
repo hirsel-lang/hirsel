@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn widened_status_result_stays_in_registers() {
+    let module = text::parse(
+        r#"core v1
+sig g0 = (i32) -> (i64)
+inst n0 = tests@0/status/extend [] []
+fn f0 = n0 g0 {
+b0(v0: i32):
+  step
+  v1: i64 = widen v0
+  return v1
+}
+"#,
+    )
+    .unwrap();
+    wf::module(&module).unwrap();
+    let ir = emit_ir(&module).unwrap();
+    assert!(ir.contains("insertvalue { i64, i8 } poison, i64"), "{ir}");
+    agree(
+        &module,
+        &[(FuncId(0), vec![0]), (FuncId(0), vec![0x80000000])],
+    );
+}
+
+#[test]
 fn infallible_direct_calls_keep_the_external_and_indirect_failure_abi() {
     let module = text::parse(include_str!("../../../tests/core_runtime/infallible.core")).unwrap();
     let err = wf::module(&module).expect_err("unmetered mutual recursion must fail admission");

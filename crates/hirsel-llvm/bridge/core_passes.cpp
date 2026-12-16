@@ -14,11 +14,14 @@
 #include <llvm-c/Support.h>
 #include <llvm-c/Target.h>
 #include <llvm/ADT/SCCIterator.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/CommandLine.h>
+#include <llvm/Support/Endian.h>
 
 extern "C" {
 void hirsel_llvm_inline_snapshot_calls(void *module);
@@ -96,6 +99,109 @@ extern "C" LLVMTargetMachineRef hirsel_llvm_target_machine(const char *triple, c
     return machine;
 }
 
+// Specialize only projection::table programs consisting of a tag, a fixed
+// relative link and a whole-window result. The width is a descriptor word,
+// even when all offsets in the source type are fixed.
+static void lowerFixedLinks(llvm::Module &m) {
+    using namespace llvm;
+    auto *field = m.getFunction("hirsel_core_locator_field");
+    if (!field || field->use_empty() || !m.getDataLayout().isLittleEndian()) return;
+
+    constexpr unsigned headerBytes = 4 * 8, rowBytes = 5 * 8;
+    constexpr unsigned output = headerBytes + 3 * rowBytes, programBytes = output + 8;
+    SmallVector<CallInst *, 16> calls;
+    for (Function &f : m)
+        for (BasicBlock &block : f)
+            for (Instruction &i : block)
+                if (auto *c = dyn_cast<CallInst>(&i); c && c->getCalledFunction() == field)
+                    calls.push_back(c);
+    for (auto *call : calls) {
+        auto *bytes = dyn_cast<ConstantInt>(call->getArgOperand(4));
+        StringRef program;
+        if (!bytes || !bytes->equalsInt(programBytes) ||
+            !getConstantStringInfo(call->getArgOperand(3), program, false) || program.size() != programBytes)
+            continue;
+        auto word = [&](unsigned offset) {
+            return support::endian::read64le(program.data() + offset);
+        };
+        if (word(24) != output || word(output) != UINT64_MAX) continue;
+        bool fixed = true;
+        for (unsigned i = 0; i != 3; ++i) {
+            unsigned row = headerBytes + rowBytes * i;
+            uint64_t tag = word(row);
+            fixed &= word(i * 8) == row && (tag == 0 || tag == 1 || tag == 2 || tag == 4 || tag == 8) &&
+                     word(row + 16) == 1 && word(row + 32) == 0;
+        }
+        if (!fixed) continue;
+
+        BasicBlock *entry = call->getParent();
+        auto *join = entry->splitBasicBlock(call->getIterator());
+        entry->getTerminator()->eraseFromParent();
+        auto block = [&]() { return BasicBlock::Create(m.getContext(), "", entry->getParent(), join); };
+        auto *fail = block(), *commit = block();
+        IRBuilder<> b(entry);
+        b.SetCurrentDebugLocation(call->getDebugLoc());
+        auto *src = call->getArgOperand(2), *dest = call->getArgOperand(1);
+        auto load = [&](unsigned off) {
+            return b.CreateAlignedLoad(b.getInt64Ty(), b.CreateConstGEP1_64(b.getInt8Ty(), src, off), Align(8));
+        };
+        Value *base = load(0), *length = load(8), *at = load(16), *width = load(24);
+        auto guard = [&](Value *ok) {
+            auto *next = block();
+            b.CreateCondBr(ok, next, fail, MDBuilder(m.getContext()).createBranchWeights(2000, 1));
+            b.SetInsertPoint(next);
+        };
+        guard(b.CreateAnd(b.CreateICmpUGE(b.CreateAdd(base, length), base), b.CreateICmpULE(at, length)));
+        Value *remaining = b.CreateSub(length, at);
+        Value *start = b.CreateIntToPtr(b.CreateAdd(base, at), b.getPtrTy());
+        auto *cases = b.CreateSwitch(width, fail, 3);
+        b.SetInsertPoint(commit);
+        auto *child = b.CreatePHI(b.getInt64Ty(), 3);
+        for (unsigned i = 0; i != 3; ++i) {
+            unsigned row = headerBytes + rowBytes * i, n = 2u << i;
+            uint64_t tag = word(row), expected = word(row + 8), offset = word(row + 24);
+            if (offset > UINT64_MAX - n) continue;
+            auto *arm = block();
+            cases->addCase(b.getInt64(n), arm);
+            b.SetInsertPoint(arm);
+            guard(b.CreateICmpUGE(remaining, b.getInt64(std::max(tag, offset + n))));
+            auto read = [&](Value *p, unsigned size) {
+                auto *v = b.CreateAlignedLoad(b.getIntNTy(8 * size), p, Align(1));
+                return b.CreateZExtOrTrunc(v, b.getInt64Ty());
+            };
+            if (tag) {
+                Value *value = read(start, tag);
+                guard(expected == UINT64_MAX ? b.CreateICmpNE(value, b.getInt64(0))
+                                             : b.CreateICmpEQ(value, b.getInt64(expected)));
+            }
+            Value *distance = read(b.CreateConstGEP1_64(b.getInt8Ty(), start, offset), n);
+            Value *pos = b.CreateAdd(at, b.getInt64(offset));
+            guard(b.CreateAnd(b.CreateICmpNE(distance, b.getInt64(0)), b.CreateICmpULE(distance, pos)));
+            child->addIncoming(b.CreateSub(pos, distance), b.GetInsertBlock());
+            b.CreateBr(commit);
+        }
+        b.SetInsertPoint(commit);
+        unsigned off = 0;
+        for (Value *v : {base, length, static_cast<Value *>(child), width}) {
+            b.CreateAlignedStore(v, b.CreateConstGEP1_64(b.getInt8Ty(), dest, off), Align(8));
+            off += 8;
+        }
+        b.CreateBr(join);
+        b.SetInsertPoint(fail);
+        auto raise = m.getOrInsertFunction("hirsel_core_raise_builtin", b.getVoidTy(), b.getPtrTy(),
+                                           b.getInt8Ty(), b.getInt64Ty());
+        auto *cause = b.CreateCall(raise, {call->getArgOperand(0), b.getInt8(1), call->getArgOperand(5)});
+        cause->addParamAttr(1, Attribute::ZExt);
+        b.CreateBr(join);
+        b.SetInsertPoint(call);
+        auto *result = b.CreatePHI(b.getInt8Ty(), 2);
+        result->addIncoming(b.getInt8(0), commit);
+        result->addIncoming(b.getInt8(1), fail);
+        call->replaceAllUsesWith(result);
+        call->eraseFromParent();
+    }
+}
+
 extern "C" LLVMErrorRef hirsel_llvm_run_release(LLVMModuleRef module, LLVMTargetMachineRef machine,
     LLVMBool size, LLVMBool prune, HirselLlvmCounterRangeReport report, HirselLlvmSourceRemark source,
     void *receiver, const uint8_t *lent, size_t lent_len, HirselLlvmRunTail tail, void *tail_request) {
@@ -110,6 +216,7 @@ extern "C" LLVMErrorRef hirsel_llvm_run_release(LLVMModuleRef module, LLVMTarget
                 LLVMCreateEnumAttribute(context, hint, 0));
 
     hirsel_llvm_inline_snapshot_calls(module);
+    if (!size) lowerFixedLinks(*llvm::unwrap(module));
     const auto refill = LLVMGetNamedFunction(module, "hirsel_core_step_out");
     if (auto error = hirsel_llvm_optimize_release(module, machine, size, prune,
             refill && LLVMGetFirstUse(refill), report, source, receiver, lent, lent_len))
@@ -139,6 +246,7 @@ extern "C" LLVMErrorRef hirsel_llvm_run_release_partition(LLVMModuleRef module,
     LLVMTargetMachineRef machine, LLVMBool size, HirselLlvmCounterRangeReport report,
     HirselLlvmSourceRemark source, void *receiver) {
     auto context = LLVMGetModuleContext(module);
+    if (!size) lowerFixedLinks(*llvm::unwrap(module));
     const auto refill = LLVMGetNamedFunction(module, "hirsel_core_step_out");
     if (auto error = hirsel_llvm_optimize_release_partition(module, machine, size,
             refill && LLVMGetFirstUse(refill), report, source, receiver))
