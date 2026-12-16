@@ -18,6 +18,7 @@ load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_
 load(":evaluator.bzl", "evaluator_packages")
 load(":exec_sizes.bzl", "COMPILE_CLASSES", "COMPILE_REQUESTS")
 load(":leaf_timeouts.bzl", "LEAF_TIMEOUTS_S", "LEAF_TIMEOUT_DEFAULT_S")
+load(":pool_execution.bzl", "POOL_LEAF_TIMEOUT_CEILING_S")
 load(":profile.bzl", "runtime_profile_flags", "workspace_profile_flags")
 load(":runtime_archives.bzl", _hirsel_exec_helpers = "hirsel_exec_helpers")
 load("@toolchains//:llvm.bzl", "llvm_for_target")
@@ -733,6 +734,10 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
     if sharded:
         suite(name = name, tests = host_targets + ordinary_targets + pool_targets)
 
+def _leaf_timeout(name, pool):
+    budget = LEAF_TIMEOUTS_S.get(name, LEAF_TIMEOUT_DEFAULT_S)
+    return min(budget, POOL_LEAF_TIMEOUT_CEILING_S) if pool else budget
+
 def _rust_test_impl(ctx):
     binaries = dict(ctx.attrs.bin_exes)
     binaries.update(ctx.attrs.release_bin_exes)
@@ -750,7 +755,7 @@ def _rust_test_impl(ctx):
         # The launcher runs the leaf under this supervisor with its measured wall budget
         # (leaf_timeouts.bzl); a leaf past it is killed with its process tree and exits 124.
         "HIRSEL_TEST_LEAF_SUPERVISOR": cmd_args(ctx.attrs._test_supervisor),
-        "HIRSEL_TEST_TIMEOUT_S": str(LEAF_TIMEOUTS_S.get(ctx.label.name, LEAF_TIMEOUT_DEFAULT_S)),
+        "HIRSEL_TEST_TIMEOUT_S": str(_leaf_timeout(ctx.label.name, ctx.attrs.pool)),
         # A pool worker's action supervisor can attribute a test run's CPU to
         # these Bazel test variables. They are stable per
         # target and shard, as they are part of the action key.

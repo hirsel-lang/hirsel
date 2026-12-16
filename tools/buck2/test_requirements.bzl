@@ -37,6 +37,9 @@ PARALLEL_TEST_SHARDS = {
     "hirsel-core-program-tests-test-cranelift_source_aarch64": 4,
     "hirsel-core-program-tests-test-llvm_source": 4,
     "hirsel-core-program-tests-unittest": 4,
+    # One unmeasured 1-CPU shard of about 330 cases outran the executor's
+    # 3600 s action limit on the pool (OP 91f45f11, 2026-12-16).
+    "hirsel-cli-unittest": 4,
 }
 
 # File ring laws, and the shared-receive laws that compare io_uring with

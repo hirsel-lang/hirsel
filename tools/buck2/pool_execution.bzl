@@ -14,6 +14,12 @@ DEFAULT_CPU_CLASS = read_root_config("hirsel", "cpu_class", "fast")
 if DEFAULT_CPU_CLASS not in ["", "any", "fast", "standard"]:
     fail("hirsel.cpu_class must be fast, standard, any, or empty")
 
+# The executor kills an action at its `max_action_timeout_s` (3600 s) and the
+# scheduler then dispatches it again, so a pool test leaf past that limit loops
+# instead of failing. A pool leaf's wall budget stays below it, with room for
+# setup and the supervisor's kill, so the leaf ends as a `timeout` red.
+POOL_LEAF_TIMEOUT_CEILING_S = 3300
+
 # The pool's own platform properties, `key=value` pairs separated by commas, from
 # the gitignored `.buckconfig.local` (tools/buck2/prepare.py).
 REMOTE_PROPERTIES = read_root_config("hirsel", "remote_properties", "")
