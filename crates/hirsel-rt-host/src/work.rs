@@ -17,11 +17,10 @@ pub unsafe extern "C" fn hirsel_core_copy_work(
     bytes: u64,
     site: u64,
 ) -> u8 {
-    let backward = dst.addr() > src.addr() && dst.addr() - src.addr() < bytes as usize;
     // SAFETY: copying from the far end of a right shift preserves unread input.
     unsafe {
         u8::from(!run_work(context, table::COPY, bytes, site, |part| {
-            let at = if backward {
+            let at = if dst.addr() > src.addr() && dst.addr() - src.addr() < bytes as usize {
                 bytes - part.end
             } else {
                 part.start
@@ -89,12 +88,17 @@ pub unsafe extern "C" fn hirsel_core_compare_work(
     out: *mut i8,
     site: u64,
 ) -> u8 {
+    let units = a_len + b_len;
     let common = a_len.min(b_len);
     let mut order = 0;
     // SAFETY: both lengths fit isize. Each compared byte pair consumes two
     // logical units. An unequal prefix still owes the whole row.
     unsafe {
-        if !run_work(context, table::COPY, a_len + b_len, site, |part| {
+        if !run_work(context, table::COPY, units, site, |part| {
+            if part.start == 0 && part.end == units {
+                order = hirsel_core_compare_bytes(a, a_len, b, b_len);
+                return;
+            }
             let start = part.start / 2;
             let end = common.min(part.end / 2);
             if order == 0 && start < end {

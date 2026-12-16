@@ -374,6 +374,7 @@ fn flush(context: &mut Context) {
     });
 }
 
+#[inline(never)]
 fn draw(context: &mut Context) -> u64 {
     let room = context
         .step_slice_tail

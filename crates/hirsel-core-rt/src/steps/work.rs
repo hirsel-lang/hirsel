@@ -187,6 +187,52 @@ fn cancellation_after_first_copy_chunk_refunds_only_unspent_scope_credit() {
 }
 
 #[test]
+fn strict_window_hits_leave_the_last_step_for_the_import_checkpoint() {
+    let mut ctx = context::new(1 << 20);
+    causes::task_start(&mut ctx).unwrap();
+    let mut bound = Slot::new();
+    let mut slot = MaybeUninit::<WorkCursor>::uninit();
+    let mut bytes = *b"12345";
+    let mut order = 7;
+    // SAFETY: this task owns the context, cursor, bound and all private spans.
+    unsafe {
+        enter_import(&mut ctx);
+        assert!(take_many(&mut ctx, 1018, 1));
+        assert!(hirsel_core_step_enter(&mut ctx, bound.get(), 8));
+        ctx.cancel_requested.store(true, Ordering::Release);
+        assert_eq!(
+            hirsel_core_work_begin(&mut ctx, slot.as_mut_ptr(), 9, 3, 1, 2),
+            0
+        );
+        let mut row = slot.assume_init();
+        assert_eq!(row.end, 9);
+        assert_eq!(hirsel_core_work_next(&mut ctx, &mut row, 1), 0);
+        assert_eq!(ctx.steps, 3);
+        let ptr = bytes.as_mut_ptr();
+        assert_eq!(hirsel_core_copy_work(&mut ctx, ptr.add(1), ptr, 4, 3), 0);
+        assert_eq!(&bytes, b"11234");
+        assert_eq!(
+            hirsel_core_compare_work(&mut ctx, ptr, 5, ptr, 4, &mut order, 4),
+            0
+        );
+        assert_eq!(order, 1);
+        assert_eq!(ctx.steps, 1);
+        assert_eq!(remaining(&ctx), Some(3));
+        assert_eq!(
+            hirsel_core_compare_work(&mut ctx, ptr, 4, ptr, 5, &mut order, 5),
+            1
+        );
+        assert_eq!(order, 1);
+        let cause = ctx.causes.iter().next().unwrap();
+        assert_eq!((cause.kind(), cause.site), (cause::CANCELLED, 5));
+        assert_eq!(remaining(&ctx), Some(2));
+        hirsel_core_step_leave(&mut ctx);
+        leave_import(&mut ctx);
+        assert_eq!(ctx.steps, SLICE as i64 - 1024);
+    }
+}
+
+#[test]
 fn leaf_cursor_honours_weight_callback_and_early_finish() {
     let mut ctx = context::new(1 << 20);
     let mut slot = MaybeUninit::<WorkCursor>::uninit();
