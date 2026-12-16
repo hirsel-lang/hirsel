@@ -418,14 +418,22 @@ impl<'c> Function<'_, '_, 'c> {
                     };
                     let stride =
                         hirsel_core_layout::field_size(&self.input.types, self.layouts, e).0;
-                    let i = self.get(v);
-                    let i = self.resize(i, types::I64, false);
-                    let outside = self.b.ins().icmp_imm_s(
-                        ir::condcodes::IntCC::UnsignedGreaterThanOrEqual,
-                        i,
-                        n as i64,
-                    );
-                    self.guard(outside, 1, fail)?;
+                    let index = self.get(v);
+                    let i = self.resize(index, types::I64, false);
+                    if !self
+                        .checks
+                        .indices
+                        .get(&index)
+                        .is_some_and(|&bound| bound <= n)
+                    {
+                        let outside = self.b.ins().icmp_imm_s(
+                            ir::condcodes::IntCC::UnsignedGreaterThanOrEqual,
+                            i,
+                            n as i64,
+                        );
+                        self.guard(outside, 1, fail)?;
+                        self.checks.indices.insert(index, n);
+                    }
                     let off = self.b.ins().imul_imm_s(i, stride as i64);
                     Address {
                         base: self.b.ins().iadd(ptr.base, off),

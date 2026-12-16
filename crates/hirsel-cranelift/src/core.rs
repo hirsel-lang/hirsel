@@ -162,6 +162,7 @@ pub(super) struct Tables<'a> {
     site_symbols: std::cell::RefCell<std::collections::HashMap<ItemId, cranelift_module::DataId>>,
     site_constants: std::cell::RefCell<sites::Constants>,
     runtimes: &'a std::cell::RefCell<calls::Imports>,
+    refill: std::cell::Cell<Option<cranelift_module::FuncId>>,
     component: bool,
     optimized: bool,
 }
@@ -858,6 +859,7 @@ fn emit_with(
                 site_symbols: Default::default(),
                 site_constants: Default::default(),
                 runtimes: &runtimes,
+                refill: Default::default(),
                 component: component.is_some(),
                 optimized: fallback.is_none(),
             }
@@ -940,6 +942,9 @@ fn emit_with(
         let builder = FunctionBuilder::new(&mut context.func, builder_context);
         abi::emit_public_entry(builder, &mut object, body, c_abi, public, sig);
         tables.define(observer, &mut object, functions[index], context)?;
+    }
+    if let Some(id) = tables.refill.get() {
+        memory::define_refill(&mut object, &tables, id, observer, scratch)?;
     }
     task_entries.emit(&mut object, &tables, observer, scratch)?;
     if let Some(component) = component {

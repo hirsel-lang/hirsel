@@ -134,6 +134,12 @@ impl Function<'_, '_, '_> {
                     field,
                 )
                 .ok_or_else(|| error("invalid compact field projection"))?;
+                if self.object.isa().flags().opt_level() == settings::OptLevel::Speed
+                    && let Some(link) = self.fixed_link(row, output, case, field)
+                {
+                    self.project_link(link, args[0], args[1], call.fail)?;
+                    return Ok(0);
+                }
                 let (program, len) = self.constant_bytes(table)?;
                 let status = self.ctx_call(
                     hirsel_core_locator_field,
@@ -447,5 +453,127 @@ impl Function<'_, '_, '_> {
             }
             _ => unreachable!("writer operation selected by runtime_call"),
         })
+    }
+}
+
+// A direct Link keeps the entire locator window. The layout recipe, not
+// the declared width, determines the position for each source encoding.
+struct FixedLink {
+    offsets: [i32; 3],
+    tag: Option<(hirsel_core_layout::Tag, u32)>,
+}
+
+impl Function<'_, '_, '_> {
+    fn fixed_link(
+        &self,
+        input: TypeId,
+        output: TypeId,
+        case: u32,
+        field: u32,
+    ) -> Option<FixedLink> {
+        use hirsel_core_layout::{
+            Encoding, FieldTy, Layout, Pos, TypeRef, Width, writer::clone::locator_target,
+        };
+        let rows = &self.input.types;
+        let FieldTy::Inline(parent) = locator_target(rows, TypeRef(input.0))? else {
+            return None;
+        };
+        let row = &rows[parent.index()];
+        let fields = row.fields(Some(case)).or_else(|| row.fields(None))?;
+        let FieldTy::Link(target) = fields[field as usize].ty else {
+            return None;
+        };
+        if locator_target(rows, TypeRef(output.0))? != &FieldTy::Inline(target) {
+            return None;
+        }
+        let Layout::Compact(layout) = &self.layouts[parent.index()].layout else {
+            return None;
+        };
+        let tag = layout.declared().tag;
+        let mut offsets = [0; 3];
+        for width in Width::ALL {
+            let recipe = layout.at(width);
+            if recipe.tag != tag {
+                return None;
+            }
+            let Pos::At(offset) = recipe.fields[case as usize][field as usize].pos else {
+                return None;
+            };
+            offsets[width.index()] = i32::try_from(offset).ok()?;
+        }
+        let tag = match tag {
+            None => None,
+            Some(t)
+                if t.offset == 0
+                    && matches!(t.width, 1 | 2 | 4)
+                    && t.encoding == Encoding::Direct =>
+            {
+                Some((t, case))
+            }
+            _ => return None,
+        };
+        Some(FixedLink { offsets, tag })
+    }
+
+    fn project_link(
+        &mut self,
+        link: FixedLink,
+        dest: Value,
+        source: Value,
+        fail: Option<BlockId>,
+    ) -> Result<()> {
+        use cranelift_codegen::ir::condcodes::IntCC::*;
+        use hirsel_core_layout::Width;
+        let [base, len, at, width] = [0, 8, 16, 24].map(|off| self.load_word(source, off));
+        let (_, overflow) = self.b.ins().uadd_overflow(base, len);
+        self.guard(overflow, 1, fail)?;
+        let (remaining, outside) = self.b.ins().usub_overflow(len, at);
+        self.guard(outside, 1, fail)?;
+        let start = self.b.ins().iadd(base, at);
+        let join = self.b.create_block();
+        let pos = self.b.append_block_param(join, types::I64);
+        let distance = self.b.append_block_param(join, types::I64);
+        for w in Width::ALL {
+            let bytes = w.bytes() as i64;
+            let next = if w == Width::U64 {
+                let invalid = self.b.ins().icmp_imm(NotEqual, width, bytes);
+                self.guard(invalid, 1, fail)?;
+                None
+            } else {
+                let read = self.b.create_block();
+                let next = self.b.create_block();
+                let matched = self.b.ins().icmp_imm(Equal, width, bytes);
+                self.b.ins().brif(matched, read, &[], next, &[]);
+                self.b.switch_to_block(read);
+                Some(next)
+            };
+            // The unaligned word must fit. at + offset cannot wrap after this guard.
+            let offset = link.offsets[w.index()];
+            let end = (i64::from(offset) + bytes).max(link.tag.map_or(0, |(t, _)| t.width as i64));
+            let short = self.b.ins().icmp_imm(UnsignedLessThan, remaining, end);
+            self.guard(short, 1, fail)?;
+            if let Some((tag, expected)) = link.tag {
+                let value = case::case_value(&mut self.b, &tag, start, MemFlagsData::new());
+                let wrong = self.b.ins().icmp_imm(NotEqual, value, i64::from(expected));
+                self.guard(wrong, 1, fail)?;
+            }
+            let ty = [types::I16, types::I32, types::I64][w.index()];
+            let word = self.b.ins().load(ty, MemFlagsData::new(), start, offset);
+            let d = self.resize(word, types::I64, false);
+            let p = self.b.ins().iadd_imm(at, i64::from(offset));
+            self.b.ins().jump(join, &[p.into(), d.into()]);
+            if let Some(next) = next {
+                self.b.switch_to_block(next);
+            }
+        }
+        self.b.switch_to_block(join);
+        let zero = self.b.ins().icmp_imm(Equal, distance, 0);
+        self.guard(zero, 1, fail)?;
+        let (target, before) = self.b.ins().usub_overflow(pos, distance);
+        self.guard(before, 1, fail)?;
+        for (off, value) in [base, len, target, width].into_iter().enumerate() {
+            self.store_word(dest, off * 8, value);
+        }
+        Ok(())
     }
 }

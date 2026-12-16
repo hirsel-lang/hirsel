@@ -13,7 +13,6 @@ pub(super) struct Imported {
 #[derive(Default)]
 pub(super) struct Imports {
     functions: HashMap<&'static str, Imported>,
-    raise: Option<cranelift_module::FuncId>,
     /// A closed component declares each runtime name as a local service
     /// (`component::define`) and imports only its providers and the C
     /// memory intrinsics.
@@ -241,50 +240,6 @@ impl<'a> Calls<'a> {
         let mut out = NativeValues::new();
         signature.unpack(b, returned, storage, |value| out.push(value));
         Ok(out)
-    }
-    pub fn raise(
-        &mut self,
-        object: &mut ObjectModule,
-        b: &mut FunctionBuilder<'_>,
-        context: Value,
-        cause: Value,
-    ) -> Result<()> {
-        if self.component {
-            // The cause is the component's fault; it passes by address.
-            self.c(
-                object,
-                b,
-                hirsel_core_raise,
-                &[RAW_PTR, RAW_PTR],
-                &[],
-                &[context, cause],
-            )?;
-            return Ok(());
-        }
-        let imports = self.imports;
-        let mut imports = imports.borrow_mut();
-        let function = if let Some(function) = imports.raise {
-            function
-        } else {
-            let mut signature = object.make_signature();
-            signature.params.push(AbiParam::new(types::I64));
-            signature.params.push(if abi::aapcs64(self.c_abi) {
-                AbiParam::new(types::I64)
-            } else {
-                AbiParam::special(
-                    types::I64,
-                    ArgumentPurpose::StructArgument(super::memory_layout::CAUSE_BYTES as u32),
-                )
-            });
-            let function = object
-                .declare_function(hirsel_core_raise.name(), Linkage::Import, &signature)
-                .map_err(error)?;
-            imports.raise = Some(function);
-            function
-        };
-        let reference = self.reference(object, b, function);
-        b.ins().call(reference, &[context, cause]);
-        Ok(())
     }
 }
 // Runtime rows keep their common small result list inline and spill dynamically

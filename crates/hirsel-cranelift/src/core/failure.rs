@@ -2,7 +2,21 @@
 //! recorded its cause; only the instruction that raises one records a new cell.
 use super::function::{Function, PendingRaise};
 use super::*;
-use cranelift_codegen::ir::{MemFlagsData, StackSlotData, StackSlotKind, Value, condcodes::IntCC};
+use cranelift_codegen::ir::{MemFlagsData, Value, condcodes::IntCC};
+#[derive(Default)]
+pub(super) struct Checks {
+    arithmetic: std::collections::HashMap<(ArithOp, Ty, Value, Value), Value>,
+    pub indices: std::collections::HashMap<Value, u64>,
+}
+
+impl Checks {
+    // Only the success path of each guard continues in this CoreIR block.
+    pub fn clear(&mut self) {
+        self.arithmetic.clear();
+        self.indices.clear();
+    }
+}
+
 impl Function<'_, '_, '_> {
     fn propagation_block(&mut self) -> ir::Block {
         if let Some(block) = self.propagation {
@@ -95,45 +109,15 @@ impl Function<'_, '_, '_> {
         Ok(())
     }
     pub fn record_failure(&mut self, kind: u8) -> Result<()> {
-        // HirselCoreCause in the runtime header, passed by value under the C ABI.
-        // Its pointer fields are empty for primitive causes. The site symbol
-        // is resolved by the fresh link, so a cached body can move in its file.
-        let slot = if let Some(slot) = self.cause_slot {
-            slot
-        } else {
-            let slot = self.b.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                super::memory_layout::CAUSE_BYTES as u32,
-                3,
-            ));
-            self.cause_slot = Some(slot);
-            slot
-        };
-        let addr = self.b.ins().stack_addr(types::I64, slot, 0);
-        let zero = self.b.ins().iconst(types::I64, 0);
-        for offset in (0..super::memory_layout::CAUSE_BYTES).step_by(8) {
-            self.b
-                .ins()
-                .store(MemFlagsData::trusted(), zero, addr, offset as i32);
-        }
-        // The kind is the message's niche word.
-        let word = super::memory_layout::cause_kind_word(kind);
-        let kind = self.b.ins().iconst(types::I64, word as i64);
-        self.b.ins().store(
-            MemFlagsData::trusted(),
-            kind,
-            addr,
-            super::memory_layout::CAUSE_KIND as i32,
-        );
+        let kind = self.b.ins().iconst(types::I8, i64::from(kind));
         let site = self.site()?;
-        self.b.ins().store(
-            MemFlagsData::trusted(),
-            site,
-            addr,
-            super::memory_layout::CAUSE_SITE as i32,
-        );
-        let ctx = self.ctx();
-        self.calls.raise(self.object, &mut self.b, ctx, addr)
+        self.ctx_call(
+            hirsel_core_raise_builtin,
+            &[RAW_PTR, Ty::Scalar(Scalar::U8), Ty::Scalar(Scalar::U64)],
+            &[],
+            &[kind, site],
+        )?;
+        Ok(())
     }
     pub(super) fn constant_bytes(&mut self, program: Vec<u8>) -> Result<(Value, Value)> {
         let len = self.b.ins().iconst(types::I64, program.len() as i64);
@@ -312,8 +296,13 @@ impl Function<'_, '_, '_> {
             Mul => Some(ArithOp::Mul),
             _ => None,
         } {
+            let key = (arith, t, l, r);
+            if let Some(&value) = self.checks.arithmetic.get(&key) {
+                return Ok(value);
+            }
             let (value, overflow) = self.arith(arith, ArithMode::Checked, t, l, r);
             self.guard(overflow, 0, fail)?;
+            self.checks.arithmetic.insert(key, value);
             return Ok(value);
         }
         if matches!(op, Shl | Shr) {

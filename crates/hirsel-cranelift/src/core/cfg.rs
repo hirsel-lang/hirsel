@@ -58,11 +58,11 @@ pub(super) fn cold_blocks(body: &Body) -> Vec<bool> {
 // A producer's block numbers need not be topological. Reverse postorder makes
 // dominating definitions available before their uses; loop parameters already
 // have their Cranelift values before any instruction is lowered.
-pub(super) fn order(body: &Body) -> Vec<usize> {
+pub(super) fn order(body: &Body) -> (Vec<usize>, bool) {
     let mut result = Vec::with_capacity(body.blocks.len());
-    walk(body, |block| result.push(block));
+    let acyclic = walk(body, |block| result.push(block));
     result.reverse();
-    result
+    (result, !acyclic)
 }
 
 // A context saved in the body stays live across every loop iteration.

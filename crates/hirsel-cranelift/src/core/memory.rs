@@ -5,6 +5,87 @@ use cranelift_codegen::ir::{
     InstructionData, MemFlagsData, Opcode, Value, ValueDef, condcodes::IntCC,
 };
 
+// Keep loop-carried values in registers across the cold edge. PreserveAll has
+// no return registers, so the caller lends one byte of its call scratch.
+pub(super) fn refill(
+    object: &mut ObjectModule,
+    tables: &Tables<'_>,
+    body: &Body,
+    cyclic: bool,
+) -> Result<Option<cranelift_module::FuncId>> {
+    // Integer-only loops can use callee saves without reserving a status slot.
+    if !cyclic
+        || tables.component
+        || object.isa().flags().opt_level() != settings::OptLevel::Speed
+        || !body
+            .values
+            .iter()
+            .any(|ty| ty.is_float() || matches!(ty, Ty::Vector(_)))
+        || !body
+            .insts
+            .iter()
+            .any(|row| matches!(row, Inst::Step { .. }))
+    {
+        return Ok(None);
+    }
+    if let Some(id) = tables.refill.get() {
+        return Ok(Some(id));
+    }
+    let mut signature = ir::Signature::new(cranelift_codegen::isa::CallConv::PreserveAll);
+    signature.params.extend([AbiParam::new(types::I64); 3]);
+    let id = object
+        .declare_anonymous_function(&signature)
+        .map_err(error)?;
+    tables.refill.set(Some(id));
+    Ok(Some(id))
+}
+
+pub(super) fn define_refill(
+    object: &mut ObjectModule,
+    tables: &Tables<'_>,
+    id: cranelift_module::FuncId,
+    observer: &impl profile::Observer,
+    scratch: &mut Compilation,
+) -> Result<()> {
+    let context = &mut scratch.codegen;
+    object.clear_context(context);
+    context.func.signature = object
+        .declarations()
+        .get_function_decl(id)
+        .signature
+        .clone();
+    let mut b = FunctionBuilder::new(&mut context.func, &mut scratch.frontend);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let [ctx, site, out] = *b.block_params(entry) else {
+        unreachable!("refill takes context, site and status address")
+    };
+    let status = step_out(&mut calls::Calls::new(tables, 0), object, &mut b, ctx, site)?;
+    b.ins().store(MemFlagsData::trusted(), status, out, 0);
+    b.ins().return_(&[]);
+    b.finalize(object.target_config());
+    tables.define(observer, object, id, context)
+}
+
+fn step_out(
+    calls: &mut calls::Calls<'_>,
+    object: &mut ObjectModule,
+    b: &mut FunctionBuilder<'_>,
+    ctx: Value,
+    site: Value,
+) -> Result<Value> {
+    Ok(calls.c(
+        object,
+        b,
+        hirsel_core_step_out,
+        &[RAW_PTR, Ty::Scalar(Scalar::U64)],
+        &[Ty::Scalar(Scalar::U8)],
+        &[ctx, site],
+    )?[0])
+}
+
 impl Function<'_, '_, '_> {
     fn piece_copy(&mut self, to: Value, from: Value, pieces: &[(u64, u64)]) {
         let flags = Self::program_mem_flags();
@@ -157,12 +238,16 @@ impl Function<'_, '_, '_> {
         self.b.switch_to_block(slow);
         let site = self.site()?;
         let slow_ctx = self.ctx();
-        let status = self.c_call(
-            hirsel_core_step_out,
-            &[RAW_PTR, Ty::Scalar(Scalar::U64)],
-            &[Ty::Scalar(Scalar::U8)],
-            &[slow_ctx, site],
-        )?[0];
+        let status = if let Some(id) = self.refill {
+            let out = self.calls.storage(&mut self.b, 1);
+            let f = self.calls.reference(self.object, &mut self.b, id);
+            self.b.ins().call(f, &[slow_ctx, site, out]);
+            self.b
+                .ins()
+                .load(types::I8, MemFlagsData::trusted(), out, 0)
+        } else {
+            step_out(&mut self.calls, self.object, &mut self.b, slow_ctx, site)?
+        };
         self.checked_exit(status, fail, ready);
         self.b.switch_to_block(ready);
         Ok(())

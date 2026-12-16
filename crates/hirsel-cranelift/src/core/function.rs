@@ -73,9 +73,10 @@ pub(super) struct Function<'a, 'b, 'c> {
     pub null_stop: Option<ir::Block>,
     pub raise_lookup: std::collections::HashMap<(u8, Option<BlockId>, Option<Anchor>), ir::Block>,
     pub site_reference: Option<ir::GlobalValue>,
+    pub checks: super::failure::Checks,
+    pub refill: Option<cranelift_module::FuncId>,
     pub cause_owner_reference: Option<ir::GlobalValue>,
     pub propagation: Option<ir::Block>,
-    pub cause_slot: Option<ir::StackSlot>,
     pub calls: calls::Calls<'c>,
     pub testing: bool,
     pub empty_bounds: &'c c::byte_scopes::NativeRows,
@@ -146,7 +147,7 @@ pub(super) fn emit(
             }
         }
     };
-    let order = cfg::order(body);
+    let (order, cyclic) = cfg::order(body);
     let constants = &tables.failures.constants[id.index()];
     let core_signature = &input.signatures[function.signature.index()];
     let mut returns = if let Some(t) = core_signature.dest
@@ -406,6 +407,8 @@ pub(super) fn emit(
     let coverage = coverage.map(|record| super::coverage::Flags::new(record, object, b.func));
     let scope_omitted = (!empty_bounds.is_empty()).then(|| b.declare_var(types::I8));
     let mut f = Function {
+        refill: super::memory::refill(object, tables, body, cyclic)?,
+        checks: Default::default(),
         b,
         object,
         body,
@@ -452,7 +455,6 @@ pub(super) fn emit(
         site_reference: None,
         cause_owner_reference: None,
         propagation: None,
-        cause_slot: None,
         testing: tables.test_admissions,
         empty_bounds,
         scope_omitted,
@@ -529,6 +531,7 @@ impl Function<'_, '_, '_> {
             if i != 0 {
                 self.b.switch_to_block(self.blocks[i]);
             }
+            self.checks.clear();
             self.hash_state = None;
             self.law_enter(i)?;
             let fill = fills

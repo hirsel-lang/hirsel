@@ -109,7 +109,7 @@ fn row(name: &str) -> Option<(&'static [Ty], &'static [Ty])> {
         "hirsel_core_free_value" => (&[P, P, U], &[]),
         "hirsel_core_compare_bytes" => (&[P, U, P, U], &[I]),
         "hirsel_core_stack_out" => (&[P, U], &[K]),
-        "hirsel_core_raise" => (&[P, P], &[]),
+        "hirsel_core_raise_builtin" => (&[P, K, U], &[]),
         "hirsel_core_raise_capacity" => (&[P, U, U, U], &[]),
         "hirsel_core_raise_string" => (&[P, U, P, U, U], &[]),
         "hirsel_core_raise_unwrap" => (&[P, U, U, P, U], &[]),

@@ -110,3 +110,199 @@ int main(void) {
         link_run_output(&scratch, &source, false);
     }
 }
+
+#[test]
+fn live_float_and_integer_values_cross_a_step_refill_and_exact_exhaustion() {
+    let module = text::parse(
+        r#"core v1
+sig g0 = (u64, f64) -> (u64)
+inst n0 = test@0/context/sum [] []
+fn f0 = n0 g0 {
+b0(v0: u64, v1: f64):
+  v2: u64 = const 0
+  v3: f64 = const 0x0
+  v4: u64 = const 1
+  jump b1(v2, v3)
+b1(v5: u64, v6: f64):
+  v7: bool = lt v5, v0
+  branch v7, b2, b3
+b2:
+  v8: f64 = add v6, v1
+  step
+  v9: u64 = add v5, v4
+  jump b1(v9, v8)
+b3:
+  v10: u64 = reinterpret v6
+  return v10
+}
+"#,
+    )
+    .unwrap();
+    wf::module(&module).unwrap();
+    let name = module.identity(module.functions[0].instance).symbol();
+    let source = r#"#include "hirsel_core_rt.h"
+#undef NDEBUG
+#include <assert.h>
+#include <string.h>
+extern HirselCoreContext *hirsel_core_test_context_new(uint64_t);
+struct Result { uint64_t bits; uint8_t status; };
+extern struct Result ENTRY(HirselCoreContext *, uint64_t, double, uint64_t);
+int main(void) {
+    for (uint64_t budget = 65536; budget <= 65538; ++budget) {
+        HirselCoreContext *ctx = hirsel_core_test_context_new(4096);
+        _Alignas(HIRSEL_CORE_BOUND_SLOT_ALIGN) uint8_t bound[HIRSEL_CORE_BOUND_SLOT_BYTES];
+        assert(hirsel_core_step_enter(ctx, bound, budget));
+        struct Result r = ENTRY(ctx, 65537, 1.5, 0);
+        HirselCoreCauseCell *cause = hirsel_core_causes_take(ctx);
+        if (budget < 65537) {
+            assert(r.status && cause && !hirsel_core_cause_next(cause));
+            assert(hirsel_core_cause_kind(hirsel_core_cause_value(cause)) == 7);
+            hirsel_core_causes_drop(cause);
+        } else {
+            double sum;
+            memcpy(&sum, &r.bits, sizeof sum);
+            assert(!r.status && !cause && sum == 98305.5);
+        }
+        assert(hirsel_core_step_remaining(ctx) == (budget == 65538));
+        hirsel_core_step_leave(ctx);
+        hirsel_core_context_free(ctx);
+    }
+}
+"#
+    .replace("ENTRY", &name);
+    let scratch = NativeArtifacts::new();
+    fs::write(
+        scratch.path().join("input.o"),
+        module.object(true, false, false),
+    )
+    .unwrap();
+    link_run_output(&scratch, &source, false);
+}
+
+#[test]
+fn repeated_checked_index_respects_the_narrower_array_and_overflow() {
+    let module = text::parse(
+        r#"core v1
+type t0 = own "Arrays" { wide: array 4 u64, narrow: array 2 u64 }
+sig g0 = (u64, u64) -> (u64)
+inst n0 = test@0/index/read [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  addr a0 = s0 field 0 element v2 : u64
+  addr a1 = s0 field 1 element v3 : u64
+  addr a2 = s0 field 0 element v3 : u64
+b0(v0: u64, v1: u64):
+  live s0
+  v2: u64 = sub v0, v1 fail b1
+  address a0 fail b1
+  store a0, v0
+  v3: u64 = sub v0, v1 fail b1
+  address a1 fail b1
+  store a1, v1
+  address a2 fail b1
+  v4: u64 = read a2
+  dead s0
+  return v4
+b1:
+  dead s0
+  propagate
+}
+"#,
+    )
+    .unwrap();
+    wf::module(&module).unwrap();
+    execute(
+        &module,
+        &[
+            (FuncId(0), vec![8, 7]),
+            (FuncId(0), vec![9, 7]),
+            (FuncId(0), vec![11, 7]),
+            (FuncId(0), vec![6, 7]),
+        ],
+        true,
+    );
+}
+
+#[test]
+fn fixed_link_checks_tag_window_and_distance_at_each_width() {
+    // Frozen literals are validated by CoreIR. Pass a borrowed descriptor
+    // through the C boundary to exercise malformed windows at run time.
+    let module = text::parse(
+        r#"core v1
+type t0 = compact u32 "Entry" | Empty { } | Pair { first: link t0, second: link t0 }
+type t1 = own "View" { value: locator t0 }
+sig g0 = (&view t1) -> (u64)
+sig g1 = (&view t1) -> () dest t1
+pointee p0 = place t1
+inst n0 = test@0/project/read [] []
+fn f0 = n0 g0 {
+  slot s0 = t1
+  addr a0 = v0 : t1
+  addr a1 = s0 : t1
+b0(v0: ptr p0):
+  live s0
+  address a0
+  address a1
+  call rt.locator_field[t1,t1] 1 1 g1 (&a1, &a0) fail b1
+  v1: u64 = locator_at a1
+  dead s0
+  return v1
+b1:
+  propagate
+}
+"#,
+    )
+    .unwrap();
+    wf::module(&module).unwrap();
+    let name = module.identity(module.functions[0].instance).symbol();
+    let source = r#"#include "hirsel_core_rt.h"
+#undef NDEBUG
+#include <assert.h>
+extern HirselCoreContext *hirsel_core_test_context_new(uint64_t);
+struct Result { uint64_t at; uint8_t status; };
+extern struct Result ENTRY(HirselCoreContext *, const uint64_t *, uint64_t);
+static void check(uint64_t width, uint64_t len, uint64_t at, uint8_t tag,
+                  uint8_t distance, uint64_t expected) {
+    uint8_t data[19] = {0, 0, tag, 3};
+    data[3 + width] = distance;
+    uint64_t view[] = {(uintptr_t)data, len, at, width};
+    HirselCoreContext *ctx = hirsel_core_test_context_new(4096);
+    struct Result r = ENTRY(ctx, view, 0);
+    HirselCoreCauseCell *cause = hirsel_core_causes_take(ctx);
+    if (expected == UINT64_MAX) {
+        assert(r.status && cause && !hirsel_core_cause_next(cause));
+        assert(hirsel_core_cause_kind(hirsel_core_cause_value(cause)) == 1);
+        hirsel_core_causes_drop(cause);
+    } else {
+        assert(!r.status && !cause && r.at == expected);
+    }
+    hirsel_core_context_free(ctx);
+}
+int main(void) {
+    for (uint64_t w = 2; w <= 8; w *= 2) {
+        uint64_t pos = 3 + w, end = pos + w;
+        check(w, end, 2, 1, pos, 0);
+        check(w, end, 2, 1, 1, pos - 1);
+        check(w, end, 2, 0, pos, UINT64_MAX);
+        check(w, end - 1, 2, 1, pos, UINT64_MAX);
+        check(w, end, 2, 1, 0, UINT64_MAX);
+        check(w, end, 2, 1, pos + 1, UINT64_MAX);
+        check(w, end, UINT64_MAX, 1, pos, UINT64_MAX);
+        check(w, UINT64_MAX, 2, 1, pos, UINT64_MAX);
+    }
+    check(3, 9, 2, 1, 6, UINT64_MAX);
+}
+"#
+    .replace("ENTRY", &name);
+    for optimize in [false, true] {
+        let scratch = NativeArtifacts::new();
+        let object = module.object(optimize, false, false);
+        let symbol = b"hirsel_core_locator_field";
+        assert_eq!(
+            object.windows(symbol.len()).any(|name| name == symbol),
+            !optimize
+        );
+        fs::write(scratch.path().join("input.o"), object).unwrap();
+        link_run_output(&scratch, &source, false);
+    }
+}
