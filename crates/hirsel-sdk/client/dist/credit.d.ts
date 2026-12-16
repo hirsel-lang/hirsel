@@ -67,6 +67,7 @@ export declare class SendWindow {
     };
     spendOrdered(count: number, cost: number): void;
     frames(starts: CallStart[], cursors?: (limit: number) => SettledCursor[]): Generator<Frame>;
+    get canIdleAfterRefill(): boolean;
     flush(depth: number, clock: Clock, pump: () => void): void;
     planWindow(want: WindowWant, fillCursors: (reporting: boolean) => number): number;
     request(want: WindowWant, cursors: (reporting: boolean) => SettledCursor[]): Extract<Frame, {

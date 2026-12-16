@@ -138,6 +138,7 @@ export class Client extends Session implements EventTransport {
           this.setState(action.state);
           break;
         case 'CancelTimers':
+          this.cancelIdle();
           for (const timer of [this.timer, this.stableTimer, ...[...this.lanes.values()].map(lane => lane.retry)])
             if (timer !== undefined) this.clock.clear(timer);
           this.timer = this.stableTimer = undefined;
@@ -145,6 +146,7 @@ export class Client extends Session implements EventTransport {
           break;
         case 'ClearSubscriptions': this.publications.invalidate(!this.managed && ['Losing', 'Backoff', 'Opening'].includes(scope.tag)); break;
         case 'CloseSocket': {
+          this.cancelIdle();
           const socket = this.socket;
           this.socket = this.window = undefined;
           this.probe?.stop(); this.ordered.close(); this.absent.clear(); this.nextLocal = 0n;
@@ -370,7 +372,7 @@ export class Client extends Session implements EventTransport {
   static callWithScratch<R>(client: Transport, call: Transport['call'], want: Want, args: Uint8Array,
     decode: (bytes: Uint8Array) => R, options?: CallOptions): PendingCall<Outcome<R>> {
     if (call === nativeCall && #direct in client && client.#direct)
-      return Reflect.apply(Client.#queue, client, [want, args, decode, options, undefined, true]);
+      return (Client.#queue<R>).call(client, want, args, decode, options) as PendingCall<Outcome<R>>;
     return Reflect.apply(call, client, [want, new Uint8Array(args), decode, options]);
   }
   call<R>(want: Want, args: Uint8Array, decode: (bytes: Uint8Array) => R, options?: CallOptions): PendingCall<Outcome<R>> {
@@ -394,7 +396,7 @@ export class Client extends Session implements EventTransport {
       undefined, {...request});
   }
   private queueCall<R>(want: Want, args: Uint8Array, decode: (bytes: Uint8Array) => R, options?: CallOptions,
-    http?: HttpRequest, scratch = false): PendingCall<Outcome<R>> {
+    http?: HttpRequest): PendingCall<Outcome<R>> {
     const signal = options?.signal, key = options?.queue ?? '';
     const intent = this.intentPrefix | ++this.nextIntent;
     if (this.managed && (http || !this.canCall())) return refused<R>(intent, new ClientError('CallDenied'));
@@ -419,7 +421,7 @@ export class Client extends Session implements EventTransport {
       admitted = direct;
     } else {
       const wire = stored ? deadlineMs : deadlineMs ?? this.settings.deadlineMs;
-      const host = this.reduce({tag: 'Host', value: {tag: 'Call', values: [intentBytes(intent), entry, scratch ? new Uint8Array(args) : args,
+      const host = this.reduce({tag: 'Host', value: {tag: 'Call', values: [intentBytes(intent), entry, args,
         wire === undefined ? {tag: 'None'} : {tag: 'Some', value: wire}, queueBytes]}}, intent);
       if (host.refusal.tag === 'Some') return refused<R>(intent, new ClientError(host.refusal.value.tag === 'Capacity' ? 'CallQueueFull' : host.refusal.value.tag));
       admitted = host.state.pending.get(intent)!;

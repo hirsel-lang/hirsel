@@ -374,6 +374,11 @@ export class SendWindow {
     }
   }
 
+  get canIdleAfterRefill(): boolean {
+    return this.hasWant && this.wantCalls >= pipelineBatch && !this.wantHead &&
+      this.grantCalls - this.spentCalls <= this.shareCalls && this.grantBytes - this.spentBytes <= this.shareBytes;
+  }
+
   flush(depth: number, clock: Clock, pump: () => void): void {
     // Send a lone head now. After settlement, let the caller refill before advertising idle.
     if (depth === 1) pump();

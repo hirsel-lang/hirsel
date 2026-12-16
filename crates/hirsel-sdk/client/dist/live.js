@@ -221,6 +221,7 @@ export class Client extends Session {
                     this.setState(action.state);
                     break;
                 case 'CancelTimers':
+                    this.cancelIdle();
                     for (const timer of [this.timer, this.stableTimer, ...[...this.lanes.values()].map(lane => lane.retry)])
                         if (timer !== undefined)
                             this.clock.clear(timer);
@@ -232,6 +233,7 @@ export class Client extends Session {
                     this.publications.invalidate(!this.managed && ['Losing', 'Backoff', 'Opening'].includes(scope.tag));
                     break;
                 case 'CloseSocket': {
+                    this.cancelIdle();
                     const socket = this.socket;
                     this.socket = this.window = undefined;
                     this.probe?.stop();
@@ -597,7 +599,10 @@ export class Client extends Session {
      */
     static callWithScratch(client, call, want, args, decode, options) {
         if (call === nativeCall && #direct in client && client.#direct)
-            return Reflect.apply(Client.#queue, client, [want, args, decode, options, undefined, true]);
+            return (/**
+             * @type {PendingCall<Outcome<R>>}
+             */
+            ((Client.#queue).call(client, want, args, decode, options)));
         return Reflect.apply(call, client, [want, new Uint8Array(args), decode, options]);
     }
     /**
@@ -648,7 +653,7 @@ export class Client extends Session {
      * @param {HttpRequest} [http]
      * @returns {PendingCall<Outcome<R>>}
      */
-    queueCall(want, args, decode, options, http, scratch = false) {
+    queueCall(want, args, decode, options, http) {
         const signal = options?.signal, key = options?.queue ?? '';
         const intent = this.intentPrefix | ++this.nextIntent;
         if (this.managed && (http || !this.canCall()))
@@ -699,7 +704,7 @@ export class Client extends Session {
         }
         else {
             const wire = stored ? deadlineMs : deadlineMs ?? this.settings.deadlineMs;
-            const host = this.reduce({ tag: 'Host', value: { tag: 'Call', values: [intentBytes(intent), entry, scratch ? new Uint8Array(args) : args,
+            const host = this.reduce({ tag: 'Host', value: { tag: 'Call', values: [intentBytes(intent), entry, args,
                         wire === undefined ? { tag: 'None' } : { tag: 'Some', value: wire }, queueBytes] } }, intent);
             if (host.refusal.tag === 'Some')
                 return (/**

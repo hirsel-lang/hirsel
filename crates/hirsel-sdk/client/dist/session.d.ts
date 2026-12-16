@@ -175,6 +175,9 @@ export declare abstract class Session {
     protected subscribeAll(): Promise<void>;
     protected send(_frame: Frame, _epoch: number, _operation?: bigint): Promise<void>;
     protected pump(): void | Promise<void>;
+    private idleTimer?;
+    protected cancelIdle(): void;
+    private readonly reportIdle;
     protected schedulePump(): void;
     private readonly enqueuePump;
     private readonly runPump;

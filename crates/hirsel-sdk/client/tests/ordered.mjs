@@ -113,11 +113,11 @@ test('memory ledger isolates colliding queues, replacement slots and retained re
 });
 
 const none = {tag: 'None'};
-async function openOrdered(t, wants, credit, settings) {
+async function openOrdered(t, wants, credit, settings, clock) {
   const storage = new sdk.MemoryStorage(), calls = [], windows = [];
   let emit, handle = 0n;
   const client = await sdk.Client.open({
-    storage, settings, url: 'wss://service.invalid/', wants, kinds: wants.map(() => 'transact'),
+    storage, settings, clock, url: 'wss://service.invalid/', wants, kinds: wants.map(() => 'transact'),
     socket() {
       const link = {close() {}, bufferedAmount: 0, send(raw) {
         const frame = Frame.decode(raw);
@@ -420,6 +420,56 @@ test('an immediate refill can overtake the outstanding suffix of an ordered send
   assert.deepEqual(await Promise.all(pending), [4, 5, 6, 7, 8, 9].map(value => ({tag: 'Returned', value})));
   assert.deepEqual((await storage.read()).queue, {});
 });
+
+for (const recovered of [true, false]) {
+  test(`a drained ${recovered ? 'numbered' : 'once'} pipeline can refill before reporting idle`, async t => {
+    const timers = new Map(), clock = {
+      now: () => 10, random: () => 0.5,
+      set(fn, ms) { timers.set(fn, ms); return fn; }, clear(fn) { timers.delete(fn); },
+    };
+    const entry = recovered ? want : {...want, recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+    const {client, calls, emit, windows} = await openOrdered(t, [entry], 32, undefined, clock);
+    const submit = n => client.call(entry, bytes(n), raw => raw[0], recovered ? undefined : {queue: String(n % 8)});
+    const wave = offset => Array.from({length: 8}, (_, i) => submit(offset + i));
+    const reply = (version, offset) => emit({tag: 'Batch', values: [version, {tag: 'Holder'}, 0n, [], [], [],
+      calls.slice(offset).map(({handle, epoch, position, send_id, arg}) => ({handle, epoch, position, send_id,
+        result: {tag: recovered ? 'Decided' : 'OnceDecided', value: {tag: 'Returned', value: arg}}})), none, none]});
+    const first = wave(0);
+    await t.waitFor(() => assert.deepEqual(windows.at(-1), {calls: 8, byte_count: 568n, head_bytes: 0}));
+    const prior = windows.length;
+    reply(1n, 0);
+    await Promise.all(first);
+    await new Promise(resolve => setImmediate(resolve));
+    const next = wave(8);
+    await t.waitFor(() => assert.equal(calls.length, 16));
+    assert.deepEqual(calls.slice(8).map(c => [c.position, c.arg[0]]),
+      Array.from({length: 8}, (_, i) => [BigInt(i + 8), i + 8]));
+    assert.deepEqual(windows.slice(prior), []);
+    reply(2n, 8);
+    await Promise.all(next);
+    await new Promise(resolve => setImmediate(resolve));
+    for (const [fn, ms] of timers) if (!ms) { timers.delete(fn); fn(); }
+    await t.waitFor(() => assert.deepEqual(windows.slice(prior), [{calls: 0, byte_count: 0n, head_bytes: 0}]));
+    const one = submit(16);
+    await Promise.resolve();
+    assert.deepEqual(calls.at(-1).arg, bytes(16));
+    reply(3n, 16);
+    assert.deepEqual(await one, {tag: 'Returned', value: 16});
+
+    const last = wave(17);
+    await t.waitFor(() => assert.equal(calls.length, 25));
+    await t.waitFor(() => assert.equal(windows.at(-1).calls, 8));
+    reply(4n, 17);
+    await Promise.all(last);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok([...timers.values()].includes(0));
+    if (recovered) {
+      emit({tag: 'Credit', values: [1n, {calls: 32n, byte_count: 65536n, share_calls: 0, share_bytes: 0n}]});
+      await t.waitFor(() => assert.deepEqual(windows.at(-1), {calls: 0, byte_count: 0n, head_bytes: 0}));
+    } else await client.close();
+    assert.equal([...timers.values()].includes(0), false);
+  });
+}
 
 test('a repeated send ID cannot retire a full run or publish a partial result', async t => {
   const once = {...want, recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};

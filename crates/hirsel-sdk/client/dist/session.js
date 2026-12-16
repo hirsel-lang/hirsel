@@ -1352,13 +1352,38 @@ export class Session {
      */
     pump() { return absent(); }
     /**
+     * @type {(unknown) | undefined}
+     */
+    idleTimer;
+    /**
+     * @returns {void}
+     */
+    cancelIdle() {
+        if (this.idleTimer !== undefined)
+            this.clock.clear(this.idleTimer);
+        this.idleTimer = undefined;
+    }
+    reportIdle = () => {
+        this.idleTimer = undefined;
+        this.pumpQueued = true;
+        this.enqueuePump();
+    };
+    /**
      * @returns {void}
      */
     schedulePump() {
         if (this.pumpQueued)
             return;
-        this.pumpQueued = true;
         const queued = this.queues.width;
+        // Keep an idle report separate from dispatch. A refill can spend the
+        // existing grant without first withdrawing and requesting the same window.
+        if (!queued && !this.kernel.pending.size && this.window?.canIdleAfterRefill) {
+            this.idleTimer ??= this.clock.set(this.reportIdle, 0);
+            return;
+        }
+        if (this.idleTimer !== undefined)
+            this.cancelIdle();
+        this.pumpQueued = true;
         if (queued > 1)
             afterTurn(this.enqueuePump);
         else if (this.window) {
@@ -1375,7 +1400,7 @@ export class Session {
      * @returns {void}
      */
     scheduleIssue() {
-        if (!this.issueQueued && this.queues.width > 1) {
+        if (!this.issueQueued && this.queues.width > 1 && (!this.workTail || this.workFns[this.workTail - 1] !== this.runPump)) {
             this.issueQueued = true;
             this.enqueueVoid(this.runIssue);
         }

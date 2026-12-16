@@ -512,6 +512,13 @@ export class SendWindow {
         }
     }
     /**
+     * @returns {boolean}
+     */
+    get canIdleAfterRefill() {
+        return this.hasWant && this.wantCalls >= pipelineBatch && !this.wantHead &&
+            this.grantCalls - this.spentCalls <= this.shareCalls && this.grantBytes - this.spentBytes <= this.shareBytes;
+    }
+    /**
      * @param {number} depth
      * @param {Clock} clock
      * @param {() => void} pump

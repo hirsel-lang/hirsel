@@ -717,10 +717,27 @@ export abstract class Session {
   protected subscribeAll(): Promise<void> { return absent(); }
   protected send(_frame: Frame, _epoch: number, _operation?: bigint): Promise<void> { return absent(); }
   protected pump(): void | Promise<void> { return absent(); }
+  private idleTimer?: unknown;
+  protected cancelIdle(): void {
+    if (this.idleTimer !== undefined) this.clock.clear(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+  private readonly reportIdle = () => {
+    this.idleTimer = undefined;
+    this.pumpQueued = true;
+    this.enqueuePump();
+  };
   protected schedulePump(): void {
     if (this.pumpQueued) return;
-    this.pumpQueued = true;
     const queued = this.queues.width;
+    // Keep an idle report separate from dispatch. A refill can spend the
+    // existing grant without first withdrawing and requesting the same window.
+    if (!queued && !this.kernel.pending.size && this.window?.canIdleAfterRefill) {
+      this.idleTimer ??= this.clock.set(this.reportIdle, 0);
+      return;
+    }
+    if (this.idleTimer !== undefined) this.cancelIdle();
+    this.pumpQueued = true;
     if (queued > 1) afterTurn(this.enqueuePump);
     else if (this.window) {
       const depth = this.kernel.pending.size - this.kernel.stored.count + queued;
@@ -731,7 +748,7 @@ export abstract class Session {
   private readonly enqueuePump = () => { this.enqueueVoid(this.runPump); };
   private readonly runPump = () => { this.pumpQueued = false; return this.pump(); };
   protected scheduleIssue(): void {
-    if (!this.issueQueued && this.queues.width > 1) {
+    if (!this.issueQueued && this.queues.width > 1 && (!this.workTail || this.workFns[this.workTail - 1] !== this.runPump)) {
       this.issueQueued = true;
       this.enqueueVoid(this.runIssue);
     }
