@@ -144,7 +144,8 @@ TEST_FILES_ENV = {
         "HIRSEL_PLACE_TEST_PACKAGES": "//:place-starter-packages",
     },
     "hirsel-core-rt-test-compiler_input": {
-        "HIRSEL_COMPILER_WORKER": "//:hirsel-cli-bin-hirsel",
+        "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
+        "HIRSEL_ENGINE_FREE_WORKER": "//:hirsel-compiler-pair[hirsel-worker]",
     },
     "hirsel-compiler-unittest": {
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",

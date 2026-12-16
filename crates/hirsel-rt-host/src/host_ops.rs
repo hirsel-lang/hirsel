@@ -646,10 +646,33 @@ pub unsafe extern "C" fn hirsel_core_compiler_check_library_input(
     reply: *mut Buffer,
     site: u64,
 ) -> Outcome {
+    unsafe { staged_check(context, compiler, Some(receiver), *manifest, reply, site) }
+}
+
+unsafe fn staged_check(
+    context: *mut Context,
+    compiler: u64,
+    receiver: Option<u64>,
+    input: hirsel_rt_kernel::process::View,
+    reply: *mut Buffer,
+    site: u64,
+) -> Outcome {
     unsafe {
         let unit = files(context);
+        if unit.is_null() {
+            return Outcome {
+                value: 9,
+                ..Outcome::default()
+            };
+        }
         let sockets = &raw mut (*unit).sockets;
-        let call = crate::host::compiler::Call::library_input(sockets, receiver);
+        let (operation, call) = match receiver {
+            Some(key) => (
+                COMPILER_CHECK_LIBRARY_INPUT,
+                crate::host::compiler::Call::library_input(sockets, key),
+            ),
+            None => (CHECK_LIBRARY, crate::host::compiler::Call::default()),
+        };
         let staged = Box::new(crate::host::compiler::StagedCall(call));
         let id = ptr::from_ref(&*staged).addr() as u64;
         (*unit).compiler_inputs.insert(id, staged);
@@ -657,17 +680,11 @@ pub unsafe extern "C" fn hirsel_core_compiler_check_library_input(
         // while it parks. Unit teardown owns it if the stack never returns.
         #[expect(clippy::unwrap_used, reason = "id was inserted just above")]
         let call = &mut (*unit).compiler_inputs.get_mut(&id).unwrap().0;
-        let outcome = compiler_call(
-            context,
-            compiler,
-            COMPILER_CHECK_LIBRARY_INPUT,
-            *manifest,
-            reply,
-            site,
-            call,
-        );
+        let outcome = compiler_call(context, compiler, operation, input, reply, site, call);
         (*unit).compiler_inputs.remove(&id);
-        if (*sockets).is_library_receiver(receiver) {
+        if let Some(receiver) = receiver
+            && (*sockets).is_library_receiver(receiver)
+        {
             (*sockets).release(receiver);
         }
         outcome
@@ -686,17 +703,7 @@ pub unsafe extern "C" fn hirsel_core_check_library(
     output: *mut Buffer,
     site: u64,
 ) -> Outcome {
-    unsafe {
-        compiler_call(
-            context,
-            compiler,
-            CHECK_LIBRARY,
-            *input,
-            output,
-            site,
-            &mut crate::host::compiler::Call::default(),
-        )
-    }
+    unsafe { staged_check(context, compiler, None, *input, output, site) }
 }
 
 /// Dispatch the private compiler row and install the exact-sized owned answer.

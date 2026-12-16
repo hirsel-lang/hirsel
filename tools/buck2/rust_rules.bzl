@@ -574,7 +574,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
     if name == "hirsel-core-rt-unittest":
         deps = deps + [":data-decode-entry", ":embed-defaults"]
     decode = package_name == "hirsel-pack" or name in [
-        "hirsel-core-rt-unittest",
+        "hirsel-core-rt-unittest", "hirsel-core-rt-test-compiler_input",
         "hirsel-cli-launcher-unittest",
         "hirsel-driver-tests-test-native_laws",
     ]

@@ -209,6 +209,8 @@ fn library_input_queue_custody_and_hcl2() {
     abort(&mut second, 102);
     assert_eq!(waiting.read(&mut [0]).unwrap(), 0);
     assert_eq!(usage(), (1, charged));
+    stopped_generation_retires_workspace_query(&config, binding.handle, charged);
+    assert_eq!(usage(), (1, charged));
     abort(&mut first, 101);
     assert_eq!(active.read(&mut [0]).unwrap(), 0);
     await_retirement(binding.handle);
@@ -301,4 +303,40 @@ fn stopped_generation_retires_input(config: &Config, manifest: &[u8], binding: u
         stop.join().unwrap();
     });
     await_retirement(binding);
+}
+
+fn stopped_generation_retires_workspace_query(config: &Config, binding: u64, running: u64) {
+    use hirsel_rt_kernel::{
+        process::MainResult,
+        run_stop::{EndReason, Execution, run_contained_worker},
+    };
+    // Empty state yields Evicted if delivered. Keep the sole helper busy so
+    // this request can disappear only by cancellation or Unit teardown.
+    const QUERY: &[u8] = &{
+        let mut frame = [0; 9 + 8 + 1 + 8 + 8 + 8];
+        frame
+            .first_chunk_mut::<9>()
+            .unwrap()
+            .copy_from_slice(b"HIRSELWS\x02");
+        frame
+    };
+    unsafe extern "C" fn entry(ctx: *mut Context, _: *const Config, _: *mut MainResult) -> u8 {
+        check(unsafe { &mut *ctx }, None, QUERY);
+        1
+    }
+    let generation = Execution::contained();
+    std::thread::scope(|scope| {
+        let stop = scope.spawn(|| {
+            let until = Instant::now() + Duration::from_secs(5);
+            let expected = (2, running + QUERY.len() as u64 + 65536);
+            while unsafe { queue_usage(binding) } != expected {
+                assert!(Instant::now() < until, "workspace query was not admitted");
+                std::thread::yield_now();
+            }
+            assert!(generation.request_host_stop());
+        });
+        let result = unsafe { run_contained_worker(&generation, config, entry) };
+        assert_eq!(result, Err(EndReason::HostStop));
+        stop.join().unwrap();
+    });
 }
