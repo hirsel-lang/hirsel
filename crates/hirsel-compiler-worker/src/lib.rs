@@ -15,6 +15,8 @@ pub fn serve(
     submission: module::Program,
     registry: Registry,
 ) -> i32 {
+    hirsel_core_ids::ice::install();
+    hirsel_core_check::working_sets::configure_allocator();
     hirsel_core_eval::validate::install();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {

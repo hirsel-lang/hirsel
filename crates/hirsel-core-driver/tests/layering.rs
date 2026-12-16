@@ -347,8 +347,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     to,
                     "hirsel-compiler-id"
                         | "hirsel-compiler-worker"
-                        | "hirsel-core-check"
-                        | "hirsel-core-ids"
                         | "hirsel-guard"
                         | "hirsel-host-tools"
                         | "hirsel-pkg"

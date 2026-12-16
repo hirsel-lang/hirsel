@@ -368,6 +368,44 @@ fn file_limit_guest_cache_preserves_worker_output_cap() {
     let compiler = Service::new(worker_path, scratch.clone(), bounds, 1, 0, u64::MAX)
         .with_engine_free(engine_free_worker_path())
         .with_images(dir.path().join("images"), u64::MAX);
+    // Neither malformed source counts nor invalid text may reach archive
+    // parsing, the guest cache or evaluation, even with a valid archive.
+    for (count, path) in [(u64::MAX, b"guest.hirsel".as_slice()), (1, &[0xff][..])] {
+        let reply = worker::run_module(
+            &compiler,
+            bounds.input_bytes,
+            &AtomicBool::new(false),
+            grant::module::EVALUATE_WORKER,
+            bounds,
+            bounds.diagnostics_bytes,
+            |out| {
+                for n in [
+                    bounds.input_bytes,
+                    bounds.diagnostics_bytes as u64,
+                    10,
+                    1024,
+                    2,
+                ] {
+                    out.write_all(&n.to_le_bytes())?;
+                }
+                out.write_all(&[0xff, 0])?;
+                out.write_all(&[0; 32])?;
+                for text in ["fn(())->()", "guest", "run"] {
+                    out.write_all(&(text.len() as u64).to_le_bytes())?;
+                    out.write_all(text.as_bytes())?;
+                }
+                out.write_all(&count.to_le_bytes())?;
+                out.write_all(&(path.len() as u64).to_le_bytes())?;
+                out.write_all(path)?;
+                out.write_all(&0u64.to_le_bytes())?;
+                out.write_all(&archive)
+            },
+        )
+        .unwrap();
+        assert_eq!(reply.status.code(), Some(2));
+        assert_eq!(reply.diagnostics, b"malformed evaluate request");
+        assert!(reply.bytes.is_empty());
+    }
     let reply = worker::run_module(
         &compiler,
         bounds.input_bytes,

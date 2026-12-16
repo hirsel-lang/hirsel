@@ -1,7 +1,6 @@
 use hirsel_compiler::check_library::wire::STORE_ENV;
 use hirsel_compiler::grant::module::{
     Diagnostic, Fix, GUEST_CACHE, GUEST_IMAGE_LIMIT, GUEST_STAGING, METRICS, OUTPUT_STATUS, Span,
-    Submission,
 };
 use hirsel_core_check::DiagnosticSpan;
 use hirsel_core_check::guest_cache::GuestCache;
@@ -10,7 +9,7 @@ use hirsel_core_check::{
     Applicability, CheckProduct, CheckRequest, Driver, ExportSelection, Meter, SourceSite,
 };
 use hirsel_core_eval::validate::Evaluated;
-use hirsel_core_ids::{CompilerIdentity, DefPath, encoding};
+use hirsel_core_ids::{CompilerIdentity, ContentHash, DefPath, encoding};
 use hirsel_pkg::package_content::{Binding, Id, Library, PACKAGE_LIMIT, PackageArchive, Source};
 use std::io::{self, Read, Write};
 
@@ -145,6 +144,18 @@ fn diagnostics(product: &CheckProduct) -> io::Result<Failure> {
     Ok(Failure::Diagnostics(rows))
 }
 
+struct Submission<'a> {
+    steps: u64,
+    bytes: u64,
+    argument: &'a [u8],
+    signature: ContentHash,
+    spelling: &'a str,
+    module: &'a str,
+    export: &'a str,
+    sources: Vec<(&'a str, &'a str)>,
+    archive: &'a [u8],
+}
+
 /// The sealed submission program supplied by the worker executable.
 #[derive(Clone, Copy)]
 pub struct Program {
@@ -153,6 +164,51 @@ pub struct Program {
 }
 
 impl Program {
+    fn submission(self, input: &[u8], evaluate: bool) -> Result<Submission<'_>, Failure> {
+        use std::ops::Range;
+        type Field = Range<usize>;
+        type Frame = (
+            u64,
+            u64,
+            Field,
+            [u8; 32],
+            [Field; 3],
+            Vec<[Field; 2]>,
+            usize,
+        );
+
+        let malformed = || {
+            Failure::Unsupported(if evaluate {
+                "malformed evaluate request".into()
+            } else {
+                "malformed module request".into()
+            })
+        };
+        let phase = if evaluate { 5u64 } else { 4u64 };
+        let plan = self.run([&phase.to_le_bytes()[..], input].concat())?;
+        if plan.is_empty() {
+            return Err(malformed());
+        }
+        let (steps, bytes, argument, signature, [spelling, module, export], sources, archive): Frame =
+            encoding::read_fixed(&plan)?;
+        drop(plan);
+        let text = |field: Field| std::str::from_utf8(&input[field]).map_err(|_| malformed());
+        Ok(Submission {
+            steps,
+            bytes,
+            argument: &input[argument],
+            signature: ContentHash(signature),
+            spelling: text(spelling)?,
+            module: text(module)?,
+            export: text(export)?,
+            sources: sources
+                .into_iter()
+                .map(|[path, source]| Ok((text(path)?, text(source)?)))
+                .collect::<Result<_, Failure>>()?,
+            archive: &input[archive..],
+        })
+    }
+
     fn report(self, rows: Vec<Diagnostic>, limit: usize) -> io::Result<Vec<u8>> {
         let mut facts = encoding::encode_fixed(&(3u64, limit, rows.len()))?;
         let header = facts.len();
@@ -170,7 +226,7 @@ impl Program {
 
     fn run(self, input: Vec<u8>) -> io::Result<Vec<u8>> {
         hirsel_core_eval::validate::run_program(
-            "hirsel.guest-submission.v2",
+            "hirsel.guest-submission.v3",
             self.code,
             self.digest,
             input,
@@ -364,24 +420,11 @@ fn checked(
 fn evaluate(
     program: Program,
     compiler: CompilerIdentity,
-    input: &[u8],
-    cap: u64,
+    request: &Submission<'_>,
+    limit: usize,
     meter: &mut Meter,
 ) -> Result<Vec<u8>, Failure> {
-    let malformed = || Failure::Unsupported("malformed evaluate request".into());
-    let (steps, rest) = input.split_first_chunk::<8>().ok_or_else(malformed)?;
-    let (bytes, rest) = rest.split_first_chunk::<8>().ok_or_else(malformed)?;
-    let (length, rest) = rest.split_first_chunk::<8>().ok_or_else(malformed)?;
-    let length = usize::try_from(u64::from_le_bytes(*length)).map_err(|_| malformed())?;
-    if length > rest.len() {
-        return Err(malformed());
-    }
-    let (argument, rest) = rest.split_at(length);
-    let request = Submission::decode(rest).ok_or_else(malformed)?;
-    let overhead = input.len() - request.archive.len();
-    meter.finish("module/request");
-    let (mut sources, selection, adapter) =
-        prepare(program, &request, cap as usize - overhead, true, meter)?;
+    let (mut sources, selection, adapter) = prepare(program, request, limit, true, meter)?;
     let mut driver = Driver::new(compiler);
     let target = hirsel_core_check::host::HOST_TARGET.into();
     let cache = (|| {
@@ -402,7 +445,7 @@ fn evaluate(
     let code = if let Some(code) = cache.as_ref().and_then(|cache| cache.load(meter)) {
         code
     } else {
-        let product = checked(program, &mut driver, sources, &selection, &request, meter)?;
+        let product = checked(program, &mut driver, sources, &selection, request, meter)?;
         let code = match product.evaluate_code(&adapter, target) {
             Ok(code) => code,
             Err(EvaluateRefused::Code(cause)) => {
@@ -439,9 +482,9 @@ fn evaluate(
     let (ended, taken) = hirsel_core_eval::validate::evaluate(
         module,
         entry,
-        argument.to_vec(),
-        u64::from_le_bytes(*steps),
-        u64::from_le_bytes(*bytes),
+        request.argument.to_vec(),
+        request.steps,
+        request.bytes,
     );
     meter.finish("module/evaluate");
     let (tag, payload) = match ended {
@@ -499,14 +542,12 @@ pub fn serve(compiler: CompilerIdentity, program: Program, mode: Serve) -> i32 {
         if input.len() as u64 > cap {
             return Err(Failure::Input);
         }
+        let request = program.submission(&input, evaluating)?;
+        let limit = cap as usize - (input.len() - request.archive.len());
+        meter.finish("module/request");
         let module = match mode {
-            Serve::Evaluate => evaluate(program, compiler, &input, cap, &mut meter)?,
+            Serve::Evaluate => evaluate(program, compiler, &request, limit, &mut meter)?,
             Serve::Build(build) => {
-                let request = Submission::decode(&input)
-                    .ok_or_else(|| Failure::Unsupported("malformed module request".into()))?;
-                let overhead = input.len() - request.archive.len();
-                meter.finish("module/request");
-                let limit = cap as usize - overhead;
                 let (sources, selection, _) = prepare(program, &request, limit, false, &mut meter)?;
                 let mut driver = Driver::new(compiler);
                 let product = checked(

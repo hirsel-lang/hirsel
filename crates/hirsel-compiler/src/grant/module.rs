@@ -1,5 +1,5 @@
 //! The source module service and its designation-local PACK-1 admissions.
-use super::{Designation, Input, refusal};
+use super::{Designation, refusal};
 use crate::{Limit, Refusal, worker};
 use hirsel_core_ids::ContentHash;
 use std::fs::File;
@@ -29,41 +29,6 @@ pub const OUTPUT_STATUS: i32 = 5;
 /// Off by default. When the host process has this variable, the module
 /// worker writes its `Meter` stages to the path it names; nothing reads it back.
 pub const METRICS: &str = "HIRSEL_MODULE_METRICS";
-
-pub struct Submission<'a> {
-    pub signature: ContentHash,
-    /// The closed spelling of the pinned signature, reported on a mismatch.
-    pub spelling: &'a str,
-    pub module: &'a str,
-    pub export: &'a str,
-    /// Each source member by relative path, in the guest's order.
-    pub sources: Vec<(&'a str, &'a str)>,
-    pub archive: &'a [u8],
-}
-
-impl<'a> Submission<'a> {
-    pub fn decode(bytes: &'a [u8]) -> Option<Self> {
-        let (signature, rest) = bytes.split_first_chunk::<32>()?;
-        let mut input = Input(rest);
-        let spelling = input.text()?;
-        let module = input.text()?;
-        let export = input.text()?;
-        let n = input.count()?;
-        // Each source carries two eight-byte lengths.
-        let mut sources = Vec::with_capacity(n.min(input.0.len() / 16));
-        for _ in 0..n {
-            sources.push((input.text()?, input.text()?));
-        }
-        Some(Self {
-            signature: ContentHash(*signature),
-            spelling,
-            module,
-            export,
-            sources,
-            archive: input.0,
-        })
-    }
-}
 
 /// One-based lines; columns count Unicode scalars from one. The span ends
 /// before `end_line:end_column`.
@@ -122,70 +87,7 @@ impl Designation {
     }
 
     pub fn compile_module(&self, input: &[u8], cancelled: &AtomicBool) -> (u64, Vec<u8>) {
-        self.compile(input, cancelled).unwrap_or_else(refusal)
-    }
-
-    fn compile(&self, input: &[u8], cancelled: &AtomicBool) -> Result<(u64, Vec<u8>), Refusal> {
-        if input.len() as u64 > self.bounds.max_raw_content_bytes {
-            return Err(Refusal::Limit(Limit::Input));
-        }
-        let bound = self.service().map_err(crate::unavailable)?;
-        let result = worker::run_module(
-            &bound.service,
-            input.len() as u64,
-            cancelled,
-            WORKER,
-            bound.service.caps,
-            self.bounds.diagnostics_bytes,
-            |out| {
-                out.write_all(&self.bounds.max_raw_content_bytes.to_le_bytes())?;
-                out.write_all(&(self.bounds.diagnostics_bytes as u64).to_le_bytes())?;
-                out.write_all(input)
-            },
-        )?;
-        match result.status.code() {
-            Some(0) => {}
-            Some(1) => return Ok((11, result.bytes)),
-            Some(2) => {
-                return Err(Refusal::Unsupported(
-                    String::from_utf8_lossy(&result.diagnostics).into_owned(),
-                ));
-            }
-            Some(3) => {
-                return Err(Refusal::Unavailable(
-                    String::from_utf8_lossy(&result.diagnostics).into_owned(),
-                ));
-            }
-            Some(4) => return Err(Refusal::Limit(Limit::Input)),
-            _ => {
-                return Err(Refusal::Internal(format!(
-                    "module worker ended with {}",
-                    result.status
-                )));
-            }
-        }
-        let module = hirsel_mod::Module::parse(&result.bytes)
-            .map_err(|error| Refusal::Internal(format!("module worker reply: {error:?}")))?;
-        let entry = module
-            .entries()
-            .find(|e| e.role == hirsel_mod::EntryRole::Callable)
-            .ok_or_else(|| Refusal::Internal("missing compiled export".into()))?;
-        let key = module.header.key();
-        let digest = hirsel_mod::digest(&result.bytes);
-        let mut used = bound.admitted_bytes.lock().unwrap();
-        let path = bound._scratch.path().join(format!("{key}-{digest}"));
-        if !path.try_exists().map_err(crate::unavailable)? {
-            let size = result.bytes.len() as u64;
-            if size > self.bounds.output_bytes - *used {
-                return Err(Refusal::Limit(Limit::Output));
-            }
-            let mut tmp = tempfile::NamedTempFile::new_in(bound._scratch.path())
-                .map_err(crate::unavailable)?;
-            tmp.write_all(&result.bytes).map_err(crate::unavailable)?;
-            tmp.persist(path).map_err(crate::unavailable)?;
-            *used += size;
-        }
-        Ok((0, [key.0, digest.0, entry.identity.0].concat()))
+        self.submit(input, cancelled, false).unwrap_or_else(refusal)
     }
 
     /// Refuse an evaluate request over this designation's limits before any
@@ -215,22 +117,27 @@ impl Designation {
     /// Run one guest evaluation. A reply is the result tag and the steps it
     /// took, then the payload; the host debits the steps from its caller.
     pub fn evaluate(&self, input: &[u8], cancelled: &AtomicBool) -> (u64, Vec<u8>) {
-        self.run_evaluate(input, cancelled).unwrap_or_else(refusal)
+        self.submit(input, cancelled, true).unwrap_or_else(refusal)
     }
 
-    fn run_evaluate(
+    fn submit(
         &self,
         input: &[u8],
         cancelled: &AtomicBool,
+        evaluate: bool,
     ) -> Result<(u64, Vec<u8>), Refusal> {
-        self.evaluate_limits(input)
-            .map_err(|()| Refusal::Limit(Limit::Input))?;
+        if evaluate {
+            self.evaluate_limits(input)
+                .map_err(|()| Refusal::Limit(Limit::Input))?;
+        } else if input.len() as u64 > self.bounds.max_raw_content_bytes {
+            return Err(Refusal::Limit(Limit::Input));
+        }
         let bound = self.service().map_err(crate::unavailable)?;
         let result = worker::run_module(
             &bound.service,
             input.len() as u64,
             cancelled,
-            EVALUATE_WORKER,
+            if evaluate { EVALUATE_WORKER } else { WORKER },
             bound.service.caps,
             self.bounds.diagnostics_bytes,
             |out| {
@@ -253,19 +160,44 @@ impl Designation {
                 ));
             }
             Some(4) => return Err(Refusal::Limit(Limit::Input)),
-            Some(OUTPUT_STATUS) => return Err(Refusal::Limit(Limit::Output)),
+            Some(OUTPUT_STATUS) if evaluate => return Err(Refusal::Limit(Limit::Output)),
             _ => {
+                let kind = if evaluate { "evaluate" } else { "module" };
                 return Err(Refusal::Internal(format!(
-                    "evaluate worker ended with {}",
+                    "{kind} worker ended with {}",
                     result.status
                 )));
             }
         }
-        match result.bytes.split_first() {
-            Some((tag, rest)) if EVALUATE_TAGS.contains(tag) && rest.len() >= 8 => {
-                Ok((u64::from(*tag), rest.to_vec()))
-            }
-            _ => Err(Refusal::Internal("evaluate worker reply".into())),
+        if evaluate {
+            return match result.bytes.split_first() {
+                Some((tag, rest)) if EVALUATE_TAGS.contains(tag) && rest.len() >= 8 => {
+                    Ok((u64::from(*tag), rest.to_vec()))
+                }
+                _ => Err(Refusal::Internal("evaluate worker reply".into())),
+            };
         }
+        let module = hirsel_mod::Module::parse(&result.bytes)
+            .map_err(|error| Refusal::Internal(format!("module worker reply: {error:?}")))?;
+        let entry = module
+            .entries()
+            .find(|e| e.role == hirsel_mod::EntryRole::Callable)
+            .ok_or_else(|| Refusal::Internal("missing compiled export".into()))?;
+        let key = module.header.key();
+        let digest = hirsel_mod::digest(&result.bytes);
+        let mut used = bound.admitted_bytes.lock().unwrap();
+        let path = bound._scratch.path().join(format!("{key}-{digest}"));
+        if !path.try_exists().map_err(crate::unavailable)? {
+            let size = result.bytes.len() as u64;
+            if size > self.bounds.output_bytes - *used {
+                return Err(Refusal::Limit(Limit::Output));
+            }
+            let mut tmp = tempfile::NamedTempFile::new_in(bound._scratch.path())
+                .map_err(crate::unavailable)?;
+            tmp.write_all(&result.bytes).map_err(crate::unavailable)?;
+            tmp.persist(path).map_err(crate::unavailable)?;
+            *used += size;
+        }
+        Ok((0, [key.0, digest.0, entry.identity.0].concat()))
     }
 }
