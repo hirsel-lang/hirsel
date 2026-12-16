@@ -50,6 +50,7 @@ impl ReleasePrebuildProduct for CheckProduct {
             })?;
         let (tools, _) = crate::tool_inputs::native_toolchain(options)?;
         let emitter = emitter(options, tools.runtime, &target)?;
+        store.begin_derived_reads()?;
         let mut compiled = 0;
         for (identity, unit) in units {
             let UnitModule::Decoded(mut module) = unit.module else {

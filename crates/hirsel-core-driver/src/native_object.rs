@@ -252,7 +252,7 @@ fn available(store: &Store, object: Shared) -> io::Result<Option<Shared>> {
 }
 
 fn read_object(store: &Store, key: ContentHash) -> io::Result<Option<Shared>> {
-    match store.get(key)? {
+    match store.get_derived(key)? {
         Some(bytes) => shared_payload(store, &bytes),
         None => Ok(None),
     }
@@ -572,6 +572,29 @@ mod tests {
             assert!(!read_instance(&store, a), "instance {kind} damaged");
         }
     }
+    #[test]
+    fn recipe_object_misses_share_one_listing_and_hits_verify_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::cas(dir.path()).unwrap();
+        store.begin_derived_reads().unwrap();
+        let start = store.pack_listings();
+        for n in 0u32..256 {
+            let key = ContentHash::of_bytes(&n.to_le_bytes());
+            assert!(load_shared(&store, key).unwrap().is_none());
+        }
+        assert_eq!(store.pack_listings() - start, 1);
+        let object = NativeObject {
+            bytes: b"unit".to_vec(),
+            debug: None,
+            coverage: None,
+        };
+        let key = ContentHash::of_bytes(&0u32.to_le_bytes());
+        let bare = publish(&store, key, &object).unwrap();
+        assert_eq!(&*load_shared(&store, key).unwrap().unwrap().2, b"unit");
+        store.write_blob(bare, b"changed").unwrap();
+        assert!(load_shared(&store, key).unwrap().is_none());
+    }
+
     #[test]
     fn native_object_caches_unchanged_code_and_optional_rows_atomically() {
         let dir = tempfile::tempdir().unwrap();

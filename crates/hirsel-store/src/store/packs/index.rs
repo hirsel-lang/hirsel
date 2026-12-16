@@ -107,6 +107,47 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn immutable_writes_share_a_listing_and_preserve_peer_publications() {
+        let dir = tempfile::tempdir().unwrap();
+        let process = || Packs::new(dir.path().join("packs"), Key::of(&[13; 32]), CAPACITY);
+        let mut writer = process();
+        let mut peer = process();
+        let name = |n: u8| (crate::kind::CODE, [n; 32]);
+        let origin = LOCAL;
+        for n in 0..128 {
+            writer
+                .put_immutable(name(n), origin, 1, || Arc::from([n]))
+                .unwrap();
+            writer
+                .put_immutable(name(n), origin, 1, || panic!("pending"))
+                .unwrap();
+        }
+        assert_eq!(writer.listings, 1);
+        peer.put(name(128), origin, Arc::from([128])).unwrap();
+        peer.put(name(129), origin, Arc::from([129])).unwrap();
+        peer.commit().unwrap();
+        writer
+            .put_immutable(name(128), origin, 1, || Arc::from([128]))
+            .unwrap();
+        assert_eq!(writer.listings, 1);
+        assert_eq!(
+            writer.get(name(129), origin).unwrap().as_deref(),
+            Some(&[129][..])
+        );
+        writer.commit().unwrap();
+        let mut reader = process();
+        for n in 0..130 {
+            reader
+                .put_immutable(name(n), origin, 1, || panic!("committed"))
+                .unwrap();
+            assert_eq!(
+                reader.get(name(n), origin).unwrap().as_deref(),
+                Some(&[n][..])
+            );
+        }
+    }
+
+    #[test]
     fn indexed_search_preserves_visibility_and_revision_order_across_pack_groups() {
         let dir = tempfile::tempdir().unwrap();
         let process = || Packs::new(dir.path().to_owned(), Key::of(&[20; 32]), CAPACITY);

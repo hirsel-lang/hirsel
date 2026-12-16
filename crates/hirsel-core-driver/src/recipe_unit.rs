@@ -3,6 +3,34 @@ use hirsel_core_ir::source::SourceMap;
 use hirsel_core_layout::Row;
 use std::collections::HashSet;
 
+pub(super) fn assemble_in_order<T: Send, R: Send>(
+    options: &NativeOptions,
+    units: Vec<T>,
+    emit: impl Fn(T) -> Result<R, NativeStop> + Sync,
+) -> Result<Vec<R>, NativeStop> {
+    use crate::meter::law_report;
+    if options.backend != Backend::Cranelift
+        || options.codegen.optimized()
+        || options.remote.is_some()
+    {
+        return units.into_iter().map(emit).collect();
+    }
+    let pool = hirsel_guard::Pool {
+        threads: instance_emit::codegen_workers(),
+        stack: hirsel_guard::JOB_STACK,
+    };
+    if pool.threads == 1 || units.len() <= 1 {
+        return units.into_iter().map(emit).collect();
+    }
+    let report = law_report::active();
+    let task = law_report::current_task();
+    hirsel_guard::in_order_on(pool, units, |unit| {
+        let _scope = law_report::enter(report.clone());
+        let _task = task.map(law_report::task);
+        emit(unit)
+    })
+}
+
 fn share_rows(module: &mut Module, rows: &mut HashSet<Row>) {
     for row in &mut module.types {
         match rows.get(row) {

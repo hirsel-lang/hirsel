@@ -310,7 +310,13 @@ fn object<'m>(
         None => {
             let module = module()?;
             let _emit = crate::meter::trace::span("emit");
-            let mut glue = glue::Stored::new(store, emitter, options::optimized(options, instance));
+            let mut cache = Default::default();
+            let mut glue = glue::Stored::with_batch(
+                store,
+                emitter,
+                options::optimized(options, instance),
+                &mut cache,
+            );
             let symbols = module.link_symbols();
             let object = emit_bound(
                 module,
@@ -611,6 +617,7 @@ impl Publication {
             Some(pack) => pack.dev_store(store.clone()),
             None => library.map_or_else(|| store.clone(), |root| store.clone().over(root)),
         };
+        layered.begin_derived_reads()?;
         let mut release_sites = Vec::new();
         let mut release_debug_sites = Vec::new();
         let mut remarks = Vec::new();
@@ -664,7 +671,10 @@ impl Publication {
             let mut all = self
                 .units
                 .into_iter()
-                .map(|(identity, unit)| (identity, Ok(unit)))
+                .map(|(identity, unit)| {
+                    let binding = bound.remove(&identity);
+                    (identity, Ok((unit, binding)))
+                })
                 .chain(
                     self.memos
                         .into_iter()
@@ -672,19 +682,20 @@ impl Publication {
                 )
                 .collect::<Vec<_>>();
             all.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-            let mut objects = Vec::with_capacity(all.len());
-            let mut kept = BTreeMap::new();
-            for (identity, unit) in all {
+            let results = unit::assemble_in_order(&options, all, |(identity, unit)| {
                 match unit {
-                    Ok(Unit {
-                        module,
-                        values,
-                        annex,
-                        code,
-                        builtins,
-                        memo,
-                        coverage,
-                    }) => {
+                    Ok((
+                        Unit {
+                            module,
+                            values,
+                            annex,
+                            code,
+                            builtins,
+                            memo,
+                            coverage,
+                        },
+                        binding,
+                    )) => {
                         let mut module = module.into_bound(&annex, &identity);
                         module.toolchain_cursors = self.checked_source;
                         if let Some(decisions) = coverage {
@@ -701,7 +712,7 @@ impl Publication {
                         let imports = contracts.bind(&view_uses);
                         let object_key =
                             unit_object_key(emitter, &identity, &module, &builtins, &imports)?;
-                        objects.push(object(
+                        let emitted = object(
                             &layered,
                             &options,
                             object_key,
@@ -709,10 +720,10 @@ impl Publication {
                             &identity,
                             &imports,
                             || Ok(Cow::Owned(module)),
-                        )?);
-                        if let (Some(memo), Some(bound)) = (memo, bound.remove(&identity)) {
+                        )?;
+                        let record = if let (Some(memo), Some(bound)) = (memo, binding) {
                             let object = |object: ObjectRef| (object.hash, object.len);
-                            kept.insert(
+                            Some((
                                 memo,
                                 store.put(&crate::encode(&Memo {
                                     values: values.as_deref().unwrap_or_default().to_vec(),
@@ -726,8 +737,11 @@ impl Publication {
                                     anchored: bound.anchored,
                                     object: (emitter, object_key),
                                 })?)?,
-                            );
-                        }
+                            ))
+                        } else {
+                            None
+                        };
+                        Ok((emitted, record))
                     }
                     Err((memo_key, memo)) => {
                         let index = self
@@ -749,7 +763,7 @@ impl Publication {
                             )?;
                             (key, Some(module))
                         };
-                        objects.push(object(
+                        let emitted = object(
                             &layered,
                             &options,
                             object_key,
@@ -764,7 +778,7 @@ impl Publication {
                                 module.toolchain_cursors = self.checked_source;
                                 Ok(Cow::Owned(module))
                             },
-                        )?);
+                        )?;
                         let address = if reuse {
                             index.read.units[&memo_key]
                         } else {
@@ -774,9 +788,15 @@ impl Publication {
                                 ..Arc::unwrap_or_clone(memo)
                             })?)?
                         };
-                        kept.insert(memo_key, address);
+                        Ok((emitted, Some((memo_key, address))))
                     }
                 }
+            })?;
+            let mut objects = Vec::with_capacity(results.len());
+            let mut kept = BTreeMap::new();
+            for (object, record) in results {
+                objects.push(object);
+                kept.extend(record);
             }
             if let Some(index) = &self.index
                 && kept != index.read.units

@@ -709,13 +709,12 @@ impl CodeStore {
             if let Some(batch) = &self.batch {
                 batch.cache.put_shared(kind, hash, &payload)?;
             }
-            if !self.contains(kind, object)? {
-                packs.lock().unwrap().put(
-                    (super::store::kind::CODE + kind.code(), object.hash.0),
-                    hpack::LOCAL,
-                    Arc::clone(&payload),
-                )?;
-            }
+            packs.lock().unwrap().put_immutable(
+                (super::store::kind::CODE + kind.code(), object.hash.0),
+                hpack::LOCAL,
+                object.len,
+                || Arc::clone(&payload),
+            )?;
             return Ok(object);
         }
         let path = self.path(kind, object.hash);

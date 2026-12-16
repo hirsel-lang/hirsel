@@ -78,7 +78,7 @@ fn sdk_ts_describes_a_library_place() {
     std::fs::write(&config, &manifest).unwrap();
     lock();
 
-    let sdk = |kind| {
+    let sdk_with_store = |kind, store: &str| {
         let mut command = Command::new(&hirsel);
         command
             .current_dir(&root)
@@ -86,6 +86,7 @@ fn sdk_ts_describes_a_library_place() {
             .arg(&fixture)
             .args([
                 "--locked",
+                "--offline",
                 "--source-core",
                 "--source-std",
                 "--backend",
@@ -96,9 +97,10 @@ fn sdk_ts_describes_a_library_place() {
             .arg("--runtime")
             .arg(&runtime)
             .arg("--store")
-            .arg(work.path().join("store"));
+            .arg(work.path().join(store));
         command
     };
+    let sdk = |kind| sdk_with_store(kind, "store");
     let bindings = work.path().join("sdk/main");
     let phases = work.path().join("phases");
     std::fs::File::create(&phases).unwrap();
@@ -117,6 +119,8 @@ fn sdk_ts_describes_a_library_place() {
         "discovery",
         "sdk_select",
         "sdk_check",
+        "publish",
+        "assemble",
         "sdk_describe",
         "sdk_decode",
         "sdk_generate",
@@ -144,7 +148,9 @@ fn sdk_ts_describes_a_library_place() {
     let generated: Value =
         serde_json::from_slice(&std::fs::read(bindings.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(generated["launch"]["n_place"], "8388608");
-    assert_eq!(manifest_json(&mut sdk("json")), generated);
+    let mut serial = sdk_with_store("json", "serial");
+    serial.env("HIRSEL_JOBS", "1");
+    assert_eq!(manifest_json(&mut serial), generated);
     let collision = work.path().join("conflict");
     let result = sdk("ts")
         .args(["--browser-only", "--set", "place.n_place=8388608", "-o"])

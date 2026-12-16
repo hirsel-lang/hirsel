@@ -525,6 +525,24 @@ impl Packs {
         Ok(names)
     }
 
+    /// Reuse a verified immutable entry or supply it from the caller. A peer
+    /// publishing after this listing can only cause a duplicate write.
+    pub fn put_immutable(
+        &mut self,
+        name: Name,
+        origin: [u8; 32],
+        len: u64,
+        bytes: impl FnOnce() -> Arc<[u8]>,
+    ) -> io::Result<()> {
+        if self
+            .get_listed(name, origin, true)?
+            .is_some_and(|entry| entry.len() as u64 == len)
+        {
+            return Ok(());
+        }
+        self.put(name, origin, bytes())
+    }
+
     pub fn put(&mut self, name: Name, origin: [u8; 32], bytes: Arc<[u8]>) -> io::Result<()> {
         self.put_with(name, origin, bytes, false)
     }
