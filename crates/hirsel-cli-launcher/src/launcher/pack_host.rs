@@ -495,7 +495,13 @@ impl Host<'_> {
                 match board.places.get_mut(&ended) {
                     Some(Phase::Starting(early)) => *early = Some(status),
                     _ => {
-                        board.places.remove(&ended);
+                        if let Some(Phase::Serving {
+                            control: Some(control),
+                            ..
+                        }) = board.places.remove(&ended)
+                        {
+                            control.revoke();
+                        }
                         board.tell(Notice::Ended(ended, status));
                         board.notify_reap();
                     }
@@ -503,12 +509,12 @@ impl Host<'_> {
             })
         };
         let dev = start.dev.then(|| {
-            candidate::Resident::open(
+            self.admitted.open_dev(
                 &child,
                 ContentHash(start.digest),
                 &plan,
+                head.version(),
                 head.registration_handle(),
-                self.admitted.dev.as_deref(),
                 |scope| head.bind_current(scope),
             )
         });
@@ -648,7 +654,7 @@ impl Host<'_> {
         let digest = place.digest();
         let handle = place.registration_handle();
         let development = lease.is_some();
-        let publish = || -> Result<(), Error> {
+        let publish = || -> Result<u64, Error> {
             let place = place
                 .publish(runtime)
                 .map_err(|error| format!("publish: {error:?}"))?;
@@ -657,7 +663,7 @@ impl Host<'_> {
             if development {
                 held.plan = plan;
             }
-            Ok(())
+            Ok(held.head.version())
         };
         if let Some(lease) = lease {
             let dev = held.dev.as_mut().expect("development candidate");
@@ -667,7 +673,7 @@ impl Host<'_> {
             }
             Ok(())
         } else {
-            publish()
+            publish().map(drop)
         }
     }
 

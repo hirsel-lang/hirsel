@@ -1,4 +1,4 @@
-use super::{Child, ContentHash, Error, LaunchPlan, Unstaged};
+use super::{AdmittedCache, Child, ContentHash, Error, LaunchPlan, Unstaged};
 use hirsel_rt_host::runner_bindings::candidate::{Owner, Scope};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
@@ -51,9 +51,14 @@ pub(super) struct Control(Arc<Mutex<Policy>>);
 
 impl Control {
     pub fn revoke(&self) {
-        let mut policy = self.0.lock().unwrap();
-        policy.closed = true;
-        for scope in [&policy.current, &policy.pending]
+        self.0.lock().unwrap().revoke();
+    }
+}
+
+impl Policy {
+    fn revoke(&mut self) {
+        self.closed = true;
+        for scope in [&self.current, &self.pending]
             .into_iter()
             .filter_map(Weak::upgrade)
         {
@@ -64,6 +69,9 @@ impl Control {
 
 pub(super) struct Resident {
     pub control: Control,
+    child: Child,
+    version: u64,
+    handle: Option<u64>,
     binding: Option<Binding>,
 }
 
@@ -77,18 +85,20 @@ pub(super) struct Lease {
     owner: Owner,
 }
 
-impl Resident {
-    pub fn open(
+impl AdmittedCache {
+    pub(super) fn open_dev(
+        &self,
         child: &Child,
         image: ContentHash,
         plan: &LaunchPlan,
+        version: u64,
         handle: Option<u64>,
-        open: Option<&Open>,
         attach: impl FnOnce(Arc<Scope>) -> bool,
-    ) -> Self {
+    ) -> Resident {
         let control = Control::default();
         let binding = handle.and_then(|id| {
-            let binding = open?(child, image, plan, control.clone())?;
+            let open = self.dev.as_deref()?;
+            let binding = open(child, image, plan, control.clone())?;
             let mut policy = control.0.lock().unwrap();
             if policy.closed
                 || !binding.current.scope().belongs_to(image)
@@ -100,9 +110,23 @@ impl Resident {
             policy.current = Arc::downgrade(binding.current.scope());
             Some(binding)
         });
-        Self { control, binding }
+        Resident {
+            control,
+            child: child.clone(),
+            version,
+            handle,
+            binding,
+        }
     }
+}
 
+impl Drop for Resident {
+    fn drop(&mut self) {
+        self.control.revoke();
+    }
+}
+
+impl Resident {
     pub fn authorize(
         &self,
         child: &Child,
@@ -111,9 +135,13 @@ impl Resident {
         plan: &LaunchPlan,
     ) -> Result<Admission, Unstaged> {
         let binding = self.binding.as_ref().ok_or_else(denied)?;
+        let handle = self.handle.ok_or_else(denied)?;
         let revision = {
             let policy = self.control.0.lock().unwrap();
             if policy.closed
+                || self.child != *child
+                || self.version != predecessor
+                || !binding.current.scope().permits(handle)
                 || policy.pending.upgrade().is_some()
                 || plan.process_parameter().is_some()
                 || plan.process_socket().is_some()
@@ -129,7 +157,12 @@ impl Resident {
             revision,
         };
         let admission = binding.source.authorize(&request, plan)?;
-        if admission.request != request
+        let mut policy = self.control.0.lock().unwrap();
+        if policy.closed
+            || !binding.current.scope().permits(handle)
+            || policy.pending.upgrade().is_some()
+            || request.revision != binding.source.revision()
+            || admission.request != request
             || !admission.owner.scope().belongs_to(request.digest)
             || !admission.wire
             || !admission.http
@@ -137,9 +170,11 @@ impl Resident {
             || !admission.bind
             || !admission.claim
             || !admission.member
+            || !binding.source.authorized(&request)
         {
             return Err(denied());
         }
+        policy.pending = Arc::downgrade(admission.owner.scope());
         Ok(admission)
     }
 
@@ -154,30 +189,36 @@ impl Resident {
         let Admission { request, owner, .. } = admission;
         {
             let mut policy = self.control.0.lock().unwrap();
-            if policy.closed
-                || request.revision != binding.source.revision()
-                || policy.pending.upgrade().is_some()
-                || !owner.bind(handle)
-            {
+            if !policy.pending.ptr_eq(&Arc::downgrade(owner.scope())) {
                 return Err(denied());
             }
-            policy.pending = Arc::downgrade(owner.scope());
+            if policy.closed
+                || request.revision != binding.source.revision()
+                || !binding.source.authorized(&request)
+                || !owner.bind(handle)
+                || !owner.ready(handle)
+            {
+                policy.pending = Weak::new();
+                return Err(denied());
+            }
         }
         // Never hold the cut lock while settling delegated work.
         let settled = current.pause(deadline);
-        let policy = self.control.0.lock().unwrap();
+        let mut policy = self.control.0.lock().unwrap();
         if policy.closed
             || !owner.ready(handle)
             || !current.paused()
             || request.revision != binding.source.revision()
             || !binding.source.authorized(&request)
         {
+            policy.pending = Weak::new();
             if !policy.closed {
                 current.resume();
             }
             return Err(denied());
         }
         if !settled || Instant::now() >= deadline {
+            policy.pending = Weak::new();
             current.resume();
             return Err(Unstaged::Busy);
         }
@@ -189,8 +230,12 @@ impl Resident {
     }
 
     pub fn abandon(&self, lease: Lease) {
+        let abandoned = Arc::downgrade(lease.owner.scope());
         drop(lease);
         let mut policy = self.control.0.lock().unwrap();
+        if !policy.pending.ptr_eq(&abandoned) {
+            return;
+        }
         policy.pending = Weak::new();
         if !policy.closed
             && let Some(binding) = &self.binding
@@ -201,15 +246,15 @@ impl Resident {
 
     /// The caller has seen the durable install. Any error leaves both sides
     /// fenced until the installed version is recovered.
-    pub fn publish<T>(
+    pub fn publish(
         &mut self,
         lease: Lease,
         child: &Child,
         predecessor: u64,
         digest: ContentHash,
         handle: Option<u64>,
-        publish: impl FnOnce() -> Result<T, Error>,
-    ) -> Result<T, Error> {
+        publish: impl FnOnce() -> Result<u64, Error>,
+    ) -> Result<u64, Error> {
         let mut policy = self.control.0.lock().unwrap();
         let result = (|| {
             let binding = self.binding.as_mut().ok_or("missing resident authority")?;
@@ -231,6 +276,8 @@ impl Resident {
                 return Err("candidate issuer was revoked".into());
             }
             binding.current.scope().revoke();
+            self.version = published;
+            self.handle = Some(lease.handle);
             policy.current = std::mem::take(&mut policy.pending);
             Ok(published)
         })();
@@ -240,10 +287,7 @@ impl Resident {
             drop(policy);
             drop(old);
         } else {
-            policy.closed = true;
-            if let Some(binding) = &self.binding {
-                binding.current.scope().revoke();
-            }
+            policy.revoke();
             lease.owner.scope().revoke();
             drop(policy);
         }

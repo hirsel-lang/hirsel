@@ -37,6 +37,7 @@ const B: ContentHash = ContentHash([22; 32]);
 #[derive(Default)]
 struct Observed {
     valid: AtomicBool,
+    exited: AtomicBool,
     joined: AtomicBool,
     paused: AtomicBool,
     effects: AtomicUsize,
@@ -76,7 +77,8 @@ unsafe impl Supplier for Worker {
 
     fn join(&self) {
         self.task.lock().unwrap().take().unwrap().join().unwrap();
-        assert!(self.observed.joined.load(SeqCst));
+        assert!(self.observed.exited.load(SeqCst));
+        assert!(!self.observed.joined.swap(true, SeqCst));
         self.funds.lock().unwrap().refund_block(self.bytes);
     }
 }
@@ -86,6 +88,7 @@ struct Factory {
     a: Arc<Observed>,
     b: Arc<Observed>,
     funds: Arc<Mutex<LimitRecord>>,
+    control: Arc<Mutex<Option<Control>>>,
     refused: Arc<AtomicBool>,
     revision: Arc<AtomicUsize>,
     missing: usize,
@@ -96,6 +99,7 @@ impl Factory {
         Self {
             a: Arc::default(),
             b: Arc::default(),
+            control: Arc::default(),
             refused: Arc::default(),
             revision: Arc::default(),
             missing,
@@ -117,13 +121,15 @@ impl Factory {
         } else {
             self.b.clone()
         };
-        observed.valid.store(true, SeqCst);
+        observed.exited.store(false, SeqCst);
+        observed.joined.store(false, SeqCst);
+        assert!(!observed.valid.swap(true, SeqCst));
         let done = observed.clone();
         let (stop, closed) = channel();
         let task = std::thread::spawn(move || {
             closed.recv().unwrap();
             assert!(!done.valid.load(SeqCst));
-            done.joined.store(true, SeqCst);
+            done.exited.store(true, SeqCst);
         });
         Ok(Owner::new(
             Box::new(Worker {
@@ -138,17 +144,31 @@ impl Factory {
         ))
     }
 
-    fn resident(&self) -> Resident {
+    fn cache(&self) -> AdmittedCache {
         let source = self.clone();
-        let open = move |_: &Child, digest: ContentHash, _: &LaunchPlan, _: Control| {
-            Some(Binding {
-                current: source.worker(digest, 31).unwrap(),
-                source: Box::new(source.clone()),
-            })
-        };
-        Resident::open(&child(), A, &plan(), Some(1), Some(&open), |scope| {
-            scope.permits(1)
-        })
+        AdmittedCache {
+            dev: Some(Box::new(move |identity, digest, startup, control| {
+                if *identity != child()
+                    || digest != A
+                    || *startup != plan()
+                    || source.refused.load(SeqCst)
+                {
+                    return None;
+                }
+                let current = source.worker(A, 31).ok()?;
+                *source.control.lock().unwrap() = Some(control);
+                Some(Binding {
+                    current,
+                    source: Box::new(source.clone()),
+                })
+            })),
+            ..AdmittedCache::default()
+        }
+    }
+
+    fn resident(&self) -> Resident {
+        self.cache()
+            .open_dev(&child(), A, &plan(), 3, Some(1), |scope| scope.permits(1))
     }
 
     fn check(&self, available: u64, outstanding: u64) {
@@ -212,7 +232,8 @@ fn stage(dev: &Resident) -> Result<Lease, Unstaged> {
 
 #[test]
 fn no_binding_unproved_siblings_wrong_identity_and_capacity_refuse_before_take() {
-    let absent = Resident::open(&child(), A, &plan(), Some(1), None, |_| unreachable!());
+    let absent =
+        AdmittedCache::default().open_dev(&child(), A, &plan(), 3, Some(1), |_| unreachable!());
     assert_eq!(stage(&absent).err(), Some(denied()));
     for missing in 1..=10 {
         let fixture = Factory::new(100, missing);
@@ -285,7 +306,7 @@ fn failed_cut_never_reopens_a_or_publishes_stale_b() {
             fixture.revision.fetch_add(1, SeqCst);
         }
         let mut writes = 0;
-        let result: Result<(), Error> = dev.publish(
+        let result: Result<u64, Error> = dev.publish(
             lease,
             &identity,
             if changed == 3 { 4 } else { 3 },
@@ -358,4 +379,150 @@ fn revoked_predecessor_cannot_resume_on_abandon_or_failed_admission() {
         assert_eq!(stage(&dev).err(), Some(denied()));
         fixture.check(69, 31);
     }
+}
+
+#[test]
+fn startup_and_replacement_are_bound_to_their_own_generation() {
+    let fixture = Factory::new(88, 0);
+    let cache = fixture.cache();
+    let mut other = child();
+    other.group.incarnation += 1;
+    for (who, image, handle) in [
+        (&other, A, Some(1)),
+        (&child(), B, Some(1)),
+        (&child(), A, None),
+    ] {
+        let dev = cache.open_dev(who, image, &plan(), 3, handle, |_| unreachable!());
+        assert_eq!(stage(&dev).err(), Some(denied()));
+        fixture.check(88, 0);
+    }
+    let mut unadmitted = plan();
+    unadmitted.accepts_place_links = true;
+    let refused = cache.open_dev(&child(), A, &unadmitted, 3, Some(1), |_| unreachable!());
+    assert_eq!(stage(&refused).err(), Some(denied()));
+    fixture.check(88, 0);
+    let mut dev = fixture.resident();
+    let a = dev.binding.as_ref().unwrap().current.scope().clone();
+    assert!(a.permits(1));
+    for (who, predecessor, digest) in [(&other, 3, B), (&child(), 2, B), (&child(), 3, A)] {
+        assert_eq!(
+            dev.authorize(who, predecessor, digest, &plan()).err(),
+            Some(denied())
+        );
+        fixture.check(57, 31);
+        assert!(a.permits(1));
+    }
+    let lease = stage(&dev).unwrap();
+    let b = lease.owner.scope().clone();
+    fixture.check(0, 88);
+    dev.publish(lease, &child(), 3, B, Some(8), || Ok(4))
+        .unwrap();
+    assert!(!a.permits(1));
+    assert!(b.permits(8));
+    assert_eq!(stage(&dev).err(), Some(denied()));
+    assert_eq!(fixture.b.takes.load(SeqCst), 1);
+    fixture.check(31, 57);
+    drop(dev);
+    assert!(!b.permits(8));
+    fixture.check(88, 0);
+}
+
+#[test]
+fn revocation_and_session_end_fence_a_reservation_before_registration() {
+    for close in [false, true] {
+        let fixture = Factory::new(88, 0);
+        let dev = fixture.resident();
+        let admitted = dev.authorize(&child(), 3, B, &plan()).unwrap();
+        fixture.check(0, 88);
+        if close {
+            drop(dev);
+            fixture.check(31, 57);
+        } else {
+            fixture.control.lock().unwrap().take().unwrap().revoke();
+            assert!(!fixture.a.valid.load(SeqCst));
+            assert!(!fixture.b.valid.load(SeqCst));
+            fixture.check(0, 88);
+            drop(dev);
+        }
+        assert!(!fixture.a.valid.load(SeqCst));
+        assert!(!fixture.b.valid.load(SeqCst));
+        assert!(!fixture.b.joined.load(SeqCst));
+        assert_eq!(fixture.b.takes.load(SeqCst), 0);
+        drop(admitted);
+        assert!(fixture.b.joined.load(SeqCst));
+        fixture.check(88, 0);
+    }
+}
+
+#[test]
+fn another_session_cannot_stage_or_abandon_a_matching_generation() {
+    let first = Factory::new(88, 0);
+    let second = Factory::new(88, 0);
+    let a = first.resident();
+    let mut b = second.resident();
+    let foreign = a.authorize(&child(), 3, B, &plan()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert_eq!(b.stage(foreign, 8, deadline).err(), Some(denied()));
+    first.check(57, 31);
+    assert!(!second.a.paused.load(SeqCst));
+    let own = stage(&b).unwrap();
+    b.abandon(stage(&a).unwrap());
+    assert!(second.a.paused.load(SeqCst));
+    assert!(second.b.valid.load(SeqCst));
+    second.check(0, 88);
+    b.publish(own, &child(), 3, B, Some(8), || Ok(4)).unwrap();
+    second.check(31, 57);
+    drop((a, b));
+    first.check(88, 0);
+    second.check(88, 0);
+}
+
+#[test]
+fn expired_policy_or_owner_refuses_before_pausing_or_issuing() {
+    for change in 0..4 {
+        let fixture = Factory::new(88, 0);
+        let dev = fixture.resident();
+        let admission = dev.authorize(&child(), 3, B, &plan()).unwrap();
+        match change {
+            0 => fixture.refused.store(true, SeqCst),
+            1 => {
+                fixture.revision.fetch_add(1, SeqCst);
+            }
+            2 => admission.owner.scope().revoke(),
+            _ => dev.binding.as_ref().unwrap().current.scope().revoke(),
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(dev.stage(admission, 8, deadline).err(), Some(denied()));
+        assert!(!fixture.a.paused.load(SeqCst));
+        assert_eq!(fixture.b.takes.load(SeqCst), 0);
+        fixture.check(57, 31);
+        if change == 3 {
+            assert_eq!(stage(&dev).err(), Some(denied()));
+        }
+        drop(dev);
+        fixture.check(88, 0);
+    }
+}
+
+#[test]
+fn foreign_publication_fences_the_actual_pending_owner() {
+    let first = Factory::new(88, 0);
+    let second = Factory::new(88, 0);
+    let a = first.resident();
+    let mut b = second.resident();
+    let foreign = stage(&a).unwrap();
+    let own = stage(&b).unwrap();
+    let refused: Result<u64, Error> =
+        b.publish(foreign, &child(), 3, B, Some(8), || unreachable!());
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "candidate authority changed during install"
+    );
+    assert!(!first.b.valid.load(SeqCst));
+    assert!(!second.a.valid.load(SeqCst));
+    assert!(!second.b.valid.load(SeqCst));
+    second.check(0, 88);
+    drop((a, b, own));
+    first.check(88, 0);
+    second.check(88, 0);
 }
