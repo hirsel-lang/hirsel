@@ -211,6 +211,7 @@ def gated_doc_inputs(registry):
 
 
 TEST_DATA = {
+    "hirsel-native-link-unittest": ["//tools/target-shell:aarch64-unknown-linux-gnu.s", "//tools/target-shell:shell.ld"],
     "hirsel-test-runner-test-admission": ["core/core/**", "core/std/**"],
     "hirsel-test-runner-test-io_sweep": ["core/core/**", "core/std/**"],
     "hirsel-pack-test-pack_export_abi": ["core/core/**", "core/std/**"],

@@ -10,3 +10,6 @@ pub mod native_debug;
 hirsel_guard::install!();
 
 pub mod link_identity;
+
+#[cfg(test)]
+mod native_images;
