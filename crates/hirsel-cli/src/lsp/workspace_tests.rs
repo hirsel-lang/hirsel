@@ -425,3 +425,156 @@ fn workspace_requires_exact_pin_bytes_even_with_archive_locator() {
         assert!(result.windows(reason.len()).any(|s| s == reason.as_bytes()));
     }
 }
+
+#[test]
+fn workspace_shared_pin_closure_rechecks_edits_and_consumer_authority() {
+    use hirsel_pkg::package_content::{Binding, Content, Id, Root, Source};
+    let temp = tempfile::tempdir().unwrap();
+    let caps = Bounds {
+        raw: 1 << 20,
+        total: 4 << 20,
+        packages: 16,
+        output: 4 << 20,
+    };
+    let id = |name: &str| Id {
+        name: format!("fixture.test/{name}"),
+        major: 1,
+    };
+    let pin = |name: &str, dependency: Option<Root>, text: &'static str| {
+        let content = Content {
+            id: id(name),
+            version: hirsel_pkg::package_manifest::name::Version::parse("1.0.0").unwrap(),
+            min_hirsel: hirsel_core_ids::hirsel_version::Core::new(0, 6, 0),
+            bindings: dependency
+                .map(|root| BTreeMap::from([("leaf".into(), (id("leaf"), Binding::Exact(root)))]))
+                .unwrap_or_default(),
+            files: BTreeMap::from([(
+                "lib.hirsel".into(),
+                Source {
+                    module: vec![name.into()],
+                    bytes: text.into(),
+                },
+            )]),
+            assets: Default::default(),
+            comptime: Default::default(),
+            foreign: Default::default(),
+            extension: Default::default(),
+        };
+        content.inventory().unwrap().encode().unwrap()
+    };
+    let leaf = pin(
+        "leaf",
+        None,
+        "pub fn now(c: Clock) -> u64 { host.wall_ms(c) }",
+    );
+    let left = pin(
+        "left",
+        Some(leaf.0),
+        "pub fn read_left(c: Clock) -> u64 { leaf.now(c) }",
+    );
+    let right = pin(
+        "right",
+        Some(leaf.0),
+        "pub fn read_right(c: Clock) -> u64 { leaf.now(c) }",
+    );
+    let app = |grant: &str| {
+        manifest("local/app","main").replace("dependencies: []",&format!(
+        r#"dependencies: [("left", Published(package: "fixture.test/left", major: 1, root: "{}", locator: Store, authority: [{grant}])), ("right", Published(package: "fixture.test/right", major: 1, root: "{}", locator: Store, authority: [Clock]))], tests: Some(Tests(sources: [("test.hirsel", "main")], root_limit: None, grants: [], runs: []))"#,left.0,right.0
+    ))
+    };
+    let source = "pub fn sample(c: Clock) -> u64 { left.read_left(c) }";
+    let test = "fn verify(c: Clock) -> u64 { right.read_right(c) }";
+    let frame = |grant: &str, text: &str, bytes: &[u8]| {
+        let mut frame = open(&[(
+            "0app",
+            vec![
+                ("hirsel.hcfg", &app(grant)),
+                ("main.hirsel", text),
+                ("test.hirsel", test),
+            ],
+        )]);
+        let at = 10 + 8 + "host".len();
+        frame[at..at + 8].copy_from_slice(&4u64.to_le_bytes());
+        for (root, content) in [(leaf.0, bytes), (left.0, &left.1), (right.0, &right.1)] {
+            component(
+                &mut frame,
+                format!("@{}", hirsel_core_ids::ContentHash(root.0)).as_bytes(),
+            );
+            frame.extend(1u64.to_le_bytes());
+            component(&mut frame, b"content");
+            component(&mut frame, content);
+        }
+        frame
+    };
+    let run = |input: Vec<u8>| {
+        let mut checked = Vec::new();
+        let state = run_request(
+            hirsel_compiler_id::IDENTITY,
+            temp.path(),
+            &caps,
+            &input,
+            |dir| checked.push(dir.to_owned()),
+        )
+        .unwrap();
+        (state, checked)
+    };
+    let (state, checked) = run(frame("Clock", source, &leaf.1));
+    // The consumer sorts first in the inventory. Its check must have
+    // prepared the shared leaf once, before either parent and the consumer.
+    assert_eq!(checked.len(), 4, "{checked:?}");
+    assert_eq!(
+        checked[0],
+        format!("@{}", hirsel_core_ids::ContentHash(leaf.0.0))
+    );
+    assert_eq!(checked[3], "0app");
+    assert_eq!(
+        checked
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        4
+    );
+    let refs = ask(&state, 2, "now", 0);
+    assert_eq!(status(&refs.1), (vec![0; 4], 0));
+    for root in [left.0, right.0] {
+        let path = format!(
+            "@{}/sources/lib.hirsel",
+            hirsel_core_ids::ContentHash(root.0)
+        );
+        assert!(refs.1.windows(path.len()).any(|p| p == path.as_bytes()));
+    }
+    let evidence = |state: &[u8]| {
+        ask(state, 5, "sample", 0)
+            .1
+            .windows(5)
+            .any(|p| p == b"Clock")
+    };
+    assert!(evidence(&state));
+    assert!(
+        ask(&state, 2, "read_right", 0)
+            .1
+            .windows(16)
+            .any(|p| p == b"0app/test.hirsel")
+    );
+    assert!(run(edit(&state, &[])).1.is_empty());
+    let reduced = run(edit(&state, &[("0app", "hirsel.hcfg", &app(""))])).0;
+    assert_eq!(reduced, run(frame("", source, &leaf.1)).0);
+    assert!(!evidence(&reduced));
+    let changed = "pub fn sample(c: Clock) -> u64 { right.read_right(c) }";
+    let revised = run(edit(&state, &[("0app", "main.hirsel", changed)])).0;
+    assert_ne!(state, revised);
+    assert_eq!(revised, run(frame("Clock", changed, &leaf.1)).0);
+    let mut invalid = edit(&state, &[]);
+    invalid.truncate(invalid.len() - 8);
+    invalid.extend(1u64.to_le_bytes());
+    invalid.push(0);
+    component(
+        &mut invalid,
+        format!("@{}", hirsel_core_ids::ContentHash(leaf.0.0)).as_bytes(),
+    );
+    component(&mut invalid, b"content");
+    component(&mut invalid, &right.1);
+    let broken = run(invalid).0;
+    assert_eq!(broken, run(frame("Clock", source, &right.1)).0);
+    assert_eq!(status(&ask(&broken, 2, "now", 0).1).0, [2; 4]);
+}

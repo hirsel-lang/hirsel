@@ -546,6 +546,7 @@ impl Driver {
         base: &Arc<CoreImage>,
         key: ContentHash,
         meter: &mut Meter,
+        workspace: Option<&mut closure::Projection<'_>>,
     ) -> io::Result<ProducedPackageImage> {
         request.entry = None;
         request.library = LibraryInput::ProduceOver(Arc::clone(base));
@@ -570,7 +571,19 @@ impl Driver {
         let scratch = tempfile::tempdir()?;
         request.store = scratch.path().to_owned();
         let package = request.inputs.packages.first().map(|p| p.package.clone());
-        let product = self.check(request, meter)?;
+        let ephemeral = workspace.is_some();
+        let product = if let Some(project) = workspace {
+            let mut check = crate::editor_cache::Check::default();
+            let product = self.check_for_workspace(request, &mut check)?;
+            if !crate::analysis::complete(&product, &check) || product.authority_refusal().is_some()
+            {
+                return Ok(ProducedPackageImage::Image(None));
+            }
+            project(key, &inputs.packages[0].package, &product, &check);
+            product
+        } else {
+            self.check(request, meter)?
+        };
         if product.comptime_resource_stop {
             let error = io::Error::other(
                 product
@@ -628,10 +641,20 @@ impl Driver {
                 .collect::<io::Result<Vec<Option<u32>>>>()?
                 .into(),
         );
-        let store = Store::pinned(&store_path)?;
+        // A workspace image lives only as long as this open. Keep the
+        // check's spillable record store, including the body records in place.
+        let store = if ephemeral {
+            product.check_store.clone().unwrap()
+        } else {
+            Store::pinned(&store_path)?
+        };
         // Pages are named under the key, which names no path of the checking host.
         let namespace = key;
-        let indexed = Arc::new(crate::image_index::DiskIndex::new(&store_path)?);
+        let indexed = Arc::new(if ephemeral {
+            crate::image_index::DiskIndex::from_store(store.clone())
+        } else {
+            crate::image_index::DiskIndex::new(&store_path)?
+        });
         let mut writer = crate::image_index::Writer::new(Reader::new(namespace, indexed.clone()));
         let relocation: Arc<dyn Relocate> = producing.clone();
         let (directory, declarations, sections, pages) =
@@ -658,10 +681,14 @@ impl Driver {
                         offsets.insert((file.file, i as u32), item.file_offset);
                     }
                 }
-                let checked = Store::cas_artifact(scratch.path())?;
+                let checked = (!ephemeral)
+                    .then(|| Store::cas_artifact(scratch.path()))
+                    .transpose()?;
                 let mut definitions = Map::default();
                 for (path, body) in &product.definitions {
-                    store.adopt(&checked, body.record)?;
+                    if let Some(checked) = &checked {
+                        store.adopt(checked, body.record)?;
+                    }
                     definitions.insert(path.clone(), body.record);
                 }
                 let mut anchors = Map::default();
@@ -712,18 +739,30 @@ impl Driver {
             &base_library,
             &library.types,
         )?;
-        let imports = store.put(&encode(&imports)?)?;
+        let imports_hash = store.put(&encode(&imports)?)?;
         let sections_hash = store.put(&sections.encode()?)?;
-        let identity = ImageRoot {
+        let root = ImageRoot {
             format: FORMAT,
             compiler: self.compiler.checker().0,
             directory,
             namespace,
             source_stamp: key,
             sections: sections_hash,
-            imports: Some(imports),
+            imports: Some(imports_hash),
+        };
+        if ephemeral {
+            let identity = store.put(&encode(&root)?)?;
+            indexed.open(identity, sections_hash);
+            return Ok(ProducedPackageImage::Image(Some(Arc::new(PackageImage {
+                store,
+                identity,
+                root,
+                imports,
+                indexed,
+                builders: Vec::new(),
+            }))));
         }
-        .publish(&store, declarations, &sections.pages)?;
+        let identity = root.publish(&store, declarations, &sections.pages)?;
         indexed.publish(identity, sections, pages);
         crate::store::collect::commit_entry(&store_path)?;
         meter.finish("package image publication");

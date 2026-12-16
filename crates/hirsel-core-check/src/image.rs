@@ -12,7 +12,8 @@ pub(crate) use package::Composition;
 pub use package::PackageImage;
 pub use package::PackageImageRefusal;
 pub use package::closure::{
-    ImageStores, PackageImagesOutcome, has_image, use_package_images, use_package_images_detailed,
+    ImageStores, PackageImagesOutcome, WorkspaceImages, has_image, use_package_images,
+    use_package_images_detailed,
 };
 
 /// A data witness can follow any type declaration reached through its fields.

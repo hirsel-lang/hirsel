@@ -1,5 +1,5 @@
 use super::*;
-use hirsel_core_check::{CoreImage, Meter, image, install_info::InstalledCheck};
+use hirsel_core_check::{CoreImage, Meter, PackageProduct, image, install_info::InstalledCheck};
 use hirsel_core_ids::ContentHash;
 use hirsel_pkg::installed::{InstalledPackages, PackageCache};
 use hirsel_pkg::package_content::toolchain_supply;
@@ -131,7 +131,10 @@ type Captured = Result<(Content, [u8; 32]), String>;
 
 pub(super) struct Toolchain {
     compiler: CompilerIdentity,
+    images: image::WorkspaceImages,
+    projections: BTreeMap<ContentHash, Facts>,
     kit: Result<Option<InstalledCheck>, String>,
+    core: Option<Arc<CoreImage>>,
     std: std::cell::OnceCell<Result<Arc<CoreImage>, String>>,
     installed: BTreeMap<Id, Captured>,
     bindings: BTreeMap<Id, Result<Supply, String>>,
@@ -147,7 +150,10 @@ impl Toolchain {
     pub fn new(compiler: CompilerIdentity) -> Self {
         Self {
             compiler,
+            images: Default::default(),
+            projections: Default::default(),
             kit: crate::installation().map_err(|e| e.to_string()),
+            core: None,
             std: Default::default(),
             installed: BTreeMap::new(),
             bindings: BTreeMap::new(),
@@ -215,30 +221,63 @@ impl Toolchain {
         stamps
     }
 
-    pub fn use_images(&self, request: &mut CheckRequest, owner: &Id) -> Result<(), String> {
-        let Some(kit) = self.kit.as_ref().map_err(Clone::clone)? else {
-            return Ok(());
-        };
-        if !request
-            .use_image(self.std_image(kit)?)
-            .map_err(|e| e.to_string())?
+    pub fn use_images(
+        &mut self,
+        request: &mut CheckRequest,
+        owner: &Id,
+        directories: &BTreeMap<hirsel_core_ids::PackageId, &str>,
+        limit: usize,
+        checked: &mut impl FnMut(&str),
+    ) -> Result<Option<Facts>, String> {
+        let kit = self.kit.as_ref().map_err(Clone::clone)?;
+        let base = if request
+            .inputs
+            .packages
+            .iter()
+            .any(|p| p.package.name == "std")
         {
-            return Err("installed std image does not match the requested libraries".into());
+            let Some(kit) = kit else {
+                return Ok(None);
+            };
+            self.std_image(kit)?
+        } else if let Some(core) = &self.core {
+            core.clone()
+        } else {
+            let core =
+                PackageProduct::bundled(self.compiler, &request.store, &mut Meter::new(false))
+                    .map_err(|e| e.to_string())?
+                    .image;
+            self.core = Some(core.clone());
+            core
+        };
+        if !request.use_image(base).map_err(|e| e.to_string())? {
+            return Err("toolchain image does not match the requested libraries".into());
         }
+        let installed = kit.as_ref().map(InstalledCheck::images);
         let produced = request.store.join("images");
-        image::use_package_images(
-            self.compiler,
-            request,
-            Some(&owner.compiler_id()),
-            &image::ImageStores {
-                checked: &[kit.images()],
-                produced: &produced,
-            },
-            None,
-            &mut Meter::new(false),
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
+        let key = self
+            .images
+            .prepare(
+                self.compiler,
+                request,
+                &owner.compiler_id(),
+                &image::ImageStores {
+                    checked: installed.as_slice(),
+                    produced: &produced,
+                },
+                &mut |key, id, product, check| {
+                    let Some(&dir) = directories.get(id).filter(|dir| dir.starts_with('@')) else {
+                        return;
+                    };
+                    checked(dir);
+                    let mut facts = empty(limit);
+                    let result =
+                        project(&mut facts, product, check, id, Some(dir)).map(|()| facts.bytes);
+                    self.projections.insert(key, result);
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(key.and_then(|key| self.projections.remove(&key)))
     }
 
     pub fn add(&self, bound: &BTreeSet<&Id>, request: &mut CheckRequest) -> Result<(), String> {

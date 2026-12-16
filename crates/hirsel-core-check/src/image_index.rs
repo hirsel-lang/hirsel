@@ -712,13 +712,16 @@ fn image_name(identity: ContentHash) -> String {
 }
 impl DiskIndex {
     pub fn new(path: &Path) -> io::Result<Self> {
-        Ok(Self {
-            store: Store::image(path)?,
+        Ok(Self::from_store(Store::image(path)?))
+    }
+    pub(crate) fn from_store(store: Store) -> Self {
+        Self {
+            store,
             root: OnceLock::new(),
             pages: OnceLock::new(),
             checked: AtomicUsize::new(0),
             rows: AtomicUsize::new(0),
-        })
+        }
     }
     pub fn open(&self, identity: ContentHash, sections: ContentHash) {
         let _ = self.root.set((identity, sections));

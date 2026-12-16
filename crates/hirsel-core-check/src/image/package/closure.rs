@@ -174,6 +174,7 @@ impl Images<'_> {
         job: &Job<'_>,
         done: &[Option<Outcome>],
         meter: &mut Meter,
+        mut workspace: Option<&mut WorkspaceBuild<'_, '_>>,
     ) -> Outcome {
         let mut children = vec![];
         let mut below = vec![];
@@ -234,8 +235,10 @@ impl Images<'_> {
             false => resting(self.stores.produced, &rests).join(&name),
         };
         // A damaged image is a miss, like an absent one.
-        let mut image = None;
-        if rests.is_empty() {
+        let mut image = workspace
+            .as_ref()
+            .and_then(|build| build.memo.produced.get(&key).cloned());
+        if image.is_none() && rests.is_empty() {
             for store in self.stores.checked {
                 image = PackageImage::open(self.compiler, &store.join(&name), key, vec![])
                     .unwrap_or(None);
@@ -244,7 +247,7 @@ impl Images<'_> {
                 }
             }
         }
-        if image.is_none() {
+        if image.is_none() && workspace.is_none() {
             image = PackageImage::open(self.compiler, &path, key, rests.clone()).unwrap_or(None);
         }
         if image.is_none() {
@@ -256,9 +259,28 @@ impl Images<'_> {
             input.store = path.clone();
             files = input.inputs.packages[0].sources.len();
             // Checked as the checker: no record names a host's code generator.
-            match Driver::new(self.compiler.checker())
-                .produce_package_image(input, &base, key, meter)?
-            {
+            let mut driver = if workspace.is_some() {
+                Driver::for_package_check(self.compiler.checker())
+            } else {
+                Driver::new(self.compiler.checker())
+            };
+            match driver.produce_package_image(
+                input,
+                &base,
+                key,
+                meter,
+                workspace
+                    .as_mut()
+                    .map(|build| &mut *build.project as &mut Projection<'_>),
+            )? {
+                ProducedPackageImage::Image(Some(produced)) if workspace.is_some() => {
+                    workspace
+                        .unwrap()
+                        .memo
+                        .produced
+                        .insert(key, produced.clone());
+                    image = Some(produced);
+                }
                 ProducedPackageImage::Image(Some(_)) => {
                     // A builder signs only images its own checker produced.
                     if let Some(remote) = self.remote {
@@ -305,7 +327,7 @@ impl Images<'_> {
             // A lazy image page can report an IO error through unwinding.
             // Keep it in the job's outcome so root and alias order still win.
             hirsel_core_ids::published::catch_io(|| {
-                Ok(self.image(index, &jobs[index], done, meter))
+                Ok(self.image(index, &jobs[index], done, meter, None))
             })
             .unwrap_or_else(|error| Err(Arc::new(error)))
         };
@@ -389,6 +411,53 @@ pub fn use_package_images(
     }
 }
 
+pub(super) type Projection<'a> =
+    dyn FnMut(ContentHash, &PackageId, &CheckProduct, &crate::editor_cache::Check) + 'a;
+
+/// Verified package images owned by a single workspace request. Only an
+/// image produced here has a corresponding source projection. Installed
+/// images still require a source check when selected as the query owner.
+#[derive(Default)]
+pub struct WorkspaceImages {
+    produced: BTreeMap<ContentHash, Arc<PackageImage>>,
+}
+
+struct WorkspaceBuild<'a, 'p> {
+    memo: &'a mut WorkspaceImages,
+    project: &'a mut Projection<'p>,
+    selected: Option<ContentHash>,
+}
+
+impl WorkspaceImages {
+    /// Prepare exactly the images required by this request. A returned key
+    /// identifies the owner's completed source projection. Otherwise the
+    /// owner must still be checked over the prepared dependencies.
+    pub fn prepare(
+        &mut self,
+        compiler: hirsel_core_ids::CompilerIdentity,
+        request: &mut CheckRequest,
+        owner: &PackageId,
+        stores: &ImageStores<'_>,
+        project: &mut Projection<'_>,
+    ) -> io::Result<Option<ContentHash>> {
+        let mut build = WorkspaceBuild {
+            memo: self,
+            project,
+            selected: None,
+        };
+        prepare_images(
+            compiler,
+            request,
+            Some(owner),
+            stores,
+            None,
+            &mut Meter::new(false),
+            Some(&mut build),
+        )?;
+        Ok(build.selected)
+    }
+}
+
 pub fn use_package_images_detailed(
     compiler: hirsel_core_ids::CompilerIdentity,
     request: &mut CheckRequest,
@@ -396,6 +465,18 @@ pub fn use_package_images_detailed(
     stores: &ImageStores<'_>,
     remote: Option<&dyn crate::remote_access::ImageRemote>,
     meter: &mut Meter,
+) -> io::Result<PackageImagesOutcome> {
+    prepare_images(compiler, request, member, stores, remote, meter, None)
+}
+
+fn prepare_images(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    request: &mut CheckRequest,
+    member: Option<&PackageId>,
+    stores: &ImageStores<'_>,
+    remote: Option<&dyn crate::remote_access::ImageRemote>,
+    meter: &mut Meter,
+    workspace: Option<&mut WorkspaceBuild<'_, '_>>,
 ) -> io::Result<PackageImagesOutcome> {
     let (toolchain, reachable) = match &request.library {
         LibraryInput::Image(image) => (Arc::clone(image), false),
@@ -409,7 +490,7 @@ pub fn use_package_images_detailed(
         .filter(|p| member != Some(&p.package) && has_image(p))
         .map(|p| p.package.clone())
         .collect();
-    if imaged.is_empty() || toolchain.composition.is_some() {
+    if (imaged.is_empty() && workspace.is_none()) || toolchain.composition.is_some() {
         return Ok(PackageImagesOutcome::Skipped);
     }
     // Validate explicit inputs for the base before publishing any children over
@@ -433,7 +514,32 @@ pub fn use_package_images_detailed(
             root
         })
         .collect();
-    let done = images_builder.build(&plan.jobs, meter)?;
+    let done = if let Some(workspace) = workspace {
+        // Only a published owner can supply an image. Local members (and
+        // their test sources) always go through the ordinary consumer check.
+        let selected = member.cloned().map(|id| plan.visit(id));
+        let mut done = Vec::with_capacity(plan.jobs.len());
+        for (i, job) in plan.jobs.iter().enumerate() {
+            let result = hirsel_core_ids::published::catch_io(|| {
+                Ok(images_builder.image(i, job, &done, meter, Some(workspace)))
+            })
+            .unwrap_or_else(|error| Err(Arc::new(error)));
+            done.push(Some(result));
+        }
+        if let Some(Dependency::Image(i)) = selected
+            && let Ok(ImageBuild::Built(built)) = finished(&done, i)
+            && workspace.memo.produced.contains_key(&built.key)
+        {
+            workspace.selected = Some(built.key);
+            return Ok(PackageImagesOutcome::Used(built.files));
+        }
+        if roots.is_empty() {
+            return Ok(PackageImagesOutcome::Skipped);
+        }
+        done
+    } else {
+        images_builder.build(&plan.jobs, meter)?
+    };
     let mut order: Vec<PackageId> = vec![];
     let mut indices = vec![];
     let mut files = 0;

@@ -242,7 +242,7 @@ pub fn run_request(
     out.write(&[tests])?;
     out.text(host)?;
     out.count(inventory.len())?;
-    let mut driver = Driver::new(compiler);
+    let mut driver = Driver::for_package_check(compiler);
     for (directory, files) in &inventory {
         let dir = directory.as_str();
         let pinned = members
@@ -313,13 +313,33 @@ pub fn run_request(
             // Return the previous owner's scratch pages before opening the
             // next closure under the worker's writable-memory limit.
             hirsel_core_check::working_sets::release_unused_pages();
-            let request = member.request(store, dir, &packages, &members, &toolchain)?;
+            let request = match member.request(
+                store,
+                dir,
+                &packages,
+                &members,
+                &mut toolchain,
+                caps.output,
+                &mut checked,
+            )? {
+                Prepared::Facts(rows) => return Ok(rows),
+                Prepared::Source(request) => request,
+            };
             checked(dir);
             let mut check = editor_cache::Check::default();
             let product = driver
                 .check_for_workspace(request, &mut check)
                 .map_err(|e| e.to_string())?;
-            Ok((product, check))
+            let mut rows = empty(caps.output);
+            let result = project(
+                &mut rows,
+                &product,
+                &check,
+                &member.content.id.compiler_id(),
+                None,
+            )
+            .map(|()| rows.bytes);
+            Ok(result)
         });
         // An unavailable check may have failed for a transient reason.
         out.text(if result.is_ok() { &fingerprint } else { "" })?;
@@ -334,7 +354,7 @@ pub fn run_request(
         )?;
         match result {
             Err(error) => unavailable(&mut facts, dir, &error)?,
-            Ok((product, check)) => project(&mut facts, &product, &check, &id.unwrap())?,
+            Ok(rows) => facts.write(&rows?)?,
         }
         out.count(facts.bytes.len())?;
         out.write(&facts.bytes)?;
@@ -350,6 +370,13 @@ struct Member {
     root: Option<Root>,
     workspace: Option<String>,
     stated_loops: bool,
+}
+
+type Facts = Result<Vec<u8>, Refusal>;
+
+enum Prepared {
+    Source(CheckRequest),
+    Facts(Facts),
 }
 
 impl Member {
@@ -453,8 +480,10 @@ impl Member {
         dir: &str,
         packages: &BTreeSet<&str>,
         members: &Members<'_>,
-        toolchain: &Toolchain,
-    ) -> Result<CheckRequest, String> {
+        toolchain: &mut Toolchain,
+        limit: usize,
+        checked: &mut impl FnMut(&str),
+    ) -> Result<Prepared, String> {
         let mut request = CheckRequest::library_request(None, store).map_err(|e| e.to_string())?;
         let mut ceilings = BTreeMap::<Id, Vec<_>>::new();
         let mut bound = BTreeSet::new();
@@ -489,7 +518,7 @@ impl Member {
             }
             let mut package = PackageDir::manifest_from_content(
                 &member.content,
-                Some(&self.content.id),
+                self.root.is_none().then_some(&self.content.id),
                 member.root,
                 bindings,
                 selected.then_some(&member.tests),
@@ -528,8 +557,16 @@ impl Member {
                 namespace.authority = rows;
             }
         }
-        if needs_std && !bound.is_empty() {
-            toolchain.use_images(&mut request, &self.content.id)?;
+        if ((needs_std && !bound.is_empty()) || packages.iter().any(|p| p.starts_with('@')))
+            && let Some(rows) = toolchain.use_images(
+                &mut request,
+                &self.content.id,
+                &directories,
+                limit,
+                checked,
+            )?
+        {
+            return Ok(Prepared::Facts(rows));
         }
         // Image stamps include diagnostic names. Keep the package-relative names
         // through image selection so an exact pin shared with the toolchain
@@ -550,7 +587,7 @@ impl Member {
                 source.file = name.into();
             }
         }
-        Ok(request)
+        Ok(Prepared::Source(request))
     }
 }
 
@@ -683,6 +720,7 @@ fn project(
     product: &hirsel_core_check::CheckProduct,
     check: &editor_cache::Check,
     owner: &hirsel_core_ids::PackageId,
+    pin: Option<&str>,
 ) -> Result<(), Refusal> {
     use hirsel_core_check::analysis::{self, Key};
     use hirsel_core_check::reachability::authority::card::{carried_names, names};
@@ -699,14 +737,27 @@ fn project(
     out.write(&rows.bytes)?;
     let references = analysis::member_references(product, check, owner);
     out.count(references.len())?;
+    // A pin has package-relative diagnostic names while it is checked as
+    // an image. Give its sites and binder identities their snapshot names.
+    let prefix = pin.map(|dir| (dir, format!("{}@{}/", owner.name, owner.version)));
+    let path_name = |path: &Path| -> Result<String, Refusal> {
+        let path = path.to_str().ok_or_else(invalid)?;
+        match &prefix {
+            None => Ok(path.to_owned()),
+            Some((dir, prefix)) => {
+                let file = path.strip_prefix(prefix).ok_or_else(invalid)?;
+                Ok(format!("{dir}/sources/{file}"))
+            }
+        }
+    };
     for (key, site) in references {
         let identity = match key {
             Key::Definition(def, _) => def.to_string(),
-            Key::Binder(path, ordinal, id) => format!("{}@{ordinal}:{id}", path.display()),
+            Key::Binder(path, ordinal, id) => format!("{}@{ordinal}:{id}", path_name(&path)?),
             _ => return Err(Refusal::Internal("unexpected reference kind".into())),
         };
         out.text(&identity)?;
-        out.text(site.path.to_str().ok_or_else(invalid)?)?;
+        out.text(&path_name(&site.path)?)?;
         out.count(site.start as usize)?;
         out.count(site.end as usize)?;
         out.write(&[u8::from(site.declaration)])?;

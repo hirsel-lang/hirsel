@@ -436,14 +436,18 @@ impl Service {
         );
         // SAFETY: the closure makes async-signal-safe system calls only.
         unsafe { command.pre_exec(move || host::confine(cpu, file)) };
-        let supervise::Reply {
-            status,
-            diagnostics,
-            ..
-        } = supervise::run(
+        let (
+            supervise::Reply {
+                status,
+                diagnostics,
+                ..
+            },
+            usage,
+        ) = supervise::run(
             &mut command,
             &seat,
-            self.caps.wall_ms,
+            "compile-module",
+            self.caps,
             0,
             self.caps.diagnostics_bytes,
             &AtomicBool::new(false),
@@ -453,12 +457,12 @@ impl Service {
 
         let written = std::fs::metadata(&output).map_or(0, |file| file.len());
         if written > self.caps.output_bytes {
-            return Err(Refusal::Limit(Limit::Output));
+            return Err(usage.limited(Limit::Output));
         }
         match (status.code(), status.signal()) {
-            (Some(MEMORY_STATUS), _) => return Err(Refusal::Limit(Limit::Memory)),
-            (_, Some(libc::SIGXCPU)) => return Err(Refusal::Limit(Limit::Cpu)),
-            (_, Some(libc::SIGXFSZ)) => return Err(Refusal::Limit(Limit::Output)),
+            (Some(MEMORY_STATUS), _) => return Err(usage.limited(Limit::Memory)),
+            (_, Some(libc::SIGXCPU)) => return Err(usage.limited(Limit::Cpu)),
+            (_, Some(libc::SIGXFSZ)) => return Err(usage.limited(Limit::Output)),
             (Some(0..=2), _) => {}
             _ => {
                 return Err(Refusal::Internal(format!("the worker ended with {status}")));

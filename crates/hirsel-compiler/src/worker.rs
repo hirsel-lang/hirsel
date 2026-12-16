@@ -176,10 +176,19 @@ fn run_with(
         command.env(crate::grant::module::METRICS, path);
     }
 
-    let reply = supervise::run(
+    let stage = match arg {
+        crate::grant::workspace::WORKER_ARG => "workspace",
+        crate::read_source::WORKER_ARG => "read-source",
+        crate::check_library::WORKER_ARG => "check-library",
+        EVALUATE_WORKER => "evaluate",
+        MODULE_WORKER => "compile-source",
+        _ => "module",
+    };
+    let (reply, usage) = supervise::run(
         &mut command,
         &seat,
-        caps.wall_ms,
+        stage,
+        caps,
         caps.output_bytes as usize,
         diagnostics_limit,
         cancelled,
@@ -189,22 +198,22 @@ fn run_with(
 
     match (status.code(), status.signal()) {
         (Some(0), _) => {}
-        (Some(MEMORY_STATUS), _) => return Err(Refusal::Limit(Limit::Memory)),
+        (Some(MEMORY_STATUS), _) => return Err(usage.limited(Limit::Memory)),
         // The Hirsel source worker's root limit is above any memory cap, so
         // its only memory refusal is the host's: a FAIL-15 run stop.
         (Some(RUN_STOP_STATUS), _)
             if arg == crate::read_source::WORKER_ARG && reply.diagnostics == HOST_MEMORY_STOP =>
         {
-            return Err(Refusal::Limit(Limit::Memory));
+            return Err(usage.limited(Limit::Memory));
         }
         _ if confinement
             .as_ref()
             .is_some_and(host::Confinement::memory_limit_hit) =>
         {
-            return Err(Refusal::Limit(Limit::Memory));
+            return Err(usage.limited(Limit::Memory));
         }
-        (_, Some(libc::SIGXCPU)) => return Err(Refusal::Limit(Limit::Cpu)),
-        (_, Some(libc::SIGXFSZ)) => return Err(Refusal::Limit(Limit::Output)),
+        (_, Some(libc::SIGXCPU)) => return Err(usage.limited(Limit::Cpu)),
+        (_, Some(libc::SIGXFSZ)) => return Err(usage.limited(Limit::Output)),
         _ => {}
     }
     if cancelled.load(Ordering::Acquire) {

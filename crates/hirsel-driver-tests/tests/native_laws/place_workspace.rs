@@ -126,6 +126,8 @@ fn workspace_shared_pins_and_tests_fit_the_worker_budget() {
     let host = workspace_host();
     let mut settings = GrantSettings::read(None, &[], 2 << 30).unwrap();
     assert_eq!(settings.check.memory_bytes, 512 << 20);
+    assert_eq!(settings.check.wall_ms, 20_000);
+    assert_eq!(settings.check.cpu_seconds, 20);
     let grant = Designation::new(host.compiler.clone(), settings.clone());
     let (tag, result) = grant.check(&open);
     assert_eq!(tag, 0, "{}", String::from_utf8_lossy(&result));
@@ -161,6 +163,14 @@ fn workspace_shared_pins_and_tests_fit_the_worker_budget() {
     }
     state.finish().unwrap();
     assert!(test_use);
+
+    // Refuse the same real open independently on wall and on memory.
+    let mut short = settings.clone();
+    short.check.wall_ms = 1;
+    assert_eq!(
+        Designation::new(host.compiler.clone(), short).check(&open),
+        (5, vec![])
+    );
 
     settings.check.memory_bytes = 32 << 20;
     assert_eq!(
