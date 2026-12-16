@@ -394,6 +394,271 @@ fn launch(mut c: Cursor) -> Bytes {
     launch_error("APP-SELECT", "", "member is not a selected program")
 }
 
+type LockPackage {
+    id: String,
+    edges: List[String],
+    kind: std.lock.LockRowKind,
+}
+
+fn lock_optional(mut c: Cursor) -> Option[String] {
+    if tag(mut c) == 0 { None } else { Some(text(mut c)) }
+}
+
+fn lock_source(mut c: Cursor) -> std.lock.LockSource {
+    match variant(mut c) {
+        0 => Via(text(mut c)),
+        1 => Registry(text(mut c)),
+        2 => Store,
+        3 => Archive(text(mut c)),
+        4 => Url(text(mut c)),
+        5 => Git(url: text(mut c), rev: text(mut c), dir: lock_optional(mut c)),
+        _ => fail("unknown lock source"),
+    }
+}
+
+fn lock_kind(mut c: Cursor) -> std.lock.LockRowKind {
+    match variant(mut c) {
+        0 => Toolchain,
+        1 => Member(version: text(mut c), dir: text(mut c), exact_root: lock_optional(mut c)),
+        2 => {
+            let version = text(mut c)
+            let root = text(mut c)
+            let source = lock_source(mut c)
+            let n = word(mut c)
+            let mut items: List[std.lock.TestedOverride] = list.new()
+            for _ in 0u64 .. n {
+                list.push(mut items, std.lock.TestedOverride(edge: text(mut c), root: text(mut c)))
+            }
+            Published(
+                version: take version,
+                root: take root,
+                source: take source,
+                tested: if n == 0 { None } else { Some(take items) },
+            )
+        },
+        _ => fail("unknown lock row"),
+    }
+}
+
+type LockError = Malformed(String) | Duplicate(String) | Missing(String)
+
+fn unique_lock_value(mut seen: Map[String, ()], value: String) -> Result[(), LockError] {
+    if std.map.contains(seen, value) { return Error(Duplicate(clone(value))) }
+    map.insert(mut seen, clone(value), ())
+    Ok(())
+}
+
+fn check_pin(
+    rows: List[LockPackage],
+    index: Map[String, u64],
+    edges: Map[(u64, u64), ()],
+    i: u64,
+) -> Result[(), LockError] {
+    let Published(version: _, root: _, source: source, tested: tested) = rows[i].kind else {
+        return Ok(())
+    }
+    if let Via(parent) = source {
+        let Some(p) = option.copied(map.get(index, parent)) else { return Error(Missing(clone(parent))) }
+        if let Member(version: _, dir: _, exact_root: _) = rows[p].kind {
+            return Error(Malformed(clone(parent)))
+        }
+        if !std.map.contains(edges, (p, i)) { return Error(Malformed(clone(parent))) }
+    }
+    if let Some(items) = tested {
+        for item in items {
+            let Some(t) = option.copied(map.get(index, item.edge)) else {
+                return Error(Missing(clone(item.edge)))
+            }
+            let redundant = match rows[t].kind {
+                Toolchain => true,
+                Published(version: _, root: root, source: _, tested: _) => root == item.root,
+                Member(version: _, dir: _, exact_root: exact) => match exact {
+                    Some(root) => root == item.root,
+                    None => false,
+                },
+            }
+            if redundant || !std.map.contains(edges, (i, t)) {
+                return Error(Malformed(clone(item.edge)))
+            }
+        }
+    }
+    Ok(())
+}
+
+// The schema has checked row syntax. A toolchain edge counts for cycle
+// detection but does not extend the compiler-query inventory.
+fn lock_reach(rows: List[LockPackage]) -> Result[List[bool], LockError] {
+    let n = list.len(rows)
+    let mut index: Map[String, u64] = map.new()
+    for i in 0u64 .. n {
+        if std.map.contains(index, rows[i].id) { return Error(Duplicate(clone(rows[i].id))) }
+        map.insert(mut index, clone(rows[i].id), i)
+    }
+    let mut incoming: List[u64] = list.new()
+    let mut reached: List[bool] = list.new()
+    list.fill(mut incoming, n, 0u64)
+    list.fill(mut reached, n, false)
+    let mut edges: Map[(u64, u64), ()] = map.new()
+    let mut roots: Map[String, ()] = map.new()
+    let mut dirs: Map[String, ()] = map.new()
+    for i in 0u64 .. n {
+        let row = view rows[i]
+        let Some((name, digits)) = string.split_once(row.id, "@") else {
+            return Error(Malformed(clone(row.id)))
+        }
+        let Ok(major) = int.parse::[u64](digits) else { return Error(Malformed(clone(row.id))) }
+        if name == "" || row.id != "\(name)@\(major)" { return Error(Malformed(clone(row.id))) }
+        for edge in row.edges {
+            let Some(t) = option.copied(map.get(index, edge)) else { return Error(Missing(clone(edge))) }
+            map.insert(mut edges, (i, t), ())
+            incoming[t] += 1
+        }
+        match row.kind {
+            Toolchain => (),
+            Member(version: _, dir: dir, exact_root: exact) => {
+                if string.starts_with(dir, "@") || string.contains(dir, "\\") || string.contains(dir, "\x00") {
+                    return Error(Malformed(clone(dir)))
+                }
+                unique_lock_value(mut dirs, dir)?
+                if let Some(root) = exact { unique_lock_value(mut roots, root)? }
+                reached[i] = true
+            },
+            Published(version: _, root: root, source: _, tested: _) => unique_lock_value(mut roots, root)?,
+        }
+    }
+    let mut ready: List[u64] = list.new()
+    for i in 0u64 .. n {
+        check_pin(rows, index, edges, i)?
+        if incoming[i] == 0 {
+            if !reached[i] { return Error(Malformed(clone(rows[i].id))) }
+            list.push(mut ready, i)
+        }
+    }
+    let mut visited = 0u64
+    while let Some(i) = list.pop(mut ready) {
+        let follow = match rows[i].kind { Toolchain => false, _ => reached[i] }
+        for edge in rows[i].edges {
+            let t = option.unwrap(option.copied(map.get(index, edge)))
+            if follow { reached[t] = true }
+            incoming[t] -= 1
+            if incoming[t] == 0 { list.push(mut ready, t) }
+        }
+        visited += 1
+    }
+    if visited != n { return Error(Malformed("cycle")) }
+    Ok(take reached)
+}
+
+fn source_label(source: std.lock.LockSource) -> String {
+    match source {
+        Via(id) => "via:\(id)",
+        Registry(origin) => "registry:\(origin)",
+        Store => "store",
+        Archive(path) => "archive:\(path)",
+        Url(url) => "url:\(url)",
+        Git(url: url, rev: rev, dir: dir) => match dir {
+            Some(path) => "git:\(url)#\(rev)/\(path)",
+            None => "git:\(url)#\(rev)",
+        },
+    }
+}
+
+fn json_string(value: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, value)
+    take out
+}
+
+fn lock_section(rows: List[String], json: bool) -> String {
+    if !json && list.is_empty(rows) { return "    (none)\n" }
+    let mut out = if json { "[" } else { "" }
+    string.join(mut out, rows, if json { "," } else { "" })
+    if json { string.push(mut out, "]") }
+    take out
+}
+
+fn lock_report(rows: List[LockPackage], reached: List[bool], json: bool) -> String {
+    let mut root_local = if json {
+        "{\"directory\":\".\",\"identity\":null,\"exact_root\":null}"
+    } else {
+        "    . (workspace root, no package)\n"
+    }
+    let mut locals: List[String] = list.new()
+    let mut inventory: List[String] = list.new()
+    let mut tools: List[String] = list.new()
+    let mut pins: List[String] = list.new()
+    let mut extra: List[String] = list.new()
+    for i in 0u64 .. list.len(rows) {
+        let id = view rows[i].id
+        match rows[i].kind {
+            Toolchain => list.push(mut tools, if json { json_string(id) } else { "    \(id)\n" }),
+            Member(version: _, dir: dir, exact_root: exact) => {
+                let local = if json {
+                    let root = match exact {
+                        Some(value) => json_string(string.slice(value, 7, string.byte_len(value))),
+                        None => "null",
+                    }
+                    "{\"directory\":\(json_string(dir)),\"identity\":\(json_string(id)),\"exact_root\":\(root)}"
+                } else {
+                    match exact {
+                        Some(value) => "    \(dir) (\(id), exact_root: \(string.slice(value, 7, string.byte_len(value))))\n",
+                        None => "    \(dir) (\(id))\n",
+                    }
+                }
+                if dir == "." { root_local = take local } else { list.push(mut locals, take local) }
+            },
+            Published(version: version, root: value, source: source, tested: _) => {
+                let root = string.slice(value, 7, string.byte_len(value))
+                let label = source_label(source)
+                if json {
+                    let pair = "\"identity\":\(json_string(id)),\"root\":\(json_string(root))"
+                    let pin = "{\(pair)}"
+                    if reached[i] { list.push(mut inventory, take pin) } else { list.push(mut extra, take pin) }
+                    let fields = "\"version\":\(json_string(version)),\"source\":\(json_string(label))"
+                    list.push(mut pins, "{\(pair),\(fields),\"toolchain_only\":\(!reached[i])}")
+                } else {
+                    if reached[i] { list.push(mut inventory, "    \(id) \(root)\n") }
+                    let suffix = if reached[i] { "" } else { " (toolchain-only)" }
+                    list.push(mut pins, "    \(id) \(version) \(root) [\(label)]\(suffix)\n")
+                }
+            },
+        }
+    }
+    list.insert(mut locals, 0, take root_local)
+    let members = lock_section(locals, json)
+    let visible = lock_section(inventory, json)
+    let toolchains = lock_section(tools, json)
+    let all = lock_section(pins, json)
+    if json {
+        let inv = "{\"boundary\":\"toolchain\",\"locals\":\(members),\"pins\":\(visible)}"
+        let closure = "{\"boundary\":\"complete\",\"toolchains\":\(toolchains),\"pins\":\(all),\"toolchain_only_pins\":\(lock_section(extra, true))}"
+        "{\"inert\":true,\"source\":\"stdin\",\"inventory\":\(inv),\"publication_closure\":\(closure)}"
+    } else {
+        let inv = "Member / compiler-query inventory (stops at Toolchain):\n  locals:\n\(members)  pins:\n\(visible)"
+        "\(inv)\nComplete frozen publication closure:\n  toolchains:\n\(toolchains)  pins:\n\(all)"
+    }
+}
+
+fn inspect_lock(mut c: Cursor) -> Bytes {
+    let json = tag(mut c) != 0
+    let n = word(mut c)
+    let mut rows: List[LockPackage] = list.new()
+    for _ in 0u64 .. n {
+        let id = text(mut c)
+        let count = word(mut c)
+        let mut edges: List[String] = list.new()
+        for _ in 0u64 .. count { list.push(mut edges, text(mut c)) }
+        list.push(mut rows, LockPackage(id: take id, edges: take edges, kind: lock_kind(mut c)))
+    }
+    let result = match lock_reach(rows) {
+        Ok(reached) => "\x00\(lock_report(rows, reached, json))",
+        Error(Malformed(detail)) => "\x01malformed lock graph: \(detail)",
+        Error(Duplicate(detail)) => "\x02duplicate lock entry: \(detail)",
+        Error(Missing(detail)) => "\x03missing lock target: \(detail)",
+    }
+    string.into_bytes(take result)
+}
+
 pub fn worker(input: Bytes) -> Bytes {
     let mut c = Cursor(data: clone(input), at: 1)
     let out = match input[0] {
@@ -407,6 +672,7 @@ pub fn worker(input: Bytes) -> Bytes {
         4 => string.into_bytes(install_policy(mut c)),
         5 => installation(mut c),
         6 => launch(mut c),
+        7 => inspect_lock(mut c),
         _ => fail("unknown manifest request"),
     }
     if c.at != list.len(input) { fail("trailing manifest fields") }
