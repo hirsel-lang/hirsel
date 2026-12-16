@@ -169,6 +169,7 @@ fn main() -> io::Result<()> {
             "compute_descriptor" => "hirsel.compute-descriptor.v1",
             "compute_frame" => "hirsel.compute-frame.v1",
             "compute_map" => "hirsel.compute-map.v1",
+            "compute_signature" => "hirsel.compute-signature.v1",
             "package_report" => "hirsel.package-report.v1",
             "release_manifest" => "hirsel.release-manifest.v1",
             "elf_strip" => "hirsel.elf-strip.v1",

@@ -1,7 +1,8 @@
 //! Admission and compilation of closed compute exports.
 use crate::prelude::*;
+use crate::reachability::authority;
 use crate::{CheckProduct, CheckRequest, ContentHash, DefPath, Driver, Meter};
-use hirsel_core_front::Program;
+use hirsel_core_front::{DeclBody, Kind, Mode, Program, Repr, TyId, TyKind, TyRead};
 use hirsel_core_ids::PackageId;
 use hirsel_core_ir::{Identity, release_recipe::GrantBinding};
 use hirsel_core_layout::BuildTarget;
@@ -10,7 +11,6 @@ use std::io;
 
 mod calls;
 use crate::codec_schema as schema;
-mod signature;
 mod walk;
 
 pub use hirsel_compute::{
@@ -625,10 +625,33 @@ impl Selection<'_> {
     ) -> io::Result<()> {
         let mut exports = BTreeMap::new();
         let mut proof = walk::Proof::new(program, product, self.target, self.units.as_deref_mut());
-        let mut state = self
-            .state
-            .map(|path| signature::State::new(program, self.package, path))
-            .transpose()?;
+        let worker = hirsel_core_eval::validate::prepare_program(
+            "hirsel.compute-signature.v1",
+            include_bytes!(concat!("../compute-signature.", "ir")),
+            include_bytes!(concat!("../compute-signature.", "digest")),
+        )
+        .map_err(io::Error::other)?;
+        let decide = |input| {
+            let reply = worker(input)?;
+            match reply.first() {
+                Some(0) => Ok(reply),
+                _ => Err(String::from_utf8_lossy(&reply).into_owned()),
+            }
+        };
+        let mut opened = None;
+        if let Some(path) = self.state {
+            let mut input = vec![0];
+            if let Some(decl) = program.decl(path) {
+                input.extend([
+                    (&path.0.package == self.package) as u8,
+                    !decl.generics.is_empty() as u8,
+                    (decl.repr == Repr::Own) as u8,
+                    matches!(decl.body, DeclBody::Alias(_)) as u8,
+                    decl.visibility.is_public() as u8,
+                ]);
+            }
+            decide(input).map_err(io::Error::other)?;
+        }
         for path in self.roots {
             if &path.0.package != self.package {
                 return Err(io::Error::other(format!(
@@ -652,17 +675,25 @@ impl Selection<'_> {
                         .to_string(),
                 ));
             }
-            let export = signature::export(
+            let export = compute_export(
                 program,
                 path,
-                state.as_mut(),
+                self.state,
+                &mut opened,
                 self.allow_packet_grants,
                 &mut proof.resolver,
+                &decide,
             )?;
             exports.insert(path.clone(), export);
         }
-        if let Some(state) = &state {
-            state.finish(program)?;
+        if self.state.is_some() {
+            let callable = opened.is_some_and(|ty| authority::holds_function(program, ty));
+            decide(vec![3, opened.is_some() as u8, callable as u8]).map_err(|why| {
+                io::Error::other(match opened {
+                    Some(ty) => format!("{why} {}", program.types.layout_name(&program.decls, ty)),
+                    None => why,
+                })
+            })?;
         }
         proof.packet_grants = exports.values().any(|export| export.packet_grants);
         if let Some(adapters) = self.adapters {
@@ -707,7 +738,7 @@ impl Selection<'_> {
                     Vec::new()
                 },
                 compiler: product.compiler.0,
-                state: state.map(|state| state.path().clone()),
+                state: self.state.cloned(),
                 exports,
                 indirect,
                 bodies,
@@ -716,4 +747,199 @@ impl Selection<'_> {
         ));
         Ok(())
     }
+}
+
+fn mentions(program: &Program<'_>, root: TyId, path: &DefPath) -> bool {
+    let mut pending = vec![root];
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match program.types.kind(ty) {
+            TyKind::Tuple(items) => pending.extend(items),
+            TyKind::Array(t, _) | TyKind::View(t) => pending.push(*t),
+            TyKind::Anchored(t, root) => pending.extend([*t, *root]),
+            TyKind::Fn(params, result, ..) => {
+                pending.extend(params.iter().map(|(_, ty)| *ty));
+                pending.push(*result);
+            }
+            TyKind::Adt(id, args) => {
+                let decl = &program.decls[id.index()];
+                if decl.path == *path {
+                    return true;
+                }
+                pending.extend(args);
+                match decl.body {
+                    DeclBody::Alias(t) => pending.push(t),
+                    _ => pending.extend(decl.all_fields().map(|field| field.ty)),
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn compute_export(
+    program: &Program<'_>,
+    path: &DefPath,
+    state: Option<&DefPath>,
+    opened: &mut Option<TyId>,
+    allow_packet_grants: bool,
+    resolver: &mut hirsel_core_materialize::Resolver,
+    decide: &impl Fn(Vec<u8>) -> Result<Vec<u8>, String>,
+) -> io::Result<ComputeExport> {
+    let fail = |why: &str| io::Error::other(format!("{path}: {why}"));
+    let function = program
+        .function(path)
+        .ok_or_else(|| fail("expected a function"))?;
+    if let Some(how) = program.index.module_containment(function.site.module) {
+        return Err(fail(&format!("{} foreign call", how.name())));
+    }
+    let plain = |ty| match program.types.kind(ty) {
+        TyKind::Adt(id, args) if args.is_empty() => Some(&program.decls[id.index()].path),
+        _ => None,
+    };
+    let direct = |ty| state.is_some() && plain(ty) == state;
+    let contains = |ty| state.is_some_and(|s| mentions(program, ty, s));
+    let result = function.result;
+    let pair = match program.types.kind(result) {
+        TyKind::Adt(id, args)
+            if program.decls[id.index()].path.is_core("core.Result")
+                && let [ok, err] = args.as_slice() =>
+        {
+            Some((*id, *ok, *err))
+        }
+        _ => None,
+    };
+    let mut input = vec![
+        1,
+        function.waits as u8,
+        function.is_test as u8,
+        !function.generics.is_empty() as u8,
+        (!function.anchors.is_empty() || !function.region_anchors.is_empty()) as u8,
+        allow_packet_grants as u8,
+        direct(result) as u8,
+        contains(result) as u8,
+        pair.is_some_and(|(_, ok, _)| direct(ok)) as u8,
+        pair.is_some_and(|(_, _, err)| contains(err)) as u8,
+    ];
+    for p in &function.params {
+        input.extend([
+            (p.mode == Mode::Mut) as u8,
+            (p.mode == Mode::Take) as u8,
+            direct(p.ty) as u8,
+            contains(p.ty) as u8,
+            plain(p.ty).is_some_and(|path| path.is_core("core.Secret")) as u8,
+        ]);
+    }
+    let plan = decide(input).map_err(|why| fail(&why))?;
+    let [0, role, skip, grants] = plan[..] else {
+        return Err(fail("invalid compute signature plan"));
+    };
+    let role = match role {
+        b'C' => Role::Call,
+        b'S' => Role::Step,
+        b'V' => Role::View,
+        b'O' => Role::Open,
+        _ => return Err(fail("invalid compute role")),
+    };
+    let params = &function.params[usize::from(skip)..];
+    let mut codecs = BTreeSet::new();
+    let admit = |ty| {
+        let name = program.types.layout_name(&program.decls, ty);
+        decide(vec![
+            2,
+            (authority::held_capabilities(program, ty) != 0) as u8,
+            authority::holds_function(program, ty) as u8,
+            matches!(
+                program.kind(ty),
+                Kind::Resource | Kind::Scoped | Kind::Region
+            ) as u8,
+        ])
+        .map_err(|why| fail(&format!("{why} {name}")))?;
+        Ok::<_, io::Error>(name)
+    };
+    let mut checked = |ty| {
+        let name = admit(ty)?;
+        schema::checked(program, ty, &mut codecs, resolver)
+            .map_err(|why| fail(&schema::refused(&name, why)))
+    };
+    let parameters = params
+        .iter()
+        .map(|p| checked(p.ty))
+        .collect::<io::Result<_>>()?;
+    let result = if role == Role::Open {
+        *opened = Some(pair.map_or(result, |(_, ok, _)| ok));
+        let error = pair.map(|(id, _, err)| (id, err));
+        let name = error
+            .map(|(_, ty)| admit(ty))
+            .transpose()?
+            .unwrap_or_default();
+        schema::opened(program, error, &mut codecs, resolver)
+            .map_err(|why| fail(&schema::refused(&name, why)))?
+    } else {
+        checked(result)?
+    };
+    Ok(ComputeExport {
+        definition: path.clone(),
+        key: hirsel_sdk::ExportKey::from_components(
+            path.0
+                .modules
+                .iter()
+                .chain([&path.0.name])
+                .cloned()
+                .collect(),
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?,
+        role,
+        packet_grants: grants == 1,
+        modes: params.iter().map(|p| p.mode).collect(),
+        parameter_names: params
+            .iter()
+            .map(|p| program.index.symbols.text(p.name).to_owned())
+            .collect(),
+        parameters,
+        result,
+        codecs,
+    })
+}
+
+#[test]
+fn compute_signature_keeps_state_out_of_open_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(
+        app.join("main.hirsel"),
+        r#"
+pub type Machine { n: u64 }
+pub type Fault { machines: List[Machine] }
+pub fn start(n: u64) -> Result[Machine, u64] { Ok(Machine(n: n)) }
+pub fn leak(n: u64) -> Result[Machine, Fault] { Ok(Machine(n: n)) }
+"#,
+    )
+    .unwrap();
+    let libraries = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
+    let mut request = CheckRequest::program(&app, &libraries, &dir.path().join("store")).unwrap();
+    request.entry = None;
+    let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+    let path = |name| DefPath::from_full(&format!("local/app@1/main/{name}")).unwrap();
+    let mut check = |name| {
+        driver.check_compute(
+            request.clone(),
+            &crate::package("local/app"),
+            &[path(name)],
+            Some(&path("Machine")),
+            &[],
+            None,
+            &mut Meter::new(false),
+        )
+    };
+    assert_eq!(check("start").unwrap().exports[0].role, Role::Open);
+    assert_eq!(
+        check("leak").unwrap_err().to_string(),
+        "local/app@1/main/leak: state type outside the state position"
+    );
 }

@@ -579,12 +579,23 @@ fn only_selected_closed_compute_roots_are_admitted() {
     ] {
         let mut foreign = request.clone();
         let fixture = libraries.join("programs/wasm_laws");
-        for name in ["laws", "native"] {
+        let (native, call) = match containment {
+            Containment::Native(_) => {
+                let file = dir.path().join("native.hirsel");
+                std::fs::write(&file, "pub fn count(f: Foreign[laws.Box]) -> u64\n").unwrap();
+                (file, "native.count(token())")
+            }
+            Containment::Wasm(_) => (
+                fixture.join("native.hirsel"),
+                "match native.count(token()) { Ok(n) => n, Error(_) => fail(\"guest stop\") }",
+            ),
+        };
+        for (name, file) in [("laws", fixture.join("laws.hirsel")), ("native", native)] {
             foreign.inputs.packages[0]
                 .sources
                 .push(hirsel_core_resolve::ModuleSource {
                     package_path: None,
-                    file: fixture.join(format!("{name}.hirsel")),
+                    file,
                     modules: vec![name.into()],
                     signatures: false,
                     captured: None,
@@ -594,8 +605,10 @@ fn only_selected_closed_compute_roots_are_admitted() {
         let helper = dir.path().join("zzforeign.hirsel");
         std::fs::write(
             &helper,
-            r#"fn token() -> Foreign[laws.Box] { fail("test") }
-pub fn probe() -> u64 { native.count(token()) }"#,
+            format!(
+                r#"fn token() -> Foreign[laws.Box] {{ fail("test") }}
+pub fn probe() -> u64 {{ {call} }}"#
+            ),
         )
         .unwrap();
         foreign.inputs.packages[0]
