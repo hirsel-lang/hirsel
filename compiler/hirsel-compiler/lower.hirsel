@@ -1308,6 +1308,23 @@ fn call_expr(
     } else if kind == check.TAG_IS {
         let tag = constant(mut l, int.widen(c.target[at]))
         [compare(mut l, ir.Eq, types.U64, values[0], tag)]
+    } else if kind == check.LIST_SWAP {
+        let Some(el) = list_element(c, first) else { return refuse(m, e, "swap of a non-list") }
+        let size = constant(mut l, element_size(m, c, el))
+        let a = one(runtime(mut l, "list_at", [values[0], values[1], size], 1, true))
+        let b = one(runtime(mut l, "list_at", [values[0], values[2], size], 1, true))
+        let x = element(m, c, mut l, el, a)
+        let y = element(m, c, mut l, el, b)
+        if el == types.U8 {
+            let left = byte_at(mut l, a)
+            emit(mut l, ir.Store(address: left, value: y[0]))
+            let right = byte_at(mut l, b)
+            emit(mut l, ir.Store(address: right, value: x[0]))
+        } else {
+            store_words(mut l, a, 0, y)
+            store_words(mut l, b, 0, x)
+        }
+        list.new()
     } else if kind == check.LIST_SET {
         let Some(el) = list_element(c, first) else {
             return refuse(m, e, "set of a non-list")
@@ -1413,7 +1430,7 @@ fn call_expr(
         out
     } else if kind == check.PUT_WORD_LE || kind == check.SET_WORD_LE {
         let vt = type_at(c, m.args[check.high(args) - 1].value)
-        write_word_le(mut l, kind == check.SET_WORD_LE, values, vt)
+        write_word(mut l, c.target[at] == 1, kind == check.SET_WORD_LE, values, vt)
         list.new()
     } else if kind == check.LIST_CLEAR {
         let zero = constant(mut l, 0)
@@ -1447,9 +1464,31 @@ fn call_expr(
         } else {
             values
         }
+    } else if kind == check.REVERSE {
+        [reverse_groups(mut l, ty, values[0], int.widen(c.target[at]))]
+    } else if kind == check.COMPARE_ORDER {
+        let lt = compare(mut l, ir.Lt, first, values[0], values[1])
+        let gt = compare(mut l, ir.Gt, first, values[0], values[1])
+        let unit = constant(mut l, 1)
+        let ge = wrap(mut l, ir.Add, unit, gt)
+        [wrap(mut l, ir.Sub, ge, lt)]
+    } else if kind == check.ROTATE {
+        let width = types.width(ty)
+        let mask = constant(mut l, width - 1)
+        let zero = constant(mut l, 0)
+        let neg = wrap(mut l, ir.Sub, zero, values[1])
+        let a = wrap(mut l, ir.BitAnd, values[1], mask)
+        let b = wrap(mut l, ir.BitAnd, neg, mask)
+        let right = c.target[at] == 1
+        let full = constant(mut l, unsigned_max(ty))
+        let bits = wrap(mut l, ir.BitAnd, values[0], full)
+        let lo = binary_op(mut l, ir.Shl, types.U64, bits, if right { b } else { a })
+        let hi = binary_op(mut l, ir.Shr, types.U64, bits, if right { a } else { b })
+        let joined = wrap(mut l, ir.BitOr, lo, hi)
+        [truncate(mut l, joined, ty)]
     } else if kind == check.ORDER {
         [order_value(mut l, c.target[at], ty, values)]
-    } else if kind >= check.MUL_WIDE && kind <= check.WORD_LE {
+    } else if kind == check.WORD_BE || kind >= check.MUL_WIDE && kind <= check.WORD_LE {
         integer_call(mut l, kind, ty, values)
     } else if kind == check.ILOG2 {
         let zero = constant(mut l, 0)
@@ -1493,6 +1532,8 @@ fn call_expr(
         next_scalar(mut l, values[0], values[1])
     } else if kind == check.STRING_SLICE {
         [string_slice(m, c, mut l, values[0], values[1], values[2])]
+    } else if kind == check.SCALAR_COUNT {
+        [scalar_count(mut l, values[0])]
     } else if kind == check.VIEW_UTF8 {
         view_utf8(mut l, values[0])
     } else if kind == check.INTO_BYTES {
@@ -1616,106 +1657,6 @@ fn statement(
         }
     }
     Ok(())
-}
-
-// The local an assignment target is rooted at.
-fn place_root(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> Option[u64] {
-    match source.syntax.expr(m, x) {
-        Name(..) => Some(int.widen(c.target[int.widen(x.index)])),
-        Field(base: b, ..) => place_root(m, c, b),
-        Index(base: b, ..) => place_root(m, c, b),
-        _ => None,
-    }
-}
-
-// An assignment target: word `offset` of a local's home, or of the element at `at`.
-fn place(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    x: source.syntax.ExprId,
-) -> Result[Option[Place], String] {
-    match source.syntax.expr(m, x) {
-        Name(
-            ..,
-        ) => Ok(Some(Place(
-            local: int.widen(c.target[int.widen(x.index)]),
-            at: None,
-            offset: 0,
-            byte: false,
-        ))),
-        Field(base: b, ..) => {
-            let Some(p) = place(m, c, mut l, b)? else {
-                return Ok(None)
-            }
-            let bt = type_at(c, b)
-            if !types.is_product(c.tys, bt) {
-                return Error(outside(m, x))
-            }
-            if resource_of(m, c, bt) != None {
-                let k: u64 = int.widen(c.target[int.widen(x.index)])
-                return Ok(Some(resource_place(m, c, mut l, p, bt, k)))
-            }
-            let k = offset_of(m, c, bt, int.widen(c.target[int.widen(x.index)]))
-            Ok(Some(Place(local: p.local, at: p.at, offset: p.offset + k, byte: false)))
-        }
-        Index(base: b, index: i, ..) => {
-            if let Some((rows, row, k)) = column_of(m, c, b) {
-                return column_place(m, c, mut l, rows, row, k, i)
-            }
-            let Some(p) = place(m, c, mut l, b)? else {
-                return Ok(None)
-            }
-            if let Some((el, n)) = types.inline_parts(c.tys, type_at(c, b)) {
-                let held = spot(mut l, p, 0)
-                let base = value(mut l)
-                emit(mut l, ir.Locate(result: base, address: held))
-                let idx = one(sub(m, c, mut l, i)?)
-                if l.cur == None {
-                    return Ok(None)
-                }
-                let at = inline_element(mut l, base, idx, words(m, c, el), n)
-                return Ok(Some(Place(local: p.local, at: Some(at), offset: 0, byte: false)))
-            }
-            let a = spot(mut l, p, 0)
-            let ptr = load(mut l, a)
-            let idx = one(sub(m, c, mut l, i)?)
-            if l.cur == None {
-                return Ok(None)
-            }
-            let ty = type_at(c, x)
-            let size = constant(mut l, element_size(m, c, ty))
-            let at = one(runtime(mut l, "list_at", [ptr, idx, size], 1, true))
-            Ok(Some(Place(local: p.local, at: Some(at), offset: 0, byte: ty == types.U8)))
-        }
-        _ => Error(outside(m, x)),
-    }
-}
-
-fn outside(m: source.syntax.Module, x: source.syntax.ExprId) -> String {
-    let at = source.syntax.token(m, check.token_of(m, x)).span.start
-    "@\(at): assignment outside the subset"
-}
-
-fn spot(mut l: Lower, p: Place, j: u64) -> ir.AddressId {
-    match p.at {
-        None => home(mut l, p.local, p.offset + j),
-        Some(at) => if p.byte {
-            byte_at(mut l, at)
-        } else {
-            address(mut l, ir.ValueBase(at), [ir.Field(int.narrow(p.offset + j))])
-        },
-    }
-}
-
-// The first word of field or item `k` within a value of record or tuple type `t`.
-fn offset_of(m: source.syntax.Module, c: check.Checked, t: u32, k: u64) -> u64 {
-    let ps = types.payload(m, c.tys, c.field_ty, t, 0)
-    let mut offset = 0u64
-    for i in 0u64 .. k {
-        offset += words(m, c, ps[i])
-    }
-    offset
 }
 
 fn ret(m: source.syntax.Module, c: check.Checked, mut l: Lower, r: List[ir.ValueId]) {

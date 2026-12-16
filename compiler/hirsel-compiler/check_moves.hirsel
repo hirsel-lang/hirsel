@@ -20,6 +20,7 @@ type Flow {
     codec: bool,
     owning: List[bool],
     views: List[bool],
+    indexed: List[bool],
     // In a function returning a view, locals derived from the declared parameter.
     anchored: List[bool],
     names: List[u32],
@@ -128,6 +129,7 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         codec: codec,
         owning: list.new(),
         views: list.new(),
+        indexed: list.new(),
         anchored: list.new(),
         names: list.new(),
         state: list.new(),
@@ -136,6 +138,7 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
     )
     list.fill(mut w.owning, n, false)
     list.fill(mut w.views, n, false)
+    list.fill(mut w.indexed, n, false)
     list.fill(mut w.names, n, source.syntax.NO_TOKEN)
     list.fill(mut w.state, n, LIVE)
     w
@@ -800,7 +803,7 @@ fn walk(
                     }
                 }
                 let frozen = list.len(c.frozen)
-                let subject: Option[u32] = if c.kind[at] == SPLIT_BYTE || is_view_option(c, c.types[at])
+                let subject: Option[u32] = if c.kind[at] == SPLIT_BYTE || c.kind[at] == NEXT_LINE || is_view_option(c, c.types[at])
                     || scoped_reader(m, c, c.types[at]) {
                     if borrowed_pattern(m, c, mut w, a.pattern)? {
                         freeze_subject(m, mut c, x)?
@@ -1125,7 +1128,8 @@ fn moving_call(
                     || nested && a.mode == source.syntax.PLAIN && scoped_reader(m, c, actual))
         // A counted owner takes the entire input. A returned View cannot
         // supply the inferred payload, even when its referent is plain.
-        if kind == HANDLE_TAKE && i == int.widen(c.target[at]) && borrowed(m, c, w, a.value)
+        if (kind == HANDLE_TAKE && i == int.widen(c.target[at]) || kind == INTO_BYTES)
+            && borrowed(m, c, w, a.value)
             && (owning_type(m, c, actual) || c.kind[int.widen(a.value.index)] == FUNCTION) {
             return Error(refuse(m, token_of(m, a.value), "cannot move out of a view"))
         }
@@ -1235,12 +1239,42 @@ fn reborrows_callback(c: Ctx, from: u32, to: u32) -> bool {
 
 // An inferred binding of a list element or its field borrows the element.
 // An explicit `take` or an owned result still requires a whole slot.
-fn indexed_part(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+fn indexed_part(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
     match source.syntax.expr(m, e) {
         Index(..) => true,
-        Field(base: b, ..) => indexed_part(m, b),
+        Field(base: b, ..) => {
+            let at: u64 = int.widen(b.index)
+            if c.kind[at] == LOCAL {
+                w.indexed[int.widen(c.target[at]) - w.base]
+            } else {
+                indexed_part(m, c, w, b)
+            }
+        }
         _ => false,
     }
+}
+
+// A match can project the payload of an immutable local without taking it.
+// Every continuing arm must yield its own plain binding. Diverging arms
+// contribute no result. Keep the subject frozen for the inferred borrow.
+fn match_borrow(m: source.syntax.Module, mut c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    let Match(subject: x, arms: arms, token: t) = source.syntax.expr(m, e) else { return false }
+    let at: u64 = int.widen(x.index)
+    if c.kind[at] != LOCAL || !w.owning[int.widen(c.target[at]) - w.base]
+        || c.local_mut[int.widen(c.target[at])] || !spelled(m, t, "match") { return false }
+    for i in low(arms) .. high(arms) {
+        let a = m.arms[i]
+        let body: u64 = int.widen(a.body.index)
+        if c.types[body] == types.NEVER { continue }
+        let Ctor(fields: r, ..) = source.syntax.pattern_of(m, a.pattern) else { return false }
+        if r.len != 1 || c.kind[body] != LOCAL { return false }
+        let p = m.pat_fields[low(r)].pattern
+        let Bind(name: n, mutable: mutable) = source.syntax.pattern_of(m, p) else { return false }
+        if mutable || n > 0 && spelled(m, n - 1, "take")
+            || c.pat_kind[int.widen(p.index)] != patterns.P_BIND
+            || c.pat_target[int.widen(p.index)] != c.target[body] { return false }
+    }
+    freeze(m, mut c, x)
 }
 
 fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result[bool, Refusal] {
@@ -1250,9 +1284,10 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             let local = c.binds[s]
             let projected = local != NONE && c.local_view[int.widen(local)]
             let reborrow = local != NONE && reborrows_callback(c, c.types[at], c.local_ty[int.widen(local)])
-            let indexed = ty == None && indexed_part(m, v) && owning_type(m, c, c.types[at])
+            let indexed = ty == None && indexed_part(m, c, w, v) && owning_type(m, c, c.types[at])
                 && !scoped_part(m, c, v) && !unique_storage(m, c, c.types[at], false)
-            let by_view = projected || reborrow || indexed || match source.syntax.expr(m, v) {
+            let payload = ty == None && owning_type(m, c, c.types[at]) && match_borrow(m, mut c, w, v)
+            let by_view = projected || reborrow || indexed || payload || match source.syntax.expr(m, v) {
                 Moved(mode: md, ..) => md == source.syntax.VIEW,
                 Call(..) => borrowed(m, c, w, v) || scoped_reader(m, c, c.types[at]),
                 Name(..) | Field(..) => c.kind[at] == VARIANT && scoped_reader(m, c, c.types[at]),
@@ -1266,8 +1301,17 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 return Ok(true)
             }
             let k = int.widen(local) - w.base
-            w.views[k] = view_value(m, c, w, v)
-            w.owning[k] = (owning_type(m, c, c.local_ty[int.widen(local)])
+            // Only propagate a second borrow through a stable local. A
+            // temporary or a mutable base cannot serve as its anchor.
+            if indexed {
+                if let Some(base) = root_local(m, c, v) {
+                    if !c.local_mut[int.widen(base)] && freeze(m, mut c, v) {
+                        w.indexed[k] = true
+                    }
+                }
+            }
+            w.views[k] = payload || view_value(m, c, w, v)
+            w.owning[k] = !payload && (owning_type(m, c, c.local_ty[int.widen(local)])
                 || types.scoped_callable(c.tys, c.local_ty[int.widen(local)])) && !borrowed(m, c, w, v)
             if list.len(w.anchored) > 0 && !c.local_mut[int.widen(local)] {
                 let derived = (by_view || !types.plain(m, c.tys, c.field_ty, c.types[at]))

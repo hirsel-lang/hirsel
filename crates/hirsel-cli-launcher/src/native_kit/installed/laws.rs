@@ -633,7 +633,11 @@ fn compile_with_source(
     .map(|&(name, file)| {
         (
             name,
-            fs::read(format!("../../compiler/hirsel-{file}.hirsel")).unwrap(),
+            if name == "core.sha3" {
+                fs::read("../../core/core/sha3.hirsel").unwrap()
+            } else {
+                fs::read(format!("../../compiler/hirsel-{file}.hirsel")).unwrap()
+            },
         )
     })
     .collect::<Vec<_>>();
@@ -646,16 +650,19 @@ fn compile_with_source(
 }
 
 fn registered_workers(compiler: &Path, work: &Path) {
-    let sources = [
-        ("registry.manifest", "registry-check/manifest"),
-        ("registry.manifest", "registry-check/closure"),
-        ("registry.manifest", "registry-check/reply"),
-        ("guest.submission", "guest-eval/submission"),
-    ];
-    let main = fs::read("../../tools/self-hosting/worker-shell/main.hirsel").unwrap();
-    let dest = work.join("published-workers");
-    fs::create_dir(&dest).unwrap();
-    compile_with_source(compiler, &sources, &main, &dest);
+    for group in ["workers", "reports"] {
+        let names = fs::read_to_string(work.join(format!("{group}.units"))).unwrap();
+        let mut sources = vec![
+            ("registry.manifest", "registry-check/manifest"),
+            ("registry.manifest", "registry-check/closure"),
+            ("registry.manifest", "registry-check/reply"),
+        ];
+        sources.extend(names.lines().map(|line| line.split_once(' ').unwrap()));
+        let main = fs::read(work.join(format!("{group}.hirsel"))).unwrap();
+        let dest = work.join(format!("published-{group}"));
+        fs::create_dir(&dest).unwrap();
+        compile_with_source(compiler, &sources, &main, &dest);
+    }
 }
 
 fn registered_source_reader(compiler: &Path, reference: &Path) {

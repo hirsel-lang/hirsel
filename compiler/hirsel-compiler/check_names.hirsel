@@ -191,6 +191,27 @@ pub fn core_module(m: source.syntax.Module, t: u32) -> bool {
     listed(CORE_MODULES, token_text(m, t))
 }
 
+// Only the checked-in core unit can supply its reserved definitions. Its
+// name alone is no authority, including in a graph containing extensions.
+fn pinned_sha3(name: String, raw: Bytes, start: u64, len: u64) -> bool {
+    if name != "core.sha3" || len != 10118 { return false }
+    let mut h: Inline[u32, 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]
+    let mut data = clone(list.slice(raw, start, start + len))
+    list.push(mut data, 0x80u8)
+    while list.len(data) % 64 != 56 { list.push(mut data, 0u8) }
+    for i in 0u64 .. 8 {
+        list.push(mut data, int.truncate((len * 8) >> ((7 - i) * 8)))
+    }
+    sha256.blocks(mut h, data, 0, list.len(data) / 64)
+    h == [
+        0x4b186669, 0xb6b06822, 0x8795dd11, 0xf631d697,
+        0x3889962f, 0xbdedc9e6, 0xc499b1ea, 0xeb4e0836,
+    ]
+}
+
 // Refuses a declaration of a module named as a core module, an extension of it, that has the
 // name of a core member (LANG-7): an extension never redeclares or shadows one.
 fn extension_members(m: source.syntax.Module) -> Result[(), Refusal] {
@@ -217,8 +238,13 @@ fn extension_members(m: source.syntax.Module) -> Result[(), Refusal] {
         list.push(mut names, m.aliases[i].name)
     }
     let own = program_units(m)
+    let mut trusted: List[bool] = list.new()
+    for u in 0u64 .. int.widen(own) {
+        let unit = m.units[u]
+        list.push(mut trusted, pinned_sha3(unit.name, m.source, unit.start, unit.len))
+    }
     for i in 0u64 .. list.len(names) {
-        if units[i] >= own {
+        if units[i] >= own || trusted[int.widen(units[i])] {
             continue
         }
         let u: u64 = int.widen(units[i])
@@ -1563,41 +1589,62 @@ const PRELUDE: String =
     #|pub type UdpStaged = UdpStaged(peer: Addr, len: u64, appended: u64, ecn: u8, stamp: Option[RxStamp])
     #|
 
-// Load declarations that need extra dependencies or unsupported native
-// layouts only when referenced, even in a partial standard library.
-fn library_uses(text: Bytes, ends: List[u64], max_bytes: u64) -> (bool, bool, bool, bool) {
-    let mut plan = false
-    let mut index = false
-    let mut request = false
-    let mut response = false
+// Select the partial library units by qualified member, ignoring comments.
+// A supplied unit always takes precedence over a built-in fallback.
+type LibraryUses {
+    index: bool, request: bool, response: bool, text: bool,
+    plan: bool, fill: bool, whitespace: bool, lists: bool, maps: bool, quoted: bool, hex: bool,
+}
+
+fn library_uses(text: Bytes, ends: List[u64], max_bytes: u64) -> LibraryUses {
+    let mut used = LibraryUses(
+        index: false, request: false, response: false, text: false,
+        plan: false, fill: false, whitespace: false, lists: false, maps: false, quoted: false, hex: false,
+    )
     let mut start = 0u64
     for end in ends {
         let unit = list.slice(text, start, end)
         let Ok(tokens) = source.lex.scan_source(unit, max_bytes) else { break }
-        let mut json = false
-        let mut json_member = false
-        let mut router = false
-        let mut http = false
-        let mut route_member = false
-        let mut http_member = false
-        for t in tokens {
+        let mut previous = 0u64
+        let mut qualifier = 0u64
+        for i in 0u64 .. list.len(tokens) {
+            let t = tokens[i]
             if t.kind == source.lex.COMMENT || t.kind == source.lex.DOC { continue }
-            if route_member && source.lex.spelled(unit, t.span, "RouteIndex") { index = true }
-            if http_member && source.lex.spelled(unit, t.span, "Request") { request = true }
-            if http_member && (source.lex.spelled(unit, t.span, "Response")
-                || source.lex.spelled(unit, t.span, "BodyWriter")) { response = true }
-            if json_member && source.lex.spelled(unit, t.span, "JsonPlan") { plan = true }
-            if index && request && response && plan { return (true, true, true, true) }
-            json_member = json && t.kind == source.lex.DOT
-            json = source.lex.spelled(unit, t.span, "json")
-            route_member = router && t.kind == source.lex.DOT
-            http_member = http && t.kind == source.lex.DOT
-            router = source.lex.spelled(unit, t.span, "router")
-            http = source.lex.spelled(unit, t.span, "http")
+            if i > 1 && tokens[previous].kind == source.lex.DOT {
+                let q = tokens[qualifier].span
+                if source.lex.spelled(unit, q, "router") {
+                    if source.lex.spelled(unit, t.span, "RouteIndex") { used.index = true }
+                } else if source.lex.spelled(unit, q, "http") {
+                    if source.lex.spelled(unit, t.span, "Request") { used.request = true }
+                    if source.lex.spelled(unit, t.span, "Response")
+                        || source.lex.spelled(unit, t.span, "BodyWriter") { used.response = true }
+                } else if source.lex.spelled(unit, q, "json") {
+                    if source.lex.spelled(unit, t.span, "push_quoted") { used.quoted = true }
+                    if source.lex.spelled(unit, t.span, "JsonPlan") { used.plan = true }
+                } else if source.lex.spelled(unit, q, "hex") && source.lex.spelled(unit, t.span, "encode_byte") {
+                    used.hex = true
+                } else if source.lex.spelled(unit, q, "char") && source.lex.spelled(unit, t.span, "is_whitespace") {
+                    used.whitespace = true
+                } else if source.lex.spelled(unit, q, "map") && source.lex.spelled(unit, t.span, "contains") {
+                    used.maps = true
+                } else if source.lex.spelled(unit, q, "string") && source.lex.spelled(unit, t.span, "push_fill") {
+                    used.fill = true
+                } else if !used.text && source.lex.spelled(unit, q, "string") {
+                    for name in ["join", "push_replaced", "contains", "ends_with", "strip_prefix", "split_once", "rfind"] {
+                        if source.lex.spelled(unit, t.span, name) { used.text = true }
+                    }
+                } else if !used.lists && source.lex.spelled(unit, q, "list") {
+                    for name in ["sort", "sort_stable", "contains", "binary_search"] {
+                        if source.lex.spelled(unit, t.span, name) { used.lists = true }
+                    }
+                }
+            }
+            qualifier = previous
+            previous = i
         }
         start = end
     }
-    (index, request, response, plan)
+    take used
 }
 
 /// Read the program's units laid end to end in `text`, as `source.syntax.read_units`
@@ -1611,15 +1658,46 @@ pub fn read_units(
 ) -> Result[source.syntax.Module, source.syntax.Fault] {
     let router = missing_module(names, "std.router")
     let http = missing_module(names, "std.http")
-    let json = missing_module(names, "std.json")
-    let (index, request, response, plan) = if router || http || json {
-        library_uses(text, ends, max_bytes)
-    } else { (false, false, false, false) }
+    let used = library_uses(text, ends, max_bytes)
     let mut all = take text
     let mut every = clone(names)
     let mut stops = clone(ends)
     list.push(mut every, LIBRARY_START)
     list.push(mut stops, list.len(all))
+    let mut extra: List[(String, String)] = list.new()
+    if used.plan && missing_module(names, "std.json") {
+        list.append(mut all, string.as_bytes(JSON_PLAN_TYPES))
+        if used.quoted { list.append(mut all, string.as_bytes(QUOTE_SOURCE)) }
+        list.push(mut every, "std.json")
+        list.push(mut stops, list.len(all))
+    } else if used.quoted {
+        list.push(mut extra, ("std.json", QUOTE_SOURCE))
+    }
+    if used.hex { list.push(mut extra, ("std.hex", HEX_SOURCE)) }
+    if used.text { list.push(mut extra, ("std.string", TEXT_SOURCE)) }
+    if used.whitespace { list.push(mut extra, ("std.char", CHAR_SOURCE)) }
+    if used.maps { list.push(mut extra, ("std.map", MAP_SOURCE)) }
+    if used.lists {
+        list.push(mut extra, ("core.list", SORT_SOURCE))
+        list.push(mut extra, ("std.list", SORT_STD_SOURCE))
+    }
+    for i in 0u64 .. list.len(names) {
+        let start = if i == 0 { 0u64 } else { ends[i - 1] }
+        if pinned_sha3(names[i], all, start, ends[i] - start) {
+            list.push(mut extra, ("core.int", WALK_SOURCE))
+            list.push(mut extra, ("core.inline", INLINE_SOURCE))
+            break
+        }
+    }
+    for i in 0u64 .. list.len(extra) {
+        let mut supplied = false
+        for name in names { if name == extra[i].0 { supplied = true } }
+        if !supplied {
+            list.append(mut all, string.as_bytes(extra[i].1))
+            list.push(mut every, clone(extra[i].0))
+            list.push(mut stops, list.len(all))
+        }
+    }
     let libraries: List[(String, String)] = [
         ("core.places", PLACES_TYPES),
         ("core.hashbank", HASHBANK_TYPES),
@@ -1657,13 +1735,16 @@ pub fn read_units(
     ]
     for i in 0u64 .. list.len(libraries) {
         if missing_module(names, libraries[i].0) {
+            if libraries[i].0 == "core.string" && used.fill {
+                list.append(mut all, string.as_bytes(FILL_SOURCE))
+            }
             if libraries[i].0 == "std.http" && missing_module(names, "std.http1") {
                 list.append(mut all, string.as_bytes(HTTP_DECODER_TYPES))
             }
-            if libraries[i].0 == "std.http" && request {
+            if libraries[i].0 == "std.http" && used.request {
                 list.append(mut all, string.as_bytes(HTTP_REQUEST_TYPES))
             }
-            if libraries[i].0 == "std.http" && response {
+            if libraries[i].0 == "std.http" && used.response {
                 list.append(mut all, string.as_bytes(HTTP_RESPONSE_TYPES))
             }
             list.append(mut all, string.as_bytes(libraries[i].1))
@@ -1671,19 +1752,14 @@ pub fn read_units(
             list.push(mut stops, list.len(all))
         }
     }
-    if json && plan {
-        list.append(mut all, string.as_bytes(JSON_PLAN_TYPES))
-        list.push(mut every, "std.json")
-        list.push(mut stops, list.len(all))
-    }
-    if http && request && missing_module(names, "std.http_connection_fields") {
+    if http && used.request && missing_module(names, "std.http_connection_fields") {
         list.append(mut all, string.as_bytes(REQUEST_HEAD_TYPES))
         list.push(mut every, "std.http_connection_fields")
         list.push(mut stops, list.len(all))
     }
-    if router && (index || http && request) {
+    if router && (used.index || http && used.request) {
         list.append(mut all, string.as_bytes(PATTERN_TYPES))
-        if index { list.append(mut all, string.as_bytes(ROUTER_TYPES)) }
+        if used.index { list.append(mut all, string.as_bytes(ROUTER_TYPES)) }
         list.push(mut every, "std.router")
         list.push(mut stops, list.len(all))
     }

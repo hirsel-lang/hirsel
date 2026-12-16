@@ -265,7 +265,17 @@ fn rn_binary(op: ir.BinaryOp, ty: ir.Int, x: u64, y: u64) -> Option[u64] {
         } else {
             Some(x % y)
         },
-        ir.Shl => Some(x << (y & 63)),
+        ir.Shl => {
+            let width = direct.width_of(ty)
+            if y >= width { return None }
+            let shifted = x << y
+            if width == 64 { return Some(shifted) }
+            let limit = 1u64 << width
+            let low = shifted & (limit - 1)
+            if rn_signed(ty) && low >= limit / 2 {
+                Some(low | (RN_NONE ^ (limit - 1)))
+            } else { Some(low) }
+        }
         ir.Shr => Some(x >> (y & 63)),
         ir.BitAnd => Some(x & y),
         ir.BitOr => Some(x | y),
@@ -348,6 +358,13 @@ fn rn_inst(
             let at = names[ir.address_name(b, a)]
             if direct.byte_address(b, a) {
                 rn_put_byte(mut vm, at, names[ir.value_name(v)])
+            } else if at % 8 != 0 && at >= RN_HEAP && at < vm.next {
+                // Appending a literal uses a complete word at the current byte
+                // cursor. Validate all eight bytes against the same live block.
+                rn_check(vm, at, 8)
+                for i in 0u64 .. 8 {
+                    rn_put_byte(mut vm, at + i, names[ir.value_name(v)] >> (8 * i))
+                }
             } else {
                 rn_store(mut vm, at, names[ir.value_name(v)])
             }
@@ -1001,5 +1018,129 @@ fn into_bytes_requires_an_owned_string_and_allocation_permission() -> Result[(),
     ))
     let move = "fn use_it(take s: String) -> u64 { let b = string.into_bytes(take s)\n list.len(b) }\n"
     assert(twins(swap(move, "list.len(b)", "string.byte_len(s)"), move, "`s` was moved"))
+    Ok(())
+}
+
+@test
+fn native_guest_text_moves_literals_and_owned_strings_once() -> Result[(), ()] {
+    let source =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let s = "aé猫😀"
+        #|    if string.scalar_count(s) != 4 || string.scalar_count("") != 0 { return 1 }
+        #|    let mut b = string.into_bytes(take s)
+        #|    b[0] = 65
+        #|    let _ = stdout.write_bytes(out, b)
+        #|    let owned = "\(255u64:x) \(true) \(false)"
+        #|    match owned {
+        #|        "no" => return 2,
+        #|        "ff true false" => {},
+        #|        _ => return 3,
+        #|    }
+        #|    let raw = string.into_bytes(take owned)
+        #|    let _ = stdout.write_bytes(out, raw)
+        #|    42
+        #|}
+    assert(rn_gave(source, 42, "Aé猫😀ff true false"))
+    let borrowed = "fn f(s: String) -> Bytes { string.into_bytes(string.slice(s, 0, 1)) }\n"
+    assert(twins(borrowed, swap(borrowed, "string.slice(s, 0, 1)", "clone(s)"), "cannot move out of a view"))
+    Ok(())
+}
+
+@test
+fn native_guest_lines_trim_only_crlf_and_advance_in_bytes() -> Result[(), ()] {
+    let source =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut at = 0u64
+        #|    while let Some((line, next)) = string.next_line("é\r\n\nx\r", at) {
+        #|        let _ = stdout.write(out, line)
+        #|        let _ = stdout.write(out, "|")
+        #|        at = next
+        #|    }
+        #|    if at == 7 { 42 } else { 1 }
+        #|}
+    assert(rn_gave(source, 42, "é||x\r|"))
+    Ok(())
+}
+
+@test
+fn native_guest_order_swap_and_rotation_preserve_width() -> Result[(), ()] {
+    let source =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    if order.compare(-1i8, 1i8) != Less || order.compare("ab", "a") != Greater { return 1 }
+        #|    if int.rotate_left(-128i8, 9) != 1i8 || int.rotate_right(1u16, 17) != 32768u16 { return 2 }
+        #|    let mut names: List[String] = [clone("b"), clone("a")]
+        #|    list.swap(mut names, 0, 1)
+        #|    list.swap(mut names, 0, 0)
+        #|    let _ = stdout.write(out, names[0])
+        #|    let _ = stdout.write(out, names[1])
+        #|    42
+        #|}
+    assert(rn_gave(source, 42, "ab"))
+    Ok(())
+}
+
+@test
+fn native_guest_big_endian_words_and_reversals() -> Result[(), ()] {
+    let source =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut b: Bytes = [0]
+        #|    list.put_word_be(mut b, 0x11223344u32)
+        #|    list.set_word_be(mut b, 2, -2i16)
+        #|    if b != b"\x00\x11\xff\xfe\x44" { return 1 }
+        #|    let n: i16 = list.word_be(b, 2)
+        #|    if n != -2 || int.swap_bytes(n) != -257i16 { return 2 }
+        #|    if int.reverse_bits(3u64) != 0xc000000000000000u64 { return 3 }
+        #|    42
+        #|}
+    assert(rn_gave(source, 42, ""))
+    Ok(())
+}
+
+@test
+fn native_guest_match_payload_borrows_a_stable_local() -> Result[(), ()] {
+    let source =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let item = Some(clone("yes"))
+        #|    let text = match item {
+        #|        None => return 1,
+        #|        Some(x) => x,
+        #|    }
+        #|    let _ = stdout.write(out, text)
+        #|    42
+        #|}
+    assert(rn_gave(source, 42, "yes"))
+    assert(twins(swap(source, "let _ =", "drop(take item)\n    let _ ="), source, "`item` is viewed"))
+    assert(twins(swap(source, "let _ =", "drop(take text)\n    let _ ="), source, "cannot move out of a view"))
+    Ok(())
+}
+
+@test
+fn native_guest_inline_inference_keeps_the_declared_extent() -> Result[(), ()] {
+    let source =
+        #|fn first[T: integer](mut xs: Inline[T, 2]) -> T { xs[0] }
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut xs: Inline[u64, 2] = [42, 0]
+        #|    first(mut xs)
+        #|}
+    assert(rn_gave(source, 42, ""))
+    assert(checked(swap(source, "Inline[T, 2]", "Inline[T, 3]")) != Ok(()))
+    Ok(())
+}
+
+@test
+fn native_guest_string_patterns_do_not_guess_a_constant_arm() -> Result[(), ()] {
+    let source =
+        #|fn check_text(s: String) {
+        #|    match s {
+        #|        "hit" => fail("bad"),
+        #|        _ => {},
+        #|    }
+        #|}
+        #|const _: () = check_text("hit")
+        #|
+    assert(twins(
+        source, swap(source, "check_text(\"hit\")", "assert(true)"),
+        "constant needs a value known before run time",
+    ))
     Ok(())
 }

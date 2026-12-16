@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build the Hirsel compiler once and exercise registered Direct entries."""
+import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -10,6 +12,36 @@ import tempfile
 
 sys.path.insert(0, str(Path("tools/self-hosting").resolve()))
 import bootstrap
+
+
+def worker_units(work):
+    shell = Path("tools/self-hosting/worker-shell/main.hirsel").read_text()
+    arm = re.compile(r'^        "(\w+)" => eval\.\1\.worker\(frame\),$', re.M)
+    workers = set(arm.findall(shell))
+    manifest = Path("compiler/hirsel-guest-eval/hirsel.hcfg").read_text()
+    sources = re.findall(r'\("([^"]+)\.hirsel", "(\w+)"\)', bootstrap._list(manifest, "sources"))
+    root = Path("compiler/hirsel-guest-eval")
+    declared = {module for file, module in sources
+                if re.search(r"^pub fn worker\(", (root / f"{file}.hirsel").read_text(), re.M)}
+    # Compact JSON regions and composite map keys still lack native layouts.
+    pending = {"lean_audit", "mcp_schema", "show_settings", "test_report"}
+    if declared != workers | pending or workers & pending:
+        raise SystemExit(f"unexpected worker inventory: {declared ^ (workers | pending)}")
+    # Keep each published program inside the same 4 MiB output budget.
+    # Split only the wrapper dispatch. Compile each selected source verbatim.
+    reports = {"compute_descriptor", "release_manifest", "package_report", "interface_view",
+               "doc_examples", "docs_library", "git_source", "diagnostic", "suggestions",
+               "foreign_header", "lean_bindings", "lsp_format", "sizing_evidence"}
+    if not reports < workers:
+        raise SystemExit(f"unexpected report workers: {reports - workers}")
+    for group, members in (("workers", workers - reports), ("reports", reports)):
+        selected = members | {"meter", "exec", "guest", "ml_verify"}
+        units = ["core.sha3 sha3"]
+        units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
+        (work / f"{group}.units").write_text("\n".join(units) + "\n")
+        main = arm.sub(lambda match: match[0] if match[1] in members else "", shell)
+        (work / f"{group}.hirsel").write_text(main)
+    return {name: "reports" if name in reports else "workers" for name in workers}
 
 
 def worker_reference(driver, work):
@@ -27,12 +59,33 @@ def worker_reference(driver, work):
                    env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
 
 
-def check_workers(work):
+def check_workers(work, workers):
+    # A same-size edit must not acquire the core unit's reserved names.
+    sponge = Path("core/core/sha3.hirsel").read_bytes()
+    altered = sponge.replace(b"FIPS 202", b"FIPS 203", 1)
+    refused = subprocess.run([work / "published/item-0", "check", f"core.sha3:{len(sponge)}"],
+                             input=altered, capture_output=True)
+    if (refused.returncode, refused.stdout, refused.stderr) != (
+            65, b"", b"core.sha3:34:8: extension redeclares a core member\n"):
+        raise SystemExit(f"unexpected SHA3 extension result: {refused}")
+
+    exercised = set()
+    comparisons = 0
+
     def observe(frame, expected, *args):
-        for program in (work / "reference-workers", work / "published-workers/item-0"):
+        nonlocal comparisons
+        if args:
+            exercised.add(args[0])
+        group = workers.get(args[0], "workers") if args else "workers"
+        for program in (work / "reference-workers", work / f"published-{group}/item-0"):
             result = subprocess.run([program, *args], input=frame, capture_output=True)
+            if expected is None:
+                if not result.stdout:
+                    raise SystemExit(f"reference {args} produced no reply: {result}")
+                expected = result.stdout
             if (result.returncode, result.stdout, result.stderr) != (0, expected, b""):
                 raise SystemExit(f"{program.name} {args} for {frame[:80]!r}: expected {expected!r}, got {result}")
+        comparisons += 1
 
     def words(*values):
         return struct.pack(f"<{len(values)}Q", *values)
@@ -75,6 +128,85 @@ def check_workers(work):
     observe(words(3, limit, 2) + row * 2, struct.pack("<QI", 1, 1) + encoded, "submission")
     observe(words(3, limit - 1, 2) + row * 2, struct.pack("<QI", 2, 0), "submission")
 
+    # Exercise the unchanged worker bodies. Each reference must complete and
+    # produce a reply before its bytes can be used as the Direct oracle.
+    def compare(name, frame):
+        observe(frame, None, name)
+
+    def tags(*values):
+        return struct.pack(f"<{len(values)}I", *values)
+
+    observe(bytes([21, 5, 56]), words(42, 5, 48), "evaluate")
+    observe(bytes([21, 4, 56]), struct.pack("<qQQ", -1, 4, 48), "evaluate")
+    observe(bytes([21, 5, 7]), struct.pack("<qQQ", -2, 0, 0), "evaluate")
+    observe(b"", b"\x00\x11\xff\xfe\x44", "words")
+    for frame in (b"", bytes(range(136)), bytes(range(255))):
+        observe(frame, hashlib.shake_256(frame).digest(160), "shake")
+
+    observe(bytes(1952), b"\0", "ml_verify")
+    observe(bytes(1952) + b"\x80" * 3309, b"\0", "ml_verify")
+    compare("compute_descriptor", tags(2) + fields(b"wasm32", b'compute-\n"') + words(0)
+            + b"\0" + words(0, 0, 0) + tags(1, 2, 3, 4) + bytes(2) + words(5))
+    compare("doc_examples", b"\0" + words(1, 1) + fields(b"module") + b"\1" + fields(b"foo.hirsel") + b"\0")
+    compare("eval_replay", fields(b"app@1/math/double", b"Compute", b"01ff") + b"\0" + fields(b"")
+            + b"\0" + fields(b"__hirsel_eval_entry", b"__hirsel_eval_sink") + b"\0" + words(0))
+    compare("fleet_settings", b"\x04")
+    compare("internal_route", fields(b"build", b"dev", b"compile", b"publish") + words(1, 1) + fields(b"dev"))
+    compare("release_manifest", b"\x03" + fields(b"reason"))
+    compare("release_manifest", b"\x01" + fields(b"0" * 32, b"a" * 32, b"", b"host")
+            + words(12, 15, 0, 1) + fields(b"compute", b"app@1/a/f()") + words(0, 2**64 - 1) + fields(b"") + words(0))
+    compare("release_manifest", b"\0" + words(257) + fields(b"x" * 32) + words(1) + fields(b"Net")
+            + words(2) + fields(b"b") + b"\0" + fields(b"a") + b"\0")
+    compare("docs_library", b"\0\0" + words(1, 0, 1) + fields(b"Network"))
+    compare("git_source", b"\x01" + fields(b"./local/repo@" + b"0123456789abcdef" * 2 + b"01234567"))
+    compare("git_source", b"\0" + fields(b"git+https://example.com/org/repo.git?dir=pkg/sub#v1.0"))
+
+    def revision(commit):
+        return fields(b"https://example.com/repo") + b"\0" + fields(commit) + b"\1" + fields(b"refs/tags/v1", b"root")
+
+    compare("git_source", b"\6" + fields(b"pkg") + revision(b"old") + revision(b"new"))
+    compare("app_image", tags(0) + b"\x01")
+    compare("aws_endpoint", fields(b"https://s3.us-east-1.amazonaws.com", b"us-east-1"))
+    compare("diagnostic", b"\x04\x01\x01" + fields(b"f") + words(9, 12))
+    compare("lean_bindings", b"runner@1/triggers")
+    compare("compute_frame", bytes(18) + fields(b"// base\n", b"", b"", b""))
+    compare("compute_map", fields(b"    Addr      Off     Size Out     In      Symbol\n") + words(80) + bytes(9))
+    foreign = (b"\x01" + fields(b"any") + words(1) + fields(b"api_call") + b"\x01" + words(2)
+               + fields(b"src") + b"\x01" + fields(b"i16") + b"\x00"
+               + fields(b"dst") + b"\x01" + fields(b"f32") + b"\x01\x02")
+    for operation in (0, 1):
+        compare("foreign_header", bytes([operation]) + foreign)
+    interface = (b"\0" + fields(b"pkg", b"1") + b"\1" + fields(b"a.b") + b"\1" + fields(b"DOC")
+                 + b"\0" + words(1, 2) + fields(b"a", b"b") + b"\1" + fields(b"doc\r\n\nend\r") + words(0))
+    compare("interface_view", interface)
+    compare("lsp_format", bytes(17) + fields(b"x", b"y") + words(0, 0))
+    compare("place_url", b"wss://example.org:443/room")
+    compare("resident_route", bytes(6))
+    compare("sim_flags", words(0) + tags(1) + bytes(5))
+    compare("sizing_evidence", tags(1, 1, 3) + b"app" + tags(1) + b"x")
+    compare("suggestions", b"\0" + fields("a.猫".encode(), b"name") + b"\0"
+            + fields("pkg@1/a/猫".encode(), b"item", b"pkg@1/a/b", b"other"))
+    compare("package_report", fields(b"fetches", b"conflict") + words(2) + fields(b"a", b"b"))
+    compare("release_partition", b"\x03\x01\x00" + words(20000))
+    record = (words(0, 1) + fields(b"unit") + b"\x01\0\0" + words(0, 0, 1, 0, 1)
+              + fields(b"mod") + b"\0" + words(1, 0, 1, 0, 1) + fields(b"part") + words(0) + b"\0" + words(0))
+    compare("std_record_select", record)
+    compare("std_side_select", b"\0" + words(1) + bytes(5) + words(0, 1, 0))
+    compare("launch_config", bytes(17))
+    observe(bytes(26), b"host_v1.Network()", "net_allowances")
+    compare("net_allowances", bytes(5) + words(67108864, 16777216) + tags(50) + b"\1")
+
+    def candidate(item):
+        return fields(b"pkg", b"1") + words(0) + fields(item) + words(0, 0) + b"\0"
+
+    compare("module_plan", b"\0" + words(3) + candidate(b"b") + candidate(b"aa") + candidate(b"a"))
+    compare("module_plan", b"\0" + words(2) + candidate(b"a") * 2)
+
+    expected = workers.keys() | {"evaluate", "shake", "ml_verify", "words"}
+    if exercised != expected:
+        raise SystemExit(f"worker coverage mismatch: {exercised ^ expected}")
+    print(f"registered Direct: {len(workers)} guest workers, evaluator, SHAKE and verifier, {comparisons} matches")
+
 
 def run():
     with tempfile.TemporaryDirectory() as work:
@@ -95,6 +227,7 @@ def run():
         subprocess.run([driver, "build", pin, "-o", work / "reference-pin"],
                        env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
         worker_reference(driver, work)
+        workers = worker_units(work)
         inputs = bootstrap.freeze_input(Path("compiler/hirsel-compiler"), work)
         with open(inputs["stream"], "rb") as source, (work / "compiler.o").open("wb") as output:
             subprocess.run([compiler, "native-object", *inputs["units"]],
@@ -111,7 +244,7 @@ def run():
         print(result.stdout)
         if "test result: ok. 4 passed;" not in result.stdout:
             raise SystemExit("registered Direct program coverage incomplete")
-        check_workers(work)
+        check_workers(work, workers)
 
 
 if __name__ == "__main__":
