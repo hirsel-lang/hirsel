@@ -1,8 +1,7 @@
 use hirsel_compiler::check_library::wire::STORE_ENV;
 use hirsel_compiler::grant::module::{
-    Diagnostic, Fix, GUEST_CACHE, GUEST_IMAGE_LIMIT, GUEST_STAGING, METRICS, OUTPUT_STATUS, Span,
+    GUEST_CACHE, GUEST_IMAGE_LIMIT, GUEST_STAGING, METRICS, OUTPUT_STATUS,
 };
-use hirsel_core_check::DiagnosticSpan;
 use hirsel_core_check::guest_cache::GuestCache;
 use hirsel_core_check::validation::EvaluateRefused;
 use hirsel_core_check::{
@@ -15,7 +14,7 @@ use std::io::{self, Read, Write};
 
 /// Why a module worker produced no reply.
 pub enum Failure {
-    Diagnostics(Vec<Diagnostic>),
+    Diagnostics(Vec<u8>),
     Unsupported(String),
     Service(String),
     Input,
@@ -37,114 +36,74 @@ impl From<io::Error> for Failure {
     }
 }
 
-fn start(path: &str) -> Span {
-    let n = u64::from(!path.is_empty());
-    Span {
-        file: path.into(),
-        line: n,
-        column: n,
-        end_line: n,
-        end_column: n,
-    }
+fn span<'a>(product: &CheckProduct, site: &'a SourceSite) -> (&'a str, [usize; 4]) {
+    let line = site.line.unwrap_or(0);
+    let column = site.column.unwrap_or(0);
+    (
+        &site.module,
+        product
+            .span_positions(&site.module, site.span)
+            .unwrap_or([line, column, line, column]),
+    )
 }
 
-fn issue(rule: &str, path: &str, message: impl Into<String>) -> Failure {
-    Failure::Diagnostics(vec![Diagnostic {
-        rule: rule.into(),
-        at: start(path),
-        message: message.into(),
-        ..Diagnostic::default()
-    }])
+fn primary<'a>(product: &CheckProduct, site: &'a SourceSite) -> (&'a str, Option<[usize; 4]>) {
+    let (file, positions) = span(product, site);
+    (file, Some(positions))
 }
 
-fn positions(product: &CheckProduct, file: &str, at: DiagnosticSpan, start: [usize; 2]) -> Span {
-    let [line, column, end_line, end_column] = product
-        .span_positions(file, at)
-        .unwrap_or([start[0], start[1], start[0], start[1]])
-        .map(|n| n as u64);
-    Span {
-        file: file.into(),
-        line,
-        column,
-        end_line,
-        end_column,
+fn diagnostics(product: &CheckProduct, limit: usize) -> io::Result<Failure> {
+    let mut rows = product.machine_diagnostics()?;
+    rows.extend(product.machine_resources()?);
+    rows.extend(product.machine_incomplete()?);
+    let count = rows.iter().filter(|d| d.primary.is_some()).count();
+    let mut facts = encoding::encode_fixed(&(3u64, limit, count))?;
+    let header = facts.len();
+    for d in rows {
+        let Some(site) = &d.primary else { continue };
+        // Fixed lengths cost twice the reply width. After this prefix
+        // the next row cannot fit, but the count includes every row.
+        if limit < u32::MAX as usize && facts.len() - header > limit.saturating_mul(2) {
+            return Ok(Failure::Diagnostics(facts));
+        }
+        encoding::write_fixed_vec(
+            &mut facts,
+            &(
+                d.rule,
+                primary(product, site),
+                d.message,
+                d.declared,
+                d.required,
+                d.secondary.len(),
+            ),
+        )?;
+        for related in &d.secondary {
+            encoding::write_fixed_vec(
+                &mut facts,
+                &(span(product, &related.site), related.role.label()),
+            )?;
+        }
+        encoding::write_fixed_vec(&mut facts, &d.fixes.len())?;
+        for fix in d.fixes {
+            let tag = match fix.applicability {
+                Applicability::Safe => 0u8,
+                Applicability::Maybe => 1,
+                Applicability::Placeholder => 2,
+            };
+            encoding::write_fixed_vec(&mut facts, &(tag, fix.edits.len()))?;
+            for edit in fix.edits {
+                let positions = product
+                    .span_positions(&edit.module, edit.span)
+                    .unwrap_or_default();
+                encoding::write_fixed_vec(&mut facts, &(edit.module, positions, edit.text))?;
+            }
+        }
     }
-}
-
-fn span(product: &CheckProduct, site: &SourceSite) -> Span {
-    let start = [site.line.unwrap_or(0), site.column.unwrap_or(0)];
-    positions(product, &site.module, site.span, start)
-}
-
-fn diagnostics(product: &CheckProduct) -> io::Result<Failure> {
-    let related = |secondary: &[hirsel_core_check::SecondarySpan]| {
-        secondary
-            .iter()
-            .map(|c| (span(product, &c.site), c.role.label().to_owned()))
-            .collect()
-    };
-    let mut rows = Vec::new();
-    for d in product.machine_diagnostics()? {
-        let Some(primary) = d.primary.as_ref() else {
-            continue;
-        };
-        rows.push(Diagnostic {
-            rule: d.rule.unwrap_or_default(),
-            at: span(product, primary),
-            message: d.message,
-            declared: d.declared,
-            required: d.required,
-            related: related(&d.secondary),
-            fixes: d
-                .fixes
-                .iter()
-                .map(|f| Fix {
-                    applicability: match f.applicability {
-                        Applicability::Safe => 0,
-                        Applicability::Maybe => 1,
-                        Applicability::Placeholder => 2,
-                    },
-                    edits: f
-                        .edits
-                        .iter()
-                        .map(|e| {
-                            (
-                                positions(product, &e.module, e.span, [0, 0]),
-                                e.text.clone(),
-                            )
-                        })
-                        .collect(),
-                })
-                .collect(),
-        });
-    }
-    for r in product.machine_resources()? {
-        let Some(primary) = r.primary.as_ref() else {
-            continue;
-        };
-        rows.push(Diagnostic {
-            rule: "PROG-6".into(),
-            at: span(product, primary),
-            message: r.message,
-            ..Diagnostic::default()
-        });
-    }
-    for g in product.machine_incomplete()? {
-        let Some(primary) = g.primary.as_ref() else {
-            continue;
-        };
-        rows.push(Diagnostic {
-            rule: "PROG-6".into(),
-            at: span(product, primary),
-            message: g.message,
-            related: related(&g.secondary),
-            ..Diagnostic::default()
-        });
-    }
-    Ok(Failure::Diagnostics(rows))
+    Ok(Failure::Diagnostics(facts))
 }
 
 struct Submission<'a> {
+    diagnostic_limit: usize,
     steps: u64,
     bytes: u64,
     argument: &'a [u8],
@@ -156,6 +115,37 @@ struct Submission<'a> {
     archive: &'a [u8],
 }
 
+impl Submission<'_> {
+    fn issue(&self, path: &str, message: impl AsRef<str>) -> Failure {
+        self.rejection("PACK-3", (path, None), message.as_ref(), None, None)
+    }
+
+    fn rejection(
+        &self,
+        rule: &str,
+        site: (&str, Option<[usize; 4]>),
+        message: &str,
+        declared: Option<&str>,
+        required: Option<&str>,
+    ) -> Failure {
+        match encoding::encode_fixed(&(
+            3u64,
+            self.diagnostic_limit,
+            1u64,
+            Some(rule),
+            site,
+            message,
+            declared,
+            required,
+            0usize,
+            0usize,
+        )) {
+            Ok(facts) => Failure::Diagnostics(facts),
+            Err(error) => error.into(),
+        }
+    }
+}
+
 /// The sealed submission program supplied by the worker executable.
 #[derive(Clone, Copy)]
 pub struct Program {
@@ -164,7 +154,12 @@ pub struct Program {
 }
 
 impl Program {
-    fn submission(self, input: &[u8], evaluate: bool) -> Result<Submission<'_>, Failure> {
+    fn submission(
+        self,
+        input: &[u8],
+        evaluate: bool,
+        diagnostic_limit: usize,
+    ) -> Result<Submission<'_>, Failure> {
         use std::ops::Range;
         type Field = Range<usize>;
         type Frame = (
@@ -194,6 +189,7 @@ impl Program {
         drop(plan);
         let text = |field: Field| std::str::from_utf8(&input[field]).map_err(|_| malformed());
         Ok(Submission {
+            diagnostic_limit,
             steps,
             bytes,
             argument: &input[argument],
@@ -209,24 +205,9 @@ impl Program {
         })
     }
 
-    fn report(self, rows: Vec<Diagnostic>, limit: usize) -> io::Result<Vec<u8>> {
-        let mut facts = encoding::encode_fixed(&(3u64, limit, rows.len()))?;
-        let header = facts.len();
-        for row in rows {
-            encoding::write_fixed_vec(&mut facts, &row)?;
-            // Bound staging even for a long tail of refusals. Fixed lengths are
-            // twice the reply width, all other fields the same. A text wider
-            // than u32 cannot fit any limit below that width even after clipping.
-            if limit < u32::MAX as usize && facts.len() - header > limit.saturating_mul(2) {
-                break;
-            }
-        }
-        self.run(facts)
-    }
-
     fn run(self, input: Vec<u8>) -> io::Result<Vec<u8>> {
         hirsel_core_eval::validate::run_program(
-            "hirsel.guest-submission.v3",
+            "hirsel.guest-submission.v4",
             self.code,
             self.digest,
             input,
@@ -252,7 +233,7 @@ fn prepare(
         },
         _,
     ) = PackageArchive::read_bounded(s.archive, false, archive_limit, PACKAGE_LIMIT)
-        .map_err(|message| issue("PACK-3", "", message))?;
+        .map_err(|message| s.issue("", message))?;
     let mut head = entries.remove(&template).unwrap().content;
     let mut facts = encoding::encode_fixed(&(
         0u64,
@@ -284,7 +265,7 @@ fn prepare(
         encoding::write_fixed_vec(&mut facts, &(u64::from(occupied), id, toolchain))?;
     }
     let plan: Result<String, (String, String)> = encoding::read_fixed(&program.run(facts)?)?;
-    let adapter = plan.map_err(|(path, message)| issue("PACK-3", &path, message))?;
+    let adapter = plan.map_err(|(path, message)| s.issue(&path, message))?;
     for &(path, text) in &s.sources {
         let slot = head.files.entry(path.into()).or_insert_with(|| Source {
             module: path
@@ -319,8 +300,7 @@ fn prepare(
     let path = DefPath::from_full(&full)
         .filter(|path| path.0.package == head.id.compiler_id())
         .ok_or_else(|| {
-            issue(
-                "PACK-3",
+            s.issue(
                 s.sources.first().map_or("", |s| s.0),
                 format!(
                     "{}.{} does not name a definition of the head package",
@@ -332,7 +312,7 @@ fn prepare(
     let (root, encoded) = head
         .inventory()
         .and_then(|i| i.encode())
-        .map_err(|message| issue("PACK-3", "", message))?;
+        .map_err(|message| s.issue("", message))?;
     entries.insert(
         root,
         Library {
@@ -375,14 +355,14 @@ fn checked(
                 .get_ref()
                 .and_then(|e| e.downcast_ref::<hirsel_core_check::checked::RejectedCheck>())
             {
-                return Err(diagnostics(&rejected.product)?);
+                return Err(diagnostics(&rejected.product, s.diagnostic_limit)?);
             }
             return Err(error.into());
         }
         Ok(product) => product,
     };
     if !product.accepted() {
-        return Err(diagnostics(&product)?);
+        return Err(diagnostics(&product, s.diagnostic_limit)?);
     }
     let declared = product
         .index
@@ -400,18 +380,20 @@ fn checked(
     ))?;
     let verdict: Result<(), (String, String)> = encoding::read_fixed(&program.run(facts)?)?;
     if let Err((rule, message)) = verdict {
-        let at = match declared {
-            Some((_, declaration)) => span(&product, &product.source_site(&declaration.site)?),
-            None => start(s.sources.first().map_or("", |s| s.0)),
+        let site = declared
+            .map(|(_, d)| product.source_site(&d.site))
+            .transpose()?;
+        let at = match &site {
+            Some(site) => primary(&product, site),
+            None => (s.sources.first().map_or("", |s| s.0), None),
         };
-        return Err(Failure::Diagnostics(vec![Diagnostic {
-            rule,
+        return Err(s.rejection(
+            &rule,
             at,
-            message,
-            declared: decl.and_then(|d| d.spelling.clone()),
-            required: Some(s.spelling.into()),
-            ..Diagnostic::default()
-        }]));
+            &message,
+            decl.and_then(|d| d.spelling.as_deref()),
+            Some(s.spelling),
+        ));
     }
     meter.finish("module/check");
     Ok(product)
@@ -455,20 +437,17 @@ fn evaluate(
                 let (rule, message) = verdict
                     .err()
                     .ok_or_else(|| Failure::Service("missing guest refusal".into()))?;
-                let at = product
+                let site = product
                     .index
                     .definitions()
                     .find(|(id, _)| product.index.definition_path(*id) == selection.definition)
                     .map(|(_, d)| product.source_site(&d.site))
-                    .transpose()?
-                    .map(|site| span(&product, &site))
+                    .transpose()?;
+                let at = site
+                    .as_ref()
+                    .map(|site| primary(&product, site))
                     .unwrap_or_default();
-                return Err(Failure::Diagnostics(vec![Diagnostic {
-                    rule,
-                    at,
-                    message,
-                    ..Diagnostic::default()
-                }]));
+                return Err(request.rejection(&rule, at, &message, None, None));
             }
             Err(EvaluateRefused::Unbuilt(reason)) => return Err(Failure::Unsupported(reason)),
         };
@@ -487,25 +466,22 @@ fn evaluate(
         request.bytes,
     );
     meter.finish("module/evaluate");
-    let (tag, payload) = match ended {
-        Evaluated::Returned(output) => (0u8, output),
-        Evaluated::OutOfTime => (12, Vec::new()),
-        Evaluated::Capacity => (13, Vec::new()),
-        Evaluated::Failed(causes) => {
-            let count = u32::try_from(causes.len()).map_err(|_| Failure::Output)?;
-            let mut out = count.to_le_bytes().to_vec();
-            for cause in causes {
-                let len = u32::try_from(cause.len()).map_err(|_| Failure::Output)?;
-                out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(cause.as_bytes());
-            }
-            (14, out)
+    let mut facts = encoding::encode_fixed(&(6u64, taken))?;
+    let mut payload = Vec::new();
+    match ended {
+        Evaluated::Returned(output) => {
+            facts.push(0);
+            payload = output;
         }
-    };
-    let mut reply = Vec::with_capacity(9 + payload.len());
-    reply.push(tag);
-    reply.extend_from_slice(&taken.to_le_bytes());
-    reply.extend_from_slice(&payload);
+        Evaluated::OutOfTime => facts.push(1),
+        Evaluated::Capacity => facts.push(2),
+        Evaluated::Failed(causes) => encoding::write_fixed_vec(&mut facts, &(3u8, causes))?,
+    }
+    let mut reply = program.run(facts)?;
+    if reply.is_empty() {
+        return Err(Failure::Output);
+    }
+    reply.append(&mut payload);
     Ok(reply)
 }
 
@@ -524,7 +500,6 @@ pub enum Serve {
 
 pub fn serve(compiler: CompilerIdentity, program: Program, mode: Serve) -> i32 {
     let evaluating = matches!(mode, Serve::Evaluate);
-    let mut diagnostic_limit = 0usize;
     let mut meter = Meter::new(false);
     let mut run = || -> Result<(), Failure> {
         if evaluating {
@@ -536,13 +511,13 @@ pub fn serve(compiler: CompilerIdentity, program: Program, mode: Serve) -> i32 {
         framed.read_exact(&mut length)?;
         let cap = u64::from_le_bytes(length);
         framed.read_exact(&mut length)?;
-        diagnostic_limit = u64::from_le_bytes(length) as usize;
+        let diagnostic_limit = u64::from_le_bytes(length) as usize;
         let mut input = Vec::new();
         framed.take(cap.saturating_add(1)).read_to_end(&mut input)?;
         if input.len() as u64 > cap {
             return Err(Failure::Input);
         }
-        let request = program.submission(&input, evaluating)?;
+        let request = program.submission(&input, evaluating, diagnostic_limit)?;
         let limit = cap as usize - (input.len() - request.archive.len());
         meter.finish("module/request");
         let module = match mode {
@@ -572,8 +547,8 @@ pub fn serve(compiler: CompilerIdentity, program: Program, mode: Serve) -> i32 {
     }
     match ended {
         Ok(()) => 0,
-        Err(Failure::Diagnostics(rows)) => {
-            let bytes = match program.report(rows, diagnostic_limit) {
+        Err(Failure::Diagnostics(facts)) => {
+            let bytes = match program.run(facts) {
                 Ok(bytes) => bytes,
                 Err(message) => {
                     eprintln!("{message}");

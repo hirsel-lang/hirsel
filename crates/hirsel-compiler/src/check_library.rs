@@ -19,7 +19,6 @@ use std::sync::atomic::AtomicBool;
 pub const WORKER_ARG: &str = "__check-library";
 pub(crate) mod staged;
 pub mod wire;
-use sha2::{Digest, Sha256};
 pub use wire::{CanonicalError, canonical_json};
 use wire::{
     LIMIT_INPUT_PREFIX, LIMIT_OUTPUT_PREFIX, MINIMUM_PREFIX, UNSUPPORTED_PREFIX, write_wire_request,
@@ -326,11 +325,7 @@ impl CheckedLibrary {
 
 /// Parse a 64-character lowercase hex digest (`registry.md` §1).
 pub fn parse_digest(text: &str) -> Option<ContentHash> {
-    if text.len() != 64 || text.bytes().any(|b| b.is_ascii_uppercase()) {
-        return None;
-    }
-    let bytes: [u8; 32] = hirsel_core_ids::hex::decode(text)?.try_into().ok()?;
-    Some(ContentHash(bytes))
+    hirsel_core_ids::hex::decode_lower_32(text).map(ContentHash)
 }
 
 fn validate_input_limits(
@@ -539,7 +534,9 @@ pub(super) fn decode_reply(
     checked.compiler_id = compiler_id
         .ok_or_else(|| Refusal::Internal("missing worker compiler identity".into()))?
         .to_string();
-    checked.facts_digest = ContentHash(Sha256::digest(&reply_bytes).into()).to_string();
+    let mut digest = hirsel_core_ids::sha256::Sha256Writer::default();
+    std::io::Write::write_all(&mut digest, &reply_bytes).map_err(crate::unavailable)?;
+    checked.facts_digest = ContentHash(digest.finish()).to_string();
     checked.facts_bytes = reply_bytes;
     Ok(checked)
 }

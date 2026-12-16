@@ -30,36 +30,6 @@ pub const OUTPUT_STATUS: i32 = 5;
 /// worker writes its `Meter` stages to the path it names; nothing reads it back.
 pub const METRICS: &str = "HIRSEL_MODULE_METRICS";
 
-/// One-based lines; columns count Unicode scalars from one. The span ends
-/// before `end_line:end_column`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
-pub struct Span {
-    pub file: String,
-    pub line: u64,
-    pub column: u64,
-    pub end_line: u64,
-    pub end_column: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct Fix {
-    /// 0 safe, 1 maybe, 2 placeholder.
-    pub applicability: u8,
-    pub edits: Vec<(Span, String)>,
-}
-
-/// The checker's diagnostic as `compiler.Diagnostic` carries it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
-pub struct Diagnostic {
-    pub rule: String,
-    pub at: Span,
-    pub message: String,
-    pub declared: Option<String>,
-    pub required: Option<String>,
-    pub related: Vec<(Span, String)>,
-    pub fixes: Vec<Fix>,
-}
-
 impl Designation {
     /// Open the exact bytes admitted by this designation. The loader supplies its own pool.
     pub fn admitted_module(
