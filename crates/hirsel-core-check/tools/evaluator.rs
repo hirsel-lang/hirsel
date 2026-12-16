@@ -175,6 +175,7 @@ fn main() -> io::Result<()> {
             "doc_examples" => "hirsel.doc-examples.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
             "interface_view" => "hirsel.interface-view.v1",
+            "internal_route" => "hirsel.internal-route.v1",
             "show_settings" => "hirsel.show-settings.v1",
             "sim_flags" => "hirsel.sim-flags.v1",
             "lsp_format" => "hirsel.lsp-format.v1",

@@ -10,7 +10,7 @@ use publish_minimum::prove_registry_minimum;
 mod compute;
 #[path = "envelope.rs"]
 pub(crate) mod envelope;
-#[path = "internal.rs"]
+#[path = "internal_route.rs"]
 mod internal;
 #[path = "replay.rs"]
 mod replay;
@@ -23,7 +23,6 @@ pub(crate) use watch::resident_scratch as watch_resident_scratch;
 #[path = "workspace.rs"]
 pub(in crate::request) mod workspace;
 use envelope::{error_to_envelope, structured_execution};
-use internal::compiler_worker;
 pub use internal::is_compiler_worker;
 use launch::dev::compiler;
 
@@ -34,7 +33,8 @@ pub(super) fn run(
     mut args: Vec<String>,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
     launch::running(None);
-    if let Some(worker) = compiler_worker(compiler, &args) {
+    let action = internal::route(&args);
+    if let Some(worker) = action.compiler_worker(compiler) {
         return conclude(Outcome::Exit(worker));
     }
     let sdk_describe = args
@@ -43,7 +43,7 @@ pub(super) fn run(
     if sdk_describe {
         args[0] = "build".into();
     }
-    if let Some(outcome) = internal::try_run(compiler, &args)? {
+    if let Some(outcome) = action.try_run(compiler, &args)? {
         return conclude(outcome);
     }
     let json = args
@@ -624,10 +624,8 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
             .expect("a one-shot worker exits in conclude");
         std::process::exit(report_request_error(error.as_ref()));
     }
-    if args
-        .first()
-        .is_some_and(|arg| arg == hirsel_core_ids::module_build::WORKER)
-    {
+    let action = internal::route(&args);
+    if action == internal::Action::Build {
         args[0] = "build".into();
         let error = run(compiler, args)
             .err()
@@ -650,7 +648,7 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
         println!("{}", serde_json::to_string(&reply).unwrap());
         std::process::exit(report_request_error(error.as_ref()));
     }
-    if let Some(worker) = compiler_worker(compiler, &args) {
+    if let Some(worker) = action.compiler_worker(compiler) {
         std::process::exit(worker);
     }
     let report = if matches!(
