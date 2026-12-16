@@ -371,3 +371,99 @@ fn real_kits_relocate_with_new_mtimes_and_no_relinks() {
         assert!(read(&moved, request).is_err());
     }
 }
+
+#[test]
+#[ignore = "requires HIRSEL_DIRECT_COMPILER and the x86-64 standalone kit"]
+fn source_map_program_runs_through_registered_shell() {
+    use crate::native_kit::{NativeOutcome, NativeRun, NativeRunRefusal, run_native_operation};
+    use crate::native_kit_laws::{Provider, listing};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let lex = fs::read("../../compiler/hirsel-source/lex.hirsel").unwrap();
+    let main = fs::read("../../tools/target-shell/identifiers.hirsel").unwrap();
+    let mut compiler = Command::new(std::env::var_os("HIRSEL_DIRECT_COMPILER").unwrap())
+        .arg("native-object")
+        .arg(format!("lex:{}", lex.len()))
+        .arg(format!("main:{}", main.len()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = compiler.stdin.take().unwrap();
+    input.write_all(&lex).unwrap();
+    input.write_all(&main).unwrap();
+    drop(input);
+    let object = compiler.wait_with_output().unwrap();
+    assert!(object.status.success(), "{:?}", object.status);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("prefix");
+    prefix(&root);
+    let fixture = |side| Fixture::new(STANDALONE, side, X86, |input| real_file(side, X86, input));
+    let p = fixture(Side::Producer);
+    let t = fixture(Side::Target);
+    let pins = edge(STANDALONE, &p.kit, &t.kit);
+    let request = KitRequest {
+        role: STANDALONE,
+        host: X86,
+        output: X86,
+        edge: &pins,
+    };
+    write(&root, request, p.source(), Some(t.source())).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let run = |edge: &BuildEdge| {
+        let mut provider = Provider::honest();
+        let result = run_native_operation(
+            NativeRun {
+                role: STANDALONE,
+                host: X86,
+                output: X86,
+                edge,
+                request: 1,
+                sequence: 0,
+                settings: [0; 32],
+                output_limit: 4 * 1024 * 1024,
+                items: vec![object.stdout.clone()],
+            },
+            &root,
+            &mut provider,
+            out.path(),
+        );
+        assert!(provider.calls.is_empty());
+        result
+    };
+    let mut other = pins.clone();
+    other.target.as_mut().unwrap().origin[0] ^= 1;
+    let Err(NativeRunRefusal::Registration(error)) = run(&other) else {
+        panic!("wrong target origin reached standalone layout");
+    };
+    assert_eq!(
+        error.to_string(),
+        "installed native kit differs from authorized pin"
+    );
+    assert!(listing(out.path()).is_empty());
+    let path = out.path().join("item-0");
+    assert_eq!(
+        run(&pins).unwrap(),
+        NativeOutcome::Published(vec![path.clone()])
+    );
+    let observe = |args: &[&str], code: i32, stdout: &[u8]| {
+        let result = Command::new(&path).args(args).output().unwrap();
+        assert_eq!(result.status.code(), Some(code), "{result:?}");
+        assert_eq!(result.stdout, stdout);
+        assert!(result.stderr.is_empty());
+    };
+    observe(
+        &["fn greet(first: String) { greet(first) }"],
+        0,
+        b"greet=2\nfirst=2\nString=1\n",
+    );
+    let names = (0..129).map(|i| format!("name_{i} ")).collect::<String>();
+    let counts = (0..129)
+        .map(|i| format!("name_{i}=2\n"))
+        .collect::<String>();
+    observe(&[&names.repeat(2)], 0, counts.as_bytes());
+    observe(&["\"bad"], 65, b"");
+    observe(&[], 64, b"");
+}
