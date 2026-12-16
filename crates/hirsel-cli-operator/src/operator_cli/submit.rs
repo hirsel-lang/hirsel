@@ -232,6 +232,9 @@ impl Inputs {
         audit.check(&registration, upload.as_ref())?;
         let assets = if self.rollback.is_some() {
             registration.assets = self.rollback_assets()?;
+            if let Some(manifest) = &registration.assets {
+                super::assets::validate_saved(manifest, upload.as_ref().map(|u| &u.recipe))?;
+            }
             None
         } else if declaration.assets.is_empty() {
             None

@@ -100,7 +100,13 @@ fn single_group_rollback_registers_the_historical_release_assets() {
             exit_status: false,
             accepts_place_links: false,
             sizing: None,
-            grants: vec![],
+            grants: vec![hirsel_core_ir::release_recipe::GrantBinding {
+                ordinal: 0,
+                kind: hirsel_core_ids::launch::GrantKind::Dir,
+                values: vec![hirsel_core_ids::launch::read_only_dir_slot("site").unwrap()],
+                archive: None,
+                policy: None,
+            }],
         },
     };
     let stored = CodeStore::new(&state.join("code"))

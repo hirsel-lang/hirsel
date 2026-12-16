@@ -350,3 +350,51 @@ fn dev_class_lines_are_the_release_lines() {
     let err = lower(delegated.path(), &[]).err().unwrap();
     assert!(err.contains(why), "{err}");
 }
+
+#[test]
+fn release_preserves_reviewed_files_and_empty_asset_roots() {
+    let dir = project(1 << 26);
+    let root = dir.path();
+    let manifest = root.join("api/hirsel.hcfg");
+    let source = fs::read_to_string(&manifest).unwrap().replace(
+        "[Clock]",
+        r#"[Clock, ReadOnlyDir("web"), ReadOnlyDir("web2")]"#,
+    );
+    fs::write(manifest, source).unwrap();
+    write(
+        root,
+        "api/main.hirsel",
+        "pub fn main(web: Dir, web2: Dir) -> Result[(), ()] { Ok(()) }",
+    );
+    write(root, "public/routes/index.html", "abc");
+    fs::create_dir(root.join("empty")).unwrap();
+    let app = fs::read_to_string(root.join("app.hirsel")).unwrap().replace(
+        "app.host(api),",
+        r#"app.host(api), app.place_assets(api, "web", "public"), app.place_assets(api, "web2", "empty"),"#,
+    );
+    write(root, "app.hirsel", &app);
+    let plan = lower(root, &[]).unwrap().group("api").unwrap();
+    let [
+        super::h::Asset::LocalAssets { from, to, files },
+        super::h::Asset::LocalAssets {
+            to: empty,
+            files: none,
+            ..
+        },
+    ] = plan.assets.as_slice()
+    else {
+        panic!("expected both declared roots")
+    };
+    assert_eq!(
+        (from.as_str(), to.as_str(), empty.as_str()),
+        ("public", "web", "web2")
+    );
+    assert!(none.is_empty());
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "routes/index.html");
+    assert_eq!(files[0].len, 3);
+    assert_eq!(
+        files[0].digest,
+        hirsel_core_ids::ContentHash::of_bytes(b"abc").to_string()
+    );
+}

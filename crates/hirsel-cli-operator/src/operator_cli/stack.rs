@@ -352,6 +352,12 @@ pub(super) fn rollback(
                     let input = Input::Attested(upload.root.0.to_vec());
                     (input, Some(upload))
                 };
+                if registration.name != name || subject.name != name {
+                    return Err(Failure::damaged("historical release names another group"));
+                }
+                if let Some(manifest) = &registration.assets {
+                    super::assets::validate_saved(manifest, upload.as_ref().map(|u| &u.recipe))?;
+                }
                 let inputs = Inputs {
                     rollback: Some(activation),
                     member: Some(name.clone()),

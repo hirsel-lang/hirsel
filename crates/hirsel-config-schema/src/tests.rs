@@ -261,11 +261,8 @@ fn host_cores_defaults_and_pure_park() {
     }
 }
 
-/// Bug: a registration saved before the author `deploy` field was retired keeps
-/// `package.deploy` (with its assets) in its desired rows. The operator must
-/// still recover the member package from those rows and read the saved assets.
-/// The row shape is the one the retired lowering wrote: an `Option` is
-/// `{case, fields: [..]}` and a variant's named fields are an object.
+/// Retired desired rows still identify the package even though a mutable
+/// source directory alone can no longer identify reviewed assets.
 #[test]
 fn saved_desired_rows_with_retired_deploy_still_decode() {
     hirsel_core_eval::validate::install();
@@ -285,10 +282,19 @@ fn saved_desired_rows_with_retired_deploy_still_decode() {
     assert!(
         matches!(&recovered.dependencies[0].1, pkg_v1::Dependency::Path { path, .. } if path == "../ffi_laws")
     );
+}
+
+#[test]
+fn saved_local_assets_require_reviewed_files() {
+    use serde_json::json;
+    let mut asset = json!({"case": "LocalAssets", "fields": {"from": ".work/web", "to": "web"}});
+    assert!(pkg_v1::SavedAssets::from_value(&json!({"assets": [asset.clone()]})).is_none());
+    asset["fields"]["files"] = json!([{"path":"index", "len":"3", "digest":"ab".repeat(32)}]);
     let saved = pkg_v1::SavedAssets::from_value(&json!({"assets": [asset]})).unwrap();
     assert!(matches!(
         saved.assets.as_slice(),
-        [pkg_v1::Asset::LocalAssets { from, to }] if from == ".work/web" && to == "web"
+        [pkg_v1::Asset::LocalAssets { from, to, files }] if from == ".work/web" && to == "web"
+            && matches!(files.as_slice(), [f] if f.path == "index" && f.len == 3 && f.digest == "ab".repeat(32))
     ));
 }
 

@@ -192,7 +192,8 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
 
     let svelte_entry = b"export const entry = 'svelte-kit-dotdir';\n".to_vec();
     let security_txt = b"Contact: mailto:security@example.test\n".to_vec();
-    let big_bundle = vec![0x42u8; 8192];
+    const BUNDLE_LEN: usize = super::CHUNK + 1;
+    let big_bundle = vec![0x42u8; BUNDLE_LEN];
 
     fs::write(
         build_dir.join(".svelte-kit/immutable/entry.js"),
@@ -218,6 +219,157 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     let packages = root.join("operator-packages");
     let library = super::test_root::pin_library(&app_dir, "front", &packages);
     let bound = [("front".to_owned(), recipe_hex.clone())];
+
+    {
+        let (evaluator, mut plan) = super::config::open_release(
+            hirsel_compiler_id::IDENTITY,
+            &root.join("review-store"),
+            &app_dir,
+            false,
+            Some(&packages),
+        )
+        .unwrap()
+        .unwrap();
+        plan.bind_recipes(&bound).unwrap();
+        super::config::settle(&mut plan).unwrap();
+        let lower = || {
+            let capture = evaluator.revalidate(&plan).unwrap();
+            super::config::Declaration::from_plan(&plan, &capture, &[]).unwrap()
+        };
+        let group = lower().group("front").unwrap();
+        let capture = |recipe: &Recipe| {
+            super::assets::AssetBundle::capture(
+                &group.base,
+                &group.assets,
+                &group.registration,
+                None,
+                Some(recipe),
+                None,
+            )
+        };
+        let path = build_dir.join("app.bundle.js");
+        let other = vec![0x43; big_bundle.len()];
+        let reviewed = capture(&recipe).unwrap();
+        let mut stager = AssetStager::new(&root.join("prior"));
+        let stage = |stager: &mut AssetStager, bundle: &super::assets::AssetBundle| {
+            let a = Attempt { hi: 1, lo: 1 };
+            let files = bundle
+                .manifest
+                .files
+                .iter()
+                .map(|f| ManifestFile {
+                    path: f.path.clone(),
+                    digest: f.digest.clone(),
+                    len: f.len,
+                })
+                .collect();
+            let events = stager.start(a, bundle.manifest.roots.clone(), files, None);
+            if let [Event::AssetsNeed(_, wanted, true)] = events.as_slice() {
+                let wanted = wanted
+                    .iter()
+                    .map(|b| b.as_slice().try_into().unwrap())
+                    .collect::<Vec<_>>();
+                bundle
+                    .stream_to(&wanted, |bytes| {
+                        assert!(stager.data(a, &bytes).is_empty());
+                        Ok(())
+                    })
+                    .unwrap();
+                stager.end(a)
+            } else {
+                events
+            }
+        };
+        let cached = Attempt { hi: 1, lo: 2 };
+        let request = stager.start(
+            cached,
+            vec!["web".into()],
+            vec![ManifestFile {
+                path: "web/app.bundle.js".into(),
+                digest: Sha256::digest(&other).to_vec(),
+                len: other.len() as u64,
+            }],
+            None,
+        );
+        assert!(matches!(request.as_slice(), [Event::AssetsNeed(..)]));
+        assert!(stager.data(cached, &other).is_empty());
+        let stale = stager.end(cached);
+        assert!(matches!(stale.as_slice(), [Event::AssetsStaged(..)]));
+        let initial = stage(&mut stager, &reviewed);
+        assert!(matches!(initial.as_slice(), [Event::AssetsStaged(..)]));
+        assert_ne!(stale, initial);
+        fs::write(&path, &other).unwrap();
+        let substituted = capture(&recipe);
+        fs::write(&path, &big_bundle).unwrap();
+        evaluator.revalidate(&plan).unwrap();
+        fs::write(&path, &other).unwrap();
+        assert!(
+            substituted
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("differs from review")
+        );
+        assert!(capture(&recipe).is_err());
+        let mut sent = Vec::new();
+        reviewed
+            .stream_to(&[Sha256::digest(&big_bundle).into()], |b| {
+                sent.extend(b);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sent, big_bundle);
+        assert_eq!(stage(&mut stager, &reviewed), initial);
+        fs::write(&path, &big_bundle[..BUNDLE_LEN - 1]).unwrap();
+        assert!(
+            capture(&recipe)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("differs from review")
+        );
+        fs::remove_file(&path).unwrap();
+        assert!(
+            capture(&recipe)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("missing reviewed asset")
+        );
+        fs::write(&path, &big_bundle).unwrap();
+        let extra = build_dir.join("extra");
+        fs::write(&extra, b"").unwrap();
+        assert!(
+            capture(&recipe)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("unexpected asset")
+        );
+        fs::remove_file(extra).unwrap();
+        let mut wrong = recipe.clone();
+        wrong.launch.grants[0].values =
+            vec![hirsel_core_ids::launch::read_only_dir_slot("other").unwrap()];
+        assert!(
+            capture(&wrong)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("ReadOnlyDir")
+        );
+        let mut saved = reviewed.manifest.clone();
+        super::assets::validate_saved(&saved, Some(&recipe)).unwrap();
+        assert!(super::assets::validate_saved(&saved, Some(&wrong)).is_err());
+        saved.roots.push("web/sub".into());
+        assert!(super::assets::validate_saved(&saved, None).is_err());
+        saved.roots.pop();
+        saved.files[0].digest.pop();
+        assert!(super::assets::validate_saved(&saved, None).is_err());
+        saved.files[0].digest.push(1);
+        saved.files[0].path = "web2/sub".into();
+        assert!(super::assets::validate_saved(&saved, None).is_err());
+        make_writable(&root.join("prior"));
+    }
 
     let sock_path = state.join("operator.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
@@ -373,7 +525,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
             .iter()
             .find(|f| f.path == "web/app.bundle.js")
             .unwrap();
-        assert_eq!(bundle.len, 8192);
+        assert_eq!(bundle.len, BUNDLE_LEN as u64);
 
         let mut stager = AssetStager::new(&state_server);
         let attempt = Attempt { hi: 0, lo: 1 };

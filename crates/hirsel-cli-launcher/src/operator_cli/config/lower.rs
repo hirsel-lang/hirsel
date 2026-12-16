@@ -214,7 +214,7 @@ impl Declaration {
                 manifest_digest,
             };
             for fact in plan.release.configuration.iter().filter(|f| &f.key == key) {
-                lower(&mut root, fact, &manifest)?;
+                lower(&mut root, fact, &plan.ship.files, &manifest)?;
             }
             roots.push(root);
         }
@@ -309,6 +309,7 @@ pub fn dev_class_lines(
 fn lower(
     root: &mut Root,
     fact: &Fact,
+    files: &[app::File],
     manifest: &dyn Fn(&str) -> Result<(h::Package, [u8; 32]), Error>,
 ) -> Result<(), Error> {
     let unsupported = |what: &str| -> Error {
@@ -354,10 +355,27 @@ fn lower(
             condition: condition(&fact.value)?,
             optional: false,
         }),
-        Kind::Assets | Kind::PlaceAssets => root.assets.push(h::Asset::LocalAssets {
-            from: fact.value.clone(),
-            to: fact.slot.clone(),
-        }),
+        Kind::Assets | Kind::PlaceAssets => {
+            // Keep the reviewed root even when it contains no files. The prefix includes
+            // the separator so similarly named slots never share an inventory.
+            let prefix = format!("assets/{}/", fact.slot);
+            let files = files
+                .iter()
+                .filter(|file| file.owner == fact.key && file.reason == fact.kind)
+                .filter_map(|file| {
+                    Some(h::ReviewedAsset {
+                        path: file.destination.strip_prefix(&prefix)?.to_owned(),
+                        len: file.len,
+                        digest: file.digest.clone(),
+                    })
+                })
+                .collect();
+            root.assets.push(h::Asset::LocalAssets {
+                from: fact.value.clone(),
+                to: fact.slot.clone(),
+                files,
+            });
+        }
         Kind::Class => {
             refuse_managed_delegation(&root.grants, &fact.slot)?;
             root.classes.push(class(fact, manifest(&fact.selector)?.0)?)
