@@ -18,8 +18,8 @@ from uuid import uuid4
 
 from lib.atomic import atomic_write_json
 from perf_board import controller, wire
-from perf_board.nightly import (COUNT, PAIR_COUNT, QUALIFY_COUNT, admit, anchor, control_spreads, eligibility,
-                                i9_host, pair_receipt, read_json, row_metrics, summarize, windows)
+from perf_board.nightly import (COUNT, PAIR_COUNT, PREFLIGHT_SECONDS, QUALIFY_COUNT, admit, anchor, control_spreads,
+                                eligibility, i9_host, pair_receipt, read_json, row_metrics, summarize, windows)
 
 ROOT = Path(__file__).resolve().parents[2]
 KITS = ("awfy", "langarena", "frames", "cross-place", "core-std")
@@ -216,7 +216,7 @@ class Box:
             status = self._ssh(f"{self._env()} python3 {tools}/bench/awfy/perf_pair.py pair {remote} "
                                f"{STAGE}/nights/{name}/unused --preflight "
                                f"--plan-sha256 {sha256(plan.read_bytes()).hexdigest()}",
-                               capture_output=True, text=True, timeout=600)
+                               capture_output=True, text=True, timeout=PREFLIGHT_SECONDS)
             if status.returncode:
                 raise Ended("invalid-input", f"box preflight of {plan.name}: {_last_line(status.stderr)}")
             results.append(wire.decode(status.stdout.encode()))

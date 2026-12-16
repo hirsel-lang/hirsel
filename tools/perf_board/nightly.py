@@ -33,6 +33,8 @@ DRIFT_NIGHTS = 14
 COVERAGE = ("admitted", "measured", "stale", "failed", "retired", "uncovered")
 QUALIFY_COUNT = 3
 LEASE_SECONDS = 20 * 60
+# A box preflight digests every file of both arms' kits; it runs before any lease starts.
+PREFLIGHT_SECONDS = 600
 
 CROSS_PLACE_ROWS = {
     "cross-place/read-only": "Cross-Place read-only call",
