@@ -18,7 +18,7 @@ import { deadlineRefused, unrecovered } from './lanes.js';
 /**
  * @import {Caller, Installation, InstallationRows, InstallationScope, MemoryLedger, Lease, MemorySlot, OwedDelivery, QueueHeader, QueueEdits, RetainedOutcome, Storage, Stored, StreamEdits, StreamRecord} from './persistence.js'
  */
-import { queueKey, queueLock, randomGeneration, sameCaller } from './persistence.js';
+import { memoryLedger, queueKey, queueLock, randomGeneration, sameCaller } from './persistence.js';
 /**
  * @import {OrderedFrameScratch} from './credit.js'
  */
@@ -104,17 +104,19 @@ class QueueItem {
 /**
  * @typedef {ReplySettlement & { send: Issued }} AdjacentRow
  */
-// Send IDs are unique within a window. Keep them in issue order until a
-// reordered reply or partial retirement needs an index.
+// A partial reply can retire the front of a batch before more sends arrive.
+// Keep the suffix in issue order. Only reordering or overflow needs an index.
 export class OrderedSends {
     indexed = (/**
      * @type {KeyTable<Issued>}
      */
     (new KeyTable()));
-    /**
-     * @type {Issued[]}
+    run = (/**
+     * @type {(Issued | undefined)[]}
      */
-    run = [];
+    (new Array(callsMax)));
+    head = 0;
+    count = 0;
     /**
      * @type {Issued[]}
      */
@@ -123,18 +125,27 @@ export class OrderedSends {
     /**
      * @returns {number}
      */
-    get size() { return this.run.length || this.indexed.size; }
+    get size() { return this.count || this.indexed.size; }
     /**
-     * @returns {Iterable<Issued>}
+     * @returns {IterableIterator<Issued>}
      */
-    values() { return this.run.length ? this.run : this.indexed.values(); }
+    *values() {
+        if (!this.count)
+            return yield* this.indexed.values();
+        for (let i = 0; i < this.count; i++)
+            yield (/**
+             * @type {Issued}
+             */
+            (this.run[(this.head + i) % callsMax]));
+    }
     /**
      * @returns {void}
      */
     clear() {
         for (const { item } of this.values())
             item.inFlight = undefined;
-        empty(this.run);
+        this.run.fill(undefined);
+        this.head = this.count = 0;
         this.indexed.clear();
         this.bytes = 0n;
     }
@@ -147,10 +158,11 @@ export class OrderedSends {
         if (charge)
             this.bytes += charge;
         issued.item.inFlight = issued.id;
-        if (this.indexed.size === 0 && this.run.length < callsMax)
-            this.run.push(issued);
+        if (this.indexed.size === 0 && this.count < callsMax) {
+            this.run[(this.head + this.count++) % callsMax] = issued;
+        }
         else {
-            if (this.run.length)
+            if (this.count)
                 this.indexRun();
             this.indexed.set(issued.id, issued);
         }
@@ -159,18 +171,18 @@ export class OrderedSends {
      * @returns {void}
      */
     indexRun() {
-        const run = this.run;
-        for (let i = 0; i < run.length; i++)
-            this.indexed.set(run[i].id, run[i]);
-        empty(run);
+        for (const issued of this.values())
+            this.indexed.set(issued.id, issued);
+        this.run.fill(undefined);
+        this.head = this.count = 0;
     }
     /**
      * @param {bigint} id
      * @returns {Issued | undefined}
      */
     get(id, offset = 0) {
-        if (this.run.length) {
-            const issued = this.run[offset];
+        if (this.count) {
+            const issued = this.run[(this.head + offset) % callsMax];
             if (issued?.id === id)
                 return issued;
             this.indexRun();
@@ -224,16 +236,31 @@ export class OrderedSends {
         (undefined))));
         this.pool.push(issued);
     }
-    // The caller validated count distinct live sends and committed their settlement.
+    // Successful offset lookups prove a prefix unless a mismatch built the
+    // index. Retire only after the caller has committed all distinct replies.
     /**
      * @param {number} count
      * @returns {boolean}
      */
     retireRun(count) {
-        if (!count || count !== this.run.length)
+        if (!count || count > this.count)
             return false;
-        empty(this.run);
-        this.bytes = 0n;
+        let head = this.head;
+        if (count === this.count)
+            this.bytes = 0n;
+        else {
+            for (let i = 0; i < count; i++)
+                this.bytes -= (/**
+                 * @type {Issued}
+                 */
+                (this.run[(head + i) % callsMax])).bytes;
+        }
+        for (let i = 0; i < count; i++) {
+            this.run[head] = undefined;
+            head = (head + 1) % callsMax;
+        }
+        this.count -= count;
+        this.head = this.count ? head : 0;
         return true;
     }
     /**
@@ -241,12 +268,13 @@ export class OrderedSends {
      * @returns {void}
      */
     delete(issued) {
-        if (this.run.length === 1) {
-            this.run.pop();
-            this.bytes = 0n;
+        if (this.run[this.head] === issued) {
+            this.run[this.head] = undefined;
+            this.head = --this.count ? (this.head + 1) % callsMax : 0;
+            this.bytes = this.count ? this.bytes - issued.bytes : 0n;
         }
         else {
-            if (this.run.length)
+            if (this.count)
                 this.indexRun();
             this.indexed.delete(issued.id);
             this.bytes -= issued.bytes;
@@ -400,6 +428,10 @@ export class Queues {
      */
     isDefaultClock;
     /**
+     * @type {boolean}
+     */
+    memoryRows;
+    /**
      * @type {Deadlines}
      */
     deadlines;
@@ -409,6 +441,7 @@ export class Queues {
     constructor(host) {
         this.host = host;
         this.isDefaultClock = host.clock === defaultClock;
+        this.memoryRows = memoryLedger in host.storage;
         this.deadlines = new Deadlines(host.clock, () => { host.enqueueVoid(() => this.sweep()); });
     }
     /**
@@ -602,11 +635,16 @@ export class Queues {
      */
     submit(call, queue, key, order, deadlineMs, signal) {
         const at = this.isDefaultClock ? Date.now() : Math.max(0, Math.floor(this.host.clock.now()));
+        // Memory dispatch fills these fields in place. Keep the row layout stable
+        // through issue and settlement, and keep absent fields out of storage patches.
         /**
          * @type {Stored}
          */
         const record = deadlineMs === undefined
-            ? { queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at }
+            ? this.memoryRows
+                ? { queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at,
+                    position: undefined, sent: undefined, delivery: undefined }
+                : { queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at }
             : { queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at, deadlineMs };
         const managedScope = this.host.managedScope();
         const item = new QueueItem(managedScope === undefined ? record : { ...record, managedScope }, queue, call, false);
@@ -747,8 +785,14 @@ export class Queues {
              * @type {Record<string, Stored>}
              */
             const writes = Object.create(null);
-            for (let i = 0; i < count; i++)
-                writes[active[i].key] = records[i];
+            for (let i = 0; i < count; i++) {
+                const item = active[i], record = records[i];
+                if (this.memoryRows && record.deadlineMs === undefined) {
+                    const { position, sent, delivery, ...stored } = record;
+                    item.record = stored;
+                }
+                writes[item.key] = item.record;
+            }
             return this.host.patch({}, writes);
         }
         finally {

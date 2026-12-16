@@ -28,7 +28,6 @@ export declare class OrderedDispatch {
     private readonly scratchBatchClaims;
     private readonly scratchBatchItems;
     private readonly scratchBatchPrices;
-    private readonly scratchIssueEntries;
     private readonly frameScratch;
     private readonly scratchThrough;
     private readonly scratchRows;

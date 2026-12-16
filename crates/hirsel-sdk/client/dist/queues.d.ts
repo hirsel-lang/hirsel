@@ -68,10 +68,12 @@ export interface AdjacentRow extends ReplySettlement {
 export declare class OrderedSends {
     private readonly indexed;
     private readonly run;
+    private head;
+    private count;
     private readonly pool;
     bytes: bigint;
     get size(): number;
-    values(): Iterable<Issued>;
+    values(): IterableIterator<Issued>;
     clear(): void;
     add(issued: Issued, charge?: bigint): void;
     private indexRun;
@@ -188,6 +190,7 @@ export declare class Queues {
     private submitItems?;
     private submitReceipt?;
     private readonly isDefaultClock;
+    private readonly memoryRows;
     readonly deadlines: Deadlines;
     constructor(host: Host);
     private addHeld;

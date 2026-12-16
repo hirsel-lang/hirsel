@@ -12,7 +12,7 @@ import { callHeader, callsMax, entryKey, OrderedFrameScratch, startCost } from '
  */
 import { mintStream, unrecovered } from './lanes.js';
 /**
- * @import {InstallationRows, MemoryIssueEntry, MemoryLedger, MemorySettleEntry, MemorySlot, OwedDelivery, QueueHeader, Stored, StreamRecord} from './persistence.js'
+ * @import {InstallationRows, MemoryLedger, MemorySettleEntry, MemorySlot, OwedDelivery, QueueHeader, Stored, StreamRecord} from './persistence.js'
  */
 import { emptyStream, maxU64, sameCaller, streamHex } from './persistence.js';
 import { intentBytes } from './publication-driver.js';
@@ -128,10 +128,6 @@ export class OrderedDispatch {
      * @type {number[]}
      */
     scratchBatchPrices = [];
-    /**
-     * @type {(MemoryIssueEntry & {sendId: bigint})[]}
-     */
-    scratchIssueEntries = [];
     frameScratch = new OrderedFrameScratch();
     /**
      * @type {Claim[]}
@@ -947,8 +943,7 @@ export class OrderedDispatch {
         if (acquired !== undefined && acquired instanceof Promise)
             return this.issueFailed(acquired);
         if (acquired) {
-            const ledger = acquired, entries = this.scratchIssueEntries, fs = this.frameScratch;
-            const { handles, epochs, keys, positions, slots, deadlines, args, onces } = fs, stamp = ++this.issueStamp;
+            const ledger = acquired, fs = this.frameScratch, entries = fs.entries, stamp = ++this.issueStamp;
             let ok = true, physical = callHeader, sendId = window.nextSend;
             const defaultDeadline = this.host.deadline();
             /**
@@ -987,6 +982,12 @@ export class OrderedDispatch {
                     const allocate = !once && r.position === undefined;
                     if (allocate)
                         claim.issueAllocated = position;
+                    const key = this.key(item), handle = (/**
+                     * @type {bigint}
+                     */
+                    (claim.handle)), epoch = claim.record.ordered.epoch;
+                    const binding = item.call.binding?.slot ?? 0xffffffff, arg = r.args;
+                    const deadline = r.deadlineMs === undefined ? defaultDeadline : Math.max(0, Math.min(defaultDeadline, r.at + r.deadlineMs - (nowClock ??= this.host.clock())));
                     if (i < entries.length) {
                         const e = entries[i];
                         e.sendId = sendId;
@@ -995,21 +996,15 @@ export class OrderedDispatch {
                         e.position = position;
                         e.once = once;
                         e.allocate = allocate;
+                        e.key = key;
+                        e.handle = handle;
+                        e.epoch = epoch;
+                        e.binding = binding;
+                        e.arg = arg;
+                        e.deadline = deadline;
                     }
                     else
-                        entries.push({ sendId, stream: name, slot, position, once, allocate });
-                    const key = this.key(item);
-                    handles[i] = (/**
-                     * @type {bigint}
-                     */
-                    (claim.handle));
-                    epochs[i] = claim.record.ordered.epoch;
-                    keys[i] = key;
-                    positions[i] = position;
-                    slots[i] = item.call.binding?.slot ?? 0xffffffff;
-                    args[i] = r.args;
-                    onces[i] = once;
-                    deadlines[i] = r.deadlineMs === undefined ? defaultDeadline : Math.max(0, Math.min(defaultDeadline, r.at + r.deadlineMs - (nowClock ??= this.host.clock())));
+                        entries.push({ sendId, stream: name, slot, position, once, allocate, key, handle, epoch, binding, arg, deadline });
                     physical += 52 + key.length + r.args.length;
                 }
                 if (ok) {
@@ -1061,6 +1056,7 @@ export class OrderedDispatch {
             if (this.host.sendOrdered && physical <= window.frameMax) {
                 window.spendOrdered(count, totalCost);
                 const cursorLimit = Math.min(64, Math.floor((window.frameMax - physical) / 24));
+                fs.size = physical;
                 this.host.sendOrdered(fs, count, cursorLimit > 0 ? this.fillCursors(cursorLimit, false) : 0);
                 fs.clearRefs(count);
                 return true;
@@ -1069,10 +1065,12 @@ export class OrderedDispatch {
              * @type {CallStart[]}
              */
             const starts = new Array(count);
-            for (let i = 0; i < count; i++)
-                starts[i] = { tag: onces[i] ? 'OnceStart' : 'NumberedStart', values: [args[i].length, {
-                            handle: handles[i], epoch: epochs[i], key: keys[i], position: positions[i], slot: slots[i], deadline_ms: deadlines[i], arg: args[i], trace: { tag: 'None' }
+            for (let i = 0; i < count; i++) {
+                const { once, arg, handle, epoch, key, position, binding, deadline } = entries[i];
+                starts[i] = { tag: once ? 'OnceStart' : 'NumberedStart', values: [arg.length, {
+                            handle, epoch, key, position, slot: binding, deadline_ms: deadline, arg, trace: { tag: 'None' }
                         }] };
+            }
             fs.clearRefs(count);
             for (const frame of window.frames(starts, room => this.cursors(room, false)))
                 this.host.send(frame);

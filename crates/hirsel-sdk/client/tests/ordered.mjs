@@ -469,3 +469,82 @@ test('ordered sends keep full IDs, charges and issue order across the run limit'
   check([]);
   assert.ok(items.every(row => row.item.inFlight === undefined));
 });
+
+test('partial retirement preserves exact byte charges through wraparound and reordered refill', async () => {
+  const {OrderedSends} = await import(`${sdk.dir}/queues.js`);
+  const {callsMax} = await import(`${sdk.dir}/credit.js`);
+  const sends = new OrderedSends(), live = [];
+  let id = (1n << 63n) + 1n;
+  const refill = () => {
+    while (live.length < callsMax) {
+      const row = {id, item: {}, bytes: id % 997n + 1n};
+      id += 3n;
+      live.push(row);
+      sends.add(row);
+    }
+  };
+  const check = () => {
+    assert.equal(sends.size, live.length);
+    assert.deepEqual([...sends.values()], live);
+    assert.equal(sends.bytes, live.reduce((n, row) => n + row.bytes, 0n));
+    live.forEach((row, i) => assert.equal(sends.get(row.id, i), row));
+  };
+  for (const n of [1, 17, callsMax - 3, 5]) {
+    refill();
+    check();
+    assert.equal(sends.retireRun(n), true);
+    live.splice(0, n);
+    check();
+    sends.delete(live.shift());
+    check();
+  }
+  refill();
+  check();
+  const late = live.splice(-2, 1)[0];
+  assert.equal(sends.get(late.id), late);
+  assert.equal(sends.retireRun(1), false);
+  sends.delete(late);
+  check();
+  sends.clear();
+  assert.ok(live.every(row => row.item.inFlight === undefined));
+});
+
+test('ordered issue rows encode the exact Call bytes when batch and cursor counts shrink', async () => {
+  const {CallWriter, OrderedFrameScratch, callHeader} = await import(`${sdk.dir}/credit.js`);
+  const writer = new CallWriter(), scratch = new OrderedFrameScratch();
+  const high = (1n << 64n) - 1n;
+  for (let i = 0; i < 6; i++) {
+    scratch.entries.push({once: i % 2 === 0, handle: high - BigInt(i), epoch: high, position: BigInt(i),
+      key: bytes(i, 2, 3), arg: new Uint8Array(i * 19).fill(i + 1), binding: 17 + i, deadline: 91 - i});
+    scratch.cursors.push({handle: BigInt(i), epoch: high, through: high - BigInt(i)});
+  }
+  for (const [count, cursors] of [[6, 6], [3, 0], [2, 1], [4, 3]]) {
+    scratch.size = callHeader;
+    const starts = scratch.entries.slice(0, count).map(({once, handle, epoch, position, key, arg, binding, deadline}) => {
+      scratch.size += 52 + key.length + arg.length;
+      return {tag: once ? 'OnceStart' : 'NumberedStart', values: [arg.length, {
+        handle, epoch, position, key, arg, slot: binding, deadline_ms: deadline, trace: none}]};
+    });
+    const expected = Frame.encode({tag: 'Call', values: [starts, scratch.cursors.slice(0, cursors)]});
+    assert.deepEqual(writer.encodeOrdered(scratch, count, cursors), expected);
+  }
+  scratch.clearRefs(6);
+  assert.ok(scratch.entries.every(row => !row.key.length && !row.arg.length));
+});
+
+test('overriding memory storage sees only the fields in the original submission', async t => {
+  const {client, storage, calls} = await openOrdered(t, [want], 2);
+  const patches = [];
+  const patch = storage.patch.bind(storage);
+  storage.patch = (scope, streams, queue) => {
+    for (const record of Object.values(queue)) if (record) patches.push(Object.keys(record).sort());
+    return patch(scope, streams, queue);
+  };
+  const pending = client.call(want, bytes(4), raw => raw[0]);
+  const done = Promise.allSettled([pending]);
+  await pending.stored;
+  assert.deepEqual(patches[0], ['args', 'at', 'caller', 'intent', 'key', 'order', 'queue', 'want']);
+  await t.waitFor(() => assert.equal(calls.length, 1));
+  await client.close();
+  await done;
+});

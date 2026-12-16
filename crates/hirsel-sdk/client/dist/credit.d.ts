@@ -1,3 +1,4 @@
+import type { MemoryIssueEntry } from './persistence.js';
 import type { CallCredit, CallStart, Frame, SettledCursor, Want, WindowWant } from './protocol/frame.js';
 import { type Clock } from './browser.js';
 export declare function entryKey(want: Want): Uint8Array;
@@ -9,16 +10,18 @@ export declare const callItemBytes: (arg: Uint8Array, frameMax?: number) => numb
 export declare const localItemBytes: (arg: Uint8Array, frameMax?: number) => number;
 export declare function startHeader(start: CallStart): number;
 export declare class OrderedFrameScratch {
-    readonly handles: bigint[];
-    readonly epochs: bigint[];
-    readonly keys: Uint8Array[];
-    readonly positions: bigint[];
-    readonly slots: number[];
-    readonly deadlines: number[];
-    readonly args: Uint8Array[];
-    readonly onces: boolean[];
+    readonly entries: (MemoryIssueEntry & {
+        sendId: bigint;
+        handle: bigint;
+        epoch: bigint;
+        key: Uint8Array;
+        binding: number;
+        deadline: number;
+        arg: Uint8Array;
+    })[];
     readonly cursors: SettledCursor[];
-    clearRefs(count?: number): void;
+    size: number;
+    clearRefs(count: number): void;
 }
 export declare class CallWriter {
     private bytes;

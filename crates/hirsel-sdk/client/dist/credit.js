@@ -1,4 +1,7 @@
 /**
+ * @import {MemoryIssueEntry} from './persistence.js'
+ */
+/**
  * @import {CallCredit, CallStart, Frame, SettledCursor, Want, WindowWant} from './protocol/frame.js'
  */
 /**
@@ -60,53 +63,27 @@ export function startHeader(start) {
         default: return 52 + start.values[1].key.length + trace;
     }
 }
-// Reusable flat scratch arrays for encoding an unchunked ordered Call frame without CallStart AST objects.
+// The memory ledger and the wire writer consume the same validated issue rows.
+// The byte count excludes cursors, which are selected after the ledger commits.
 export class OrderedFrameScratch {
     /**
-     * @type {bigint[]}
+     * @type {(MemoryIssueEntry & {sendId: bigint; handle: bigint; epoch: bigint; key: Uint8Array;
+        binding: number; deadline: number; arg: Uint8Array})[]}
      */
-    handles = [];
-    /**
-     * @type {bigint[]}
-     */
-    epochs = [];
-    /**
-     * @type {Uint8Array[]}
-     */
-    keys = [];
-    /**
-     * @type {bigint[]}
-     */
-    positions = [];
-    /**
-     * @type {number[]}
-     */
-    slots = [];
-    /**
-     * @type {number[]}
-     */
-    deadlines = [];
-    /**
-     * @type {Uint8Array[]}
-     */
-    args = [];
-    /**
-     * @type {boolean[]}
-     */
-    onces = [];
+    entries = [];
     /**
      * @type {SettledCursor[]}
      */
     cursors = [];
+    size = 0;
     /**
+     * @param {number} count
      * @returns {void}
      */
-    clearRefs(count = this.keys.length) {
-        const empty = emptyBytes;
-        const n = count < this.keys.length ? count : this.keys.length;
-        for (let i = 0; i < n; i++) {
-            this.keys[i] = empty;
-            this.args[i] = empty;
+    clearRefs(count) {
+        for (let i = 0; i < count && i < this.entries.length; i++) {
+            const row = this.entries[i];
+            row.key = row.arg = emptyBytes;
         }
     }
 }
@@ -272,27 +249,25 @@ export class CallWriter {
      * @returns {Uint8Array}
      */
     encodeOrdered(scratch, count, cursorCount) {
-        const { handles, epochs, keys, positions, slots, deadlines, args, onces, cursors } = scratch;
-        let size = callHeader + 24 * cursorCount;
-        for (let i = 0; i < count; i++)
-            size += 52 + keys[i].length + args[i].length;
+        const { entries, cursors } = scratch;
+        const size = scratch.size + 24 * cursorCount;
         this.ensure(size);
         const { bytes, view } = this;
         view.setUint32(0, 1, true);
         view.setUint32(4, count, true);
         let at = 8;
         for (let i = 0; i < count; i++) {
-            const key = keys[i], arg = args[i];
-            view.setUint32(at, onces[i] ? 3 : 2, true);
+            const { key, arg, once, handle, epoch, position, binding, deadline } = entries[i];
+            view.setUint32(at, once ? 3 : 2, true);
             view.setUint32(at + 4, arg.length, true);
-            view.setBigUint64(at + 8, handles[i], true);
-            view.setBigUint64(at + 16, epochs[i], true);
+            view.setBigUint64(at + 8, handle, true);
+            view.setBigUint64(at + 16, epoch, true);
             view.setUint32(at + 24, key.length, true);
             bytes.set(key, at + 28);
             at += 28 + key.length;
-            view.setBigUint64(at, positions[i], true);
-            view.setUint32(at + 8, slots[i], true);
-            view.setUint32(at + 12, deadlines[i], true);
+            view.setBigUint64(at, position, true);
+            view.setUint32(at + 8, binding, true);
+            view.setUint32(at + 12, deadline, true);
             view.setUint32(at + 16, arg.length, true);
             bytes.set(arg, at + 20);
             at += 20 + arg.length;
