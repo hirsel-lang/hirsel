@@ -15,12 +15,29 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = (
     'README.md',
+    'docs/FAQ.md',
+    'docs/FIRST-DAY.md',
     'docs/building.md',
     'docs/PRIMER.md',
     'docs/COOKBOOK.md',
     'core/programs/store/STORE-SPEC.md',
     'core/programs/runner/RUNNER-SPEC.md',
 )
+ONBOARDING_INSTALL_SECTIONS = (
+    ('README.md', 'Install'),
+    ('docs/FAQ.md', 'Which release do I install?'),
+    ('docs/FAQ.md', 'Ubuntu on WSL2'),
+    ('docs/FIRST-DAY.md', 'Install'),
+)
+RELEASE_NOTE_TAG = re.compile(r'^v(\d+)\.(\d+)\.(\d+)(?:-(.+))?$')
+INSTALL_DOWNLOAD_TAG = re.compile(
+    r'https://github\.com/hirsel-lang/hirsel/releases/download/(v[0-9A-Za-z.+-]+)/install\.sh'
+)
+INSTALL_VERSION_PIN = re.compile(r'\bHIRSEL_VERSION=(v[0-9A-Za-z.+-]+)\b')
+RELEASE_TAG_LINK = re.compile(
+    r'https://github\.com/hirsel-lang/hirsel/releases/tag/(v[0-9A-Za-z.+-]+)'
+)
+MACOS_STANDALONE_TAG = 'v0.4.2-pre'
 DRIVER = 'crates/hirsel-cli-args/src/lib.rs'
 EXEMPT = r'<!-- doc-ref: (historical|planned|external) -->'
 CODE_SPAN = re.compile(r'(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)(?:[ \t]*' + EXEMPT + r')?')
@@ -85,7 +102,58 @@ def references(document):
                     yield line_no, span[2].strip()
 
 
+def latest_release_tag(root):
+    releases_dir = root / 'docs/releases'
+    candidates = []
+    for path in releases_dir.glob('v*.md'):
+        match = RELEASE_NOTE_TAG.fullmatch(path.stem)
+        if not match:
+            continue
+        major, minor, patch, pre = match.groups()
+        key = (int(major), int(minor), int(patch), pre is None, pre or '')
+        candidates.append((key, path.stem))
+    if not candidates:
+        raise ValueError('docs/releases: no release note files found')
+    return max(candidates)[1]
+
+
+def markdown_section(document, heading):
+    marker = f'## {heading}\n'
+    _, found, rest = document.partition(marker)
+    if not found:
+        return None
+    return rest.partition('\n## ')[0]
+
+
+def check_onboarding_release_versions(root):
+    latest = latest_release_tag(root)
+    canonical = (
+        f'curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/{latest}/install.sh'
+        f' | env HIRSEL_VERSION={latest} sh'
+    )
+    checked_docs = {}
+    for rel_path, heading in ONBOARDING_INSTALL_SECTIONS:
+        text = checked_docs.setdefault(rel_path, (root / rel_path).read_text(encoding='utf-8'))
+        section = markdown_section(text, heading)
+        if section is None:
+            yield f'{rel_path}: missing section ## {heading}'
+            continue
+        if canonical not in section:
+            yield f'{rel_path} (## {heading}): Linux install command must target {latest}'
+        for tag in RELEASE_TAG_LINK.findall(section):
+            if tag != latest and tag != MACOS_STANDALONE_TAG:
+                yield f'{rel_path} (## {heading}): release tag link {tag} drifts from latest {latest}'
+    for rel_path, text in checked_docs.items():
+        for tag in INSTALL_DOWNLOAD_TAG.findall(text):
+            if tag != latest:
+                yield f'{rel_path}: installer URL tag {tag} drifts from latest {latest}'
+        for tag in INSTALL_VERSION_PIN.findall(text):
+            if tag != latest:
+                yield f'{rel_path}: HIRSEL_VERSION={tag} drifts from latest {latest}'
+
+
 def check(root):
+    yield from check_onboarding_release_versions(root)
     packing_terms = subprocess.run(
         ['git', 'grep', '--untracked', '-nIiE', '(^|[^[:alnum:]])workshops?([^[:alnum:]]|$)',
          '--', 'docs/spec', 'crates', 'tools/buck2'],

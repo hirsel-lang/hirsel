@@ -221,21 +221,21 @@ The test saves a note and waits until it is on disk, cuts power to a simulated d
 1. `hirsel check`: 0.14 s for the CLI example, 0.60 s for the Place. Types, ownership and capabilities, checked before anything runs.
 2. `hirsel audit`: 0.25 s for the Decimal example. The authority each locked non-toolchain dependency can reach.
 3. `hirsel test`: 0.26 s for the CLI example, 4.7 s for the Place. Deterministic simulation: a seeded power cut, and a clock that moves only when the test moves it. The Place test itself runs in 0.06 s; the rest builds its test binary.
-4. `hirsel build`: 0.34 s for the CLI example. `hirsel build --release` produces a binary for the selected target. To host a Place, install a compatible host with `sudo hirsel up` and follow [Deploy a Place for `v0.4.4-pre`](https://github.com/hirsel-lang/hirsel/blob/v0.4.4-pre/docs/DEPLOY.md) for its operator context and plan.
+4. `hirsel build`: 0.34 s for the CLI example. `hirsel build --release` produces a binary for the selected target. To host a Place, install a compatible host with `sudo hirsel up` and follow [Deploy a Place](docs/DEPLOY.md) for its operator context and plan.
 
 > Wall time, median of 7 runs with a source edit before each, hirsel 0.4.4-pre on an AMD Ryzen 9 5950X (16 cores, Linux 7.0, load average about 7, warm shared Hirsel cache), 2026-12-04.
 
 ## Install
 
-Hirsel is in pre-release. `v0.4.4-pre` ships Linux x86-64 and ARM64 builds for glibc 2.28 or later. The Apple Silicon build of that release is still in qualification.
+Hirsel is in pre-release. `v0.5.2-pre` ships Linux x86-64 and ARM64 builds for glibc 2.28 or later. Host-built Linux prereleases carry the release signature and no GitHub attestation (the installer uses `--verify signature` by default). The Apple Silicon build of this release is still in qualification.
 
-Install `v0.4.4-pre` on Linux.
+Install `v0.5.2-pre` on Linux.
 
 ```sh
-curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.4.4-pre/install.sh | env HIRSEL_VERSION=v0.4.4-pre sh
+curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
 ```
 
-On Apple Silicon with macOS 26 or later, use the [`v0.4.2-pre` installer](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.2-pre). For Windows 11, see the [Ubuntu WSL2 install steps](docs/FAQ.md#ubuntu-on-wsl2). WSL2 is pending a desktop smoke test.
+On Apple Silicon with macOS 26 or later, use the [`v0.4.2-pre` installer](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.2-pre) for the standalone workflow. For Windows 11, see the [Ubuntu WSL2 install steps](docs/FAQ.md#ubuntu-on-wsl2). WSL2 is pending a desktop smoke test.
 
 Open a new terminal and start a minimal project.
 
@@ -283,7 +283,7 @@ Libraries at [github.com/hirsel-lang](https://github.com/hirsel-lang) include:
 - Data and storage. [PostgreSQL](https://github.com/hirsel-lang/postgres), [SQLite](https://github.com/hirsel-lang/sqlite), [formats](https://github.com/hirsel-lang/formats), [search](https://github.com/hirsel-lang/search), [vectors](https://github.com/hirsel-lang/vector), [documents](https://github.com/hirsel-lang/doc), [durable effects](https://github.com/hirsel-lang/durable) and [blob upload and download](https://github.com/hirsel-lang/blob).
 - Tools and text. [LLM clients](https://github.com/hirsel-lang/llm), [MCP clients and servers](https://github.com/hirsel-lang/mcp), [math](https://github.com/hirsel-lang/math), [regex](https://github.com/hirsel-lang/regex), [Markdown](https://github.com/hirsel-lang/markdown) and [CLI tools](https://github.com/hirsel-lang/cli).
 
-Apps written in Hirsel include [Lash](https://github.com/hirsel-lang/lash), [Fank](https://github.com/hirsel-lang/fank), [One Million Checkboxes](https://github.com/hirsel-lang/checkboxes) and [Brownout](https://github.com/hirsel-lang/brownout).
+Apps written in Hirsel include [Lash](https://github.com/hirsel-lang/lash), [One Million Checkboxes](https://github.com/hirsel-lang/checkboxes) and [Brownout](https://github.com/hirsel-lang/brownout).
 
 The toolchain ships a pinned Global route for the unwitnessed preview registry at [pkg.hirsel.ai](https://pkg.hirsel.ai). Run `hirsel add <scope>/<pkg>@1` to add a package, then `hirsel audit` to inspect its authority.
 

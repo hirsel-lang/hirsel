@@ -2,15 +2,19 @@
 
 ## Which release do I install?
 
-Use `v0.4.4-pre` or later for the Place quickstart. [`v0.4.4-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.4-pre) has Linux x86-64 and ARM64 assets for glibc 2.28 or later. The Apple Silicon asset is still in qualification. For macOS 26 or later, you can install [`v0.4.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.2-pre) for the standalone workflow.
+Install [`v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 or ARM64 (glibc 2.28 or later). Host-built Linux prereleases carry the release signature and no GitHub attestation; the installer verifies the release signature (`--verify signature`). The Place quickstart requires `v0.4.4-pre` or later. The Apple Silicon asset is still in qualification; on macOS 26 or later, install [`v0.4.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.2-pre) for the standalone workflow.
+
+```sh
+curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
+```
 
 On Linux, `uname -m` reports `x86_64` or `aarch64`. Check glibc with `getconf GNU_LIBC_VERSION`. On macOS, use `sw_vers -productVersion` to check the OS.
 
-Install from the shell and open a fresh terminal. Confirm your selection with `hirsel version`. For an exact tag, set `HIRSEL_VERSION` as shown in [Building and running](building.md#the-installation). Use the guides shipped with your version if the online docs describe a newer command. `hirsel explain first-day` opens the installed first-day guide.
+Open a fresh terminal and confirm your selection with `hirsel version`. For another tag, set `HIRSEL_VERSION` as shown in [Building and running](building.md#the-installation). Use the guides shipped with your version if the online docs describe a newer command: `hirsel docs show guide/first-day` (or `hirsel explain first-day` on earlier releases).
 
 ## Ubuntu on WSL2
 
-Windows 11 with Ubuntu on WSL2 is pending a desktop smoke test. Try the Linux toolchain in the guest. Before installing, check that the release ships an asset for the guest CPU. `v0.4.4-pre` has Linux assets for x86-64 and ARM64.
+Windows 11 with Ubuntu on WSL2 is pending a desktop smoke test. Try the Linux toolchain in the guest. Before installing, check that the release ships an asset for the guest CPU. `v0.5.2-pre` has Linux assets for x86-64 and ARM64.
 
 If you need to install WSL, run the following in an administrator PowerShell window. Restart if prompted. Open the distribution to set up your Linux account.
 
@@ -32,7 +36,7 @@ In Ubuntu, as your normal user, install the matching Linux release. Keep your pr
 uname -m
 mkdir -p ~/src
 cd ~/src
-curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.4.4-pre/install.sh | env HIRSEL_VERSION=v0.4.4-pre sh
+curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
 ```
 
 Open a new Ubuntu terminal after installation.

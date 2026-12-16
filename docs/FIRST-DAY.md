@@ -2,13 +2,17 @@
 
 ## Install
 
-Install [Hirsel v0.5.0-pre](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.0-pre), then open a new terminal and check the installed version.
+Install [Hirsel `v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 or ARM64 (glibc 2.28 or later). For macOS (Apple Silicon `v0.4.2-pre` standalone workflow) or Windows 11 WSL2, see [Which release do I install?](FAQ.md#which-release-do-i-install).
+
+```sh
+curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
+```
+
+Open a new terminal and check the installed version.
 
 ```sh
 hirsel version
 ```
-
-On Windows 11, follow the [Ubuntu WSL2 setup](FAQ.md#ubuntu-on-wsl2). WSL2 is pending a desktop smoke test.
 
 ## Run an application
 
