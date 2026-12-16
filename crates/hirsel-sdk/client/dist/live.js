@@ -1,6 +1,6 @@
 export * from './dynamic.js';
 /**
- * @import {EventTransport, Options, State} from './client-api.js'
+ * @import {EventTransport, Transport, Options, State} from './client-api.js'
  */
 import { resolveSettings, ClientError, StorageVersion, WindowRefused, connectionError } from './client-api.js';
 export { Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused } from './client-api.js';
@@ -579,6 +579,26 @@ export class Client extends Session {
         if (current(this.phase, { epoch }))
             this.readyResolve();
     }
+    // Only the original dispatch may borrow a generated writer. Overrides and taps
+    // can retain arguments, so they receive an independent encoding.
+    #direct = this.plainReduce;
+    static #queue = Client.prototype.queueCall;
+    /** @internal */
+    /**
+     * @template R
+     * @param {Transport} client
+     * @param {Transport['call']} call
+     * @param {Want} want
+     * @param {Uint8Array} args
+     * @param {(bytes: Uint8Array) => R} decode
+     * @param {CallOptions} [options]
+     * @returns {PendingCall<Outcome<R>>}
+     */
+    static callWithScratch(client, call, want, args, decode, options) {
+        if (call === nativeCall && #direct in client && client.#direct)
+            return Reflect.apply(Client.#queue, client, [want, args, decode, options, undefined, true]);
+        return Reflect.apply(call, client, [want, new Uint8Array(args), decode, options]);
+    }
     /**
      * @template R
      * @param {Want} want
@@ -627,7 +647,7 @@ export class Client extends Session {
      * @param {HttpRequest} [http]
      * @returns {PendingCall<Outcome<R>>}
      */
-    queueCall(want, args, decode, options, http) {
+    queueCall(want, args, decode, options, http, scratch = false) {
         const signal = options?.signal, key = options?.queue ?? '';
         const intent = this.intentPrefix | ++this.nextIntent;
         if (this.managed && (http || !this.canCall()))
@@ -678,7 +698,7 @@ export class Client extends Session {
         }
         else {
             const wire = stored ? deadlineMs : deadlineMs ?? this.settings.deadlineMs;
-            const host = this.reduce({ tag: 'Host', value: { tag: 'Call', values: [intentBytes(intent), entry, args,
+            const host = this.reduce({ tag: 'Host', value: { tag: 'Call', values: [intentBytes(intent), entry, scratch ? new Uint8Array(args) : args,
                         wire === undefined ? { tag: 'None' } : { tag: 'Some', value: wire }, queueBytes] } }, intent);
             if (host.refusal.tag === 'Some')
                 return (/**
@@ -1720,3 +1740,5 @@ export class Client extends Session {
         });
     }
 }
+const nativeCall = Client.prototype.call;
+export const callWithScratch = Client.callWithScratch;

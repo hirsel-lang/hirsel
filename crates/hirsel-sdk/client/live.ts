@@ -1,5 +1,5 @@
 export * from './dynamic.js';
-import {resolveSettings, ClientError, StorageVersion, WindowRefused, connectionError, type EventTransport, type Options, type State} from './client-api.js';
+import {resolveSettings, ClientError, StorageVersion, WindowRefused, connectionError, type EventTransport, type Transport, type Options, type State} from './client-api.js';
 export {Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused} from './client-api.js';
 export type {EntryKind, EventTransport, Identity, Options, State, Transport} from './client-api.js';
 import {listenForBrowserWake} from './browser.js';
@@ -360,6 +360,17 @@ export class Client extends Session implements EventTransport {
     await this.subscribeAll();
     if (current(this.phase, {epoch})) this.readyResolve();
   }
+  // Only the original dispatch may borrow a generated writer. Overrides and taps
+  // can retain arguments, so they receive an independent encoding.
+  readonly #direct = this.plainReduce;
+  static readonly #queue = Client.prototype.queueCall;
+  /** @internal */
+  static callWithScratch<R>(client: Transport, call: Transport['call'], want: Want, args: Uint8Array,
+    decode: (bytes: Uint8Array) => R, options?: CallOptions): PendingCall<Outcome<R>> {
+    if (call === nativeCall && #direct in client && client.#direct)
+      return Reflect.apply(Client.#queue, client, [want, args, decode, options, undefined, true]);
+    return Reflect.apply(call, client, [want, new Uint8Array(args), decode, options]);
+  }
   call<R>(want: Want, args: Uint8Array, decode: (bytes: Uint8Array) => R, options?: CallOptions): PendingCall<Outcome<R>> {
     return this.queueCall(want, args, decode, options);
   }
@@ -381,7 +392,7 @@ export class Client extends Session implements EventTransport {
       undefined, {...request});
   }
   private queueCall<R>(want: Want, args: Uint8Array, decode: (bytes: Uint8Array) => R, options?: CallOptions,
-    http?: HttpRequest): PendingCall<Outcome<R>> {
+    http?: HttpRequest, scratch = false): PendingCall<Outcome<R>> {
     const signal = options?.signal, key = options?.queue ?? '';
     const intent = this.intentPrefix | ++this.nextIntent;
     if (this.managed && (http || !this.canCall())) return refused<R>(intent, new ClientError('CallDenied'));
@@ -406,7 +417,7 @@ export class Client extends Session implements EventTransport {
       admitted = direct;
     } else {
       const wire = stored ? deadlineMs : deadlineMs ?? this.settings.deadlineMs;
-      const host = this.reduce({tag: 'Host', value: {tag: 'Call', values: [intentBytes(intent), entry, args,
+      const host = this.reduce({tag: 'Host', value: {tag: 'Call', values: [intentBytes(intent), entry, scratch ? new Uint8Array(args) : args,
         wire === undefined ? {tag: 'None'} : {tag: 'Some', value: wire}, queueBytes]}}, intent);
       if (host.refusal.tag === 'Some') return refused<R>(intent, new ClientError(host.refusal.value.tag === 'Capacity' ? 'CallQueueFull' : host.refusal.value.tag));
       admitted = host.state.pending.get(intent)!;
@@ -948,3 +959,6 @@ export class Client extends Session implements EventTransport {
     });
   }
 }
+
+const nativeCall = Client.prototype.call;
+export const callWithScratch = Client.callWithScratch;

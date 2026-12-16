@@ -232,6 +232,30 @@ impl Schema {
             key,
         })
     }
+    fn small_record_width(&self) -> Option<usize> {
+        if self.key || self.root[0] != 19 {
+            return None;
+        }
+        let record = self.definitions.get(self.root[1].as_u64()? as usize)?;
+        if record["kind"] != 0 {
+            return None;
+        }
+        let mut size = 0;
+        for field in record["body"].as_array()? {
+            if field["removed"] == true {
+                continue;
+            }
+            size += match field["type"][0].as_u64()? {
+                1 | 3 | 7 => 1,
+                4 | 8 => 2,
+                2 | 5 | 9 | 11 => 4,
+                6 | 10 | 12 => 8,
+                _ => return None,
+            };
+        }
+        (1..=64).contains(&size).then_some(size)
+    }
+
     pub fn javascript(&self, name: &str) -> String {
         format!(
             "export const {name} = makeCodec({}, {}, {});\n",
@@ -552,6 +576,7 @@ fn generate_with_frame(
         "/** @param {{import('../client/live.js').{transport}}} client */\nexport function bind(client) {{\n"
     ));
     entries.push_str("const call = namespace(), subscribe = namespace(), subscribeDecoded = namespace(), room = namespace();\n");
+    let mut scratch = String::new();
     let mut calls = StubTypes::default();
     let mut subscriptions = StubTypes::default();
     let mut decoded = StubTypes::default();
@@ -559,7 +584,7 @@ fn generate_with_frame(
     for (i, entry) in ir.entries.iter().enumerate() {
         let args = entry.args;
         let arg_name = format!("Args{i}");
-        js.push_str(&args.javascript(&arg_name));
+
         dts.push_str(&args.declarations(&arg_name));
         let key = &entry.key;
         let at = |root: &str| {
@@ -576,7 +601,26 @@ fn generate_with_frame(
                 let result_name = format!("Result{i}");
                 js.push_str(&result.javascript(&result_name));
                 dts.push_str(&result.declarations(&result_name));
-                entries.push_str(&format!("{} = withEntry((/** @type {{codec.{arg_name}}} */ args, /** @type {{import('../client/live.js').CallOptions | undefined}} */ options) => client.call(want[{i}],codec.{arg_name}.encode(args),codec.{result_name}.decode,options), stub[{i}]);\n", at("call")));
+                let invoke = if let Some(size) = args.small_record_width() {
+                    if scratch.is_empty() {
+                        js.push_str(include_str!("sdk_record.js"));
+                        scratch.push_str(include_str!("sdk_call.js"));
+                    }
+                    js.push_str(&format!(
+                        "export const [{arg_name}, writer{i}] = smallRecord({}, {});\n",
+                        args.root,
+                        json!(args.definitions)
+                    ));
+                    dts.push_str(&format!("/** @internal */\nexport function writer{i}(bytes: Uint8Array): (value: {arg_name}) => void;\n"));
+                    scratch.push_str(&format!("const call{i} = smallCall({size}, codec.writer{i}, codec.{result_name}.decode);\n"));
+                    format!("call{i}(client,client.call,want[{i}],args,options)")
+                } else {
+                    js.push_str(&args.javascript(&arg_name));
+                    format!(
+                        "client.call(want[{i}],codec.{arg_name}.encode(args),codec.{result_name}.decode,options)"
+                    )
+                };
+                entries.push_str(&format!("{} = withEntry((/** @type {{codec.{arg_name}}} */ args, /** @type {{import('../client/live.js').CallOptions | undefined}} */ options) => {invoke}, stub[{i}]);\n", at("call")));
                 calls.insert(
                     key,
                     format!("((args: codec.{arg_name}, options?: CallOptions) => PendingCall<Outcome<codec.{result_name}>>) & {{readonly entry: Entry{i}}}"),
@@ -587,6 +631,7 @@ fn generate_with_frame(
             | EntryBinding::Room { query, .. }
             | EntryBinding::Event { query, .. } => query,
         };
+        js.push_str(&args.javascript(&arg_name));
         {
             if let EntryBinding::Query(_) = entry.binding {
                 entries.push_str(&format!(
@@ -717,6 +762,7 @@ fn generate_with_frame(
         decoded.render(),
         rooms.render()
     );
+    entries.push_str(&scratch);
     let mut files = BTreeMap::from([
         ("codec.js".into(), js),
         ("codec.d.ts".into(), dts),

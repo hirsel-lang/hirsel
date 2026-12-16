@@ -1,5 +1,5 @@
 export * from './dynamic.js';
-import { type EventTransport, type Options } from './client-api.js';
+import { type EventTransport, type Transport, type Options } from './client-api.js';
 export { Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused } from './client-api.js';
 export type { EntryKind, EventTransport, Identity, Options, State, Transport } from './client-api.js';
 import { type Caller, type HttpRequest, type Installation, type StreamId } from './persistence.js';
@@ -33,6 +33,7 @@ import { Session } from './session.js';
 import { type HttpReply } from './delivery.js';
 export type { HttpReply } from './delivery.js';
 export declare class Client extends Session implements EventTransport {
+    #private;
     private readonly selection;
     private readonly scratchWant;
     readonly feeds: LocalFeeds;
@@ -56,6 +57,8 @@ export declare class Client extends Session implements EventTransport {
      */
     latest(stream: StreamId): void;
     private startSession;
+    /** @internal */
+    static callWithScratch<R>(client: Transport, call: Transport['call'], want: Want, args: Uint8Array, decode: (bytes: Uint8Array) => R, options?: CallOptions): PendingCall<Outcome<R>>;
     call<R>(want: Want, args: Uint8Array, decode: (bytes: Uint8Array) => R, options?: CallOptions): PendingCall<Outcome<R>>;
     /** @internal Used by generated Subscribe bindings. */
     httpSubscribe(...args: Parameters<typeof subscribeHttp> extends [unknown, ...infer Rest] ? Rest : never): import("./http-subscribe.js").SseSubscription;
@@ -111,3 +114,4 @@ export declare class Client extends Session implements EventTransport {
     protected send(frame: Frame, epoch: number, operation?: bigint): Promise<void>;
     close(): Promise<void>;
 }
+export declare const callWithScratch: typeof Client.callWithScratch;

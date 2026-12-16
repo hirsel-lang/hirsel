@@ -93,3 +93,104 @@ for (const node of [call, a, a.modules.b, subscribe, subscribeDecoded, room]) {
         "original"
     );
 }
+
+#[test]
+fn generated_record_calls_isolate_queued_arguments_across_reentry() {
+    let mut op = exported(
+        "m",
+        "submit",
+        EntryKind::Transact,
+        &scalar(6),
+        &scalar(6),
+        Some(Recovery::Recovered),
+    );
+    op.args = Schema::value(
+        json!([19, 0]),
+        vec![json!({"name":"Record","kind":0,"arguments":[],"body":[
+            {"name":"id","removed":false,"type":[5]},
+            {"name":"old","removed":true,"type":[13]},
+            {"name":"count","removed":false,"type":[5]},
+            {"name":"total","removed":false,"type":[6]}
+        ]})],
+    );
+    let description = Describe {
+        digest: vec![1],
+        target: "t".into(),
+        n_place: 16,
+        revision: vec![],
+        exported: vec![op],
+        tables: vec![],
+        bindings: vec![],
+        hooks: vec![],
+        host_entries: vec![],
+        sizing: None,
+    };
+    let output = tempfile::tempdir().unwrap();
+    let place = output.path().join("place");
+    write(&description, &place).unwrap();
+    let node = tool("HIRSEL_SDK_NODE").unwrap_or_else(|| "node".into());
+    assert!(
+        std::process::Command::new(node)
+            .current_dir(place)
+            .args([
+                "--input-type=module",
+                "-e",
+                r#"
+import assert from 'node:assert/strict';
+import {bind, kind, want} from './entries.js';
+import {Args0} from './codec.js';
+import {Client} from '../client/live.js';
+import {MemoryStorage} from '../client/memory.js';
+
+const record = id => ({id, count: 257, total: 0x100000001n});
+const expected = id => Uint8Array.of(id,0,0,0,1,1,0,0,1,0,0,0,1,0,0,0);
+const storage = new MemoryStorage();
+const client = await Client.open({url: 'ws://unused', wants: want, kinds: kind, storage,
+  socket: () => ({close() {}, send() {}, bufferedAmount: 0})});
+try {
+  const submit = bind(client).call.modules.m.entries.submit;
+  const keep = p => { p.catch(() => {}); return p.stored; };
+  const writes = [];
+  let reads = [];
+  const outer = keep(submit({
+    get id() { reads.push('id'); return 3; },
+    get old() { assert.fail(); },
+    get count() { reads.push('count'); writes.push(keep(submit(record(1)))); return 257; },
+    get total() { reads.push('total'); return 0x100000001n; },
+  }, {get signal() { reads.push('signal'); writes.push(keep(submit(record(2)))); }}));
+  assert.deepEqual(reads, ['id','count','total','signal']);
+  assert.throws(() => submit({...record(4), total: -1n}), RangeError);
+  await assert.rejects(submit(record(4), {deadlineMs: -1}), {code:'InvalidDeadline'});
+  const view = new Uint8Array(20).subarray(2,18);
+  view.set(expected(4));
+  const raw = keep(client.call(want[0], view, b => b));
+  view.fill(255);
+  const encoded = Args0.encode(record(5));
+  const fifth = keep(client.call(want[0], encoded, b => b));
+  encoded.fill(255);
+  const original = client.call;
+  let retained;
+  client.call = function(w, bytes, ...rest) {
+    retained = bytes;
+    return original.call(this, w, bytes, ...rest);
+  };
+  const sixth = keep(submit(record(6)));
+  delete client.call;
+  const seventh = keep(submit(record(7)));
+  assert.deepEqual(retained, expected(6));
+  retained.fill(255);
+  const wanted = [1,2,3,4,5,6,7].map(expected);
+  for (const row of client.pending('arguments')) row.arguments.fill(255);
+  assert.deepEqual(client.pending('arguments').map(row => row.arguments), wanted);
+  await Promise.all([...writes, outer, raw, fifth, sixth, seventh]);
+  assert.deepEqual(Object.values((await storage.read()).queue).map(row => row.args), wanted);
+} finally {
+  await client.close();
+}
+"#,
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
