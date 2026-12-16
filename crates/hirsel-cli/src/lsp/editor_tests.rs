@@ -561,3 +561,35 @@ fn projects_unrequested_call_to_the_requested_callback_once() {
             .is_empty()
     );
 }
+
+#[test]
+fn references_require_complete_members_and_follow_repairs() {
+    p1(P1_APP, LIB_GOOD, |client, app, lib, source| {
+        let mut refs = at(lib, LIB_GOOD, 0, "value");
+        refs["context"] = json!({"includeDeclaration": false});
+        let mut rename = at(lib, LIB_GOOD, 0, "value");
+        rename["newName"] = json!("amount");
+        client.change(app, 2, json!([{"text": format!("{source}\nfn broken(")}]));
+        client.request(2, "textDocument/references", refs.clone());
+        let reply = client.response(2);
+        assert_eq!(reply["error"]["code"], -32803, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("app/main.hirsel")
+        );
+        client.request(3, "textDocument/rename", rename);
+        assert_eq!(client.response(3)["error"]["code"], -32602);
+        client.change(app, 3, json!([{"text": source}]));
+        client.request(4, "textDocument/references", refs.clone());
+        assert_eq!(client.response(4)["result"].as_array().unwrap().len(), 3);
+        let manifest = app.with_file_name("hirsel.hcfg");
+        client.open(&manifest, "pkg_v1.Package(");
+        client.request(5, "textDocument/references", refs.clone());
+        assert_eq!(client.response(5)["error"]["code"], -32803);
+        client.close(&manifest);
+        client.request(6, "textDocument/references", refs);
+        assert_eq!(client.response(6)["result"].as_array().unwrap().len(), 3);
+    });
+}

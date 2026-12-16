@@ -1,16 +1,12 @@
 use super::documents::{Encoding, Text, file_uri};
-use hirsel_core_syntax::{Item, Span};
+use hirsel_core_syntax::Span;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub(super) struct Location {
-    pub(super) path: PathBuf,
-    pub(super) selection: Span,
-    pub(super) declaration: Span,
-}
+pub(super) use hirsel_core_driver::analysis::{Location, absolute};
 
 pub(super) fn definition(
     from: &Text,
@@ -76,11 +72,4 @@ pub(super) fn range(text: &Text, span: Span, encoding: Encoding) -> Option<Value
         "start": text.position(span.start, encoding)?,
         "end": text.position(span.end, encoding)?,
     }))
-}
-
-pub(super) fn absolute(item: Item<'_>, span: Span) -> Span {
-    Span {
-        start: item.file_offset + span.start,
-        end: item.file_offset + span.end,
-    }
 }

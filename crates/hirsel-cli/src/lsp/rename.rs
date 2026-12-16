@@ -1,9 +1,9 @@
 use super::diagnostics::uri;
 use super::documents::{Encoding, Position};
 use super::navigation::range;
-use super::references::Key;
 use super::snapshot::EditorSnapshot;
 use hirsel_core_driver::FileProduct;
+use hirsel_core_driver::analysis::Key;
 use hirsel_core_driver::editor_cache::Callable;
 use hirsel_core_resolve::{NameIndex, Resolution, ResolutionScratch};
 use hirsel_core_syntax::{ParseMode, Span, Symbols, SyntaxFile, TokenKind, lex, parse_bytes};
@@ -208,7 +208,7 @@ impl EditorSnapshot {
             _ => false,
         };
         if !supported
-            || !self.complete_workspace(&declaration.path)
+            || self.incomplete_member(&declaration.path).is_some()
             || self
                 .references
                 .occurrences(key)

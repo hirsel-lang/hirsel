@@ -5,9 +5,9 @@ use super::documents::{Encoding, Position, Text};
 use super::hover::{self, Authority};
 use super::inlay_hints::{self, Hint};
 use super::navigation::{self, Location, absolute};
-use super::references::{Key, References};
 use super::rename::Graph;
 use super::workspace::{EditorInputs, Project};
+use hirsel_core_driver::analysis::{self, Key, References};
 use hirsel_core_driver::editor_cache::{Check, Stats};
 use hirsel_core_driver::reachability::authority::card::Cards;
 use hirsel_core_driver::{CheckProduct, FileProduct};
@@ -142,15 +142,21 @@ impl EditorSnapshot {
         .then_some(text)
     }
 
-    pub(super) fn complete_workspace(&self, path: &Path) -> bool {
+    pub(super) fn incomplete_member<'a>(&'a self, path: &'a Path) -> Option<&'a Path> {
+        let missing = |source: &Path| {
+            self.graph_sources
+                .get(source)
+                .is_none_or(|&(graph, _)| !self.graphs[graph].complete)
+        };
+        if missing(path) {
+            return Some(path);
+        }
         self.member_sources
             .iter()
             .filter(|(root, _)| path.starts_with(root))
-            .all(|(_, paths)| {
-                paths
-                    .iter()
-                    .all(|path| self.graph_sources.contains_key(path))
-            })
+            .flat_map(|(_, paths)| paths)
+            .find(|source| missing(source))
+            .map(PathBuf::as_path)
     }
 
     pub(super) fn query(
@@ -265,21 +271,7 @@ impl EditorSnapshot {
             files: product.files.clone(),
             paths: context.files.clone(),
             resolutions: check.resolutions.clone(),
-            complete: product.index.diagnostics.is_empty()
-                && product.resources.is_empty()
-                && product.incomplete.is_empty()
-                && product.files.len() == check.resolutions.len()
-                && product
-                    .files
-                    .iter()
-                    .zip(&check.resolutions)
-                    .all(|(file, rows)| {
-                        file.syntax.items.len() == rows.len()
-                            && file.syntax.items.iter().all(|item| !item.has_errors)
-                            && rows.iter().all(|row| {
-                                row.diagnostics.is_empty() && row.resource_refusal.is_none()
-                            })
-                    }),
+            complete: analysis::complete(product, check),
             callables: check.callables.clone(),
             field_types: check.field_types.clone(),
         });
@@ -394,14 +386,7 @@ impl Context<'_> {
     ) {
         let mut local = BTreeMap::new();
         for binder in &resolution.binders {
-            let site = absolute(item, binder.site.span);
-            let tokens = &item.tree.tokens;
-            let at = tokens.partition_point(|token| token.span.start < site.start);
-            let selection = tokens[at..]
-                .iter()
-                .take_while(|token| token.span.start < site.end)
-                .find(|token| token.symbol == binder.name && token.span.end <= site.end)
-                .map_or(site, |token| token.span);
+            let selection = analysis::binder_span(item, binder);
             let ty = types
                 .get(&(binder.site.span.start, binder.site.span.end))
                 .map(|(ty, _)| Arc::clone(ty));
@@ -555,19 +540,7 @@ impl Context<'_> {
         invalid: &Invalid,
     ) {
         let node = item.tree.node(usage.node);
-        let names = node
-            .origin
-            .tokens
-            .clone()
-            .take_while(|&token| usage.projections.start == 0 || token < usage.projections.start)
-            .filter(|&i| {
-                matches!(
-                    item.tree.tokens[i as usize].kind,
-                    TokenKind::Ident | TokenKind::Label
-                )
-            })
-            .map(TokenId)
-            .collect::<Vec<_>>();
+        let names = analysis::name_tokens(item, usage);
         let first = names.first().copied().or(node.token);
         let last = names.last().copied().or(first);
         let Some(token) = last else { return };

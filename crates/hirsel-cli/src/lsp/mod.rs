@@ -735,9 +735,23 @@ impl State {
             QueryKind::Completion(position) => snapshot
                 .and_then(|snapshot| snapshot.complete(&path, position, self.encoding))
                 .unwrap_or_else(|| json!([])),
-            QueryKind::References(position, include) => snapshot
-                .and_then(|snapshot| snapshot.references(&path, position, include, self.encoding))
-                .unwrap_or_else(|| json!([])),
+            QueryKind::References(position, include) => {
+                let Some(snapshot) = snapshot else {
+                    return protocol::error(&id, -32803, "No checked source for references");
+                };
+                if let Some(member) = snapshot.incomplete_member(&path) {
+                    return protocol::error(
+                        &id,
+                        -32803,
+                        &format!("Incomplete reference scope at {}", member.display()),
+                    );
+                }
+                let Some(answer) = snapshot.references(&path, position, include, self.encoding)
+                else {
+                    return protocol::error(&id, -32803, "Unresolved or ambiguous reference");
+                };
+                answer
+            }
             QueryKind::DocumentHighlight(position) => snapshot
                 .and_then(|snapshot| snapshot.document_highlights(&path, position, self.encoding))
                 .unwrap_or_else(|| json!([])),
