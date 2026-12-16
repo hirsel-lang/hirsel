@@ -197,13 +197,6 @@ fn source_publishes_with_the_normal_checker() {
 
     let state = root.join("state");
     fs::create_dir_all(&state).unwrap();
-    let stores = Stores::open(
-        hirsel_compiler_id::IDENTITY,
-        &state,
-        std::time::Duration::from_secs(86400),
-    )
-    .unwrap();
-    let records = stores.records();
     let compile = Arc::clone(&child);
     let mode = Arc::new(Mutex::new(Compile::Normal));
     let next = mode.clone();
@@ -236,40 +229,9 @@ fn source_publishes_with_the_normal_checker() {
             }
         }
     });
-    let admission = super::Admission::open(
-        hirsel_compiler_id::IDENTITY,
-        &state,
-        records,
-        super::limits(),
-        1 << 20,
-        Default::default(),
-    )
-    .unwrap()
-    .compile_with(compiler);
-    let launcher = Launcher::new(&state, super::Lifecycle::Leader, || Ok(stores)).unwrap();
-    let mut rig = Rig { dir, launcher };
-    rig.launcher.admit_with(admission).unwrap();
-    rig.bind();
+    let mut rig = source_rig(dir, &state, compiler);
     let admit_with = |rig: &mut Rig<Stores>, n: u64, bytes: Vec<u8>, approvals: Approvals| {
-        rig.ask(Request::Admit(
-            group(),
-            attempt(n),
-            Input::Source(bytes, false),
-            approvals,
-            super::admit::fixture_deadline_ms(),
-        ));
-        let end = Instant::now() + Duration::from_secs(240);
-        let mut seen = Vec::new();
-        while !seen
-            .iter()
-            .any(|e| matches!(e, Event::Admitted(..) | Event::AdmissionFailed(..)))
-        {
-            assert!(Instant::now() < end, "timed out with {seen:?}");
-            rig.launcher.turn(Duration::from_millis(50)).unwrap();
-            seen.extend(rig.launcher.take_events());
-        }
-        rig.ask(Request::Release(attempt(n)));
-        seen
+        submit(rig, n, Input::Source(bytes, false), approvals)
     };
     let admit = |rig: &mut Rig<Stores>, n: u64, bytes: Vec<u8>| {
         admit_with(rig, n, bytes, Approvals::default())
@@ -537,6 +499,165 @@ fn source_trees_stay_inside_their_scratch() {
     );
 }
 
+fn source_rig(
+    dir: tempfile::TempDir,
+    state: &Path,
+    compiler: super::Compiler,
+) -> Rig<super::stores::Stores> {
+    use super::stores::Stores;
+    let stores = Stores::open(
+        hirsel_compiler_id::IDENTITY,
+        state,
+        std::time::Duration::from_secs(86400),
+    )
+    .unwrap();
+    let admission = super::Admission::open(
+        hirsel_compiler_id::IDENTITY,
+        state,
+        stores.records(),
+        super::limits(),
+        1 << 20,
+        Default::default(),
+    )
+    .unwrap()
+    .compile_with(compiler);
+    let launcher = Launcher::new(state, super::Lifecycle::Leader, || Ok(stores)).unwrap();
+    let mut rig = Rig { dir, launcher };
+    rig.launcher.admit_with(admission).unwrap();
+    assert_eq!(
+        rig.ask(Request::Bind(group(), String::new(), String::new())),
+        [Event::Bound(group(), String::new(), String::new())]
+    );
+    rig
+}
+
+fn submit(
+    rig: &mut Rig<super::stores::Stores>,
+    next: u64,
+    input: Input,
+    approvals: Approvals,
+) -> Vec<Event> {
+    let mut seen = rig.ask(Request::Admit(
+        group(),
+        attempt(next),
+        input,
+        approvals,
+        super::admit::fixture_deadline_ms(),
+    ));
+    let end = Instant::now() + Duration::from_secs(240);
+    while !seen.iter().any(|e| {
+        matches!(
+            e,
+            Event::Admitted(..) | Event::PublishAdmitted(..) | Event::AdmissionFailed(..)
+        )
+    }) {
+        assert!(Instant::now() < end, "timed out with {seen:?}");
+        rig.launcher.turn(Duration::from_millis(50)).unwrap();
+        seen.extend(rig.launcher.take_events());
+    }
+    rig.ask(Request::Release(attempt(next)));
+    seen
+}
+
+#[test]
+fn published_child_uses_only_the_submitted_workspace() {
+    use super::admit::{compiler_at, test_installation};
+    use sha2::Digest as _;
+
+    if !test_installation::in_installed_harness(
+        "launcher::source_laws::published_child_uses_only_the_submitted_workspace",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join(".hirsel-dev/state");
+    let child = dir.path().join("child");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir(&child).unwrap();
+    let workspace = r#"pkg_v1.Workspace(members: ["hub"])"#;
+    let hub = r#"pkg_v1.Package(name:"local/hub",version:"1.0.0",min_hirsel:"0.6.0",charge:ChargeV1,sources:[("main.hirsel","main")],dependencies:[])"#;
+    let main = "pub fn main() -> Result[(), Exit] { Ok(()) }";
+    fs::write(dir.path().join("hirsel.hcfg"), workspace).unwrap();
+    fs::create_dir(dir.path().join("hub")).unwrap();
+    fs::write(dir.path().join("hub/hirsel.hcfg"), hub).unwrap();
+    fs::write(dir.path().join("hub/main.hirsel"), main).unwrap();
+    let manifest = include_str!("../testdata/hosted_open_place/hirsel.hcfg")
+        .replace(r#"Dir("."), Clock, Random, Tasks"#, "Clock");
+    fs::write(child.join("hirsel.hcfg"), &manifest).unwrap();
+    fs::write(
+        child.join("main.hirsel"),
+        include_str!("../testdata/packed_describe.hirsel"),
+    )
+    .unwrap();
+    hirsel_pkg_registry::package_lock::scaffold(&child).unwrap();
+    let lock = fs::read(child.join("hirsel.lock")).unwrap();
+    let approvals = Approvals {
+        packages: hirsel_pkg::package_lock::pinned_roots(&lock)
+            .unwrap()
+            .into_iter()
+            .map(|(_, root, _)| root.0)
+            .collect(),
+        ..Default::default()
+    };
+    let compiler = test_installation::path().join("hirsel");
+    let ordinary = Command::new(&compiler)
+        .current_dir(&child)
+        .args(["build", "--emit", "recipe", ".", "--frozen", "--code-store"])
+        .arg(dir.path().join("oracle"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&ordinary.stderr);
+    assert!(
+        !ordinary.status.success() && stderr.contains("but is not one of its members"),
+        "{stderr}"
+    );
+
+    let mut tree = Tree {
+        package: ".".into(),
+        files: ["hirsel.hcfg", "hirsel.lock", "main.hirsel"]
+            .map(|name| (name.to_owned(), fs::read(child.join(name)).unwrap()))
+            .into(),
+        ..Tree::default()
+    };
+    let mut rig = source_rig(dir, &state, compiler_at(compiler));
+    let mut publish = |n, tree: &Tree| {
+        let events = submit(
+            &mut rig,
+            n,
+            Input::HubSource(tree.encode(), 64 << 20, vec![]),
+            approvals.clone(),
+        );
+        assert!(fs::read_dir(state.join("source")).unwrap().next().is_none());
+        events
+    };
+    let events = publish(1, &tree);
+    assert!(
+        matches!(events.as_slice(), [Event::PublishAdmitted(a, root, summary, evidence)]
+        if *a == attempt(1) && root == &evidence.inputs.recipe
+        && evidence.inputs.lock == <[u8;32]>::from(sha2::Sha256::digest(&lock))
+        && summary.gate.as_ref().is_some_and(|green| &green.root == root)),
+        "{events:?}"
+    );
+
+    tree.package = "child".into();
+    for (name, _) in &mut tree.files {
+        if name != "hirsel.lock" {
+            *name = format!("child/{name}");
+        }
+    }
+    tree.files.extend([
+        ("hirsel.hcfg".into(), workspace.as_bytes().to_vec()),
+        ("hub/hirsel.hcfg".into(), hub.as_bytes().to_vec()),
+        ("hub/main.hirsel".into(), main.as_bytes().to_vec()),
+    ]);
+    let events = publish(2, &tree);
+    assert!(
+        matches!(events.as_slice(), [Event::AdmissionFailed(a, Failure::Uncompiled(text))]
+        if *a == attempt(2) && text.contains("child/hirsel.hcfg") && text.contains("but is not one of its members")),
+        "{events:?}"
+    );
+}
+
 #[test]
 fn law_gate_denies_authority_and_reads_the_verdict() {
     use super::stores::Stores;
@@ -604,48 +725,11 @@ fn law_gate_denies_authority_and_reads_the_verdict() {
         .encode()
     };
     let toolchain = hirsel_compiler_id::IDENTITY.0;
-    let stores = Stores::open(
-        hirsel_compiler_id::IDENTITY,
-        &state,
-        std::time::Duration::from_secs(86400),
-    )
-    .unwrap();
-    let admission = super::Admission::open(
-        hirsel_compiler_id::IDENTITY,
-        &state,
-        stores.records(),
-        super::limits(),
-        1 << 20,
-        Default::default(),
-    )
-    .unwrap()
-    .compile_with(compiler.clone());
-    let launcher = Launcher::new(&state, super::Lifecycle::Leader, || Ok(stores)).unwrap();
-    let mut rig = Rig { dir, launcher };
-    rig.launcher.admit_with(admission).unwrap();
-    rig.bind();
+    let mut rig = source_rig(dir, &state, compiler.clone());
     let mut next = 0;
     let mut run = |rig: &mut Rig<Stores>, input, approvals| {
         next += 1;
-        rig.ask(Request::Admit(
-            group(),
-            attempt(next),
-            input,
-            approvals,
-            super::admit::fixture_deadline_ms(),
-        ));
-        let end = Instant::now() + Duration::from_secs(240);
-        let mut seen = Vec::new();
-        while !seen
-            .iter()
-            .any(|e| matches!(e, Event::Admitted(..) | Event::AdmissionFailed(..)))
-        {
-            assert!(Instant::now() < end, "timed out with {seen:?}");
-            rig.launcher.turn(Duration::from_millis(50)).unwrap();
-            seen.extend(rig.launcher.take_events());
-        }
-        rig.ask(Request::Release(attempt(next)));
-        seen
+        submit(rig, next, input, approvals)
     };
     let test_exec = tree(
         r#"grants: [Exec(policy: "exec.hcfg", profiles: ["worker"])], runs: []"#,

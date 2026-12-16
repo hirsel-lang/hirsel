@@ -45,6 +45,16 @@ pub fn deploy_foreign_lines(recipe: &Recipe, root: ContentHash) -> String {
 
 pub type Compiler = Arc<dyn Fn(&[String]) -> io::Result<Command> + Send + Sync>;
 
+pub const PUBLISH_SOURCE_ROOT: &str = "HIRSEL_PUBLISH_SOURCE_ROOT";
+
+fn source_command(compiler: &Compiler, args: &[String], source: &Path) -> io::Result<Command> {
+    let mut command = compiler(args)?;
+    command
+        .current_dir(source)
+        .env(PUBLISH_SOURCE_ROOT, std::path::absolute(source)?);
+    Ok(command)
+}
+
 fn own_compiler() -> io::Result<Compiler> {
     Ok(compiler_at(std::env::current_exe()?))
 }
@@ -604,14 +614,12 @@ fn publish<'a>(
     for directory in &tree.dirs {
         args.extend(["--dir".into(), directory.clone()]);
     }
-    let mut command = match (ad.compiler)(&args) {
+    let mut command = match source_command(&ad.compiler, &args, &source) {
         Ok(command) => command,
         Err(e) => return unrun(&e),
     };
     let stage = dir.path().join("code");
-    command
-        .env(PUBLISH_RECIPE_STAGE, &stage)
-        .current_dir(&source);
+    command.env(PUBLISH_RECIPE_STAGE, &stage);
     view.receipt(&mut command);
     let unit = package.map_or_else(
         || format!("package at {:?}", tree.package),

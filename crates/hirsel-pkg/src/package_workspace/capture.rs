@@ -17,7 +17,11 @@ impl Workspace {
     }
 
     pub fn discover_standalone(dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let boundary = identity(&open_directory(dir)?)?;
+        Self::discover_in_tree(dir, dir)
+    }
+
+    pub fn discover_in_tree(dir: &Path, root: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let boundary = identity(&open_directory(root)?)?;
         Self::discover_with_budget(
             dir,
             true,

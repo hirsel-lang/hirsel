@@ -449,6 +449,9 @@ pub(super) fn discover(
     match (vector, dev) {
         (Some(vector), _) => Workspace::discover_vector(directory, vector),
         (_, Some(build)) => build.discover_workspace(directory),
+        _ if let Some(root) = std::env::var_os(crate::launcher::admit::PUBLISH_SOURCE_ROOT) => {
+            Workspace::discover_in_tree(directory, Path::new(&root)).map(Some)
+        }
         _ => Workspace::discover(directory),
     }
 }

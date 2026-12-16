@@ -163,11 +163,10 @@ pub fn gate(
             .chain(stores.iter().cloned())
             .chain(more.iter().cloned())
             .collect();
-        let mut command = match compiler(&args) {
+        let mut command = match super::source_command(compiler, &args, source) {
             Ok(command) => command,
             Err(e) => return Some(Err(Failure::Invalid(format!("law gate: {e}")))),
         };
-        command.current_dir(source);
         let stdout_cap = match report {
             Some(file) => {
                 command.stdout(Stdio::from(file));
@@ -207,7 +206,14 @@ pub fn gate(
         Ok(file) => file,
         Err(e) => return unrun(&e),
     };
-    let more = ["--json".into(), "--test-cache".into(), path("test-results")];
+    let mut more = vec!["--json".into(), "--test-cache".into(), path("test-results")];
+    if tree.source_package().is_some_and(|p| p.tests.is_none()) {
+        use crate::launch_settings::{TEST_DEFAULT_ROOT, TEST_ROOT};
+        more.extend([
+            "--set".into(),
+            format!("{}={TEST_DEFAULT_ROOT}", TEST_ROOT.key),
+        ]);
+    }
     let tested = match run("test", &more, Some(report))? {
         Ok(run) => run,
         Err(why) => return Some(Err(why)),
