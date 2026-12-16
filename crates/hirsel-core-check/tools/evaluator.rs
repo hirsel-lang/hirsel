@@ -167,6 +167,7 @@ fn main() -> io::Result<()> {
             "diagnostic" => "hirsel.diagnostic.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
             "interface_view" => "hirsel.interface-view.v1",
+            "mcp_schema" => "hirsel.mcp-schema.v1",
             "submission" => "hirsel.guest-submission.v4",
             "module_plan" => "hirsel.module-plan.v2",
             _ => return Err(io::Error::other("unknown closed program")),
@@ -175,6 +176,7 @@ fn main() -> io::Result<()> {
             name,
             "compute_descriptor"
                 | "interface_view"
+                | "mcp_schema"
                 | "suggestions"
                 | "test_report"
                 | "package_report"

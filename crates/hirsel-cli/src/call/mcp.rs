@@ -8,8 +8,6 @@ use std::io::BufRead;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-mod schema;
-
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const URI_PREFIX: &str = "hirsel://place/";
 const GUIDANCE: &str = "The Place may or may not have applied this call. Read the Place's state before deciding whether to call again.";
@@ -253,7 +251,7 @@ impl Drive {
                 Ok(json!({
                     "name": tool.name,
                     "description": format!("{} {} -> {}", tool.entry.kind.name(), tool.entry.path(), result_types(tool.entry).0),
-                    "inputSchema": schema::input(&tool.entry.args)?,
+                    "inputSchema": input_schema(&tool.entry.args)?,
                 }))
             })
             .collect()
@@ -268,7 +266,7 @@ impl Drive {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let argument = match schema::arguments(&tool.entry.args, arguments) {
+        let argument = match schema_arguments(&tool.entry.args, arguments) {
             Ok(argument) => argument,
             Err(error) => {
                 return Ok(tool_error(
@@ -453,5 +451,149 @@ impl Output {
 
     fn notify(&self, method: &str, params: Value) {
         self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+}
+
+fn run_mcp_schema(mode: u8, payload: Value) -> Result<Value, Error> {
+    let mut input = vec![mode];
+    serde_json::to_writer(&mut input, &payload)?;
+    let reply = hirsel_core_eval::validate::run_program(
+        "hirsel.mcp-schema.v1",
+        include_bytes!(concat!("../../mcp-schema.", "ir")),
+        include_bytes!(concat!("../../mcp-schema.", "digest")),
+        input,
+    )?;
+    match reply.split_first() {
+        Some((0, body)) => Ok(serde_json::from_slice(body)?),
+        Some((1, reason)) => Err(String::from_utf8_lossy(reason).into_owned().into()),
+        _ => Err("malformed mcp-schema reply".into()),
+    }
+}
+
+fn input_schema(schema: &Schema) -> Result<Value, Error> {
+    run_mcp_schema(
+        0,
+        json!({
+            "root": schema.root(),
+            "definitions": schema.definitions(),
+        }),
+    )
+}
+
+fn schema_arguments(schema: &Schema, arguments: Value) -> Result<Vec<u8>, Error> {
+    let value = run_mcp_schema(
+        1,
+        json!({
+            "root": schema.root(),
+            "definitions": schema.definitions(),
+            "arguments": arguments,
+        }),
+    )?;
+    Ok(encode(schema, &value)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_schema_projects_unit_scalar_and_record_inputs() {
+        let unit = Schema::value(json!([0]), vec![]);
+        assert_eq!(
+            input_schema(&unit).unwrap(),
+            json!({
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            })
+        );
+        assert_eq!(
+            schema_arguments(&unit, json!({})).unwrap(),
+            Vec::<u8>::new()
+        );
+
+        let scalar = Schema::value(json!([6]), vec![]);
+        assert_eq!(
+            input_schema(&scalar).unwrap(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "arg": {"type": "integer", "minimum": 0, "maximum": u64::MAX}
+                },
+                "required": ["arg"],
+                "additionalProperties": false
+            })
+        );
+        assert_eq!(
+            schema_arguments(&scalar, json!({"arg": 4})).unwrap(),
+            4u64.to_le_bytes()
+        );
+        assert_eq!(
+            schema_arguments(&scalar, json!({"wrong": 4}))
+                .unwrap_err()
+                .to_string(),
+            "expected tool argument `arg`"
+        );
+        assert_eq!(
+            schema_arguments(&scalar, json!(4)).unwrap_err().to_string(),
+            "tool arguments must be an object"
+        );
+
+        let record = Schema::value(
+            json!([19, 0]),
+            vec![json!({
+                "kind": 0,
+                "name": "Args",
+                "body": [
+                    {"name": "b", "type": [13], "removed": false},
+                    {"name": "gone", "type": [1], "removed": true},
+                    {"name": "a", "type": [3], "removed": false}
+                ]
+            })],
+        );
+        let projected = input_schema(&record).unwrap();
+        assert_eq!(projected["required"], json!(["a", "b"]));
+        assert!(projected["$defs"]["0"]["properties"].get("gone").is_none());
+        assert_eq!(
+            schema_arguments(&record, json!({"a": 7, "b": "hi"})).unwrap(),
+            encode(&record, &json!({"a": 7, "b": "hi"})).unwrap()
+        );
+    }
+
+    #[test]
+    fn mcp_schema_projects_variants_bytes_and_refuses_invalid_codec() {
+        let variant = Schema::value(
+            json!([19, 0]),
+            vec![json!({
+                "kind": 1,
+                "name": "Choice",
+                "body": [
+                    {"name": "Empty", "fields": [], "removed": false},
+                    {"name": "Drop", "fields": [], "removed": true},
+                    {"name": "Raw", "fields": [{"type": [14, [3]], "removed": false}], "removed": false},
+                    {"name": "Pair", "fields": [
+                        {"type": [16, [1]], "removed": false},
+                        {"type": [17, [13], [7]], "removed": false}
+                    ], "removed": false}
+                ]
+            })],
+        );
+        let projected = input_schema(&variant).unwrap();
+        assert_eq!(projected["properties"]["arg"]["$ref"], "#/$defs/0");
+        let one_of = projected["$defs"]["0"]["oneOf"].as_array().unwrap();
+        assert_eq!(one_of.len(), 3);
+        assert_eq!(one_of[0]["properties"]["tag"]["const"], "Empty");
+        assert_eq!(
+            one_of[1]["properties"]["value"],
+            json!({"type": "string", "pattern": "^(?:[0-9a-fA-F]{2})*$"})
+        );
+        assert_eq!(one_of[2]["properties"]["values"]["minItems"], 2);
+
+        let bad = Schema::value(json!([99]), vec![]);
+        assert_eq!(
+            input_schema(&bad).unwrap_err().to_string(),
+            "unsupported codec type"
+        );
     }
 }
