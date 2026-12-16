@@ -30,6 +30,9 @@ OPERATOR_WIRE = [
     "core/programs/store/restore-plan.hirsel",
     "core/programs/store/restore-cut-output.hirsel",
     "core/programs/store/store-page-inventory.hirsel",
+    "core/programs/runner/runner-startup.hirsel",
+    "core/programs/runner/runner-local-status.hirsel",
+    "core/programs/runner/runner-execution-history.hirsel",
     "core/programs/runner/edge-policy-schema.hirsel",
 ]
 PRODUCT = "tools/toolchain-dist/product.hcfg"

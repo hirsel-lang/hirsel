@@ -15,22 +15,41 @@ const OPERATOR_TYPES: &[(&str, ParseMode, &[&str])] = &[
     (
         "core/core/places.hirsel",
         ParseMode::Signatures,
-        &["CutBoundary", "CutId"],
+        &["places.CutBoundary", "places.CutId"],
     ),
     (
         "core/programs/store/restore-plan.hirsel",
         ParseMode::Source,
-        &["RestoreToken", "RestorePoint"],
+        &["store.RestoreToken", "store.RestorePoint"],
     ),
     (
         "core/programs/store/restore-cut-output.hirsel",
         ParseMode::Source,
-        &["CutOutput", "GenesisObservation"],
+        &["store.CutOutput", "store.GenesisObservation"],
     ),
     (
         "core/programs/store/store-page-inventory.hirsel",
         ParseMode::Source,
-        &["HistoryRef"],
+        &["pages.HistoryRef"],
+    ),
+    (
+        "core/programs/runner/runner-startup.hirsel",
+        ParseMode::Source,
+        &["runner.SupervisionEvidence"],
+    ),
+    (
+        "core/programs/runner/runner-local-status.hirsel",
+        ParseMode::Source,
+        &["runner.ExecutionOpening"],
+    ),
+    (
+        "core/programs/runner/runner-execution-history.hirsel",
+        ParseMode::Source,
+        &[
+            "runner.ExecutionPolicy",
+            "runner.ExecutionAdmission",
+            "runner.ExecutionHistory",
+        ],
     ),
 ];
 const EDGE_POLICY: &str = "core/programs/runner/edge-policy-schema.hirsel";
@@ -76,14 +95,11 @@ fn generate_types(out: &mut String, label: &str, source: &str, mode: ParseMode, 
             continue;
         }
         let name = schema.name(item.root);
-        // The Fleet link carries these inner records as opaque Bytes through Ask and Answer.
-        if matches!(
-            name,
-            "ExecutionCandidate" | "ExecutionApproval" | "ExecutionRequest" | "ExecutionReply"
-        ) {
-            continue;
-        }
-        if !names.is_empty() && !names.contains(&name) {
+        if !names.is_empty()
+            && !names
+                .iter()
+                .any(|path| path.rsplit('.').next() == Some(name))
+        {
             continue;
         }
         for &node in children {
@@ -195,12 +211,6 @@ impl<'a> Schema<'a> {
                 match text {
                     "StoreId" | "store.StoreId" => "CatalogStore".into(),
                     "Claim" | "store.Claim" => "StoreClaim".into(),
-                    "store.RestorePoint" => "RestorePoint".into(),
-                    "store.CutOutput" => "CutOutput".into(),
-                    "store.GenesisObservation" => "GenesisObservation".into(),
-                    "pages.HistoryRef" => "HistoryRef".into(),
-                    "places.CutBoundary" => "CutBoundary".into(),
-                    "places.CutId" => "CutId".into(),
                     "Bytes" => "Vec<u8>".into(),
                     "launcher.Attempt" => "Attempt".into(),
                     "launcher.Group" => "Group".into(),
@@ -217,6 +227,15 @@ impl<'a> Schema<'a> {
                     "runner.TriggerReport" => "TriggerReport".into(),
                     "runner.AwakeWhy" => "crate::launcher::session::AwakeWhy".into(),
                     "runner.ResolvedRoom" => "crate::launcher::session::ResolvedRoom".into(),
+                    path if path.contains('.') => {
+                        if !OPERATOR_TYPES
+                            .iter()
+                            .any(|(_, _, names)| names.contains(&path))
+                        {
+                            panic!("unregistered qualified operator type {path}");
+                        }
+                        path.rsplit_once('.').unwrap().1.into()
+                    }
                     other => other.into(),
                 }
             }
@@ -538,6 +557,45 @@ fn constructor(ty: &str, variant: &str, fields: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolves_qualified_operator_fields_and_payloads() {
+        let mut out = String::new();
+        super::generate_types(
+            &mut out,
+            "test",
+            r#"
+pub type Receipt: codec {
+    policy: runner.ExecutionPolicy,
+    openings: List[runner.ExecutionOpening],
+    point: Option[store.RestorePoint],
+}
+pub type Decision: codec = Admit(runner.ExecutionHistory) | Refuse
+"#,
+            super::ParseMode::Source,
+            &[],
+        );
+        for field in [
+            "pub policy: ExecutionPolicy,",
+            "pub openings: Vec<ExecutionOpening>,",
+            "pub point: Option<RestorePoint>,",
+            "Admit(ExecutionHistory),",
+        ] {
+            assert!(out.contains(field), "{out}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "unregistered qualified operator type other.ExecutionPolicy")]
+    fn does_not_bind_an_unknown_qualifier_by_short_name() {
+        super::generate_types(
+            &mut String::new(),
+            "test",
+            "pub type Record: codec { policy: other.ExecutionPolicy }",
+            super::ParseMode::Source,
+            &[],
+        );
+    }
+
     #[test]
     fn generates_external_edge_policy_wire_and_skips_non_codec_types() {
         let edge_policy = r#"

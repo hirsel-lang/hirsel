@@ -103,6 +103,7 @@ list!(Vec<u8>);
 list!(NodeReservation);
 list!(NodeAssignment);
 list!(super::ReaderGeneration);
+list!(super::ExecutionAdmission);
 list!(ClassCount);
 list!(ClassLine);
 list!(super::CeilingBinding);
@@ -328,6 +329,57 @@ mod tests {
         }
         out.push(u8::from(policy.strip_cookie));
         out
+    }
+
+    #[test]
+    fn execution_reply_reads_nested_runner_fields_in_codec_order() {
+        use super::super::ExecutionReply;
+        let mut bytes = Vec::new();
+        put_str(&mut bytes, "challenge");
+        put_str(&mut bytes, "namespace");
+        for n in [11, 12] {
+            put_u64(&mut bytes, n);
+        }
+        for field in ["creation", "inside", "authority"] {
+            put_str(&mut bytes, field);
+        }
+        put_u64(&mut bytes, 21);
+        put_u64(&mut bytes, 22);
+        put_str(&mut bytes, "jobs");
+        put_u64(&mut bytes, 23);
+        put_u64(&mut bytes, 24);
+        bytes.push(1);
+        put_u64(&mut bytes, 11);
+        put_u64(&mut bytes, 12);
+        put_u32(&mut bytes, 0);
+        put_u64(&mut bytes, 31);
+        put_u64(&mut bytes, 32);
+        for field in ["binding", "release", "executable", "nonce"] {
+            put_str(&mut bytes, field);
+        }
+        put_u32(&mut bytes, 1);
+        put_u64(&mut bytes, 20);
+        put_u64(&mut bytes, 30);
+        put_str(&mut bytes, "prior");
+        put_u32(&mut bytes, 0);
+        put_u32(&mut bytes, 1);
+        put_u64(&mut bytes, 21);
+        put_u64(&mut bytes, 23);
+        put_str(&mut bytes, "signature");
+
+        let reply = ExecutionReply::decode(&bytes).unwrap();
+        assert_eq!(reply.challenge, b"challenge");
+        assert_eq!(reply.history.policy.all_inside, b"inside");
+        assert_eq!(reply.history.current.term.domain, (21, 22));
+        assert_eq!(reply.history.current.term.generation, 24);
+        assert_eq!(reply.history.current.store_id, (11, 12));
+        assert_eq!(reply.history.current.executable, b"executable");
+        assert_eq!(reply.history.earlier[0].nonce, b"prior");
+        assert_eq!(reply.history.vacant, Some((21, 23)));
+        assert_eq!(reply.signature, b"signature");
+        assert_eq!(reply.encode(), bytes);
+        bytes.pop();
+        assert!(ExecutionReply::decode(&bytes).is_err());
     }
 
     #[test]
