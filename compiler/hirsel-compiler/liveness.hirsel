@@ -70,10 +70,30 @@ fn join(mut into: List[u64], from: List[u64], base: u64, words: u64) {
     }
 }
 
+fn copy_row(mut dst: List[u64], dst_base: u64, src: List[u64], src_base: u64, words: u64) {
+    if words == 1 {
+        dst[dst_base] = src[src_base]
+    } else {
+        list.copy_from_slice(mut dst, dst_base, list.slice(src, src_base, src_base + words))
+    }
+}
+
+fn clear_row(mut dst: List[u64], words: u64) {
+    if words == 1 {
+        dst[0] = 0
+    } else {
+        list.fill_slice(mut dst, 0, words, 0)
+    }
+}
+
 // The row of live names after instruction `k`, if it was wanted.
 pub fn row_of(live: Live, k: u64) -> Option[u64] {
+    let n = list.len(live.sites)
+    if k < n && live.sites[k] == k {
+        return Some(k * live.words)
+    }
     let mut lo = 0u64
-    let mut hi = list.len(live.sites)
+    let mut hi = n
     while lo < hi {
         let i = lo + (hi - lo) / 2
         if live.sites[i] == k {
@@ -98,11 +118,16 @@ pub fn live_after(b: ir.Body, wanted: List[bool]) -> Result[Live, LiveError] {
     let Some(cells) = int.checked_mul(n, words) else {
         return Error(TooManyNames)
     }
-    let mut live_in: List[u64] = list.new()
-    list.fill(mut live_in, cells, 0)
-    let mut slot: List[u64] = list.new()
+    let Some(grown) = int.checked_mul(n, names) else {
+        return Error(TooManyNames)
+    }
+    let Some(limit) = int.checked_add(grown, 2) else {
+        return Error(TooManyNames)
+    }
+    let inst_count = list.len(b.insts)
+    let mut slot: List[u64] = list.with_capacity(inst_count)
     let mut sites: List[u64] = list.new()
-    for k in 0u64 .. list.len(b.insts) {
+    for k in 0u64 .. inst_count {
         if k < list.len(wanted) && wanted[k] {
             list.push(mut slot, list.len(sites))
             list.push(mut sites, k)
@@ -113,75 +138,374 @@ pub fn live_after(b: ir.Body, wanted: List[bool]) -> Result[Live, LiveError] {
     let Some(out_cells) = int.checked_mul(list.len(sites), words) else {
         return Error(TooManyNames)
     }
+    let mut live_in: List[u64] = list.new()
+    list.fill(mut live_in, cells, 0)
     let mut rows: List[u64] = list.new()
     list.fill(mut rows, out_cells, 0)
-    let mut scratch = Scratch(
-        now: list.new(),
-        other: list.new(),
-        succ: list.new(),
-        uses: list.new(),
-        defs: list.new(),
-    )
+    let mut scratch = Scratch(now: list.new(), succ: list.new(), uses: list.new(), defs: list.new())
     list.fill(mut scratch.now, words, 0)
-    list.fill(mut scratch.other, words, 0)
-    // Each pass that changes something adds a name to some block's set, so the sets
-    // settle within `n * names` changing passes.
-    let Some(grown) = int.checked_mul(n, names) else {
-        return Error(TooManyNames)
-    }
-    let Some(limit) = int.checked_add(grown, 2) else {
-        return Error(TooManyNames)
-    }
-    let mut passes = 0u64
-    while pass(b, words, mut live_in, false, slot, mut rows, mut scratch) {
-        passes += 1
-        if passes > limit {
-            return Error(NoFixpoint)
+
+    let plan = predecode(b, words, slot, mut live_in, mut scratch)
+    if list.len(plan.pred_pool) > 0 {
+        let mut dirty: List[bool] = list.new()
+        list.fill(mut dirty, n, false)
+        let mut active = false
+        for t in 0u64 .. n {
+            if plan.blocks[t].has_gen {
+                for j in plan.pred_off[t] .. plan.pred_off[t + 1] {
+                    dirty[plan.pred_pool[j]] = true
+                    active = true
+                }
+            }
+        }
+
+        let mut passes = 0u64
+        while active {
+            active = false
+            let mut changed = false
+            for r in 0u64 .. n {
+                let block = n - 1 - r
+                if !dirty[block] {
+                    continue
+                }
+                dirty[block] = false
+                if eval_block(b, words, plan, block, mut live_in, mut scratch) {
+                    changed = true
+                    for j in plan.pred_off[block] .. plan.pred_off[block + 1] {
+                        let p = plan.pred_pool[j]
+                        dirty[p] = true
+                        if p >= block {
+                            active = true
+                        }
+                    }
+                }
+            }
+            if changed {
+                passes += 1
+                if passes > limit {
+                    return Error(NoFixpoint)
+                }
+            }
         }
     }
-    let _ = pass(b, words, mut live_in, true, slot, mut rows, mut scratch)
-    let mask = tail_mask(names, words)
-    for i in 0u64 .. list.len(sites) {
-        let at = i * words + words - 1
-        let w = rows[at]
-        rows[at] = w & mask
+
+    if list.len(sites) > 0 {
+        record_sites(b, words, plan, live_in, slot, mut rows, mut scratch)
+        let mask = tail_mask(names, words)
+        for i in 0u64 .. list.len(sites) {
+            let at = i * words + words - 1
+            let w = rows[at]
+            rows[at] = w & mask
+        }
     }
     Ok(Live(names: names, words: words, sites: take sites, rows: take rows, entry: take live_in))
 }
 
 type Scratch {
     now: List[u64],
-    other: List[u64],
     succ: List[u64],
     uses: List[u64],
     defs: List[u64]
 }
 
-fn pass(
+type FailEdge {
+    target: u64,
+    cut: u64
+}
+
+type BlockPlan {
+    def_start: u64,
+    def_end: u64,
+    succ_start: u64,
+    succ_end: u64,
+    fail_start: u64,
+    fail_end: u64,
+    first_wanted: u64,
+    has_gen: bool
+}
+
+// Sparse per-block transfer facts decoded once for the body: first-def order in
+// `def_pool`, earliest fail target prefix lengths in `fail_pool`, deduplicated
+// terminator successors, and reverse edges for dirty-block propagation.
+type Plan {
+    blocks: List[BlockPlan],
+    def_pool: List[u64],
+    succ_pool: List[u64],
+    fail_pool: List[FailEdge],
+    pred_off: List[u64],
+    pred_pool: List[u64]
+}
+
+fn predecode(
     b: ir.Body,
     words: u64,
-    mut live_in: List[u64],
-    record: bool,
     slot: List[u64],
-    mut rows: List[u64],
+    mut live_in: List[u64],
     mut s: Scratch,
-) -> bool {
+) -> Plan {
     let n = list.len(b.blocks)
-    let mut changed = false
-    for r in 0u64 .. n {
-        let block = n - 1 - r
-        list.fill_slice(mut s.now, 0, words, 0)
+    let mut blocks: List[BlockPlan] = list.with_capacity(n)
+    let mut def_pool: List[u64] = list.with_capacity(list.len(b.insts))
+    let mut succ_pool: List[u64] = list.with_capacity(n)
+    let mut fail_pool: List[FailEdge] = list.new()
+    let mut stamp: List[u64] = list.new()
+    list.fill(mut stamp, n, 0)
+    let mut pred_count: List[u64] = list.new()
+    list.fill(mut pred_count, n, 0)
+    let mut total_edges = 0u64
+    let mut any_gen = false
+
+    for block in 0u64 .. n {
+        let block_base = block * words
+        let def_start = list.len(def_pool)
+        let succ_start = list.len(succ_pool)
+        let fail_start = list.len(fail_pool)
+        let fail_stamp = block * 2 + 1
+        let succ_stamp = block * 2 + 2
+        let range = b.blocks[block].insts
+        let first: u64 = int.widen(range.start)
+        let count: u64 = int.widen(range.len)
+        let mut wanted_first = NO_ROW
+        let mut gen_any = false
+
+        for j in 0u64 .. count {
+            let k = first + j
+            if wanted_first == NO_ROW && slot[k] != NO_ROW {
+                wanted_first = k
+            }
+            let inst = b.insts[k]
+            match ir.fail_of(b, inst) {
+                Some(f) => {
+                    let t: u64 = int.widen(f.id)
+                    if stamp[t] != fail_stamp {
+                        stamp[t] = fail_stamp
+                        list.push(
+                            mut fail_pool,
+                            FailEdge(target: t, cut: list.len(def_pool) - def_start),
+                        )
+                        pred_count[t] = pred_count[t] + 1
+                        total_edges += 1
+                    }
+                }
+                None => {}
+            }
+            list.clear(mut s.uses)
+            list.clear(mut s.defs)
+            ir.operands(b, inst, mut s.uses, mut s.defs)
+            for u in 0u64 .. list.len(s.uses) {
+                let name = s.uses[u]
+                if !has(s.now, 0, name) {
+                    put(mut live_in, block_base, name)
+                    gen_any = true
+                }
+            }
+            for d in 0u64 .. list.len(s.defs) {
+                let name = s.defs[d]
+                if !has(s.now, 0, name) {
+                    put(mut s.now, 0, name)
+                    list.push(mut def_pool, name)
+                }
+            }
+        }
+
+        list.clear(mut s.uses)
+        ir.terminator_uses(b, block, mut s.uses)
+        for u in 0u64 .. list.len(s.uses) {
+            let name = s.uses[u]
+            if !has(s.now, 0, name) {
+                put(mut live_in, block_base, name)
+                gen_any = true
+            }
+        }
+
+        let def_end = list.len(def_pool)
+        for j in def_start .. def_end {
+            s.now[def_pool[j] / 64] = 0
+        }
+
         list.clear(mut s.succ)
         ir.successors(b, block, mut s.succ)
         for j in 0u64 .. list.len(s.succ) {
             let t = s.succ[j]
-            // What the successor needs, less the parameters this edge defines.
-            list.copy_from_slice(mut s.other, 0, list.slice(live_in, t * words, t * words + words))
-            let params = b.blocks[t].params
-            for p in 0u64 .. int.widen(params.len) {
-                cut(mut s.other, 0, ir.value_name(ir.param(b, t, p)))
+            if stamp[t] != succ_stamp {
+                stamp[t] = succ_stamp
+                list.push(mut succ_pool, t)
+                pred_count[t] = pred_count[t] + 1
+                total_edges += 1
             }
-            join(mut s.now, s.other, 0, words)
+        }
+
+        if gen_any {
+            any_gen = true
+        }
+        list.push(
+            mut blocks,
+            BlockPlan(
+                def_start: def_start,
+                def_end: def_end,
+                succ_start: succ_start,
+                succ_end: list.len(succ_pool),
+                fail_start: fail_start,
+                fail_end: list.len(fail_pool),
+                first_wanted: wanted_first,
+                has_gen: gen_any,
+            ),
+        )
+    }
+
+    let mut pred_off: List[u64] = list.new()
+    let mut pred_pool: List[u64] = list.new()
+    if total_edges > 0 && any_gen {
+        pred_off = list.with_capacity(n + 1)
+        let mut total = 0u64
+        list.push(mut pred_off, 0)
+        for t in 0u64 .. n {
+            let c = pred_count[t]
+            stamp[t] = total
+            total += c
+            list.push(mut pred_off, total)
+        }
+        list.fill(mut pred_pool, total, 0)
+        for u in 0u64 .. n {
+            let bp = blocks[u]
+            for j in bp.succ_start .. bp.succ_end {
+                let t = succ_pool[j]
+                let at = stamp[t]
+                pred_pool[at] = u
+                stamp[t] = at + 1
+            }
+            for j in bp.fail_start .. bp.fail_end {
+                let t = fail_pool[j].target
+                let at = stamp[t]
+                pred_pool[at] = u
+                stamp[t] = at + 1
+            }
+        }
+    }
+
+    Plan(
+        blocks: take blocks,
+        def_pool: take def_pool,
+        succ_pool: take succ_pool,
+        fail_pool: take fail_pool,
+        pred_off: take pred_off,
+        pred_pool: take pred_pool,
+    )
+}
+
+fn seed_succs(
+    b: ir.Body,
+    words: u64,
+    plan: Plan,
+    s_start: u64,
+    s_end: u64,
+    live_in: List[u64],
+    mut s: Scratch,
+) {
+    let first_t = plan.succ_pool[s_start]
+    copy_row(mut s.now, 0, live_in, first_t * words, words)
+    let first_params = b.blocks[first_t].params
+    for p in 0u64 .. int.widen(first_params.len) {
+        cut(mut s.now, 0, ir.value_name(ir.param(b, first_t, p)))
+    }
+    for j in s_start + 1 .. s_end {
+        let t = plan.succ_pool[j]
+        let params = b.blocks[t].params
+        if params.len == 0 {
+            join(mut s.now, live_in, t * words, words)
+        } else {
+            // Preserve param bits already live from earlier successors without copying a row.
+            list.clear(mut s.defs)
+            for p in 0u64 .. int.widen(params.len) {
+                let name = ir.value_name(ir.param(b, t, p))
+                if has(s.now, 0, name) {
+                    list.push(mut s.defs, name)
+                }
+            }
+            join(mut s.now, live_in, t * words, words)
+            for p in 0u64 .. int.widen(params.len) {
+                cut(mut s.now, 0, ir.value_name(ir.param(b, t, p)))
+            }
+            for p in 0u64 .. list.len(s.defs) {
+                put(mut s.now, 0, s.defs[p])
+            }
+        }
+    }
+}
+
+fn eval_block(
+    b: ir.Body,
+    words: u64,
+    plan: Plan,
+    block: u64,
+    mut live_in: List[u64],
+    mut s: Scratch,
+) -> bool {
+    let bp = plan.blocks[block]
+    let mut cursor = bp.def_end - bp.def_start
+    if bp.succ_start < bp.succ_end {
+        seed_succs(b, words, plan, bp.succ_start, bp.succ_end, live_in, mut s)
+        let f_len = bp.fail_end - bp.fail_start
+        for r in 0u64 .. f_len {
+            let fe = plan.fail_pool[bp.fail_end - 1 - r]
+            for j in fe.cut .. cursor {
+                cut(mut s.now, 0, plan.def_pool[bp.def_start + j])
+            }
+            cursor = fe.cut
+            join(mut s.now, live_in, fe.target * words, words)
+        }
+    } else if bp.fail_start < bp.fail_end {
+        let last = plan.fail_pool[bp.fail_end - 1]
+        copy_row(mut s.now, 0, live_in, last.target * words, words)
+        cursor = last.cut
+        let f_len = bp.fail_end - bp.fail_start
+        for r in 1u64 .. f_len {
+            let fe = plan.fail_pool[bp.fail_end - 1 - r]
+            for j in fe.cut .. cursor {
+                cut(mut s.now, 0, plan.def_pool[bp.def_start + j])
+            }
+            cursor = fe.cut
+            join(mut s.now, live_in, fe.target * words, words)
+        }
+    } else {
+        return false
+    }
+    for j in 0u64 .. cursor {
+        cut(mut s.now, 0, plan.def_pool[bp.def_start + j])
+    }
+    let base = block * words
+    let mut changed = false
+    for i in 0u64 .. words {
+        let old = live_in[base + i]
+        let next = old | s.now[i]
+        if next != old {
+            live_in[base + i] = next
+            changed = true
+        }
+    }
+    changed
+}
+
+fn record_sites(
+    b: ir.Body,
+    words: u64,
+    plan: Plan,
+    live_in: List[u64],
+    slot: List[u64],
+    mut rows: List[u64],
+    mut s: Scratch,
+) {
+    let n = list.len(b.blocks)
+    for block in 0u64 .. n {
+        let bp = plan.blocks[block]
+        let stop_k = bp.first_wanted
+        if stop_k == NO_ROW {
+            continue
+        }
+        if bp.succ_start < bp.succ_end {
+            seed_succs(b, words, plan, bp.succ_start, bp.succ_end, live_in, mut s)
+        } else {
+            clear_row(mut s.now, words)
         }
         list.clear(mut s.uses)
         ir.terminator_uses(b, block, mut s.uses)
@@ -195,24 +519,20 @@ fn pass(
             let k = first + count - 1 - j
             let inst = b.insts[k]
             let fail = ir.fail_of(b, inst)
-            if record && slot[k] != NO_ROW {
-                // A site's failure continues with what its fail block needs.
+            if slot[k] != NO_ROW {
                 let base = slot[k] * words
-                for i in 0u64 .. words {
-                    let w = s.now[i]
-                    rows[base + i] = w
-                }
                 match fail {
                     Some(f) => {
                         let from = int.widen(f.id) * words
                         for i in 0u64 .. words {
-                            let w = live_in[from + i]
-                            let x = rows[base + i]
-                            rows[base + i] = x | w
+                            rows[base + i] = s.now[i] | live_in[from + i]
                         }
                     }
-                    None => {}
+                    None => copy_row(mut rows, base, s.now, 0, words),
                 }
+            }
+            if k == stop_k {
+                break
             }
             list.clear(mut s.uses)
             list.clear(mut s.defs)
@@ -228,14 +548,5 @@ fn pass(
                 None => {}
             }
         }
-        let base = block * words
-        for i in 0u64 .. words {
-            let w = s.now[i]
-            if live_in[base + i] != w {
-                live_in[base + i] = w
-                changed = true
-            }
-        }
     }
-    changed
 }
