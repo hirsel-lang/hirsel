@@ -41,7 +41,8 @@ mod prof_command;
 pub mod request;
 mod resident;
 pub mod sdk_command;
-mod test_output;
+mod test_reporter;
+use test_reporter as test_output;
 mod verdict_cli;
 
 #[cfg(test)]
