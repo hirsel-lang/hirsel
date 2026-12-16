@@ -103,7 +103,7 @@ def nightly(state, now=None):
     try:
         report = json.loads((state / "nightly/latest.json").read_bytes())
     except FileNotFoundError:
-        return ("Nightly · 0 rows admitted · awaiting the first qualified run\n\n" + flows(None, {}) + "\n\n"
+        return ("Nightly · 0 rows admitted · awaiting the first qualified run\n\n" + flows(None, {}, _admission(state)) + "\n\n"
                 + cross_place({}) + "\n\n" + core_std({}))
     admitted = wire.count(report["admitted"], "admitted rows")
     measured = wire.count(report["measured"], "measured rows")
@@ -161,7 +161,7 @@ def nightly(state, now=None):
             if len(items) > SHOWN:
                 lines.append(f"- {len(items) - SHOWN} more not shown; all {len(items)} are in `{record}`")
             sections.append("\n".join(lines))
-    return "\n\n".join(sections + [flows(shown, report.get("coverage")),
+    return "\n\n".join(sections + [flows(shown, report.get("coverage"), _admission(state)),
                                     cross_place(shown.get("cross_place", {})), core_std(shown.get("core_std", {}))])
 
 
@@ -178,12 +178,19 @@ FLOWS = (
 )
 
 
-def flows(shown, tonight):
-    """One row per flow: admitted, last measured and current failed or stale rows of its nightly families.
+def _admission(state):
+    """Admitted rows by family, from the admission policy the next night plans with."""
+    path = state / "nightly/admission.json"
+    counts = {}
+    for row in json.loads(path.read_bytes()) if path.exists() else {}:
+        counts[row.split("/", 1)[0]] = counts.get(row.split("/", 1)[0], 0) + 1
+    return counts
 
-    A night that ended before measuring records no coverage: admission then comes from the shown night and
-    tonight's failed or stale count is unknown."""
-    families = tonight if tonight is not None else (shown or {}).get("coverage") or {}
+
+def flows(shown, tonight, admitted):
+    """One row per flow: admitted rows, rows measured at the shown night, and tonight's failed or stale rows of
+    its nightly families. A night that ended before measuring records no coverage: that count is unknown."""
+    families = tonight or {}
     lines = ["| Flow | Families | Admitted | Measured at last valid | Failed or stale tonight | Producer elsewhere |",
              "| --- | --- | ---: | ---: | ---: | --- |"]
     measured = {}
@@ -195,11 +202,10 @@ def flows(shown, tonight):
             lines.append(f"| {name} | none | not measured | not measured | not measured | {elsewhere} |")
             continue
         entries = [families.get(member, {}) for member in members]
-        admitted = sum(entry.get("admitted", 0) for entry in entries)
         troubled = ("unknown" if tonight is None
                     else sum((entry.get("failed") or 0) + (entry.get("stale") or 0) for entry in entries))
-        lines.append(f"| {name} | {', '.join(members)} | {admitted} | {sum(measured.get(m, 0) for m in members)}"
-                     f" | {troubled} | – |")
+        lines.append(f"| {name} | {', '.join(members)} | {sum(admitted.get(m, 0) for m in members)}"
+                     f" | {sum(measured.get(m, 0) for m in members)} | {troubled} | – |")
     return "\n".join(lines)
 
 
