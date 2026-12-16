@@ -1,5 +1,5 @@
 use super::Launcher;
-use super::admit::Tree;
+use super::admit::{HubSource, Source, Tree, source};
 use super::laws::{Rig, attempt, group};
 use super::session::*;
 use std::collections::BTreeSet;
@@ -420,9 +420,9 @@ fn source_vectors() {
         "010000000200000002000000aabb"
     ));
     assert_eq!(tree.encode(), bytes);
-    assert_eq!(
-        super::admit::tree(&bytes, crate::launch_settings::HostPolicy::default().into()),
-        Ok(tree)
+    let limits = crate::launch_settings::HostPolicy::default().into();
+    assert!(
+        matches!(source(&bytes, false, None, limits), Ok(Source::Tree(decoded, None, None)) if decoded == tree)
     );
     for (failure, expected) in [
         (
@@ -461,6 +461,7 @@ fn source_trees_stay_inside_their_scratch() {
         files,
         ..Tree::default()
     };
+    let limits = crate::launch_settings::HostPolicy::default().into();
     for (case, refused) in [
         ("an option package", tree("--libraries", vec![file("a")])),
         ("a parent package", tree("../app", vec![file("a")])),
@@ -477,10 +478,7 @@ fn source_trees_stay_inside_their_scratch() {
     ] {
         assert!(
             matches!(
-                super::admit::tree(
-                    &refused.encode(),
-                    crate::launch_settings::HostPolicy::default().into()
-                ),
+                source(&refused.encode(), false, None, limits),
                 Err(Failure::Invalid(_))
             ),
             "{case} was accepted"
@@ -490,13 +488,37 @@ fn source_trees_stay_inside_their_scratch() {
         "app",
         vec![file("app/hirsel.hcfg"), file("app-x/a"), file("app/src/a")],
     );
-    assert_eq!(
-        super::admit::tree(
-            &kept.encode(),
-            crate::launch_settings::HostPolicy::default().into()
-        ),
-        Ok(kept)
+    assert!(
+        matches!(source(&kept.encode(), false, None, limits), Ok(Source::Tree(decoded, None, None)) if decoded == kept)
     );
+    let conflict = tree(".", vec![file("a"), file("a-b"), file("a/b")]);
+    assert!(matches!(source(&conflict.encode(), true, None, limits),
+        Err(Failure::Invalid(why)) if why == "source tree: a file path is also a directory"));
+}
+
+#[test]
+fn hub_source_checks_bindings_before_publication() {
+    let limits = crate::launch_settings::HostPolicy::default().into();
+    let mut tree = Tree {
+        package: ".".into(),
+        files: ["hirsel.hcfg", "hirsel.lock"]
+            .map(|p| (p.into(), vec![]))
+            .into(),
+        ..Tree::default()
+    };
+    let hub = || {
+        Some(HubSource {
+            image_bytes: 4096,
+            supplied: vec![],
+        })
+    };
+    assert!(
+        matches!(source(&tree.encode(), true, hub(), limits), Ok(Source::Tree(decoded, Some(_), Some(_))) if decoded == tree)
+    );
+    tree.dirs.push("data".into());
+    assert!(matches!(source(&tree.encode(), true, hub(), limits),
+        Err(Failure::Invalid(why)) if why == "Hub source cannot name directory bindings or required entries"));
+    assert!(source(&tree.encode(), false, None, limits).is_ok());
 }
 
 fn source_rig(

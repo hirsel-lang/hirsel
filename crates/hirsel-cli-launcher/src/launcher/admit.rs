@@ -556,12 +556,8 @@ fn exchange_failure(error: AdmissionError) -> Failure {
     }
 }
 
-#[path = "tree.rs"]
-mod submitted;
-pub use submitted::Tree;
-#[cfg(test)]
-pub(super) use submitted::tree;
-pub(super) use submitted::{TreeLimits, lock_roots_allowed};
+pub use open_publish::Tree;
+pub(super) use open_publish::{TreeLimits, lock_roots_allowed};
 
 #[path = "assemble.rs"]
 mod assemble;

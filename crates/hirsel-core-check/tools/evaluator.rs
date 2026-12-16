@@ -164,6 +164,7 @@ fn main() -> io::Result<()> {
             "package_add_options" => "hirsel.package-add-options.v1",
             "package_consent" => "hirsel.package-consent.v1",
             "sizing_evidence" => "hirsel.sizing-evidence.v1",
+            "source_tree" => "hirsel.source-tree.v1",
             "suggestions" => "hirsel.suggestions.v1",
             "compute_descriptor" => "hirsel.compute-descriptor.v1",
             "compute_frame" => "hirsel.compute-frame.v1",
