@@ -1,5 +1,5 @@
 // The admission bound, then the commit on branch `i` (section 1.11, run step 4).
-type AdmittedDraft[R, A] = Ready(Ran[R, A], CommitPublication) | OverLimit(Ran[R, A], StoreCapacity)
+type CommitAdmission = Ready(CommitPublication) | OverLimit(StoreCapacity)
 
 type CommitPublication =
     NoSnapshot
@@ -132,42 +132,41 @@ fn prepare_draft_directory[R, A](mut db: Db, i: u64, mut draft: Ran[R, A]) -> Re
 fn prepare_run_commit[R, A](
     mut db: Db,
     i: u64,
-    take ran: Ran[R, A],
-) -> Result[AdmittedDraft[R, A], Error] {
-    if over_bound(db, ran) {
-        let needed = ran.live
+    mut draft: Ran[R, A],
+) -> Result[CommitAdmission, Error] {
+    if over_bound(db, draft) {
+        let needed = draft.live
         let available = txn.available_resident(
             db.accounting,
-            txn.draft_credit(db.call_streams.keyed_credit, ran.keyed),
+            txn.draft_credit(db.call_streams.keyed_credit, draft.keyed),
         )
-        return Ok(OverLimit(take ran, Resident(Capacity(requested: needed, available: available))))
+        return Ok(OverLimit(Resident(Capacity(requested: needed, available: available))))
     }
-    let mut draft = take ran
     let branch_id = pages.holder_heads(db.holders)[i].id
     let batch_follow = db.turn_batch.active && i == 0u64
     if !batch_follow && option.is_some(branch_follower_slot(db.followers, branch_id)) {
         match candidate_for_admission(mut db, i, mut draft) {
             Ok(()) => (),
-            Error(Full(problem)) => return Ok(OverLimit(take draft, problem)),
+            Error(Full(problem)) => return Ok(OverLimit(problem)),
             Error(take problem) => return Error(take problem),
         }
     }
     match prepare_draft_directory(mut db, i, mut draft) {
         Ok(()) => (),
-        Error(Full(problem)) => return Ok(OverLimit(take draft, problem)),
+        Error(Full(problem)) => return Ok(OverLimit(problem)),
         Error(take problem) => return Error(take problem),
     }
     if i == 0u64 && pages.data_row_count(draft.replies) != 0u64 {
         match prepare_stream_cache_commit(mut db, mut draft) {
             Ok(()) => (),
-            Error(Full(problem)) => return Ok(OverLimit(take draft, problem)),
+            Error(Full(problem)) => return Ok(OverLimit(problem)),
             Error(take problem) => return Error(take problem),
         }
         if db.turn_batch.active && draft.deferred_streams {
             if let Error(
                 problem,
             ) = reserve_turn_stream_edits(mut db.turn_batch, pages.data_row_count(draft.replies)) {
-                return Ok(OverLimit(take draft, Allocation(problem)))
+                return Ok(OverLimit(Allocation(problem)))
             }
         }
     }
@@ -206,7 +205,7 @@ fn prepare_run_commit[R, A](
             Ok(n) => {
                 draft.tiered = Some(n)
             },
-            Error(Full(problem)) => return Ok(OverLimit(take draft, problem)),
+            Error(Full(problem)) => return Ok(OverLimit(problem)),
             Error(take problem) => return Error(take problem),
         }
     }
@@ -220,28 +219,16 @@ fn prepare_run_commit[R, A](
         )
         match reserved {
             Ok(()) => (),
-            Error(Full(problem)) => return Ok(OverLimit(take draft, problem)),
+            Error(Full(problem)) => return Ok(OverLimit(problem)),
             Error(take problem) => return Error(take problem),
         }
     }
     if batch_follow
         || directory_journal(db)
         || option.is_none(branch_follower_slot(db.followers, branch_id)) {
-        return Ok(Ready(take draft, NoSnapshot))
+        return Ok(Ready(NoSnapshot))
     }
-    let drafted_publication = {
-        let Some(roots) = view draft.roots else {
-            fail("store: prepared draft has no roots")
-        }
-        let stamp = pages.holder_next_node(db.holders)
-        prepare_commit_publication(mut db, i, draft.info.at, roots, stamp, false)
-    }
-    let publication = match take drafted_publication {
-        Ok(take plan) => take plan,
-        Error(Full(problem)) => return Ok(OverLimit(take draft, problem)),
-        Error(take problem) => return Error(take problem),
-    }
-    Ok(Ready(take draft, take publication))
+    draft_publication(mut db, i, draft, false)
 }
 
 // §13.8's charge for the commit's replaced and dropped rows, checked and
@@ -274,18 +261,35 @@ fn commit_prepared[R, A](
     take publication: CommitPublication,
 ) -> (Outcome[R, A], Option[format.DraftFrame]) {
     db.call_streams.keyed_credit = txn.draft_credit(db.call_streams.keyed_credit, ran.keyed)
-    let mut ready = take ran
-    let had_stream_ops = i == 0u64 && pages.data_row_count(ready.replies) != 0u64
-    let had_general_stream_ops = had_stream_ops && option.is_none(ready.window_commit)
+    let txn.Ran(
+        value: take value,
+        roots: take roots,
+        replies: take replies,
+        deferred_streams: deferred_streams,
+        directory: take directory,
+        live: live_bytes,
+        tiered: tiered,
+        freed: take freed,
+        exact: exact,
+        frame: take frame,
+        info: ci,
+        reads: take seen,
+        edits: take edits,
+        order: take order,
+        window_commit: take window_commit,
+        stream_callers: take stream_callers,
+        inline_plan: take inline_plan,
+        ..,
+    ) = take ran
+    let had_stream_ops = i == 0u64 && pages.data_row_count(replies) != 0u64
+    let had_general_stream_ops = had_stream_ops && option.is_none(window_commit)
     if had_stream_ops {
-        let wc = replace(mut ready.window_commit, None)
-        let reserved_callers = replace(mut ready.stream_callers, list.new())
-        apply_stream_cache_commit(mut db, take wc, ready.replies, take reserved_callers)
+        apply_stream_cache_commit(mut db, take window_commit, replies, take stream_callers)
     }
     let is_lazy = has_lazy_checkpoint(db)
     let mut old_lazy_root: Option[
         (u64, Arc[page_layout.Page]),
-    ] = if let Some(take inline_plan) = replace(mut ready.inline_plan, None) {
+    ] = if let Some(take inline_plan) = take inline_plan {
         let mut plan = take inline_plan
         let saved = pages.edit_inline_collection(
             mut db.holders,
@@ -302,7 +306,7 @@ fn commit_prepared[R, A](
                 } else {
                     None
                 }
-                txn.install_inline_tree(mut tree, mut plan.data, ready.edits, ready.order)
+                txn.install_inline_tree(mut tree, mut plan.data, edits, order)
                 take prev
             },
         )
@@ -315,7 +319,7 @@ fn commit_prepared[R, A](
                 mut db.holders,
                 i,
                 scoped fn(mut tree: pages.PageTree) {
-                    txn.install_stream_pages(mut tree, mut plan.streams, ready.replies)
+                    txn.install_stream_pages(mut tree, mut plan.streams, replies)
                 },
             )
         }
@@ -330,21 +334,6 @@ fn commit_prepared[R, A](
     } else {
         None
     }
-    let txn.Ran(
-        value: take value,
-        roots: take roots,
-        replies: take replies,
-        deferred_streams: deferred_streams,
-        directory: take directory,
-        live: live_bytes,
-        tiered: tiered,
-        freed: take freed,
-        exact: exact,
-        frame: take frame,
-        info: ci,
-        reads: take seen,
-        ..,
-    ) = take ready
     let branch_id = pages.holder_heads(db.holders)[i].id
     match db.disk {
         Some(mut state) => {
@@ -506,12 +495,11 @@ fn draft_row_account(db: Db, i: u64, proposed: pages.Roots) -> Result[u64, Error
 fn settle_draft[R, A](
     mut db: Db,
     i: u64,
-    take ran: Ran[R, A],
-) -> Result[AdmittedDraft[R, A], Error] waits {
+    mut ran: Ran[R, A],
+) -> Result[CommitAdmission, Error] waits {
     if ran.skipped {
-        return Ok(Ready(take ran, NoSnapshot))
+        return Ok(Ready(NoSnapshot))
     }
-    let mut ran = take ran
     let staged_bytes = if db.turn_batch.active && db.turn_batch.dir_journal {
         db.turn_batch.staged_bytes
     } else {
@@ -533,7 +521,7 @@ fn settle_draft[R, A](
             None => None,
         }
         if let Some(overflow) = refusal {
-            return Ok(OverLimit(take ran, Journal(overflow)))
+            return Ok(OverLimit(Journal(overflow)))
         }
     }
     if db.turn_batch.active {
@@ -571,7 +559,7 @@ fn settle_draft[R, A](
             flush_turn_batch_inner(mut db, keep_draft, false)?
             match resolve_deferred_streams(mut db, mut ran) {
                 Ok(()) => (),
-                Error(Full(problem)) => return Ok(OverLimit(take ran, problem)),
+                Error(Full(problem)) => return Ok(OverLimit(problem)),
                 Error(take problem) => return Error(take problem),
             }
         }
@@ -580,17 +568,16 @@ fn settle_draft[R, A](
         if !db.turn_batch.active {
             wait_for_frame_room(mut db, ran.frame)?
         }
-        return prepare_run_commit(mut db, i, take ran)
+        return prepare_run_commit(mut db, i, mut ran)
     }
-    let mut settled = take ran
-    match candidate_for_admission(mut db, i, mut settled) {
+    match candidate_for_admission(mut db, i, mut ran) {
         Ok(()) => (),
-        Error(Full(problem)) => return Ok(OverLimit(take settled, problem)),
+        Error(Full(problem)) => return Ok(OverLimit(problem)),
         Error(take problem) => return Error(take problem),
     }
     if has_lazy_checkpoint(db) {
         hydrate_checkpoint_holders(mut db)?
-        if let Some(mut roots) = settled.roots {
+        if let Some(mut roots) = ran.roots {
             if option.is_some(roots.collections.checkpoint) {
                 let hydrated = failure_result_from_rep(manifest.hydrate_page_tree(
                     log_directory(db)?,
@@ -601,21 +588,21 @@ fn settle_draft[R, A](
         }
     }
     let counted = {
-        let Some(roots) = view settled.roots else {
+        let Some(roots) = view ran.roots else {
             fail("store: settled draft has no roots")
         }
         draft_row_account(db, i, roots)
     }
     let live_bytes = match take counted {
         Ok(live_bytes) => live_bytes,
-        Error(Full(problem)) => return Ok(OverLimit(take settled, problem)),
+        Error(Full(problem)) => return Ok(OverLimit(problem)),
         Error(take problem) => return Error(take problem),
     }
-    settled.live = live_bytes
-    settled.exact = true
-    let checked = prepare_run_commit(mut db, i, take settled)?
-    if let Ready(draft, _) = checked {
-        wait_for_frame_room(mut db, draft.frame)?
+    ran.live = live_bytes
+    ran.exact = true
+    let checked = prepare_run_commit(mut db, i, mut ran)?
+    if let Ready(_) = checked {
+        wait_for_frame_room(mut db, ran.frame)?
     }
     Ok(take checked)
 }
@@ -633,10 +620,23 @@ fn settled_by_walk(db: Db) -> bool {
 fn settle_and_prepare[R, A](
     mut db: Db,
     i: u64,
-    take ran: Ran[R, A],
-) -> Result[AdmittedDraft[R, A], Error] waits {
-    let checked = settle_draft(mut db, i, take ran)?
-    prepare_directory_publication(mut db, i, take checked)
+    mut draft: Ran[R, A],
+) -> Result[CommitAdmission, Error] waits {
+    let checked = settle_draft(mut db, i, mut draft)?
+    if (db.turn_batch.active && i == 0u64) || !directory_journal(db) {
+        return Ok(take checked)
+    }
+    // Waiting for frame room can seal a prefix and publish its follower root.
+    if let Ready(_) = checked {
+        if let Some(raw) = draft.frame {
+            let id = pages.holder_heads(db.holders)[i].id
+            if option.is_some(branch_follower_slot(db.followers, id)) {
+                let split = needs_dir_prefix_seal(db, raw)
+                return draft_publication(mut db, i, draft, split)
+            }
+        }
+    }
+    Ok(take checked)
 }
 
 fn settle_admit[R, A](
@@ -644,9 +644,10 @@ fn settle_admit[R, A](
     i: u64,
     take ran: Ran[R, A],
 ) -> Result[Outcome[R, A], Error] waits {
-    let checked = settle_and_prepare(mut db, i, take ran)?
+    let mut draft = take ran
+    let checked = settle_and_prepare(mut db, i, mut draft)?
     match take checked {
-        Ready(take draft, take publication) => {
+        Ready(take publication) => {
             if draft.skipped {
                 let _ = take publication
                 fence_skipped_commit(mut db)?
@@ -675,7 +676,7 @@ fn settle_admit[R, A](
             handoff(mut db, take frame, take room)?
             Ok(take outcome)
         },
-        OverLimit(_, c) => Ok(Refused(c)),
+        OverLimit(c) => Ok(Refused(c)),
     }
 }
 
