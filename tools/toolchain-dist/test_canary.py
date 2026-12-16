@@ -304,6 +304,42 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(self.tick(in_checkout=cheap_gates, build_host=build_host, qualify=refuse), 1)
         self.assertEqual(seen_keys, [(target, key) for target in linux_cut.TARGETS])
 
+    def test_tick_clears_stale_work_from_interrupted_tick(self):
+        self.git("tag", "v0.4.3-pre")
+        work = self.main.__globals__["SHARE"] / "work/tick"
+        stale_release = work / "release"
+        stale_release.mkdir(parents=True)
+        (stale_release / "stale.tar.zst").write_text("leftover")
+        stale_host = work / linux_cut.TARGETS[0]
+        stale_host.mkdir(parents=True)
+        (stale_host / "stale-file").write_text("leftover")
+
+        built = []
+
+        def cheap_gates(*command, **kwargs):
+            self.assertEqual(command[:2], ("python3", "tools/toolchain-dist/release-gates"))
+
+        def build_host(checkout, target, tag, target_work, release, *args, **kwargs):
+            self.assertTrue(release.is_dir())
+            self.assertFalse((release / "stale.tar.zst").exists())
+            self.assertFalse(target_work.exists())
+            target_work.mkdir(parents=True)
+            built.append(target)
+
+        def refuse(*args, **kwargs):
+            raise subprocess.CalledProcessError(1, ["smoke"])
+
+        self.assertEqual(self.tick(in_checkout=cheap_gates, build_host=build_host, qualify=refuse), 1)
+        self.assertEqual(self.attempt()["failed_check"], "installer smoke")
+        self.assertEqual(built, list(linux_cut.TARGETS))
+
+        work.mkdir(parents=True)
+        (work / "release").write_text("stale file")
+        built.clear()
+        self.assertEqual(self.tick(in_checkout=cheap_gates, build_host=build_host, qualify=refuse), 1)
+        self.assertEqual(self.attempt()["failed_check"], "installer smoke")
+        self.assertEqual(built, list(linux_cut.TARGETS))
+
 
 class LinuxQualificationTest(unittest.TestCase):
     def test_build_host_wires_docs_signing_key_and_requires_verified_sidecar(self):
