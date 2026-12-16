@@ -205,6 +205,35 @@ fn stdio_range_formatting_uses_authored_indent_and_suffix() {
 }
 
 #[test]
+fn document_symbols_preserve_declaration_boundaries_in_a_partial_file() {
+    let source = "type Choice = Left | Right(u64)\r\ntype Point { x: u64 }\r\nfn broken(";
+    let path = Path::new("/nonexistent/sample.hirsel");
+    let state = state(path, source, ParseMode::Source, true);
+    let response = state.answer(query(&state, path, QueryKind::Symbols));
+    let symbols = response["result"].as_array().unwrap();
+    assert_eq!(symbols.len(), 2, "{response}");
+    assert_eq!(symbols[0]["name"], "Choice");
+    assert_eq!(symbols[0]["kind"], 10);
+    let variants = &symbols[0]["children"];
+    assert_eq!(variants[0]["name"], "Left");
+    assert_eq!(variants[1]["name"], "Right");
+    assert_eq!(variants[1]["kind"], 22);
+    assert_eq!(
+        variants[1]["selectionRange"],
+        json!({"start":{"line":0,"character":21},"end":{"line":0,"character":26}})
+    );
+    assert_eq!(symbols[1]["kind"], 23);
+    let field = &symbols[1]["children"][0];
+    assert_eq!(field["name"], "x");
+    assert_eq!(field["kind"], 8);
+    assert_eq!(
+        field["selectionRange"],
+        json!({"start":{"line":1,"character":13},"end":{"line":1,"character":14}})
+    );
+    assert!(field.get("children").is_none());
+}
+
+#[test]
 fn formatting_refuses_stale_generations_and_immutable_paths() {
     let range = || {
         QueryKind::RangeFormat(

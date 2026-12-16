@@ -14,7 +14,6 @@ mod rename;
 mod semantic_tokens;
 mod signature_help;
 mod snapshot;
-mod symbols;
 mod watch;
 mod workspace;
 
@@ -711,12 +710,13 @@ impl State {
                                 .unwrap_or_default()
                         }
                         (kind @ (QueryKind::Format | QueryKind::RangeFormat(_)), _) if writable => {
-                            symbols::format_edits(
+                            navigation::document(
                                 text,
                                 hirsel_core_syntax::ParseMode::Data,
                                 self.encoding,
                                 &kind,
                             )
+                            .unwrap_or_else(|| json!([]))
                         }
                         (kind, _) => empty_query(&kind),
                     }
@@ -819,12 +819,10 @@ impl State {
                     .unwrap_or(hirsel_core_syntax::ParseMode::Source);
                 let writable = self.inputs.owns(&path)
                     && snapshot.is_none_or(|snapshot| !snapshot.immutable.contains(&path));
-                match (text, kind) {
-                    (Some(text), QueryKind::Symbols) => symbols::outline(text, mode, self.encoding),
-                    (Some(text), kind @ (QueryKind::Format | QueryKind::RangeFormat(_)))
-                        if writable =>
-                    {
-                        symbols::format_edits(text, mode, self.encoding, &kind)
+                match text {
+                    Some(text) if writable || matches!(kind, QueryKind::Symbols) => {
+                        navigation::document(text, mode, self.encoding, &kind)
+                            .unwrap_or_else(|| json!([]))
                     }
                     _ => json!([]),
                 }
