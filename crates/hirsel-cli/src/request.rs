@@ -26,7 +26,7 @@ mod output;
 use output::{Output, ReachableOutput, fix::warm_check, output_kind};
 mod packages;
 mod publication;
-mod rebind;
+mod rebind_worker;
 mod release;
 mod remote_build;
 mod remote_runner;
@@ -71,7 +71,7 @@ fn run_compiler_request(
         .and_then(crate::inspect::Inspection::foreign_module)
         .map(|(path, print)| (path.clone(), print));
     let inspect_foreign = foreign.as_ref().map(|(path, print)| (path, *print));
-    let (dir_rebind, assets, ceiling) = rebind::read(&invocation.options)?;
+    let (dir_rebind, assets, ceiling) = rebind_worker::read(&invocation.options)?;
     let test_repro = test_command::repro(&invocation);
     let positional = invocation.positional.map(PathBuf::from);
     let dir = positional.or_else(|| inspect_foreign.map(|_| PathBuf::from(".")));
@@ -530,7 +530,7 @@ fn run_compiler_request(
         manifest_runs = app.tests.take();
         refusal_cases = std::mem::take(&mut app.refusal_cases);
         let rebinding = (!dir_rebind.is_empty(), ceiling.as_deref());
-        manifest_entry = rebind::program_grants(command, rebinding, &mut app, &mut grants)?;
+        manifest_entry = rebind_worker::program_grants(command, rebinding, &mut app, &mut grants)?;
         let program = native_command
             || installed.is_some()
             || inspection.is_some()
@@ -772,7 +772,7 @@ fn run_compiler_request(
     if pack_check {
         return packages::answer_check(&product, &sources);
     }
-    let rebound_run = rebind::run(
+    let rebound_run = rebind_worker::run(
         command,
         (&dir_rebind, &assets),
         &product,

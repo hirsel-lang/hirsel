@@ -186,6 +186,7 @@ fn main() -> io::Result<()> {
             "foreign_header" => "hirsel.foreign-header.v1",
             "interface_view" => "hirsel.interface-view.v1",
             "request_envelope" => "hirsel.request-envelope.v1",
+            "rebind_plan" => "hirsel.rebind-plan.v1",
             "internal_route" => "hirsel.internal-route.v1",
             "show_settings" => "hirsel.show-settings.v1",
             "sim_flags" => "hirsel.sim-flags.v1",

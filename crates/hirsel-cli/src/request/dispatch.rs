@@ -124,7 +124,7 @@ pub(super) fn run(
         hirsel_cli_args::Action::Invoke(invocation) => invocation,
     };
     if let Invocation::Compiler(request) = &invocation {
-        super::rebind::validate(request)?;
+        super::rebind_worker::validate(request)?;
     }
     match invocation {
         Invocation::ComputeParity(request) => {
@@ -667,7 +667,7 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
             .iter()
             .take_while(|arg| *arg != "--")
             .any(|arg| arg == "--show-settings")
-        || super::rebind::requested(&args);
+        || super::rebind_worker::requested(&args);
     #[cfg(hirsel_fault_laws)]
     let bypass_resident = bypass_resident || hirsel_test_platform::fault::test_fixture_armed();
     if report.is_none()
