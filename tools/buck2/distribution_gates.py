@@ -276,6 +276,17 @@ def distribution_gates(out, call, Raw, reads, slots):
     for arch in ("x86_64", "aarch64"):
         kit_files["HIRSEL_KIT_PROVIDER_" + arch.upper()] = f"//:kit-provider-{arch}[static_pic]"
         kit_files["HIRSEL_TARGET_SHELL_" + arch.upper()] = f"//tools/target-shell:shells[{arch}-unknown-linux-gnu]"
+    shell_files = {name: kit_files[name] for name in (
+        "HIRSEL_KIT_KERNEL", "HIRSEL_KIT_PROVIDER", "HIRSEL_KIT_SUPERVISOR", "HIRSEL_KIT_LOADER",
+        "HIRSEL_KIT_PROVIDER_X86_64", "HIRSEL_TARGET_SHELL_X86_64")}
+    shell_files.update(HIRSEL_PREPARED_INSTALL="//:hirsel-repro",
+                       HIRSEL_SHELL_HARNESS="//:hirsel-cli-launcher-unittest-harness")
+    out.append("\n" + call("hirsel_script_test", name="direct-source-shell",
+                            script="tools/self-hosting/source-shell.py", needs_llvm=False, files_env=shell_files,
+                            data=Raw('glob(["compiler/hirsel*.hcfg", "compiler/*.lock", "compiler/*/hirsel.hcfg", '
+                                     '"compiler/**/*.hirsel"]) + '
+                                     '["crates/hirsel-cli-launcher/Cargo.toml", "//tools/target-shell:identifiers.hirsel", '
+                                     '"//tools/target-shell:capabilities.hirsel"]')))
     out.append("\n" + call("hirsel_core_driver_native_test", name="installed-native-kits",
                             owner="hirsel-cli-launcher", case_filter="native_kit::installed::laws::real_",
                             data=["crates/hirsel-cli-launcher/Cargo.toml"], files_env=kit_files))

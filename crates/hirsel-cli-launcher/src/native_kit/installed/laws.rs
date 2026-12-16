@@ -372,27 +372,28 @@ fn real_kits_relocate_with_new_mtimes_and_no_relinks() {
     }
 }
 
-#[test]
-#[ignore = "requires HIRSEL_DIRECT_COMPILER and the x86-64 standalone kit"]
-fn source_map_program_runs_through_registered_shell() {
+fn registered_program(units: &[(&str, &[u8])], grants: &[&str], out: &Path) -> PathBuf {
     use crate::native_kit::{NativeOutcome, NativeRun, NativeRunRefusal, run_native_operation};
     use crate::native_kit_laws::{Provider, listing};
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let lex = fs::read("../../compiler/hirsel-source/lex.hirsel").unwrap();
-    let main = fs::read("../../tools/target-shell/identifiers.hirsel").unwrap();
     let mut compiler = Command::new(std::env::var_os("HIRSEL_DIRECT_COMPILER").unwrap())
         .arg("native-object")
-        .arg(format!("lex:{}", lex.len()))
-        .arg(format!("main:{}", main.len()))
+        .args(grants)
+        .args(
+            units
+                .iter()
+                .map(|(name, data)| format!("{name}:{}", data.len())),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let mut input = compiler.stdin.take().unwrap();
-    input.write_all(&lex).unwrap();
-    input.write_all(&main).unwrap();
+    for (_, data) in units {
+        input.write_all(data).unwrap();
+    }
     drop(input);
     let object = compiler.wait_with_output().unwrap();
     assert!(object.status.success(), "{:?}", object.status);
@@ -411,7 +412,6 @@ fn source_map_program_runs_through_registered_shell() {
         edge: &pins,
     };
     write(&root, request, p.source(), Some(t.source())).unwrap();
-    let out = tempfile::tempdir().unwrap();
     let run = |edge: &BuildEdge| {
         let mut provider = Provider::honest();
         let result = run_native_operation(
@@ -428,7 +428,7 @@ fn source_map_program_runs_through_registered_shell() {
             },
             &root,
             &mut provider,
-            out.path(),
+            out,
         );
         assert!(provider.calls.is_empty());
         result
@@ -442,12 +442,24 @@ fn source_map_program_runs_through_registered_shell() {
         error.to_string(),
         "installed native kit differs from authorized pin"
     );
-    assert!(listing(out.path()).is_empty());
-    let path = out.path().join("item-0");
+    assert!(listing(out).is_empty());
+    let path = out.join("item-0");
     assert_eq!(
         run(&pins).unwrap(),
         NativeOutcome::Published(vec![path.clone()])
     );
+    path
+}
+
+#[test]
+#[ignore = "requires HIRSEL_DIRECT_COMPILER and the x86-64 standalone kit"]
+fn source_map_program_runs_through_registered_shell() {
+    use std::process::Command;
+
+    let lex = fs::read("../../compiler/hirsel-source/lex.hirsel").unwrap();
+    let main = fs::read("../../tools/target-shell/identifiers.hirsel").unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let path = registered_program(&[("lex", &lex), ("main", &main)], &[], out.path());
     let observe = |args: &[&str], code: i32, stdout: &[u8]| {
         let result = Command::new(&path).args(args).output().unwrap();
         assert_eq!(result.status.code(), Some(code), "{result:?}");
@@ -466,4 +478,62 @@ fn source_map_program_runs_through_registered_shell() {
     observe(&[&names.repeat(2)], 0, counts.as_bytes());
     observe(&["\"bad"], 65, b"");
     observe(&[], 64, b"");
+}
+
+#[test]
+#[ignore = "requires HIRSEL_DIRECT_COMPILER and the x86-64 standalone kit"]
+fn source_capabilities_run_through_registered_shell() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Command;
+
+    let source = fs::read("../../tools/target-shell/capabilities.hirsel").unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let path = registered_program(
+        &[("main", &source)],
+        &[
+            "--dir",
+            "root",
+            "--grant",
+            "Env=BUILD_*,INVALID",
+            "--grant",
+            "ReadOnlyDir=root",
+        ],
+        out.path(),
+    );
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().join("root");
+    let child = root.join("child");
+    fs::create_dir_all(&child).unwrap();
+    for dir in [&root, &child] {
+        fs::write(dir.join("protected"), b"unchanged").unwrap();
+    }
+    symlink("../protected", child.join("link")).unwrap();
+    symlink("..", child.join("middle")).unwrap();
+    let run = |arg: &str| {
+        Command::new(&path)
+            .current_dir(cwd.path())
+            .env_clear()
+            .env("PRIVATE", "excluded")
+            .env("INVALID", OsStr::from_bytes(&[0xff]))
+            .env("BUILD_OTHER", "other")
+            .env("BUILD_INPUT", "from snapshot\n")
+            .arg(arg)
+            .output()
+            .unwrap()
+    };
+    let result = run("observed");
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert_eq!(result.stdout, b"from snapshot\n");
+    assert!(result.stderr.is_empty());
+    assert_eq!(fs::read(child.join("observed")).unwrap(), result.stdout);
+    assert!(!cwd.path().join("observed").exists());
+    for dir in [&root, &child] {
+        assert_eq!(fs::read(dir.join("protected")).unwrap(), b"unchanged");
+    }
+    fs::rename(&root, cwd.path().join("moved")).unwrap();
+    let refused = run("never");
+    assert_eq!(refused.status.code(), Some(103), "{refused:?}");
+    assert!(refused.stdout.is_empty());
+    assert!(!cwd.path().join("moved/child/never").exists());
 }

@@ -90,7 +90,24 @@ writes a static x86-64 Linux executable that exits with the low byte of `main()`
 the failure status when `main` fails. A refused module exits 65 with `line:column:
 <reason>` on standard error.
 
-Without one, `hirsel run` reads one graph on standard input. It exits 65 when the text is refused,
+The internal `native-object` mode emits one Linux x86-64 ELF entry object for
+registered Direct layout. It takes grants before any `name:bytes` source units.
+For example, `native-object --dir work --grant 'Env=BUILD_*,LANG' --grant
+ReadOnlyDir=input` matches `main(work: Dir, e: Env, input: Dir)`. Each grant
+matches the next parameter in declaration order, skipping streams and `Args`.
+Missing, surplus and wrong-kind grants refuse emission. Paths and patterns
+are embedded in the read-only literal pool. Relative roots resolve at process
+startup. No host variables or file contents are captured at compilation.
+
+The entry wrapper receives the original argument block. Each stream uses zero
+words. Each remaining parameter uses one word in Direct argument order.
+A directory word holds a descriptor and its read-only bit. A file word holds
+a descriptor and read/write bits, so zero denotes a moved value. Directory
+descriptors and immutable environment snapshots live until process exit.
+Opening a root or constructing a snapshot must succeed before calling user
+code. The wrapper returns the program's `Result[(), Exit]` unchanged.
+
+Without a mode, `hirsel run` reads one graph on standard input. It exits 65 when the text is refused,
 writing `raw graph refused at line L: <fault>` to standard error, and exits 70 if
 liveness does not settle. Otherwise it writes, in order:
 

@@ -1,0 +1,247 @@
+const READ_ONLY_DIR: u64 = 4294967296
+
+pub fn host_entry(
+    m: source.syntax.Module,
+    c: check.Checked,
+    entry: u32,
+    grants: List[(u32, u64, bool)],
+) -> Result[ir.Body, String] {
+    let sig = view c.signatures[int.widen(entry)]
+    let mut l = fresh(c, sig.result, list.new())
+    let first = block(mut l, 1)
+    l.cur = Some(first)
+    let stack = params_of(l, first)[0]
+    let mut values: List[List[ir.ValueId]] = list.new()
+    let mut next = 0u64
+    for i in 0u64 .. list.len(sig.params) {
+        let ty = sig.params[i]
+        if types.is_stream(ty) { continue }
+        if ty == types.ARGS {
+            list.push(mut values, [stack])
+            continue
+        }
+        if next >= list.len(grants) || grants[next].0 != ty {
+            return Error("entry capability requires a matching grant")
+        }
+        let text = constant(mut l, grants[next].1)
+        let handle = if ty == types.DIR {
+            let rights = constant(mut l, if grants[next].2 { READ_ONLY_DIR } else { 0 })
+            one(runtime(mut l, "dir_grant", [text, rights], 1, true))
+        } else if ty == types.ENV {
+            env_grant(m, c, mut l, stack, text)
+        } else {
+            return Error("unsupported entry capability")
+        }
+        list.push(mut values, [handle])
+        next += 1
+    }
+    if next != list.len(grants) { return Error("unused entry grant") }
+    let mut indirect: List[bool] = list.new()
+    list.fill(mut indirect, list.len(values), false)
+    let mut passed: List[ir.Arg] = list.new()
+    marshal(mut l, values, [], indirect, check.NONE, mut passed)?
+    let result = call(mut l, ir.Direct(entry), take passed, 2, true)
+    ret(m, c, mut l, result)
+    let mut helpers: List[(u8, u32)] = list.new()
+    assemble(take l, mut helpers)
+}
+
+pub fn native_helper(
+    m: source.syntax.Module,
+    c: check.Checked,
+    k: u64,
+    mut helpers: List[(u8, u32)],
+) -> Result[ir.Body, String] {
+    if helpers[k] != (RELEASE, types.HOST_FILE) {
+        return helper_body(m, c, k, mut helpers)
+    }
+    let mut l = fresh(c, types.UNIT, replace(mut helpers, list.new()))
+    let first = block(mut l, 1)
+    l.cur = Some(first)
+    let fd = params_of(l, first)[0]
+    let zero = constant(mut l, 0)
+    let live = compare(mut l, ir.Ne, types.U64, fd, zero)
+    let release = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, live, release, done)
+    l.cur = Some(release)
+    let _ = runtime(mut l, "file_close", [fd], 0, false)
+    jump(mut l, done, [])
+    l.cur = Some(done)
+    ret(m, c, mut l, [])
+    assemble(take l, mut helpers)
+}
+
+fn linux_error(mut l: Lower, result: ir.ValueId) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let errno = wrap(mut l, ir.Sub, zero, result)
+    let mut tag = constant(mut l, 4)
+    let codes: List[(u64, u64)] = [
+        (2, 0), (1, 1), (13, 1), (18, 1), (20, 1), (40, 1), (17, 2), (9, 3), (28, 5),
+    ]
+    for pair in codes {
+        let number = constant(mut l, pair.0)
+        let equal = compare(mut l, ir.Eq, types.U64, errno, number)
+        let variant = constant(mut l, pair.1)
+        tag = select(mut l, equal, variant, tag)
+    }
+    let other = constant(mut l, 4)
+    let payload = compare(mut l, ir.Eq, types.U64, tag, other)
+    [tag, select(mut l, payload, errno, zero)]
+}
+
+fn file_stat(mut l: Lower, fd: ir.ValueId, temporary: bool) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let join = block(mut l, 5)
+    let failed = block(mut l, 1)
+    if temporary {
+        let missing = compare(mut l, ir.Lt, types.I64, fd, zero)
+        let error = block(mut l, 0)
+        let found = block(mut l, 0)
+        branch(mut l, missing, error, found)
+        l.cur = Some(error)
+        jump(mut l, failed, [fd])
+        l.cur = Some(found)
+    }
+    let slot = slots_for(mut l, 18)
+    let address = slot_address(mut l, slot)
+    let stat = value(mut l)
+    emit(mut l, ir.Locate(result: stat, address: address))
+    let rc = one(runtime(mut l, "file_stat", [fd, stat], 1, false))
+    if temporary { let _ = runtime(mut l, "file_close", [fd], 0, false) }
+    let bad = compare(mut l, ir.Ne, types.U64, rc, zero)
+    let error = block(mut l, 0)
+    let ok = block(mut l, 0)
+    branch(mut l, bad, error, ok)
+    l.cur = Some(error)
+    jump(mut l, failed, [rc])
+    l.cur = Some(failed)
+    let cause = params_of(l, failed)[0]
+    let err = linux_error(mut l, cause)
+    let one = constant(mut l, 1)
+    jump(mut l, join, [one, err[0], err[1], zero, zero])
+    l.cur = Some(ok)
+    let mode = read_word(mut l, stat, 3)
+    let mask = constant(mut l, 0xF000)
+    let bits = wrap(mut l, ir.BitAnd, mode, mask)
+    let mut kind = constant(mut l, 3)
+    let kinds: List[u64] = [0x8000, 0x4000, 0xA000]
+    for i in 0u64 .. list.len(kinds) {
+        let tag = constant(mut l, i)
+        let expected = constant(mut l, kinds[i])
+        let same = compare(mut l, ir.Eq, types.U64, bits, expected)
+        kind = select(mut l, same, tag, kind)
+    }
+    let size = read_word(mut l, stat, 6)
+    let sec = read_word(mut l, stat, 11)
+    let ns = read_word(mut l, stat, 12)
+    let scale = constant(mut l, 1000000000)
+    let base = wrap(mut l, ir.Mul, sec, scale)
+    let modified = wrap(mut l, ir.Add, base, ns)
+    let ino = read_word(mut l, stat, 1)
+    jump(mut l, join, [zero, kind, size, modified, ino])
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
+fn host_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    args: source.syntax.Range,
+    op: u32,
+) -> Result[Values, String] {
+    let mut vs: List[ir.ValueId] = list.new()
+    for i in check.low(args) .. check.high(args) {
+        let e = m.args[i].value
+        if op == check.CLOSE {
+            let Some(v) = value_at(m, c, mut l, e, MOVE)? else { return Ok(None) }
+            list.append(mut vs, v)
+        } else {
+            list.append(mut vs, sub(m, c, mut l, e)?)
+        }
+        if l.cur == None { return Ok(None) }
+    }
+    if op == check.READ_ONLY {
+        let mask = constant(mut l, READ_ONLY_DIR)
+        return Ok(Some([wrap(mut l, ir.BitOr, vs[0], mask)]))
+    }
+    if op == check.STAT_FILE { return Ok(Some(file_stat(mut l, vs[0], false))) }
+    let zero = constant(mut l, 0)
+    let one = constant(mut l, 1)
+    let rc = if op == check.READ {
+        runtime(mut l, "file_read", take vs, 1, false)
+    } else if op == check.WRITE {
+        runtime(mut l, "file_write", take vs, 2, false)
+    } else if op == check.CLOSE {
+        runtime(mut l, "file_close", take vs, 1, false)
+    } else {
+        if op != check.OPEN {
+            list.push(mut vs, constant(mut l, if op == check.OPEN_DIR { 8 } else { 9 }))
+        }
+        runtime(mut l, "dir_open", take vs, 1, false)
+    }
+    if op == check.STAT { return Ok(Some(file_stat(mut l, rc[0], true))) }
+    let failed = compare(mut l, ir.Lt, types.I64, rc[0], zero)
+    let error = block(mut l, 0)
+    let success = block(mut l, 0)
+    let join = block(mut l, if op == check.WRITE { 4 } else { 3 })
+    branch(mut l, failed, error, success)
+    l.cur = Some(error)
+    let err = linux_error(mut l, rc[0])
+    if op == check.WRITE {
+        jump(mut l, join, [one, rc[1], err[0], err[1]])
+    } else {
+        jump(mut l, join, [one, err[0], err[1]])
+    }
+    l.cur = Some(success)
+    if op == check.WRITE {
+        jump(mut l, join, [zero, zero, zero, zero])
+    } else {
+        jump(mut l, join, [zero, rc[0], zero])
+    }
+    l.cur = Some(join)
+    Ok(Some(params_of(l, join)))
+}
+
+fn capability_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    args: source.syntax.Range,
+    kind: u8,
+    target: u32,
+) -> Result[Values, String] {
+    if kind == check.HOST_CALL { return host_call(m, c, mut l, args, target) }
+    if kind == check.STDIN_READ {
+        let _ = sub(m, c, mut l, m.args[check.low(args)].value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let buf = one(sub(m, c, mut l, m.args[int.widen(args.start) + 1].value)?)
+        if l.cur == None {
+            return Ok(None)
+        }
+        return Ok(Some(stdin_read(mut l, buf)))
+    }
+    let (values, _) = call_args(m, c, mut l, args, kind, target)?
+    if l.cur == None { return Ok(None) }
+    let out = if kind == check.ENV_CALL {
+        env_call(mut l, values, target)
+    } else if kind == check.WRITE_BYTES {
+        let fd = constant(mut l, int.widen(target))
+        runtime(mut l, "write_bytes", [values[0], fd], 1, false)
+    } else if kind == check.ARGS_LEN {
+        let argc = read_word(mut l, values[0], 0)
+        let zero = constant(mut l, 0)
+        let one = constant(mut l, 1)
+        let some = compare(mut l, ir.Gt, types.U64, argc, zero)
+        let rest = wrap(mut l, ir.Sub, argc, one)
+        [select(mut l, some, rest, zero)]
+    } else {
+        let text = one(runtime(mut l, "arg_text", [values[0], values[1]], 1, true))
+        let zero = constant(mut l, 0)
+        [compare(mut l, ir.Ne, types.U64, text, zero), text]
+    }
+    Ok(Some(out))
+}
