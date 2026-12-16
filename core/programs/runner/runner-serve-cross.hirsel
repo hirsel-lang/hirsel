@@ -59,10 +59,71 @@ fn new_serve_cross_outbox(
 }
 
 fn cross_head_item_est_bytes(item: CrossHeadItem) -> u64 noalloc {
-    match item {
-        CrossStreamReq(r) => 224u64 + list.len(r.stream) + list.len(r.key) + list.len(r.arg),
-        CrossLocalReq(r) => 192u64 + list.len(r.key) + list.len(r.arg),
+    // Keep the staging allowances, including the recovered stream prefix,
+    // and cover a whole run even if this call is its only member.
+    let fixed = if option.is_some(item.call.recovered) {
+        224u64 + 18u64
+    } else {
+        192u64
     }
+    order.max(fixed, bytes[CrossCallSpan] + bytes[CrossRun])
+        + list.len(item.caller.subject)
+        + list.len(item.key)
+        + list.len(item.arg)
+}
+
+// Each run names one contiguous range of calls. Each call ends exactly
+// where the next subject starts, even for empty keys or arguments.
+fn cross_turn(
+    take batches: List[CrossRowPosts],
+    take cursors: List[CrossRowCursors],
+    take checks: List[CrossRowCheck],
+) -> CrossTurn {
+    let mut control: Bytes = list.new()
+    if list.len(cursors) != 0u64 || list.len(checks) != 0u64 {
+        let codec: std.codec.Codec[CrossTurnControl] = std.codec.of()
+        result
+            .unwrap(std.codec.encode(
+            codec,
+            mut control,
+            CrossTurnControl(cursors: take cursors, checks: take checks),
+        ))
+    }
+    let mut count = 0u64
+    let mut size = 0u64
+    for batch in batches {
+        count += list.len(batch.items)
+        for item in batch.items {
+            size += list.len(item.caller.subject) + list.len(item.key) + list.len(item.arg)
+        }
+    }
+    let mut runs: List[CrossRun] = list.with_capacity(list.len(batches))
+    let mut calls: List[CrossCallSpan] = list.with_capacity(count)
+    let mut data: Bytes = list.with_capacity(size)
+    for batch in batches {
+        for item in batch.items {
+            list.append(mut data, item.caller.subject)
+            let subject_end = list.len(data)
+            list.append(mut data, item.key)
+            let key_end = list.len(data)
+            list.append(mut data, item.arg)
+            list.push(
+                mut calls,
+                CrossCallSpan(
+                    call: item.call,
+                    issuer: item.caller.issuer,
+                    subject_end,
+                    key_end,
+                    arg_end: list.len(data),
+                ),
+            )
+        }
+        list.push(
+            mut runs,
+            CrossRun(row_id: batch.row_id, session: batch.session, end: list.len(calls)),
+        )
+    }
+    CrossTurn(runs: take runs, calls: take calls, data: take data, control: take control)
 }
 
 fn try_send_to_head(mut outbox: ServeCrossOutbox, take msg: ServeToHead, now: u64) -> bool {
@@ -112,43 +173,25 @@ fn flush_cross_turn_batch[M](_mode: M, mut outbox: ServeCrossOutbox, now: u64) -
         && list.len(outbox.staged_checks) == 0u64 {
         return true
     }
-    let est = outbox.staged_bytes
     outbox.staged_items = 0u64
     outbox.staged_bytes = 0u64
     map.clear(mut outbox.staged_batch_index)
-    let mut raw: Bytes = list.with_capacity(order.max(128u64, est))
-    let msg = if bytes[M] == bytes[()]
-        && list.len(outbox.staged_batches) == 1u64
-        && list.len(outbox.staged_cursors) == 0u64
-        && list.len(outbox.staged_checks) == 0u64 {
-        let CrossRowPosts(
-            row_id,
-            session,
-            items: take items,
-        ) = option.unwrap(list.pop(mut outbox.staged_batches))
-        let codec: std.codec.Codec[List[CrossHeadItem]] = std.codec.of()
-        result.unwrap(std.codec.encode(codec, mut raw, take items))
-        CrossRunBatch(row_id, session, take raw)
+    let mut open = 0u64
+    if bytes[M] != bytes[()] {
+        if let Some(front) = view outbox.history {
+            open = front.open
+            history_number_posts(front, mut outbox.staged_batches)
+        }
+    }
+    let turn = cross_turn(
+        replace(mut outbox.staged_batches, list.new()),
+        replace(mut outbox.staged_cursors, list.new()),
+        replace(mut outbox.staged_checks, list.new()),
+    )
+    let msg = if bytes[M] == bytes[()] {
+        CrossTurnBatch(take turn)
     } else {
-        let mut open = 0u64
-        if bytes[M] != bytes[()] {
-            if let Some(front) = view outbox.history {
-                open = front.open
-                history_number_posts(front, mut outbox.staged_batches)
-            }
-        }
-        let payload = CrossTurnBatchPayload(
-            cursors: replace(mut outbox.staged_cursors, list.new()),
-            batches: replace(mut outbox.staged_batches, list.new()),
-            checks: replace(mut outbox.staged_checks, list.new()),
-        )
-        let codec: std.codec.Codec[CrossTurnBatchPayload] = std.codec.of()
-        result.unwrap(std.codec.encode(codec, mut raw, take payload))
-        if bytes[M] == bytes[()] {
-            CrossTurnBatch(take raw)
-        } else {
-            CrossHistoryTurn(open, take raw)
-        }
+        CrossHistoryTurn(open, take turn)
     }
     if !try_send_to_head(mut outbox, take msg, now) {
         return false
