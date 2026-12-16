@@ -170,6 +170,7 @@ fn main() -> io::Result<()> {
             "compute_map" => "hirsel.compute-map.v1",
             "package_report" => "hirsel.package-report.v1",
             "release_manifest" => "hirsel.release-manifest.v1",
+            "elf_strip" => "hirsel.elf-strip.v1",
             "release_partition" => "hirsel.release-partition.v1",
             "std_record_select" => "hirsel.std-record-select.v1",
             "std_side_select" => "hirsel.std-side-select.v1",

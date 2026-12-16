@@ -1,15 +1,12 @@
 //! Final ELF link of the checked native inputs.
 use super::{BuildProduct, NativeOptions, NativeStop, key};
 use crate::native_debug::detached::{ImageBytes, NativeImage};
-#[path = "native_link/strip.rs"]
-mod strip;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::ObjectRef;
 use hirsel_native_link::incremental_link::Collection;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use strip::strip_elf_metadata;
 
 #[path = "native_link/linker_process.rs"]
 mod linker_process;
@@ -473,6 +470,63 @@ pub(super) fn link_bundled_once(
     };
     drop(bundle);
     Ok(linked)
+}
+
+fn strip_elf_metadata(
+    image: ImageBytes,
+    keep_embedded_debug: bool,
+    scratch: &Path,
+) -> Result<ImageBytes, NativeStop> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    #[derive(serde::Deserialize)]
+    enum Plan {
+        Keep,
+        Read(usize, usize),
+        Rewrite {
+            header: Vec<u8>,
+            copies: Vec<(usize, usize, u64)>,
+            table_at: u64,
+            table: Vec<u8>,
+        },
+        Refuse(String),
+    }
+
+    let fail = |message: String| NativeStop::Link(format!("strip ELF symtab: {message}"));
+    let plan = hirsel_core_eval::validate::prepare_program(
+        "hirsel.elf-strip.v1",
+        include_bytes!(concat!("../elf-strip.", "ir")),
+        include_bytes!(concat!("../elf-strip.", "digest")),
+    )
+    .map_err(fail)?;
+    // Feed only requested metadata. The executable and debug payload stay mapped.
+    let mut request = (image.len() as u64).to_le_bytes().to_vec();
+    request.push(u8::from(keep_embedded_debug));
+    request.extend_from_slice(&image[..image.len().min(64)]);
+    loop {
+        let reply = plan(request.clone()).map_err(fail)?;
+        match hirsel_core_ids::encoding::read_fixed(&reply)? {
+            Plan::Keep => return Ok(image),
+            Plan::Refuse(message) => return Err(fail(message)),
+            Plan::Read(start, end) => request.extend_from_slice(&image[start..end]),
+            Plan::Rewrite {
+                header,
+                copies,
+                table_at,
+                table,
+            } => {
+                let mut file = tempfile::tempfile_in(scratch)?;
+                file.write_all(&header)?;
+                for (start, end, offset) in copies {
+                    file.seek(SeekFrom::Start(offset))?;
+                    file.write_all(&image[start..end])?;
+                }
+                file.seek(SeekFrom::Start(table_at))?;
+                file.write_all(&table)?;
+                return Ok(ImageBytes::map_file(&file)?);
+            }
+        }
+    }
 }
 
 /// Install a host helper without the linker's symbol tables. The development
