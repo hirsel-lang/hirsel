@@ -1,6 +1,6 @@
 use hirsel_core_driver::{CheckProduct, CheckRequest, Driver, LibraryInput, Meter};
 use hirsel_core_ids::DefPath;
-use hirsel_core_ir::{Body as IrBody, Callee, Inst, Loan, Module, Param as IrParam, RtOp};
+use hirsel_core_ir::{Body as IrBody, Callee, Inst, Module, Param as IrParam, RtOp};
 use hirsel_core_layout::Body as ShapeBody;
 use hirsel_core_syntax::{Item, NodeId, NodeKind as K};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +13,7 @@ macro_rules! bail {
     ($($t:tt)*) => { return Err(format!($($t)*)) };
 }
 
-mod checks;
+mod audit;
 mod coreir;
 mod expr;
 mod probe;
@@ -23,7 +23,6 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
-use checks::{audit, check_body, type_audit};
 use hirsel_cli_args::{LeanOption as Opt, Request};
 use syntax::*;
 
@@ -160,10 +159,6 @@ fn balanced_inside(s: &str) -> bool {
         }
     }
     true
-}
-
-fn modelled_runtime(op: &RtOp) -> bool {
-    matches!(op, RtOp::CompareBytes | RtOp::WorkSteps)
 }
 
 #[derive(Default)]
@@ -466,12 +461,13 @@ fn extract(
                 .or_insert_with(|| row.clone());
         }
     }
+    let program = audit::prepare()?;
     let mut shapes_checked = 0;
     let mut no_shape: Vec<String> = Vec::new();
     let mut type_refusals = Vec::new();
     for t in &ordered {
         let ti = &m.types[t];
-        let missing = type_audit(&m, ti);
+        let missing = audit::declaration(&program, &m, ti)?;
         if !missing.is_empty() {
             type_refusals.extend(missing);
             continue;
@@ -561,17 +557,15 @@ fn extract(
             joined_failures: BTreeSet::new(),
         };
         let mut fx = new_fx();
-        check_body(f, ir, body, sig, &mut fx.stats);
         let mut missing = f.refusals.clone();
-        missing.extend(audit(&mut new_fx()));
-        if missing.is_empty() {
-            match emit_fn(&mut fx, &mut out) {
-                Ok(()) => checks::verify_joins(&mut fx),
-                Err(e) => fx.stats.refused.push(e),
-            }
-        } else {
-            fx.stats.refused.extend(missing);
+        missing.extend(audit::syntax(&program, &mut new_fx())?);
+        if missing.is_empty()
+            && let Err(error) = emit_fn(&mut fx, &mut out)
+        {
+            missing.push(error);
         }
+        audit::body(&program, &mut fx, sig, missing.is_empty())?;
+        fx.stats.refused.extend(missing);
         let st = fx.stats;
         writeln!(
             report,

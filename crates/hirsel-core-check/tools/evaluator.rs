@@ -171,6 +171,7 @@ fn main() -> io::Result<()> {
             "launch_config" => "hirsel.launch-config.v1",
             "test_report" => "hirsel.test-report.v1",
             "lean_bindings" => "hirsel.lean-bindings.v1",
+            "lean_audit" => "hirsel.lean-audit.v1",
             "app_image" => "hirsel.app-image.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
             "doc_examples" => "hirsel.doc-examples.v1",
