@@ -113,6 +113,67 @@ pub(super) fn session_cache_capacity_for_memory_limit(limit: Option<u64>) -> u64
     }
 }
 
+pub(super) fn resolve_memory_limit(explicit: Option<u64>, envelope: Option<u64>) -> Option<u64> {
+    match (explicit, envelope) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) if b < hirsel_guard::DEFAULT_LIMIT => Some(b),
+        (None, _) => None,
+    }
+}
+
+pub(crate) fn effective_memory_limit() -> Option<u64> {
+    let explicit = std::env::var_os("HIRSEL_MEMORY_LIMIT")
+        .and_then(|value| hirsel_guard::parse_limit(value.as_encoded_bytes()));
+    let envelope = hirsel_rt_kernel::host::envelope::HostEnvelope::observe()
+        .ok()
+        .and_then(|env| env.memory_limit);
+    resolve_memory_limit(explicit, envelope)
+}
+
+pub(crate) fn process_memory_limit() -> Option<u64> {
+    effective_memory_limit()
+        .into_iter()
+        .chain(hirsel_guard::limit())
+        .min()
+}
+
+pub(super) fn apply_memory_limit_with(
+    command: &mut std::process::Command,
+    raw: Option<std::ffi::OsString>,
+    envelope: Option<u64>,
+) {
+    let explicit = match raw {
+        Some(raw) => match hirsel_guard::parse_limit(raw.as_encoded_bytes()) {
+            Some(parsed) => Some(parsed),
+            None => {
+                command.env("HIRSEL_MEMORY_LIMIT", raw);
+                return;
+            }
+        },
+        None => None,
+    };
+    if let Some(limit) = resolve_memory_limit(explicit, envelope) {
+        command.env("HIRSEL_MEMORY_LIMIT", limit.to_string());
+    }
+}
+
+pub(crate) fn apply_memory_limit(command: &mut std::process::Command) {
+    let envelope = hirsel_rt_kernel::host::envelope::HostEnvelope::observe()
+        .ok()
+        .and_then(|env| env.memory_limit);
+    apply_memory_limit_with(command, std::env::var_os("HIRSEL_MEMORY_LIMIT"), envelope);
+}
+
+pub(crate) fn release_process_memory() {
+    hirsel_core_driver::working_sets::release_unused_pages();
+    #[cfg(target_env = "gnu")]
+    // SAFETY: glibc `malloc_trim(0)` returns free heap arenas to the OS and takes no pointers.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 pub(crate) struct Writer {
     channel: Mutex<UnixStream>,
     owner: Option<std::thread::JoinHandle<io::Result<()>>>,
@@ -176,7 +237,8 @@ impl Writer {
                     if let Some(cache) = hirsel_dirs::cache_home() {
                         command.env("XDG_CACHE_HOME", cache);
                     }
-                    for key in ["HIRSEL_MEMORY_LIMIT", "HIRSEL_JOBS", "HIRSEL_CACHE_DIR"] {
+                    apply_memory_limit(&mut command);
+                    for key in ["HIRSEL_JOBS", "HIRSEL_CACHE_DIR"] {
                         if let Some(value) = std::env::var_os(key) {
                             command.env(key, value);
                         }
@@ -325,7 +387,7 @@ pub fn run_packed_writer(
                     }
                     hirsel_meter::trace::finish();
                 }
-                hirsel_core_driver::working_sets::release_unused_pages();
+                release_process_memory();
             })?;
     }
     Ok(())

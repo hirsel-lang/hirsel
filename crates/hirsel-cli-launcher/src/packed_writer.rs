@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 
 #[path = "host/packed_writer.rs"]
 mod host;
-pub(crate) use host::Writer;
 #[doc(hidden)]
 pub use host::run_packed_writer;
+pub(crate) use host::{Writer, apply_memory_limit, process_memory_limit, release_process_memory};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Request {
@@ -121,9 +121,9 @@ impl Metadata {
 
 pub(crate) fn session_cas() -> io::Result<tempfile::TempDir> {
     let cas = tempfile::tempdir()?;
-    hirsel_store::Store::cas(cas.path())?.set_capacity(
-        host::session_cache_capacity_for_memory_limit(hirsel_guard::limit()),
-    )?;
+    let limit = host::process_memory_limit();
+    hirsel_store::Store::cas(cas.path())?
+        .set_capacity(host::session_cache_capacity_for_memory_limit(limit))?;
     Ok(cas)
 }
 

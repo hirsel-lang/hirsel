@@ -186,12 +186,7 @@ impl Admission {
     }
 
     fn release_memory(&self) {
-        hirsel_core_driver::working_sets::release_unused_pages();
-        #[cfg(target_env = "gnu")]
-        // SAFETY: glibc `malloc_trim(0)` returns free heap arenas to the OS and takes no pointers.
-        unsafe {
-            libc::malloc_trim(0);
-        }
+        crate::packed_writer::release_process_memory();
     }
 
     pub(super) fn under_collection<R>(
@@ -342,6 +337,9 @@ impl Worker {
                 let mut green = None;
                 let mut recovered = None;
                 let mut hub = None;
+                if let Err(why) = assemble::recording_room(&approvals) {
+                    return tell(Note::Failed(id, attempt, why));
+                }
                 if !matches!(local, Some((Local::Recovered(_), _)))
                     && let Err(why) =
                         crate::toolchain::check_registered_runtime(approvals.recording)

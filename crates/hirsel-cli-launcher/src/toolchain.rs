@@ -231,22 +231,26 @@ fn check_template_product(
     len: u64,
     digest: hirsel_core_ids::ContentHash,
 ) -> Result<bool, String> {
-    let Ok(bytes) = crate::checked_file::ReadBytes::open(file, len) else {
-        return Ok(false);
-    };
-    let Ok(module) = hirsel_mod::Module::parse(&bytes.bytes) else {
-        return Ok(false);
-    };
-    if module.header.coreir != recipe
-        || module.header.abi != hirsel_mod::abi()
-        || module.header.target.triple() != launch.target
-        || hirsel_mod::digest(&bytes.bytes) != digest
-    {
-        return Ok(false);
-    }
-    hirsel_core_driver::module_placement::check_serving_pack7(&module)
-        .map_err(|why| why.to_string())?;
-    Ok(true)
+    let outcome = (|| {
+        let Ok(bytes) = crate::checked_file::ReadBytes::open(file, len) else {
+            return Ok(false);
+        };
+        let Ok(module) = hirsel_mod::Module::parse(&bytes.bytes) else {
+            return Ok(false);
+        };
+        if module.header.coreir != recipe
+            || module.header.abi != hirsel_mod::abi()
+            || module.header.target.triple() != launch.target
+            || hirsel_mod::digest(&bytes.bytes) != digest
+        {
+            return Ok(false);
+        }
+        hirsel_core_driver::module_placement::check_serving_pack7(&module)
+            .map_err(|why| why.to_string())?;
+        Ok(true)
+    })();
+    crate::packed_writer::release_process_memory();
+    outcome
 }
 
 pub fn native_target(target: &str) -> Result<Target, String> {

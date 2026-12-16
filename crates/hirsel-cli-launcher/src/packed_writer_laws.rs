@@ -168,6 +168,51 @@ fn session_cache_capacity_is_bounded_for_memory_limits() {
     );
 }
 
+#[test]
+fn memory_limit_resolution_clamps_to_tighter_cgroup_envelope() {
+    let default = hirsel_guard::DEFAULT_LIMIT;
+    assert_eq!(host::resolve_memory_limit(None, None), None);
+    assert_eq!(host::resolve_memory_limit(None, Some(default)), None);
+    assert_eq!(host::resolve_memory_limit(None, Some(default * 2)), None);
+    assert_eq!(
+        host::resolve_memory_limit(None, Some(2 << 30)),
+        Some(2 << 30)
+    );
+    assert_eq!(
+        host::resolve_memory_limit(Some(4 << 30), Some(2 << 30)),
+        Some(2 << 30)
+    );
+    assert_eq!(
+        host::resolve_memory_limit(Some(1 << 30), Some(2 << 30)),
+        Some(1 << 30)
+    );
+    assert_eq!(
+        host::resolve_memory_limit(Some(8 << 30), None),
+        Some(8 << 30)
+    );
+
+    let env_for = |raw: Option<&str>, envelope: Option<u64>| {
+        let mut command = std::process::Command::new("/usr/bin/true");
+        host::apply_memory_limit_with(&mut command, raw.map(Into::into), envelope);
+        command
+            .get_envs()
+            .find(|(k, _)| *k == "HIRSEL_MEMORY_LIMIT")
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    };
+    assert_eq!(env_for(None, None), None);
+    assert_eq!(env_for(None, Some(default)), None);
+    assert_eq!(env_for(None, Some(2 << 30)), Some((2u64 << 30).to_string()));
+    assert_eq!(
+        env_for(Some("4G"), Some(2 << 30)),
+        Some((2u64 << 30).to_string())
+    );
+    assert_eq!(
+        env_for(Some("1G"), Some(2 << 30)),
+        Some((1u64 << 30).to_string())
+    );
+    assert_eq!(env_for(Some("bogus"), Some(2 << 30)), Some("bogus".into()));
+}
+
 fn hpack_bytes(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;

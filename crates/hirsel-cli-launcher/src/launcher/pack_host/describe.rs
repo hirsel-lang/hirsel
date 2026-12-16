@@ -15,7 +15,7 @@ pub fn inspect_admitted_place(args: &[std::ffi::OsString]) -> i32 {
         use hirsel_core_driver::native::recipe_build::{StreamReader, evaluate_packed_describe};
         let max_frame = bytes.to_str().unwrap_or("").parse::<u64>()?;
         let mut socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-        let limit = hirsel_guard::limit().unwrap_or(u64::MAX);
+        let limit = crate::packed_writer::process_memory_limit().unwrap_or(u64::MAX);
         let preview = match extra {
             [] => None,
             [len] => {
@@ -174,7 +174,7 @@ fn inspect_packed_inner(
     let mut view = release.describe_view(DescribeProduct::Packed(digest))?;
     let mut command =
         crate::child_env::command(std::env::current_exe()?, crate::child_env::Kind::Inspection);
-    if let Some(limit) = hirsel_guard::limit() {
+    if let Some(limit) = crate::packed_writer::process_memory_limit() {
         command.env("HIRSEL_MEMORY_LIMIT", limit.to_string());
     }
     hirsel_host_tools::die_with_parent(&mut command, libc::SIGKILL);

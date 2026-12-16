@@ -23,6 +23,7 @@ pub(super) fn spawn_packed_inspection(
             .map_err(|why| io::Error::other(format!("pack host helper: {why}")))?,
     };
     let mut command = crate::child_env::command(&program, crate::child_env::Kind::Helper);
+    crate::packed_writer::apply_memory_limit(&mut command);
     let null = File::options().read(true).write(true).open("/dev/null")?;
     let (flag, input) = if let Mode::Preview(_, old) = &launch.mode {
         let mut input = tempfile::tempfile()?;

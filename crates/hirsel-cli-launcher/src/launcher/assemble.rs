@@ -316,6 +316,15 @@ pub(super) fn assemble<'a>(
             .validate_packed_module(&native, &module.bytes, &ad.limits)
             .map_err(native_assembly_failure)?;
         check(&record)?;
+        let content_sha256 = (guard.is_none() || hub.is_some() || describe).then(|| {
+            let mut hasher = hirsel_core_ids::sha256::Sha256Writer::default();
+            let _ = hasher.write_all(&module.bytes);
+            ContentHash(hasher.finish())
+        });
+        drop(module);
+        if hub.is_some() || describe {
+            ad.release_memory();
+        }
         within_deadline()?;
         let mut inspect = |hub: Option<&open_publish::Hub<'_>>| {
             drop(guard.take());
@@ -350,8 +359,9 @@ pub(super) fn assemble<'a>(
         within_deadline()?;
         if publish_module {
             sample("put-assembly", len);
+            let sha256 = content_sha256.expect("sha256 computed for unpublished packed module");
             ad.records
-                .put_assembly(&record, AssembledArtifact::Packed(&module.bytes))
+                .put_assembly(&record, AssembledArtifact::PackedFile(&file, sha256, len))
                 .map_err(|e| unassembled(&e))?;
         }
         within_deadline()?;
@@ -523,7 +533,10 @@ fn describe_template(
     let limits = hub.map_or_else(
         || PublishLimits {
             cpu_seconds: left.as_secs().saturating_add(1),
-            memory_bytes: hirsel_guard::DEFAULT_LIMIT,
+            memory_bytes: crate::packed_writer::process_memory_limit()
+                .map_or(hirsel_guard::DEFAULT_LIMIT, |limit| {
+                    limit.min(hirsel_guard::DEFAULT_LIMIT)
+                }),
             wall_ms: u64::try_from(left.as_millis())
                 .unwrap_or(u64::MAX)
                 .saturating_add(1),

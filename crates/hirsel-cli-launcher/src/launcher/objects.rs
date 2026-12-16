@@ -5,13 +5,14 @@ use hirsel_durable_publish::{durable_publish, sync_dir};
 use std::collections::BTreeSet;
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub enum AssembledArtifact<'a> {
     Executable(&'a [u8]),
     ExecutableFile(&'a Path),
     Packed(&'a [u8]),
+    PackedFile(&'a File, ContentHash, u64),
 }
 
 pub struct Records {
@@ -70,6 +71,16 @@ impl Records {
             AssembledArtifact::Packed(module) => {
                 debug_assert!(record.packed);
                 write_record(&self.module_path(record.identity), module, 0o400, true)?;
+            }
+            AssembledArtifact::PackedFile(source, sha256, len) => {
+                debug_assert!(record.packed);
+                write_record_packed_file(
+                    &self.module_path(record.identity),
+                    source,
+                    sha256,
+                    len,
+                    0o400,
+                )?;
             }
         }
         let payload = record.encode();
@@ -414,6 +425,56 @@ fn write_record_file(
     Ok(())
 }
 
+fn write_record_packed_file(
+    path: &Path,
+    source: &File,
+    expected_sha256: ContentHash,
+    expected_len: u64,
+    mode: u32,
+) -> io::Result<()> {
+    let parent = path.parent().unwrap();
+    if record_file_matches(path, expected_sha256, expected_len)? {
+        return Ok(());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut hash = Sha256Writer::default();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut offset = 0u64;
+    while offset < expected_len {
+        let want = ((expected_len - offset) as usize).min(buf.len());
+        let n = source.read_at(&mut buf[..want], offset)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "packed module truncated during publish",
+            ));
+        }
+        hash.write_all(&buf[..n])?;
+        file.write_all(&buf[..n])?;
+        offset += n as u64;
+    }
+    if source.read_at(&mut buf[..1], offset)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "packed module length changed during publish",
+        ));
+    }
+    if hash.finish() != expected_sha256.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "packed module content digest mismatch",
+        ));
+    }
+    file.as_file()
+        .set_permissions(Permissions::from_mode(mode))?;
+    let (_, staged) = file.into_parts();
+    #[cfg(test)]
+    WRITE_RECORD_SYNC_DIR_CALLS.with(|calls| calls.set(calls.get() + 1));
+    durable_publish(&staged, path)?;
+    staged.keep()?;
+    Ok(())
+}
+
 fn record_file_matches(path: &Path, expected: ContentHash, expected_len: u64) -> io::Result<bool> {
     let mut existing = match File::open(path) {
         Ok(existing) => existing,
@@ -708,5 +769,100 @@ mod tests {
             !target.exists(),
             "corrupt staged executable must never be published"
         );
+    }
+
+    #[test]
+    fn packed_file_publish_skips_matching_replaces_tampered_and_refuses_corrupt_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::open(dir.path()).unwrap();
+        let payload = vec![0x6bu8; 256 * 1024 + 19];
+        let mut sealed = hirsel_host_tools::SealedFile::new(c"hirsel-packed-file-test").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(sealed.path().unwrap())
+            .unwrap()
+            .write_all(&payload)
+            .unwrap();
+        sealed.seal().unwrap();
+        let source = File::open(sealed.path().unwrap()).unwrap();
+        let recipe = hirsel_core_ir::release_recipe::ObjectRef {
+            hash: ContentHash([0x91; 32]),
+            len: 0,
+        };
+        let mut hasher = Sha256Writer::default();
+        hasher.write_all(&payload).unwrap();
+        let sha256 = ContentHash(hasher.finish());
+        let record = AssemblyRecord::new_packed(recipe, ContentHash([0x92; 32]), 1 << 20, &payload);
+        let len = payload.len() as u64;
+
+        let _ = take_write_record_sync_dir_calls();
+        records
+            .put_assembly(&record, AssembledArtifact::PackedFile(&source, sha256, len))
+            .unwrap();
+        assert_eq!(
+            take_write_record_sync_dir_calls(),
+            2,
+            "initial packed module + assembly publish must sync both files"
+        );
+        let target = records.module_path(record.identity);
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o400);
+        let first_ino = fs::metadata(&target).unwrap().ino();
+
+        records
+            .put_assembly(&record, AssembledArtifact::PackedFile(&source, sha256, len))
+            .unwrap();
+        assert_eq!(
+            take_write_record_sync_dir_calls(),
+            0,
+            "already-matching immutable packed module and assembly must skip sync_dir"
+        );
+        assert_eq!(fs::metadata(&target).unwrap().ino(), first_ino);
+
+        fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+        let mut tampered = payload.clone();
+        tampered[4096] ^= 0xff;
+        fs::write(&target, &tampered).unwrap();
+        records
+            .put_assembly(&record, AssembledArtifact::PackedFile(&source, sha256, len))
+            .unwrap();
+        assert_eq!(
+            take_write_record_sync_dir_calls(),
+            1,
+            "tampered packed module must be replaced while matching assembly skips sync_dir"
+        );
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert_ne!(fs::metadata(&target).unwrap().ino(), first_ino);
+
+        fs::remove_file(&target).unwrap();
+        let mut wrong_sha = sha256;
+        wrong_sha.0[0] ^= 1;
+        let err = records
+            .put_assembly(
+                &record,
+                AssembledArtifact::PackedFile(&source, wrong_sha, len),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            !target.exists(),
+            "corrupt packed module must never be published"
+        );
+
+        let truncated = records
+            .put_assembly(
+                &record,
+                AssembledArtifact::PackedFile(&source, sha256, len + 1),
+            )
+            .unwrap_err();
+        assert_eq!(truncated.kind(), io::ErrorKind::InvalidData);
+        let overgrown = records
+            .put_assembly(
+                &record,
+                AssembledArtifact::PackedFile(&source, sha256, len - 1),
+            )
+            .unwrap_err();
+        assert_eq!(overgrown.kind(), io::ErrorKind::InvalidData);
+        assert!(!target.exists());
     }
 }

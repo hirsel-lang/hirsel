@@ -740,7 +740,7 @@ impl Host<'_> {
                         || !polled.order_ready
                         || last_collect.elapsed() >= std::time::Duration::from_millis(500))
                 {
-                    hirsel_core_driver::working_sets::release_unused_pages();
+                    crate::packed_writer::release_process_memory();
                     dirty_reap = false;
                     last_collect = std::time::Instant::now();
                 }
