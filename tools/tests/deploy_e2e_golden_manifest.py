@@ -171,7 +171,6 @@ def golden_deploy_args(
         "--recipe", f"hub={hub_recipe}",
         "--set", "deploy.tenant.hub=golden",
         "--set", "deploy.trusted.hub=true",
-        "--set", f"deploy.secrets.hub=api_key={SECRET_NAME}",
     ]
     if include_sidecar:
         assert sidecar_recipe is not None
