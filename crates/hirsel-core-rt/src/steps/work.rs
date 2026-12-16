@@ -145,6 +145,34 @@ fn first_mismatch_still_spends_both_lengths_and_final_fraction() {
 }
 
 #[test]
+fn unequal_lengths_break_ties_only_after_the_split_common_prefix() {
+    let a = [1u8; 4097];
+    let mut b = [1u8; 4098];
+    for (last, expected) in [(0, 1), (1, -1), (2, -1)] {
+        b[a.len() - 1] = last;
+        let mut ctx = one_step_left();
+        let mut order = 7;
+        // SAFETY: the inputs and private result remain live across the turn.
+        unsafe {
+            assert_eq!(
+                hirsel_core_compare_work(
+                    &mut ctx,
+                    a.as_ptr(),
+                    a.len() as u64,
+                    b.as_ptr(),
+                    b.len() as u64,
+                    &mut order,
+                    9,
+                ),
+                0
+            );
+        }
+        assert_eq!(order, expected);
+        assert_eq!(ctx.steps, SLICE as i64 - 2);
+    }
+}
+
+#[test]
 fn cancellation_after_first_copy_chunk_refunds_only_unspent_scope_credit() {
     let mut ctx = context::new(1 << 20);
     causes::task_start(&mut ctx).unwrap();

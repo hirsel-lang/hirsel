@@ -95,12 +95,12 @@ pub unsafe extern "C" fn hirsel_core_compare_work(
     // logical units. An unequal prefix still owes the whole row.
     unsafe {
         if !run_work(context, table::COPY, units, site, |part| {
-            if part.start == 0 && part.end == units {
-                order = hirsel_core_compare_bytes(a, a_len, b, b_len);
-                return;
-            }
             let start = part.start / 2;
-            let end = common.min(part.end / 2);
+            let end = if part.end == units {
+                common
+            } else {
+                common.min(part.end / 2)
+            };
             if order == 0 && start < end {
                 let len = end - start;
                 order = hirsel_core_compare_bytes(

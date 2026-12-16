@@ -91,13 +91,13 @@ fn check_charge(work: Work, spans: &[u64], charged: u64) {
 #[inline(always)]
 fn pay_window(ctx: &mut Context, work: Work, spans: &[u64]) -> Result<(), u64> {
     let count = work.steps_sum(spans);
-    let before = window_left(ctx);
-    if count >= before {
+    let before = ctx.steps;
+    if before <= 0 || count >= before as u64 {
         return Err(count);
     }
     ctx.steps -= count as i64;
     if Work::check_ceiling() {
-        check_charge(work, spans, before - window_left(ctx));
+        check_charge(work, spans, (before - ctx.steps) as u64);
     }
     Ok(())
 }
