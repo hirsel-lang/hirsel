@@ -18,6 +18,8 @@ pub struct Measurements {
     pub stages: Vec<Stage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub package_layer: Vec<Stage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_interpreted_rules: Option<u64>,
     pub instructions: Option<u64>,
     pub counter_refusal: Option<String>,
     pub image_selection: Option<String>,

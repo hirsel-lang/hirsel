@@ -518,8 +518,13 @@ def hirsel_binary(name, bin_name, crate, crate_root, srcs, features, deps, manif
         _compile_env(package_name, crate, version, build_script),
         lambda env: env | {"CARGO_BIN_NAME": bin_name},
     )
-    # The shipped identity depends on the very archive this compiler emits.
-    component = {"deps": _component_deps(deps)} if name == "hirsel-cli-bin-hirsel" else None
+    flags = _flags(manifest_dir, rpath + EXECUTABLE_LINK_FLAGS + link_flags, target = name)
+    component = None
+    if name == "hirsel-cli-bin-hirsel":
+        # Only the bootstrap compiler must interpret validation rules. It emits
+        # the archive that the shipped compiler links and includes in its identity.
+        component = {"deps": _component_deps(deps), "rustc_flags": flags}
+        flags = flags + ["--cfg=hirsel_native_settings"] + _DECODE_LINK
     _rust(
         native.rust_binary,
         name = name,
@@ -531,7 +536,7 @@ def hirsel_binary(name, bin_name, crate, crate_root, srcs, features, deps, manif
         deps = deps,
         edition = edition,
         env = env,
-        rustc_flags = _flags(manifest_dir, rpath + EXECUTABLE_LINK_FLAGS + link_flags, target = name),
+        rustc_flags = flags,
         exec_compatible_with = _compile_constraints(name, dist_link = True),
         visibility = ["PUBLIC"],
     )

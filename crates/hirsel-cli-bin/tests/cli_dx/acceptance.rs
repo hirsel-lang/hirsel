@@ -782,3 +782,64 @@ fn check_reports_source_refusals_ahead_of_place_binding() {
 
     refuses_missing_name(check(&invalid.replace(registration, &missing)));
 }
+
+#[test]
+fn exact_run_validates_the_current_manifest_without_interpreting_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let libraries = workspace.join("core").canonicalize().unwrap();
+    let runtime = workspace
+        .join(std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").unwrap())
+        .canonicalize()
+        .unwrap();
+    let manifest = root.join("hirsel.hcfg");
+    let valid = r#"pkg_v1.Package(
+        name: "local/validation", version: "1.0.0", min_hirsel: "0.5.0",
+        charge: ChargeV1, description: Some("example"),
+        sources: [("main.hirsel", "main")], dependencies: [],
+        program: Some(Program(module: Some("main"), grants: Some([]))),
+    )"#;
+    let run = || {
+        Command::new(hirsel_bin())
+            .current_dir(&root)
+            .env("HIRSEL_NO_RESIDENT", "1")
+            .env("HIRSEL_CACHE_DIR", root.join("cache"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .args(["run", ".", "--metrics", "metrics.json", "--libraries"])
+            .arg(&libraries)
+            .arg("--runtime")
+            .arg(&runtime)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&manifest, valid).unwrap();
+    for (status, hit) in [(7, false), (7, true), (8, false), (7, true)] {
+        std::fs::write(
+            root.join("main.hirsel"),
+            format!("pub fn main() -> Result[(), Exit] {{ Error(Exit(status: {status}u8)) }}\n"),
+        )
+        .unwrap();
+        let output = run();
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        let path = root.join("metrics.json");
+        let metrics: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let stages = metrics["stages"].as_array().unwrap();
+        assert_eq!(
+            stages.iter().any(|s| s["name"] == "request record/hit"),
+            hit,
+            "{metrics}"
+        );
+        assert_eq!(metrics["package_interpreted_rules"], 0, "{metrics}");
+    }
+    // A structural read alone would accept this and run the cached program.
+    std::fs::write(&manifest, valid.replace("example", "")).unwrap();
+    let refused = run();
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(
+        stderr(&refused).contains("description is not a nonempty single line"),
+        "{refused:?}"
+    );
+}

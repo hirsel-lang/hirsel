@@ -89,6 +89,7 @@ impl Rules for Executor {
             views: [(0, 0, ops.len()), (1, 0, value.len()), (2, 0, check.len())],
             data: [ops, value, check],
         };
+        INTERPRETED_RULES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let result = invoke(
             &mut inputs,
             &[rule as u64, canonical, self.left, self.bytes],

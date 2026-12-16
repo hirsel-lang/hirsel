@@ -560,7 +560,7 @@ fn run_compiler_request(
     if let Some((lock, workspace)) = pending_lock.filter(|_| !dry_run) {
         package_stages.measure("lock publication", || lock.commit(&workspace))?;
     }
-    meter.result.package_layer = package_stages.into_stages();
+    package_stages.finish(&mut meter.result);
     if !emit_recipe
         && native_command
         && (native_backend == Backend::Llvm || test_schedule.runs_llvm())

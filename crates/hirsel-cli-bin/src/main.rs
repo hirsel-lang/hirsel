@@ -24,6 +24,17 @@ fn main() {
     // would pass on to every tool it starts. Mark them all close-on-exec, so
     // a child tool inherits stdin, stdout and stderr only.
     hirsel_host_tools::close_inherited_descriptors();
+    // The first settings engine installed owns every subsequent manifest and
+    // lock read. Run the sealed validator natively, even before request lookup.
+    #[cfg(hirsel_native_settings)]
+    {
+        unsafe extern "C" {
+            fn __hirsel_settings_bind();
+        }
+        // SAFETY: the linked runtime binds its static data_decode/1 entry.
+        unsafe { __hirsel_settings_bind() };
+    }
+    #[cfg(not(hirsel_native_settings))]
     hirsel_core_eval::validate::install();
     use hirsel_distribution::launcher::startup_json_failure;
     let raw_args: Vec<_> = std::env::args_os().skip(1).collect();

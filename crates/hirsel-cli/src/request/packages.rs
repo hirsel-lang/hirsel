@@ -382,11 +382,17 @@ pub(super) fn answer_check(
     Ok(Outcome::Exit(2))
 }
 
-pub(super) struct PackageStages(Option<Vec<Stage>>);
+pub(super) struct PackageStages {
+    stages: Vec<Stage>,
+    rules_before: Option<u64>,
+}
 
 impl PackageStages {
     pub(super) fn new(enabled: bool) -> Self {
-        Self(enabled.then(Vec::new))
+        Self {
+            stages: Vec::new(),
+            rules_before: enabled.then(hirsel_core_eval::validate::interpreted_rules),
+        }
     }
 
     pub(super) fn resolve(
@@ -422,12 +428,12 @@ impl PackageStages {
     }
 
     pub(super) fn measure<T>(&mut self, name: &'static str, work: impl FnOnce() -> T) -> T {
-        let Some(stages) = &mut self.0 else {
+        if self.rules_before.is_none() {
             return work();
-        };
+        }
         let start = Instant::now();
         let value = work();
-        stages.push(Stage {
+        self.stages.push(Stage {
             name,
             nanoseconds: start.elapsed().as_nanos(),
             instructions: None,
@@ -435,8 +441,11 @@ impl PackageStages {
         value
     }
 
-    pub(super) fn into_stages(self) -> Vec<Stage> {
-        self.0.unwrap_or_default()
+    pub(super) fn finish(self, result: &mut hirsel_meter::Measurements) {
+        result.package_layer = self.stages;
+        result.package_interpreted_rules = self
+            .rules_before
+            .map(|before| hirsel_core_eval::validate::interpreted_rules() - before);
     }
 }
 

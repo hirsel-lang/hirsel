@@ -8,6 +8,16 @@ const ACTIVATIONS: usize = 64;
 const MAP_KEY: [u8; 16] = [0; 16];
 const CLEANUP_SLOT: u64 = 32;
 
+#[cfg(not(eval_package_producer))]
+static INTERPRETED_RULES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Process-wide host rule invocations through the interpreter, including
+/// those before the compiler starts metering a request.
+#[cfg(not(eval_package_producer))]
+pub fn interpreted_rules() -> u64 {
+    INTERPRETED_RULES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn install() {
     #[cfg(not(eval_package_producer))]
     hirsel_data::validate::install(&rules::Canonical);
