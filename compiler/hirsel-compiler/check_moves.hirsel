@@ -23,6 +23,7 @@ type Flow {
     indexed: List[bool],
     // In a function returning a view, locals derived from the declared parameter.
     anchored: List[bool],
+    region_name: u32,
     names: List[u32],
     state: List[u8],
     next: u64,
@@ -131,6 +132,7 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         views: list.new(),
         indexed: list.new(),
         anchored: list.new(),
+        region_name: source.syntax.NO_TOKEN,
         names: list.new(),
         state: list.new(),
         next: 0,
@@ -147,6 +149,22 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
 // Refuse a use of a moved slot in the body of function `f`, whose first local is `base`, and
 // a loop that repeats with a slot declared before it in another state than at its head.
 fn moves(m: source.syntax.Module, mut c: Ctx, f: u64, base: u64, end: u64) -> Result[(), Refusal] {
+    let def = m.functions[f]
+    let sources = result_regions(m, def)?
+    if list.is_empty(sources) {
+        return move_body(m, mut c, f, base, end, source.syntax.NO_TOKEN, view_parameter(m, def)?)
+    }
+    // Trace each region separately. A union of the roots would accept swapped fields.
+    for source in sources {
+        move_body(m, mut c, f, base, end, source.0, Some(source.1))?
+    }
+    Ok(())
+}
+
+fn move_body(
+    m: source.syntax.Module, mut c: Ctx, f: u64, base: u64, end: u64,
+    region_name: u32, root: Option[u64],
+) -> Result[(), Refusal] {
     let n = end - base
     let mut w = move_flow(base, end, m.functions[f].params, m.functions[f].codec_value)
     let def = m.functions[f]
@@ -157,7 +175,8 @@ fn moves(m: source.syntax.Module, mut c: Ctx, f: u64, base: u64, end: u64) -> Re
         w.names[k] = p.name
         w.next = k + 1
     }
-    if let Some(k) = view_parameter(m, def)? {
+    if let Some(k) = root {
+        w.region_name = region_name
         list.fill(mut w.anchored, n, false)
         w.anchored[k] = true
         for i in 0u64 .. int.widen(def.params.len) {
@@ -1428,6 +1447,33 @@ fn borrowed(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId) -
     }
 }
 
+fn result_regions(m: source.syntax.Module, f: source.syntax.Function) -> Result[List[(u32, u64)], Refusal] {
+    let mut roots: List[(u32, u64)] = list.new()
+    let Some(t) = f.result else { return Ok(roots) }
+    let Some((_, _, args)) = named_in(m, f.unit, t) else { return Ok(roots) }
+    if args.len == 0 { return Ok(roots) }
+    let Some((r, None)) = scoped_record(m, f.unit, t) else { return Ok(roots) }
+    if !region_record(m, r) { return Ok(roots) }
+    let g = m.records[int.widen(r)].generics
+    if args.len != g.len { return Error(refuse(m, f.name, "expected one borrow per region")) }
+    for i in 0u64 .. int.widen(args.len) {
+        let a = m.type_args[low(args) + i]
+        if a.anchor == source.syntax.NO_TOKEN { return Error(refuse(m, type_token(m, a), "expected a region argument")) }
+        for j in low(f.params) .. high(f.params) {
+            let p = m.params[j]
+            if (p.mode == source.syntax.PLAIN || p.mode == source.syntax.MUT)
+                && !spelled(m, p.name, "_") && same_name(m, p.name, a.anchor) {
+                list.push(mut roots, (m.generics[low(g) + i].name, j - low(f.params)))
+                break
+            }
+        }
+        if list.len(roots) == i {
+            return Error(refuse(m, a.anchor, "expected a borrowed parameter as the result anchor"))
+        }
+    }
+    Ok(roots)
+}
+
 // An explicit result anchor denotes a borrowed parameter, never a transferred owner.
 fn view_parameter(
     m: source.syntax.Module,
@@ -1469,7 +1515,7 @@ fn returned(
 ) -> Result[bool, Refusal] {
     let view_result = list.len(w.anchored) != 0
     let alive = walk(m, mut c, mut w, e, !view_result)?
-    if alive && view_result && !anchored(m, c, w, e) {
+    if alive && view_result && !derived(m, c, w, e, w.region_name) {
         return Error(refuse(m, token_of(m, e), "returned view is not derived from its anchor"))
     }
     Ok(alive)
@@ -1558,6 +1604,10 @@ fn anchor_pattern(m: source.syntax.Module, c: Ctx, mut w: Flow, p: source.syntax
 // Every path producing a view must trace back to the same input. A path that
 // exits or a variant carrying no view contributes no borrow.
 fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    derived(m, c, w, e, source.syntax.NO_TOKEN)
+}
+
+fn derived(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, region_name: u32) -> bool {
     let at: u64 = int.widen(e.index)
     let k = c.kind[at]
     if c.types[at] == types.NEVER {
@@ -1574,18 +1624,18 @@ fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -
         Moved(mode: md, operand: x, ..) => (md == source.syntax.VIEW
             || md == source.syntax.TAKE && is_view_option(c, c.types[at]) && projected_view(m, c, x))
             && anchored(m, c, w, x),
-        Ascribe(value: x, ..) | Try(value: x, ..) => anchored(m, c, w, x),
+        Ascribe(value: x, ..) | Try(value: x, ..) => derived(m, c, w, x, region_name),
         Block(tail: t, ..) => match t {
-            Some(x) => anchored(m, c, w, x),
+            Some(x) => derived(m, c, w, x, region_name),
             None => false,
         },
         If(yes: y, no: n, ..) => match n {
-            Some(x) => anchored(m, c, w, y) && anchored(m, c, w, x),
+            Some(x) => derived(m, c, w, y, region_name) && derived(m, c, w, x, region_name),
             None => false,
         },
         Match(arms: r, ..) => {
             for i in low(r) .. high(r) {
-                if !anchored(m, c, w, m.arms[i].body) {
+                if !derived(m, c, w, m.arms[i].body, region_name) {
                     return false
                 }
             }
@@ -1593,9 +1643,16 @@ fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -
         }
         Call(args: r, ..) | Tuple(items: r, ..) => {
             if k == FUNCTION {
-                let Ok(Some(i)) = view_parameter(m, m.functions[int.widen(c.target[at])]) else {
-                    return false
+                let f = m.functions[int.widen(c.target[at])]
+                let Ok(single) = view_parameter(m, f) else { return false }
+                let mut root = single
+                if region_name != source.syntax.NO_TOKEN {
+                    let Ok(take sources) = result_regions(m, f) else { return false }
+                    for source in sources {
+                        if same_name(m, region_name, source.0) { root = Some(source.1) }
+                    }
                 }
+                let Some(i) = root else { return false }
                 // Passing the scoped parameter as the declared source of
                 // a borrow does not return the scoped record itself.
                 let source_at: u64 = int.widen(arg(m, r, i).value.index)
@@ -1627,6 +1684,12 @@ fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -
                 // walk has already checked their transfers.
                 if k == RECORD && !borrowed_field(m, c, c.types[at], i - low(r)) {
                     continue
+                }
+                if k == RECORD && region_name != source.syntax.NO_TOKEN {
+                    let fs = m.records[int.widen(c.target[at])].fields
+                    let name = m.fields[low(fs) + i - low(r)].ty.anchor
+                    if name == source.syntax.NO_TOKEN { return false }
+                    if !same_name(m, name, region_name) { continue }
                 }
                 if k == VARIANT && sum_view(m, c, at, r, i - low(r)) {
                     if !anchored(m, c, w, x) { return false }
