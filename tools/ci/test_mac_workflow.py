@@ -313,6 +313,8 @@ class MacCiWorkflowTest(unittest.TestCase):
             "permissions:\n  contents: read",
             "python3 tools/ci/test_mac_aggregate.py",
             "python3 tools/ci/test_mac_native.py",
+            "python3 tools/ci/test_mac_cargo_fixtures.py",
+            "python3 tools/ci/test_mac_workflow.py",
         ):
             self.assertIn(expected, self.workflow)
 
