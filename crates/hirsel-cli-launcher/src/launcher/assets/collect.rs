@@ -37,7 +37,9 @@ impl AssetStager {
                 };
                 if keep.contains(&digest) || self.fresh.contains(&digest) {
                     let path = self.generations_dir.join(&name);
-                    blobs.extend(blobs_of(&path, &digest).unwrap_or_default());
+                    blobs.extend(blobs_of(&path, &digest).ok_or_else(|| {
+                        io::Error::other(format!("cannot read retained asset generation {name}"))
+                    })?);
                     continue;
                 }
                 remove_generation(&self.generations_dir, generations.as_fd(), &name)?;

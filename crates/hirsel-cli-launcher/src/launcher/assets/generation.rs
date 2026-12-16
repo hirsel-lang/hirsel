@@ -4,8 +4,9 @@ use crate::launcher::group_dir::remove_entry;
 use crate::launcher::session::Attempt;
 use hirsel_core_ids::hex;
 use hirsel_durable_publish::durable_publish_new;
-use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{Dir, Mode, OFlags};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -46,10 +47,11 @@ pub(super) fn materialize(
     let built = build_generation(blobs_dir, &stage, roots, files, &manifest).and_then(|()| {
         step("publish")?;
         match durable_publish_new(&stage, &generation) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
-                Err(format!("publish asset generation: {e}"))
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                open_whole(generations.as_fd(), &digest).map(drop)
             }
-            _ => Ok(()),
+            Err(e) => Err(format!("publish asset generation: {e}")),
+            Ok(()) => Ok(()),
         }
     });
     let _ = remove_entry(generations.as_fd(), OsStr::new(&stage_name));
@@ -154,33 +156,75 @@ fn open_whole(generations: BorrowedFd<'_>, digest: &[u8; 32]) -> Result<OwnedFd,
         .map_err(|e| format!("open asset generation {name}: {e}"))?;
     let partial =
         |path: &str, why: String| format!("asset generation {name} is partial: `{path}` {why}");
+    let mut directories = BTreeMap::from([("", 0usize)]);
     for root in &parsed.roots {
-        drop(open_beneath(tree.as_fd(), root).map_err(|e| partial(root, e.to_string()))?);
+        directories.entry(root.as_str()).or_default();
     }
-    let mut parent: Option<(&str, OwnedFd)> = None;
-    for (path, _, len) in &parsed.files {
-        let (dir, leaf) = path.rsplit_once('/').unwrap_or(("", path));
-        if parent.as_ref().is_none_or(|(open, _)| *open != dir) {
-            let opened = if dir.is_empty() {
-                open_beneath(tree.as_fd(), ".")
-            } else {
-                open_beneath(tree.as_fd(), dir)
-            };
-            parent = Some((dir, opened.map_err(|e| partial(path, e.to_string()))?));
+    for path in parsed.roots.iter().chain(parsed.files.iter().map(|f| &f.0)) {
+        for (i, _) in path.match_indices('/') {
+            directories.entry(&path[..i]).or_default();
         }
-        let Some((_, at)) = &parent else {
-            unreachable!("the parent was just opened")
-        };
-        let stat = rustix::fs::statat(at.as_fd(), leaf, AtFlags::SYMLINK_NOFOLLOW)
+    }
+    let children: Vec<_> = directories
+        .keys()
+        .copied()
+        .filter(|s| !s.is_empty())
+        .collect();
+    for path in children
+        .into_iter()
+        .chain(parsed.files.iter().map(|f| f.0.as_str()))
+    {
+        let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        *directories.get_mut(parent).unwrap() += 1;
+    }
+    for (path, expected) in directories {
+        let dir = open_beneath(tree.as_fd(), if path.is_empty() { "." } else { path })
             .map_err(|e| partial(path, e.to_string()))?;
-        if FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile {
-            return Err(partial(path, "is not a regular file".into()));
+        let entries = Dir::read_from(&dir).map_err(|e| partial(path, e.to_string()))?;
+        let mut actual = 0;
+        for entry in entries {
+            let entry = entry.map_err(|e| partial(path, e.to_string()))?;
+            if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                actual += 1;
+            }
         }
-        if stat.st_size as u64 != *len {
+        if actual != expected {
             return Err(partial(
                 path,
-                format!("holds {} of its {len} bytes", stat.st_size),
+                format!("holds {actual} of {expected} entries"),
             ));
+        }
+    }
+    let mut parent: Option<(&str, OwnedFd)> = None;
+    for (path, expected, len) in &parsed.files {
+        let (dir, leaf) = path
+            .rsplit_once('/')
+            .ok_or_else(|| partial(path, "has no root".into()))?;
+        if parent.as_ref().is_none_or(|(open, _)| *open != dir) {
+            let opened = open_beneath(tree.as_fd(), dir);
+            parent = Some((dir, opened.map_err(|e| partial(path, e.to_string()))?));
+        }
+        let (_, at) = parent.as_ref().unwrap();
+        let fd = rustix::fs::openat(
+            at,
+            leaf,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| partial(path, e.to_string()))?;
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(|e| partial(path, e.to_string()))?;
+        if !meta.is_file() || meta.len() != *len {
+            return Err(partial(
+                path,
+                format!("is not a regular file of {len} bytes"),
+            ));
+        }
+        if copy_hashed(&mut file.take(len.saturating_add(1)), &mut io::sink())
+            .map_err(|e| partial(path, e.to_string()))?
+            != (*len, *expected)
+        {
+            return Err(partial(path, "differs from its SHA-256 digest".into()));
         }
     }
     Ok(tree)

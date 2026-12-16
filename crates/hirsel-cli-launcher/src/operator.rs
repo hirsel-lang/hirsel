@@ -42,6 +42,11 @@ impl ClassLine {
             .find(|grant| grant.owns_process())
             .map(ProcessReason::Grant)
             .or_else(|| {
+                (matches!(self.code, Code::Published(..)) && self.origin.is_some()).then_some(
+                    ProcessReason::Allowance("a Published class origin requires room: Process"),
+                )
+            })
+            .or_else(|| {
                 process_allowance(self.ceiling.cores.as_ref(), self.net_allowances.as_ref())
                     .map(ProcessReason::Allowance)
             })

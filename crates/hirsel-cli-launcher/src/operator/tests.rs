@@ -609,3 +609,32 @@ fn uid_mismatch_hints_include_sudo_user_and_config_dir() {
         "{msg}"
     );
 }
+
+#[test]
+fn published_birth_origin_requires_process_even_without_assets() {
+    let mut line = registration().classes.remove(0);
+    assert!(line.process_reason().is_none());
+    line.code = Code::Published(vec![], 2);
+    for room in [ClassRoom::Pool("tenant".into()), ClassRoom::ScopedPool(2)] {
+        line.room = Some(room);
+        assert_eq!(
+            line.check_room(),
+            Err("Places `r`: a Published class origin requires room: Process".into())
+        );
+    }
+    for room in [None, Some(ClassRoom::Process)] {
+        line.room = room;
+        assert!(matches!(
+            line.process_reason(),
+            Some(ProcessReason::Allowance(
+                "a Published class origin requires room: Process"
+            ))
+        ));
+        line.check_room().unwrap();
+    }
+    line.origin = None;
+    line.asset_bytes = 16;
+    line.room = Some(ClassRoom::ScopedPool(2));
+    line.check_room().unwrap();
+    assert!(line.process_reason().is_none());
+}

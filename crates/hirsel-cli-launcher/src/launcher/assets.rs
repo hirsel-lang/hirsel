@@ -600,6 +600,109 @@ mod tests {
     }
 
     #[test]
+    fn reopening_and_reuse_require_exact_contents_and_empty_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let mut stager = AssetStager::new(state);
+        let a = Attempt { hi: 1, lo: 2 };
+        let stage = |stager: &mut AssetStager| {
+            stager.start(
+                a,
+                vec!["app/empty".into(), "app/web".into()],
+                manifest_of(&[("app/web/index", b"one")]),
+                None,
+            )
+        };
+        assert!(matches!(
+            stage(&mut stager).as_slice(),
+            [Event::AssetsNeed(..)]
+        ));
+        assert!(stager.data(a, b"one").is_empty());
+        let digest = staged_digest(stager.end(a), a);
+        let tree = tree_of(state, &digest);
+        for change in 0..4 {
+            make_tree_writable(&tree);
+            match change {
+                0 => fs::write(tree.join("app/web/index"), b"two").unwrap(),
+                1 => fs::write(tree.join("app/empty/extra"), b"").unwrap(),
+                2 => fs::create_dir(tree.join("other")).unwrap(),
+                _ => fs::rename(tree.join("app/empty"), tree.join("app/other")).unwrap(),
+            }
+            assert!(open_tree(state, &digest).is_err());
+            stager = AssetStager::new(state);
+            assert_eq!(stage(&mut stager), [Event::AssetsStaged(a, digest.clone())]);
+            drop(open_tree(state, &digest).unwrap());
+            assert_eq!(fs::read(tree.join("app/web/index")).unwrap(), b"one");
+            assert!(tree.join("app/empty").is_dir());
+            assert!(!tree.join("app/empty/extra").exists() && !tree.join("other").exists());
+        }
+        make_tree_writable(state);
+    }
+
+    #[test]
+    fn class_replacement_reopens_across_collection_and_refuses_one_byte_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let mut stager = AssetStager::new(state);
+        let a = Attempt { hi: 4, lo: 1 };
+        let stage = |stager: &mut AssetStager, bytes: &[u8], generations| {
+            stager.start(
+                a,
+                vec!["web".into()],
+                manifest_of(&[("web/index", bytes)]),
+                Some(ClassAssetReuse {
+                    byte_limit: 3,
+                    generations,
+                }),
+            )
+        };
+        let upload = |stager: &mut AssetStager, bytes: &[u8]| -> [u8; 32] {
+            assert!(matches!(
+                stage(stager, bytes, vec![]).as_slice(),
+                [Event::AssetsNeed(..)]
+            ));
+            assert_eq!(stager.data(a, bytes), [Event::AssetsAccepted(a)]);
+            staged_digest(stager.end(a), a).try_into().unwrap()
+        };
+        let old = upload(&mut stager, b"old");
+        let sibling = upload(&mut stager, b"sib");
+        assert!(matches!(stage(&mut stager, b"over", vec![old]).as_slice(),
+            [Event::AssetsFailed(_, why)] if why.contains("requested 4 bytes")));
+        assert!(matches!(
+            stage(&mut stager, b"new", vec![old]).as_slice(),
+            [Event::AssetsNeed(..)]
+        ));
+        assert_eq!(stager.data(a, b"ne"), [Event::AssetsAccepted(a)]);
+        drop(stager);
+        let read = |id: &[u8]| fs::read(tree_of(state, id).join("web/index")).unwrap();
+        let mut stager = AssetStager::new(state);
+        stager
+            .collect(&BTreeSet::from([old, sibling]), &mut || {})
+            .unwrap();
+        assert_eq!(read(&old), b"old");
+        assert_eq!(read(&sibling), b"sib");
+        let new = upload(&mut stager, b"new");
+        let mut stager = AssetStager::new(state);
+        stager
+            .collect(&BTreeSet::from([new, sibling]), &mut || {})
+            .unwrap();
+        assert!(open_tree(state, &old).is_err());
+        assert_eq!(read(&new), b"new");
+        assert_eq!(read(&sibling), b"sib");
+        let generation = generations_dir(state).join(hex::encode(&new));
+        make_tree_writable(&generation);
+        fs::remove_file(generation.join("manifest")).unwrap();
+        assert!(
+            stager
+                .collect(&BTreeSet::from([new, sibling]), &mut || {})
+                .is_err()
+        );
+        assert!(stager.blob_path(&Sha256::digest(b"new").into()).exists());
+        assert_eq!(read(&sibling), b"sib");
+        make_tree_writable(state);
+    }
+
+    #[test]
     fn a_half_removed_or_linked_generation_is_rebuilt_not_served() {
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("state");
