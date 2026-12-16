@@ -563,3 +563,138 @@ fn serve(dir: Dir, clock: Clock, random: Random, tasks: Tasks, args: Args, entry
         "module has ServingFactory entry"
     );
 }
+
+fn depot_remote(
+    depot: &Path,
+    cache: &Path,
+    trusted: &[u8],
+    signer: Option<&Path>,
+) -> Arc<hirsel_core_driver::remote::Remote> {
+    let signer = signer.map_or_else(|| "None".into(), |path| format!("Some({path:?})"));
+    let config = hirsel_config_schema::user_config::decode(
+        format!(
+            "user_v1.Config(routes: [], cache: Some(Remote(url: {:?}, trusted: [{:?}], trusted_checkers: [], trusted_testers: [], verdict_epochs: [], signing_key: {signer}, settings: Some(RemoteSettings(record_bytes: Some(1048576), blob_bytes: Some(1048576), work_bytes: Some(4194304))))))",
+            format!("file://{}", depot.display()),
+            hirsel_core_ids::hex::encode(trusted),
+        )
+        .as_bytes(),
+    )
+    .unwrap()
+    .cache;
+    hirsel_core_driver::remote::for_request(
+        &hirsel_pkg::package_store::Transport::online(),
+        config,
+        Default::default(),
+        hirsel_compiler_id::IDENTITY,
+        Some(cache),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[test]
+#[ignore = "explicit native integration target"]
+fn release_parts_reach_a_fresh_store_from_the_depot() {
+    use hirsel_core_net::key_wrap;
+    let dir = tempfile::tempdir().unwrap();
+    let core = reach_core(dir.path(), "core", 0);
+    let program = release_parts();
+    let pkcs8 = key_wrap::ed25519_generate();
+    let signer = dir.path().join("writer.pk8");
+    std::fs::write(&signer, &pkcs8).unwrap();
+    let writer = key_wrap::ed25519_public(&pkcs8).unwrap();
+    let stranger = key_wrap::ed25519_public(&key_wrap::ed25519_generate()).unwrap();
+    let depot = dir.path().join("depot");
+    let mut options = native_options(Backend::Llvm, dir.path());
+    options.codegen = hirsel_core_ids::CodegenProfile::Speed;
+    super::release::RELEASE_PARTITION.set(Some(1));
+    let build = |name: &str,
+                 depot: &Path,
+                 trusted: &[u8],
+                 signer: Option<&Path>,
+                 set: &dyn Fn(&mut NativeOptions)| {
+        let options = configured(options.clone(), |side| {
+            side.cas = dir.path().join(format!("{name}-cas"));
+            side.output = dir.path().join(format!("{name}-program"));
+            side.remote = Some(depot_remote(
+                depot,
+                &dir.path().join(format!("{name}-cache")),
+                trusted,
+                signer,
+            ));
+            set(side);
+        });
+        super::release::RELEASE_LOWERED.set(0);
+        let (_, bytes, status) =
+            reach_build(&record_check(&program, &core, dir.path(), name), &options);
+        assert!(options.remote.as_ref().unwrap().finish_uploads());
+        (super::release::RELEASE_LOWERED.replace(0), bytes, status)
+    };
+    let same = |_: &mut NativeOptions| {};
+    let (cold, cold_bytes, cold_status) = build("writer", &depot, &writer, Some(&signer), &same);
+    let tampered = dir.path().join("tampered");
+    std::fs::create_dir(&tampered).unwrap();
+    let mut packs = vec![(depot.clone(), tampered.clone())];
+    let mut records = 0;
+    while let Some((from, to)) = packs.pop() {
+        for entry in std::fs::read_dir(&from).unwrap() {
+            let path = entry.unwrap().path();
+            let copy = to.join(path.file_name().unwrap());
+            if path.is_dir() {
+                std::fs::create_dir(&copy).unwrap();
+                packs.push((path, copy));
+            } else {
+                let mut bytes = std::fs::read(&path).unwrap();
+                if let Ok(pack) = hirsel_store::hpack::Pack::signed(
+                    bytes.clone(),
+                    &[hirsel_store::hpack::Verifier::Ed25519(&writer)],
+                ) {
+                    for at in 0..pack.rows() {
+                        let row = pack.row(at);
+                        if row.kind == hirsel_store::kind::RECORD && row.stored > 0 {
+                            bytes[row.offset as usize] ^= 1;
+                            records += 1;
+                        }
+                    }
+                }
+                std::fs::write(&copy, bytes).unwrap();
+            }
+        }
+    }
+    assert!(records > 0, "the writer published records");
+    let restored = build("reader", &depot, &writer, None, &same);
+    let again = build("reader", &depot, &writer, None, &same);
+    let damaged = build("damaged", &tampered, &writer, None, &same);
+    let untrusted = build("untrusted", &depot, &stranger, None, &same);
+    let other = build("other-compiler", &depot, &writer, None, &|side| {
+        side.compiler = hirsel_core_ids::CompilerIdentity::new(ContentHash([7; 32]));
+    });
+    super::release::RELEASE_PARTITION.set(None);
+    assert_eq!(cold_status, Some(32));
+    assert!(cold > 0, "the writer lowers its partitions");
+    for (case, (lowered, bytes, status)) in [("restored", &restored), ("again", &again)] {
+        assert_eq!(
+            (*lowered, *status),
+            (0, cold_status),
+            "{case}: a fresh store reuses the depot's parts"
+        );
+        assert!(*bytes == cold_bytes, "{case}: reuse links the cold build");
+    }
+    for (case, (lowered, bytes, status)) in [
+        ("damaged", &damaged),
+        ("untrusted", &untrusted),
+        ("other compiler", &other),
+    ] {
+        assert_eq!(
+            (*lowered, *status),
+            (cold, cold_status),
+            "{case}: parts the reader cannot trust are lowered again"
+        );
+        if case != "other compiler" {
+            assert!(
+                *bytes == cold_bytes,
+                "{case}: the rebuild is the cold build"
+            );
+        }
+    }
+}

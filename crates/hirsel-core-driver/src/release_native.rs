@@ -18,7 +18,6 @@ pub(crate) mod offload;
 mod parts;
 use super::{recipe_build::Unit, std_release::StdSide};
 use hirsel_core_ir::FuncId;
-#[cfg(any(test, feature = "native-test-fixtures"))]
 use parts::PARTS_SCHEMA;
 #[cfg(any(test, feature = "native-test-fixtures"))]
 pub use parts::TAIL_FIXTURES;
@@ -75,9 +74,13 @@ struct ReleaseUnit {
     private_variants: usize,
 }
 
+pub(crate) fn is_parts_record(payload: &[u8]) -> bool {
+    decode::<Parts>(payload).is_some_and(|r| r.schema == PARTS_SCHEMA)
+}
+
 #[cfg(any(test, feature = "native-test-fixtures"))]
 pub fn is_unit_record(payload: &[u8]) -> bool {
-    decode::<Parts>(payload).is_some_and(|r| r.schema == PARTS_SCHEMA)
+    is_parts_record(payload)
 }
 
 #[cfg(any(test, feature = "native-test-fixtures"))]
@@ -468,6 +471,9 @@ fn emit_release_image(
                 record.debug_sites = sites.debug_sites;
                 if let Some(key) = key {
                     store.put_keyed_value(key, &record)?;
+                    if let Some(remote) = &remote {
+                        remote.offer(crate::remote::Kind::Parts, store, key);
+                    }
                 }
                 Ok(dispatch.generated(output_key, record, held)?)
             };
@@ -501,6 +507,9 @@ fn emit_release_image(
             record.remarks.sort_unstable();
             if worker.is_none() && remote.as_ref().is_none_or(|r| r.basis().is_empty()) {
                 store.put_keyed_value(unit, &record)?;
+                if let Some(remote) = &remote {
+                    remote.offer(crate::remote::Kind::Parts, store, unit);
+                }
             }
             (record, held)
         }

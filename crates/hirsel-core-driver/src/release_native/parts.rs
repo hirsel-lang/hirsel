@@ -379,7 +379,14 @@ pub(super) fn load_parts(
     partition: bool,
     remote: Option<&crate::remote::Remote>,
 ) -> io::Result<Option<(Parts, Vec<Held>)>> {
-    let Some(record) = store.get(key)?.and_then(|bytes| decode::<Parts>(&bytes)) else {
+    let bytes = match (store.get(key)?, remote) {
+        (Some(bytes), _) => Some(bytes),
+        (None, Some(remote)) => remote
+            .record(store, crate::remote::Kind::Parts, key)?
+            .map(|(_, payload)| payload),
+        (None, None) => None,
+    };
+    let Some(record) = bytes.and_then(|bytes| decode::<Parts>(&bytes)) else {
         return Ok(None);
     };
     if record.schema != PARTS_SCHEMA || (!partition && record.parts.is_empty()) {

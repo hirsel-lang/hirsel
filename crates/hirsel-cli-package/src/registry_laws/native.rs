@@ -80,16 +80,19 @@ pub(super) fn builds(
             .env("XDG_CACHE_HOME", dir.join("cache"))
             .env("XDG_RUNTIME_DIR", runtime.path());
     };
-    let run_with = |args: &[&str], packages: &Path, no_resident: &str| {
+    let run_env = |args: &[&str], packages: &Path, no_resident: &str, offline: bool| {
         let mut args = args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         args.extend(["--package-store".into(), packages.display().to_string()]);
-        if args[0] == "build" {
+        if matches!(args[0].as_str(), "build" | "test") {
             for (flag, path) in [
                 ("--libraries", libraries.clone()),
                 ("--runtime", runtime_archive.clone()),
                 ("--store", dir.join("compiler-store")),
                 ("--code-store", dir.join("code-store")),
             ] {
+                if flag == "--code-store" && args[0] == "test" {
+                    continue;
+                }
                 args.extend([flag.into(), path.display().to_string()]);
             }
         }
@@ -98,7 +101,13 @@ pub(super) fn builds(
         environment(&mut cmd);
         cmd.env("HIRSEL_NO_RESIDENT", no_resident);
         cmd.env("HIRSEL_TRACE_REQUEST_PHASES", "1");
+        if offline {
+            cmd.env("HIRSEL_OFFLINE", "1");
+        }
         process::tape_request_output(cmd)
+    };
+    let run_with = |args: &[&str], packages: &Path, no_resident: &str| {
+        run_env(args, packages, no_resident, false)
     };
     let run = |args: &[&str], packages: &Path| run_with(args, packages, "1");
     let first = compress(target_c, 1, false);
@@ -212,22 +221,34 @@ pub(super) fn builds(
         } else {
             "oneshot-output"
         };
-        for (cache, code) in [(&store, 0), (&empty, 2)] {
-            let (status, _, error) = run_with(
-                &["build", "app", "--frozen", "-o", output],
-                cache,
-                if resident { "0" } else { "1" },
-            );
-            assert_eq!(status, Some(code), "{error}");
-            assert_eq!(error.contains("hirsel-request-phases"), resident, "{error}");
-            if code != 0 {
-                assert!(error.contains("--offline does not fetch"), "{error}");
+        let no_resident = if resident { "0" } else { "1" };
+        let build = ["build", "app", "--frozen", "-o", output];
+        let listing = [
+            "test",
+            "app",
+            "--locked",
+            "--list",
+            "--json",
+            "--set",
+            "tests.root_limit=1073741824",
+        ];
+        for (args, offline_env) in [(&build[..], false), (&listing[..], true)] {
+            for (cache, code) in [(&store, 0), (&empty, 2)] {
+                let (status, stdout, error) = run_env(args, cache, no_resident, offline_env);
+                assert_eq!(status, Some(code), "{args:?}: {stdout}{error}");
+                assert_eq!(error.contains("hirsel-request-phases"), resident, "{error}");
+                if code != 0 {
+                    assert!(
+                        format!("{stdout}{error}").contains("--offline does not fetch"),
+                        "{args:?}: {stdout}{error}"
+                    );
+                }
+                assert_eq!(
+                    server.take(),
+                    (Vec::new(), 0),
+                    "{args:?} (HIRSEL_OFFLINE={offline_env}) touched registry transport"
+                );
             }
-            assert_eq!(
-                server.take(),
-                (Vec::new(), 0),
-                "frozen build touched registry transport"
-            );
         }
     };
     frozen(false);

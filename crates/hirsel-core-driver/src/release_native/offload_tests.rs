@@ -62,7 +62,7 @@ fn depot(dir: &Path) -> impl Fn(&str, bool) -> Remote {
 }
 
 #[test]
-fn checked_clone_cursor_stays_local_and_the_worker_refuses_its_reconstruction() {
+fn checked_clone_cursor_refuses_remote_compilation_and_its_reconstruction() {
     use crate::code_admission::limits::local_admission_limits;
     use hirsel_core_ir::paired_work;
     let dir = tempfile::tempdir().unwrap();
@@ -115,9 +115,45 @@ fn checked_clone_cursor_stays_local_and_the_worker_refuses_its_reconstruction() 
     remote.set_executor(producer.clone()).unwrap();
     options.remote = Some(remote);
     assert!(eligible(&options));
-    let build = publication.assemble(&options, Default::default()).unwrap();
-    assert_eq!(producer.calls.load(Ordering::SeqCst), 0);
-    assert!(Command::new(build.executable).status().unwrap().success());
+    let output = options.output.clone();
+    let err = publication
+        .assemble(&options, Default::default())
+        .err()
+        .expect("a cold cursor partition is not compiled locally under --remote");
+    assert!(format!("{err:?}").contains("core cursors"), "{err:?}");
+    assert!(!output.exists());
+}
+
+#[test]
+fn ordinary_signed_release_is_a_remote_build_hit() {
+    let dir = tempfile::tempdir().unwrap();
+    RELEASE_JOBS.set(Some(1));
+    for (i, bound) in [None, Some(128)].into_iter().enumerate() {
+        RELEASE_PARTITION.set(bound);
+        let root = dir.path().join(i.to_string());
+        fs::create_dir(&root).unwrap();
+        let session = depot(&root);
+        let producer = Arc::new(Producer {
+            signer: session("builder", true),
+            calls: AtomicUsize::new(0),
+        });
+        let writer = Arc::new(session("writer", true));
+        let (_, unit, record, held) = release(&root.join("writer-cas"), Some(writer.clone()));
+        assert!(held.iter().all(|h| h.compiled));
+        assert!(writer.finish_uploads());
+        let reader = Arc::new(session("reader", false));
+        reader.set_executor(producer.clone()).unwrap();
+        RELEASE_LOWERED.set(0);
+        let (_, read_unit, read, got) = release(&root.join("reader-cas"), Some(reader));
+        assert_eq!(producer.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(RELEASE_LOWERED.get(), 0);
+        assert!(got.iter().all(|h| !h.compiled));
+        assert_eq!(
+            pack(read_unit.parts, &read, &got).unwrap()[32..],
+            pack(unit.parts, &record, &held).unwrap()[32..]
+        );
+    }
+    RELEASE_PARTITION.set(None);
 }
 
 #[test]
@@ -144,67 +180,15 @@ fn fresh_builder_reproduces_release_and_a_second_caller_only_reads() {
     for (i, bound) in [None, Some(128)].into_iter().enumerate() {
         RELEASE_PARTITION.set(bound);
         let assemble = |name: &str, remote: bool| {
-            let cache = dir.path().join(format!("{name}-{i}"));
-            let mut options = NativeOptions::development(
-                IDENTITY,
-                crate::host::HOST_TARGET.triple().to_owned(),
-                PathBuf::new(),
-                Link::Driver(PathBuf::new()),
-                PathBuf::new(),
-                cache.clone(),
-            );
-            options.backend = Backend::Llvm;
-            options.codegen = CodegenProfile::Speed;
-            if remote {
+            let remote = remote.then(|| {
                 let reader = Arc::new(session(name, false));
                 reader.set_executor(producer.clone()).unwrap();
-                options.remote = Some(reader);
-            }
-            let module = hirsel_core_ir::text::parse(&format!(
-                "core v1
-sig g0 = () -> (u64)
-inst n0 = app@1/main/start [] []
-inst n1 = lib@1/main/value [] []
-fn f0 = n0 g0 {{
-b0:
-  step
-  v0: u64 = call f1 g0 ()
-  {chain}
-  return v160
-}}
-fn f1 = n1 g0 {{
-b0:
-  v0: u64 = const 43
-  return v0
-}}
-",
-                chain = (1..=160)
-                    .map(|id| format!("v{id}: u64 = add v{}, v0\n  ", id - 1))
-                    .collect::<String>()
-            ))
-            .unwrap();
-            let entry = module.identity(module.functions[0].instance);
-            let std =
-                crate::native::std_release::std_side(&BTreeMap::new(), &entry, None, &options, &[])
-                    .unwrap();
+                reader
+            });
+            let cache = dir.path().join(format!("{name}-{i}"));
+            let (options, unit, record, held) = release(&cache, remote.clone());
             let store = Store::cas(&cache).unwrap();
-            let spool = Spool::new(&store);
-            let (unit, record, held) = emit_release_image(
-                &entry,
-                &[],
-                &[],
-                (module, FuncId(0)),
-                &[],
-                &options,
-                hirsel_mod::abi(),
-                &store,
-                true,
-                &std,
-                None,
-                &spool,
-                None,
-            )
-            .unwrap();
+            let remote = remote.is_some();
             assert!(!held.is_empty());
             assert!(held.iter().all(|h| h.compiled != remote));
             assert_eq!(
@@ -225,4 +209,66 @@ b0:
         assert_eq!(producer.calls.load(Ordering::SeqCst), i + 1);
         assert_eq!(RELEASE_LOWERED.get(), 0);
     }
+}
+
+fn release(
+    cache: &Path,
+    remote: Option<Arc<Remote>>,
+) -> (NativeOptions, ReleaseUnit, Parts, Vec<Held>) {
+    let mut options = NativeOptions::development(
+        IDENTITY,
+        crate::host::HOST_TARGET.triple().to_owned(),
+        PathBuf::new(),
+        Link::Driver(PathBuf::new()),
+        PathBuf::new(),
+        cache.to_owned(),
+    );
+    options.backend = Backend::Llvm;
+    options.codegen = CodegenProfile::Speed;
+    options.remote = remote;
+    let module = hirsel_core_ir::text::parse(&format!(
+        "core v1
+sig g0 = () -> (u64)
+inst n0 = app@1/main/start [] []
+inst n1 = lib@1/main/value [] []
+fn f0 = n0 g0 {{
+b0:
+  step
+  v0: u64 = call f1 g0 ()
+  {chain}
+  return v160
+}}
+fn f1 = n1 g0 {{
+b0:
+  v0: u64 = const 43
+  return v0
+}}
+",
+        chain = (1..=160)
+            .map(|id| format!("v{id}: u64 = add v{}, v0\n  ", id - 1))
+            .collect::<String>()
+    ))
+    .unwrap();
+    let entry = module.identity(module.functions[0].instance);
+    let std = crate::native::std_release::std_side(&BTreeMap::new(), &entry, None, &options, &[])
+        .unwrap();
+    let store = Store::cas(cache).unwrap();
+    let spool = Spool::new(&store);
+    let (unit, record, held) = emit_release_image(
+        &entry,
+        &[],
+        &[],
+        (module, FuncId(0)),
+        &[],
+        &options,
+        hirsel_mod::abi(),
+        &store,
+        true,
+        &std,
+        None,
+        &spool,
+        None,
+    )
+    .unwrap();
+    (options, unit, record, held)
 }

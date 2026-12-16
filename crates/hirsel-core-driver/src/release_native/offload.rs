@@ -42,6 +42,7 @@ pub(super) struct Dispatch<'a> {
     worker: Option<&'a Worker<'a>>,
     input: Option<io::Result<Vec<u8>>>,
     compiler: CompilerIdentity,
+    cursors: bool,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -107,10 +108,11 @@ impl<'a> Dispatch<'a> {
         std: &StdSide,
         worker: Option<&'a Worker<'a>>,
     ) -> Self {
+        let cursors = hirsel_core_ir::paired_work::uses_cursors(module);
         let remote = options
             .remote
             .as_deref()
-            .filter(|_| eligible(options) && !hirsel_core_ir::paired_work::uses_cursors(module));
+            .filter(|_| eligible(options) && !cursors);
         // Whole-program conclusions such as may_fail cannot be checked from
         // projected declarations. Send their common evidence once per batch.
         let input = remote.and_then(Remote::executor).map(|_| {
@@ -153,6 +155,12 @@ impl<'a> Dispatch<'a> {
             worker,
             input,
             compiler: options.compiler,
+            cursors: cursors
+                && worker.is_none()
+                && options
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| r.executor().is_some()),
         }
     }
 
@@ -168,6 +176,13 @@ impl<'a> Dispatch<'a> {
                 .binary_search(&key)
                 .is_err()
                 .then_some(Piece::Omitted));
+        }
+        if self.cursors {
+            return Err(invalid(
+                "remote compilation cannot build this program: it counts work with core cursors, \
+                 whose authority a builder cannot reconstruct, and its release partitions are not \
+                 in the cache",
+            ));
         }
         let Some(remote) = self.remote else {
             return Ok(None);

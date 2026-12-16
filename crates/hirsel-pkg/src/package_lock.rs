@@ -29,10 +29,11 @@ impl Mode {
         offline: true,
     };
 
+    /// `HIRSEL_OFFLINE=1` forbids all transport exactly as `--offline` does (cli.md).
     pub fn of_flags(locked: bool, offline: bool, frozen: bool) -> Self {
         Self {
             locked: locked || frozen,
-            offline: offline || frozen,
+            offline: offline || frozen || offline_environment(),
         }
     }
 
@@ -58,6 +59,10 @@ impl Mode {
         }
         Ok(())
     }
+}
+
+pub fn offline_environment() -> bool {
+    std::env::var_os("HIRSEL_OFFLINE").is_some_and(|value| value == "1")
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]

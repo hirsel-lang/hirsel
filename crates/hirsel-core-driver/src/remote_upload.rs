@@ -36,6 +36,7 @@ impl Offer {
             Self::Side(_, key) => (3, *key),
             Self::Record(Kind::TestVerdict, _, key) => (4, *key),
             Self::Record(Kind::Partition, _, key) => (5, *key),
+            Self::Record(Kind::Parts, _, key) => (6, *key),
         }
     }
 }

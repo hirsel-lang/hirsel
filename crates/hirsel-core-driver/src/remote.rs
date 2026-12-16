@@ -163,13 +163,18 @@ pub(crate) enum Kind {
     /// A remote build's response for one partition key, under its record
     /// name (`partitions::name`). Only a `trusted` builder's is admitted.
     Partition,
+    /// A release unit's or partition's part list, under its unit or partition
+    /// key. It names objects, which travel as their own records.
+    Parts,
 }
 
 impl Kind {
     fn blobs(self, store: &Store, builder: &Builder) -> Store {
         match self {
             Self::Image => store.clone().origin(builder.id),
-            Self::Object | Self::Instance | Self::TestVerdict | Self::Partition => store.clone(),
+            Self::Object | Self::Instance | Self::TestVerdict | Self::Partition | Self::Parts => {
+                store.clone()
+            }
         }
     }
 }
@@ -186,6 +191,7 @@ fn blob_names(remote: &Remote, kind: Kind, payload: &[u8]) -> Option<Vec<Content
             .map(|(_, address)| address)
             .collect(),
         Kind::Partition => partitions::Record::parse(payload)?.parts,
+        Kind::Parts => crate::native::release::is_parts_record(payload).then(Vec::new)?,
     };
     names.sort();
     names.dedup();
@@ -799,7 +805,7 @@ impl Remote {
         let listed = match kind {
             Kind::TestVerdict => &self.testers,
             Kind::Image => &self.checkers,
-            Kind::Object | Kind::Instance | Kind::Partition => &self.trusted,
+            Kind::Object | Kind::Instance | Kind::Partition | Kind::Parts => &self.trusted,
         };
         let mut found = None;
         let mut from_remote = false;
@@ -824,10 +830,10 @@ impl Remote {
         }
         if let Some((builder, _)) = &found {
             let counter = match (kind, from_remote) {
-                (Kind::Object | Kind::Instance | Kind::Partition, false) => {
+                (Kind::Object | Kind::Instance | Kind::Partition | Kind::Parts, false) => {
                     crate::meter::cache::CacheCount::NativeObjectLocalHit
                 }
-                (Kind::Object | Kind::Instance | Kind::Partition, true) => {
+                (Kind::Object | Kind::Instance | Kind::Partition | Kind::Parts, true) => {
                     crate::meter::cache::CacheCount::NativeObjectRemoteHit
                 }
                 (Kind::Image, false) => crate::meter::cache::CacheCount::PackageImageLocalHit,
@@ -836,7 +842,10 @@ impl Remote {
                 (Kind::TestVerdict, true) => crate::meter::cache::CacheCount::TestVerdictRemoteHit,
             };
             crate::meter::cache::record(counter, 1);
-            if matches!(kind, Kind::Instance | Kind::Object | Kind::Partition) {
+            if matches!(
+                kind,
+                Kind::Instance | Kind::Object | Kind::Partition | Kind::Parts
+            ) {
                 self.used.lock().unwrap().builders.insert(builder.id);
             }
         } else if !listed.is_empty() {
