@@ -206,6 +206,7 @@ fn main() -> io::Result<()> {
             "request_envelope" => "hirsel.request-envelope.v1",
             "request_output_plan" => "hirsel.request-output-plan.v1",
             "rebind_plan" => "hirsel.rebind-plan.v1",
+            "recipe_grants" => "hirsel.recipe-grants.v1",
             "remote_build_plan" => "hirsel.remote-build-plan.v1",
             "remote_test_client_plan" => "hirsel.remote-test-client-plan.v1",
             "remote_test_snapshot_plan" => "hirsel.remote-test-snapshot-plan.v1",

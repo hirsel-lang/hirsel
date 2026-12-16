@@ -31,8 +31,6 @@ pub mod recipe_build;
 pub use crate::prebuild::Prebuilt;
 pub use crate::tool_inputs::link_driver;
 pub use recipe_build::Publication;
-#[path = "recipe_grants.rs"]
-pub mod recipe_grants;
 #[path = "recipe_groups.rs"]
 pub(crate) mod recipe_groups;
 #[path = "release_native.rs"]
@@ -358,3 +356,399 @@ pub(crate) use steps::NativeSteps;
 
 #[cfg(any(test, feature = "native-test-fixtures"))]
 pub(crate) mod test_support;
+
+pub mod recipe_grants {
+    use super::selection;
+    use super::{EntryParameter, NativeOptions, NativeStop};
+    use hirsel_core_ids::{ContentHash, encoding, launch::GrantKind};
+    use hirsel_core_ir::release_recipe::{GrantBinding, Recipe};
+    use hirsel_pkg::grant::GRANT_NAMES;
+    use serde::{Serialize, de::DeserializeOwned};
+    use std::collections::BTreeSet;
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct EntryBinding {
+        pub kind: GrantKind,
+        pub slot: u32,
+        pub param: String,
+        pub values: Vec<String>,
+        pub policy: Option<ContentHash>,
+        pub hub: Option<hirsel_core_ir::normal::HubSchemas>,
+    }
+
+    fn eval<T: DeserializeOwned>(request: &impl Serialize) -> T {
+        type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String>;
+        thread_local! {
+            static RUN: Box<Program> = Box::new(
+                hirsel_core_eval::validate::prepare_program(
+                    "hirsel.recipe-grants.v1",
+                    include_bytes!(concat!("../recipe-grants.", "ir")),
+                    include_bytes!(concat!("../recipe-grants.", "digest")),
+                )
+                .expect("sealed recipe-grants program"),
+            );
+        }
+        let input = encoding::encode_fixed(request).expect("recipe-grants request encodes");
+        let output = RUN
+            .with(|run| run(input))
+            .expect("sealed recipe-grants worker succeeds");
+        encoding::read_fixed(&output).expect("sealed recipe-grants reply decodes")
+    }
+
+    fn param_rows(parameters: &[EntryParameter]) -> Vec<(&str, &str, bool)> {
+        parameters
+            .iter()
+            .map(|p| (p.name.as_str(), p.ty.as_str(), p.hub.is_some()))
+            .collect()
+    }
+
+    pub(super) fn grant_name(kind: GrantKind) -> &'static str {
+        GRANT_NAMES[kind as usize]
+    }
+
+    pub(super) fn directory_grant(slot: &str) -> String {
+        eval(&(0u8, slot))
+    }
+
+    pub(super) fn entry_bindings(
+        recipe: &Recipe,
+        parameters: &[EntryParameter],
+    ) -> Result<Vec<EntryBinding>, String> {
+        let grants: Vec<(u32, u8, &[String], bool, bool)> = recipe
+            .launch
+            .grants
+            .iter()
+            .map(|g| {
+                (
+                    g.ordinal,
+                    g.kind as u8,
+                    g.values.as_slice(),
+                    g.policy.is_some(),
+                    g.archive.is_some(),
+                )
+            })
+            .collect();
+        let selected: Result<Vec<u64>, String> = eval(&(1u8, grants, param_rows(parameters)));
+        Ok(selected?
+            .into_iter()
+            .map(|slot| {
+                let i = slot as usize;
+                let g = &recipe.launch.grants[i];
+                let p = &parameters[i];
+                EntryBinding {
+                    kind: g.kind,
+                    slot: g.ordinal,
+                    param: p.name.clone(),
+                    values: g.values.clone(),
+                    policy: g.policy,
+                    hub: p.hub.clone(),
+                }
+            })
+            .collect())
+    }
+
+    pub fn grant_units(recipe: &Recipe) -> BTreeSet<String> {
+        let rows: Vec<(u32, u8, &[String], Option<String>, Option<String>)> = recipe
+            .launch
+            .grants
+            .iter()
+            .map(|g| {
+                let policy = g.policy.map(selection);
+                let sts_host = (g.kind == GrantKind::Cred)
+                    .then(|| match g.values.as_slice() {
+                        [source, _] => match hirsel_core_net::CredSource::parse(source) {
+                            Ok(hirsel_core_net::CredSource::Sts(sts))
+                                if sts.host.parse::<std::net::IpAddr>().is_err() =>
+                            {
+                                Some(sts.host)
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .flatten();
+                (
+                    g.ordinal,
+                    g.kind as u8,
+                    g.values.as_slice(),
+                    policy,
+                    sts_host,
+                )
+            })
+            .collect();
+        let units: Vec<String> = eval(&(2u8, rows));
+        units.into_iter().collect()
+    }
+
+    pub fn keep_entry_grants(parameters: &[EntryParameter], options: &mut NativeOptions) {
+        let (
+            mask,
+            keep_dir,
+            keep_loader,
+            keep_net,
+            keep_env,
+            keep_cores,
+            keep_hub,
+            keep_places,
+            keep_child_call,
+            keep_secret,
+            keep_cred,
+        ): (
+            u64,
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+        ) = eval(&(3u8, param_rows(parameters), options.grant_mask));
+        options.grant_mask = mask;
+        if !keep_dir {
+            options.directories.clear();
+        }
+        if !keep_loader {
+            options.loader_pools.clear();
+        }
+        if !keep_net {
+            options.net_rules.clear();
+            options.unix_roots.clear();
+        }
+        if !keep_env {
+            options.env_patterns = None;
+        }
+        if !keep_cores {
+            options.cores = None;
+        }
+        options
+            .hub_entries
+            .retain(|name, _| keep_hub.contains(name));
+        options
+            .delegated_places
+            .retain(|name, _| keep_places.contains(name));
+        options
+            .child_calls
+            .retain(|slot, _| keep_child_call.contains(slot));
+        options
+            .secret_grants
+            .retain(|g| keep_secret.iter().any(|name| name == g.parameter()));
+        options
+            .cred_grants
+            .retain(|g| keep_cred.iter().any(|name| name == g.parameter()));
+    }
+
+    pub(crate) fn refuse_unmatched_grants(
+        entry: &str,
+        parameters: &[EntryParameter],
+        options: &NativeOptions,
+    ) -> Result<(), NativeStop> {
+        let exec_grants: Vec<String> = options.exec_grants.iter().map(|g| g.grant()).collect();
+        let foreign_grants: Vec<&str> = options.foreign_grants.iter().map(String::as_str).collect();
+        let hub_entries: Vec<&str> = options.hub_entries.keys().map(String::as_str).collect();
+        let delegated_places: Vec<&str> = options
+            .delegated_places
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let child_calls: Vec<(&str, &str, &str)> = options
+            .child_calls
+            .iter()
+            .map(|(slot, (class, entry_name))| (slot.as_str(), class.as_str(), entry_name.as_str()))
+            .collect();
+        let secret_params: Vec<&str> = options
+            .secret_grants
+            .iter()
+            .map(|g| g.parameter())
+            .collect();
+        let cred_params: Vec<&str> = options.cred_grants.iter().map(|g| g.parameter()).collect();
+        let reply: Result<(), String> = eval(&(
+            (4u8, entry, param_rows(parameters), options.grant_mask),
+            (
+                options.loader_pools.as_slice(),
+                options.directories.as_slice(),
+                exec_grants,
+                foreign_grants,
+            ),
+            (
+                !options.net_rules.is_empty() || !options.unix_roots.is_empty(),
+                options.env_patterns.is_some(),
+                options.sim_providers.clock.is_some(),
+                options.sim_providers.random.is_some(),
+                options.sim_providers.telemetry.is_some(),
+                options.sim_providers.net.is_some(),
+                options.sim_providers.fs.is_some(),
+            ),
+            (
+                hub_entries,
+                delegated_places,
+                child_calls,
+                secret_params,
+                cred_params,
+            ),
+        ));
+        reply.map_err(NativeStop::Entry)
+    }
+
+    pub(crate) fn refuse_ungranted_foreign(
+        parameters: &[EntryParameter],
+        options: &NativeOptions,
+    ) -> Result<(), NativeStop> {
+        let param_tys: Vec<&str> = parameters.iter().map(|p| p.ty.as_str()).collect();
+        let foreign_grants: Vec<&str> = options.foreign_grants.iter().map(String::as_str).collect();
+        let reply: Result<(), String> =
+            eval(&(5u8, options.replay.is_some(), param_tys, foreign_grants));
+        reply.map_err(NativeStop::Entry)
+    }
+
+    pub fn net_rule(rule: &hirsel_core_net::GrantRule) -> String {
+        use hirsel_core_net::{AddressFamily, GrantRule, Reach, RuleRow, TlsTrust};
+        let tls_fields = |r: &hirsel_core_net::TlsRule| {
+            let (first, last) = r.ports();
+            let (trust_kind, trust_hash) = match r.trust() {
+                TlsTrust::System => (0u8, String::new()),
+                TlsTrust::Roots(hash) => (1u8, selection(ContentHash(hash))),
+                TlsTrust::Any => (2u8, String::new()),
+            };
+            (r.pattern_text(), first, last, trust_kind, trust_hash)
+        };
+        match rule {
+            GrantRule::Address(rule) => {
+                let direction = rule.direction().word();
+                let row = RuleRow::from(*rule);
+                let ip = if row.family == AddressFamily::V4 as u8 {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::from(row.lo as u32))
+                } else {
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                        (u128::from(row.hi) << 64) | u128::from(row.lo),
+                    ))
+                };
+                eval(&(
+                    6u8,
+                    0u8,
+                    direction,
+                    ip.to_string(),
+                    row.bits,
+                    row.first,
+                    row.last,
+                    row.reach == Reach::Public as u8,
+                    0u8,
+                    "",
+                    "",
+                ))
+            }
+            GrantRule::Tls(r) => {
+                let (pattern, first, last, trust_kind, trust_hash) = tls_fields(r);
+                eval(&(
+                    6u8, 1u8, "", pattern, 0u8, first, last, false, trust_kind, trust_hash, "",
+                ))
+            }
+            GrantRule::TlsClient(r) => {
+                let (pattern, first, last, trust_kind, trust_hash) = tls_fields(r);
+                eval(&(
+                    6u8, 2u8, "", pattern, 0u8, first, last, false, trust_kind, trust_hash, "",
+                ))
+            }
+            GrantRule::Resolve(r) => eval(&(
+                6u8,
+                3u8,
+                "",
+                r.pattern_text(),
+                0u8,
+                0u16,
+                0u16,
+                false,
+                0u8,
+                "",
+                "",
+            )),
+            GrantRule::Unix(r) => {
+                let (root, path) = r.endpoint().expect("launch rule has a concrete endpoint");
+                eval(&(
+                    6u8,
+                    4u8,
+                    r.direction.word(),
+                    root,
+                    0u8,
+                    0u16,
+                    0u16,
+                    false,
+                    0u8,
+                    "",
+                    path,
+                ))
+            }
+        }
+    }
+
+    pub(super) fn refuse_ungranted(
+        bindings: &[GrantBinding],
+        parameters: &[EntryParameter],
+    ) -> Result<(), NativeStop> {
+        let rows: Vec<(u32, u8, bool)> = bindings
+            .iter()
+            .map(|b| (b.ordinal, b.kind as u8, b.values.is_empty()))
+            .collect();
+        let names: Vec<&str> = parameters.iter().map(|p| p.name.as_str()).collect();
+        let reply: Result<(), String> = eval(&(7u8, rows, names));
+        reply.map_err(NativeStop::Entry)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::test_fixtures::admission::Fixture;
+
+        #[test]
+        fn host_places_keep_their_serve_slots_without_recipe_values() {
+            let mut fixture = Fixture::new("serve");
+            let fields = [
+                (GrantKind::Args, "core@1/core/Args", "args"),
+                (GrantKind::Places, "core@1/places/Places", "items"),
+                (GrantKind::Env, "core@1/core/Env", "env"),
+                (GrantKind::Places, "core@1/places/Places", "sessions"),
+                (GrantKind::Seed, "core@1/places/Seed", "tenant_seed"),
+            ];
+            fixture.recipe.launch.grants = fields
+                .iter()
+                .enumerate()
+                .map(|(slot, &(kind, _, _))| GrantBinding {
+                    ordinal: slot as u32,
+                    kind,
+                    values: Vec::new(),
+                    archive: None,
+                    policy: None,
+                })
+                .collect();
+            let parameters = fields.map(|(_, ty, name)| EntryParameter {
+                hub: None,
+                ty: ty.into(),
+                name: name.into(),
+            });
+            let err = refuse_ungranted(&fixture.recipe.launch.grants, &parameters).unwrap_err();
+            let NativeStop::Entry(lines) = err else {
+                panic!("{err:?}")
+            };
+            let refused = lines
+                .lines()
+                .filter(|l| l.starts_with("not granted"))
+                .collect::<Vec<_>>();
+            assert_eq!(refused, ["not granted: `env`"]);
+            let bindings = entry_bindings(&fixture.recipe, &parameters).unwrap();
+            let named_slots: Vec<_> = bindings
+                .iter()
+                .map(|b| (b.kind, b.slot, b.param.as_str(), b.values.as_slice()))
+                .collect();
+            assert_eq!(
+                named_slots,
+                [
+                    (GrantKind::Places, 1, "items", [].as_slice()),
+                    (GrantKind::Places, 3, "sessions", [].as_slice()),
+                    (GrantKind::Seed, 4, "tenant_seed", [].as_slice()),
+                ]
+            );
+        }
+    }
+}
