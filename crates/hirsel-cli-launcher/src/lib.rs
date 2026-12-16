@@ -26,7 +26,6 @@ pub mod operator_cli;
 pub mod owner_publications;
 pub mod sealed_store;
 pub mod secret_cli;
-pub mod sizing;
 pub mod tape_cli;
 pub mod toolchain;
 
@@ -115,6 +114,80 @@ pub fn library_guidance<'a>(
         encoding::write_fixed_vec(&mut facts, &(id, id.to_lowercase()))?;
     }
     encoding::read_fixed(&suggestion(facts)?[1..])
+}
+
+pub mod sizing {
+    use hirsel_core_driver::CheckProduct;
+    use hirsel_core_ids::{DefPath, encoding};
+    use serde_json::Value;
+
+    pub struct Evidence {
+        pub json: Value,
+        pub lines: Vec<String>,
+        pub root_limit: Option<u64>,
+    }
+
+    type Error = Box<dyn std::error::Error>;
+
+    pub fn read(raw: &[u8]) -> Result<Evidence, Error> {
+        let bytes = hirsel_core_eval::validate::run_program(
+            "hirsel.sizing-evidence.v1",
+            include_bytes!(concat!("../sizing-evidence.", "ir")),
+            include_bytes!(concat!("../sizing-evidence.", "digest")),
+            raw.to_vec(),
+        )
+        .map_err(|error| -> Error { error.into() })?;
+        match bytes.split_first() {
+            Some((0, payload)) => {
+                let (json_text, lines, root_limit): (String, Vec<String>, Option<u64>) =
+                    encoding::read_fixed(payload)?;
+                Ok(Evidence {
+                    json: serde_json::from_str(&json_text)?,
+                    lines,
+                    root_limit,
+                })
+            }
+            Some((1, message)) => Err(std::str::from_utf8(message)?.to_owned().into()),
+            _ => Err("invalid sizing evidence result".into()),
+        }
+    }
+
+    pub fn check(
+        product: &CheckProduct,
+        entry: &DefPath,
+        triple: &str,
+        root: Option<u64>,
+    ) -> Result<Evidence, Error> {
+        let raw = product.sizing_evidence(entry, triple, root)?;
+        read(&raw)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::read;
+
+        #[test]
+        fn sealed_sizing_evidence_decodes_requires_and_refuses_malformed() {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            raw.extend_from_slice(&8u32.to_le_bytes());
+            raw.extend_from_slice(b"app.main");
+            raw.extend_from_slice(&10u32.to_le_bytes());
+            raw.extend_from_slice(b"root_limit");
+            let ev = read(&raw).expect("requires proof should decode");
+            assert_eq!(ev.root_limit, None);
+            assert_eq!(ev.lines, vec!["app.main requires root_limit"]);
+            assert_eq!(ev.json["status"], "requires");
+            assert_eq!(ev.json["requires"][0]["path"], "app.main");
+            assert_eq!(ev.json["requires"][0]["input"], "root_limit");
+
+            let err = read(&9u32.to_le_bytes())
+                .err()
+                .expect("unknown tag must fail");
+            assert_eq!(err.to_string(), "unknown sizing evidence tag");
+        }
+    }
 }
 
 #[cfg(test)]
