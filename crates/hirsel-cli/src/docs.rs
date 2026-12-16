@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub(crate) mod cli;
+pub(crate) mod commands;
+pub(crate) use commands as cli;
 pub(crate) mod library;
 pub(crate) mod overlay;
 pub(crate) mod produce;

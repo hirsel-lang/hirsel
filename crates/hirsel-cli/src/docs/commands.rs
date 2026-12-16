@@ -1,12 +1,11 @@
 use super::overlay::{DependencyOverlay, DocOrigin, OverlayWarning, load_docs_overlay};
 use super::store::{DocsError, VerifiedSidecar};
-use super::{DocHeading, IndexRecord, extract_anchor_text, valid_dump_path};
+use super::{DocHeading, IndexRecord, extract_anchor_text, project, valid_dump_path};
 use hirsel_cli_args::{DocsOption, Request};
 use hirsel_cli_output::{
     ContractMode, Diagnostic, DiagnosticKind, Effect, Envelope, Failure, NextAction, RefusalCode,
     RetryPolicy,
 };
-use hirsel_envelope::spelling_distance;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -69,6 +68,31 @@ pub struct DumpOutput {
     pub sections: Vec<String>,
 }
 
+type RecordFacts<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+    &'a [String],
+    Vec<(&'a str, &'a str)>,
+);
+
+fn record_facts(rec: &IndexRecord) -> RecordFacts<'_> {
+    (
+        &rec.id,
+        &rec.section,
+        &rec.title,
+        &rec.summary,
+        rec.signature.as_deref(),
+        &rec.keywords,
+        rec.headings
+            .iter()
+            .map(|h| (h.anchor.as_str(), h.title.as_str()))
+            .collect(),
+    )
+}
+
 pub(crate) fn run(request: Request<DocsOption>) -> i32 {
     let machine = request.options.contains(&DocsOption::Json);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -76,9 +100,6 @@ pub(crate) fn run(request: Request<DocsOption>) -> i32 {
     render(&mut env, machine, &human)
 }
 
-/// Runs one `hirsel docs` request from `cwd` and returns its envelope with the human stdout
-/// text. Overlay warnings travel as envelope diagnostics and miss suggestions as `next`
-/// actions, so machine stdout carries the envelope alone.
 pub(crate) fn execute(
     request: &Request<DocsOption>,
     cwd: &Path,
@@ -195,26 +216,28 @@ pub(crate) fn execute_search(
     section_filter: Option<&str>,
     limit: usize,
 ) -> Result<SearchOutput, DocsError> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Err(DocsError::Invalid("search query must not be empty".into()));
-    }
     let index = sidecar.load_index()?;
     let builtin_origin = DocOrigin::builtin(&index.release);
-    let q_lower = trimmed.to_ascii_lowercase();
-    let terms: Vec<&str> = q_lower
-        .split(|c: char| c.is_whitespace())
-        .filter(|t| !t.is_empty())
-        .collect();
-
-    let mut scored: Vec<SearchHit> = Vec::new();
-
+    let mut records: Vec<(&IndexRecord, &DocOrigin)> =
+        Vec::with_capacity(index.records.len() + overlay.items.len());
     for rec in &index.records {
-        if section_filter.is_some_and(|sec| rec.section != sec) {
-            continue;
-        }
-        if let Some((score, matched_anchor)) = score_record(rec, &q_lower, &terms) {
-            scored.push(SearchHit {
+        records.push((rec, &builtin_origin));
+    }
+    for item in &overlay.items {
+        records.push((&item.record, &item.origin));
+    }
+    let facts: Vec<_> = records.iter().map(|(rec, _)| record_facts(rec)).collect();
+    type SearchReply = Option<(String, usize, Vec<(usize, u32, Option<String>)>)>;
+    let Some((trimmed, total_matches, ranked)): SearchReply =
+        project((12u8, query, section_filter, limit, facts))
+    else {
+        return Err(DocsError::Invalid("search query must not be empty".into()));
+    };
+    let hits = ranked
+        .into_iter()
+        .map(|(idx, score, matched_anchor)| {
+            let (rec, origin) = records[idx];
+            SearchHit {
                 id: rec.id.clone(),
                 section: rec.section.clone(),
                 kind: rec.kind.as_str(),
@@ -224,43 +247,17 @@ pub(crate) fn execute_search(
                 package: rec.package.clone(),
                 signature: rec.signature.clone(),
                 matched_anchor,
-                origin: builtin_origin.clone(),
+                origin: origin.clone(),
                 score,
-            });
-        }
-    }
-
-    for item in &overlay.items {
-        if section_filter.is_some_and(|sec| item.record.section != sec) {
-            continue;
-        }
-        if let Some((score, matched_anchor)) = score_record(&item.record, &q_lower, &terms) {
-            scored.push(SearchHit {
-                id: item.record.id.clone(),
-                section: item.record.section.clone(),
-                kind: item.record.kind.as_str(),
-                title: item.record.title.clone(),
-                summary: item.record.summary.clone(),
-                source_path: item.record.source_path.clone(),
-                package: item.record.package.clone(),
-                signature: item.record.signature.clone(),
-                matched_anchor,
-                origin: item.origin.clone(),
-                score,
-            });
-        }
-    }
-
-    scored.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-    let total_matches = scored.len();
-    scored.truncate(limit);
-
+            }
+        })
+        .collect();
     Ok(SearchOutput {
-        query: trimmed.to_owned(),
+        query: trimmed,
         release: index.release,
         commit: index.commit,
         total_matches,
-        hits: scored,
+        hits,
     })
 }
 
@@ -269,88 +266,7 @@ pub(crate) fn score_record(
     q_lower: &str,
     terms: &[&str],
 ) -> Option<(u32, Option<String>)> {
-    let id_lower = rec.id.to_ascii_lowercase();
-    let title_lower = rec.title.to_ascii_lowercase();
-    let summary_lower = rec.summary.to_ascii_lowercase();
-    let sig_lower = rec
-        .signature
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let leaf = id_lower.rsplit('/').next().unwrap_or(&id_lower);
-
-    for term in terms {
-        let in_main = id_lower.contains(term)
-            || title_lower.contains(term)
-            || summary_lower.contains(term)
-            || sig_lower.contains(term)
-            || rec.keywords.iter().any(|kw| kw.contains(term));
-        let in_heading = rec.headings.iter().any(|h| {
-            h.anchor.to_ascii_lowercase().contains(term)
-                || h.title.to_ascii_lowercase().contains(term)
-        });
-        if !in_main && !in_heading {
-            return None;
-        }
-    }
-
-    let mut score = 0u32;
-    if id_lower == q_lower || leaf == q_lower || title_lower == q_lower {
-        score += 1000;
-    } else if id_lower.ends_with(&format!("/{q_lower}")) || leaf.starts_with(q_lower) {
-        score += 650;
-    } else if id_lower.contains(q_lower) {
-        score += 400;
-    }
-
-    if title_lower.contains(q_lower) {
-        score += 320;
-    }
-    if sig_lower.contains(q_lower) {
-        score += 220;
-    }
-    if summary_lower.contains(q_lower) {
-        score += 120;
-    }
-
-    let mut matched_anchor = None;
-    for h in &rec.headings {
-        let ha = h.anchor.to_ascii_lowercase();
-        let ht = h.title.to_ascii_lowercase();
-        if ha == q_lower || ht == q_lower {
-            score += 350;
-            matched_anchor = Some(h.anchor.clone());
-            break;
-        }
-        if matched_anchor.is_none() && terms.iter().any(|t| ha.contains(t) || ht.contains(t)) {
-            score += 140;
-            matched_anchor = Some(h.anchor.clone());
-        }
-    }
-
-    for term in terms {
-        if id_lower.contains(term) {
-            score += 45;
-        }
-        if title_lower.contains(term) {
-            score += 35;
-        }
-        if sig_lower.contains(term) {
-            score += 25;
-        }
-        if summary_lower.contains(term) {
-            score += 15;
-        }
-        if rec.keywords.iter().any(|kw| kw == term) {
-            score += 20;
-        }
-    }
-
-    if !matches!(rec.section.as_str(), "dep" | "local") {
-        score += 5;
-    }
-
-    Some((score.max(1), matched_anchor))
+    project((11u8, q_lower, terms, record_facts(rec)))
 }
 
 pub(crate) fn execute_show(
@@ -358,16 +274,9 @@ pub(crate) fn execute_show(
     overlay: &DependencyOverlay,
     selector: &str,
 ) -> Result<ShowOutput, DocsError> {
-    let trimmed = selector.trim();
-    if trimmed.is_empty() {
+    let Some((id, anchor)): Option<(String, Option<String>)> = project((14u8, selector)) else {
         return Err(DocsError::Invalid("document ID must not be empty".into()));
-    }
-    let (id, anchor) = match trimmed.split_once('#') {
-        Some((id, anchor)) if !anchor.is_empty() => (id, Some(anchor)),
-        Some((id, _)) => (id, None),
-        None => (trimmed, None),
     };
-
     let index = sidecar.load_index()?;
     let Some(record) = index.records.iter().find(|r| r.id == id) else {
         let item = overlay
@@ -375,10 +284,10 @@ pub(crate) fn execute_show(
             .iter()
             .find(|item| item.document.id == id)
             .ok_or_else(|| DocsError::NotFound(format!("unknown documentation ID `{id}`")))?;
-        let (title, text) = slice_optional_anchor(&item.document, anchor)?;
+        let (title, text) = slice_optional_anchor(&item.document, anchor.as_deref())?;
         return Ok(ShowOutput {
             id: item.document.id.clone(),
-            anchor: anchor.map(str::to_owned),
+            anchor,
             title,
             kind: item.document.kind.as_str(),
             source_path: item.document.source_path.clone(),
@@ -400,11 +309,10 @@ pub(crate) fn execute_show(
                 record.section
             ))
         })?;
-
-    let (title, text) = slice_optional_anchor(doc, anchor)?;
+    let (title, text) = slice_optional_anchor(doc, anchor.as_deref())?;
     Ok(ShowOutput {
         id: doc.id.clone(),
-        anchor: anchor.map(str::to_owned),
+        anchor,
         title,
         kind: doc.kind.as_str(),
         source_path: doc.source_path.clone(),
@@ -431,58 +339,21 @@ fn slice_optional_anchor(
     }
 }
 
-/// Up to five document IDs for a miss: near spellings of the written ID or its last
-/// segment first, then search matches for that segment.
 pub(crate) fn suggest(
     sidecar: &VerifiedSidecar,
     overlay: &DependencyOverlay,
     written: &str,
 ) -> Vec<String> {
-    let written = written.trim();
-    let written = written.split_once('#').map_or(written, |(id, _)| id);
-    let full = written.to_ascii_lowercase();
-    let leaf = full.rsplit('/').next().unwrap_or(&full).to_owned();
-    if leaf.is_empty() {
-        return Vec::new();
-    }
     let Ok(index) = sidecar.load_index() else {
         return Vec::new();
     };
-    let ids = index
+    let facts: Vec<_> = index
         .records
         .iter()
-        .map(|rec| &rec.id)
-        .chain(overlay.items.iter().map(|item| &item.record.id));
-    let limit = (leaf.chars().count() / 3).max(1);
-    let mut near: Vec<(usize, &String)> = ids
-        .filter_map(|id| {
-            let lower = id.to_ascii_lowercase();
-            let candidate = lower.rsplit('/').next().unwrap_or(&lower);
-            if lower == full || candidate.chars().count().abs_diff(leaf.chars().count()) > limit {
-                return None;
-            }
-            let distance = spelling_distance(&leaf, candidate);
-            (distance <= limit).then_some((distance, id))
-        })
+        .chain(overlay.items.iter().map(|item| &item.record))
+        .map(record_facts)
         .collect();
-    near.sort();
-    let mut out: Vec<String> = Vec::new();
-    for (_, id) in near {
-        if !out.contains(id) {
-            out.push(id.clone());
-        }
-    }
-    if out.len() < MAX_SUGGESTIONS
-        && let Ok(found) = execute_search(sidecar, overlay, &leaf, None, MAX_SUGGESTIONS)
-    {
-        for hit in found.hits {
-            if hit.id.to_ascii_lowercase() != full && !out.contains(&hit.id) {
-                out.push(hit.id);
-            }
-        }
-    }
-    out.truncate(MAX_SUGGESTIONS);
-    out
+    project((13u8, written, MAX_SUGGESTIONS, facts))
 }
 
 fn suggestion_actions(suggestions: &[String]) -> Vec<NextAction> {
@@ -665,39 +536,27 @@ pub(crate) fn attach_overlay_warnings(env: &mut Envelope, warnings: &[OverlayWar
 }
 
 fn human_search(output: &SearchOutput) -> String {
-    if output.hits.is_empty() {
-        return format!("no matches for `{}`\n", output.query);
-    }
-    let mut text = String::new();
-    for hit in &output.hits {
-        let id_display = match &hit.matched_anchor {
-            Some(anchor) => format!("{}#{anchor}", hit.id),
-            None => hit.id.clone(),
-        };
-        text.push_str(&format!(
-            "{id_display}\t{}\t{}\t{} — {}\n",
-            hit.kind,
-            hit.origin.human_label(),
-            hit.title,
-            hit.summary
-        ));
-    }
-    text
+    let rows: Vec<_> = output
+        .hits
+        .iter()
+        .map(|h| {
+            (
+                h.id.as_str(),
+                h.matched_anchor.as_deref(),
+                h.kind,
+                h.origin.human_label(),
+                h.title.as_str(),
+                h.summary.as_str(),
+            )
+        })
+        .collect();
+    project((15u8, 0u8, output.query.as_str(), rows))
 }
 
 fn human_show(output: &ShowOutput) -> String {
-    let mut text = String::new();
-    if let Some(banner) = output.origin.banner() {
-        text.push_str(&format!("{banner}\n\n"));
-    }
-    text.push_str(&output.text);
-    if !output.text.ends_with('\n') {
-        text.push('\n');
-    }
-    text
+    project((15u8, 1u8, output.origin.banner(), output.text.as_str()))
 }
 
-/// Human mode: warnings, the error and miss suggestions on stderr; documents on stdout.
 fn render(env: &mut Envelope, machine: bool, human: &str) -> i32 {
     if machine {
         return env.render(true);
@@ -717,14 +576,13 @@ fn render(env: &mut Envelope, machine: bool, human: &str) -> i32 {
 }
 
 pub(crate) fn human_suggestions(env: &Envelope) -> String {
-    let mut text = String::new();
-    for next in &env.next {
-        if let NextAction::Argv { argv, .. } = next {
-            if text.is_empty() {
-                text.push_str("did you mean:\n");
-            }
-            text.push_str(&format!("  {}\n", argv.join(" ")));
-        }
-    }
-    text
+    let argvs: Vec<&[String]> = env
+        .next
+        .iter()
+        .filter_map(|next| match next {
+            NextAction::Argv { argv, .. } => Some(argv.as_slice()),
+            _ => None,
+        })
+        .collect();
+    project((15u8, 2u8, argvs))
 }

@@ -14,8 +14,10 @@
 //       SymInput: (u64 idx, bytes id, bytes identity, opt_bytes alias)
 //       Reply: list<(u64 idx, u64 name_offset, bytes use_hint, u8 origin_tag, list<u64> syms)>
 //
-//   4..10 = headings, section text, summary, keywords, truncation, dump
-//           path validation and guide catalog, in the CLI fixed encoding.
+//   4..15 = headings, section text, summary, keywords, truncation, dump
+//           path validation, guide catalog, record scoring, search ranking,
+//           miss suggestions, selector parsing and human rendering, in the
+//           CLI fixed encoding.
 //
 // Verdict tags: 0 = Pure, 1 = Kinds, 2 = Conditional, 3 = Unknown.
 // Origin tags:  0 = builtin, 1 = locked.
@@ -702,6 +704,543 @@ fn dump_path(path: Bytes) -> bool {
     true
 }
 
+type HeadingPair {
+    anchor: Bytes,
+    title: Bytes,
+}
+
+type SearchRecord {
+    id: Bytes,
+    section: Bytes,
+    title: Bytes,
+    summary: Bytes,
+    signature: Bytes,
+    keywords: List[Bytes],
+    headings: List[HeadingPair],
+}
+
+type ScoreHit {
+    score: u32,
+    has_anchor: bool,
+    anchor: Bytes,
+}
+
+type RankedHit {
+    index: u64,
+    score: u32,
+    id: String,
+    has_anchor: bool,
+    anchor: Bytes,
+}
+
+type NearMatch {
+    distance: u64,
+    id: String,
+}
+
+fn ascii_lower(data: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    for b in data {
+        list.push(mut out, lower(b))
+    }
+    take out
+}
+
+fn contains_bytes(haystack: Bytes, needle: Bytes) -> bool {
+    let nh = list.len(haystack)
+    let nn = list.len(needle)
+    if nn == 0u64 { return true }
+    if nn > nh { return false }
+    let limit = nh - nn + 1u64
+    for i in 0u64 .. limit {
+        let mut matched = true
+        for j in 0u64 .. nn {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+fn ends_with_slash_query(id_lower: Bytes, q_lower: Bytes) -> bool {
+    let ni = list.len(id_lower)
+    let nq = list.len(q_lower)
+    if ni < nq + 1u64 { return false }
+    let start = ni - nq - 1u64
+    if id_lower[start] != b'/' { return false }
+    for j in 0u64 .. nq {
+        if id_lower[start + 1u64 + j] != q_lower[j] { return false }
+    }
+    true
+}
+
+fn leaf_after_slash(data: Bytes) -> View[Bytes] in data {
+    let n = list.len(data)
+    let mut i = n
+    while i > 0u64 {
+        i -= 1u64
+        if data[i] == b'/' {
+            return list.slice(data, i + 1u64, n)
+        }
+    }
+    list.slice(data, 0u64, n)
+}
+
+fn split_whitespace(data: Bytes) -> List[Bytes] {
+    let Some(s) = string.view_utf8(data) else { fail("invalid docs query") }
+    let mut terms: List[Bytes] = list.new()
+    let mut pos = 0u64
+    let mut start = 0u64
+    let mut in_word = false
+    while let Some((c, next)) = string.next_scalar(s, pos) {
+        if whitespace(c) {
+            if in_word {
+                list.push(mut terms, slice_bytes(data, start, pos))
+                in_word = false
+            }
+        } else if !in_word {
+            start = pos
+            in_word = true
+        }
+        pos = next
+    }
+    if in_word {
+        list.push(mut terms, slice_bytes(data, start, list.len(data)))
+    }
+    take terms
+}
+
+fn read_search_record(input: Bytes, mut at: u64) -> SearchRecord {
+    let id = read_bytes(input, mut at)
+    let section = read_bytes(input, mut at)
+    let title = read_bytes(input, mut at)
+    let summary = read_bytes(input, mut at)
+    let (_, signature) = read_opt_bytes(input, mut at)
+    let keywords = read_bytes_list(input, mut at)
+    let hcount = read_u64(input, mut at)
+    let mut headings: List[HeadingPair] = list.new()
+    for _ in 0u64 .. hcount {
+        let anchor = read_bytes(input, mut at)
+        let htitle = read_bytes(input, mut at)
+        list.push(mut headings, HeadingPair(anchor: take anchor, title: take htitle))
+    }
+    SearchRecord(
+        id: take id,
+        section: take section,
+        title: take title,
+        summary: take summary,
+        signature: take signature,
+        keywords: take keywords,
+        headings: take headings,
+    )
+}
+
+fn score_one(rec: SearchRecord, q_lower: Bytes, terms: List[Bytes]) -> Option[ScoreHit] {
+    let id_lower = ascii_lower(rec.id)
+    let title_lower = ascii_lower(rec.title)
+    let summary_lower = ascii_lower(rec.summary)
+    let sig_lower = ascii_lower(rec.signature)
+    let leaf = leaf_after_slash(id_lower)
+
+    for ti in 0u64 .. list.len(terms) {
+        let term = terms[ti]
+        let mut in_main = contains_bytes(id_lower, term)
+            || contains_bytes(title_lower, term)
+            || contains_bytes(summary_lower, term)
+            || contains_bytes(sig_lower, term)
+        if !in_main {
+            for ki in 0u64 .. list.len(rec.keywords) {
+                if contains_bytes(rec.keywords[ki], term) {
+                    in_main = true
+                    break
+                }
+            }
+        }
+        let mut in_heading = false
+        if !in_main {
+            for hi in 0u64 .. list.len(rec.headings) {
+                let ha = ascii_lower(rec.headings[hi].anchor)
+                let ht = ascii_lower(rec.headings[hi].title)
+                if contains_bytes(ha, term) || contains_bytes(ht, term) {
+                    in_heading = true
+                    break
+                }
+            }
+        }
+        if !in_main && !in_heading {
+            return None
+        }
+    }
+
+    let mut score = 0u32
+    if eq_bytes(id_lower, q_lower) || eq_bytes(leaf, q_lower) || eq_bytes(title_lower, q_lower) {
+        score += 1000u32
+    } else if ends_with_slash_query(id_lower, q_lower) || starts_with(leaf, q_lower) {
+        score += 650u32
+    } else if contains_bytes(id_lower, q_lower) {
+        score += 400u32
+    }
+
+    if contains_bytes(title_lower, q_lower) { score += 320u32 }
+    if contains_bytes(sig_lower, q_lower) { score += 220u32 }
+    if contains_bytes(summary_lower, q_lower) { score += 120u32 }
+
+    let mut has_anchor = false
+    let mut matched_anchor: Bytes = list.new()
+    for hi in 0u64 .. list.len(rec.headings) {
+        let ha = ascii_lower(rec.headings[hi].anchor)
+        let ht = ascii_lower(rec.headings[hi].title)
+        if eq_bytes(ha, q_lower) || eq_bytes(ht, q_lower) {
+            score += 350u32
+            has_anchor = true
+            matched_anchor = clone(rec.headings[hi].anchor)
+            break
+        }
+        if !has_anchor {
+            let mut hit = false
+            for ti in 0u64 .. list.len(terms) {
+                let t = terms[ti]
+                if contains_bytes(ha, t) || contains_bytes(ht, t) {
+                    hit = true
+                    break
+                }
+            }
+            if hit {
+                score += 140u32
+                has_anchor = true
+                matched_anchor = clone(rec.headings[hi].anchor)
+            }
+        }
+    }
+
+    for ti in 0u64 .. list.len(terms) {
+        let term = terms[ti]
+        if contains_bytes(id_lower, term) { score += 45u32 }
+        if contains_bytes(title_lower, term) { score += 35u32 }
+        if contains_bytes(sig_lower, term) { score += 25u32 }
+        if contains_bytes(summary_lower, term) { score += 15u32 }
+        for ki in 0u64 .. list.len(rec.keywords) {
+            if eq_bytes(rec.keywords[ki], term) {
+                score += 20u32
+                break
+            }
+        }
+    }
+
+    if !eq_bytes(rec.section, b"dep") && !eq_bytes(rec.section, b"local") {
+        score += 5u32
+    }
+    if score < 1u32 { score = 1u32 }
+    Some(ScoreHit(score: score, has_anchor: has_anchor, anchor: take matched_anchor))
+}
+
+fn score_record_op(input: Bytes, mut at: u64, mut out: Bytes) {
+    let q_lower = read_bytes(input, mut at)
+    let terms = read_bytes_list(input, mut at)
+    let rec = read_search_record(input, mut at)
+    match score_one(rec, q_lower, terms) {
+        None => list.push(mut out, 0u8),
+        Some(take hit) => {
+            list.push(mut out, 1u8)
+            list.put_word_le(mut out, hit.score)
+            if hit.has_anchor {
+                list.push(mut out, 1u8)
+                put_bytes(mut out, hit.anchor)
+            } else {
+                list.push(mut out, 0u8)
+            }
+        },
+    }
+}
+
+fn by_score_desc_id_asc(a: RankedHit, b: RankedHit) -> Order {
+    let cmp = order.compare(b.score, a.score)
+    if cmp == Equal { order.compare(a.id, b.id) } else { cmp }
+}
+
+fn rank_records(
+    records: List[SearchRecord],
+    q_lower: Bytes,
+    terms: List[Bytes],
+    has_section: bool,
+    section_filter: Bytes,
+) -> List[RankedHit] {
+    let mut hits: List[RankedHit] = list.new()
+    for i in 0u64 .. list.len(records) {
+        if has_section && !eq_bytes(records[i].section, section_filter) {
+            continue
+        }
+        if let Some(take hit) = score_one(records[i], q_lower, terms) {
+            let id_str = clone(option.unwrap(string.view_utf8(records[i].id)))
+            list.push(
+                mut hits,
+                RankedHit(
+                    index: i,
+                    score: hit.score,
+                    id: take id_str,
+                    has_anchor: hit.has_anchor,
+                    anchor: clone(hit.anchor),
+                ),
+            )
+        }
+    }
+    list.sort_stable(mut hits, by_score_desc_id_asc)
+    take hits
+}
+
+fn search_records_op(input: Bytes, mut at: u64, mut out: Bytes) {
+    let raw_query = read_bytes(input, mut at)
+    let (has_section, section_filter) = read_opt_bytes(input, mut at)
+    let limit = read_u64(input, mut at)
+    let count = read_u64(input, mut at)
+    let mut records: List[SearchRecord] = list.new()
+    for _ in 0u64 .. count {
+        let rec = read_search_record(input, mut at)
+        list.push(mut records, take rec)
+    }
+    let trimmed = trim(raw_query)
+    if list.is_empty(trimmed) {
+        list.push(mut out, 0u8)
+        return
+    }
+    let q_lower = ascii_lower(trimmed)
+    let terms = split_whitespace(q_lower)
+    let hits = rank_records(records, q_lower, terms, has_section, section_filter)
+    let total = list.len(hits)
+    let emit = if limit < total { limit } else { total }
+    list.push(mut out, 1u8)
+    put_bytes(mut out, trimmed)
+    list.put_word_le(mut out, total)
+    list.put_word_le(mut out, emit)
+    for i in 0u64 .. emit {
+        list.put_word_le(mut out, hits[i].index)
+        list.put_word_le(mut out, hits[i].score)
+        if hits[i].has_anchor {
+            list.push(mut out, 1u8)
+            put_bytes(mut out, hits[i].anchor)
+        } else {
+            list.push(mut out, 0u8)
+        }
+    }
+}
+
+fn to_chars(data: Bytes) -> List[char] {
+    let Some(s) = string.view_utf8(data) else { fail("invalid docs utf8") }
+    let mut out: List[char] = list.new()
+    let mut pos = 0u64
+    while let Some((c, next)) = string.next_scalar(s, pos) {
+        list.push(mut out, c)
+        pos = next
+    }
+    take out
+}
+
+fn spelling_distance(written: List[char], name: List[char]) -> u64 {
+    let wlen = list.len(written)
+    let mut previous: List[u64] = list.new()
+    for j in 0u64 .. (wlen + 1u64) {
+        list.push(mut previous, j)
+    }
+    let mut before_previous = clone(previous)
+    let mut row = clone(previous)
+    let mut has_prev = false
+    let mut prev_ch = ' '
+    for i in 0u64 .. list.len(name) {
+        let ch = name[i]
+        row[0u64] = i + 1u64
+        for j in 0u64 .. wlen {
+            let other = written[j]
+            let sub = previous[j] + (if ch != other { 1u64 } else { 0u64 })
+            let del_or_ins = 1u64 + (if previous[j + 1u64] < row[j] {
+                previous[j + 1u64]
+            } else {
+                row[j]
+            })
+            let mut edit = if sub < del_or_ins { sub } else { del_or_ins }
+            if j > 0u64 && has_prev && prev_ch == other && ch == written[j - 1u64] {
+                let trans = before_previous[j - 1u64] + 1u64
+                if trans < edit { edit = trans }
+            }
+            row[j + 1u64] = edit
+        }
+        has_prev = true
+        prev_ch = ch
+        let saved = take before_previous
+        before_previous = take previous
+        previous = take row
+        row = take saved
+    }
+    previous[wlen]
+}
+
+fn by_near(a: NearMatch, b: NearMatch) -> Order {
+    let cmp = order.compare(a.distance, b.distance)
+    if cmp == Equal { order.compare(a.id, b.id) } else { cmp }
+}
+
+fn suggest_ids_op(input: Bytes, mut at: u64, mut out: Bytes) {
+    let written = read_bytes(input, mut at)
+    let max_suggestions = read_u64(input, mut at)
+    let count = read_u64(input, mut at)
+    let mut records: List[SearchRecord] = list.new()
+    for _ in 0u64 .. count {
+        let rec = read_search_record(input, mut at)
+        list.push(mut records, take rec)
+    }
+    let trimmed = trim(written)
+    let mut end = list.len(trimmed)
+    for i in 0u64 .. list.len(trimmed) {
+        if trimmed[i] == b'#' {
+            end = i
+            break
+        }
+    }
+    let full = ascii_lower(list.slice(trimmed, 0u64, end))
+    let leaf = leaf_after_slash(full)
+    if list.is_empty(leaf) {
+        list.put_word_le(mut out, 0u64)
+        return
+    }
+    let leaf_chars = to_chars(leaf)
+    let leaf_len = list.len(leaf_chars)
+    let limit = if leaf_len / 3u64 > 1u64 { leaf_len / 3u64 } else { 1u64 }
+    let mut near: List[NearMatch] = list.new()
+    for i in 0u64 .. list.len(records) {
+        let lower_id = ascii_lower(records[i].id)
+        if eq_bytes(lower_id, full) { continue }
+        let cand = leaf_after_slash(lower_id)
+        let cand_chars = to_chars(cand)
+        let cand_len = list.len(cand_chars)
+        let diff = if cand_len >= leaf_len { cand_len - leaf_len } else { leaf_len - cand_len }
+        if diff > limit { continue }
+        let dist = spelling_distance(leaf_chars, cand_chars)
+        if dist <= limit {
+            let id_str = clone(option.unwrap(string.view_utf8(records[i].id)))
+            list.push(mut near, NearMatch(distance: dist, id: take id_str))
+        }
+    }
+    list.sort_stable(mut near, by_near)
+    let mut chosen: List[String] = list.new()
+    let mut seen: Map[String, bool] = map.new()
+    for i in 0u64 .. list.len(near) {
+        if list.len(chosen) >= max_suggestions { break }
+        if !option.is_some(map.get(seen, near[i].id)) {
+            map.insert(mut seen, clone(near[i].id), true)
+            list.push(mut chosen, clone(near[i].id))
+        }
+    }
+    if list.len(chosen) < max_suggestions {
+        let terms = split_whitespace(leaf)
+        let hits = rank_records(records, clone(leaf), terms, false, list.new())
+        let emit = if max_suggestions < list.len(hits) { max_suggestions } else { list.len(hits) }
+        for i in 0u64 .. emit {
+            if list.len(chosen) >= max_suggestions { break }
+            let hit_lower = ascii_lower(string.as_bytes(hits[i].id))
+            if !eq_bytes(hit_lower, full) && !option.is_some(map.get(seen, hits[i].id)) {
+                map.insert(mut seen, clone(hits[i].id), true)
+                list.push(mut chosen, clone(hits[i].id))
+            }
+        }
+    }
+    list.put_word_le(mut out, list.len(chosen))
+    for i in 0u64 .. list.len(chosen) {
+        put_bytes(mut out, string.as_bytes(chosen[i]))
+    }
+}
+
+fn parse_selector_op(input: Bytes, mut at: u64, mut out: Bytes) {
+    let raw = read_bytes(input, mut at)
+    let trimmed = trim(raw)
+    if list.is_empty(trimmed) {
+        list.push(mut out, 0u8)
+        return
+    }
+    let n = list.len(trimmed)
+    let mut hash = n
+    for i in 0u64 .. n {
+        if trimmed[i] == b'#' {
+            hash = i
+            break
+        }
+    }
+    list.push(mut out, 1u8)
+    put_bytes(mut out, list.slice(trimmed, 0u64, hash))
+    if hash < n && hash + 1u64 < n {
+        list.push(mut out, 1u8)
+        put_bytes(mut out, list.slice(trimmed, hash + 1u64, n))
+    } else {
+        list.push(mut out, 0u8)
+    }
+}
+
+fn render_human_op(input: Bytes, mut at: u64, mut out: Bytes) {
+    let sub = read_u8(input, mut at)
+    let mut text: Bytes = list.new()
+    if sub == 0u8 {
+        let query = read_bytes(input, mut at)
+        let count = read_u64(input, mut at)
+        if count == 0u64 {
+            list.append(mut text, b"no matches for `")
+            list.append(mut text, query)
+            list.append(mut text, b"`\n")
+        } else {
+            for _ in 0u64 .. count {
+                let id = read_bytes(input, mut at)
+                let (has_anchor, anchor) = read_opt_bytes(input, mut at)
+                let kind = read_bytes(input, mut at)
+                let origin = read_bytes(input, mut at)
+                let title = read_bytes(input, mut at)
+                let summary = read_bytes(input, mut at)
+                list.append(mut text, id)
+                if has_anchor {
+                    list.push(mut text, b'#')
+                    list.append(mut text, anchor)
+                }
+                list.push(mut text, b'\t')
+                list.append(mut text, kind)
+                list.push(mut text, b'\t')
+                list.append(mut text, origin)
+                list.push(mut text, b'\t')
+                list.append(mut text, title)
+                list.append(mut text, b" \xe2\x80\x94 ")
+                list.append(mut text, summary)
+                list.push(mut text, b'\n')
+            }
+        }
+    } else if sub == 1u8 {
+        let (has_banner, banner) = read_opt_bytes(input, mut at)
+        let body = read_bytes(input, mut at)
+        if has_banner {
+            list.append(mut text, banner)
+            list.append(mut text, b"\n\n")
+        }
+        list.append(mut text, body)
+        if list.is_empty(body) || body[list.len(body) - 1u64] != b'\n' {
+            list.push(mut text, b'\n')
+        }
+    } else if sub == 2u8 {
+        let count = read_u64(input, mut at)
+        if count > 0u64 {
+            list.append(mut text, b"did you mean:\n")
+            for _ in 0u64 .. count {
+                let parts = read_bytes_list(input, mut at)
+                list.append(mut text, b"  ")
+                for j in 0u64 .. list.len(parts) {
+                    if j > 0u64 { list.push(mut text, b' ') }
+                    list.append(mut text, parts[j])
+                }
+                list.push(mut text, b'\n')
+            }
+        }
+    } else {
+        fail("unknown docs human render sub-op")
+    }
+    put_bytes(mut out, text)
+}
+
 fn document(op: u8, input: Bytes, mut at: u64) -> Bytes {
     let mut out: Bytes = list.new()
     match op {
@@ -715,6 +1254,11 @@ fn document(op: u8, input: Bytes, mut at: u64) -> Bytes {
         },
         9 => list.push(mut out, if dump_path(field(input, mut at)) { 1u8 } else { 0u8 }),
         10 => guides(mut out),
+        11 => score_record_op(input, mut at, mut out),
+        12 => search_records_op(input, mut at, mut out),
+        13 => suggest_ids_op(input, mut at, mut out),
+        14 => parse_selector_op(input, mut at, mut out),
+        15 => render_human_op(input, mut at, mut out),
         _ => fail("unknown docs library op"),
     }
     if at != list.len(input) { fail("trailing docs document input") }
