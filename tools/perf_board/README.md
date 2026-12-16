@@ -274,11 +274,15 @@ Qualification and manual admission ignore it.
 
 On a changed-input night the observer uses time remaining before dispatch to
 freeze a hypothetical change mask, reasons, source fingerprints, plans,
-policy and history in `STATE/nightly-shadow/observation.json`. A separate
-process checks that snapshot's digest after scoring and atomically adds the
-comparison to the same file. Check the night and phase. A frozen file alone
-is incomplete. Observer failures go to `STATE/nightly-shadow/failure.json`
-when writable. Neither file is a ledger input.
+policy and history in `STATE/nightly-shadow/<night>.json` and atomically
+updates the `STATE/nightly-shadow/latest.json` pointer. A separate process
+checks that snapshot's digest after scoring, atomically replaces the night's
+file with the final comparison, and updates `STATE/nightly-shadow/latest.json`.
+`latest.json` may point to a frozen file; a frozen file alone is incomplete,
+and a completed comparison has `phase == "compared"` matching the night date.
+`freeze()` resolves prior anchors strictly by `anchor.night`. Observer failures
+go to `STATE/nightly-shadow/failure.json` when writable. None of these files is
+a ledger input.
 
 The scheduled five-kit run remains authoritative. Missing evidence forces
 `FULL`. In particular, current pair v2 and build receipts lack attestations
