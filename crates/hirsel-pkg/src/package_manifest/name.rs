@@ -98,6 +98,24 @@ fn number(text: &str) -> Option<u32> {
     text.parse().ok()
 }
 
+/// A fully qualified CLI selector with a canonical numeric major.
+pub fn definition(written: &str) -> Option<hirsel_core_ids::DefPath> {
+    let path = hirsel_core_ids::DefPath::from_full(written)?;
+    let item = &path.0;
+    number(&item.package.version)?;
+    let component = |text: &str| {
+        !matches!(text, "" | "." | "..")
+            && !text.contains('@')
+            && !text.contains(char::is_whitespace)
+            && !text.contains(char::is_control)
+    };
+    (any(&item.package.name)
+        && !item.modules.is_empty()
+        && item.modules.iter().all(|part| component(part))
+        && component(&item.name))
+    .then_some(path)
+}
+
 pub(crate) fn prerelease(pre: &str) -> bool {
     pre.len() <= 255
         && pre.split('.').all(|id| {

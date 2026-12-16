@@ -207,22 +207,62 @@ fn inspect_option_validation_handles_module_and_filter() {
 
 #[test]
 fn explain_suggests_the_nearest_rule_for_a_misspelled_id() {
-    use crate::cli_tools::nearest_rule;
-    assert_eq!(nearest_rule("LANG4"), Some("LANG-4"));
-    assert_eq!(nearest_rule("OWN7"), Some("OWN-7"));
-    assert_eq!(nearest_rule("LAN-7"), Some("LANG-7"));
-    assert_eq!(nearest_rule("not-a-rule"), None);
-    assert_eq!(nearest_rule("clock"), None);
+    use hirsel_native_fixtures::PackageLaw;
+    let law = PackageLaw::new();
+    for (name, rule) in [
+        ("LANG4", "LANG-4"),
+        ("OWN7", "OWN-7"),
+        ("LAN-7", "LANG-7"),
+        ("LNAG-7", "LANG-7"),
+    ] {
+        PackageLaw::refuse(
+            law.tool(&["explain", name]),
+            &format!("unknown rule `{name}`; did you mean `{rule}`? (`hirsel explain {rule}`)"),
+        );
+    }
+    PackageLaw::refuse(
+        law.tool(&["explain", "not-a-rule"]),
+        "unknown rule `not-a-rule`; use `hirsel explain --list` for rule IDs or `hirsel inspect --core --interface` and `hirsel inspect --std --module <name> --interface` (or `--filter <text>`) for declarations",
+    );
 }
 
 #[test]
 fn explain_library_known_matches_the_module_aliases() {
-    use crate::cli_tools::library_known;
-    assert!(library_known("clock"));
-    assert!(library_known("std.string"));
-    assert!(library_known("Bytes"));
-    assert!(!library_known("LANG4"));
-    assert!(!library_known("net.listen"));
+    use hirsel_native_fixtures::PackageLaw;
+    let law = PackageLaw::new();
+    for (name, module) in [
+        ("clock", "clock"),
+        ("std.string", "string"),
+        ("Bytes", "core"),
+    ] {
+        let stdout = PackageLaw::pass(law.tool(&["explain", name, "--json"]));
+        let result = &serde_json::from_str::<serde_json::Value>(&stdout).unwrap()["result"];
+        assert_eq!(result["module"], module);
+        assert_eq!(
+            result["commands"][0],
+            format!("hirsel inspect --core --module {module} --interface")
+        );
+    }
+    PackageLaw::refuse(
+        law.tool(&["explain", "net.listen"]),
+        "unknown rule `net.listen`; the socket operation is `host.listen`. See `hirsel inspect --core --module host --interface` or `hirsel explain NET-1`",
+    );
+}
+
+#[test]
+fn definition_miss_distinguishes_invalid_and_absent_paths() {
+    use crate::definition_path::{parse, refusal};
+    let path = parse("local/sample@1/api/answer").unwrap();
+    let invalid = "local/sample@01/api/answer";
+    assert!(parse(invalid).is_none());
+    assert_eq!(
+        refusal(invalid, [path.clone()]).to_string(),
+        "invalid definition path \"local/sample@01/api/answer\". Expected <package>@<major>/<module>/<definition>\n  did you mean `local/sample@1/api/answer`?"
+    );
+    assert_eq!(
+        refusal("local/sample@1/api/answre", [path]).to_string(),
+        "definition \"local/sample@1/api/answre\" not found\n  did you mean `local/sample@1/api/answer`?"
+    );
 }
 
 #[test]

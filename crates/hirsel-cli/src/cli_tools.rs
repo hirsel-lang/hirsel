@@ -188,14 +188,6 @@ pub fn explain(
     } else {
         let id = rule.ok_or("explain requires a rule or --list")?;
         let Some(rule) = hirsel_core_diag::rule_for(id, shape) else {
-            if !library_known(id)
-                && let Some(nearest) = nearest_rule(id)
-            {
-                return Err(format!(
-                    "unknown rule `{id}`; did you mean `{nearest}`? (`hirsel explain {nearest}`)"
-                )
-                .into());
-            }
             return explain_library(id, json);
         };
         let example = match shape {
@@ -238,95 +230,10 @@ pub fn explain(
     Ok(())
 }
 
-fn nearest_rule(written: &str) -> Option<&'static str> {
-    let written = written.to_lowercase();
-    let limit = (written.chars().count() / 3).max(1);
-    let mut best: Option<(usize, &'static str)> = None;
-    for rule in hirsel_core_diag::rules() {
-        let id = rule.id.to_lowercase();
-        if written.chars().count().abs_diff(id.chars().count()) > limit {
-            continue;
-        }
-        let distance = hirsel_envelope::spelling_distance(&written, &id);
-        if distance <= limit && best.is_none_or(|(best, _)| distance < best) {
-            best = Some((distance, rule.id));
-        }
-    }
-    best.map(|(_, id)| id)
-}
-
-fn library_module(name: &str) -> String {
-    match name {
-        "Args" => "args".to_owned(),
-        "Bytes" => "core".to_owned(),
-        _ => name
-            .strip_prefix("std.")
-            .or_else(|| name.strip_prefix("std/"))
-            .or_else(|| name.strip_prefix("core."))
-            .or_else(|| name.strip_prefix("core/"))
-            .unwrap_or(name)
-            .replace('.', "/"),
-    }
-}
-
-fn library_known(name: &str) -> bool {
-    use hirsel_bundled::{SOURCES, STD_SOURCES};
-    let module = library_module(name);
-    let prefix = format!("{module}/");
-    SOURCES
-        .iter()
-        .any(|&(_, path, _)| path == module || path.starts_with(&prefix))
-        || STD_SOURCES
-            .iter()
-            .any(|&(_, path, _)| path == module || path.starts_with(&prefix))
-}
-
 fn explain_library(name: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    use hirsel_bundled::{SOURCES, STD_SOURCES};
-
-    if let Some(operation) = name.strip_prefix("net.")
-        && matches!(
-            operation,
-            "listen" | "connect" | "accept" | "recv_bounded" | "recv_ready" | "send_pair"
-        )
-    {
-        return Err(format!(
-            "unknown rule `{name}`; the socket operation is `host.{operation}`. See `hirsel inspect --core --module host --interface` or `hirsel explain NET-1`"
-        ).into());
-    }
-
-    let normalized = library_module(name);
-    let module = normalized.as_str();
-    let prefix = format!("{module}/");
-    let core = SOURCES
-        .iter()
-        .any(|&(_, path, _)| path == module || path.starts_with(&prefix));
-    let std = STD_SOURCES
-        .iter()
-        .any(|&(_, path, _)| path == module || path.starts_with(&prefix));
-    if !core && !std {
-        return Err(format!(
-            "unknown rule `{name}`; use `hirsel explain --list` for rule IDs or `hirsel inspect --core --interface` and `hirsel inspect --std --module <name> --interface` (or `--filter <text>`) for declarations"
-        ).into());
-    }
-    let commands: Vec<String> = [
-        (
-            core,
-            format!("hirsel inspect --core --module {module} --interface"),
-        ),
-        (
-            std,
-            format!("hirsel inspect --std --module {module} --interface"),
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(present, command)| present.then_some(command))
-    .collect();
-    let rule = match module {
-        "net" => Some("NET-1"),
-        "args" => Some("PROG-3"),
-        _ => None,
-    };
+    let rules = hirsel_core_diag::rules().iter().map(|rule| rule.id);
+    let (module, commands, rule) =
+        hirsel_cli_launcher::library_guidance(name, rules).map_err(|e| e.to_string())?;
     if json {
         emit_explain_json(
             serde_json::json!({"module": module, "commands": commands, "rule": rule}),

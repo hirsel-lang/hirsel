@@ -30,6 +30,69 @@ pub mod sizing;
 pub mod tape_cli;
 pub mod toolchain;
 
+use hirsel_core_ids::{DefPath, encoding};
+use std::io;
+
+// Both replay and compiler requests use this pinned program. Only a
+// successful library lookup returns a record. All misses return a message.
+fn suggestion(facts: Vec<u8>) -> io::Result<Vec<u8>> {
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.suggestions.v1",
+        include_bytes!(concat!("../suggestions.", "ir")),
+        include_bytes!(concat!("../suggestions.", "digest")),
+        facts,
+    )
+    .map_err(io::Error::other)?;
+    match bytes.split_first() {
+        Some((0, _)) => Ok(bytes),
+        Some((1, message)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            std::str::from_utf8(message)
+                .map_err(io::Error::other)?
+                .to_owned(),
+        )),
+        _ => Err(io::Error::other("invalid suggestion result")),
+    }
+}
+
+pub fn definition_refusal(
+    written: &str,
+    candidates: impl IntoIterator<Item = DefPath>,
+) -> io::Error {
+    let form = hirsel_pkg::package_manifest::name::definition(written)
+        .is_none()
+        .then_some(hirsel_cli_args::DEFINITION_PATH_FORM);
+    let request = || {
+        let mut facts = encoding::encode_fixed(&(0u8, written, format!("{written:?}"), form))?;
+        for path in candidates {
+            encoding::write_fixed_vec(&mut facts, &(path.to_string(), &path.0.name))?;
+        }
+        suggestion(facts)
+    };
+    request()
+        .err()
+        .unwrap_or_else(|| io::Error::other("expected definition refusal"))
+}
+
+pub fn library_guidance<'a>(
+    name: &str,
+    rules: impl Iterator<Item = &'a str>,
+) -> io::Result<(String, Vec<String>, Option<String>)> {
+    let modules =
+        |sources: &[hirsel_bundled::LibrarySource]| sources.iter().map(|s| s.1).collect::<Vec<_>>();
+    let mut facts = encoding::encode_fixed(&(
+        1u8,
+        name,
+        name.to_lowercase(),
+        modules(hirsel_bundled::SOURCES),
+        modules(hirsel_bundled::STD_SOURCES),
+    ))?;
+    for id in rules {
+        encoding::write_fixed_vec(&mut facts, &(id, id.to_lowercase()))?;
+    }
+    encoding::read_fixed(&suggestion(facts)?[1..])
+}
+
 #[cfg(test)]
 hirsel_guard::install!();
 #[cfg(test)]

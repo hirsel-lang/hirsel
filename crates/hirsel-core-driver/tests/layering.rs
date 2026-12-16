@@ -303,11 +303,9 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     to,
                     "hirsel-cli-args"
                         | "hirsel-config-schema"
-                        | "hirsel-core-ids"
                         | "hirsel-distribution"
                         | "hirsel-envelope"
                         | "hirsel-guard"
-                        | "hirsel-pkg"
                 )
         }
         _ if matches!(

@@ -409,14 +409,14 @@ fn recorded(
     env: &mut Envelope,
 ) -> Result<(), Failure> {
     if let Some(written) = entry {
-        use hirsel_cli_output::definition_path;
+        use hirsel_pkg::package_manifest::name::definition;
         let recorded = std::str::from_utf8(&header.identity)
             .ok()
-            .and_then(definition_path::parse);
-        if definition_path::parse(&written).is_none_or(|path| Some(path) != recorded) {
+            .and_then(definition);
+        if definition(&written).is_none_or(|path| Some(path) != recorded) {
             return Err(Failure::input(
                 "entry",
-                definition_path::refusal(&written, recorded),
+                crate::definition_refusal(&written, recorded),
             ));
         }
     }

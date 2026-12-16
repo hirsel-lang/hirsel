@@ -4,7 +4,8 @@ use hirsel_core_resolve::{CorpusManifest, NameIndex, codec_derive, parse_module}
 use hirsel_core_syntax::Symbols;
 use std::{io, sync::Arc};
 
-pub(crate) use hirsel_cli_output::definition_path::{parse, refusal};
+pub(crate) use hirsel_cli_launcher::definition_refusal as refusal;
+pub(crate) use hirsel_pkg::package_manifest::name::definition as parse;
 
 pub(crate) fn resolve_product(written: &str, image: &CoreImage) -> io::Result<DefPath> {
     if let Some(path) = parse(written)

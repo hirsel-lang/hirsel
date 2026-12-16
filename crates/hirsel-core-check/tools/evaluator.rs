@@ -117,6 +117,7 @@ fn main() -> io::Result<()> {
     } else {
         let name = program.to_str().unwrap_or_default();
         let domain = match name {
+            "suggestions" => "hirsel.suggestions.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
             "interface_view" => "hirsel.interface-view.v1",
@@ -124,7 +125,7 @@ fn main() -> io::Result<()> {
             "module_plan" => "hirsel.module-plan.v2",
             _ => return Err(io::Error::other("unknown closed program")),
         };
-        let deps: &[&str] = if name == "interface_view" {
+        let deps: &[&str] = if matches!(name, "interface_view" | "suggestions") {
             packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
             &["core", "std"]
         } else {
