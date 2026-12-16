@@ -460,42 +460,15 @@ impl FunctionEmitter<'_> {
             tbaa: data.then_some(alias::DATA_ACCESS),
             ..Memory::default()
         };
-        if let Some(constant) = constant {
-            if constant == width {
-                self.store_with(&ty, &vector, &dest, &memory);
-            } else {
-                self.put_lanes_prefix(&ty, &vector, &dest, count, &memory);
-            }
+        if constant == Some(width) {
+            self.store_with(&ty, &vector, &dest, &memory);
             return;
         }
-        let full = self.cmp(Predicate::Eq, &Type::I64, &count, &int(width));
-        let id = self.counter();
-        let wide = Label::new("put_lanes_full", id);
-        let prefix = Label::new("put_lanes_prefix", id);
-        let done = Label::new("put_lanes_done", id);
-        self.cond(&full, wide, prefix);
-        self.block(wide);
-        self.store_with(&ty, &vector, &dest, &memory);
-        self.br(done);
-        self.block(prefix);
-        self.put_lanes_prefix(&ty, &vector, &dest, count, &memory);
-        self.br(done);
-        self.block(done);
-    }
-
-    fn put_lanes_prefix(
-        &mut self,
-        ty: &Type,
-        vector: &Value,
-        dest: &Value,
-        count: Value,
-        memory: &Memory,
-    ) {
         let scratch = self.temp(ty.clone());
-        self.store(ty, vector, &scratch, 8);
+        self.store(&ty, &vector, &scratch, 8);
         self.intrinsic_void_with_attrs(
             "llvm.memcpy.p0.p0.i64",
-            &super::abi::memcpy(dest, &scratch, count),
+            &super::abi::memcpy(&dest, &scratch, count),
             &CallAttrs {
                 scopes: memory.scopes.clone(),
                 tbaa: memory.tbaa,

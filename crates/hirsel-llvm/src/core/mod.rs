@@ -799,12 +799,12 @@ fn emit_prepared(
                 e.step_counter = Some(counter.into());
                 e.reload_steps();
             }
-            // Eager and lazy objects use the same exact-metering CFG at every
-            // optimization level. LLVM promotes its joins to registers at Speed.
             let (step_regions, step_groups) =
-                steps::batch(module, body, neutral_functions, batch_steps);
+                steps::batch(module, body, neutral_functions, batch_steps, true);
             e.open_contain(&step_regions);
-            if !step_regions.is_empty() || step_groups.iter().any(|g| !g.is_empty()) {
+            if !step_regions.is_empty()
+                || step_groups.iter().flat_map(|g| g.values()).any(|g| !g.pure)
+            {
                 // Both region copies define the same source values and addresses.
                 // Entry allocas give mem2reg their joins before ordinary O3 runs.
                 e.value_slots.fill(true);

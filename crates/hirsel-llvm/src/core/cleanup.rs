@@ -275,7 +275,7 @@ pub(super) fn drop_glue(
         sink.cleanup_plan(&drop_name, "drop", &source::cleanup_row_layout(&recipes[t]));
         sink.begin_function(
             &drop_name,
-            &drop_signature(),
+            &signatures::drop_definition(facts),
             &[Local::PAYLOAD, Local::CALLER_SITE],
             &FnAttrs::private(),
         );

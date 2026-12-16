@@ -176,6 +176,7 @@ impl Return {
         if sig.dest.is_some() && self.record.is_none() {
             params.push(Parameter {
                 noalias: facts,
+                role: facts.then_some(super::sink::SCOPED_PLACE),
                 ..Parameter::plain(Type::Ptr)
             });
             locals.push(if self.ok.is_some() {

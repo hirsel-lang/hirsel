@@ -229,14 +229,20 @@ public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
     // Avoid loop/alias analyses unless there is a unit-stride load/store pair.
     bool Candidate = false;
+    SmallVector<MemTransferInst *, 4> Copies;
     for (BasicBlock &BB : F) for (Instruction &I : BB) {
+      if (auto *Copy = dyn_cast<MemTransferInst>(&I); Copy && isa<AllocaInst>(Copy->getRawDest()))
+        Copies.push_back(Copy);
       auto *S = dyn_cast<StoreInst>(&I);
       auto *D = S ? dyn_cast<LoadInst>(S->getValueOperand()) : nullptr;
       auto *G = D ? dyn_cast<GetElementPtrInst>(D->getPointerOperand()) : nullptr;
       Candidate |= G && G->getNumIndices() == 1 && isa<PHINode>(G->idx_begin()->get());
     }
-    if (!Candidate) return PreservedAnalyses::all();
+    if (!Candidate && Copies.empty()) return PreservedAnalyses::all();
     auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
+    bool Changed = false;
+    for (auto *Copy : Copies) Changed |= hirsel_llvm::forwardPrivateMove(*Copy, DT);
+    if (!Candidate) return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
     auto &LI = AM.getResult<LoopAnalysis>(F);
     auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
     auto &AA = AM.getResult<AAManager>(F);
@@ -250,7 +256,7 @@ public:
       hirsel_llvm_note_tail_change(wrap(&F));
       return PreservedAnalyses::none();
     }
-    return PreservedAnalyses::all();
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
   }
 };
 

@@ -418,15 +418,11 @@ impl NativeSink {
                 )
             }
         };
-        for (i, _) in sig
-            .params
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.task_context)
-        {
+        for (i, param) in sig.params.iter().enumerate() {
+            let Some(role) = param.role else { continue };
             // SAFETY: the argument at this index belongs to the function just created.
             let argument = unsafe { (self.api.parameter)(f, i as u32) };
-            string(argument, TASK_CONTEXT_ATTRIBUTE, "");
+            string(argument, role, "");
         }
         if attrs.inline == Inline::NeverForSize {
             string(f, "hirsel-noinline-for-size", "");

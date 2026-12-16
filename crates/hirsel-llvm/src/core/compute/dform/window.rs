@@ -85,7 +85,8 @@ impl Dfn<'_, '_> {
     /// region with an instruction that runs the drop worklist or transfers.
     pub(super) fn batch(&self) -> (Vec<Region>, Vec<BTreeMap<usize, Group>>) {
         let body = self.body;
-        let (mut regions, mut groups) = steps::batch(self.module(), body, &self.plan.neutral, true);
+        let (mut regions, mut groups) =
+            steps::batch(self.module(), body, &self.plan.neutral, true, false);
         let unbatched = |i: usize| {
             let inst = &body.insts[i];
             frame::drops(self.module(), self.input.recipes, body, inst) || self.transfers(i, inst)

@@ -1,8 +1,5 @@
-//! The typed construction interface of CoreIR lowering. Lowering describes
-//! each module item and instruction once, in final module order; the sink
-//! consumes it immediately. Product objects use the native LLVM builder. The
-//! text producer exists only as the printed-module oracle's second producer
-//! and for diagnostic IR dumps; no product path parses its output.
+//! CoreIR lowering emits once, in module order, to the native LLVM builder
+//! or to the text sink used for diagnostics and the printed-module oracle.
 use std::borrow::Cow;
 use std::fmt::{self, Write};
 
@@ -100,6 +97,9 @@ pub(super) const CONTEXT: Value = Value::Local(Local::CONTEXT);
 
 /// Identifies the task-context parameter through LLVM signature rewrites.
 const TASK_CONTEXT_ATTRIBUTE: &str = "hirsel-task-context";
+/// CoreIR extent permits reusing a fresh destination or dropped place after
+/// the call. A loan, in contrast, may anchor an address in the result.
+pub(super) const SCOPED_PLACE: &str = "hirsel-scoped-place";
 
 impl Value {
     pub fn global(name: impl Into<Name>) -> Self {
@@ -315,7 +315,7 @@ pub(super) struct Parameter {
     pub sret: Option<Type>,
     pub byval: Option<Type>,
     pub align: u32,
-    pub task_context: bool,
+    pub role: Option<&'static str>,
 }
 impl Parameter {
     pub fn plain(ty: Type) -> Self {
@@ -328,7 +328,7 @@ impl Parameter {
             sret: None,
             byval: None,
             align: 0,
-            task_context: false,
+            role: None,
         }
     }
     pub fn extended(ty: Type, extension: Extension) -> Self {
@@ -345,7 +345,7 @@ impl Parameter {
     }
     pub fn task_context() -> Self {
         Self {
-            task_context: true,
+            role: Some(TASK_CONTEXT_ATTRIBUTE),
             ..Self::plain(Type::Ptr)
         }
     }
@@ -377,7 +377,7 @@ impl FnSig {
         Self::new(result, params.into_iter().map(Parameter::plain).collect())
     }
     pub fn with_task_context(mut self) -> Self {
-        self.params[0].task_context = true;
+        self.params[0].role = Some(TASK_CONTEXT_ATTRIBUTE);
         self
     }
 }

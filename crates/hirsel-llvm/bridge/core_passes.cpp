@@ -202,6 +202,64 @@ static void lowerFixedLinks(llvm::Module &m) {
     }
 }
 
+// A packet stored only for a prefix copy already holds every byte in SSA.
+// Each set bit consumes the low half, without touching spare capacity.
+static void lowerPacketPrefixes(llvm::Module &m) {
+    using namespace llvm;
+    auto *copy = m.getFunction("llvm.memcpy.p0.p0.i64");
+    if (!copy || !m.getDataLayout().isLittleEndian()) return;
+    SmallVector<MemCpyInst *> copies;
+    for (User *u : copy->users())
+        if (auto *c = dyn_cast<MemCpyInst>(u); c && !c->isVolatile() && !isa<ConstantInt>(c->getLength()))
+            copies.push_back(c);
+    for (auto *c : copies) {
+        auto *slot = dyn_cast<AllocaInst>(c->getRawSource());
+        auto *store = dyn_cast_or_null<StoreInst>(c->getPrevNode());
+        if (!slot || slot->isArrayAllocation() || !slot->hasNUses(2) ||
+            !store || !store->isSimple() || store->getPointerOperand() != slot) continue;
+        Value *packet = store->getValueOperand();
+        auto *type = dyn_cast<FixedVectorType>(packet->getType());
+        if (!type || type != slot->getAllocatedType()) continue;
+        auto bits = type->getPrimitiveSizeInBits().getFixedValue();
+        if (bits != 128 && bits != 256) continue;
+
+        BasicBlock *entry = c->getParent();
+        auto *done = entry->splitBasicBlock(c->getIterator());
+        entry->getTerminator()->eraseFromParent();
+        auto block = [&] { return BasicBlock::Create(m.getContext(), "", entry->getParent(), done); };
+        IRBuilder<> b(entry);
+        b.SetCurrentDebugLocation(c->getDebugLoc());
+        Value *at = c->getRawDest(), *count = c->getLength();
+        auto write = [&](Value *value) {
+            b.CreateAlignedStore(value, at, Align(1))->setAAMetadata(c->getAAMetadata());
+        };
+        auto *wide = block(), *prefix = block();
+        b.CreateCondBr(b.CreateICmpEQ(count, b.getInt64(bits / 8)), wide, prefix);
+        b.SetInsertPoint(wide);
+        write(packet);
+        b.CreateBr(done);
+        b.SetInsertPoint(prefix);
+        for (unsigned bytes = bits / 16; bytes; bytes /= 2) {
+            auto *pair = b.CreateBitCast(packet, FixedVectorType::get(b.getIntNTy(bytes * 8), 2));
+            auto *low = b.CreateExtractElement(pair, uint64_t(0));
+            auto *part = b.CreateAnd(count, bytes);
+            auto *present = b.CreateIsNotNull(part);
+            auto *take = block(), *next = bytes == 1 ? done : block();
+            b.CreateCondBr(present, take, next);
+            b.SetInsertPoint(take);
+            write(low);
+            b.CreateBr(next);
+            if (next == done) break;
+            b.SetInsertPoint(next);
+            at = b.CreateGEP(b.getInt8Ty(), at, part);
+            packet = b.CreateSelect(present, b.CreateExtractElement(pair, 1), low);
+        }
+        c->eraseFromParent();
+        store->eraseFromParent();
+        slot->eraseFromParent();
+    }
+}
+
 extern "C" LLVMErrorRef hirsel_llvm_run_release(LLVMModuleRef module, LLVMTargetMachineRef machine,
     LLVMBool size, LLVMBool prune, HirselLlvmCounterRangeReport report, HirselLlvmSourceRemark source,
     void *receiver, const uint8_t *lent, size_t lent_len, HirselLlvmRunTail tail, void *tail_request) {
@@ -216,6 +274,7 @@ extern "C" LLVMErrorRef hirsel_llvm_run_release(LLVMModuleRef module, LLVMTarget
                 LLVMCreateEnumAttribute(context, hint, 0));
 
     hirsel_llvm_inline_snapshot_calls(module);
+    lowerPacketPrefixes(*llvm::unwrap(module));
     if (!size) lowerFixedLinks(*llvm::unwrap(module));
     const auto refill = LLVMGetNamedFunction(module, "hirsel_core_step_out");
     if (auto error = hirsel_llvm_optimize_release(module, machine, size, prune,
@@ -246,6 +305,7 @@ extern "C" LLVMErrorRef hirsel_llvm_run_release_partition(LLVMModuleRef module,
     LLVMTargetMachineRef machine, LLVMBool size, HirselLlvmCounterRangeReport report,
     HirselLlvmSourceRemark source, void *receiver) {
     auto context = LLVMGetModuleContext(module);
+    lowerPacketPrefixes(*llvm::unwrap(module));
     if (!size) lowerFixedLinks(*llvm::unwrap(module));
     const auto refill = LLVMGetNamedFunction(module, "hirsel_core_step_out");
     if (auto error = hirsel_llvm_optimize_release_partition(module, machine, size,
@@ -340,7 +400,10 @@ extern "C" void hirsel_llvm_prepare_codegen(LLVMModuleRef module, int profile, u
             if (!f.isDeclaration()) begin_conditional_slots(f);
     outline_step_refill(*llvm::unwrap(module));
     if (profile == HIRSEL_CODEGEN_SPEED) hirsel_llvm_align_release_functions(module);
-    if (profile == HIRSEL_CODEGEN_DEV) hirsel_llvm_promote_development_slots(module);
+    if (profile == HIRSEL_CODEGEN_DEV) {
+        lowerPacketPrefixes(*llvm::unwrap(module));
+        hirsel_llvm_promote_development_slots(module);
+    }
 #ifdef HIRSEL_PROFILE_FRAME_POINTERS
     hirsel_llvm_configure_codegen(module, 1, frame_limit);
 #else

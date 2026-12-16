@@ -285,7 +285,7 @@ b0:
 b1:
   store a0, v4
   v8: ptr p2 = fnref f2
-  v9: ptr p3, v10: u64 = call rt.spawn[t1, t2] g7 (v1, &a1, v8, v1)
+  v9: ptr p3, v10: u64 = call rt.spawn[t1, t2] g7 (v1, &a1, v8, v1) fail b13
   v11: ptr p3 = const 0x0
   v12: bool = ne v9, v11
   branch v12, b2, b8
@@ -304,7 +304,7 @@ b5:
   step fail b10 at i0 2..3
   v20: bool = try_unwrap v13 arc
   step fail b10 at i0 3..4
-  v21: bool = call f1 g1 (v13)
+  v21: bool = call f1 g1 (v13) fail b10
   step fail b10 at i0 4..5
   v23: u64 = wrapping_add v18, v3
   jump b4(v23)
@@ -313,14 +313,14 @@ b6:
   call rt.work_steps g5 (v22, v2, v2) fail b10 at i0 5..6
   release v17 arc t0
   release v13 arc t0
-  v27: u8, v28: ptr p4 = call rt.join[t2] g8 (v9, &a3)
+  v27: u8, v28: ptr p4 = call rt.join[t2] g8 (v9, &a3) fail b13
   v24: u64 = read a2
   call rt.step_leave g3 ()
   dead s1
   dead s0
   return v24
 b7:
-  v29: u8, v30: ptr p4 = call rt.join[t2] g8 (v9, &a3)
+  v29: u8, v30: ptr p4 = call rt.join[t2] g8 (v9, &a3) fail b13
   call rt.step_leave g3 ()
   return v2
 b8:
@@ -340,6 +340,13 @@ b12:
   release v17 arc t0
   release v13 arc t0
   v33: u8, v34: ptr p4 = call rt.join[t2] g8 (v9, &a3)
+  propagate
+b13:
+  v35: bool, v36: u64 = call rt.step_catch g4 ()
+  branch v35, b14, b15
+b14:
+  return v3
+b15:
   propagate
 }
 fn f1 = n1 g1 {

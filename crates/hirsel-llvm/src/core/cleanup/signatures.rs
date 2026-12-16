@@ -8,6 +8,12 @@ pub(in super::super) fn drop_signature() -> FnSig {
     }
 }
 
+pub(super) fn drop_definition(facts: bool) -> FnSig {
+    let mut sig = drop_signature();
+    sig.params[0].role = facts.then_some(sink::SCOPED_PLACE);
+    sig
+}
+
 pub(in super::super) fn finalizer_signature() -> FnSig {
     // The status byte is an internal result: zero-extended like every CoreIR
     // status (abi::Return::core), so a finalizer's calls agree with its definition.

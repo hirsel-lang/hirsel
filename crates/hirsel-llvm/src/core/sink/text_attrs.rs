@@ -23,8 +23,8 @@ pub(super) fn parameter(out: &mut String, p: &Parameter) {
 }
 pub(super) fn function_parameter(out: &mut String, p: &Parameter) {
     parameter(out, p);
-    if p.task_context {
-        write!(out, " \"{TASK_CONTEXT_ATTRIBUTE}\"").unwrap();
+    if let Some(role) = p.role {
+        write!(out, " \"{role}\"").unwrap();
     }
 }
 pub(super) fn call_attrs(out: &mut String, attrs: &CallAttrs) {

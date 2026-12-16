@@ -7,6 +7,7 @@ mod float_intrinsics;
 mod foreign_attrs;
 mod host_abi;
 mod memory_tests;
+mod packets;
 mod status;
 
 use hirsel_core_eval as eval;
@@ -18,8 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "../../../hirsel-core-rt/testdata/host_memory.rs"]
 mod host_memory;
 
-/// A carrier shadow's storage begins on an emitter temporary; scoped slot
-/// homes (`%s…`) carry markers of their own.
+/// Match carrier shadows on emitter temporaries, excluding scoped slot homes.
 const SHADOW_START: &str = "call void @llvm.lifetime.start.p0(ptr %t";
 
 #[test]
@@ -151,7 +151,7 @@ fn loan_facts_and_diagnostic_off_preserve_abi_and_legal_aliases() {
     let on = emit_ir_with_facts(&module, false, true).unwrap();
     let off = emit_ir_with_facts(&module, false, false).unwrap();
     assert!(on.contains("ptr noalias nofree readonly dereferenceable(24) %p0"));
-    assert!(on.contains("ptr noalias nofree %dest"));
+    assert!(on.contains(r#"ptr noalias nofree "hirsel-scoped-place" %dest"#));
     for function in [2, 3] {
         let name = symbol(&module, FuncId(function));
         let definition = on

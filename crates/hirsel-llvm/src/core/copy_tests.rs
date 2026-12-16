@@ -871,3 +871,77 @@ int main(void) {{
         );
     }
 }
+
+#[test]
+fn selected_payload_stays_private_until_success() {
+    let source = r#"
+declare void @fill(ptr noalias nofree "hirsel-scoped-place", i64)
+declare void @edit(ptr "hirsel-scoped-place")
+declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+define i8 @finish(ptr noalias %out, i1 %right, i1 %fail) {
+entry:
+  %a = alloca [264 x i8], align 8
+  %b = alloca [264 x i8], align 8
+  %pending = alloca [256 x i8], align 8
+  br i1 %right, label %one, label %two
+one:
+  call void @fill(ptr %a, i64 11)
+  br label %join
+two:
+  call void @fill(ptr %b, i64 27)
+  br label %join
+join:
+  %selected = phi ptr [ %a, %one ], [ %b, %two ]
+  %tail = getelementptr i8, ptr %selected, i64 256
+  %status = load i8, ptr %tail
+  call void @llvm.memset.p0.i64(ptr %pending, i8 0, i64 256, i1 false)
+  call void @llvm.memmove.p0.p0.i64(ptr %pending, ptr %selected, i64 256, i1 false)
+  call void @edit(ptr %pending)
+  br i1 %fail, label %refuse, label %done
+refuse:
+  ret i8 1
+done:
+  call void @llvm.memmove.p0.p0.i64(ptr %out, ptr %pending, i64 256, i1 false)
+  ret i8 %status
+}
+"#;
+    let check = r#"
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+extern uint8_t finish(uint8_t *, bool, bool);
+void fill(uint8_t *p, uint64_t n) {
+    for (unsigned i=0; i<264; ++i) p[i] = n+i;
+}
+void edit(uint8_t *p) { p[111] ^= 128; }
+int main(void) {
+    for (int right=0; right<=1; ++right) for (int fail=0; fail<=1; ++fail) {
+        uint8_t out[256] = {0};
+        unsigned n = right ? 11 : 27;
+        assert(finish(out, right, fail) == (fail ? 1 : n));
+        for (unsigned i=0; i<256; ++i)
+            assert(out[i] == (fail ? 0 : (uint8_t)((i+n) ^ (i==111 ? 128 : 0))));
+    }
+}
+"#;
+    let (ir, object) = optimized(source);
+    let moves = |ir: &str| {
+        ir.lines()
+            .filter(|l| l.contains("call void @llvm.mem"))
+            .count()
+    };
+    assert_eq!(moves(&ir), 1, "{ir}");
+    run_object(object, check);
+    let opaque = source.replace(r#"nofree "hirsel-scoped-place""#, "nofree");
+    let (ir, object) = optimized(&opaque);
+    assert_eq!(moves(&ir), 2, "{ir}");
+    run_object(object, check);
+    let retained = source.replace(
+        "call void @edit(ptr %pending)",
+        "call void @edit(ptr %selected)\n  call void @edit(ptr %pending)",
+    );
+    let (ir, object) = optimized(&retained);
+    assert_eq!(moves(&ir), 2, "{ir}");
+    run_object(object, check);
+}

@@ -198,6 +198,7 @@ pub(in crate::core) fn batch(
     body: &Body,
     neutral: &[bool],
     enabled: bool,
+    native: bool,
 ) -> (Vec<Region>, Vec<BTreeMap<usize, Group>>) {
     if !enabled {
         return (
@@ -215,7 +216,7 @@ pub(in crate::core) fn batch(
             if checked.contains(&i) || regions.iter().any(|r| r.covers(i)) {
                 BTreeMap::new()
             } else {
-                super::groups(module, body, neutral, block.insts)
+                super::groups(module, body, neutral, block.insts, native)
             }
         })
         .collect();

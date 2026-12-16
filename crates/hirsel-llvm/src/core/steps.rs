@@ -1,6 +1,5 @@
-//! Exact step batching. A room test covers a group or region; its paid copy
-//! then debits each step where it runs, so the window is exact at every
-//! exit. A short window keeps the checked copy.
+//! Pure runs can debit once. Effectful groups and regions must debit at each
+//! step so the window stays exact on partial exits.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 mod neutral_runtime;
@@ -191,12 +190,66 @@ pub(super) struct Group {
     pub start: usize,
     pub end: usize,
     pub(in crate::core) cost: u64,
+    pub pure: bool,
 }
+
+fn pure(body: &Body, inst: &Inst) -> bool {
+    match inst {
+        Inst::BuiltinUse { .. }
+        | Inst::Const { .. }
+        | Inst::Compare { .. }
+        | Inst::IntArith { .. }
+        | Inst::Convert { .. }
+        | Inst::SimdExtract { .. }
+        | Inst::SimdShuffle { .. }
+        | Inst::SimdTernary { .. } => true,
+        Inst::Simd {
+            op: SimdOp::From | SimdOp::Lanes,
+            ..
+        } => false,
+        Inst::Simd { .. } | Inst::Binary { .. } | Inst::Unary { .. } => !inst.can_fail(body),
+        _ => false,
+    }
+}
+
+// A shared failure edge cannot consume a value defined after the first step.
+fn pure_runs(body: &Body, start: usize, end: usize, groups: &mut BTreeMap<usize, Group>) {
+    let mut at = start;
+    while at < end {
+        let start = at;
+        at += 1;
+        let Inst::Step { fail } = body.insts[start] else {
+            continue;
+        };
+        let mut group = Group {
+            start,
+            end: at,
+            cost: 1,
+            pure: true,
+        };
+        while at < end {
+            match &body.insts[at] {
+                Inst::Step { fail: next } if *next == fail => {
+                    group.cost += 1;
+                    group.end = at + 1;
+                }
+                inst if pure(body, inst) => {}
+                _ => break,
+            }
+            at += 1;
+        }
+        if group.cost > 1 {
+            groups.insert(start, group);
+        }
+    }
+}
+
 pub(super) fn groups(
     module: &Module,
     body: &Body,
     neutral: &[bool],
     range: PoolRange<Inst>,
+    native: bool,
 ) -> BTreeMap<usize, Group> {
     let insts = range.get(&body.insts).unwrap();
     let mut groups = BTreeMap::new();
@@ -217,10 +270,29 @@ pub(super) fn groups(
             }
             at += 1;
         }
-        if cost > 1 && end - start <= 3 * cost as usize {
-            let start = range.start as usize + start;
-            let end = range.start as usize + end;
-            groups.insert(start, Group { start, end, cost });
+        if cost < 2 {
+            continue;
+        }
+        let start = range.start as usize + start;
+        let end = range.start as usize + end;
+        if end - start <= 3 * cost as usize {
+            let fail = body.insts[start].fail(body);
+            let pure = native
+                && body.insts[start..end].iter().all(|i| match i {
+                    Inst::Step { fail: next } => *next == fail,
+                    _ => pure(body, i),
+                });
+            groups.insert(
+                start,
+                Group {
+                    start,
+                    end,
+                    cost,
+                    pure,
+                },
+            );
+        } else if native {
+            pure_runs(body, start, end, &mut groups);
         }
     }
     groups
@@ -238,6 +310,31 @@ impl FunctionEmitter<'_> {
         let ready = Label::new("step_effect_ready", n);
         self.likely(&enough, fast, checked);
         self.block(fast);
+        if group.pure {
+            self.step_paid(&int(group.cost));
+            self.br(ready);
+            self.block(checked);
+            for index in group.start..group.end {
+                if let Inst::Step { fail } = self.body.insts[index] {
+                    self.anchor = self.body.inst_anchors[index];
+                    self.row = index;
+                    self.debug_location = location(self.anchor);
+                    self.step(fail);
+                }
+            }
+            self.br(ready);
+            self.block(ready);
+            for index in group.start..group.end {
+                let inst = &self.body.insts[index];
+                self.debug_location = location(self.body.inst_anchors[index]);
+                match inst {
+                    Inst::Step { .. } => self.ends_after(index),
+                    Inst::Const { .. } => {}
+                    _ => self.inst(inst, index)?,
+                }
+            }
+            return Ok(());
+        }
         let live = self.live.clone();
         for paid in [true, false] {
             self.live = live.clone();

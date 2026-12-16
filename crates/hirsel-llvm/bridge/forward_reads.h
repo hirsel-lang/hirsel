@@ -170,6 +170,90 @@ static bool forwardSnapshot(MemCpyInst &Copy, DominatorTree &DT) {
   return true;
 }
 
+// A selected result can stay in its producer's storage while the caller
+// checks or mutates it. Publishing to the caller still waits for success.
+static bool forwardPrivateMove(MemTransferInst &Copy, DominatorTree &DT) {
+  auto *Dest = dyn_cast<AllocaInst>(Copy.getRawDest());
+  auto *Length = dyn_cast<ConstantInt>(Copy.getLength());
+  Value *Source = Copy.getRawSource();
+  if (!Dest || !Dest->isStaticAlloca() || !Length || Length->getValue().ult(32) ||
+      Copy.isVolatile() || Source->getType() != Dest->getType()) return false;
+  const auto &DL = Copy.getModule()->getDataLayout();
+  auto Size = Dest->getAllocationSize(DL);
+  if (!Size || Size->isScalable() || !Length->equalsInt(Size->getFixedValue())) return false;
+
+  SmallSetVector<Value *, 8> Inputs;
+  if (auto *Join = dyn_cast<PHINode>(Source))
+    for (Value *V : Join->incoming_values()) Inputs.insert(V);
+  else
+    Inputs.insert(Source);
+  for (Value *V : Inputs) {
+    auto *Slot = dyn_cast<AllocaInst>(V);
+    if (!Slot || Slot == Dest || !Slot->isStaticAlloca() || Slot->getAlign() < Dest->getAlign())
+      return false;
+    auto Bytes = Slot->getAllocationSize(DL);
+    if (!Bytes || Bytes->isScalable() || Bytes->getFixedValue() < Size->getFixedValue())
+      return false;
+  }
+
+  SmallSetVector<BasicBlock *, 16> After;
+  BasicBlock *Block = Copy.getParent();
+  After.insert(succ_begin(Block), succ_end(Block));
+  for (unsigned I = 0; I < After.size(); ++I) {
+    if (After[I] == Block) return false;
+    After.insert(succ_begin(After[I]), succ_end(After[I]));
+  }
+  auto Later = [&](Instruction *I) {
+    return I->getParent() == Block ? Copy.comesBefore(I) : After.contains(I->getParent());
+  };
+  SmallVector<Instruction *, 8> Remove;
+  auto Check = [&](SmallSetVector<Value *, 8> &Work, bool Input) {
+    for (unsigned Index = 0; Index < Work.size(); ++Index) {
+      Value *V = Work[Index];
+      for (Use &U : V->uses()) {
+        auto *I = cast<Instruction>(U.getUser());
+        if (I == &Copy) continue;
+        if (auto *Life = dyn_cast<LifetimeIntrinsic>(I)) {
+          if (Later(I) && Life->getIntrinsicID() == Intrinsic::lifetime_start) return false;
+          if (!Input || Later(I)) Remove.push_back(I);
+          continue;
+        }
+        if (auto *Clear = dyn_cast<MemSetInst>(I); !Input && Clear && !Clear->isVolatile() &&
+            V == Dest && I->getParent() == Block && I->comesBefore(&Copy)) {
+          Remove.push_back(I);
+          continue;
+        }
+        if (Input ? Later(I) : !DT.dominates(&Copy, I)) return false;
+        if (isa<GetElementPtrInst>(I) || (Input && isa<PHINode, SelectInst>(I))) {
+          Work.insert(I);
+        } else if (auto *Load = dyn_cast<LoadInst>(I)) {
+          if (!Load->isSimple()) return false;
+        } else if (auto *Store = dyn_cast<StoreInst>(I)) {
+          if (!Store->isSimple() || Store->getPointerOperand() != V || Store->getValueOperand() == V)
+            return false;
+        } else if (auto *Call = dyn_cast<CallBase>(I)) {
+          if ((isa<IntrinsicInst>(I) && !isa<MemIntrinsic>(I)) ||
+              !Call->isArgOperand(&U)) return false;
+          unsigned Arg = Call->getArgOperandNo(&U);
+          Function *F = Call->getCalledFunction();
+          if (!Call->doesNotCapture(Arg) &&
+              !(F && F->getAttributes().hasParamAttr(Arg, "hirsel-scoped-place")))
+            return false;
+        } else return false;
+      }
+    }
+    return true;
+  };
+  SmallSetVector<Value *, 8> Outputs;
+  Outputs.insert(Dest);
+  if (!Check(Outputs, false) || !Check(Inputs, true)) return false;
+  for (auto *I : Remove) I->eraseFromParent();
+  Copy.eraseFromParent();
+  Dest->replaceAllUsesWith(Source);
+  Dest->eraseFromParent();
+  return true;
+}
+
 static bool forwardSnapshotReads(Function &F, FunctionAnalysisManager &AM) {
   SmallVector<MemCpyInst *, 4> Copies;
   for (BasicBlock &BB : F)
