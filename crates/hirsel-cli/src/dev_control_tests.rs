@@ -7,6 +7,84 @@ use crate::launcher::{
 };
 
 #[test]
+fn first_child_startup_failure_survives_restart_in_json_and_text() {
+    use crate::launcher::{
+        dev::{ClassChild, StartupCause},
+        session::{Child, Group, Role, Status},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let state = State::new(None, json!({}));
+    let _server = Server::start(dir.path(), state.clone()).unwrap();
+    let path = socket_path(dir.path()).unwrap();
+    let edit = "a".repeat(64);
+    state.begin(edit.clone()).unwrap();
+    state.finish(Outcome::Activated, None);
+    assert!(
+        query(&path, b"status")
+            .unwrap()
+            .unwrap()
+            .get("first_child_startup_failure")
+            .is_none()
+    );
+    let child = |generation| Child {
+        group: Group {
+            name: "worker".into(),
+            incarnation: 4,
+        },
+        role: Role::Serving(generation),
+    };
+    let first = ClassChild::Ended {
+        child: child(1),
+        status: Status::Code(1),
+        startup_cause: Some(StartupCause::refused(
+            "OpeningShare: executable root grant: 80 bytes requested, 64 available; raise build.root_limit to at least 144 bytes",
+        )),
+    };
+    let expected = json!({"event":"child","phase":"ended","key":"worker","incarnation":4,
+        "generation":"1", "status":"Code(1)","startup_cause":{"source":"control",
+        "code":"OpeningShare","grant":"ExecutableRoot","requested":80,"available":64,"minimum":144}});
+    assert_eq!(child_payload(&first), expected);
+    state.first_failure.set(first).unwrap();
+    let explicit = StartupCause::refused(
+        "OpeningShare: Place Store grant: 80 bytes requested, 64 available; raise the Store opening share to at least 80 bytes",
+    );
+    assert_eq!(
+        json!(explicit),
+        json!({"source":"control","code":"OpeningShare","grant":"StoreShare","requested":80,"available":64,"minimum":80})
+    );
+    let legacy = StartupCause::refused("Full(OpeningShare(requested: 80, available: 64))");
+    assert_eq!(
+        json!(legacy),
+        json!({"source":"control","code":"OpeningShare","requested":80,"available":64})
+    );
+    let later = ClassChild::Ended {
+        child: child(2),
+        status: Status::Code(1),
+        startup_cause: Some(StartupCause::refused(&"secret".repeat(4096))),
+    };
+    assert_eq!(
+        child_payload(&later)["startup_cause"]["code"],
+        "OpenRefused"
+    );
+    assert!(!child_payload(&later).to_string().contains("secret"));
+    assert!(state.first_failure.set(later).is_err());
+    state.active(Some(json!({"generation":"2"})));
+    for request in [b"status".as_slice(), edit.as_bytes()] {
+        let reply = query(&path, request).unwrap().unwrap();
+        assert_eq!(reply["first_child_startup_failure"], expected);
+        assert!(reply["cause"].is_null());
+        assert!(reply.get("last_crash").is_none());
+        let mut env = Envelope::read("dev");
+        env.set_result(reply);
+        present_edit_diagnostic(&mut env);
+        assert_eq!(
+            env.text,
+            [format!("first child startup failure {expected}")]
+        );
+    }
+}
+
+#[test]
 fn serving_crash_survives_reopen_in_status_and_wait() {
     let dir = tempfile::tempdir().unwrap();
     let state = State::new(None, json!({}));

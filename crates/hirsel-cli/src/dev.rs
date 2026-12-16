@@ -891,6 +891,7 @@ fn serve_place(
     });
     let mut control =
         control::State::new(relay.as_ref().map(link::Relay::control), addresses.clone());
+    control.first_failure = catalog.first_failure.clone();
     control.set_timing(options.timing);
     let call_ring = calls::open_shared(&directory.root);
     current.lock().unwrap().set_calls(Arc::clone(&call_ring));

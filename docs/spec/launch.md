@@ -1612,6 +1612,16 @@ or conflicting evidence is refused. Successful recovery reports `Restarted`.
 Status and selected-edit wait retain the member’s most recent `last_crash` for the
 session, including the serving generation, exit reason and any Store error from
 the packed child’s bounded stderr tail. Recovery leaves the edit outcome intact.
+A managed class child that fails before its opening report has a
+`startup_cause` on its `child` end event. Its `source` is `control` for a lifecycle
+refusal or `launcher` for observed exit evidence. The `code` names a fixed
+category. A Store `OpeningShare` shortage reports `requested` and `available`
+bytes. When the child identifies the binding `grant`, dev also reports its
+`minimum` in bytes. An explicit `StoreShare` needs the requested bytes. An
+`ExecutableRoot` needs its current limit plus the shortfall. An exit without
+a more specific cause reports `ExitedBeforeOpen`. Dev omits guest stderr and
+free-form refusal text. Status and selected-edit wait retain the session’s
+`first_child_startup_failure` event across restarts, shared by all members.
 JSON snapshots and events name the member in `subject.place`. Each member
 numbers its own edit attempts. The terminal end record covers the session.
 Use a member directory for status, edit receipts and control. Stopping any

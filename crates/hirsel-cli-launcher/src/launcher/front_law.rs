@@ -42,6 +42,7 @@ exec sleep 60"#]);
         )
         .unwrap();
 
+    rig.launcher.dev = Some(super::dev::CatalogLink::default());
     let child = serving(3);
     rig.ask(launch(0, Mode::Serving(3, serve(0, None))));
     rig.until(|events| {
@@ -87,6 +88,18 @@ exec sleep 60"#]);
         _ => None,
     });
     assert_eq!(status, Some(Status::Signal(libc::SIGTERM)));
+    let dev = rig.launcher.dev.as_mut().unwrap();
+    assert!(matches!(
+        &dev.take_children()[..],
+        [
+            super::dev::ClassChild::Started { .. },
+            super::dev::ClassChild::Ended {
+                startup_cause: None,
+                ..
+            },
+        ]
+    ));
+    assert!(dev.first_failure.get().is_none());
 }
 
 #[test]

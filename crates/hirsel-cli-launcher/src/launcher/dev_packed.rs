@@ -32,6 +32,7 @@ pub enum ClassChild {
     Ended {
         child: Child,
         status: Status,
+        startup_cause: Option<StartupCause>,
     },
 }
 
@@ -48,8 +49,6 @@ pub struct Packed {
     /// Members whose serving child ended while no wait of theirs observed it, with its
     /// status, until [`Packed::reap`] takes it.
     ended: BTreeMap<String, ServingExit>,
-    /// Class children's starts and ends, until [`Packed::reap`] takes them.
-    children: Vec<ClassChild>,
     timing: DevTiming,
     state: PathBuf,
     approval: approval::ClassApproval,
@@ -124,13 +123,20 @@ impl Packed {
             history: BTreeMap::new(),
             members: BTreeMap::new(),
             ended: BTreeMap::new(),
-            children: Vec::new(),
             timing,
             state,
             approval,
             started: (members, headroom),
             _staged: staged,
         })
+    }
+
+    pub fn retain_first_failure(&mut self, first: FirstChildFailure) {
+        self.launcher
+            .dev
+            .as_mut()
+            .expect("package dev Catalog")
+            .first_failure = first;
     }
 
     pub fn set_history(&mut self, member: &str, history: history::History) {
@@ -349,12 +355,7 @@ impl Packed {
                         desk.answer(ask, pin, reply);
                     }
                 }
-                Event::Launched(child, _) => {
-                    if !self.members.contains_key(&child.group.name) {
-                        let store = self.launcher.supervisor.store_of(&child);
-                        self.children.push(ClassChild::Started { child, store });
-                    }
-                }
+                Event::Launched(..) => {}
                 Event::Ended(child, end) => {
                     if let Some(member) = self.member_of(&child) {
                         if let Some(mut old) =
@@ -377,11 +378,6 @@ impl Packed {
                                 store_error,
                             },
                         );
-                    } else if !self.members.contains_key(&child.group.name) {
-                        self.children.push(ClassChild::Ended {
-                            child: child.clone(),
-                            status: end.status,
-                        });
                     }
                     kept.push(Event::Ended(child, end));
                 }
@@ -416,7 +412,11 @@ impl Packed {
         self.turn()?;
         Ok((
             self.ended.remove(member),
-            std::mem::take(&mut self.children),
+            self.launcher
+                .dev
+                .as_mut()
+                .expect("package dev Catalog")
+                .take_children(),
         ))
     }
 

@@ -18,6 +18,7 @@ mod catalog;
 #[path = "dev_desk.rs"]
 mod desk;
 pub(super) use catalog::CatalogLink;
+pub use catalog::{FirstChildFailure, StartupCause};
 use desk::PackedDesk;
 #[path = "dev_history.rs"]
 pub mod history;

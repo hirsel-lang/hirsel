@@ -25,6 +25,11 @@ impl ChildSupervisor {
             self.tokens.remove(&token);
         }
         tail.drain();
+        // Managed class children are guests. Their startup diagnostics use
+        // the lifecycle channel. Do not echo guest stderr into dev output.
+        if self.dev_members.is_some() && self.dev_dirs(&child.group.name).is_none() {
+            return;
+        }
         if status != Status::Code(0)
             && let Some(text) = tail.text()
         {

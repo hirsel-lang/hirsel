@@ -119,6 +119,10 @@ pub fn project(directory: Option<&str>, env: &mut Envelope) -> Result<PathBuf, F
 }
 
 pub fn present_edit_diagnostic(env: &mut Envelope) {
+    if let Some(first) = env.result_ref().get("first_child_startup_failure") {
+        let line = format!("first child startup failure {first}");
+        env.text.push(line);
+    }
     if let Some(crash) = env.result_ref().get("last_crash") {
         let generation = crash["generation"].as_str().unwrap_or("?");
         let reason = crash["reason"].as_str().unwrap_or("unknown");

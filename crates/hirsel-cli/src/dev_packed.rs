@@ -83,6 +83,7 @@ pub(super) struct Catalog {
     home: Option<Arc<directory::AppHome>>,
     places: u64,
     owner: Mutex<Option<Owner>>,
+    pub(super) first_failure: crate::launcher::dev::FirstChildFailure,
 }
 
 /// The thread that owns the started Catalog, and its queue.
@@ -148,6 +149,7 @@ impl Catalog {
             home: None,
             places: 1,
             owner: Mutex::default(),
+            first_failure: Default::default(),
         })
     }
 
@@ -157,6 +159,7 @@ impl Catalog {
             home: Some(home),
             places,
             owner: Mutex::default(),
+            first_failure: Default::default(),
         })
     }
 
@@ -582,6 +585,7 @@ impl<'a> Supervisor<'a> {
             self.directory.store.join("app"),
         );
         let history = self.history.clone();
+        let first = self.catalog.first_failure.clone();
         let answer = self.catalog.submit(true, move |held| {
             if held.packed.is_none() {
                 let (compiler, state, places, program, (timing, policy), telemetry) = start;
@@ -594,7 +598,9 @@ impl<'a> Supervisor<'a> {
                     policy,
                     telemetry,
                 );
-                held.packed = Some(started.map_err(|error| io::Error::other(error.to_string()))?);
+                let mut packed = started.map_err(|error| io::Error::other(error.to_string()))?;
+                packed.retain_first_failure(first);
+                held.packed = Some(packed);
             }
             let packed = held.packed.as_mut().expect("started above");
             if !held.registered.contains(&name) {

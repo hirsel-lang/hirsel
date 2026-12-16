@@ -60,6 +60,7 @@ pub(super) fn edit_state(paths: &[PathBuf], state: &[super::directory::SourceSta
 #[derive(Clone)]
 pub(super) struct State {
     session: Arc<Mutex<Session>>,
+    pub(super) first_failure: crate::launcher::dev::FirstChildFailure,
     link: Option<link::Control>,
     addresses: Arc<Value>,
     desk: Arc<Mutex<Option<DeskEndpoint>>>,
@@ -182,6 +183,7 @@ impl State {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         Self {
+            first_failure: Default::default(),
             session: Arc::new(Mutex::new(Session {
                 id: format!("{}-{}", std::process::id(), started.as_nanos()),
                 counter: 0,
@@ -498,6 +500,9 @@ fn serve(mut peer: UnixStream, state: &State) -> io::Result<()> {
             reply["last_crash"] = crash.clone();
         }
     }
+    if let Some(change) = state.first_failure.get() {
+        reply["first_child_startup_failure"] = child_payload(change);
+    }
     reply["addresses"] = (*state.addresses).clone();
     serde_json::to_writer(&mut peer, &reply)?;
     Ok(())
@@ -766,19 +771,36 @@ pub(super) fn announce_children(
         .try_for_each(|change| announce_child(json, change))
 }
 
-fn announce_child(json: bool, change: &crate::launcher::dev::ClassChild) -> io::Result<()> {
+fn child_payload(change: &crate::launcher::dev::ClassChild) -> Value {
     use crate::launcher::dev::ClassChild;
-    let payload = match change {
+    match change {
         ClassChild::Started { child, store } => json!({
             "event": "child", "phase": "started", "key": child.group.name,
             "incarnation": child.group.incarnation,
             "store": store.as_ref().map(|s| s.display().to_string()),
         }),
-        ClassChild::Ended { child, status } => json!({
-            "event": "child", "phase": "ended", "key": child.group.name,
-            "incarnation": child.group.incarnation, "status": format!("{status:?}"),
-        }),
-    };
+        ClassChild::Ended {
+            child,
+            status,
+            startup_cause,
+        } => {
+            let mut payload = json!({
+                "event": "child", "phase": "ended", "key": child.group.name,
+                "incarnation": child.group.incarnation, "status": format!("{status:?}"),
+            });
+            if let Some(cause) = startup_cause
+                && let crate::launcher::session::Role::Serving(generation) = child.role
+            {
+                payload["generation"] = json!(generation.to_string());
+                payload["startup_cause"] = json!(cause);
+            }
+            payload
+        }
+    }
+}
+
+fn announce_child(json: bool, change: &crate::launcher::dev::ClassChild) -> io::Result<()> {
+    let payload = child_payload(change);
     if json {
         return write_record(json!({"kind":"dev"}), StreamKind::Event, None, payload);
     }
