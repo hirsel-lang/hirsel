@@ -123,6 +123,30 @@ Catalog rows may declare `comparison_pins`, `required_peers`,
 `maximum`, or `guard_b` (the cycles metric used with the instruction
 threshold). Gate values live in the catalog.
 
+## External suites
+
+`render.publish` adds two sections that read result files from `STATE`. Each
+section reports nothing it cannot check. An absent file is shown as
+unmeasured, and a result that fails a check is refused, never shown green.
+A refusal withholds only what failed. A timed run's host must not be one that
+`STATE/deployment.json` lists in `shared_hosts`. A deployment that lists none
+clears no host.
+
+- `STATE/speedtest/results.json` (`hirsel-speedtest/results/1`): vx-lang/SpeedTest
+  at its pinned commit. The Benchmarks Game (10 tasks) and benchLANG (7 tasks)
+  get separate tables of Hirsel against Rust and, when Vx has a verified result,
+  Vx. The run needs one isolated host with pinned CPUs for every subject. A
+  group's suite score appears only when every task of the group has the ratio.
+  mandelbrot is checked exactly at n=200. At n=16000, the page reports the bytes
+  that differ from the C output.
+- `STATE/kyber/<tier>.json` (`hirsel-kyber/results/1`), with raw archives under
+  `STATE/kyber/`: reylosql/kyber at its pinned commit. Each of `hosted` and
+  `self_hosted_paired` gets one table per workload. A `local_functional` run is
+  never shown as a timed score, and no row compares machines.
+
+`speedtest.check` and `kyber.check` apply the hirsel-benchmarks validators'
+rules. Keep the two in step.
+
 ## Correctness jobs
 
 `tools/perf-check-worker --manifest` emits jobs, build inputs, wall budgets,

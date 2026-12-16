@@ -166,8 +166,8 @@ def python_gates(out, reads, root):
     perf_page = perf_feed + [
         "tools/tests/perf_board_fixture.py",
         "tools/perf_board/output.py", "tools/perf_board/render.py", "tools/perf_board/nightly.py",
-        "tools/perf_board/live.py", "tools/perf_board/vopr_status.py",
-        "tools/perf_schedule.py", "tools/perf_build.py", "bench/core-std/cases.json",
+        "tools/perf_board/live.py", "tools/perf_board/vopr_status.py", "tools/perf_board/speedtest.py",
+        "tools/perf_board/kyber.py", "tools/perf_schedule.py", "tools/perf_build.py", "bench/core-std/cases.json",
     ] + check_jobs
     perf_scheduler = [
         "tools/perf-schedule", "tools/perf_schedule.py", "tools/perf_schedule_worker.py",
@@ -224,7 +224,8 @@ def python_gates(out, reads, root):
            "bench/cross-place/cross_place_bench.py", "bench/structures/structures_bench.py",
            "tools/perf_board/controller.py", "tools/perf_board/nightly.py", "tools/perf_board/output.py",
            "tools/perf_board/render.py", "tools/perf_board/planner.py", "tools/perf_board/wire.py",
-           "tools/perf_board/vopr_status.py", "tools/perf_board/README.md", "tools/perf-nightly",
+           "tools/perf_board/vopr_status.py", "tools/perf_board/speedtest.py", "tools/perf_board/kyber.py",
+           "tools/perf_board/README.md", "tools/perf-nightly",
            tools_lib_map["tools/lib/__init__.py"], tools_lib_map["tools/lib/atomic.py"],
            "tools/loopback_peer.py", "tools/perf_producer.py", "tools/perf_board_guest.py",
            "tools/perf_core_lease.py", "tools/perf-i9-lease"])
@@ -269,6 +270,8 @@ def python_gates(out, reads, root):
                                                              "tools/perf_core_lease.py", "core/tools/bench_cpus.py"]),
         ("test-sim-campaign", "tools/test_sim_campaign.py", ["tools/sim-campaign"]),
         ("test-perf-nightly", "tools/tests/perf_nightly.py", nightly_inputs),
+        ("test-perf-board-suites", "tools/tests/perf_board_suites.py",
+         ["tools/perf_board/speedtest.py", "tools/perf_board/kyber.py", "tools/perf_board/wire.py"]),
         ("test-perf-nightly-verdicts", "tools/tests/perf_nightly_verdicts.py",
          nightly_inputs + ["tools/tests/perf_nightly.py"]),
         ("test-perf-metric-contract", "tools/tests/perf_metric_contract.py",

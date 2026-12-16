@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from perf_board import output, wire
+from perf_board import kyber, output, speedtest, wire
 from perf_board.nightly import (COUNT, COVERAGE, CORE_STD, CROSS_PLACE_ARMS, CROSS_PLACE_ROWS, FAILED, OUTCOMES,
                                 row_metrics)
 from perf_board.vopr_status import stale_since
@@ -196,7 +196,8 @@ def publish(store, catalog, destination, *, wait=True):
             checks = store.check_status(db=db)
             generation = db.execute("SELECT version FROM page_generation WHERE id=1").fetchone()[0]
             rendered = db.execute("SELECT acknowledged_generation FROM page_render WHERE id=1").fetchone()[0]
-        content = f"# Hirsel performance\n\n{correctness(catalog, checks)}\n\n{nightly(store.base)}\n".encode()
+        content = (f"# Hirsel performance\n\n{correctness(catalog, checks)}\n\n{nightly(store.base)}\n\n"
+                   f"{speedtest.section(store.base)}\n\n{kyber.section(store.base)}\n").encode()
         previous = None
         with suppress(FileNotFoundError):
             previous = destination.read_bytes()

@@ -100,6 +100,16 @@ def decode(raw):
     return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
 
 
+def shared_hosts(state):
+    """The hosts `STATE/deployment.json` lists as shared (never timed), or None when it lists none."""
+    try:
+        hosts = decode((state / "deployment.json").read_bytes())["shared_hosts"]
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    valid = isinstance(hosts, list) and hosts and all(isinstance(h, str) and h for h in hosts)
+    return frozenset(hosts) if valid else None
+
+
 def host_fields(host, *, partial=False):
     fields = {"id", "class", "cpu_model", "core_kind", "cpus", "kernel", "environment"}
     object_fields(host, set() if partial else fields, fields if partial else set())
