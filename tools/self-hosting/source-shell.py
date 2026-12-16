@@ -35,9 +35,9 @@ def worker_units(work):
                "foreign_header", "lean_bindings", "lsp_format", "sizing_evidence"}
     if not reports < workers:
         raise SystemExit(f"unexpected report workers: {reports - workers}")
-    audits = {"lean_audit", "test_report", "lean_syntax", "request_envelope", "eval_desk_package",
-              "dev_session_plan", "graph_delta", "rebind_plan"}
-    groups = {"workers": workers - reports - audits, "reports": reports, "audits": audits}
+    audits = {"lean_audit", "test_report", "lean_syntax", "request_envelope", "eval_desk_package"}
+    plans = {"dev_session_plan", "graph_delta", "rebind_plan", "dev_classes"}
+    groups = {"workers": workers - reports - audits - plans, "reports": reports, "audits": audits, "plans": plans}
     (work / "worker-groups").write_text("\n".join(groups) + "\ngraph\n")
     graph = ["core.sha3 sha3", "std.sha256 sha256", "std.float float", "std.float float-ieee", "std.float float-math"]
     graph.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module not in declared)
@@ -52,6 +52,8 @@ def worker_units(work):
     for group, members in groups.items():
         selected = members | {"meter", "exec", "guest", "ml_verify"}
         units = ["core.sha3 sha3"]
+        if "dev_classes" in members:
+            units.append("std.sha256 sha256")
         units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
         (work / f"{group}.units").write_text("\n".join(units) + "\n")
         main = arm.sub(lambda match: match[0] if match[1] in members else "", shell)
@@ -190,6 +192,8 @@ def check_workers(work, workers):
     observe(b"\0" + words(2) + fields(b"run", b"--rebind-dir=data=."), b"\1", "rebind_plan")
     observe(b"\0" + words(3) + fields(b"run", b"--", b"--rebind-dir"), b"\0", "rebind_plan")
     compare("rebind_plan", b"\1" + fields(b"run") + words(2) + fields(b"rebind", b"a=b", b"backend", b"native, eval "))
+    compare("dev_classes", b"\1" + words(0))
+    compare("dev_classes", b"\1" + words(1) + fields(b"app") + words(0, 0))
     app = fields(b"local/app") + tags(1)
     dep = fields(b"local/dep") + tags(2)
     delta = app + words(1) + app + words(0, 2) + app + b"\1\0" + words(1) + dep + dep + b"\1\0" + words(0)
