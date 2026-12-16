@@ -326,14 +326,16 @@ impl Cx<'_, '_, '_> {
         right: ValueId,
         n: NodeId,
     ) -> ValueId {
-        let result = self.value(Ty::Scalar(Scalar::U64));
+        let u64_ = Ty::Scalar(Scalar::U64);
+        let result = self.value(u64_);
+        let fail = op.can_fail(u64_).then(|| self.fail_to(n)).flatten();
         self.inst(
             Inst::Binary {
                 result,
                 op,
                 left,
                 right,
-                fail: None,
+                fail,
             },
             n,
         );
@@ -645,13 +647,14 @@ impl Cx<'_, '_, '_> {
             [Arg::Address(from), Arg::Address(blob), Arg::Value(at)],
         );
         let results = PoolRange::push(&mut self.b.pools.values, []);
+        let fail = self.fail_to(n);
         let call = CallId(self.b.calls.len() as u32);
         self.b.calls.push(CallSite {
             callee: Callee::Direct(function),
             signature,
             args,
             results,
-            fail: None,
+            fail,
             cold: false,
         });
         self.inst(Inst::Call { call }, n);

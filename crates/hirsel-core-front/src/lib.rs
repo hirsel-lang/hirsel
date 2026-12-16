@@ -849,5 +849,7 @@ mod tests_pattern_loans;
 mod tests_qualified_variants;
 #[cfg(test)]
 mod tests_remade_join;
+#[cfg(test)]
+mod tests_step_scopes;
 
 pub use hirsel_core_ids::cost_scope;

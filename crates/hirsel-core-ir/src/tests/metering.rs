@@ -757,3 +757,126 @@ b2:
         );
     wf::module(&load("compact locator width", &metadata)).unwrap();
 }
+
+#[test]
+pub(super) fn local_step_scopes_classify_drops_and_unreachable_precisely() {
+    for (field, fallible) in [
+        ("rc t0", true),
+        ("arc t0", true),
+        ("shared t0", true),
+        ("ownfn g5", true),
+        ("held", true),
+        ("rc t2", false),
+        ("arc t2", false),
+        ("shared t2", false),
+        ("seq t2", false),
+        ("array 0 ownfn g5", false),
+    ] {
+        for (mode, param, cleanup, release) in [
+            ("take", "t1", "drop a0 t1", "\n  drop a0 t1"),
+            ("mut", "t3", "seq_truncate a0, v2 t1", ""),
+        ] {
+            let fixture = format!(
+                r#"core v1
+type t0 = resource "Fallible" drop f1 {{ value: u64 }}
+type t1 = own "Holder" {{ inner: {field} }}
+type t2 = own "Plain" {{ value: u64 }}
+type t3 = own "Holders" {{ items: seq t1 }}
+sig g0 = (&{mode} {param}) -> ()
+sig g1 = (borrow mut(node t0)) -> ()
+sig g2 = (u64) -> (bool, u64)
+sig g3 = () -> ()
+sig g4 = () -> (bool, u64)
+sig g5 = (borrow view(token env)) -> ()
+inst n0 = p@0/m/step_drop [] []
+inst n1 = core@1/scope_test/Fallible.drop [] []
+fn f0 = n0 g0 {{
+  addr a0 = v0 : {param}
+b0(v0: ptr(place {param})):
+  step
+  address a0
+  v1: u64 = const 8
+  v2: u64 = const 0
+  v3: bool, v4: u64 = call rt.step_enter g2 (v1)
+  branch v3, b1, b3
+b1:
+  {cleanup} fail b2
+  call rt.step_leave g3 ()
+  return
+b2:
+  v5: bool, v6: u64 = call rt.step_catch g4 ()
+  branch v5, b4, b5
+b3:{release}
+  return
+b4:
+  return
+b5:
+  propagate
+}}
+fn f1 = n1 g1 {{
+b0(v0: ptr(node t0)):
+  raise unwrap
+}}
+"#,
+            );
+            let explicit = load("step scope explicit drop", &fixture);
+            for verify in [wf::metering_with_budget, wf::metering_strict_with_budget] {
+                verify(&explicit, &crate::decode::DecodeBudget::fixture().debit())
+                    .unwrap_or_else(|e| panic!("{cleanup} {field}: {e}"));
+            }
+            let implicit = fixture
+                .replace(" fail b2", "")
+                .replace(
+                    "b2:\n  v5: bool, v6: u64 = call rt.step_catch g4 ()\n  branch v5, b4, b5\n",
+                    "",
+                )
+                .replace("b4:\n  return\nb5:\n  propagate\n", "")
+                .replace("b3", "b2");
+            let implicit = load("step scope implicit drop", &implicit);
+            for verify in [wf::metering_with_budget, wf::metering_strict_with_budget] {
+                let checked = verify(&implicit, &crate::decode::DecodeBudget::fixture().debit());
+                if fallible {
+                    assert!(
+                        matches!(checked, Err(wf::Error::Invalid(ref why)) if why.contains("unbalanced local step scope")),
+                        "{cleanup} {field}: {checked:?}"
+                    );
+                } else {
+                    checked.unwrap_or_else(|e| panic!("{cleanup} {field}: {e}"));
+                }
+            }
+        }
+    }
+
+    let unreachable_after_diverging_call = r#"core v1
+sig g0 = () -> ()
+sig g1 = (u64) -> (bool, u64)
+sig g2 = () -> (bool, u64)
+inst n0 = p@0/m/step_unreachable [] []
+inst n1 = p@0/m/diverge [] []
+fn f0 = n0 g0 {
+b0:
+  step
+  v0: u64 = const 8
+  v1: bool, v2: u64 = call rt.step_enter g1 (v0)
+  branch v1, b1, b3
+b1:
+  call f1 g0 () fail b2
+  unreachable
+b2:
+  v3: bool, v4: u64 = call rt.step_catch g2 ()
+  branch v3, b3, b4
+b3:
+  return
+b4:
+  propagate
+}
+fn f1 = n1 g0 {
+b0:
+  raise unwrap
+}
+"#;
+    let module = load("step scope unreachable", unreachable_after_diverging_call);
+    for verify in [wf::metering_with_budget, wf::metering_strict_with_budget] {
+        verify(&module, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
+    }
+}

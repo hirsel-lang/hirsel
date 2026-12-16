@@ -25,7 +25,11 @@ impl Cx<'_, '_, '_> {
                 | KeyOp::Place
                 | KeyOp::Strong
         );
-        if walks { self.fail_to(n) } else { None }
+        if walks || self.open_scopes() {
+            self.fail_to(n)
+        } else {
+            None
+        }
     }
 }
 

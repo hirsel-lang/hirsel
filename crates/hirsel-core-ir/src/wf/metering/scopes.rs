@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn check(b: &Body, budget: &Debit<'_>) -> Result<(), Error> {
+pub(super) fn check(m: &Module, b: &Body, budget: &Debit<'_>) -> Result<(), Error> {
     let scratch = budget.scratch();
     let mut scopes = false;
     for call in &b.calls {
@@ -22,6 +22,7 @@ pub(super) fn check(b: &Body, budget: &Debit<'_>) -> Result<(), Error> {
     scratch.reserve(&mut work, b.blocks.len())?;
     depths[0] = Some(0usize);
     work.push(0usize);
+    let mut fallible_drops = std::collections::HashMap::new();
     let invalid = || Error::Invalid("unbalanced local step scope".into());
     while let Some(bi) = work.pop() {
         scratch.check()?;
@@ -46,19 +47,34 @@ pub(super) fn check(b: &Body, budget: &Debit<'_>) -> Result<(), Error> {
             if let Some(t) = row.fail(b) {
                 send(t, depth)?;
             } else if depth > 0 {
-                if let Inst::Address { address, .. } = row {
-                    for step in b.addresses[address.index()]
-                        .steps
-                        .get(&b.pools.steps)
-                        .unwrap_or_default()
-                    {
-                        scratch.check()?;
-                        if matches!(step, Step::Element(_)) {
+                match *row {
+                    Inst::Address { address, .. } => {
+                        for step in b.addresses[address.index()]
+                            .steps
+                            .get(&b.pools.steps)
+                            .unwrap_or_default()
+                        {
+                            scratch.check()?;
+                            if matches!(step, Step::Element(_)) {
+                                return Err(invalid());
+                            }
+                        }
+                    }
+                    Inst::Drop { ty, .. } | Inst::SeqTruncate { ty, .. } => {
+                        let can_fail = if let Some(&v) = fallible_drops.get(&ty) {
+                            v
+                        } else {
+                            scratch.allocation::<(TypeId, bool)>(2)?;
+                            let v = super::super::frame::drop_can_fail(m, ty);
+                            fallible_drops.insert(ty, v);
+                            v
+                        };
+                        if can_fail {
                             return Err(invalid());
                         }
                     }
-                } else if row.can_fail(b) {
-                    return Err(invalid());
+                    _ if row.can_fail(b) => return Err(invalid()),
+                    _ => {}
                 }
             }
             if let Inst::Call { call } = row {
@@ -104,6 +120,7 @@ pub(super) fn check(b: &Body, budget: &Debit<'_>) -> Result<(), Error> {
             Terminator::Raise {
                 cleanup: Some(t), ..
             } => send(t, depth)?,
+            Terminator::Unreachable => {}
             _ if depth != 0 => return Err(invalid()),
             _ => {}
         }

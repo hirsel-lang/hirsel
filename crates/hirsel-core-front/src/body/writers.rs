@@ -1074,7 +1074,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     }
     pub(super) fn round8(&mut self, x: ValueId, n: NodeId) -> Option<ValueId> {
         let seven = self.u64k(7, n)?;
-        let up = self.add(x, seven, n);
+        let (up, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, x, seven, n);
         let mask = self.u64k(!7, n)?;
         Some(self.word_op(BinaryOp::BitAnd, up, mask, n))
     }

@@ -171,7 +171,7 @@ fn check(module: &Module, budget: &Debit<'_>, checks: Checks) -> Result<(), Erro
         let Some(body) = &function.body else { continue };
         let local = scratch.scratch();
         if checks.scopes {
-            scopes::check(body, &local)?;
+            scopes::check(module, body, &local)?;
         }
         let facts = bulk::Facts::new(body, &local)?;
         let mut paid =

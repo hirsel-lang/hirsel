@@ -498,12 +498,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let fits = self.map_compare(CompareOp::Le, live, slots, n);
         self.require_invariant(fits, n);
         let carrier = self.map_root(header, n)?;
+        let fail = self
+            .e
+            .runs_code(entry.place)
+            .then(|| self.fail_to(n))
+            .flatten();
         self.inst(
             Inst::SeqTruncate {
                 carrier,
                 to: live,
                 ty: entry.place,
-                fail: None,
+                fail,
             },
             n,
         );
@@ -645,26 +650,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         result
     }
     fn map_binary(&mut self, op: BinaryOp, left: ValueId, right: ValueId, n: NodeId) -> ValueId {
-        let arithmetic = match op {
-            BinaryOp::Add => Some(ArithOp::Add),
-            BinaryOp::Sub => Some(ArithOp::Sub),
-            _ => None,
-        };
-        if let Some(op) = arithmetic {
-            return self.list_arith(op, ArithMode::Wrapping, left, right, n).0;
+        match op {
+            BinaryOp::Add => {
+                self.list_arith(ArithOp::Add, ArithMode::Wrapping, left, right, n)
+                    .0
+            }
+            BinaryOp::Sub => {
+                self.list_arith(ArithOp::Sub, ArithMode::Wrapping, left, right, n)
+                    .0
+            }
+            _ => self.word_op(op, left, right, n),
         }
-        let result = self.value(Ty::Scalar(Scalar::U64));
-        self.inst(
-            Inst::Binary {
-                result,
-                op,
-                left,
-                right,
-                fail: None,
-            },
-            n,
-        );
-        result
     }
     fn map_cast(&mut self, to: Ty, operand: ValueId, mode: ConvertMode, n: NodeId) -> ValueId {
         let result = self.value(to);

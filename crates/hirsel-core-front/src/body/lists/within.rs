@@ -185,14 +185,16 @@ impl Cx<'_, '_, '_> {
     }
 
     fn word(&mut self, op: BinaryOp, left: ValueId, right: ValueId, n: NodeId) -> ValueId {
-        let result = self.value(Ty::Scalar(Scalar::U64));
+        let u64_ = Ty::Scalar(Scalar::U64);
+        let result = self.value(u64_);
+        let fail = op.can_fail(u64_).then(|| self.fail_to(n)).flatten();
         self.inst(
             Inst::Binary {
                 result,
                 op,
                 left,
                 right,
-                fail: None,
+                fail,
             },
             n,
         );

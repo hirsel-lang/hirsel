@@ -114,7 +114,7 @@ pub(super) fn obligations(
                             v
                         } else {
                             scratch.allocation::<(TypeId, bool)>(2)?;
-                            let v = drop_can_fail(&m.types, ty);
+                            let v = drop_can_fail(m, ty);
                             fallible_drops.insert(ty, v);
                             v
                         }
@@ -230,7 +230,7 @@ pub(super) fn obligations(
     Ok(())
 }
 
-fn drop_can_fail(rows: &[Row], ty: TypeId) -> bool {
+pub(super) fn drop_can_fail(m: &Module, ty: TypeId) -> bool {
     use hirsel_core_layout::Body;
 
     let mut seen = std::collections::HashSet::new();
@@ -239,12 +239,13 @@ fn drop_can_fail(rows: &[Row], ty: TypeId) -> bool {
         if !seen.insert(ty) {
             continue;
         }
-        let Some(row) = rows.get(ty.index()) else {
+        let Some(row) = m.types.get(ty.index()) else {
             return true;
         };
         let mut calls =
             |f: &hirsel_core_layout::Field| field_drop_can_fail(&f.ty, &mut |r| work.push(r));
         if row.finalizer.is_some()
+            || (m.store_teardown && row.name == crate::law::STORE_DB_TYPE)
             || match &row.body {
                 Body::Record(fields) => fields.iter().any(calls),
                 Body::Variant(cases) => cases.iter().any(|case| case.fields.iter().any(&mut calls)),

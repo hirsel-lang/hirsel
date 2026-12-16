@@ -125,13 +125,14 @@ impl Cx<'_, '_, '_> {
     }
     pub(super) fn add(&mut self, left: ValueId, right: ValueId, n: NodeId) -> ValueId {
         let result = self.value(Ty::Scalar(Scalar::U64));
+        let fail = self.fail_to(n);
         self.inst(
             Inst::Binary {
                 result,
                 op: BinaryOp::Add,
                 left,
                 right,
-                fail: None,
+                fail,
             },
             n,
         );
@@ -146,13 +147,14 @@ impl Cx<'_, '_, '_> {
     }
     pub(super) fn mul(&mut self, left: ValueId, right: ValueId, n: NodeId) -> ValueId {
         let result = self.value(Ty::Scalar(Scalar::U64));
+        let fail = self.fail_to(n);
         self.inst(
             Inst::Binary {
                 result,
                 op: BinaryOp::Mul,
                 left,
                 right,
-                fail: None,
+                fail,
             },
             n,
         );
