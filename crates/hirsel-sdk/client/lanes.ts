@@ -362,9 +362,10 @@ export function owner(lanes: LeasedStreams, row: Done): Lane | undefined {
   if (pending?.inflight && !pending.http && pending.p === row.p) return lane;
 }
 // A new call at the stream's next position. It is untouched while only this installation has held its key.
-export const pendingFor = (record: StreamRecord, call: QueuedCall, installation: bigint): Pending => {
+export const pendingFor = (record: StreamRecord, call: QueuedCall, installation: bigint, managed = false): Pending => {
   const queue = call.queueItem?.key ?? call.queue;
   return {
+    ...(managed && {managed: true}),
     p: record.next, intent: call.intent, order: call.order, want: call.want, args: call.args, slot: call.binding?.slot ?? 0, inflight: false,
     untouched: record.minter === installation, remintsLeft: 1, ...(call.http && {http: call.http}), ...(queue && {queue}),
   };

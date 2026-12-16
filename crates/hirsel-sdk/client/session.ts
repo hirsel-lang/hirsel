@@ -1,6 +1,6 @@
 import {OrderedDispatch} from './ordered.js';
 import {ClientError, connectionError, type BoundSettings, type Options, type State} from './client-api.js';
-import {afterTurn, defaultClock, type Clock, type Socket} from './browser.js';
+import {afterTurn, openBrowserSocket, defaultClock, type Clock, type Socket} from './browser.js';
 import {fresh, runMemoryInstallation, sameCaller, validCaller, tryMemoryLock, unlockMemoryLock, maxU64, randomGeneration, type Caller, type Installation, type InstallationRows,
   type Lease, type MemoryLedger, type MemorySlot, type QueueEdits, type Stored, type StreamEdits, type StreamId, type StreamRecord} from './persistence.js';
 import {Subscriptions} from './subscriptions.js';
@@ -8,25 +8,38 @@ import {Snapshots} from './snapshots.js';
 import type {Basis, KeptImages, PinResult} from './kept.js';
 import {eventCallback} from './event.js';
 import {PublicationDriver} from './publication-driver.js';
-import {canReconnect, credential, type Event, type Phase} from './state.js';
-import {pendingIntents, setPreparingPhase, setSentPhase, step, type KernelEvent, type KernelState, type SessionAction, type Transition} from './kernel.js';
+import {admission, managedFrames, managedProtocol, current, canReconnect, credential, type Admission, type Event, type Phase} from './state.js';
+import {recordOffer, pendingIntents, setPreparingPhase, setSentPhase, step, type KernelEvent, type KernelState, type SessionAction, type Transition} from './kernel.js';
 import type {Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect} from './protocol/step.js';
 import type {Codec} from './protocol/codec.js';
 import {RecoveryDriver} from './recovery-driver.js';
 import {Fifo} from './fifo.js';
 import {Inbox} from './inbox.js';
-import {Frame as protocolFrame, type Done, type Frame, type Want, type WindowWant} from './protocol/frame.js';
+import {subprotocol, Frame as protocolFrame, type Done, type Frame, type Want, type WindowWant} from './protocol/frame.js';
 import {CallWriter, type OrderedFrameScratch} from './credit.js';
-import {LeasedStreams, PendingLanes, owedRecoveries, collectAnswers, inspectOutcomes,
+import {callDemand, LeasedStreams, PendingLanes, owedRecoveries, collectAnswers, inspectOutcomes,
   KeyedTime, type Binding, type Completion, type FindBinding, type Lane, type Leased, type QueuedCall} from './lanes.js';
 import {Queues, type Item} from './queues.js';
 import {credentialUsable, HttpAuthority, ReleaseObserver} from './delivery.js';
 import type {Outcome} from './outcome.js';
+import {LinkProbe} from './round-trip.js';
+import type {Sub} from './image.js';
+import {digestHex} from './kept.js';
+
+// Offered after `subprotocol`. A Place on another wire revision selects it, then sends Close 4405.
+const neutralSubprotocol = 'hirsel';
+// The fixed prefix of the subprotocol entry that carries a page's credential; the rest of the
+// entry is the token in unpadded base64url.
+const bearerEntry = 'hirsel.bearer.';
+function base64url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let at = 0; at < bytes.length; at += 8192) binary += String.fromCharCode(...bytes.subarray(at, at + 8192));
+  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+}
 
 // The state of one open client and the plumbing every part of it shares: the serialized work
 // queue, the kernel step, storage writes under the installation lock, and timers. `Client` in
 // live.ts adds the session's behaviour.
-// The checked JavaScript build has no abstract members, so `Client` overrides these bodies.
 const completed = Promise.resolve();
 const silent = () => {};
 function absent(): never { throw new Error('Session member not provided'); }
@@ -40,6 +53,44 @@ export abstract class Session {
   protected readonly recovery: RecoveryDriver;
   protected readonly httpAuthority: HttpAuthority;
   protected caller: Caller | null;
+  protected readonly managed: boolean;
+  protected authority?: Admission;
+  private managedScope?: string;
+
+  get admission(): Admission | undefined {
+    return this.state === 'Ready' && this.phase.tag === 'Ready' && this.socket ? this.authority : undefined;
+  }
+  protected canCall(): boolean { return !this.managed || this.admission?.mode === 'Call'; }
+  protected acceptAdmission(frame: Extract<Frame, {tag: 'Welcome'}>): boolean {
+    const [caller, , , , , digest, , , , , history, branch] = frame.values;
+    const grant = admission(frame);
+    if (!grant || caller.issuer === 1 || !caller.subject.length || digest.length !== 32 || !this.socket) return false;
+    this.authority = Object.freeze(grant);
+    this.managedScope = [digestHex(digest), history.hi, history.lo, branch].join(':');
+    this.caller = caller;
+    return true;
+  }
+  private invalidateAdmission(): void {
+    const changed = this.managed && this.authority !== undefined;
+    this.authority = undefined;
+    this.publications.invalidate(!this.managed, changed);
+  }
+  protected async leaveAdmission(): Promise<void> {
+    this.invalidateAdmission();
+    this.kernel.latest = this.kernel.bookmark = undefined;
+    const error = new ClientError('CallerChanged');
+    for (const call of this.calls) call.reject(error);
+    this.calls.clear();
+    for (const lane of [...this.lanes.values()]) {
+      if (lane.record.pending) lane.call?.resolve({tag: 'LocallyUnknown'});
+      this.removeLeased(lane);
+      await lane.lease.release();
+    }
+    await this.queues.release(error);
+    this.reduce({tag: 'Forget'});
+    this.caller = null;
+    this.managedScope = undefined;
+  }
   protected lanes = new Map<number, Lane>();
   protected readonly lanesList: Lane[] = [];
   protected lanesEpoch = 0;
@@ -100,7 +151,10 @@ export abstract class Session {
   protected readonly release = new ReleaseObserver();
   protected readonly snapshots: Snapshots;
   /** The installation's kept images: durable pins and their offline reopen policy. */
-  get kept(): KeptImages { return this.snapshots.kept; }
+  get kept(): KeptImages {
+    if (this.managed) throw new ClientError('OfflineDenied');
+    return this.snapshots.kept;
+  }
   private basis(): Basis | undefined {
     const phase = this.phase, domain = this.kernel.positionDomain;
     if (phase.tag !== 'Ready' || !this.socket || !domain || this.release.deployment?.length !== 32) return;
@@ -109,6 +163,7 @@ export abstract class Session {
   /** Pins the image the handle's interest holds now, at most `maxBytes` of content, or refuses it
    * when null: the query's declaration does not permit a durable pin. A released handle pins nothing. */
   pin(handle: object, maxBytes: number | null): Promise<PinResult> {
+    if (this.managed) return Promise.resolve({tag: 'Refused', reason: 'OfflineDenied'});
     const sub = this.subscriptions.held(handle);
     if (!sub) return Promise.resolve({tag: 'Refused', reason: 'Released'});
     return this.snapshots.pin(sub, maxBytes);
@@ -117,12 +172,17 @@ export abstract class Session {
    * tombstone and no later image refreshes it. A released handle holds no record. */
   withdraw(handle: object): Promise<void> {
     const sub = this.subscriptions.held(handle);
+    if (this.managed && sub) {
+      this.endInterest(sub, 'Revoked');
+      return Promise.resolve();
+    }
     return sub ? this.snapshots.withdraw(sub) : Promise.resolve();
   }
   /** Binds `caller` now, online or offline, without waiting for a Welcome: every subscription ends,
    * no snapshot or kept image of the previous Caller survives, and its intents stay stored. A
    * connection reopens so the next Welcome proves the account (CLIENT-SPEC §6 "Caller"). */
   async switchCaller(caller: Caller): Promise<void> {
+    if (this.managed) throw new ClientError('WelcomeRequired');
     if (!validCaller(caller)) throw new TypeError('InvalidCaller');
     await this.enqueue(async () => {
       const tag = this.phase.tag, connected = !canReconnect(this.phase) && tag !== 'Initial' && tag !== 'SubjectTooLong';
@@ -135,12 +195,16 @@ export abstract class Session {
   }
   // Ends every subscription without a frame to the Place: each handle's last unit is `Ended`.
   protected endSubscriptions(reason: string): void {
-    for (const sub of [...this.subscriptions.entries]) {
-      const handles = this.subscriptions.ids(sub);
-      this.subscriptions.remove(sub);
-      this.reduce({tag: 'Host', value: {tag: 'Unsubscribe', value: sub.handle}});
-      for (const handle of handles) this.publications.emit({tag: 'Ended', handle, reason, fates: []});
+    for (const sub of [...this.subscriptions.entries]) this.endInterest(sub, reason);
+  }
+  private endInterest(sub: Sub, reason: string): void {
+    const handles = this.subscriptions.ids(sub);
+    this.subscriptions.remove(sub);
+    const {effects} = this.reduce({tag: 'Host', value: {tag: 'Unsubscribe', value: sub.handle}});
+    if (this.managed) for (const {operation, request} of effects) {
+      if (request.tag === 'Send') this.writeFrame(request.value, this.phase.epoch, operation);
     }
+    for (const handle of handles) this.publications.emit({tag: 'Ended', handle, reason, fates: []});
   }
   protected readyResolve!: () => void;
   protected readyReject!: (error: unknown) => void;
@@ -148,19 +212,20 @@ export abstract class Session {
   protected constructor(protected readonly options: Options, state: Installation, protected readonly wants: Want[],
     protected readonly bindingFor: FindBinding, leased: readonly Leased[], protected readonly settings: BoundSettings, opened: KernelState) {
     this.generation = state.generation; this.installationId = state.installation;
-    this.frameCodec = options.frame ?? protocolFrame;
+    this.managed = options.managed === true;
+    this.frameCodec = this.managed ? managedFrames() : options.frame ?? protocolFrame;
     const nativeCodec = this.frameCodec === protocolFrame;
     this.plainReduce = this.reduce === Session.prototype.reduce;
     // The kernel copies the request at admission. MemoryStorage can preserve
     // that copy while the request bytes and want stay inside the client.
     this.recovery = new RecoveryDriver(options.storage, {installation: state.installation, generation: state.generation},
       () => this.run({tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown'}), nativeCodec && options.returnedError === undefined);
-    this.caller = state.caller;
+    this.caller = this.managed ? null : state.caller;
     for (const [stream, lease, binding] of leased) this.addLeased(stream, state.streams[stream], lease, binding);
     this.clock = options.clock ?? defaultClock;
     this.keyed = new KeyedTime(this.clock);
     this.queues = new Queues({storage: options.storage, scope: {installation: state.installation, generation: state.generation},
-      clock: this.clock, ageMs: settings.queueAgeMs, caller: () => this.caller, bindingFor, returnedError: options.returnedError,
+      managedScope: () => this.managedScope, clock: this.clock, ageMs: settings.queueAgeMs, caller: () => this.caller, bindingFor, returnedError: options.returnedError,
       locked: fn => this.installationLock(fn), patch: (streams, queue) => this.patchStorage(streams, queue),
       admitMemory: (records, slots, count) => this.admitMemory(records, slots, count),
       admitMemoryLocked: (records, slots, count) => this.admitMemoryLocked(records, slots, count),
@@ -177,19 +242,22 @@ export abstract class Session {
       leaseLost: () => this.apply({tag: 'LeaseLost', value: this.kernel.lease ?? 0n})});
     this.ordered = new OrderedDispatch({
       fence: async () => {
-        await this.writeStorage(fresh(this.installationId));
-        await this.snapshots.clear();
+        if (!this.managed) {
+          await this.writeStorage(fresh(this.installationId));
+          await this.snapshots.clear();
+        }
         await this.run({tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown'});
       },
       capacity: (stream, p, request, reply) => eventCallback(() => options.onQueueCapacity?.(stream, p, request, reply)),
       recovered: items => this.publications.recovered(items), resubscribe: () => this.subscribeAll(),
       undecided: queue => this.publications.undecided(queue),
       gone: slot => this.absent.has(slot),
+      managed: this.managed, canResume: () => !this.managed || this.admission?.recovery === true,
       queues: this.queues, caller: () => this.caller, now: () => this.keyed.now(),
       clock: () => this.clock.now(), deadline: () => this.settings.deadlineMs,
       current: () => this.phase.tag === 'Ready' && this.socket !== undefined,
       transact: fn => this.installation(fn), rows: fn => this.installationRows(fn),
-      acquireLedger: () => this.acquireMemoryLedger(), releaseLedger: () => this.releaseMemoryLedger(),
+      acquireLedger: () => this.managed ? undefined : this.acquireMemoryLedger(), releaseLedger: () => this.releaseMemoryLedger(),
       shareRequest: () => this.recovery.shareRequest,
       save: state => this.writeStorage(state),
       patch: (records, intents) => this.patchStorage(records, intents),
@@ -206,12 +274,13 @@ export abstract class Session {
       (cause, retried) => this.run({tag: retried ? 'Unbound' : 'CredentialLost', cause}),
       work => this.enqueue(work));
     this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller,
-      sub => bindingFor(sub.want)?.kind === 'query', () => ({caller: this.caller, generation: this.generation}),
+      sub => !this.managed && bindingFor(sub.want)?.kind === 'query', () => ({caller: this.caller, generation: this.generation}),
       {release: options.offline?.release ?? [], basis: () => this.basis()});
     this.kernel = opened;
     this.subscriptions = this.makeSubscriptions();
     this.publications = new PublicationDriver(this.subscriptions, {
       plainReduce: this.plainReduce,
+      admitted: () => !this.managed || this.admission !== undefined,
       phase: () => this.phase, state: () => this.kernel,
       owed: () => owedRecoveries(this.lanes.values(), this.kernel.scope),
       run: event => this.run(event),
@@ -231,7 +300,7 @@ export abstract class Session {
       pump: () => this.schedulePump(),
       queueOf: handle => this.ordered.queueOf(handle),
       published: subs => this.snapshots.published(subs),
-      suspend: () => this.snapshots.kept.suspend(this.caller),
+      suspend: () => this.managed ? completed : this.snapshots.kept.suspend(this.caller),
     });
     if (options.onPublication) this.publications.observe(options.onPublication);
     this.ready = new Promise((resolve, reject) => {this.readyResolve = resolve; this.readyReject = reject;});
@@ -345,6 +414,68 @@ export abstract class Session {
     }
     this.workRunning = false;
   };
+  protected callDemand(): WindowWant {
+    return this.ordered.demand(callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), this.calls), this.window);
+  }
+  protected openSocket(attempt: bigint, epoch: number): void {
+    let socket: Socket;
+    // The neutral entry lets a Place on another wire revision answer Close 4405 instead of HTTP 400.
+    // A page cannot set a header on its WebSocket upgrade, so the credential is one more
+    // offered subprotocol entry (RUNNER-SPEC "Upgrade credential"). The Place selects only
+    // the wire revision.
+    const token = credential(this.phase);
+    const protocol = this.managed ? managedProtocol : subprotocol;
+    const offered = token ? [protocol, neutralSubprotocol, bearerEntry + base64url(token)] : [protocol, neutralSubprotocol];
+    try { socket = (this.options.socket ?? openBrowserSocket)(this.options.url, offered); }
+    catch { void this.apply({tag: 'Lost', values: [attempt, 1006]}); return; }
+    this.socket = socket; socket.binaryType = 'arraybuffer';
+    socket.onopen = () => { this.enqueueVoid(() => {
+      if (current(this.phase, {epoch})) this.reduce({tag: 'Demand', value: this.callDemand()});
+      return this.complete(attempt, {tag: 'Done'});
+    }); };
+    const {hard, reserve} = this.kernel.open!;
+    const retired = () => this.managed && this.socket !== socket;
+    const receive = this.inbox.receiver(epoch, this.frameCodec, hard.bytes - reserve.bytes, recordOffer(this.kernel.open!), {
+      schedule: drain => { this.enqueueVoid(drain); },
+      capacity: bytes => { this.enqueueVoid(() => this.publications.rawCapacity(bytes, epoch)); },
+      frame: frame => retired() ? undefined : this.advance({tag: 'Received', values: [attempt, frame]}),
+      credit: this.plainReduce ? (wireEpoch, calls, byteCount, shareCalls, shareBytes) => {
+        if (this.kernel.attempt !== attempt || (this.phase.tag !== 'Ready' && this.phase.tag !== 'Placing')) return false;
+        if (this.window?.applyRaw(wireEpoch, calls, byteCount, shareCalls, shareBytes)) this.scheduleIssue();
+        return true;
+      } : undefined,
+      invalid: () => this.incompatible(1007, epoch),
+      settle: frames => retired() ? undefined : this.publications.receiveAdjacent(frames, epoch),
+    });
+    const probe = this.probe = new LinkProbe(this.clock, this.frameCodec, bytes => socket.send(bytes));
+    let open = true;
+    socket.onmessage = event => { if (open && this.phase.epoch === epoch && !probe.receive(event.data)) receive(event); };
+    socket.onclose = ({code}) => {
+      open = false;
+      probe.stop();
+      // A send that was waiting for the installation lock must not reach a closed socket.
+      if (this.socket === socket) this.socket = undefined;
+      // The images clear in the turn that observes the close. The loss itself is ordered
+      // after the frames this socket delivered before it.
+      if (current(this.phase, {epoch})) {
+        this.reduce({tag: 'RetireInstances'});
+        this.invalidateAdmission();
+        for (const sub of this.subscriptions.entries) this.restoreImage(sub, true);
+      }
+      this.enqueueVoid(() => this.apply({tag: 'Lost', values: [attempt, code]}));
+    };
+    // The Close event distinguishes a peer Close from browser status 1006.
+    socket.onerror = () => {};
+  }
+  // A stored image (after a transport loss, only a kept one) becomes the interest's image, held and not current, published as one replacement with no Fate unless its own content or a deletion came first.
+  protected restoreImage(sub: Sub, kept = false): void {
+    if (this.managed) return;
+    void this.snapshots.read(sub, kept).then(found => found && this.enqueue(async () => {
+      if (!found.valid()) return;
+      const content = this.subscriptions.restore(sub, found.snapshot, found.cover);
+      if (content?.length) this.publications.emit({tag: 'Batch', content, events: [], fates: []});
+    })).catch(() => {});
+  }
   protected setState(state: State): void {
     this.state = state;
     this.httpAuthority.stateChanged(state);
@@ -355,19 +486,21 @@ export abstract class Session {
     // A stored intent waits through every other state (CLIENT-SPEC §6 "Open").
     if (state === 'Closed' || state === 'Fenced' || state === 'StorageUnavailable') this.queues.detachAll(connectionError(this.phase, state));
     // The snapshots go when the binding ends (CLIENT-SPEC §6 "Image snapshot").
-    if (state === 'Unbound' || state === 'BindingRevoked') {
+    if (!this.managed && (state === 'Unbound' || state === 'BindingRevoked')) {
       // The kept records are revoked now, before any queued work can commit a pin.
       void this.snapshots.kept.revoke().catch(() => {});
       void this.enqueue(() => this.snapshots.clear()).catch(() => {});
     }
+    if (this.managed && state === 'Ready') this.intentsChanged();
     if (this.stateListeners.size !== 0) {
       for (const listen of [...this.stateListeners]) eventCallback(() => listen(state, this.closeCode));
     }
   }
-  /** The session Caller's intents, in every connection state. */
+  /** Managed intents are visible only during their admitted Call session. */
   pending(): Omit<PendingIntent, 'arguments'>[];
   pending(access: 'arguments'): PendingIntent[];
   pending(access?: 'arguments'): (PendingIntent | Omit<PendingIntent, 'arguments'>)[] {
+    if (!this.canCall()) return [];
     return pendingIntents(this.kernel, access === 'arguments');
   }
   /** The export key and decoded arguments of an intent whose entry, with its fingerprints and
@@ -617,7 +750,7 @@ export abstract class Session {
   }
   private readonly runIssue = () => {
     this.issueQueued = false;
-    if (this.phase.tag !== 'Ready' || !this.window || this.queues.deadlines.dueClock(this.clock)) return;
+    if (this.phase.tag !== 'Ready' || !this.window || !this.canCall() || this.queues.deadlines.dueClock(this.clock)) return;
     return this.ordered.pump(this.window);
   };
   protected drop(_call: QueuedCall, _why: {error?: unknown}): Promise<void> { return absent(); }

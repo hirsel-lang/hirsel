@@ -1,0 +1,355 @@
+import assert from 'node:assert/strict';
+import {join} from 'node:path';
+import {after, test} from 'node:test';
+import {loadRuntime} from '../../../../core/programs/runner/tests/client.mjs';
+import {Frame} from '../protocol/frame.js';
+
+const sdk = await loadRuntime();
+after(sdk.dispose);
+const bytes = (...values) => Uint8Array.of(...values);
+const none = {tag: 'None'};
+const edit = {identity: bytes(11), args_fp: 7n, result_fp: 8n, recovery: {tag: 'Some', value: {tag: 'Recovered'}}};
+const read = {...edit, identity: bytes(12), recovery: none};
+const alice = {issuer: 2, subject: bytes(1, 1)};
+const bob = {issuer: 2, subject: bytes(2, 1)};
+const restored = {issuer: 2, subject: bytes(1, 2)};
+const tick = () => new Promise(resolve => setImmediate(resolve));
+async function drain() { for (let i = 0; i < 8; ++i) await tick(); }
+
+const editOther = {...edit, identity: bytes(13)};
+const readOther = {...read, identity: bytes(14)};
+
+async function tab(t, storage, managed = true, wants = [edit, read]) {
+  const links = [], units = [];
+  const client = await sdk.Client.open({
+    managed, url: 'wss://service.invalid/', storage, wants,
+    kinds: wants.map(want => want.recovery.tag === 'Some' ? 'transact' : 'query'),
+    stubs: wants.map((_, slot) => ({key: ['add', 'read', 'subtract', 'summary'][slot], args: {decode: raw => raw}})),
+    onPublication: unit => units.push(unit),
+    socket(_url, protocols) {
+      const sent = [];
+      const link = {sent, protocols, close() {}, bufferedAmount: 0,
+        send(raw) {
+          const frame = Frame.decode(raw);
+          sent.push(frame);
+          if (frame.tag === 'QueueResume') {
+            const {stream, epoch, settled} = frame.value;
+            link.emit({tag: 'QueueReady', values: [stream, epoch, {tag: 'Owned', values: [5n, settled, link.prefix ?? settled]}]});
+          }
+        },
+        emit(frame) { link.onmessage({data: Frame.encode(frame)}); },
+        async welcome(caller, suffix = [2, 1], release = 3) {
+          const prefix = Frame.encode({tag: 'Welcome', values: [caller, 9n,
+            {calls: 64n, byte_count: 65536n, share_calls: 64, share_bytes: 65536n}, 65536, 65536n,
+            new Uint8Array(32).fill(release), 'test', 4096n, 123456n, 864000000n, {hi: 1n, lo: 4n}, 0,
+            {item_bytes: 65524, positions: 64, retained_bytes: 65536n}]});
+          link.onmessage({data: managed ? Uint8Array.from([...prefix, ...suffix]) : prefix});
+          for (const _ of sent[0].values[0]) link.emit({tag: 'Placed', value: {tag: 'Ready', value: 0}});
+          await drain();
+        },
+        batch(version, groups, replies = []) {
+          link.emit({tag: 'Batch', values: [version, {tag: 'Holder'}, 0n, groups, [], [], replies, none, none]});
+        },
+        image(value) {
+          const id = sent.findLast(frame => frame.tag === 'Subscribe').values[0];
+          link.batch(1n, [{tag: 'Complete', values: [id, bytes(value), [], []]}]);
+        },
+        calls() { return sent.filter(f => f.tag === 'Call').flatMap(f => f.values[0].map(start => start.values[1])); },
+        claims() { return sent.filter(f => f.tag === 'QueueResume').map(f => f.value); },
+        answer(index, value) {
+          const {epoch, handle, position} = link.calls()[index];
+          link.batch(BigInt(index + 2), [], [{epoch, handle, position, send_id: BigInt(index),
+            result: {tag: 'Decided', value: {tag: 'Returned', value: bytes(value)}}}]);
+        },
+      };
+      links.push(link);
+      queueMicrotask(() => link.onopen());
+      return link;
+    },
+  });
+  t.after(() => client.close());
+  await t.waitFor(() => assert.ok(links[0]?.sent.length === 1));
+  const link = links[0];
+  assert.equal(link.protocols[0], managed ? 'hirsel.18' : 'hirsel.17');
+  assert.equal(link.sent[0].tag, 'Hello');
+  return {client, link, links, units, submit: n => client.call(edit, bytes(n), raw => raw[0])};
+}
+
+test('anonymous held image survives reopen, managed reads require a fresh Complete and end on withdrawal', async t => {
+  const storage = new sdk.MemoryStorage();
+  const ordinary = await tab(t, storage, false);
+  await ordinary.link.welcome({issuer: 1, subject: new Uint8Array(16)});
+  ordinary.client.subscribe(read, bytes(4));
+  await drain();
+  ordinary.link.image(44);
+  await drain();
+  await ordinary.client.close();
+  const control = await tab(t, storage, false);
+  const old = control.client.subscribe(read, bytes(4));
+  await t.waitFor(() => assert.ok(old.value().tag === 'Ready'));
+  assert.deepEqual(old.value(), {tag: 'Ready', value: bytes(44)});
+  assert.equal(old.current(), false);
+  await control.client.close();
+
+  const {client, link} = await tab(t, storage);
+  const query = client.subscribe(read, bytes(4));
+  const feed = client.feeds.attach(query, {query: {slots: []}, codec: {}});
+  const adapter = sdk.signals(client);
+  const signal = adapter.track(query, () => {});
+  await drain();
+  assert.deepEqual(query.value(), {tag: 'Pending'});
+  assert.equal(feed.current().tag, 'Unavailable');
+  await link.welcome(alice, [1, 0]);
+  assert.equal(signal.value().tag, 'Pending');
+  link.image(55);
+  await drain();
+  assert.deepEqual(signal.value(), {tag: 'Ready', value: bytes(55)});
+  assert.equal(feed.current().tag, 'Ready');
+  await client.withdraw(query);
+  assert.equal(query.value().tag, 'Ended');
+  assert.equal(signal.value().tag, 'Ended');
+  assert.equal(feed.current().tag, 'Ended');
+  link.image(66);
+  await drain();
+  assert.equal(query.value().tag, 'Ended');
+  adapter.close();
+});
+
+test('missing fields, anonymous Caller, invalid flags and widened subscribe mode fail closed', async t => {
+  for (const [caller, suffix] of [[alice, []], [alice, [2]], [alice, [0, 0]], [alice, [2, 2]],
+    [alice, [1, 1]], [{...alice, issuer: 1}, [2, 1]]]) {
+    const {client, link, submit} = await tab(t, new sdk.MemoryStorage());
+    await link.welcome(caller, suffix);
+    assert.equal(client.state, 'Incompatible');
+    assert.equal(client.admission, undefined);
+    await assert.rejects(submit(3), {code: 'CallDenied'});
+    assert.deepEqual(link.sent.map(f => f.tag), ['Hello']);
+  }
+});
+
+test('a fresh call can be allowed independently of prior recovery', async t => {
+  const storage = new sdk.MemoryStorage();
+  const first = await tab(t, storage);
+  await assert.rejects(first.submit(8), {code: 'CallDenied'});
+  await assert.rejects(first.client.switchCaller(alice), {code: 'WelcomeRequired'});
+  await first.link.welcome(alice);
+  const uncertain = first.submit(13);
+  await drain();
+  assert.equal(first.link.calls().length, 1);
+  first.link.onclose({code: 4402});
+  assert.deepEqual(await uncertain, {tag: 'LocallyUnknown'});
+  const view = await tab(t, storage);
+  await view.link.welcome(alice, [1, 0]);
+  await assert.rejects(view.submit(14), {code: 'CallDenied'});
+  assert.throws(() => view.client.latest({t: 1n, n: 1n}), {code: 'RecoveryDenied'});
+  assert.throws(() => view.client.subscribe(edit, bytes()), {code: 'SubscriptionDenied'});
+  assert.deepEqual(view.client.pending('arguments'), []);
+  assert.deepEqual(view.link.claims(), []);
+  assert.deepEqual(view.link.calls(), []);
+  const fresh = await tab(t, storage);
+  await fresh.link.welcome(alice, [2, 0]);
+  assert.deepEqual(fresh.client.admission, {mode: 'Call', recovery: false});
+  assert.deepEqual(fresh.client.pending(), []);
+  assert.throws(() => fresh.client.latest({t: 1n, n: 1n}), {code: 'RecoveryDenied'});
+  const next = fresh.submit(15);
+  await drain();
+  assert.deepEqual(fresh.link.calls().map(c => c.arg), [bytes(15)]);
+  assert.notDeepEqual(fresh.link.claims()[0].stream, first.link.claims()[0].stream);
+  fresh.link.answer(0, 17);
+  assert.deepEqual(await next, {tag: 'Returned', value: 17});
+});
+
+test('only continuous Caller and release recover the original position, request and owner', async t => {
+  const storage = new sdk.MemoryStorage();
+  const initial = await tab(t, storage);
+  await initial.link.welcome(alice);
+  const lost = initial.submit(31);
+  await drain();
+  const [original] = initial.link.calls(), [claim] = initial.link.claims();
+  assert.equal(original.position, 0n);
+  initial.link.onclose({code: 1006});
+  assert.deepEqual(await lost, {tag: 'LocallyUnknown'});
+  await initial.client.close();
+  for (const [caller, release] of [[restored, 3], [bob, 3], [alice, 4]]) {
+    const other = await tab(t, storage);
+    assert.deepEqual(other.client.pending('arguments'), []);
+    await other.link.welcome(caller, [2, 1], release);
+    assert.equal(other.client.state, 'Ready');
+    assert.deepEqual(other.client.pending('arguments'), []);
+    assert.deepEqual(other.link.claims(), []);
+    assert.deepEqual(other.link.calls(), []);
+    assert.deepEqual(other.units.flatMap(u => u.fates ?? []), []);
+    await assert.rejects(other.client.acknowledge(lost.intent), {code: 'NotRetained'});
+  }
+  const same = await tab(t, storage);
+  assert.deepEqual(same.client.pending('arguments'), []);
+  same.link.prefix = {tag: 'Some', value: 0n};
+  await same.link.welcome(alice);
+  const [again] = same.link.claims(), [replay] = same.link.calls();
+  assert.deepEqual(again.stream, claim.stream);
+  assert.deepEqual(again.binding, claim.binding);
+  assert.ok(again.epoch > claim.epoch);
+  assert.deepEqual([replay.position, replay.key, replay.arg], [original.position, original.key, bytes(31)]);
+  same.link.answer(0, 32);
+  await drain();
+  assert.deepEqual(same.client.pending(), []);
+  assert.deepEqual(same.units.flatMap(u => u.fates ?? []).map(f => f.intent), [lost.intent]);
+});
+
+test('two tabs of one grant lose images, previews and queues without disturbing a third Caller', async t => {
+  const storage = new sdk.MemoryStorage();
+  const b = await tab(t, storage);
+  await b.link.welcome(bob);
+  const commit = async n => {
+    const result = b.submit(n);
+    await drain();
+    assert.equal(b.link.calls()[n].position, BigInt(n));
+    b.link.answer(n, n + 1);
+    assert.deepEqual(await result, {tag: 'Returned', value: n + 1});
+  };
+  await commit(0);
+  const tabs = [];
+  for (const n of [41, 42]) {
+    const a = await tab(t, storage);
+    await a.link.welcome(alice);
+    const query = a.client.subscribe(read, bytes());
+    const feed = a.client.feeds.attach(query, {query: {slots: []}, codec: {}});
+    const adapter = sdk.signals(a.client, {previews: {add: (args, projection) => projection.value(query, args)}});
+    const signal = adapter.track(query, () => {});
+    await drain();
+    a.link.image(9);
+    await drain();
+    const pending = a.submit(n);
+    assert.deepEqual(signal.value(), {tag: 'Ready', value: bytes(n)});
+    await drain();
+    assert.deepEqual(a.client.pending('arguments').map(p => p.arguments), [bytes(n)]);
+    assert.equal(feed.current().intents.length, 1);
+    tabs.push({...a, query, feed, signal, pending});
+  }
+  assert.notDeepEqual(tabs[0].link.claims()[0].stream, tabs[1].link.claims()[0].stream);
+  for (const [i, a] of tabs.entries()) {
+    a.link.onclose({code: 4402});
+    assert.equal(a.query.value().tag, 'Pending');
+    assert.equal(a.signal.value().tag, 'Pending');
+    assert.notEqual(a.feed.current().tag, 'Ready');
+    assert.deepEqual(a.client.pending('arguments'), []);
+    assert.deepEqual(await a.pending, {tag: 'LocallyUnknown'});
+    await drain();
+    assert.equal(a.client.state, 'BindingRevoked');
+    await commit(i + 1);
+    a.client.reconnect();
+    await drain();
+    await a.links[1].welcome(restored);
+    assert.deepEqual(a.links[1].claims(), []);
+    assert.deepEqual(a.client.pending(), []);
+    assert.equal(a.signal.value().tag, 'Pending');
+  }
+  assert.equal(b.links.length, 1);
+  assert.equal(b.link.claims().length, 1);
+  assert.deepEqual(Object.values((await storage.read()).queue).map(row => row.args[0]).sort(), [41, 42]);
+});
+
+test('partial durable prefix recovers only the committed request and retains the unknown suffix', async t => {
+  const storage = new sdk.MemoryStorage();
+  const writer = await tab(t, storage);
+  await writer.link.welcome(alice);
+  const a = writer.submit(1), b = writer.submit(2);
+  await drain();
+  assert.deepEqual(writer.link.calls().map(row => row.position), [0n, 1n]);
+  writer.link.onclose({code: 1006});
+  assert.deepEqual(await Promise.all([a, b]), [{tag: 'LocallyUnknown'}, {tag: 'LocallyUnknown'}]);
+  await writer.client.close();
+  const next = await tab(t, storage);
+  next.link.prefix = {tag: 'Some', value: 0n};
+  await next.link.welcome(alice);
+  assert.deepEqual(next.link.calls().map(row => row.position), [0n]);
+  next.link.answer(0, 7);
+  await drain();
+  assert.deepEqual(next.link.calls().map(row => row.position), [0n]);
+  assert.deepEqual(next.client.pending('arguments').map(p => [p.arguments, p.phase]),
+    [[bytes(2), {tag: 'Retained', value: {tag: 'LocallyUnknown'}}]]);
+  await next.client.close();
+  const owner = await tab(t, storage);
+  await owner.link.welcome(alice);
+  assert.deepEqual(owner.link.claims(), []);
+  assert.deepEqual(owner.client.pending().map(p => p.phase.tag), ['Retained']);
+  await owner.client.acknowledge(b.intent);
+  assert.deepEqual(owner.client.pending(), []);
+});
+
+test('disk reopen without evidence of a decision never reissues the first position', async t => {
+  const dir = join(sdk.dir, 'managed-queue');
+  const writer = await tab(t, new sdk.NodeStorage(dir));
+  await writer.link.welcome(alice);
+  await writer.client.whenReady();
+  const sent = writer.submit(89);
+  await t.waitFor(() => assert.ok(writer.link.calls().length === 1));
+  writer.link.onclose({code: 1006});
+  assert.deepEqual(await sent, {tag: 'LocallyUnknown'});
+  await writer.client.close();
+
+  const other = await tab(t, new sdk.NodeStorage(dir));
+  await other.link.welcome(restored);
+  await other.client.whenReady();
+  assert.deepEqual(other.client.pending('arguments'), []);
+  assert.deepEqual(other.link.claims(), []);
+  await other.client.close();
+
+  const original = await tab(t, new sdk.NodeStorage(dir));
+  assert.deepEqual(original.client.pending('arguments'), []);
+  await original.link.welcome(alice);
+  await t.waitFor(() => assert.ok(original.client.pending()[0]?.phase.tag === 'Retained'));
+  assert.equal(original.link.claims().length, 1);
+  assert.deepEqual(original.link.calls(), []);
+  assert.deepEqual(original.client.pending()[0].phase.value, {tag: 'LocallyUnknown'});
+  await original.client.close();
+});
+
+test('ordinary rebind never adopts managed work with matching Caller bytes', async t => {
+  const storage = new sdk.MemoryStorage();
+  const earlier = await tab(t, storage, false);
+  await earlier.link.welcome(alice);
+  await earlier.client.close();
+  const writer = await tab(t, storage);
+  await writer.link.welcome(alice);
+  const once = writer.client.call(read, bytes(80), raw => raw);
+  await drain();
+  assert.equal(writer.link.calls().length, 1);
+  writer.link.onclose({code: 4402});
+  assert.deepEqual(await once, {tag: 'LocallyUnknown'});
+  await writer.client.close();
+  const ordinary = await tab(t, storage, false);
+  await ordinary.link.welcome(alice);
+  assert.deepEqual(ordinary.client.pending('arguments'), []);
+  assert.deepEqual(ordinary.link.calls(), []);
+});
+
+test('managed admission governs both call slots and both views by mode', async t => {
+  for (const [mode, recovery] of [[1, 0], [2, 0], [2, 1]]) {
+    const {client, link} = await tab(t, new sdk.MemoryStorage(), true, [edit, read, editOther, readOther]);
+    await link.welcome(alice, [mode, recovery]);
+    assert.deepEqual(client.admission, {mode: mode === 1 ? 'Subscribe' : 'Call', recovery: recovery === 1});
+    for (const want of [read, readOther]) client.subscribe(want, bytes(4));
+    await drain();
+    assert.deepEqual(link.sent.filter(f => f.tag === 'Subscribe').map(f => f.values[1]), [1, 3]);
+    const latest = () => client.latest({t: 1n, n: 1n});
+    if (recovery) latest();
+    else assert.throws(latest, {code: 'RecoveryDenied'});
+    for (const [slot, want] of [[0, edit], [2, editOther]]) {
+      const call = client.call(want, bytes(8 + slot), raw => raw[0]);
+      if (mode === 1) {
+        await assert.rejects(call, {code: 'CallDenied'});
+        continue;
+      }
+      await drain();
+      const at = link.calls().length - 1;
+      assert.equal(link.calls()[at].slot, slot);
+      link.answer(at, 19 + slot);
+      assert.deepEqual(await call, {tag: 'Returned', value: 19 + slot});
+    }
+    await drain();
+    assert.equal(link.sent.filter(f => f.tag === 'Latest').length, recovery);
+    assert.deepEqual(link.calls().map(call => call.slot), mode === 1 ? [] : [0, 2]);
+    if (mode === 1) assert.deepEqual(link.claims(), []);
+  }
+});

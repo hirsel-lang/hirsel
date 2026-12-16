@@ -129,6 +129,7 @@ function slotToStored(slot) {
      * @type {Stored}
      */
     const row = {
+        ...(slot.managedScope !== undefined && { managedScope: slot.managedScope }),
         queue: slot.queue, key: slot.key, order: slot.order, intent: slot.intent,
         caller: copyCaller(slot.caller), want: copyWant(slot.want), args: new Uint8Array(slot.args),
         at: slot.at,
@@ -831,6 +832,7 @@ export class MemoryStorage {
          * @type {OwnedSlot}
          */
         const slot = {
+            ...(row.managedScope !== undefined && { managedScope: row.managedScope }),
             queue: row.queue, key: row.key, order: row.order, intent: row.intent,
             caller: ownBuffers ? this.ownedCaller(row.caller) : copyCaller(row.caller),
             want: ownBuffers ? row.want : copyWant(row.want),

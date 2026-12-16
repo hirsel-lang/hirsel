@@ -102,6 +102,8 @@ The step may coalesce state to the latest value, because only the latest matters
 
 ## 6. Pending and preview
 
+The rules below describe ordinary sessions, including anonymous sessions. A managed session uses the stricter admission and recovery rules in §6.1.
+
 *Two limits of the built queue: the count and byte bounds cover the intents the client holds, its own queues and those it adopted, and not the intents another live client of the installation holds; and a client adopts queues when it opens and when its Caller changes, not while it runs.*
 
 Core exposes bounded `pending` data: each intent's identity, queue, submission order, entry, arguments and phase. The phase is `Queued`, `Preparing`, `Persisted(p)`, `Sent(p)` or `Retained(outcome)`, where `p` is the intent's position on its stream and `outcome` is the `FateOutcome` that ended it. The host reads the arguments only with authorization. The publication that delivers an intent's Fate, including a Fate the step decided, either retires the intent or moves it to `Retained`. A storage driver that groups writes must preserve this publication boundary.
@@ -151,6 +153,26 @@ The step deletes every snapshot of the installation before it exposes another pr
 | Q3 `failure_is_retained` | An intent that ends in each failure outcome is `Retained` with its submitted argument bytes after a restart, counts against the bounds, and leaves storage at `Acknowledge`. | Silent loss of refused work, and a retained intent that escapes the bounds. | The submitted bytes and the scripted outcome. | `laws`, beside `failed_advances_and_request_is_immutable`. |
 | Q4 `restored_image_is_not_current` | A handle restored from a snapshot reads the stored rows and is not current. Its first `Complete` replaces the image whole, including a row the snapshot held and the `Complete` omits. | Stale data shown as live, and a restored row that survives its deletion. | The scripted `Complete`. | `laws`, beside `L_D1e_invalidate_before_replacement`. |
 | Q5 `preview_survives_reload` | With a preview registered for the entry, the projected rows after a restart equal those before it. With none registered, the committed rows are unprojected and the intent is pending. | A restored intent projected in the wrong order, by the wrong codec or under the wrong Caller. | The projection read before the restart. | `signalLaws` (`core/programs/runner/tests/client_signals.mjs`), beside `L-D3a_queue_order`. |
+
+### 6.1 Managed Wire admission (proposed revision)
+
+The TypeScript host selects this profile **before** opening storage with `Client.open({managed: true, …})`. An ordinary open still uses `hirsel.17`, including its held images, offline submission and anonymous Caller transition. Never infer the profile from a stored Caller, a credential or the first frame.
+
+The proposed `hirsel.18` keeps the 13 fields of `Welcome` in order. After `QueueLimits` it appends `mode: u8` (index 13) and `recovery: bool` (index 14). There is no fallback to an ordinary Welcome. A managed Welcome requires a named Caller (issuer other than 1, subject of 1–64 bytes) and a 32-byte deployment digest. A missing field, unknown mode or invalid combination fails the open. After placement, `client.admission` reports the decision for this live connection.
+
+| Mode | Recovery | Permitted work |
+|---|---|---|
+| 1 Subscribe | false | Query subscriptions only. No calls, queue claims, settlement or Latest. |
+| 2 Call | false | Query subscriptions and new calls. A stored call can claim a fresh stream at genesis. No adoption of earlier queues or Latest. |
+| 2 Call | true | The same new work plus eligible recovery and Latest. |
+
+This profile excludes Rooms, event subscriptions, HTTP delivery and offline pins. The host can register query interests while opening. It cannot bind the Caller locally or submit work before admission. Until Welcome and placement finish, there is no stored preview, pending list, acknowledgement or delivery. Stored entries never augment the managed Hello. A query needs a fresh Complete on every connection. Withdrawal ends the interest. Loss or revocation clears the admitted decision, images, projections and pending visibility immediately, including in signals and local feeds. Previously delivered copies remain with the host.
+
+The issuer must give each principal at this birth a distinct Caller, even when several principals share a grant. It may preserve that Caller only through continuously equivalent rights, including access to earlier results. Demotion and restoration between two connections, or revocation and regrant, require a **new** Caller. The client cannot detect a hidden change from two identical Welcomes. A credit or queue owner epoch supplies no proof of continuity.
+
+Only the admitted owner can adopt a free managed queue with matching Caller, deployment digest, Store ID, branch and entry bindings. Keep the installation generation and queue lease checks. Never re-key old work or change another tab's Caller. Ending one grant closes each of its connections independently. It leaves unrelated grants and their queues alone.
+
+Unsent work stays private until authorized recovery. A possibly sent call whose reply was lost reports `LocallyUnknown` to its waiter. With recovery permission, the client can request a saved decision at the exact original stream, position, entry and argument bytes within the durable prefix reported by `QueueReady.Owned`. Retire an unconfirmed numbered suffix as retained `LocallyUnknown` without executing it again. Acknowledgement removes a retained outcome. Neither loss nor acknowledgement implies rollback.
 
 ## 7. Generated schema and qualification
 

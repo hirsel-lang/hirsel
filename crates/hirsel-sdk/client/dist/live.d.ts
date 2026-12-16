@@ -38,10 +38,9 @@ export declare class Client extends Session implements EventTransport {
     readonly feeds: LocalFeeds;
     static open(options: Options): Promise<Client>;
     private restore;
-    /** Resolves once the stored installation, queues and retained failures are loaded. It never waits for a connection. */
+    /** Resolves after storage opens. A managed client waits for admission before adopting queues. */
     whenOpen(): Promise<void>;
     protected effects(scope: Phase, actions: readonly SessionAction[]): Promise<void>;
-    private openSocket;
     protected incompatible(code: number, epoch?: number): Promise<void>;
     reconnect(): void;
     private bindWelcome;
@@ -74,7 +73,6 @@ export declare class Client extends Session implements EventTransport {
         error?: unknown;
     }, locked?: boolean): Promise<void>;
     protected expire(item: Item): Promise<void>;
-    private callDemand;
     private readonly windowCursors;
     private readonly fillWindowCursors;
     private refuseWindow;
@@ -105,7 +103,6 @@ export declare class Client extends Session implements EventTransport {
     private fence;
     subscribe(want: Want, args: Uint8Array): Subscription;
     subscribe<V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, args: Uint8Array, decode: SubscriptionCodec<V, Slots, Keys>, feed?: FeedSpec): Subscription<V, Slots, Keys>;
-    private restoreImage;
     subscribeEvent<P, V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, topic: Uint8Array, payload: DecodePayload<P>, codec?: SubscriptionCodec<V, Slots, Keys>): Subscription<V, Slots, Keys>;
     room<S, M, V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, args: Uint8Array, handlers: RoomHandlers<S, M>, decode: SubscriptionCodec<V, Slots, Keys>, live: RoomCodec<S, M>): LiveRoom<S, M, V, Slots, Keys>;
     protected roomFrame(frame: Frame): void;

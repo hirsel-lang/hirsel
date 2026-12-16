@@ -4,10 +4,7 @@ export * from './dynamic.js';
  */
 import { resolveSettings, ClientError, StorageVersion, WindowRefused, connectionError } from './client-api.js';
 export { Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused } from './client-api.js';
-/**
- * @import {Socket} from './browser.js'
- */
-import { listenForBrowserWake, openBrowserSocket } from './browser.js';
+import { listenForBrowserWake } from './browser.js';
 import { aliasWants, copyWant, indexWants } from './bindings.js';
 /**
  * @import {Caller, HttpRequest, Installation, Lease, QueueEdits, Stored, StreamId, StreamRecord} from './persistence.js'
@@ -15,7 +12,7 @@ import { aliasWants, copyWant, indexWants } from './bindings.js';
 import { applyQueue, claimStream, leaseIdleStream, leaseStreams, sameCaller, emptyStream, fresh, hex, maxU64, randomGeneration, streamHex, replaceStream, RECOVERY_VERSION, u64, validCaller, validHttpRequest } from './persistence.js';
 export { CorruptState, RECOVERY_VERSION, intact, validCaller, validHttpRequest } from './persistence.js';
 /**
- * @import {CallOptions, Sub, Subscription, SubscriptionCodec} from './image.js'
+ * @import {CallOptions, Subscription, SubscriptionCodec} from './image.js'
  */
 /**
  * @import {Item} from './queues.js'
@@ -39,12 +36,11 @@ import { canReconnect, credential, current, laneOwed, ownsHttp, stableMs } from 
 /**
  * @import {SessionAction} from './kernel.js'
  */
-import { admitCallDirect, Frame as protocolFrame, initialState, openRefusal, recordOffer } from './kernel.js';
+import { admitCallDirect, Frame as protocolFrame, initialState, openRefusal } from './kernel.js';
 /**
  * @import {IntentPhase, Open} from './protocol/step.js'
  */
 import { callHeader, SendWindow } from './credit.js';
-import { LinkProbe } from './round-trip.js';
 /**
  * @import {FeedSpec, LocalFeeds} from './local-feed.js'
  */
@@ -53,22 +49,6 @@ export { lookup } from './cover.js';
 /**
  * @import {CallItem, Done, Frame, LocalItem, Refusal, Want, WindowWant} from './protocol/frame.js'
  */
-import { subprotocol } from './protocol/frame.js';
-// Offered after `subprotocol`. A Place on another wire revision selects it, then sends Close 4405.
-const neutralSubprotocol = 'hirsel';
-// The fixed prefix of the subprotocol entry that carries a page's credential; the rest of the
-// entry is the token in unpadded base64url.
-const bearerEntry = 'hirsel.bearer.';
-/**
- * @param {Uint8Array} bytes
- * @returns {string}
- */
-function base64url(bytes) {
-    let binary = '';
-    for (let at = 0; at < bytes.length; at += 8192)
-        binary += String.fromCharCode(...bytes.subarray(at, at + 8192));
-    return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
-}
 /**
  * @import {Outcome} from './outcome.js'
  */
@@ -76,7 +56,7 @@ export { Malformed } from './protocol/codec.js';
 /**
  * @import {Binding, Completion, Lane, QueuedCall, Waiter} from './lanes.js'
  */
-import { callStarts, callDemand, callDemandInto, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, refused, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall } from './lanes.js';
+import { callStarts, callDemandInto, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, refused, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall } from './lanes.js';
 import { Session } from './session.js';
 /**
  * @import {HttpAttempt, HttpReply} from './delivery.js'
@@ -116,6 +96,10 @@ export class Client extends Session {
      * @returns {Promise<Client>}
      */
     static async open(options) {
+        if (options.managed !== undefined && typeof options.managed !== 'boolean')
+            throw new ClientError('InvalidAdmission');
+        if (options.managed && options.frame)
+            throw new ClientError('ManagedFrameRequired');
         if (options.kinds.length !== options.wants.length || options.wants.some((want, i) => (options.kinds[i] === 'transact') !== (want.recovery?.tag === 'Some')) ||
             (options.stubs !== undefined && options.stubs.length !== options.wants.length))
             throw new ClientError('InvalidBindings');
@@ -142,10 +126,12 @@ export class Client extends Session {
             // A stored intent whose entry the loaded bindings do not name is sent as stored, so its
             // entry joins the Hello and the Place answers for it (CLIENT-SPEC §6 "Entries").
             const wants = options.wants.map(copyWant), kinds = [...options.kinds];
-            for (const { want } of Object.values(state.queue))
-                if (indexWants(wants)(want) === undefined) {
-                    wants.push(copyWant(want));
-                    kinds.push('transact');
+            if (!options.managed)
+                for (const { want, managedScope } of Object.values(state.queue)) {
+                    if (managedScope === undefined && indexWants(wants)(want) === undefined) {
+                        wants.push(copyWant(want));
+                        kinds.push('transact');
+                    }
                 }
             const kernel = initialState({ wants: wants.length, hasCredentialSource: options.credential !== undefined }, ['SessionMemory', 'Live', ...(options.storage.durability === 'crash' ? [(/**
                      * @type {const}
@@ -155,14 +141,16 @@ export class Client extends Session {
             const refusal = openRefusal(kernel.capabilities, config);
             if (refusal)
                 throw new ClientError(refusal.tag);
-            const { lanes, lost } = await loadLanes(options, bindingFor, leased, state, reset);
+            if (options.managed && reset)
+                await options.storage.write(state);
+            const { lanes, lost } = options.managed ? { lanes: [], lost: [] } : await loadLanes(options, bindingFor, leased, state, reset);
             const client = new this(options, state, wants, bindingFor, lanes, settings, kernel);
             const opened = client.reduce({ tag: 'Host', value: { tag: 'Open', value: config } });
-            const { fates, changed } = await client.restore(state, leased);
+            const { fates, changed } = options.managed ? { fates: [], changed: false } : await client.restore(state, leased);
             if (changed)
                 await options.storage.write(state);
             // A new recovery scope keeps no snapshot of the old one (CLIENT-SPEC §6 "Image snapshot").
-            if (reset)
+            if (reset && !options.managed)
                 await options.storage.clearImages();
             await lock.release();
             // Calls a previous session left in flight without a stored key end here, in the session stream.
@@ -206,7 +194,7 @@ export class Client extends Session {
         this.intentsChanged();
         return { fates, changed: Object.keys(edits).length > 0 };
     }
-    /** Resolves once the stored installation, queues and retained failures are loaded. It never waits for a connection. */
+    /** Resolves after storage opens. A managed client waits for admission before adopting queues. */
     /**
      * @returns {Promise<void>}
      */
@@ -225,6 +213,11 @@ export class Client extends Session {
                 return;
             switch (action.tag) {
                 case 'State':
+                    if (action.state === 'Ready' && this.authority?.recovery) {
+                        await this.installation(async (state) => { await this.restore(state, []); });
+                        if (!current(this.phase, scope) || !this.socket)
+                            return;
+                    }
                     this.setState(action.state);
                     break;
                 case 'CancelTimers':
@@ -236,7 +229,7 @@ export class Client extends Session {
                         lane.retry = undefined;
                     break;
                 case 'ClearSubscriptions':
-                    this.publications.invalidate(['Losing', 'Backoff', 'Opening'].includes(scope.tag));
+                    this.publications.invalidate(!this.managed && ['Losing', 'Backoff', 'Opening'].includes(scope.tag));
                     break;
                 case 'CloseSocket': {
                     const socket = this.socket;
@@ -258,6 +251,8 @@ export class Client extends Session {
                         lane.abort = undefined;
                     }
                     socket?.close();
+                    if (this.managed)
+                        await this.leaveAdmission();
                     void this.complete((/**
                      * @type {import("./kernel.js").StepEffect}
                      */
@@ -380,82 +375,6 @@ export class Client extends Session {
         }
     }
     /**
-     * @param {bigint} attempt
-     * @param {number} epoch
-     * @returns {void}
-     */
-    openSocket(attempt, epoch) {
-        /**
-         * @type {Socket}
-         */
-        let socket;
-        // The neutral entry lets a Place on another wire revision answer Close 4405 instead of HTTP 400.
-        // A page cannot set a header on its WebSocket upgrade, so the credential is one more
-        // offered subprotocol entry (RUNNER-SPEC "Upgrade credential"). The Place selects only
-        // the wire revision.
-        const token = credential(this.phase);
-        const offered = token ? [subprotocol, neutralSubprotocol, bearerEntry + base64url(token)] : [subprotocol, neutralSubprotocol];
-        try {
-            socket = (this.options.socket ?? openBrowserSocket)(this.options.url, offered);
-        }
-        catch {
-            void this.apply({ tag: 'Lost', values: [attempt, 1006] });
-            return;
-        }
-        this.socket = socket;
-        socket.binaryType = 'arraybuffer';
-        socket.onopen = () => {
-            this.enqueueVoid(() => {
-                if (current(this.phase, { epoch }))
-                    this.reduce({ tag: 'Demand', value: this.callDemand() });
-                return this.complete(attempt, { tag: 'Done' });
-            });
-        };
-        const { hard, reserve } = (/**
-         * @type {Open}
-         */
-        (this.kernel.open));
-        const receive = this.inbox.receiver(epoch, this.frameCodec, hard.bytes - reserve.bytes, recordOffer((/**
-         * @type {Open}
-         */
-        (this.kernel.open))), {
-            schedule: drain => { this.enqueueVoid(drain); },
-            capacity: bytes => { this.enqueueVoid(() => this.publications.rawCapacity(bytes, epoch)); },
-            frame: frame => this.advance({ tag: 'Received', values: [attempt, frame] }),
-            credit: this.plainReduce ? (wireEpoch, calls, byteCount, shareCalls, shareBytes) => {
-                if (this.kernel.attempt !== attempt || (this.phase.tag !== 'Ready' && this.phase.tag !== 'Placing'))
-                    return false;
-                if (this.window?.applyRaw(wireEpoch, calls, byteCount, shareCalls, shareBytes))
-                    this.scheduleIssue();
-                return true;
-            } : undefined,
-            invalid: () => this.incompatible(1007, epoch),
-            settle: frames => this.publications.receiveAdjacent(frames, epoch),
-        });
-        const probe = this.probe = new LinkProbe(this.clock, this.frameCodec, bytes => socket.send(bytes));
-        let open = true;
-        socket.onmessage = event => { if (open && this.phase.epoch === epoch && !probe.receive(event.data))
-            receive(event); };
-        socket.onclose = ({ code }) => {
-            open = false;
-            probe.stop();
-            // A send that was waiting for the installation lock must not reach a closed socket.
-            if (this.socket === socket)
-                this.socket = undefined;
-            // The images clear in the turn that observes the close. The loss itself is ordered
-            // after the frames this socket delivered before it.
-            if (current(this.phase, { epoch })) {
-                this.reduce({ tag: 'RetireInstances' });
-                this.publications.invalidate(true);
-                for (const sub of this.subscriptions.entries)
-                    this.restoreImage(sub, true);
-            }
-            this.enqueueVoid(() => this.apply({ tag: 'Lost', values: [attempt, code] }));
-        };
-        // The Close event distinguishes a peer Close from browser status 1006.
-        socket.onerror = () => { };
-    }
-    /**
      * @param {number} code
      * @returns {Promise<void>}
      */
@@ -483,7 +402,13 @@ export class Client extends Session {
             await this.incompatible(1007, epoch);
             return;
         }
-        if (!sameCaller(this.caller, caller)) {
+        if (this.managed) {
+            if (!this.acceptAdmission(frame)) {
+                await this.incompatible(1008, epoch);
+                return;
+            }
+        }
+        else if (!sameCaller(this.caller, caller)) {
             // A kept image held through the reconnect belongs to the last bound Caller.
             this.publications.invalidate();
             await this.installation(async (state) => {
@@ -596,7 +521,11 @@ export class Client extends Session {
      * @returns {Promise<void>}
      */
     acknowledge(intent) {
-        return this.enqueue(() => this.queues.acknowledge(intent));
+        return this.enqueue(() => {
+            if (this.managed && !this.canCall())
+                throw new ClientError('NotRetained');
+            return this.queues.acknowledge(intent);
+        });
     }
     /**
      * @param {(unit: Publication) => void} listener
@@ -615,6 +544,8 @@ export class Client extends Session {
      * @returns {void}
      */
     latest(stream) {
+        if (this.managed && (!this.canCall() || !this.authority?.recovery))
+            throw new ClientError('RecoveryDenied');
         const { refusal, effects } = this.reduce({ tag: 'Host', value: { tag: 'Latest', value: stream } });
         if (refusal.tag === 'Some')
             throw new ClientError('LatestOutstanding');
@@ -664,13 +595,19 @@ export class Client extends Session {
      * @param {Parameters<typeof subscribeHttp> extends [unknown, ...infer Rest] ? Rest : never} args
      */
     httpSubscribe(...args) {
+        if (this.managed)
+            throw new ClientError('CallDenied');
         return subscribeHttp(this, ...args);
     }
     /** @internal Used by generated Subscribe bindings to share session recovery. */
     /**
      * @param {AbortSignal} signal
      */
-    httpSubscribeCredential(signal) { return this.httpAuthority.credential(signal); }
+    httpSubscribeCredential(signal) {
+        if (this.managed)
+            throw new ClientError('CallDenied');
+        return this.httpAuthority.credential(signal);
+    }
     /**
      * @param {Want} want
      * @param {HttpRequest} request
@@ -693,6 +630,11 @@ export class Client extends Session {
     queueCall(want, args, decode, options, http) {
         const signal = options?.signal, key = options?.queue ?? '';
         const intent = this.intentPrefix | ++this.nextIntent;
+        if (this.managed && (http || !this.canCall()))
+            return (/**
+             * @type {typeof refused<R>}
+             */
+            (refused))(intent, new ClientError('CallDenied'));
         const binding = http ? undefined : this.bindingFor(want);
         // A transact call is a stored intent: it is accepted with or without a transport.
         const stored = binding?.kind === 'transact';
@@ -840,7 +782,6 @@ export class Client extends Session {
         else
             this.queues.unwait(item);
     }
-    callDemand = () => this.ordered.demand(callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), this.calls), this.window);
     windowCursors = (/**
      * @param {boolean} reporting
      */
@@ -879,7 +820,7 @@ export class Client extends Session {
      * @returns {void | Promise<void>}
      */
     pump() {
-        if (this.phase.tag !== 'Ready' || !this.window)
+        if (this.phase.tag !== 'Ready' || !this.window || !this.canCall())
             return;
         const { epoch } = this.phase, window = this.window;
         if (this.queues.deadlines.dueClock(this.clock))
@@ -1036,14 +977,14 @@ export class Client extends Session {
                 if (before.id === undefined) {
                     const id = mintStream(this.keyed.now()), stream = streamHex(id);
                     const record = { ...before, id, minter: this.installationId };
-                    record.pending = pendingFor(record, call, this.installationId);
+                    record.pending = pendingFor(record, call, this.installationId, this.managed);
                     (claimed ??= []).push({ lane, stream, lease: await claimStream(this.options.storage, (/**
                          * @type {Installation}
                          */
                         (state)), lane.stream, stream, record, false) });
                 }
                 else
-                    edits[lane.stream] = { ...before, pending: pendingFor(before, call, this.installationId) };
+                    edits[lane.stream] = { ...before, pending: pendingFor(before, call, this.installationId, this.managed) };
                 ready.push(lane);
             }
             if (state) {
@@ -1655,8 +1596,10 @@ export class Client extends Session {
         await this.installation(async (state) => {
             if (!current(this.phase, { epoch }))
                 return;
-            await this.writeStorage(fresh(state.installation));
-            await this.snapshots.clear();
+            if (!this.managed) {
+                await this.writeStorage(fresh(state.installation));
+                await this.snapshots.clear();
+            }
             if (lane?.record.pending && outcome === 'RequestMismatch') {
                 this.finish(lane, { tag: 'Refused', value: { tag: 'RequestMismatch' } }, deliveryVersion);
                 const { pending, ...record } = lane.record;
@@ -1676,26 +1619,14 @@ export class Client extends Session {
      * @returns {Subscription<V, Slots, Keys>}
      */
     subscribe(want, args, decode, feed) {
+        if (this.managed && this.bindingFor(want)?.kind !== 'query')
+            throw new ClientError('SubscriptionDenied');
         const { handle, sub, fresh } = this.subscriptions.open(want, args, decode);
         if (feed)
             this.feeds.attach(handle, feed);
         if (fresh)
             this.restoreImage(sub);
         return handle;
-    }
-    // A stored image (after a transport loss, only a kept one) becomes the interest's image, held and not current, published as one replacement with no Fate unless its own content or a deletion came first.
-    /**
-     * @param {Sub} sub
-     * @returns {void}
-     */
-    restoreImage(sub, kept = false) {
-        void this.snapshots.read(sub, kept).then(found => found && this.enqueue(async () => {
-            if (!found.valid())
-                return;
-            const content = this.subscriptions.restore(sub, found.snapshot, found.cover);
-            if (content?.length)
-                this.publications.emit({ tag: 'Batch', content, events: [], fates: [] });
-        })).catch(() => { });
     }
     /**
      * @template P
@@ -1709,6 +1640,8 @@ export class Client extends Session {
      * @returns {Subscription<V, Slots, Keys>}
      */
     subscribeEvent(want, topic, payload, codec) {
+        if (this.managed)
+            throw new ClientError('SubscriptionDenied');
         if (this.bindingFor(want)?.kind !== 'event')
             throw new ClientError('UnknownEvent');
         return this.subscriptions.subscribe(want, topic, codec, payload);
@@ -1727,6 +1660,8 @@ export class Client extends Session {
      * @returns {LiveRoom<S, M, V, Slots, Keys>}
      */
     room(want, args, handlers, decode, live) {
+        if (this.managed)
+            throw new ClientError('SubscriptionDenied');
         return this.subscriptions.room(want, args, handlers, decode, live);
     }
     /**

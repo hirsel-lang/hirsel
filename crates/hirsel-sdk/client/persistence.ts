@@ -12,6 +12,8 @@ export interface HttpRequest {
   readonly contentType?: typeof formContentType;
 }
 export interface Pending {
+  // A managed one-shot call must never be recovered by ordinary stream adoption.
+  readonly managed?: true;
   p: bigint; readonly intent: bigint; readonly order: bigint; readonly want: Want; readonly args: Uint8Array; slot: number; readonly http?: HttpRequest;
   inflight: boolean; untouched: boolean; remintsLeft: 0 | 1;
   // The key of the stored intent this position is bound to (CLIENT-SPEC §6 "Position").
@@ -25,6 +27,7 @@ export interface OwedDelivery {
   readonly version?: bigint; readonly outcome: Exclude<Outcome<Uint8Array>, {tag: 'Abandoned' | 'InDoubt'}>;
 }
 export interface Stored {
+  readonly managedScope?: string;
   readonly queue: bigint; readonly key: string; readonly order: bigint; readonly intent: bigint;
   readonly caller: Caller | null; readonly want: Want; readonly args: Uint8Array;
   // Submission time on the clock driver, and the host's deadline measured from it.
@@ -65,6 +68,7 @@ export interface InstallationRows {
   nextDeliveryUnit(lastGroup: number): bigint;
 }
 export interface MemorySlot {
+  readonly managedScope?: string;
   readonly queue: bigint;
   readonly key: string;
   readonly order: bigint;
@@ -430,7 +434,8 @@ const token = (n: unknown) => typeof n === 'bigint' && n >= 0n && n < 1n << 128n
 const validBound = (caller: Caller | null) => caller === null || validCaller(caller);
 const localRefusal = /^[A-Za-z]{1,32}$/;
 function validStored(r: Stored, key: string): boolean {
-  if (!r || !token(r.queue) || !u64(r.order) || key !== queueKey(r.queue, r.order) || !token(r.intent)
+  if (!r || (r.managedScope !== undefined && (typeof r.managedScope !== 'string' || !r.caller ||
+      !/^[0-9a-f]{64}:[0-9]+:[0-9]+:[0-9]+$/.test(r.managedScope))) || !token(r.queue) || !u64(r.order) || key !== queueKey(r.queue, r.order) || !token(r.intent)
       || typeof r.key !== 'string' || !validBound(r.caller) || !want(r.want) || !(r.args instanceof Uint8Array)
       || !Number.isSafeInteger(r.at) || r.at < 0 || (r.deadlineMs !== undefined && !u32(r.deadlineMs))
       || (r.position !== undefined && !u64(r.position)) || (r.sent !== undefined && r.sent !== true)) return false;
@@ -461,7 +466,7 @@ function want(w: Want): boolean {
         || w.recovery.value?.tag === 'Participating')));
 }
 function pending(p: Pending, r: StreamRecord): boolean {
-  return p.p === r.next && token(p.intent) && u64(p.order) && want(p.want)
+  return (p.managed === undefined || p.managed === true) && p.p === r.next && token(p.intent) && u64(p.order) && want(p.want)
     && p.args instanceof Uint8Array && u32(p.slot) && r.caller !== null
     && typeof p.inflight === 'boolean' && (!p.inflight || r.sent)
     && typeof p.untouched === 'boolean' && (p.remintsLeft === 0 || p.remintsLeft === 1)
@@ -544,7 +549,7 @@ export async function leaseStreams(storage: Storage, state: Installation): Promi
     for (const n of state.directory) {
       const record = state.streams[n];
       const own = record.caller === null || sameCaller(record.caller, state.caller);
-      if (record.ordered || record.retired || !own || (leased.length > 0 && !record.pending)) continue;
+      if (record.ordered || record.retired || record.pending?.managed || !own || (leased.length > 0 && !record.pending)) continue;
       const lease = await storage.lock(streamLock(state, n), false);
       if (!lease) continue;
       leased.push([n, lease]);

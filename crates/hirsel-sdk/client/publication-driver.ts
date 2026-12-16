@@ -36,6 +36,7 @@ interface Delivery {
 }
 interface Session {
   readonly plainReduce: boolean;
+  admitted(): boolean;
   phase(): Phase;
   state(): KernelState;
   owed(): RecoveryIdentity[];
@@ -138,14 +139,14 @@ export class PublicationDriver {
     }
   }
 
-  invalidate(keepKept = false): void {
+  invalidate(keepKept = false, scopeChanged = false): void {
     this.cleared++;
     const after = this.version;
     const {handles, events} = this.subscriptions.clear(keepKept);
     this.subscriptions.credit.reset();
     this.version = undefined;
     this.progress = new Map();
-    if (handles.length) this.emit({tag: 'Gap', after, handles, events, fates: []});
+    if (handles.length || scopeChanged) this.emit({tag: 'Gap', after, handles, events, fates: [], ...(scopeChanged && {scopeChanged})});
   }
 
   private async capacity(frame: Update, epoch: number): Promise<void> {
@@ -367,6 +368,7 @@ export class PublicationDriver {
       await this.session.run({tag: 'PublishedVersion', epoch, version});
       this.version = version;
       const publish = () => {
+        if (!this.session.admitted()) return false;
         const {content, seatLosses, subs} = this.subscriptions.commit(staged);
         if (round.tag === 'Some') this.advance(round.value);
         this.subscriptions.prove(staged.completes, round.tag === 'Some' ? round.value : undefined, this.progress);
@@ -400,6 +402,7 @@ export class PublicationDriver {
       // A Reset ends every saved prefix: no kept image may reopen offline before a new Complete.
       await this.session.suspend();
       const publish = () => {
+        if (!this.session.admitted()) return false;
         const visible = this.emit({tag: 'Gap', after, handles, events, fates: delivered.map(row => row.fate)}, frame);
         if (visible) this.deliver(delivered);
         return visible;
@@ -512,6 +515,10 @@ export class PublicationDriver {
     events: Extract<Publication, {tag: 'Batch'}>['events'], deliveries: readonly Delivery[],
     frame?: Frame, groups?: Extract<CodecPublication, {tag: 'Batch'}>['value']['groups'],
     precomputedBytes?: number): boolean {
+    if (!this.session.admitted()) {
+      for (const {call} of deliveries) call?.resolve({tag: 'LocallyUnknown'});
+      return false;
+    }
     if (this.session.plainReduce && content.length === 0 && events.length === 0) {
       const hasObservers = this.observers.size > 0;
       const direct = publishBatchDirect(this.session.state(), frame, deliveries, hasObservers, precomputedBytes);

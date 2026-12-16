@@ -222,4 +222,11 @@ export declare const laneAttempt: (phase: Extract<Phase, {
 export declare const ownsHttp: (phase: Phase, id: number, p: bigint) => boolean;
 export declare const laneOwed: (phase: Phase, id: number) => boolean;
 export declare function transition(phase: Phase, event: Event, ctx: StepContext): Transition;
+export interface Admission {
+    readonly mode: 'Subscribe' | 'Call';
+    readonly recovery: boolean;
+}
+export declare const managedProtocol = "hirsel.18";
+export declare function managedFrames(): import("./protocol/codec.js").Codec<Frame>;
+export declare function admission(frame: Welcome): Admission | undefined;
 export {};

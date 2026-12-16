@@ -9,6 +9,7 @@ export interface HttpRequest {
     readonly contentType?: typeof formContentType;
 }
 export interface Pending {
+    readonly managed?: true;
     p: bigint;
     readonly intent: bigint;
     readonly order: bigint;
@@ -38,6 +39,7 @@ export interface OwedDelivery {
     }>;
 }
 export interface Stored {
+    readonly managedScope?: string;
     readonly queue: bigint;
     readonly key: string;
     readonly order: bigint;
@@ -101,6 +103,7 @@ export interface InstallationRows {
     nextDeliveryUnit(lastGroup: number): bigint;
 }
 export interface MemorySlot {
+    readonly managedScope?: string;
     readonly queue: bigint;
     readonly key: string;
     readonly order: bigint;

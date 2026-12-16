@@ -12,12 +12,12 @@ import { callHeader, callsMax, entryKey, OrderedFrameScratch, startCost } from '
  */
 import { mintStream, unrecovered } from './lanes.js';
 /**
- * @import {Caller, Installation, InstallationRows, MemoryIssueEntry, MemoryLedger, MemorySettleEntry, MemorySlot, OwedDelivery, QueueHeader, Stored, StreamRecord} from './persistence.js'
+ * @import {Caller, InstallationRows, MemoryIssueEntry, MemoryLedger, MemorySettleEntry, MemorySlot, OwedDelivery, QueueHeader, Stored, StreamRecord} from './persistence.js'
  */
 import { emptyStream, maxU64, sameCaller, streamHex } from './persistence.js';
 import { intentBytes } from './publication-driver.js';
 /**
- * @import {Item, Queue, Queues} from './queues.js'
+ * @import {Item, OrderedHost, Queue} from './queues.js'
  */
 /**
  * @import {CallStart, Frame, QueueBinding, QueueLimits, QueueReply, SettledCursor, StoreId, Want, WindowWant} from './protocol/frame.js'
@@ -32,11 +32,7 @@ import { intentBytes } from './publication-driver.js';
  * @typedef {Ready | Extract<Frame, {tag: 'Revoked'}>} Incoming
  */
 /**
- * @typedef {{ readonly queues: Queues; caller(): Caller | null; now(): bigint; clock(): number; deadline(): number; current(): boolean; gone(slot: number): boolean; shareRequest(): boolean; pump(): void; releaseLedger(): void; transact<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>; rows<T>(fn: (state: InstallationRows) => T | Promise<T>): T | undefined | Promise<T | undefined>; acquireLedger(): MemoryLedger | Promise<undefined> | undefined; save(state: Installation): Promise<void>; patch(records: Record<string, StreamRecord>, intents: Record<string, Stored | null>): true | Promise<boolean>; send(frame: Frame): void; sendOrdered?: (scratch: OrderedFrameScratch, count: number, cursorCount: number) => void; sendOrderedOne?: (handle: bigint, epoch: bigint, key: Uint8Array, position: bigint, slot: number,
-    deadline: number, arg: Uint8Array, once: boolean, cursors: readonly SettledCursor[], cursorCount: number) => void; retry(ms: number, fn: () => void): void; fail(): Promise<void>; fence(): Promise<void>; capacity(stream: string, p: bigint, request: bigint, reply: bigint): void; recovered(items: readonly Item[]): boolean; resubscribe(): Promise<void>; undecided(queue: bigint): void }} Host
- */
-/**
- * @typedef {{ queue: Queue; record: StreamRecord & {ordered: QueueHeader}; owned: boolean; authLedger?: MemoryLedger; authEpoch: number; authCaller?: Caller | null; authHistory?: StoreId; authBranch: number; handle?: bigint; blocked?: boolean; cursor?: bigint; reported?: bigint; retired?: boolean; issueStamp: number; issueAllocated?: bigint; dispatched?: Item; onceInFlight?: Item }} Claim
+ * @typedef {{ queue: Queue; record: StreamRecord & {ordered: QueueHeader}; owned: boolean; authLedger?: MemoryLedger; authEpoch: number; authCaller?: Caller | null; authHistory?: StoreId; authBranch: number; handle?: bigint; blocked?: boolean; cursor?: bigint; reported?: bigint; retired?: boolean; unconfirmed?: bigint; issueStamp: number; issueAllocated?: bigint; dispatched?: Item; onceInFlight?: Item }} Claim
  */
 /**
  * @typedef {{ claim: Claim; item: Item; position: bigint; bytes: bigint; seenStamp: number }} Issued
@@ -140,7 +136,6 @@ export class OrderedDispatch {
     mismatch;
     adjacentStamp = 0;
     issueStamp = 0;
-    // Reusable scratch buffers strictly bounded to a single synchronous pump/settle/receipt turn.
     /**
      * @type {Queue[]}
      */
@@ -207,7 +202,7 @@ export class OrderedDispatch {
      */
     issuedPool = [];
     /**
-     * @param {Host} host
+     * @param {OrderedHost} host
      * @param {boolean} nativeCodec
      */
     constructor(host, nativeCodec) {
@@ -316,7 +311,6 @@ export class OrderedDispatch {
      * @returns {readonly SettledCursor[]}
      */
     get cursorBuffer() { return this.frameScratch.cursors; }
-    // The token of the claimed queue the Runner named `handle` in this connection.
     /**
      * @param {bigint} handle
      * @returns {bigint | undefined}
@@ -371,7 +365,7 @@ export class OrderedDispatch {
         if (!history || !caller)
             return;
         const prepared = await this.host.transact(async (state) => {
-            if (!sameCaller(state.caller, caller) || !queue.lease)
+            if ((!this.host.managed && !sameCaller(state.caller, caller)) || !queue.lease)
                 return;
             const name = queue.stream;
             /**
@@ -399,7 +393,7 @@ export class OrderedDispatch {
              * @type {QueueHeader}
              */
             (record.ordered));
-            if (header.epoch === maxU64)
+            if (header.epoch === maxU64 || (!header.genesis && !this.host.canResume()))
                 return;
             if (!sameStore(header.history, history) || header.branch !== this.branch || record.retired) {
                 const claim = makeClaim(queue, { ...record, ordered: header }, undefined, true);
@@ -410,7 +404,7 @@ export class OrderedDispatch {
             const pending = [];
             for (const item of queue.items) {
                 const stored = state.queue[item.key];
-                if (!stored || !sameCaller(stored.caller, caller) || stored.queue !== queue.token)
+                if (!stored || stored.managedScope !== item.record.managedScope || !sameCaller(stored.caller, caller) || stored.queue !== queue.token)
                     return;
                 if (stored.delivery) {
                     const owed = stored.delivery;
@@ -503,6 +497,8 @@ export class OrderedDispatch {
                     out.push(item);
                 break;
             }
+            if (claim.unconfirmed !== undefined && (item.record.position ?? maxU64) >= claim.unconfirmed)
+                break;
             if (item.inFlight !== undefined)
                 continue;
             if (item.record.position === undefined && available-- <= 0)
@@ -662,6 +658,14 @@ export class OrderedDispatch {
      */
     pump(window) {
         const owned = this.host.queues.owned();
+        if (this.host.managed)
+            for (const claim of this.claimList) {
+                const first = claim.queue.items.first;
+                if (!claim.retired && claim.unconfirmed !== undefined && !first?.record.delivery && first?.record.position === claim.unconfirmed) {
+                    claim.retired = true;
+                    return this.retire(claim);
+                }
+            }
         if (owned.length === 1 && this.opening.size === 0 && !this.claiming) {
             const queue = owned[0], first = queue.items.first;
             if (first === undefined || !first.durable) {
@@ -1221,7 +1225,9 @@ export class OrderedDispatch {
                 const ordered = records[name].ordered, r = item.record, once = unrecovered(r.want);
                 const position = once ? positionInFrame : r.position ?? sequence(ordered.allocated);
                 positionInFrame++;
-                if (position > maxU64 || !state.intent(item.key))
+                const stored = state.intent(item.key);
+                if (position > maxU64 || !stored || stored.intent !== r.intent || stored.managedScope !== r.managedScope ||
+                    !sameCaller(stored.caller, this.host.caller()))
                     return;
                 if (!once && r.position === undefined)
                     ordered.allocated = position;
@@ -1318,7 +1324,7 @@ export class OrderedDispatch {
             return false;
         const historyMatches = sameStore(this.history, current.ordered.history) && current.ordered.branch === this.branch;
         return (localRetirement && claim.retired || historyMatches && !current.retired) &&
-            sameCaller(state.caller, this.host.caller()) && sameCaller(current.caller, state.caller) &&
+            (this.host.managed || sameCaller(state.caller, this.host.caller())) && sameCaller(current.caller, this.host.caller()) &&
             current.ordered.token === claim.queue.token && current.ordered.epoch === claim.record.ordered.epoch &&
             claim.owned && claim.queue.claim === claim;
     }
@@ -1393,6 +1399,9 @@ export class OrderedDispatch {
                 await this.host.fail();
                 return;
             }
+            // Repeating a position past the durable prefix could execute a new operation.
+            if (this.host.managed && numberOf(q) < (h.allocated ?? -1n))
+                claim.unconfirmed = numberOf(q) + 1n;
             if (q.tag === 'None')
                 this.host.undecided(claim.queue.token);
             const head = claim.queue.items.first;
@@ -1966,7 +1975,8 @@ export class OrderedDispatch {
                     checked = claim;
                 }
                 const stored = state.intent(item.key);
-                if (!stored || stored.delivery || stored.intent !== item.record.intent || !sameCaller(stored.caller, state.caller) ||
+                if (!stored || stored.delivery || stored.intent !== item.record.intent || stored.managedScope !== item.record.managedScope ||
+                    !sameCaller(stored.caller, this.host.caller()) ||
                     !this.host.queues.settleItem(edits, item, outcome, frameVersion))
                     return false;
                 edits[item.key] = { ...(edits[item.key] ?? item.record), delivery: { unit: groupUnit, index: index++, version: frameVersion, outcome,
@@ -2158,7 +2168,7 @@ export class OrderedDispatch {
                  */
                 (item.queue.claim)), stored = state.intent(item.key), debt = stored?.delivery;
                 if (!claim || (!claim.retired && claim.handle === undefined) || !this.authority(state, claim, true) || !debt ||
-                    stored.intent !== item.record.intent || !sameCaller(stored.caller, state.caller) ||
+                    stored.intent !== item.record.intent || stored.managedScope !== item.record.managedScope || !sameCaller(stored.caller, this.host.caller()) ||
                     debt.stream !== claim.queue.stream || debt.epoch > claim.record.ordered.epoch ||
                     debt.unit !== item.record.delivery?.unit || debt.index !== item.record.delivery.index)
                     return false;

@@ -73,6 +73,8 @@ export function resolveSettings(settings: ClientSettings = {}): BoundSettings {
 }
 
 export interface Options {
+  /** Require managed Wire admission before using private data or submitting calls. */
+  managed?: boolean;
   settings?: ClientSettings;
   open?: Open;
   crashDurable?: boolean;

@@ -1,3 +1,4 @@
+import {frameDefinitions, makeCodec, type CodecDefinition} from './protocol/codec.js';
 import type {Frame, StorePosition} from './protocol/frame.js';
 
 type Welcome = Extract<Frame, {tag: 'Welcome'}>;
@@ -350,4 +351,31 @@ export function transition(phase: Phase, event: Event, ctx: StepContext): Transi
       break;
   }
   return change(phase);
+}
+
+export interface Admission {
+  readonly mode: 'Subscribe' | 'Call';
+  readonly recovery: boolean;
+}
+
+// The managed wire appends u8 mode and bool recovery to Welcome. Its decoder
+// never accepts a shorter Welcome or changes the ordinary Frame descriptor.
+export const managedProtocol = 'hirsel.18';
+export function managedFrames() {
+  const definitions = frameDefinitions.slice();
+  const frame = structuredClone(definitions[0]) as CodecDefinition;
+  if (frame.kind !== 1) throw new TypeError('Expected Frame');
+  const welcome = frame.body.find(row => row.name === 'Welcome');
+  if (welcome?.fields.length !== 13) throw new TypeError('Expected Welcome');
+  welcome.fields.push([3], [1]);
+  definitions[0] = frame;
+  return makeCodec<Frame>([19, 0], definitions);
+}
+
+export function admission(frame: Welcome): Admission | undefined {
+  const fields: readonly unknown[] = frame.values;
+  const mode = fields[13], recovery = fields[14];
+  if (fields.length !== 15 || typeof recovery !== 'boolean' ||
+      (mode !== 1 && mode !== 2) || (mode === 1 && recovery)) return;
+  return {mode: mode === 1 ? 'Subscribe' : 'Call', recovery};
 }

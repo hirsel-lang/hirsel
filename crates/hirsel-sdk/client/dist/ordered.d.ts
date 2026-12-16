@@ -1,7 +1,6 @@
 import type { BatchFrame } from './image.js';
-import { OrderedFrameScratch, type SendWindow } from './credit.js';
-import { type Caller, type Installation, type InstallationRows, type MemoryLedger, type Stored, type StreamRecord } from './persistence.js';
-import type { Item, Queues } from './queues.js';
+import { type SendWindow } from './credit.js';
+import type { OrderedHost } from './queues.js';
 import type { Frame, QueueLimits, QueueReply, SettledCursor, StoreId, WindowWant } from './protocol/frame.js';
 type Ready = Extract<Frame, {
     tag: 'QueueReady';
@@ -9,33 +8,6 @@ type Ready = Extract<Frame, {
 type Incoming = Ready | Extract<Frame, {
     tag: 'Revoked';
 }>;
-interface Host {
-    readonly queues: Queues;
-    caller(): Caller | null;
-    now(): bigint;
-    clock(): number;
-    deadline(): number;
-    current(): boolean;
-    gone(slot: number): boolean;
-    shareRequest(): boolean;
-    pump(): void;
-    releaseLedger(): void;
-    transact<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>;
-    rows<T>(fn: (state: InstallationRows) => T | Promise<T>): T | undefined | Promise<T | undefined>;
-    acquireLedger(): MemoryLedger | Promise<undefined> | undefined;
-    save(state: Installation): Promise<void>;
-    patch(records: Record<string, StreamRecord>, intents: Record<string, Stored | null>): true | Promise<boolean>;
-    send(frame: Frame): void;
-    sendOrdered?: (scratch: OrderedFrameScratch, count: number, cursorCount: number) => void;
-    sendOrderedOne?: (handle: bigint, epoch: bigint, key: Uint8Array, position: bigint, slot: number, deadline: number, arg: Uint8Array, once: boolean, cursors: readonly SettledCursor[], cursorCount: number) => void;
-    retry(ms: number, fn: () => void): void;
-    fail(): Promise<void>;
-    fence(): Promise<void>;
-    capacity(stream: string, p: bigint, request: bigint, reply: bigint): void;
-    recovered(items: readonly Item[]): boolean;
-    resubscribe(): Promise<void>;
-    undecided(queue: bigint): void;
-}
 export declare class OrderedDispatch {
     private readonly host;
     private readonly nativeCodec;
@@ -74,7 +46,7 @@ export declare class OrderedDispatch {
     private readonly scratchSettledPositions;
     private readonly scratchReceiptSlots;
     private readonly issuedPool;
-    constructor(host: Host, nativeCodec: boolean);
+    constructor(host: OrderedHost, nativeCodec: boolean);
     private setOwner;
     private deleteOwner;
     private putSend;

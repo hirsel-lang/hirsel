@@ -3,39 +3,20 @@ import {WindowRefused} from './client-api.js';
 import {empty, KeyTable} from './fifo.js';
 import {callHeader, callsMax, entryKey, OrderedFrameScratch, startCost, type SendWindow} from './credit.js';
 import {mintStream, unrecovered, type Binding} from './lanes.js';
-import {emptyStream, maxU64, sameCaller, streamHex, type Caller, type Installation, type InstallationRows, type MemoryIssueEntry,
+import {emptyStream, maxU64, sameCaller, streamHex, type Caller, type InstallationRows, type MemoryIssueEntry,
   type MemoryLedger, type MemorySettleEntry, type MemorySlot, type OwedDelivery, type QueueHeader, type Stored,
   type StreamRecord} from './persistence.js';
 import {intentBytes} from './publication-driver.js';
-import type {Item, Queue, Queues} from './queues.js';
+import type {Item, OrderedHost, Queue} from './queues.js';
 import type {CallStart, Frame, QueueBinding, QueueLimits, QueueReply, SettledCursor, StoreId, Want, WindowWant} from './protocol/frame.js';
 import type {Option} from './protocol/codec.js';
 
 type Ready = Extract<Frame, {tag: 'QueueReady'}>;
 type Incoming = Ready | Extract<Frame, {tag: 'Revoked'}>;
-interface Host {
-  readonly queues: Queues;
-  caller(): Caller | null; now(): bigint; clock(): number; deadline(): number; current(): boolean;
-  gone(slot: number): boolean; shareRequest(): boolean; pump(): void; releaseLedger(): void;
-  transact<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>;
-  rows<T>(fn: (state: InstallationRows) => T | Promise<T>): T | undefined | Promise<T | undefined>;
-  acquireLedger(): MemoryLedger | Promise<undefined> | undefined;
-  save(state: Installation): Promise<void>;
-  patch(records: Record<string, StreamRecord>, intents: Record<string, Stored | null>): true | Promise<boolean>;
-  send(frame: Frame): void;
-  sendOrdered?: (scratch: OrderedFrameScratch, count: number, cursorCount: number) => void;
-  sendOrderedOne?: (handle: bigint, epoch: bigint, key: Uint8Array, position: bigint, slot: number,
-    deadline: number, arg: Uint8Array, once: boolean, cursors: readonly SettledCursor[], cursorCount: number) => void;
-  retry(ms: number, fn: () => void): void; fail(): Promise<void>; fence(): Promise<void>;
-  capacity(stream: string, p: bigint, request: bigint, reply: bigint): void;
-  recovered(items: readonly Item[]): boolean; resubscribe(): Promise<void>;
-  // The Runner has issued no position of `queue`, so no image the client holds includes a decision of it.
-  undecided(queue: bigint): void;
-}
 interface Claim {
   queue: Queue; record: StreamRecord & {ordered: QueueHeader}; owned: boolean;
   authLedger?: MemoryLedger; authEpoch: number; authCaller?: Caller | null; authHistory?: StoreId; authBranch: number;
-  handle?: bigint; blocked?: boolean; cursor?: bigint; reported?: bigint; retired?: boolean;
+  handle?: bigint; blocked?: boolean; cursor?: bigint; reported?: bigint; retired?: boolean; unconfirmed?: bigint;
   issueStamp: number; issueAllocated?: bigint;
   // The last item of the contiguous issued prefix. A retry reopens a hole.
   dispatched?: Item;
@@ -65,7 +46,6 @@ export class OrderedDispatch {
   private claiming?: Claim; private opening = new Set<Queue>();
   private readonly stagedItems: Item[] = []; private stagedSingle?: Item; private stagedCount = 0;
   private mismatch?: Issued; private adjacentStamp = 0; private issueStamp = 0;
-  // Reusable scratch buffers strictly bounded to a single synchronous pump/settle/receipt turn.
   private readonly scratchQueues: Queue[] = []; private readonly scratchCandidates: Item[] = [];
   private readonly scratchBatchClaims: Claim[] = []; private readonly scratchBatchItems: Item[] = [];
   private readonly scratchBatchPrices: number[] = []; private readonly scratchIssueEntries: MemoryIssueEntry[] = [];
@@ -76,7 +56,7 @@ export class OrderedDispatch {
   private readonly scratchUnits: Settlement[][] = []; private readonly scratchSettleEntries: MemorySettleEntry[] = [];
   private readonly scratchSettledStreams: string[] = []; private readonly scratchSettledPositions: bigint[] = [];
   private readonly scratchReceiptSlots: MemorySlot[] = []; private readonly issuedPool: Issued[] = [];
-  constructor(private readonly host: Host, private readonly nativeCodec: boolean) {}
+  constructor(private readonly host: OrderedHost, private readonly nativeCodec: boolean) {}
 
   private setOwner(queue: Queue, claim: Claim): void {
     const prev = queue.claim as Claim | undefined;
@@ -110,7 +90,6 @@ export class OrderedDispatch {
 
   get inFlight(): number { return this.hasSingleSend ? 1 : this.sends.size; }
   get cursorBuffer(): readonly SettledCursor[] { return this.frameScratch.cursors; }
-  // The token of the claimed queue the Runner named `handle` in this connection.
   queueOf(handle: bigint): bigint | undefined {
     for (const claim of this.claimList) if (claim.handle === handle) return claim.queue.token;
   }
@@ -129,7 +108,7 @@ export class OrderedDispatch {
     const history = this.history, caller = this.host.caller();
     if (!history || !caller) return;
     const prepared = await this.host.transact(async state => {
-      if (!sameCaller(state.caller, caller) || !queue.lease) return;
+      if ((!this.host.managed && !sameCaller(state.caller, caller)) || !queue.lease) return;
       const name = queue.stream;
       let record: StreamRecord, stream: string;
       if (name) {
@@ -141,7 +120,7 @@ export class OrderedDispatch {
         record = {...emptyStream(caller), id, minter: state.installation, ordered: {token: queue.token, epoch: 0n, genesis: true, history, branch: this.branch}};
       }
       const header = record.ordered!;
-      if (header.epoch === maxU64) return;
+      if (header.epoch === maxU64 || (!header.genesis && !this.host.canResume())) return;
       if (!sameStore(header.history, history) || header.branch !== this.branch || record.retired) {
         const claim = makeClaim(queue, {...record, ordered: header}, undefined, true);
         this.setOwner(queue, claim); return {claim};
@@ -149,7 +128,7 @@ export class OrderedDispatch {
       let next = sequence(header.settled); const pending = [];
       for (const item of queue.items) {
         const stored = state.queue[item.key];
-        if (!stored || !sameCaller(stored.caller, caller) || stored.queue !== queue.token) return;
+        if (!stored || stored.managedScope !== item.record.managedScope || !sameCaller(stored.caller, caller) || stored.queue !== queue.token) return;
         if (stored.delivery) {
           const owed = stored.delivery;
           if (owed.stream !== stream || owed.epoch > header.epoch || (stored.position !== undefined && (header.settled === undefined || stored.position > header.settled))) return;
@@ -193,6 +172,7 @@ export class OrderedDispatch {
     for (; item && out.length < limit; item = items.next(item)) {
       if (!item.durable || item.record.delivery || item.record.retained) break;
       if (unrecovered(item.record.want)) { if (item === first && item.inFlight === undefined && !item.record.sent) out.push(item); break; }
+      if (claim.unconfirmed !== undefined && (item.record.position ?? maxU64) >= claim.unconfirmed) break;
       if (item.inFlight !== undefined) continue;
       if (item.record.position === undefined && available-- <= 0) break;
       out.push(item);
@@ -271,6 +251,13 @@ export class OrderedDispatch {
   }
   pump(window: SendWindow): void | Promise<void> {
     const owned = this.host.queues.owned();
+    if (this.host.managed) for (const claim of this.claimList) {
+      const first = claim.queue.items.first;
+      if (!claim.retired && claim.unconfirmed !== undefined && !first?.record.delivery && first?.record.position === claim.unconfirmed) {
+        claim.retired = true;
+        return this.retire(claim);
+      }
+    }
     if (owned.length === 1 && this.opening.size === 0 && !this.claiming) {
       const queue = owned[0], first = queue.items.first;
       if (first === undefined || !first.durable) { if (!first?.record.delivery) return; }
@@ -540,7 +527,9 @@ export class OrderedDispatch {
         const ordered = records[name].ordered, r = item.record, once = unrecovered(r.want);
         const position = once ? positionInFrame : r.position ?? sequence(ordered.allocated);
         positionInFrame++;
-        if (position > maxU64 || !state.intent(item.key)) return;
+        const stored = state.intent(item.key);
+        if (position > maxU64 || !stored || stored.intent !== r.intent || stored.managedScope !== r.managedScope ||
+            !sameCaller(stored.caller, this.host.caller())) return;
         if (!once && r.position === undefined) ordered.allocated = position;
         edits[item.key] = once ? {...r, sent: true} : {...r, position};
         const remaining = r.deadlineMs === undefined ? this.host.deadline() : Math.max(0, Math.min(this.host.deadline(), r.at + r.deadlineMs - this.host.clock()));
@@ -593,7 +582,7 @@ export class OrderedDispatch {
     if (!this.host.current() || !this.history || !current?.ordered || !claim.queue.lease) return false;
     const historyMatches = sameStore(this.history, current.ordered.history) && current.ordered.branch === this.branch;
     return (localRetirement && claim.retired || historyMatches && !current.retired) &&
-      sameCaller(state.caller, this.host.caller()) && sameCaller(current.caller, state.caller) &&
+      (this.host.managed || sameCaller(state.caller, this.host.caller())) && sameCaller(current.caller, this.host.caller()) &&
       current.ordered.token === claim.queue.token && current.ordered.epoch === claim.record.ordered.epoch &&
       claim.owned && claim.queue.claim === claim;
   }
@@ -631,6 +620,8 @@ export class OrderedDispatch {
         claim.record = record; claim.handle = handle; return true;
       });
       if (!installed) { await this.host.fail(); return; }
+      // Repeating a position past the durable prefix could execute a new operation.
+      if (this.host.managed && numberOf(q) < (h.allocated ?? -1n)) claim.unconfirmed = numberOf(q) + 1n;
       if (q.tag === 'None') this.host.undecided(claim.queue.token);
       const head = claim.queue.items.first;
       if (head?.record.sent && !head.record.delivery && head.inFlight === undefined) {
@@ -886,7 +877,8 @@ export class OrderedDispatch {
         if (group !== lastGroup) { groupUnit = unit + BigInt(group); if (groupUnit > maxU64) return false; index = 0; lastGroup = group; }
         if (claim !== checked) { if (!this.authority(state, claim, claim === retiring)) return false; checked = claim; }
         const stored = state.intent(item.key);
-        if (!stored || stored.delivery || stored.intent !== item.record.intent || !sameCaller(stored.caller, state.caller) ||
+        if (!stored || stored.delivery || stored.intent !== item.record.intent || stored.managedScope !== item.record.managedScope ||
+            !sameCaller(stored.caller, this.host.caller()) ||
             !this.host.queues.settleItem(edits, item, outcome, frameVersion)) return false;
         edits[item.key] = {...(edits[item.key] ?? item.record), delivery: {unit: groupUnit, index: index++, version: frameVersion, outcome,
           stream: claim.queue.stream!, epoch: claim.record.ordered.epoch}};
@@ -973,7 +965,7 @@ export class OrderedDispatch {
       for (const item of savedItems) {
         const claim = item.queue.claim as Claim | undefined, stored = state.intent(item.key), debt = stored?.delivery;
         if (!claim || (!claim.retired && claim.handle === undefined) || !this.authority(state, claim, true) || !debt ||
-            stored.intent !== item.record.intent || !sameCaller(stored.caller, state.caller) ||
+            stored.intent !== item.record.intent || stored.managedScope !== item.record.managedScope || !sameCaller(stored.caller, this.host.caller()) ||
             debt.stream !== claim.queue.stream || debt.epoch > claim.record.ordered.epoch ||
             debt.unit !== item.record.delivery?.unit || debt.index !== item.record.delivery.index) return false;
         if (item.record.retained) { const {delivery, ...retained} = item.record; edits[item.key] = retained; } else edits[item.key] = null;

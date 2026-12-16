@@ -146,7 +146,7 @@ export declare class LeasedStreams {
     get(id: StreamId): Lane | undefined;
 }
 export declare function owner(lanes: LeasedStreams, row: Done): Lane | undefined;
-export declare const pendingFor: (record: StreamRecord, call: QueuedCall, installation: bigint) => Pending;
+export declare const pendingFor: (record: StreamRecord, call: QueuedCall, installation: bigint, managed?: boolean) => Pending;
 export declare function settledRecord({ lane, advance, retire }: Completion): StreamRecord;
 export declare function inspectOutcomes(lanes: LeasedStreams, local: ReadonlyMap<bigint, QueuedCall>, done: readonly Done[], replies: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined;
 export declare function collectAnswers(lanes: LeasedStreams, rows: readonly Done[], deliveryVersion: bigint, seen: Set<Lane>, complete: Completion[], validate: boolean): void;

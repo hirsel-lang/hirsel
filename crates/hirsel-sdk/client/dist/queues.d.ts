@@ -4,8 +4,9 @@ import { type Clock } from './browser.js';
 import type { KernelEvent, Transition } from './kernel.js';
 import { type Binding, type Lane, type QueuedCall, type Waiter } from './lanes.js';
 import type { Outcome } from './outcome.js';
-import { type Caller, type Installation, type InstallationScope, type Lease, type MemorySlot, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits } from './persistence.js';
-import type { Want } from './protocol/frame.js';
+import { type Caller, type Installation, type InstallationRows, type InstallationScope, type MemoryLedger, type Lease, type MemorySlot, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits, type StreamRecord } from './persistence.js';
+import type { OrderedFrameScratch } from './credit.js';
+import type { Frame, SettledCursor, Want } from './protocol/frame.js';
 import type { PendingIntent } from './protocol/step.js';
 import type { Fate } from './publication.js';
 export interface Item {
@@ -42,12 +43,42 @@ export interface Adopted {
     readonly restore: PendingIntent[];
     readonly fates: Fate[];
 }
+export interface OrderedHost {
+    readonly queues: Queues;
+    readonly managed: boolean;
+    canResume(): boolean;
+    caller(): Caller | null;
+    now(): bigint;
+    clock(): number;
+    deadline(): number;
+    current(): boolean;
+    gone(slot: number): boolean;
+    shareRequest(): boolean;
+    pump(): void;
+    releaseLedger(): void;
+    transact<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>;
+    rows<T>(fn: (state: InstallationRows) => T | Promise<T>): T | undefined | Promise<T | undefined>;
+    acquireLedger(): MemoryLedger | Promise<undefined> | undefined;
+    save(state: Installation): Promise<void>;
+    patch(records: Record<string, StreamRecord>, intents: Record<string, Stored | null>): true | Promise<boolean>;
+    send(frame: Frame): void;
+    sendOrdered?: (scratch: OrderedFrameScratch, count: number, cursorCount: number) => void;
+    sendOrderedOne?: (handle: bigint, epoch: bigint, key: Uint8Array, position: bigint, slot: number, deadline: number, arg: Uint8Array, once: boolean, cursors: readonly SettledCursor[], cursorCount: number) => void;
+    retry(ms: number, fn: () => void): void;
+    fail(): Promise<void>;
+    fence(): Promise<void>;
+    capacity(stream: string, p: bigint, request: bigint, reply: bigint): void;
+    recovered(items: readonly Item[]): boolean;
+    resubscribe(): Promise<void>;
+    undecided(queue: bigint): void;
+}
 interface Host {
     readonly storage: Storage;
     readonly scope: InstallationScope;
     readonly clock: Clock;
     readonly ageMs: number;
     caller(): Caller | null;
+    managedScope(): string | undefined;
     bindingFor(want: Want): Binding | undefined;
     returnedError?: (want: Want, bytes: Uint8Array) => boolean;
     locked<T>(fn: () => T | Promise<T>): T | Promise<T>;

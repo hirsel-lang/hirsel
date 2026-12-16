@@ -14,7 +14,7 @@ export const formContentType = 'application/x-www-form-urlencoded';
  * @typedef {{ readonly path: string; readonly body?: string; readonly contentType?: typeof formContentType }} HttpRequest
  */
 /**
- * @typedef {{ p: bigint; readonly intent: bigint; readonly order: bigint; readonly want: Want; readonly args: Uint8Array; slot: number; readonly http?: HttpRequest; inflight: boolean; untouched: boolean; remintsLeft: 0 | 1; readonly queue?: string }} Pending
+ * @typedef {{ readonly managed?: true; p: bigint; readonly intent: bigint; readonly order: bigint; readonly want: Want; readonly args: Uint8Array; slot: number; readonly http?: HttpRequest; inflight: boolean; untouched: boolean; remintsLeft: 0 | 1; readonly queue?: string }} Pending
  */
 /**
  * @typedef {Exclude<Outcome<Uint8Array>, {tag: 'Abandoned' | 'InDoubt'}> | {tag: 'LocalRefusal'; value: string}} RetainedOutcome
@@ -23,7 +23,7 @@ export const formContentType = 'application/x-www-form-urlencoded';
  * @typedef {{ readonly unit: bigint; readonly index: number; readonly epoch: bigint; readonly stream: string; readonly version?: bigint; readonly outcome: Exclude<Outcome<Uint8Array>, {tag: 'Abandoned' | 'InDoubt'}> }} OwedDelivery
  */
 /**
- * @typedef {{ readonly queue: bigint; readonly key: string; readonly order: bigint; readonly intent: bigint; readonly caller: Caller | null; readonly want: Want; readonly args: Uint8Array; readonly at: number; readonly deadlineMs?: number; readonly position?: bigint; readonly sent?: true; readonly delivery?: OwedDelivery; readonly retained?: {readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint} }} Stored
+ * @typedef {{ readonly managedScope?: string; readonly queue: bigint; readonly key: string; readonly order: bigint; readonly intent: bigint; readonly caller: Caller | null; readonly want: Want; readonly args: Uint8Array; readonly at: number; readonly deadlineMs?: number; readonly position?: bigint; readonly sent?: true; readonly delivery?: OwedDelivery; readonly retained?: {readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint} }} Stored
  */
 /**
  * @typedef {{ token: bigint; epoch: bigint; genesis: boolean; history: {hi: bigint; lo: bigint}; branch: number; settled?: bigint; allocated?: bigint }} QueueHeader
@@ -51,7 +51,7 @@ export const RECOVERY_VERSION = 8;
  * @typedef {{ readonly caller: Caller | null; stream(name: string): Readonly<StreamRecord> | undefined; intent(key: string): Stored | undefined; nextDeliveryUnit(lastGroup: number): bigint }} InstallationRows
  */
 /**
- * @typedef {{ readonly queue: bigint; readonly key: string; readonly order: bigint; readonly intent: bigint; caller: Caller | null; readonly want: Want; readonly args: Uint8Array; readonly at: number; readonly deadlineMs?: number; position?: bigint; sent?: true; delivery?: OwedDelivery; retained?: {readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint}; readonly epoch: number; live: boolean }} MemorySlot
+ * @typedef {{ readonly managedScope?: string; readonly queue: bigint; readonly key: string; readonly order: bigint; readonly intent: bigint; caller: Caller | null; readonly want: Want; readonly args: Uint8Array; readonly at: number; readonly deadlineMs?: number; position?: bigint; sent?: true; delivery?: OwedDelivery; retained?: {readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint}; readonly epoch: number; live: boolean }} MemorySlot
  */
 /**
  * @typedef {{ stream: string; slot: MemorySlot; position: bigint; once: boolean; allocate: boolean }} MemoryIssueEntry
@@ -627,7 +627,8 @@ const localRefusal = /^[A-Za-z]{1,32}$/;
  * @returns {boolean}
  */
 function validStored(r, key) {
-    if (!r || !token(r.queue) || !u64(r.order) || key !== queueKey(r.queue, r.order) || !token(r.intent)
+    if (!r || (r.managedScope !== undefined && (typeof r.managedScope !== 'string' || !r.caller ||
+        !/^[0-9a-f]{64}:[0-9]+:[0-9]+:[0-9]+$/.test(r.managedScope))) || !token(r.queue) || !u64(r.order) || key !== queueKey(r.queue, r.order) || !token(r.intent)
         || typeof r.key !== 'string' || !validBound(r.caller) || !want(r.want) || !(r.args instanceof Uint8Array)
         || !Number.isSafeInteger(r.at) || r.at < 0 || (r.deadlineMs !== undefined && !u32(r.deadlineMs))
         || (r.position !== undefined && !u64(r.position)) || (r.sent !== undefined && r.sent !== true))
@@ -679,7 +680,7 @@ function want(w) {
  * @returns {boolean}
  */
 function pending(p, r) {
-    return p.p === r.next && token(p.intent) && u64(p.order) && want(p.want)
+    return (p.managed === undefined || p.managed === true) && p.p === r.next && token(p.intent) && u64(p.order) && want(p.want)
         && p.args instanceof Uint8Array && u32(p.slot) && r.caller !== null
         && typeof p.inflight === 'boolean' && (!p.inflight || r.sent)
         && typeof p.untouched === 'boolean' && (p.remintsLeft === 0 || p.remintsLeft === 1)
@@ -816,7 +817,7 @@ export async function leaseStreams(storage, state) {
         for (const n of state.directory) {
             const record = state.streams[n];
             const own = record.caller === null || sameCaller(record.caller, state.caller);
-            if (record.ordered || record.retired || !own || (leased.length > 0 && !record.pending))
+            if (record.ordered || record.retired || record.pending?.managed || !own || (leased.length > 0 && !record.pending))
                 continue;
             const lease = await storage.lock(streamLock(state, n), false);
             if (!lease)

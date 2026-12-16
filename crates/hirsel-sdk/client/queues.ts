@@ -5,9 +5,10 @@ import {ClientError} from './client-api.js';
 import type {KernelEvent, Transition} from './kernel.js';
 import {deadlineRefused, unrecovered, type Binding, type Lane, type QueuedCall, type Waiter} from './lanes.js';
 import type {Outcome} from './outcome.js';
-import {queueKey, queueLock, randomGeneration, sameCaller, type Caller, type Installation, type InstallationScope,
-  type Lease, type MemorySlot, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits} from './persistence.js';
-import type {Want} from './protocol/frame.js';
+import {queueKey, queueLock, randomGeneration, sameCaller, type Caller, type Installation, type InstallationRows, type InstallationScope, type MemoryLedger,
+  type Lease, type MemorySlot, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits, type StreamRecord} from './persistence.js';
+import type {OrderedFrameScratch} from './credit.js';
+import type {Frame, SettledCursor, Want} from './protocol/frame.js';
 import type {FateOutcome, IntentPhase, PendingIntent} from './protocol/step.js';
 import type {Fate} from './publication.js';
 import {intentBytes} from './publication-driver.js';
@@ -41,9 +42,31 @@ export interface Queue { readonly token: bigint; stream?: string; bytes?: Uint8A
 export interface Settlement { readonly edits: QueueEdits; applied(): void }
 export interface Adopted { readonly edits: QueueEdits; readonly restore: PendingIntent[]; readonly fates: Fate[] }
 
+export interface OrderedHost {
+  readonly queues: Queues;
+  readonly managed: boolean;
+  canResume(): boolean;
+  caller(): Caller | null; now(): bigint; clock(): number; deadline(): number; current(): boolean;
+  gone(slot: number): boolean; shareRequest(): boolean; pump(): void; releaseLedger(): void;
+  transact<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>;
+  rows<T>(fn: (state: InstallationRows) => T | Promise<T>): T | undefined | Promise<T | undefined>;
+  acquireLedger(): MemoryLedger | Promise<undefined> | undefined;
+  save(state: Installation): Promise<void>;
+  patch(records: Record<string, StreamRecord>, intents: Record<string, Stored | null>): true | Promise<boolean>;
+  send(frame: Frame): void;
+  sendOrdered?: (scratch: OrderedFrameScratch, count: number, cursorCount: number) => void;
+  sendOrderedOne?: (handle: bigint, epoch: bigint, key: Uint8Array, position: bigint, slot: number,
+    deadline: number, arg: Uint8Array, once: boolean, cursors: readonly SettledCursor[], cursorCount: number) => void;
+  retry(ms: number, fn: () => void): void; fail(): Promise<void>; fence(): Promise<void>;
+  capacity(stream: string, p: bigint, request: bigint, reply: bigint): void;
+  recovered(items: readonly Item[]): boolean; resubscribe(): Promise<void>;
+  undecided(queue: bigint): void;
+}
+
 interface Host {
   readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number;
   caller(): Caller | null;
+  managedScope(): string | undefined;
   bindingFor(want: Want): Binding | undefined;
   returnedError?: (want: Want, bytes: Uint8Array) => boolean;
   // Runs under the installation lock.
@@ -222,7 +245,8 @@ export class Queues {
     const record: Stored = deadlineMs === undefined
       ? {queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at}
       : {queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at, deadlineMs};
-    const item = new QueueItem(record, queue, call, false);
+    const managedScope = this.host.managedScope();
+    const item = new QueueItem(managedScope === undefined ? record : {...record, managedScope}, queue, call, false);
     call.queueItem = item;
     queue.records++;
     queue.items.add(item);
@@ -244,7 +268,7 @@ export class Queues {
     if (queue.lease && this.host.idle()) {
       let slot: MemorySlot | undefined;
       try {
-        slot = this.host.admitMemoryOneLocked(record);
+        slot = this.host.admitMemoryOneLocked(item.record);
       } catch (error) {
         return this.host.enqueue(() => this.failStore([item], error));
       }
@@ -415,14 +439,16 @@ export class Queues {
     for (const [name, {pending, retired}] of Object.entries(state.streams)) {
       if (pending?.queue && !retired) bound.set(pending.queue, name);
     }
+    const scope = this.host.managedScope(), caller = this.host.caller();
     for (const record of Object.values(state.queue)) {
-      if (record.caller !== null && !sameCaller(record.caller, state.caller)) continue;
+      if (record.managedScope !== scope || (record.caller !== null && !sameCaller(record.caller, caller))) continue;
       const group = groups.get(record.queue);
       if (group) group.push(record); else groups.set(record.queue, [record]);
     }
     const edits: Record<string, Stored> = {}, restore: PendingIntent[] = [], fates: Fate[] = [];
     for (const [token, records] of groups) {
       if ([...this.held].some(queue => queue.token === token)) continue;
+      if (scope !== undefined && records.some(record => !this.host.bindingFor(record.want))) continue;
       if (records.some(record => { const stream = bound.get(queueKey(token, record.order)); return stream !== undefined && !leased.has(stream); })) continue;
       const lease = await this.host.storage.lock(queueLock(state, token), false);
       if (!lease) continue;
@@ -434,7 +460,7 @@ export class Queues {
       records.sort((a, b) => a.order < b.order ? -1 : 1);
       for (let record of records) {
         const key = queueKey(token, record.order);
-        if (record.caller === null && state.caller !== null) record = edits[key] = {...record, caller: state.caller};
+        if (record.caller === null && caller !== null) record = edits[key] = {...record, caller};
         const binding = this.host.bindingFor(record.want);
         const call: QueuedCall = {want: record.want, args: record.args, intent: record.intent, order: record.order,
           binding, queue: key, resolve: silent, reject: silent};
