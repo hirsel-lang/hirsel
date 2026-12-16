@@ -423,6 +423,7 @@ pub(super) type Projection<'a> =
 /// images still require a source check when selected as the query owner.
 #[derive(Default)]
 pub struct WorkspaceImages {
+    pages: Arc<crate::image_index::WorkspacePages>,
     produced: BTreeMap<ContentHash, Arc<PackageImage>>,
     prefix: Option<Box<Prefix>>,
 }
@@ -446,6 +447,10 @@ impl WorkspaceImages {
         images: &[Arc<PackageImage>],
         producing: bool,
     ) -> io::Result<Arc<CoreImage>> {
+        base.indexed.workspace(&self.pages);
+        for image in images {
+            image.indexed.workspace(&self.pages);
+        }
         hirsel_core_ids::published::catch_io(|| {
             super::compose(base, images, Some((&mut self.prefix, producing)))
         })

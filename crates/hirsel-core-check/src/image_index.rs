@@ -700,7 +700,35 @@ struct Pages {
     pages: Box<[OnceLock<Page>]>,
     image: String,
 }
+// Looking up rows in several tables alternates between distant regions of
+// the same pack. Each switch can evict the previous mapping window. Keep
+// small, verified pages in the workspace instead, sharing one byte budget
+// across the toolchain and every package, including later compositions.
+#[derive(Default)]
+pub(crate) struct WorkspacePages(AtomicUsize);
+
+impl WorkspacePages {
+    fn retain(&self, bytes: crate::store::Entry) -> crate::store::Entry {
+        use crate::store::Entry;
+        const LIMIT: usize = 8 << 20;
+        if let Entry::Packed(packed) = &bytes
+            && packed.len() <= Class::Large.size()
+            && self
+                .0
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    let next = used + packed.len();
+                    (next <= LIMIT).then_some(next)
+                })
+                .is_ok()
+        {
+            return Entry::Pending(Arc::from(packed.as_ref()));
+        }
+        bytes
+    }
+}
+
 pub(crate) struct DiskIndex {
+    workspace: OnceLock<Arc<WorkspacePages>>,
     store: Store,
     root: OnceLock<(ContentHash, ContentHash)>,
     pages: OnceLock<Pages>,
@@ -717,11 +745,15 @@ impl DiskIndex {
     pub(crate) fn from_store(store: Store) -> Self {
         Self {
             store,
+            workspace: OnceLock::new(),
             root: OnceLock::new(),
             pages: OnceLock::new(),
             checked: AtomicUsize::new(0),
             rows: AtomicUsize::new(0),
         }
+    }
+    pub(crate) fn workspace(&self, budget: &Arc<WorkspacePages>) {
+        self.workspace.get_or_init(|| Arc::clone(budget));
     }
     pub fn open(&self, identity: ContentHash, sections: ContentHash) {
         let _ = self.root.set((identity, sections));
@@ -800,6 +832,10 @@ impl DiskIndex {
         })?;
         self.checked.fetch_add(1, Ordering::Relaxed);
         crate::meter::count(crate::meter::Count::ImagePageBytes, bytes.len() as u64);
+        let bytes = match self.workspace.get() {
+            Some(budget) => budget.retain(bytes),
+            None => bytes,
+        };
         let page = Page::parse(bytes).ok_or_else(|| damaged(pages))?;
         Ok(cell.get_or_init(|| page))
     }

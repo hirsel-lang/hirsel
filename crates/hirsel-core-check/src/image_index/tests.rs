@@ -226,3 +226,27 @@ fn concurrent_lookups_on_a_cold_image_answer_as_the_rows() {
     });
     assert!(expected.iter().any(Option::is_some) && expected.iter().any(Option::is_none));
 }
+
+#[test]
+fn workspace_page_copies_are_bounded_and_only_for_small_pack_entries() {
+    use crate::store::{Entry, hpack};
+    use std::io::Write;
+    let mut file = tempfile::tempfile().unwrap();
+    let size = Class::Large.size();
+    let data = vec![37; size + 1];
+    file.write_all(&data).unwrap();
+    let mapped = |n| Entry::Packed(hpack::Bytes::map_file(&file, n).unwrap());
+    let pages = WorkspacePages::default();
+    let pending = Entry::Pending(Arc::from(&data[..size]));
+    assert!(matches!(pages.retain(pending), Entry::Pending(_)));
+    assert!(matches!(pages.retain(mapped(size + 1)), Entry::Packed(_)));
+    assert_eq!(pages.0.load(Ordering::Relaxed), 0);
+    pages.0.store((8 << 20) - size, Ordering::Relaxed);
+    let last = pages.retain(mapped(size));
+    assert!(matches!(last, Entry::Pending(_)));
+    assert_eq!(last.as_ref(), &data[..size]);
+    let fallback = pages.retain(mapped(size));
+    assert!(matches!(fallback, Entry::Packed(_)));
+    assert_eq!(fallback.as_ref(), last.as_ref());
+    assert_eq!(pages.0.load(Ordering::Relaxed), 8 << 20);
+}
