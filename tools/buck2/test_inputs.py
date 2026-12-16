@@ -117,7 +117,6 @@ TEST_FILES_ENV = {
     "hirsel-cli-launcher-unittest": {
         "HIRSEL_DEV_FAULT_RUNTIME": "//:core-driver-fault-runtime-pic",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
-        "HIRSEL_DEV_TEST_CACHE": "//:dev-fixture-cache",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
         "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
         "HIRSEL_PLACE_TEST_NODE": "//tools/buck2:sdk-node[bin/node]",

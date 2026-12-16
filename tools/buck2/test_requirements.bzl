@@ -273,6 +273,17 @@ DEV_TEST_CASES = ["native::tests::dev_laws::" + case for case in [
     "zero_drop::dev_leaf_edit_and_signature_change_zero_drop_laws",
 ]]
 
+# The dev fixture caches are read only by native::tests::dev_laws
+# (dev_laws.rs Fixture). Seeding them is the slowest test input, so a leaf
+# that runs no dev law (an inventory, another dedicated case) does not wait
+# on them.
+DEV_CACHE_FILES = ["HIRSEL_DEV_TEST_CACHE", "HIRSEL_DEV_FAULT_CACHE"]
+
+def without_dev_caches(common, case = None):
+    if case and case.startswith("native::tests::dev_laws::"):
+        return common
+    return dict(common, files_env = {key: value for key, value in common["files_env"].items() if key not in DEV_CACHE_FILES})
+
 def host_case_target(suite, requirement, case):
     """A host-routed case's leaf: `<suite>-<requirement>.<case path with :: as .>`.
 

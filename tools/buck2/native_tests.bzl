@@ -1,7 +1,7 @@
 """Native driver, archive, and LLVM test macros."""
 
 load(":platforms.bzl", "budget_constraint")
-load(":test_requirements.bzl", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "host_case_target")
+load(":test_requirements.bzl", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "host_case_target", "without_dev_caches")
 load(":rust_rules.bzl", "TESTS_ON_HOST", "native_tool_inputs", _request = "request", _rust_test = "rust_test", _suite = "suite", _test_platform = "test_platform")
 
 def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", delegated_cgroup = [], harness = None, cwd = None, owner = "hirsel-core-driver", included = [], files_env = None, exclude = [], included_pool = []):
@@ -71,6 +71,7 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
     # The shape of hirsel_test's host-routed suites, so tools/test-filter and
     # tools/consumers find this suite's shards and inventory by name.
     skips = [arg for case in cases + exclude for arg in ["--skip", case]]
+    # The shard runs only ignored bodies; no dev law is ignored.
     _rust_test(
         name = name + "-shard-1",
         args = [case_filter, "--ignored"] + skips,
@@ -78,18 +79,18 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
         exec_compatible_with = _test_platform(harness),
         pool = not TESTS_ON_HOST,
         test_binary = name,
-        **common
+        **without_dev_caches(common)
     )
     _rust_test(
         name = name + "-inventory",
         args = ["--list"],
         exec_compatible_with = _test_platform(harness),
         pool = not TESTS_ON_HOST,
-        **common
+        **without_dev_caches(common)
     )
     host_targets = []
     for case in cases:
-        case_common = common
+        case_common = without_dev_caches(common, case)
         if case == "native::tests::cli_replays_resolution_without_resolver":
             case_common = dict(common, harness = "//:resolver-fault-law-harness", files_env = {
                 "HIRSEL_CORE_RT_ARCHIVE": files_env["HIRSEL_CORE_RT_ARCHIVE"],

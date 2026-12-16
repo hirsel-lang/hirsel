@@ -14,7 +14,7 @@ CARGO_TARGET_TMPDIR and CARGO_BIN_EXE_<name>.
 
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST")
 load(":platforms.bzl", "CLIPPY_REQUEST", "PROBE_CPUS", "budget_constraint", "compile_request", "doctest_properties", "dist_compile_request", "floor_exec", "pool_budget_name", "test_budget_name", "test_executor", "test_request", "test_memory_limit")
-load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_TEST_BINARIES", "NAMESPACE_TEST_CASES", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "OPERATOR_ROOT_TEST_CASES", "host_case_target", "PACK_CASE_FILES", "PACK_RECIPE_FILES", "PACK_SUITE", "PARALLEL_TEST_SHARDS", "PERF_TEST_CASES", "PLACE_INSTALL_CASES", "POOL_TEST_CASES", "USER_SCOPE_TEST_CASES")
+load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_TEST_BINARIES", "NAMESPACE_TEST_CASES", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "OPERATOR_ROOT_TEST_CASES", "host_case_target", "PACK_CASE_FILES", "PACK_RECIPE_FILES", "PACK_SUITE", "PARALLEL_TEST_SHARDS", "PERF_TEST_CASES", "PLACE_INSTALL_CASES", "POOL_TEST_CASES", "USER_SCOPE_TEST_CASES", "without_dev_caches")
 load(":evaluator.bzl", "evaluator_packages")
 load(":exec_sizes.bzl", "COMPILE_CLASSES", "COMPILE_REQUESTS")
 load(":leaf_timeouts.bzl", "LEAF_TIMEOUTS_S", "LEAF_TIMEOUT_DEFAULT_S")
@@ -674,7 +674,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
             labels = [],
             exec_compatible_with = test_platform(name),
             pool = not TESTS_ON_HOST,
-            **{key: value for key, value in without_place.items() if key != "test_binary"}
+            **{key: value for key, value in without_dev_caches(without_place).items() if key != "test_binary"}
         )
     pool_targets = []
     for index, case in enumerate(pool_cases):
@@ -690,7 +690,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
             exec_compatible_with = test_platform(name),
             pool = not TESTS_ON_HOST,
             extra_env = {"HIRSEL_TEST_DEDICATED_CASE": case},
-            **installs.get(case, dict(isolated_common, files_env = case_files))
+            **without_dev_caches(installs.get(case, dict(isolated_common, files_env = case_files)), case)
         )
     host_targets = []
     openat2_targets = []
@@ -726,7 +726,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
             exec_compatible_with = [budget_constraint("host")],
             pool = False,
             extra_env = environment,
-            **installs.get(case, without_place if requirement == "user-scope" else isolated_common)
+            **without_dev_caches(installs.get(case, without_place if requirement == "user-scope" else isolated_common), case)
         )
     if openat2_targets:
         suite(name = name + "-openat2", tests = openat2_targets, labels = ["local-execution", "requires-openat2"])
