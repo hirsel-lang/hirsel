@@ -5,9 +5,17 @@ use hirsel_core_driver::{
 use hirsel_core_ids::ContentHash;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::process::Command;
+
+const TRACE_FD: &str = "HIRSEL_DESCRIBE_TRACE_FD";
+
+pub(crate) fn trace_output() -> Option<File> {
+    let fd = std::env::var(TRACE_FD).ok()?.parse().ok()?;
+    crate::launcher::above_launch_slots(fd).ok().map(File::from)
+}
 
 pub(crate) struct Inspection {
     server: UnixStream,
@@ -23,6 +31,11 @@ impl Inspection {
         max_frame: u64,
     ) -> io::Result<Self> {
         let (server, client) = UnixStream::pair()?;
+        if std::env::var_os("HIRSEL_TRACE_ASSEMBLY_MEMORY").is_some_and(|v| v == "1")
+            && let Ok(trace) = crate::launcher::above_launch_slots(libc::STDERR_FILENO)
+        {
+            Self::trace(command, trace);
+        }
         command
             .arg("--describe-admitted")
             .arg(root.to_string())
@@ -33,6 +46,20 @@ impl Inspection {
             client: File::from(OwnedFd::from(client)),
             preview: None,
         })
+    }
+
+    pub(crate) fn trace(command: &mut Command, trace: OwnedFd) {
+        // Guest diagnostics stay on the bounded stderr pipe.
+        command.env(TRACE_FD, trace.as_raw_fd().to_string());
+        // SAFETY: the command owns this duplicate and fcntl is async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(trace.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 
     pub(crate) fn preview(&mut self, command: &mut Command, input: Vec<u8>) {

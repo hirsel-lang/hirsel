@@ -65,6 +65,7 @@ pub(crate) struct DescribeWork {
 }
 
 trait MemberView {
+    fn progress(&self, _phase: &'static str, _joined: usize, _evaluations: usize) {}
     fn indexed(&self) -> usize;
     fn packs(&self) -> usize;
     fn load(&mut self, symbol: &ContentHash) -> Result<Option<(Identity, Module)>, NativeStop>;
@@ -88,28 +89,32 @@ impl Operation<'_> {
         view: &mut impl MemberView,
     ) -> Result<(Evaluated, DescribeWork), NativeStop> {
         let _phase = crate::meter::trace::span("packed Describe evaluation");
+        view.progress("entry", 0, 0);
         let entry = self.entry.digest();
         let (identity, module) = view
             .load(&entry)?
             .filter(|(identity, _)| identity == self.entry)
             .ok_or_else(|| NativeStop::Entry("the Describe entry is absent".into()))?;
         let result = result_layout(self.entry, self.decl, &module)?;
-        let mut joined = vec![(identity, module)];
-        let mut held = BTreeSet::from([entry]);
+        let mut join = Join::new(self.entry);
         let mut cache = normal::AbiClosureCache::default();
+        let unit = PreparedUnit::new(&identity, Cow::Owned(module), FuncId(0), &mut cache);
+        join.add_prepared(unit).map_err(NativeStop::Entry)?;
+        let mut held = BTreeSet::from([entry]);
         let mut work = DescribeWork {
             indexed: view.indexed(),
             ..DescribeWork::default()
         };
         loop {
             work.evaluations += 1;
-            let mut join = Join::new(self.entry);
-            for (identity, module) in &joined {
-                join.add(identity, Cow::Borrowed(module), FuncId(0))
-                    .map_err(NativeStop::Entry)?;
+            let sample = work.evaluations.is_power_of_two();
+            if sample {
+                view.progress("snapshot", held.len(), work.evaluations);
             }
-            let symbols: HashMap<FuncId, ContentHash> = join.symbols().collect();
-            let (module, function) = join.finish().map_err(NativeStop::Entry)?;
+            let (module, function) = join.snapshot().map_err(NativeStop::Entry)?;
+            if sample {
+                view.progress("evaluate", held.len(), work.evaluations);
+            }
             let absent = match evaluate_description(
                 module,
                 function,
@@ -120,7 +125,8 @@ impl Operation<'_> {
             ) {
                 Err(absent) => absent,
                 Ok(evaluated) => {
-                    work.joined = joined.len();
+                    view.progress("result", held.len(), work.evaluations);
+                    work.joined = held.len();
                     work.packs = view.packs();
                     let trace = crate::meter::trace::count;
                     trace("Describe members indexed", work.indexed as u64);
@@ -130,8 +136,15 @@ impl Operation<'_> {
                     return Ok((evaluated, work));
                 }
             };
-            let mut queue = vec![symbols[&absent]];
-            let before = joined.len();
+            if sample {
+                view.progress("load", held.len(), work.evaluations);
+            }
+            let missing = join
+                .symbols()
+                .find_map(|(id, symbol)| (id == absent).then_some(symbol))
+                .expect("joined function has a symbol");
+            let mut queue = vec![missing];
+            let before = held.len();
             while let Some(symbol) = queue.pop() {
                 if !held.insert(symbol) {
                     continue;
@@ -141,21 +154,21 @@ impl Operation<'_> {
                         "the Describe operation reached code outside the admitted release".into(),
                     )
                 })?;
-                let unit =
-                    PreparedUnit::new(&identity, Cow::Borrowed(&module), FuncId(0), &mut cache);
+                let mut callees = Vec::new();
                 if let Some(body) = &module.functions[0].body {
                     for call in &body.calls {
                         if let Callee::Direct(callee) = call.callee
                             && module.functions[callee.index()].body.is_none()
                         {
-                            queue.push(unit.symbols()[callee.index()]);
+                            callees.push(callee);
                         }
                     }
                 }
-                drop(unit);
-                joined.push((identity, module));
+                let unit = PreparedUnit::new(&identity, Cow::Owned(module), FuncId(0), &mut cache);
+                queue.extend(callees.into_iter().map(|f| unit.symbols()[f.index()]));
+                join.add_prepared(unit).map_err(NativeStop::Entry)?;
             }
-            if joined.len() == before {
+            if held.len() == before {
                 return Err(NativeStop::Entry(
                     "the Describe operation reached a body it already joined".into(),
                 ));
@@ -429,6 +442,7 @@ fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 
 /// The inspector's side of a Describe view: one request, one reply.
 pub trait DescribeReader {
+    fn progress(&self, _phase: &'static str, _joined: usize, _evaluations: usize) {}
     fn ask(&mut self, request: &[u8]) -> io::Result<Vec<u8>>;
 }
 
@@ -442,11 +456,21 @@ impl DescribeReader for DescribeView {
 pub struct StreamReader<S> {
     stream: S,
     max_frame: u64,
+    trace: Option<(std::fs::File, std::time::Instant)>,
 }
 
 impl<S: Read + Write> StreamReader<S> {
     pub fn new(stream: S, max_frame: u64) -> Self {
-        Self { stream, max_frame }
+        Self {
+            stream,
+            max_frame,
+            trace: None,
+        }
+    }
+
+    pub fn trace_to(&mut self, output: std::fs::File) {
+        self.trace = Some((output, std::time::Instant::now()));
+        self.progress("header", 0, 0);
     }
 
     pub fn header(&mut self) -> io::Result<Vec<u8>> {
@@ -467,6 +491,20 @@ impl<S: Read + Write> StreamReader<S> {
 }
 
 impl<S: Read + Write> DescribeReader for StreamReader<S> {
+    fn progress(&self, phase: &'static str, joined: usize, evaluations: usize) {
+        if let Some((output, start)) = &self.trace {
+            let mut output = output;
+            let pid = std::process::id();
+            let elapsed = start.elapsed().as_millis();
+            let data =
+                hirsel_guard::data_used().map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+            let line = format!(
+                "hirsel-describe phase={phase} pid={pid} elapsed_ms={elapsed} joined={joined} evaluations={evaluations} vm_data_bytes={data}\n"
+            );
+            let _ = output.write_all(line.as_bytes());
+        }
+    }
+
     fn ask(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
         write_frame(&mut self.stream, request)?;
         self.frame()
@@ -511,9 +549,9 @@ fn evaluate_view(
     }
     let mut view = ReaderView {
         reader,
-        packs: HashMap::new(),
+        frames: HashMap::new(),
+        active: None,
         members: 0,
-        reads: 0,
     };
     Operation {
         entry: &header.entry,
@@ -527,17 +565,22 @@ fn evaluate_view(
 
 struct ReaderView<'r, R> {
     reader: &'r mut R,
-    packs: HashMap<ContentHash, PackedClosure>,
+    // Keep each admitted frame for non-adjacent requests, but expand only
+    // the current pack. Most of its bodies never participate in Describe.
+    frames: HashMap<ContentHash, Vec<u8>>,
+    active: Option<(ContentHash, PackedClosure)>,
     members: usize,
-    reads: usize,
 }
 
 impl<R: DescribeReader> MemberView for ReaderView<'_, R> {
+    fn progress(&self, phase: &'static str, joined: usize, evaluations: usize) {
+        self.reader.progress(phase, joined, evaluations);
+    }
     fn indexed(&self) -> usize {
         self.members
     }
     fn packs(&self) -> usize {
-        self.reads
+        self.frames.len()
     }
     fn load(&mut self, symbol: &ContentHash) -> Result<Option<(Identity, Module)>, NativeStop> {
         let mut request = Vec::new();
@@ -566,10 +609,20 @@ impl<R: DescribeReader> MemberView for ReaderView<'_, R> {
                 normal::assembly_module(&loose)
             }
             Some(pack) => {
-                if !self.packs.contains_key(&pack.hash) {
-                    let mut request = Vec::new();
-                    write_compact(&mut request, &DescribeRequest::Pack(pack.hash))?;
-                    let frame = self.reader.ask(&request)?;
+                if self
+                    .active
+                    .as_ref()
+                    .is_none_or(|(hash, _)| *hash != pack.hash)
+                {
+                    self.active = None;
+                    let frame = match self.frames.entry(pack.hash) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let mut request = Vec::new();
+                            write_compact(&mut request, &DescribeRequest::Pack(pack.hash))?;
+                            entry.insert(self.reader.ask(&request)?)
+                        }
+                    };
                     if frame.len() as u64 != pack.len {
                         return Err(NativeStop::Entry(
                             "the Describe pack does not match its length".into(),
@@ -578,11 +631,10 @@ impl<R: DescribeReader> MemberView for ReaderView<'_, R> {
                     // unbounded-ok: the inspector runs under a process memory limit
                     // and the admitting side verified this content-addressed pack.
                     let budget = limits::local_budget();
-                    let decoded = packed::decode_pack(&frame, pack.hash, &budget.debit())?;
-                    self.packs.insert(pack.hash, decoded);
-                    self.reads += 1;
+                    let decoded = packed::decode_pack(frame, pack.hash, &budget.debit())?;
+                    self.active = Some((pack.hash, decoded));
                 }
-                let decoded = &self.packs[&pack.hash];
+                let (_, decoded) = self.active.as_ref().expect("active Describe pack");
                 let entry = decoded.find_body(body.hash).ok_or_else(|| {
                     NativeStop::Entry("the Describe member is absent from its pack".into())
                 })?;
@@ -833,6 +885,31 @@ b0:
         }
         .evaluate(&mut members)?;
         Ok((evaluated.status, work))
+    }
+
+    #[test]
+    fn describe_incremental_snapshots_match_a_fresh_join_after_each_miss() {
+        let (entry, members) = release(9, true, None);
+        let mut join = Join::new(&entry);
+        let mut units = Vec::new();
+        for name in ["main", "describe", "helper", "indirect", "serve", "extra"] {
+            let (identity, module) = members
+                .units
+                .values()
+                .find(|(id, _)| id.definition.0.name == name)
+                .unwrap();
+            units.push(hirsel_core_materialize::Unit {
+                identity,
+                module,
+                function: FuncId(0),
+            });
+            join.add(identity, Cow::Owned(module.clone()), FuncId(0))
+                .unwrap();
+            assert_eq!(
+                join.snapshot().unwrap(),
+                hirsel_core_materialize::join(&units, &entry).unwrap()
+            );
+        }
     }
 
     #[test]

@@ -266,19 +266,21 @@ fn describe_held_release(
     assert_eq!(cancelled.reads().members, 0);
     drop((reader, cancelled));
 
+    let mut trace = tempfile::tempfile().unwrap();
     let inspect = |digest, max_frame| {
         let mut command = Command::new(pack_host);
+        command.env_clear();
         let mut view = view(&record).unwrap();
         assert_eq!(view.reads().members, 0);
         assert_eq!(view.reads().packs, 0);
         let inspection = Inspection::new(&mut command, root, digest, max_frame).unwrap();
+        Inspection::trace(&mut command, trace.try_clone().unwrap().into());
         inspection
             .run(
                 &mut view,
                 || Ok(()),
                 move |input| {
                     command
-                        .env_clear()
                         .stdin(Stdio::from(input))
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
@@ -297,6 +299,15 @@ fn describe_held_release(
     );
     let (bytes, reads) = inspect(record.digest, decoded_limit);
     let bytes = bytes.unwrap();
+    assert_eq!(bytes, standalone);
+    trace.rewind().unwrap();
+    let mut phases = String::new();
+    trace.read_to_string(&mut phases).unwrap();
+    assert!(phases.contains("phase=header"));
+    assert!(phases.contains("phase=evaluate"));
+    assert!(phases.contains("phase=result"));
+    assert!(!phases.contains(&record.digest.to_string()));
+    assert!(!phases.contains("different packed assembly"));
     let reads = reads.unwrap();
     assert!(reads.members > 0);
     drop((release, lease));

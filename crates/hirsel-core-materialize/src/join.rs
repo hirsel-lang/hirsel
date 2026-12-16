@@ -582,10 +582,23 @@ impl<'e> Join<'e> {
         self.functions.iter().map(|(symbol, &f)| (f, *symbol))
     }
 
-    pub fn finish(mut self) -> Result<(Module, FuncId), String> {
-        let root = self.root.ok_or("entry has no reached unit")?;
-        sweep::keep_named(&mut self.out, self.named);
-        self.out.intern();
-        Ok((self.out, root))
+    /// Finalization renumbers rows. Keep the original numbering for later additions.
+    pub fn snapshot(&self) -> Result<(Module, FuncId), String> {
+        finish(self.out.clone(), self.named.clone(), self.root)
     }
+
+    pub fn finish(self) -> Result<(Module, FuncId), String> {
+        finish(self.out, self.named, self.root)
+    }
+}
+
+fn finish(
+    mut module: Module,
+    named: Named,
+    root: Option<FuncId>,
+) -> Result<(Module, FuncId), String> {
+    let root = root.ok_or("entry has no reached unit")?;
+    sweep::keep_named(&mut module, named);
+    module.intern();
+    Ok((module, root))
 }

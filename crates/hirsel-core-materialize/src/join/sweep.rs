@@ -11,7 +11,7 @@ enum Ref {
     Static(StaticId),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Named {
     signatures: Vec<bool>,
     pointees: Vec<bool>,

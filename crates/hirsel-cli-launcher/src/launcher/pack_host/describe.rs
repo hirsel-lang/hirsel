@@ -33,6 +33,9 @@ pub fn inspect_admitted_place(args: &[std::ffi::OsString]) -> i32 {
             _ => return Err("invalid inspection arguments".into()),
         };
         let mut reader = StreamReader::new(socket, max_frame.min(limit));
+        if let Some(output) = crate::describe::trace_output() {
+            reader.trace_to(output);
+        }
         let header = reader.header()?;
         Ok(evaluate_packed_describe(
             &header,
