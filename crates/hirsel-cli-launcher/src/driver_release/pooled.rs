@@ -15,7 +15,7 @@ use hirsel_core_layout::driver_abi::inventory::{
     GrantSlot, MAX_ROOT_WORDS, ResultLayout, RootAbi, SlotAbi,
 };
 use hirsel_rt_host::driver_host::{InputClass, LaunchCell, RootControl, Woke};
-use hirsel_rt_host::entry::hirsel_core_entry_grant;
+use hirsel_rt_host::entry::{grants::DriverExecution, hirsel_core_entry_grant};
 use hirsel_rt_kernel::Context;
 use hirsel_rt_kernel::object_abi::{hirsel_core_alloc, hirsel_core_free};
 use hirsel_rt_kernel::process::{Config, Entry, MainResult, NOT_STARTED};
@@ -65,7 +65,7 @@ fn bind(abi: &RootAbi, inputs: &[Option<u64>]) -> Result<Vec<Bound>, AbiError> {
                 kind,
                 index,
             }),
-            (SlotAbi::Provider, &Some(word)) => Ok(Bound::Word(word)),
+            (SlotAbi::Provider | SlotAbi::Execution(_), &Some(word)) => Ok(Bound::Word(word)),
             _ => Err(AbiError::Slot(at)),
         })
         .collect()
@@ -260,9 +260,9 @@ impl Opened {
 }
 
 /// The Execution's grant table and whatever must outlive its last Unit.
-pub struct Grants {
-    pub config: Config,
-    pub held: Box<dyn Send>,
+pub enum Grants {
+    Caller(Config, Box<dyn Send>),
+    Driver(DriverExecution),
 }
 
 /// Why a hosted start failed after selection.
@@ -345,6 +345,10 @@ impl DriverGuest for PoolGuest<'_> {
     ) -> Option<Option<u64>> {
         match class {
             InputClass::Core => Some(None),
+            InputClass::Execution(input) => match self.grants.as_ref()? {
+                Grants::Driver(execution) => execution.word(*input).map(Some),
+                Grants::Caller(..) => None,
+            },
             InputClass::Provider { .. } => supply.designate(self.operations).ok().map(Some),
         }
     }
@@ -353,7 +357,7 @@ impl DriverGuest for PoolGuest<'_> {
         &mut self,
         target: Target<'_>,
         inputs: Vec<Option<u64>>,
-        _: &Session<'_>,
+        session: &Session<'_>,
         control: &RootControl<'_>,
     ) -> Result<(), PoolError> {
         let Target::Export { key, address } = target else {
@@ -366,7 +370,20 @@ impl DriverGuest for PoolGuest<'_> {
             .map_err(|_| PoolError::Abi(AbiError::Unknown(key.to_owned())))?;
         let words = bind(abi, &inputs).map_err(PoolError::Abi)?;
         let result = abi.result;
-        let Grants { config, held } = self.grants.take().expect("one run per start");
+        let (config, held): (_, Box<dyn Send>) =
+            match self.grants.take().expect("one run per start") {
+                Grants::Caller(config, held) => (config, held),
+                Grants::Driver(execution) => {
+                    if !execution.matches(session.admitted(), abi) {
+                        return Err(PoolError::Abi(AbiError::Unknown(key.to_owned())));
+                    }
+                    if let Some(request) = execution.stop_request() {
+                        let owner = self.execution.clone();
+                        self.stop = Box::new(move || request.request(&owner));
+                    }
+                    (execution.config(), Box::new(execution))
+                }
+            };
         let owner = Arc::as_ptr(&self.execution).addr();
         let call = Call {
             code: self.base + address as usize,

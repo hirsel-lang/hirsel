@@ -371,7 +371,7 @@ fn stamped_workspace(law: &PackageLaw, public: Option<&str>) {
     };
     driver_workspace(
         law,
-        ("Clock, Random", "Clock, Random"),
+        ("Clock", "Clock, Random"),
         &format!(
             r#"program: Some(Program(
             entry: Some(Hosted(key: "serve", produce: Some("client.main.configure"))),
@@ -623,5 +623,60 @@ fn inspect_driver_reports_a_process_driver_entry_and_refuses_a_package_without_o
     assert!(
         stderr.contains("inspect --driver: local/shape@1 selects no driver"),
         "{stderr}"
+    );
+}
+
+#[test]
+fn hosted_primary_keeps_execution_resources_out_of_caller_grants() {
+    let run = |grants: &str, authority: &str, inputs: &str, startup: &str| {
+        let law = PackageLaw::new();
+        driver_workspace(
+            &law, (grants, authority),
+            r#"program: Some(Program(
+                entry: Some(Hosted(key: "serve", produce: Some("client.main.configure"))),
+                protocol: Some(Protocol(provider: "shape", version: 1, references: [])),
+                exports: Some([("serve", Export(role: Host, function: "serve"))]),
+            )),"#,
+            "pub fn serve(store: Dir, ticks: Clock, rng: Random, workers: Tasks, stop: Process, log: Stderr, take config: shape.Config) -> Result[(), Exit] waits {
+    let _ = stderr.write(log, \"ready\")
+    host.stopped(stop)
+    Ok(())
+}
+",
+            &format!("pub fn configure({inputs}) -> Result[shape.Config, Exit] waits {{
+    {startup}
+    Ok(shape.make(code()))
+}}
+"),
+        );
+        let output = law.path("start.module");
+        let reply = law.run(&["build", "alpha", "--output", output.to_str().unwrap()]);
+        assert_eq!(output.exists(), reply.0 == Some(0), "{reply:?}");
+        reply
+    };
+    let minimal = r#"Dir("."), Clock, Random, Tasks"#;
+    let edge = "Process, Stderr";
+    PackageLaw::pass(run(minimal, edge, "", ""));
+    PackageLaw::pass(run(
+        &format!(r#"{minimal}, Env(["MODE"]), Stdout"#),
+        edge,
+        "settings: Env, out: Stdout",
+        "let _ = env.len(settings)\n    let _ = stdout.write(out, \"start\")",
+    ));
+    refused_with(
+        run(minimal, "Process", "", ""),
+        &["program.driver", "Stderr"],
+    );
+    refused_with(
+        run(minimal, edge, "more: Dir", ""),
+        &["not granted: `more`"],
+    );
+    refused_with(
+        run(minimal, edge, "out: Stdout", ""),
+        &["not granted: `out`"],
+    );
+    refused_with(
+        run(&format!("{minimal}, Telemetry"), edge, "", ""),
+        &["--grant Telemetry has no matching parameter"],
     );
 }

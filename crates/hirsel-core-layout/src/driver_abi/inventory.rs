@@ -16,15 +16,15 @@
 //! [`DRIVER_INVENTORY_DIGEST_DOMAIN`] and is never a field of the record it hashes.
 
 use super::codec::{Reader, Writer};
-pub use super::root_abi::{MAX_ROOT_WORDS, ResultLayout, RootAbi, SlotAbi};
+pub use super::root_abi::{ExecutionInput, MAX_ROOT_WORDS, ResultLayout, RootAbi, SlotAbi};
 use super::{DriverAbiError, ParamMode, invalid, nonempty, root_abi, sorted_unique};
 
 /// Leading text of an encoded inventory.
 pub const DRIVER_INVENTORY_MAGIC: &str = "hirsel.driver-inventory";
 /// Version of the inventory encoding.
-pub const DRIVER_INVENTORY_VERSION: u64 = 4;
+pub const DRIVER_INVENTORY_VERSION: u64 = 5;
 /// Content-hash domain of the inventory digest.
-pub const DRIVER_INVENTORY_DIGEST_DOMAIN: &str = "hirsel.driver-inventory.v4";
+pub const DRIVER_INVENTORY_DIGEST_DOMAIN: &str = "hirsel.driver-inventory.v5";
 /// Content-hash domain of the durable release identity: the inventory digest
 /// and the provider evidence digest, never the machine artifact digest.
 pub const DRIVER_RELEASE_DOMAIN: &str = "hirsel.driver-release.v1";
@@ -352,6 +352,25 @@ impl DriverInventory {
             .iter()
             .take_while(|s| s.function == primary.function)
             .count();
+        if let Some(pair) = &launch.pair {
+            if driver_inputs != pair.driver_inputs as usize
+                || grants.slots.len() != pair.thunk.len()
+            {
+                return Err(invalid(
+                    "launch slots disagree with the driver and producer split",
+                ));
+            }
+            for (i, slot) in grants.slots.iter().enumerate() {
+                let (owner, ordinal) = if i < driver_inputs {
+                    (&pair.primary, i)
+                } else {
+                    (&pair.producer, i - driver_inputs)
+                };
+                if &slot.function != owner || slot.ordinal as usize != ordinal {
+                    return Err(invalid("launch slot has the wrong function or ordinal"));
+                }
+            }
+        }
         sorted_unique(
             grants.projections.iter().map(|p| &p.key),
             "grant projection",
@@ -382,7 +401,7 @@ impl DriverInventory {
                 )));
             }
         }
-        root_abi::validate(key, grants, &launch.roots)
+        root_abi::validate(key, grants, launch.pair.as_ref(), &launch.roots)
     }
 
     /// The canonical encoding. Refuses a record that is not canonical.

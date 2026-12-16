@@ -8,7 +8,7 @@
 //! projected ordinals.
 
 use super::codec::{Reader, Writer};
-use super::inventory::GrantBindingPlan;
+use super::inventory::{ClosedType, GrantBindingPlan, ProducePair};
 use super::{DriverAbiError, invalid, sorted_unique};
 use std::collections::BTreeMap;
 
@@ -37,12 +37,33 @@ pub struct ResultLayout {
     pub tag: u64,
 }
 
+/// Private inputs of a paired primary, supplied by its execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionInput {
+    Stop,
+    Diagnostics,
+}
+
+impl ExecutionInput {
+    pub fn of(ty: &ClosedType) -> Option<Self> {
+        match ty.0.as_slice() {
+            b"core@1/core/Process" => Some(Self::Stop),
+            b"core@1/core/Stderr" => Some(Self::Diagnostics),
+            _ => None,
+        }
+    }
+}
+
 /// What one slot's word is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotAbi {
     /// The CAP-4 core grant of `GrantKind` tag `kind`: the `index`-th slot of
     /// that kind among the plan's slots.
-    Grant { kind: u8, index: u32 },
+    Grant {
+        kind: u8,
+        index: u32,
+    },
+    Execution(ExecutionInput),
     /// The provider word designated for the slot.
     Provider,
 }
@@ -50,6 +71,7 @@ pub enum SlotAbi {
 pub(super) fn validate(
     key: &str,
     grants: &GrantBindingPlan,
+    pair: Option<&ProducePair>,
     roots: &[RootAbi],
 ) -> Result<(), DriverAbiError> {
     sorted_unique(roots.iter().map(|root| &root.key), "hosted root")?;
@@ -69,7 +91,31 @@ pub(super) fn validate(
         )));
     }
     let mut next = BTreeMap::new();
-    for slot in primary {
+    for (i, slot) in primary.iter().enumerate() {
+        let input = &grants.slots[i];
+        let execution = pair
+            .filter(|pair| i < pair.driver_inputs as usize)
+            .and_then(|_| ExecutionInput::of(&input.ty));
+        if let Some(resource) = execution {
+            if *slot != SlotAbi::Execution(resource)
+                || pair.is_none_or(|p| p.thunk[i].mode != super::ParamMode::Plain)
+                || grants
+                    .slots
+                    .iter()
+                    .any(|other| other.name != input.name && other.ty == input.ty)
+                || grants
+                    .projections
+                    .iter()
+                    .any(|p| p.primary_ordinals.contains(&(i as u32)))
+            {
+                return Err(invalid(format!(
+                    "execution input {} must be exclusive to the primary",
+                    input.name
+                )));
+            }
+        } else if matches!(slot, SlotAbi::Execution(_)) {
+            return Err(invalid(format!("invalid execution input {}", input.name)));
+        }
         if let SlotAbi::Grant { kind, index } = *slot {
             let count = next.entry(kind).or_insert(0u32);
             if index != *count {
@@ -127,11 +173,13 @@ pub(super) fn encode(out: &mut Writer, roots: &[RootAbi]) {
         for slot in &root.slots {
             match *slot {
                 SlotAbi::Grant { kind, index } => {
-                    out.flag(true);
+                    out.number(1);
                     out.number(kind.into());
                     out.number(index.into());
                 }
-                SlotAbi::Provider => out.flag(false),
+                SlotAbi::Provider => out.number(0),
+                SlotAbi::Execution(ExecutionInput::Stop) => out.number(2),
+                SlotAbi::Execution(ExecutionInput::Diagnostics) => out.number(3),
             }
         }
     }
@@ -150,13 +198,16 @@ pub(super) fn decode(input: &mut Reader<'_>) -> Result<Vec<RootAbi>, DriverAbiEr
                 },
                 slots: (0..input.count()?)
                     .map(|_| {
-                        Ok(match input.flag()? {
-                            true => SlotAbi::Grant {
+                        Ok(match input.number()? {
+                            1 => SlotAbi::Grant {
                                 kind: u8::try_from(input.number()?)
                                     .map_err(|_| invalid("core grant kind over 8 bits"))?,
                                 index: input.u32()?,
                             },
-                            false => SlotAbi::Provider,
+                            0 => SlotAbi::Provider,
+                            2 => SlotAbi::Execution(ExecutionInput::Stop),
+                            3 => SlotAbi::Execution(ExecutionInput::Diagnostics),
+                            _ => return Err(invalid("unknown hosted slot source")),
                         })
                     })
                     .collect::<Result<_, DriverAbiError>>()?,

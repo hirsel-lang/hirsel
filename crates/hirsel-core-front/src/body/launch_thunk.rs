@@ -120,19 +120,27 @@ impl Emitter {
         let first = c.new_block(&tys);
         c.start(first);
         let incoming = c.block_params(first);
-        let mut words = incoming.iter().copied();
+        let mut words = incoming.iter();
         if let Some(id) = sig.dest {
-            c.dest = Some((words.next()?, id));
+            c.dest = Some((*words.next()?, id));
         }
-        let mut word_for = |carried: bool| carried.then(|| words.next()).flatten();
-        let driver_values: Vec<Option<ValueId>> = primary_words[..driver.len()]
-            .iter()
-            .map(|&carried| word_for(carried))
-            .collect();
-        let producer_values: Vec<Option<ValueId>> = producer_words
-            .iter()
-            .map(|&carried| word_for(carried))
-            .collect();
+        // The producer has no access to the primary's execution inputs.
+        let (driver_args, producer_args) = words.as_slice().split_at_checked(driver_words)?;
+        let arguments = |carried: &[bool], args: &[ValueId]| {
+            let mut args = args.iter().copied();
+            carried
+                .iter()
+                .map(|&word| {
+                    if word {
+                        args.next().map(Some)
+                    } else {
+                        Some(None)
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        let driver_values = arguments(&primary_words[..driver.len()], driver_args)?;
+        let producer_values = arguments(&producer_words, producer_args)?;
         // A `take` driver input is owned until the primary takes it, so the
         // producer's error path drops it.
         for (param, value) in driver.iter().zip(&driver_values) {

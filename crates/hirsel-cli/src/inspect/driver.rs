@@ -196,6 +196,8 @@ fn grants(program: &DriverProgram, key: &str, launch: &CheckedLaunch) -> Value {
                 "ordinal": slot.ordinal,
                 "parameter": slot.name,
                 "type": text(&slot.ty.0),
+                "execution_local": producer.is_some() && slot.function == primary.function
+                    && hirsel_core_driver::driver_inventory::ExecutionInput::of(&slot.ty).is_some(),
             })
         })
         .collect();
@@ -438,11 +440,16 @@ pub(crate) fn print(view: Option<&Value>) {
             "Grants",
             &mut first,
             format!(
-                "{} {}: {} (slot {})",
+                "{} {}: {} (slot {}){}",
                 text(&slot["function"]),
                 text(&slot["parameter"]),
                 text(&slot["type"]),
-                slot["ordinal"]
+                slot["ordinal"],
+                if slot["execution_local"] == true {
+                    " [execution-local]"
+                } else {
+                    ""
+                }
             ),
         );
     }

@@ -218,6 +218,11 @@ pub struct Session<'b> {
 }
 
 impl Session<'_> {
+    #[cfg(test)]
+    pub(super) fn admitted(&self) -> &Admitted {
+        self.admitted
+    }
+
     pub fn execution(&self) -> ExecutionId {
         self.execution
     }

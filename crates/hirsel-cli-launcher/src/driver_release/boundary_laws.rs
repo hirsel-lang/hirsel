@@ -108,7 +108,7 @@ impl DriverGuest for Guest {
             return None;
         }
         match class {
-            InputClass::Core => Some(0),
+            InputClass::Core | InputClass::Execution(_) => Some(0),
             InputClass::Provider { .. } => {
                 let word = s.designate(GLOW).unwrap();
                 self.lamp = Some(word);

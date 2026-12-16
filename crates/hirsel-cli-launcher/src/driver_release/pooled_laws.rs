@@ -311,10 +311,7 @@ impl<'a> Case<'a> {
         let (guest, opened) = PoolGuest::new(
             self.pool,
             execution,
-            Grants {
-                config,
-                held: Box::new(()),
-            },
+            Grants::Caller(config, Box::new(())),
             code - address as usize,
             self.shapes,
             GLOW,

@@ -2,8 +2,8 @@
 //! installed provider (DRV-4 "Before invocation", DRV-6 provider operations).
 
 use hirsel_core_layout::driver_abi::inventory::{
-    Call, ClosedType, DriverInventory, FunctionIdentity, GrantSlot, ProjectionDigest,
-    ProviderImport,
+    Call, ClosedType, DriverInventory, Entry, ExecutionInput, FunctionIdentity, GrantSlot,
+    ProjectionDigest, ProviderImport, SlotAbi,
 };
 use hirsel_core_layout::driver_abi::{
     ExtendedDeclarations, ProviderBinding, ProviderInputDecl, ProviderOperationDecl,
@@ -159,6 +159,8 @@ impl ImageInventory {
 pub enum InputClass {
     /// A primitive CAP-4 grant.
     Core,
+    /// A private stop or diagnostic stream of this execution.
+    Execution(ExecutionInput),
     /// A provider input of the installed provider.
     Provider {
         key: String,
@@ -217,6 +219,10 @@ pub struct Admitted {
 }
 
 impl Admitted {
+    pub fn release_id(&self) -> ReleaseId {
+        self.release
+    }
+
     pub fn inventory(&self) -> &DriverInventory {
         &self.inventory
     }
@@ -260,7 +266,17 @@ pub fn admit(
         None => None,
     };
     let classes = match &inventory.launch {
-        Some(launch) => classify(&launch.grants.slots, &provider, host)?,
+        Some(launch) => {
+            let Entry::Hosted { key, .. } = &inventory.entry else {
+                return Err(AdmitError::ThunkAbi);
+            };
+            let root = launch
+                .roots
+                .iter()
+                .find(|r| r.key == *key)
+                .ok_or(AdmitError::ThunkAbi)?;
+            classify(&launch.grants.slots, &root.slots, &provider, host)?
+        }
         None => Vec::new(),
     };
     if let Some(pair) = inventory.launch.as_ref().and_then(|l| l.pair.as_ref()) {
@@ -295,12 +311,18 @@ pub fn admit(
 
 fn classify(
     slots: &[GrantSlot],
+    abi: &[SlotAbi],
     provider: &InstalledProvider,
     host: &HostTypes,
 ) -> Result<Vec<InputClass>, AdmitError> {
     let mut classes = Vec::with_capacity(slots.len());
-    for slot in slots {
-        let class = if host.core.contains(&slot.ty) {
+    for (slot, word) in slots.iter().zip(abi) {
+        let class = if let SlotAbi::Execution(input) = word {
+            if !host.core.contains(&slot.ty) {
+                return Err(AdmitError::InputOrigin(slot.name.clone()));
+            }
+            InputClass::Execution(*input)
+        } else if host.core.contains(&slot.ty) {
             InputClass::Core
         } else if let Some(input) = provider.inputs.iter().find(|i| i.ty == slot.ty) {
             InputClass::Provider {

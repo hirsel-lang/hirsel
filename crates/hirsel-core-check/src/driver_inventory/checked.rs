@@ -220,7 +220,7 @@ pub fn build_inventory(driver: &CheckedDriver<'_>) -> Result<DriverInventory, Ch
             let phases: Vec<_> = phases.iter().map(|(key, h)| (*key, h)).collect();
             let grants = grant_binding_plan(&primary, producer.as_ref(), &phases)?;
             let root = driver.launch.unwrap_or(&host(key)?.path);
-            let roots = root_abis(driver, (key, root), &grants, callables)?;
+            let roots = root_abis(driver, (key, root), &grants, pair.as_ref(), callables)?;
             (
                 Entry::Hosted {
                     key: key.clone(),
@@ -253,11 +253,18 @@ fn root_abis(
     driver: &CheckedDriver<'_>,
     (key, primary): (&str, &DefPath),
     grants: &GrantBindingPlan,
+    pair: Option<&super::ProducePair>,
     callables: &BTreeMap<String, hirsel_pkg::package_manifest::Callable>,
 ) -> Result<Vec<RootAbi>, CheckedDriverError> {
     let mut next = BTreeMap::<u8, u32>::new();
     let slots: Vec<SlotAbi> = (grants.slots.iter())
-        .map(|slot| {
+        .enumerate()
+        .map(|(i, slot)| {
+            if pair.is_some_and(|p| i < p.driver_inputs as usize)
+                && let Some(input) = super::ExecutionInput::of(&slot.ty)
+            {
+                return SlotAbi::Execution(input);
+            }
             match std::str::from_utf8(&slot.ty.0)
                 .ok()
                 .and_then(hirsel_pkg::grant::kind_of_type)

@@ -170,6 +170,15 @@ export's slots, in slot order:
 | Another Host export with a grant projection | The primary slots its projection names, in the primary's order |
 | A Host export without a projection | None: no CAP-4 grant and no serving credential |
 
+In a primary paired with a producer, a plain `Process` or `Stderr` primary input
+is private to the execution. The host must admit the exact core type and supply
+the execution's stop channel or diagnostic stream. Each occurs at most once.
+Neither can be projected to another phase or shared with the producer. A
+producer-only parameter of either type still requires its own caller grant.
+The driver ceiling covers all operations on these inputs. The caller's CAP-4
+binding skips these private slots and preserves all directory ordinals across
+the pair. A missing directory never binds to the host's scratch directory.
+
 A slot's type is either a primitive grant of this host or an input declared by the
 installed provider (CAP-2 provider inputs); any other type refuses admission. A
 `Singleton` or `HostOnly` provider input occupies at most one slot. When a slot's

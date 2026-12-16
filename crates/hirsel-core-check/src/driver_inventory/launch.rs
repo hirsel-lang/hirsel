@@ -37,6 +37,8 @@ pub enum LaunchError {
     ProjectionMismatch { export: String, name: String },
     /// An export lists primary inputs out of order or twice.
     ProjectionOrder { export: String, name: String },
+    /// Only the paired primary may receive this execution input.
+    ExecutionInput { name: String },
     /// Two projections share a key.
     DuplicateProjection { export: String },
     /// The producer is reachable from a root other than the hosted primary.
@@ -78,6 +80,10 @@ impl std::fmt::Display for LaunchError {
             Self::ProjectionOrder { export, name } => write!(
                 f,
                 "export {export} input `{name}` is out of the launch phase's order"
+            ),
+            Self::ExecutionInput { name } => write!(
+                f,
+                "execution input `{name}` must be plain and exclusive to the primary"
             ),
             Self::DuplicateProjection { export } => {
                 write!(f, "export {export} is projected twice")
@@ -183,6 +189,23 @@ pub fn grant_binding_plan(
                 });
             }
             slots.push(slot(producer, param));
+        }
+    }
+    if producer.is_some() {
+        for input in inputs {
+            if super::ExecutionInput::of(&input.ty).is_some()
+                && (input.mode != ParamMode::Plain
+                    || slots
+                        .iter()
+                        .any(|slot| slot.name != input.name && slot.ty == input.ty)
+                    || exports.iter().any(|(_, phase)| {
+                        phase.params.iter().any(|param| param.name == input.name)
+                    }))
+            {
+                return Err(LaunchError::ExecutionInput {
+                    name: input.name.clone(),
+                });
+            }
         }
     }
     let mut projections = Vec::with_capacity(exports.len());

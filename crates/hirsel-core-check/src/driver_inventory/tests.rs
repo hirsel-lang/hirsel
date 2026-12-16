@@ -629,3 +629,27 @@ mod checked_driver {
         assert_eq!(build(&f).unwrap_err(), CheckedDriverError::Producer);
     }
 }
+
+#[test]
+fn execution_inputs_cannot_be_projected_offline_or_reused_by_the_producer() {
+    for kind in ["Process", "Stderr"] {
+        let mut driver = primary();
+        let mut resource = param("signal", OTHER);
+        resource.ty = ClosedType(format!("core@1/core/{kind}").into_bytes());
+        driver.params.insert(0, resource.clone());
+        let offline = header(2, vec![resource.clone()], UNIT, EXIT);
+        let refused = LaunchError::ExecutionInput {
+            name: "signal".into(),
+        };
+        assert_eq!(
+            grant_binding_plan(&driver, Some(&producer()), &[("setup", &offline)]),
+            Err(refused.clone())
+        );
+        resource.name = "client".into();
+        let client = header(9, vec![resource], CONFIG, EXIT);
+        assert_eq!(
+            grant_binding_plan(&driver, Some(&client), &[]),
+            Err(refused)
+        );
+    }
+}

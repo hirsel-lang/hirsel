@@ -74,6 +74,10 @@ impl DriverLinkProduct for CheckProduct {
             projections: &driver_projections(self, link.content, options)?,
         })
         .map_err(DriverLinkError::Inventory)?;
+        if let Entry::Hosted { key, .. } = &inventory.entry {
+            let launch = inventory.launch.as_ref().expect("checked hosted launch");
+            caller_plan(key, launch, options).map_err(DriverLinkError::Native)?;
+        }
         let recipe = DriverReleaseRecipe {
             inventory: inventory.clone(),
         }
@@ -90,6 +94,56 @@ impl DriverLinkProduct for CheckProduct {
             module,
         })
     }
+}
+
+/// Bind only the caller's CAP-4 inputs, retaining directory order across
+/// the primary and producer. Provider and execution words have other owners.
+pub fn caller_plan(
+    key: &str,
+    launch: &LaunchPlan,
+    options: &NativeOptions,
+) -> Result<hirsel_core_net::LaunchPlan, crate::NativeStop> {
+    use crate::NativeStop;
+    use hirsel_core_ids::launch::GrantKind;
+    use hirsel_core_ir::normal::EntryParameter;
+
+    let root = launch
+        .roots
+        .iter()
+        .find(|r| r.key == key)
+        .filter(|root| root.slots.len() == launch.grants.slots.len())
+        .ok_or_else(|| NativeStop::Entry(format!("missing primary launch ABI for {key}")))?;
+    let parameters = launch
+        .grants
+        .slots
+        .iter()
+        .zip(&root.slots)
+        .filter(|(_, abi)| matches!(abi, SlotAbi::Grant { .. }))
+        .map(|(slot, _)| {
+            Ok(EntryParameter {
+                ty: String::from_utf8(slot.ty.0.clone()).map_err(|_| {
+                    NativeStop::Entry(format!("invalid grant type for {}", slot.name))
+                })?,
+                name: slot.name.clone(),
+                hub: None,
+            })
+        })
+        .collect::<Result<Vec<_>, NativeStop>>()?;
+    let plan = crate::native_entry::launch_plan(key, &parameters, options)?;
+    for param in &plan.parameters {
+        if !param.is_granted()
+            || (param.kind() == GrantKind::Exec
+                && param.index as usize >= options.exec_grants.len())
+        {
+            return Err(NativeStop::Entry(format!("not granted: `{}`", param.name)));
+        }
+        if param.kind() == GrantKind::Cores && param.index != 0 {
+            return Err(NativeStop::Entry(
+                "only one Cores input is permitted".into(),
+            ));
+        }
+    }
+    Ok(plan)
 }
 
 /// The reachability projection digest of each Host export of `content`:

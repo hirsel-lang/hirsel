@@ -485,3 +485,212 @@ fn a_linked_release_carries_each_host_root_projection_admission_compares() {
         );
     }
 }
+
+#[test]
+fn minimal_caller_binds_an_admitted_primary_with_private_stop_and_diagnostics() {
+    super::pooled_laws::in_child(
+        "driver_release::compiled_laws::minimal_caller_binds_an_admitted_primary_with_private_stop_and_diagnostics",
+        minimal_caller,
+    );
+}
+
+fn minimal_caller(pool: &hirsel_rt_kernel::units::HostPool) {
+    use super::pooled::{Grants, PoolGuest};
+    use hirsel_config_schema::pkg_v1::Grant;
+    use hirsel_core_driver::app::class_grants;
+    use hirsel_core_driver::driver_inventory::{ExecutionInput, caller_plan};
+    use hirsel_core_ids::launch::{GrantKind, Metadata};
+    use hirsel_core_layout::driver_abi::inventory::ClosedType;
+    use hirsel_pkg::package_dir::grants::decode;
+    use hirsel_rt_host::entry::{ExecutionScope, grants::DriverExecution};
+    use hirsel_rt_kernel::run_stop::Execution;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let resolved = Resolved::new();
+    let source = DRIVER.replace(
+        "lamp: Random, take config",
+        "lamp: Random, tasks: Tasks, stop: Process, errors: Stderr, take config",
+    ) + &client(21).replace("token: Stdout", "");
+    let mut inputs = hirsel_driver_fixtures::native_source_inputs(&source, dir.path());
+    inputs.packages[0].namespace = Some(PackageNamespace {
+        driver: Some(resolved.program()),
+        ..PackageNamespace::default()
+    });
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check_pack_exports(
+            CheckRequest {
+                manifest: None,
+                inputs,
+                store: dir.path().join("store"),
+                library: LibraryInput::Sources,
+                entry: None,
+            },
+            &resolved.link(None).selections(),
+            &mut Meter::new(false),
+        )
+        .unwrap();
+    assert!(product.accepted(), "{:?}", product.diagnostics);
+    let mut options = NativeOptions::module(
+        hirsel_compiler_id::IDENTITY,
+        hirsel_code::TARGET.triple().to_owned(),
+        dir.path().join("cas"),
+    );
+    let mask = GrantKind::Clock.bit() | GrantKind::Random.bit() | GrantKind::Tasks.bit();
+    let request = [
+        Grant::Dir(".".into()),
+        Grant::Clock,
+        Grant::Random,
+        Grant::Tasks,
+    ];
+    let ceiling = decode(class_grants(&request).cloned()).unwrap();
+    assert_eq!(ceiling.mask(), mask);
+    assert!(ceiling.directories.is_empty());
+    options.apply_grants(&decode(request).unwrap());
+    options.root_limit = 2 << 20;
+    let link = product
+        .driver_launch
+        .as_ref()
+        .unwrap()
+        .link(&resolved.content, &[]);
+    let linked = product
+        .link_driver(&link, &options, &mut Meter::new(false))
+        .unwrap();
+    let launch = linked.inventory.launch.as_ref().unwrap();
+    let plan = caller_plan("begin", launch, &options).unwrap();
+    assert_eq!(plan.grant_mask(), mask);
+    assert_eq!(plan.directories().collect::<Vec<_>>(), ["."]);
+    assert_eq!(
+        plan.parameters
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["dir", "ticks", "lamp", "tasks"]
+    );
+
+    let mut d = delivered(&linked);
+    let image = super::image_inventory(&d.module, d.digest, d.served.clone(), 1).unwrap();
+    let release = release_of(&linked.inventory, EVIDENCE).unwrap();
+    let mut types = HostTypes {
+        core: ["Dir", "Clock", "Random", "Tasks", "Process", "Stderr"]
+            .map(|name| ClosedType(format!("core@1/core/{name}").into_bytes()))
+            .into(),
+    };
+    let admit = |types: &HostTypes| {
+        super::admit_release(
+            &d.bytes,
+            EVIDENCE,
+            release,
+            super::host_laws::provider(),
+            types,
+            &image,
+        )
+    };
+    let admitted = admit(&types).unwrap();
+    d.host = types.clone();
+    let scope = |stderr| ExecutionScope {
+        workdir: std::fs::File::open(dir.path()).unwrap().into(),
+        assets: None,
+        args: vec![],
+        launch: Metadata::source("test", 1, false),
+        stdout: None,
+        stderr,
+        serving: None,
+    };
+    let (writer, _reader) = UnixStream::pair().unwrap();
+    let execution =
+        DriverExecution::open(&admitted, "begin", &plan, scope(Some(writer.into()))).unwrap();
+    assert_eq!(execution.config().grants_len, 4);
+    assert_ne!(
+        execution.word(ExecutionInput::Stop).unwrap(),
+        execution.word(ExecutionInput::Diagnostics).unwrap()
+    );
+    assert!(execution.stop_request().is_some());
+    let cell = Arc::new(LaunchCell::default());
+    let offset = admitted.select("begin").unwrap().address as usize;
+    let (mut guest, _) = PoolGuest::new(
+        pool,
+        Arc::new(Execution::contained()),
+        Grants::Driver(execution),
+        observe_primary as *const () as usize - offset,
+        launch.roots.clone(),
+        0,
+        cell.clone(),
+        || panic!("stop must be scoped"),
+    );
+    let started = DriverBoundary::default()
+        .launch(
+            start(
+                1,
+                &d,
+                EVIDENCE,
+                Approval(release),
+                Invocation::Host("begin"),
+            ),
+            &cell,
+            Pins::new(|| {}),
+            &mut guest,
+        )
+        .unwrap();
+    assert_eq!(started.outcome, LaunchOutcome::Finished(Ok(())));
+    assert!(
+        matches!(DriverExecution::open(&admitted, "begin", &plan, scope(None)),
+        Err(hirsel_rt_host::entry::ExecutionRefusal::Startup(error)) if error.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+    types.core.pop();
+    assert_eq!(
+        admit(&types).unwrap_err(),
+        ReleaseRefusal::Admit(AdmitError::InputOrigin("errors".into()))
+    );
+    options.grant_mask &= !GrantKind::Clock.bit();
+    assert!(
+        matches!(caller_plan("begin", launch, &options), Err(hirsel_core_driver::NativeStop::Entry(why)) if why == "not granted: `ticks`")
+    );
+    options.grant_mask = mask | GrantKind::Process.bit();
+    assert!(
+        matches!(caller_plan("begin", launch, &options), Err(hirsel_core_driver::NativeStop::Entry(why)) if why == "--grant Process has no matching parameter of begin")
+    );
+}
+
+/// Observe the six arguments at the PACK-15 call boundary. The pool pins the
+/// configuration and the zeroed result place for the duration of this call.
+unsafe extern "C" fn observe_primary(
+    context: *mut hirsel_rt_kernel::Context,
+    _: *mut u8,
+    dir: u64,
+    ticks: u64,
+    rng: u64,
+    tasks: u64,
+    stop: u64,
+    errors: u64,
+) -> u8 {
+    use hirsel_core_ids::launch::GrantKind::*;
+    // SAFETY: the pool owns this execution's configuration through retirement.
+    let config = unsafe { &*(*context).run };
+    let capabilities =
+        unsafe { std::slice::from_raw_parts(config.capabilities, config.capabilities_len) };
+    let caller = unsafe { std::slice::from_raw_parts(config.grants, config.grants_len) };
+    if caller != [dir, ticks, rng, tasks] {
+        return 81;
+    }
+    for (word, kind) in [
+        (dir, Dir),
+        (ticks, Clock),
+        (rng, Random),
+        (tasks, Tasks),
+        (stop, Process),
+        (errors, Stderr),
+    ] {
+        let Some(grant) = capabilities.get(word.wrapping_sub(1) as usize) else {
+            return 82;
+        };
+        if !grant.is(kind)
+            || grant.provider.is_null()
+            || (kind == Process) == (grant.provider == config.provider)
+        {
+            return 83;
+        }
+    }
+    0
+}

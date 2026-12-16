@@ -22,9 +22,9 @@ mod two_client_fixtures;
 pub use checked::{CheckedDriver, CheckedDriverError, CheckedHeader, build_inventory};
 pub use hirsel_core_layout::driver_abi::inventory::{
     Call, ClosedType, DRIVER_INVENTORY_DIGEST_DOMAIN, DRIVER_RELEASE_DOMAIN, DriverInventory,
-    Entry, ExportEntry, FunctionHeader, FunctionIdentity, GrantBindingPlan, GrantProjection,
-    GrantSlot, HeaderParam, InternalReference, LaunchPlan, MAX_ROOT_WORDS, ProducePair,
-    ProjectionDigest, Protocol, ProviderImport, ResultLayout, RootAbi, SlotAbi,
+    Entry, ExecutionInput, ExportEntry, FunctionHeader, FunctionIdentity, GrantBindingPlan,
+    GrantProjection, GrantSlot, HeaderParam, InternalReference, LaunchPlan, MAX_ROOT_WORDS,
+    ProducePair, ProjectionDigest, Protocol, ProviderImport, ResultLayout, RootAbi, SlotAbi,
 };
 pub use hirsel_core_layout::driver_abi::release::{
     DRIVER_RELEASE_RECIPE_MAGIC, DRIVER_RELEASE_RECIPE_VERSION, DriverReleaseRecipe,

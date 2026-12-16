@@ -186,6 +186,10 @@ fn view(text: &str) -> View {
     }
 }
 
+#[path = "entry_driver.rs"]
+mod driver;
+pub use driver::DriverExecution;
+
 impl ExecutionGrants {
     pub fn open(plan: &LaunchPlan, scope: ExecutionScope) -> Result<Self, ExecutionRefusal> {
         Self::open_serving(

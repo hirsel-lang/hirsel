@@ -292,15 +292,15 @@ fn minimal_process_inventory_has_the_hand_derived_encoding() {
     };
     let mut expected = vec![23];
     expected.extend_from_slice(b"hirsel.driver-inventory");
-    // version 4, entry Process, no protocol, exports, launch, imports or projections
-    expected.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0]);
+    // version 5, entry Process, no protocol, exports, launch, imports or projections
+    expected.extend_from_slice(&[5, 0, 0, 0, 0, 0, 0]);
     let bytes = inventory.encode().unwrap();
     assert_eq!(bytes, expected);
     assert_eq!(DriverInventory::decode(&bytes), Ok(inventory));
 
     // A non-minimal version number and trailing bytes are refused.
     let mut padded = expected.clone();
-    padded.splice(24..25, [0x83, 0x00]);
+    padded.splice(24..25, [0x85, 0x00]);
     assert!(DriverInventory::decode(&padded).is_err());
     let mut trailing = expected;
     trailing.push(0);
@@ -412,9 +412,8 @@ fn hosted_inventory_round_trips_every_field() {
 fn inventory_of_another_version_is_refused() {
     let mut bytes = hosted().encode().unwrap();
     // The version follows the 24-byte framed magic.
-    assert_eq!(bytes[24], 4);
-    // The previous encoding, whose protocol named no provider content root.
-    bytes[24] = 3;
+    assert_eq!(bytes[24], 5);
+    bytes[24] = 4;
     assert!(matches!(
         DriverInventory::decode(&bytes),
         Err(DriverAbiError::Malformed(_))
@@ -484,7 +483,7 @@ fn driver_release_recipe_round_trips_and_refuses_other_records() {
 #[test]
 fn inventory_refuses_declaration_rule_violations() {
     // Exports in canonical order: describe, run, setup.
-    let cases: [(&str, fn(&mut DriverInventory)); 17] = [
+    let cases: [(&str, fn(&mut DriverInventory)); 20] = [
         ("Host export without protocol", |i| {
             i.protocol = None;
             i.launch = None;
@@ -525,6 +524,21 @@ fn inventory_refuses_declaration_rule_violations() {
         // Function 3 is the grant-free Host export `describe`.
         ("launch thunk is another export", |i| {
             i.launch.as_mut().unwrap().pair.as_mut().unwrap().launch = id(3);
+        }),
+        ("producer masquerades as an execution input", |i| {
+            i.launch.as_mut().unwrap().roots[0].slots[2] = SlotAbi::Execution(ExecutionInput::Stop);
+        }),
+        ("shifted producer boundary", |i| {
+            i.launch
+                .as_mut()
+                .unwrap()
+                .pair
+                .as_mut()
+                .unwrap()
+                .driver_inputs = 3;
+        }),
+        ("reused primary ordinal", |i| {
+            i.launch.as_mut().unwrap().grants.slots[1].ordinal = 0;
         }),
         ("duplicate grant names across D and P", |i| {
             i.launch.as_mut().unwrap().grants.slots[2].name = "clock".into();
