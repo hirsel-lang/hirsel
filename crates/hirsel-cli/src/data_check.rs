@@ -10,6 +10,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+/// Carry a data-document span into the syntax span that diagnostics share.
+pub(crate) fn syntax_span(span: hirsel_data::Span) -> Span {
+    Span {
+        start: span.start,
+        end: span.end,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DocumentRoot {
     pub(crate) alias: String,
@@ -611,11 +619,11 @@ impl Checked {
                             "code": issue.code,
                             "message": issue.message,
                             "path": issue.path,
-                            "primary": span(&self.text, issue.primary.span),
+                            "primary": span(&self.text, syntax_span(issue.primary.span)),
                         });
                         row["primary"]["role"] = json!(format!("{:?}", issue.primary.role));
                         if let Some(related) = issue.related {
-                            row["related"] = span(&self.text, related.span);
+                            row["related"] = span(&self.text, syntax_span(related.span));
                             row["related"]["role"] = json!(format!("{:?}", related.role));
                         }
                         if let Some(hint) = &issue.hint {
@@ -652,12 +660,16 @@ impl Checked {
                 for issue in &report.issues {
                     out.push_str(&format!(
                         "{}: {}: {}\n",
-                        at(issue.primary.span),
+                        at(syntax_span(issue.primary.span)),
                         issue.code,
                         message(issue)
                     ));
                     if let Some(related) = issue.related {
-                        out.push_str(&format!("  {}: {}\n", at(related.span), role(related.role)));
+                        out.push_str(&format!(
+                            "  {}: {}\n",
+                            at(syntax_span(related.span)),
+                            role(related.role)
+                        ));
                     }
                     if let Some(hint) = &issue.hint {
                         out.push_str(&format!("  hint: {hint}\n"));

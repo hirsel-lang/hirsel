@@ -62,13 +62,19 @@ fn report(path: &Path, text: &Text, error: &Report, sites: Option<&Sites>) -> Ve
         .map(|issue| {
             Diagnostic::document(
                 path,
-                issue.primary.span,
+                data_check::syntax_span(issue.primary.span),
                 Some(issue.code.clone()),
                 data_check::message(issue),
                 issue
                     .related
                     .iter()
-                    .map(|origin| (path.to_owned(), origin.span, data_check::role(origin.role)))
+                    .map(|origin| {
+                        (
+                            path.to_owned(),
+                            data_check::syntax_span(origin.span),
+                            data_check::role(origin.role),
+                        )
+                    })
                     .collect(),
             )
         })
@@ -219,5 +225,7 @@ fn authority_span(bytes: &[u8], alias: &str) -> Option<Span> {
     row.extend([Field("dependencies".into()), Key(alias.into())]);
     let key = document.key_origin(&row)?.span;
     row.push(Field("authority".into()));
-    Some(document.literal_span(&row).unwrap_or(key))
+    Some(data_check::syntax_span(
+        document.literal_span(&row).unwrap_or(key),
+    ))
 }

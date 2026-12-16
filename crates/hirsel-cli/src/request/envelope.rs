@@ -125,7 +125,7 @@ pub(super) fn structured_execution(args: &[String]) -> Option<&'static str> {
 }
 
 pub(super) fn emit_data_check(checked: &crate::data_check::Checked) -> i32 {
-    use crate::data_check::{Verdict, message, role, status};
+    use crate::data_check::{Verdict, message, role, status, syntax_span};
     use hirsel_cli_output::{Diagnostic, DiagnosticKind};
     use hirsel_core_driver::diagnostics::new_source_site;
     use hirsel_data::{Outcome, Role};
@@ -153,9 +153,9 @@ pub(super) fn emit_data_check(checked: &crate::data_check::Checked) -> i32 {
                         message(issue),
                     );
                     d.rule = Some(issue.code.clone());
-                    d.primary = Some(make_site(issue.primary.span));
+                    d.primary = Some(make_site(syntax_span(issue.primary.span)));
                     if let Some(fix) = &issue.fix {
-                        let site = make_site(fix.span);
+                        let site = make_site(syntax_span(fix.span));
                         let old = &checked.text[fix.span.start as usize..fix.span.end as usize];
                         d.fixes.push(Fix {
                             verified: None,
@@ -182,7 +182,7 @@ pub(super) fn emit_data_check(checked: &crate::data_check::Checked) -> i32 {
                             Role::DeclaredDefault => SecondaryRole::DeclaredDefault,
                         };
                         d.secondary.push(SecondarySpan {
-                            site: make_site(related.span),
+                            site: make_site(syntax_span(related.span)),
                             role: sec_role,
                             label: Some(role(related.role).to_owned()),
                         });

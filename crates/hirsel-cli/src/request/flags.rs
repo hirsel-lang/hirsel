@@ -944,8 +944,11 @@ fn root_budget_edit(
     let edit = document
         .replace(&field, &amount.to_string(), limits)
         .ok()??;
-    let site =
-        hirsel_core_driver::new_source_site(path.display().to_string(), edit.span, Some(&bytes));
+    let site = hirsel_core_driver::new_source_site(
+        path.display().to_string(),
+        crate::data_check::syntax_span(edit.span),
+        Some(&bytes),
+    );
     let fix = Fix {
         verified: None,
         applicability: Applicability::Maybe,
