@@ -8,7 +8,7 @@ import math
 
 TIMING_ORDER = (
     "pass_cache", "codegen", "link", "emit", "pre_emit", "settle", "test_staging", "assemble",
-    "compile_check", "refusal_cases", "discovery",
+    "compile_check", "refusal_cases", "images", "discovery",
     "test_planning", "request_setup", "test_preparation", "body", "worker_startup",
     "worker_preparation", "worker_cleanup", "worker_process", "reporting", "scheduler",
 )
@@ -174,12 +174,16 @@ def read_test_report(path):
                 evidence.report, evidence.tests = {}, []
                 break
             row = json.loads(line)
-            if not isinstance(row, dict) or evidence.report:
-                raise ValueError(f"invalid record or data after final envelope at {path}:{number}")
-            if (row.get("v") == 2 and isinstance(row.get("result"), dict)
-                    and isinstance(row["result"].get("tests"), list)):
+            if not isinstance(row, dict):
+                raise ValueError(f"invalid record at {path}:{number}")
+            envelope = (row.get("v") == 2 and isinstance(row.get("result"), dict)
+                        and isinstance(row["result"].get("tests"), list))
+            if evidence.report and (envelope or "phase" not in row or "begin" in row):
+                raise ValueError(f"data after final envelope at {path}:{number}")
+            if envelope:
                 try:
-                    evidence.tests = verdicts(row["result"])
+                    if row["result"].get("mode") != "list":
+                        evidence.tests = verdicts(row["result"])
                 except ValueError as error:
                     raise ValueError(f"{error} at {path}:{number}") from None
                 evidence.report = row["result"]
@@ -219,7 +223,9 @@ def read_test_report(path):
                         raise ValueError(f"duplicate phase start at {path}:{number}")
                     pending[key] = row
                 else:
-                    pending.pop(key, None)
+                    # Phases that enclose the report, such as test_planning, may end after it.
+                    if pending.pop(key, None) is None and evidence.report:
+                        raise ValueError(f"data after final envelope at {path}:{number}")
                     evidence.phases.append(row)
                     if name == "worker_process":
                         workers.pop(row.get("span"), None)

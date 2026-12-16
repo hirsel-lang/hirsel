@@ -164,8 +164,11 @@ the store.
 
 `HIRSEL_LAW_REPORT` selects an append-only diagnostic file for one invocation
 (`tests.jsonl` or `repeat.jsonl`). Read complete lines in file order. A torn
-tail leaves the run incomplete. Only the final v2 envelope with `result.tests`
-supplies a verdict.
+tail leaves the run incomplete. Only the single v2 envelope with `result.tests`
+supplies a verdict. After it, the file may hold only completed records of phases
+that enclose the report, such as `test_planning` and `request_setup`; a second
+envelope, a task event, a phase start or any other record there invalidates the
+file.
 
 `law_report.verdict` classifies each `result.tests` row once, at that boundary,
 in `Summary::from_rows` order: `not_run`, `timed_out`, `incomplete` (simulation

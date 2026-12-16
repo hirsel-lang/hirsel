@@ -720,6 +720,59 @@ CrashingStore(sys.argv[1], clock=lambda: "2026-11-30T08:04:00Z").submit("store",
             status, = store.check_status(job=suite)
             self.assertEqual(status["outcome"], "failed")
 
+    def test_law_report_accepts_only_enclosing_phases_after_the_envelope(self):
+        from law_report import read_test_report
+
+        # Record order of a real `hirsel test --list --json` sink: the phases that
+        # enclose the report open before it and close after it.
+        lead = [dict(begin="discovery", start_ns=1, pid=7, span=0), dict(begin="images", start_ns=2, pid=7, span=1),
+                dict(phase="images", start_ns=2, end_ns=3, pid=7, span=1),
+                dict(phase="discovery", start_ns=1, end_ns=3, pid=7, span=0),
+                dict(begin="request_setup", start_ns=4, pid=7, span=3),
+                dict(begin="test_planning", start_ns=5, pid=7, span=4)]
+        planning = dict(phase="test_planning", start_ns=5, end_ns=6, pid=7, span=4)
+        setup = dict(phase="request_setup", start_ns=4, end_ns=7, pid=7, span=3)
+        listed = dict(v=2, command="test", result=dict(mode="list", tests=[dict(definition="pkg/t", seed=None)]))
+        executed = dict(v=2, command="test", result=dict(tests=[
+            dict(definition="pkg/t", source="executed", passed=True, wall_ms=1)]))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tests.jsonl"
+
+            def write(rows, tail=b""):
+                path.write_bytes(b"".join(json.dumps(row).encode() + b"\n" for row in rows) + tail)
+
+            for envelope in (listed, executed):
+                with self.subTest(mode=envelope["result"].get("mode", "run")):
+                    write(lead + [envelope, planning, setup])
+                    evidence = read_test_report(path)
+                    self.assertEqual(evidence.report, envelope["result"])
+                    self.assertEqual([r["phase"] for r in evidence.phases],
+                                     ["images", "discovery", "test_planning", "request_setup"])
+                    self.assertEqual((evidence.open_phases, evidence.torn), ([], False))
+                    self.assertEqual([v.terminal.value for v in evidence.tests],
+                                     [] if envelope is listed else ["passed"])
+            for name, trailing in [
+                ("duplicate envelope", [planning, executed]),
+                ("second envelope", [executed]),
+                ("phase start", [dict(begin="reporting", start_ns=8, pid=7, span=5)]),
+                ("task event", [dict(task=1, event="started")]),
+                ("never started", [dict(phase="reporting", start_ns=8, end_ns=9, pid=7, span=5)]),
+                ("closed twice", [planning, planning]),
+                ("reversed", [dict(planning, end_ns=4)]),
+                ("dangling worker", [dict(phase="body", start_ns=5, end_ns=6, pid=8, worker=4)]),
+                ("malformed", None),
+            ]:
+                with self.subTest(refused=name):
+                    if trailing is None:
+                        path.write_bytes(json.dumps(executed).encode() + b"\n{]\n")
+                    else:
+                        write(lead + [executed] + trailing)
+                    with self.assertRaises(ValueError):
+                        read_test_report(path)
+            write(lead + [executed, planning], json.dumps(setup).encode())
+            evidence = read_test_report(path)
+            self.assertEqual((evidence.report, evidence.tests, evidence.torn), ({}, [], True))
+
 class PerfBoardRankingTest(unittest.TestCase):
     def test_frozen_delta_and_signed_trend_survive_rebaseline(self):
         from perf_board.catalog import Catalog

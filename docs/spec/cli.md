@@ -2408,16 +2408,17 @@ to read the JSON envelope on stdout as usual.
   `v: 2` and `command: "test"`. For one local package, its `result.mode` is
   `"list"` for `--list`, and otherwise `result` holds `tests` and `summary`.
   Workspace, remote and `--link-only` reports use the same sink with their own
-  `result` shapes. Phases that enclose the report,
-  such as `test_planning` and `request_setup`, end after it, so completed phase
-  records may follow the envelope. Without `--json` the terminal report goes to
-  stdout and the file holds phase records only.
+  `result` shapes. A phase still open when the report is written, such as
+  `test_planning` and `request_setup` around a `--list` report, ends after it, so
+  completed records of phases that began before the envelope may follow it.
+  Without `--json` the terminal report goes to stdout and the file holds phase
+  records only.
 - **Other failures.** The variable does not reroute every diagnostic. A request
   that fails before the test report, such as an argument refusal or a check or
   setup failure, reports on stdout and stderr through the ordinary
   [machine output](#machine-output) path, and the file may hold only phase records.
 - **Reading.** Read the file after the process exits. Select the single `test`
-  envelope by `command` and mode, and accept trailing phase records after it.
+  envelope by `command` and mode, and accept only those completed phase records after it.
   Check the process exit status as well as the file: treat a missing envelope, a
   second envelope, an unterminated last line or a malformed record as incomplete
   evidence. If a phase append fails, the compiler warns on stderr and the request
