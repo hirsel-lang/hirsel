@@ -8,7 +8,50 @@ pub opaque type Managed {
     entries: List[runner.FrontExport],
     credit: runner.CallCredit,
     next: u64,
+    home: Home,
+    ordered: Option[Ordered],
 }
+
+// The Store history, branch, server clock and queue capacity that one
+// Welcome reports. A serving holder that relays only selected local calls
+// reports zero positions, so it can never be asked to own a queue.
+type Home: send {
+    history: store.StoreId,
+    branch: u32,
+    now_ms: u64,
+    positions: u32,
+}
+
+// The numbered queue of a managed holder. It outlives one connection, so the
+// same admitted Caller can recover its durable prefix on the next one. A
+// handle belongs to the connection whose QueueReady granted it.
+type Ordered: send {
+    stream: store.StreamId,
+    binding: store.format.QueueBinding,
+    history: store.StoreId,
+    branch: u32,
+    epoch: u64,
+    settled: Option[u64],
+    allocated: Option[u64],
+    genesis: bool,
+    handle: Option[u64],
+    sent: Option[Sent],
+}
+
+// A numbered call that may have reached the Store. Its exact position and
+// argument bytes are the only form in which it may be sent again.
+type Sent: send {
+    position: u64,
+    slot: u32,
+    deadline_ms: u32,
+    arg: Bytes,
+}
+
+// What a queue claim found. Fresh has nothing outstanding. Resend means the
+// possibly sent call is inside the durable prefix and must be repeated
+// exactly. Retired means it never became durable and is settled as
+// LocallyUnknown without another transmission.
+pub type Claimed: send = Fresh | Resend(u64) | Retired(u64)
 
 pub fn managed_caller(c: Managed) -> runner.Caller {
     clone(c.caller)
@@ -21,7 +64,7 @@ pub fn managed_rights(c: Managed) -> places.Permission {
 fn managed_welcome(
     raw: Bytes,
     expected: Bytes,
-) -> Result[(runner.Caller, places.Permission, runner.CallCredit), std.wsock.Error] {
+) -> Result[(runner.Caller, places.Permission, runner.CallCredit, Home), std.wsock.Error] {
     let n = list.len(raw)
     if n < 6u64 || list.len(expected) != 32u64 {
         return Error(Protocol(1007u16))
@@ -40,7 +83,13 @@ fn managed_welcome(
         limit,
         _,
         release,
-        ..,
+        _,
+        _,
+        _,
+        now_ms,
+        history,
+        branch,
+        limits,
     ) = std.codec.decode(codec, list.slice(raw, 0u64, n - 2u64)) ?=> |_| Protocol(1007u16) else {
         return Error(Protocol(1007u16))
     }
@@ -54,7 +103,7 @@ fn managed_welcome(
         || (rights == Subscribe && (credit.calls != 0u64 || credit.byte_count != 0u64)) {
         return Error(Protocol(1008u16))
     }
-    Ok((take who, rights, credit))
+    Ok((take who, rights, credit, Home(history, branch, now_ms, positions: limits.positions)))
 }
 
 fn managed_wants(
@@ -66,7 +115,11 @@ fn managed_wants(
     }
     let mut offered: List[runner.Want] = list.new()
     for entry in entries {
-        if entry.kind != Query && (entry.kind != Transact || entry.recovery != Some(Unrecovered)) {
+        if entry.kind != Query
+            && (
+                entry.kind != Transact
+                    || (entry.recovery != Some(Unrecovered) && entry.recovery != Some(Recovered))
+            ) {
             return Error(Configuration)
         }
         let mut found = false
@@ -182,7 +235,7 @@ pub fn open_managed(
         At(clock, end),
         mut code,
     )?
-    let (take caller, rights, credit) = managed_welcome(raw, describe.digest)?
+    let (take caller, rights, credit, home) = managed_welcome(raw, describe.digest)?
     for i in 0u64 .. list.len(entries) {
         let Placed(
             Ready(slot),
@@ -207,7 +260,350 @@ pub fn open_managed(
         entries: take entries,
         credit,
         next: 1u64,
+        home,
+        ordered: None,
     ))
+}
+
+// Open the next connection for the queue of an earlier holder. The new
+// decision must name the same Caller with the same rights, so a demotion,
+// revocation or regrant (which always mints a new Caller) cannot adopt it.
+pub fn reopen_managed(
+    take earlier: Managed,
+    take input: ReadHalf,
+    take output: WriteHalf,
+    authority: String,
+    path: String,
+    origin: String,
+    take token: Option[credential.Token],
+    random: Random,
+    describe: runner.Describe,
+) -> Result[Managed, std.wsock.Error] waits {
+    let mut old = take earlier
+    let _ = replace(mut old.socket, None)
+    let mut c = open_managed(
+        take input,
+        take output,
+        authority,
+        path,
+        origin,
+        take token,
+        old.clock,
+        random,
+        describe,
+        clone(old.entries),
+    )?
+    if c.caller != old.caller || c.rights != old.rights {
+        return Error(Protocol(1008u16))
+    }
+    if let Some(take held) = replace(mut old.ordered, None) {
+        let mut queue = take held
+        queue.handle = None
+        c.ordered = Some(take queue)
+    }
+    Ok(take c)
+}
+
+fn next_position(at: Option[u64]) -> u64 noalloc {
+    match at {
+        None => 0u64,
+        Some(p) => p + 1u64,
+    }
+}
+
+fn below(a: Option[u64], b: Option[u64]) -> bool noalloc {
+    match (a, b) {
+        (None, Some(_)) => true,
+        (Some(x), Some(y)) => x < y,
+        _ => false,
+    }
+}
+
+fn binding_part(random: Random) -> Inline[u8, 16] {
+    let mut raw: Bytes = list.with_capacity(16u64)
+    host.random(random, mut raw)
+    let mut part: Inline[u8, 16] = [0u8; 16]
+    for i in 0 .. 16u64 {
+        part[i] = raw[i]
+    }
+    part
+}
+
+fn request_bytes(entry: runner.FrontExport, arg: Bytes) -> u64 noalloc {
+    69u64 + list.len(entry.identity) + list.len(arg)
+}
+
+// Check a QueueReady against the claim that asked for it. A possibly sent
+// position inside the durable prefix is resent exactly. One past it never
+// reached the Store, so sending it again could run a new operation.
+fn queue_owned(
+    stream: store.StreamId,
+    epoch: u64,
+    settled: Option[u64],
+    allocated: Option[u64],
+    sent: Option[u64],
+    take ready: runner.Frame,
+) -> Result[(u64, Option[u64], Claimed), std.wsock.Error] {
+    let QueueReady(at, owner, Owned(handle, cursor, durable)) = ready else {
+        return Error(Protocol(1008u16))
+    }
+    if at != stream
+        || owner != epoch
+        || cursor != settled
+        || below(durable, cursor)
+        || below(allocated, durable) {
+        return Error(Protocol(1008u16))
+    }
+    let found = match sent {
+        None => Fresh,
+        Some(p) if allocated != Some(p) => return Error(Configuration),
+        Some(p) if below(durable, Some(p)) => Retired(p),
+        Some(p) => Resend(p),
+    }
+    Ok((handle, durable, found))
+}
+
+// Own this holder's numbered queue on the current connection. Only a
+// recovery decision can resume a queue after genesis. A position past the
+// durable prefix the Store reports is never transmitted again.
+pub fn claim_managed(mut c: Managed, random: Random) -> Result[Claimed, std.wsock.Error] waits {
+    if c.rights == Subscribe || c.home.positions == 0u32 {
+        return Error(Configuration)
+    }
+    if option.is_none(c.ordered) {
+        c
+            .ordered = Some(Ordered(
+            stream: mint_stream(random, c.home.now_ms),
+            binding: store.queue_binding(binding_part(random), binding_part(random)),
+            history: c.home.history,
+            branch: c.home.branch,
+            epoch: 0u64,
+            settled: None,
+            allocated: None,
+            genesis: true,
+            handle: None,
+            sent: None,
+        ))
+    }
+    let Some(take held) = replace(mut c.ordered, None) else {
+        return Error(Configuration)
+    }
+    let mut queue = take held
+    if option.is_some(queue.handle)
+        || queue.epoch == int.U64_MAX
+        || queue.history != c.home.history
+        || queue.branch != c.home.branch
+        || (!queue.genesis && c.rights != Calls(true)) {
+        c.ordered = Some(take queue)
+        return Error(Configuration)
+    }
+    let mut pending: List[runner.QueuePendingSize] = list.new()
+    if let Some(sent) = view queue.sent {
+        let index: u64 = int.widen(sent.slot)
+        list.push(
+            mut pending,
+            runner.QueuePendingSize(
+                slot: sent.slot,
+                argument_bytes: int.narrow(list.len(sent.arg)),
+                request_bytes: request_bytes(c.entries[index], sent.arg),
+            ),
+        )
+    }
+    queue.epoch += 1u64
+    let claim: runner.Frame = QueueResume(runner.ResumeQueue(
+        history: queue.history,
+        branch: queue.branch,
+        stream: queue.stream,
+        binding: queue.binding,
+        epoch: queue.epoch,
+        settled: queue.settled,
+        allocated: queue.allocated,
+        genesis: queue.genesis,
+        pending: take pending,
+    ))
+    let stream = queue.stream
+    let epoch = queue.epoch
+    let settled = queue.settled
+    let allocated = queue.allocated
+    let sent = match view queue.sent {
+        Some(s) => Some(s.position),
+        None => None,
+    }
+    // The used epoch and the possibly sent call stay recorded even when this
+    // claim is lost, so the next claim neither reuses the epoch nor forgets it.
+    c.ordered = Some(take queue)
+    let Some(take live) = replace(mut c.socket, None) else {
+        return Error(Eof)
+    }
+    let mut socket = take live
+    let until = within(c.clock, 5000u64)
+    send(mut socket.writer, mut socket.outgoing, 2u8, frame_bytes(claim), c.clock)?
+    let ready = receive(mut socket.reader, mut socket.writer, mut socket.outgoing, c.clock, until)?
+    let (handle, durable, found) = queue_owned(stream, epoch, settled, allocated, sent, take ready)?
+    let Some(take claimed) = replace(mut c.ordered, None) else {
+        return Error(Configuration)
+    }
+    let mut queue = take claimed
+    queue.genesis = false
+    queue.handle = Some(handle)
+    if let Retired(_) = found {
+        queue.sent = None
+        queue.allocated = durable
+    }
+    c.ordered = Some(take queue)
+    c.socket = Some(take socket)
+    Ok(found)
+}
+
+// Repeat the possibly sent call at its original position with its original
+// argument bytes. The Store answers from its saved decision. The call is
+// never reissued as new work, under a new grant or with weaker recovery.
+pub fn recover_managed(mut c: Managed) -> Result[runner.Frame, std.wsock.Error] waits {
+    let (position, slot, arg, deadline_ms) = {
+        let Some(queue) = view c.ordered else {
+            return Error(Configuration)
+        }
+        let Some(sent) = view queue.sent else {
+            return Error(Configuration)
+        }
+        if option.is_none(queue.handle) || c.rights != Calls(true) {
+            return Error(Configuration)
+        }
+        (sent.position, sent.slot, clone(sent.arg), sent.deadline_ms)
+    }
+    numbered(mut c, position, slot, take arg, deadline_ms)
+}
+
+fn numbered(
+    mut c: Managed,
+    position: u64,
+    slot: u32,
+    take arg: Bytes,
+    deadline_ms: u32,
+) -> Result[runner.Frame, std.wsock.Error] waits {
+    let index: u64 = int.widen(slot)
+    let Some(take held) = replace(mut c.ordered, None) else {
+        return Error(Configuration)
+    }
+    let mut queue = take held
+    let Some(handle) = queue.handle else {
+        c.ordered = Some(take queue)
+        return Error(Configuration)
+    }
+    let key = {
+        let entry = c.entries[index]
+        runner.entry_key(view entry.identity, entry.args_fp, entry.result_fp, entry.recovery)
+    }
+    let item = runner.QueueCallItem(
+        handle,
+        epoch: queue.epoch,
+        key: take key,
+        position,
+        slot,
+        deadline_ms,
+        arg: clone(arg),
+        trace: None,
+    )
+    let length: u32 = int.narrow(list.len(arg))
+    let payload = frame_bytes(Call([NumberedStart(length, take item)], list.new()))
+    if list.len(payload) > 65536u64
+        || list.len(payload) - runner.CALL_FRAME_HEADER_BYTES > c.credit.share_bytes
+        || c.next > 4294967295u64 {
+        c.ordered = Some(take queue)
+        return Error(Configuration)
+    }
+    let Some(take live) = replace(mut c.socket, None) else {
+        c.ordered = Some(take queue)
+        return Error(Eof)
+    }
+    // From here the call may reach the Store. Any loss leaves it possibly
+    // sent at this exact position, for the next claim to resolve.
+    queue.handle = None
+    queue.allocated = Some(position)
+    queue.sent = Some(Sent(position, slot, deadline_ms, arg: take arg))
+    let id = c.next
+    let mut socket = take live
+    let until = within(c.clock, int.widen(deadline_ms))
+    c.ordered = Some(take queue)
+    send(mut socket.writer, mut socket.outgoing, 2u8, payload, c.clock)?
+    let response = receive(
+        mut socket.reader,
+        mut socket.writer,
+        mut socket.outgoing,
+        c.clock,
+        until,
+    )?
+    let (epoch, piggyback) = {
+        let Batch(
+            _,
+            Holder,
+            _,
+            groups,
+            done,
+            local,
+            replies,
+            piggyback,
+            None,
+        ) = view response else {
+            return Error(Protocol(1008u16))
+        }
+        if list.len(groups) + list.len(done) + list.len(local) != 0u64
+            || list.len(replies) != 1u64 {
+            return Error(Protocol(1008u16))
+        }
+        let reply = replies[0u64]
+        let Decided(_) = view reply.result else {
+            return Error(Protocol(1008u16))
+        }
+        if reply.send_id != id || reply.handle != handle || reply.position != position {
+            return Error(Protocol(1008u16))
+        }
+        (reply.epoch, piggyback)
+    }
+    let grant = match piggyback {
+        Some(g) => g,
+        None => {
+            let Credit(
+                1u64,
+                g,
+            ) = receive(
+                mut socket.reader,
+                mut socket.writer,
+                mut socket.outgoing,
+                c.clock,
+                until,
+            )? else {
+                return Error(Protocol(1008u16))
+            }
+            g
+        },
+    }
+    credit_after(mut c, grant)?
+    let Some(take settled) = replace(mut c.ordered, None) else {
+        return Error(Configuration)
+    }
+    let mut done_queue = take settled
+    if epoch != done_queue.epoch {
+        return Error(Protocol(1008u16))
+    }
+    done_queue.handle = Some(handle)
+    done_queue.settled = Some(position)
+    done_queue.sent = None
+    c.ordered = Some(take done_queue)
+    c.next += 1u64
+    c.socket = Some(take socket)
+    Ok(take response)
+}
+
+fn credit_after(mut c: Managed, grant: runner.CallCredit) -> Result[(), std.wsock.Error] {
+    if grant.calls <= c.credit.calls
+        || grant.byte_count <= c.credit.byte_count
+        || int.widen(grant.share_calls) > grant.calls
+        || grant.share_bytes > grant.byte_count {
+        return Error(Protocol(1008u16))
+    }
+    c.credit = grant
+    Ok(())
 }
 
 // Exactly one request at a time. Consume the socket on ambiguous transport
@@ -223,10 +619,24 @@ pub fn managed_request(
         return Error(Configuration)
     }
     let call = c.entries[index].kind == Transact
+    if call && c.entries[index].recovery == Some(Recovered) {
+        let position = {
+            let Some(queue) = view c.ordered else {
+                return Error(Configuration)
+            }
+            if option.is_some(queue.sent) || c.rights == Subscribe || c.credit.share_calls == 0u32 {
+                return Error(Configuration)
+            }
+            next_position(queue.allocated)
+        }
+        return numbered(mut c, position, slot, take arg, deadline_ms)
+    }
     let id = c.next
     let sub: u32 = int.narrow(id)
     let frame: runner.Frame = if call {
-        if c.rights == Subscribe || c.credit.share_calls == 0u32 {
+        if c.entries[index].recovery != Some(Unrecovered)
+            || c.rights == Subscribe
+            || c.credit.share_calls == 0u32 {
             return Error(Configuration)
         }
         let item = runner.LocalItem(id, slot, deadline_ms, arg: take arg, trace: None)
@@ -273,13 +683,7 @@ pub fn managed_request(
                 )? else {
                     return Error(Protocol(1008u16))
                 }
-                if grant.calls <= c.credit.calls
-                    || grant.byte_count <= c.credit.byte_count
-                    || int.widen(grant.share_calls) > grant.calls
-                    || grant.share_bytes > grant.byte_count {
-                    return Error(Protocol(1008u16))
-                }
-                c.credit = grant
+                credit_after(mut c, grant)?
             } else if list.len(local) != 0u64
                 || list.len(groups) != 1u64
                 || runner.group_sub(groups[0u64]) != sub {
