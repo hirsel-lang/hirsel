@@ -259,6 +259,39 @@ fn leaf_cursor_honours_weight_callback_and_early_finish() {
 }
 
 #[test]
+fn nested_prepaid_progress_returns_credit_until_the_exact_import_boundary() {
+    let mut ctx = context::new(1 << 20);
+    causes::task_start(&mut ctx).unwrap();
+    let mut cursor = MaybeUninit::<NestedWork>::uninit();
+    let mut bound = Slot::new();
+    // SAFETY: this task owns its live bound and refreshes the cursor after child work.
+    unsafe {
+        enter_import(&mut ctx);
+        assert!(take_many(&mut ctx, 1016, 1));
+        assert!(hirsel_core_step_enter(&mut ctx, bound.get(), 40));
+        assert_eq!(
+            hirsel_core_work_open(&mut ctx, cursor.as_mut_ptr(), 33, 3, 2, 2),
+            0
+        );
+        let mut row = cursor.assume_init();
+        assert_eq!((ctx.steps, row.end, remaining(&ctx)), (6, 33, Some(33)));
+        assert_eq!(hirsel_core_work_progress(&mut ctx, &mut row, 17, 0), 0);
+        assert_eq!((ctx.steps, remaining(&ctx)), (4, Some(33)));
+        assert!(take_many(&mut ctx, 1, 3));
+        assert_eq!(hirsel_core_work_progress(&mut ctx, &mut row, 17, 0), 0);
+        assert_eq!((ctx.steps, row.end, remaining(&ctx)), (3, 33, Some(32)));
+        ctx.cancel_requested.store(true, Ordering::Release);
+        assert_eq!(hirsel_core_work_progress(&mut ctx, &mut row, 33, 0), 1);
+        let cause = ctx.causes.iter().next().unwrap();
+        assert_eq!((cause.kind(), cause.site), (cause::CANCELLED, 2));
+        assert_eq!(remaining(&ctx), Some(32));
+        hirsel_core_step_leave(&mut ctx);
+        leave_import(&mut ctx);
+        assert_eq!(ctx.steps, SLICE as i64 - 1024);
+    }
+}
+
+#[test]
 fn nested_cursor_refreshes_after_permutation_without_rounding_each_piece() {
     let mut ctx = context::new(1 << 20);
     let mut cursor = MaybeUninit::<NestedWork>::uninit();

@@ -86,27 +86,20 @@ fn check_charge(work: Work, spans: &[u64], charged: u64) {
     work.assert_ceiling(spans, charged);
 }
 
-// Keep the single-span step calculation and strict window hit in the caller.
+/// Pay a strict hit in place or return the entire charge for admission.
+/// Even a zero charge with no window must go through the normal redraw.
 #[inline(always)]
-unsafe fn pay(ctx: &mut Context, work: Work, spans: &[u64], site: u64) -> Option<u64> {
+fn pay_window(ctx: &mut Context, work: Work, spans: &[u64]) -> Result<(), u64> {
     let count = work.steps_sum(spans);
     let before = window_left(ctx);
-    if count < before {
-        ctx.steps -= count as i64;
-        if Work::check_ceiling() {
-            check_charge(work, spans, before - window_left(ctx));
-        }
-        return Some(0);
+    if count >= before {
+        return Err(count);
     }
-    // SAFETY: this task owns its live obligation.
-    let debit = unsafe { admit(ctx, count, site)? };
-    if debit == 0 {
-        draw(ctx);
-    }
+    ctx.steps -= count as i64;
     if Work::check_ceiling() {
-        check_charge(work, spans, debit);
+        check_charge(work, spans, before - window_left(ctx));
     }
-    Some(debit)
+    Ok(())
 }
 
 // Fixed weight, a semantic early exit or a charge with no local body.
@@ -127,13 +120,18 @@ unsafe fn settle_paid(context: *mut Context, mut count: u64, site: u64) -> bool 
 
 impl WorkCursor {
     #[inline(never)]
-    unsafe fn begin_paid(
+    unsafe fn begin_outside_window(
         context: *mut Context,
         work: Work,
         units: u64,
         site: u64,
-        debit: u64,
+        count: u64,
     ) -> Option<Self> {
+        // SAFETY: this task owns its live obligation until settlement.
+        let debit = unsafe { admit(&mut *context, count, site)? };
+        if Work::check_ceiling() {
+            check_charge(work, &[units], debit);
+        }
         let mut cursor = Self {
             end: 0,
             units,
@@ -167,6 +165,8 @@ impl WorkCursor {
         };
     }
 
+    // Keep split-window advancement out of every specialized leaf loop.
+    #[inline(never)]
     unsafe fn next(&mut self, context: *mut Context, finish: bool) -> bool {
         debug_assert_ne!(self.pending, 0);
         // SAFETY: only the task-private cursor and the raw context pointer
@@ -203,18 +203,18 @@ pub unsafe extern "C" fn hirsel_core_work_begin(
     let work = Work::from_operands(shift, weight);
     // SAFETY: the task pins the cursor through this call.
     unsafe {
-        let Some(debit) = pay(&mut *context, work, &[units], site) else {
-            return 1;
-        };
-        let row = if debit == 0 {
-            WorkCursor {
+        let row = match pay_window(&mut *context, work, &[units]) {
+            Ok(()) => WorkCursor {
                 end: units,
                 ..WorkCursor::default()
+            },
+            Err(count) => {
+                let Some(row) = WorkCursor::begin_outside_window(context, work, units, site, count)
+                else {
+                    return 1;
+                };
+                row
             }
-        } else if let Some(row) = WorkCursor::begin_paid(context, work, units, site, debit) {
-            row
-        } else {
-            return 1;
         };
         cursor.write(row);
     }
@@ -240,7 +240,7 @@ pub unsafe extern "C" fn hirsel_core_work_next(
 pub struct NestedWork {
     pub end: u64,
     units: u64,
-    quantum: u64,
+    shift: u64,
     site: u64,
     settled: u64,
     bulk: u64,
@@ -248,14 +248,48 @@ pub struct NestedWork {
 
 const _: () = assert!(size_of::<NestedWork>() == size_of::<WorkCursor>());
 
+/// When the window holds all remaining room, a strict advance would redraw
+/// exactly the shortened window. On open the private balance funds the bulk
+/// beyond the weight. On progress return the displaced window credit, since
+/// the row already paid for those steps. Shared credit must remain visible.
+fn advance_window(ctx: &mut Context, count: u64, debit: u64) -> Option<u64> {
+    #[cfg(feature = "testing")]
+    if ctx.step_observation.is_some() {
+        return None;
+    }
+    let window = window_left(ctx);
+    if count >= window || room(ctx) != 0 {
+        return None;
+    }
+    match ctx.step_bounds.last_mut() {
+        Some(Bound::Inline { balance, .. }) if !balance.exhausted => {
+            balance.left = (balance.left + count).checked_sub(debit)?;
+        }
+        None => {}
+        _ => return None,
+    }
+    ctx.steps -= count as i64;
+    Some(window - count)
+}
+
 impl NestedWork {
-    fn offer(&mut self, ctx: &mut Context) {
+    /// The caller has returned the window and holds the paid row.
+    unsafe fn advance_flushed(context: *mut Context, count: u64, site: u64) -> Option<u64> {
+        // SAFETY: no borrow spans a checkpoint. Restore the window even on cancellation.
+        unsafe {
+            let ok = settle_paid(context, count, site);
+            let available = room(&*context);
+            draw(&mut *context);
+            ok.then_some(available)
+        }
+    }
+
+    fn offer(&mut self, available: u64) {
         self.end = self.units.min(
             self.settled
-                .saturating_add(room(ctx))
-                .saturating_mul(self.quantum),
+                .saturating_add(available)
+                .saturating_mul(1 << self.shift),
         );
-        draw(ctx);
     }
 }
 
@@ -274,25 +308,31 @@ pub unsafe extern "C" fn hirsel_core_work_open(
     let work = Work::from_operands(shift, weight);
     // SAFETY: admission ends before advancing the weight on the task stack.
     unsafe {
-        let Some(debit) = admit(&mut *context, work.steps(units), site) else {
+        let count = work.steps(units);
+        let window = advance_window(&mut *context, weight, count);
+        let debit = if window.is_some() {
+            count
+        } else if let Some(paid) = admit(&mut *context, count, site) {
+            paid
+        } else {
             return 1;
         };
         if Work::check_ceiling() {
             check_charge(work, &[units], debit);
         }
-        if !settle_paid(context, weight, site) {
-            draw(&mut *context);
+        let Some(available) = window.or_else(|| NestedWork::advance_flushed(context, weight, site))
+        else {
             return 1;
-        }
+        };
         let mut row = NestedWork {
             end: 0,
             units,
-            quantum: work.quantum(),
+            shift: u64::from(work.shift),
             site,
             settled: 0,
             bulk: debit - weight,
         };
-        row.offer(&mut *context);
+        row.offer(available);
         cursor.write(row);
     }
     0
@@ -315,15 +355,17 @@ pub unsafe extern "C" fn hirsel_core_work_progress(
         let reached = if finish != 0 || done == row.units {
             row.bulk
         } else {
-            (done / row.quantum).min(row.bulk)
+            (done >> row.shift).min(row.bulk)
         };
-        flush(&mut *context);
-        if !settle_paid(context, reached - row.settled, row.site) {
-            draw(&mut *context);
+        let count = reached - row.settled;
+        let Some(available) = advance_window(&mut *context, count, 0).or_else(|| {
+            flush(&mut *context);
+            NestedWork::advance_flushed(context, count, row.site)
+        }) else {
             return 1;
-        }
+        };
         row.settled = reached;
-        row.offer(&mut *context);
+        row.offer(available);
     }
     0
 }
@@ -341,16 +383,14 @@ pub unsafe fn run_work(
 ) -> bool {
     // SAFETY: the caller holds no scheduler borrow across the row.
     unsafe {
-        let Some(debit) = pay(&mut *context, work, &[units], site) else {
-            return false;
-        };
-        if debit == 0 {
+        let Err(count) = pay_window(&mut *context, work, &[units]) else {
             if units != 0 {
                 run(0..units);
             }
             return true;
-        }
-        let Some(mut row) = WorkCursor::begin_paid(context, work, units, site, debit) else {
+        };
+        let Some(mut row) = WorkCursor::begin_outside_window(context, work, units, site, count)
+        else {
             return false;
         };
         let mut start = 0;
@@ -371,11 +411,14 @@ pub unsafe fn run_work(
 pub unsafe fn take_work(context: *mut Context, work: Work, units: &[u64], site: u64) -> bool {
     // SAFETY: there is no provider transaction or context borrow at the switch.
     unsafe {
-        let Some(debit) = pay(&mut *context, work, units, site) else {
+        let Err(count) = pay_window(&mut *context, work, units) else {
+            return true;
+        };
+        let Some(debit) = admit(&mut *context, count, site) else {
             return false;
         };
-        if debit == 0 {
-            return true;
+        if Work::check_ceiling() {
+            check_charge(work, units, debit);
         }
         let ok = settle_paid(context, debit, site);
         draw(&mut *context);
