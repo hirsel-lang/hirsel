@@ -1,4 +1,4 @@
-import {empty, Fifo, KeyTable} from './fifo.js';
+import {empty, Fifo} from './fifo.js';
 import {Deadlines} from './deadlines.js';
 import {defaultClock, type Clock} from './browser.js';
 import {ClientError} from './client-api.js';
@@ -133,10 +133,10 @@ export class Queues {
   private active = 0;
   private defaultQueue?: Queue;
   private readonly byKey = new Map<string, Item>();
-  private readonly byIntent = new KeyTable<Item>();
-  private hasSingleIntent = false;
-  private singleIntentKey = -1n;
-  private singleIntentItem?: Item;
+  // Stored calls never enter the session's unstored-call FIFO. Use their
+  // slots for submission order, independent of the item's per-queue slot.
+  private readonly intents = new Fifo<QueuedCall>();
+  private readonly retained = new Map<bigint, Item>();
   private readonly scratchActive: Item[] = [];
   private readonly scratchRecords: Stored[] = [];
   private readonly scratchSlots: (MemorySlot | undefined)[] = [];
@@ -212,7 +212,7 @@ export class Queues {
   private tally(queue: Queue): void {
     const head = queue.items.first;
     const width = head?.durable ? (unrecovered(head.record.want) ? 1 : queue.items.size) : 0;
-    if (this.held.has(queue)) this.active += width - queue.width;
+    if (queue.heldIndex !== undefined) this.active += width - queue.width;
     queue.width = width;
   }
 
@@ -247,34 +247,8 @@ export class Queues {
     return this.store(queue, items);
   };
 
-  private addIntent(intent: bigint, item: Item): void {
-    if (!this.hasSingleIntent && this.byIntent.size === 0) {
-      this.hasSingleIntent = true;
-      this.singleIntentKey = intent;
-      this.singleIntentItem = item;
-      return;
-    }
-    if (this.hasSingleIntent) {
-      this.hasSingleIntent = false;
-      this.byIntent.set(this.singleIntentKey, this.singleIntentItem!);
-      this.singleIntentItem = undefined;
-    }
-    this.byIntent.set(intent, item);
-  }
-  private getIntent(intent: bigint): Item | undefined {
-    return this.hasSingleIntent ? (this.singleIntentKey === intent ? this.singleIntentItem : undefined) : this.byIntent.get(intent);
-  }
-  private deleteIntent(intent: bigint): boolean {
-    if (this.hasSingleIntent) {
-      if (this.singleIntentKey !== intent) return false;
-      this.hasSingleIntent = false;
-      this.singleIntentItem = undefined;
-      return true;
-    }
-    return this.byIntent.delete(intent);
-  }
-  private allIntents(): Iterable<Item> {
-    return this.hasSingleIntent ? [this.singleIntentItem!] : this.byIntent.values();
+  private *allIntents(): IterableIterator<Item> {
+    for (const call of this.intents) yield call.queueItem!;
   }
 
   // Stores an intent the kernel accepted. `stored` settles when its record is durable.
@@ -288,15 +262,9 @@ export class Queues {
     call.queueItem = item;
     queue.records++;
     queue.items.add(item);
-    this.tally(queue);
-    this.addIntent(record.intent, item);
-    if (signal) {
-      const abort = () => { this.host.enqueueVoid(() => this.withdraw(item, signal.reason)); };
-      signal.addEventListener('abort', abort, {once: true});
-      const {resolve, reject} = call;
-      call.resolve = outcome => { signal.removeEventListener('abort', abort); resolve.call(call, outcome); };
-      call.reject = error => { signal.removeEventListener('abort', abort); reject(error); };
-    }
+    if (queue.items.first !== item) this.tally(queue);
+    this.intents.add(call);
+    if (signal) this.watchAbort(item, signal);
     if (this.submitQueue === queue) {
       this.submitItems!.push(item);
       return this.submitReceipt!;
@@ -308,7 +276,7 @@ export class Queues {
       try {
         slot = this.host.admitMemoryOneLocked(item.record);
       } catch (error) {
-        return this.host.enqueue(() => this.failStore([item], error));
+        return this.enqueueFailure(item, error);
       }
       if (slot !== undefined) {
         item.memorySlot = slot;
@@ -329,6 +297,17 @@ export class Queues {
     const receipt = this.host.enqueue(this.drainStore);
     this.submitQueue = queue; this.submitItems = items; this.submitReceipt = receipt;
     return receipt;
+  }
+
+  private watchAbort(item: Item, signal: AbortSignal): void {
+    const {call} = item, {resolve, reject} = call;
+    const abort = () => { this.host.enqueueVoid(() => this.withdraw(item, signal.reason)); };
+    signal.addEventListener('abort', abort, {once: true});
+    call.resolve = outcome => { signal.removeEventListener('abort', abort); resolve.call(call, outcome); };
+    call.reject = error => { signal.removeEventListener('abort', abort); reject(error); };
+  }
+  private enqueueFailure(item: Item, error: unknown): Promise<void> {
+    return this.host.enqueue(() => this.failStore([item], error));
   }
 
   // A queued host operation is an ordering boundary between submission writes.
@@ -506,7 +485,8 @@ export class Queues {
         call.queueItem = item;
         queue.records++;
         this.byKey.set(key, item);
-        this.addIntent(record.intent, item);
+        this.intents.add(call);
+        if (record.retained) this.retained.set(record.intent, item);
         if (record.delivery || !record.retained) { queue.items.add(item); this.tally(queue); this.schedule(item); }
         const pending = state.streams[bound.get(key) ?? '']?.pending;
         restore.push(this.pendingIntent(item, record.position ?? pending?.p, record.position !== undefined || !!pending?.inflight));
@@ -620,8 +600,12 @@ export class Queues {
   private schedule(item: Item): void {
     const {call, record} = item;
     const waiting = this.waiting(item);
-    const own = record.deadlineMs !== undefined && (waiting || call.resolve !== silent)
-      ? record.at + record.deadlineMs : Infinity;
+    if (record.deadlineMs === undefined) {
+      if (waiting) this.deadlines.set(call, record.at + this.host.ageMs);
+      else this.deadlines.remove(call);
+      return;
+    }
+    const own = waiting || call.resolve !== silent ? record.at + record.deadlineMs : Infinity;
     this.deadlines.set(call, Math.min(own, waiting ? record.at + this.host.ageMs : Infinity));
   }
   // Ends every waiting intent whose deadline or age has passed, in one write.
@@ -672,7 +656,7 @@ export class Queues {
 
   // A signal aborted: before dispatch the intent is withdrawn and nothing is retained.
   private async withdraw(item: Item, reason: unknown): Promise<void> {
-    if (this.getIntent(item.record.intent) !== item || item.record.retained) return;
+    if (item.call.slotIndex === undefined || item.record.retained) return;
     if (!item.durable) item.withdrawn = true;
     else if (!this.waiting(item)) { this.detach(item, reason); return; }
     else if (!await this.host.locked(() => this.host.patch({}, {[item.key]: null}))) return;
@@ -690,8 +674,9 @@ export class Queues {
     item.lane = undefined;
     if (remove) {
       if (this.byKey.size) this.byKey.delete(item.key);
-      if (this.deleteIntent(item.record.intent)) queue.records--;
-    }
+      if (item.record.retained) this.retained.delete(item.record.intent);
+      if (this.intents.delete(item.call)) queue.records--;
+    } else this.retained.set(item.record.intent, item);
     if (queue.items.first) return;
     queue.lane = undefined;
     if (queue.records !== 0 || (queue.stream && queue.ownKey !== undefined)) return;
@@ -831,14 +816,14 @@ export class Queues {
     const held = [...this.held];
     for (const queue of held) queue.heldIndex = undefined;
     this.held.clear(); this.heldList.length = this.scan.length = 0; this.active = 0; this.defaultQueue = undefined; this.own.clear(); this.byKey.clear();
-    this.byIntent.clear(); this.hasSingleIntent = false; this.singleIntentItem = undefined;
+    this.intents.clear(); this.retained.clear();
     for (const {lease} of held) await lease?.release();
   }
   close(): Promise<void> { return this.release(new ClientError('Closed')); }
 
   // Deletes a retained intent in one write.
   async acknowledge(intent: bigint): Promise<void> {
-    const item = this.getIntent(intent);
+    const item = this.retained.get(intent);
     if (!item?.record.retained) throw new ClientError('NotRetained');
     if (!await this.host.locked(() => this.host.patch({}, {[item.key]: null}))) throw new ClientError('Fenced');
     this.forget(item, true);

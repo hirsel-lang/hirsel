@@ -419,11 +419,14 @@ export class Client extends Session implements EventTransport {
       this.intentsChanged();
       return answer;
     }
-    if (signal || deadlineMs !== undefined) watchWaiter(this.clock, this.queues.deadlines, call, signal, deadlineMs,
-      reason => { void this.enqueue(() => this.drop(call, reason)).catch(() => {}); });
+    if (signal || deadlineMs !== undefined) this.watchCall(call, signal, deadlineMs);
     this.calls.add(call);
     this.schedulePump();
     return answer;
+  }
+  private watchCall(call: QueuedCall, signal: AbortSignal | undefined, deadlineMs: number | undefined): void {
+    watchWaiter(this.clock, this.queues.deadlines, call, signal, deadlineMs,
+      reason => { void this.enqueue(() => this.drop(call, reason)).catch(() => {}); });
   }
   // Ends one call by its own deadline (no `error`) or its signal; other calls and lanes go on.
   // A key nothing was stored under is dropped, so the call is refused and its position stays

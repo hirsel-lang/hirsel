@@ -46,68 +46,85 @@ interface Operation {
 type IntentKey = bigint | string;
 
 const retained = (row: PendingIntent) => row.phase.tag === 'Retained';
+const slotBits = 6;
 class PendingTable {
-  private readonly rows = new KeyTable<PendingIntent>();
-  private hasSingle = false;
+  // Live IDs advance by one. Keep a window of them in direct slots, with
+  // the full ID alongside each row. Wraparound, gaps and long-lived retained
+  // calls can collide, so an occupied slot spills to the general table.
+  private readonly keys = new Array<bigint | undefined>(1 << slotBits);
+  private readonly slots = new Array<PendingIntent | undefined>(1 << slotBits);
   private singleKey?: IntentKey;
   private singleRow?: PendingIntent;
+  private count = 0;
+  private readonly rows = new KeyTable<PendingIntent>();
 
-  get size(): number { return this.hasSingle ? 1 : this.rows.size; }
+  get size(): number { return this.singleRow ? 1 : this.count + this.rows.size; }
   snapshotEntries(): Array<readonly [IntentKey, PendingIntent]> {
-    if (this.hasSingle) return [[this.singleKey!, this.singleRow!]];
-    return this.rows.snapshotEntries();
-  }
-
-  has(key: IntentKey): boolean {
-    if (this.hasSingle) return this.singleKey === key;
-    return this.rows.has(key);
+    if (this.singleRow) return [[this.singleKey!, this.singleRow]];
+    const out = this.rows.snapshotEntries();
+    for (let i = 0; i < this.keys.length; i++) {
+      const key = this.keys[i];
+      if (key !== undefined) out.push([key, this.slots[i]!]);
+    }
+    return out;
   }
 
   get(key: IntentKey): PendingIntent | undefined {
-    if (this.hasSingle) return this.singleKey === key ? this.singleRow : undefined;
+    if (this.singleRow) return this.singleKey === key ? this.singleRow : undefined;
+    if (this.count && typeof key === 'bigint') {
+      const i = Number(BigInt.asUintN(slotBits, key));
+      if (this.keys[i] === key) return this.slots[i];
+    }
     return this.rows.get(key);
   }
   add(key: IntentKey, row: PendingIntent): void {
-    if (!this.hasSingle && this.rows.size === 0) {
-      this.hasSingle = true;
+    if (this.singleRow) {
+      this.insert(this.singleKey!, this.singleRow);
+      this.singleKey = this.singleRow = undefined;
+    } else if (this.count === 0 && this.rows.size === 0) {
       this.singleKey = key;
       this.singleRow = row;
       return;
     }
-    if (this.hasSingle) {
-      this.hasSingle = false;
-      this.rows.set(this.singleKey!, this.singleRow!);
-      this.singleKey = undefined;
-      this.singleRow = undefined;
+    this.insert(key, row);
+  }
+  private insert(key: IntentKey, row: PendingIntent): void {
+    // Keep restored rows in insertion order even when their orders tie.
+    if (row.intent === deferredIntent && typeof key === 'bigint') {
+      const i = Number(BigInt.asUintN(slotBits, key));
+      if (this.keys[i] === undefined) {
+        this.keys[i] = key;
+        this.slots[i] = row;
+        this.count++;
+        return;
+      }
     }
     this.rows.set(key, row);
   }
-  remove(key: IntentKey): PendingIntent | undefined {
-    if (this.hasSingle) {
-      if (this.singleKey !== key) return;
-      const row = this.singleRow!;
-      this.hasSingle = false;
-      this.singleKey = undefined;
-      this.singleRow = undefined;
+  remove(key: IntentKey, keepRetained = false): PendingIntent | undefined {
+    if (this.singleRow) {
+      const row = this.singleRow;
+      if (this.singleKey !== key || (keepRetained && retained(row))) return;
+      this.singleKey = this.singleRow = undefined;
       return row;
     }
-    return this.rows.take(key);
-  }
-  removeIfNotRetained(key: IntentKey): PendingIntent | undefined {
-    if (this.hasSingle) {
-      if (this.singleKey !== key || this.singleRow!.phase.tag === 'Retained') return;
-      const row = this.singleRow!;
-      this.hasSingle = false;
-      this.singleKey = undefined;
-      this.singleRow = undefined;
-      return row;
+    if (this.count && typeof key === 'bigint') {
+      const i = Number(BigInt.asUintN(slotBits, key));
+      if (this.keys[i] === key) {
+        const row = this.slots[i]!;
+        if (keepRetained && retained(row)) return;
+        this.keys[i] = this.slots[i] = undefined;
+        this.count--;
+        return row;
+      }
     }
-    return this.rows.take(key, retained);
+    return this.rows.take(key, keepRetained ? retained : undefined);
   }
   clear(): void {
-    this.hasSingle = false;
-    this.singleKey = undefined;
-    this.singleRow = undefined;
+    this.singleKey = this.singleRow = undefined;
+    this.keys.fill(undefined);
+    this.slots.fill(undefined);
+    this.count = 0;
     this.rows.clear();
   }
 }
@@ -393,7 +410,7 @@ const intentBytes = (entry: PendingIntent) => BigInt((entry.intent.byteLength ||
 const isStored = (entry: PendingIntent) => entry.queue.byteLength !== 0;
 
 export function pendingIntents(state: KernelState, includeArguments: boolean) {
-  const intents = state.pending.snapshotEntries().sort(([, a], [, b]) => a.order < b.order ? -1 : a.order === b.order ? 1 : 0);
+  const intents = state.pending.snapshotEntries().sort(([, a], [, b]) => a.order < b.order ? -1 : a.order > b.order ? 1 : 0);
   return intents.map(([key, {arguments: bytes, ...record}]) => {
     const id = record.intent.byteLength === 16 ? record.intent.slice()
       : typeof key === 'bigint' ? encodeIntentId(key) : record.intent.slice();
@@ -407,7 +424,7 @@ export function pendingIntents(state: KernelState, includeArguments: boolean) {
 export function admitCallDirect(state: KernelState, key: bigint, entry: Want, copyEntry: boolean, args: Uint8Array,
   queue: Uint8Array): PendingIntent | 'Malformed' | 'Capacity' {
   if (state.order === maxU64 || (queue.byteLength !== 0 && queue.byteLength !== 16) ||
-      !state.open || state.ended || state.pending.has(key)) return 'Malformed';
+      !state.open || state.ended || state.pending.get(key)) return 'Malformed';
   const argLen = BigInt(args.byteLength);
   if (queue.byteLength !== 0) {
     const nextBytes = state.stored.bytes + argLen, nextWork = state.stored.work + 1n;
@@ -448,30 +465,19 @@ export function publishBatchDirect(state: KernelState, frame: Frame | undefined,
   precomputedBytes?: number): true | Budget | undefined {
   if (!state.open || state.ended || state.queue.size !== 0) return undefined;
   const zeroCharged = state.charged.bytes === 0n && state.charged.work === 0n;
-  if (!withObservers && zeroCharged && precomputedBytes !== undefined) {
-    if (state.page === maxU64) throw new RangeError('Page IDs exhausted');
-    state.page++;
-    for (let i = 0; i < deliveries.length; i++) {
-      const intent = state.pending.removeIfNotRetained(deliveries[i].fate.intent);
-      if (intent) {
-        if (isStored(intent)) {
-          state.stored.bytes -= BigInt(intent.arguments.byteLength);
-          state.stored.work -= 1n;
-        } else state.pendingBytes -= intentBytes(intent);
-      }
-    }
-    return true;
+  let costBytes = 0n, costWork = 0n;
+  if (withObservers || !zeroCharged || precomputedBytes === undefined) {
+    costBytes = frame ? BigInt(precomputedBytes !== undefined ? precomputedBytes : frameCostBytes(frame)) : 0n;
+    costWork = frame ? BigInt(precomputedBytes !== undefined ? deliveries.length : frameCostWork(frame)) : BigInt(deliveries.length);
+    const {hard, reserve} = state.open;
+    const capBytes = hard.bytes - reserve.bytes, capWork = hard.work - reserve.work;
+    if (costBytes > capBytes || costWork > capWork) return undefined;
+    if (state.charged.bytes + costBytes > capBytes || state.charged.work + costWork > capWork) return undefined;
   }
-  const costBytes = frame ? BigInt(precomputedBytes !== undefined ? precomputedBytes : frameCostBytes(frame)) : 0n;
-  const costWork = frame ? BigInt(precomputedBytes !== undefined ? deliveries.length : frameCostWork(frame)) : BigInt(deliveries.length);
-  const {hard, reserve} = state.open;
-  const capBytes = hard.bytes - reserve.bytes, capWork = hard.work - reserve.work;
-  if (costBytes > capBytes || costWork > capWork) return undefined;
-  if (state.charged.bytes + costBytes > capBytes || state.charged.work + costWork > capWork) return undefined;
   if (state.page === maxU64) throw new RangeError('Page IDs exhausted');
   state.page++;
   for (let i = 0; i < deliveries.length; i++) {
-    const intent = state.pending.removeIfNotRetained(deliveries[i].fate.intent);
+    const intent = state.pending.remove(deliveries[i].fate.intent, true);
     if (intent) {
       if (isStored(intent)) {
         state.stored.bytes -= BigInt(intent.arguments.byteLength);

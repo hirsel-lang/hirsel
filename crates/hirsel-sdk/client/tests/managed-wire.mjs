@@ -384,3 +384,36 @@ test('independent once queues refill in held order while other heads remain outs
     assert.deepEqual(client.pending(), []);
   }
 });
+
+test('refill keeps colliding live and retained intents distinct across withdrawal and ack', async t => {
+  const storage = new sdk.MemoryStorage();
+  const {client, link, submit} = await tab(t, storage, false, [edit]);
+  await link.welcome(alice);
+  const calls = Array.from({length: 65}, (_, i) => submit(i));
+  const stop = new AbortController();
+  const tail = client.call(edit, bytes(65), raw => raw[0], {signal: stop.signal});
+  await t.waitFor(() => assert.equal(link.calls().length, 64));
+  const withdrawn = assert.rejects(tail, {name: 'AbortError'});
+  stop.abort();
+  await withdrawn;
+  const pending = () => client.pending('arguments').map(row => row.arguments[0]);
+  assert.deepEqual(pending(), calls.map((_, i) => i));
+  const failed = {tag: 'Failed', value: {tag: 'Raised', value: 1}};
+  link.batch(1n, [], link.calls().map(({epoch, handle, position, arg}, i) => ({
+    epoch, handle, position, send_id: BigInt(i),
+    result: {tag: 'Decided', value: i === 0 ? failed : {tag: 'Returned', value: arg}},
+  })));
+  assert.deepEqual(await Promise.all(calls.slice(0, 64)),
+    [failed, ...calls.slice(1, 64).map((_, i) => ({tag: 'Returned', value: i + 1}))]);
+  assert.deepEqual(pending(), [0, 64]);
+  await assert.rejects(client.acknowledge(calls[64].intent), {code: 'NotRetained'});
+  await client.acknowledge(calls[0].intent);
+  assert.deepEqual(pending(), [64]);
+  link.emit({tag: 'Credit', values: [9n, {calls: 65n, byte_count: 131072n, share_calls: 64, share_bytes: 65536n}]});
+  await t.waitFor(() => assert.equal(link.calls().length, 65));
+  assert.equal(link.calls()[64].position, 64n);
+  link.answer(64, 87);
+  assert.deepEqual(await calls[64], {tag: 'Returned', value: 87});
+  assert.deepEqual(client.pending(), []);
+  assert.deepEqual(Object.keys((await storage.read()).queue), []);
+});

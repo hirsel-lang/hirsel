@@ -121,10 +121,8 @@ export declare class Queues {
     private active;
     private defaultQueue?;
     private readonly byKey;
-    private readonly byIntent;
-    private hasSingleIntent;
-    private singleIntentKey;
-    private singleIntentItem?;
+    private readonly intents;
+    private readonly retained;
     private readonly scratchActive;
     private readonly scratchRecords;
     private readonly scratchSlots;
@@ -150,11 +148,10 @@ export declare class Queues {
         bytes: Uint8Array;
     };
     private readonly drainStore;
-    private addIntent;
-    private getIntent;
-    private deleteIntent;
     private allIntents;
     submit(call: QueuedCall, queue: Queue, key: string, order: bigint, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<void>;
+    private watchAbort;
+    private enqueueFailure;
     sealSubmissions(): void;
     private finishStore;
     private failStore;

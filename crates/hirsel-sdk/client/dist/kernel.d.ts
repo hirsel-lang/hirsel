@@ -20,17 +20,18 @@ interface Operation {
 }
 type IntentKey = bigint | string;
 declare class PendingTable {
-    private readonly rows;
-    private hasSingle;
+    private readonly keys;
+    private readonly slots;
     private singleKey?;
     private singleRow?;
+    private count;
+    private readonly rows;
     get size(): number;
     snapshotEntries(): Array<readonly [IntentKey, PendingIntent]>;
-    has(key: IntentKey): boolean;
     get(key: IntentKey): PendingIntent | undefined;
     add(key: IntentKey, row: PendingIntent): void;
-    remove(key: IntentKey): PendingIntent | undefined;
-    removeIfNotRetained(key: IntentKey): PendingIntent | undefined;
+    private insert;
+    remove(key: IntentKey, keepRetained?: boolean): PendingIntent | undefined;
     clear(): void;
 }
 export interface KernelState {

@@ -705,10 +705,19 @@ export class Client extends Session {
             return answer;
         }
         if (signal || deadlineMs !== undefined)
-            watchWaiter(this.clock, this.queues.deadlines, call, signal, deadlineMs, reason => { void this.enqueue(() => this.drop(call, reason)).catch(() => { }); });
+            this.watchCall(call, signal, deadlineMs);
         this.calls.add(call);
         this.schedulePump();
         return answer;
+    }
+    /**
+     * @param {QueuedCall} call
+     * @param {AbortSignal | undefined} signal
+     * @param {number | undefined} deadlineMs
+     * @returns {void}
+     */
+    watchCall(call, signal, deadlineMs) {
+        watchWaiter(this.clock, this.queues.deadlines, call, signal, deadlineMs, reason => { void this.enqueue(() => this.drop(call, reason)).catch(() => { }); });
     }
     // Ends one call by its own deadline (no `error`) or its signal; other calls and lanes go on.
     // A key nothing was stored under is dropped, so the call is refused and its position stays

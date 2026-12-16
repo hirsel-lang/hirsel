@@ -69,6 +69,7 @@ export declare class Client extends Session implements EventTransport {
         readonly intent?: bigint;
     };
     private queueCall;
+    private watchCall;
     protected drop(call: Waiter, why: {
         error?: unknown;
     }, locked?: boolean): Promise<void>;
