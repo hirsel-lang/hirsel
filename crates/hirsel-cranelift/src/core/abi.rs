@@ -13,25 +13,31 @@ pub struct Signature {
     pub size: u32,
     pub indirect: bool,
     pub aggregate: bool,
+    pub direct_returns: bool,
     homogeneous: bool,
     pub param_records: Vec<Option<ScalarRecord>>,
     pub record: Option<ScalarRecord>,
     pub ok: Option<OkResult>,
     pub dest: bool,
+    pub caller_site: bool,
     pub pack_export: bool,
 }
 impl Signature {
     pub fn new(s: &c::Signature, object: &ObjectModule, layouts: &CallLayouts, abi: CAbi) -> Self {
-        Self::build(s, Some(layouts), object, true, abi, None)
+        Self::build(s, Some(layouts), object, true, abi, None, false)
     }
     pub fn body(
         s: &c::Signature,
         object: &ObjectModule,
         layouts: &CallLayouts,
         abi: CAbi,
-        ok: Option<OkResult>,
+        ok: Option<(OkResult, bool)>,
     ) -> Self {
-        Self::build(s, Some(layouts), object, true, abi, ok)
+        Self::build(s, Some(layouts), object, true, abi, ok, true)
+    }
+
+    pub fn cold_result(&self) -> Option<OkResult> {
+        self.ok.filter(|_| self.record.is_none())
     }
 
     pub fn with_pinned_context(mut self, abi: CAbi) -> Self {
@@ -40,10 +46,18 @@ impl Signature {
             .remove(abi.context_argument(self.indirect).operand);
         self
     }
+
+    pub fn without_caller_site(mut self) -> Self {
+        if self.caller_site {
+            self.clif.params.pop();
+            self.caller_site = false;
+        }
+        self
+    }
     /// A Hirsel entry with no scalar-record parameter or result rewrites.
     /// Scalars, pointers and a destination follow the same ABI as unit code.
     pub fn foreign(s: &c::Signature, object: &ObjectModule, abi: CAbi) -> Self {
-        Self::build(s, None, object, true, abi, None)
+        Self::build(s, None, object, true, abi, None, false)
     }
     /// PACK-15 typed export ABI: `(ctx, result_place, lowered_args...) -> u8`,
     /// using target C scalar extensions, with no scalar-record rewrites,
@@ -75,11 +89,13 @@ impl Signature {
             size: 1,
             indirect: false,
             aggregate: false,
+            direct_returns: false,
             homogeneous: false,
             param_records: vec![None; s.params.len()],
             record: None,
             ok: None,
             dest: s.dest.is_some(),
+            caller_site: false,
             pack_export: true,
         }
     }
@@ -95,6 +111,7 @@ impl Signature {
             false,
             abi,
             None,
+            false,
         );
         // Narrow C arguments and a lone narrow result carry the target's
         // extension: the C side of the call relies on the bits it names.
@@ -113,14 +130,22 @@ impl Signature {
         object: &ObjectModule,
         context: bool,
         abi: CAbi,
-        ok: Option<OkResult>,
+        ok: Option<(OkResult, bool)>,
+        private: bool,
     ) -> Self {
         let arm = aapcs64(abi);
+        let (ok, only_ok) = match ok {
+            Some((ok, only_ok)) => (Some(ok), only_ok),
+            None => (None, false),
+        };
         let record = ok
+            .filter(|_| only_ok)
             .map(|ok| ok.ok)
             .or_else(|| layouts.and_then(|layouts| layouts.result(s)));
         let dest = s.dest.is_some() && record.is_none();
-        let mut results: Vec<Ty> = if let Some(record) = record {
+        let mut results: Vec<Ty> = if let Some(ok) = ok {
+            ok.ok.fields().iter().map(|&(_, t)| t).collect()
+        } else if let Some(record) = record {
             record.fields().iter().map(|&(_, t)| t).collect()
         } else {
             s.results
@@ -152,7 +177,13 @@ impl Signature {
             && results.len() <= 4
             && results[0].is_float()
             && results.iter().all(|r| *r == results[0]);
-        let indirect = record.is_none() && size > 16 && !homogeneous;
+        let direct_returns = private
+            && record.is_none()
+            && ok.is_none()
+            && results.len() <= 3
+            && !results.iter().any(|r| matches!(r, Ty::Vector(_)));
+        let indirect =
+            ok.is_none() && record.is_none() && !direct_returns && size > 16 && !homogeneous;
         let aggregate = results.len() > 1;
         if indirect {
             clif.params
@@ -193,7 +224,7 @@ impl Signature {
             clif.params.push(AbiParam::new(types::I64));
         }
         if !indirect {
-            if !aggregate || homogeneous || record.is_some() {
+            if !aggregate || homogeneous || ok.is_some() || record.is_some() || direct_returns {
                 clif.returns
                     .extend(results.iter().map(|&r| AbiParam::new(ty(r))));
             } else {
@@ -224,11 +255,13 @@ impl Signature {
             size,
             indirect,
             aggregate,
+            direct_returns,
             homogeneous,
             param_records,
             record,
             ok,
             dest,
+            caller_site: context,
             pack_export: false,
         }
     }
@@ -239,7 +272,12 @@ impl Signature {
         storage: Option<Value>,
         mut push: impl FnMut(Value),
     ) {
-        if !self.aggregate || self.homogeneous || self.record.is_some() {
+        if !self.aggregate
+            || self.homogeneous
+            || self.ok.is_some()
+            || self.record.is_some()
+            || self.direct_returns
+        {
             for &value in values {
                 push(value);
             }
@@ -296,7 +334,12 @@ impl Signature {
         }
     }
     pub fn return_(&self, b: &mut FunctionBuilder<'_>, values: &[Value], storage: Option<Value>) {
-        if !self.aggregate || self.homogeneous || self.record.is_some() {
+        if !self.aggregate
+            || self.homogeneous
+            || self.ok.is_some()
+            || self.record.is_some()
+            || self.direct_returns
+        {
             b.ins().return_(values);
             return;
         }
@@ -441,8 +484,10 @@ pub(super) fn store_result(
 ) {
     if let Some(ok) = signature.ok {
         super::case::set_case(b, &ok.tag, ok.case, address, MemFlags::trusted());
+        store_record(b, ok.ok, address, values);
+    } else {
+        store_record(b, signature.record.unwrap(), address, values);
     }
-    store_record(b, signature.record.unwrap(), address, values);
 }
 
 #[derive(Clone, Copy)]
@@ -519,17 +564,23 @@ pub(super) fn private_entries(
                 return Ok(None);
             }
             let sig = &input.signatures[f.signature.index()];
-            let ok = result_cases
-                .only_ok(c::FuncId(i as u32))
+            let ok = (!f.pack_export && body.parked_returns.is_empty())
                 .then(|| call_layouts.ok_result(sig))
-                .flatten();
+                .flatten()
+                .map(|ok| (ok, result_cases.only_ok(c::FuncId(i as u32))));
             let signature = if f.pack_export {
                 Signature::pack_export(sig, object, c_abi)
             } else {
-                Signature::body(sig, object, call_layouts, c_abi, ok)
+                let mut sig = Signature::body(sig, object, call_layouts, c_abi, ok);
+                if !input.passes_caller_site(c::FuncId(i as u32)) && !input.law_observation {
+                    sig = sig.without_caller_site();
+                }
+                sig
             }
             .with_pinned_context(c_abi);
-            let suffix = if signature.ok.is_some() {
+            let suffix = if signature.cold_result().is_some() {
+                "ok"
+            } else if signature.ok.is_some() {
                 "ok-only"
             } else {
                 "body"
@@ -562,13 +613,44 @@ pub(super) fn emit_public_entry(
     b.switch_to_block(entry);
     let mut args = b.block_params(entry).to_vec();
     let ctx = args.remove(abi.context_argument(public.indirect).operand);
+    let sret = if public.indirect && !private.indirect {
+        Some(args.remove(0))
+    } else {
+        None
+    };
+    if public.caller_site && !private.caller_site {
+        args.pop();
+    }
     let saved = install_context(&mut b, ctx);
-    let dest = private.ok.map(|_| args.remove(0));
+    let cold_dest = private.cold_result().map(|_| args[0]);
+    let ok_only_dest = (private.ok.is_some() && cold_dest.is_none()).then(|| args.remove(0));
     let body = object.declare_func_in_func(body, b.func);
     let call = b.ins().call(body, &args);
     let results = b.inst_results(call).to_vec();
     b.ins().set_pinned_reg(saved);
-    if let Some(dest) = dest {
+    if let Some(dest) = cold_dest {
+        let (&outcome, payload) = results.split_last().unwrap();
+        let is_ok = b.ins().icmp_imm_s(
+            ir::condcodes::IntCC::Equal,
+            outcome,
+            i64::from(hirsel_core_ir::native_layout::OUTCOME_OK),
+        );
+        let write = b.create_block();
+        let other = b.create_block();
+        b.set_cold_block(other);
+        b.ins().brif(is_ok, write, &[], other, &[]);
+        b.switch_to_block(write);
+        store_result(&mut b, private, dest, payload);
+        let zero = b.ins().iconst(types::I8, 0);
+        b.ins().return_(&[zero]);
+        b.switch_to_block(other);
+        let raised = b.ins().icmp_imm_s(
+            ir::condcodes::IntCC::Equal,
+            outcome,
+            i64::from(hirsel_core_ir::native_layout::OUTCOME_RAISED),
+        );
+        b.ins().return_(&[raised]);
+    } else if let Some(dest) = ok_only_dest {
         let (&status, payload) = results.split_last().unwrap();
         let write = b.create_block();
         let done = b.create_block();
@@ -578,6 +660,8 @@ pub(super) fn emit_public_entry(
         b.ins().jump(done, &[]);
         b.switch_to_block(done);
         b.ins().return_(&[status]);
+    } else if private.direct_returns {
+        public.return_(&mut b, &results, sret);
     } else {
         b.ins().return_(&results);
     }

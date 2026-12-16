@@ -64,7 +64,9 @@ pub(super) struct Function<'a, 'b, 'c> {
     result_storage: Option<Value>,
     context: abi::Context,
     record_dest: Option<Value>,
+    pub dest_result: Option<place::ResultHome>,
     pub constants: &'c [Option<u64>],
+    pub safe_arith: Vec<bool>,
     pub core_signature: &'c c::Signature,
     pub raise_blocks: Vec<PendingRaise>,
     /// Which `address` bases are compared with null (FAIL-15 `Null`).
@@ -160,7 +162,17 @@ pub(super) fn emit(
     returns.coalesce_moves(input, layouts, body, constants);
     let fills = c::fills::fills(input, body);
     let repeat_fills = super::storage::repeat_fills(input, layouts, body, constants);
-    let slot_plan = super::slots::analyze(input, layouts, body, &returns, &fills);
+    let slot_plan = super::slots::analyze(
+        input,
+        layouts,
+        tables.call_layouts,
+        tables.private,
+        signature,
+        core_signature,
+        body,
+        &returns,
+        &fills,
+    );
     let law = c::law::Hooks::pick(input, function, body, layouts);
     let entry = blocks[0];
     let missing = Value::from_u32(0);
@@ -267,6 +279,9 @@ pub(super) fn emit(
                     super::slots::PromotedAddress::ScalarSlot(_)
                         | super::slots::PromotedAddress::CarrierSlot(_)
                         | super::slots::PromotedAddress::CarrierWord(_, _)
+                        | super::slots::PromotedAddress::ResultDirect(_)
+                        | super::slots::PromotedAddress::ResultOkContainer(_)
+                        | super::slots::PromotedAddress::ResultOkField(_, _)
                 )
             );
             if n > 1 && !skip {
@@ -303,10 +318,10 @@ pub(super) fn emit(
         abi::Context::Pinned
     };
     let result_storage = signature.indirect.then(|| params[0]);
-    let caller_site = if signature.pack_export {
-        b.ins().iconst(types::I64, 0)
-    } else {
+    let caller_site = if signature.caller_site {
         *params.last().unwrap()
+    } else {
+        b.ins().iconst(types::I64, 0)
     };
     let track_owner = input.track_pack_owners
         && c::source::inherits_site(&input.instances[function.instance.index()]);
@@ -356,15 +371,63 @@ pub(super) fn emit(
             super::float_simd::reinterpret(&mut b, native, low)
         };
     }
+    let make_result_home = |b: &mut FunctionBuilder<'_>,
+                            ok: hirsel_core_ir::native_layout::OkResult,
+                            cold: place::ResultCold| {
+        let tag = b.declare_var(types::I32);
+        let zero_tag = b.ins().iconst(types::I32, 0);
+        b.def_var(tag, zero_tag);
+        let mut fields = [None; 2];
+        for (k, &(_, ft)) in ok.ok.fields().iter().enumerate() {
+            let clif_ty = ty(ft);
+            let var = b.declare_var(clif_ty);
+            let zero = match clif_ty {
+                types::F32 => b.ins().f32const(0.0),
+                types::F64 => b.ins().f64const(0.0),
+                _ => b.ins().iconst(clif_ty, 0),
+            };
+            b.def_var(var, zero);
+            fields[k] = Some(var);
+        }
+        place::ResultHome {
+            ok,
+            tag,
+            fields,
+            cold,
+        }
+    };
+    let dest_result = slot_plan.result[body.slots.len()].map(|ok| {
+        let dest = body.blocks[0].params.get(&body.pools.values).unwrap()[0];
+        make_result_home(&mut b, ok, place::ResultCold::Addr(values[dest.index()]))
+    });
     let mut slots = Vec::with_capacity(body.slots.len());
     for (i, &s) in body.slots.iter().enumerate() {
         if returns.slots.get(i) == Some(&true) {
-            let dest = body.blocks[0].params.get(&body.pools.values).unwrap()[0];
-            slots.push(place::SlotHome::Address(values[dest.index()]));
+            if let Some(home) = dest_result {
+                slots.push(place::SlotHome::ResultVars(home));
+            } else {
+                let dest = body.blocks[0].params.get(&body.pools.values).unwrap()[0];
+                slots.push(place::SlotHome::Address(values[dest.index()]));
+            }
             continue;
         }
         if returns.home(i) != i {
             slots.push(place::SlotHome::Address(zero_addr));
+            continue;
+        }
+        if let Some(ok) = slot_plan.result[i] {
+            let cold = if slot_plan.result_needs_cold[i] {
+                match place::local_home(&mut b, ok.ok.size, ok.align)? {
+                    place::SlotHome::Stack(slot) => place::ResultCold::Stack(slot),
+                    place::SlotHome::Address(v) => place::ResultCold::Addr(v),
+                    _ => unreachable!("result cold storage"),
+                }
+            } else {
+                place::ResultCold::None
+            };
+            slots.push(place::SlotHome::ResultVars(make_result_home(
+                &mut b, ok, cold,
+            )));
             continue;
         }
         if slot_plan.scalar[i] {
@@ -397,12 +460,14 @@ pub(super) fn emit(
     for i in 0..slots.len() {
         let home = returns.home(i);
         if home != i {
-            let place::SlotHome::Stack(slot) = slots[home] else {
-                unreachable!("a shared aggregate has a stack allocation")
+            slots[i] = match slots[home] {
+                place::SlotHome::Stack(slot) => place::SlotHome::Stack(slot),
+                place::SlotHome::ResultVars(r) => place::SlotHome::ResultVars(r),
+                _ => unreachable!("a shared aggregate has a stack or result home"),
             };
-            slots[i] = place::SlotHome::Stack(slot);
         }
     }
+    let safe_arith = super::ranges::safe_arithmetic(body, constants, &order);
     let coverage = coverage.map(|record| super::coverage::Flags::new(record, object, b.func));
     let scope_omitted = (!empty_bounds.is_empty()).then(|| b.declare_var(types::I8));
     let mut f = Function {
@@ -444,7 +509,9 @@ pub(super) fn emit(
         signature,
         result_storage,
         record_dest,
+        dest_result,
         constants,
+        safe_arith,
         core_signature,
         raise_blocks: Vec::with_capacity(4),
         null_guard: hirsel_core_ir::null_guard::NullGuard::new(input, body, core_signature),
@@ -649,24 +716,83 @@ impl Function<'_, '_, '_> {
                     }
                     let mut results = std::mem::take(&mut self.calls.results);
                     results.clear();
-                    for &v in range.get(&body.pools.values).unwrap() {
-                        self.push_abi_parts(v, &mut results, true);
-                    }
-                    if let Some(record) = self.signature.record {
-                        if body.parked_returns.contains(&BlockId(i as u32)) {
-                            results.extend(record.fields().iter().map(|&(_, t)| self.bits(t, 0)));
-                        } else {
-                            abi::load_record(
-                                &mut self.b,
-                                record,
-                                self.record_dest.unwrap(),
-                                &mut results,
+                    if let Some(ok) = self.signature.cold_result() {
+                        let ok_block = self.b.create_block();
+                        let other_block = self.b.create_block();
+                        self.b.set_cold_block(other_block);
+                        if let Some(home) = self.dest_result {
+                            let tag = self.b.use_var(home.tag);
+                            let is_ok =
+                                self.b
+                                    .ins()
+                                    .icmp_imm_s(IntCC::Equal, tag, i64::from(ok.case));
+                            self.b.ins().brif(is_ok, ok_block, &[], other_block, &[]);
+                            self.b.switch_to_block(ok_block);
+                            for k in 0..ok.ok.fields().len() {
+                                results.push(self.b.use_var(home.fields[k].unwrap()));
+                            }
+                            results.push(
+                                self.b
+                                    .ins()
+                                    .iconst(types::I8, i64::from(c::native_layout::OUTCOME_OK)),
                             );
+                            self.return_with_context(&results);
+                        } else {
+                            let dest = body.blocks[0].params.get(&body.pools.values).unwrap()[0];
+                            let cold_dest = self.get(dest);
+                            let tag = super::case::case_value(
+                                &mut self.b,
+                                &ok.tag,
+                                cold_dest,
+                                Self::program_mem_flags(),
+                            );
+                            let is_ok =
+                                self.b
+                                    .ins()
+                                    .icmp_imm_s(IntCC::Equal, tag, i64::from(ok.case));
+                            self.b.ins().brif(is_ok, ok_block, &[], other_block, &[]);
+                            self.b.switch_to_block(ok_block);
+                            abi::load_record(&mut self.b, ok.ok, cold_dest, &mut results);
+                            results.push(
+                                self.b
+                                    .ins()
+                                    .iconst(types::I8, i64::from(c::native_layout::OUTCOME_OK)),
+                            );
+                            self.return_with_context(&results);
                         }
+                        self.b.switch_to_block(other_block);
+                        results.clear();
+                        for &(_, t) in ok.ok.fields() {
+                            results.push(self.bits(t, 0));
+                        }
+                        results.push(
+                            self.b
+                                .ins()
+                                .iconst(types::I8, i64::from(c::native_layout::OUTCOME_OTHER)),
+                        );
+                        self.return_with_context(&results);
+                        self.calls.results = results;
+                    } else {
+                        for &v in range.get(&body.pools.values).unwrap() {
+                            self.push_abi_parts(v, &mut results, true);
+                        }
+                        if let Some(record) = self.signature.record {
+                            if body.parked_returns.contains(&BlockId(i as u32)) {
+                                results
+                                    .extend(record.fields().iter().map(|&(_, t)| self.bits(t, 0)));
+                            } else {
+                                abi::load_record(
+                                    &mut self.b,
+                                    record,
+                                    self.record_dest.unwrap(),
+                                    &mut results,
+                                );
+                            }
+                        }
+                        results.push(self.b.ins().iconst(types::I8, 0));
+                        self.return_with_context(&results);
+                        self.calls.results = results;
                     }
-                    results.push(self.b.ins().iconst(types::I8, 0));
-                    self.return_with_context(&results);
-                    self.calls.results = results;
                 }
                 Terminator::Jump(e) => {
                     let mut args = std::mem::take(&mut self.calls.edges[0]);
@@ -744,6 +870,30 @@ impl Function<'_, '_, '_> {
         Ok(())
     }
 
+    pub(super) fn result_home(&self, home: usize) -> place::ResultHome {
+        if home == self.slots.len() {
+            self.dest_result.expect("promoted dest result")
+        } else {
+            let place::SlotHome::ResultVars(r) = self.slots[home] else {
+                unreachable!("promoted result slot");
+            };
+            r
+        }
+    }
+
+    pub(super) fn result_cold_value(&mut self, cold: place::ResultCold) -> Value {
+        match cold {
+            place::ResultCold::Stack(slot) => self.b.ins().stack_addr(types::I64, slot, 0),
+            place::ResultCold::Addr(v) => v,
+            place::ResultCold::None => unreachable!("cold storage for ok-only result"),
+        }
+    }
+
+    pub(super) fn result_cold_addr(&mut self, home: usize) -> Value {
+        let cold = self.result_home(home).cold;
+        self.result_cold_value(cold)
+    }
+
     pub(super) fn return_with_context(&mut self, results: &[Value]) {
         if let abi::Context::Saved(saved) = self.context {
             self.b.ins().set_pinned_reg(saved);
@@ -807,188 +957,5 @@ impl Function<'_, '_, '_> {
                 .flat_map(|&v| self.parts(v).map(BlockArg::from)),
         );
         self.blocks[edge.target.index()]
-    }
-    fn instruction(&mut self, inst: &Inst) -> Result<()> {
-        match *inst {
-            Inst::Simd { .. }
-            | Inst::SimdTernary { .. }
-            | Inst::SimdShuffle { .. }
-            | Inst::SimdExtract { .. } => self.simd_instruction(inst)?,
-            Inst::PutLanes { to, vector, count } => self.put_lanes(to, vector, count),
-            Inst::Const { result, bits } => {
-                let v = self.bits(self.body.values[result.index()], bits);
-                self.set(result, v);
-            }
-            Inst::LayoutConst { .. } => unreachable!("engine-private operands are resolved"),
-            Inst::Pointer { result, address } => {
-                let pointer = self.addr(address);
-                self.set(result, pointer);
-            }
-            Inst::ReadStatic { result, data } => {
-                let global = self
-                    .object
-                    .declare_data_in_func(self.statics[data.index()], self.b.func);
-                let v = self.b.ins().symbol_value(types::I64, global);
-                self.set(result, v);
-            }
-            Inst::FunctionRef { result, function } => {
-                let func = self.calls.reference(
-                    self.object,
-                    &mut self.b,
-                    self.functions[function.index()],
-                );
-                let v = self.b.ins().func_addr(types::I64, func);
-                self.set(result, v);
-            }
-            Inst::DescriptorRef {
-                result, function, ..
-            } => {
-                let data = self.descriptors[function.index()]
-                    .expect("every described function of the unit has a descriptor");
-                let global = self.object.declare_data_in_func(data, self.b.func);
-                let v = self.b.ins().symbol_value(types::I64, global);
-                self.set(result, v);
-            }
-            Inst::CompactWidth { result, word, .. } => {
-                let v = self.get(word);
-                self.set(result, v);
-            }
-            Inst::Unary {
-                result,
-                op,
-                operand,
-                fail,
-            } => {
-                let v = self.get(operand);
-                let t = self.body.values[operand.index()];
-                let v = match op {
-                    UnaryOp::Neg if t.is_float() => self.b.ins().fneg(v),
-                    UnaryOp::Neg => {
-                        let zero = self.b.ins().iconst(ty(t), 0);
-                        let (value, overflow) = self.b.ins().ssub_overflow(zero, v);
-                        self.guard(overflow, 0, fail)?;
-                        value
-                    }
-                    UnaryOp::Not => self.b.ins().icmp_imm_s(ir::condcodes::IntCC::Equal, v, 0),
-                    UnaryOp::BitNot => self.b.ins().bnot(v),
-                };
-                self.set(result, v);
-            }
-            Inst::Binary {
-                result,
-                op,
-                left,
-                right,
-                fail,
-            } => {
-                let t = self.body.values[left.index()];
-                let l = self.get(left);
-                let r = self.get(right);
-                let v = if op.can_fail(t) {
-                    let safe = c::failure::constant_safe(op, t, self.constants[right.index()]);
-                    self.checked_binary(op, t, l, r, safe, fail)?
-                } else {
-                    self.binary(op, t, l, r)?
-                };
-                self.set(result, v);
-            }
-            Inst::Compare {
-                result,
-                op,
-                left,
-                right,
-            } => {
-                let t = self.body.values[left.index()];
-                let l = self.get(left);
-                let r = self.get(right);
-                let v = self.compare(op, t, l, r);
-                self.set(result, v);
-            }
-            Inst::Convert {
-                result,
-                flag,
-                operand,
-                mode,
-            } => {
-                let from = self.body.values[operand.index()];
-                let to = self.body.values[result.index()];
-                let v = self.get(operand);
-                let (v, f) = self.convert(mode, from, to, v);
-                self.set(result, v);
-                if let Some(flag) = flag {
-                    self.set(flag, f.unwrap());
-                }
-            }
-            Inst::IntArith {
-                result,
-                flag,
-                op,
-                mode,
-                left,
-                right,
-            } => {
-                let t = self.body.values[left.index()];
-                let l = self.get(left);
-                let r = self.get(right);
-                let (v, f) = self.arith(op, mode, t, l, r);
-                self.set(result, v);
-                if let Some(flag) = flag {
-                    self.set(flag, f);
-                }
-            }
-            Inst::MulAdd {
-                result,
-                left,
-                right,
-                addend,
-            } => {
-                let l = self.get(left);
-                let r = self.get(right);
-                let a = self.get(addend);
-                let v = self.b.ins().fma(l, r, a);
-                self.set(result, v);
-            }
-            Inst::ScalarUnary {
-                result,
-                op,
-                operand,
-            } => {
-                let v = self.get(operand);
-                let v = self.scalar_unary(op, v)?;
-                self.set(result, v);
-            }
-            Inst::StorageLive { slot } => self.zero_slot(slot)?,
-            Inst::StorageDead { .. }
-            | Inst::BuiltinUse { .. }
-            | Inst::LoopIteration
-            | Inst::Prefetch { .. } => {}
-            Inst::Address { address, fail } => self.emit_address_inst(address, fail)?,
-            Inst::Read {
-                result,
-                address,
-                mode,
-            } => self.emit_read(result, address, mode)?,
-            Inst::Store { address, value } => self.emit_store(address, value)?,
-            Inst::UpdateMask {
-                result,
-                mask,
-                field,
-                initialized,
-            } => {
-                let v = self.get(mask);
-                let bit = 1u64 << field;
-                let v = if initialized {
-                    self.b.ins().bor_imm_s(v, bit as i64)
-                } else {
-                    self.b.ins().band_imm_s(v, !bit as i64)
-                };
-                self.set(result, v);
-            }
-            Inst::Call { call } => self.emit_call(call)?,
-            Inst::Closure { to, code, env } => self.emit_closure(to, code, env),
-            Inst::Carrier { to, kind } => self.write_carrier(to, kind),
-            _ => self.memory(inst)?,
-        }
-        Ok(())
     }
 }

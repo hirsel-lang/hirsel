@@ -2,48 +2,8 @@ use super::*;
 use hirsel_core_ids::CodegenProfile;
 use std::cell::{Cell, RefCell};
 
-fn fixture_body(object: &ObjectModule, function: cranelift_module::FuncId) -> bool {
-    let declarations = object.declarations();
-    let decl = declarations.get_function_decl(function);
-    decl.name.as_deref().is_some_and(|name| {
-        name.ends_with(".body")
-            || (decl.linkage == Linkage::Preemptible
-                && declarations.get_name(&format!("{name}.body")).is_none()
-                && declarations.get_name(&format!("{name}.ok-only")).is_none())
-    })
-}
-
-#[derive(Default)]
-struct Code {
-    bytes: RefCell<Vec<u8>>,
-    clif: RefCell<String>,
-    assembly: RefCell<String>,
-}
-
-impl profile::Observer for Code {
-    type Span = ();
-    fn enter(&self, _: &'static str) {}
-    fn compile(
-        &self,
-        object: &ObjectModule,
-        function: cranelift_module::FuncId,
-        isa: &dyn cranelift_codegen::isa::TargetIsa,
-        context: &mut cranelift_codegen::Context,
-    ) -> cranelift_codegen::CodegenResult<()> {
-        let body = fixture_body(object, function);
-        context.set_disasm(body);
-        if body {
-            *self.clif.borrow_mut() = context.func.display().to_string();
-        }
-        profile::Observer::compile(&(), object, function, isa, context)?;
-        if body {
-            let code = context.compiled_code().unwrap();
-            *self.bytes.borrow_mut() = code.code_buffer().to_vec();
-            *self.assembly.borrow_mut() = code.vcode.clone().unwrap();
-        }
-        Ok(())
-    }
-}
+mod fixture;
+use fixture::{Code, fixture_body};
 
 #[test]
 fn apple_targets_resolve_the_cranelift_c_abi() {
@@ -996,3 +956,5 @@ b0(v0: u64, v1: u64):
         assert_eq!(budget_checks(&size), 4, "{size}");
     }
 }
+
+mod recursive;

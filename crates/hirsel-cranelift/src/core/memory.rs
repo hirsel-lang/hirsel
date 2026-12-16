@@ -270,17 +270,99 @@ impl Function<'_, '_, '_> {
         self.b.switch_to_block(slow);
         let site = self.site()?;
         let slow_ctx = self.ctx();
-        let status = self.c_call(
+        self.c_call(
             hirsel_core_stack_out,
             &[RAW_PTR, Ty::Scalar(Scalar::U64)],
             &[Ty::Scalar(Scalar::U8)],
             &[slow_ctx, site],
-        )?[0];
-        self.call_failure(status, fail)?;
-        self.b.ins().jump(ready, &[]);
+        )?;
+        self.fail_to(fail);
         self.b.switch_to_block(ready);
         Ok(())
     }
+    fn copy_promoted_result(&mut self, to: AddressId, from: AddressId) -> Result<bool> {
+        use super::slots::PromotedAddress::ResultDirect;
+        let (to_home, from_home) = (
+            self.promoted_addresses[to.index()],
+            self.promoted_addresses[from.index()],
+        );
+        let Some(ResultDirect(from_h)) = from_home else {
+            return Ok(false);
+        };
+        let to_addr = to_home.is_none().then(|| self.addr(to));
+        let from_r = self.result_home(from_h);
+        let tag = self.b.use_var(from_r.tag);
+        let is_ok = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, tag, i64::from(from_r.ok.case));
+        let ok_block = self.b.create_block();
+        let err_block = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.set_cold_block(err_block);
+        self.b.ins().brif(is_ok, ok_block, &[], err_block, &[]);
+
+        if let Some(ResultDirect(to_h)) = to_home {
+            let to_r = self.result_home(to_h);
+            self.b.switch_to_block(ok_block);
+            self.b.def_var(to_r.tag, tag);
+            for k in 0..from_r.ok.ok.fields().len() {
+                let v = self.b.use_var(from_r.fields[k].unwrap());
+                self.b.def_var(to_r.fields[k].unwrap(), v);
+            }
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(err_block);
+            self.b.def_var(to_r.tag, tag);
+            let to_cold = self.result_cold_addr(to_h);
+            let from_cold = self.result_cold_addr(from_h);
+            let bytes = self.b.ins().iconst(types::I64, from_r.ok.ok.size as i64);
+            if !self.small_copy(to_cold, from_cold, bytes) {
+                let p = RAW_PTR;
+                let u = Ty::Scalar(Scalar::U64);
+                self.c_call(
+                    native_import::memmove,
+                    &[p, p, u],
+                    &[p],
+                    &[to_cold, from_cold, bytes],
+                )?;
+            }
+            self.b.ins().jump(done, &[]);
+        } else {
+            let to_addr = to_addr.unwrap();
+            self.b.switch_to_block(ok_block);
+            super::case::set_case(
+                &mut self.b,
+                &from_r.ok.tag,
+                from_r.ok.case,
+                to_addr,
+                Self::program_mem_flags(),
+            );
+            let mut vals = [Value::from_u32(0); 2];
+            let n = from_r.ok.ok.fields().len();
+            for (k, slot) in vals[..n].iter_mut().enumerate() {
+                *slot = self.b.use_var(from_r.fields[k].unwrap());
+            }
+            abi::store_record(&mut self.b, from_r.ok.ok, to_addr, &vals[..n]);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(err_block);
+            let from_cold = self.result_cold_addr(from_h);
+            let bytes = self.b.ins().iconst(types::I64, from_r.ok.ok.size as i64);
+            if !self.small_copy(to_addr, from_cold, bytes) {
+                let p = RAW_PTR;
+                let u = Ty::Scalar(Scalar::U64);
+                self.c_call(
+                    native_import::memmove,
+                    &[p, p, u],
+                    &[p],
+                    &[to_addr, from_cold, bytes],
+                )?;
+            }
+            self.b.ins().jump(done, &[]);
+        }
+        self.b.switch_to_block(done);
+        Ok(true)
+    }
+
     pub fn memory(&mut self, inst: &Inst) -> Result<()> {
         let p = RAW_PTR;
         let u = Ty::Scalar(Scalar::U64);
@@ -708,6 +790,9 @@ impl Function<'_, '_, '_> {
                     .stack_store(types::I64, inactive, obligation, 8);
             }
             Inst::Copy { to, from, len, .. } => {
+                if self.copy_promoted_result(to, from)? {
+                    return Ok(());
+                }
                 let split = c::native_layout::copies::split(
                     self.input,
                     self.layouts,
@@ -747,6 +832,9 @@ impl Function<'_, '_, '_> {
                 }
             }
             Inst::Move { to, from, len } => {
+                if self.copy_promoted_result(to, from)? {
+                    return Ok(());
+                }
                 let to_ty = self.body.addresses[to.index()].ty;
                 let to = self.addr(to);
                 let from = self.addr(from);

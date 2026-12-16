@@ -54,7 +54,9 @@ mod law;
 mod memory;
 mod place;
 pub mod profile;
+mod ranges;
 mod scalar;
+mod self_inline;
 mod simd;
 mod sites;
 mod slots;
@@ -709,6 +711,15 @@ fn emit_with(
     let native = c::extent::forward_inputs(native, layouts);
     let native = c::extent::forward_moves(native, layouts);
     let native = c::specialize_stack_leaves(native, layouts);
+    let native = if isas.module.flags().opt_level() == settings::OptLevel::Speed
+        && component.is_none()
+        && !native.law_observation
+        && native.coverage.is_none()
+    {
+        self_inline::inline_self_calls(native, layouts)
+    } else {
+        native
+    };
     let input = native.as_ref();
     let failures = c::failure::Failures::native(input, layouts, component.is_some());
     let c_abi = target.c_abi();

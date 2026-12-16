@@ -296,6 +296,14 @@ impl Function<'_, '_, '_> {
             Mul => Some(ArithOp::Mul),
             _ => None,
         } {
+            if safe {
+                return Ok(match arith {
+                    ArithOp::Add => self.b.ins().iadd(l, r),
+                    ArithOp::Sub => self.b.ins().isub(l, r),
+                    ArithOp::Mul => self.b.ins().imul(l, r),
+                    ArithOp::Div => unreachable!("checked_binary only matches Add, Sub, or Mul"),
+                });
+            }
             let key = (arith, t, l, r);
             if let Some(&value) = self.checks.arithmetic.get(&key) {
                 return Ok(value);

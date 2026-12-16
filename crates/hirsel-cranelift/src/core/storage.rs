@@ -428,7 +428,8 @@ impl Function<'_, '_, '_> {
                 }
                 super::place::SlotHome::Address(value) => value.into(),
                 super::place::SlotHome::ScalarVar(_, _)
-                | super::place::SlotHome::CarrierVars(_) => {
+                | super::place::SlotHome::CarrierVars(_)
+                | super::place::SlotHome::ResultVars(_) => {
                     unreachable!("array repeat slot is not promoted")
                 }
             },
@@ -598,7 +599,9 @@ impl Function<'_, '_, '_> {
                 }
                 return Ok(());
             }
-            super::place::SlotHome::ScalarVar(_, _) => return Ok(()),
+            super::place::SlotHome::ScalarVar(_, _) | super::place::SlotHome::ResultVars(_) => {
+                return Ok(());
+            }
         };
         if size <= INLINE_FILL_MAX_BYTES {
             self.inline_fill_const(at, None, Some(0), size);

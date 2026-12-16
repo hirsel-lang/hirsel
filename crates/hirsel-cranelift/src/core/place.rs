@@ -5,11 +5,27 @@ use super::*;
 use cranelift_codegen::ir::Value;
 use hirsel_core_layout::{FieldTy, Fixed, Layout, Recipe, RecipeRow, Repr};
 
+#[derive(Clone, Copy)]
+pub(super) enum ResultCold {
+    None,
+    Stack(ir::StackSlot),
+    Addr(Value),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ResultHome {
+    pub ok: hirsel_core_ir::native_layout::OkResult,
+    pub tag: cranelift_frontend::Variable,
+    pub fields: [Option<cranelift_frontend::Variable>; 2],
+    pub cold: ResultCold,
+}
+
 pub(super) enum SlotHome {
     Stack(ir::StackSlot),
     Address(Value),
     ScalarVar(cranelift_frontend::Variable, ir::Type),
     CarrierVars([cranelift_frontend::Variable; 3]),
+    ResultVars(ResultHome),
 }
 
 pub(super) fn local_home(b: &mut FunctionBuilder<'_>, size: u64, align: u64) -> Result<SlotHome> {
@@ -256,6 +272,7 @@ impl<'c> Function<'_, '_, 'c> {
                 AddressBase::Slot(s) => match self.slots[s.index()] {
                     SlotHome::Stack(slot) => self.b.ins().stack_addr(types::I64, slot, 0).into(),
                     SlotHome::Address(value) => value.into(),
+                    SlotHome::ResultVars(r) => self.result_cold_value(r.cold).into(),
                     SlotHome::ScalarVar(_, _) | SlotHome::CarrierVars(_) => {
                         unreachable!("promoted slot address materialized")
                     }
@@ -267,7 +284,15 @@ impl<'c> Function<'_, '_, 'c> {
                     }
                     p.into()
                 }
-                AddressBase::Address(a) => self.addr_parts(a),
+                AddressBase::Address(parent) => {
+                    if let Some(super::slots::PromotedAddress::ResultDirect(home)) =
+                        self.promoted_addresses[parent.index()]
+                    {
+                        self.result_cold_addr(home).into()
+                    } else {
+                        self.addr_parts(parent)
+                    }
+                }
             };
             (ptr, 0)
         };
@@ -446,6 +471,28 @@ impl<'c> Function<'_, '_, 'c> {
         Ok(ptr)
     }
     pub fn case(&mut self, address: AddressId, value: Option<u32>) -> Result<Option<Value>> {
+        if let Some(super::slots::PromotedAddress::ResultDirect(home)) =
+            self.promoted_addresses[address.index()]
+        {
+            let r = self.result_home(home);
+            return if let Some(case) = value {
+                let c = self.b.ins().iconst(types::I32, i64::from(case));
+                self.b.def_var(r.tag, c);
+                if case != r.ok.case {
+                    let cold = self.result_cold_addr(home);
+                    super::case::set_case(
+                        &mut self.b,
+                        &r.ok.tag,
+                        case,
+                        cold,
+                        Self::program_mem_flags(),
+                    );
+                }
+                Ok(None)
+            } else {
+                Ok(Some(self.b.use_var(r.tag)))
+            };
+        }
         let At::Declared(t) = self.address_at(address)? else {
             unreachable!("variant place")
         };

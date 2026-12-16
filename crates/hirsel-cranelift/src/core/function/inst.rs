@@ -26,6 +26,9 @@ impl Function<'_, '_, '_> {
                 crate::core::slots::PromotedAddress::ScalarSlot(_)
                     | crate::core::slots::PromotedAddress::CarrierSlot(_)
                     | crate::core::slots::PromotedAddress::CarrierWord(_, _)
+                    | crate::core::slots::PromotedAddress::ResultDirect(_)
+                    | crate::core::slots::PromotedAddress::ResultOkContainer(_)
+                    | crate::core::slots::PromotedAddress::ResultOkField(_, _)
             )
         ) {
             return Ok(());
@@ -61,6 +64,12 @@ impl Function<'_, '_, '_> {
                     unreachable!("promoted carrier slot");
                 };
                 let v = self.b.use_var(vars[word]);
+                self.set(result, v);
+                return Ok(());
+            }
+            Some(crate::core::slots::PromotedAddress::ResultOkField(home, field)) => {
+                let var = self.result_home(home).fields[field].unwrap();
+                let v = self.b.use_var(var);
                 self.set(result, v);
                 return Ok(());
             }
@@ -104,6 +113,12 @@ impl Function<'_, '_, '_> {
                 };
                 let v = self.get(value);
                 self.b.def_var(vars[word], v);
+                return Ok(());
+            }
+            Some(crate::core::slots::PromotedAddress::ResultOkField(home, field)) => {
+                let var = self.result_home(home).fields[field].unwrap();
+                let v = self.get(value);
+                self.b.def_var(var, v);
                 return Ok(());
             }
             _ => {}
@@ -186,14 +201,27 @@ impl Function<'_, '_, '_> {
             args.push(self.ctx());
         }
         let actual = call.args.get(&self.body.pools.args).unwrap();
+        let mut promoted_dest = None;
         let dest = if signature.dest || signature.record.is_some() {
-            let Arg::Address(dest) = actual[0] else {
+            let Arg::Address(dest_addr) = actual[0] else {
                 unreachable!("a destination or record is passed first by address")
             };
-            Some(self.addr(dest))
+            if let Some(crate::core::slots::PromotedAddress::ResultDirect(home)) =
+                self.promoted_addresses[dest_addr.index()]
+            {
+                promoted_dest = Some(home);
+                if signature.dest {
+                    Some(self.result_cold_addr(home))
+                } else {
+                    None
+                }
+            } else {
+                Some(self.addr(dest_addr))
+            }
         } else {
             None
         };
+        let has_dest_arg = signature.dest || signature.record.is_some();
         let mut closure_code = None;
         let mut closure_env = None;
         if let Callee::Closure(addr) = call.callee {
@@ -211,7 +239,7 @@ impl Function<'_, '_, '_> {
         } else {
             &signature.param_records[..]
         };
-        for (&arg, record) in actual[usize::from(dest.is_some())..]
+        for (&arg, record) in actual[usize::from(has_dest_arg)..]
             .iter()
             .zip(param_records)
         {
@@ -227,13 +255,15 @@ impl Function<'_, '_, '_> {
                 }
             }
         }
-        let site = match call.callee {
-            Callee::Direct(f) if !self.input.passes_caller_site(f) => {
-                self.b.ins().iconst(types::I64, 0)
-            }
-            _ => self.site()?,
-        };
-        args.push(site);
+        if signature.caller_site {
+            let site = match call.callee {
+                Callee::Direct(f) if !self.input.passes_caller_site(f) => {
+                    self.b.ins().iconst(types::I64, 0)
+                }
+                _ => self.site()?,
+            };
+            args.push(site);
+        }
         let inst = match call.callee {
             Callee::Direct(_) => {
                 let f = self
@@ -267,11 +297,62 @@ impl Function<'_, '_, '_> {
             results.push(value)
         });
         let status = results.pop().unwrap();
-        if !self.failures.call_is_infallible(call.callee) {
-            self.call_failure(status, call.fail)?;
-        }
-        if signature.record.is_some() {
-            abi::store_result(&mut self.b, signature, dest.unwrap(), &results);
+        if signature.cold_result().is_some() {
+            let is_ok = self.b.ins().icmp_imm_s(
+                IntCC::Equal,
+                status,
+                i64::from(c::native_layout::OUTCOME_OK),
+            );
+            let ok_block = self.b.create_block();
+            let not_ok = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.set_cold_block(not_ok);
+            self.b.ins().brif(is_ok, ok_block, &[], not_ok, &[]);
+            self.b.switch_to_block(not_ok);
+            if !self.failures.call_is_infallible(call.callee) {
+                let raised = self.b.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    status,
+                    i64::from(c::native_layout::OUTCOME_RAISED),
+                );
+                let other_block = self.b.create_block();
+                self.b.set_cold_block(other_block);
+                self.checked_exit(raised, call.fail, other_block);
+                self.b.switch_to_block(other_block);
+            }
+            if let Some(home) = promoted_dest {
+                let r = self.result_home(home);
+                let err_tag = self.b.ins().iconst(types::I32, i64::from(1 - r.ok.case));
+                self.b.def_var(r.tag, err_tag);
+            }
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(ok_block);
+            if let Some(home) = promoted_dest {
+                let r = self.result_home(home);
+                let ok_tag = self.b.ins().iconst(types::I32, i64::from(r.ok.case));
+                self.b.def_var(r.tag, ok_tag);
+                for (k, &val) in results.iter().enumerate() {
+                    self.b.def_var(r.fields[k].unwrap(), val);
+                }
+            } else {
+                abi::store_result(&mut self.b, signature, dest.unwrap(), &results);
+            }
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+        } else {
+            if !self.failures.call_is_infallible(call.callee) {
+                self.call_failure(status, call.fail)?;
+            }
+            if let Some(home) = promoted_dest {
+                let r = self.result_home(home);
+                let ok_tag = self.b.ins().iconst(types::I32, i64::from(r.ok.case));
+                self.b.def_var(r.tag, ok_tag);
+                for (k, &val) in results.iter().enumerate() {
+                    self.b.def_var(r.fields[k].unwrap(), val);
+                }
+            } else if signature.record.is_some() {
+                abi::store_result(&mut self.b, signature, dest.unwrap(), &results);
+            }
         }
         let mut physical = results.iter().copied();
         for &v in call.results.get(&self.body.pools.values).unwrap() {
@@ -300,7 +381,14 @@ impl Function<'_, '_, '_> {
     }
 }
 
-fn pure_between_steps(body: &Body, inst: &Inst) -> bool {
+fn pure_between_steps(
+    body: &Body,
+    safe_arith: &[bool],
+    promoted_addresses: &[Option<crate::core::slots::PromotedAddress>],
+    slots: &[place::SlotHome],
+    index: usize,
+    inst: &Inst,
+) -> bool {
     match *inst {
         Inst::BuiltinUse { .. }
         | Inst::Const { .. }
@@ -313,8 +401,28 @@ fn pure_between_steps(body: &Body, inst: &Inst) -> bool {
             op: SimdTernaryOp::Select,
             ..
         } => true,
+        Inst::StorageLive { slot } => matches!(
+            slots[slot.index()],
+            place::SlotHome::ScalarVar(_, _) | place::SlotHome::ResultVars(_)
+        ),
+        Inst::Address {
+            address,
+            fail: None,
+        } => matches!(
+            promoted_addresses[address.index()],
+            Some(
+                crate::core::slots::PromotedAddress::ScalarSlot(_)
+                    | crate::core::slots::PromotedAddress::CarrierSlot(_)
+                    | crate::core::slots::PromotedAddress::CarrierWord(_, _)
+                    | crate::core::slots::PromotedAddress::ResultDirect(_)
+                    | crate::core::slots::PromotedAddress::ResultOkContainer(_)
+                    | crate::core::slots::PromotedAddress::ResultOkField(_, _)
+            )
+        ),
         Inst::Simd { op, .. } => !op.can_fail() && !matches!(op, SimdOp::From | SimdOp::Lanes),
-        Inst::Binary { op, left, .. } => !op.can_fail(body.values[left.index()]),
+        Inst::Binary { op, left, .. } => {
+            !op.can_fail(body.values[left.index()]) || safe_arith[index]
+        }
         Inst::Unary { op, operand, .. } => {
             op != UnaryOp::Neg || body.values[operand.index()].is_float()
         }
@@ -355,7 +463,14 @@ impl Function<'_, '_, '_> {
                     count += 1;
                     last = i;
                 }
-                _ if pure_between_steps(body, inst) => {}
+                _ if pure_between_steps(
+                    body,
+                    &self.safe_arith,
+                    &self.promoted_addresses,
+                    &self.slots,
+                    start + i,
+                    inst,
+                ) => {}
                 _ => break,
             }
         }
@@ -408,6 +523,7 @@ impl Function<'_, '_, '_> {
                     body.inst_anchors.get(index).copied().flatten(),
                     index as u32 + 1,
                 );
+                self.contain.row = index;
                 self.instruction(inst)?;
                 if step {
                     let ready = self.b.current_block().unwrap();
@@ -431,5 +547,199 @@ impl Function<'_, '_, '_> {
         }
         self.b.switch_to_block(join);
         Ok(run.len())
+    }
+
+    pub(super) fn instruction(&mut self, inst: &Inst) -> Result<()> {
+        match *inst {
+            Inst::Simd { .. }
+            | Inst::SimdTernary { .. }
+            | Inst::SimdShuffle { .. }
+            | Inst::SimdExtract { .. } => self.simd_instruction(inst)?,
+            Inst::PutLanes { to, vector, count } => self.put_lanes(to, vector, count),
+            Inst::Const { result, bits } => {
+                let v = self.bits(self.body.values[result.index()], bits);
+                self.set(result, v);
+            }
+            Inst::LayoutConst { .. } => unreachable!("engine-private operands are resolved"),
+            Inst::Pointer { result, address } => {
+                if let Some(super::super::slots::PromotedAddress::ResultDirect(home)) =
+                    self.promoted_addresses[address.index()]
+                {
+                    if !matches!(self.result_home(home).cold, place::ResultCold::None) {
+                        let cold = self.result_cold_addr(home);
+                        self.set(result, cold);
+                    }
+                } else {
+                    let pointer = self.addr(address);
+                    self.set(result, pointer);
+                }
+            }
+            Inst::ReadStatic { result, data } => {
+                let global = self
+                    .object
+                    .declare_data_in_func(self.statics[data.index()], self.b.func);
+                let v = self.b.ins().symbol_value(types::I64, global);
+                self.set(result, v);
+            }
+            Inst::FunctionRef { result, function } => {
+                let func = self.calls.reference(
+                    self.object,
+                    &mut self.b,
+                    self.functions[function.index()],
+                );
+                let v = self.b.ins().func_addr(types::I64, func);
+                self.set(result, v);
+            }
+            Inst::DescriptorRef {
+                result, function, ..
+            } => {
+                let data = self.descriptors[function.index()]
+                    .expect("every described function of the unit has a descriptor");
+                let global = self.object.declare_data_in_func(data, self.b.func);
+                let v = self.b.ins().symbol_value(types::I64, global);
+                self.set(result, v);
+            }
+            Inst::CompactWidth { result, word, .. } => {
+                let v = self.get(word);
+                self.set(result, v);
+            }
+            Inst::Unary {
+                result,
+                op,
+                operand,
+                fail,
+            } => {
+                let v = self.get(operand);
+                let t = self.body.values[operand.index()];
+                let v = match op {
+                    UnaryOp::Neg if t.is_float() => self.b.ins().fneg(v),
+                    UnaryOp::Neg => {
+                        let zero = self.b.ins().iconst(ty(t), 0);
+                        let (value, overflow) = self.b.ins().ssub_overflow(zero, v);
+                        self.guard(overflow, 0, fail)?;
+                        value
+                    }
+                    UnaryOp::Not => self.b.ins().icmp_imm_s(ir::condcodes::IntCC::Equal, v, 0),
+                    UnaryOp::BitNot => self.b.ins().bnot(v),
+                };
+                self.set(result, v);
+            }
+            Inst::Binary {
+                result,
+                op,
+                left,
+                right,
+                fail,
+            } => {
+                let t = self.body.values[left.index()];
+                let l = self.get(left);
+                let r = self.get(right);
+                let v = if op.can_fail(t) {
+                    let safe = c::failure::constant_safe(op, t, self.constants[right.index()])
+                        || self.safe_arith[self.contain.row];
+                    self.checked_binary(op, t, l, r, safe, fail)?
+                } else {
+                    self.binary(op, t, l, r)?
+                };
+                self.set(result, v);
+            }
+            Inst::Compare {
+                result,
+                op,
+                left,
+                right,
+            } => {
+                let t = self.body.values[left.index()];
+                let l = self.get(left);
+                let r = self.get(right);
+                let v = self.compare(op, t, l, r);
+                self.set(result, v);
+            }
+            Inst::Convert {
+                result,
+                flag,
+                operand,
+                mode,
+            } => {
+                let from = self.body.values[operand.index()];
+                let to = self.body.values[result.index()];
+                let v = self.get(operand);
+                let (v, f) = self.convert(mode, from, to, v);
+                self.set(result, v);
+                if let Some(flag) = flag {
+                    self.set(flag, f.unwrap());
+                }
+            }
+            Inst::IntArith {
+                result,
+                flag,
+                op,
+                mode,
+                left,
+                right,
+            } => {
+                let t = self.body.values[left.index()];
+                let l = self.get(left);
+                let r = self.get(right);
+                let (v, f) = self.arith(op, mode, t, l, r);
+                self.set(result, v);
+                if let Some(flag) = flag {
+                    self.set(flag, f);
+                }
+            }
+            Inst::MulAdd {
+                result,
+                left,
+                right,
+                addend,
+            } => {
+                let l = self.get(left);
+                let r = self.get(right);
+                let a = self.get(addend);
+                let v = self.b.ins().fma(l, r, a);
+                self.set(result, v);
+            }
+            Inst::ScalarUnary {
+                result,
+                op,
+                operand,
+            } => {
+                let v = self.get(operand);
+                let v = self.scalar_unary(op, v)?;
+                self.set(result, v);
+            }
+            Inst::StorageLive { slot } => self.zero_slot(slot)?,
+            Inst::StorageDead { .. }
+            | Inst::BuiltinUse { .. }
+            | Inst::LoopIteration
+            | Inst::Prefetch { .. } => {}
+            Inst::Address { address, fail } => self.emit_address_inst(address, fail)?,
+            Inst::Read {
+                result,
+                address,
+                mode,
+            } => self.emit_read(result, address, mode)?,
+            Inst::Store { address, value } => self.emit_store(address, value)?,
+            Inst::UpdateMask {
+                result,
+                mask,
+                field,
+                initialized,
+            } => {
+                let v = self.get(mask);
+                let bit = 1u64 << field;
+                let v = if initialized {
+                    self.b.ins().bor_imm_s(v, bit as i64)
+                } else {
+                    self.b.ins().band_imm_s(v, !bit as i64)
+                };
+                self.set(result, v);
+            }
+            Inst::Call { call } => self.emit_call(call)?,
+            Inst::Closure { to, code, env } => self.emit_closure(to, code, env),
+            Inst::Carrier { to, kind } => self.write_carrier(to, kind),
+            _ => self.memory(inst)?,
+        }
+        Ok(())
     }
 }

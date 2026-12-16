@@ -481,3 +481,5 @@ int main(void) {{
         }
     }
 }
+
+include!("recursive.rs");
