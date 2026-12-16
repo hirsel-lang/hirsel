@@ -10,8 +10,8 @@ pub const GENERIC_RECORD: u8 = 1
 
 pub const GENERIC_SUM: u8 = 2
 
-// The most instances one program uses.
-const MOST_INSTANCES: u64 = 4096
+// Match the native walk default. Charge only a new request, before retaining its arguments.
+const MOST_INSTANCES: u64 = 65536
 
 // The most changes of one template's type arguments along one chain of requests.
 const RECURSIVE_CHANGES: u64 = 12
@@ -80,15 +80,27 @@ fn args_of(c: Ctx, x: Instance) -> List[u32] {
 }
 
 // The instance of `template` at `args`, which is requested when there is none yet.
-fn instance_of(mut c: Ctx, kind: u8, template: u32, args: List[u32], at: u32) -> Option[u32] {
+fn instance_of(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    kind: u8,
+    template: u32,
+    args: List[u32],
+    at: u32,
+) -> Result[Option[u32], Refusal] {
     for i in 0u64 .. list.len(c.generic.instances.rows) {
         let x = c.generic.instances.rows[i]
-        if x.kind == kind && x.template == template && args_of(c, x) == args {
-            if x.index == NONE {
-                return None
-            }
-            return Some(x.index)
+        if x.kind != kind || x.template != template || int.widen(x.len) != list.len(args) { continue }
+        let start: u64 = int.widen(x.start)
+        if list.slice(c.generic.instances.args, start, start + list.len(args)) == args {
+            return Ok(if x.index == NONE { None } else { Some(x.index) })
         }
+    }
+    if list.len(c.generic.instances.rows) >= MOST_INSTANCES {
+        return Error(refuse(m, at, "the program uses more than \(MOST_INSTANCES) generic instances"))
+    }
+    if list.len(c.generic.instances.args) + list.len(args) > int.widen(NONE) {
+        return Error(refuse(m, at, "too many generic arguments"))
     }
     let start: u32 = int.narrow(list.len(c.generic.instances.args))
     for k in 0u64 .. list.len(args) {
@@ -106,7 +118,7 @@ fn instance_of(mut c: Ctx, kind: u8, template: u32, args: List[u32], at: u32) ->
             parent: c.generic.current,
         ),
     )
-    None
+    Ok(None)
 }
 
 // The template and type arguments of item `index` of `kind`, when it is an instance.
@@ -133,12 +145,6 @@ fn requested(c: Ctx) -> bool {
 // Copy every requested instance into `m`.
 fn instantiate(mut m: source.syntax.Module, mut g: Instances) -> Result[(), Refusal] {
     let n = list.len(g.rows)
-    if n > MOST_INSTANCES {
-        return Error(refuse(
-            m,
-            g.rows[n - 1].at, "the program uses more than \(MOST_INSTANCES) generic instances",
-        ))
-    }
     for i in 0u64 .. n {
         let x = g.rows[i]
         if x.index != NONE {
@@ -219,6 +225,14 @@ fn recursive(g: Instances, i: u64) -> bool {
 // arguments when it is an instance.
 fn enter_item(m: source.syntax.Module, mut c: Ctx, kind: u8, index: u32) {
     leave_items(mut c)
+    let own = if kind == GENERIC_FUNCTION {
+        c.generic.functions
+    } else if kind == GENERIC_RECORD {
+        c.generic.records
+    } else {
+        c.generic.sums
+    }
+    if int.widen(index) < own { return }
     for i in 0u64 .. list.len(c.generic.instances.rows) {
         let x = c.generic.instances.rows[i]
         if x.kind == kind && x.index == index {
@@ -370,7 +384,15 @@ fn declared_fields(
             if !scoped_fields && scoped_result(m, unit, m.fields[j].ty) {
                 return Error(refuse(m, type_token(m, m.fields[j].ty), "a scoped reader is only a parameter or anchored result"))
             }
-            template_type_bounds(m, mut c, unit, g, m.fields[j].ty, false, bounds)?
+            let t = m.fields[j].ty
+            if scoped_fields && scoped_sum(m, unit, t) != None {
+                let args = formal_arguments(mut c, g, bounds)
+                c.generic.schema = true
+                let _ = substituted(m, mut c, g, args, unit, t, t.anchor == source.syntax.NO_TOKEN)?
+                c.generic.schema = false
+            } else {
+                template_type_bounds(m, mut c, unit, g, t, false, bounds)?
+            }
             template_inline(m, mut c, unit, g, m.fields[j].ty, bounds)?
         }
     }
@@ -890,7 +912,7 @@ fn applied(
         let packed = tuple_of(mut c, tys)
         return Ok(intern(mut c, types.Applied(base: found, args: packed)))
     }
-    match instance_of(mut c, kind, template, tys, n) {
+    match instance_of(m, mut c, kind, template, tys, n)? {
         Some(i) => if kind == GENERIC_RECORD {
             Ok(intern(mut c, types.RecordOf(i)))
         } else {
@@ -1094,7 +1116,7 @@ fn callable_shape(
         if let Inferred(..) = source.syntax.type_expr_of(m, written_ty) {
             continue
         }
-        let t = slot_type(m, mut c, c.unit, written_ty)?
+        let t = literal_parameter(m, mut c, m.params[low(q) + k])?
         unify(m, c, g, mut bound, m.params[low(r) + k].ty, t)
     }
     if let Some(a) = res {
@@ -1187,7 +1209,7 @@ fn generic_call(
     }
     let at: u64 = int.widen(e.index)
     c.kind[at] = FUNCTION
-    let target = match instance_of(mut c, GENERIC_FUNCTION, index, bound, n) {
+    let target = match instance_of(m, mut c, GENERIC_FUNCTION, index, bound, n)? {
         Some(k) => k,
         None => index,
     }
@@ -1242,7 +1264,7 @@ fn generic_record(
         let w = if open(m, g, bound, f.ty) {
             types.NO_TYPE
         } else {
-            substituted(m, mut c, g, bound, def.unit, f.ty, def.is_scoped)?
+            substituted(m, mut c, g, bound, def.unit, f.ty, def.is_scoped && !anchored_sum_field(m, def.unit, f.ty))?
         }
         if def.is_scoped {
             reader_input(m, f.ty, a.mode, n)?
@@ -1257,7 +1279,7 @@ fn generic_record(
         }
         bounded(m, mut c, low(g) + k, bound[k], n)?
     }
-    let instance = instance_of(mut c, GENERIC_RECORD, r, bound, n)
+    let instance = instance_of(m, mut c, GENERIC_RECORD, r, bound, n)?
     let Some(k) = instance else {
         return Ok(types.NEVER)
     }
@@ -1869,7 +1891,7 @@ fn template_expr(
                 template_types(m, mut c, f.unit, f.generics, t, false)?
             }
             for i in low(ps) .. high(ps) {
-                template_types(m, mut c, f.unit, f.generics, m.params[i].ty, false)?
+                template_signature(m, mut c, f, m.params[i].ty, m.params[i].mode, false)?
                 list.push(
                     mut locals,
                     TemplateLocal(
