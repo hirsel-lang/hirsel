@@ -1316,6 +1316,7 @@ hold verified entries):
 | add, manifest changed | `hirsel: <manifest> changed while hirsel add ran; nothing was written` |
 | add, local and workspace | `hirsel: <manifest>: dependencies.<alias> is bound here to another package, root or source than the workspace binding; remove one of them first`, then both bindings |
 | add, inherited | `hirsel: <manifest>: dependencies.<alias> inherits the workspace binding; pass --workspace to change it for every member that inherits it, or remove { workspace = true } here first`, for a plain `add` of another source or root |
+| add, pinned elsewhere | `hirsel: <name>: no eligible registry release`, then `<id> <version> sha256:<Q> is blocked because <binder> -> <id> pins sha256:<P> exactly` and `to move every binding of <id>, run: hirsel update <name>@<version>` |
 | add, alias taken | `hirsel: <manifest>: dependencies.<alias> already binds <id>; pass --as to choose another alias` |
 | add, root absent | `hirsel: sha256:<P> is not in the package store` |
 | add, toolchain | ``hirsel: no toolchain supplier for <id> in <search>. Install the Hirsel toolchain with `<installer>`.`` The command is the [standalone installation command](../building.md#the-installation). The search names the installed prefix or searched prefixes and includes `toolchain_sha256` when a verified installation receipt is available. |

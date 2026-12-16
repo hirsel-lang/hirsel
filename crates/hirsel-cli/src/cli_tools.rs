@@ -215,15 +215,22 @@ pub fn explain(
                 "{}: {}\n\n{}\n\n{}#{}\n{spec_url}",
                 rule.id, rule.title, rule.statement, rule.spec_file, rule.anchor
             );
-            if let Some(example) = example {
+            let shown = match (example, shape) {
+                (None, Some(shape)) => {
+                    println!(
+                        "\nNo asserted example for shape {shape:?}; showing the rule's example."
+                    );
+                    hirsel_core_diag::example(rule.id)
+                }
+                _ => example,
+            };
+            if let Some(example) = shown {
                 println!(
                     "\nOne example ({})\n\n{}",
                     example.path,
                     example.source.trim_end()
                 );
                 println!("\nAsserted refusals\n\n{}", example.assertions.join("\n"));
-            } else if let Some(shape) = shape {
-                println!("\nNo asserted example for shape {shape:?}.");
             }
         }
     }

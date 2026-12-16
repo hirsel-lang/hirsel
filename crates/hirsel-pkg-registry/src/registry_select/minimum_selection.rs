@@ -151,7 +151,7 @@ impl Registry {
         {
             return Err(cooldown(wait, candidate.leaf.version(), *age));
         }
-        let candidate = selected.ok_or_else(|| NoEligible(name.clone()))?;
+        let candidate = selected.ok_or_else(|| NoEligible::new(name))?;
         let root = candidate.leaf.root();
         let library = match self.store.cache.read(root)? {
             Entry::Present(lib) => lib,

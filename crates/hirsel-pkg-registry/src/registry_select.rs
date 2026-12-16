@@ -17,11 +17,27 @@ use std::collections::{BTreeMap, BTreeSet};
 type Failure = Box<dyn std::error::Error>;
 
 #[derive(Debug)]
-pub struct NoEligible(String);
+pub struct NoEligible {
+    name: String,
+    blocked: Option<String>,
+}
+
+impl NoEligible {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            blocked: None,
+        }
+    }
+}
 
 impl std::fmt::Display for NoEligible {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}: no eligible registry release", self.0)
+        write!(f, "{}: no eligible registry release", self.name)?;
+        match &self.blocked {
+            Some(blocked) => write!(f, "\n{blocked}"),
+            None => Ok(()),
+        }
     }
 }
 impl std::error::Error for NoEligible {}
@@ -447,7 +463,8 @@ impl Registry {
             .filter_map(|(id, _)| bounds.get(id))
             .min();
         let running = MinimumBound::running()?;
-        match self.select(
+        let mut blocked = None;
+        let selection = self.select(
             query,
             Request::Add(&cooldown),
             |id| {
@@ -458,19 +475,36 @@ impl Registry {
                     .min()
                     .or(running.as_ref())
             },
-            |r, v| {
-                constraints.accepts(
-                    &Id {
-                        name: query.name.clone(),
-                        major: v.major,
-                    },
-                    r,
-                    v,
-                )
+            |root, version| {
+                let id = Id {
+                    name: query.name.clone(),
+                    major: version.major,
+                };
+                let accepts = constraints.accepts(&id, root, version);
+                if !accepts && blocked.is_none() {
+                    blocked = constraints.blocking_exact(&id, root).map(|pin| {
+                        format!(
+                            "{id} {version} {root} is blocked because {pin}\nto move every binding of {id}, run: hirsel update {}@{version}",
+                            id.name
+                        )
+                    });
+                }
+                accepts
             },
-        )? {
+        );
+        let selection = match selection {
+            Err(error) => match error.downcast::<NoEligible>() {
+                Ok(mut refusal) => {
+                    refusal.blocked = blocked;
+                    return Err(refusal);
+                }
+                Err(error) => return Err(error),
+            },
+            Ok(selection) => selection,
+        };
+        match selection {
             Selection::Eligible(selected) => Ok(selected),
-            Selection::YoungOnly { .. } => Err(NoEligible(query.name.clone()).into()),
+            Selection::YoungOnly { .. } => Err(NoEligible::new(&query.name).into()),
         }
     }
 

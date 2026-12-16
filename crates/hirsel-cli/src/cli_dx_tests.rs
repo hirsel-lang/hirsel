@@ -227,6 +227,21 @@ fn explain_suggests_the_nearest_rule_for_a_misspelled_id() {
 }
 
 #[test]
+fn explain_of_an_unasserted_shape_still_shows_the_rules_asserted_example() {
+    use hirsel_native_fixtures::PackageLaw;
+    let law = PackageLaw::new();
+    let shape = "core@1/core/String | u64";
+    assert!(hirsel_core_diag::example_for("LANG-21", shape).is_none());
+    let example = hirsel_core_diag::example("LANG-21").unwrap();
+    let stdout = PackageLaw::pass(law.tool(&["explain", "LANG-21", "--shape", shape]));
+    assert!(
+        stdout.contains(&format!("One example ({})", example.path)),
+        "{stdout}"
+    );
+    assert!(stdout.contains(example.assertions[0]), "{stdout}");
+}
+
+#[test]
 fn explain_library_known_matches_the_module_aliases() {
     use hirsel_native_fixtures::PackageLaw;
     let law = PackageLaw::new();

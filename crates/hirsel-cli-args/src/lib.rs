@@ -184,7 +184,7 @@ commands! {
             Record, RebindDir as Repeatable, Emulator, Sysroot;
         exits Finite [] forwards;
     #[first_day]
-    "add", "add SOURCE... [--as ALIAS] [--allow KIND,...] [--root sha256:HEX] [--workspace] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Bind verified libraries in the current package.";
+    "add", "add SOURCE... [--as ALIAS] [--allow KIND,...] [--root sha256:HEX] [--workspace] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Bind verified libraries in the current package. To move an existing binding to a newer release, use update.";
         [PackageEdit] Add(AddOption), Many: Setting as Repeatable, AddAs, AddAllow, AddRoot, AddWorkspace, PackagePlan, PackageStore, Libraries, Locked, Offline, Frozen, HELP, Json;
         exits Finite [NeedsFlag];
     #[first_day]
@@ -334,7 +334,7 @@ commands! {
     "vendor import", "vendor import [DIR] --archive FILE --package-store STORE", "Verify a closure archive against the lock and admit it into a new store.";
         Vendor(VendorOption), One: HELP, VendorArchive as Once, PackageStore as Once;
         exits Finite [Rejected, Missing];
-    "update", "update [ALIAS|ID[@VERSION]] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Refresh dependency bindings and select compatible roots.";
+    "update", "update [ALIAS|ID[@VERSION]] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Move existing dependency bindings, in every member that shares them, to the newest compatible release or to ID@VERSION.";
         [PackageEdit] Update(UpdateOption), One: ReviewSource as Once, DiscardSource as Once, Customize as Once, Checks as Once, Incoming as Once, Trial as Once, Draft as Once, Accept as Once, Retire as Once, ProposalRef as Once, TrialBudget as Once, Repair as Once, Output as Once, Setting as Repeatable, PackagePlan, PackageStore, Locked, Offline, Frozen, Libraries, HELP, Json;
     "remove", "remove ALIAS [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Drop a dependency binding and the lock rows only it reached.";
         [PackageEdit] Remove(RemoveOption), One: Setting as Repeatable, PackagePlan, PackageStore, Offline, Libraries, HELP, Json;
