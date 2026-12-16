@@ -5,11 +5,11 @@ use hirsel_core_driver::{
     diagnostics::DiagnosticPaths, installation, native::Backend, native::Link,
     native::NativeOptions, prelude::*, product::ProductLibraries, remote::Remote,
 };
-use hirsel_pkg::package_lock::Mode;
-use hirsel_pkg_registry::package_lock::Lock;
+use output::{Output, ReachableOutput, fix::warm_check, output_kind};
 use packages::{PackageInput, PackageStages};
 use std::path::{Path, PathBuf};
 use {flags::CompilerFlags, hirsel_core_layout::OutputKind};
+use {hirsel_pkg::package_lock::Mode, hirsel_pkg_registry::package_lock::Lock};
 mod builtin_rules;
 mod check_against;
 mod debug_bundle;
@@ -22,8 +22,8 @@ pub(crate) use {dispatch::watch_resident_scratch, release::run_manifest};
 mod lean;
 mod module;
 mod objects;
+#[path = "request/output_worker.rs"]
 mod output;
-use output::{Output, ReachableOutput, fix::warm_check, output_kind};
 mod packages;
 mod publication;
 mod rebind_worker;

@@ -3,14 +3,61 @@ use super::flags::CompilerFlags;
 use super::{Meter, Outcome, PathBuf};
 use hirsel_core_driver::installation::{Flavour, Observation};
 use hirsel_core_driver::prelude::*;
-use hirsel_core_ids::launch::TestSweep;
-use hirsel_core_layout::OutputKind;
-
 use hirsel_core_driver::request_record::Request as RecordRequest;
 use hirsel_core_driver::{BuildProduct, native::Backend};
+use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
+use hirsel_core_ids::launch::TestSweep;
+use hirsel_core_layout::OutputKind;
 use serde::Serialize;
+use std::sync::LazyLock;
 
+#[path = "output/fix.rs"]
 pub(super) mod fix;
+
+#[cfg(test)]
+#[path = "output_tests.rs"]
+mod tests;
+
+type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
+
+fn call<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> T {
+    static PROGRAM: LazyLock<Box<Program>> = LazyLock::new(|| {
+        Box::new(
+            hirsel_core_eval::validate::prepare_program(
+                "hirsel.request-output-plan.v1",
+                include_bytes!(concat!("../../request-output-plan.", "ir")),
+                include_bytes!(concat!("../../request-output-plan.", "digest")),
+            )
+            .expect("sealed request output plan"),
+        )
+    });
+    let bytes = encode_fixed(&input).expect("request output plan input");
+    read_fixed(&PROGRAM(bytes).expect("request output plan worker"))
+        .expect("sealed request output plan reply")
+}
+
+fn kind_tag(kind: OutputKind) -> u8 {
+    match kind {
+        OutputKind::Executable => 0,
+        OutputKind::StaticLibrary => 1,
+        OutputKind::Module => 2,
+    }
+}
+
+fn tag_kind(tag: u8) -> OutputKind {
+    [
+        OutputKind::Executable,
+        OutputKind::StaticLibrary,
+        OutputKind::Module,
+    ][tag as usize]
+}
+
+fn bits(flags: &[bool]) -> u32 {
+    flags
+        .iter()
+        .enumerate()
+        .fold(0u32, |m, (i, &b)| m | (u32::from(b) << i))
+}
 
 pub(super) fn diagnostic_program() -> Result<impl Fn(Vec<u8>) -> Result<Vec<u8>, String>, String> {
     hirsel_core_eval::validate::prepare_program(
@@ -79,16 +126,21 @@ pub(super) fn is_recordable(
     foreign_replay: bool,
     charge_or_fix: bool,
 ) -> bool {
-    dir_rebind_empty
-        && sizing_check_none
-        && command != "image"
-        && !archive_or_pack_or_module
-        && !test_command
-        && recipe_or_dev_ok
-        && foreign_empty
-        && inspection_none
-        && !foreign_replay
-        && !charge_or_fix
+    call((
+        0u8,
+        command,
+        bits(&[
+            dir_rebind_empty,
+            sizing_check_none,
+            archive_or_pack_or_module,
+            test_command,
+            recipe_or_dev_ok,
+            foreign_empty,
+            inspection_none,
+            foreign_replay,
+            charge_or_fix,
+        ]),
+    ))
 }
 
 #[derive(Serialize)]
@@ -122,6 +174,7 @@ pub(super) struct Output<'a> {
     pub(super) driver_view: Option<serde_json::Value>,
     pub(super) reachable: Option<ReachableOutput<'a>>,
 }
+
 #[derive(Serialize)]
 pub(super) struct ReachableOutput<'a> {
     pub(super) bodies: usize,
@@ -134,14 +187,14 @@ pub(super) fn meter(
     metrics: bool,
     profile_front: bool,
 ) -> Result<Meter, Box<dyn std::error::Error>> {
-    if profile_front && !hirsel_core_ids::published::FRONT_OBSERVER_AVAILABLE {
-        return Err("--profile-front needs the front-observer release compiler".into());
-    }
-    if profile_front && !metrics {
-        return Err("--profile-front requires --metrics".into());
-    }
+    let profile = call::<Result<bool, String>>((
+        1u8,
+        metrics,
+        profile_front,
+        hirsel_core_ids::published::FRONT_OBSERVER_AVAILABLE,
+    ))?;
     let mut meter = Meter::new(metrics);
-    if profile_front {
+    if profile {
         meter.profile_image_index();
     }
     Ok(meter)
@@ -241,16 +294,18 @@ impl Output<'_> {
         undelivered: Option<&BuildProduct>,
         meter: &mut Meter,
     ) {
-        if command == "build"
-            && let Some(build) = self.native.as_ref().or(undelivered)
-        {
-            meter.finish(
-                if build.compiled == 0 && !build.linked && build.reach.std_lowered == 0 {
-                    "build store/hit"
-                } else {
-                    "build store/miss"
-                },
-            );
+        if let Some(build) = self.native.as_ref().or(undelivered) {
+            match call::<u8>((
+                2u8,
+                command,
+                build.compiled as u64,
+                build.linked,
+                build.reach.std_lowered as u64,
+            )) {
+                1 => meter.finish("build store/hit"),
+                2 => meter.finish("build store/miss"),
+                _ => {}
+            }
         }
     }
 
@@ -298,9 +353,8 @@ pub(super) fn foreign_header(
         return Ok(false);
     };
     let manifested = manifested.ok_or("inspect --foreign-header requires a foreign manifest")?;
-    let inputs = request.inputs.clone();
     let facts = hirsel_core_driver::foreign_header::header_facts(
-        inputs,
+        request.inputs.clone(),
         module,
         &manifested,
         print,
@@ -334,37 +388,19 @@ pub(super) fn check_result(
     _command: &str,
     json: bool,
 ) -> std::io::Result<hirsel_core_driver::checked::Checked> {
-    // Every command prints the source diagnostics behind a refused check: a build
-    // reads only what its program reaches, so the error alone can cite a body
-    // whose refusal was never shown.
     if let Err(error) = &checked
         && let Some(refusal) = error
             .get_ref()
             .and_then(|cause| cause.downcast_ref::<hirsel_core_driver::checked::RejectedCheck>())
+        && !json
     {
-        if !json {
-            render_check_diagnostics(&refusal.product, sources)?;
-        }
+        render_check_diagnostics(&refusal.product, sources)?;
     }
     checked
 }
 
 pub(super) fn output_kind(command: &str, emit: Option<&str>) -> Result<OutputKind, String> {
-    if command == "sdk swift" && emit.is_some() {
-        return Err("sdk swift refuses --emit".into());
-    }
-    let output = emit.map(str::parse).transpose()?.unwrap_or_default();
-    let name = match output {
-        OutputKind::Executable => return Ok(output),
-        OutputKind::StaticLibrary => "staticlib",
-        OutputKind::Module => "module",
-    };
-    if command != "build" {
-        return Err(format!(
-            "{command}: --emit {name} is only supported by build"
-        ));
-    }
-    Ok(output)
+    call::<Result<u8, String>>((3u8, command, emit)).map(tag_kind)
 }
 
 pub(super) fn admit_target(target: &str, output: OutputKind) -> Result<(), String> {
@@ -384,13 +420,8 @@ pub(super) fn launch_scratch(
         .transpose()
 }
 
-pub(super) fn default_path(kind: OutputKind) -> std::path::PathBuf {
-    match kind {
-        OutputKind::Executable => "program",
-        OutputKind::StaticLibrary => "libprogram.a",
-        OutputKind::Module => "program.hirsel-mod",
-    }
-    .into()
+pub(super) fn default_path(kind: OutputKind) -> PathBuf {
+    call::<String>((4u8, kind_tag(kind))).into()
 }
 
 pub(super) fn take_emit(options: &mut Vec<Opt>) -> Result<Option<String>, String> {
@@ -401,9 +432,8 @@ pub(super) fn take_emit(options: &mut Vec<Opt>) -> Result<Option<String>, String
             _ => None,
         })
         .last();
-    if emit.as_deref() == Some("recipe") && options.iter().any(|o| matches!(o, Opt::OptGoal(_))) {
-        return Err("--opt-goal is unavailable for --emit recipe".into());
-    }
+    let has_opt_goal = options.iter().any(|o| matches!(o, Opt::OptGoal(_)));
+    call::<Result<(), String>>((5u8, emit.as_deref(), has_opt_goal))?;
     Ok(emit)
 }
 
@@ -417,24 +447,25 @@ impl CompilerFlags {
         specialized: bool,
         output_kind: OutputKind,
     ) -> Result<(), String> {
-        if self.opt_goal.is_some()
-            && (specialized
-                || output_kind != OutputKind::Executable
-                || self.recipe_root.is_some()
-                || self.release_manifest.is_some()
-                || self.coverage.on()
-                || self.test_schedule.test_sweep.is_some()
-                || self
-                    .test_schedule
-                    .engines
-                    .contains(&hirsel_test_runner::test_run::Engine::Eval)
-                || self.test_recording()
-                || self.recording_build == Some(true)
-                || self.logical_charge_report.is_some())
-        {
-            return Err("--opt-goal requires an ordinary source native executable".into());
-        }
-        Ok(())
+        let disallowed = bits(&[
+            specialized,
+            self.recipe_root.is_some(),
+            self.release_manifest.is_some(),
+            self.coverage.on(),
+            self.test_schedule.test_sweep.is_some(),
+            self.test_schedule
+                .engines
+                .contains(&hirsel_test_runner::test_run::Engine::Eval),
+            self.test_recording(),
+            self.recording_build == Some(true),
+            self.logical_charge_report.is_some(),
+        ]);
+        call((
+            6u8,
+            self.opt_goal.is_some(),
+            kind_tag(output_kind),
+            disallowed,
+        ))
     }
 }
 
@@ -443,64 +474,30 @@ pub(super) fn validate_target_and_flags(
     output: OutputKind,
     flags: &CompilerFlags,
 ) -> Result<(), String> {
-    if flags.install_root.is_some() && (flags.store.is_some() || flags.image_path.is_some()) {
-        return Err("--install cannot be combined with --store or --image".into());
-    }
-    if flags.install_root.is_none()
-        && ((command == "core-product" && (flags.explicit_runtime || flags.explicit_target))
-            || (command == "std-product" && flags.explicit_runtime)
-            || !flags.additional_runtimes.is_empty())
-    {
-        return Err("product --runtime, core-product --target and runtime variant options require --install".into());
-    }
-    if flags.no_debug_bundle && (output != OutputKind::Executable || flags.recipe_root.is_some()) {
-        return Err("--no-debug-bundle requires a source executable build".into());
-    }
-    let kind = if matches!(command, "core-product" | "std-product")
-        && !flags.explicit_runtime
-        && flags.additional_runtimes.contains_key(&Flavour::EMBEDDED)
-    {
-        OutputKind::StaticLibrary
-    } else {
-        output
-    };
-    admit_target(&flags.target, kind)?;
-    if flags.replay_view.telemetry.is_some()
-        && (flags.emulator.is_some() || flags.sysroot.is_some())
-    {
-        return Err("--telemetry requires a native replay process".into());
-    }
-    if flags.link_kit.is_some() && flags.install_root.is_none() {
-        return Err("--link-kit requires --install".into());
-    }
-    if flags.exec_helper.is_some() && (flags.install_root.is_none() || flags.image_path.is_some()) {
-        return Err("--exec-helper requires --install without --image".into());
-    }
-    let name = match output {
-        OutputKind::Executable => return Ok(()),
-        OutputKind::StaticLibrary => "staticlib",
-        OutputKind::Module => "module",
-    };
-    for (enabled, flag) in [
-        (
-            output == OutputKind::StaticLibrary && flags.recording_build.unwrap_or(false),
-            "build.recording",
-        ),
-        (flags.workers.is_some(), "build.workers"),
-        (flags.release_manifest.is_some(), "--manifest"),
-        (
-            flags.logical_charge_report.is_some(),
-            "--logical-charge-report",
-        ),
-        (output == OutputKind::Module && flags.release, "--release"),
-    ] {
-        if enabled {
-            return Err(format!(
-                "build: --emit {name} cannot be combined with {flag}"
-            ));
-        }
-    }
-    Ok(())
+    let mask = bits(&[
+        flags.install_root.is_some(),
+        flags.store.is_some(),
+        flags.image_path.is_some(),
+        flags.explicit_runtime,
+        flags.explicit_target,
+        !flags.additional_runtimes.is_empty(),
+        flags.additional_runtimes.contains_key(&Flavour::EMBEDDED),
+        flags.no_debug_bundle,
+        flags.recipe_root.is_some(),
+        flags.replay_view.telemetry.is_some(),
+        flags.emulator.is_some(),
+        flags.sysroot.is_some(),
+        flags.link_kit.is_some(),
+        flags.exec_helper.is_some(),
+        flags.recording_build.unwrap_or(false),
+        flags.workers.is_some(),
+        flags.release_manifest.is_some(),
+        flags.logical_charge_report.is_some(),
+        flags.release,
+    ]);
+    let effective = call::<Result<u8, String>>((7u8, command, kind_tag(output), mask))?;
+    admit_target(&flags.target, tag_kind(effective))?;
+    call((8u8, kind_tag(output), mask))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -593,24 +590,18 @@ pub(super) fn flavour(
     needs_recording: bool,
     output_kind: OutputKind,
 ) -> Result<Flavour, String> {
-    if let Some(sweep) = test_sweep
-        && (needs_recording || output_kind != OutputKind::Executable)
-    {
-        return Err(format!(
-            "test: --fail-each {} requires a non-recording executable",
-            sweep.name()
-        ));
-    }
+    let (obs, record, embedded) = call::<Result<(u8, bool, bool), String>>((
+        9u8,
+        observe,
+        charge_observation,
+        test_sweep.map(TestSweep::name),
+        needs_recording,
+        kind_tag(output_kind),
+    ))?;
     Ok(Flavour {
-        observation: if observe {
-            Observation::Prof
-        } else if charge_observation || test_sweep.is_some() {
-            Observation::Observed
-        } else {
-            Observation::None
-        },
-        record: needs_recording,
-        embedded: output_kind == OutputKind::StaticLibrary,
+        observation: [Observation::None, Observation::Observed, Observation::Prof][obs as usize],
+        record,
+        embedded,
     })
 }
 
@@ -639,17 +630,13 @@ pub(super) fn installed_std_image(
     } else {
         None
     };
-    if image_path.is_some() {
-        meter.result.image_selection = Some("image used: explicit image".into());
-    } else if installed_std.is_some() {
-        meter.result.image_selection = Some("image used: installed std product".into());
-    } else if source_libraries {
-        meter.result.image_selection = Some("source checked: explicit library source".into());
-    } else if installed.is_some() {
-        meter.result.image_selection = Some("source checked: no registered std product".into());
-    } else {
-        meter.result.image_selection = Some("source checked: no installed image".into());
-    }
+    meter.result.image_selection = Some(call((
+        10u8,
+        image_path.is_some(),
+        installed_std.is_some(),
+        source_libraries,
+        installed.is_some(),
+    )));
     Ok(installed_std)
 }
 
@@ -675,55 +662,11 @@ pub(super) fn recipe_backend(
     recipe: hirsel_core_ir::release_recipe::Backend,
     flag: Option<Backend>,
 ) -> Result<Backend, String> {
-    use hirsel_core_ir::release_recipe::Backend as RecipeBackend;
-    let backend = match recipe {
-        RecipeBackend::Cranelift => Backend::Cranelift,
-        RecipeBackend::Llvm => Backend::Llvm,
-    };
-    if flag.is_some_and(|flag| flag != backend) {
-        return Err("--backend differs from the recipe".into());
-    }
-    Ok(backend)
-}
-
-#[test]
-fn terminal_diagnostics_preserve_order_and_scalar_columns() {
-    use hirsel_core_driver::{
-        CheckRequest, Diagnostic, DiagnosticKind, RefusalCode, SourceFiles, SourceSite,
-    };
-    let temp = tempfile::tempdir().unwrap();
-    let request = CheckRequest::library_request(None, temp.path()).unwrap();
-    let files = SourceFiles::of(&request, Default::default());
-    let row = |kind, line: &str| {
-        let mut d = Diagnostic::error(kind, RefusalCode::CheckRefused, "message");
-        d.rule = Some("R".into());
-        d.primary = Some(SourceSite {
-            module: "test".into(),
-            span: hirsel_envelope::Span { start: 4, end: 6 },
-            line: Some(12),
-            column: Some(3),
-            end_line: Some(12),
-            end_column: Some(5),
-            line_text: Some(line.into()),
-        });
-        d
-    };
-    let (result, printed) = hirsel_guard::output::capture(|| {
-        super::launch::render_diagnostics(
-            &files,
-            &[row(DiagnosticKind::Refusal, "猫\tab\r\n")],
-            &[row(DiagnosticKind::Gap, " \u{2003}\t")],
-            &[row(DiagnosticKind::Resource, "x")],
-        )
-    });
-    result.unwrap().unwrap();
-    assert!(printed.out.is_empty());
-    assert_eq!(
-        String::from_utf8(printed.err).unwrap(),
-        concat!(
-            "test 4..6: R message\n  12 | 猫   ab\n     |     ^~\n",
-            "test 4..6: incomplete message\n",
-            "test 4..6: resource message\n  12 | x\n     |  ^\n",
-        )
-    );
+    let recipe_tag = u8::from(matches!(
+        recipe,
+        hirsel_core_ir::release_recipe::Backend::Llvm
+    ));
+    let flag_tag = flag.map(|b| u8::from(b == Backend::Llvm));
+    let tag = call::<Result<u8, String>>((11u8, recipe_tag, flag_tag))?;
+    Ok([Backend::Cranelift, Backend::Llvm][tag as usize])
 }

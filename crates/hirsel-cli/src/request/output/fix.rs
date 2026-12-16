@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
+#[path = "fix/tests.rs"]
 mod tests;
 
 /// Keep the base check's content-keyed parses and resolutions available to
