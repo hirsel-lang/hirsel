@@ -1,10 +1,14 @@
 # Embedding and Apple mobile targets
 
 Hirsel builds static libraries for embedding and generates Swift bindings packaged in a
-static XCFramework. An application uses the versioned C embed ABI to start a Hirsel
-program, call its exports, cancel observation and stop the runtime. Apple target records
-define the macOS and iOS static-library targets. The iOS simulator is qualified under
-[EMB-9](#emb-9-qualification).
+static XCFramework. A host uses the versioned C embed ABI (v4) to start a Place, open Frame
+Pipe sessions to the Place's in-process WebSocket server, and stop the runtime (EMB-4). A
+host client kernel, such as the generated Swift package's, speaks the client protocol over
+those sessions and owns calls and subscriptions (EMB-4). Cancellation is a client operation
+(EMB-5). None of these is a C call. Apple target records define the macOS and iOS static-library targets.
+[EMB-9](#emb-9-qualification) defines the simulator and macOS gates and the signed-device
+criteria. [Embedding verification](../../tools/tests/embed/VERIFICATION.md) lists which
+probes have a case and which are pending.
 
 ## EMB-1: Output kinds
 
@@ -860,6 +864,7 @@ object cannot link into a simulator archive or vice versa.
 ## EMB-9: Qualification
 
 The [Mac workflow](../../.github/workflows/mac-ci.yml) owns the simulator and macOS gates.
+It plans them only for a release cut (`tools/ci/mac_aggregate.py`).
 [Embedding verification](../../tools/tests/embed/VERIFICATION.md) lists their oracles and
 the signed-device qualification criteria. The simulator probe packages link a gate-only
 runtime archive (Cargo feature `embed-gate`) that adds Pipe controls: a one-shot pause

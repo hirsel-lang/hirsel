@@ -4,8 +4,12 @@
 
 ## Simulator and macOS oracles
 
-The [Mac workflow](../../../.github/workflows/mac-ci.yml) generates a Swift package,
-archives, headers and the symbol reference fixture. These are the qualification criteria.
+The [Mac workflow](../../../.github/workflows/mac-ci.yml) generates the Swift packages,
+archives, headers and the symbol reference fixture on Linux (`ios_inputs`, building
+`//:ios-gate-inputs`). Its `ios_simulator` job runs `tools/ci/ios_gate/link.py` and
+`tools/ci/ios_gate/test.py` on a `macos-26` runner. `tools/ci/mac_aggregate.py` plans both
+jobs only for a release cut; the scheduled and diagnostic plans skip them. These are the
+qualification criteria.
 
 1. **Check the XCFramework against Apple's tools.** Run `xcodebuild -create-xcframework`
    over the same three archives and headers. Compare its `Info.plist` with the driver's,
@@ -17,18 +21,21 @@ archives, headers and the symbol reference fixture. These are the qualification 
 2. **Check the symbol lists and two-library Swift link.** Probe 12 uses `nm --no-llvm-bc -gU` to require
    the eight EMB-4 operations and their product anchor as the complete unprefixed public
    inventory, read from the Mach-O symbol tables that ld links: Rust's compiler_builtins
-   members also embed LLVM bitcode newer than Xcode's reader. It also rejects obsolete ABI
-   symbols and callback thunks. Link the EMB-6 symbol reference
+   members also embed LLVM bitcode newer than Xcode's reader. It also rejects any
+   `hirsel_embed` symbol, prefixed or not, whose name contains `_v1_`, `callback` or
+   `thunk`. Link the EMB-6 symbol reference
    fixture against the iOS SDK for the device and the simulator. Also compile two generated
    Swift packages with equal binding projections in release mode (`-O`) and link both
    against both lazy archives in both link orders (`A, B` and `B, A`), asserting a
    duplicate `hirsel_embed_v4_*` link error in both orders (EMB-1, EMB-5).
-3. **Prepare a simulator.** Run `xcrun simctl list runtimes`, pin the simulator runtime it
-   found (never a version written blind), and create a disposable simulator. Add the TLS
+3. **Prepare a simulator.** Run `xcrun simctl list runtimes`, pin the newest available iOS
+   runtime at or above 26.0 that it found (never a version written blind), and create a
+   disposable simulator with an iPhone device type that runtime supports. Add the TLS
    test CA to that simulator's trust store (`xcrun simctl keychain <udid> add-root-cert`).
 4. **Run the test.** Build a minimal SwiftUI host with an XCTest target that depends on the
-   **generated package as SwiftPM resolves it**. Run it with `xcodebuild test` on the
-   simulator and on macOS with ASan and TSan in separate builds. The test checks:
+   **generated package as SwiftPM resolves it**. Run it with `xcodebuild test` on macOS in
+   two builds, one under ASan and one under TSan, and on the simulator without a sanitizer.
+   The test checks:
    - the start path, including the anchor and the projection fingerprint: the SHA-256 of
      the shipped `projection.json` equals the generated `manifest_fp` and the projection
      the linked library's `hirsel_embed_v4_manifest` gives;
@@ -44,15 +51,15 @@ archives, headers and the symbol reference fixture. These are the qualification 
        wrong name, expired leaf and not-yet-valid leaf give their named variants; a `Roots`
        grant with another digest is `Denied`;
      - **on hosts deliberately provisioned with the private test CA** (the disposable
-       simulator above, and macOS only when the CI job explicitly provisions trust for that
-       test CA): the test CA's leaf also succeeds under `Trust.System` and gives
-       `NameMismatch`, `Expired` and `NotYetValid` against it;
+       simulator above; `test.py` provisions no other host): the test CA's leaf also
+       succeeds under `Trust.System` and gives `NameMismatch`, `Expired` and `NotYetValid`
+       against it;
    - a stop and a second start, after which the old session handle returns
      `HIRSEL_STOPPED` and a new call succeeds;
    - the `Welcome.target` each slice reports.
 
-   The same XCTest runs on the macOS slice without a simulator (with the private-CA-under-
-   `Trust.System` assertion scoped to whether the macOS host provisioned that CA).
+   The same XCTest runs on the macOS slice without a simulator. `TLSTests.swift` compiles
+   the private-CA-under-`Trust.System` assertions only for the simulator.
 
 ## Frame Pipe probes
 
@@ -65,11 +72,11 @@ archives, headers and the symbol reference fixture. These are the qualification 
 | 5. Stale handles | After restart every operation through the old generation or its session returns stopped. The new generation serves requests. | `testPipe05StaleHandlesAfterRestart` |
 | 6. Backpressure | A paused Place forces AGAIN within the declared charge. Releasing the Place makes send ready. | Pending |
 | 7. Slow host | With a staged frame and 16 KiB of small frames behind it, reads pause, the Place sees backpressure and accounting stays bounded. | Pending |
-| 8. Close causes | Peer Close 1008, 1012 and 1013 beat EOF. Dial refusal, Place failure and decoder error each preserve their cause and code. | `testPipe08CloseCausesKeepPeerCode` covers connect refusal (4403) and a malformed Hello (protocol Close). Place-initiated 1012/1013, Place failure and decoder error are pending fixture controls. |
+| 8. Close causes | Peer Close 1008, 1012 and 1013 beat EOF. Dial refusal, Place failure and decoder error each preserve their cause and code. | `testPipe08CloseCausesKeepPeerCode` covers connect refusal (4403) and a malformed Hello (a peer Close of 1002, 1007 or 1008). Place-initiated 1012/1013, Place failure and decoder error are pending fixture controls. |
 | 9. Terminal progress | Hangup and stop deliver end readiness while the receive slot is full. | `testPipe09TerminalProgressAtCapacity` |
 | 10. Suspension | Suspend the process with a staged frame and parked waiter, then verify delivery and monotonic timeout behavior after resume. | `testPipe10SuspendedHostKeepsFrameAndCountsTimeout`: `test.py` stops the host for 6 s across a 3 s wait, which must return TIMEOUT within 1 s of resume with the frame still staged. Runs on macOS and the simulator; a signed device is not run. |
 | 11. Buffer lifetime | Caller-owned bytes remain readable after hangup and stop. | `testPipe11CopiedBufferOutlivesHangupAndStop` |
-| 12. Symbol inventory | Each archive has exactly the public v2 operations and anchor verified above. | `link.py` |
+| 12. Symbol inventory | Each archive's unprefixed public symbols are exactly the eight `hirsel_embed_v4_*` operations of EMB-4 and its product anchor (item 2). | `link.py` |
 | 13. Swift transport | Idle receives leave Swift cooperative workers available. Cancelling an awaiting task releases its reader. | `testPipe13IdleReadersReleaseOnCancellation` |
 
 The workflow publishes the Apple tool output, host OS and SDK builds, and
@@ -77,8 +84,8 @@ XCTest results with counts and names in `ios-simulator-gate-test-results`.
 
 | Target | Qualification |
 |---|---|
-| macOS arm64 ASan and TSan | Awaiting the Frame Pipe qualification run |
-| iOS arm64 simulator | Awaiting the Frame Pipe qualification run |
+| macOS arm64 ASan and TSan | Not qualified: probes 6 and 7 have no case and probe 8 is partial |
+| iOS arm64 simulator | Not qualified: probes 6 and 7 have no case and probe 8 is partial |
 | iOS arm64 signed device | not run: no named signed device |
 
 ## Signed device qualification criteria
