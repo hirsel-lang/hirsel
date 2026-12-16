@@ -462,5 +462,21 @@ export function signalLaws({signals,setup,ready,want,bytes,row,complete,delta,ba
       assert.deepEqual([at(sub),at(right.sub)],[12,21]);
       assert.deepEqual(changes.slice(1).map(({image})=>image.value.get('01').value.value[0]),[12]);
     },
+    // CLIENT-SPEC §4: an Ended naming one handle ends only that handle. Its tracked listener
+    // receives the reason in its last change, so no caller filters every publication for it.
+    async 'L-D3f_track_ends_with_reason'() {
+      const {sub,right,changes,server,committed,emit}=await board(true);
+      changes.length=0; right.changes.length=0;
+      const budget={tag:'Refused',value:{tag:'Budget',value:{requested:9n,available:4n}}};
+      server.emit(server.sockets.at(-1),{tag:'Ended',values:[0,budget]});
+      await settle();
+      assert.deepEqual([sub.value(),committed.value()],[{tag:'Ended'},{tag:'Ended'}]);
+      assert.deepEqual(changes.map(({change})=>change),[{invalidated:true,replaced:false,rows:[],ended:budget}]);
+      assert.deepEqual(right.changes,[]);
+      assert.equal(at(right.sub),20);
+      await emit(2,[delta(1,[row(0,1,21)])]);
+      assert.equal(changes.length,1,'an ended handle hears nothing after its reason');
+      assert.equal(at(right.sub),21);
+    },
   };
 }

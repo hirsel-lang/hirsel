@@ -605,7 +605,13 @@ publishes from its own frame clock.
 
 Use the `client/signals.js` adapter to project pending intents over a
 subscription. Track the committed handle with `signals(client, options).track(handle,
-listener)`. Register one synchronous preview per transact entry in
+listener)`. The listener receives `(signal, change)`. When an `Ended` publication
+names the handle, its last change sets `ended` to that publication's reason, a
+wire `SubscriptionEnd` such as `Refused(Budget(…))` or a client reason such as
+`'Revoked'` or `'CallerChanged'`. The listener hears nothing more for the handle,
+and other handles keep their images. A session end without a handle reaches
+`observeState`, not `ended`. Releasing the tracked handle yourself delivers no
+`ended`. Register one synchronous preview per transact entry in
 `options.previews`, keyed by the entry's canonical export key:
 
 ```ts
@@ -853,7 +859,14 @@ bytes for each Hello, including reconnects. The client passes a `CredentialReaso
 the one recovery after the place refused or expired the previous bytes. A durable
 device can return the same bytes each time. A source can renew on every connection
 over its lifetime. A managed open uses the managed wire's own frame codec and
-refuses an explicit `frame` option with `ManagedFrameGiven`. The optional `socket` and
+refuses an explicit `frame` option with `ManagedFrameGiven`. Its `client.admission`
+([CLIENT-SPEC §6.1](CLIENT-SPEC.md#61-managed-wire-admission-proposed-revision)) is set
+before `Ready` reaches any `observeState` listener, so a `Ready` listener reads the
+admission of the session that just became ready. In every other state it reads
+`undefined`. A call refused with `ClientError('CallDenied')`, submitted before admission
+or under `Subscribe` mode, was never queued: the client stored, listed and sent nothing
+for it, and no later session submits it, including one admitted with `Call` mode.
+To run the work, submit it again after a `Call` admission. The optional `socket` and
 `clock` override the platform drivers. `onPublication` and `client.observe`
 read the same ordered stream. A recovered call's Fate arrives there like any
 other. `client.observeState` reports each connection state with the latest

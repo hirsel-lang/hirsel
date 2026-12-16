@@ -333,8 +333,13 @@ test('ordinary rebind never adopts managed work with matching Caller bytes', asy
 test('managed admission governs both call slots and both views by mode', async t => {
   for (const [mode, recovery] of [[1, 0], [2, 0], [2, 1]]) {
     const {client, link} = await tab(t, new sdk.MemoryStorage(), true, [edit, read, editOther, readOther]);
+    // A Ready listener reads the admission its session runs under.
+    const atReady = [];
+    client.observeState(state => { if (state === 'Ready') atReady.push(client.admission); });
     await link.welcome(alice, [mode, recovery]);
-    assert.deepEqual(client.admission, {mode: mode === 1 ? 'Subscribe' : 'Call', recovery: recovery === 1});
+    const granted = {mode: mode === 1 ? 'Subscribe' : 'Call', recovery: recovery === 1};
+    assert.deepEqual(atReady, [granted]);
+    assert.deepEqual(client.admission, granted);
     for (const want of [read, readOther]) client.subscribe(want, bytes(4));
     await drain();
     assert.deepEqual(link.sent.filter(f => f.tag === 'Subscribe').map(f => f.values[1]), [1, 3]);

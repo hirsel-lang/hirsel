@@ -4,6 +4,9 @@
 import { applyImage, freezeDecoded, invalidation, key, sameImageValue, slotEdits, subscriptionHandle, subscriptionReader } from './image.js';
 import { equal } from './bindings.js';
 /**
+ * @import {SubscriptionEnd} from './outcome.js'
+ */
+/**
  * @import {Want} from './protocol/frame.js'
  */
 /**
@@ -26,6 +29,12 @@ import { fatePositions } from './publication.js';
 /**
  * @typedef {Folded & {readonly project: (projection: Projection) => void}} Preview
  */
+/**
+ * @template V
+ * @template {object} Slots
+ * @typedef {Change<V, Slots> & { readonly ended?: SubscriptionEnd | string }} TrackedChange
+ */
+const quiet = Object.freeze({ replaced: false, rows: Object.freeze([]) });
 /**
  * @typedef {'open' | 'decided' | 'withheld'} Standing
  */
@@ -202,7 +211,7 @@ function applyProjection(preview, layer, handles, admit) {
   want?: Want;
   args?: Uint8Array;
   signal?: object;
-  notify(change: ImageChange): void;
+  notify(change: TrackedChange<unknown, ImageSlots>): void;
 }} View
  */
 /**
@@ -401,14 +410,17 @@ export function signals(session, { previews: registry = {}, onError } = {}) {
                 previews.delete(preview.id);
         }
         /**
-         * @type {{view: View; change: ImageChange}[]}
+         * @type {{view: View; change: TrackedChange<unknown, ImageSlots>}[]}
          */
         const notifications = [];
         for (const [id, view] of views) {
             view.active = view.committed.active;
             const replaced = unit?.tag === 'Batch' && unit.content.some(row => row.handle === id && row.change.replaced);
             const change = reconcile(view, layer.get(view), next.get(view), replaced);
-            if (change)
+            // The Ended publication that names this handle carries its reason in the handle's last change.
+            if (unit?.tag === 'Ended' && unit.handle === id && !view.active)
+                notifications.push({ view, change: Object.freeze({ ...change ?? quiet, ended: unit.reason }) });
+            else if (change)
                 notifications.push({ view, change });
             if (!view.active)
                 views.delete(id);
@@ -448,7 +460,7 @@ export function signals(session, { previews: registry = {}, onError } = {}) {
      * @template {object} Slots
      * @template {Record<keyof Slots, unknown>} Keys
      * @param {Subscription<V, Slots, Keys>} sub
-     * @param {(signal: Subscription<V, Slots, Keys>, change: Change<V, Slots>) => void} receive
+     * @param {(signal: Subscription<V, Slots, Keys>, change: TrackedChange<V, Slots>) => void} receive
      * @returns {Subscription<V, Slots, Keys>}
      */
     function attach(sub, receive) {
@@ -462,7 +474,7 @@ export function signals(session, { previews: registry = {}, onError } = {}) {
             want: reader.state.want, args: reader.state.args,
             // A projection over a restored image is not current either.
             get restored() { return reader.state.restored; }, notify: change => receive(signal, (/**
-             * @type {Change<V, Slots>}
+             * @type {TrackedChange<V, Slots>}
              */
             (change))) };
         const signal = (/**
@@ -485,7 +497,7 @@ export function signals(session, { previews: registry = {}, onError } = {}) {
          * @template {object} Slots
          * @template {Record<keyof Slots, unknown>} Keys
          * @param {Subscription<V, Slots, Keys>} sub
-         * @param {(signal: Subscription<V, Slots, Keys>, change: Change<V, Slots>) => void} receive
+         * @param {(signal: Subscription<V, Slots, Keys>, change: TrackedChange<V, Slots>) => void} receive
          * @returns {Subscription<V, Slots, Keys>}
          */
         track(sub, receive) {

@@ -1,4 +1,5 @@
 import { type Change, type Frozen, type Proof, type Subscription } from './image.js';
+import type { SubscriptionEnd } from './outcome.js';
 import type { PendingIntent } from './protocol/step.js';
 import { type Publications } from './publication.js';
 export interface Projection {
@@ -6,6 +7,12 @@ export interface Projection {
     put<V, Slots extends object, Keys extends Record<keyof Slots, unknown>, S extends keyof Slots>(sub: Subscription<V, Slots, Keys>, slot: S, key: NoInfer<Keys[S]>, row: NoInfer<Slots[S]>): void;
     delete<V, Slots extends object, Keys extends Record<keyof Slots, unknown>, S extends keyof Slots>(sub: Subscription<V, Slots, Keys>, slot: S, key: NoInfer<Keys[S]>): void;
     value<V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(sub: Subscription<V, Slots, Keys>, value: NoInfer<V>): void;
+}
+/** What a tracked listener receives. `ended` is set on the last change for a handle whose
+ * subscription ended: the reason of the `Ended` publication that named the handle, a wire
+ * `SubscriptionEnd` or a client reason such as `'Revoked'` or `'CallerChanged'`. */
+export interface TrackedChange<V, Slots extends object> extends Change<V, Slots> {
+    readonly ended?: SubscriptionEnd | string;
 }
 export type Standing = 'open' | 'decided' | 'withheld';
 export interface Folded {
@@ -36,6 +43,6 @@ export interface PreviewSession extends Publications {
  * Every unsettled stored intent of an entry in `options.previews`, submitted here or restored from
  * storage, is projected in submission order; any other intent shows only as pending. */
 export declare function signals(session: PreviewSession, { previews: registry, onError }?: SignalOptions): {
-    track<V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(sub: Subscription<V, Slots, Keys>, receive: (signal: Subscription<V, Slots, Keys>, change: Change<V, Slots>) => void): Subscription<V, Slots, Keys>;
+    track<V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(sub: Subscription<V, Slots, Keys>, receive: (signal: Subscription<V, Slots, Keys>, change: TrackedChange<V, Slots>) => void): Subscription<V, Slots, Keys>;
     close(): void;
 };

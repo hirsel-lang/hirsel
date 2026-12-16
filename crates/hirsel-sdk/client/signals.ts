@@ -2,6 +2,7 @@ import {applyImage, freezeDecoded, invalidation, key, sameImageValue, slotEdits,
   type Change, type Frozen, type ImageChange, type ImageEdits, type ImageSlots, type ImageState, type Proof,
   type RowChange, type Sub, type Subscription} from './image.js';
 import {equal} from './bindings.js';
+import type {SubscriptionEnd} from './outcome.js';
 import type {Want} from './protocol/frame.js';
 import type {PendingIntent} from './protocol/step.js';
 import {fatePositions, type Publication, type Publications} from './publication.js';
@@ -18,6 +19,14 @@ export interface Projection {
 }
 type Layer = Map<View, ImageEdits>;
 type Preview = Folded & {readonly project: (projection: Projection) => void};
+
+/** What a tracked listener receives. `ended` is set on the last change for a handle whose
+ * subscription ended: the reason of the `Ended` publication that named the handle, a wire
+ * `SubscriptionEnd` or a client reason such as `'Revoked'` or `'CallerChanged'`. */
+export interface TrackedChange<V, Slots extends object> extends Change<V, Slots> {
+  readonly ended?: SubscriptionEnd | string;
+}
+const quiet = Object.freeze({replaced: false, rows: Object.freeze([])});
 
 export type Standing = 'open' | 'decided' | 'withheld';
 // One stored intent as the fold sees it: its queue token, its position once it has one, whether it
@@ -143,7 +152,7 @@ type View = ImageState & {
   want?: Want;
   args?: Uint8Array;
   signal?: object;
-  notify(change: ImageChange): void;
+  notify(change: TrackedChange<unknown, ImageSlots>): void;
 };
 
 function reconcile(view: View, previous?: ImageEdits, next?: ImageEdits, replaced = false): ImageChange | undefined {
@@ -251,12 +260,15 @@ export function signals(session: PreviewSession, {previews: registry = {}, onErr
       // A delivered success stays projected until every image it touches includes it.
       if (preview.decided && (!owed || touched.length === 0)) previews.delete(preview.id);
     }
-    const notifications: {view: View; change: ImageChange}[] = [];
+    const notifications: {view: View; change: TrackedChange<unknown, ImageSlots>}[] = [];
     for (const [id, view] of views) {
       view.active = view.committed.active;
       const replaced = unit?.tag === 'Batch' && unit.content.some(row => row.handle === id && row.change.replaced);
       const change = reconcile(view, layer.get(view), next.get(view), replaced);
-      if (change) notifications.push({view, change});
+      // The Ended publication that names this handle carries its reason in the handle's last change.
+      if (unit?.tag === 'Ended' && unit.handle === id && !view.active)
+        notifications.push({view, change: Object.freeze({...change ?? quiet, ended: unit.reason})});
+      else if (change) notifications.push({view, change});
       if (!view.active) views.delete(id);
     }
     layer = next;
@@ -287,13 +299,13 @@ export function signals(session: PreviewSession, {previews: registry = {}, onErr
   const stopIntents = session.observeIntents(() => refresh());
 
   function attach<V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(sub: Subscription<V, Slots, Keys>,
-    receive: (signal: Subscription<V, Slots, Keys>, change: Change<V, Slots>) => void): Subscription<V, Slots, Keys> {
+    receive: (signal: Subscription<V, Slots, Keys>, change: TrackedChange<V, Slots>) => void): Subscription<V, Slots, Keys> {
     const reader = subscriptionReader(sub);
     if (!reader || views.has(sub.id)) throw new TypeError('Expected a new session subscription');
     const view: View = {committed: reader.state, codec: reader.codec, active: true, handle: sub.id,
       want: reader.state.want, args: reader.state.args,
       // A projection over a restored image is not current either.
-      get restored() { return reader.state.restored; }, notify: change => receive(signal, change as Change<V, Slots>)};
+      get restored() { return reader.state.restored; }, notify: change => receive(signal, change as TrackedChange<V, Slots>)};
     const signal = subscriptionHandle<V, Slots, Keys>(view, reader.codec, () => {
       sub.unsubscribe();
       views.delete(sub.id);
@@ -308,7 +320,7 @@ export function signals(session: PreviewSession, {previews: registry = {}, onErr
 
   return {
     track<V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(sub: Subscription<V, Slots, Keys>,
-      receive: (signal: Subscription<V, Slots, Keys>, change: Change<V, Slots>) => void): Subscription<V, Slots, Keys> {
+      receive: (signal: Subscription<V, Slots, Keys>, change: TrackedChange<V, Slots>) => void): Subscription<V, Slots, Keys> {
       const signal = attach(sub, receive);
       refresh();
       return signal;
