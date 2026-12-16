@@ -21,12 +21,8 @@
 //! `InstalledDir` grant of a member must name a delivered directory, or the build refuses
 //! rather than ship a start that fails. A hosted start has no installation, so a Place or
 //! job keeps its `ReadOnlyDir` and the manifest records its slot with no installed grant.
-mod native;
 #[cfg(test)]
 mod tests;
-
-pub use native::Native;
-pub(crate) use native::{image_request, package_flags};
 
 use hirsel_config_schema::{
     Config, Limits, exec_v1,
@@ -838,4 +834,141 @@ fn contained(workspace: &Path, relative: &str) -> Result<Vec<u8>, String> {
         }
     }
     std::fs::read(&path).map_err(|e| format!("{relative}: {e}"))
+}
+
+const IMAGE_CHILD: &str = "HIRSEL_APP_IMAGE_CHILD";
+
+#[derive(Serialize)]
+enum Image<'a> {
+    Begin(bool),
+    Launcher(&'a str, &'a str),
+    Packages(Option<String>, (bool, bool, bool)),
+    Command {
+        package: &'a [u8],
+        target: &'a str,
+        output: &'a [u8],
+        packages: &'a [String],
+        entry: Option<&'a str>,
+        assets: &'a [String],
+        ceiling: Option<&'a [String]>,
+        grant: Option<String>,
+    },
+    Parse(&'a [String]),
+}
+
+fn image_plan<T: serde::de::DeserializeOwned>(input: Image<'_>) -> Result<T, String> {
+    use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.app-image.v1",
+        include_bytes!(concat!("../../app-image.", "ir")),
+        include_bytes!(concat!("../../app-image.", "digest")),
+        encode_fixed(&input).map_err(|e| e.to_string())?,
+    )?;
+    read_fixed(&bytes).map_err(|e| e.to_string())?
+}
+
+pub struct Native {
+    hirsel: PathBuf,
+    packages: Vec<String>,
+    scratch: tempfile::TempDir,
+    count: usize,
+}
+
+impl Native {
+    pub fn current(packages: Vec<String>) -> std::io::Result<Self> {
+        image_plan::<()>(Image::Begin(std::env::var_os(IMAGE_CHILD).is_some()))
+            .map_err(std::io::Error::other)?;
+        Ok(Self {
+            hirsel: std::env::current_exe()?,
+            packages,
+            scratch: tempfile::tempdir()?,
+            count: 0,
+        })
+    }
+}
+
+impl Builder for Native {
+    fn image(&mut self, unit: &Unit<'_>) -> Result<Vec<u8>, String> {
+        self.count += 1;
+        let output = self.scratch.path().join(format!("image-{}", self.count));
+        let status = build_command(&self.hirsel, &self.packages, unit, &output)?
+            .status()
+            .map_err(|e| format!("{}: hirsel build: {e}", unit.key))?;
+        if !status.success() {
+            return Err(format!("{}: hirsel build failed: {status}", unit.key));
+        }
+        std::fs::read(&output).map_err(|e| format!("{}: {e}", unit.key))
+    }
+
+    fn launcher(&mut self, target: &str) -> Result<Vec<u8>, String> {
+        let host = hirsel_core_driver::host::HOST_TARGET.triple();
+        image_plan::<()>(Image::Launcher(target, host))?;
+        std::fs::read(&self.hirsel).map_err(|e| format!("launcher: {e}"))
+    }
+}
+
+pub(crate) fn package_flags(
+    store: Option<&Path>,
+    modes: (bool, bool, bool),
+) -> std::io::Result<Vec<String>> {
+    let path = store.map(std::path::absolute).transpose()?;
+    let store = path.map(|p| p.to_string_lossy().into_owned());
+    image_plan(Image::Packages(store, modes)).map_err(std::io::Error::other)
+}
+
+fn build_command(
+    hirsel: &Path,
+    packages: &[String],
+    unit: &Unit<'_>,
+    output: &Path,
+) -> Result<std::process::Command, String> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut command = hirsel_cli_launcher::compiler_command(hirsel);
+    let grant = if let Some(exec) = unit.exec {
+        command.current_dir(exec.root);
+        Some(exec.grant().map_err(|e| format!("{}: {e}", unit.key))?)
+    } else {
+        None
+    };
+    let args: Vec<Vec<u8>> = image_plan(Image::Command {
+        package: unit.package.as_os_str().as_bytes(),
+        target: unit.target,
+        output: output.as_os_str().as_bytes(),
+        packages,
+        entry: unit.entry,
+        assets: unit.assets,
+        ceiling: unit.ceiling,
+        grant,
+    })?;
+    // A nested build routed back to the resident would wait behind its parent.
+    command
+        .env(crate::resident::NO_RESIDENT_VARIABLE, "1")
+        .env(IMAGE_CHILD, "1")
+        .stdout(std::io::stderr())
+        .args(args.into_iter().map(std::ffi::OsString::from_vec));
+    Ok(command)
+}
+
+pub(crate) fn image_request(
+    args: &[String],
+) -> Result<Option<hirsel_cli_args::Request<hirsel_cli_args::CompilerOption>>, String> {
+    use hirsel_cli_args::{Action, CompilerOption, Invocation};
+    let [worker, rest @ ..] = args else {
+        return Ok(None);
+    };
+    if worker != "--build-app-image" {
+        return Ok(None);
+    }
+    let (build, assets, ceiling): (Vec<String>, Vec<String>, Option<String>) =
+        image_plan(Image::Parse(rest))?;
+    let Action::Invoke(Invocation::Compiler(mut request)) = hirsel_cli_args::parse(build)? else {
+        return Err("invalid App image build request".into());
+    };
+    request
+        .options
+        .extend(assets.into_iter().map(CompilerOption::AppImageAsset));
+    request
+        .options
+        .extend(ceiling.map(CompilerOption::AppImageCeiling));
+    Ok(Some(request))
 }

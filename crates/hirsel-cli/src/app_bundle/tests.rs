@@ -555,8 +555,8 @@ fn app_bundle_nested_build_bypasses_the_resident_compiler() {
         }),
         ceiling: Some(&ceiling),
     };
-    let packages = native::package_flags(Some(Path::new("packages")), (true, true, false)).unwrap();
-    let command = native::build_command(
+    let packages = package_flags(Some(Path::new("packages")), (true, true, false)).unwrap();
+    let command = build_command(
         Path::new("/bin/hirsel"),
         &packages,
         &unit,
@@ -610,7 +610,7 @@ fn root_member_image_never_reenters_app_selection() {
         exec: None,
         ceiling: None,
     };
-    let command = native::build_command(
+    let command = build_command(
         Path::new("/bin/hirsel"),
         &[],
         &unit,
@@ -637,4 +637,52 @@ fn root_member_image_never_reenters_app_selection() {
     assert!(image_request(&args).is_err());
     args[0] = "build".into();
     assert!(image_request(&args).unwrap().is_none());
+}
+
+#[test]
+fn app_image_preserves_private_slots_empty_ceiling_and_opaque_output() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let assets = ["config".to_owned(), "themes".to_owned()];
+    let unit = Unit {
+        key: "editor",
+        role: Role::Program,
+        package: PathBuf::from("/ws/editor"),
+        entry: Some("example@1/editor/main"),
+        assets: &assets,
+        target: hirsel_core_net::exec::HOST_TARGET,
+        exec: None,
+        ceiling: Some(&[]),
+    };
+    let packages = package_flags(None, (false, false, true)).unwrap();
+    assert_eq!(packages, ["--frozen"]);
+    let opaque = std::ffi::OsStr::from_bytes(b"/out/\xff");
+    let command = build_command(Path::new("/hirsel"), &packages, &unit, Path::new(opaque)).unwrap();
+    assert_eq!(command.get_args().nth(5), Some(opaque));
+    let command =
+        build_command(Path::new("/hirsel"), &packages, &unit, Path::new("/image")).unwrap();
+    let mut args: Vec<_> = command
+        .get_args()
+        .map(|a| a.to_str().unwrap().to_owned())
+        .collect();
+    let request = image_request(&args).unwrap().unwrap();
+    assert!(request.options.ends_with(&[
+        CompilerOption::AppImageAsset("config".into()),
+        CompilerOption::AppImageAsset("themes".into()),
+        CompilerOption::AppImageCeiling(String::new()),
+    ]));
+    args.extend(["--asset".into(), "late".into()]);
+    assert_eq!(
+        image_request(&args).err().as_deref(),
+        Some("invalid App image build request")
+    );
+}
+
+#[test]
+fn app_image_foreign_launcher_requires_a_release_asset() {
+    let mut native = Native::current(Vec::new()).unwrap();
+    assert_eq!(
+        native.launcher("other").unwrap_err(),
+        "a bundle for other needs that target's hirsel-launcher release asset"
+    );
 }

@@ -168,6 +168,7 @@ fn main() -> io::Result<()> {
             "launch_config" => "hirsel.launch-config.v1",
             "test_report" => "hirsel.test-report.v1",
             "lean_bindings" => "hirsel.lean-bindings.v1",
+            "app_image" => "hirsel.app-image.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
             "interface_view" => "hirsel.interface-view.v1",
