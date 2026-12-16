@@ -127,7 +127,7 @@ impl DirRequests {
             .entry_decl(test)
             .map_err(|error| error.to_string())?;
         let mut directories = runs.for_test(test).1.directories.clone();
-        super::selection::bind_fixtures(
+        super::bind_fixtures(
             &decl.parameters,
             &runs.fixtures,
             &mut directories,

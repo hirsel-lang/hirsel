@@ -21,7 +21,6 @@ mod progress;
 pub use progress::interactive_progress;
 mod rebind_dir;
 mod replay;
-mod selection;
 pub mod session;
 pub mod sim_minimize;
 mod slots;
@@ -31,12 +30,13 @@ mod tapes;
 pub use cache::{Recorded, TestCache};
 use coverage::CoverageCapture;
 pub use coverage::{Flags, RunCoverage, Session, header, records};
+use harness::{bind_fixtures, configure, needs_exclusive_run};
+pub use harness::{instances, recorded_instances, select_tests};
 use launch::Observe;
 pub use launch::{LaunchSpec, Plan, Ran, Steps, UNIT_STACK, drive};
 pub(crate) use laws::LawReport;
 pub use laws::Reach;
 pub use rebind_dir::{DirRebindings, DirRequests, ReboundTestDirs};
-pub use selection::{instances, recorded_instances, select_tests};
 pub use session::Prepare;
 pub use session::TestSession;
 pub use sim_minimize::SimFailureInfo;
@@ -971,7 +971,7 @@ impl<'product> TestProduct<'product> {
 
     fn test_needs_exclusive_run(&self, test: &DefPath, options: &NativeOptions) -> bool {
         let options = self.granted(test, options);
-        selection::needs_exclusive_run(&self.0, test, &options)
+        needs_exclusive_run(&self.0, test, &options)
     }
 }
 

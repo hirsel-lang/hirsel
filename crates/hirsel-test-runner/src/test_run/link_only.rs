@@ -1,5 +1,5 @@
 use super::StagedBatch;
-use super::{Runner, StagedBuild, TestLaunch, TestProduct, selection::configure};
+use super::{Runner, StagedBuild, TestLaunch, TestProduct, configure};
 use hirsel_core_driver::{CheckProduct, NativeStop, native::Backend, native::NativeOptions};
 use hirsel_core_ids::DefPath;
 use hirsel_pkg::package_dir::TestRuns;

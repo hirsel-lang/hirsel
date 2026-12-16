@@ -635,7 +635,7 @@ impl TestSession {
             1
         };
         let configure = |test: &DefPath, seeded, engine: Engine| {
-            let mut configured = super::selection::configure(
+            let mut configured = super::configure(
                 product,
                 runs,
                 options,
