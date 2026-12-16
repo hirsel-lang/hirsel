@@ -12,7 +12,14 @@ type PooledCreditOption = {tag: 'Some'; value: CallCredit};
 interface BatchSlot {
   readonly frame: Batch;
   readonly credit: PooledCreditOption;
+  bytes: number;
 }
+const replySlots = new WeakMap<Batch, BatchSlot>();
+
+export function replyBytes(frame: Batch): number | undefined {
+  return replySlots.get(frame)?.bytes;
+}
+
 // Reusable wire-frame shells strictly bounded to a single Incoming drain turn.
 // Every reply payload (`Uint8Array`) and `Returned` outcome is freshly allocated and owned.
 class FramePool {
@@ -25,11 +32,16 @@ class FramePool {
   private readonly credits: CreditFrame[] = [];
   private creditUsed = 0;
 
-  takeBatch(): BatchSlot {
-    if (this.batchUsed < this.batches.length) return this.batches[this.batchUsed++];
+  takeBatch(bytes: number): BatchSlot {
+    if (this.batchUsed < this.batches.length) {
+      const slot = this.batches[this.batchUsed++];
+      slot.bytes = bytes;
+      return slot;
+    }
     const credit: PooledCreditOption = {tag: 'Some', value: {calls: 0n, byte_count: 0n, share_calls: 0, share_bytes: 0n}};
     const frame: Batch = {tag: 'Batch', values: [0n, holderServer, 0n, emptyList, [], emptyList, [], noCredit, noCredit]};
-    const slot: BatchSlot = {frame, credit};
+    const slot: BatchSlot = {frame, credit, bytes};
+    replySlots.set(frame, slot);
     this.batches.push(slot);
     this.batchUsed++;
     return slot;
@@ -161,7 +173,7 @@ function decodeReplyBatch(bytes: Uint8Array, pool: FramePool): Batch | undefined
     const creditTag = readU32(bytes, scan);
     const roundAt = creditTag === 0 ? scan + 4 : scan + 32;
     if (creditTag > 1 || roundAt + 4 !== bytes.byteLength || readU32(bytes, roundAt) !== 0) return;
-    const slot = pool.takeBatch(), {values} = slot.frame;
+    const slot = pool.takeBatch(bytes.byteLength), {values} = slot.frame;
     const outcome: ReturnedOutcome = {tag: 'Returned', value: copyPayload(bytes, 84, length)};
     values[6].push(pool.takeOrdered(readU64(bytes, 40), readU64(bytes, 48), readU64(bytes, 56), readU64(bytes, 64), decidedTags[result], outcome));
     values[0] = readU64(bytes, 4);
@@ -194,7 +206,7 @@ function decodeReplyBatch(bytes: Uint8Array, pool: FramePool): Batch | undefined
   const creditTag = readU32(bytes, scan);
   const roundAt = creditTag === 0 ? scan + 4 : scan + 32;
   if (creditTag > 1 || roundAt + 4 !== bytes.byteLength || readU32(bytes, roundAt) !== 0) return;
-  const slot = pool.takeBatch();
+  const slot = pool.takeBatch(bytes.byteLength);
   const {values} = slot.frame;
   const done = values[4], ordered = values[6];
   for (let i = 0; i < count; i++) {

@@ -2,6 +2,7 @@ import type {Item} from './queues.js';
 import type {QueueReply} from './protocol/frame.js';
 import {eventCallback} from './event.js';
 import {empty} from './fifo.js';
+import {replyBytes} from './inbox.js';
 import type {BatchFrame, Proof, Sub} from './image.js';
 import {frameFitCost, frameFits, publishBatchDirect, releaseBatchDirect, type KernelEvent, type KernelState, type Transition} from './kernel.js';
 import type {Completion, Lane, Waiter} from './lanes.js';
@@ -220,11 +221,16 @@ export class PublicationDriver {
       let count = 0, prior = phase.version;
       const state = this.session.state();
       const costs = this.scratchFrameCosts;
+      const open = state.open;
+      const roomBytes = open ? open.hard.bytes - open.reserve.bytes : 0n;
+      const roomWork = open ? open.hard.work - open.reserve.work : 0n;
       for (; count < frames.length; count++) {
         const frame = frames[count], version = frame.values[0];
-        if (version < prior) break;
-        const bytes = frameFitCost(state, frame);
-        if (bytes < 0) break;
+        if (version < prior || !open || state.ended) break;
+        // The native decoder has checked every byte and only ordered replies contribute work.
+        const encoded = replyBytes(frame);
+        const bytes = encoded ?? frameFitCost(state, frame);
+        if (bytes < 0 || (encoded !== undefined && (bytes > roomBytes || frame.values[6].length > roomWork))) break;
         costs[count] = bytes;
         prior = version;
       }

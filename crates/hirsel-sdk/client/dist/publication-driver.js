@@ -6,6 +6,7 @@
  */
 import { eventCallback } from './event.js';
 import { empty } from './fifo.js';
+import { replyBytes } from './inbox.js';
 /**
  * @import {BatchFrame, Proof, Sub} from './image.js'
  */
@@ -359,12 +360,17 @@ export class PublicationDriver {
             let count = 0, prior = phase.version;
             const state = this.session.state();
             const costs = this.scratchFrameCosts;
+            const open = state.open;
+            const roomBytes = open ? open.hard.bytes - open.reserve.bytes : 0n;
+            const roomWork = open ? open.hard.work - open.reserve.work : 0n;
             for (; count < frames.length; count++) {
                 const frame = frames[count], version = frame.values[0];
-                if (version < prior)
+                if (version < prior || !open || state.ended)
                     break;
-                const bytes = frameFitCost(state, frame);
-                if (bytes < 0)
+                // The native decoder has checked every byte and only ordered replies contribute work.
+                const encoded = replyBytes(frame);
+                const bytes = encoded ?? frameFitCost(state, frame);
+                if (bytes < 0 || (encoded !== undefined && (bytes > roomBytes || frame.values[6].length > roomWork)))
                     break;
                 costs[count] = bytes;
                 prior = version;

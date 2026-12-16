@@ -3,6 +3,7 @@ import { Frame } from './protocol/frame.js';
 type Batch = Extract<Frame, {
     tag: 'Batch';
 }>;
+export declare function replyBytes(frame: Batch): number | undefined;
 interface Receive {
     schedule: (drain: () => void | Promise<void>) => void;
     frame: (frame: Frame) => void | Promise<void>;
