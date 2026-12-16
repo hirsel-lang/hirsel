@@ -36,7 +36,7 @@ def worker_units(work):
     if not reports < workers:
         raise SystemExit(f"unexpected report workers: {reports - workers}")
     audits = {"lean_audit", "test_report", "lean_syntax", "request_envelope", "eval_desk_package",
-              "dev_session_plan", "graph_delta"}
+              "dev_session_plan", "graph_delta", "rebind_plan"}
     groups = {"workers": workers - reports - audits, "reports": reports, "audits": audits}
     (work / "worker-groups").write_text("\n".join(groups) + "\ngraph\n")
     graph = ["core.sha3 sha3", "std.sha256 sha256", "std.float float", "std.float float-ieee", "std.float float-math"]
@@ -187,6 +187,9 @@ def check_workers(work, workers):
     compare("aws_endpoint", fields(b"https://s3.us-east-1.amazonaws.com", b"us-east-1"))
     compare("diagnostic", b"\x04\x01\x01" + fields(b"f") + words(9, 12))
 
+    observe(b"\0" + words(2) + fields(b"run", b"--rebind-dir=data=."), b"\1", "rebind_plan")
+    observe(b"\0" + words(3) + fields(b"run", b"--", b"--rebind-dir"), b"\0", "rebind_plan")
+    compare("rebind_plan", b"\1" + fields(b"run") + words(2) + fields(b"rebind", b"a=b", b"backend", b"native, eval "))
     app = fields(b"local/app") + tags(1)
     dep = fields(b"local/dep") + tags(2)
     delta = app + words(1) + app + words(0, 2) + app + b"\1\0" + words(1) + dep + dep + b"\1\0" + words(0)
