@@ -10,7 +10,11 @@ mod client;
 mod client_tests;
 mod server;
 pub(super) use server::serve;
+#[path = "remote_test/snapshot_worker.rs"]
 mod snapshot;
+#[cfg(test)]
+#[path = "remote_test/snapshot_tests.rs"]
+mod snapshot_tests;
 mod worker;
 
 pub(super) use self::client::client;
