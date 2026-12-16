@@ -472,9 +472,17 @@ pub(crate) fn explain(
 // Project only report fields. Captured streams, tapes and the rest of the
 // execution evidence stay in the original rows.
 pub(crate) fn failure_report(rows: &[serde_json::Value], machine: bool) -> io::Result<Vec<u8>> {
+    let mut facts = vec![u8::from(machine)];
+    failure_facts(&mut facts, rows)?;
+    if facts.len() == 1 {
+        return Ok(if machine { b"[]".to_vec() } else { Vec::new() });
+    }
+    test_report(facts)
+}
+
+pub(crate) fn failure_facts(facts: &mut Vec<u8>, rows: &[serde_json::Value]) -> io::Result<()> {
     use hirsel_core_ids::encoding::write_fixed_vec;
     use serde_json::Value;
-    let mut facts = vec![u8::from(machine)];
     for row in rows.iter().filter(|row| row["passed"] == false) {
         let failures: Vec<_> = row["failures"]
             .as_array()
@@ -485,7 +493,7 @@ pub(crate) fn failure_report(rows: &[serde_json::Value], machine: bool) -> io::R
         let failure = &row["failure"];
         let causes = failure["causes"].as_array().map_or(&[][..], Vec::as_slice);
         write_fixed_vec(
-            &mut facts,
+            facts,
             &(
                 row["definition"].as_str().unwrap_or("test"),
                 row["not_run"] == true,
@@ -500,7 +508,7 @@ pub(crate) fn failure_report(rows: &[serde_json::Value], machine: bool) -> io::R
         )?;
         for cause in std::iter::once(failure).chain(causes) {
             write_fixed_vec(
-                &mut facts,
+                facts,
                 &(
                     cause["kind"].as_str().unwrap_or("failure"),
                     cause["site"].as_str().unwrap_or_default(),
@@ -509,10 +517,7 @@ pub(crate) fn failure_report(rows: &[serde_json::Value], machine: bool) -> io::R
             )?;
         }
     }
-    if facts.len() == 1 {
-        return Ok(if machine { b"[]".to_vec() } else { Vec::new() });
-    }
-    test_report(facts)
+    Ok(())
 }
 
 pub(crate) fn reach_json(reach: &Reach) -> io::Result<serde_json::Value> {

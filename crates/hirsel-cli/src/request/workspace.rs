@@ -1,11 +1,33 @@
 use super::*;
+use crate::test_output::{failure_facts, test_report};
+use hirsel_core_ids::encoding::write_fixed_vec;
 use hirsel_pkg::{package_dir::MANIFEST, package_manifest::Manifest};
+use hirsel_test_runner::test_run::TestSession;
 use std::{collections::BTreeMap, io::Write};
 
-#[path = "workspace/report.rs"]
-mod report;
-use hirsel_test_runner::test_run::TestSession;
-use report::{MemberResult, Skip};
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Skip {
+    NotSelected,
+    NoTestSuite,
+    NoMatchingTests,
+}
+
+enum MemberResult {
+    Exit(i32),
+    Ran(i32, serde_json::Value),
+    Listed(crate::test_output::Listing),
+    Skipped(Skip),
+}
+
+impl MemberResult {
+    fn code(&self) -> i32 {
+        match self {
+            Self::Exit(code) | Self::Ran(code, _) => *code,
+            Self::Listed(_) | Self::Skipped(_) => 0,
+        }
+    }
+}
 
 /// A member's thread stack: twice the 8 MiB a lone request's main thread
 /// usually has, for the same check and walk.
@@ -274,7 +296,8 @@ fn run_manifest(
                 let _turn = turn.wait(k);
                 print_member_output(printed, list || json, Some(member))?;
                 if let (MemberResult::Skipped(reason), false) = (&result, list || json) {
-                    println!("skipped: {}", reason.message());
+                    hirsel_guard::output::stdout()
+                        .write_all(&test_report(vec![8, *reason as u8])?)?;
                 }
                 let result = if let Some(session) = session {
                     match conclude_member(*session, json) {
@@ -356,21 +379,12 @@ fn run_manifest(
     let exit_code = failed
         .first()
         .map_or(if no_failures_selected { 2 } else { 0 }, |&(_, code)| code);
-    if list {
-        report::print_listing(
-            members
-                .iter()
-                .zip(&results)
-                .map(|((member, _), result)| (member.as_str(), result)),
+    if list || json {
+        print_report(
+            members.iter().map(|(name, _)| name.as_str()),
+            results,
+            list,
             json,
-            exit_code,
-        )?;
-    } else if json {
-        report::print_run(
-            members
-                .iter()
-                .zip(results)
-                .map(|((member, _), result)| (member.as_str(), result)),
             exit_code,
         )?;
     }
@@ -389,6 +403,81 @@ fn run_manifest(
         }
     }
     conclude(Outcome::Exit(exit_code))
+}
+
+fn print_report<'a>(
+    members: impl Iterator<Item = &'a str>,
+    results: Vec<MemberResult>,
+    list: bool,
+    json: bool,
+    exit: i32,
+) -> std::io::Result<()> {
+    use hirsel_envelope::{
+        ContractMode, Diagnostic, Effect, Envelope, ExitClass, Refusal, RefusalCode, RetryPolicy,
+    };
+
+    let mut facts = vec![7];
+    write_fixed_vec(&mut facts, &(list, json, exit as u64))?;
+    for (member, result) in members.zip(&results) {
+        write_fixed_vec(&mut facts, member)?;
+        match result {
+            MemberResult::Skipped(reason) => facts.extend([0, *reason as u8]),
+            MemberResult::Listed(listing) => {
+                write_fixed_vec(&mut facts, &(1u8, listing.0.len()))?;
+                for (test, seed) in &listing.0 {
+                    write_fixed_vec(&mut facts, &(test.to_string(), seed))?;
+                }
+            }
+            MemberResult::Ran(code, report) => {
+                let rows = report["tests"].as_array().map_or(&[][..], Vec::as_slice);
+                let mut failures = Vec::new();
+                failure_facts(&mut failures, rows)?;
+                write_fixed_vec(&mut facts, &(2u8, *code as u64, !rows.is_empty(), failures))?;
+            }
+            MemberResult::Exit(code) => write_fixed_vec(&mut facts, &(3u8, *code as u64))?,
+        }
+    }
+    let bytes = test_report(facts)?;
+    if !json {
+        return hirsel_guard::output::stdout().write_all(&bytes);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Report {
+        contract: ContractMode,
+        outcome: String,
+        result: serde_json::Value,
+        diagnostics: Vec<Diagnostic>,
+        error: Option<(RefusalCode, String)>,
+    }
+    let mut report: Report = serde_json::from_slice(&bytes)?;
+    for (index, member) in results.into_iter().enumerate() {
+        if let MemberResult::Ran(_, mut evidence) = member {
+            let row = &mut report.result["members"][index];
+            evidence
+                .as_object_mut()
+                .unwrap()
+                .append(row.as_object_mut().unwrap());
+            *row = evidence;
+        }
+    }
+    let mut env = Envelope::ok("test", report.contract, Some(report.result));
+    if let Some((code, message)) = report.error {
+        env.fail_with_exit(
+            exit,
+            Refusal::new(
+                code,
+                ExitClass::from_exit(exit),
+                message,
+                RetryPolicy::None,
+                None,
+            ),
+            report.diagnostics,
+        );
+    } else {
+        env.outcome = hirsel_envelope::Outcome::new(report.outcome, Effect::None);
+    }
+    crate::test_output::emit_test_envelope(env)
 }
 
 fn print_member_output(

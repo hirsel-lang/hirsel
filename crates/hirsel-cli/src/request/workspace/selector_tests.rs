@@ -497,6 +497,17 @@ fn workspace_selectors_report_plans_and_verdicts() {
         let options = [mode, &["--exact", "local/child@1/gate/child_test"]].concat();
         let (envelope, err) = request(true, &options, 2);
         let report = &envelope["result"];
+        let (code, message) = if mode == ["--list"] {
+            (
+                "test_failed",
+                "workspace member child listing failed (exit 2)",
+            )
+        } else {
+            ("no_tests", "workspace member child failed (exit 2)")
+        };
+        assert_eq!(envelope["error"]["code"], code);
+        assert_eq!(envelope["diagnostics"][0]["code"], "test_failed");
+        assert_eq!(envelope["diagnostics"][0]["message"], message);
         assert_eq!(report["members"][2]["status"], "failed");
         assert_eq!(report["members"][2]["exit_code"], 2);
         assert!(
