@@ -516,23 +516,7 @@ pub(super) fn complete(
     let source = std::str::from_utf8(&text.bytes).ok()?;
     let offset = text.offset(position, encoding)?;
     let scanned = lex(source, &mut Symbols::default());
-    let tokens = scanned
-        .tokens
-        .iter()
-        .map(|t| {
-            let kind = match t.kind {
-                TokenKind::Ident => b'i',
-                TokenKind::Colon => b':',
-                TokenKind::LParen => b'(',
-                TokenKind::RParen => b')',
-                TokenKind::LBracket => b'[',
-                TokenKind::RBracket => b']',
-                k if k.is_trivia() => b'#',
-                _ => b'_',
-            };
-            (kind, t.span.start as usize, t.span.end as usize)
-        })
-        .collect::<Vec<_>>();
+    let tokens = super::navigation::cursor_tokens(&scanned.tokens);
     let (start, end, colon, closing): (usize, usize, bool, Option<String>) =
         project((4u8, offset, tokens))?;
     let mut probe = format!("{}hirsel_editor_cursor", source.get(..start)?);

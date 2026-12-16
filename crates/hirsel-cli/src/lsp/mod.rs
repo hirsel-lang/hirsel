@@ -1,4 +1,3 @@
-mod completion;
 mod config;
 mod diagnostics;
 mod documents;
@@ -10,9 +9,11 @@ mod navigation;
 mod protocol;
 mod references;
 mod rename;
+mod scope;
 mod semantic_tokens;
 mod signature_help;
 mod snapshot;
+mod suggestions;
 mod watch;
 mod workspace;
 
