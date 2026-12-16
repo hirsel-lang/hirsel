@@ -1,4 +1,5 @@
-use hirsel_core_ids::DefPath;
+use hirsel_core_driver::{CheckProduct, TripwireRow};
+use hirsel_core_ids::{DefPath, PackageId};
 use hirsel_core_layout::law::{CALLEES, CAMPAIGN, OBSERVATION_HEADER};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -423,4 +424,93 @@ fn prop_row<'a>(mut fields: impl Iterator<Item = &'a str>, places: &Sites) -> Op
         witnessed: BTreeMap::new(),
         kind: (class == "falsified").then_some(failure),
     })
+}
+
+pub struct Reach {
+    package: PackageId,
+    inventory: Result<Vec<TripwireRow>, String>,
+    reached: BTreeMap<String, [u64; 3]>,
+    unobserved: Option<String>,
+}
+
+impl Reach {
+    pub(super) fn new(product: &CheckProduct, package: PackageId) -> Self {
+        Self {
+            package,
+            inventory: product.tripwire_rows().map_err(|error| error.to_string()),
+            reached: BTreeMap::new(),
+            unobserved: None,
+        }
+    }
+
+    fn own(&self, row: &TripwireRow) -> bool {
+        !row.test_source && row.definition.0.package == self.package
+    }
+
+    pub(super) fn test(&mut self, test: &str, laws: Option<&LawReport>) -> Option<usize> {
+        let observation = match laws {
+            Some(LawReport::Observed(observation)) => observation,
+            Some(LawReport::Foreign) => return None,
+            Some(LawReport::Unobserved(cause)) => {
+                self.unobserved
+                    .get_or_insert_with(|| format!("{test} unobserved: {cause}"));
+                return None;
+            }
+            _ => {
+                self.unobserved
+                    .get_or_insert_with(|| format!("{test} unobserved"));
+                return None;
+            }
+        };
+        for (key, &[hits, second]) in observation.reach.iter().filter(|(_, c)| c[0] > 0) {
+            let total = self.reached.entry(key.clone()).or_default();
+            total[0] += 1;
+            total[1] = total[1].saturating_add(hits);
+            total[2] = if is_loop(key) {
+                total[2].max(second)
+            } else {
+                total[2].saturating_add(second)
+            };
+        }
+        let rows = self.inventory.as_ref().ok()?;
+        Some(
+            rows.iter()
+                .filter(|row| self.own(row))
+                .filter(|row| observation.reach.get(&row.key).is_some_and(|c| c[0] > 0))
+                .count(),
+        )
+    }
+
+    pub fn facts(&self, machine: bool) -> std::io::Result<Vec<u8>> {
+        use hirsel_core_ids::encoding::{encode_fixed, write_fixed_vec};
+        let package = format!("{}@{}", self.package.name, self.package.version);
+        let reason = match &self.inventory {
+            Ok(_) => self.unobserved.clone(),
+            Err(error) => Some(format!("tripwire inventory: {error}")),
+        };
+        let mut facts = encode_fixed(&(2u8, machine, package, reason))?;
+        for row in self.inventory.iter().flatten() {
+            let counts = self.reached.get(&row.key).copied().unwrap_or_default();
+            write_fixed_vec(
+                &mut facts,
+                &(
+                    row.definition.0.package == self.package,
+                    row.test_source,
+                    &row.key,
+                    row.kind,
+                    row.definition.to_string(),
+                    &row.file,
+                    u64::from(row.line),
+                    u64::from(row.col),
+                    counts,
+                ),
+            )?;
+        }
+        Ok(facts)
+    }
+}
+
+fn is_loop(key: &str) -> bool {
+    key.rsplit_once('#')
+        .is_some_and(|(_, site)| site.starts_with("loop"))
 }

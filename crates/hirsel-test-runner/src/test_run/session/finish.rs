@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_run::{
+    Reach,
     launch::{self, OutputBudget},
-    tripwires,
 };
 
 struct Finished {
@@ -9,7 +9,7 @@ struct Finished {
     summary: Summary,
     rows: Vec<serde_json::Value>,
     coverage: Option<crate::coverage::Report>,
-    reach: Option<(String, serde_json::Value)>,
+    reach: Option<Reach>,
     rebindings: Option<crate::test_run::DirRebindings>,
     remote: Option<hirsel_core_driver::remote::RemoteStatus>,
 }
@@ -143,7 +143,10 @@ impl TestSession {
         self.finish()
     }
 
-    pub fn conclude_json(self) -> Result<(i32, serde_json::Value), Box<dyn std::error::Error>> {
+    pub fn conclude_json(
+        self,
+        reach_json: fn(&Reach) -> io::Result<serde_json::Value>,
+    ) -> Result<(i32, serde_json::Value), Box<dyn std::error::Error>> {
         self.drive_local()?;
         self.finish_with(|_, _, finished| {
             Ok(json_report(
@@ -151,7 +154,7 @@ impl TestSession {
                 &finished.summary,
                 &finished.rows,
                 finished.coverage.as_ref(),
-                finished.reach.as_ref(),
+                finished.reach.as_ref().map(reach_json).transpose()?,
                 finished.rebindings.as_ref(),
                 finished.remote.as_ref(),
             ))
@@ -234,9 +237,7 @@ impl TestSession {
                 .expect("coverage test session holds checked product");
             session.finish(product, scope, &mut rows, &flags)
         });
-        let reach = reach
-            .filter(|_| !units.narrowed)
-            .map(tripwires::Suite::finish);
+        let reach = reach.filter(|_| !units.narrowed);
         if let Some((store, scope)) = &units.failures
             && let Err(error) = store.record_result_rows(scope, &rows)
         {
@@ -313,7 +314,7 @@ pub fn json_report(
     summary: &Summary,
     rows: &[serde_json::Value],
     coverage: Option<&crate::coverage::Report>,
-    reach: Option<&(String, serde_json::Value)>,
+    reach: Option<serde_json::Value>,
     rebindings: Option<&crate::test_run::DirRebindings>,
     remote: Option<&hirsel_core_driver::remote::RemoteStatus>,
 ) -> serde_json::Value {
@@ -324,8 +325,8 @@ pub fn json_report(
     if let Some(coverage) = coverage {
         report["coverage"] = coverage.document.clone();
     }
-    if let Some((_, reach)) = reach {
-        report["reach"] = reach.clone();
+    if let Some(reach) = reach {
+        report["reach"] = reach;
     }
     if let Some(remote) = remote {
         report["remote"] = serde_json::json!(remote);
@@ -355,7 +356,7 @@ pub trait Reporter: Sync {
         summary: &Summary,
         rows: &[serde_json::Value],
         coverage: Option<&crate::coverage::Report>,
-        reach: Option<&(String, serde_json::Value)>,
+        reach: Option<&Reach>,
         rebindings: Option<&crate::test_run::DirRebindings>,
         remote: Option<&hirsel_core_driver::remote::RemoteStatus>,
     ) -> Result<(), Box<dyn std::error::Error>>;

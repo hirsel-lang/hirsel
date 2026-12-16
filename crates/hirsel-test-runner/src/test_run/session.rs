@@ -580,7 +580,7 @@ struct Report {
     reported: usize,
     rows: Vec<serde_json::Value>,
     coverage: Option<(super::Session, super::Flags)>,
-    reach: Option<super::tripwires::Suite>,
+    reach: Option<super::Reach>,
     outputs_error: Option<std::io::Error>,
 }
 
@@ -704,7 +704,7 @@ impl TestSession {
         let reach = (prepare.laws && !prepare.explain)
             .then(|| prepare.owner.clone())
             .and_then(|owner| owner.or_else(|| Some(instances.first()?.0.0.package.clone())))
-            .map(|package| super::tripwires::Suite::new(&prepare.product, package));
+            .map(|package| super::Reach::new(&prepare.product, package));
         let (handoff, staged_objects) =
             finish::stage_native_handoff(&mut units, &prepare, first_task);
         for (unit, budget) in units.iter().zip(&mut memory) {

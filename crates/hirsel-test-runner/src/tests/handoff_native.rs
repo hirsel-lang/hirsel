@@ -29,7 +29,7 @@ fn llvm_dev_test_session_drops_check_product_before_assembly() {
             _: &crate::test_run::session::Summary,
             rows: &[serde_json::Value],
             _: Option<&crate::coverage::Report>,
-            _: Option<&(String, serde_json::Value)>,
+            _: Option<&crate::test_run::Reach>,
             _: Option<&crate::test_run::DirRebindings>,
             _: Option<&hirsel_core_driver::remote::RemoteStatus>,
         ) -> Result<(), Box<dyn std::error::Error>> {
@@ -296,7 +296,7 @@ fn cranelift_j2_staged_links_survive_cache_generation_flip() {
             _: &crate::test_run::session::Summary,
             rows: &[serde_json::Value],
             _: Option<&crate::coverage::Report>,
-            _: Option<&(String, serde_json::Value)>,
+            _: Option<&crate::test_run::Reach>,
             _: Option<&crate::test_run::DirRebindings>,
             _: Option<&hirsel_core_driver::remote::RemoteStatus>,
         ) -> Result<(), Box<dyn std::error::Error>> {

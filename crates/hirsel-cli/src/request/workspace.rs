@@ -419,7 +419,7 @@ fn conclude_member(
     json: bool,
 ) -> Result<MemberResult, Box<dyn std::error::Error>> {
     if json {
-        let (code, report) = session.conclude_json()?;
+        let (code, report) = session.conclude_json(crate::test_output::reach_json)?;
         Ok(MemberResult::Ran(code, report))
     } else {
         Ok(MemberResult::Exit(session.conclude()?))

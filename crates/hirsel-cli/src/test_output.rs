@@ -6,7 +6,7 @@ use hirsel_envelope::{
 use hirsel_test_runner::{
     coverage::Report,
     test_run::{
-        TestOutcome,
+        Reach, TestOutcome,
         session::{Reporter, Summary, json_report},
     },
 };
@@ -268,7 +268,7 @@ impl Reporter for Output {
         summary: &Summary,
         rows: &[serde_json::Value],
         coverage: Option<&Report>,
-        reach: Option<&(String, serde_json::Value)>,
+        reach: Option<&Reach>,
         rebindings: Option<&hirsel_test_runner::test_run::DirRebindings>,
         remote: Option<&hirsel_core_driver::remote::RemoteStatus>,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -278,7 +278,7 @@ impl Reporter for Output {
                 summary,
                 rows,
                 coverage,
-                reach,
+                reach.map(reach_json).transpose()?,
                 rebindings,
                 remote,
             );
@@ -321,8 +321,8 @@ impl Reporter for Output {
             if let Some(coverage) = coverage {
                 print!("{}", coverage.text);
             }
-            if let Some((text, _)) = reach {
-                print!("{text}");
+            if let Some(reach) = reach {
+                print!("{}", String::from_utf8(test_report(reach.facts(false)?)?)?);
             }
             write_terminal(summary, &mut hirsel_guard::output::stdout().lock(), rows)
                 .map_err(|error| format!("write test summary: {error}"))?;
@@ -508,6 +508,14 @@ pub(crate) fn failure_report(rows: &[serde_json::Value], machine: bool) -> io::R
     if facts.len() == 1 {
         return Ok(if machine { b"[]".to_vec() } else { Vec::new() });
     }
+    test_report(facts)
+}
+
+pub(crate) fn reach_json(reach: &Reach) -> io::Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&test_report(reach.facts(true)?)?)?)
+}
+
+fn test_report(facts: Vec<u8>) -> io::Result<Vec<u8>> {
     hirsel_core_eval::validate::run_program(
         "hirsel.test-report.v1",
         include_bytes!(concat!("../test-report.", "ir")),
@@ -531,6 +539,49 @@ mod tests {
     use super::*;
     use hirsel_envelope::CauseLinkKind;
     use serde_json::json;
+
+    #[test]
+    fn reach_reports_production_sites_in_workspace_and_terminal() {
+        use hirsel_native_fixtures::PackageLaw;
+        let law = PackageLaw::new();
+        law.write("work/hirsel.hcfg", r#"pkg_v1.Workspace(members: ["app"])"#);
+        law.library(
+            "work/app",
+            "local/app",
+            "1.0.0",
+            "pub fn probe(n: u64) { assert(n < 10)\n    if n == 4 { assert(n > 0) }\n}\n",
+            r#"dependencies: [], tests: Some(Tests(sources: [("checks.hirsel", "checks")],
+                root_limit: Some(67108864), grants: [], runs: []))"#,
+        );
+        law.write(
+            "work/app/checks.hirsel",
+            "@test fn observed() -> Result[(), ()] { app.probe(2)\n    assert(true)\n    Ok(()) }\n",
+        );
+        let report = PackageLaw::pass(law.run(&[
+            "test",
+            "--workspace",
+            "work",
+            "--laws",
+            "--json",
+            "--rerun",
+        ]));
+        let doc: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let member = &doc["result"]["members"][0];
+        assert_eq!(member["tests"][0]["reach"], 1);
+        assert_eq!(
+            member["reach"]["tripwires"],
+            json!({"reached": 1, "total": 2})
+        );
+        assert_eq!(
+            member["reach"]["definitions"],
+            json!([{
+                "definition": "local/app@1/app/probe", "total": 2,
+                "unreached": ["local/app@1/app/probe#assert2"]
+            }])
+        );
+        let terminal = PackageLaw::pass(law.run(&["test", "work/app", "--laws", "--rerun"]));
+        assert!(terminal.contains("reach  local/app@1  tripwires 1/2   1 definitions with unreached\n  local/app@1/app/probe  1 of 2 unreached\n    local/app@1/app/probe#assert2   local/app@1/app.hirsel:2:17\n"), "{terminal}");
+    }
 
     #[test]
     fn report_outside_wait() {

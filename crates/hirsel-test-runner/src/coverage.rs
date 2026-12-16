@@ -456,8 +456,7 @@ impl Profile {
     }
 
     pub(crate) fn digest(&self) -> String {
-        use sha2::Digest as _;
-        let mut hash = sha2::Sha256::new();
+        let mut hash = hirsel_core_ids::sha256::Sha256Writer::default();
         for (test, seed) in self.pairs() {
             crate::source_hash::part(&mut hash, test.as_bytes());
             crate::source_hash::part(
@@ -465,7 +464,7 @@ impl Profile {
                 &seed.map_or_else(Vec::new, |s| s.to_le_bytes().to_vec()),
             );
         }
-        crate::source_hash::short(hash.finalize().as_ref())
+        crate::source_hash::short(hash)
     }
 
     fn selection(&self) -> Value {

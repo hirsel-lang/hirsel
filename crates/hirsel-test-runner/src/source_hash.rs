@@ -1,9 +1,9 @@
 use hirsel_core_driver::CheckProduct;
 use hirsel_core_driver::prelude::*;
 use hirsel_core_ids::DefPath;
+use hirsel_core_ids::sha256::Sha256Writer;
 use hirsel_core_syntax::Item;
-use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
+use std::io::Write as _;
 
 fn source_item<'a>(
     product: &'a CheckProduct,
@@ -39,23 +39,19 @@ fn without_docs(item: &Item<'_>) -> String {
 
 pub(crate) fn function_src(product: &CheckProduct, path: &DefPath) -> Option<String> {
     let header = product.source_header_row(product.source_header_id(path)?)?;
-    let mut src = Sha256::new();
+    let mut src = Sha256Writer::default();
     part(
         &mut src,
         without_docs(&source_item(product, header)?).as_bytes(),
     );
-    Some(short(src.finalize().as_ref()))
+    Some(short(src))
 }
 
-pub(crate) fn part(hash: &mut Sha256, bytes: &[u8]) {
-    hash.update((bytes.len() as u64).to_le_bytes());
-    hash.update(bytes);
+pub(crate) fn part(hash: &mut Sha256Writer, bytes: &[u8]) {
+    hash.write_all(&(bytes.len() as u64).to_le_bytes()).unwrap();
+    hash.write_all(bytes).unwrap();
 }
 
-pub(crate) fn short(hash: &[u8]) -> String {
-    let mut text = String::with_capacity(16);
-    for byte in &hash[..8] {
-        write!(&mut text, "{byte:02x}").unwrap();
-    }
-    text
+pub(crate) fn short(hash: Sha256Writer) -> String {
+    hirsel_core_ids::hex::encode(&hash.finish()[..8])
 }

@@ -31,7 +31,7 @@ impl Reporter for NullReporter {
         _: &Summary,
         _: &[serde_json::Value],
         _: Option<&crate::coverage::Report>,
-        _: Option<&(String, serde_json::Value)>,
+        _: Option<&crate::test_run::Reach>,
         _: Option<&crate::test_run::DirRebindings>,
         _: Option<&hirsel_core_driver::remote::RemoteStatus>,
     ) -> Result<(), Box<dyn std::error::Error>> {
