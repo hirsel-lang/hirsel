@@ -1853,3 +1853,106 @@ fn provider_conditional_put_lincheck(
     result.unwrap(local_bucket.stop_server(take server))
     Ok(())
 }
+
+@test
+fn local_bucket_default_handler_accepts_large_recipe_and_enforces_max_body(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    network: Net,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(host.mkdtemp(parent, mut name))
+    let key = http_seal("large-recipe-default-handler-key")
+    let max_body = 10485760u64
+    let mut engine = local_bucket.default_config(
+        "recipe-bucket",
+        "us-east-1",
+        "AKIARECIPE",
+        secret.share(key),
+    )
+    engine.max_body = max_body
+    let srv_cfg = local_bucket.default_server_config(take engine)
+    let server = result
+        .unwrap(local_bucket.start_server(
+        tasks,
+        network,
+        root,
+        clock,
+        random,
+        take srv_cfg,
+        std.net.localhost(0u16),
+    ))
+    let addr = local_bucket.server_addr(server)
+    let endpoint = local_bucket.server_endpoint(server)
+    let recipe_len = 9500000u64
+    let mut payload: Bytes = list.with_capacity(recipe_len)
+    for i in 0 .. recipe_len {
+        list.push(mut payload, int.narrow((i * 31u64 + 7u64) & 255u64))
+    }
+    let spot = s3.Bucket(
+        endpoint: string.from(endpoint),
+        aws_region: "us-east-1",
+        bucket: "recipe-bucket",
+        prefix: "",
+        style: Path,
+    )
+    let creds = std.cred.from_secret("AKIARECIPE", secret.share(key), "")
+    let lanes = s3.LaneConfig(requested_lanes: 1u64, lane_bytes: 1048576u64 + recipe_len)
+    let mut client = result
+        .unwrap(s3.start(
+        network,
+        tasks,
+        take spot,
+        take creds,
+        None,
+        System,
+        clock,
+        random,
+        lanes,
+        http_deadline(clock, 15000u64),
+    ))
+    let due = http_deadline(clock, 30000u64)
+    let (put_res, returned) = s3.store_no_clobber(
+        mut client,
+        "code/objects/recipe/large",
+        take payload,
+        due,
+    )
+    match put_res {
+        Ok(Created(_)) => {},
+        Ok(Exists) => fail("large recipe unexpectedly already existed"),
+        Error(_) => fail("default handler refused 9.5 MiB recipe within max_body"),
+    }
+    let (get_res, got) = s3.fetch(
+        mut client,
+        "code/objects/recipe/large",
+        list.with_capacity(recipe_len),
+        due,
+    )
+    let Ok(_) = get_res else {
+        fail("fetch of 9.5 MiB recipe failed")
+    }
+    assert(list.len(got) == recipe_len)
+    assert(got[0u64] == returned[0u64])
+    assert(got[recipe_len - 1u64] == returned[recipe_len - 1u64])
+    let _ = take client
+
+    // A body larger than max_body must still be refused with HTTP 413.
+    let sock = result.unwrap(host.connect(network, addr, Never))
+    let (take inp0, take out0) = net.split(take sock)
+    let mut inp = take inp0
+    let mut out = take out0
+    let head_req = "PUT /recipe-bucket/code/objects/recipe/too-big HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10485761\r\nConnection: close\r\n\r\n"
+    let _ = host.send_pair(mut out, string.as_bytes(head_req), b"", Never)
+    let mut reply: Bytes = list.with_capacity(1024u64)
+    let _ = host.recv_bounded(mut inp, mut reply, 1024u64, Never)
+    let _ = take inp
+    let _ = take out
+    let reply_text = result.unwrap(string.from_utf8(take reply))
+    assert(string.starts_with(reply_text, "HTTP/1.1 413 "))
+
+    result.unwrap(local_bucket.stop_server(take server))
+    Ok(())
+}
