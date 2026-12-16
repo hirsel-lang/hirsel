@@ -1,9 +1,9 @@
-mod code_actions;
 mod completion;
 mod config;
 mod diagnostics;
 mod documents;
 mod file_uri;
+mod fixes;
 mod hover;
 mod inlay_hints;
 mod navigation;
@@ -834,7 +834,7 @@ impl State {
         self.send(&publication(uri, None, Vec::new()))
     }
 
-    fn publish_verdicts(&mut self, generation: u64, verdicts: code_actions::Verdicts) {
+    fn publish_verdicts(&mut self, generation: u64, verdicts: fixes::Verdicts) {
         if !self.obsolete(generation)
             && let Some(snapshot) = &mut self.snapshot
             && snapshot.inputs.generation == generation

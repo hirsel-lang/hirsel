@@ -79,9 +79,9 @@ fn stdio_signature_help_and_deferred_fixes_follow_the_current_document() {
         state.snapshot = Some(super::super::EditorSnapshot::open_documents(
             state.inputs.clone(),
         ));
-        let mut stale = super::super::code_actions::Verdicts::new();
+        let mut stale = super::super::fixes::Verdicts::new();
         stale.insert(
-            super::super::code_actions::OfferId(0, 0, 0),
+            super::super::fixes::OfferId(0, 0, 0),
             (
                 hirsel_envelope::Verified {
                     answered: true,

@@ -1,7 +1,7 @@
-use super::code_actions::{self, Proposals, Verdicts};
 use super::config::{self, ConfigSchema, Schemas};
 use super::diagnostics::{self, Diagnostic, InputOrigins, Origin};
 use super::documents::{Document, SourceOverlay, Text};
+use super::fixes::{self, Proposals, Verdicts};
 use super::snapshot::{EditorSnapshot, immutable_path};
 use crate::data_check::{self, Binding, DocumentRoot, Selection, Sites, Unresolved};
 use hirsel_core_driver::editor_cache::{Cache, Check};
@@ -721,7 +721,7 @@ impl EditorSession {
     }
 
     pub(super) fn verify(&mut self, obsolete: impl Fn() -> bool) -> Verdicts {
-        code_actions::verify(
+        fixes::verify(
             std::mem::take(&mut self.proposals),
             &mut self.driver,
             &self.cache,
@@ -800,14 +800,7 @@ impl EditorSession {
                 .map(|origin| (origin.path.clone(), origin.text.clone())),
         );
         let graph = snapshot.graphs.len();
-        if code_actions::collect(
-            &product,
-            &origins,
-            wanted,
-            &snapshot.immutable,
-            &mut snapshot.fixes,
-            graph,
-        ) {
+        if snapshot.collect_fixes(&product, &origins, wanted) {
             self.proposals.push(Proposals {
                 graph,
                 request,

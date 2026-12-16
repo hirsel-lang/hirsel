@@ -1,7 +1,7 @@
-use super::code_actions::{Offer, Verdicts};
 use super::completion::TypesAt;
 use super::diagnostics::{Diagnostic, InputOrigins};
 use super::documents::{Encoding, Position, Text};
+use super::fixes::{Offer, Verdicts};
 use super::hover::{self, Authority};
 use super::inlay_hints::{self, Hint};
 use super::navigation::{self, Location, absolute};
