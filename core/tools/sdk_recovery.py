@@ -2,6 +2,7 @@
 """Run disk-backed SDK recovery laws over loopback."""
 
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
@@ -28,7 +29,20 @@ def render_dev_reload_app():
     )
 
 
-def dev_reload(compiler, node, tests, browser=None, platform_host=None):
+def check_streamed_place(port):
+    connection = http.client.HTTPConnection('127.0.0.1', int(port))
+    try:
+        connection.request('GET', '/hirsel/status')
+        reply = connection.getresponse()
+        assert reply.status == 200, reply.status
+        status = json.load(reply)
+        assert (status['phase'], status['n_place']) == ('ready', 1048576), status
+    finally:
+        connection.close()
+    print('dev_streamed: PASS', flush=True)
+
+
+def dev_reload(compiler, node, tests, browser=None, platform_host=None, *, startup_only=False):
     sys.path.insert(0, str(ROOT / 'tools/tests'))
     from wire_process import stop_process
 
@@ -49,7 +63,13 @@ def dev_reload(compiler, node, tests, browser=None, platform_host=None):
         ("store", Toolchain(package: "store", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
     ],
-    program: Some(Program(exports: Some([("replay", Export(role: Replay, function: "replay"))]))),
+    program: Some(Program(
+        exports: Some([("replay", Export(role: Replay, function: "replay"))]),
+        grants: Some([
+            Dir("data"), Clock, Random, Tasks, Process, Stderr, Telemetry,
+            Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+        ]),
+    )),
 )
 ''')
         source = place / 'main.hirsel'
@@ -57,6 +77,9 @@ def dev_reload(compiler, node, tests, browser=None, platform_host=None):
         shutil.copyfile(tests.parent / 'fixtures/ingress.hirsel', place / 'ingress_fixture.hirsel')
         command = [compiler, 'dev', '.', '--member', 'board', '--backend', 'cranelift',
                    '--set', 'place.n_place=1048576', '--json']
+        if startup_only:
+            subprocess.run([compiler, 'check', place], cwd=work, check=True)
+            command.append('--fresh')
         if platform_host is not None:
             command.extend(['--platform-host', platform_host.resolve()])
         command.extend(['--', '--origin', '{origin}'])
@@ -72,6 +95,8 @@ def dev_reload(compiler, node, tests, browser=None, platform_host=None):
                     break
             else:
                 raise AssertionError(f'dev exited before listening: {dev.wait()}')
+            if startup_only:
+                return check_streamed_place(port)
             script = 'client_browser_reload.mjs' if browser else 'client_reload.mjs'
             subprocess.run([node, tests / script, port, work / 'sdk/board', source, *(browser or ())],
                            cwd=work, check=True)
@@ -87,8 +112,8 @@ def main():
     parser.add_argument('--node', type=Path, required=True)
     parser.add_argument('--backend', choices=['cranelift', 'llvm'], default='cranelift')
     parser.add_argument('--exact', help='run one named client recovery law')
-    parser.add_argument('--case', choices=['dev_reload', 'chromium_reload'],
-                        help='run a dev reload law with an installed --compiler')
+    parser.add_argument('--case', choices=['dev_streamed', 'dev_reload', 'chromium_reload'],
+                        help='run a hosted startup or reload law with an installed --compiler')
     parser.add_argument('--platform-host', type=Path, help='platform host for a test installation without an embedded host')
     parser.add_argument('--playwright', type=Path, help='path to the Playwright node package for chromium_reload')
     parser.add_argument('--chrome', type=Path,
@@ -104,7 +129,8 @@ def main():
             if not args.chrome.is_file():
                 parser.error('chromium_reload requires the Chrome for Testing binary')
             browser = (args.playwright.resolve(), args.chrome.absolute())
-        dev_reload(compiler, args.node.resolve(), tests, browser, args.platform_host)
+        dev_reload(compiler, args.node.resolve(), tests, browser, args.platform_host,
+                   startup_only=args.case == 'dev_streamed')
         return
     if args.runtime is None:
         parser.error('pass --runtime or set HIRSEL_CORE_RT_ARCHIVE')

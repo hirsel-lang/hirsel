@@ -1208,12 +1208,15 @@ A Place selects its Store opener when it constructs its backing. Installation an
 
 | Runner backing constructor | Reached capabilities |
 | --- | --- |
-| `memory_backing` | Clock, Random |
+| `memory_backing` | Random |
 | `disk_backing`, `temp_backing` | Dir, Clock, Random, Tasks |
 | `sim_backing` | Dir, Clock, Random, Tasks |
-| `bucket_backing`, `streamed_bucket_backing` | Dir, Net, Clock, Random, Tasks, Secret, Cred |
+| `streamed_bucket_backing`, `streamed_store_target` | Dir, Net, Clock, Random, Tasks |
+| `bucket_backing`, `seat`, `group_store_target` | Dir, Net, Clock, Random, Tasks, Secret, Cred |
 
-Both Bucket openers start an object client with credentials. Sim attaches to supplied requests. A Disk-only Place needs no Secret or Cred ceiling for its backing.
+For a local Place, set `backing: runner.streamed_store_target(d)` in the `PlaceSetup` shared by Store and serving launches. Without a seat this opens the directory `d`. Under `hirsel dev`, the host owns the local disk and supplies a journal slot and object link. The Place opens the streamed Store with the host's claim and lease. It needs no Secret or Cred for storage. A seated launch missing any of the three journal streams refuses to open. A bare `disk_backing(d)` still refuses a seated launch with `Seated`.
+
+Use `group_store_target(d)` for a Place that must also support a standalone bucket seat or dedicated bucket reader. Its direct bucket client reaches Secret and Cred even on a launch that uses the directory or journal.
 
 - **Executable and hosting grants.** A development executable whose entry reaches the toolchain Runner uses the development Place root when `build.root_limit` is omitted. A release requires an explicit root. A task receives its byte grant at spawn.
 - **Root-coherent wire pool sizing.** `wire_defaults(n_service, origin)` keeps the full `WIRE_POOL_BYTES` (384 MiB) pool for large-throughput hosts. Callers targeting a smaller `build.root_limit` or child byte grant use `wire_pool_floor(c, max_sessions, window)` to read the exact minimum `n_pool` for a call window, `wire_for_root(root_limit, max_sessions, n_service, origin)` for a pure `WireConfig` sized coherently against `root_limit`, or `place_wire_for_root(p, root_limit)` to size `p.session.n_pool` against the full `operate_task_bytes` requirement of `p` (head, Front, HTTP, rooms, keep, registration and minimum Store share). `wire_pool_floor` and `wire_for_root` read no launch words, so a serving factory can call them (packing.md PACK-7). The launch target does not change the pool floor; `operate` checks the Welcome frame that carries it. Both constructors preserve `WIRE_POOL_BYTES` when `root_limit` funds the full pool with headroom (such as 1536 MiB), share spare headroom with the Store on smaller hosts (such as 128 MiB), and refuse an infeasible `root_limit` before starting any task with `StartCapacity(grant: ExecutableRoot, requested: minimum, available: root_limit, minimum)` or `Exceeds(Bound(name: "n_relay", ...))` when declared rooms require a larger `session.n_relay`.
