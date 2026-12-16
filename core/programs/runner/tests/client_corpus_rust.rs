@@ -589,7 +589,7 @@ fn malformed_and_budget() -> Law {
     };
     let delivered = PublishedBatch {
         version: Some(1),
-        groups: vec![Group::Complete(101, Vec::new(), vec![row.clone()])],
+        groups: vec![Group::Complete(101, Vec::new(), vec![row.clone()], Vec::new())],
         fates: Vec::new(),
     };
     require(
@@ -610,7 +610,7 @@ fn malformed_and_budget() -> Law {
         "a released page still holds the session",
     )?;
 
-    let invalid = Group::Delta(2, None, Vec::new(), Vec::new());
+    let invalid = Group::Delta(2, None, Vec::new(), Vec::new(), Vec::new());
     let original = CallItem {
         stream: StreamId { t: 0, n: 0 },
         p: 0,
@@ -668,7 +668,7 @@ fn malformed_and_budget() -> Law {
         1,
         Server::Holder,
         0,
-        vec![Group::Complete(1, Vec::new(), vec![row.clone(), row])],
+        vec![Group::Complete(1, Vec::new(), vec![row.clone(), row], Vec::new())],
         Vec::new(),
         Vec::new(),
         Vec::new(),

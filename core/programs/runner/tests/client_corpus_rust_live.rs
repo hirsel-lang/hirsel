@@ -16,11 +16,11 @@ impl View {
             Publication::Batch(batch) => {
                 for group in &batch.groups {
                     let (handle, rows) = match group {
-                        Group::Complete(handle, value, rows) => {
+                        Group::Complete(handle, value, rows, _) => {
                             self.images.insert(*handle, (batch.version, (value.clone(), BTreeMap::new())));
                             (handle, rows)
                         }
-                        Group::Delta(handle, value, rows, events) => {
+                        Group::Delta(handle, value, rows, events, _) => {
                             if let (Some(image), Some(value)) = (self.images.get_mut(handle), value) {
                                 image.1.0 = value.clone();
                             }
