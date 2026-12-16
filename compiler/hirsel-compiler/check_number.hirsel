@@ -348,6 +348,7 @@ type CtEval {
     locals: List[u32],
     vals: List[CtVal],
     pool: List[CtVal],
+    shared: u64,
     steps: u64,
     depth: u64,
     frame: u64
@@ -959,7 +960,7 @@ fn ct_eval_call(
         let op: u8 = int.narrow(target)
         return CtOk(CtBits(ct_saturating(op, c.types[at], a, b)))
     }
-    if kind == COUNT_ONES || kind == LEADING_ZEROS || kind == TRAILING_ZEROS {
+    if kind == COUNT_ONES || kind == LEADING_ZEROS || kind == TRAILING_ZEROS || kind == ILOG2 {
         let a = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
             CtOk(CtBits(v)) => v,
             CtOk(_) => return CtNonConst,
@@ -967,6 +968,14 @@ fn ct_eval_call(
         }
         let w = types.width(target)
         let masked = a & unsigned_max(target)
+        if kind == ILOG2 {
+            if masked == 0 { return CtOk(CtTag(tag: 0, start: 0, len: 0)) }
+            let log = 63u64 - int.widen(int.leading_zeros(masked))
+            let Some((start, len)) = ct_pool_push(mut ev, [CtBits(log)]) else {
+                return CtBudget
+            }
+            return CtOk(CtTag(tag: 1, start: start, len: len))
+        }
         let r: u64 = if kind == COUNT_ONES {
             int.widen(int.count_ones(masked))
         } else if kind == TRAILING_ZEROS {
@@ -1052,7 +1061,7 @@ fn ct_eval_call(
         let CtTag(tag: t, start: start, len: len) = val else {
             return CtNonConst
         }
-        if t == 1 && len == 1 {
+        if t == target && len == 1 {
             return CtOk(ev.pool[int.widen(start)])
         }
         return CtUnwrap
@@ -1093,7 +1102,82 @@ fn ct_eval_call(
     CtNonConst
 }
 
+// A group read as a value may outlive the next write to its source. Freeze
+// the pool prefix it sees. Reading through a projection alone creates no alias.
 fn ct_eval(
+    m: source.syntax.Module,
+    c: Ctx,
+    local_base: List[u32],
+    mut ev: CtEval,
+    e: source.syntax.ExprId,
+) -> CtStep {
+    let step = ct_read(m, c, local_base, mut ev, e)
+    if let CtOk(CtGroup(..)) = step {
+        ev.shared = list.len(ev.pool)
+    }
+    step
+}
+
+// Resolve indices once, from the local outwards, before the right hand side.
+fn ct_place(
+    m: source.syntax.Module,
+    c: Ctx,
+    local_base: List[u32],
+    mut ev: CtEval,
+    x: source.syntax.ExprId,
+    mut path: List[u64],
+) -> CtStep {
+    let at: u64 = int.widen(x.index)
+    match source.syntax.expr(m, x) {
+        Name(..) if c.kind[at] == LOCAL => CtOk(CtBits(int.widen(c.target[at]))),
+        Field(base: b, ..) if c.kind[at] == FIELD => {
+            let root = ct_place(m, c, local_base, mut ev, b, mut path)
+            list.push(mut path, int.widen(c.target[at]))
+            root
+        }
+        Index(base: b, index: ix, ..) => {
+            let root = ct_place(m, c, local_base, mut ev, b, mut path)
+            if let CtOk(_) = root {
+                match ct_eval(m, c, local_base, mut ev, ix) {
+                    CtOk(CtBits(i)) => list.push(mut path, i),
+                    CtOk(_) => return CtNonConst,
+                    other => return other,
+                }
+            }
+            root
+        }
+        _ => CtNonConst,
+    }
+}
+
+// Copy only shared groups along the written path. Repeated element stores
+// into a private array reuse the same storage under the original pool cap.
+fn ct_store(mut ev: CtEval, group: CtVal, path: List[u64], depth: u64, value: CtVal) -> CtStep {
+    if depth == list.len(path) { return CtOk(value) }
+    let CtGroup(start: s, len: n) = group else { return CtNonConst }
+    let start: u64 = int.widen(s)
+    let len: u64 = int.widen(n)
+    let i = path[depth]
+    if i >= len { return CtBounds }
+    let child = ev.pool[start + i]
+    let next = match ct_store(mut ev, child, path, depth + 1, value) {
+        CtOk(v) => v,
+        other => return other,
+    }
+    let mut dst = start
+    if start < ev.shared {
+        dst = list.len(ev.pool)
+        if dst + len > CT_MAX_POOL { return CtBudget }
+        for j in start .. start + len {
+            let v = ev.pool[j]
+            list.push(mut ev.pool, v)
+        }
+    }
+    ev.pool[dst + i] = next
+    CtOk(CtGroup(start: int.narrow(dst), len: n))
+}
+
+fn ct_read(
     m: source.syntax.Module,
     c: Ctx,
     local_base: List[u32],
@@ -1140,7 +1224,7 @@ fn ct_eval(
         } else if is_constant(c, e) {
             CtOk(CtBits(bits_of(c, e)))
         } else if c.kind[at] == FIELD {
-            match ct_eval(m, c, local_base, mut ev, b) {
+            match ct_read(m, c, local_base, mut ev, b) {
                 CtOk(CtGroup(start: start, len: len)) => {
                     let idx: u64 = int.widen(c.target[at])
                     if idx < int.widen(len) {
@@ -1264,21 +1348,27 @@ fn ct_eval(
                         other => return other,
                     },
                     Assign(op: op, target: x, value: v, ..) => {
-                        let Name(..) = source.syntax.expr(m, x) else {
-                            return CtNonConst
+                        let mut path: List[u64] = list.new()
+                        let local: u32 = match ct_place(m, c, local_base, mut ev, x, mut path) {
+                            CtOk(CtBits(root)) => int.narrow(root),
+                            CtOk(_) => return CtNonConst,
+                            other => return other,
                         }
                         let xat: u64 = int.widen(x.index)
-                        if c.kind[xat] != LOCAL {
-                            return CtNonConst
+                        let Some(current) = ct_get(ev, local) else { return CtNonConst }
+                        let mut old = current
+                        for i in path {
+                            let CtGroup(start: start, len: len) = old else { return CtNonConst }
+                            if i >= int.widen(len) { return CtBounds }
+                            old = ev.pool[int.widen(start) + i]
                         }
-                        let local = c.target[xat]
                         let val = if op == source.syntax.SET {
                             match ct_eval(m, c, local_base, mut ev, v) {
                                 CtOk(val) => val,
                                 other => return other,
                             }
                         } else {
-                            let Some(CtBits(a)) = ct_get(ev, local) else {
+                            let CtBits(a) = old else {
                                 return CtNonConst
                             }
                             let b = match ct_eval(m, c, local_base, mut ev, v) {
@@ -1291,7 +1381,12 @@ fn ct_eval(
                                 other => return other,
                             }
                         }
-                        if !ct_set(mut ev, local, val) {
+                        let Some(root) = ct_get(ev, local) else { return CtNonConst }
+                        let updated = match ct_store(mut ev, root, path, 0, val) {
+                            CtOk(v) => v,
+                            other => return other,
+                        }
+                        if !ct_set(mut ev, local, updated) {
                             return CtNonConst
                         }
                     }
@@ -1537,7 +1632,7 @@ fn ct_eval(
             CtOk(CtGroup(start: start, len: int.narrow(n)))
         }
         Index(base: b, index: ix, ..) => {
-            let bv = match ct_eval(m, c, local_base, mut ev, b) {
+            let bv = match ct_read(m, c, local_base, mut ev, b) {
                 CtOk(v) => v,
                 other => return other,
             }
@@ -1574,14 +1669,7 @@ fn asserted(
     local_base: List[u32],
     def: source.syntax.Constant,
 ) -> Result[(), Refusal] {
-    let mut ev = CtEval(
-        locals: list.new(),
-        vals: list.new(),
-        pool: list.new(),
-        steps: 0,
-        depth: 0,
-        frame: 0,
-    )
+    let mut ev = evaluator()
     match ct_eval(m, c, local_base, mut ev, def.value) {
         CtOk(_) => Ok(()),
         CtFail => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it fails with Fail")),
@@ -1592,4 +1680,57 @@ fn asserted(
         CtBudget => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it exceeds its budget")),
         _ => Error(refuse(m, def.name, "constant needs a value known before run time")),
     }
+}
+
+fn evaluator() -> CtEval {
+    CtEval(
+        locals: list.new(),
+        vals: list.new(),
+        pool: list.new(),
+        shared: 0,
+        steps: 0,
+        depth: 0,
+        frame: 0,
+    )
+}
+
+// Only word-valued leaves and products have this untagged representation.
+// Never substitute a run-time call or a guessed layout for an unknown value.
+fn ct_words(mut ev: CtEval, v: CtVal, mut out: List[u64]) -> bool {
+    // Repeats can share a subtree. Charge each visit, including empty groups.
+    if !ct_tick(mut ev) { return false }
+    match v {
+        CtBits(x) => {
+            if list.len(out) >= CT_MAX_POOL { return false }
+            list.push(mut out, x)
+            true
+        }
+        CtGroup(start: s, len: n) => {
+            let start: u64 = int.widen(s)
+            for i in start .. start + int.widen(n) {
+                let item = ev.pool[i]
+                if !ct_words(mut ev, item, mut out) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn computed_record(
+    m: source.syntax.Module,
+    c: Ctx,
+    local_base: List[u32],
+    k: u64,
+) -> Result[List[u64], Refusal] {
+    let def = m.constants[k]
+    let mut ev = evaluator()
+    if let CtOk(v) = ct_eval(m, c, local_base, mut ev, def.value) {
+        let mut words: List[u64] = list.new()
+        if ct_words(mut ev, v, mut words) && list.len(words) > 0
+            && list.len(words) == types.words(m, c.tys, c.field_ty, c.const_ty[k]) {
+            return Ok(take words)
+        }
+    }
+    Error(refuse(m, def.name, "constant needs a value known before run time"))
 }
