@@ -35,14 +35,10 @@ class Writer {
     }
     this.size = end; return at;
   }
-  put(b) {
-    const n = byteLength.call(b), at = this.reserve(n);
-    if (!this.inverted) this.bytes.set(b, at);
-    else for (let i = 0; i < n; i++) this.bytes[at + i] = b[i] ^ 255;
-  }
+  put(b) { const at = this.reserve(byteLength.call(b)); this.bytes.set(b, at); }
   count(n) { checkCount(n); this.u32(n); }
   u32(n) { const at = this.reserve(4), b = this.bytes, v = this.inverted ? ~n : n; b[at] = v; b[at + 1] = v >>> 8; b[at + 2] = v >>> 16; b[at + 3] = v >>> 24; }
-  u64(v) { this.scalar(8, dataView.setBigUint64, this.inverted ? ~v : v, true); }
+  u64(v) { const at = this.reserve(8); this.view.setBigUint64(at, v, true); }
   scalar(w, set, v, le) { const at = this.reserve(w); set.call(this.view, at, v, le); }
   string(v, key) { writeBytes(stringBytes(v), this, key); }
   identity(s) { return keyString(this.bytes.subarray(s, this.size)); }
@@ -165,8 +161,18 @@ const integers = {
   9: numberInteger(4, -0x80000000, 0x7fffffff, dataView.getInt32, dataView.setUint32),
   10: bigInteger(-0x8000000000000000n, 0x7fffffffffffffffn, dataView.getBigInt64)
 };
+function copySmall(b, at, n) {
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) out[i] = b[at + i];
+  return out;
+}
 function readBytes(r, key, borrow = false) {
-  if (!key) { const n = r.count(), b = r.bytes.subarray(r.take(n), r.at); return borrow ? b : new Uint8Array(b); }
+  if (!key) {
+    const n = r.count(), at = r.take(n);
+    if (!borrow && n <= 64) return copySmall(r.bytes, at, n);
+    const b = r.bytes.subarray(at, r.at);
+    return borrow ? b : new Uint8Array(b);
+  }
   const b = [];
   for (;;) {
     const x = r.byte();
@@ -307,7 +313,14 @@ function compileWriter(root, defs, key, bounded = false) {
       }
       case 16: { const some = compile(t[1]); return (v, w) => { const tg = v?.tag === 'None' ? 0 : v?.tag === 'Some' ? 1 : -1; if (tg < 0) bad('unknown tag'); w.count(tg); if (tg) some(v.value, w); }; }
       case 17: { const ok = compile(t[1]), err = compile(t[2]); return (v, w) => { const tg = v?.tag === 'Ok' ? 0 : v?.tag === 'Error' ? 1 : -1; if (tg < 0) bad('unknown tag'); w.count(tg); (tg ? err : ok)(v.value, w); }; }
-      case 18: { const ps = t[1].map(compile), n = ps.length; if (n === 2) { const [a, b] = ps; return (v, w) => { if (!Array.isArray(v) || v.length !== 2) bad('tuple arity'); a(v[0], w); b(v[1], w); }; } if (n === 3) { const [a, b, c] = ps; return (v, w) => { if (!Array.isArray(v) || v.length !== 3) bad('tuple arity'); a(v[0], w); b(v[1], w); c(v[2], w); }; } return (v, w) => { if (!Array.isArray(v) || v.length !== n) bad('tuple arity'); for (let j = 0; j < n; j++) ps[j](v[j], w); }; }
+      case 18: {
+        const ps = t[1].map(compile), n = ps.length, [a, b, c] = ps;
+        return (v, w) => {
+          if (!Array.isArray(v) || v.length !== n) bad('tuple arity');
+          if (n === 2 || n === 3) { a(v[0], w); b(v[1], w); if (n === 3) c(v[2], w); }
+          else for (let j = 0; j < n; j++) ps[j](v[j], w);
+        };
+      }
       case 20: return writeNever;
       case 21: { if (!key) return def(t[1]); const inner = compile(t[1]); return (v, w) => { w.inverted = !w.inverted; try { inner(v.value, w); } finally { w.inverted = !w.inverted; } }; }
       default: return def(t[1]);
@@ -323,7 +336,7 @@ function encodeValue(writeFn, value) {
   spareWriter = undefined;
   try {
     writeFn(value, w);
-    return w.bytes.slice(0, w.size);
+    return w.size <= 64 ? copySmall(w.bytes, 0, w.size) : w.bytes.slice(0, w.size);
   } finally {
     w.size = 0;
     w.inverted = false;

@@ -42,6 +42,35 @@ export function vectors(c) {
   assert.throws(() => c.values.u64.encode(9007199254740993),TypeError);
   for (const [name,value,bytes] of [['unit',undefined,''],['bool',true,'01'],['char','é','e9000000'],['u16',4660,'3412'],['u32',7,'07000000'],['i8',-1,'ff'],['i16',-2,'feff'],['i32',-3,'fdffffff'],['f32',1,'0000803f'],['f64',-0.5,'000000000000e0bf'],['string','hé','0300000068c3a9'],['string','\ufeff','03000000efbbbf']]) vector(c.values[name],value,bytes);
   vector(c.values.bytes,from('00ff'),'0200000000ff');
+  const borrow = c.boundedDecoder({root:[14,[3]],definitions:[]}, {maxNodes:1,maxDepth:1}, true);
+  for (const n of [0,1,59,60,61,63,64,65]) {
+    const payload = Uint8Array.from({length:n}, (_, i) => 255 - i);
+    const wire = Uint8Array.of(n,0,0,0,...payload);
+    const input = Buffer.from([17,...wire,19]).subarray(1,-1);
+    const owned = c.values.bytes.decode(input);
+    const view = borrow(input);
+    assert.equal(view.buffer, input.buffer);
+    assert.equal(view.byteOffset, input.byteOffset + 4);
+    assert.equal(view.length, n);
+    assert.equal(owned.buffer.byteLength, n);
+    input.fill(0);
+    assert.deepEqual(owned, payload);
+    const encoded = c.values.bytes.encode(payload);
+    payload.fill(0);
+    c.values.bytes.encode(payload);
+    assert.equal(encoded.buffer.byteLength, wire.length);
+    assert.deepEqual(encoded, wire);
+    assert.throws(() => c.values.bytes.decode(wire.subarray(0,-1)), c.Malformed);
+  }
+  const triple = c.makeCodec([18,[[5],[6],[14,[3]]]]);
+  const args = [7, 0n, from('ab')];
+  Object.defineProperty(args, 1, {get() {
+    assert.equal(hex(c.values.u64.encode(1n)), '0100000000000000');
+    return 0x0807060504030201n;
+  }});
+  vector(triple,args,'07000000 0102030405060708 01000000 ab');
+  assert.throws(() => triple.encode([7,0n]), TypeError);
+  vector(c.makeCodec([21,[14,[3]]],[],true),{value:from('00ff')},'ff0000ffff');
   for (const [op,value,bytes] of [[6,0n,'0000000000000000'],[5,7,'07000000']]) {
     vector(c.makeCodec([14,[op]]),[],'00000000');
     vector(c.makeCodec([14,[op]]),[value],'01000000'+bytes);
