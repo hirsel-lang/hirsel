@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "tests/step_suspend.rs"]
+mod step_suspend;
+
 fn scope_target() -> Target {
     if std::env::consts::OS == "macos" {
         Target::Aarch64Darwin

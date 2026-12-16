@@ -171,6 +171,7 @@ impl FunctionEmitter<'_> {
             self.likely(&empty, done, call);
         }
         self.block(call);
+        debug_assert!(!self.neutral_step_call);
         let mut args = vec![ptr(CONTEXT)];
         args.extend_from_slice(arguments);
         self.cold_void(name, &args);
@@ -213,7 +214,12 @@ impl FunctionEmitter<'_> {
     }
     fn observe_admission(&mut self) {
         if self.observe_charge {
-            self.cold_void(hirsel_core_observe_charge, &[]);
+            let attrs = CallAttrs {
+                cold: true,
+                step_neutral: true,
+                ..CallAttrs::default()
+            };
+            self.runtime(hirsel_core_observe_charge, Type::Void, &[], &attrs);
         }
     }
     /// Keep the C aggregate return slot and the register saves on the rare
@@ -505,7 +511,10 @@ impl FunctionEmitter<'_> {
             &sig,
             &Value::global(name.to_owned()),
             &[CONTEXT, payer, bytes, int(align), int(kind)],
-            &CallAttrs::default(),
+            &CallAttrs {
+                step_neutral: true,
+                ..CallAttrs::default()
+            },
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -747,6 +756,7 @@ impl FunctionEmitter<'_> {
             FnAttrs::default(),
             &CallAttrs {
                 cold: true,
+                step_neutral: true,
                 ..CallAttrs::default()
             },
         );

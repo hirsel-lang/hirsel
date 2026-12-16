@@ -64,11 +64,19 @@ fn inert_field(
     use hirsel_core_layout::FieldTy::*;
     match field {
         Inline(t) => inert_drop(module, t.index(), seen),
-        Seq(e) | Columns(e) | Array(e, _) => inert_field(module, e, seen),
-        Map(_, _) | Box(_) => false,
-        // Counted payloads are shareable; their cleanup runs no user code.
-        Rc(_) | Arc(_) => true,
-        OwnFn(_) | Code(_) | Handle(_) => false,
+        Array(e, _) => inert_field(module, e, seen),
+        Seq(_)
+        | Columns(_)
+        | Map(_, _)
+        | Box(_)
+        | Rc(_)
+        | Arc(_)
+        | FrozenBytes
+        | Shared(_)
+        | OwnFn(_)
+        | Code(_)
+        | CodeSlot(_)
+        | Handle(_) => false,
         _ => true,
     }
 }
@@ -77,7 +85,7 @@ fn inert_drop(module: &Module, ty: usize, seen: &mut BTreeSet<usize>) -> bool {
         return true;
     }
     let shape = &module.types[ty];
-    if shape.finalizer.is_some() {
+    if shape.finalizer.is_some() || shape.repr == hirsel_core_layout::Repr::Resource {
         return false;
     }
     match &shape.body {
@@ -90,7 +98,22 @@ fn inert_drop(module: &Module, ty: usize, seen: &mut BTreeSet<usize>) -> bool {
 }
 pub(super) fn neutral_inst(module: &Module, body: &Body, inst: &Inst, neutral: &[bool]) -> bool {
     match *inst {
-        Inst::Step { .. } => false,
+        Inst::Step { .. }
+        | Inst::Grow { .. }
+        | Inst::Free { .. }
+        | Inst::FrameAdmit { .. }
+        | Inst::LimitEnter { .. }
+        | Inst::LimitExit
+        | Inst::RegionClose { .. }
+        | Inst::Trim { .. }
+        | Inst::Release { .. }
+        | Inst::Share {
+            kind: Counted::Arc, ..
+        }
+        | Inst::TryUnwrap {
+            kind: Counted::Arc, ..
+        } => false,
+        Inst::Alloc { place, .. } => matches!(place, AllocPlace::ConstantCharge),
         Inst::Drop { ty, .. } => inert_drop(module, ty.index(), &mut BTreeSet::new()),
         Inst::SeqTruncate { .. } => hirsel_core_ir::cut_row(inst)
             .is_none_or(|t| inert_drop(module, t.index(), &mut BTreeSet::new())),

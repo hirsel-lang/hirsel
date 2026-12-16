@@ -5,7 +5,7 @@
 //! copies), so what a first row made is kept in three entry allocas, which
 //! LLVM promotes to registers.
 use super::*;
-use hirsel_core_ir::contain::{Layer, Operand, Plan};
+use hirsel_core_ir::contain::{Operand, Plan};
 
 const MADE: Local = Local::Named("hirsel.contain.made");
 const ROOM: Local = Local::Named("hirsel.contain.room");
@@ -95,8 +95,7 @@ impl FunctionEmitter<'_> {
             return;
         }
         if let Some(&layers) = self.contain.leaves.get(&self.row) {
-            let steps = (0..16).any(|n| (layers >> (4 * n)) & 15 == Layer::Steps as u64);
-            self.neutral_step_call &= !steps;
+            self.neutral_step_call = false;
             self.runtime_void(
                 hirsel_core_contain_leave,
                 &[ptr(CONTEXT), word(int(layers))],

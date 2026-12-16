@@ -8,13 +8,13 @@ impl FunctionEmitter<'_> {
         args: &[Value],
         attrs: &CallAttrs,
     ) -> Value {
-        let flush = !self.neutral_step_call
-            && !matches!(callee, Value::Global(name) if name.starts_with("llvm."));
+        let neutral = self.neutral_step_call || attrs.step_neutral;
+        let flush = !neutral && !matches!(callee, Value::Global(name) if name.starts_with("llvm."));
         if flush {
             self.flush_steps();
         }
         let mut attrs = attrs.clone();
-        attrs.step_neutral |= self.neutral_step_call;
+        attrs.step_neutral = neutral;
         let op = Operation::Call(sig, callee, args, &attrs);
         let value = if sig.result.is_void() {
             self.effect(op);
