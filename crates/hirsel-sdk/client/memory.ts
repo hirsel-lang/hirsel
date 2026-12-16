@@ -623,9 +623,11 @@ export class MemoryStorage implements Storage {
 
   private applyReceiptOne(raw: MemorySlot): void {
     const slot = raw as OwnedSlot;
-    if (slot.delivery) this.dropDelivery();
-    if (slot.retained) slot.delivery = undefined;
-    else {
+    if (slot.delivery) {
+      this.dropDelivery();
+      slot.delivery = undefined;
+    }
+    if (!slot.retained) {
       slot.ledger.remove(slot);
       if (slot.ledger.count === 0 && this.ledgers.size > 64) this.deleteLedger(slot.ledger);
     }

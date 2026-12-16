@@ -2,11 +2,8 @@ import type { BatchFrame } from './image.js';
 import { type SendWindow } from './credit.js';
 import { type OrderedHost } from './queues.js';
 import type { Frame, QueueLimits, QueueReply, SettledCursor, StoreId, WindowWant } from './protocol/frame.js';
-type Ready = Extract<Frame, {
-    tag: 'QueueReady';
-}>;
-type Incoming = Ready | Extract<Frame, {
-    tag: 'Revoked';
+type Incoming = Extract<Frame, {
+    tag: 'QueueReady' | 'Revoked';
 }>;
 export declare class OrderedDispatch {
     private readonly host;
@@ -38,10 +35,7 @@ export declare class OrderedDispatch {
     private readonly scratchIssueEntries;
     private readonly frameScratch;
     private readonly scratchThrough;
-    private readonly scratchSendIds;
-    private readonly scratchSends;
     private readonly scratchRows;
-    private readonly scratchUnits;
     private readonly scratchSettleEntries;
     private readonly scratchSettledStreams;
     private readonly scratchSettledPositions;
@@ -80,7 +74,10 @@ export declare class OrderedDispatch {
     control(frame: Incoming): Promise<void>;
     private retire;
     private deliverAdjacent;
+    private resumeDelivery;
+    private saveRows;
     adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): boolean | undefined | Promise<boolean | undefined>;
+    private waitForSettlement;
     answers(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
     private forgetSend;
     private settle;

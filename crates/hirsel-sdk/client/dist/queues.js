@@ -16,14 +16,14 @@ import { deadlineRefused, unrecovered } from './lanes.js';
  * @import {Outcome} from './outcome.js'
  */
 /**
- * @import {Caller, Installation, InstallationRows, InstallationScope, MemoryLedger, Lease, MemorySlot, QueueEdits, RetainedOutcome, Storage, Stored, StreamEdits, StreamRecord} from './persistence.js'
+ * @import {Caller, Installation, InstallationRows, InstallationScope, MemoryLedger, Lease, MemorySlot, OwedDelivery, QueueHeader, QueueEdits, RetainedOutcome, Storage, Stored, StreamEdits, StreamRecord} from './persistence.js'
  */
 import { queueKey, queueLock, randomGeneration, sameCaller } from './persistence.js';
 /**
  * @import {OrderedFrameScratch} from './credit.js'
  */
 /**
- * @import {Frame, SettledCursor, Want} from './protocol/frame.js'
+ * @import {Frame, SettledCursor, StoreId, Want} from './protocol/frame.js'
  */
 /**
  * @import {FateOutcome, IntentPhase, PendingIntent} from './protocol/step.js'
@@ -92,11 +92,20 @@ class QueueItem {
     get key() { return this.keyCache ??= queueKey(this.record.queue, this.record.order); }
 }
 /**
- * @typedef {{ queue: Queue; onceInFlight?: Item; retired?: boolean; dispatched?: Item }} QueueClaim
+ * @typedef {{ queue: Queue; record: StreamRecord & {ordered: QueueHeader}; owned: boolean; authLedger?: MemoryLedger; authEpoch: number; authCaller?: Caller | null; authHistory?: StoreId; authBranch: number; handle?: bigint; blocked?: boolean; cursor?: bigint; reported?: bigint; retired?: boolean; unconfirmed?: bigint; issueStamp: number; issueAllocated?: bigint; replyStamp: number; replyThrough?: bigint; dispatched?: Item; onceInFlight?: Item }} Claim
+ */
+/**
+ * @typedef {{ claim: Claim; item: Item; position: bigint; bytes: bigint; once: boolean; seenStamp: number }} Issued
+ */
+/**
+ * @typedef {{ claim: Claim; item: Item; outcome: OwedDelivery['outcome']; version?: bigint; group?: number }} ReplySettlement
+ */
+/**
+ * @typedef {ReplySettlement & { sendId: bigint; send: Issued }} AdjacentRow
  */
 // A replacement claim can still have a head in flight under the previous claim.
 /**
- * @param {QueueClaim} claim
+ * @param {Claim} claim
  * @returns {boolean}
  */
 export function idle(claim) {
@@ -105,7 +114,7 @@ export function idle(claim) {
         (items.size === 1 || (claim.dispatched === undefined && unrecovered(first.record.want)));
 }
 /**
- * @typedef {{ readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; width: number; ownKey?: string; lane?: Lane; heldIndex?: number; claim?: QueueClaim }} Queue
+ * @typedef {{ readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; width: number; ownKey?: string; lane?: Lane; heldIndex?: number; claim?: Claim }} Queue
  */
 /**
  * @typedef {{ readonly edits: QueueEdits; applied(): void }} Settlement
@@ -1261,10 +1270,15 @@ export class Queues {
     }
     /**
      * @param {Item} item
-     * @param {Stored['retained']} retained
      * @returns {void}
      */
-    applyMemorySettlement(item, retained) {
+    applyMemorySettlement(item) {
+        const { retained } = item.record;
+        item.memorySlot = undefined;
+        ((/**
+         * @type {{delivery?: Stored['delivery']}}
+         */
+        (item.record))).delivery = undefined;
         if (retained) {
             this.host.reduce({ tag: 'IntentPhases', updates: [{ intent: item.record.intent, phase: { tag: 'Retained', value: fateOutcome(retained) } }] });
         }

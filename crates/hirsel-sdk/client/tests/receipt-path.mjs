@@ -80,3 +80,50 @@ test('async settlement preserves reply boundaries, credit fallback and valid pro
   await done;
   assert.deepEqual(events, [[a], [legacy], [b], [7n, high, high + 1n, 32, high + 2n], credit, [c], ping, [d], 'invalid']);
 });
+
+test('colliding counter values stay exact across clients, credits and reply rows', () => {
+  const events = [];
+  const handlers = {settle(frames) { events.push(structuredClone(frames)); }};
+  const peers = [receiver(handlers), receiver(handlers)];
+  const counters = [0n, 256n, 0n, 0xffffffffn, 0xffn, 0x1000000ffn, 0xffffffffffffffffn];
+  const frames = counters.map((counter, i) => {
+    const frame = ordered(counter, i, i + 1);
+    frame.values[6][0].send_id = counter;
+    frame.values[6][1].position = counter;
+    frame.values[7].value = {...grant, calls: counter, share_bytes: counter};
+    return frame;
+  });
+  for (const [i, frame] of frames.entries()) {
+    const peer = peers[i % 2];
+    peer.send(Frame.encode(frame));
+    assert.equal(peer.drain(), undefined);
+  }
+  assert.deepEqual(events, frames.map(frame => [frame]));
+});
+
+test('native reply reads respect view offsets, payload boundaries and truncated trailers', () => {
+  const events = [];
+  const inbox = receiver({
+    settle(frames) {
+      for (const frame of frames) {
+        for (const row of frame.values[6]) {
+          const value = row.result.value.value;
+          assert.equal(value.buffer.byteLength, value.length);
+          events.push(structuredClone(value, {transfer: [value.buffer]}));
+        }
+      }
+    },
+    invalid() { events.push('invalid'); },
+  });
+  const frame = ordered(high, 1, 2, 3, 4);
+  const payloads = [0, 64, 65, 257].map(n => Uint8Array.from({length: n}, (_, i) => n + i));
+  frame.values[6].forEach((row, i) => { row.result.value.value = payloads[i]; });
+  const raw = Frame.encode(frame);
+  const wire = new Uint8Array(raw.length + 10).fill(255);
+  wire.set(raw, 5);
+  inbox.send(wire.subarray(5, -5));
+  inbox.send(raw.slice().buffer);
+  inbox.send(wire.subarray(5, -6));
+  assert.equal(inbox.drain(), undefined);
+  assert.deepEqual(events, [...payloads, ...payloads, 'invalid']);
+});

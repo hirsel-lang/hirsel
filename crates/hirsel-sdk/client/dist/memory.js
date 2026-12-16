@@ -1069,11 +1069,11 @@ export class MemoryStorage {
          * @type {OwnedSlot}
          */
         (raw));
-        if (slot.delivery)
+        if (slot.delivery) {
             this.dropDelivery();
-        if (slot.retained)
             slot.delivery = undefined;
-        else {
+        }
+        if (!slot.retained) {
             slot.ledger.remove(slot);
             if (slot.ledger.count === 0 && this.ledgers.size > 64)
                 this.deleteLedger(slot.ledger);

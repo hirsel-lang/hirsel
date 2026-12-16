@@ -129,94 +129,70 @@ const emptyList: never[] = [];
 const emptyOutcome: ReturnedOutcome = {tag: 'Returned', value: new Uint8Array(0)};
 const decidedTags: readonly DecidedTag[] = ['Decided', 'OnceDecided'];
 
-function readU32(b: Uint8Array, at: number): number {
-  return (b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)) >>> 0;
+// Nearby replies often repeat counters, handles and credit. Cache only immutable integers.
+const lowWords = new Uint32Array(256);
+const lowValues = new Array<bigint>(lowWords.length).fill(0n);
+
+function readU64(b: DataView, at: number): bigint {
+  if (b.getUint32(at + 4, true) !== 0) return b.getBigUint64(at, true);
+  const lo = b.getUint32(at, true);
+  const index = lo & (lowWords.length - 1);
+  if (lowWords[index] === lo) return lowValues[index];
+  const value = BigInt(lo);
+  lowWords[index] = lo;
+  lowValues[index] = value;
+  return value;
 }
 
-const smallBigInts = [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n];
-
-function readU64(b: Uint8Array, at: number): bigint {
-  const lo = (b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)) >>> 0;
-  const hi = (b[at + 4] | (b[at + 5] << 8) | (b[at + 6] << 16) | (b[at + 7] << 24)) >>> 0;
-  return hi === 0 ? (lo < 8 ? smallBigInts[lo] : BigInt(lo)) : (BigInt(hi) << 32n) | BigInt(lo);
-}
-
-function copyPayload(bytes: Uint8Array, start: number, length: number): Uint8Array {
+function copyPayload(bytes: DataView, start: number, length: number): Uint8Array {
   const out = new Uint8Array(length);
   // A byte loop costs about what a copy through a subarray view does up to here, without the view.
   if (length <= 64) {
-    for (let i = 0; i < length; i++) out[i] = bytes[start + i];
+    for (let i = 0; i < length; i++) out[i] = bytes.getUint8(start + i);
   } else {
-    out.set(bytes.subarray(start, start + length));
+    out.set(new Uint8Array(bytes.buffer, bytes.byteOffset + start, length));
   }
   return out;
 }
 
-function decodeReplyBatch(bytes: Uint8Array, pool: FramePool): Batch | undefined {
+function decodeReplyBatch(bytes: DataView, pool: FramePool): Batch | undefined {
   // Batch with only Returned replies, each Decided or OnceDecided.
-  if (bytes.byteLength < 48 || bytes[0] !== 6) return;
-  const by = readU32(bytes, 12);
-  if (readU32(bytes, 0) !== 6 || by > 1 || readU32(bytes, 24) !== 0) return;
-  const legacy = readU32(bytes, 28);
-  if (!legacy && readU32(bytes, 32) !== 0) return;
+  if (bytes.byteLength < 48 || bytes.getUint32(0, true) !== 6) return;
+  const by = bytes.getUint32(12, true);
+  if (by > 1 || bytes.getUint32(24, true) !== 0) return;
+  const legacy = bytes.getUint32(28, true);
+  if (!legacy && bytes.getUint32(32, true) !== 0) return;
   const limit = bytes.byteLength - (legacy ? 16 : 8);
-  const count = legacy || readU32(bytes, 36), header = legacy ? 32 : 44;
+  const count = legacy || bytes.getUint32(36, true), header = legacy ? 32 : 44;
   let at = legacy ? 32 : 40;
   if (!count || count > (limit - at) / header) return;
-  let scan: number;
-  if (count === 1 && !legacy) {
-    const result = readU32(bytes, 72);
-    if (result > 1 || readU32(bytes, 76) !== 0) return;
-    const length = readU32(bytes, 80);
-    scan = 84 + length;
-    if (scan > limit) return;
-    const creditTag = readU32(bytes, scan);
-    const roundAt = creditTag === 0 ? scan + 4 : scan + 32;
-    if (creditTag > 1 || roundAt + 4 !== bytes.byteLength || readU32(bytes, roundAt) !== 0) return;
-    const slot = pool.takeBatch(bytes.byteLength), {values} = slot.frame;
-    const outcome: ReturnedOutcome = {tag: 'Returned', value: copyPayload(bytes, 84, length)};
-    values[6].push(pool.takeOrdered(readU64(bytes, 40), readU64(bytes, 48), readU64(bytes, 56), readU64(bytes, 64), decidedTags[result], outcome));
-    values[0] = readU64(bytes, 4);
-    values[1] = by === 0 ? holderServer : readerServer;
-    values[2] = readU64(bytes, 16);
-    if (creditTag === 0) values[7] = noCredit;
-    else {
-      const grant = slot.credit.value;
-      grant.calls = readU64(bytes, scan + 4);
-      grant.byte_count = readU64(bytes, scan + 12);
-      grant.share_calls = readU32(bytes, scan + 20);
-      grant.share_bytes = readU64(bytes, scan + 24);
-      values[7] = slot.credit;
-    }
-    return slot.frame;
-  }
   // Validate the full reply span before acquiring pooled shells or copying payloads.
-  scan = at;
+  let scan = at;
   for (let i = 0; i < count; i++) {
-    if (scan > limit - header || readU32(bytes, scan + header - 8) !== 0) return;
-    if (!legacy && readU32(bytes, scan + 32) > 1) return;
-    const length = readU32(bytes, scan + header - 4), next = scan + header + length;
+    if (scan > limit - header || bytes.getUint32(scan + header - 8, true) !== 0) return;
+    if (!legacy && bytes.getUint32(scan + 32, true) > 1) return;
+    const length = bytes.getUint32(scan + header - 4, true), next = scan + header + length;
     if (next > limit) return;
     scan = next;
   }
   if (legacy) {
-    if (readU32(bytes, scan) !== 0 || readU32(bytes, scan + 4) !== 0) return;
+    if (bytes.getUint32(scan, true) !== 0 || bytes.getUint32(scan + 4, true) !== 0) return;
     scan += 8;
   }
-  const creditTag = readU32(bytes, scan);
+  const creditTag = bytes.getUint32(scan, true);
   const roundAt = creditTag === 0 ? scan + 4 : scan + 32;
-  if (creditTag > 1 || roundAt + 4 !== bytes.byteLength || readU32(bytes, roundAt) !== 0) return;
+  if (creditTag > 1 || roundAt + 4 !== bytes.byteLength || bytes.getUint32(roundAt, true) !== 0) return;
   const slot = pool.takeBatch(bytes.byteLength);
   const {values} = slot.frame;
   const done = values[4], ordered = values[6];
   for (let i = 0; i < count; i++) {
-    const length = readU32(bytes, at + header - 4);
+    const length = bytes.getUint32(at + header - 4, true);
     // A user-supplied result decoder can inspect or transfer its entire backing buffer.
     // Parse in place, then isolate only the payload that crosses that boundary.
     const outcome: ReturnedOutcome = {tag: 'Returned', value: copyPayload(bytes, at + header, length)};
     if (legacy) done.push(pool.takeDone(readU64(bytes, at), readU64(bytes, at + 8), readU64(bytes, at + 16), outcome));
     else ordered.push(pool.takeOrdered(readU64(bytes, at), readU64(bytes, at + 8), readU64(bytes, at + 16), readU64(bytes, at + 24),
-      decidedTags[readU32(bytes, at + 32)], outcome));
+      decidedTags[bytes.getUint32(at + 32, true)], outcome));
     at += header + length;
   }
   values[0] = readU64(bytes, 4);
@@ -227,17 +203,17 @@ function decodeReplyBatch(bytes: Uint8Array, pool: FramePool): Batch | undefined
     const grant = slot.credit.value;
     grant.calls = readU64(bytes, scan + 4);
     grant.byte_count = readU64(bytes, scan + 12);
-    grant.share_calls = readU32(bytes, scan + 20);
+    grant.share_calls = bytes.getUint32(scan + 20, true);
     grant.share_bytes = readU64(bytes, scan + 24);
     values[7] = slot.credit;
   }
   return slot.frame;
 }
 
-function decodeCredit(bytes: Uint8Array, pool: FramePool): CreditFrame | undefined {
-  if (bytes.byteLength !== 40 || bytes[0] !== 13) return;
-  if (readU32(bytes, 0) !== 13) return;
-  return pool.takeCredit(readU64(bytes, 4), readU64(bytes, 12), readU64(bytes, 20), readU32(bytes, 28), readU64(bytes, 32));
+function decodeCredit(bytes: DataView, pool: FramePool): CreditFrame | undefined {
+  if (bytes.byteLength !== 40) return;
+  if (bytes.getUint32(0, true) !== 13) return;
+  return pool.takeCredit(readU64(bytes, 4), readU64(bytes, 12), readU64(bytes, 20), bytes.getUint32(28, true), readU64(bytes, 32));
 }
 
 function isAdjacentBatch(frame: Batch): boolean {
@@ -367,24 +343,24 @@ export class Inbox {
     const creditFast = native ? receive.credit : undefined;
     for (let i = start; i < data.length; i++) {
       const message = data[i];
-      let bytes: Uint8Array;
-      if (message instanceof Uint8Array) bytes = message;
-      else if (message instanceof ArrayBuffer) bytes = new Uint8Array(message);
-      else return this.invalid(batch);
-
-      let frame: Frame | undefined = native ? decodeReplyBatch(bytes, pool) : undefined;
+      data[i] = undefined;
+      if (!(message instanceof Uint8Array || message instanceof ArrayBuffer)) return this.invalid(batch);
+      const bytes = native && message.byteLength >= 40
+        ? message instanceof ArrayBuffer ? new DataView(message) : new DataView(message.buffer, message.byteOffset, message.byteLength)
+        : undefined;
+      let frame: Frame | undefined = bytes && decodeReplyBatch(bytes, pool);
       if (frame === undefined) {
-        if (creditFast && bytes.byteLength === 40 && readU32(bytes, 0) === 13) {
+        if (creditFast && bytes && bytes.byteLength === 40 && bytes.getUint32(0, true) === 13) {
           if (adjacent.length) {
             const settled = receive.settle(adjacent);
             if (settled instanceof Promise) return this.resumeCredit(settled, batch, i + 1, creditFast, bytes);
             empty(adjacent);
           }
-          if (creditFast(readU64(bytes, 4), readU64(bytes, 12), readU64(bytes, 20), readU32(bytes, 28), readU64(bytes, 32))) continue;
+          if (creditFast(readU64(bytes, 4), readU64(bytes, 12), readU64(bytes, 20), bytes.getUint32(28, true), readU64(bytes, 32))) continue;
         }
         try {
-          frame = (native ? decodeCredit(bytes, pool) : undefined) ?? codec.decode(bytes);
-          frame = this.assemble(frame, bytes.byteLength, codec, batch.attempt);
+          frame = (bytes && decodeCredit(bytes, pool)) ?? codec.decode(message instanceof Uint8Array ? message : new Uint8Array(message));
+          frame = this.assemble(frame, message.byteLength, codec, batch.attempt);
         } catch {
           this.assembling = undefined;
           return this.invalid(batch);
@@ -438,10 +414,10 @@ export class Inbox {
   }
 
   private resumeCredit(done: Promise<void>, batch: Incoming, next: number, credit: NonNullable<Receive['credit']>,
-    bytes: Uint8Array): Promise<void> {
+    bytes: DataView): Promise<void> {
     return done.then(() => {
       empty(batch.adjacent);
-      if (!credit(readU64(bytes, 4), readU64(bytes, 12), readU64(bytes, 20), readU32(bytes, 28), readU64(bytes, 32))) {
+      if (!credit(readU64(bytes, 4), readU64(bytes, 12), readU64(bytes, 20), bytes.getUint32(28, true), readU64(bytes, 32))) {
         const handled = batch.receive.frame(decodeCredit(bytes, batch.pool)!);
         if (handled instanceof Promise) return this.resume(handled, batch, next);
       }

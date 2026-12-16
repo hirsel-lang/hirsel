@@ -84,8 +84,16 @@ test('memory ledger isolates colliding queues, replacement slots and retained re
     const target = slots[43], outcome = {tag: 'Returned', value: bytes(7)};
     const delivery = {unit: 0n, index: 0, stream: 's', epoch: 1n, outcome};
     ledger.commitSettleOne(target, delivery, {outcome}, 's', undefined, false);
+    ledger.commitSettleOne(slots[0], delivery, undefined, 's', undefined, true);
+    ledger.commitSettleOne(slots[1], delivery, undefined, 's', undefined, false);
     outcome.value.fill(255);
-    ledger.commitReceipt(slots);
+    ledger.commitReceiptOne(slots[0]);
+    assert.equal(slots[0].live, false);
+    assert.equal(slots[0].delivery, undefined);
+    assert.deepEqual(slots[1].delivery.outcome.value, bytes(7));
+    ledger.commitReceipt(slots.slice(1));
+    assert.equal(slots[1].live, false);
+    assert.equal(slots[1].delivery, undefined);
     const key = sdk.queueKey(target.queue, target.order);
     const saved = await storage.read();
     assert.deepEqual(Object.keys(saved.queue), [key]);
@@ -246,4 +254,32 @@ test('revoking a busy once queue retains the unknown outcome and sends only the 
   const retained = Object.values((await storage.read()).queue);
   assert.deepEqual(retained.map(r => [r.queue, r.intent, r.retained?.outcome]), [[token, head.intent, {tag: 'LocallyUnknown'}]]);
   assert.equal(calls.length, 2);
+});
+
+test('uneven adjacent replies keep their own receipts across smaller drains and changes of recovery mode', async t => {
+  const once = {...want, identity: bytes(2), recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+  const {client, storage, calls, emit} = await openOrdered(t, [want, once], 16);
+  const seen = [], expected = [];
+  client.observe(unit => {
+    if (unit.tag === 'Batch' && unit.fates.length) seen.push(unit);
+  });
+  let version = 0n;
+  for (const widths of [[4, 1, 2], [1, 2]]) {
+    const start = calls.length, count = widths.reduce((a, b) => a + b);
+    const pending = Array.from({length: count}, (_, i) =>
+      client.call((start + i) % 2 ? once : want, bytes(start + i), raw => raw[0], {queue: String(i)}));
+    await t.waitFor(() => assert.equal(calls.length, start + count));
+    let offset = 0;
+    for (const width of widths) {
+      const group = calls.slice(start + offset, start + offset + width);
+      const replies = group.map(({handle, epoch, position, send_id, arg, tag}) => ({handle, epoch, position, send_id,
+        result: {tag: tag === 'OnceStart' ? 'OnceDecided' : 'Decided', value: {tag: 'Returned', value: arg}}}));
+      emit({tag: 'Batch', values: [++version, {tag: 'Holder'}, 0n, [], [], [], replies, none, none]});
+      expected.push([version, group.map(({arg}) => [pending[arg[0] - start].intent, version, arg[0]])]);
+      offset += width;
+    }
+    assert.deepEqual(await Promise.all(pending), pending.map((_, i) => ({tag: 'Returned', value: start + i})));
+    assert.deepEqual((await storage.read()).queue, {});
+  }
+  assert.deepEqual(seen.map(unit => [unit.version, unit.fates.map(f => [f.intent, f.deliveryVersion, f.outcome.value[0]])]), expected);
 });

@@ -4,9 +4,9 @@ import { type Clock } from './browser.js';
 import type { KernelEvent, Transition } from './kernel.js';
 import { type Binding, type Lane, type QueuedCall, type Waiter } from './lanes.js';
 import type { Outcome } from './outcome.js';
-import { type Caller, type Installation, type InstallationRows, type InstallationScope, type MemoryLedger, type Lease, type MemorySlot, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits, type StreamRecord } from './persistence.js';
+import { type Caller, type Installation, type InstallationRows, type InstallationScope, type MemoryLedger, type Lease, type MemorySlot, type OwedDelivery, type QueueHeader, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits, type StreamRecord } from './persistence.js';
 import type { OrderedFrameScratch } from './credit.js';
-import type { Frame, SettledCursor, Want } from './protocol/frame.js';
+import type { Frame, SettledCursor, StoreId, Want } from './protocol/frame.js';
 import type { PendingIntent } from './protocol/step.js';
 import type { Fate } from './publication.js';
 export interface Item {
@@ -22,13 +22,50 @@ export interface Item {
     local?: bigint;
     memorySlot?: MemorySlot;
 }
-interface QueueClaim {
+export interface Claim {
     queue: Queue;
-    onceInFlight?: Item;
+    record: StreamRecord & {
+        ordered: QueueHeader;
+    };
+    owned: boolean;
+    authLedger?: MemoryLedger;
+    authEpoch: number;
+    authCaller?: Caller | null;
+    authHistory?: StoreId;
+    authBranch: number;
+    handle?: bigint;
+    blocked?: boolean;
+    cursor?: bigint;
+    reported?: bigint;
     retired?: boolean;
+    unconfirmed?: bigint;
+    issueStamp: number;
+    issueAllocated?: bigint;
+    replyStamp: number;
+    replyThrough?: bigint;
     dispatched?: Item;
+    onceInFlight?: Item;
 }
-export declare function idle(claim: QueueClaim): boolean;
+export interface Issued {
+    claim: Claim;
+    item: Item;
+    position: bigint;
+    bytes: bigint;
+    once: boolean;
+    seenStamp: number;
+}
+export interface ReplySettlement {
+    claim: Claim;
+    item: Item;
+    outcome: OwedDelivery['outcome'];
+    version?: bigint;
+    group?: number;
+}
+export interface AdjacentRow extends ReplySettlement {
+    sendId: bigint;
+    send: Issued;
+}
+export declare function idle(claim: Claim): boolean;
 export interface Queue {
     readonly token: bigint;
     stream?: string;
@@ -40,7 +77,7 @@ export interface Queue {
     ownKey?: string;
     lane?: Lane;
     heldIndex?: number;
-    claim?: QueueClaim;
+    claim?: Claim;
 }
 export interface Settlement {
     readonly edits: QueueEdits;
@@ -190,7 +227,7 @@ export declare class Queues {
     } | null | undefined;
     present(items: readonly Item[], count?: number): void;
     applySettlement(item: Item, edits: QueueEdits): void;
-    applyMemorySettlement(item: Item, retained: Stored['retained']): void;
+    applyMemorySettlement(item: Item): void;
     private returnedError;
     publish(item: Item, outcome: Outcome<Uint8Array>, deliveryVersion: bigint): void;
     finish(ended: ReadonlyArray<readonly [Item, Outcome<Uint8Array> | RetainedOutcome, bigint?]>): Promise<void>;

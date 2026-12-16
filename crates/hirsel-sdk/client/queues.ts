@@ -6,9 +6,9 @@ import type {KernelEvent, Transition} from './kernel.js';
 import {deadlineRefused, unrecovered, type Binding, type Lane, type QueuedCall, type Waiter} from './lanes.js';
 import type {Outcome} from './outcome.js';
 import {queueKey, queueLock, randomGeneration, sameCaller, type Caller, type Installation, type InstallationRows, type InstallationScope, type MemoryLedger,
-  type Lease, type MemorySlot, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits, type StreamRecord} from './persistence.js';
+  type Lease, type MemorySlot, type OwedDelivery, type QueueHeader, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits, type StreamRecord} from './persistence.js';
 import type {OrderedFrameScratch} from './credit.js';
-import type {Frame, SettledCursor, Want} from './protocol/frame.js';
+import type {Frame, SettledCursor, StoreId, Want} from './protocol/frame.js';
 import type {FateOutcome, IntentPhase, PendingIntent} from './protocol/step.js';
 import type {Fate} from './publication.js';
 import {intentBytes} from './publication-driver.js';
@@ -36,10 +36,23 @@ class QueueItem implements Item {
   }
   get key(): string { return this.keyCache ??= queueKey(this.record.queue, this.record.order); }
 }
-interface QueueClaim { queue: Queue; onceInFlight?: Item; retired?: boolean; dispatched?: Item }
+
+export interface Claim {
+  queue: Queue; record: StreamRecord & {ordered: QueueHeader}; owned: boolean;
+  authLedger?: MemoryLedger; authEpoch: number; authCaller?: Caller | null; authHistory?: StoreId; authBranch: number;
+  handle?: bigint; blocked?: boolean; cursor?: bigint; reported?: bigint; retired?: boolean; unconfirmed?: bigint;
+  issueStamp: number; issueAllocated?: bigint;
+  replyStamp: number; replyThrough?: bigint;
+  // The last item of the contiguous issued prefix. A retry reopens a hole.
+  dispatched?: Item;
+  onceInFlight?: Item;
+}
+export interface Issued {claim: Claim; item: Item; position: bigint; bytes: bigint; once: boolean; seenStamp: number}
+export interface ReplySettlement { claim: Claim; item: Item; outcome: OwedDelivery['outcome']; version?: bigint; group?: number }
+export interface AdjacentRow extends ReplySettlement {sendId: bigint; send: Issued}
 
 // A replacement claim can still have a head in flight under the previous claim.
-export function idle(claim: QueueClaim): boolean {
+export function idle(claim: Claim): boolean {
   const {items} = claim.queue, first = items.first;
   return first !== undefined && first.inFlight !== undefined &&
     (items.size === 1 || (claim.dispatched === undefined && unrecovered(first.record.want)));
@@ -47,7 +60,7 @@ export function idle(claim: QueueClaim): boolean {
 
 // A queue this client owns or has adopted (CLIENT-SPEC §6 "Queues"). `items` are its unsettled
 // intents in order. `lane` is the stream it keeps while it holds one.
-export interface Queue { readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; width: number; ownKey?: string; lane?: Lane; heldIndex?: number; claim?: QueueClaim }
+export interface Queue { readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; width: number; ownKey?: string; lane?: Lane; heldIndex?: number; claim?: Claim }
 export interface Settlement { readonly edits: QueueEdits; applied(): void }
 export interface Adopted { readonly edits: QueueEdits; readonly restore: PendingIntent[]; readonly fates: Fate[] }
 
@@ -730,7 +743,10 @@ export class Queues {
     item.local = undefined;
     this.forget(item);
   }
-  applyMemorySettlement(item: Item, retained: Stored['retained']): void {
+  applyMemorySettlement(item: Item): void {
+    const {retained} = item.record;
+    item.memorySlot = undefined;
+    (item.record as {delivery?: Stored['delivery']}).delivery = undefined;
     if (retained) {
       this.host.reduce({tag: 'IntentPhases', updates: [{intent: item.record.intent, phase: {tag: 'Retained', value: fateOutcome(retained)}}]});
     }
