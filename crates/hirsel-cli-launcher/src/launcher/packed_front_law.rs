@@ -270,6 +270,24 @@ fn read_exact(rig: &mut Rig<Stores>, socket: &mut TcpStream, expected: &[u8]) {
     assert_eq!(received, expected);
 }
 
+fn read_eof(rig: &mut Rig<Stores>, socket: &mut TcpStream) {
+    // The writer's stop receipt can precede the peer observing the TCP FIN.
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut byte = [0];
+    while Instant::now() < end {
+        match socket.read(&mut byte) {
+            Ok(0) => return,
+            Ok(_) => panic!("unexpected byte after FrontWriterStopped: {}", byte[0]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                rig.launcher.turn(Duration::from_millis(5)).unwrap();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("reading after FrontWriterStopped: {e}"),
+        }
+    }
+    panic!("missing EOF after FrontWriterStopped");
+}
+
 fn ticket(sequence: u64) -> HubTicket {
     HubTicket {
         session: [17; 16],
@@ -887,7 +905,7 @@ fn packed_front_cut_preserves_sibling_and_requires_durable_hub_policy() {
                 1
             )))
     );
-    assert_eq!(alice.socket.read(&mut [0]).unwrap(), 0);
+    read_eof(&mut rig, &mut alice.socket);
     assert!(!rig.launcher.dispatch_ingress(alice.id, &a.child, b"late"));
     assert_eq!(bob.call(&mut rig, 28, 2, 2, 2), before + 1);
     let mut stale = cut.clone();
