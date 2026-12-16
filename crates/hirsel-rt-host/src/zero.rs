@@ -54,11 +54,9 @@ pub unsafe extern "C" fn hirsel_core_zero_bytes(block: *mut u8, at: *mut u8, len
             unsafe { at.write_bytes(0, len) };
             return;
         };
-        // SAFETY: the head and tail partial pages are inside the caller's span.
-        unsafe {
-            at.write_bytes(0, first - start);
-            at.add(last - start).write_bytes(0, end - last);
-        }
+        // Only a confirmed hole ends a run. Partial pages and unread
+        // batches stay in the run, including across page-map reads.
+        let mut run = start;
         let mut entries = [0u64; BATCH];
         let mut next = first;
         while next < last {
@@ -69,15 +67,23 @@ pub unsafe extern "C" fn hirsel_core_zero_bytes(block: *mut u8, at: *mut u8, len
                 std::slice::from_raw_parts_mut(entries.as_mut_ptr().cast::<u8>(), bytes)
             };
             let offset = (next / page * 8) as u64;
-            let read = file.read_exact_at(buffer, offset).is_ok();
-            for (i, &entry) in entries[..count].iter().enumerate() {
-                let backed = !read || entry & (PRESENT | SWAPPED) != 0;
-                if backed {
-                    // SAFETY: a whole page inside the caller's span.
-                    unsafe { at.add(next + i * page - start).write_bytes(0, page) };
+            if file.read_exact_at(buffer, offset).is_ok() {
+                for (i, &entry) in entries[..count].iter().enumerate() {
+                    if entry & (PRESENT | SWAPPED) == 0 {
+                        let hole = next + i * page;
+                        if run < hole {
+                            // SAFETY: the run ends before this whole absent page.
+                            unsafe { at.add(run - start).write_bytes(0, hole - run) };
+                        }
+                        run = hole + page;
+                    }
                 }
             }
             next += count * page;
+        }
+        if run < end {
+            // SAFETY: the final run lies entirely inside the caller's span.
+            unsafe { at.add(run - start).write_bytes(0, end - run) };
         }
     });
 }

@@ -398,3 +398,48 @@ fn split_sha_preserves_padding_and_every_sub_block_phase() {
         }
     }
 }
+
+#[test]
+fn dedicated_zero_preserves_holes_and_guards_across_page_map_batches() {
+    use hirsel_rt_host::zero::hirsel_core_zero_work;
+    use hirsel_rt_kernel::{block::Block, extent::page_bytes, host, task_heap::is_dedicated};
+
+    let page = page_bytes();
+    let bytes = 520 * page;
+    let mut ctx = context::new(bytes as u64);
+    let block = Block::new(&ctx, Some(bytes as u64), bytes, 8).unwrap();
+    assert!(is_dedicated(block.pointer()));
+    let ptr = block.pointer().as_ptr();
+    let len = (bytes - 12) as u64;
+    let before = ctx.steps;
+    // SAFETY: the block exclusively owns these pages. Discard only inner
+    // pages with no live data and check the guards before releasing it.
+    unsafe {
+        ptr.write_bytes(0xa5, bytes);
+        let holes = [1, 2, 17, 510, 514, 518];
+        for i in holes {
+            assert!(host::discard(ptr.addr() + i * page, page).unwrap());
+        }
+        assert_eq!(
+            hirsel_core_zero_work(&mut ctx, ptr, ptr.add(5), len, 12, 0, 17),
+            0
+        );
+        if let Some(map) = host::sys::page_map() {
+            use std::os::unix::fs::FileExt;
+            for i in holes {
+                let mut entry = [0; 8];
+                map.read_exact_at(&mut entry, ((ptr.addr() / page + i) * 8) as u64)
+                    .unwrap();
+                assert_eq!(u64::from_ne_bytes(entry) >> 62, 0, "page {i} was backed");
+            }
+        }
+        let data = std::slice::from_raw_parts(ptr, bytes);
+        assert_eq!(&data[..5], &[0xa5; 5]);
+        assert!(data[5..bytes - 7].iter().all(|&b| b == 0));
+        assert_eq!(&data[bytes - 7..], &[0xa5; 7]);
+    }
+    assert_eq!(before - ctx.steps, len.div_ceil(4096) as i64);
+    assert_eq!(ctx.available(), 0);
+    drop(block);
+    assert_eq!(ctx.available(), bytes as u64);
+}
