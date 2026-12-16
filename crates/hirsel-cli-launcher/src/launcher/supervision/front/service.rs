@@ -283,11 +283,8 @@ impl<I: Images> Launcher<I> {
             || supervisor.fronts.recorded.contains(&child)
             || !supervisor.front_release_matches(&child, expected)
             || supervisor.control.selected(&child.group) != Some(generation)
-            || !supervisor
-                .control
-                .inspect(&child)
-                .flatten()
-                .is_some_and(|s| s.store_accepted && s.selection.as_ref() == Some(expected))
+            || !supervisor.control.store_accepted(&child)
+            || supervisor.control.child_selection(&child) != Some(expected)
         {
             return Err(denied());
         }
@@ -322,11 +319,8 @@ impl<I: Images> Launcher<I> {
                 .is_some_and(|a| a.child == target && !a.withdrawing && a.transfer == transfer)
             || !supervisor.front_release_matches(&target, &expected)
             || !matches!(target.role, Role::Serving(g) if supervisor.control.selected(&target.group) == Some(g))
-            || !supervisor
-                .control
-                .inspect(&target)
-                .flatten()
-                .is_some_and(|s| s.store_accepted && s.selection.as_ref() == Some(&expected))
+            || !supervisor.control.store_accepted(&target)
+            || supervisor.control.child_selection(&target) != Some(&expected)
         {
             return Err(denied());
         }
@@ -481,11 +475,7 @@ impl<I: Images> Launcher<I> {
             || cut.generation == 0
             || supervisor.fronts.recorded.contains(hub)
             || supervisor.control.selected(&hub.group) != Some(cut.generation)
-            || !supervisor
-                .control
-                .inspect(hub)
-                .flatten()
-                .is_some_and(|s| s.store_accepted)
+            || !supervisor.control.store_accepted(hub)
         {
             return false;
         }

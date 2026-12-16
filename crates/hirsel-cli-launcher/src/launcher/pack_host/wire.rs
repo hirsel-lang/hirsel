@@ -1,5 +1,68 @@
 use super::*;
 
+#[derive(Clone)]
+pub(in crate::launcher) struct Start {
+    pub(in crate::launcher) dev: bool,
+    pub(in crate::launcher) launch: Launch,
+    pub(in crate::launcher) code: PathBuf,
+    pub(in crate::launcher) root: hirsel_core_ir::release_recipe::ObjectRef,
+    pub(in crate::launcher) decoded_bytes: u64,
+    pub(in crate::launcher) module: PathBuf,
+    pub(in crate::launcher) digest: [u8; 32],
+    pub(in crate::launcher) n_place: u64,
+    pub(in crate::launcher) scratch: PathBuf,
+    pub(in crate::launcher) places: bool,
+    pub(in crate::launcher) journal: bool,
+    pub(in crate::launcher) entry_rights: bool,
+    pub(in crate::launcher) resolver: Option<[u8; 16]>,
+    pub(in crate::launcher) assets: bool,
+    pub(in crate::launcher) store: bool,
+}
+
+pub(in crate::launcher) struct Stage {
+    pub(in crate::launcher) dev_pause_ms: Option<u64>,
+    pub(in crate::launcher) generation: [u8; 32],
+    pub(in crate::launcher) child: Child,
+    pub(in crate::launcher) code: PathBuf,
+    pub(in crate::launcher) root: hirsel_core_ir::release_recipe::ObjectRef,
+    pub(in crate::launcher) decoded_bytes: u64,
+    pub(in crate::launcher) module: PathBuf,
+    pub(in crate::launcher) digest: [u8; 32],
+    pub(in crate::launcher) n_place: u64,
+}
+
+pub(in crate::launcher) enum Order {
+    Front(front::Owner, front::Action),
+    Start(Box<Start>),
+    Stop(Child),
+    Kill(Child),
+    Stage(Box<Stage>),
+    Publish(Child),
+    Abandon(Child),
+    Tail(u64, Child, Vec<u8>, u64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::launcher) enum Unstaged {
+    Busy,
+    Generation,
+    LaunchResources,
+    Draining(u64),
+    Failed(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::launcher) enum Notice {
+    Started(Child),
+    Refused(Child, String),
+    Ended(Child, Status),
+    Staged(Child),
+    Published(Child),
+    Unstaged(Child, Unstaged),
+    Drain(Child),
+    Tailed(u64, super::super::session::TailOutcome),
+}
+
 fn path(r: &mut Reader<'_>) -> io::Result<PathBuf> {
     Ok(PathBuf::from(r.string()?))
 }

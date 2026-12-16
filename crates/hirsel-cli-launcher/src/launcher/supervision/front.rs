@@ -118,7 +118,7 @@ impl ChildSupervisor {
     }
 
     pub(super) fn deselect_serving(&mut self, child: &Child) {
-        if self.control.change_front(Input::SuspendFront(child)) {
+        if self.control.suspend_front(child) {
             self.invalidate_selection(&child.group, None);
             self.withdraw_front(&child.group);
         }
@@ -128,7 +128,7 @@ impl ChildSupervisor {
         if self
             .listener(&child.group)
             .is_some_and(|listener| !listener.retiring)
-            && self.control.change_front(Input::SelectFront(child, cut))
+            && self.control.select_front(child, cut)
         {
             self.invalidate_selection(&child.group, Some(cut));
             self.attach_selected(&child.group, cut);
@@ -143,7 +143,7 @@ impl ChildSupervisor {
         self.fronts.ingress.as_ref().and_then(Ingress::timeout)
     }
 
-    fn attachable(&mut self, child: &Child) -> bool {
+    fn attachable(&self, child: &Child) -> bool {
         self.children.get(child).is_some_and(|kept| {
             kept.process.as_ref().is_some_and(|process| {
                 matches!(process.front, FrontEnd::Accepted(..))
@@ -152,11 +152,7 @@ impl ChildSupervisor {
                         .as_ref()
                         .is_none_or(|conn| !conn.offering_front())
             })
-        }) && self
-            .control
-            .inspect(child)
-            .flatten()
-            .is_some_and(|row| row.store_accepted)
+        }) && self.control.store_accepted(child)
     }
 
     pub(super) fn sync_child_front(&mut self, child: &Child) {

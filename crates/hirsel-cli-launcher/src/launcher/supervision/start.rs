@@ -145,17 +145,17 @@ impl ChildSupervisor {
         if self.failed_cleanup.contains_key(&child) {
             return StartCheck::Refused(Refusal::Held);
         }
-        match self.control.inspect(&child) {
+        match self.control.child_phase(&child) {
             None => return StartCheck::Pending,
-            Some(Some(state)) => {
-                if state.phase == Phase::Pending {
+            Some(Some(phase)) => {
+                if phase == Phase::Pending {
                     return StartCheck::Pending;
                 }
                 let reply = self
                     .children
                     .get(&child)
                     .and_then(|kept| kept.install_reply.clone());
-                return StartCheck::Existing(state.phase, reply);
+                return StartCheck::Existing(phase, reply);
             }
             Some(None) => {}
         }
@@ -716,15 +716,11 @@ impl ChildSupervisor {
         }
     }
 
-    pub(super) fn log_certs_exit(&mut self, child: &Child, end: &End) {
+    pub(super) fn log_certs_exit(&self, child: &Child, end: &End) {
         if child.group.name != "certs@1" {
             return;
         }
-        let store_accepted = self
-            .control
-            .inspect(child)
-            .flatten()
-            .is_some_and(|row| row.store_accepted);
+        let store_accepted = self.control.store_accepted(child);
         if !store_accepted || !matches!(end.status, Status::Code(0)) {
             eprintln!(
                 "hirsel launcher: certs@1 ({:?}) ended ({:?}, report={:?}, store_accepted={store_accepted}){}",

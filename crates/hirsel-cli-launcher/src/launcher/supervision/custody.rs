@@ -532,11 +532,11 @@ impl ChildSupervisor {
         {
             return None;
         }
-        let state = self.control.inspect(child)??;
+        let phase = self.control.child_phase(child)??;
         let process = self.children.get(child)?.process.as_ref()?;
         let running = process.child.as_ref()?;
-        if !matches!(state.phase, Phase::Started)
-            || !state.store_accepted
+        if !matches!(phase, Phase::Started)
+            || !self.control.store_accepted(child)
             || process.endpoint.as_ref()?.closed
             || running.status.is_some()
             || !running

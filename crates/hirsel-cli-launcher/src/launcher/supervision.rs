@@ -404,7 +404,7 @@ impl ChildSupervisor {
         if self.listener(&group).is_some()
             && let Some(listener) = self.listeners.remove(group.name.as_str())
         {
-            self.control.dispatch(0, control::Input::ClearFront(&group));
+            self.control.clear_front(&group);
             for socket in listener.sockets() {
                 self.tokens.remove(&socket.watch.token());
             }
@@ -613,13 +613,8 @@ impl ChildSupervisor {
         }
         if accepting {
             child.wake_mark("launcher_store_accepted");
-            match self.control.opening(control::Open::CatalogAccepted(child)) {
-                Some(control::Effect::AcceptStore(Some(_))) => {}
-                Some(control::Effect::AcceptStore(None)) | None => return false,
-                _ => {
-                    self.control.invalid("unexpected Store decision");
-                    return false;
-                }
+            if !self.control.has_open_proof(child) {
+                return false;
             }
         }
         let command = if accepting && process.reattach_front {

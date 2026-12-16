@@ -29,6 +29,7 @@ pub(super) struct Board {
     reap_rx: Option<UnixStream>,
     stalled: bool,
     pub(super) places: BTreeMap<Child, Phase>,
+    pub(super) ended: Vec<Child>,
 }
 
 impl Board {
@@ -54,6 +55,7 @@ impl Board {
             reap_rx: Some(reap_rx),
             stalled: false,
             places: BTreeMap::new(),
+            ended: Vec::new(),
         })
     }
 
@@ -130,6 +132,25 @@ pub(super) fn poll_orders(
     }
 }
 
+pub(super) fn order_pending(orders: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: orders.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` references an open stream descriptor owned by the caller.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        return ready > 0 && pfd.revents != 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +184,16 @@ mod tests {
         pfd.revents = 0;
         // SAFETY: `pfd` references an open nonblocking socket.
         assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+    }
+
+    #[test]
+    fn order_pending_reflects_queued_order_bytes() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        assert!(!order_pending(&reader));
+        writer.write_all(&[1]).unwrap();
+        assert!(order_pending(&reader));
+        let mut byte = [0u8; 1];
+        reader.read_exact(&mut byte).unwrap();
+        assert!(!order_pending(&reader));
     }
 }

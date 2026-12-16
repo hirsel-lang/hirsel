@@ -425,12 +425,16 @@ impl PackHost {
             places = Some(stream);
             hub = Some(theirs);
         }
-        let mut rights = super::super::sealed::packed_rights(
-            &image.sealed,
-            &self.config.protected.state,
-            &std::path::absolute(xdg_home)?,
-            dev.is_some(),
-        )?;
+        let mut rights = if image.sealed.is_empty() {
+            Vec::new()
+        } else {
+            super::super::sealed::packed_rights(
+                &image.sealed,
+                &self.config.protected.state,
+                &std::path::absolute(xdg_home)?,
+                dev.is_some(),
+            )?
+        };
         if let Some((seat, _)) = &launch.seat {
             rights.extend(super::super::seat::streamed_rights(seat));
         }
@@ -770,14 +774,12 @@ impl ChildSupervisor {
         self.packs().any(|pack| pack.serving.contains(child))
     }
 
-    pub(in crate::launcher) fn serving_assembly(&mut self, child: &Child) -> Option<[u8; 32]> {
+    pub(in crate::launcher) fn serving_assembly(&self, child: &Child) -> Option<[u8; 32]> {
         if !self.serves_packed(child) {
             return None;
         }
         self.control
-            .inspect(child)??
-            .selection
-            .as_ref()?
+            .child_selection(child)?
             .assembly
             .as_slice()
             .try_into()

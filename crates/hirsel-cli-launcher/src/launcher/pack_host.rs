@@ -19,6 +19,7 @@ mod prepare_law;
 #[cfg(test)]
 pub(super) mod retirement_law;
 mod wire;
+pub(super) use wire::{Notice, Order, Stage, Start, Unstaged};
 mod workspace;
 use workspace::Hold;
 pub(super) use workspace::Overdue;
@@ -49,7 +50,7 @@ use hirsel_rt_host::{
 };
 use hirsel_rt_kernel::run_stop::ContainedWorker;
 use hirsel_rt_kernel::units::HostPool;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
@@ -98,69 +99,6 @@ pub use dev_module::{
 };
 
 pub(super) const ORDER_FD: RawFd = 3;
-
-#[derive(Clone)]
-pub(super) struct Start {
-    pub(super) dev: bool,
-    pub(super) launch: Launch,
-    pub(super) code: PathBuf,
-    pub(super) root: hirsel_core_ir::release_recipe::ObjectRef,
-    pub(super) decoded_bytes: u64,
-    pub(super) module: PathBuf,
-    pub(super) digest: [u8; 32],
-    pub(super) n_place: u64,
-    pub(super) scratch: PathBuf,
-    pub(super) places: bool,
-    pub(super) journal: bool,
-    pub(super) entry_rights: bool,
-    pub(super) resolver: Option<[u8; 16]>,
-    pub(super) assets: bool,
-    pub(super) store: bool,
-}
-
-pub(super) struct Stage {
-    pub(super) dev_pause_ms: Option<u64>,
-    pub(super) generation: [u8; 32],
-    pub(super) child: Child,
-    pub(super) code: PathBuf,
-    pub(super) root: hirsel_core_ir::release_recipe::ObjectRef,
-    pub(super) decoded_bytes: u64,
-    pub(super) module: PathBuf,
-    pub(super) digest: [u8; 32],
-    pub(super) n_place: u64,
-}
-
-pub(super) enum Order {
-    Front(front::Owner, front::Action),
-    Start(Box<Start>),
-    Stop(Child),
-    Kill(Child),
-    Stage(Box<Stage>),
-    Publish(Child),
-    Abandon(Child),
-    Tail(u64, Child, Vec<u8>, u64),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Unstaged {
-    Busy,
-    Generation,
-    LaunchResources,
-    Draining(u64),
-    Failed(String),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Notice {
-    Started(Child),
-    Refused(Child, String),
-    Ended(Child, Status),
-    Staged(Child),
-    Published(Child),
-    Unstaged(Child, Unstaged),
-    Drain(Child),
-    Tailed(u64, super::session::TailOutcome),
-}
 
 enum Phase {
     Starting(Option<Status>),
@@ -248,6 +186,7 @@ struct Held {
     staged: Option<Replacement>,
     dev: Option<candidate::Resident>,
     root: ServedGeneration,
+    root_reaped: bool,
     published: Vec<PackedPlace>,
     head: HeadCheckout,
     plan: LaunchPlan,
@@ -257,11 +196,14 @@ struct Held {
 }
 
 impl Held {
-    fn reap(&mut self, runtime: &mut ContainedWorker) {
-        let _ = self.root.reap(runtime);
+    fn reap(&mut self, runtime: &mut ContainedWorker) -> bool {
+        if !self.root_reaped && self.root.reap(runtime).unwrap_or(false) {
+            self.root_reaped = true;
+        }
         for place in self.published.extract_if(.., |place| place.retired()) {
             let _ = place.retire(runtime);
         }
+        !self.root_reaped || !self.published.is_empty()
     }
 }
 
@@ -314,6 +256,7 @@ struct Host<'a> {
     installer: &'static hirsel_code::ServingInstaller,
     board: Arc<Mutex<Board>>,
     places: BTreeMap<Child, Held>,
+    reapable: BTreeSet<Child>,
     admitted: AdmittedCache,
 }
 
@@ -500,12 +443,15 @@ impl Host<'_> {
                 match board.places.get_mut(&ended) {
                     Some(Phase::Starting(early)) => *early = Some(status),
                     _ => {
-                        if let Some(Phase::Serving {
-                            control: Some(control),
-                            ..
-                        }) = board.places.remove(&ended)
-                        {
-                            control.revoke();
+                        if let Some(removed) = board.places.remove(&ended) {
+                            if let Phase::Serving {
+                                control: Some(control),
+                                ..
+                            } = removed
+                            {
+                                control.revoke();
+                            }
+                            board.ended.push(ended.clone());
                         }
                         board.tell(Notice::Ended(ended, status));
                         board.notify_reap();
@@ -549,6 +495,7 @@ impl Host<'_> {
                     staged: None,
                     dev,
                     root,
+                    root_reaped: false,
                     published: Vec::new(),
                     head,
                     plan,
@@ -677,7 +624,7 @@ impl Host<'_> {
             }
             Ok(held.head.version())
         };
-        if let Some(lease) = lease {
+        let result = if let Some(lease) = lease {
             let dev = held.dev.as_mut().expect("development candidate");
             if let Err(error) = dev.publish(lease, child, predecessor, digest, handle, publish) {
                 self.stop(child, true);
@@ -686,7 +633,11 @@ impl Host<'_> {
             Ok(())
         } else {
             publish().map(drop)
+        };
+        if result.is_ok() {
+            self.reapable.insert(child.clone());
         }
+        result
     }
 
     fn stop(&self, child: &Child, kill: bool) {
@@ -695,21 +646,26 @@ impl Host<'_> {
 
     fn reap_places(&mut self, runtime: &mut ContainedWorker) -> bool {
         let ended: Vec<Held> = {
-            let board = self.board.lock().unwrap();
-            let gone: Vec<Child> = self
-                .places
-                .keys()
-                .filter(|c| !board.places.contains_key(*c))
-                .cloned()
-                .collect();
-            gone.into_iter()
-                .filter_map(|c| self.places.remove(&c))
-                .collect()
+            let mut board = self.board.lock().unwrap();
+            if board.ended.is_empty() {
+                Vec::new()
+            } else {
+                let gone = std::mem::take(&mut board.ended);
+                gone.into_iter()
+                    .filter(|c| !board.places.contains_key(c))
+                    .filter_map(|c| {
+                        self.reapable.remove(&c);
+                        self.places.remove(&c)
+                    })
+                    .collect()
+            }
         };
         let reaped = !ended.is_empty();
         drop(ended);
-        for held in self.places.values_mut() {
-            held.reap(runtime);
+        if !self.reapable.is_empty() {
+            let places = &mut self.places;
+            self.reapable
+                .retain(|child| places.get_mut(child).is_some_and(|held| held.reap(runtime)));
         }
         reaped
     }
@@ -720,31 +676,31 @@ impl Host<'_> {
         mut orders: UnixStream,
         room: &super::session::PoolId,
     ) -> io::Result<()> {
+        const COLLECT_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
+        const COLLECT_MAX_DEFER: std::time::Duration = std::time::Duration::from_secs(2);
         let mut legs = front::Legs::default();
         let mut reap_rx = self.board.lock().unwrap().take_reap_rx();
-        let (mut dirty_reap, mut last_collect) = (false, std::time::Instant::now());
+        let mut dirty_since: Option<std::time::Instant> = None;
         loop {
             self.board.lock().unwrap().check()?;
-            dirty_reap |= self.reap_places(runtime);
+            if self.reap_places(runtime) {
+                dirty_since.get_or_insert_with(std::time::Instant::now);
+            }
             if let Some(rx) = reap_rx.as_mut() {
-                let polled = notices::poll_orders(&orders, rx, if dirty_reap { 500 } else { -1 })?;
-                if polled.reap_woken {
-                    dirty_reap |= self.reap_places(runtime);
+                let timeout = if dirty_since.is_some() { 500 } else { -1 };
+                let polled = notices::poll_orders(&orders, rx, timeout)?;
+                if polled.reap_woken && self.reap_places(runtime) {
+                    dirty_since.get_or_insert_with(std::time::Instant::now);
                 }
                 if !polled.order_ready {
                     // Trap retired text while idle so the next install starts without it.
                     let _ = self.installer.loader().reclaim();
-                }
-                if dirty_reap
-                    && (polled.timed_out
-                        || !polled.order_ready
-                        || last_collect.elapsed() >= std::time::Duration::from_millis(500))
-                {
-                    crate::packed_writer::release_process_memory();
-                    dirty_reap = false;
-                    last_collect = std::time::Instant::now();
-                }
-                if !polled.order_ready {
+                    if dirty_since.is_some_and(|since| {
+                        polled.timed_out || since.elapsed() >= COLLECT_MAX_DEFER
+                    }) {
+                        crate::packed_writer::release_process_memory();
+                        dirty_since = None;
+                    }
                     continue;
                 }
             }
@@ -758,7 +714,6 @@ impl Host<'_> {
                     return Err(error);
                 }
             };
-            dirty_reap |= self.reap_places(runtime);
             match Order::decode(&bytes)? {
                 Order::Front(owner, action) => {
                     let serving = self.places.contains_key(&owner.child());
@@ -845,7 +800,7 @@ impl Host<'_> {
                         let mut board = self.board.lock().unwrap();
                         board.tell(Notice::Refused(child, error.to_string()));
                     }
-                    dirty_reap = true;
+                    dirty_since.get_or_insert_with(std::time::Instant::now);
                 }
                 Order::Stop(child) => self.stop(&child, false),
                 Order::Kill(child) => self.stop(&child, true),
@@ -855,7 +810,7 @@ impl Host<'_> {
                         Err(why) => Notice::Unstaged(stage.child, why),
                     };
                     self.board.lock().unwrap().tell(notice);
-                    dirty_reap = true;
+                    dirty_since.get_or_insert_with(std::time::Instant::now);
                 }
                 Order::Publish(child) => {
                     let notice = match self.publish(runtime, &child) {
@@ -863,7 +818,7 @@ impl Host<'_> {
                         Err(error) => Notice::Unstaged(child, Unstaged::Failed(error.to_string())),
                     };
                     self.board.lock().unwrap().tell(notice);
-                    dirty_reap = true;
+                    dirty_since.get_or_insert_with(std::time::Instant::now);
                 }
                 Order::Abandon(child) => {
                     if let Some(held) = self.places.get_mut(&child)
@@ -883,6 +838,15 @@ impl Host<'_> {
                         .unwrap()
                         .tell(Notice::Tailed(req_id, outcome));
                 }
+            }
+            if dirty_since.is_some_and(|since| {
+                let elapsed = since.elapsed();
+                elapsed >= COLLECT_MAX_DEFER
+                    || (elapsed >= COLLECT_IDLE && !notices::order_pending(&orders))
+            }) {
+                self.reap_places(runtime);
+                crate::packed_writer::release_process_memory();
+                dirty_since = None;
             }
         }
     }
@@ -938,6 +902,7 @@ pub unsafe fn run_worker(
             installer,
             board,
             places: BTreeMap::new(),
+            reapable: BTreeSet::new(),
             admitted: AdmittedCache::default(),
         };
         ContainedWorker::scope(|runtime| host.orders(runtime, orders, &room))

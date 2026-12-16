@@ -85,6 +85,7 @@ fn unread_notices_close_the_host_instead_of_hanging() {
             installer: start_installer(hirsel_compiler::DEFAULT_RETIRED_BYTES).unwrap(),
             board: Arc::new(Mutex::new(Board::new(notices).unwrap())),
             places: BTreeMap::new(),
+            reapable: std::collections::BTreeSet::new(),
             admitted: AdmittedCache::default(),
         };
         ContainedWorker::scope(|runtime| {
@@ -422,6 +423,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
             installer,
             board: Arc::new(Mutex::new(Board::new(notices).unwrap())),
             places: BTreeMap::new(),
+            reapable: std::collections::BTreeSet::new(),
             admitted: AdmittedCache::default(),
         };
         let group = fs::File::open(&store).unwrap();
