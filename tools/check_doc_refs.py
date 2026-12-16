@@ -141,13 +141,15 @@ def markdown_anchors(path):
     anchors = set()
     seen = {}
     for _, line in outside_fences(path.read_text(encoding='utf-8')):
-        anchors.update(HTML_ANCHOR.findall(line))
+        anchors.update(HTML_ANCHOR.findall(CODE_SPAN.sub('', line)))
         heading = ATX_HEADING.fullmatch(line)
         if heading:
-            slug = heading_slug(heading[1] or '')
-            count = seen.get(slug, 0)
-            seen[slug] = count + 1
-            anchors.add(f'{slug}-{count}' if count else slug)
+            base = slug = heading_slug(heading[1] or '')
+            while slug in seen:
+                seen[base] += 1
+                slug = f'{base}-{seen[base]}'
+            seen[slug] = 0
+            anchors.add(slug)
     return frozenset(anchors)
 
 

@@ -149,6 +149,16 @@ class ReferenceTargetTest(unittest.TestCase):
             'docs/spec/doc.md:8: anchor #holds needs a Markdown file, not crates/a/src/decls.rs',
         ])
 
+    def test_duplicate_numbering_skips_taken_slugs_and_code_is_not_an_anchor(self) -> None:
+        _write(
+            self.root,
+            'docs/spec/example.md',
+            '## Run\n\n## Run\n\n## Run-1\n\n## Step-1\n\n## Step\n\n## Step\n\n'
+            'Write `<a id="ghost">` to add an anchor.\n',
+        )
+        self.assertEqual(check_doc_refs.markdown_anchors(self.root / 'docs/spec/example.md'),
+                         {'run', 'run-1', 'run-1-1', 'step-1', 'step', 'step-2'})
+
     def test_only_an_unambiguous_move_is_suggested(self) -> None:
         _write(self.root, 'docs/spec/other.md', '# Other\n\n## Shared\n')
         self.assertEqual(self.errors('# Doc\n\n[loop](target.md#7-high-throughput-loops)\n[moved](target.md#shared)\n'), [
