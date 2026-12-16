@@ -2,7 +2,7 @@ mod unknown;
 
 use super::*;
 use crate::decoded::{host_memory, storage};
-use hirsel_core_syntax::{DataParseError, parse_data, parse_data_file};
+use crate::syntax::{DataParseError, parse_data, parse_data_file};
 use unknown::Unknowns;
 
 #[derive(Debug)]
@@ -224,7 +224,7 @@ fn parse_error(e: DataParseError) -> ReadFault {
     match e {
         DataParseError::HostMemory => host_memory(),
         DataParseError::Syntax(at) => error(ErrorKind::Invalid("data syntax"), at),
-        DataParseError::Resource(r) => error(ErrorKind::Limit("parser nesting"), r.site()),
+        DataParseError::Nesting(at) => error(ErrorKind::Limit("parser nesting"), at),
     }
 }
 pub(crate) fn guest_with_budget<'s, T>(

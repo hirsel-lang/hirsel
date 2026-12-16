@@ -1,8 +1,19 @@
 use super::*;
 use crate::decoded::{host_memory, storage};
-use hirsel_core_syntax::{TokenKind, byte_value, character_value, quoted_into};
+use crate::syntax::{TokenKind, byte_value, character_value, quoted_into};
 use serde_json::json;
 use std::fmt::Write;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiteralKind {
+    Bool,
+    Char,
+    Byte,
+    String,
+    Bytes,
+    Integer,
+    Float,
+}
 
 fn text(raw: &str) -> Result<String, ReadFault> {
     let mut s = String::new();
@@ -32,6 +43,25 @@ scalars!("String"=>String,"Bytes"=>Bytes,"bool"=>Bool,"char"=>Char,"u8"=>U8,"u16
          "u32"=>U32,"u64"=>U64,"i8"=>I8,"i16"=>I16,"i32"=>I32,"i64"=>I64,"f32"=>F32,"f64"=>F64);
 
 impl Scalar {
+    pub fn parse_literal(
+        self,
+        raw: &str,
+        kind: LiteralKind,
+        negative: bool,
+    ) -> Result<Option<Value>, ReadFault> {
+        let token_kind = match kind {
+            LiteralKind::Bool => TokenKind::KwTrue,
+            LiteralKind::Char => TokenKind::Character,
+            LiteralKind::Byte => TokenKind::Byte,
+            LiteralKind::String => TokenKind::String,
+            LiteralKind::Bytes => TokenKind::Bytes,
+            LiteralKind::Integer => TokenKind::Integer,
+            LiteralKind::Float => TokenKind::Float,
+        };
+        Ok(self
+            .decode_literal(raw, token_kind, negative)?
+            .map(|(decoded, _)| decoded.projection()))
+    }
     pub(crate) fn literal(self, at: Site) -> Result<Option<(Decoded<'static>, usize)>, ReadFault> {
         let negative = at.kind() == NodeKind::Unary && at.token() == Some("-");
         let leaf = if negative {
@@ -45,6 +75,14 @@ impl Scalar {
         let token = leaf.0.tree.node(leaf.1).token.unwrap();
         let kind = leaf.0.tree.tokens[token.0 as usize].kind;
         let raw = leaf.token().unwrap();
+        self.decode_literal(raw, kind, negative)
+    }
+    fn decode_literal(
+        self,
+        raw: &str,
+        kind: TokenKind,
+        negative: bool,
+    ) -> Result<Option<(Decoded<'static>, usize)>, ReadFault> {
         if negative && !matches!(kind, TokenKind::Integer | TokenKind::Float) {
             return Ok(None);
         }

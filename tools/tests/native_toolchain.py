@@ -56,7 +56,6 @@ class ComputeArchive(unittest.TestCase):
         repo = tools.parent
         llvm = Path(os.environ.get('LLVM_SYS_231_PREFIX', tools / 'buck2/toolchains/llvm-files')).resolve()
         wasm32 = tools / 'native-toolchain/wasm32'
-        abort = Path('crates/hirsel-core-layout/src/show/abort.c')
         kits = []
         with tempfile.TemporaryDirectory() as raw:
             for name in ('a', 'longer-checkout'):
@@ -65,8 +64,6 @@ class ComputeArchive(unittest.TestCase):
                 shutil.copytree(wasm32 / 'rt', sources / 'rt')
                 for file in ('runtime_archive.py', 'wasm_object.py'):
                     shutil.copyfile(wasm32 / file, sources / file)
-                (root / abort).parent.mkdir(parents=True)
-                shutil.copyfile(repo / abort, root / abort)
                 builtins = root / 'llvm/compiler-rt/lib/builtins'
                 builtins.mkdir(parents=True)
                 producer = runpy.run_path(str(sources / 'runtime_archive.py'))

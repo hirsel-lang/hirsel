@@ -1,7 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    let source = "src/show/abort.c";
+    let source = "../../tools/native-toolchain/wasm32/rt/abort.c";
     println!("cargo:rerun-if-changed={source}");
     println!("cargo:rerun-if-env-changed=HIRSEL_METADATA_CHECK");
     if !cfg!(feature = "abort-renderer") || env::var_os("HIRSEL_METADATA_CHECK").is_some() {

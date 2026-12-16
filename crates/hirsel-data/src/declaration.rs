@@ -1,5 +1,5 @@
 use super::*;
-use hirsel_core_syntax::{ParseMode, Symbols, parse};
+use crate::syntax::parse_schema;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Work limits for lowering source declarations. Published witnesses have a separate reader.
@@ -24,6 +24,14 @@ impl SchemaLimits {
             nodes: nodes as usize,
             depth: depth as usize,
         })
+    }
+
+    pub fn nodes(self) -> usize {
+        self.nodes
+    }
+
+    pub fn depth(self) -> usize {
+        self.depth
     }
 }
 
@@ -59,6 +67,23 @@ impl Descriptor {
         Self::lower_with_limits(module, source, root, SchemaLimits::default())
     }
 
+    pub fn from_parts(module: String, types: Vec<Nominal>) -> Result<Self, ReadFault> {
+        if !matches!(types.first().map(|n| &n.body), Some(Body::Record(_))) {
+            return Err(error(
+                ErrorKind::Invalid("root must be a concrete record"),
+                Span::default(),
+            ));
+        }
+        let mut descriptor = Self {
+            module,
+            types,
+            digest: String::new(),
+            validation: None,
+        };
+        descriptor.digest = digest_hex(&descriptor.bytes());
+        Ok(descriptor)
+    }
+
     pub fn lower_with_limits(
         module: &str,
         source: &str,
@@ -68,17 +93,11 @@ impl Descriptor {
         if source.len() > 1 << 20 {
             return Err(error(ErrorKind::Limit("schema bytes"), Span::default()));
         }
-        let parsed = parse(source, ParseMode::Source, &mut Symbols::default());
-        if let Some(refusal) = parsed.resource_refusal {
-            return Err(error(ErrorKind::Limit("schema parser"), refusal.site()));
-        }
-        if let Some(d) = parsed.diagnostics.first() {
-            return Err(error(ErrorKind::Invalid("schema syntax"), d.primary));
-        }
-        Self::lower_items(module, parsed.syntax.items(), root, limits)
+        let syntax = parse_schema(source)?;
+        Self::lower_items(module, syntax.items(), root, limits)
     }
     /// The caller supplies the declarations belonging to this resolved module.
-    pub fn lower_items<'a>(
+    fn lower_items<'a>(
         module: &str,
         items: impl Iterator<Item = Item<'a>>,
         root: &str,
@@ -126,7 +145,7 @@ impl Descriptor {
     }
     /// Lower a root using the caller's binding for each written type path,
     /// with the declaration of each nominal in descriptor order.
-    pub fn lower_resolved<'a, D: Copy>(
+    fn lower_resolved<'a, D: Copy>(
         module: &str,
         root: D,
         limits: SchemaLimits,
@@ -157,7 +176,7 @@ impl Descriptor {
         Ok((descriptor, cx.owners))
     }
 }
-pub enum ResolvedType<'a, D> {
+enum ResolvedType<'a, D> {
     Core(&'a str),
     Nominal { module: String, item: D },
 }

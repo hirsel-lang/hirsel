@@ -339,7 +339,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
     ]
     out.append(apple_metadata_gate(READS, starlark))
     out.append("\n" + call("cxx_library", name="hirsel-abort-renderer",
-                            srcs=["crates/hirsel-core-layout/src/show/abort.c"],
+                            srcs=["tools/native-toolchain/wasm32/rt/abort.c"],
                             compiler_flags=["-std=c11", "-ffreestanding", "-Oz", "-ffunction-sections",
                                             "-fdata-sections"], preferred_linkage="static"))
     out.append("\n" + call("export_file", name="reviewed-http1-bundle", src="core/tests/decoder-corpus/http1.json", visibility=["PUBLIC"]))

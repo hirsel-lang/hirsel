@@ -10,16 +10,23 @@ mod report;
 pub mod validate;
 pub use report::{Issue, Origin, Outcome, Report, Role, RuleSite};
 mod scalar;
+mod syntax;
 
-pub use hirsel_core_syntax::Span;
-use hirsel_core_syntax::{Item, NodeId, NodeKind, SyntaxFile, TokenId};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+pub use serde_json::Value;
 use sha2::{Digest, Sha256};
+use syntax::{Item, NodeId, NodeKind, SyntaxFile, TokenId};
 
-pub use declaration::{ResolvedType, SchemaLimits};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+pub use declaration::SchemaLimits;
 pub use edit::{Edit, PathPart, quote};
 pub use read::{decode, decode_with_root, pre_read_strings, project_field, structure};
+pub use scalar::LiteralKind;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -211,9 +218,6 @@ pub struct Document<'s> {
     index: read::Index<'s>,
 }
 impl Document<'_> {
-    pub fn syntax(&self) -> &SyntaxFile {
-        &self.syntax
-    }
     pub fn projection(&self) -> Value {
         serde_json::json!({"version": 1, "root": format!("{}.{}", self.schema.module(),self.schema.root()),
                             "schema_digest": self.schema.digest(), "value": self.value})

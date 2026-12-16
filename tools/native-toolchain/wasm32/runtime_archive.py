@@ -19,7 +19,6 @@ BUILTINS = ("multi3", "ashlti3", "lshrti3")
 RUNTIME = ("runtime", "packet_rt")
 RUNTIME_SOURCE = HERE / "rt"
 SURFACE = RUNTIME_SOURCE / "compute-rt.json"
-ABORT_SOURCE = HERE.parents[2] / "crates/hirsel-core-layout/src/show"
 
 RUNTIME_SOURCE_PREFIXES = ("libc/", "compiler-rt/lib/builtins/")
 RUNTIME_SOURCE_FILES = frozenset({
@@ -113,7 +112,7 @@ def build_runtime(tree, tools, output, jobs=1):
             commands.append(([
                 tools / "clang", *flags, *prefix, "-std=c11", "-fvisibility=default", "-Wno-unused-function",
                 "-I", include,
-                "-I", ".", "-I", ABORT_SOURCE.relative_to(RUNTIME_SOURCE, walk_up=True),
+                "-I", ".",
                 name + ".c", "-o", work / (name + ".bc"),
             ], RUNTIME_SOURCE))
             members.append(name)
