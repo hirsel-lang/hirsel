@@ -47,7 +47,8 @@ fn serve_after(take result: Result[(), Error]) -> Result[(), ServeError] {
 }
 
 fn save_reply(
-    mut tx: Tx,
+    mut tx: txn.TxState[Read],
+    at: u64,
     complete: Completion,
     output: Bytes,
     disposition: u8,
@@ -60,6 +61,7 @@ fn save_reply(
         }
         return stage_claim_reply(
             mut tx,
+            at,
             complete.stream,
             complete.request,
             keyed.policy.retention_ms,
@@ -70,7 +72,7 @@ fn save_reply(
     }
     if let Some(grant) = view complete.window {
         return failure_result_from_rep(txn.append_window(
-            mut tx.inner,
+            mut tx,
             complete.stream,
             grant,
             complete.p,
@@ -82,14 +84,10 @@ fn save_reply(
         ))
     }
     if let Some(insert) = view complete.insert {
-        failure_result_from_rep(txn.write_reserved_stream_changes(
-            mut tx.inner,
-            insert,
-            streams_max,
-        ))?
+        failure_result_from_rep(txn.write_reserved_stream_changes(mut tx, insert, streams_max))?
     }
     failure_result_from_rep(txn.stage_reply(
-        mut tx.inner,
+        mut tx,
         complete.stream,
         complete.p,
         complete.request.b,
@@ -109,35 +107,39 @@ fn stage_reply(
     streams_max: u64,
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
 ) -> Result[Bytes, ServeReply] {
-    let returned: core.Cell[Option[Result[Bytes, Bytes]]] = cell.new(Some(body(mut draft, writes)))
-    apply_body(
-        mut draft,
-        writes,
-        scoped fn(mut tx: Tx) -> Result[Bytes, ServeReply] {
-            let Some(take answer) = cell.replace(returned, None) else {
-                fail("store: a staged reply is saved once")
-            }
-            save_staged_reply(mut tx, complete, reply_max, credit, streams_max, take answer)
-        },
-    )
+    let answer = body(mut draft, writes)
+    if let Some(mut tx) = draft.state {
+        save_staged_reply(
+            mut tx,
+            draft.info.at,
+            complete,
+            reply_max,
+            credit,
+            streams_max,
+            take answer,
+        )
+    } else {
+        fail("store: transaction body has no active draft")
+    }
 }
 
 fn save_staged_reply(
-    mut tx: Tx,
+    mut tx: txn.TxState[Read],
+    at: u64,
     complete: Completion,
     reply_max: u64,
     credit: Option[format.KeyedCredit],
     streams_max: u64,
     take returned: Result[Bytes, Bytes],
 ) -> Result[Bytes, ServeReply] {
-    match txn.take_tx_refusal(mut tx.inner) {
+    match txn.take_tx_refusal(mut tx) {
         Some(Memory(problem)) => return Error(BodyStop(OutOfBytes(problem))),
         Some(Reply(problem)) => return Error(BodyStop(ReplyMax(problem))),
         None => (),
     }
     let (success, take output) = match take returned {
         Ok(take payload) => {
-            match txn.tx_index_conflict(tx.inner) {
+            match txn.tx_index_conflict(tx) {
                 Some(Duplicate(name)) => return Error(BodyStop(Conflict(clone(name)))),
                 Some(Drifted(name)) => return Error(StoreFailure(Drift(clone(name)))),
                 None => (),
@@ -157,7 +159,7 @@ fn save_staged_reply(
     } else {
         1u8
     }
-    match save_reply(mut tx, complete, output, disposition, credit, streams_max) {
+    match save_reply(mut tx, at, complete, output, disposition, credit, streams_max) {
         Ok(()) => (),
         Error(Full(Allocation(problem))) => return Error(BodyStop(OutOfBytes(problem))),
         Error(take problem) => return Error(StoreFailure(take problem)),
@@ -293,19 +295,25 @@ fn stage_conclusion(
         None,
         keep,
         false,
-        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, ServeReply] {
-            apply_body(
-                mut draft,
-                writes,
-                scoped fn(mut tx: Tx) -> Result[Bytes, ServeReply] {
-                    let saved: Bytes = clone(output)
-                    match save_reply(mut tx, complete, output, 2u8, credit, streams_max) {
-                        Ok(()) => Ok(take saved),
-                        Error(Full(Allocation(problem))) => Error(BodyStop(OutOfBytes(problem))),
-                        Error(take problem) => Error(StoreFailure(take problem)),
-                    }
-                },
-            )
+        scoped fn(mut draft: BodyDraft, _writes: WriteIndexes) -> Result[Bytes, ServeReply] {
+            if let Some(mut tx) = draft.state {
+                let saved: Bytes = clone(output)
+                match save_reply(
+                    mut tx,
+                    draft.info.at,
+                    complete,
+                    output,
+                    2u8,
+                    credit,
+                    streams_max,
+                ) {
+                    Ok(()) => Ok(take saved),
+                    Error(Full(Allocation(problem))) => Error(BodyStop(OutOfBytes(problem))),
+                    Error(take problem) => Error(StoreFailure(take problem)),
+                }
+            } else {
+                fail("store: transaction body has no active draft")
+            }
         },
     )
 }
