@@ -54,6 +54,8 @@ pub(super) fn lower_place(
         package != ".",
         &launch,
     )?;
+    // An App member runs in its package directory unless `app.workdir` names another.
+    options.workdir = options.server.clone();
     options.bind_app_limits(app, &launch)?;
     options.assets = place_assets(app, workspace, &m.key, options.store.as_deref())?;
     for f in app.own.configuration.iter().filter(|f| f.key == m.key) {

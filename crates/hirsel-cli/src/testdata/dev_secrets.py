@@ -1,4 +1,6 @@
+from contextlib import contextmanager
 import hmac
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -6,7 +8,6 @@ import re
 import shutil
 import subprocess
 import sys
-from urllib.request import urlopen
 
 
 def exercise(cli, host, root):
@@ -23,11 +24,61 @@ def exercise(cli, host, root):
             assert refusal in p.stderr.decode(), (args, p.stderr)
         return p.stdout
 
+    @contextmanager
+    def serving(target):
+        # Started from `root`, whose decoy `web` the Place's relative grant must not reach.
+        command = [cli, "dev", target, "--platform-host", host, "--backend", "cranelift",
+                   "--no-reload", "--json"]
+        with subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, text=True) as dev:
+            try:
+                for line in dev.stdout:
+                    event = json.loads(line)["payload"]
+                    assert not event.get("error") and not event.get("cause"), event
+                    if event.get("state") == "Serving":
+                        break
+                else:
+                    raise AssertionError(dev.wait())
+                yield event["listen"]
+            finally:
+                if dev.poll() is None:
+                    dev.terminate()
+                dev.communicate()
+        assert dev.returncode == 0
+
+    def fetch(listen, path):
+        connection = HTTPConnection(listen, timeout=10)
+        try:
+            connection.request("GET", path)
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    def serves_package_web(listen, package):
+        # `ReadOnlyDir("web")` names the package's own `web`, not the caller's directory.
+        assert fetch(listen, "/") == (200, (package / "web/dist/index.html").read_bytes())
+        for path in ("/leak.txt", "/hirsel.hcfg"):
+            assert fetch(listen, path)[0] == 404, path
+        for path in ("/../hirsel.hcfg", "/%2e%2e/hirsel.hcfg"):
+            status, body = fetch(listen, path)
+            assert status in (400, 404) and DECOY not in body, (path, status, body)
+
+    DECOY = b"ambient working directory"
+    (root / "web/dist").mkdir(parents=True)
+    for name in ("web/dist/index.html", "web/dist/leak.txt", "web/dist/hirsel.hcfg"):
+        (root / name).write_bytes(DECOY)
+
     invoke("new", "app", "--place")
     app = root / "app"
+    stock = root / "stock"
+    shutil.copytree(app, stock)
+    invoke("lock", "stock")
+    with serving("stock") as listen:
+        serves_package_web(listen, stock)
     manifest = app / "hirsel.hcfg"
+    assert manifest.read_text().count('ReadOnlyDir("web")') == 1
     manifest.write_text(manifest.read_text().replace(
-        'ReadOnlyDir("web")', f'ReadOnlyDir({json.dumps(str(app / "web"))})').replace(
         "grants: Some([", 'grants: Some([Secret(parameter: "proof", source: Sealed("probe"), policy: "mac"),', 1))
     main = app / "main.hirsel"
     source = re.sub(r"(fn (?:main|serve)\()", r"\1proof: Secret,", main.read_text())
@@ -105,29 +156,12 @@ def exercise(cli, host, root):
     saved.rename(alternate)
     assert not (home / "members").exists()
 
-    command = [cli, "dev", composition, "--platform-host", host, "--backend", "cranelift",
-               "--no-reload", "--json"]
-    with subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, text=True) as dev:
-        try:
-            for line in dev.stdout:
-                event = json.loads(line)["payload"]
-                assert not event.get("error") and not event.get("cause"), event
-                if event.get("state") == "Serving":
-                    with urlopen("http://" + event["listen"] + "/", timeout=10) as page:
-                        assert page.status == 200
-                    break
-            else:
-                raise AssertionError(dev.wait())
-            assert os.path.samestat(identity, catalog.stat())
-            assert (catalog / "ingress").is_dir()
-            for args in [init, *verbs]:
-                refuse(*args, "--app", "app", why="is locked")
-        finally:
-            if dev.poll() is None:
-                dev.terminate()
-            dev.communicate()
-    assert dev.returncode == 0
+    with serving(composition) as listen:
+        serves_package_web(listen, app)
+        assert os.path.samestat(identity, catalog.stat())
+        assert (catalog / "ingress").is_dir()
+        for args in [init, *verbs]:
+            refuse(*args, "--app", "app", why="is locked")
     assert status()["secrets"] == [{"name": "probe", "generation": 2}]
 
 

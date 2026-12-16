@@ -1583,8 +1583,9 @@ Program arguments after `--` require one selected Place and follow its member ar
 Among them, an argument that is exactly `{listen}` becomes the Place's own public address
 and one that is exactly `{origin}` becomes `http://` followed by it, so
 `hirsel dev -- --origin {origin}` admits the page dev serves. A member runs in its
-package directory unless [`app.workdir`](app.md#app-1-one-value-in-ordinary-hirsel) names
-another directory relative to the workspace root.
+package directory, wherever `hirsel dev` was started, unless
+[`app.workdir`](app.md#app-1-one-value-in-ordinary-hirsel) names another directory relative
+to the workspace root; its relative directory grants resolve there.
 Explicit `--link` and `--store` apply to a single selected Place.
 
 Each member has its own compiler and watcher. Dev builds a Place module for its pack host
