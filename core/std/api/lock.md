@@ -18,6 +18,17 @@ in lock order. Both kinds of digest use 64 lowercase hex digits. Obtain
 canonical content separately and supply it with the root as a
 `compiler.LibraryEntry` for verification by `compiler.open_workspace`.
 
+`std.lock.publication_pins(input, limits)` runs the same `pkg_v1.Lock` decoding
+and full-graph validation as `inventory`, returning
+`Result[List[std.lock.Pin], std.lock.InventoryError]` without a grant, file
+lookup, locator resolution or compiler call. Unlike `inventory`, whose `pins`
+stop at `Toolchain` rows to match compiler workspace queries and
+`require_coverage`, `publication_pins` returns every validated `Published`
+`(identity, root)` row in lock order, including pins reachable only through
+`Toolchain` rows. Each published pin appears once even when reachable through
+both a member path and a toolchain path, and uses the same canonical
+`name@major` identity and 64-digit lowercase hex `root` spelling.
+
 `std.lock.require_coverage(scope, workspace, masks, members)` checks that the
 compiler covered those exact rows. Give the inventory, the supplied workspace
 directory, any explicitly masked directories, and `Some(view answer.members)`
