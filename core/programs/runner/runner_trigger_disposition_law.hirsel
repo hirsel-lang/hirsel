@@ -915,3 +915,166 @@ fn trigger_only_refuses_calls(tasks: Tasks, c: Clock, r: Random, sink: Telemetry
     assert(store.version(store.snapshot(rig.head.db)) == before)
     w3c_close(take rig)
 }
+
+fn pause_law_body(
+    ctx: TriggerContext,
+    _caller: Caller,
+    take digit: u64,
+) -> Result[u64, Capacity] waits {
+    let key = result.unwrap(trigger_law_entry_key())
+    let arg = trigger_law_argument(digit)?
+    let reply = if digit == 1u64 {
+        trigger_call(ctx, take key, take arg)
+    } else {
+        trigger_call_finish(ctx, take key, take arg, Returned(b"done"))
+    }
+    match take reply {
+        Ok(Returned(_)) => Ok(triggers.number(trigger_attempt(ctx))),
+        Error(Closed) => Ok(0u64),
+        _ => fail("unexpected trigger call result"),
+    }
+}
+
+@test
+fn write_pause_refuses_queued_trigger_calls(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) waits {
+    for digit in [1u64, 7u64] {
+        let dir = triggers.law_directory(d)
+        let mut db = result.unwrap(store.open(tasks, dir, c, r, triggers.law_options()))
+        let h = result.unwrap(store.bind_declaration(mut db, Migrate, trigger_law_schema))
+        let target: triggers.Entry[u64] = result.unwrap(triggers.granted(pause_law_body))
+        let mut allowed = triggers.empty_entries()
+        result.unwrap(triggers.allow(mut allowed, target))
+        let armed = store.run(
+            mut db,
+            None,
+            (clone(h.triggers), store.copy_env(target), clone(allowed), digit),
+            fn(
+                mut tx: store.Tx,
+                env: (triggers.Tables, triggers.Entry[u64], triggers.Entries, u64),
+            ) -> Result[triggers.Id, triggers.Error] {
+                triggers.write(mut tx, env.0, env.2, env.1, env.3, AfterCommit)
+            },
+        )
+        let committed = result.unwrap(trigger_commit(take armed))
+        result.unwrap(store.durable(mut db, committed.ticket))
+        let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4u64)
+        let (
+            built,
+            published,
+            grants,
+        ) = trigger_law_head(take db, c, tasks, take to, take allowed, trace_sink)
+        let mut head = take built
+        result.unwrap(granted(mut head.r, pause_law_body, 131072u64, DEFAULT_STEPS))
+        assert(result.unwrap(advance_triggers(mut head)))
+        let queued = result.unwrap(channel.receive(inbox))
+        let TriggerMessage(_) = view queued else {
+            fail("expected a queued trigger call")
+        }
+        let before = store.main_commit_version(head.db)
+
+        // Order the pause, real watcher request and abort in one Head turn.
+        // Keep TriggerDone on the watcher channel until after WritesResumed.
+        let (send, requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4u64)
+        let mut control = option
+            .unwrap(owned_law_drain(c, tasks, send, standalone_fields(launch_env())))
+        let (events, phases): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(4u64)
+        control.events = take events
+        let attempt: Bytes = b"0123456789abcdef"
+        let (
+            result_to,
+            answer,
+        ): (
+            Sender[Result[(u64, bool), store.DeployError]],
+            Receiver[Result[(u64, bool), store.DeployError]],
+        ) = channel.new(1u64)
+        let mut input: Option[
+            HeadInput,
+        ] = Some(StartCutover(box
+            .new(CutoverWork(
+            request: store.Cutover(
+                attempt: clone(attempt),
+                digest: [0u8; 32],
+                deadline: std.clock.deadline_after_ms(host.mono_ns(c), 60000u64),
+            ),
+            target_binding: None,
+            retention: None,
+            result_to: take result_to,
+        ))))
+        let (done, ack): (Sender[()], Receiver[()]) = channel.new(1u64)
+        result.unwrap(channel.send(send, take queued))
+        result.unwrap(channel.send(send, AbortCutover(take attempt, None, true, take done)))
+        let mut state = head_loop(0u64)
+        let mut tables: Option[triggers.Tables] = None
+        let mut cleanup: Option[(SessionId, CloseCause)] = None
+        let generations: Option[Generations[TriggerContext, TriggerLawTables, ()]] = None
+        let mut staged: Option[Box[StagedGeneration[TriggerContext, TriggerLawTables]]] = None
+        let _ = result
+            .unwrap(head_until_wait(
+            (),
+            mut head,
+            requests,
+            place_order(),
+            Some(take control),
+            mut tables,
+            mut cleanup,
+            mut state,
+            mut input,
+            generations,
+            mut staged,
+            None,
+        ))
+        let Ok(WritesPaused) = next_life_event(phases) else {
+            fail("missing pause")
+        }
+        let Ok(WritesResumed) = next_life_event(phases) else {
+            fail("missing resume")
+        }
+        result.unwrap(channel.try_receive(ack))
+        let Ok(Error(AttemptBusy)) = channel.try_receive(answer) else {
+            fail("missing abort")
+        }
+        let TriggerDone(a, take outcome) = result.unwrap(channel.receive(inbox)) else {
+            fail("missing watcher completion")
+        }
+        {
+            let Some(Returned(raw)) = view outcome else {
+                fail("watcher did not return")
+            }
+            let mut offset = 0u64
+            assert(result.unwrap(std.codec.take_u64(raw, mut offset)) == 0u64)
+        }
+        result.unwrap(trigger_done(mut head, a, take outcome, false))
+        assert(!generation_in_flight(head))
+        assert(store.main_commit_version(head.db) == before)
+        assert(trigger_law_value(head) == None)
+        assert(option.is_none(trigger_law_outcome(head, committed.value)))
+        assert(result
+            .unwrap(triggers.can_finish(
+            result.unwrap(store.reader(head.db)),
+            store.snapshot(head.db),
+            h.triggers,
+            a,
+        )))
+
+        assert(result.unwrap(advance_triggers(mut head)))
+        effect_budget_law_answer(mut head, inbox)
+        assert(effect_budget_law_join(mut head, inbox) == committed.value)
+        assert(trigger_law_value(head) == Some(digit))
+        if digit == 1u64 {
+            assert(fate_law_returned(head, committed.value, 2u64))
+        } else {
+            let Some(Returned(raw)) = trigger_law_outcome(head, committed.value) else {
+                fail("missing fused terminal")
+            }
+            assert(raw == b"done")
+        }
+        let Head(db: take finished, ..) = take head
+        result.unwrap(store.close(take finished))
+    }
+}

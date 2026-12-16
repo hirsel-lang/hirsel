@@ -145,13 +145,15 @@ type ArmedTimer {
     task_handle: Task[()]
 }
 
+type WatcherState: key = Watching | Interrupted | SettledAt(u64)
+
 // A running granted attempt's watcher. A restamp cancels a watcher whose
 // TriggerDone may already be queued, so the number tells that message from the
 // row's relaunched attempt.
 type Watcher {
     attempt: u64,
     task_handle: Task[Outcome],
-    settled_at: Option[u64],
+    state: WatcherState,
     charged: u64,
 }
 
@@ -961,7 +963,7 @@ fn launch_trigger[G: send, H: shareable + inert + send](
             let running = Watcher(
                 attempt: triggers.number(a),
                 task_handle: take watcher,
-                settled_at: None,
+                state: Watching,
                 charged,
             )
             map.insert(mut drive.active, triggers.run_id(a), take running)
@@ -1054,7 +1056,7 @@ fn advance_trigger[G: send, H: shareable + inert + send](
             }
             if triggers.is_granted(p) {
                 for (_, watcher) in drive.active {
-                    if watcher.settled_at == Some(id.version) {
+                    if watcher.state == SettledAt(id.version) {
                         return false
                     }
                 }
@@ -1093,7 +1095,7 @@ fn advance_trigger[G: send, H: shareable + inert + send](
                             return true
                         }
                         for (_, watcher) in drive.active {
-                            if watcher.settled_at == Some(id.version) {
+                            if watcher.state == SettledAt(id.version) {
                                 return false
                             }
                         }
@@ -1303,9 +1305,14 @@ fn trigger_done[G: send, H: shareable + inert + send](
     }
     let watched = map.remove(mut drive.active, triggers.run_id(a))
     let fire = map.remove(mut drive.fires, triggers.run_id(a))
-    let completed = if let Some(Watcher(task_handle: take watcher, ..)) = take watched {
+    let completed = if let Some(Watcher(task_handle: take watcher, state, ..)) = take watched {
         let _ = task.join(take watcher)
-        if let Some(take result) = take outcome {
+        if state == Interrupted {
+            if let Some(take open) = take fire {
+                end_held_fire(take open, Retry, 0)
+            }
+            Ok(())
+        } else if let Some(take result) = take outcome {
             if let Some(take open) = take fire {
                 end_held_fire(take open, body_tag(result), 0)
             }
@@ -1373,7 +1380,30 @@ fn answer_trigger[G: send, H: shareable + inert + send](
     if unreleased(hd) {
         gate(mut hd)?
     }
-    let stopped = closed || hd.cut
+    let attempt = match action {
+        Invoke(a, ..) | InvokeFinish(a, ..) | Boundary(a, ..) | MarkHold(a, ..) | Snap(a, ..) => a,
+    }
+    let id = triggers.run_id(attempt)
+    // TriggerDone can arrive after writes resume. A refused attempt still owes its work.
+    if closed {
+        let _ = map.update(
+            mut drive.active,
+            id,
+            scoped fn(mut watcher: Watcher) {
+                if watcher.attempt == triggers.number(attempt) && watcher.state == Watching {
+                    watcher.state = Interrupted
+                }
+            },
+        )
+    }
+    let stopped = closed
+        || hd.cut
+        || match map.get(drive.active, id) {
+            Some(
+                watcher,
+            ) => watcher.attempt == triggers.number(attempt) && watcher.state == Interrupted,
+            None => false,
+        }
     match take action {
         Invoke(a, take key, take arg, take answer) => {
             let reply: Result[Outcome, TriggerCallError] = if stopped {
@@ -1468,7 +1498,7 @@ fn answer_trigger_call[G: send, H: shareable + inert + send](
             mut drive.active,
             triggers.run_id(a),
             scoped fn(mut watcher: Watcher) {
-                watcher.settled_at = Some(after)
+                watcher.state = SettledAt(after)
             },
         )
     }
