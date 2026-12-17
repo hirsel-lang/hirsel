@@ -313,15 +313,8 @@ where
     let mut pending = Vec::new();
     let mut entries = Vec::new();
     let mut activation = None;
-    for root in roots {
-        if root.role == hirsel_mod::EntryRole::LocalCallable {
-            return refuse("local callables must be designated separately from roots");
-        }
-        let root_key = PrehashedName::from_bytes(root.symbol.as_bytes());
-        let Some(&(object, symbol, _)) = globals.get(&root_key) else {
-            return refuse(format_args!("entry {} is not defined", root.symbol));
-        };
-        let Target::Place(part, _) = resolve_symbol(
+    let mut resolve = |object, symbol, addend| {
+        resolve_symbol(
             headers,
             |name| globals.get(&name).map(|&(other, index, _)| (other, index)),
             imports,
@@ -331,9 +324,18 @@ where
             },
             object,
             symbol,
-            0,
-        )?
-        else {
+            addend,
+        )
+    };
+    for root in roots {
+        if root.role == hirsel_mod::EntryRole::LocalCallable {
+            return refuse("local callables must be designated separately from roots");
+        }
+        let root_key = PrehashedName::from_bytes(root.symbol.as_bytes());
+        let Some(&(object, symbol, _)) = globals.get(&root_key) else {
+            return refuse(format_args!("entry {} is not defined", root.symbol));
+        };
+        let Target::Place(part, _) = resolve(object, symbol, 0)? else {
             return refuse(format_args!("entry {} is not code", root.symbol));
         };
         if root.role == hirsel_mod::EntryRole::Activation {
@@ -343,18 +345,7 @@ where
         if let Some(descriptor) = root.descriptor {
             let descriptor_key = PrehashedName::from_bytes(descriptor.as_bytes());
             if let Some(&(object, symbol, _)) = globals.get(&descriptor_key)
-                && let Target::Place(part, _) = resolve_symbol(
-                    headers,
-                    |name| globals.get(&name).map(|&(other, index, _)| (other, index)),
-                    imports,
-                    |name| {
-                        let next = hosts.len() as u32;
-                        *hosts.entry(name).or_insert(next)
-                    },
-                    object,
-                    symbol,
-                    0,
-                )?
+                && let Target::Place(part, _) = resolve(object, symbol, 0)?
             {
                 pending.push(part);
             }
@@ -362,6 +353,26 @@ where
         entries.push((root, (object, symbol)));
     }
 
+    // The host alone calls this adapter. Retain its checked descriptor and
+    // follow the descriptor's text relocation without publishing another root.
+    if let Some(dev) = binding.as_ref().and_then(|b| b.dev) {
+        let mut selected = designated_callables
+            .iter()
+            .filter(|row| row.identity == dev.constructor)
+            .map(|row| row.descriptor);
+        let descriptor = selected.next().ok_or("missing development constructor")?;
+        if selected.any(|other| other != descriptor) {
+            return refuse("conflicting development constructor descriptors");
+        }
+        let key = PrehashedName::from_bytes(descriptor.as_bytes());
+        let Some(&(object, symbol, _)) = globals.get(&key) else {
+            return refuse("missing development constructor descriptor");
+        };
+        let Target::Place(part, _) = resolve(object, symbol, 0)? else {
+            return refuse("invalid development constructor descriptor");
+        };
+        pending.push(part);
+    }
     if imports == Imports::Executable {
         slab::executable_roots(headers, &mut pending);
     }
@@ -380,20 +391,7 @@ where
         for relocation in &*section.relocations {
             let reference = relocation::resolve_relocation_with(
                 headers,
-                |obj, sym, addend| {
-                    resolve_symbol(
-                        headers,
-                        |name| globals.get(&name).map(|&(other, index, _)| (other, index)),
-                        imports,
-                        |name| {
-                            let next = hosts.len() as u32;
-                            *hosts.entry(name).or_insert(next)
-                        },
-                        obj,
-                        sym,
-                        addend,
-                    )
-                },
+                &mut resolve,
                 arch,
                 part,
                 section,

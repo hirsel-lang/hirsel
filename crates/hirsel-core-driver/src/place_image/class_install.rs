@@ -628,7 +628,7 @@ pub(super) fn serving_recipe_from_root(
         .as_deref()
         .ok_or(AdmissionError::Binding("missing startup declaration"))?;
     let (prefix, tail) = crate::placement::ordinary_header(
-        descriptors[2].name,
+        descriptors[3].name,
         &placement.factory.identity.definition,
         parameters.len(),
     )
@@ -682,7 +682,7 @@ pub(super) fn serving_recipe_from_root(
         }
         .schema_fingerprint()
         .expect("pinned revision"),
-        factory: pin(&descriptors[2], placement.factory.address)?,
+        factory: pin(&descriptors[3], placement.factory.address)?,
     })
 }
 

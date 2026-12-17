@@ -348,29 +348,40 @@ fn schema(mut _declaration: store.Declare) -> Result[(), store.Error] {
     Ok(())
 }
 
-fn place_setup(dir: Dir, clock: Clock, random: Random, tasks: Tasks, args: Args) -> Result[
-    runner.HostedConfig[(), (), (), ()], Exit] {
-    Ok(runner.HostedConfig(directory: dir, sizes: store.default_settings(),
+fn startup() -> FrozenBytes {
+    runner.freeze_startup(Fixed(runner.empty_startup(1048576u64, 2u64, Some(8388608u64))))
+}
+
+fn provide(
+    plan: runner.Closed,
+    take unit: (),
+) -> Result[runner.StartupLive[(), (), (), ()], Exit] {
+    runner.empty_live(plan, take unit)
+}
+
+fn place_base(dir: Dir, clock: Clock, random: Random, tasks: Tasks, args: Args) -> Result[
+    runner.HostedBase[(), ()], Exit] {
+    Ok(runner.HostedBase(directory: dir, sizes: store.default_settings(),
         selection: runner.launch_selection(args)?, place: code.describe(register),
-        n_place: 1048576u64, schema: code.describe(schema),
+        schema: code.describe(schema),
         session: runner.wire_defaults(65536u64, std.http_origin.native_origin()),
-        max_sessions: 2u64, proxies: list.new(), publisher_bytes: Some(8388608u64), tasks: tasks,
-        clock: clock, random: random, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
-        wire: None, grants: None, triggers: None, idle: None, http: None, members: None))
+        proxies: list.new(), tasks: tasks, clock: clock, random: random,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64), idle: None))
 }
 
 pub fn main(dir: Dir, clock: Clock, random: Random, tasks: Tasks, args: Args) -> Result[(),
     Exit] waits {
     let Some(_) = runner.launch_factory(clock, code.describe(register), code.describe(schema),
-        code.describe(serve))? else {
+        code.describe(startup), code.describe(serve))? else {
         return Ok(())
     }
-    runner.store_hosted(place_setup(dir, clock, random, tasks, args)?)
+    runner.store_hosted(place_base(dir, clock, random, tasks, args)?, args, code.describe(startup))
 }
 
 fn serve(dir: Dir, clock: Clock, random: Random, tasks: Tasks, args: Args, entry: places.ServingEntry) -> Result[(),
     Exit] waits {
-    runner.serve_hosted(entry, args, place_setup(dir, clock, random, tasks, args)?)
+    runner.serve_checked(entry, args, place_base(dir, clock, random, tasks, args)?,
+        code.describe(startup), code.describe(provide), (), None)
 }
 "#;
     let cache = std::env::var_os("XDG_CACHE_HOME").expect("test cache");

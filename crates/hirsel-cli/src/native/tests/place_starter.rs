@@ -13,7 +13,7 @@ pub(super) fn checked(command: &mut Command) {
     checked_beside(command, None);
 }
 
-fn checked_beside(command: &mut Command, dev: Option<&Dev>) {
+pub(super) fn checked_beside(command: &mut Command, dev: Option<&Dev>) {
     eprintln!("{command:?} started");
     let started = Instant::now();
     let output = command
@@ -309,7 +309,7 @@ fn starter_token_requires_owner_only_key_permissions() {
     assert_eq!(read_only.stdout.split(|byte| *byte == b'.').count(), 3);
 }
 
-fn starter_at(law: &PackageLaw, hirsel: std::path::PathBuf) -> impl Fn(&str) -> Command {
+pub(super) fn starter_at(law: &PackageLaw, hirsel: std::path::PathBuf) -> impl Fn(&str) -> Command {
     let empty_path = law.path("empty-path");
     fs::create_dir(&empty_path).unwrap();
     fs::create_dir(law.path("run")).unwrap();
@@ -349,7 +349,7 @@ pub(super) fn start_dev(law: &PackageLaw, mut command: Command, link: bool) -> D
     dev
 }
 
-fn launch_dev(law: &PackageLaw, mut command: Command) -> Dev {
+pub(super) fn launch_dev(law: &PackageLaw, mut command: Command) -> Dev {
     let output = law.path("dev.stdout");
     let error = law.path("dev.stderr");
     Dev {

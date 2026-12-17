@@ -1,9 +1,14 @@
 // Drive the single Head at explicit scheduling boundaries. The host cannot
 // publish until it has received the durable installation verdict.
 fn continuity_host(
-    take input: (Receiver[Result[u64, GenerationRefusal]], Bytes, Sender[Sender[()]]),
+    take input: (
+        Receiver[Result[u64, GenerationRefusal]],
+        Bytes,
+        Sender[Sender[()]],
+        Option[Latest[DevIssuerState]],
+    ),
 ) -> HostReply waits {
-    let (take verdict, take description, take publish) = take input
+    let (take verdict, take description, take publish, take authority) = take input
     let result_row = result.unwrap(channel.receive(verdict))
     if let Error(GenerationRefused(problem)) = view result_row {
         match problem {
@@ -23,6 +28,9 @@ fn continuity_host(
     result.unwrap(channel.send(to, take result_row))
     let reply = candidate_reply(take from, take description)
     if let PlaceStaged(_, _) = view reply {
+        if let Some(valid) = view authority {
+            latest.publish(valid, arc.new(IssuerLive))
+        }
         let (ack, _done): (Sender[()], Receiver[()]) = channel.new(1u64)
         result.unwrap(channel.send(publish, take ack))
     }
@@ -43,7 +51,7 @@ fn continuity_switch[G: send, H: shareable + inert + send](
     place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
     schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
     take hand: Option[ClockHand],
-    take authority: Option[(u64, Option[CallGrant[G]], Latest[bool])],
+    take authority: Option[DevAccess[G]],
     mode: HubEdit,
 ) -> HostReply waits {
     let n = HTTP_LAW_PLACE_BYTES
@@ -54,8 +62,12 @@ fn continuity_switch[G: send, H: shareable + inert + send](
         take record,
     ) = result.unwrap(stage_resident(place, control.clock, schema, n, continuity_image()))
     let mut next = take registry
-    if let Some((handle, take calls, take valid)) = take authority {
-        stage_hub_authority(mut next, handle, take calls, take valid)
+    let incoming = match view authority {
+        Some(access) => Some(latest.handle(access.valid)),
+        None => None,
+    }
+    if let Some(take access) = take authority {
+        set_dev_access(mut next, take access)
     }
     let (
         answer,
@@ -91,7 +103,11 @@ fn continuity_switch[G: send, H: shareable + inert + send](
         publisher: result.unwrap(placed(place, n)),
         sessions: None,
         grants: None,
-        handle: 0,
+        handle: if option.is_some(hd.r.hub_authority) {
+            23u64
+        } else {
+            0u64
+        },
         expected: store.identity_words(hd.db),
         activation: version,
         predecessor: if mode == StaleBinding {
@@ -145,7 +161,7 @@ fn continuity_switch[G: send, H: shareable + inert + send](
     let peer = task.spawn(
         control.tasks,
         bytes 1048576,
-        (take verdict, take description, take publish),
+        (take verdict, take description, take publish, take incoming),
         continuity_host,
     )
     while option.is_some(pending) {
@@ -1122,13 +1138,23 @@ fn continuity_hub(
     let mut hd = owned_law_head(take db, take registered, r, trace_sink)
     let (post, _updates) = publisher_channel(8, RowsOnly)
     hd.out = take post
-    let current = latest.new(arc.new(true))
-    stage_hub_authority(mut hd.r, 0, grant_calls_of(active), latest.handle(current))
+    let current = latest.new(arc.new(IssuerLive))
+    hd.r.activation = 19
+    set_dev_access(
+        mut hd.r,
+        DevAccess(handle: 19, calls: grant_calls_of(active), valid: latest.handle(current)),
+    )
     let a = continuity_round(mut hd, drain, inbox, birth, other, seen)
     assert(a == "Ok/Ok/Ok/Denied")
     let (replacement, issued): (Sender[String], Receiver[String]) = channel.new(4)
     let candidate = continuity_grants(tasks, replacement, mode)
-    let authorized = latest.new(arc.new(mode != DenyCalls && mode != RevokeCalls))
+    let authorized = latest.new(arc.new(
+        if mode == DenyCalls || mode == RevokeCalls {
+            IssuerRevoked
+        } else {
+            IssuerArmed
+        },
+    ))
     let calls = if mode == RemoveCalls {
         None
     } else {
@@ -1140,12 +1166,12 @@ fn continuity_hub(
         let handle = if mode == WrongHandle {
             1u64
         } else {
-            0u64
+            23u64
         }
-        Some((handle, take calls, latest.handle(authorized)))
+        Some(DevAccess(handle, calls: take calls, valid: latest.handle(authorized)))
     }
     if mode == RevokeCalls {
-        latest.publish(current, arc.new(false))
+        latest.publish(current, arc.new(IssuerRevoked))
     }
     let blocked = if mode == OutstandingCall {
         Some(continuity_blocked_call(mut hd, drain, inbox, birth, seen))
@@ -1168,6 +1194,9 @@ fn continuity_hub(
             assert(result.unwrap(activation_version(hd.db)) == prior)
             assert(continuity_round(mut hd, drain, inbox, birth, other, seen) == a)
             assert(result.is_err(channel.try_receive(issued)))
+        }
+        if mode != RevokeCalls {
+            latest.publish(current, arc.new(IssuerPaused))
         }
         continuity_switch(
             mut hd,
@@ -1212,6 +1241,10 @@ fn continuity_hub(
                 fail("unauthorized edit was not refused")
             }
         }
+        latest.publish(authorized, arc.new(IssuerRevoked))
+        if mode != RevokeCalls {
+            latest.publish(current, arc.new(IssuerLive))
+        }
         stop_grants(Some(take candidate))
         let still_serving = continuity_round(mut hd, drain, inbox, birth, other, seen)
         if mode == RevokeCalls {
@@ -1229,6 +1262,7 @@ fn continuity_hub(
     let PlaceStaged(version, _) = verdict else {
         fail("hub stage refused")
     }
+    latest.publish(current, arc.new(IssuerRevoked))
     let retained = option.is_some(hd.r.hub_mint)
     assert(retained == (mode != RemoveCalls))
     let original = if mode == LosePublication {

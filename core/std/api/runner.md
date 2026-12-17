@@ -41,24 +41,35 @@ across reconnects needs a binding that names the Caller.
 A Place starts one of three ways (launch.md "Three Place starts"). A host runs a Place
 package's row in a pool or in its own process; a Program starts a Place itself.
 
-A **Place package** names its factory. Its `main` answers describe through
-`runner.launch_factory(clock, place, schema, code.describe(serve))` and then calls
-`runner.store_place(process, errors, tasks, configure)`. `configure` builds the
-`PlaceSetup` that an install and serving share. Its `trigger_entries` list lets
-prepare classify pending rows against the same declarations that serving uses.
-The checker refuses `wire`, `triggers`, and `grants` in `PlaceSetup`.
-`store_place` runs only the launches that work on the store: an
-install, a store dry run, verify or repair, or a prepare. So `./place --hirsel-install`
-needs no serving arguments. Any other launch of `main` is refused
-`Missing("serving startup")`. Its host serves it through the factory: `serve` is the
-only start the package writes. Its last parameter is `entry: places.ServingEntry`,
-after all of `main`'s ordinary parameters. Only the launcher supplies it. Keep it
-out of the ordinary setup and capture it in the serving callback. The factory calls
-`runner.serve_main(process, errors, tasks, start)`, where `start` builds the setup, adds
-the binding, mints, and trigger author with
-`runner.place_config(setup, wire, grants, trigger_author)` and calls
-`runner.serve_installed(entry, args, config, stop, runner.status_root(), errors)`. A
-place with declared trigger entries supplies `Some(caller)` as `trigger_author`.
+A **Place package** names its startup descriptor and factory. Its `main` answers describe through
+`runner.launch_factory(clock, place, schema, code.describe(startup), code.describe(serve))`, where
+`startup() -> FrozenBytes` returns `runner.freeze_startup(...)` over a checked `StartupPlan`
+(`NoService`, `Fixed(Closed)`, `FirstValue(flag, value, yes, no)` or `HasArg(flag, yes, no)`), or
+passes `code.describe(runner.no_service)` for a fixture factory that never serves.
+- An **installed Place** calls `runner.store_place(process, errors, tasks, configure)` in `main`,
+  where `configure` builds the `PlaceSetup` for store-only launches (`--hirsel-install`, store dry
+  run, verify/repair, or prepare; its `trigger_entries` list lets prepare classify pending rows,
+  and the checker refuses `wire`, `triggers` and `grants` in `PlaceSetup`). Any non-store launch of
+  `main` is refused `Missing("serving startup")`. Its host serves it through the named factory
+  `serve`, whose last parameter is `entry: places.ServingEntry` after all of `main`'s ordinary
+  parameters. The factory calls `runner.serve_main(process, errors, tasks, start)`, where `start`
+  builds `runner.InstalledBase[G, H]` (the base fields of `PlaceConfig` without `n_place`,
+  `max_sessions`, `publisher_bytes`, `wire`, `grants`, `triggers`, `http` or `members`) and calls
+  `runner.serve_installed(entry, args, base, code.describe(startup), code.describe(provide),
+  inputs, stop, runner.status_root(), errors)` (or `runner.serve_installed_reattaching_front` for a
+  reattaching Front reader).
+- A **hosted Place** builds `runner.HostedBase[G, H]` (the base fields for a hosted Place without
+  the three limits or the five serving groups), calls `runner.store_hosted(base, args,
+  code.describe(startup))` in `main` for store-only launches, and serves in its factory with
+  `runner.serve_checked(entry, args, base, code.describe(startup), code.describe(provide), inputs,
+  telemetry)`.
+- In both forms, `provide(plan: runner.Closed, take inputs: P) -> Result[runner.StartupLive[G, H,
+  S, A], Exit]` is non-waits and constructs only the live serving values (`wire`, `http`, trigger
+  `author`, `members`, and `LiveMint` entries for `attempt`, `bind`, `claim`, `call`) matching the
+  selected `Closed` plan; `runner.empty_startup(n_place, max_sessions, publisher_bytes)` and
+  `runner.empty_live` cover an empty serving plan. A place with declared trigger entries in
+  `Closed.triggers` (built via `triggers.entry_facts`) supplies `Some(caller)` as `author`. Perform
+  any waiting or fresh-only acquisition outside `provide` and pass the authorized slots in `P`.
 
 A **Program** that starts a Place, such as a law, a crash fixture or an embedded app,
 calls `runner.serve_main` with a `start` that calls `runner.operate_report`. To answer
@@ -120,7 +131,8 @@ routes on the Place's own listener beside its Wire. `PlaceHttp.raw` is a
 `GET`/`HEAD` catch-all (`/{asset...}`) over a read-only attenuated `Dir` grant after all Wire and
 explicit app routes (`respond: Some(f)` fixed or `respond: None` following the active generation's
 `runner.http_fallback(mut r, f)` registration; `runner.fallback_http(dir, path, respond, err)`
-builds a fallback-only `PlaceHttp`). `PlaceHttp.services` (`runner.no_services()` when
+builds a fallback-only `PlaceHttp`). Declare its limits in startup with
+`runner.fallback_http_fact(identities, slots)`, supplying the fixed responder identity if present. `PlaceHttp.services` (`runner.no_services()` when
 unused) registers service transactions: `runner.managed_service_route` gives one managed callback,
 and `runner.installed_worker` gives one generation-owned worker, a `LocalTx` that calls the Transact
 entries its `service_policy` names as the service principal its credential provider binds
@@ -136,7 +148,7 @@ caller grants.
 
 **Sizing `n_place`.** The serving task builds the place's one Registry under
 `n_place` and every wire session plans against it, so `n_place` counts once in the
-serving budget, not per session. A standalone place has one `n_place`, `PlaceConfig.n_place`: it
+serving budget, not per session. A standalone place has one `n_place`, from `Closed.n_place` (or `PlaceConfig.n_place` for local `operate`): it
 bounds `place` in the head and every session, and `Status` and Welcome report it.
 Each session takes the head's value directly rather than configuring its own. A standalone start ignores
 `--hirsel-n-place`. Under the platform host the recipe's `n_place` (`hirsel build --emit recipe --code-store DIR

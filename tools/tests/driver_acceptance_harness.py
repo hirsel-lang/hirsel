@@ -484,7 +484,7 @@ MANDATORY_REMOVAL_RULES: tuple[RemovalRule, ...] = (
         description="Legacy starter startup boilerplate and hosted launch helpers",
         legacy_paths=(),
         pattern=re.compile(
-            r"\b(?:launch_factory|launch_server|launch_with|store_place|serve_main|serve_installed|class_install_projection|prepare_projection|PlaceSetup|PlaceConfig)\b"
+            r"\b(?:launch_factory|launch_server|launch_with|store_place|serve_main|serve_installed|serve_checked|class_install_projection|prepare_projection|PlaceSetup|PlaceConfig|InstalledBase|HostedBase)\b"
         ),
         scope_prefixes=("crates/hirsel-cli/src/place_starter/", "core/programs/runner/"),
     ),

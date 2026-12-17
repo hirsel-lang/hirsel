@@ -121,7 +121,7 @@ fn schema(mut d: store.Declare) -> Result[(), store.Error] { Ok(()) }
 fn serve(_clock: Clock, _entry: places.ServingEntry) -> Result[(), Exit] { Ok(()) }
 pub fn main(clock: Clock) -> Result[(), Exit] {
     let Some(_) = runner.launch_factory(clock, code.describe(register), code.describe(schema),
-        code.describe(serve))? else { return Ok(()) }
+        code.describe(runner.no_service), code.describe(serve))? else { return Ok(()) }
     Ok(())
 }"#,
     );

@@ -38,7 +38,7 @@ pub(super) fn activation(
     };
     let descriptors =
         crate::placement::from_root(&main_decoded.module, FuncId(0), toolchain, budget)?;
-    let (binding, [registration, schema, factory]) = match (variant, descriptors) {
+    let (binding, [registration, schema, configure, factory]) = match (variant, descriptors) {
         (Serve::Program, None) => return Ok(None),
         (Serve::Place(_), None) => {
             return Err(AdmissionError::Binding("Program root carries a placement"));
@@ -98,6 +98,12 @@ pub(super) fn activation(
         }
         member(bound)?;
     }
+    let config_address = address(root, configure.source)?;
+    let config = MemberBinding {
+        identity: main_decoded.identity(configure.source, budget)?,
+        address: config_address,
+    };
+    member(&config)?;
     let (_, server) = member(&binding.factory)?;
     let declaration = server.export_decl.as_ref().ok_or(AdmissionError::Binding(
         "serving factory lacks its checked declaration",

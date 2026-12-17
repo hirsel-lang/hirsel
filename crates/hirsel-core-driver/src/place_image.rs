@@ -100,8 +100,7 @@ impl PlacePublication {
                 &NativeSemantics,
             )?,
         };
-        // The supervisor can verify the committed release independently while we
-        // project and link. A module is usable only after assembly succeeds.
+        // The supervisor can verify the release independently during assembly.
         admitted(verified.root())?;
         let published = retained.is_none().then_some(store);
         verified.assemble_place_from(options, counters, retained, published)
@@ -259,6 +258,7 @@ impl VerifiedRelease {
                 .map(|link| (&mut link.order, &mut link.projection)),
             |module| module,
         );
+        let startup = dev_config::project(self.recipe(), &export, &source)?;
         let mut extra = crate::code_admission::ExportClosure {
             units: BTreeMap::new(),
             addresses: Arc::default(),
@@ -298,6 +298,7 @@ impl VerifiedRelease {
             &files,
             &placement,
             &serving_recipe,
+            startup,
             (&main, &helpers),
             export,
             &decl,
@@ -320,6 +321,7 @@ fn assemble_place_closure(
     files: &[wire::SourceRow],
     placement: &wire::Placement,
     serving_recipe: &hirsel_mod::ServingRecipe,
+    startup: Option<dev_config::Startup>,
     (main, helpers): (&Identity, &[Identity; 3]),
     export: crate::code_admission::ExportClosure<crate::code_admission::AdmittedModule>,
     decl: &EntryDecl,
@@ -702,6 +704,7 @@ fn assemble_place_closure(
             true,
         )
     };
+    dev_config::bind(&mut table, startup.filter(|_| !options.recording))?;
     let carriers = members.revision_carriers(
         if use_retained {
             retained.as_deref_mut()

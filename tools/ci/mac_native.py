@@ -96,6 +96,7 @@ DRIVER_WORKERS = 2
 MULTI_BUILD_DEV_CASES = {
     f"native::tests::dev_laws::{case}"
     for case in (
+        "stage_law::package_dev_packed_stage_recovers_misreported_answers",
         "package_dev_s1_persistence_and_fencing",
         "package_dev_s1_recovers_after_store_install",
         "package_dev_s1_recovers_before_state_publication_and_after_refused_edits",

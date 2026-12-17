@@ -221,6 +221,7 @@ pub fn main(
         clock,
         code.describe(register),
         code.describe(schema),
+        code.describe(startup),
         code.describe(serve),
     )? else {
         return Ok(())
@@ -236,6 +237,107 @@ pub fn main(
             configuration(directory, web, net, clock, random, tasks, args, errors, trace_sink)
         },
     )
+}
+
+type ServeInputs: send {
+    web: Dir,
+    clock: Clock,
+    errors: Stderr,
+}
+
+fn startup() -> FrozenBytes {
+    let mut closed = runner.empty_startup(PLACE_BYTES, 8u64, Some(8388608u64))
+    closed
+        .needs = [
+        runner.ProviderNeed(
+            slot: 1u32,
+            kind: "Dir",
+            purpose: "http_fallback",
+            operations: ["read"],
+        ),
+        runner.ProviderNeed(
+            slot: 3u32,
+            kind: "Clock",
+            purpose: "bind_verifier",
+            operations: ["wall_ms"],
+        ),
+        runner.ProviderNeed(
+            slot: 8u32,
+            kind: "Stderr",
+            purpose: "http_errors",
+            operations: ["write"],
+        ),
+    ]
+    closed
+        .wire = Some(runner.GroupFact(
+        mode: "DeadlineOnly",
+        identities: [clone(code.identity(code.describe(bind)))],
+        routes: list.new(),
+        entries: list.new(),
+        limits: [("bind_bytes", jwtbind.BIND_BYTES), ("bind_steps", jwtbind.BIND_STEPS)],
+        slots: list.new(),
+    ))
+    closed.http = Some(runner.fallback_http_fact(list.new(), [1u32, 8u32]))
+    closed
+        .bind = Some(runner.MintFact(
+        identity: clone(code.identity(code.describe(mint))),
+        mint_bytes: 65536u64,
+        mint_steps: runner.DEFAULT_STEPS,
+        slots: [3u32],
+    ))
+    runner.freeze_startup(Fixed(take closed))
+}
+
+fn provide(
+    _plan: runner.Closed,
+    take inputs: ServeInputs,
+) -> Result[runner.StartupLive[jwtbind.PublicGrant, Tables, jwtbind.PublicGrant, ()], Exit] {
+    let ServeInputs(web: web, clock: clock, errors: errors) = take inputs
+    Ok(runner.StartupLive(
+        wire: Some(runner.wire(code.describe(bind), jwtbind.BIND_BYTES, jwtbind.BIND_STEPS)),
+        http: Some(runner.fallback_http(web, "dist", None, errors)),
+        author: None,
+        members: None,
+        attempt: None,
+        bind: Some(runner.LiveMint(
+            seed: jwtbind.public_grant(auth.local_verifier(clock)),
+            mint: code.describe(mint),
+        )),
+        claim: None,
+        call: None,
+    ))
+}
+
+fn installed_base(
+    directory: Dir,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    args: Args,
+    trace_sink: Telemetry,
+    take origin: std.http_origin.OriginPolicy,
+) -> Result[runner.InstalledBase[jwtbind.PublicGrant, Tables], runner.MainError] {
+    let selected = runner.launch_selection(args) ?=> Usage
+    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    session.socket = std.wsock.defaults(take origin)
+    Ok(runner.InstalledBase(
+        backing: runner.group_store_target(directory),
+        sizes: store.default_settings(),
+        selection: take selected,
+        place: code.describe(register),
+        schema: code.describe(schema),
+        session: take session,
+        proxies: list.new(),
+        listen: Network(Addr(ip: V4(127, 0, 0, 1), port: 0u16)),
+        net: net,
+        tasks: tasks,
+        clock: clock,
+        random: random,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        idle: None,
+    ))
 }
 
 fn serve(
@@ -256,25 +358,25 @@ fn serve(
         errors,
         tasks,
         scoped fn(take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
-            let setup = configuration(
+            let origin = websocket_origin(args, errors) ?=> Usage
+            let base = installed_base(
                 directory,
-                web,
                 net,
                 clock,
                 random,
                 tasks,
                 args,
-                errors,
                 trace_sink,
+                take origin,
             )?
-            let origin = websocket_origin(args, errors) ?=> Usage
-            let config = place_service(take setup, auth.local_verifier(clock), take origin)
-                ?=> Start
             Ok(
                 runner.serve_installed(
                     entry,
                     args,
-                    take config,
+                    take base,
+                    code.describe(startup),
+                    code.describe(provide),
+                    ServeInputs(web: web, clock: clock, errors: errors),
                     take stop,
                     result.unwrap(runner.status_root()),
                     errors,
@@ -285,8 +387,7 @@ fn serve(
     )
 }
 
-// The served Place: the request binding, its grants and the socket origin policy.
-// `serve` and the service test in tests.hirsel both build their Place here.
+// Local fixture configuration for the service test in tests.hirsel.
 fn place_service(
     take setup: runner.PlaceSetup[jwtbind.PublicGrant, Tables, ()],
     verifier: jwtbind.PublicVerifier,

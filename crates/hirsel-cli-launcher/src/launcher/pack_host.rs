@@ -208,40 +208,7 @@ impl Held {
     }
 }
 
-pub(super) fn admit_packed(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    code: &std::path::Path,
-    root: ObjectRef,
-    decoded_bytes: u64,
-    frames: Option<&mut hirsel_core_driver::code_admission::DevFrames>,
-) -> Result<(VerifiedRelease, LaunchPlan), Error> {
-    let store = CodeStore::new(code);
-    let limits = hirsel_core_driver::code_admission::AdmissionLimits {
-        recipe_bytes: usize::try_from(root.len).map_err(|_| "recipe length exceeds the host")?,
-        decoded_bytes: usize::try_from(decoded_bytes)
-            .map_err(|_| "decoded length exceeds the host")?,
-        ..local_admission_limits()
-    };
-    let root = root.hash;
-    let release = match frames {
-        Some(frames) => frames.admit_serving(compiler, &store, root, &limits)?,
-        None => admit_local_serving(compiler, &store, root, &limits, &NativeSemantics)?,
-    };
-    let plan = release
-        .launch_plan(&NativeOptions::development(
-            compiler,
-            String::new(),
-            PathBuf::new(),
-            Link::Driver(PathBuf::new()),
-            PathBuf::new(),
-            PathBuf::new(),
-        ))
-        .map_err(|stop| stop.to_string())?;
-    if release.serving_executor(&plan) != ServingExecutor::Packed {
-        return Err("the release serves in a dedicated process".into());
-    }
-    Ok((release, plan))
-}
+pub(super) use admitted::admit_packed;
 
 #[derive(Default)]
 struct AdmittedCache {
@@ -372,6 +339,21 @@ impl Host<'_> {
                     })
                     .collect(),
             );
+        let startup = if start.dev && image.dev_constructor().is_some() {
+            if start.launch.recording.is_some() {
+                return Err("recording cannot open development control".into());
+            }
+            Some(candidate::supplier::startup(
+                self.compiler,
+                &start.code,
+                start.root,
+                start.decoded_bytes,
+                &image,
+                &plan,
+            )?)
+        } else {
+            None
+        };
         let scope = ExecutionScope {
             workdir,
             assets,
@@ -400,16 +382,19 @@ impl Host<'_> {
         };
         let grants = ExecutionGrants::open_serving(&plan, scope, seat, resolver, store, entries)
             .map_err(|refusal| format!("grants: {refusal:?}"))?;
-        let dev_control = if start.dev && self.admitted.has_dev_open() {
-            if image.dev_constructor().is_none() {
-                return Err("development image lacks a checked constructor binding".into());
+        let dev_control = if let Some(startup) = startup {
+            if let Some(policy) =
+                candidate::supplier::policy(&start.launch, &startup, &plan, start.n_place)?
+            {
+                let stream = grants
+                    .serving_startup()
+                    .ok_or("development startup lacks a serving startup grant")?
+                    .open_dev_control()
+                    .map_err(|error| format!("dev control: {error}"))?;
+                Some((dev_control::ControlChannel::new(stream)?, startup, policy))
+            } else {
+                None
             }
-            let stream = grants
-                .serving_startup()
-                .ok_or("development startup lacks a serving startup grant")?
-                .open_dev_control()
-                .map_err(|error| format!("dev control: {error}"))?;
-            Some(dev_control::ControlChannel::new(stream)?)
         } else {
             None
         };
@@ -437,7 +422,19 @@ impl Host<'_> {
         }
         let head = place.head_checkout();
         let stop = place.stop_handle();
-        let prebound_dev = if let Some(channel) = dev_control {
+        let dev = if let Some((channel, startup, policy)) = dev_control {
+            let handle = head
+                .registration_handle()
+                .ok_or("missing initial issuer registration")?;
+            self.admitted.dev = candidate::supplier::opening(
+                child.clone(),
+                ContentHash(start.digest),
+                plan.clone(),
+                start.n_place,
+                policy,
+                startup,
+                handle,
+            );
             let resident = self.admitted.open_dev(
                 &child,
                 ContentHash(start.digest),
@@ -446,6 +443,7 @@ impl Host<'_> {
                 head.registration_handle(),
                 |scope| head.bind_current(scope),
             );
+            self.admitted.dev = None;
             let on_disconnect = stop.clone();
             resident.attach_control(channel, move || {
                 on_disconnect.request_host_stop();
@@ -454,6 +452,15 @@ impl Host<'_> {
                 return Err("development issuer refused initial registration binding".into());
             }
             Some(resident)
+        } else if start.dev {
+            Some(self.admitted.open_dev(
+                &child,
+                ContentHash(start.digest),
+                &plan,
+                head.version(),
+                None,
+                |_| false,
+            ))
         } else {
             None
         };
@@ -492,18 +499,6 @@ impl Host<'_> {
                     }
                 }
             })
-        };
-        let dev = match prebound_dev {
-            Some(resident) => Some(resident),
-            None if start.dev => Some(self.admitted.open_dev(
-                &child,
-                ContentHash(start.digest),
-                &plan,
-                head.version(),
-                head.registration_handle(),
-                |scope| head.bind_current(scope),
-            )),
-            None => None,
         };
         let mut board = self.board.lock().unwrap();
         let early = match board.places.remove(&child) {
@@ -547,6 +542,7 @@ impl Host<'_> {
     }
 
     fn stage(&mut self, runtime: &mut ContainedWorker, stage: &Stage) -> Result<(), Unstaged> {
+        let began = std::time::Instant::now();
         let failed = |error: Error| Unstaged::Failed(error.to_string());
         if !self.places.contains_key(&stage.child) {
             return Err(failed("the pack host does not serve this Place".into()));
@@ -583,14 +579,33 @@ impl Host<'_> {
                 if held.staged.is_some() {
                     return Err(Unstaged::Busy);
                 }
-                let deadline = std::time::Instant::now()
+                let deadline = began
                     .checked_add(std::time::Duration::from_millis(ms))
                     .ok_or(Unstaged::Busy)?;
+                let startup = candidate::supplier::startup(
+                    self.compiler,
+                    &stage.code,
+                    stage.root,
+                    stage.decoded_bytes,
+                    &image,
+                    &plan,
+                )
+                .map_err(failed)?;
+                if std::time::Instant::now() >= deadline {
+                    return Err(Unstaged::Busy);
+                }
                 let admission = dev.authorize(
                     &stage.child,
                     held.head.version(),
                     ContentHash(stage.digest),
                     &plan,
+                    Some(candidate::supplier::Target {
+                        generation: stage.generation,
+                        head: &held.head,
+                        image: &image,
+                        n_place: stage.n_place,
+                        startup,
+                    }),
                 )?;
                 let place = held
                     .slot

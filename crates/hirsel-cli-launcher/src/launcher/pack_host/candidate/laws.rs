@@ -181,7 +181,12 @@ impl Factory {
 }
 
 impl Source for Factory {
-    fn authorize(&self, request: &Request, _: &LaunchPlan) -> Result<Admission, Unstaged> {
+    fn authorize(
+        &self,
+        request: &Request,
+        _: &LaunchPlan,
+        _: Option<Target<'_>>,
+    ) -> Result<Admission, Unstaged> {
         if self.refused.load(SeqCst) {
             return Err(denied());
         }
@@ -216,7 +221,7 @@ impl Source for Factory {
 }
 
 fn stage(dev: &Resident) -> Result<Lease, Unstaged> {
-    let admission = dev.authorize(&child(), 3, B, &plan())?;
+    let admission = dev.authorize(&child(), 3, B, &plan(), None)?;
     let lease = dev.stage(admission, 8, Instant::now() + Duration::from_secs(5))?;
     // SAFETY: the test issuer records the handle and consumes no guest slots.
     let status = unsafe {
@@ -407,7 +412,7 @@ fn startup_and_replacement_are_bound_to_their_own_generation() {
     assert!(a.permits(1));
     for (who, predecessor, digest) in [(&other, 3, B), (&child(), 2, B), (&child(), 3, A)] {
         assert_eq!(
-            dev.authorize(who, predecessor, digest, &plan()).err(),
+            dev.authorize(who, predecessor, digest, &plan(), None).err(),
             Some(denied())
         );
         fixture.check(57, 31);
@@ -433,7 +438,7 @@ fn revocation_and_session_end_fence_a_reservation_before_registration() {
     for close in [false, true] {
         let fixture = Factory::new(88, 0);
         let dev = fixture.resident();
-        let admitted = dev.authorize(&child(), 3, B, &plan()).unwrap();
+        let admitted = dev.authorize(&child(), 3, B, &plan(), None).unwrap();
         fixture.check(0, 88);
         if close {
             drop(dev);
@@ -461,7 +466,7 @@ fn another_session_cannot_stage_or_abandon_a_matching_generation() {
     let second = Factory::new(88, 0);
     let a = first.resident();
     let mut b = second.resident();
-    let foreign = a.authorize(&child(), 3, B, &plan()).unwrap();
+    let foreign = a.authorize(&child(), 3, B, &plan(), None).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     assert_eq!(b.stage(foreign, 8, deadline).err(), Some(denied()));
     first.check(57, 31);
@@ -483,7 +488,7 @@ fn expired_policy_or_owner_refuses_before_pausing_or_issuing() {
     for change in 0..4 {
         let fixture = Factory::new(88, 0);
         let dev = fixture.resident();
-        let admission = dev.authorize(&child(), 3, B, &plan()).unwrap();
+        let admission = dev.authorize(&child(), 3, B, &plan(), None).unwrap();
         match change {
             0 => fixture.refused.store(true, SeqCst),
             1 => {
@@ -536,7 +541,12 @@ fn authorized_startup_restart_requires_unrevoked_current_policy() {
     }
 
     impl Source for StartupOnlySource {
-        fn authorize(&self, _: &Request, _: &LaunchPlan) -> Result<Admission, Unstaged> {
+        fn authorize(
+            &self,
+            _: &Request,
+            _: &LaunchPlan,
+            _: Option<Target<'_>>,
+        ) -> Result<Admission, Unstaged> {
             match self.mutate_during_auth {
                 1 => {
                     self.base.revision.fetch_add(1, SeqCst);
@@ -580,7 +590,7 @@ fn authorized_startup_restart_requires_unrevoked_current_policy() {
             })
         }));
         let dev = cache.open_dev(&child(), A, &plan(), 3, Some(1), |scope| scope.permits(1));
-        let verdict = dev.authorize(&child(), 3, B, &plan()).err();
+        let verdict = dev.authorize(&child(), 3, B, &plan(), None).err();
         if mutate == 0 {
             assert_eq!(
                 verdict,
@@ -700,4 +710,123 @@ fn publication_waits_for_matching_live_but_owner_release_waits_for_retired() {
     assert!(!fixture.b.valid.load(SeqCst));
     drop(dev);
     fixture.check(100, 0);
+}
+
+#[test]
+fn checked_open_binds_the_exact_child_and_image_and_settles_on_the_guest_clock() {
+    use super::super::dev_control::{AckFrame, COMMAND_BYTES, CommandFrame, ControlChannel};
+    use hirsel_core_driver::native::recipe_build::dev_config::{
+        MintFact, Startup, StartupPlan, Supply,
+    };
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let module = hirsel_core_ir::text::parse(
+        r#"core v1
+type t0 = own "()" send { }
+type t1 = own "Option[()]" send | None { } | Some { 0: t0 }
+type t2 = own "DevSupply[()]" send { handle: u64, arm: u64, bytes_max: u64, steps: u64, inputs: t1 }
+"#,
+    )
+    .unwrap();
+    let mut bytes = vec![0; 64];
+    bytes[0] = 1;
+    bytes[4..12].copy_from_slice(&4096u64.to_le_bytes());
+    bytes[12] = 4;
+    let mut startup = Startup {
+        supply: Supply::checked(&module, hirsel_core_ir::TypeId(2)).unwrap(),
+        plan: StartupPlan::decode(&bytes).unwrap(),
+        binding: hirsel_mod::DevBinding {
+            config: A,
+            constructor: B,
+            table: A,
+            supply: B,
+            output: A,
+        },
+    };
+    let StartupPlan::Fixed(fixed) = &mut startup.plan else {
+        panic!()
+    };
+    fixed.attempt = Some(MintFact {
+        identity: vec![1],
+        mint_bytes: 64,
+        mint_steps: 1,
+        slots: vec![],
+    });
+    assert!(
+        supplier::unit_policy()
+            .check(&startup, &plan(), 8192)
+            .is_none()
+    );
+    let StartupPlan::Fixed(fixed) = &mut startup.plan else {
+        panic!()
+    };
+    fixed.attempt = None;
+    let open = supplier::opening(
+        child(),
+        A,
+        plan(),
+        8192,
+        supplier::unit_policy(),
+        startup,
+        1,
+    )
+    .unwrap();
+    let cache = AdmittedCache::with_dev_open(open);
+    let mut other = child();
+    other.group.incarnation += 1;
+    for (who, digest) in [(other, A), (child(), B)] {
+        assert!(
+            !cache
+                .open_dev(&who, digest, &plan(), 3, Some(1), |_| panic!(
+                    "foreign attachment"
+                ))
+                .is_bound()
+        );
+    }
+    let resident = cache.open_dev(&child(), A, &plan(), 3, Some(1), |scope| {
+        scope.matches(A, A)
+    });
+    assert!(resident.is_bound());
+    let (host, mut peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    resident
+        .attach_control(ControlChannel::new(host).unwrap(), || {})
+        .unwrap();
+    let relay = resident.control.1.get().unwrap();
+    let ack = |epoch, tag| {
+        AckFrame {
+            handle: 1,
+            epoch,
+            tag,
+        }
+        .encode()
+    };
+    let read = |s: &mut UnixStream| {
+        let mut bytes = [0; COMMAND_BYTES];
+        s.read_exact(&mut bytes).unwrap();
+        CommandFrame::decode(&bytes).unwrap()
+    };
+    peer.write_all(&ack(0, AckTag::Ready)).unwrap();
+    assert_eq!(read(&mut peer).tag, CommandTag::Activate);
+    peer.write_all(&ack(1, AckTag::Live)).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    assert!(relay.wait(1, 1, AckTag::Live, end));
+    let now = hirsel_host_tools::monotonic_ns().unwrap();
+    let guest = std::thread::spawn(move || {
+        let pause = read(&mut peer);
+        assert_eq!(
+            (pause.handle, pause.tag, pause.epoch),
+            (1, CommandTag::Pause, 2)
+        );
+        assert!(pause.deadline_ns > now && pause.deadline_ns <= now + 5_000_000_000);
+        peer.write_all(&ack(2, AckTag::Settled)).unwrap();
+        assert_eq!(read(&mut peer).tag, CommandTag::Resume);
+        peer.write_all(&ack(3, AckTag::Live)).unwrap();
+        peer
+    });
+    let owner = &resident.binding.as_ref().unwrap().current;
+    assert!(owner.pause(end));
+    owner.resume();
+    assert!(relay.wait(1, 3, AckTag::Live, end));
+    let _peer = guest.join().unwrap();
 }

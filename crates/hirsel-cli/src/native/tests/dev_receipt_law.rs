@@ -65,19 +65,16 @@ pub(super) fn assert_install_refusal(fixture: &Fixture, active: &Value) {
 fn packed_dev_denies_effect_dependent_grants_without_running_startup() {
     let fixture = Fixture::new();
     let save = |marker: &str, inspect: bool| {
-        let startup = format!(
-            r#"let mut inspect = match host.open(d, "{marker}", CreateNew) {{
-                Ok(take file) => {{
-                    let _ = host.close(take file)
-                    {inspect}
-                }},
-                Error(_) => return Error(Usage(Exit(status: 1u8))),
-            }}"#
+        let marker = format!(
+            r#"let file = host.open(d, "{marker}", CreateNew) ?=> |_| Exit(status: 1u8)
+    let _ = host.close(take file)
+    serve_main("#
         );
-        fixture.law.write(
-            "runner/dev_place.hirsel",
-            FIXTURE.replace("let mut inspect = false", &startup),
+        let source = FIXTURE.replace("serve_main(", &marker).replace(
+            "HasArg(\"inspect-held\", dev_fixture_closed(false), dev_fixture_closed(true))",
+            &format!("Fixed(dev_fixture_closed({}))", !inspect),
         );
+        fixture.law.write("runner/dev_place.hirsel", source);
     };
     save("opened-first", false);
     let mut dev = fixture.dev("grant-edit", &["--json"]);

@@ -79,14 +79,17 @@ impl DevAdmission {
             .serving_recipe()
             .map_err(|e| e.to_string())?
             .ok_or("the release is no Place")?;
+        let n_place = release.recipe().launch.n_place;
+        let sealed = sealed::Entry::packed_recipe(&release.recipe().launch.grants)
+            .map_err(|e| e.to_string())?;
+        release.checked_startup().map_err(|e| e.to_string())?;
         Ok(Self {
             code,
             root,
             decoded_bytes,
-            n_place: release.recipe().launch.n_place,
+            n_place,
             services,
-            sealed: sealed::Entry::packed_recipe(&release.recipe().launch.grants)
-                .map_err(|e| e.to_string())?,
+            sealed,
             recipe,
             target: plan.target,
         })

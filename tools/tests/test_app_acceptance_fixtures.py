@@ -60,6 +60,8 @@ class AppAcceptanceFixturesTests(unittest.TestCase):
             self.assertIn('Export(role: Replay, function: "replay")', sync_hcfg)
             self.assertNotIn("deploy: Some(Deploy(", sync_hcfg)
             self.assertIn("runner.launch_factory", sync_main)
+            self.assertIn("runner.freeze_startup", sync_main)
+            self.assertIn("runner.InstalledBase", sync_main)
             self.assertIn("runner.store_place", sync_main)
 
             # private_tool_change resolves against a real staged tools/indexer_v2 package.

@@ -125,3 +125,133 @@ fn explicit_local_callables_replace_suffix_recognition_and_reject_conflicts() {
             .is_ok()
     );
 }
+
+#[test]
+fn development_binding_retains_only_its_private_constructor() {
+    use hirsel_mod::{DevBinding, EntryRole};
+
+    let mut obj = x86();
+    let code = [
+        0x48, 0x8b, 0x05, 0, 0, 0, 0, 0x48, 0x8d, 0x0d, 0, 0, 0, 0, 0xc3,
+    ];
+    let entry = section(&mut obj, ".text.entry", SectionKind::Text, &code, 16);
+    let registration = symbol(&mut obj, ENTRY, Some((entry, code.len() as u64)), true);
+    let getter = symbol(&mut obj, "hirsel_core_installed_bindings", None, true);
+    relocate(&mut obj, entry, 3, getter, elf::R_X86_64_REX_GOTPCRELX, -4);
+    let descriptor = |obj: &mut Object<'_>, name: &str, target| {
+        let data = section(
+            obj,
+            &format!(".rodata.{name}"),
+            SectionKind::ReadOnlyData,
+            &[0; hirsel_mod::DESCRIPTOR],
+            8,
+        );
+        let id = symbol(obj, name, Some((data, hirsel_mod::DESCRIPTOR as u64)), true);
+        relocate(obj, data, 0, target, elf::R_X86_64_PC64, 0);
+        id
+    };
+    descriptor(&mut obj, "registration", registration);
+    let handoff = descriptor(&mut obj, "handoff", registration);
+    relocate(&mut obj, entry, 10, handoff, elf::R_X86_64_PC32, -4);
+    for name in [hirsel_mod::SERVING_FACTORY, "private", "unused"] {
+        let text = section(
+            &mut obj,
+            &format!(".text.{name}"),
+            SectionKind::Text,
+            &[0xc3],
+            16,
+        );
+        let body = symbol(&mut obj, name, Some((text, 1)), true);
+        descriptor(&mut obj, &format!("{name}_descriptor"), body);
+    }
+    let bytes = obj.write().unwrap();
+    let hash = |i| ContentHash([i; 32]);
+    let dev = DevBinding {
+        config: hash(1),
+        constructor: hash(2),
+        table: hash(3),
+        supply: hash(4),
+        output: hash(5),
+    };
+    let [activation] = root();
+    let roots = [
+        Root {
+            role: EntryRole::Activation,
+            descriptor: Some("registration"),
+            ..activation
+        },
+        Root {
+            role: EntryRole::ServingFactory,
+            identity: hash(8),
+            symbol: hirsel_mod::SERVING_FACTORY,
+            descriptor: None,
+            signature: hash(9),
+            waits: false,
+        },
+    ];
+    let locals = [
+        LocalCallable {
+            identity: hash(6),
+            descriptor: "handoff",
+        },
+        LocalCallable {
+            identity: hash(7),
+            descriptor: "unused_descriptor",
+        },
+        LocalCallable {
+            identity: dev.constructor,
+            descriptor: "private_descriptor",
+        },
+    ];
+    let build = |roots: &[Root<'_>], locals: &[LocalCallable<'_>]| {
+        let binding = Binding {
+            table: (8, 8),
+            table_type: Some(dev.table),
+            handoff: Some((hash(6), dev.table, dev.output)),
+            accessors: [Some(hash(6)); 3],
+            dev: Some(dev),
+            ..Binding::default()
+        };
+        link(header(), &[&bytes], roots, locals, vec![], Some(binding))
+    };
+    let image = build(&roots, &locals).unwrap();
+    let mut constructors = image
+        .entries
+        .iter()
+        .filter(|row| row.identity == dev.constructor);
+    let kept = constructors.next().unwrap();
+    assert_eq!(kept.role, EntryRole::LocalCallable);
+    assert!(constructors.next().is_none());
+    assert!(
+        image
+            .data_fixups
+            .iter()
+            .any(|fixup| fixup.site == kept.descriptor
+                && fixup.kind == Kind::Rel64Text
+                && fixup.addend == i64::from(kept.text))
+    );
+    assert!(!image.entries.iter().any(|row| row.identity == hash(7)));
+    assert!(!image.names.iter().any(|name| name == "unused"));
+    assert_eq!(
+        build(&roots, &locals[..2]).err().as_deref(),
+        Some("missing development constructor")
+    );
+    let mut ambiguous = locals;
+    ambiguous[1].identity = dev.constructor;
+    assert_eq!(
+        build(&roots, &ambiguous).err().as_deref(),
+        Some("conflicting development constructor descriptors")
+    );
+    let bad_root = Root {
+        role: EntryRole::LocalCallable,
+        identity: dev.constructor,
+        symbol: "private",
+        descriptor: Some("private_descriptor"),
+        signature: ContentHash::default(),
+        waits: false,
+    };
+    assert_eq!(
+        build(&[bad_root], &locals).err().as_deref(),
+        Some("local callables must be designated separately from roots")
+    );
+}

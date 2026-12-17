@@ -19,6 +19,7 @@ pub(in crate::launcher) struct Start {
     pub(in crate::launcher) store: bool,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(in crate::launcher) struct Stage {
     pub(in crate::launcher) dev_pause_ms: Option<u64>,
     pub(in crate::launcher) generation: [u8; 32],

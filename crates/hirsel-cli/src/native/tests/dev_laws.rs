@@ -35,6 +35,9 @@ mod loopback_law;
 pub(super) mod place_starter;
 #[path = "dev_receipt_law.rs"]
 mod receipt_law;
+#[cfg(hirsel_fault_laws)]
+#[path = "dev_stage_law.rs"]
+mod stage_law;
 #[path = "dev_zero_drop.rs"]
 mod zero_drop;
 

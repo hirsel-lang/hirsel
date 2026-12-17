@@ -1,4 +1,5 @@
 //! The selected package's typed release exports.
+mod constructor;
 use crate::{CheckProduct, ContentHash, DefPath, ExportSelection};
 use hirsel_core_front::{Emitter, Program, TyKind};
 use hirsel_core_resolve::SourceId;
@@ -9,8 +10,9 @@ use std::sync::{Arc, OnceLock, Weak};
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct PlaceSelection {
     pub registration: ExportSelection,
-    pub factory: ExportSelection,
     pub schema: ExportSelection,
+    pub configure: ExportSelection,
+    pub factory: ExportSelection,
 }
 
 pub use hirsel_core_resolve::{DriverProgram, ProgramExport, ProgramExportRole};
@@ -161,7 +163,7 @@ fn placement(product: &CheckProduct, entry: &DefPath) -> io::Result<Option<Place
         &hirsel_code_admission::limits::local_budget().debit(),
     )
     .map_err(|reason| io::Error::other(format!("Serve placement: {reason:?}")))?;
-    let Some([registration, schema, factory]) = descriptors else {
+    let Some([registration, schema, configure, factory]) = descriptors else {
         return Ok(None);
     };
     let named = |descriptor: crate::placement::Descriptor<'_>| {
@@ -176,6 +178,7 @@ fn placement(product: &CheckProduct, entry: &DefPath) -> io::Result<Option<Place
     Ok(Some(PlaceSelection {
         registration: named(registration)?,
         schema: named(schema)?,
+        configure: named(configure)?,
         factory: named(factory)?,
     }))
 }
@@ -434,6 +437,7 @@ pub(crate) fn check(
                 product.export_declarations.clone_from(&hit.declarations);
                 product.launch_thunks.clone_from(&hit.launch_thunks);
                 product.serving_selection = selection;
+                constructor::prepare(product, program)?;
                 return check_driver(host_functions, driver, program, product);
             }
             Some((key, slot))
@@ -461,6 +465,7 @@ pub(crate) fn check(
             launch_thunks: product.launch_thunks.clone(),
         });
     }
+    constructor::prepare(product, program)?;
     check_driver(host_functions, driver, program, product)
 }
 
@@ -594,6 +599,9 @@ impl CheckProduct {
         &self,
         key: &hirsel_core_ir::Identity,
     ) -> Result<Option<&PackExportDecl>, crate::instances::InstanceStop> {
+        if let Some(decl) = self.startup_bodies.get(key) {
+            return Ok(Some(decl));
+        }
         if key.definition.0.name.ends_with("$launch") {
             return Ok(self.launch_thunks.get(&key.definition).filter(|decl| {
                 decl.module

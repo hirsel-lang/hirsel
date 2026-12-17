@@ -34,8 +34,8 @@ ends the child fill. Start and Store acceptance each have their own fence,
 post-eviction and timer-settlement marks. A shared fence has the same timestamps
 on every child it covers.
 
-For a hosted Place, grant Telemetry and pass its sink to
-`runner.serve_hosted_with_telemetry` to see Store open, replay counters, head
+For a hosted Place, grant Telemetry and pass `Some(telemetry)` to
+`runner.serve_checked` to see Store open, replay counters, head
 preparation, open report, Front registration and first dispatch. The first
 sync marks bracket the execution's first file or directory sync. This interval
 can be inside Store open. The launcher's `launcher_front_attached` marks the

@@ -1650,8 +1650,8 @@ So an idle stop never cuts a run, a hold or a lease that started before it was d
 **Serving inputs.** The launcher supplies the designated factory with the
 ordinary parameters of `main` followed by `entry: places.ServingEntry`.
 Only that serving launch receives the opaque entry. Pass it first to
-`serve_installed`, `serve_hosted`, `serve`, `serve_with_process` or
-`serve_configured`. The next argument, `Args`, selects ordinary launch options. Neither `PlaceSetup` nor
+`serve_installed`, `serve_checked`, `serve`, `serve_with_process` or
+`serve_configured`. The next argument, `Args`, selects ordinary launch options. Neither `PlaceSetup`, `InstalledBase`, `HostedBase` nor
 `PlaceConfig` carries startup authority.
 
 Runner takes the connected Front, installed activation, lifecycle stream,
@@ -1677,19 +1677,21 @@ uses the Front and lifecycle streams without a broker or inbound link intake.
 Local development starts its own Front with an explicit listener or local
 transport. A dedicated TCP listener requires a matching `Net(Listen)` grant.
 
-**Hosted Places.** A factory passes its entry, arguments and `runner.HostedConfig` to `runner.serve_hosted`
-and serves over the Front stream the launcher supplied. Its executable uses
-`runner.store_hosted` for install, preview and prepare. These entries can run with
-the Place's own Directory, Clock, Random and Tasks. They open the Store
+**Hosted Places.** A factory passes its entry, arguments, `runner.HostedBase[G, H]`, checked startup
+descriptor (`code.describe(startup)`), named provider (`code.describe(provide)`), provider inputs `P`
+and optional `Telemetry` sink to `runner.serve_checked` and serves over the Front stream the
+launcher supplied. Its executable uses `runner.store_hosted(base, args, code.describe(startup))`
+for install, preview and prepare, reading only selected Store facts and never invoking `provide`.
+These entries can run with the Place's own Directory, Clock, Random and Tasks. They open the Store
 `runner.group_store_target` names: the Fleet seat when the launcher delivered one,
-and the Directory otherwise. An absent telemetry sink
+and the Directory otherwise. An absent telemetry sink (`None`)
 suppresses Runner records, and startup refusals still go over the lifecycle stream.
 Standalone TCP listening requires a Net grant. Outbound calls still require their
 own explicit authority. A packed Place without Process receives the launcher's
 drain command over its private lifecycle stream. The usual exit status and wake
 report rules apply. Packed serving entries read ordinary lifecycle frames. The
-dedicated `certs@1` entry uses a separate reader that can receive replacement Front
-rights after the launcher's certificate Store acceptance.
+dedicated `certs@1` entry uses `serve_installed_reattaching_front`, whose reader can receive
+replacement Front rights after the launcher's certificate Store acceptance.
 
 **Unload.** `platform.unload(name)` asks a group's live serving child to stop. It is refused `Unknown` for no group, `Retiring` for a group being retired, `Busy` while a cutover holds a candidate, and `Missing("live")` when no child runs. Otherwise the host sends `Stop` to the serving child of the current incarnation and generation, which drains as an idle stop does (§12.1 "Draining"). The end is applied by the clean-report rule below: a clean `Stopped(next_due)` writes `Clean(next_due)`, any other end leaves `Dirty` and probes. An arrival during the drain relaunches at gen + 1 (§14.3, L46). So an unload changes when the place runs, never whether a due trigger runs.
 
@@ -1853,7 +1855,7 @@ A deploy runs on a live place, so its row is `Dirty` for the whole deploy, NEW r
 - `PlaceRead.claim` is `PlaceClaim { epoch, holder, attempt }`, the attempt taken from the head's ORIGIN (empty only at a genesis head, which has none). A host restarts the winner with `Continue(expect = (epoch, holder))`, or settles a lost-reply Permit with `store.settle_permit`. A claim or ORIGIN read that fails is returned as the read's error; only a backing with no head (`Missing("head")`) reports no claim.
 - A catalog host starts a Bucket-backed Place with the seat of its signed Fleet Place number (fleet.md FLT-10). Its first serving launch starts with activation zero and no Store ID. `platform.local` starts Bucket-backed Places with its own configured backing and owns its stream service (§14.9). Both hosts carry the row's claim in the envelope and record the pair the Place opened.
 
-**The prepare scan** is launch.md "Preparing the pending trigger report". It runs in the prepare child against the staged catalog, after `schema`. `PrepareConfig` gains `triggers: triggers.Entries`, the same list the place passes in `TriggerConfig`. The list comes from the place's `PlaceSetup.triggers`, so the prepare and the serving head read the same one; the prepare has no mints, and the scan's classes do not depend on them. The scan classifies each pending row with the head's own dispatch code, as the manifest preview uses `answer_want` (§12.2): `trigger_key` is the one function that says whether NEW has the row's entry, and `triggers.start`'s revision comparison says whether a started granted run is held. So the scan cannot disagree with what NEW's head does. Its classes are tried in `advance_trigger`'s order, and a row takes the first that applies:
+**The prepare scan** is launch.md "Preparing the pending trigger report". It runs in the prepare child against the staged catalog, after `schema`. `PrepareConfig` gains `triggers: triggers.Entries`, the same list the place passes in `TriggerConfig`. The list comes from the place's `PlaceSetup.trigger_entries` (or selected `Closed.triggers` for hosted Places), so the prepare and the serving head read the same one; the prepare has no mints, and the scan's classes do not depend on them. The scan classifies each pending row with the head's own dispatch code, as the manifest preview uses `answer_want` (§12.2): `trigger_key` is the one function that says whether NEW has the row's entry, and `triggers.start`'s revision comparison says whether a started granted run is held. So the scan cannot disagree with what NEW's head does. Its classes are tried in `advance_trigger`'s order, and a row takes the first that applies:
 1. `cancelling`: its cancel is requested, parked or not. The head finishes a cancel at its due time before it looks at the entry.
 2. `held`: a granted row that is parked, or whose attempt is at least 1 **and** whose revision stamp differs from NEW's identity digest. `triggers.start` parks the second kind with a `Revision` hold before the head looks for the entry. A parked `Request` hold is held even when the digests are equal. A run that a release has already moved to NEW's stamp is not held. Each `held` row carries the fate the activation gives it, and the activation commit settles it ("The activation fate" below), so NEW's head never finds a `held` row parked by this activation.
 3. `gone`: NEW's entry list does not allow its entry, or no registered entry of NEW has its kind, path and argument schema (`trigger_key`). A started granted run under an equal digest lands here when its entry is removed: `triggers.start` raises its attempt, and the head consumes it `Gone`.

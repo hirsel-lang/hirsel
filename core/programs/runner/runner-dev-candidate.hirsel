@@ -1,16 +1,7 @@
-type DevCandidateScope[H: shareable + inert + send] {
-    handle: u64,
-    handles: H,
-    bytes_max: u64,
-    steps: u64,
-}
-
-type DevIssuerState: shareable + send = IssuerLive | IssuerPaused | IssuerRevoked
+type DevIssuerState: shareable + send = IssuerArmed | IssuerLive | IssuerPaused | IssuerRevoked
 
 type DevCandidateIssuer[G: send] {
-    valid: Latest[bool],
-    live: Arc[bool],
-    revoked: Arc[bool],
+    valid: Latest[DevIssuerState],
     state: Latest[DevIssuerState],
     state_live: Arc[DevIssuerState],
     state_paused: Arc[DevIssuerState],
@@ -28,78 +19,37 @@ type DevCandidateRefusal =
 fn dev_candidate_bytes[G: send, H: shareable + inert + send, S: send](
     grants: Option[Grants[G, H, S]],
 ) -> Result[u64, Capacity] {
-    let flag = option.unwrap(charge.counted(bytes[bool]))
+    dev_incremental_charge(grants, place_grant_bytes(grants)?)
+}
+
+fn dev_incremental_charge[G: send, H: shareable + inert + send, S: send](
+    grants: Option[Grants[G, H, S]],
+    worker: u64,
+) -> Result[u64, Capacity] {
+    let ack = option.unwrap(charge.channel(bytes[()], 1u64))
     let mode = option.unwrap(charge.counted(bytes[DevIssuerState]))
-    let cells = 2u64 * option.unwrap(charge.latest()) + 2u64 * flag + 3u64 * mode
+    let cells = 2u64 * option.unwrap(charge.latest()) + ack + 4u64 * mode
     let Some(Grants(call: Some(_), ..)) = view grants else {
         return Ok(cells)
     }
     let entries = option.unwrap(charge.counted(bytes[triggers.Entries]))
     let workers = option.unwrap(charge.seq(bytes[Task[()]], 1u64))
-    add_place_bytes(place_grant_bytes(grants)?, cells + entries + workers)
+    add_place_bytes(worker, cells + entries + workers)
 }
 
-fn dev_candidate_check[G: send, H: shareable + inert + send, S: send, A: send](
-    activation: ServingActivation[G, H],
-    cfg: PlaceRun[G, H, S, A],
-    scope: DevCandidateScope[H],
-) -> Result[(), DevCandidateRefusal] {
-    if scope.handle == 0
-        || scope.handle != activation.handle
-        || activation.registries.handle != activation.handle
-        || cfg.place != activation.place
-        || cfg.n_place != activation.n_place
-        || option.is_some(activation.registries.head.hub_authority)
-        || option.is_some(activation.registries.head.hub_mint) {
-        return Error(CandidateStale)
-    }
-    let LocalStartup(None) = view cfg.startup else {
-        return Error(CandidateUnproved)
-    }
-    let ServeTriggers(None) = view cfg.triggers else {
-        return Error(CandidateUnproved)
-    }
-    if list.len(cfg.changes) != 0u64 || option.is_some(cfg.worker_exit) {
-        return Error(CandidateUnproved)
-    }
-    if option.is_some(cfg.wire) || option.is_some(cfg.http) || option.is_some(cfg.members) {
-        return Error(CandidateUnproved)
-    }
-    if let Some(g) = view cfg.grants {
-        if option.is_some(g.attempt) || option.is_some(g.bind) || option.is_some(g.claim) {
-            return Error(CandidateUnproved)
-        }
-    }
-    // A refused list check may copy the offending path for the open diagnostic.
-    let checked = bound bytes scope.bytes_max {
-        isolate(
-            scoped fn() -> Result[bool, OutOfTime] {
-                bound steps scope.steps {
-                    let made = serving_shape(activation)
-                    option.is_none(serving_grant_refusal(made, cfg))
-                }
-            },
-        )
-    }
-    match take checked {
-        Ok(Ok(Ok(Ok(true)))) => Ok(()),
-        Ok(Ok(Ok(Ok(false)))) => Error(CandidateList),
-        Ok(Ok(Ok(Error(_)))) => Error(CandidateSteps),
-        Error(c) | Ok(Error(c)) => Error(CandidateCapacity(c)),
-        Ok(Ok(Error(_))) => Error(CandidateUnproved),
-    }
-}
-
-fn serve_dev_candidate[S: shareable + send, H: shareable + inert + send, G: send](
-    take input: (MintWorker[S, H, (), G], Latest[DevIssuerState]),
+fn serve_dev_candidate[S: send, H: shareable + inert + send, G: send](
+    take input: (MintWorker[S, H, (), G], Latest[DevIssuerState], Sender[()]),
 ) waits {
-    let (take worker, take state) = take input
+    let (take worker, take state, take started) = take input
+    if let Error(_) = channel.try_send(started, ()) {
+        return
+    }
     while let Ok(take request) = channel.receive(worker.inbox) {
         let MintRequest(reply: take reply, ..) = take request
         let mode: DevIssuerState = latest.read(state)
         match mode {
             IssuerRevoked => return,
-            IssuerPaused => {
+            IssuerArmed | IssuerPaused => {
                 // try_send-drop-ok: a single reply to a caller or pause barrier
                 let _ = channel.try_send(reply, Error(Gone))
             },
@@ -108,7 +58,7 @@ fn serve_dev_candidate[S: shareable + send, H: shareable + inert + send, G: send
                 let after: DevIssuerState = latest.read(state)
                 match after {
                     IssuerRevoked => return,
-                    IssuerPaused => {
+                    IssuerArmed | IssuerPaused => {
                         // try_send-drop-ok: a single reply to a caller or pause barrier
                         let _ = channel.try_send(reply, Error(Gone))
                     },
@@ -122,32 +72,26 @@ fn serve_dev_candidate[S: shareable + send, H: shareable + inert + send, G: send
     }
 }
 
-// Only a private, already authorized fresh-open input may enter here. A missing
-// scope never means removal. The seed bound excludes user cleanup on refusal.
-fn dev_candidate_grants[G: send, H: shareable + inert + send, S: shareable + send, A: send](
-    mut activation: ServingActivation[G, H],
-    mut cfg: PlaceRun[G, H, S, A],
-    take authorized: Option[DevCandidateScope[H]],
-) -> Result[DevCandidateIssuer[G], DevCandidateRefusal] {
-    let Some(take scope) = take authorized else {
-        return Error(CandidateUnproved)
+fn arm_dev_issuer[G: send, H: shareable + inert + send, S: send](
+    tasks: Tasks,
+    take handles: H,
+    take grants: Option[Grants[G, H, S]],
+    bytes_max: u64,
+) -> Result[DevCandidateIssuer[G], DevCandidateRefusal] waits {
+    let needed = dev_candidate_bytes(grants) ?=> CandidateCapacity
+    if needed > bytes_max {
+        return Error(CandidateCapacity(Capacity(requested: needed, available: bytes_max)))
     }
-    dev_candidate_check(activation, cfg, scope)?
-    let needed = dev_candidate_bytes(cfg.grants) ?=> CandidateCapacity
-    if needed > scope.bytes_max {
-        return Error(CandidateCapacity(Capacity(requested: needed, available: scope.bytes_max)))
-    }
-    // Spawn outside the step scope. A child would inherit its finite balance.
-    let DevCandidateScope(handles: take handles, ..) = take scope
-    let reserved = bound bytes needed {
-        let live = arc.new(true)
-        let revoked = arc.new(false)
-        let valid = latest.new(arc.share(live))
+    let (started, ready): (Sender[()], Receiver[()]) = channel.new(1u64)
+    // A worker inherits its parent's finite step balance. Spawn only after take.
+    let reserved = bound bytes (needed - option.unwrap(charge.channel(bytes[()], 1u64))) {
+        let armed = arc.new(IssuerArmed)
+        let valid = latest.new(arc.share(armed))
         let state_live = arc.new(IssuerLive)
         let state_paused = arc.new(IssuerPaused)
         let state_revoked = arc.new(IssuerRevoked)
-        let state = latest.new(arc.share(state_live))
-        let running: Option[PlaceGrants[G]] = match replace(mut cfg.grants, None) {
+        let state = latest.new(take armed)
+        let running: Option[PlaceGrants[G]] = match take grants {
             Some(Grants(call: Some(CallMint(mint: take m, entries: take entries)), ..)) => {
                 let (
                     to,
@@ -158,12 +102,12 @@ fn dev_candidate_grants[G: send, H: shareable + inert + send, S: shareable + sen
                 let allowance = m.mint_bytes
                 let worker = MintWorker(mint: take m, handles: take handles, inbox: take inbox)
                 let run: fn(
-                    take (MintWorker[S, H, (), G], Latest[DevIssuerState]),
+                    take (MintWorker[S, H, (), G], Latest[DevIssuerState], Sender[()]),
                 ) -> () waits = serve_dev_candidate
                 let started = task.try_spawn(
-                    cfg.tasks,
+                    tasks,
                     bytes allowance,
-                    (take worker, latest.handle(state)),
+                    (take worker, latest.handle(state), take started),
                     run,
                 )
                     ?=> |(c, _)| CandidateCapacity(c)
@@ -181,8 +125,6 @@ fn dev_candidate_grants[G: send, H: shareable + inert + send, S: shareable + sen
         }
         DevCandidateIssuer(
             valid: take valid,
-            live: take live,
-            revoked: take revoked,
             state: take state,
             state_live: take state_live,
             state_paused: take state_paused,
@@ -191,80 +133,196 @@ fn dev_candidate_grants[G: send, H: shareable + inert + send, S: shareable + sen
         )
     }
     let issuer = (take reserved) ?=> CandidateCapacity
-    let calls = match issuer.running {
-        Some(running) => grant_calls_of(running),
-        None => None,
+
+    if option.is_some(issuer.running) && result.is_err(channel.receive(ready)) {
+        join_dev_candidate(take issuer)
+        return Error(CandidateUnproved)
     }
-    let handle = activation.handle
-    stage_hub_authority(
-        mut activation.registries.head,
-        handle,
-        take calls,
-        latest.handle(issuer.valid),
-    )
     Ok(take issuer)
 }
 
-// Keep the scope and the fresh configuration together. Even a failed transfer
-// spends the input. The guest task retains the issuer until revocation and join.
-type DevCandidateSupply[
-    G: send,
-    H: shareable + inert + send,
-    S: shareable + send,
-    A: shareable + send,
-] =
-    DevPending(PlaceRun[G, H, S, A], DevCandidateScope[H])
-    | DevArmed(DevCandidateIssuer[G])
-    | DevEmpty
-
-fn dev_candidate_take[
-    G: send,
-    H: shareable + inert + send,
-    S: shareable + send,
-    A: shareable + send,
-](
-    mut table: BoundTable[G, H],
+type DevSupply[P: send]: send {
     handle: u64,
-    mut supply: DevCandidateSupply[G, H, S, A],
-) -> Result[ServingActivation[G, H], DevCandidateRefusal] {
-    if let DevArmed(_) = view supply {
-        return Error(CandidateStale)
-    }
-    let DevPending(take config, take scope) = replace(mut supply, DevEmpty) else {
-        return Error(CandidateUnproved)
-    }
-    if handle == 0
-        || scope.handle != handle
-        || table.place != config.place
-        || table.n_place != config.n_place {
-        return Error(CandidateStale)
-    }
-    let Registered(_) = view table.registered else {
-        return Error(CandidateStale)
-    }
-    let mut cfg = take config
-    let mut activation = bound_handoff(mut table, handle)
-    let owner = dev_candidate_grants(mut activation, mut cfg, Some(take scope))?
-    supply = DevArmed(take owner)
-    Ok(take activation)
+    arm: u64,
+    bytes_max: u64,
+    steps: u64,
+    inputs: Option[P],
 }
 
-// The native adapter must write the same closed output as bound_handoff.
-// Its additional mutable input belongs to the calling guest task.
-fn bound_dev_handoff[
+type DevMint[G: send, H: shareable + inert + send] = own[send] fn(H) -> Result[G, Capacity]
+
+type DevBootstrap[G: send, H: shareable + inert + send]: send {
+    schema_id: Bytes,
+    schema_revision: Bytes,
+    entries: triggers.Entries,
+    mint_bytes: u64,
+    mint_steps: u64,
+    mint: Option[DevMint[G, H]],
+    bytes_max: u64,
+}
+
+fn invoke_dev_mint[G: send, H: shareable + inert + send](
+    mint: DevMint[G, H],
+    handles: H,
+    unit: (),
+) -> Result[G, Capacity] {
+    mint(handles)
+}
+
+fn bootstrap_grants[G: send, H: shareable + inert + send](
+    take boot: DevBootstrap[G, H],
+) -> Option[Grants[G, H, DevMint[G, H]]] {
+    let DevBootstrap(entries: take entries, mint_bytes, mint_steps, mint: take mint, ..) = take boot
+    let Some(take f) = take mint else {
+        return None
+    }
+    let supplied: Mint[
+        DevMint[G, H],
+        H,
+        (),
+        G,
+    ] = Mint(seed: take f, mint: invoke_dev_mint, mint_bytes, mint_steps)
+    Some(Grants(
+        attempt: None,
+        bind: None,
+        claim: None,
+        call: Some(CallMint(mint: take supplied, entries: take entries)),
+    ))
+}
+
+// The closed specialization must prove LANG-14 for this capture. A shareable
+// seed can still contain capabilities, which an owning closure may not hide.
+fn capture_dev_mint[G: send, H: shareable + inert + send, S: inert + send](
+    take m: Mint[S, H, (), G],
+) -> DevMint[G, H] {
+    let Mint(seed: take seed, mint, ..) = take m
+    fn(h: H) -> Result[G, Capacity] {
+        mint(seed, h, ())
+    }
+}
+
+fn checked_dev_bootstrap[
     G: send,
     H: shareable + inert + send,
     S: shareable + send,
     A: shareable + send,
+    P: send,
 ](
+    table: BoundTable[G, H],
+    arm: u64,
+    bytes_max: u64,
+    take inputs: P,
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    configure: StaticFn[fn() -> FrozenBytes],
+    construct: StaticFn[fn(Closed, take P) -> Result[StartupLive[G, H, S, A], Exit]],
+    capture: fn(take Mint[S, H, (), G]) -> DevMint[G, H],
+) -> Result[DevBootstrap[G, H], DevCandidateRefusal] {
+    let plan = checked_arm(
+        decode_startup((code.callable(configure))()) ?=> |_| CandidateUnproved,
+        arm,
+    )
+        ?=> |_| CandidateUnproved
+    if !hub_only(plan) || bytes_max != table.n_place {
+        return Error(CandidateUnproved)
+    }
+    let Registered(reg) = view table.registered else {
+        return Error(CandidateStale)
+    }
+    if option.is_some(reg.hub_authority) || option.is_some(reg.hub_mint) {
+        return Error(CandidateStale)
+    }
+    let Some(revision) = code.revision(schema) else {
+        return Error(CandidateUnproved)
+    }
+    let parts = startup_parts(plan, construct, take inputs) ?=> |_| CandidateUnproved
+    let made = Shaped(arc.share(reg.t), fold_rooms(reg))
+    let needed = checked_grant_bytes(made, parts.grants, parts.triggers, parts.wire)
+        ?=> |_| CandidateList
+    let charge = dev_incremental_charge(parts.grants, needed) ?=> CandidateCapacity
+    if charge > bytes_max {
+        return Error(CandidateCapacity(Capacity(requested: charge, available: bytes_max)))
+    }
+    let StartupParts(grants: take grants, ..) = take parts
+    let Some(
+        Grants(call: Some(CallMint(mint: take m, entries: take entries)), ..),
+    ) = take grants else {
+        return Ok(DevBootstrap(
+            schema_id: clone(code.identity(schema)),
+            schema_revision: clone(revision),
+            entries: triggers.empty_entries(),
+            mint_bytes: 0,
+            mint_steps: 0,
+            mint: None,
+            bytes_max,
+        ))
+    }
+    Ok(DevBootstrap(
+        schema_id: clone(code.identity(schema)),
+        schema_revision: clone(revision),
+        entries: take entries,
+        mint_bytes: m.mint_bytes,
+        mint_steps: m.mint_steps,
+        mint: Some(capture(take m)),
+        bytes_max,
+    ))
+}
+
+// PACK-17 projects this call to checked_dev_bootstrap with the image's pinned
+// configure, construct and concrete capture. No unbound image may construct B.
+fn dev_provider[G: send, H: shareable + inert + send, P: send](
+    table: BoundTable[G, H],
+    arm: u64,
+    bytes_max: u64,
+    take inputs: P,
+) -> Result[DevBootstrap[G, H], DevCandidateRefusal] {
+    Error(CandidateUnproved)
+}
+
+fn take_dev_inputs[P: send](
+    handle: u64,
+    mut supply: DevSupply[P],
+) -> Result[P, DevCandidateRefusal] {
+    let Some(take inputs) = replace(mut supply.inputs, None) else {
+        return Error(CandidateUnproved)
+    }
+    if handle == 0 || supply.handle != handle {
+        return Error(CandidateStale)
+    }
+    if supply.steps == 0 {
+        return Error(CandidateSteps)
+    }
+    Ok(take inputs)
+}
+
+fn bound_dev_handoff[G: send, H: shareable + inert + send, P: send](
     mut table: BoundTable[G, H],
     handle: u64,
-    mut supply: DevCandidateSupply[G, H, S, A],
+    mut supply: DevSupply[P],
 ) -> ServingActivation[G, H] {
-    let Ok(take activation) = dev_candidate_take(mut table, handle, mut supply) else {
+    let Ok(take inputs) = take_dev_inputs(handle, mut supply) else {
         fail("NoEntry")
     }
+    let checked = bound bytes supply.bytes_max {
+        bound steps supply.steps {
+            dev_provider(table, supply.arm, supply.bytes_max, take inputs)
+        }
+    }
+    let Ok(Ok(Ok(take bootstrap))) = take checked else {
+        fail("NoEntry")
+    }
+    let mut activation = bound_handoff(mut table, handle)
+    activation.bootstrap = Some(take bootstrap)
     take activation
+}
+
+fn activate_dev_candidate[G: send](issuer: DevCandidateIssuer[G]) -> bool {
+    let mode: DevIssuerState = latest.read(issuer.state)
+    let IssuerArmed = mode else {
+        return false
+    }
+    latest.publish(issuer.state, arc.share(issuer.state_live))
+    latest.publish(issuer.valid, arc.share(issuer.state_live))
+    true
 }
 
 fn pause_dev_candidate[G: send](
@@ -272,12 +330,28 @@ fn pause_dev_candidate[G: send](
     clock: Clock,
     deadline: u64,
 ) -> bool waits {
+    pause_dev_until(issuer, clock, deadline, None)
+}
+
+fn dev_revoking(desired: Option[Latest[DevCommand]]) -> bool {
+    if let Some(command) = view desired {
+        return latest.read(command).tag == DEV_REVOKE
+    }
+    false
+}
+
+fn pause_dev_until[G: send](
+    issuer: DevCandidateIssuer[G],
+    clock: Clock,
+    deadline: u64,
+    desired: Option[Latest[DevCommand]],
+) -> bool waits {
     let mode: DevIssuerState = latest.read(issuer.state)
     if let IssuerRevoked = mode {
         return false
     }
     latest.publish(issuer.state, arc.share(issuer.state_paused))
-    latest.publish(issuer.valid, arc.share(issuer.revoked))
+    latest.publish(issuer.valid, arc.share(issuer.state_paused))
     if host.mono_ns(clock) >= deadline {
         return false
     }
@@ -287,6 +361,9 @@ fn pause_dev_candidate[G: send](
     let (ack, settled): (Sender[Result[G, Fault]], Receiver[Result[G, Fault]]) = channel.new(1u64)
     let mut pending: Option[MintRequest[(), G]] = Some(MintRequest(input: (), reply: take ack))
     while let Some(take probe) = replace(mut pending, None) {
+        if dev_revoking(desired) {
+            return false
+        }
         let current: DevIssuerState = latest.read(issuer.state)
         if let IssuerRevoked = current {
             return false
@@ -304,15 +381,23 @@ fn pause_dev_candidate[G: send](
             Error(Closed(_)) => return false,
         }
     }
-    match channel.receive_until(settled, At(clock, deadline)) {
-        Ok(Error(Gone)) => {
-            let after: DevIssuerState = latest.read(issuer.state)
-            match after {
-                IssuerPaused => true,
-                _ => false,
-            }
-        },
-        _ => false,
+    loop {
+        let now = host.mono_ns(clock)
+        if now >= deadline || dev_revoking(desired) {
+            return false
+        }
+        let cutoff = order.min(deadline, int.saturating_add(now, 1000000u64))
+        match channel.receive_until(settled, At(clock, cutoff)) {
+            Ok(Error(Gone)) => {
+                let after: DevIssuerState = latest.read(issuer.state)
+                let IssuerPaused = after else {
+                    return false
+                }
+                return host.mono_ns(clock) < deadline && !dev_revoking(desired)
+            },
+            Error(Empty) => (),
+            _ => return false,
+        }
     }
 }
 
@@ -320,17 +405,40 @@ fn resume_dev_candidate[G: send](issuer: DevCandidateIssuer[G]) {
     let mode: DevIssuerState = latest.read(issuer.state)
     if let IssuerPaused = mode {
         latest.publish(issuer.state, arc.share(issuer.state_live))
-        latest.publish(issuer.valid, arc.share(issuer.live))
+        latest.publish(issuer.valid, arc.share(issuer.state_live))
     }
 }
 
 fn revoke_dev_candidate[G: send](issuer: DevCandidateIssuer[G]) {
     latest.publish(issuer.state, arc.share(issuer.state_revoked))
-    latest.publish(issuer.valid, arc.share(issuer.revoked))
+    latest.publish(issuer.valid, arc.share(issuer.state_revoked))
 }
 
 fn join_dev_candidate[G: send](take issuer: DevCandidateIssuer[G]) waits {
     revoke_dev_candidate(issuer)
     let DevCandidateIssuer(running: take running, ..) = take issuer
     stop_grants(take running)
+}
+
+type DevAccess[G: send]: send {
+    handle: u64,
+    calls: Option[CallGrant[G]],
+    valid: Latest[DevIssuerState],
+}
+
+fn dev_access[G: send](issuer: DevCandidateIssuer[G], handle: u64) -> DevAccess[G] {
+    let calls = match issuer.running {
+        Some(running) => grant_calls_of(running),
+        None => None,
+    }
+    DevAccess(handle, calls: take calls, valid: latest.handle(issuer.valid))
+}
+
+fn set_dev_access[G: send, H: shareable + inert + send](
+    mut reg: Registry[G, H],
+    take access: DevAccess[G],
+) {
+    let DevAccess(handle, calls: take calls, valid: take valid) = take access
+    reg.hub_mint = take calls
+    reg.hub_authority = Some(ResidentAuthority(handle, take valid))
 }

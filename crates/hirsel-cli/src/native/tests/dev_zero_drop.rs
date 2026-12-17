@@ -321,7 +321,7 @@ fn dev_leaf_edit_and_signature_change_zero_drop_laws() {
         "65536u64, 1024u64, runner.DEFAULT_STEPS)?"
     );
     let session_anchor =
-        "    let session = runner.wire_defaults(65536u64, std.http_origin.native_origin())\n";
+        "    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())\n";
     assert_eq!(starter_src.matches(session_anchor).count(), 1);
     let extra_defs = r#"
 type Cursor: codec + send {

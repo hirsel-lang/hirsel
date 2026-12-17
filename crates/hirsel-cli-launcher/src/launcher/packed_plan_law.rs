@@ -51,7 +51,7 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
             "    Ok(())\n",
             "}}\n",
             "pub fn main(a: Args, c: Clock, r: Random) -> Result[(), Exit] {{\n",
-            "    let Some(_) = runner.launch_factory(c, code.describe(place), code.describe(schema), code.describe(serve))? else {{ return Ok(()) }}\n",
+            "    let Some(_) = runner.launch_factory(c, code.describe(place), code.describe(schema), code.describe(runner.no_service), code.describe(serve))? else {{ return Ok(()) }}\n",
             "    Ok(())\n",
             "}}\n",
         ), compute)).unwrap();

@@ -348,6 +348,47 @@ fn configuration(
     ))
 }
 
+fn startup() -> FrozenBytes {
+    runner.freeze_startup(Fixed(runner.empty_startup(PLACE_BYTES, 8u64, Some(8388608u64))))
+}
+
+fn provide(
+    plan: runner.Closed,
+    take unit: (),
+) -> Result[runner.StartupLive[(), Tables, (), ()], Exit] {
+    runner.empty_live(plan, take unit)
+}
+
+fn installed_base(
+    directory: Dir,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    args: Args,
+    trace_sink: Telemetry,
+) -> Result[runner.InstalledBase[(), Tables], runner.MainError] {
+    let selected = runner.launch_selection(args) ?=> Usage
+    let session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    Ok(runner.InstalledBase(
+        backing: runner.group_store_target(directory),
+        sizes: store.default_settings(),
+        selection: take selected,
+        place: code.describe(register),
+        schema: code.describe(schema),
+        session: take session,
+        proxies: list.new(),
+        listen: Network(Addr(ip: V4(127, 0, 0, 1), port: 0u16)),
+        net: net,
+        tasks: tasks,
+        clock: clock,
+        random: random,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        idle: None,
+    ))
+}
+
 fn serve(
     directory: Dir,
     net: Net,
@@ -365,13 +406,15 @@ fn serve(
         errors,
         tasks,
         scoped fn(take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
-            let setup = configuration(directory, net, clock, random, tasks, args, trace_sink)?
-            let config = runner.place_config(take setup, None, None, None) ?=> Start
+            let base = installed_base(directory, net, clock, random, tasks, args, trace_sink)?
             Ok(
                 runner.serve_installed(
                     entry,
                     args,
-                    take config,
+                    take base,
+                    code.describe(startup),
+                    code.describe(provide),
+                    (),
                     take stop,
                     result.unwrap(runner.status_root()),
                     errors,
@@ -397,6 +440,7 @@ pub fn main(
         clock,
         code.describe(register),
         code.describe(schema),
+        code.describe(startup),
         code.describe(serve),
     )? else {
         return Ok(())

@@ -683,7 +683,7 @@ fn open_publish_assembly_refuses_pack7_violation() {
             "    Ok(())\n",
             "}\n",
             "pub fn main(a: Args, c: Clock, r: Random) -> Result[(), Exit] {\n",
-            "    let Some(_) = runner.launch_factory(c, code.describe(place), code.describe(schema), code.describe(serve))? else { return Ok(()) }\n",
+            "    let Some(_) = runner.launch_factory(c, code.describe(place), code.describe(schema), code.describe(runner.no_service), code.describe(serve))? else { return Ok(()) }\n",
             "    Ok(())\n",
             "}\n",
         ),

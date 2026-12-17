@@ -215,7 +215,22 @@ fn generation_ready[G: send, H: shareable + inert + send](
     control: HeadDrain,
     deadline: u64,
 ) -> Result[(), GenerationRefusal] waits {
-    generation_grants(next, handle)?
+    if let Some(ResidentAuthority(id, flag)) = view head.r.hub_authority {
+        let mode: DevIssuerState = latest.read(flag)
+        if let IssuerRevoked = mode {
+            return Error(GenerationDenied)
+        }
+        let IssuerPaused = mode else {
+            return Error(GenerationBusy)
+        }
+        let Some(ResidentAuthority(_, _)) = view next.hub_authority else {
+            return Error(GenerationDenied)
+        }
+        if id == handle {
+            return Error(GenerationDenied)
+        }
+    }
+    generation_armed(next, handle)?
     let Some(keys) = keyed_template_count(next.t) else {
         return Error(GenerationRefused(Place(Bounds)))
     }
@@ -258,7 +273,7 @@ fn generation_ready[G: send, H: shareable + inert + send](
         return Error(GenerationBusy)
     }
     if restart {
-        generation_grants(next, handle)?
+        generation_armed(next, handle)?
         return Error(GenerationStartupKeyedRecovery)
     }
     Ok(())
@@ -499,6 +514,7 @@ type StagePorts[G: send, H: shareable + inert + send]: send {
 }
 
 type StageJob[G: send, H: shareable + inert + send]: send {
+    dev: Option[Sender[DevEvent[G, H]]],
     request: Box[StageRequest],
     ports: StagePorts[G, H],
     publication: Option[Receiver[UnitPublication]],
@@ -600,6 +616,13 @@ fn submit_candidate[G: send, H: shareable + inert + send](
         sessions: take serving,
         ..,
     ) = take registries
+    // Include all private dev preparation in the original pause window.
+    // Production starts its window at submission as before.
+    let cutoff = if option.is_some(next.hub_authority) {
+        Some(std.clock.deadline_after_ms(host.mono_ns(clock), pause_ms))
+    } else {
+        None
+    }
     let Ok(take tables) = store.describe_declarations(schema) else {
         return Error(PlaceInstallRefused(InstallMigration))
     }
@@ -656,7 +679,11 @@ fn submit_candidate[G: send, H: shareable + inert + send](
         Sender[Result[u64, GenerationRefusal]],
         Receiver[Result[u64, GenerationRefusal]],
     ) = channel.new(1u64)
-    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), pause_ms)
+    let deadline = match cutoff {
+        Some(end) if host.mono_ns(clock) >= end => return Error(PlaceStageDeclined(StageBusy)),
+        Some(end) => end,
+        None => std.clock.deadline_after_ms(host.mono_ns(clock), pause_ms),
+    }
     let candidate = StagedGeneration(
         head: take next,
         publisher: take reads,
@@ -685,7 +712,7 @@ fn submit_candidate[G: send, H: shareable + inert + send](
     Ok((take verdict, take description))
 }
 
-// Consume the candidate generation's registration inside the staging task.
+// Production takes in the staging task. Dev takes on the resident issuer stack.
 fn staged_bindings[G: send, H: shareable + inert + send](
     _transfer: u64,
 ) -> ServingActivation[G, H] {
@@ -693,7 +720,12 @@ fn staged_bindings[G: send, H: shareable + inert + send](
 }
 
 fn stage_installed[G: send, H: shareable + inert + send](take job: StageJob[G, H]) -> () waits {
-    let StageJob(request: take asked, ports: take ports, publication: take publication) = take job
+    let StageJob(
+        dev: take dev,
+        request: take asked,
+        ports: take ports,
+        publication: take publication,
+    ) = take job
     let StageRequest(
         image: take image,
         store: expected,
@@ -704,17 +736,57 @@ fn stage_installed[G: send, H: shareable + inert + send](take job: StageJob[G, H
         published: take published,
         answer: take answer,
     ) = box.unbox(take asked)
-    let transfer: BoundAdapter[
-        fn(mut BoundTable[G, H], u64) -> ServingActivation[G, H],
-    ] = handoff_adapter()
-    let activation: ServingActivation[G, H] = staged_bindings(descriptor_word(transfer))
+    let clock = ports.clock
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), pause_ms)
+    let resident = option.is_some(dev)
+    let activation: ServingActivation[G, H] = match take dev {
+        Some(take supervisor) => {
+            let (
+                to,
+                delivered,
+            ): (
+                DevDelivery[G, H],
+                Receiver[Result[ServingActivation[G, H], HostReply]],
+            ) = channel.new(1)
+            if let Error(_) = channel.try_send(supervisor, DevStage(take to)) {
+                let _ = channel.send(answer, PlaceStageDeclined(StageBusy))
+                return
+            }
+            match channel.receive_until(delivered, At(clock, deadline)) {
+                Ok(Ok(take staged)) => take staged,
+                Ok(Error(take why)) => {
+                    let _ = channel.send(answer, take why);
+                    return
+                },
+                Error(_) => {
+                    let _ = channel.send(answer, PlaceStageDeclined(StageBusy));
+                    return
+                },
+            }
+        },
+        None => {
+            let transfer: BoundAdapter[
+                fn(mut BoundTable[G, H], u64) -> ServingActivation[G, H],
+            ] = handoff_adapter()
+            staged_bindings(descriptor_word(transfer))
+        },
+    }
+    if option.is_some(activation.bootstrap) {
+        let _ = channel.send(answer, PlaceStageDeclined(StageDenied))
+        return
+    }
+    let remaining = if resident {
+        int.saturating_sub(deadline, host.mono_ns(clock)) / 1000000u64
+    } else {
+        pause_ms
+    }
     let reply = stage_candidate(
         take activation,
         take image,
         expected,
         version,
         take predecessor,
-        pause_ms,
+        remaining,
         take published,
         take ports,
         generation,

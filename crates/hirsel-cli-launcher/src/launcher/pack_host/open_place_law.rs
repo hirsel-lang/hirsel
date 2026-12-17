@@ -125,20 +125,10 @@ fn packed_open_place_serves_with_llvm_partitioned_module() {
     packed_open_place_serves("llvm", true);
 }
 
-fn packed_open_place_serves(backend: &str, optimize: bool) {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let compiler = repo.join(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap());
-    let work = tempfile::tempdir().unwrap();
-    let artifacts = match std::env::var_os("HIRSEL_PACKED_TEST_ARTIFACTS") {
-        Some(path) => tempfile::tempdir_in(path),
-        None => tempfile::tempdir(),
-    }
-    .unwrap();
-    let dir = artifacts.path();
-    let code = dir.join("code");
-    let module = dir.join("place.mod");
-    let compiler_store = work.path().join("compiler-store");
-    let libraries = dir.join("libraries");
+#[path = "dev_hub_law.rs"]
+mod dev_hub_law;
+
+fn fixture_sources(repo: &Path, libraries: &Path) -> PathBuf {
     let workspace = libraries.join("programs");
     let sources = workspace.join("place");
     fs::create_dir_all(&sources).unwrap();
@@ -186,6 +176,24 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
         include_str!("../../testdata/hosted_open_place/hirsel.hcfg"),
     )
     .unwrap();
+    sources
+}
+
+fn packed_open_place_serves(backend: &str, optimize: bool) {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let compiler = repo.join(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap());
+    let work = tempfile::tempdir().unwrap();
+    let artifacts = match std::env::var_os("HIRSEL_PACKED_TEST_ARTIFACTS") {
+        Some(path) => tempfile::tempdir_in(path),
+        None => tempfile::tempdir(),
+    }
+    .unwrap();
+    let dir = artifacts.path();
+    let code = dir.join("code");
+    let module = dir.join("place.mod");
+    let compiler_store = work.path().join("compiler-store");
+    let libraries = dir.join("libraries");
+    let sources = fixture_sources(&repo, &libraries);
     fs::write(
         sources.join("main.hirsel"),
         include_str!("../../testdata/hosted_open_place/main.hirsel"),
@@ -564,6 +572,11 @@ pub(super) fn answer_cut(front: &mut UnixStream) {
 }
 
 pub(super) fn check_status(front: &mut UnixStream, route: u64, session: u64, release: &[u8]) {
+    let status = ready_status(front, route, session);
+    assert_eq!(status["release"], hirsel_core_ids::hex::encode(release));
+}
+
+fn ready_status(front: &mut UnixStream, route: u64, session: u64) -> serde_json::Value {
     let mut open = Writer::default();
     open.u32(0);
     open.u64(session);
@@ -634,7 +647,7 @@ pub(super) fn check_status(front: &mut UnixStream, route: u64, session: u64, rel
     let (_, body) = response.split_once("\r\n\r\n").unwrap();
     let status: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(status["phase"], "ready");
-    assert_eq!(status["release"], hirsel_core_ids::hex::encode(release));
+    status
 }
 
 fn listed(code: &Path, root: ContentHash) -> hirsel_core_ir::release_recipe::ObjectRef {

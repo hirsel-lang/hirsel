@@ -41,6 +41,34 @@ pub fn before_state_rename() -> io::Result<()> {
     Ok(())
 }
 
+/// Misreport a packed stage's answer as the armed plan directs, once its controller
+/// resumes: the serving `activation` as the staged one, or the serving release's
+/// `describe` in place of the candidate's.
+pub fn stage_reply(
+    staged: &mut crate::launcher::dev::PackedStage,
+    (activation, describe): (u64, &[u8]),
+) -> io::Result<()> {
+    use crate::launcher::dev::PackedStage;
+    use fault::Action;
+    let mut slot = CONTROLLER.lock().unwrap();
+    let Some(action) = slot
+        .as_mut()
+        .map(|controller| controller.pause(Point::DevStageReply))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(());
+    };
+    if let PackedStage::Staged(version, reported) = staged {
+        match action {
+            Action::StaleActivation => *version = activation,
+            Action::ForeignRelease => *reported = describe.to_vec(),
+            _ => return Err(io::Error::other("no such stage reply fault")),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn installer(scope: InstallScope, answer: &File) -> io::Result<Option<UnixStream>> {
     let mut slot = CONTROLLER.lock().unwrap();
     let Some(controller) = slot

@@ -69,7 +69,7 @@ pub fn from_root<'a>(
     entry: FuncId,
     toolchain: impl Fn(&PackageId) -> bool,
     budget: &Debit<'_>,
-) -> DecodeResult<Option<[Descriptor<'a>; 3]>> {
+) -> DecodeResult<Option<[Descriptor<'a>; 4]>> {
     let Some((body, args)) = call(module, entry, "launch_factory", toolchain, budget)? else {
         return Ok(None);
     };
@@ -77,6 +77,7 @@ pub fn from_root<'a>(
         ..,
         Arg::Value(place),
         Arg::Value(schema),
+        Arg::Value(configure),
         Arg::Value(factory),
     ] = args
     else {
@@ -85,6 +86,7 @@ pub fn from_root<'a>(
     Ok(Some([
         descriptor(module, body, *place, budget)?,
         descriptor(module, body, *schema, budget)?,
+        descriptor(module, body, *configure, budget)?,
         descriptor(module, body, *factory, budget)?,
     ]))
 }
@@ -170,7 +172,7 @@ fn call<'a>(
     Ok(selected)
 }
 
-pub(super) fn descriptor<'a>(
+pub fn descriptor<'a>(
     module: &'a Module,
     body: &hirsel_core_ir::Body,
     mut value: ValueId,
@@ -240,7 +242,7 @@ pub(super) fn descriptor<'a>(
         }
     }
     Err(DecodeError::Malformed(
-        "Serve requires three named placement members",
+        "Serve requires four named placement members",
     ))
 }
 

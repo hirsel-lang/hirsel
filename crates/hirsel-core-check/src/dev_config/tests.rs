@@ -380,6 +380,58 @@ b0(v0: ptr(place t0)):
 }
 
 #[test]
+fn startup_freezes_nested_wire_schemas_without_reading_revisions() {
+    use crate::{CheckRequest, Driver, Meter};
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(
+        app.join("main.hirsel"),
+        r#"
+type Token: codec via u8(to: raw, from: token) { n: u8 }
+fn raw(t: Token) -> View[u8] in t { view t.n }
+fn token(take n: u8) -> Result[Token, ()] { Ok(Token(n: n)) }
+type Row: codec { id: Token }
+pub fn startup() -> FrozenBytes {
+    let c: std.codec.Codec[Row] = std.codec.of()
+    let k: std.codec.Key[(u8, bool)] = std.codec.key_of()
+    let mut out: Bytes = list.new()
+    result.unwrap(std.codec.schema(c, mut out))
+    result.unwrap(std.codec.key_schema(k, mut out))
+    bytebuf.freeze(take out)
+}
+"#,
+    )
+    .unwrap();
+    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
+    let mut request = CheckRequest::program(&app, &library, &dir.path().join("store")).unwrap();
+    request.entry = None;
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(request, &mut Meter::new(false))
+        .unwrap();
+    assert!(
+        product.accepted(),
+        "{:?} {:?}",
+        product.diagnostics,
+        product.incomplete
+    );
+    let path = hirsel_core_ids::DefPath::from_full("local/app@1/main/startup").unwrap();
+    let (module, entry) = product
+        .evaluate_code(
+            &path,
+            hirsel_core_layout::BuildTarget::Native(crate::host::HOST_TARGET),
+        )
+        .unwrap();
+    let expected = b"\x03\x02\0\0\0\
+        \x12\0\0\0local/app.main.Row\0\0\0\0\0\x01\0\0\0\
+        \0\x02\0\0\0id\x13\x01\0\0\0\
+        \x14\0\0\0local/app.main.Token\0\0\0\0\x02\x03\
+        \x13\0\0\0\0\x04\0\0\0\0\x12\x02\0\0\0\x03\x01";
+    let startup = evaluate_startup_frozen_bytes(&module, entry, Default::default()).unwrap();
+    assert_eq!(startup.bytes, expected);
+}
+
+#[test]
 fn startup_frozen_bytes_verifies_digest_and_rejects_non_frozen_return() {
     let hex_plan = "706c616e3a66697865643a687562";
     let frozen_mod = parse(&format!(
@@ -578,4 +630,122 @@ fn granted_trigger_requires_a_distinct_attempt_provider_and_exact_slots() {
     closed.attempt.as_mut().unwrap().slots = vec![3];
     closed.needs[0].operations.push("read".into());
     assert!(closed.validate().is_err());
+}
+
+#[test]
+fn descriptor_indirect_allows_pure_codec_and_refuses_effectful_target() {
+    let pure_desc = parse(
+        r#"core v1
+static d0 align 1 hex 61707040312f6d61696e2f656e63
+sig g0 = () -> (u64)
+sig g1 = (u64) -> (u64)
+inst n0 = app@1/main/dev_config [] []
+inst n1 = app@1/main/pure_encoder [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 : ptr(fn g1)
+b0:
+  step
+  v0: ptr(descriptor g1) = descriptor f1, d0
+  address a0
+  v1: ptr(fn g1) = descriptor_code a0
+  v2: u64 = const 40
+  v3: u64 = call v1 g1 (v2)
+  return v3
+}
+fn f1 = n1 g1 {
+b0(v0: u64):
+  step
+  v1: u64 = const 2
+  v2: u64 = add v0, v1
+  return v2
+}
+"#,
+    );
+    let checked = evaluate_dev_config(&pure_desc, FuncId(0), DevConfigBudget::default()).unwrap();
+    assert_eq!(checked.bytes, 42u64.to_le_bytes());
+    let effectful_desc = parse(
+        r#"core v1
+static d0 align 1 hex 61707040312f6d61696e2f626164
+sig g0 = () -> (u64)
+sig g1 = (u64) -> (u64)
+sig g2 = () -> (u64)
+inst n0 = app@1/main/dev_config [] []
+inst n1 = app@1/main/bad_encoder [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 : ptr(fn g1)
+b0:
+  v0: ptr(descriptor g1) = descriptor f1, d0
+  v1: bool = const false
+  branch v1, b1, b2
+b1:
+  address a0
+  v2: ptr(fn g1) = descriptor_code a0
+  v3: u64 = const 40
+  v4: u64 = call v2 g1 (v3)
+  return v4
+b2:
+  v5: u64 = const 7
+  return v5
+}
+fn f1 = n1 g1 {
+b0(v0: u64):
+  v1: u64 = call rt.closed_11 g2 ()
+  return v1
+}
+"#,
+    );
+    let err =
+        evaluate_dev_config(&effectful_desc, FuncId(0), DevConfigBudget::default()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DevConfigRefusal::ClosedOperation {
+                name: "unique.new",
+                ..
+            }
+        ),
+        "expected unique.new refusal, got {err:?}"
+    );
+}
+
+#[test]
+fn runner_configuration_freezes_the_actual_codec_output() {
+    use crate::instances::{DEFAULT_INSTANCE_LIMIT, InstanceLimit, InstanceSet, Units};
+    use crate::{CheckRequest, Driver, Meter};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = CheckRequest::program(
+        &root.join("core/programs/runner"),
+        &root.join("core"),
+        dir.path(),
+    )
+    .unwrap();
+    request.entry = None;
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(request, &mut Meter::new(false))
+        .unwrap();
+    assert!(
+        product.accepted(),
+        "{:?} {:?}",
+        product.diagnostics,
+        product.incomplete
+    );
+    let id = hirsel_core_ir::Identity::plain(
+        hirsel_core_ids::DefPath::from_full("runner@1/runner/no_service").unwrap(),
+    );
+    let mut set = InstanceSet::compact();
+    let reached = product
+        .instances_into(
+            [id.clone()],
+            InstanceLimit::fixed(DEFAULT_INSTANCE_LIMIT),
+            &mut set,
+        )
+        .unwrap();
+    let (module, entry) = Units::new(reached, set).joined(&id).unwrap();
+    let checked = evaluate_startup_frozen_bytes(&module, entry, Default::default()).unwrap();
+    assert_eq!(checked.bytes, 0u32.to_le_bytes());
+    assert_eq!(
+        StartupPlan::decode(&checked.bytes).unwrap(),
+        StartupPlan::NoService
+    );
 }

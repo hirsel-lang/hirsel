@@ -243,3 +243,42 @@ pub fn dev_pack_service_refusal(services: &hirsel_launch::Services) -> Option<&'
         .has_places_grants()
         .then_some("the Place has places grants")
 }
+
+pub(in crate::launcher) fn admit_packed(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    code: &std::path::Path,
+    root: ObjectRef,
+    decoded_bytes: u64,
+    frames: Option<&mut hirsel_core_driver::code_admission::DevFrames>,
+) -> Result<(super::VerifiedRelease, LaunchPlan), Error> {
+    use super::{
+        Link, NativeOptions, NativeSemantics, ServingExecutor, admit_local_serving,
+        local_admission_limits,
+    };
+    let store = CodeStore::new(code);
+    let limits = hirsel_core_driver::code_admission::AdmissionLimits {
+        recipe_bytes: usize::try_from(root.len).map_err(|_| "recipe length exceeds the host")?,
+        decoded_bytes: usize::try_from(decoded_bytes)
+            .map_err(|_| "decoded length exceeds the host")?,
+        ..local_admission_limits()
+    };
+    let root = root.hash;
+    let release = match frames {
+        Some(frames) => frames.admit_serving(compiler, &store, root, &limits)?,
+        None => admit_local_serving(compiler, &store, root, &limits, &NativeSemantics)?,
+    };
+    let plan = release
+        .launch_plan(&NativeOptions::development(
+            compiler,
+            String::new(),
+            PathBuf::new(),
+            Link::Driver(PathBuf::new()),
+            PathBuf::new(),
+            PathBuf::new(),
+        ))
+        .map_err(|stop| stop.to_string())?;
+    if release.serving_executor(&plan) != ServingExecutor::Packed {
+        return Err("the release serves in a dedicated process".into());
+    }
+    Ok((release, plan))
+}

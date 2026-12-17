@@ -269,7 +269,7 @@ impl Cx<'_, '_, '_> {
         self.refuse(
             "PACK-17",
             n,
-            "Serve requires a named checked Place registration and factory",
+            "Serve requires a named checked Place registration, schema, configuration and factory",
         );
         false
     }
@@ -284,9 +284,18 @@ impl Cx<'_, '_, '_> {
     }
 
     fn reference_placement(&mut self, vals: &[Option<ValueId>], n: NodeId) -> Option<()> {
-        let [_, Some(registration), _, Some(factory)] = vals else {
+        let [
+            _,
+            Some(registration),
+            Some(schema),
+            Some(configure),
+            Some(factory),
+        ] = vals
+        else {
             return None;
         };
+        self.selected_item(*schema)?;
+        self.selected_item(*configure)?;
         let (item, types) = self.selected_item(*registration)?;
         let callable = subst(&mut self.t, self.p.fns[item].callable, &types);
         let registry = registration_types(self.p, &self.t, callable)?;

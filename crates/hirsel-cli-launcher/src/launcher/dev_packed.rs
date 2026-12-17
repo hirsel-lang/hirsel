@@ -517,6 +517,9 @@ impl Packed {
                 }),
                 horizon: Vec::new(),
                 recipe: None,
+                // This is a request. Catalog rejects supplied rights and installs
+                // its own CallTables on the approved serving launch. Only those
+                // returned rows can authorize a packed Hub supplier.
                 hub_bindings: Vec::new(),
                 classes: Vec::new(),
             },
@@ -545,7 +548,9 @@ impl Packed {
                 )));
             }
             Err(why) => {
-                self.stop(member)?;
+                self.stop(member).map_err(|error| {
+                    io::Error::new(error.kind(), format!("{why}. Stopping the Place: {error}"))
+                })?;
                 return Ok(Packing::Unproved(why));
             }
         };

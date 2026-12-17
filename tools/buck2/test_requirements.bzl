@@ -266,9 +266,11 @@ DEV_SEEDED_CASES = ["native::tests::dev_laws::" + case for case in [
     "package_dev_watch_reports_progress_until_first_release_serves",
 ]]
 
+DEV_STAGE_CASE = "native::tests::dev_laws::stage_law::package_dev_packed_stage_recovers_misreported_answers"
+
 # Dev builds launch a Place with a real Dir. The process must use openat2
 # even when the fixture's input and content stores come from the pool.
-DEV_TEST_CASES = DEV_FAULT_CASES + DEV_SEEDED_CASES + ["native::tests::dev_laws::" + case for case in [
+DEV_TEST_CASES = DEV_FAULT_CASES + DEV_SEEDED_CASES + [DEV_STAGE_CASE] + ["native::tests::dev_laws::" + case for case in [
     "calls_law::dev_replay_runs_an_emitting_writer_on_its_pre_call_head_across_edits",
     "place_starter::app_secrets_provision_before_first_boot",
     "place_starter::dev_compiles_guest_after_dependency_edit",
@@ -293,6 +295,9 @@ def without_dev_caches(common, case = None, ordinary = False):
     files = common["files_env"]
     if "HIRSEL_DEV_FAULT_CACHE" not in files and "HIRSEL_DEV_TEST_CACHE" not in files:
         return common
+    if case == DEV_STAGE_CASE:
+        inputs = ["HIRSEL_PLACE_FAULT_INSTALL", "HIRSEL_PLACE_TEST_HOST", "HIRSEL_PLACE_TEST_NODE"]
+        return dict(common, files_env = {key: files[key] for key in inputs})
     if case in DEV_FAULT_CASES:
         omit = ["HIRSEL_DEV_TEST_CACHE"]
     elif ordinary or case in DEV_SEEDED_CASES:

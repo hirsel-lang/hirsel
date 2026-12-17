@@ -779,7 +779,10 @@ impl<'a> Supervisor<'a> {
                 stopped,
             )
         });
-        let staged = staged.unwrap_or_else(|error| PackedStage::Unproved(error.to_string()));
+        #[cfg_attr(not(hirsel_fault_laws), expect(unused_mut))]
+        let mut staged = staged.unwrap_or_else(|error| PackedStage::Unproved(error.to_string()));
+        #[cfg(hirsel_fault_laws)]
+        hirsel_cli_launcher::fault::stage_reply(&mut staged, (proof.version, &proof.describe))?;
         match staged {
             PackedStage::Staged(version, describe) => {
                 if version <= proof.version {

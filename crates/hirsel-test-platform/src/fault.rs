@@ -39,6 +39,7 @@ pub enum Point {
     WireOutcome = 12,
     ResolverLookup = 13,
     RuntimeStartup = 14,
+    DevStageReply = 15,
 }
 
 impl Point {
@@ -58,6 +59,7 @@ impl Point {
             12 => Self::WireOutcome,
             13 => Self::ResolverLookup,
             14 => Self::RuntimeStartup,
+            15 => Self::DevStageReply,
             _ => return Err(invalid()),
         })
     }
@@ -65,7 +67,7 @@ impl Point {
     pub fn role(self) -> Role {
         match self {
             Self::InstallBeforeClaim | Self::InstallClosedBeforeReply => Role::Installer,
-            Self::DevStateBeforeRename => Role::Dev,
+            Self::DevStateBeforeRename | Self::DevStageReply => Role::Dev,
             Self::PackageLock => Role::PackageLock,
             Self::WireAccept | Self::WireOutcome => Role::Wire,
             Self::ResolverLookup => Role::Resolver,
@@ -105,6 +107,10 @@ pub enum Action {
     ResolveFixture = 13,
     ResolverOffline = 14,
     StartFixture = 15,
+    /// Report the serving activation as the staged one.
+    StaleActivation = 16,
+    /// Report the serving release's Describe as the staged one.
+    ForeignRelease = 17,
 }
 
 impl Action {
@@ -130,6 +136,8 @@ impl Action {
             (ResolverLookup, 13) => Self::ResolveFixture,
             (ResolverLookup, 14) => Self::ResolverOffline,
             (RuntimeStartup, 15) => Self::StartFixture,
+            (DevStageReply, 16) => Self::StaleActivation,
+            (DevStageReply, 17) => Self::ForeignRelease,
             _ => return Err(invalid()),
         })
     }
@@ -143,7 +151,9 @@ impl Action {
             | Self::SmallSendBuffer
             | Self::ResolveFixture
             | Self::ResolverOffline
-            | Self::StartFixture => {
+            | Self::StartFixture
+            | Self::StaleActivation
+            | Self::ForeignRelease => {
                 return Err(invalid());
             }
             Self::Exit => std::process::exit(121),
@@ -347,6 +357,11 @@ impl Controller {
             .transpose()
     }
 
+    /// Let a subject paused at its point continue.
+    pub fn resume(&self) -> io::Result<()> {
+        (&self.socket).write_all(&[0])
+    }
+
     pub fn finished(&self) -> io::Result<()> {
         match (&self.socket).read(&mut [0])? {
             0 => Ok(()),
@@ -378,16 +393,34 @@ impl Armed {
         })
     }
 
-    pub fn hit(&mut self, point: Point) -> io::Result<()> {
+    /// Whether this occurrence of `point` is the planned one, announced to the controller.
+    fn reached(&mut self, point: Point) -> io::Result<bool> {
         if point != self.plan.point || self.seen >= self.plan.occurrence {
-            return Ok(());
+            return Ok(false);
         }
         self.seen += 1;
         if self.seen != self.plan.occurrence {
-            return Ok(());
+            return Ok(false);
         }
         (&self.socket).write_all(&[1, point.role() as u8])?;
         self.plan.send(&self.socket)?;
+        Ok(true)
+    }
+
+    /// At the planned occurrence of `point`, wait for the controller to resume and
+    /// return the planned action for the subject to carry out.
+    pub fn pause(&mut self, point: Point) -> io::Result<Option<Action>> {
+        if !self.reached(point)? {
+            return Ok(None);
+        }
+        (&self.socket).read_exact(&mut [0])?;
+        Ok(Some(self.plan.action))
+    }
+
+    pub fn hit(&mut self, point: Point) -> io::Result<()> {
+        if !self.reached(point)? {
+            return Ok(());
+        }
         if self.plan.action == Action::Hold {
             let _ = (&self.socket).read_exact(&mut [0]);
             std::process::exit(122);

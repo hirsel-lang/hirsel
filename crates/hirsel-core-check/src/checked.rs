@@ -85,6 +85,7 @@ impl CheckProduct {
             replay_adapters: BTreeMap::new(),
             launch_thunks: BTreeMap::new(),
             pack_schema: None,
+            startup_bodies: BTreeMap::new(),
             serving_selection: None,
             export_declarations: BTreeMap::new(),
             program_exports: None,

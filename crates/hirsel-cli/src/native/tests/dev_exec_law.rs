@@ -67,11 +67,16 @@ fn setup_deployed_exec_fixture() -> (Fixture, PathBuf, PathBuf, String) {
 
     let source_path = fixture.law.path("runner/dev_place.hirsel");
     let source = fs::read_to_string(&source_path).unwrap();
-    let updated = source.replacen(
-        "    trace_sink: Telemetry,\n",
-        "    trace_sink: Telemetry,\n    _exec: Exec,\n",
-        2,
-    );
+    let updated = source
+        .replace(
+            "    trace_sink: Telemetry,\n    entry: places.ServingEntry,",
+            "    trace_sink: Telemetry,\n    _exec: Exec,\n    entry: places.ServingEntry,",
+        )
+        .replacen(
+            "    trace_sink: Telemetry,\n",
+            "    trace_sink: Telemetry,\n    _exec: Exec,\n",
+            1,
+        );
     assert_eq!(updated.matches("_exec: Exec,").count(), 2);
     fs::write(&source_path, updated).unwrap();
     (fixture, policy_path, image, sha256)

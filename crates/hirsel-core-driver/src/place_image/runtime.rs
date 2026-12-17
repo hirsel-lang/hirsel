@@ -113,6 +113,7 @@ impl crate::code_admission::RuntimeRelease {
             .as_ref()
             .expect("verified Place projection");
         let body_source = Arc::new(lease.body_source(&self.recipe().packs));
+        let startup = dev_config::project(self.recipe(), &self.closure.export, &body_source)?;
         let phase = crate::meter::trace::span("Place verified projection");
         let server_adapter_id =
             crate::program_exports::adapter_identity(&placement.factory.identity);
@@ -176,6 +177,7 @@ impl crate::code_admission::RuntimeRelease {
             &self.recipe().sources,
             placement,
             &place.recipe,
+            startup,
             (&main.identity, &helpers),
             export,
             &decl,
@@ -347,23 +349,81 @@ fn read_serve_entry(
     decoded_bytes: u64,
 ) -> Result<(Module, Annex), String> {
     let main = recipe.serve().ok_or("recipe lacks a Serve export")?;
-    let body_hash = find_member_body(code, recipe, main.address)?;
-    let pair = recipe
-        .bodies
-        .binary_search_by_key(&body_hash, |row| row.body.hash)
-        .map(|i| &recipe.bodies[i])
-        .map_err(|_| format!("recipe lacks Serve body {body_hash}"))?;
-    let source = crate::code_admission::BodySource::store(code.clone(), None, &recipe.packs);
-    let body_bytes = source.read_body(pair).map_err(|e| e.to_string())?;
-    let budget = crate::code_admission::limits::listed_budget(decoded_bytes);
-    let decoded = normal::decode(&body_bytes, &budget.debit()).map_err(|e| e.to_string())?;
-    let annex_bytes = source.read_annex(pair).map_err(|e| e.to_string())?;
-    let annex =
-        Annex::decode(&annex_bytes, &decoded.module, &budget.debit()).map_err(|e| e.to_string())?;
-    Ok((decoded.module, annex))
+    let source = BodySource::store(code.clone(), None, &recipe.packs);
+    let entry = read_member(
+        code,
+        recipe,
+        &source,
+        main.address,
+        &main.identity,
+        decoded_bytes,
+    )?;
+    let annex = entry.annex(&source, decoded_bytes)?;
+    Ok((entry.body.module, annex))
 }
 
-fn retained_launch_plan(
+pub(super) struct StoredMember {
+    pub body: normal::DecodedBody,
+    group: ContentHash,
+    member: Member,
+    code: BodyRef,
+}
+
+impl StoredMember {
+    pub(super) fn address(&self, function: FuncId) -> Result<ContentHash, String> {
+        let slot = self
+            .body
+            .slots
+            .iter()
+            .position(|slot| *slot == normal::Slot::External(function))
+            .ok_or("missing startup function slot")?;
+        match self.member.slots.get(slot) {
+            Some(Binding::External(address)) => Ok(*address),
+            Some(Binding::Internal(index)) => Ok(Group::member_address(self.group, *index)),
+            _ => Err("invalid startup function slot".into()),
+        }
+    }
+
+    pub(super) fn annex(&self, source: &BodySource, decoded_bytes: u64) -> Result<Annex, String> {
+        let bytes = source.read_annex(&self.code).map_err(|e| e.to_string())?;
+        let budget = crate::code_admission::limits::listed_budget(decoded_bytes);
+        Annex::decode(&bytes, &self.body.module, &budget.debit()).map_err(|e| e.to_string())
+    }
+}
+
+pub(super) fn read_member(
+    code: &CodeStore,
+    recipe: &Recipe,
+    source: &BodySource,
+    address: ContentHash,
+    identity: &Identity,
+    decoded_bytes: u64,
+) -> Result<StoredMember, String> {
+    let (group, member) = find_member(code, recipe, address)?;
+    let pair = recipe
+        .bodies
+        .binary_search_by_key(&member.body, |row| row.body.hash)
+        .map(|i| recipe.bodies[i])
+        .map_err(|_| format!("recipe lacks member body {}", member.body))?;
+    let bytes = source.read_body(&pair).map_err(|e| e.to_string())?;
+    let budget = crate::code_admission::limits::listed_budget(decoded_bytes);
+    let body = normal::decode(&bytes, &budget.debit()).map_err(|e| e.to_string())?;
+    if body
+        .identity(FuncId(0), &budget.debit())
+        .map_err(|e| e.to_string())?
+        != *identity
+    {
+        return Err("retained member differs from the admitted identity".into());
+    }
+    Ok(StoredMember {
+        group,
+        member,
+        body,
+        code: pair,
+    })
+}
+
+pub(super) fn retained_launch_plan(
     recipe: &Recipe,
     annex: &Annex,
     compiler: hirsel_core_ids::CompilerIdentity,
@@ -379,17 +439,23 @@ fn retained_launch_plan(
     launch_plan(recipe, annex, &options).map_err(|error| error.to_string())
 }
 
-fn find_member_body(
+fn find_member(
     code: &CodeStore,
     recipe: &Recipe,
     address: ContentHash,
-) -> Result<ContentHash, String> {
+) -> Result<(ContentHash, Member), String> {
     if let Some(inline) = recipe
         .inline_groups
         .iter()
         .find(|group| Group::member_address(group.hash, 0) == address)
     {
-        return Ok(inline.body);
+        return Ok((
+            inline.hash,
+            Member {
+                body: inline.body,
+                slots: inline.slots.clone(),
+            },
+        ));
     }
     let read_group = |group_ref: &ObjectRef| -> Result<Group, String> {
         let bytes = crate::code_admission::read_stored_object(
@@ -413,15 +479,16 @@ fn find_member_body(
         let group = read_group(group_ref)?;
         return group
             .members
-            .first()
-            .map(|member| member.body)
+            .into_iter()
+            .next()
+            .map(|member| (group_ref.hash, member))
             .ok_or_else(|| "Serve group has no members".into());
     }
     for group_ref in &recipe.groups {
         let group = read_group(group_ref)?;
-        for (i, member) in group.members.iter().enumerate() {
+        for (i, member) in group.members.into_iter().enumerate() {
             if Group::member_address(group_ref.hash, i as u32) == address {
-                return Ok(member.body);
+                return Ok((group_ref.hash, member));
             }
         }
     }

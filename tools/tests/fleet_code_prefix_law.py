@@ -109,6 +109,47 @@ fn configuration(
     ))
 }}
 
+fn startup() -> FrozenBytes {{
+    runner.freeze_startup(Fixed(runner.empty_startup(1048576u64, 4u64, Some(8388608u64))))
+}}
+
+fn provide(
+    plan: runner.Closed,
+    take unit: (),
+) -> Result[runner.StartupLive[(), (), (), ()], Exit] {{
+    runner.empty_live(plan, take unit)
+}}
+
+fn installed_base(
+    n: Net,
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    a: Args,
+    telemetry: Telemetry,
+) -> Result[runner.InstalledBase[(), ()], runner.MainError] {{
+    let selection = runner.launch_selection(a) ?=> Usage
+    let backing = runner.group_store_target(dir)
+    Ok(runner.InstalledBase(
+        backing: take backing,
+        sizes: store.default_settings(),
+        selection: take selection,
+        place: code.describe(place),
+        schema: code.describe(schema),
+        session: runner.wire_defaults(65536u64, std.http_origin.native_origin()),
+        proxies: list.new(),
+        listen: Network(std.net.localhost(0u16)),
+        net: n,
+        tasks,
+        clock: c,
+        random: r,
+        telemetry,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 2000u64),
+        idle: None,
+    ))
+}}
+
 pub fn main(
     n: Net,
     dir: Dir,
@@ -126,6 +167,7 @@ pub fn main(
         c,
         code.describe(place),
         code.describe(schema),
+        code.describe(startup),
         code.describe(serve),
     )? else {{
         return Ok(())
@@ -157,13 +199,15 @@ fn serve(
         errors,
         tasks,
         scoped fn(take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {{
-            let config = configuration(n, dir, c, r, tasks, a, telemetry)?
-            let served: runner.PlaceConfig[(), (), (), ()] = runner.place_config(take config, None, None, None) ?=> Start
+            let base = installed_base(n, dir, c, r, tasks, a, telemetry)?
             Ok(
                 runner.serve_installed(
                     entry,
                     a,
-                    take served,
+                    take base,
+                    code.describe(startup),
+                    code.describe(provide),
+                    (),
                     take stop,
                     result.unwrap(runner.status_root()),
                     errors,
@@ -216,34 +260,37 @@ fn session_config() -> runner.WireConfig {{
     take session
 }}
 
+fn startup() -> FrozenBytes {{
+    runner.freeze_startup(Fixed(runner.empty_startup(1048576u64, 4u64, Some(8388608u64))))
+}}
+
+fn provide(
+    plan: runner.Closed,
+    take unit: (),
+) -> Result[runner.StartupLive[(), (), (), ()], Exit] {{
+    runner.empty_live(plan, take unit)
+}}
+
 fn place_setup(
     dir: Dir,
     clock: Clock,
     random: Random,
     tasks: Tasks,
     args: Args,
-) -> Result[runner.HostedConfig[(), (), (), ()], Exit] {{
-    Ok(runner.HostedConfig(
+) -> Result[runner.HostedBase[(), ()], Exit] {{
+    Ok(runner.HostedBase(
         directory: dir,
         sizes: store.default_settings(),
         selection: runner.launch_selection(args)?,
         place: code.describe(place),
-        n_place: 1048576u64,
         schema: code.describe(schema),
         session: session_config(),
-        max_sessions: 4u64,
         proxies: list.new(),
-        publisher_bytes: Some(8388608u64),
         tasks,
         clock,
         random,
         stop: runner.Stop(lag_ms: 0u64, grace_ms: 2000u64),
-        wire: None,
-        grants: None,
-        triggers: None,
         idle: None,
-        http: None,
-        members: None,
     ))
 }}
 
@@ -260,11 +307,12 @@ pub fn main(
         clock,
         code.describe(place),
         code.describe(schema),
+        code.describe(startup),
         code.describe(serve),
     )? else {{
         return Ok(())
     }}{extra_use}
-    runner.store_hosted(place_setup(dir, clock, random, tasks, args)?)
+    runner.store_hosted(place_setup(dir, clock, random, tasks, args)?, args, code.describe(startup))
 }}
 
 fn serve(
@@ -275,7 +323,15 @@ fn serve(
     args: Args{extra_sig},
     entry: places.ServingEntry,
 ) -> Result[(), Exit] waits {{{extra_use}
-    runner.serve_hosted(entry, args, place_setup(dir, clock, random, tasks, args)?)
+    runner.serve_checked(
+        entry,
+        args,
+        place_setup(dir, clock, random, tasks, args)?,
+        code.describe(startup),
+        code.describe(provide),
+        (),
+        None,
+    )
 }}
 """
     )

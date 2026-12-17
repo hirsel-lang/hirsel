@@ -1,0 +1,647 @@
+pub type StartupPlan: codec + shareable + send =
+    NoService
+    | Fixed(Closed)
+    | FirstValue(String, String, Closed, Closed)
+    | HasArg(String, Closed, Closed)
+
+pub type Closed: codec + shareable + send {
+    n_place: u64,
+    max_sessions: u64,
+    publisher_bytes: Option[u64],
+    needs: List[ProviderNeed],
+    wire: Option[GroupFact],
+    http: Option[GroupFact],
+    triggers: Option[GroupFact],
+    attempt: Option[MintFact],
+    bind: Option[MintFact],
+    claim: Option[MintFact],
+    members: Option[GroupFact],
+    hub: Option[GroupFact],
+    call: Option[MintFact],
+}
+
+pub type ProviderNeed: codec + shareable + send {
+    slot: u32,
+    kind: String,
+    purpose: String,
+    operations: List[String],
+}
+
+pub type GroupFact: codec + shareable + send {
+    mode: String,
+    identities: List[Bytes],
+    routes: List[(String, String, Bytes)],
+    entries: List[EntryFact],
+    limits: List[(String, u64)],
+    slots: List[u32],
+}
+
+pub type MintFact: codec + shareable + send {
+    identity: Bytes,
+    mint_bytes: u64,
+    mint_steps: u64,
+    slots: List[u32],
+}
+
+pub type EntryFact: codec + shareable + send {
+    path: Bytes,
+    schema: Bytes,
+    granted: bool,
+    host: Option[(HostDirection, Bytes, Bytes)],
+}
+
+pub type StartupLive[G: send, H: shareable + inert + send, S: send, A: send]: send {
+    wire: Option[Wire[G]],
+    http: Option[PlaceHttp[G, H, A]],
+    author: Option[Caller],
+    members: Option[LocalMembers[G, H]],
+    attempt: Option[LiveMint[S, H, TriggerContext, G]],
+    bind: Option[LiveMint[S, H, (), G]],
+    claim: Option[LiveMint[S, H, (), G]],
+    call: Option[LiveMint[S, H, (), G]],
+}
+
+pub type LiveMint[S: send, H: shareable + inert + send, I: send, G: send]: send {
+    seed: S,
+    mint: StaticFn[fn(S, H, I) -> Result[G, Capacity]],
+}
+
+pub fn freeze_startup(take plan: StartupPlan) -> FrozenBytes {
+    let c: std.codec.Codec[StartupPlan] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(c, mut raw, plan))
+    bytebuf.freeze(take raw)
+}
+
+pub fn no_service() -> FrozenBytes {
+    freeze_startup(NoService)
+}
+
+pub fn empty_startup(n_place: u64, max_sessions: u64, publisher_bytes: Option[u64]) -> Closed {
+    Closed(
+        n_place,
+        max_sessions,
+        publisher_bytes,
+        needs: list.new(),
+        wire: None,
+        http: None,
+        triggers: None,
+        attempt: None,
+        bind: None,
+        claim: None,
+        members: None,
+        hub: None,
+        call: None,
+    )
+}
+
+fn hub_only(plan: Closed) -> bool {
+    option.is_none(plan.wire)
+        && option.is_none(plan.http)
+        && option.is_none(plan.triggers)
+        && option.is_none(plan.attempt)
+        && option.is_none(plan.bind)
+        && option.is_none(plan.claim)
+        && option.is_none(plan.members)
+}
+
+pub fn empty_live[G: send, H: shareable + inert + send, S: send, A: send](
+    plan: Closed,
+    take unit: (),
+) -> Result[StartupLive[G, H, S, A], Exit] {
+    if !hub_only(plan)
+        || option.is_some(plan.hub)
+        || option.is_some(plan.call)
+        || list.len(plan.needs) != 0 {
+        return Error(Exit(status: 1u8))
+    }
+    Ok(StartupLive(
+        wire: None,
+        http: None,
+        author: None,
+        members: None,
+        attempt: None,
+        bind: None,
+        claim: None,
+        call: None,
+    ))
+}
+
+fn decode_startup(raw: FrozenBytes) -> Result[StartupPlan, Exit] {
+    let c: std.codec.Codec[StartupPlan] = std.codec.of()
+    Ok(std.codec.decode(c, bytebuf.as_bytes(raw)) ?=> |_| Exit(status: 1u8))
+}
+
+// The arm is the ordinal within the checked image. Fixed and the first branch use zero.
+fn startup_arm(plan: StartupPlan, a: Args) -> u64 {
+    match view plan {
+        FirstValue(flag, value, _, _) => {
+            for i in 0u64 .. args.len(a) {
+                if args.get(a, i) == Some(flag) {
+                    if args.get(a, i + 1u64) == Some(value) {
+                        return 0u64
+                    }
+                    break
+                }
+            }
+            1u64
+        },
+        HasArg(flag, _, _) => {
+            for i in 0u64 .. args.len(a) {
+                if args.get(a, i) == Some(flag) {
+                    return 0u64
+                }
+            }
+            1u64
+        },
+        _ => 0u64,
+    }
+}
+
+fn checked_arm(take plan: StartupPlan, arm: u64) -> Result[Closed, Exit] {
+    let chosen = match take plan {
+        Fixed(take fixed) if arm == 0 => take fixed,
+        FirstValue(_, _, take yes, take no) | HasArg(_, take yes, take no) if arm <= 1 => {
+            if arm == 0 {
+                take yes
+            } else {
+                take no
+            }
+        },
+        _ => return Error(Exit(status: 1u8)),
+    }
+    if !valid_startup(chosen) {
+        return Error(Exit(status: 1u8))
+    }
+    Ok(take chosen)
+}
+
+fn selected_startup(a: Args, configure: StaticFn[fn() -> FrozenBytes]) -> Result[Closed, Exit] {
+    let plan = decode_startup((code.callable(configure))())?
+    let arm = startup_arm(plan, a)
+    checked_arm(take plan, arm)
+}
+
+fn checked_slots(needs: List[ProviderNeed], slots: List[u32], mut used: Map[u32, ()]) -> bool {
+    let mut seen: Map[u32, ()] = map.new()
+    for slot in slots {
+        if map.contains(seen, slot) {
+            return false
+        }
+        let mut found = false
+        for need in needs {
+            if need.slot == slot {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+        map.insert(mut seen, slot, ())
+        map.insert(mut used, slot, ())
+    }
+    true
+}
+
+fn valid_group(
+    needs: List[ProviderNeed],
+    group: Option[GroupFact],
+    name: String,
+    mut used: Map[u32, ()],
+) -> bool {
+    let Some(g) = view group else {
+        return true
+    }
+    if name == "Wire" {
+        if g.mode != "implicit"
+            && g.mode != "Plain"
+            && g.mode != "DeadlineOnly"
+            && g.mode != "Watched" {
+            return false
+        }
+    } else if g.mode != name {
+        return false
+    }
+    if name != "HTTP" && list.len(g.routes) != 0 {
+        return false
+    }
+    if name == "Triggers" && list.len(g.limits) != 0 {
+        return false
+    }
+    if name == "Hub" || g.mode == "implicit" {
+        if list.len(g.identities) != 0 || list.len(g.limits) != 0 {
+            return false
+        }
+    }
+    for id in g.identities {
+        if list.len(id) == 0 {
+            return false
+        }
+    }
+    let mut routes: Map[(String, String), ()] = map.new()
+    for (method, path, id) in g.routes {
+        let key = (string.from(method), string.from(path))
+        if method == "" || path == "" || list.len(id) == 0 || map.contains(routes, key) {
+            return false
+        }
+        map.insert(mut routes, take key, ())
+    }
+    let mut paths: Map[Bytes, ()] = map.new()
+    for row in g.entries {
+        if name != "Triggers" && name != "Hub" && name != "Wire" {
+            return false
+        }
+        if list.len(row.path) == 0
+            || list.len(row.schema) == 0
+            || map.contains(paths, row.path)
+            || (name == "Hub") != option.is_some(row.host)
+            || (name != "Triggers" && !row.granted) {
+            return false
+        }
+        if let Some((_, key, result_schema)) = view row.host {
+            let n = list.len(key)
+            if n <= list.len(row.path) + 18u64
+                || list.len(result_schema) == 0
+                || list.slice(key, 1, 1u64 + list.len(row.path)) != row.path
+                || key[1u64 + list.len(row.path)] != b'('
+                || key[n - 1u64] != 0u8
+                || (list.word_le(key, n - 17u64) : u64) != std.codec.fingerprint_of(row.schema)
+                || (list.word_le(key, n - 9u64) : u64) != std.codec.fingerprint_of(result_schema) {
+                return false
+            }
+        }
+        map.insert(mut paths, clone(row.path), ())
+    }
+    let mut names: Map[String, ()] = map.new()
+    for (label, _) in g.limits {
+        if label == "" || map.contains(names, label) {
+            return false
+        }
+        map.insert(mut names, string.from(label), ())
+    }
+    checked_slots(needs, g.slots, mut used)
+}
+
+fn valid_mint(needs: List[ProviderNeed], fact: Option[MintFact], mut used: Map[u32, ()]) -> bool {
+    let Some(m) = view fact else {
+        return true
+    }
+    list.len(m.identity) != 0
+        && m.mint_bytes != 0
+        && m.mint_steps != 0
+        && checked_slots(needs, m.slots, mut used)
+}
+
+fn valid_startup(p: Closed) -> bool {
+    let mut used: Map[u32, ()] = map.new()
+    if !valid_group(p.needs, p.wire, "Wire", mut used)
+        || !valid_group(p.needs, p.http, "HTTP", mut used)
+        || !valid_group(p.needs, p.triggers, "Triggers", mut used)
+        || !valid_group(p.needs, p.members, "Members", mut used)
+        || !valid_group(p.needs, p.hub, "Hub", mut used)
+        || !valid_mint(p.needs, p.attempt, mut used)
+        || !valid_mint(p.needs, p.bind, mut used)
+        || !valid_mint(p.needs, p.claim, mut used)
+        || !valid_mint(p.needs, p.call, mut used) {
+        return false
+    }
+    for need in p.needs {
+        if !map.contains(used, need.slot)
+            || need.kind == ""
+            || need.purpose == ""
+            || list.len(need.operations) == 0 {
+            return false
+        }
+        let _ = map.remove(mut used, need.slot)
+        let mut ops: Map[String, ()] = map.new()
+        for op in need.operations {
+            if op == "" || map.contains(ops, op) {
+                return false
+            }
+            map.insert(mut ops, string.from(op), ())
+        }
+    }
+    if let Some(w) = view p.wire {
+        if (w.mode == "implicit" || list.len(w.entries) != 0) && option.is_none(p.call) {
+            return false
+        }
+        if (w.mode == "Watched" || w.mode == "DeadlineOnly") != option.is_some(p.bind) {
+            return false
+        }
+    } else if option.is_some(p.bind) {
+        return false
+    }
+    if let Some(t) = view p.triggers {
+        for row in t.entries {
+            if row.granted && option.is_none(p.attempt) {
+                return false
+            }
+        }
+    } else if option.is_some(p.attempt) {
+        return false
+    }
+    if option.is_some(p.hub) && option.is_none(p.call) {
+        return false
+    }
+    if option.is_some(p.call) && option.is_none(p.hub) && option.is_none(p.wire) {
+        return false
+    }
+    true
+}
+
+// Only Runner can construct this witness. Public entry facts alone convey no authority.
+pub opaque type EntryRebuild {
+    checked: bool
+}
+
+fn startup_entries(first: Option[GroupFact], second: Option[GroupFact]) -> triggers.Entries {
+    let mut rows: List[EntryFact] = list.new()
+    if let Some(g) = view first {
+        for row in g.entries {
+            list.push(mut rows, clone(row))
+        }
+    }
+    if let Some(g) = view second {
+        for row in g.entries {
+            list.push(mut rows, clone(row))
+        }
+    }
+    triggers.rebuild_entries(EntryRebuild(checked: true), take rows)
+}
+
+fn startup_limit(group: GroupFact, key: String) -> Option[u64] {
+    for (name, value) in group.limits {
+        if name == key {
+            return Some(value)
+        }
+    }
+    None
+}
+
+fn linked_wire[G: send](fact: Option[GroupFact], supplied: Option[Wire[G]]) -> bool {
+    let Some(g) = view fact else {
+        return option.is_none(supplied)
+    }
+    if g.mode == "implicit" {
+        return option.is_none(supplied)
+    }
+    let Some(w) = view supplied else {
+        return false
+    }
+    if list.len(g.limits) != 2
+        || startup_limit(g, "bind_bytes") != Some(w.bind_bytes)
+        || startup_limit(g, "bind_steps") != Some(w.bind_steps) {
+        return false
+    }
+    match w.bind {
+        Plain(
+            f,
+        ) => g.mode == "Plain"
+            && list.len(g.identities) == 1
+            && g.identities[0] == code.identity(f),
+        DeadlineOnly(
+            f,
+        ) => g.mode == "DeadlineOnly"
+            && list.len(g.identities) == 1
+            && g.identities[0] == code.identity(f),
+        Watched(
+            f,
+            watch,
+        ) => g.mode == "Watched"
+            && list.len(g.identities) == 2
+            && g.identities[0] == code.identity(f)
+            && g.identities[1] == code.identity(watch),
+    }
+}
+
+// The compiler binds raw callbacks at the named provider. Never derive an
+// identity from an opaque function value. Rebuild the ordered route table
+// from the authorized names after comparing the actual registration.
+fn linked_http[G: send, H: shareable + inert + send, A: send](
+    fact: Option[GroupFact],
+    mut supplied: Option[PlaceHttp[G, H, A]],
+) -> bool {
+    let Some(g) = view fact else {
+        return option.is_none(supplied)
+    }
+    if let Some(mut app) = supplied {
+        return check_http_routes(g, mut app)
+    }
+    false
+}
+
+fn checked_member_limits(plan: Closed, session: WireConfig) -> bool {
+    let Some(g) = view plan.members else {
+        return true
+    }
+    let Some(used) = int.checked_add(wire_fixed_pool_bytes(session), session.n_granted) else {
+        return false
+    }
+    list.len(g.limits) == 5
+        && startup_limit(g, "quota_bytes") == Some(int.saturating_sub(WIRE_SESSION_CEILING, used))
+        && startup_limit(g, "max_subs") == Some(session.max_subs)
+        && startup_limit(g, "budget") == Some(session.budget)
+        && startup_limit(g, "frame_limit")
+            == Some(wire_subscription_frame_limit(session.socket.max_frame, DEFAULT_REPLY_MAX))
+        && startup_limit(g, "local_members") == Some(session.local_members)
+}
+
+fn http_startup_limits[G: send, H: shareable + inert + send, A: send](
+    g: GroupFact,
+    app: PlaceHttp[G, H, A],
+) -> bool {
+    let mut count = 32u64
+    if option.is_some(app.server_bytes) {
+        count += 1u64
+    }
+    if option.is_some(app.state_bytes) {
+        count += 1u64
+    }
+    if option.is_some(app.request_bytes) {
+        count += 1u64
+    }
+    if option.is_some(app.subscription_read_bytes) {
+        count += 1u64
+    }
+    if option.is_some(app.frame_bytes) {
+        count += 1u64
+    }
+    if option.is_some(app.stream_queue) {
+        count += 1u64
+    }
+    list.len(g.limits) == count
+        && startup_limit(g, "sockets_max") == Some(app.http.sockets_max)
+        && startup_limit(g, "http_max") == Some(app.http.http_max)
+        && startup_limit(g, "upgrades_max") == Some(app.http.upgrades_max)
+        && startup_limit(g, "conns_max") == Some(app.http.conns_max)
+        && startup_limit(g, "ip_sockets_max") == Some(app.http.ip_sockets_max)
+        && startup_limit(g, "refuse_max") == Some(app.http.refuse_max)
+        && startup_limit(g, "refuse_ms") == Some(app.http.refuse_ms)
+        && startup_limit(g, "inbox_cap") == Some(app.http.inbox_cap)
+        && startup_limit(g, "head_max") == Some(app.http.head_max)
+        && startup_limit(g, "fields_max") == Some(app.http.fields_max)
+        && startup_limit(g, "pipeline_max") == Some(app.http.pipeline_max)
+        && startup_limit(g, "body_inline") == Some(app.http.body_inline)
+        && startup_limit(g, "body_max") == Some(app.http.body_max)
+        && startup_limit(g, "out_cap") == Some(app.http.out_cap)
+        && startup_limit(g, "handler_bytes") == Some(app.http.handler_bytes)
+        && startup_limit(g, "first_head_ms") == Some(app.http.first_head_ms)
+        && startup_limit(g, "idle_ms") == Some(app.http.idle_ms)
+        && startup_limit(g, "head_ms") == Some(app.http.head_ms)
+        && startup_limit(g, "body_ms") == Some(app.http.body_ms)
+        && startup_limit(g, "handler_ms") == Some(app.http.handler_ms)
+        && startup_limit(g, "write_ms") == Some(app.http.write_ms)
+        && startup_limit(g, "drain_ms") == Some(app.http.drain_ms)
+        && startup_limit(g, "linger_ms") == Some(app.http.linger_ms)
+        && startup_limit(g, "drain_max") == Some(app.http.drain_max)
+        && startup_limit(g, "streams_max") == Some(app.http.streams_max)
+        && startup_limit(g, "state_max") == Some(app.http.state_max)
+        && startup_limit(g, "reads_max") == Some(app.http.reads_max)
+        && startup_limit(g, "heartbeat_ms") == Some(app.http.heartbeat_ms)
+        && startup_limit(g, "relay.http_max") == Some(app.relay.http_max)
+        && startup_limit(g, "relay.sends_max") == Some(app.relay.sends_max)
+        && startup_limit(g, "relay.positions_max") == Some(app.relay.positions_max)
+        && startup_limit(g, "relay.arg_max") == Some(app.relay.arg_max)
+}
+
+fn check_http_routes[G: send, H: shareable + inert + send, A: send](
+    g: GroupFact,
+    mut app: PlaceHttp[G, H, A],
+) -> bool {
+    if !http_startup_limits(g, app)
+        || startup_limit(g, "server_bytes") != app.server_bytes
+        || startup_limit(g, "state_bytes") != app.state_bytes
+        || startup_limit(g, "request_bytes") != app.request_bytes
+        || startup_limit(g, "subscription_read_bytes") != app.subscription_read_bytes
+        || startup_limit(g, "frame_bytes") != app.frame_bytes
+        || startup_limit(g, "stream_queue") != app.stream_queue {
+        return false
+    }
+    let Ok(take routes) = std.router.build(replace(mut app.raw, std.router.builder())) else {
+        return false
+    }
+    let names = std.router.published_routes(routes)
+    if list.len(names) + list.len(app.managed) != list.len(g.routes) {
+        return false
+    }
+    for i in 0u64 .. list.len(names) {
+        let row = std.router.registered_entry(routes, i)
+        let (method, path, _) = view g.routes[i]
+        if row.name.method != method || row.name.registered != path {
+            return false
+        }
+        if let Error(
+            _,
+        ) = std.router.add_with_finish(
+            mut app.raw,
+            method,
+            path,
+            row.tag,
+            clone(row.route),
+            row.finished,
+        ) {
+            return false
+        }
+        if !std.router.set_admission(mut app.raw, method, path, row.admission) {
+            return false
+        }
+    }
+    for i in 0u64 .. list.len(app.managed) {
+        let (method, path, _) = view g.routes[i + list.len(names)]
+        if app.managed[i].method != method || app.managed[i].path != path {
+            return false
+        }
+    }
+    true
+}
+
+fn linked_mint[S: send, H: shareable + inert + send, I: send, G: send](
+    fact: Option[MintFact],
+    take live: Option[LiveMint[S, H, I, G]],
+) -> Result[Option[Mint[S, H, I, G]], Exit] {
+    let Some(m) = view fact else {
+        if option.is_some(live) {
+            return Error(Exit(status: 1u8))
+        }
+        return Ok(None)
+    }
+    let Some(LiveMint(seed: take seed, mint)) = take live else {
+        return Error(Exit(status: 1u8))
+    }
+    if m.identity != code.identity(mint) {
+        return Error(Exit(status: 1u8))
+    }
+    Ok(Some(Mint(
+        seed: take seed,
+        mint: code.callable(mint),
+        mint_bytes: m.mint_bytes,
+        mint_steps: m.mint_steps,
+    )))
+}
+
+type StartupParts[G: send, H: shareable + inert + send, S: send, A: send]: send {
+    wire: Option[Wire[G]],
+    grants: Option[Grants[G, H, S]],
+    triggers: Option[TriggerConfig],
+    http: Option[PlaceHttp[G, H, A]],
+    members: Option[LocalMembers[G, H]],
+}
+
+fn startup_parts[G: send, H: shareable + inert + send, S: send, A: send, P: send](
+    plan: Closed,
+    construct: StaticFn[fn(Closed, take P) -> Result[StartupLive[G, H, S, A], Exit]],
+    take inputs: P,
+) -> Result[StartupParts[G, H, S, A], Exit] {
+    let StartupLive(
+        wire: take wire,
+        http: take supplied,
+        author: take author,
+        members: take members,
+        attempt: take attempt,
+        bind: take bind,
+        claim: take claim,
+        call: take call,
+    ) = (code.callable(construct))(plan, take inputs)?
+    let mut http = take supplied
+    if !linked_wire(plan.wire, wire)
+        || !linked_http(plan.http, mut http)
+        || option.is_some(plan.members) != option.is_some(members)
+        || option.is_some(plan.triggers) != option.is_some(author) {
+        return Error(Exit(status: 1u8))
+    }
+    let calls = match linked_mint(plan.call, take call)? {
+        Some(take m) => Some(CallMint(mint: take m, entries: startup_entries(plan.wire, plan.hub))),
+        None => None,
+    }
+    let issued = Grants(
+        attempt: linked_mint(plan.attempt, take attempt)?,
+        call: take calls,
+        claim: linked_mint(plan.claim, take claim)?,
+        bind: linked_mint(plan.bind, take bind)?,
+    )
+    let grants = if option.is_none(issued.attempt)
+        && option.is_none(issued.call)
+        && option.is_none(issued.bind)
+        && option.is_none(issued.claim) {
+        None
+    } else {
+        Some(take issued)
+    }
+    let declared = match take author {
+        Some(
+            take person,
+        ) => Some(TriggerConfig(
+            entries: startup_entries(plan.triggers, None),
+            author: take person,
+        )),
+        None => None,
+    }
+    Ok(StartupParts(
+        wire: take wire,
+        grants: take grants,
+        triggers: take declared,
+        http: take http,
+        members: take members,
+    ))
+}

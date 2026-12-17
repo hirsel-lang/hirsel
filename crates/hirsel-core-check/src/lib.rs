@@ -43,7 +43,7 @@ pub mod native_stop;
 pub mod source_rows;
 pub use native_stop::NativeStop;
 pub mod build_product;
-pub use build_product::BuildProduct;
+pub use build_product::{AssemblyRecord, BuildProduct};
 pub mod core_inventory;
 pub mod layers;
 pub mod module_placement;
@@ -55,7 +55,6 @@ pub mod recipe_store;
 pub mod request_record;
 pub mod unsupported_reach;
 pub mod validation;
-pub use build_product::AssemblyRecord;
 pub use core_inventory::{allowlist, core_declarations, core_inventory};
 pub use diagnostics::*;
 pub use hirsel_core_layout::OutputKind;
@@ -69,6 +68,7 @@ pub use reachability::{GapStop, Reachable, default_target};
 pub mod reuse;
 pub mod source_delta;
 use hirsel_store as store;
+use reuse::Keys;
 pub mod remote_access;
 use hirsel_core_front::{CoreCheck, DataDeclarations, ModuleInput, Program};
 use hirsel_core_ids::{ContentHash, DefPath, PackageId, encoding};
@@ -79,7 +79,6 @@ use hirsel_core_resolve::{
 };
 use hirsel_core_syntax::{Symbols, SyntaxFile};
 pub use meter::{Measurements, Meter, Stage};
-use reuse::Keys;
 pub use reuse::{DefinitionKey, Header};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,10 +101,10 @@ pub mod grant_check;
 pub mod publication_proof;
 pub use grant_check::grant_insertion;
 use hirsel_code_admission::placement;
+pub mod dev_config;
 pub mod program_exports;
 pub mod sdk_place;
-pub use program_exports::PackExportDecl;
-use program_exports::ProgramExport;
+pub use program_exports::{PackExportDecl, ProgramExport};
 #[derive(Clone)]
 pub struct CheckProduct {
     pub compiler: hirsel_core_ids::CompilerIdentity,
@@ -150,6 +149,7 @@ pub struct CheckProduct {
     pub replay_adapters: BTreeMap<DefPath, PackExportDecl>,
     /// DRV-4 launch thunks by thunk path, each rooted at its own body.
     pub launch_thunks: BTreeMap<DefPath, PackExportDecl>,
+    pub startup_bodies: BTreeMap<hirsel_core_ir::Identity, PackExportDecl>,
     pub serving_selection: Option<crate::program_exports::PlaceSelection>,
     pub pack_schema: Option<(hirsel_core_materialize::Child, Vec<u8>)>,
     pub export_declarations: BTreeMap<DefPath, hirsel_core_ir::normal::ExportDeclaration>,

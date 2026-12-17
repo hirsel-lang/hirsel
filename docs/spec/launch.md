@@ -40,7 +40,7 @@ and is not launch metadata: v2.51's `assembly` field and its launch option are d
 
 `n_place` comes from the private option `--hirsel-n-place`<!-- doc-ref: external --> when it is
 given, and the runtime records that it was given; otherwise the place runs at its own
-`PlaceConfig.n_place` (RUNNER-SPEC §6 "One n_place"). The platform host and launcher always
+`Closed.n_place` (or `PlaceConfig.n_place` for local `operate`; RUNNER-SPEC §6 "One n_place"). The platform host and launcher always
 give it. A const-parameter mechanism was
 consideredA const-parameter mechanism was
 considered and left out: it is a separate language feature and is unnecessary
@@ -351,7 +351,7 @@ reason to standard error and exits 103. A launch that gives `--hirsel-n-place`<!
 runs at that allowance in every mode, within the Place's root limit. Without that
 option, a standalone image uses its linked allowance if present. The host links a
 shared image and passes the recipe allowance on each launch. With neither a launch
-nor a linked allowance, serving uses `PlaceConfig.n_place` and Describe uses its
+nor a linked allowance, serving uses `Closed.n_place` (or `PlaceConfig.n_place` for local `operate`) and Describe uses its
 default. The wire configuration must repeat the serving allowance or the
 start is refused `Disagrees` naming both, and `Status` and Welcome report it (RUNNER-SPEC §6
 "One n_place"). There is no private option that names an assembly record (RUNNER-SPEC v2.42 deleted
@@ -378,16 +378,19 @@ after `--` with `hirsel run`. The install runs `place` and `migrate`, validates
 both handle sets, commits the activation under the store lock, closes the store
 and exits. Start the executable again to serve.
 
-An install reads no serving argument. A Place package's `main` passes
-`runner.store_place` its `configure` callback, which builds the `runner.PlaceSetup` an
-install and serving share. The `trigger_entries` list is in the setup, since a prepare scans pending
-rows against it; the `wire` and `grants` are not, so setting them in `configure` is
-refused at check. Its named factory reads the arguments only serving needs, adds the
-binding, mints, and trigger author with
-`runner.place_config(setup, wire, grants, trigger_author)` and serves. A launch
-that only works on the store runs `configure` and never the factory: a standalone, hosted
-or predecessor install, a store operation (launch word 20) or a prepare. Any other launch
-of that `main` is refused `Missing("serving startup")`. A place whose factory requires
+An install reads no serving argument. A Place package's `main` calls five-argument
+`runner.launch_factory(clock, place, schema, code.describe(startup), code.describe(serve))` and then
+either `runner.store_place` (with `configure` building the `runner.PlaceSetup` for store launches,
+whose `trigger_entries` list lets prepare scan pending rows while `wire` and `grants` are refused
+at check) or, for a hosted Place, `runner.store_hosted(base, args, code.describe(startup))` (which
+reads only selected Store facts from the frozen `StartupPlan` and never invokes `provide`). Its
+named factory builds `runner.InstalledBase` or `runner.HostedBase`, performs any waiting argument or
+slot preparation outside `provide`, and serves through `runner.serve_installed` or
+`runner.serve_checked` with the same `code.describe(startup)` descriptor and a named non-waits
+`provide(plan: runner.Closed, take inputs: P) -> Result[runner.StartupLive[G, H, S, A], Exit]`. A
+launch that only works on the store runs `configure` or `store_hosted` and never the factory: a
+standalone, hosted or predecessor install, a store operation (launch word 20) or a prepare. Any
+other launch of that `main` is refused `Missing("serving startup")`. A place whose factory requires
 `--listen ADDR` therefore installs with `./place --hirsel-install`, and its host serves it
 through the factory.
 
@@ -1648,7 +1651,7 @@ member stops the session.
 The control forms use a private, UID-checked Unix socket in the operator's runtime
 directory. Its name is derived from the selected package directory's identity.
 
-**One allowance.** A describe has no `PlaceConfig`, so dev cannot learn `PlaceConfig.n_place`
+**One allowance.** A describe has no live serving config, so dev cannot learn `Closed.n_place` (or `PlaceConfig.n_place`)
 without opening the store. Dev therefore passes the allowance explicitly on every Place launch
 from [`place.n_place`](../launch-settings.md#place-n-place), and prints it in the
 `serving` line. Supply the same policy for an existing release and its dev session.

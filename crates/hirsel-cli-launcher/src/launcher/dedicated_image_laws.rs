@@ -33,13 +33,56 @@ fn count(_tx: store.Tx, _handles: (), take _arg: ()) -> Result[runner.Answer[u64
     );
     if place != Place::Query {
         manifest = manifest.replace("Random, Tasks", "Random, Tasks, Stderr");
-        source = source
+        let (directory, errors, inputs, identity, fallback) = if place == Place::ReviewedSite {
+            (
+                1,
+                5,
+                "web",
+                "[clone(code.identity(code.describe(respond)))]",
+                r#"runner.fallback_http(assets, ".", Some(respond), errors)"#,
+            )
+        } else {
+            (
+                0,
+                4,
+                "dir",
+                "list.new()",
+                r#"runner.fallback_http(assets, "public", None, errors)"#,
+            )
+        };
+        let startup = format!(
+            r#"
+fn startup() -> FrozenBytes {{
+    let mut plan = runner.empty_startup(1048576u64, 2u64, Some(8388608u64))
+    plan.needs = [
+        runner.ProviderNeed(slot: {directory}u32, kind: "Dir", purpose: "http_fallback", operations: ["read"]),
+        runner.ProviderNeed(slot: {errors}u32, kind: "Stderr", purpose: "http_errors", operations: ["write"]),
+    ]
+    plan.http = Some(runner.fallback_http_fact({identity}, [{directory}u32, {errors}u32]))
+    runner.freeze_startup(Fixed(take plan))
+}}
+
+type Inputs: send {{ assets: Dir, errors: Stderr }}
+
+fn provide(_plan: runner.Closed, take inputs: Inputs) -> Result[runner.StartupLive[(), (), (), ()], Exit] {{
+    let Inputs(assets, errors) = take inputs
+    Ok(runner.StartupLive(wire: None, http: Some({fallback}), author: None, members: None,
+        attempt: None, bind: None, claim: None, call: None))
+}}
+
+"#
+        );
+        let begin = source.find("fn startup()").unwrap();
+        let end = source.find("fn place_setup(").unwrap();
+        source.replace_range(begin..end, &startup);
+        let (setup, entry) = source.split_once("pub fn main(").unwrap();
+        let entry = entry
             .replace("    args: Args,", "    errors: Stderr,\n    args: Args,")
-            .replace("tasks, args)?", "tasks, errors, args)?")
             .replace(
-                "http: None,",
-                r#"http: Some(runner.fallback_http(dir, "public", None, errors)),"#,
+                "        (),\n",
+                &format!("        Inputs(assets: {inputs}, errors: errors),\n"),
             );
+        source = format!("{setup}pub fn main({entry}");
     }
     if place == Place::ReviewedSite {
         manifest = manifest
@@ -56,11 +99,7 @@ fn count(_tx: store.Tx, _handles: (), take _arg: ()) -> Result[runner.Answer[u64
             );
         source = source
             .replace("    dir: Dir,", "    dir: Dir,\n    web: Dir,")
-            .replace("place_setup(dir, clock", "place_setup(dir, web, clock")
-            .replace(
-                r#"fallback_http(dir, "public", None"#,
-                r#"fallback_http(web, ".", Some(respond)"#,
-            );
+            .replace("place_setup(dir, clock", "place_setup(dir, web, clock");
         source.push_str(
             r#"
 fn respond(

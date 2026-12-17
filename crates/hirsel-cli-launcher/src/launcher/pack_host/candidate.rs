@@ -1,8 +1,10 @@
+pub(super) mod supplier;
 use super::dev_control::{AckTag, CommandTag, Relay};
 use super::{AdmittedCache, Child, ContentHash, Error, LaunchPlan, Unstaged, dev_control};
 use hirsel_rt_host::runner_bindings::candidate::{Owner, Scope};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
+use supplier::Target;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Request {
@@ -28,7 +30,12 @@ pub(super) struct Admission {
 /// authorize the exact plan under the same policy as open and reserve the
 /// supplier's resources before returning. A removal also needs a supplier.
 pub(super) trait Source: Send {
-    fn authorize(&self, request: &Request, plan: &LaunchPlan) -> Result<Admission, Unstaged>;
+    fn authorize(
+        &self,
+        request: &Request,
+        plan: &LaunchPlan,
+        target: Option<Target<'_>>,
+    ) -> Result<Admission, Unstaged>;
     /// Read the current policy under the cut lock, without callbacks or waits.
     fn revision(&self) -> u64;
     fn authorized(&self, request: &Request) -> bool;
@@ -50,7 +57,7 @@ struct Policy {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Control(Arc<Mutex<Policy>>);
+pub(super) struct Control(Arc<Mutex<Policy>>, Arc<std::sync::OnceLock<Relay>>);
 
 impl Control {
     pub fn revoke(&self) {
@@ -94,10 +101,6 @@ pub(super) struct Lease {
 }
 
 impl AdmittedCache {
-    pub(super) fn has_dev_open(&self) -> bool {
-        self.dev.is_some()
-    }
-
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn with_dev_open(open: Box<Open>) -> Self {
         Self {
@@ -172,6 +175,10 @@ impl Resident {
                 }
             }
         })?);
+        self.control
+            .1
+            .set(policy.channel.clone().expect("installed relay"))
+            .map_err(|_| "duplicate issuer relay")?;
         Ok(())
     }
 
@@ -181,6 +188,7 @@ impl Resident {
         predecessor: u64,
         digest: ContentHash,
         plan: &LaunchPlan,
+        target: Option<Target<'_>>,
     ) -> Result<Admission, Unstaged> {
         let binding = self.binding.as_ref().ok_or_else(denied)?;
         let handle = self.handle.ok_or_else(denied)?;
@@ -211,7 +219,7 @@ impl Resident {
             digest,
             revision,
         };
-        let admission = match binding.source.authorize(&request, plan) {
+        let admission = match binding.source.authorize(&request, plan, target) {
             Ok(admission) => admission,
             Err(Unstaged::StartupRestart(why)) => {
                 let policy = self.control.0.lock().unwrap();
