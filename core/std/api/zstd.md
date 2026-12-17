@@ -63,18 +63,33 @@ bytes, `content_size` is absent for an unknown size, and `dictionary_id` disting
 an absent field from an encoded zero. The caller applies its own limits to these
 fields. Inspection ignores all bytes following the header.
 
-Feed the retained prefix from byte zero to `decode_step`. Enforce a cumulative wire
-limit independently. `max_input` sizes the compressed block buffer for streaming,
-and `decode_frame` checks the total length for a complete input. To admit exactly
-one ordinary frame, require `Done` at EOF with no unconsumed bytes. `decode_step`
-alone also accepts skippable frames.
+For a strict single-frame stream, check the header against the caller's profile
+before decoding. Check the window in bytes, including the implicit window of a
+single segment. Reject a missing checksum if required. If the profile forbids
+dictionaries, use a decoder without one and reject any dictionary field, even
+`Some(0)`. If the profile requires a declared size, check it against the output
+limit and pass it to `reset_decoder`.
+
+Feed the retained prefix from byte zero to `decode_step` exactly once. Count
+bytes read, consumed and produced separately. Enforce the cumulative wire limit
+on both reads and consumption. Resume at the first unconsumed byte. On
+`NeedOutput`, supply fresh output space and the unconsumed input, even if
+empty. `NeedInput` at EOF means truncation.
+
+At `Done`, require equal read and consumed counts. Check the exact output count
+when known. Probe the underlying source for EOF even at the wire limit.
+Reject any further byte, including a second frame. Discard staged output on
+any failure, including a late checksum or read error. The general `decode_step`
+protocol accepts skippable frames and can continue from one frame to the next.
 
 **Reusable decoders.** `try_decoder` builds a decoder for frames whose window is at most
-`2^window_log` (clamped to 10 through 30), whose content is at most `max_output` bytes and
-whose wire is at most `max_input` bytes. `decoder_bytes` is the exact byte charge it admits:
-the history ring, the block buffers and the compressed-block buffer, each sized to the
-smallest of those bounds. Store's cold pages decode within `decoder_bytes(17, 131072,
-117964)` (509 KiB). `decode_frame` decodes `data` as exactly one frame into `out`'s spare
+`2^window_log` (log clamped to 10 through 30) and whose content is at most
+`max_output` bytes. `max_input` limits the entire input to `decode_frame`.
+For `decode_step` it sizes the payload buffer that bounds each block's wire
+payload. `decoder_bytes` is the exact charge for the history ring, block buffers,
+header and tables. Store's cold pages decode within
+`decoder_bytes(17, 131072, 117964)` (509 KiB).
+`decode_frame` decodes `data` as exactly one frame into `out`'s spare
 capacity without allocating. A skippable frame is `BadMagic`, bytes after the frame are
 `TrailingData(offset)`, and content past `max_output` or the spare capacity is `TooLarge`.
 `reset_decoder` clears a fault and any partial frame and bounds the next frames by

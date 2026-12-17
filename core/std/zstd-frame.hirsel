@@ -199,7 +199,7 @@ fn copy_match_in_out(mut out: Bytes, src: u64, dst: u64, distance: u64, left: u6
 
 fn emit_match_external(
     mut out: Bytes,
-    mut dst: u64,
+    start: u64,
     out_base: u64,
     contig_origin: u64,
     has_history: bool,
@@ -210,6 +210,7 @@ fn emit_match_external(
     distance: u64,
     n: u64,
 ) -> Result[(), ZstdError] noalloc {
+    let mut dst = start
     let dictionary_size = list.len(dict)
     let mut cur_size = frame_size_before_block + (dst - out_base)
     if distance > cur_size {
@@ -243,7 +244,6 @@ fn emit_match_external(
         let src = dst - distance
         assert(dst >= contig_origin + distance)
         copy_match_in_out(mut out, src, dst, distance, left)
-        dst += left
     }
     Ok(())
 }
@@ -336,11 +336,11 @@ fn decode_sequences_into(
                 }
                 let mut match_length = (m & 63) + 3
                 let mut literal_length = l & 63
-                if (l | m) >> 21 != 0 {
-                    let mb = (m >> 21) & 31
+                if (l | m) & 0x1f000 != 0 {
+                    let mb = (m >> 12) & 31
                     match_length = ML_BASE64[m & 63] + (((container << bc) >> 1) >> (63 - mb))
                     bc += mb
-                    let lb = (l >> 21) & 31
+                    let lb = (l >> 12) & 31
                     literal_length = LL_BASE64[l & 63] + (((container << bc) >> 1) >> (63 - lb))
                     bc += lb
                 }
@@ -350,13 +350,13 @@ fn decode_sequences_into(
                     container = list.word_le(stream, ptr - 8)
                 }
                 let lfb = (l >> 8) & 15
-                ll = ((l >> 12) & 511) + (((container << bc) >> 1) >> (63 - lfb))
+                ll = (l >> 23) | (((container << bc) >> 1) >> (63 - lfb))
                 bc += lfb
                 let mfb = (m >> 8) & 15
-                ml = ((m >> 12) & 511) + (((container << bc) >> 1) >> (63 - mfb))
+                ml = (m >> 23) | (((container << bc) >> 1) >> (63 - mfb))
                 bc += mfb
                 let ofb = (o >> 8) & 15
-                off_state = ((o >> 12) & 511) + (((container << bc) >> 1) >> (63 - ofb))
+                off_state = (o >> 23) | (((container << bc) >> 1) >> (63 - ofb))
                 bc += ofb
                 let mut distance: u64 = 0
                 if off > 3 {
@@ -391,7 +391,8 @@ fn decode_sequences_into(
                         rep0 = distance
                     }
                 }
-                if literal_length > lit_len - used {
+                let next_used = used + literal_length
+                if next_used > lit_len {
                     return Error(Corrupt())
                 }
                 let match_at = dst + literal_length
@@ -402,7 +403,7 @@ fn decode_sequences_into(
                     check_room(f, produced, literal_length + match_length, room)?
                 }
                 if literal_length > 0 {
-                    if used + literal_length + 16 <= lit_len && match_at + 16 <= out_len {
+                    if next_used + 16 <= lit_len && match_at + 16 <= out_len {
                         let v: Simd[u8, 16] = list.lanes(lits, used)
                         list.set_lanes(mut out, dst, v)
                         if literal_length > 16 {
@@ -416,45 +417,42 @@ fn decode_sequences_into(
                     } else {
                         copy_lits_into(mut out, dst, lits, used, literal_length)
                     }
-                    used += literal_length
-                    dst = match_at
                 }
-                if distance <= dst - contig_origin && distance <= window {
-                    let src = dst - distance
+                if distance <= match_at - contig_origin && distance <= window {
+                    let src = match_at - distance
                     if next_dst + 16 <= out_len {
                         if distance >= 16 {
                             let v: Simd[u8, 16] = list.lanes(out, src)
-                            list.set_lanes(mut out, dst, v)
+                            list.set_lanes(mut out, match_at, v)
                             if match_length > 16 {
                                 let mut j: u64 = 16
                                 while j < match_length {
                                     let w: Simd[u8, 16] = list.lanes(out, src + j)
-                                    list.set_lanes(mut out, dst + j, w)
+                                    list.set_lanes(mut out, match_at + j, w)
                                     j += 16
                                 }
                             }
                         } else if distance >= 8 {
                             let w0: u64 = list.word_le(out, src)
-                            list.set_word_le(mut out, dst, w0)
+                            list.set_word_le(mut out, match_at, w0)
                             if match_length > 8 {
                                 let mut j: u64 = 8
                                 while j < match_length {
                                     let w: u64 = list.word_le(out, src + j)
-                                    list.set_word_le(mut out, dst + j, w)
+                                    list.set_word_le(mut out, match_at + j, w)
                                     j += 8
                                 }
                             }
                         } else {
-                            copy_match_in_out(mut out, src, dst, distance, match_length)
+                            copy_match_in_out(mut out, src, match_at, distance, match_length)
                         }
                     } else {
-                        copy_match_in_out(mut out, src, dst, distance, match_length)
+                        copy_match_in_out(mut out, src, match_at, distance, match_length)
                     }
-                    dst = next_dst
                 } else {
                     emit_match_external(
                         mut out,
-                        mut dst,
+                        match_at,
                         out_base,
                         contig_origin,
                         has_history,
@@ -466,6 +464,8 @@ fn decode_sequences_into(
                         match_length,
                     )?
                 }
+                used = next_used
+                dst = next_dst
                 i += 1
             }
             dstream_to_reverse(stream, ptr, bc)
@@ -484,8 +484,8 @@ fn decode_sequences_into(
             let mc = m & 63
             let lc = l & 63
             let off = (1u64 << oc) + backward(stream, mut b, oc)?
-            let match_length = ML_BASE64[mc] + backward(stream, mut b, (m >> 21) & 31)?
-            let literal_length = LL_BASE64[lc] + backward(stream, mut b, (l >> 21) & 31)?
+            let match_length = ML_BASE64[mc] + backward(stream, mut b, (m >> 12) & 31)?
+            let literal_length = LL_BASE64[lc] + backward(stream, mut b, (l >> 12) & 31)?
             let mut distance: u64 = 0
             if off > 3 {
                 distance = off - 3
@@ -532,11 +532,10 @@ fn decode_sequences_into(
             dst += literal_length
             if distance <= dst - contig_origin && distance <= window {
                 copy_match_in_out(mut out, dst - distance, dst, distance, match_length)
-                dst += match_length
             } else {
                 emit_match_external(
                     mut out,
-                    mut dst,
+                    dst,
                     out_base,
                     contig_origin,
                     has_history,
@@ -548,10 +547,14 @@ fn decode_sequences_into(
                     match_length,
                 )?
             }
+            dst += match_length
             if i + 1 < count {
-                ll = ((l >> 12) & 511) + backward(stream, mut b, (l >> 8) & 15)?
-                ml = ((m >> 12) & 511) + backward(stream, mut b, (m >> 8) & 15)?
-                off_state = ((o >> 12) & 511) + backward(stream, mut b, (o >> 8) & 15)?
+                let lfb = (l >> 8) & 15
+                ll = (l >> 23) | backward(stream, mut b, lfb)?
+                let mfb = (m >> 8) & 15
+                ml = (m >> 23) | backward(stream, mut b, mfb)?
+                let ofb = (o >> 8) & 15
+                off_state = (o >> 23) | backward(stream, mut b, ofb)?
             }
             i += 1
         }
