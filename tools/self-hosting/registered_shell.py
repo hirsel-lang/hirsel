@@ -147,7 +147,7 @@ def check_capabilities(compiler, kit, work):
     if not ((child / "aim").is_symlink() and (child / "taken").is_dir() and (child / "file").is_file()):
         raise SystemExit("a refused directory rename changed its operands")
     made = child / "made"
-    if (made.lstat().st_mode & 0o7777, (made / "inner").is_dir(), (child / "other").exists()) != (0o700, True, False):
+    if (made.lstat().st_mode & 0o7777, (child / "other").exists()) != (0o700, False):
         raise SystemExit("directory creation made the wrong entries")
     if (child / "tree").exists() or (child / "made/inner").exists() or not (child / "made").is_dir():
         raise SystemExit("tree removal removed the wrong entries")
