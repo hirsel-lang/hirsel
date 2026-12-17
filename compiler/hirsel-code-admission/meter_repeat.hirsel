@@ -1,0 +1,105 @@
+fn word_bytes(ty: u8) -> u64 {
+    match ty {
+        0 | 2 | 6 => 1,
+        3 | 7 => 2,
+        1 | 4 | 8 | 10 => 4,
+        5 | 9 | 11 | 12 => 8,
+        _ => if (ty >= 21 && ty <= 28) || ty == 30 || ty == 32 { 32u64 } else { 16u64 },
+    }
+}
+
+fn repeat_unit(raw: Bytes, b: LocalBody, facts: MeterFacts, latch: u64, counter: u32, next: u32) -> Result[Option[u64], AdmissionError] {
+    let rows = view b.blocks[latch].insts
+    if rows.end - rows.start > 8 { return Ok(None) }
+    let mut unit = 0u64
+    let mut increment = false
+    for i in rows.start .. rows.end {
+        let inst = view b.instructions[i]
+        let t = inst.opcode
+        let r = view inst.operands.refs
+        if t == 13 || t == 22 {
+            if unit != 0 || (t == 22 && raw[r[1].end] != 0) { return Ok(None) }
+            let addr = view b.addresses[int.widen(r[0].id)]
+            let ty = storage_type(raw, addr.place_at)?
+            if let Word(w) = ty {
+                unit = word_bytes(w)
+            } else if t == 22 && raw[addr.place_at] == 0 {
+                unit = 8
+            } else { return Ok(None) }
+        } else if (t == 5 && raw[r[0].end] == 0) || arith(raw, inst, 0, 0) {
+            if r[0].id != next || r[inst.results].id != counter ||
+                fixed(raw, b, facts, r[inst.results+1].id) != Some(1u64) { return Ok(None) }
+            increment = true
+        } else if arith(raw, inst, 2, 0) && r[inst.results].id == counter {
+            continue
+        } else if t != 0 && t != 11 && t != 39 { return Ok(None) }
+    }
+    if increment && unit > 0 { return Ok(Some(unit)) }
+    Ok(None)
+}
+
+fn paid_latch(raw: Bytes, b: LocalBody, facts: MeterFacts, pre: u64) -> Result[Option[u64], AdmissionError] {
+    let entry = view b.blocks[pre]
+    if entry.term.opcode != 0 { return Ok(None) }
+    let edge = view b.edges[int.widen(entry.term.row.refs[0].id)].refs
+    if list.len(edge) != 2 { return Ok(None) }
+    let head: u64 = int.widen(edge[0].id)
+    let test = view b.blocks[head]
+    if facts.incoming[head] != 2 || head == pre || list.len(test.params.refs) != 1 ||
+        test.insts.end != test.insts.start+1 || test.term.opcode != 1 { return Ok(None) }
+    let cond = view b.instructions[test.insts.start]
+    let r = view cond.operands.refs
+    let counter = test.params.refs[0].id
+    let branch = view test.term.row.refs
+    if cond.opcode != 6 || raw[r[0].end] != 2 || branch[0].id != r[0].id ||
+        r[1].id != counter || b.lanes[int.widen(counter)] != 9 { return Ok(None) }
+    let latch = successor(b, branch[1])
+    let body = view b.blocks[latch]
+    if latch == pre || latch == head || successor(b, branch[2]) == latch ||
+        facts.incoming[latch] != 1 || !list.is_empty(body.params.refs) || body.term.opcode != 0 { return Ok(None) }
+    let back = view b.edges[int.widen(body.term.row.refs[0].id)].refs
+    if back[0].id != edge[0].id || list.len(back) != 2 { return Ok(None) }
+    let Some(unit) = repeat_unit(raw, b, facts, latch, counter, back[1].id)? else { return Ok(None) }
+    let bound = r[2].id
+    let mut count = bound
+    let mut after: Option[u32] = None
+    if let Some(i) = facts.definitions[int.widen(bound)] {
+        let def = view b.instructions[i]
+        if (arith(raw, def, 0, 0) || arith(raw, def, 0, 2)) && def.operands.refs[def.results].id == edge[1].id {
+            count = def.operands.refs[def.results+1].id
+            after = Some(bound)
+        }
+    }
+    if !option.is_some(after) && fixed(raw, b, facts, edge[1].id) != Some(0u64) { return Ok(None) }
+    let needed = match fixed(raw, b, facts, count) {
+        Some(n) => Fixed(int.saturating_mul(n, unit)),
+        None => Product(count: count, unit: unit, mode: 2),
+    }
+    if !prepaid(raw, b, facts, pre, entry.insts.end, needed, after, 12) {
+        return Error(InvalidCoreIr("b\(head): element repeat lacks matching MEM-30 precharge"))
+    }
+    Ok(Some(latch))
+}
+
+fn bulk_charges(raw: Bytes, b: LocalBody, facts: MeterFacts, mut paid: Bytes) -> Result[(), AdmissionError] {
+    for bi in 0u64 .. list.len(b.blocks) {
+        if let Some(latch) = paid_latch(raw, b, facts, bi)? { paid[latch] = 1 }
+    }
+    for bi in 0u64 .. list.len(b.blocks) {
+        let block = view b.blocks[bi]
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            if inst.opcode != 17 { continue }
+            let c = view b.calls[int.widen(inst.operands.refs[0].id)]
+            if runtime_tag(raw, c) != 59 { continue }
+            if c.args == c.results.start || c.row.refs[c.results.start-1].kind != ValueRef {
+                return Error(InvalidCoreIr("missing bulk operation length"))
+            }
+            let needed = measured(raw, b, facts, c.row.refs[c.results.start-1].id)
+            if needed != Fixed(0) && !prepaid(raw, b, facts, bi, i, needed, None, 12) {
+                return Error(InvalidCoreIr("b\(bi): bulk operation lacks matching MEM-30 precharge"))
+            }
+        }
+    }
+    Ok(())
+}

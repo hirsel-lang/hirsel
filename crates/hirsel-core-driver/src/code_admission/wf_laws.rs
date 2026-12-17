@@ -739,6 +739,27 @@ b3:
             "  live s0\n  address a0\n  store a0, v0\n  jump b1(v0)",
         )
         .replace("b2:\n", "b2:\n  v6: u64 = read a0\n");
+    let step_paid = source
+        .replace("inst n0", "sig g1 = (u64) -> ()\ninst n0")
+        .replace("  step\n", "  call rt.step_paid g1 (v2)\n");
+    let step_room = source
+        .replace("inst n0", "sig g1 = (u64) -> (bool)\ninst n0")
+        .replace("  step\n", "  v6: bool = call rt.step_room g1 (v2)\n");
+    let unbalanced = source.replace("  step\n", "  call rt.step_leave g0 ()\n");
+    body_laws(
+        &[
+            (source, ""),
+            (
+                &unpaid,
+                "f0 b1: control-flow or call cycle without a metering charge",
+            ),
+            (&storage_loop, ""),
+            (&step_paid, "step window operation in canonical CoreIR"),
+            (&step_room, "step window operation in canonical CoreIR"),
+            (&unbalanced, "unbalanced local step scope"),
+        ],
+        false,
+    );
     let storage = ReleaseFixture::from_modules(entry, &[(entry, &storage_loop)]);
     storage.admit_local(&limits()).unwrap();
     assert!(
@@ -802,6 +823,44 @@ b3:
     let paid = ReleaseFixture::from_modules(entry, &[(entry, source)]);
     paid.admit_local(&limits()).unwrap();
     admit_strict(&paid, &limits()).unwrap();
+    let clear = r#"core v1
+sig g0 = (borrow mut(storage seq u8), u64) -> ()
+sig g1 = (u64, u64, u64) -> ()
+sig g2 = (borrow mut(storage seq u8), borrow view(place u8), u64) -> ()
+inst n0 = app@1/main/clear [] []
+fn f0 = n0 g0 {
+  slot s0 = u8
+  addr a0 = s0 : u8
+b0(v0: ptr(storage seq u8), v1: u64):
+  live s0
+  address a0
+  v2: ptr(place u8) = pointer a0
+  v3: u64 = const 0
+  v4: u64 = const 12
+  call rt.work_steps g1 (v1, v4, v3)
+  call rt.zero_bytes g2 (v0, v2, v1)
+  dead s0
+  return
+}
+"#;
+    let refused = "b1: element repeat lacks matching MEM-30 precharge";
+    body_laws(
+        &[
+            (source, ""),
+            (&source.replace("const 4104", "const 4096"), refused),
+            (&source.replace("const 513", "const 514"), refused),
+            (
+                &source.replace("  call rt.work_steps g1 (v0, v1, v2)\n", ""),
+                refused,
+            ),
+            (clear, ""),
+            (
+                &clear.replace("const 12", "const 11"),
+                "b0: bulk operation lacks matching MEM-30 precharge",
+            ),
+        ],
+        false,
+    );
     for unpaid in [
         source.replace("const 4104", "const 4096"),
         source.replace("const 513", "const 514"),

@@ -1,0 +1,120 @@
+type ChargeGraph {
+    arcs: List[List[u64]],
+    incoming: List[u64],
+    entries: List[u64],
+}
+
+fn connect(mut g: ChargeGraph, from: u64, to: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    row(mut d, list.len(g.arcs[from]), 8)?
+    list.push(mut g.arcs[from], to)
+    g.incoming[to] += 1
+    Ok(())
+}
+
+fn scalar_step(t: u8) -> bool {
+    t == 0 || (t >= 4 && t <= 8) || t == 43 || t == 49 || t == 50
+}
+
+fn unpaid_edges(raw: Bytes, m: Module, b: LocalBody, f: u64, paid: Bytes, mut g: ChargeGraph, mut d: Debit) -> Result[(), AdmissionError] {
+    let entry = g.entries[f]
+    for bi in 0u64 .. list.len(b.blocks) {
+        let block = view b.blocks[bi]
+        let node = entry + bi
+        let mut scalar = true
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            if let Some(target) = fail_target(b, inst) {
+                connect(mut g, node, entry+target, mut d)?
+            }
+            if inst.opcode == 17 {
+                let c = view b.calls[int.widen(inst.operands.refs[0].id)]
+                if raw[c.row.start] == 0 {
+                    let callee: u64 = int.widen(c.row.refs[0].id)
+                    if option.is_some(m.functions[callee].body) {
+                        let to = g.entries[callee]
+                        connect(mut g, node, to, mut d)?
+                    }
+                }
+            }
+            if !scalar_step(inst.opcode) {
+                scalar = false
+                break
+            }
+        }
+        if !scalar || paid[bi] != 0 { continue }
+        for r in block.term.row.refs {
+            if r.kind == EdgeRef || r.kind == BlockRef {
+                connect(mut g, node, entry+successor(b, r), mut d)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_cycles(mut g: ChargeGraph, mut d: Debit) -> Result[(), AdmissionError] {
+    let n = list.len(g.arcs)
+    charge(mut d, n*8)?
+    let mut pending: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        if g.incoming[i] == 0 { list.push(mut pending, i) }
+    }
+    while let Some(node) = list.pop(mut pending) {
+        for to in g.arcs[node] {
+            g.incoming[to] -= 1
+            if g.incoming[to] == 0 { list.push(mut pending, to) }
+        }
+    }
+    let mut f = 0u64
+    for i in 0u64 .. n {
+        if g.incoming[i] == 0 { continue }
+        while f+1 < list.len(g.entries) && g.entries[f+1] <= i { f += 1 }
+        let block = i - g.entries[f]
+        return Error(InvalidCoreIr("f\(f) b\(block): control-flow or call cycle without a metering charge"))
+    }
+    Ok(())
+}
+
+fn admission_metering(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] {
+    let held = d.decoded
+    let mut nodes = 0u64
+    for function in m.functions {
+        if let Some(b) = view function.body {
+            for c in b.calls {
+                let op = runtime_tag(raw, c)
+                if op == 126 || op == 127 {
+                    return Error(InvalidCoreIr("step window operation in canonical CoreIR"))
+                }
+            }
+            nodes += list.len(b.blocks)
+        }
+    }
+    charge(mut d, list.len(m.functions)*8 + 32*nodes)?
+    let mut g = ChargeGraph(entries: list.new(), arcs: list.with_capacity(nodes), incoming: zeros(nodes))
+    for function in m.functions {
+        let n = list.len(g.arcs)
+        list.push(mut g.entries, n)
+        if let Some(b) = view function.body {
+            for _ in b.blocks { list.push(mut g.arcs, list.new()) }
+        }
+    }
+    for f in 0u64 .. list.len(m.functions) {
+        let Some(b) = view m.functions[f].body else { continue }
+        check_scopes(raw, m, b, mut d)?
+        let local = d.decoded
+        let facts = meter_facts(b, mut d)?
+        charge(mut d, list.len(b.blocks))?
+        let mut paid = filled(list.len(b.blocks), 0)
+        bulk_charges(raw, b, facts, mut paid)?
+        let cost = d.decoded-local
+        unpaid_edges(raw, m, b, f, paid, mut g, mut d)?
+        d.decoded -= cost
+    }
+    reject_cycles(mut g, mut d)?
+    d.decoded = held
+    Ok(())
+}
+
+fn check_core(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] {
+    structural(raw, m, mut d)?
+    admission_metering(raw, m, mut d)
+}
