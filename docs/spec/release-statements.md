@@ -138,7 +138,12 @@ bound basename to an HTTPS base and refuse all redirects. For a local
 `file://` base, open the bound basename as a regular file beneath the pinned
 physical directory. The mirror supplies no statements, grants, provenance, or
 credentials. An explicit mirror failure ends the operation. The external
-bootstrap script still requires an exact `HIRSEL_VERSION` when an install uses a mirror.
+bootstrap script requires an exact `HIRSEL_VERSION` when an install uses a mirror.
+It obtains the worker from that same mirror, using the script's pinned bootstrap
+tag for HTTPS and a flat basename for local files. The embedded worker hash
+still applies. With `HIRSEL_OFFLINE=1` the script refuses before invoking curl
+unless a local worker is supplied. An empty offline home also needs signed
+catalog statements and an explicit archive import through toolchain setup.
 
 Stream-check both compressed size and digest before archive admission. Refuse any
 disagreement with the requested tag, pinned payload digest, trusted tag history or expected

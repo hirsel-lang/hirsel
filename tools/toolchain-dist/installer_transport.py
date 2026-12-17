@@ -87,6 +87,12 @@ class Release(http.server.BaseHTTPRequestHandler):
             Path(scenario["ready"]).touch()
             time.sleep(1)
             return
+        if host == "objects.githubusercontent.com" and self.path == mirror_path:
+            if name == "redirect":
+                return self.redirect(f"https://github.com{bootstrap.path}")
+            if name == "missing":
+                return self.send_bytes(404, b"")
+            return self.send_bytes(200, worker if name == "ok" else b"wrong")
         if host == "github.com" and self.path == bootstrap.path:
             hops = {"ok": 1, "max-redirects": 5, "too-many-redirects": 6, "downgrade": 1, "http-404": 0}[name]
             if name == "http-404":
@@ -140,18 +146,22 @@ base_env.update(TMPDIR=str(temp), TEST_CA=str(pki / "trusted.pem"),
                 WORKER_SEEN=str(seen_worker))
 
 
-def install(name, tls="trusted"):
+mirror = "https://objects.githubusercontent.com/local"
+mirror_path = "/local/" + bootstrap.path.split("/download/")[1]
+
+
+def install(name, tls="trusted", **env):
     with lock:
         requests.clear()
         scenario["name"] = name
     trace.write_bytes(b"")
     status.unlink(missing_ok=True)
     seen_worker.unlink(missing_ok=True)
-    result = subprocess.run([shell, script, "--no-modify-path"], env=dict(base_env, TLS_PORT=str(ports[tls])),
+    result = subprocess.run([shell, script, "--no-modify-path"], env=dict(base_env, TLS_PORT=str(ports[tls]), **env),
                             capture_output=True, text=True, timeout=60)
     with lock:
         seen = list(requests)
-    return result, seen, int(status.read_text())
+    return result, seen, int(status.read_text()) if status.exists() else None
 
 
 def refused(name, tls, curl_exit):
@@ -175,6 +185,19 @@ for name, hops in (("ok", 1), ("max-redirects", 5)):
     assert trace.read_text().splitlines()[0] == "install", (name, trace.read_text())
     assert seen_worker.read_bytes() == worker, f"{name}: the executed worker differs from the served bytes"
     assert not list(temp.iterdir()), f"{name}: the private download directory leaked"
+
+for settings in ({}, {"HIRSEL_DOWNLOAD_BASE": mirror}):
+    result, seen, code = install("ok", HIRSEL_OFFLINE="1", **settings)
+    assert result.returncode == 1 and "offline bootstrap" in result.stderr, result
+    assert code is None and not seen and not trace.read_bytes() and not list(temp.iterdir())
+
+for name, expected in (("ok", 0), ("redirect", 47), ("missing", 22), ("corrupt", 0)):
+    result, seen, code = install(name, HIRSEL_DOWNLOAD_BASE=mirror + "/")
+    assert seen == [("trusted", "objects.githubusercontent.com", mirror_path)], seen
+    assert code == expected and result.returncode == int(name != "ok"), (code, result)
+    assert bool(trace.read_bytes()) == (name == "ok") and not list(temp.iterdir())
+    if name == "corrupt":
+        assert "worker checksum mismatch" in result.stderr
 
 # The stranger serves the correct worker, so only certificate verification refuses it.
 assert refused("ok", "stranger", CURL_EXIT["untrusted"]) == []

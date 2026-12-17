@@ -534,6 +534,47 @@ fn asset_mirror_flat_file_worker_and_offline() {
     command(&install, Some(OsStr::new("1"))).unwrap();
     command(&install, None).unwrap();
     assert!(published.web.asset_requests().is_empty());
+
+    let empty = root.join("empty");
+    let catalog = root.join("catalog");
+    for (url, data) in published.web.files.lock().unwrap().iter() {
+        let local = catalog.join(url.strip_prefix("https://hirsel.ai/releases/v2/").unwrap());
+        fs::create_dir_all(local.parent().unwrap()).unwrap();
+        fs::write(local, data).unwrap();
+    }
+    let seed = |arguments: &[&str]| {
+        let invocation = Invocation::parse(
+            &project,
+            arguments.iter().copied().map(Into::into).collect(),
+            offline,
+        )
+        .unwrap();
+        dispatch(&empty, &root.join("launcher"), &invocation, &authority)
+    };
+    seed(&[
+        "toolchain",
+        "setup",
+        "resolve",
+        "--catalog",
+        catalog.to_str().unwrap(),
+        "--checkout-root",
+        project.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(seed(&install).unwrap_err().code, Code::ReleaseMissing);
+    seed(&[&install[..], &["--archive", export.to_str().unwrap()]].concat()).unwrap();
+    let seeded = empty.join(generation.strip_prefix(&home).unwrap());
+    assert_eq!(fs::read(seeded.join("hirsel")).unwrap(), bytes);
+    assert_eq!(
+        fs::read(
+            empty
+                .join(".install/archives")
+                .join(Digest::of(&uncached.archive).to_string())
+        )
+        .unwrap(),
+        uncached.archive
+    );
+    assert!(published.web.requests.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -733,6 +774,7 @@ fn interrupted_host_download() {
         WrongLength,
         Encoded,
         WrongTarget,
+        Expired,
         ChangedPrefix,
     }
     let published = Published::new();
@@ -783,7 +825,7 @@ fn interrupted_host_download() {
         let reply = state.0;
         match reply {
             Reply::Cut(n) => full(n),
-            Reply::Ignore | Reply::WrongTarget => full(size),
+            Reply::Ignore | Reply::WrongTarget | Reply::Expired => full(size),
             _ => {
                 let start: usize = range
                     .unwrap()
@@ -811,6 +853,7 @@ fn interrupted_host_download() {
             Reply::Resume,
             Reply::Ignore,
             Reply::WrongTarget,
+            Reply::Expired,
             Reply::WrongRange,
             Reply::WrongLength,
             Reply::Encoded,
@@ -846,6 +889,12 @@ fn interrupted_host_download() {
             if reply == Reply::ChangedPrefix || reply == Reply::Ignore {
                 fs::write(&partial, vec![0; n]).unwrap();
             }
+            if reply == Reply::Expired {
+                fs::File::open(&partial)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH)
+                    .unwrap();
+            }
             replies.lock().unwrap().0 = reply;
             let target = if reply == Reply::WrongTarget {
                 &other
@@ -857,14 +906,18 @@ fn interrupted_host_download() {
                 replies.lock().unwrap().1,
                 [
                     None,
-                    (reply != Reply::WrongTarget).then(|| format!("bytes={n}-"))
+                    (!matches!(reply, Reply::WrongTarget | Reply::Expired))
+                        .then(|| format!("bytes={n}-"))
                 ]
             );
             assert!(!partial.exists());
             let cache = state
                 .join("archives")
                 .join(Digest::of(&target.archive).to_string());
-            if matches!(reply, Reply::Resume | Reply::Ignore | Reply::WrongTarget) {
+            if matches!(
+                reply,
+                Reply::Resume | Reply::Ignore | Reply::WrongTarget | Reply::Expired
+            ) {
                 result.unwrap();
                 assert_eq!(fs::read(cache).unwrap(), target.archive);
                 assert_eq!(fs::read(home.join("bin/hirsel")).unwrap(), target.image);
