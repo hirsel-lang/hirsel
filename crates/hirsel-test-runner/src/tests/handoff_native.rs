@@ -561,11 +561,9 @@ fn writes(out: Stdout) -> Result[(), ()] waits {
         assert_eq!(row("writes")["passed"], true, "{report}");
     }
 
-    #[cfg(target_os = "linux")]
     check_shared_exec_harness(&law);
 }
 
-#[cfg(target_os = "linux")]
 fn check_shared_exec_harness(law: &PackageLaw) {
     use crate::test_run::{Engine, Prepare, Repro, Runner, TestSession};
     use hirsel_pkg::{
@@ -574,11 +572,16 @@ fn check_shared_exec_harness(law: &PackageLaw) {
         package_manifest::Manifest,
     };
 
-    let image = std::fs::canonicalize("/bin/true").unwrap();
+    let (supervisor_status, terminal_status) = match hirsel_core_driver::host::HOST_TARGET.os() {
+        hirsel_core_layout::Os::Linux => (102, 102),
+        hirsel_core_layout::Os::Macos => (2, 127),
+        hirsel_core_layout::Os::Ios => return,
+    };
+    let image = std::fs::canonicalize("/bin/test").unwrap();
     let pin = hirsel_core_ids::hex::encode(&archive_digest(&std::fs::read(&image).unwrap()));
     let work = law.dir.path();
     let profile = format!(
-        r#"Profile(image: {image:?}, sha256: "{pin}", argv0: "true", args: [[]], env: [], dirs: [("work", {work:?})])"#
+        r#"Profile(image: {image:?}, sha256: "{pin}", argv0: "test", args: [[Lit("!"), Lit("-t"), Lit("0")], [Lit("-t"), Lit("0")]], env: [], dirs: [("work", {work:?})], terminal: true)"#
     );
     law.write(
         "exec profiles.hcfg",
@@ -608,22 +611,36 @@ tests: Some(Tests(sources: [], root_limit: Some(1048576),
     let runs = TestRuns::from_config(&config, &manifest).unwrap();
     let mut request = prog4_request(
         r#"
-fn launch(program: String) -> Launch {
-    Launch(program: clone(program), args: list.new(), env: list.new(), dir: "work", path: "",
-        io: Streams(stdin: Discard, stdout: Discard, stderr: Discard))
+fn launch(program: String, terminal: bool) -> Launch {
+    let mut words: List[Bytes] = list.new()
+    if !terminal { list.push(mut words, string.into_bytes("!")) }
+    list.push(mut words, string.into_bytes("-t"))
+    list.push(mut words, string.into_bytes("0"))
+    let io = if terminal {
+        Terminal(size: TermSize(cols: 80, rows: 24))
+    } else {
+        Streams(stdin: Discard, stdout: Discard, stderr: Discard)
+    }
+    Launch(program: clone(program), args: take words, env: list.new(), dir: "work", path: "", io: io)
 }
-fn check(e: Exec, out: Stdout, own: String, other: String, marker: String) waits {
-    let Spawned(take proc, _, _, _) = result.unwrap(exec.spawn(e, launch(own)))
+fn run(e: Exec, own: String, other: String, terminal: bool) waits {
+    let Spawned(proc, input, output, _) = result.unwrap(exec.spawn(e, launch(own, terminal)))
     let mut child = take proc
     match exec.wait(mut child, Never) {
         Ok(Exited(0)) => (),
         _ => fail("approved child failed"),
     }
     let _ = take child
-    match exec.spawn(e, launch(other)) {
+    let _ = take input
+    let _ = take output
+    match exec.spawn(e, launch(other, terminal)) {
         Error(Denied) => (),
         _ => fail("unexpected Exec grant"),
     }
+}
+fn check(e: Exec, out: Stdout, own: String, other: String, marker: String) waits {
+    run(e, own, other, false)
+    run(e, own, other, true)
     result.unwrap(stdout.write(out, marker))
 }
 @test
@@ -734,22 +751,28 @@ fn right(e: Exec, out: Stdout) waits { check(e, out, "right", "left", "c") }
         approval.as_str(),
         wrong_approval.as_str(),
     );
-    for args in [
-        vec![selector, approval, "extra"],
-        vec![selector, approval, wrong_approval],
-        vec!["00000002", approval],
-        vec![selector, wrong_approval],
-        vec![selector],
-    ] {
+    let refuse = |args: &[&str], status| {
         let run = Runner::Native
             .test_command(&image)
             .unwrap()
-            .args(&args)
+            .args(args)
             .output()
             .unwrap();
-        assert_eq!(run.status.code(), Some(102), "{args:?} {run:?}");
+        assert_eq!(run.status.code(), Some(status), "{args:?} {run:?}");
         assert!(run.stdout.is_empty() && run.stderr.is_empty(), "{run:?}");
-    }
+    };
+    refuse(&[selector, approval, "extra"], 102);
+    refuse(&[selector, approval, wrong_approval], 102);
+    refuse(&["00000002", approval], 102);
+    refuse(&[selector, wrong_approval], 102);
+    refuse(&[selector], 102);
+    refuse(&["--hirsel-exec-supervisor", approval], 102);
+    refuse(&[selector, "--hirsel-exec-terminal"], 102);
+    refuse(&["--hirsel-exec-supervisor"], supervisor_status);
+    refuse(
+        &["--hirsel-exec-terminal", "/bin/test", "test", "x"],
+        terminal_status,
+    );
 }
 
 #[test]

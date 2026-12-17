@@ -68,6 +68,21 @@ pub static hirsel_core_os_exec_ops: Operations = Operations {
     terminal: crate::host::exec_trampoline::enter,
 };
 
+/// Dispatch private re-execs before a shared harness consumes its selector.
+/// # Safety
+/// Pass the original argc and argv at process entry.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_os_exec_helper(
+    argc: libc::c_int,
+    argv: *const *const libc::c_char,
+) {
+    // SAFETY: main's argv pins argc NUL-terminated strings for this call.
+    let args =
+        (1..argc).map(|i| unsafe { std::ffi::CStr::from_ptr(*argv.add(i as usize)).to_bytes() });
+    hirsel_core_os_exec_ops.enter_supervisor(args);
+}
+
 pub(crate) struct Launch {
     grants: Installed<Vec<Grant>>,
     pub(crate) lines: Vec<String>,
