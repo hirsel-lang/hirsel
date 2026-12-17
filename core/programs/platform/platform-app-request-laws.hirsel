@@ -1,0 +1,161 @@
+fn consent_issue(
+    mut r: Rig,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+    args: Bytes,
+) -> Bytes waits {
+    r.conns += 1
+    let conn = r.conns
+    send(mut r, conn, AppIssueAsk(clone(grant), clone(selection), clone(args)))
+    for answer in got_on(r, conn) {
+        if let AppRequestAnswer(request) = answer {
+            let codec: std.codec.Codec[store.StreamId] = std.codec.of()
+            let stream = result.unwrap(std.codec.decode(codec, request))
+            expect(
+                stream.t == r.now.wall_ms && list.len(request) == 16,
+                "request was not issued by Platform on its current clock",
+            )
+            return clone(request)
+        }
+    }
+    fail("request was not issued")
+}
+
+fn consent_replay(
+    mut r: Rig,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+    request: Bytes,
+    args: Bytes,
+    expected: Option[operator.Class],
+) waits {
+    let count = list.len(r.asked)
+    let before = store.version(store.snapshot(r.h.db))
+    r.conns += 1
+    let conn = r.conns
+    send(mut r, conn, AppDispatchAsk(clone(grant), clone(selection), clone(request), clone(args)))
+    let mut sent = false
+    for i in count .. list.len(r.asked) {
+        if let Command(child, HostFrontDelivery(_, _, _, raw)) = view r.asked[i] {
+            let codec: std.codec.Codec[runner.FrontDelivery] = std.codec.of()
+            let delivery = result.unwrap(std.codec.decode(codec, raw))
+            let InvokePermission(context, offer, body) = view delivery.request else {
+                fail("untyped retry")
+            }
+            expect(
+                !sent
+                    && option.is_none(expected)
+                    && context.request == request
+                    && context.intent
+                        == digest_of(plan_bytes((clone(grant), clone(selection), clone(args))))
+                    && context.grant == grant.grant
+                    && context.caller == grant.caller
+                    && offer.key == selection.key
+                    && offer.interface == selection.interface
+                    && offer.identity == selection.identity
+                    && child.group.incarnation == selection.scope.birth
+                    && args == body,
+                "changed retry",
+            )
+            sent = true
+        }
+    }
+    if let Some(reason) = expected {
+        expect(
+            !sent && errored(r, conn, reason) && before == store.version(store.snapshot(r.h.db)),
+            "wrong retry refusal or changed catalog",
+        )
+    } else {
+        expect(sent, "retry was not dispatched")
+    }
+    hang_up(mut r, conn)
+}
+
+@test
+fn installation_permission_requests(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 8)
+    r.h.calls.origin = Some(0)
+    let mut plan = consent_plan(r, 100, None)
+    let mut install = option.unwrap(clone(plan.installation))
+    let mut offers: List[runner.PermissionOffer] = list.new()
+    for i in 0 .. 2u64 {
+        let first = clone(install.permissions[i * 2])
+        let mut second = clone(install.permissions[i * 2 + 1])
+        second.key = clone(first.key)
+        second.interface = "numbers"
+        let mut wider = clone(first)
+        wider.key = "other"
+        let mut other = clone(first)
+        other.interface = "numbers2"
+        if list.compare_bytes(plan_bytes(first.identity), plan_bytes(second.identity)) == Less {
+            list.push(mut offers, clone(first))
+            list.push(mut offers, take second)
+        } else {
+            list.push(mut offers, take second)
+            list.push(mut offers, clone(first))
+        }
+        list.push(mut offers, take other)
+        list.push(mut offers, take wider)
+    }
+    install.permissions = take offers
+    plan.installation = Some(take install)
+    let reviewed = install_law_review(r, take plan)
+    consent_install(mut r, reviewed)
+    let api = option.unwrap(consent_observe(mut r, "api"))
+    let db = option.unwrap(consent_observe(mut r, "db"))
+    let first = consent_selection(api, 0)
+    let second = consent_selection(api, 1)
+    let omitted = consent_selection(api, 2)
+    let wider = consent_selection(api, 3)
+    let other = consent_selection(db, 0)
+    let grant = consent_session(mut r)
+    let choices: List[
+        operator.AppSelection,
+    ] = [clone(first), clone(second), clone(wider), clone(other)]
+    send(mut r, 910, AppConsentAsk(clone(grant), clone(choices)))
+    consent_attempt(mut r, grant, omitted, false)
+    let args = plan_bytes(7u64)
+    let issued = consent_issue(mut r, grant, first, args)
+    consent_replay(mut r, grant, first, issued, args, None)
+    consent_replay(mut r, grant, first, issued, args, None)
+    for changed in [clone(second), clone(other), clone(wider), clone(omitted)] {
+        consent_replay(mut r, grant, changed, issued, args, Some(ConflictClass))
+    }
+    consent_replay(mut r, grant, first, issued, plan_bytes(8u64), Some(ConflictClass))
+    let another = consent_session(mut r)
+    send(mut r, 911, AppConsentAsk(clone(another), clone(choices)))
+    consent_replay(mut r, another, first, issued, args, Some(ConflictClass))
+    send(mut r, 912, AppRevokeAsk(clone(grant), clone(wider)))
+    consent_attempt(mut r, grant, wider, false)
+    consent_attempt(mut r, grant, first, true)
+    consent_attempt(mut r, grant, second, true)
+    consent_attempt(mut r, grant, other, true)
+    let mut r = stack_law_restart(take r)
+    r.h.calls.origin = Some(0)
+    for member in ["api", "db"] {
+        let name = "\(reviewed.name)-\(member)"
+        if option.is_none(run_gen(r.h, name)) {
+            op_wake(mut r, name)
+        }
+        let g = option.unwrap(must(group_row(r.h, name), "reopened group"))
+        let gen = option.unwrap(run_gen(r.h, name))
+        list.push(mut r.starts, child_of(name, g.incarnation, gen))
+        consent_open(mut r, name, consent_description(image_two()), 1)
+    }
+    let fresh = option.unwrap(consent_observe(mut r, "api"))
+    expect(
+        fresh.scope.generation == first.scope.generation,
+        "reopen did not retain the running writer",
+    )
+    consent_replay(mut r, grant, first, issued, args, None)
+    consent_attempt(mut r, grant, second, true)
+    consent_attempt(mut r, grant, other, true)
+    consent_attempt(mut r, grant, wider, false)
+    let current = consent_selection(fresh, 0)
+    let replacement = consent_session(mut r)
+    send(mut r, 913, AppConsentAsk(clone(replacement), [clone(current)]))
+    consent_replay(mut r, replacement, current, issued, args, Some(ConflictClass))
+    consent_attempt(mut r, replacement, current, true)
+    unplug(mut r)
+    Ok(())
+}

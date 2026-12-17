@@ -257,3 +257,201 @@ fn permission_projection_refuses_wrong_scope_and_entry_drift() {
         ChangedOperation(1),
     )
 }
+
+fn permission_law_send(
+    mut rig: W3cRig,
+    tasks: Tasks,
+    clock: Clock,
+    take context: PermissionContext,
+    take offer: PermissionOffer,
+    value: u32,
+    dispatch: bool,
+    lose: bool,
+) -> Result[Option[Outcome], store.Error] waits {
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4)
+    let (answer, replies): (Sender[HostOut], Receiver[HostOut]) = channel.new(1)
+    let mut fields = registry_open_fields(false, list.new())
+    fields.generation = 1
+    fields.image_digests = registry_bytes(32, 5u8)
+    let stream = clone(context.request)
+    let delivery = FrontDelivery(
+        generation: 1,
+        release: clone(fields.image_digests),
+        caller: permission_caller(context),
+        request: InvokePermission(take context, take offer, w3c_arg(value)),
+    )
+    let mut payload: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut payload, delivery))
+    let drain = owned_law_drain(clock, tasks, to, take fields)
+    let end = std.clock.deadline_after_ms(host.mono_ns(clock), 10000)
+    let job = FrontJob(
+        ticket: ([2u8; 16], 1),
+        head: take to,
+        answer: take answer,
+        clock,
+        tasks,
+        cancelled: latest.new(arc.new(false)),
+        end,
+        payload: take payload,
+    )
+    let running = task.spawn(tasks, bytes 2097152u64, take job, deliver_front_job)
+    let FrontPrepare(take pending) = result.unwrap(channel.receive_until(inbox, At(clock, end))) else {
+        fail("missing private preparation")
+    }
+    let plan = front_prepare(rig.head.db, rig.head.r, rig.head.out, drain, false, pending)
+    assert(result.is_ok(plan) == dispatch)
+    result.unwrap(channel.send(pending.answer, take plan))
+    if dispatch {
+        let RunRequests(take requests) = result.unwrap(channel.receive_until(inbox, At(clock, end))) else {
+            fail("missing private request")
+        }
+        head_batch(mut rig.head, take requests, false, false)?
+        gate(mut rig.head)?
+    }
+    assert(result.is_ok(task.join(take running)))
+    if lose {
+        return Ok(None)
+    }
+    let Reply(PlaceCallAnswer(_, raw)) = result.unwrap(channel.try_receive(replies)) else {
+        fail("no private answer")
+    }
+    if !dispatch {
+        assert(raw == b"\x04")
+        return Ok(None)
+    }
+    assert(raw[0] == 0u8)
+    let codec: std.codec.Codec[FrontResult] = std.codec.of()
+    let Answer(Batch(_, Holder, _, _, take done, local, _, _, _)) = result.unwrap(
+        std.codec.decode_at(codec, raw, 1),
+    ) else {
+        fail("expected recovered batch")
+    }
+    let mut rows = take done
+    let Some(Done(stream: id, p: 0, outcome: take outcome)) = list.pop(mut rows) else {
+        fail("missing recovered position")
+    }
+    assert(list.len(rows) == 0 && list.len(local) == 0)
+    assert(id == result.unwrap(std.codec.decode(std.codec.of(), stream)))
+    Ok(Some(take outcome))
+}
+
+@test
+fn permission_recovered_replay_after_lost_reply(
+    d: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    tel: Telemetry,
+) -> Result[(), store.Error] waits {
+    let mut label = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(d, mut label))
+    let mut sizes = store.default_settings()
+    sizes.group_bytes = Some(65536)
+    sizes.pack_bytes = Some(65536)
+    sizes.resident_limit = Some(25165824)
+    let mut opening = store.writer_opening(Directory, 67108864, sizes)
+    let id = store.StreamId(t: host.wall_ms(clock), n: 1)
+    for reopen in [false, true] {
+        let db = store.open(tasks, dir, clock, random, opening)?
+        let mut rig = w3c_rig_on(take db, tasks, clock, random, tel)
+        let mut offer = front_grant_offer(mut rig, Recovered)
+        let publishing = ordered_law_publisher(mut rig, tasks)
+        let before = store.version(store.snapshot(rig.head.db))
+        let base = front_grant_context(id, true)
+        if !reopen {
+            for i in 0u64 .. 7u64 {
+                let mut context = clone(base)
+                let mut selected = clone(offer)
+                match i {
+                    0 => {
+                        context.request = registry_bytes(15, 0u8)
+                    },
+                    1 => {
+                        context = front_grant_context(store.StreamId(t: int.U64_MAX, n: 2), true)
+                    },
+                    2 => {
+                        context.intent = registry_bytes(31, 0u8)
+                    },
+                    3 => {
+                        selected.interface = "other"
+                    },
+                    4 => {
+                        context = front_grant_context(id, false)
+                        selected.key = "bulk"
+                    },
+                    _ => (),
+                }
+                let value = match i {
+                    5 => 17u32,
+                    6 => result.unwrap(std.codec.decode(std.codec.of_u32(), b"bulk")),
+                    _ => 3u32,
+                }
+                let _ = permission_law_send(
+                    mut rig, tasks, clock, take context, take selected, value, false, false,
+                )?
+            }
+            assert(store.version(store.snapshot(rig.head.db)) == before)
+            let _ = permission_law_send(
+                mut rig, tasks, clock, clone(base), clone(offer), 3, true, true,
+            )?
+            assert(store.version(store.snapshot(rig.head.db)) == before + 1)
+        } else {
+            let stream = store.StreamKey(caller: permission_caller(base), id)
+            let Some((0, digest)) = store.stream_latest(rig.head.db, stream)? else {
+                fail("missing position after reopen")
+            }
+            assert(store.request_digest_bytes(digest) == base.intent)
+            for i in 0u64 .. 3u64 {
+                let mut context = front_grant_context(id, i != 0)
+                let mut selected = clone(offer)
+                if i == 1 {
+                    selected.key = "bulk"
+                }
+                context.intent = registry_bytes(32, int.narrow(i + 2))
+                let value = if i == 2 {
+                    4u32
+                } else {
+                    3u32
+                }
+                let answer = permission_law_send(
+                    mut rig, tasks, clock, take context, take selected, value, true, false,
+                )?
+                let Some(Refused(RequestMismatch)) = answer else {
+                    fail("changed request did not conflict")
+                }
+            }
+            let replay = permission_law_send(
+                mut rig, tasks, clock, clone(base), clone(offer), 3, true, false,
+            )?
+            let Some(Returned(raw)) = replay else {
+                fail("lost receipt after reopen")
+            }
+            let codec: std.codec.Codec[Result[u32, u32]] = std.codec.of()
+            assert(result.unwrap(result.unwrap(std.codec.decode(codec, raw))) == 1u32)
+            assert(store.version(store.snapshot(rig.head.db)) == before)
+            offer.key = "bulk"
+            let next = front_grant_context(store.StreamId(t: id.t, n: 2), true)
+            let answer = permission_law_send(
+                mut rig, tasks, clock, take next, take offer, 17, true, false,
+            )?
+            let Some(Returned(raw)) = answer else {
+                fail("authorized larger operation refused")
+            }
+            assert(result.unwrap(result.unwrap(std.codec.decode(codec, raw))) == 1u32)
+            assert(store.version(store.snapshot(rig.head.db)) == before + 1)
+        }
+        let read = store.reader(rig.head.db)?
+        let snap = store.snapshot(rig.head.db)
+        assert(store.get(read, snap, rig.head.h.data, 3)? == Some(1u32))
+        assert(store.get(read, snap, rig.head.h.data, 4)? == None)
+        assert(store.get(read, snap, rig.head.h.data, 17)? == if reopen {
+            Some(1u32)
+        } else {
+            None
+        })
+        ordered_law_finish(mut rig, take publishing)
+        w3c_close(take rig)
+        opening.settings.create = Some(false)
+    }
+    Ok(())
+}

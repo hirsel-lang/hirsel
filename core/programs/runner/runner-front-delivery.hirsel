@@ -30,6 +30,7 @@ fn ticket_cancelled(flag: Latest[bool]) -> bool {
 type FrontPlan: send =
     PlacedSlots(Frame, List[Entry])
     | InvokeLocal(u64, LocalSend)
+    | InvokeRecovered(Send)
     | Computed(u64, Outcome)
     | ReadView(PublisherPost, u32, Caller, Bytes, Bytes)
 
@@ -139,7 +140,10 @@ fn front_prepare[G: send, H: shareable + inert + send](
         },
         InvokePermission(context, offer, arg) => {
             let check = r.permission ?=> |_| Denied
-            if context.generation != d.generation
+            let stream: StreamId = std.codec.decode(std.codec.of(), context.request) ?=> |_| Denied
+            if stream.t > store.keyed_time(db)
+                || list.len(context.intent) != 32
+                || context.generation != d.generation
                 || d.caller != permission_caller(context)
                 || list.len(arg) > offer.args_max {
                 return Error(Denied)
@@ -161,6 +165,24 @@ fn front_prepare[G: send, H: shareable + inert + send](
                     take key,
                     clone(arg),
                 )),
+                Transact if offer.recovery == Some(Recovered) => {
+                    let a = admitted(clone(d.caller), None, [clone(key)], now, now, 65536, 65536)
+                    let digest = store.read_request_digest(context.intent, 0) ?=> |_| Denied
+                    let mut send = prepare_call(
+                        r,
+                        a,
+                        take key,
+                        stream,
+                        0,
+                        clone(arg),
+                        10000,
+                        digest,
+                    )
+                        ?=> |_| Denied
+                    send.deadline = order.min(send.deadline, op.end)
+                    send.activation = Some(r.activation)
+                    Ok(InvokeRecovered(take send))
+                },
                 Transact if offer.recovery == Some(Unrecovered) => {
                     front_local(r, d.caller, take key, arg, 1, 10000, now, op.end)
                 },
@@ -217,6 +239,32 @@ type FrontJob: send {
     cancelled: Latest[bool],
     end: u64,
     payload: Bytes,
+}
+
+fn front_submit(
+    job: FrontJob,
+    take req: HeadIn,
+) -> Result[(u64, DeliveryRow), places.HubError] waits {
+    let (port, replies): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(1u64)
+    let mut items: List[HeadIn] = list.new()
+    list.push(mut items, take req)
+    channel.try_send(
+        job.head,
+        RunRequests(Requests(to: Some(wire_port(take port)), items: take items)),
+    )
+        ?=> |_| Busy
+    let response = channel.receive_until(replies, At(job.clock, job.end)) ?=> |_| InDoubt
+    let WireEvent(
+        e: FromRunner(Notice(e: Updated(Update(version, outcomes: take rows, ..)))),
+    ) = take response else {
+        return Error(InDoubt)
+    }
+    let mut done = take rows
+    let row = list.pop(mut done) ?=> |_| InDoubt
+    if list.len(done) != 0 {
+        return Error(InDoubt)
+    }
+    Ok((version, take row))
 }
 
 fn front_answer(job: FrontJob) -> Result[FrontResult, places.HubError] waits {
@@ -277,25 +325,11 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.HubError] waits {
                 FrontTicket(latest.handle(job.cancelled)),
                 now,
             )
-            let (port, replies): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(1u64)
-            let mut items: List[HeadIn] = list.new()
-            list.push(mut items, take req)
-            channel.try_send(
-                job.head,
-                RunRequests(Requests(to: Some(wire_port(take port)), items: take items)),
-            )
-                ?=> |_| Busy
-            let response = channel.receive_until(replies, At(job.clock, job.end)) ?=> |_| InDoubt
-            let WireEvent(
-                e: FromRunner(Notice(e: Updated(Update(version, outcomes: take rows, ..)))),
-            ) = take response else {
+            let (version, take row) = front_submit(job, take req)?
+            let LocalDelivery(number, take result, _) = take row else {
                 return Error(InDoubt)
             }
-            let mut done = take rows
-            let Some(LocalDelivery(number, take result, _)) = list.pop(mut done) else {
-                return Error(InDoubt)
-            }
-            if number != id || list.len(done) != 0u64 {
+            if number != id {
                 return Error(InDoubt)
             }
             let mut local: List[LocalDone] = list.new()
@@ -307,6 +341,41 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.HubError] waits {
                 list.new(),
                 list.new(),
                 take local,
+                list.new(),
+                None,
+                None,
+            )))
+        },
+        InvokeRecovered(take send) => {
+            let lease = head_lease(LifecycleHead(channel.sender(job.head))) ?=> |_| Busy
+            let seed = owner_seed(lease) ?=> |_| Busy
+            let stream = send.stream.id
+            let expected = wire_stream(send.stream.caller, stream)
+            let req = prepared_request(
+                lease,
+                take seed,
+                take send,
+                FrontTicket(latest.handle(job.cancelled)),
+                now,
+            )
+            let (version, take row) = front_submit(job, take req)?
+            let DeliveryRow(stream: actual, p: 0, outcome: take result, ..) = take row else {
+                return Error(InDoubt)
+            }
+            if actual != expected {
+                return Error(InDoubt)
+            }
+            let outcome = unpack_outcome(take result)
+            if let Refused(NotAllowed) = view outcome {
+                return Error(Denied)
+            }
+            Ok(Answer(Batch(
+                version,
+                Holder,
+                0,
+                list.new(),
+                [Done(stream, p: 0, outcome: take outcome)],
+                list.new(),
                 list.new(),
                 None,
                 None,

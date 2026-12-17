@@ -1,0 +1,140 @@
+type SavedAppGrant: codec + send {
+    grant: operator.AppGrant,
+    manager: Bytes,
+    paired: Option[(Bytes, Bytes)],
+    saved_ms: u64,
+    choices: List[operator.AppSelection],
+}
+
+fn app_save(mut h: Host, session: AppSession) -> Result[(), Refused] waits {
+    let mut choices: List[operator.AppSelection] = list.new()
+    for (_, selected) in session.selections {
+        list.push(mut choices, clone(selected))
+    }
+    let row = SavedAppGrant(
+        grant: clone(session.grant),
+        manager: clone(session.manager),
+        paired: clone(session.paired),
+        saved_ms: h.observed_ms,
+        choices: take choices,
+    )
+    let written = {
+        let table = view h.t.app_grants
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(table), store.copy_env(row)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                st(store.put(mut tx, e.0, e.1.grant.grant, clone(e.1)))
+            },
+        )
+    }
+    decided(mut h, take written)?
+    synced(mut h)
+}
+
+fn app_forget(mut h: Host, ids: List[Bytes]) -> Result[(), Refused] waits {
+    if list.len(ids) == 0 {
+        return Ok(())
+    }
+    let written = {
+        let table = view h.t.app_grants
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(table), store.copy_env(ids)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                for id in e.1 {
+                    let _ = st(store.delete(mut tx, e.0, id))?
+                }
+                Ok(())
+            },
+        )
+    }
+    decided(mut h, take written)?
+    synced(mut h)
+}
+
+fn app_restore(mut h: Host) -> Result[(), Refused] waits {
+    let mut stale: List[Bytes] = list.new()
+    let mut active: Map[Bytes, AppSession] = map.new()
+    {
+        let rd = st(store.reader(h.db))?
+        let snap = store.snapshot(h.db)
+        let mut rows = st(store.scan(rd, snap, h.t.app_grants, Unbounded, Unbounded))?
+        while let Some((id, row)) = st(store.next(rd, mut rows))? {
+            if id != row.grant.grant
+                || row.grant.issuer != h.catalog_instance
+                || h.observed_ms < row.saved_ms
+                || h.observed_ms >= row.grant.until_ms {
+                list.push(mut stale, clone(id))
+                continue
+            }
+            let codec: std.codec.Codec[OperatorIdentity] = std.codec.of()
+            let manager = std.codec.decode(codec, row.manager) ?=> |_| Missing("grant owner")
+            if let Key(key) = manager {
+                if st(store.get(rd, snap, h.t.operator_keys, key))? != Some(true) {
+                    list.push(mut stale, clone(id))
+                    continue
+                }
+            }
+            if let Some((ref_id, install)) = view row.paired {
+                let Some(pair) = st(store.get(rd, snap, h.t.app_pairings, ref_id))? else {
+                    list.push(mut stale, clone(id))
+                    continue
+                }
+                let head = st(store.get(rd, snap, h.t.stack_heads, "app-\(install:x)"))?
+                    ?=> |_| Missing("grant installation")
+                let revision = st(store.get(rd, snap, h.t.stack_revisions, head))?
+                    ?=> |_| Missing("grant revision")
+                let Some(state) = view revision.installation else {
+                    return Error(Missing("grant owner"))
+                }
+                if pair.install_id != install
+                    || pair.epoch != state.epoch
+                    || row.manager != state.owner {
+                    list.push(mut stale, clone(id))
+                    continue
+                }
+            }
+            let mut selections: Map[Bytes, operator.AppSelection] = map.new()
+            for item in row.choices {
+                let head = st(store.get(
+                    rd,
+                    snap,
+                    h.t.installations,
+                    install_key(item.scope.tenant, item.scope.alias),
+                ))?
+                if head == Some(clone(item.scope.revision)) {
+                    map.insert(mut selections, digest_of(plan_bytes(item)), clone(item))
+                }
+            }
+            if map.len(selections) == 0 {
+                list.push(mut stale, clone(id))
+                continue
+            }
+            if map.len(active) >= 1024 {
+                return Error(Busy(0))
+            }
+            let expires_ns = std.clock.deadline_after_ms(
+                h.observed_mono_ns,
+                row.grant.until_ms - h.observed_ms,
+            )
+            map.insert(
+                mut active,
+                clone(id),
+                AppSession(
+                    grant: clone(row.grant),
+                    manager: clone(row.manager),
+                    paired: clone(row.paired),
+                    expires_ns,
+                    consented: true,
+                    selections: take selections,
+                ),
+            )
+        }
+    }
+    app_forget(mut h, stale)?
+    h.sessions = take active
+    Ok(())
+}

@@ -242,7 +242,7 @@ type AppCall {
     selection: operator.AppSelection,
 }
 
-fn expire_sessions(mut h: Host, caller: Option[Bytes]) {
+fn expire_sessions(mut h: Host, caller: Option[Bytes]) waits {
     let mut stale: List[Bytes] = list.new()
     for (id, session) in h.sessions {
         if h.observed_ms >= session.grant.until_ms
@@ -250,6 +250,9 @@ fn expire_sessions(mut h: Host, caller: Option[Bytes]) {
             || caller == Some(clone(session.manager)) {
             list.push(mut stale, clone(id))
         }
+    }
+    if let Error(_) = app_forget(mut h, stale) {
+        fail_catalog(mut h)
     }
     for id in stale {
         let _ = map.remove(mut h.sessions, id)
@@ -260,7 +263,7 @@ fn app_session(
     mut h: Host,
     principal: OperatorIdentity,
     until_ms: u64,
-) -> Result[operator.Answer, Refused] {
+) -> Result[operator.Answer, Refused] waits {
     app_issue(mut h, principal, plan_bytes(principal), until_ms, None)
 }
 
@@ -270,7 +273,7 @@ fn app_issue(
     take caller: Bytes,
     until_ms: u64,
     take paired: Option[(Bytes, Bytes)],
-) -> Result[operator.Answer, Refused] {
+) -> Result[operator.Answer, Refused] waits {
     expire_sessions(mut h, None)
     if until_ms <= h.observed_ms || !h.binds_sent || h.failed {
         return Error(Denied("application session unavailable or expired"))
@@ -316,7 +319,9 @@ fn app_offer(
         return Ok(None)
     }
     for offer in page.projection.offers {
-        if offer.key == selection.key && offer.identity == selection.identity {
+        if offer.key == selection.key
+            && offer.interface == selection.interface
+            && offer.identity == selection.identity {
             let name = "app-\(scope.install_id:x)-\(scope.member)"
             let group = stack_get(h, h.t.groups, name)? ?=> |_| StackUnknown
             let assets = match group.assets {
@@ -368,9 +373,11 @@ fn app_dispatch(
     mut session: AppSession,
     conn: u64,
     selection: operator.AppSelection,
+    request: Bytes,
     args: Bytes,
     mut out: List[launcher.Request],
 ) -> Result[(), StackError] waits {
+    let intent = app_bound_request(h, request, session.grant, selection, args)?
     let id = digest_of(plan_bytes(selection))
     if !map.contains(session.selections, id) {
         return Error(app_denied())
@@ -394,6 +401,8 @@ fn app_dispatch(
         birth: scope.birth,
         activation: scope.activation,
         generation: scope.generation,
+        request: clone(request),
+        intent: take intent,
     )
     let raw = plan_bytes(runner.FrontDelivery(
         generation: scope.generation,
@@ -498,6 +507,10 @@ fn app_request(
         return
     }
     if let AppEndAsk(_) = ask {
+        if let Error(_) = app_forget(mut h, [clone(grant.grant)]) {
+            fail_catalog(mut h)
+            return
+        }
         if let Some((id, _)) = view found.paired {
             app_wake(mut h, id, None)
         }
@@ -520,9 +533,21 @@ fn app_request(
         AppDispatchAsk(
             _,
             selection,
+            request,
             args,
-        ) => app_dispatch(mut h, mut session, conn, selection, args, mut out),
+        ) => app_dispatch(mut h, mut session, conn, selection, request, args, mut out),
         _ => Error(app_denied()),
+    }
+    if result.is_ok(decision) {
+        match ask {
+            AppConsentAsk(..) | AppRevokeAsk(..) => {
+                if let Error(_) = app_save(mut h, session) {
+                    fail_catalog(mut h)
+                    return
+                }
+            },
+            _ => (),
+        }
     }
     map.insert(mut h.sessions, clone(grant.grant), take session)
     if let AppRevokeAsk(..) = ask {
@@ -537,36 +562,41 @@ fn app_request(
     }
 }
 
+fn app_pending_current(h: Host, call: AppCall) -> bool waits {
+    let Some(session) = map.get(h.sessions, call.grant) else {
+        return false
+    }
+    if h.observed_mono_ns >= call.deadline
+        || !app_live(h, session, session.grant)
+        || !app_selected(h, call.grant, call.selection) {
+        return false
+    }
+    if let Some((id, install)) = view session.paired {
+        let Ok((row, manager)) = app_pairing(h, id) else {
+            return false
+        }
+        return row.install_id == install && session.manager == manager
+    }
+    true
+}
+
 fn app_answer(mut h: Host, ticket: runner.HubTicket, take reply: Bytes) waits {
     let Some(call) = map.remove(mut h.calls.apps, ticket) else {
         return
     }
-    let valid = match map.get(h.sessions, call.grant) {
-        Some(
-            session,
-        ) => h.observed_mono_ns < call.deadline
-            && h.observed_ms < session.grant.until_ms
-            && app_selected(h, call.grant, call.selection),
-        None => false,
-    }
-    if valid {
+    if app_pending_current(h, call) {
         say(mut h, call.conn, AppResultAnswer(take reply), true)
     } else {
         stack_refuse(mut h, call.conn, app_denied())
     }
 }
 
-fn app_cancel(mut h: Host, conn: Option[u64], reset: bool, mut out: List[launcher.Request]) {
+fn app_cancel(mut h: Host, conn: Option[u64], reset: bool, mut out: List[launcher.Request]) waits {
     let mut expired: List[runner.HubTicket] = list.new()
     for (ticket, call) in h.calls.apps {
-        let selected = match map.get(h.sessions, call.grant) {
-            Some(
-                session,
-            ) => h.observed_ms < session.grant.until_ms
-                && map.contains(session.selections, digest_of(plan_bytes(call.selection))),
-            None => false,
-        }
-        if reset || conn == Some(call.conn) || h.observed_mono_ns >= call.deadline || !selected {
+        if reset
+            || conn == Some(call.conn)
+            || (option.is_none(conn) && !app_pending_current(h, call)) {
             list.push(mut expired, ticket)
         }
     }
