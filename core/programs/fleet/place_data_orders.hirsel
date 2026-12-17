@@ -14,6 +14,11 @@ type RouteInstalled {
     serves: bool,
 }
 
+type BoundReader {
+    grant: platform.operator.RouteGrant,
+    auth: host_links.PlaceDataRouteAuth,
+}
+
 pub opaque type RouteBook {
     nonce: Bytes,
     renewal: fleet_kernel.health.Renewal,
@@ -21,8 +26,8 @@ pub opaque type RouteBook {
     floors: Map[RouteScope, u64],
     installed: Map[RouteScope, RouteInstalled],
     tenures: Map[Bytes, host_links.PlaceDataTenure],
-    served: Map[(Bytes, u64), host_links.PlaceDataRouteAuth],
-    dialed: Map[Bytes, u64],
+    served: Map[(Bytes, u64), BoundReader],
+    dialed: Map[Bytes, BoundReader],
 }
 
 pub fn route_book(take nonce: Bytes) -> RouteBook {
@@ -62,6 +67,35 @@ pub fn confirmed_route(
     Some(deadline)
 }
 
+fn dialed_epoch(book: RouteBook, key: Bytes) -> u64 {
+    match map.get(book.dialed, key) {
+        Some(bound) => bound.grant.route_epoch,
+        None => 0,
+    }
+}
+
+fn reader_guard(
+    book: RouteBook,
+    h: host_links.HostLinks,
+    bound: BoundReader,
+    node: u64,
+) -> Option[runner.FleetIngressGuard] {
+    let grant = view bound.grant
+    let deadline = confirmed_route(book, h, grant)?
+    let connection_generation = host_links.place_data_generation(h, node)?
+    let installed = map.get(book.installed, (grant.peer_node, grant.place, clone(grant.purpose)))?
+    if grant.purpose != ReaderRoute || installed.digest != platform.operator.route_digest(grant) {
+        return None
+    }
+    Some(runner.FleetIngressGuard(
+        purpose: FleetReader,
+        grant_digest: installed.digest,
+        route_epoch: grant.route_epoch,
+        connection_generation,
+        deadline,
+    ))
+}
+
 fn forget_served(mut book: RouteBook, key: Bytes) {
     let mut gone: List[(Bytes, u64)] = list.new()
     for (id, _) in book.served {
@@ -76,7 +110,7 @@ fn forget_served(mut book: RouteBook, key: Bytes) {
 
 fn revoke_served(mut book: RouteBook, mut h: host_links.HostLinks, id: (Bytes, u64), upto: u64) {
     let held = match map.get(book.served, id) {
-        Some(auth) if auth.route_epoch <= upto => Some(clone(auth)),
+        Some(bound) if bound.auth.route_epoch <= upto => Some(clone(bound.auth)),
         _ => None,
     }
     if let Some(auth) = held {
@@ -98,7 +132,7 @@ fn serve_route(
         _ => return RouteRefused,
     }
     if let Some(held) = map.get(book.served, id) {
-        if held.route_epoch > grant.route_epoch {
+        if held.auth.route_epoch > grant.route_epoch {
             return RouteStale
         }
     }
@@ -118,7 +152,11 @@ fn serve_route(
     revoke_served(mut book, mut h, clone(id), grant.route_epoch - 1)
     match host_links.place_data_authorize_route(mut h, grant.key, grant.peer_node, clone(auth)) {
         Ok(()) => {
-            map.insert(mut book.served, take id, clone(auth))
+            map.insert(
+                mut book.served,
+                take id,
+                BoundReader(grant: clone(grant), auth: clone(auth)),
+            )
             RouteApplied
         },
         Error(_) => RouteRefused,
@@ -139,7 +177,7 @@ fn withdraw_route(
     let _ = map.remove(mut book.installed, pair)
     if held.serves {
         revoke_served(mut book, mut h, (clone(held.key), pair.0), upto)
-    } else if map.get_or(book.dialed, held.key, 0u64) <= upto {
+    } else if dialed_epoch(book, held.key) <= upto {
         let _ = map.remove(mut book.dialed, held.key)
         clear_remote_route(mut bridge, held.key)
     }
@@ -272,10 +310,14 @@ pub fn apply_route_order(
     let outcome = if serves {
         serve_route(mut book, mut h, grant, auth, tenure)
     } else {
-        if map.get_or(book.dialed, grant.key, 0u64) > grant.route_epoch {
+        if dialed_epoch(book, grant.key) > grant.route_epoch {
             return RouteStale
         }
-        map.insert(mut book.dialed, clone(grant.key), grant.route_epoch)
+        map.insert(
+            mut book.dialed,
+            clone(grant.key),
+            BoundReader(grant: clone(grant), auth: clone(auth)),
+        )
         set_remote_route(
             mut bridge,
             clone(grant.key),

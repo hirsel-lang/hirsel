@@ -1,4 +1,5 @@
 type PlaceDataTestHost {
+    book: place_data_remote.RouteBook,
     hub: host_links.HostLinks,
     socket: UdpSocket,
     incoming: List[host_links.Incoming],
@@ -63,6 +64,7 @@ fn pd_host(
         pd_cfg,
     ))
     PlaceDataTestHost(
+        book: place_data_remote.route_book(pd_holder(1)),
         hub: take hub,
         socket: take sock,
         incoming: list.new(),
@@ -798,13 +800,89 @@ fn law_ingress(
     (option.unwrap(place_data_remote.open_ingress_link(take helper, tasks)), take serving)
 }
 
+fn law_confirm_reader(
+    mut end: PlaceDataTestHost,
+    mut bridge: place_data_remote.IngressBridge,
+    tenure: host_links.PlaceDataTenure,
+    auth: host_links.PlaceDataRouteAuth,
+) {
+    let grant = platform.operator.RouteGrant(
+        fleet: unhex(FLEET_PUBLIC),
+        purpose: ReaderRoute,
+        place: 1,
+        key: b"orders",
+        serving_node: 0,
+        serving_incarnation: 5,
+        peer_node: 1,
+        peer_incarnation: 6,
+        tenure_epoch: tenure.epoch,
+        tenure_holder: clone(tenure.holder),
+        route_epoch: auth.route_epoch,
+    )
+    let mark = platform.operator.RouteMark(
+        peer_node: 1,
+        place: 1,
+        purpose: ReaderRoute,
+        route_epoch: auth.route_epoch,
+        revoked: false,
+        digest: platform.operator.route_digest(grant),
+    )
+    let node = host_links.local_node(end.hub)
+    end.book = place_data_remote.route_book(pd_holder(int.truncate(auth.route_epoch)))
+    let (
+        nonce,
+        challenge,
+    ) = option.unwrap(place_data_remote.route_challenge(mut end.book, host_links.boot_now(end.hub)))
+    let current = platform.operator.RouteRoster(
+        fleet: unhex(FLEET_PUBLIC),
+        controller: 0,
+        controller_epoch: 5,
+        revision: auth.route_epoch,
+        node,
+        incarnation: host_links.local_incarnation(end.hub),
+        nonce,
+        challenge,
+        participants: host_links.route_participants(end.hub),
+        marks: [take mark],
+    )
+    assert(
+        place_data_remote.apply_route_order(
+            mut end.book,
+            mut end.hub,
+            mut bridge,
+            0,
+            CurrentRoutes(take current),
+            list.new(),
+        )
+            == RouteApplied,
+    )
+    assert(
+        place_data_remote.apply_route_order(
+            mut end.book,
+            mut end.hub,
+            mut bridge,
+            0,
+            GrantRoute(take grant),
+            auth.token,
+        )
+            == RouteApplied,
+    )
+}
+
 fn law_pump(
     mut link: place_data_remote.IngressLink,
     mut bridge: place_data_remote.IngressBridge,
     mut end: PlaceDataTestHost,
     clock: Clock,
 ) waits {
-    if !place_data_remote.pump_ingress_link(mut link, mut bridge, mut end.hub, clock, end.pd) {
+    if !place_data_remote.pump_ingress_link(
+        mut link,
+        mut bridge,
+        end.book,
+        mut end.hub,
+        clock,
+        end.pd,
+    ) {
         fail("the ingress route stream ended")
     }
 }
@@ -876,6 +954,9 @@ fn place_data_remote_route_producer_end_to_end(
         fail("dial_front_place succeeded before a reliable binding existed")
     }
     pd_await_ready(mut root, mut peer, clock)
+    law_pump(mut link, mut client, mut peer, clock)
+    assert(runner.front_directory_remote_holder(reader_dir, b"orders", due0) == None)
+    law_confirm_reader(mut peer, mut client, tenure, auth)
     result
         .unwrap(host_links.place_data_register_target(
         mut root.hub,
@@ -898,24 +979,21 @@ fn place_data_remote_route_producer_end_to_end(
     let _ = task.join(take reader_ingress)
     let gone = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
     assert(runner.front_directory_remote_holder(reader_dir, b"orders", gone) == None)
-    place_data_remote.step_ingress_bridge(mut client, mut peer.hub, list.new(), list.new())
+    place_data_remote.step_ingress_bridge(
+        mut client,
+        peer.book,
+        mut peer.hub,
+        list.new(),
+        list.new(),
+    )
     for order in place_data_remote.take_ingress_orders(mut client) {
-        if let RegisterRoute(..) = order {
+        if let RegisterRoute(..) = order.order {
             fail("a new ingress inherited the previous stream's route")
         }
     }
     let (take replacement, take reader_ingress) = law_ingress(reader_dir, network, clock, tasks)
     let mut link = take replacement
-    place_data_remote.set_remote_route(
-        mut client,
-        b"orders",
-        place_data_remote.RemoteRouteSpec(
-            node: 0,
-            incarnation: 5,
-            tenure: clone(tenure),
-            auth: clone(auth),
-        ),
-    )
+    law_confirm_reader(mut peer, mut client, tenure, auth)
     law_remote_holder(
         mut link,
         mut client,
@@ -1002,7 +1080,7 @@ fn place_data_remote_route_producer_end_to_end(
         .unwrap(host_links.place_data_authorize_route(mut root.hub, b"orders", 1, clone(live_auth)))
     host_links.place_data_revoke_route(mut root.hub, b"orders", 1, auth)
     let mut server = place_data_remote.ingress_bridge()
-    place_data_remote.step_ingress_bridge(mut server, mut root.hub, list.new(), delayed)
+    place_data_remote.step_ingress_bridge(mut server, root.book, mut root.hub, list.new(), delayed)
     assert(list.len(place_data_remote.take_ingress_orders(mut server)) == 0)
     assert(place_data_remote.ingress_leg_count(server) == 0)
     place_data_remote.clear_remote_route(mut client, b"orders")
@@ -1015,16 +1093,7 @@ fn place_data_remote_route_producer_end_to_end(
         None,
         "the revoked route grant stayed advertised",
     )
-    place_data_remote.set_remote_route(
-        mut client,
-        b"orders",
-        place_data_remote.RemoteRouteSpec(
-            node: 0,
-            incarnation: 5,
-            tenure: clone(tenure),
-            auth: take live_auth,
-        ),
-    )
+    law_confirm_reader(mut peer, mut client, tenure, live_auth)
     law_remote_holder(
         mut link,
         mut client,
@@ -1066,6 +1135,7 @@ fn place_data_remote_route_producer_end_to_end(
         },
     )
     let mut holding = place_data_remote.ingress_bridge()
+    law_confirm_reader(mut root, mut holding, tenure, live_auth)
     let (take helper_end, take ingress_end) = seat_stream(network)
     let mut holding_link = option
         .unwrap(place_data_remote.open_ingress_link(take helper_end, tasks))
@@ -1083,7 +1153,14 @@ fn place_data_remote_route_producer_end_to_end(
             let (take source, take out) = take job
             let mut input = take source
             while let Some(take raw) = runner.read_frame(mut input, 262144u64, Never) {
-                let order = option.unwrap(runner.decode_fleet_ingress_order(raw))
+                let envelope = option.unwrap(runner.decode_fleet_ingress_envelope(raw))
+                let guard = option.unwrap(envelope.guard)
+                assert(
+                    guard.purpose == FleetReader
+                        && guard.route_epoch == 4
+                        && guard.connection_generation > 0,
+                )
+                let order = clone(envelope.order)
                 if let Error(_) = channel.send(out, clone(order)) {
                     return
                 }

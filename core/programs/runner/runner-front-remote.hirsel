@@ -253,11 +253,22 @@ pub fn dial_local_place_holder(
     clock: Clock,
     until: Until,
 ) -> Result[(core.Client[Bytes], Inbox[Bytes]), RemoteRouteRefusal] waits {
+    dial_holder_before(directory, take key, take credential, clock, until, 18446744073709551615u64)
+}
+
+fn dial_holder_before(
+    directory: FrontDirectory,
+    take key: Bytes,
+    take credential: Bytes,
+    clock: Clock,
+    until: Until,
+    deadline: u64,
+) -> Result[(core.Client[Bytes], Inbox[Bytes]), RemoteRouteRefusal] waits {
     if !place_key(key) {
         return Error(InvalidKey)
     }
     let (reply, resolving): (Sender[PlaceAnswer], Receiver[PlaceAnswer]) = channel.new(1u64)
-    if let Error(_) = channel.send(directory.orders, ResolveLocalHolder(take key, take reply)) {
+    if let Error(_) = channel.try_send(directory.orders, ResolveLocalHolder(take key, take reply)) {
         return Error(Unavailable)
     }
     let answer = match channel.receive_until(resolving, until) {
@@ -279,6 +290,9 @@ pub fn dial_local_place_holder(
         return Error(Busy)
     }
     let dial = std.wsock.Dial(back: take back, accept: take accept, credential: take credential)
+    if std.clock.boot_ns(clock) >= deadline {
+        return Error(Unavailable)
+    }
     if let Error(
         _,
     ) = channel.try_send(
@@ -371,13 +385,14 @@ pub fn dial_front_place(
 }
 
 type FleetEvent: send =
-    FleetOrder(FleetIngressOrder)
+    FleetOrder(FleetIngressEnvelope)
     | FleetLost
     | FleetOpening(u64, RemoteWriteLeg)
     | FleetUnregistered(Bytes, u64)
     | FleetOutput(u64, Option[Bytes])
 
 type FleetRoute {
+    guard: FleetIngressGuard,
     revision: u64,
     binding: RemoteHolderBinding,
     producer: RemoteRouteProducer,
@@ -386,7 +401,8 @@ type FleetRoute {
 
 type FleetLeg {
     revision: Option[u64],
-    output: std.wsock.Out,
+    guard: FleetIngressGuard,
+    output: core.Client[Bytes],
     reading: Task[()],
 }
 
@@ -411,7 +427,7 @@ fn read_fleet_orders(take job: (ReadHalf, Sender[FleetEvent])) waits {
     let (take source, take events) = take job
     let mut input = take source
     while let Some(take raw) = read_frame(mut input, INGRESS_MAX_FRAME, Never) {
-        let Some(take order) = decode_fleet_ingress_order(raw) else {
+        let Some(take order) = decode_fleet_ingress_envelope(raw) else {
             break
         }
         if let Error(_) = channel.send(events, FleetOrder(take order)) {
@@ -442,9 +458,24 @@ fn read_fleet_leg(take job: (u64, Inbox[Bytes], Sender[FleetEvent])) waits {
 }
 
 fn fleet_notify(mut b: FleetBridge, take notice: FleetIngressNotice) -> bool waits {
+    fleet_notify_before(mut b, take notice, 18446744073709551615u64)
+}
+
+fn fleet_notify_before(
+    mut b: FleetBridge,
+    take notice: FleetIngressNotice,
+    deadline: u64,
+) -> bool waits {
     let raw = encode_fleet_ingress_notice(notice)
-    let until = fleet_until(b.clock)
-    list.len(raw) > 0u64 && send_frame(mut b.notices, raw, INGRESS_MAX_FRAME, until)
+    let until = fleet_guard_until(b.clock, deadline)
+    list.len(raw) > 0u64
+        && send_frame_before(
+            mut b.notices,
+            raw,
+            INGRESS_MAX_FRAME,
+            until,
+            Some((b.clock, deadline)),
+        )
 }
 
 fn end_fleet_leg(mut b: FleetBridge, id: u64, why: RemoteRouteRefusal) waits {
@@ -484,17 +515,84 @@ fn stop_fleet_route(mut b: FleetBridge, key: Bytes) -> bool waits {
     true
 }
 
+// Only the dedicated, newest helper stream can install a reader. A Fleet
+// origin needs separate Catalog admission and cannot enter this reader path.
+fn fleet_reader(g: FleetIngressGuard, now: u64) -> bool {
+    g.purpose == FleetReader
+        && g.connection_generation != 0u64
+        && g.route_epoch != 0u64
+        && now < g.deadline
+}
+
+fn same_fleet_grant(a: FleetIngressGuard, b: FleetIngressGuard) -> bool {
+    a.purpose == b.purpose
+        && a.grant_digest == b.grant_digest
+        && a.route_epoch == b.route_epoch
+        && a.connection_generation == b.connection_generation
+}
+
+// Until uses the monotonic clock. The absolute boot deadline is also checked
+// at use, since a suspension can consume it without advancing this timer.
+fn fleet_guard_until(clock: Clock, deadline: u64) -> Until waits {
+    let now = host.mono_ns(clock)
+    let room = int.saturating_sub(deadline, std.clock.boot_ns(clock))
+    At(clock, int.saturating_add(now, order.min(room, EDGE_HANDSHAKE_NS)))
+}
+
 fn register_fleet_route(
     mut b: FleetBridge,
     take key: Bytes,
     take binding: RemoteHolderBinding,
+    guard: FleetIngressGuard,
 ) -> bool waits {
+    let now = std.clock.boot_ns(b.clock)
+    if !fleet_reader(guard, now)
+        || binding.route_epoch != guard.route_epoch
+        || !place_key(key)
+        || result.is_err(validate_remote_binding(binding)) {
+        return true
+    }
+    let mut renewal: Option[u64] = None
     if let Some(route) = map.get(b.routes, key) {
-        if route.binding == binding {
+        if guard.connection_generation < route.guard.connection_generation {
             return true
         }
+        if same_fleet_grant(route.guard, guard) {
+            if route.binding != binding || now >= route.guard.deadline {
+                return true
+            }
+            renewal = Some(route.revision)
+        }
+    }
+    if let Some(revision) = renewal {
+        let _ = map.update(
+            mut b.routes,
+            key,
+            scoped fn(mut current: FleetRoute) {
+                current.guard.deadline = guard.deadline
+            },
+        )
+        let mut ids: List[u64] = list.new()
+        for (id, leg) in b.live {
+            if leg.revision == Some(revision) {
+                list.push(mut ids, id)
+            }
+        }
+        for id in ids {
+            let _ = map.update(
+                mut b.live,
+                id,
+                scoped fn(mut leg: FleetLeg) {
+                    leg.guard.deadline = guard.deadline
+                },
+            )
+        }
+        return true
     }
     if !stop_fleet_route(mut b, key) {
+        return false
+    }
+    if std.clock.boot_ns(b.clock) >= guard.deadline || b.next > 18446744073709551613u64 {
         return false
     }
     let revision = b.next
@@ -525,6 +623,7 @@ fn register_fleet_route(
         mut b.routes,
         take key,
         FleetRoute(
+            guard: clone(guard),
             revision,
             binding: take binding,
             producer: take producer,
@@ -538,6 +637,7 @@ fn start_fleet_leg(
     mut b: FleetBridge,
     id: u64,
     revision: Option[u64],
+    guard: FleetIngressGuard,
     take ends: (core.Client[Bytes], Inbox[Bytes]),
 ) -> bool {
     let (take to, take from) = take ends
@@ -551,7 +651,11 @@ fn start_fleet_leg(
     ) else {
         return false
     }
-    map.insert(mut b.live, id, FleetLeg(revision, output: Local(take to), reading: take reading))
+    map.insert(
+        mut b.live,
+        id,
+        FleetLeg(revision, guard: clone(guard), output: take to, reading: take reading),
+    )
     true
 }
 
@@ -562,57 +666,101 @@ fn fleet_binding(b: FleetBridge, key: Bytes, revision: u64) -> Option[RemoteHold
     }
 }
 
-fn fleet_accept(mut b: FleetBridge, id: u64) -> bool waits {
+fn fleet_route_guard(b: FleetBridge, key: Bytes) -> Option[FleetIngressGuard] {
+    let Some(route) = map.get(b.routes, key) else {
+        return None
+    }
+    Some(clone(route.guard))
+}
+
+fn fleet_accept(mut b: FleetBridge, id: u64, guard: FleetIngressGuard) -> bool waits {
     let Some((revision, take leg, end)) = map.remove(mut b.pending, id) else {
         return true
     }
     let key = clone(leg.key)
-    let current = if front_directory_remote_registration(b.directory, clone(key), At(b.clock, end))
-        == Some((leg.binding.node, revision))
-        && host.mono_ns(b.clock) < end {
+    let Some(take active) = fleet_route_guard(b, key) else {
+        remote_leg_refuse(take leg, Unavailable)
+        return fleet_notify(mut b, LegClosed(id, Some(1u64)))
+    }
+    let current = if same_fleet_grant(active, guard)
+        && front_directory_remote_registration(b.directory, clone(key), At(b.clock, end))
+            == Some((leg.binding.node, revision))
+        && host.mono_ns(b.clock) < end
+        && std.clock.boot_ns(b.clock) < order.min(guard.deadline, active.deadline) {
         fleet_binding(b, key, revision)
     } else {
         None
     }
     if let Ok(take ends) = remote_leg_accept(take leg, key, current) {
-        if start_fleet_leg(mut b, id, Some(revision), take ends) {
+        if start_fleet_leg(mut b, id, Some(revision), active, take ends) {
             return true
         }
     }
     fleet_notify(mut b, LegClosed(id, Some(1u64)))
 }
 
-fn deliver_fleet_frame(mut b: FleetBridge, id: u64, payload: Bytes) -> bool waits {
-    let Some(take held) = map.remove(mut b.live, id) else {
-        return true
-    }
-    let mut leg = take held
-    let until = fleet_until(b.clock)
+// The local Wire connection accepts one LOCAL_CHUNK at a time. Recheck
+// the boot clock after backpressure, including a suspend during the wait.
+fn put_fleet_frame(
+    output: core.Client[Bytes],
+    payload: Bytes,
+    clock: Clock,
+    deadline: u64,
+) -> bool waits {
+    let end = int.saturating_add(host.mono_ns(clock), EDGE_HANDSHAKE_NS)
     let mut at = 0u64
     while at < list.len(payload) {
-        match std.wsock.put(mut leg.output, list.slice(payload, at, list.len(payload)), until) {
-            Ok(n) if n > 0u64 => {
-                at += n
-            },
-            _ => {
-                let FleetLeg(reading: take reading, ..) = take leg
-                let _ = task.cancel_join(take reading)
-                return fleet_notify(mut b, LegClosed(id, Some(1u64)))
-            },
+        let next = order.min(list.len(payload), at + std.wsock.LOCAL_CHUNK)
+        let mut item = clone(list.slice(payload, at, next))
+        let mut pause = 1000000u64
+        loop {
+            let now = host.mono_ns(clock)
+            let boot = std.clock.boot_ns(clock)
+            if now >= end || boot >= deadline {
+                return false
+            }
+            match conn.try_send(output, take item) {
+                Ok(()) => break,
+                Error(Closed(_)) => return false,
+                Error(Full(take back)) => {
+                    item = take back
+                    host.sleep_until(
+                        clock,
+                        now + order.min(end - now, order.min(pause, deadline - boot)),
+                    )
+                    pause = order.min(16000000u64, pause * 2u64)
+                },
+            }
         }
+        at = next
     }
-    map.insert(mut b.live, id, take leg)
     true
 }
 
-fn apply_fleet_order(mut b: FleetBridge, take order: FleetIngressOrder) -> bool waits {
-    match take order {
-        RegisterRoute(
-            take key,
-            take binding,
-        ) => register_fleet_route(mut b, take key, take binding),
-        WithdrawRoute(take key) => stop_fleet_route(mut b, key),
-        LegAccepted(id) => fleet_accept(mut b, id),
+fn apply_fleet_order(mut b: FleetBridge, take envelope: FleetIngressEnvelope) -> bool waits {
+    let FleetIngressEnvelope(order: take command, guard: take proof) = take envelope
+    match take command {
+        RegisterRoute(take key, take binding) => {
+            let Some(g) = proof else {
+                return false
+            }
+            register_fleet_route(mut b, take key, take binding, g)
+        },
+        WithdrawRoute(take key) => {
+            let Some(g) = proof else {
+                return false
+            }
+            let Some(take installed) = fleet_route_guard(b, key) else {
+                return true
+            }
+            !same_fleet_grant(installed, g) || stop_fleet_route(mut b, key)
+        },
+        LegAccepted(id) => {
+            let Some(g) = proof else {
+                return false
+            }
+            fleet_accept(mut b, id, g)
+        },
         LegRefused(id, why) => {
             if let Some((_, take leg, _)) = map.remove(mut b.pending, id) {
                 remote_leg_refuse(take leg, why)
@@ -620,21 +768,78 @@ fn apply_fleet_order(mut b: FleetBridge, take order: FleetIngressOrder) -> bool 
             true
         },
         DialHolder(id, take key, take credential) => {
+            let Some(g) = proof else {
+                return false
+            }
             if id <= b.inbound || id % 2u64 != 0u64 {
                 return fleet_notify(mut b, HolderRefused(id, Denied))
             }
             b.inbound = id
-            let until = fleet_until(b.clock)
-            match dial_local_place_holder(b.directory, take key, take credential, b.clock, until) {
-                Ok(take ends) => if start_fleet_leg(mut b, id, None, take ends) {
-                    fleet_notify(mut b, HolderDialed(id))
+            if !fleet_reader(g, std.clock.boot_ns(b.clock)) {
+                return fleet_notify(mut b, HolderRefused(id, Denied))
+            }
+            let until = fleet_guard_until(b.clock, g.deadline)
+            match dial_holder_before(
+                b.directory,
+                take key,
+                take credential,
+                b.clock,
+                until,
+                g.deadline,
+            ) {
+                Ok(
+                    take ends,
+                ) => if std.clock.boot_ns(b.clock) < g.deadline
+                    && start_fleet_leg(mut b, id, None, g, take ends) {
+                    fleet_notify_before(mut b, HolderDialed(id), g.deadline)
                 } else {
                     fleet_notify(mut b, HolderRefused(id, Busy))
                 },
                 Error(why) => fleet_notify(mut b, HolderRefused(id, why)),
             }
         },
-        LegFrame(id, take data) => deliver_fleet_frame(mut b, id, data),
+        RefreshLeg(id) => {
+            let Some(g) = proof else {
+                return false
+            }
+            let now = std.clock.boot_ns(b.clock)
+            let _ = map.update(
+                mut b.live,
+                id,
+                scoped fn(mut leg: FleetLeg) {
+                    if id % 2u64 == 0u64
+                        && same_fleet_grant(leg.guard, g)
+                        && now < leg.guard.deadline
+                        && now < g.deadline {
+                        leg.guard.deadline = g.deadline
+                    }
+                },
+            )
+            true
+        },
+        LegFrame(id, take data) => {
+            let Some(g) = proof else {
+                return false
+            }
+            {
+                let Some(leg) = map.get(b.live, id) else {
+                    return true
+                }
+                if !same_fleet_grant(leg.guard, g) {
+                    return true
+                }
+                if put_fleet_frame(
+                    leg.output,
+                    data,
+                    b.clock,
+                    order.min(g.deadline, leg.guard.deadline),
+                ) {
+                    return true
+                }
+            }
+            end_fleet_leg(mut b, id, Unavailable)
+            fleet_notify(mut b, LegClosed(id, Some(1u64)))
+        },
         LegClose(id, code) => {
             end_fleet_leg(mut b, id, SessionReset(option.unwrap_or(code, 0u64)))
             true
@@ -656,22 +861,34 @@ fn step_fleet_bridge(mut b: FleetBridge, take event: FleetEvent) -> bool waits {
                 remote_leg_refuse(take leg, why)
                 return true
             }
+            let Some(take installed) = fleet_route_guard(b, leg.key) else {
+                remote_leg_refuse(take leg, Unavailable)
+                return true
+            }
+            let deadline = installed.deadline
+            if std.clock.boot_ns(b.clock) >= deadline || b.next > 18446744073709551613u64 {
+                remote_leg_refuse(take leg, Unavailable)
+                return true
+            }
             let id = b.next
             b.next += 2u64
             let notice = LegOpen(id, clone(leg.key), clone(leg.binding), clone(leg.credential))
             let end = int.saturating_add(host.mono_ns(b.clock), EDGE_DIAL_NS)
             map.insert(mut b.pending, id, (revision, take leg, end))
-            fleet_notify(mut b, take notice)
+            fleet_notify_before(mut b, take notice, deadline)
         },
         FleetUnregistered(take key, revision) => {
             option.is_none(fleet_binding(b, key, revision)) || stop_fleet_route(mut b, key)
         },
         FleetOutput(id, take data) => {
-            if !map.contains(b.live, id) {
-                return true
+            let deadline: u64 = match map.get(b.live, id) {
+                Some(leg) => leg.guard.deadline,
+                None => return true,
             }
             if let Some(take payload) = take data {
-                return fleet_notify(mut b, LegData(id, take payload))
+                if std.clock.boot_ns(b.clock) < deadline {
+                    return fleet_notify_before(mut b, LegData(id, take payload), deadline)
+                }
             }
             end_fleet_leg(mut b, id, Unavailable)
             fleet_notify(mut b, LegClosed(id, None))
@@ -793,9 +1010,33 @@ fn serve_fleet_bridge(take job: FleetBridgeJob) waits {
                 first = id
             }
         }
-        let until = if first == 0u64 {
+        let mono = host.mono_ns(clock)
+        let boot = std.clock.boot_ns(clock)
+        let mut expired: Option[Bytes] = None
+        for (key, route) in b.routes {
+            if route.guard.deadline <= boot {
+                expired = Some(clone(key))
+                break
+            }
+            next = order.min(next, int.saturating_add(mono, route.guard.deadline - boot))
+        }
+        if let Some(take key) = take expired {
+            if !stop_fleet_route(mut b, key) {
+                break
+            }
+            continue
+        }
+        for (id, leg) in b.live {
+            if leg.guard.deadline <= boot {
+                first = id
+                next = mono
+                break
+            }
+            next = order.min(next, int.saturating_add(mono, leg.guard.deadline - boot))
+        }
+        let until = if next == 18446744073709551615u64 {
             Never
-        } else if next <= host.mono_ns(clock) {
+        } else if next <= mono {
             end_fleet_leg(mut b, first, Unavailable)
             if !fleet_notify(mut b, LegClosed(first, Some(1u64))) {
                 break

@@ -1280,6 +1280,16 @@ together before enabling remote legs. There is no protocol fallback.
   discards queued ingress notices and clears both pending and registered routes, even
   if the data channel remains healthy. The helper exits. Its successor starts empty
   and must confirm routes again before advertising them.
+- **Ingress expiry.** The helper looks up the installed grant and checks its signed digest,
+  both participants, tenure and the live data connection before forwarding. Each verified
+  Place-data connection receives a fresh nonzero generation within that helper. A new
+  launcher transfer starts empty even when the data connection survives. The helper sends
+  the purpose, grant digest, route epoch, generation and exclusive local boot deadline to
+  the Front with each registration, dial, acceptance and leg frame. The binding carries
+  the grant signature separately. Both sides check expiry again after waits. Renewing
+  an unchanged registration preserves its legs. A matching inbound leg renews by its
+  transfer-local ID. A withdrawal can retire its own registration after expiry. A stale
+  close cannot affect a new session that reused a stream number.
 - **Stream delivery.** A launcher that runs an ingress creates the stream when it starts the
   process that hosts the node's routes: the founder controller where one runs, otherwise the
   link helper. That process inherits its end at start and can take it once. The launcher gives
