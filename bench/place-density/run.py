@@ -74,11 +74,13 @@ def publish(compiler, scratch, *, assembly_cache=None):
     source.mkdir()
     for name in ("hirsel.hcfg", "main.hirsel"):
         shutil.copyfile(HERE / name, source / name)
-    state = scratch / "state"
-    env = os.environ | scratch_xdg(scratch / "cache", state) if assembly_cache else None
+    env = None
+    if assembly_cache:
+        env = os.environ | scratch_xdg(assembly_cache, scratch / "state")
+        env.pop("HIRSEL_CACHE_DIR", None)
     recipe = checked([
         compiler, "build", source, "--emit", "recipe", "--backend", "llvm", '--set', f"build.root_limit={ROOT_LIMIT}",
-        '--set', f"place.n_place={1 << 20}", "--code-store", scratch / "code", "--store", scratch / "compile",
+        '--set', f"place.n_place={1 << 20}", "--code-store", scratch / "code",
         "--dir", "live", "--grant", "Clock", "--grant", "Random", "--grant", "Telemetry", "--grant", "Tasks",
         "--grant", "Process", "--grant", "Stderr", "--grant", "Net=Listen 127.0.0.1/32 0-65535",
     ], env=env)
@@ -87,7 +89,7 @@ def publish(compiler, scratch, *, assembly_cache=None):
     checked([
         compiler, "build", "--recipe", recipe, "--code-store", scratch / "code",
         "--release", "-o", scratch / "prepared",
-    ], env=env | scratch_xdg(assembly_cache, state) if assembly_cache else None)
+    ], env=env)
     return recipe
 
 
