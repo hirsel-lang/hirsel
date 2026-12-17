@@ -86,8 +86,11 @@ fn answers_owed(slot: Option[AnswerInbox]) -> bool noalloc {
     }
 }
 
-fn wire_end_argument[G: send](
-    mut s: WireSession[G],
+fn wire_end_argument_core(
+    last: u64,
+    clock: Clock,
+    mut refusals: u64,
+    mut local_inflight: Map[u64, Option[CreditPart]],
     mut work: WireWork,
     take failure: ArgumentFailure,
 ) -> Result[(), u16] {
@@ -97,10 +100,10 @@ fn wire_end_argument[G: send](
         PartialStream(
             stream,
             p,
-        ) => wire_funded_refusal(mut s, mut work, stream, p, Deadline, Some(take credit)),
+        ) => wire_funded_refusal_core(mut refusals, last, mut work, stream, p, Deadline, Some(take credit)),
         PartialLocal(
             local,
-        ) => wire_funded_local(mut s, mut work, local, Refused(Deadline), Some(take credit)),
+        ) => wire_funded_local_core(mut local_inflight, last, mut work, local, Refused(Deadline), Some(take credit)),
         PartialQueue(handle, take identity, _) => {
             if option.is_none(work.state.retained.ordered) {
                 work.state.retained.ordered = Some(box.new(wire_ordered(credit.epoch)))
@@ -116,17 +119,32 @@ fn wire_end_argument[G: send](
                     mut wire.staged,
                     QueueStaged(
                         position: take position,
-                        version: s.seat.last,
+                        version: last,
                         payload: result.unwrap(encode_runner_reply(Refused(Deadline))),
                         credit: take credit,
                         fence: None,
                     ),
                 )
-                wire.retry_at = Some(host.mono_ns(s.origin.clock))
+                wire.retry_at = Some(host.mono_ns(clock))
             }
             Ok(())
         },
     }
+}
+
+fn wire_end_argument[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+    take failure: ArgumentFailure,
+) -> Result[(), u16] {
+    wire_end_argument_core(
+        s.seat.last,
+        s.origin.clock,
+        mut s.calls.refusals,
+        mut s.calls.local_inflight,
+        mut work,
+        take failure,
+    )
 }
 
 fn wire_accept_ordered[G: send](
@@ -241,8 +259,10 @@ fn wire_plan_ordered[G: send, H: shareable + inert + send](
     Ok(PlannedOrdered(handle, take op, take why))
 }
 
-fn wire_post_ordered[G: send](
-    s: WireSession[G],
+fn wire_post_ordered_core(
+    head: WireHead,
+    clock: Clock,
+    me: Option[WirePort],
     mut state: WireProgress,
     number: u64,
     take op: QueueOperation,
@@ -258,7 +278,7 @@ fn wire_post_ordered[G: send](
     let Some(queue) = map.get(state.retained.queue_handles, number) else {
         return Error(1008u16)
     }
-    if let CrossHead(_) = s.head {
+    if let CrossHead(_) = head {
         let Some(queue_id) = option.copied(map.get(state.retained.cross_queue_ids, number)) else {
             return Error(1008u16)
         }
@@ -292,8 +312,8 @@ fn wire_post_ordered[G: send](
                 }
             }
             map.insert(mut wire.cross_credits, id, take parts)
-            wire.retry_at = Some(std.clock.deadline_after_ms(host.mono_ns(s.origin.clock), 10u64))
-            let at = host.mono_ns(s.origin.clock)
+            wire.retry_at = Some(std.clock.deadline_after_ms(host.mono_ns(clock), 10u64))
+            let at = host.mono_ns(clock)
             let meta = CrossOrderedMeta(queue_id, send_id: id, reply_max, refusal: take refusal)
             let (take caller, take key, ordinal, take arg, deadline, recovered) = match take op {
                 QueueCall(
@@ -353,7 +373,7 @@ fn wire_post_ordered[G: send](
             number,
             lease,
             queue.owner,
-            s.origin.clock,
+            clock,
             take op,
             take parts,
             take answer,
@@ -368,18 +388,18 @@ fn wire_post_ordered[G: send](
         let mut why = take refusal
         match request {
             Requested(mut q) => if let Ordered(mut route) = q.origin {
-                route.wake = Some(wire_me(s))
+                route.wake = Some(wire_me_port(me))
                 route.refusal = replace(mut why, None)
                 route.watch = take claim
             },
             LocalRequested(mut q) => if let Ordered(mut route) = q.origin {
-                route.wake = Some(wire_me(s))
+                route.wake = Some(wire_me_port(me))
                 route.refusal = replace(mut why, None)
                 route.watch = take claim
             },
             _ => return Error(1011u16),
         }
-        wire.retry_at = Some(std.clock.deadline_after_ms(host.mono_ns(s.origin.clock), 10u64))
+        wire.retry_at = Some(std.clock.deadline_after_ms(host.mono_ns(clock), 10u64))
         if prof.enabled() {
             let session = prof.value(state.retained.front_session)
             if session != 0u64 {
@@ -394,6 +414,16 @@ fn wire_post_ordered[G: send](
     } else {
         Error(1011u16)
     }
+}
+
+fn wire_post_ordered[G: send](
+    s: WireSession[G],
+    mut state: WireProgress,
+    number: u64,
+    take op: QueueOperation,
+    take refusal: Option[Refusal],
+) -> Result[(), u16] {
+    wire_post_ordered_core(s.head, s.origin.clock, s.me, mut state, number, take op, take refusal)
 }
 
 fn ordered_wire_reply(wire: WireOrdered, row: QueueStaged) -> Result[QueueReply, u16] {
@@ -761,8 +791,11 @@ fn cross_fast_gate(mut held: List[u64], handle: u64, raw: u8) -> u8 {
     raw
 }
 
-fn wire_ordered_handoff[G: send](
-    s: WireSession[G],
+fn wire_ordered_handoff_core(
+    last: u64,
+    head: WireHead,
+    origin: Arc[WireServiceGeneration],
+    me: Option[WirePort],
     mut work: WireWork,
     mut wire: WireOrdered,
 ) -> Result[Option[Frame], u16] {
@@ -772,9 +805,9 @@ fn wire_ordered_handoff[G: send](
     if list.len(wire.writing) != 0u64 {
         return Ok(None)
     }
-    let now = host.mono_ns(s.origin.clock)
+    let now = host.mono_ns(origin.clock)
     wire.retry_at = Some(std.clock.deadline_after_ms(now, 10u64))
-    if let CrossHead(_) = view s.head {
+    if let CrossHead(_) = view head {
         if option.is_some(wire.pending_check) {
             return Ok(None)
         }
@@ -785,7 +818,7 @@ fn wire_ordered_handoff[G: send](
             wire.writing = [take revoked]
             return Ok(Some(Revoked(id)))
         }
-        let rows = take_ordered_rows(mut wire, s.origin.frame_max)
+        let rows = take_ordered_rows(mut wire, origin.frame_max)
         if list.len(rows) == 0u64 {
             return Ok(None)
         }
@@ -848,7 +881,7 @@ fn wire_ordered_handoff[G: send](
             while let Some(take row) = list.pop(mut fallback) {
                 deque.push_front(mut wire.staged, take row)
             }
-            let ready = ordered_wire_batch(mut wire, take checked, s.seat.last, s.origin.frame_max)?
+            let ready = ordered_wire_batch(mut wire, take checked, last, origin.frame_max)?
             if option.is_some(ready) {
                 return Ok(take ready)
             }
@@ -900,12 +933,7 @@ fn wire_ordered_handoff[G: send](
             },
             Error(_) => return Error(1013u16),
             Ok(take checked) => {
-                let ready = ordered_wire_batch(
-                    mut wire,
-                    take checked,
-                    s.seat.last,
-                    s.origin.frame_max,
-                )?
+                let ready = ordered_wire_batch(mut wire, take checked, last, origin.frame_max)?
                 if option.is_some(ready) {
                     return Ok(take ready)
                 }
@@ -919,12 +947,10 @@ fn wire_ordered_handoff[G: send](
         wire.writing = [take revoked]
         return Ok(Some(Revoked(id)))
     }
-    let rows = take_ordered_rows(mut wire, s.origin.frame_max)
+    let rows = take_ordered_rows(mut wire, origin.frame_max)
     if list.len(rows) == 0u64 {
         return Ok(None)
     }
-    // Rows the Head issued at release whose claims still stand go out now, up to the first row
-    // that needs the Head, so no row passes one ahead of it.
     let mut fenced: List[QueueHandoff] = list.with_capacity(list.len(rows))
     let mut asked: List[QueueStaged] = list.new()
     for take row in rows {
@@ -945,21 +971,21 @@ fn wire_ordered_handoff[G: send](
         while let Some(take row) = list.pop(mut asked) {
             deque.push_front(mut wire.staged, take row)
         }
-        return ordered_wire_batch(mut wire, take fenced, s.seat.last, s.origin.frame_max)
+        return ordered_wire_batch(mut wire, take fenced, last, origin.frame_max)
     }
     let rows = take asked
-    let LifecycleHead(head) = view s.head else {
+    let LifecycleHead(head_ch) = view head else {
         return Error(1011u16)
     }
     let (to, answer): (Sender[List[QueueHandoff]], Receiver[List[QueueHandoff]]) = channel.new(1u64)
     let cmd = CheckQueueWrite(box
         .new(QueueWriteRequest(
-        wake: Some(wire_me(s)),
+        wake: Some(wire_me_port(me)),
         reset: false,
         rows: take rows,
         writer: take to,
     )))
-    match channel.try_send(head, take cmd) {
+    match channel.try_send(head_ch, take cmd) {
         Ok(()) => {
             wire.checking = Some(take answer)
         },
@@ -973,6 +999,14 @@ fn wire_ordered_handoff[G: send](
         _ => return Error(1013u16),
     }
     Ok(None)
+}
+
+fn wire_ordered_handoff[G: send](
+    s: WireSession[G],
+    mut work: WireWork,
+    mut wire: WireOrdered,
+) -> Result[Option[Frame], u16] {
+    wire_ordered_handoff_core(s.seat.last, s.head, s.origin, s.me, mut work, mut wire)
 }
 
 type WireQueueClaimJob: send {
@@ -1021,17 +1055,21 @@ fn placement_watch(
     latest.new(arc.new(true))
 }
 
-fn wire_resume_queue[G: send](
-    s: WireSession[G],
+fn wire_resume_queue_core(
+    seat: WireServiceSeat,
+    head: WireHead,
+    tasks: Tasks,
+    budget: u64,
+    me: Option[WirePort],
     mut work: WireWork,
     take claim: ResumeQueue,
 ) -> Result[(), u16] {
-    let is_cross = match view s.head {
+    let is_cross = match view head {
         LifecycleHead(_) => false,
         CrossHead(_) => true,
         ReaderHead(_) => return Error(1008u16),
     }
-    let Some(port) = view s.me else {
+    let Some(port) = view me else {
         return Error(1008u16)
     }
     if work.state.reading
@@ -1053,21 +1091,21 @@ fn wire_resume_queue[G: send](
         return Ok(())
     }
     if is_cross {
-        let Open(caller: caller, ..) = view s.seat.handshake else {
+        let Open(caller: caller, ..) = view seat.handshake else {
             return Error(1008u16)
         }
         let mut c_items: List[CrossPlacementItemCodec] = list.with_capacity(list.len(claim.pending))
         for item in claim.pending {
             let slot: u64 = int.widen(item.slot)
-            let maximum = if slot < list.len(s.seat.reply_bounds) {
-                s.seat.reply_bounds[slot]
+            let maximum = if slot < list.len(seat.reply_bounds) {
+                seat.reply_bounds[slot]
             } else {
                 REFUSAL_ROW_BYTES
             }
             list.push(
                 mut c_items,
                 CrossPlacementItemCodec(
-                    argument_fits: int.widen(item.argument_bytes) <= s.budget,
+                    argument_fits: int.widen(item.argument_bytes) <= budget,
                     request_bytes: item.request_bytes,
                     slot_reply_max: int.saturating_sub(maximum, DONE_POSITION_BYTES),
                 ),
@@ -1083,7 +1121,7 @@ fn wire_resume_queue[G: send](
             genesis: claim.genesis,
             request_max: work.state.retained.item_max,
             reply_max: int.saturating_sub(
-                reply_slots_max(s.seat.reply_bounds),
+                reply_slots_max(seat.reply_bounds),
                 DONE_POSITION_BYTES,
             ),
             items: take c_items,
@@ -1096,15 +1134,15 @@ fn wire_resume_queue[G: send](
     let mut items: List[store.PlacementItem] = list.with_capacity(list.len(claim.pending))
     for item in claim.pending {
         let slot: u64 = int.widen(item.slot)
-        let maximum = if slot < list.len(s.seat.reply_bounds) {
-            s.seat.reply_bounds[slot]
+        let maximum = if slot < list.len(seat.reply_bounds) {
+            seat.reply_bounds[slot]
         } else {
             REFUSAL_ROW_BYTES
         }
         list.push(
             mut items,
             store.PlacementItem(
-                argument_fits: int.widen(item.argument_bytes) <= s.budget,
+                argument_fits: int.widen(item.argument_bytes) <= budget,
                 request_bytes: item.request_bytes,
                 slot_reply_max: int.saturating_sub(maximum, DONE_POSITION_BYTES),
             ),
@@ -1112,13 +1150,15 @@ fn wire_resume_queue[G: send](
     }
     let placement = store.QueuePlacement(
         request_max: work.state.retained.item_max,
-        reply_max: int.saturating_sub(reply_slots_max(s.seat.reply_bounds), DONE_POSITION_BYTES),
+        reply_max: int.saturating_sub(reply_slots_max(seat.reply_bounds), DONE_POSITION_BYTES),
         items: take items,
     )
     let (to, answer): (Sender[store.QueueResume], Receiver[store.QueueResume]) = channel.new(1u64)
     let watch = placement_watch(work.state.retained.queue_handles, claim.stream, claim.epoch)
-    let request = wire_queue_claim(
-        s,
+    let request = wire_queue_claim_core(
+        seat,
+        head,
+        me,
         mut work.state,
         claim.stream,
         claim.binding,
@@ -1138,11 +1178,17 @@ fn wire_resume_queue[G: send](
         answer: take answer,
         port: copy_port(port),
     )
-    work
-        .spawned
-        .reading = Some(task.spawn(s.origin.tasks, bytes 4096u64, take job, await_queue_claim))
+    work.spawned.reading = Some(task.spawn(tasks, bytes 4096u64, take job, await_queue_claim))
     work.state.reading = true
     Ok(())
+}
+
+fn wire_resume_queue[G: send](
+    s: WireSession[G],
+    mut work: WireWork,
+    take claim: ResumeQueue,
+) -> Result[(), u16] {
+    wire_resume_queue_core(s.seat, s.head, s.origin.tasks, s.budget, s.me, mut work, take claim)
 }
 
 fn wire_install_queue(
@@ -1225,20 +1271,22 @@ fn wire_pending_cursor(work: WireWork, owner: store.QueueOwner) -> Option[u64] {
     )
 }
 
-fn wire_report_cursors[G: send](
-    s: WireSession[G],
+fn wire_report_cursors_core(
+    seat: WireServiceSeat,
+    head: WireHead,
+    me: Option[WirePort],
     mut work: WireWork,
     cursors: List[SettledCursor],
 ) -> Result[(), u16] {
     if list.len(cursors) == 0u64 {
         return Ok(())
     }
-    let is_cross = match view s.head {
+    let is_cross = match view head {
         LifecycleHead(_) => false,
         CrossHead(_) => true,
         ReaderHead(_) => return Error(1008u16),
     }
-    let Some(wake) = view s.me else {
+    let Some(wake) = view me else {
         return Error(1008u16)
     }
     if list.len(cursors) > WIRE_WANTS_MAX {
@@ -1248,7 +1296,7 @@ fn wire_report_cursors[G: send](
         work.state.retained.cursor_valid = Some(latest.new(arc.new(true)))
     }
     if is_cross {
-        let Open(caller: caller, ..) = view s.seat.handshake else {
+        let Open(caller: caller, ..) = view seat.handshake else {
             return Error(1008u16)
         }
         for cursor in cursors {
@@ -1258,7 +1306,6 @@ fn wire_report_cursors[G: send](
             ) = option.copied(map.get(work.state.retained.cross_queue_ids, cursor.handle)) else {
                 return Error(1008u16)
             }
-            // Reject any SettledCursor past emitted_through before forwarding to Head.
             match option.copied(map.get(work.state.retained.cross_emitted, cursor.handle)) {
                 Some(Some(emitted)) if through <= emitted => (),
                 _ => return Error(1008u16),
@@ -1320,8 +1367,8 @@ fn wire_report_cursors[G: send](
                     return Error(1011u16)
                 }
                 Some(
-                    wire_queue_cursor(
-                        s,
+                    wire_queue_cursor_core(
+                        seat,
                         work,
                         queue.owner,
                         Some(through),
@@ -1348,6 +1395,14 @@ fn wire_report_cursors[G: send](
         )
     }
     Ok(())
+}
+
+fn wire_report_cursors[G: send](
+    s: WireSession[G],
+    mut work: WireWork,
+    cursors: List[SettledCursor],
+) -> Result[(), u16] {
+    wire_report_cursors_core(s.seat, s.head, s.me, mut work, cursors)
 }
 
 fn wire_plan_local[G: send, H: shareable + inert + send](

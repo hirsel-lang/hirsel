@@ -8,6 +8,7 @@ fn unpack_refuses_repeated_pool_rows_before_allocating_output() {
     const CAP: usize = 128;
     for (sig_count, inst_count, row_bytes) in [(REPEATS, 0, 101), (0, REPEATS, 80)] {
         let pack = PackedClosure {
+            raw: vec![0, 0],
             types: vec![],
             signatures: vec![Signature::new(
                 vec![
@@ -29,16 +30,21 @@ fn unpack_refuses_repeated_pool_rows_before_allocating_output() {
                 },
                 vec![],
             )],
-            bodies: vec![PackedBody {
+            type_indices: vec![],
+            type_hooks: vec![],
+            sig_indices: vec![0; sig_count],
+            pointee_indices: vec![0],
+            inst_indices: vec![0; inst_count],
+            bodies: vec![DecodedPackedBody {
                 hash: ContentHash::default(),
-                type_indices: vec![],
-                type_hooks: vec![],
-                sig_indices: vec![0; sig_count],
-                pointee_indices: vec![0],
-                inst_indices: vec![0; inst_count],
-                statics_bytes: vec![0],
-                functions_bytes: vec![0],
-                annex_bytes: vec![],
+                type_indices: 0..0,
+                type_hooks: 0..0,
+                sig_indices: 0..sig_count,
+                pointee_indices: 0..1,
+                inst_indices: 0..inst_count,
+                statics_bytes: 0..1,
+                functions_bytes: 1..2,
+                annex_bytes: 0..0,
             }],
         };
         let expanded_len = BODY_MAGIC.len() + 9 + REPEATS * row_bytes;

@@ -22,6 +22,10 @@ use runtime::launch_plan;
 pub use runtime::{read_packed_launch, read_serve_bindings, read_serve_services};
 #[path = "place_image/describe.rs"]
 mod describe;
+#[path = "place_image/executor.rs"]
+mod executor;
+pub use executor::ServingExecutor;
+use executor::serving_executor;
 #[path = "place_image/dev_config.rs"]
 pub mod dev_config;
 pub use describe::{
@@ -125,39 +129,9 @@ pub fn packed_module(
     }
 }
 
-/// The selection rule over a release's launch plan. A Program, a grant only a
-/// process can hold, and a UDP or Unix-socket grant select a dedicated process. A Place's TCP Listen rule
-/// does not: under the launcher the Front session replaces the Runner's own
-/// listener.
-fn serving_executor(place: bool, plan: &hirsel_core_net::LaunchPlan) -> ServingExecutor {
-    if !place {
-        return ServingExecutor::Dedicated("Program");
-    }
-    if let Some(kind) = plan.process_parameter() {
-        return ServingExecutor::Dedicated(hirsel_core_ids::launch::GRANT_NAMES[kind as usize]);
-    }
-    if let Some(direction) = plan.process_socket() {
-        return ServingExecutor::Dedicated(direction);
-    }
-    if !hirsel_core_layout::Target::from_triple(&plan.target).is_some_and(|target| {
-        target
-            .admits(hirsel_core_layout::OutputKind::Module)
-            .is_ok()
-    }) {
-        return ServingExecutor::Dedicated("target without module support");
-    }
-    ServingExecutor::Packed
-}
-
 #[cfg(test)]
 #[path = "place_image/executor_laws.rs"]
 mod executor_laws;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ServingExecutor {
-    Dedicated(&'static str),
-    Packed,
-}
 
 impl VerifiedRelease {
     pub fn prepare_recipe(&self) -> Result<Option<hirsel_mod::PrepareRecipe>, AdmissionError> {
@@ -511,6 +485,7 @@ fn assemble_place_closure(
         let mut ordered: Vec<_> = export.units.into_iter().collect();
         ordered.sort_by_key(|(_, unit)| unit.code.pack);
         let mut units: BTreeMap<Identity, Unit> = BTreeMap::new();
+        let mut verified_deps: BTreeMap<Identity, Arc<[ContentHash]>> = BTreeMap::new();
         let mut entered = vec![
             entry.clone(),
             placement.activation.identity.clone(),
@@ -535,6 +510,7 @@ fn assemble_place_closure(
             let module = if unit.module.is_owned() {
                 UnitModule::Decoded(Box::new(unit.module.into_module()))
             } else {
+                verified_deps.insert(identity.clone(), unit.dependencies);
                 UnitModule::Admitted(Arc::new(unit.module))
             };
             let values: crate::instances::Bindings = (!unit.values.is_empty()).then(|| {
@@ -583,7 +559,13 @@ fn assemble_place_closure(
         units.retain(|identity, _| {
             identity == entry || entered.contains(identity) || !std.roots.contains(identity)
         });
-        called::retain_called(&mut units, std::iter::once(entry).chain(&entered));
+        called::retain_called_verified(
+            &mut units,
+            std::iter::once(entry).chain(&entered),
+            &verified_deps,
+            &revisions,
+        );
+        drop(verified_deps);
         #[cfg(any(test, feature = "native-test-fixtures"))]
         crate::native::std_release::residual_roots(&units, &entered);
         crate::working_sets::release_unused_pages();
@@ -949,12 +931,7 @@ fn assemble_place_closure(
         crate::meter::trace::mark("Place full link, because:");
         crate::meter::trace::mark(reason);
     }
-    let summary = if let Some(file) = file {
-        drop(file);
-        Some(placement_summary)
-    } else {
-        None
-    };
+    let summary = file.map(|_| placement_summary);
     counters.source_map_rebased = 0;
     members.reads.report();
     crate::meter::trace::count(crate::meter::trace::APP_OBJECTS_COMPILED, compiled as u64);

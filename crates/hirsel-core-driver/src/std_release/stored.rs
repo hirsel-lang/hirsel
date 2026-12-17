@@ -674,78 +674,180 @@ pub(super) fn select_record(
                 .map(|actual| (path.to_owned(), expected.to_string(), actual.to_string()))
         })
         .collect();
+    let any_file_changed = files.iter().any(Option::is_some);
     let mut units = Vec::with_capacity(record.units.len());
+    let mut any_changed = false;
+    let mut any_entered = false;
     for unit in &record.units {
         let admitted = owner(&unit.identity, unit.owner)?;
-        let name = if unit.identity.closures.is_empty() && unit.identity.dictionaries.is_empty() {
-            unit.identity.definition.to_string()
-        } else {
-            format!("{}[{}]", unit.identity.definition, unit.identity.symbol())
-        };
+        let present = admitted.is_some();
+        let is_entered = entered.binary_search(&unit.identity).is_ok();
         let mismatch = admitted
             .filter(|actual| *actual != unit.owner)
             .map(|actual| (unit.owner.to_string(), actual.to_string()));
-        units.push((
-            name,
-            admitted.is_some(),
-            mismatch,
-            entered.binary_search(&unit.identity).is_ok(),
-            unit.files.iter().map(|&f| f as u64).collect::<Vec<_>>(),
-            unit.edges.iter().map(|&e| e as u64).collect::<Vec<_>>(),
-        ));
+        if present && mismatch.is_some() {
+            any_changed = true;
+        } else if present
+            && any_file_changed
+            && unit.files.iter().any(|&f| files[f as usize].is_some())
+        {
+            any_changed = true;
+        } else if is_entered {
+            any_entered = true;
+        }
+        units.push((present, is_entered, mismatch));
     }
     let root_symbols: Vec<String> = record.roots.iter().map(|r| r.identity.symbol()).collect();
-    let roots: Vec<u64> = record
+    let roots: Vec<u32> = record
         .roots
         .iter()
         .map(|root| {
             record
                 .units
                 .binary_search_by(|u| u.identity.cmp(&root.identity))
-                .expect("a sound record's root is a member") as u64
+                .expect("a sound record's root is a member") as u32
         })
         .collect();
-    let modules: Vec<_> = record
+    let modules: Vec<(bool, Vec<u32>)> = record
         .modules
         .iter()
         .map(|m| {
-            let export_roots: Vec<u64> = root_symbols
+            let export_roots: Vec<u32> = root_symbols
                 .iter()
                 .enumerate()
                 .filter(|(_, sym)| m.exports.contains(*sym))
-                .map(|(i, _)| i as u64)
+                .map(|(i, _)| i as u32)
                 .collect();
-            (
-                m.namespace.clone(),
-                m.lends,
-                m.members.iter().map(|&u| u as u64).collect::<Vec<_>>(),
-                export_roots,
-            )
+            (m.lends, export_roots)
         })
         .collect();
-    let parts: Vec<_> = record
-        .parts
-        .iter()
-        .map(|p| {
-            let edges: Vec<(u8, u64)> = p
-                .edges
-                .iter()
-                .map(|e| match *e {
-                    Edge::Inlined(at) => (0u8, at as u64),
-                    Edge::Module => (1u8, 0u64),
-                    Edge::Private(q) | Edge::Shared(q) | Edge::Imported(q) => (2u8, q as u64),
-                })
-                .collect();
-            (
-                p.def.name.clone(),
-                p.def.module as u64,
-                p.unit.map(|u| u as u64),
-                edges,
-            )
-        })
-        .collect();
-    let encoded = hirsel_core_ids::encoding::encode_fixed(&(files, units, roots, modules, parts))
-        .expect("encode std_record_select request");
+    let part_count = record.parts.len() as u64;
+    let mode: u8 = if any_changed {
+        2
+    } else if any_entered {
+        1
+    } else {
+        0
+    };
+    let build_names = || -> (Vec<u32>, Vec<u8>) {
+        let total = record.units.len() + record.parts.len() + record.modules.len();
+        let mut offsets = Vec::with_capacity(total + 1);
+        let mut bytes = Vec::new();
+        offsets.push(0u32);
+        for unit in &record.units {
+            if unit.identity.closures.is_empty() && unit.identity.dictionaries.is_empty() {
+                bytes.extend_from_slice(unit.identity.definition.to_string().as_bytes());
+            } else {
+                bytes.extend_from_slice(
+                    format!("{}[{}]", unit.identity.definition, unit.identity.symbol()).as_bytes(),
+                );
+            }
+            offsets.push(bytes.len() as u32);
+        }
+        for p in &record.parts {
+            bytes.extend_from_slice(p.def.name.as_bytes());
+            offsets.push(bytes.len() as u32);
+        }
+        for m in &record.modules {
+            bytes.extend_from_slice(m.namespace.as_bytes());
+            offsets.push(bytes.len() as u32);
+        }
+        (offsets, bytes)
+    };
+    let mut encoded = hirsel_core_ids::encoding::encode_fixed(&(files, units))
+        .expect("encode std_record_select header");
+    if any_file_changed {
+        let unit_files: Vec<Vec<u32>> = record.units.iter().map(|u| u.files.clone()).collect();
+        encoded.extend(
+            hirsel_core_ids::encoding::encode_fixed(&unit_files)
+                .expect("encode std_record_select unit files"),
+        );
+    }
+    encoded.extend(
+        hirsel_core_ids::encoding::encode_fixed(&(roots, modules, part_count, mode))
+            .expect("encode std_record_select meta"),
+    );
+    if mode == 1 {
+        let unit_count = record.units.len() as u32;
+        let part_units: Vec<u32> = record
+            .parts
+            .iter()
+            .map(|p| p.unit.unwrap_or(u32::MAX))
+            .collect();
+        let mut linked_edges: Vec<(u32, u32)> = Vec::new();
+        for (p_idx, p) in record.parts.iter().enumerate() {
+            let p_u32 = p_idx as u32;
+            for &edge in &p.edges {
+                match edge {
+                    Edge::Inlined(at) => linked_edges.push((at, p_u32)),
+                    Edge::Module => {}
+                    Edge::Private(q) | Edge::Shared(q) | Edge::Imported(q) => {
+                        linked_edges.push((unit_count + q, p_u32));
+                    }
+                }
+            }
+        }
+        let module_members: Vec<Vec<u32>> = record
+            .modules
+            .iter()
+            .map(|m| {
+                if m.lends {
+                    m.members.clone()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let names = build_names();
+        encoded.extend(
+            hirsel_core_ids::encoding::encode_fixed(&(
+                part_units,
+                linked_edges,
+                module_members,
+                names,
+            ))
+            .expect("encode std_record_select entered graph"),
+        );
+    } else if mode == 2 {
+        let mut unit_edges: Vec<(u32, u32)> = Vec::new();
+        for (at, unit) in record.units.iter().enumerate() {
+            for &callee in &unit.edges {
+                unit_edges.push((at as u32, callee));
+            }
+        }
+        let part_modules: Vec<u32> = record.parts.iter().map(|p| p.def.module as u32).collect();
+        let part_units: Vec<u32> = record
+            .parts
+            .iter()
+            .map(|p| p.unit.unwrap_or(u32::MAX))
+            .collect();
+        let mut part_edges: Vec<(u32, u8, u32)> = Vec::new();
+        for (p_idx, p) in record.parts.iter().enumerate() {
+            let p_u32 = p_idx as u32;
+            for &edge in &p.edges {
+                let (kind, target) = match edge {
+                    Edge::Inlined(at) => (0u8, at),
+                    Edge::Module => (1u8, 0u32),
+                    Edge::Private(q) | Edge::Shared(q) | Edge::Imported(q) => (2u8, q),
+                };
+                part_edges.push((p_u32, kind, target));
+            }
+        }
+        let module_members: Vec<Vec<u32>> =
+            record.modules.iter().map(|m| m.members.clone()).collect();
+        let names = build_names();
+        encoded.extend(
+            hirsel_core_ids::encoding::encode_fixed(&(
+                unit_edges,
+                part_modules,
+                part_units,
+                part_edges,
+                module_members,
+                names,
+            ))
+            .expect("encode std_record_select full graph"),
+        );
+    }
     let reply = hirsel_core_eval::validate::run_program(
         "hirsel.std-record-select.v1",
         include_bytes!(concat!("../../std-record-select.", "ir")),

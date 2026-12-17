@@ -531,17 +531,22 @@ fn reader_remaining_ms(clock: Clock, deadline_ns: u64) -> u32 {
     }
 }
 
-fn reader_named_pump[C: send](mut row: WireRow[C]) waits {
-    if row.transport.closing {
+fn reader_named_pump_core(
+    closing: bool,
+    turn_route: WireDispatch,
+    mut asking: Option[Task[()]],
+    mut writes: WireWriteProgress,
+) waits {
+    if closing {
         return
     }
-    let clock = row.turn.turn_route.clock
+    let clock = turn_route.clock
     let now = host.mono_ns(clock)
     let mut send_lost = false
     let mut open_job: Option[(u64, ReaderWriteLegOpenJob)] = None
     let mut await_req: Option[(Sender[TailInput], u64, u64)] = None
     let mut missed_age: Option[(u64, u64, u64)] = None
-    if let Some(mut named) = row.work.state.writes.reader_named {
+    if let Some(mut named) = writes.reader_named {
         let leg_to: Option[Sender[ReaderWriteCommand]] = match named.leg {
             Some(leg) => Some(channel.sender(leg.to)),
             None => None,
@@ -658,8 +663,8 @@ fn reader_named_pump[C: send](mut row: WireRow[C]) waits {
                     funding,
                     ReaderWriteLegOpenJob(
                         open: take open,
-                        to: copy_port(row.turn.turn_route.to),
-                        tasks: row.turn.turn_route.tasks,
+                        to: copy_port(turn_route.to),
+                        tasks: turn_route.tasks,
                     ),
                 ))
             }
@@ -679,34 +684,31 @@ fn reader_named_pump[C: send](mut row: WireRow[C]) waits {
         }
     }
     if send_lost {
-        let _ = port_send(row.turn.turn_route.to, reader_wire_event(ReaderNamedLegLost(1012u16)))
+        let _ = port_send(turn_route.to, reader_wire_event(ReaderNamedLegLost(1012u16)))
     }
     if let Some((funding, take job)) = take open_job {
-        row
-            .turn
-            .requests
-            .running
-            .asking = Some(task.spawn(
-            row.turn.turn_route.tasks,
-            bytes funding,
-            take job,
-            reader_write_leg_start,
-        ))
+        asking = Some(task.spawn(turn_route.tasks, bytes funding, take job, reader_write_leg_start))
     }
     if let Some((take tail, max_v, min_due)) = take await_req {
         if let Error(
             _,
-        ) = channel.try_send(
-            tail,
-            AwaitVersion(max_v, min_due, copy_port(row.turn.turn_route.to)),
-        ) {
+        ) = channel.try_send(tail, AwaitVersion(max_v, min_due, copy_port(turn_route.to))) {
             let (wanted, pub_v, age) = option.unwrap(missed_age)
             let _ = port_send(
-                row.turn.turn_route.to,
+                turn_route.to,
                 reader_wire_event(ReaderVersionMissed(wanted, pub_v, age)),
             )
         }
     }
+}
+
+fn reader_named_pump[C: send](mut row: WireRow[C]) waits {
+    reader_named_pump_core(
+        row.transport.closing,
+        row.turn.turn_route,
+        mut row.turn.requests.running.asking,
+        mut row.work.state.writes,
+    )
 }
 
 fn wire_owner_reader_event[C: send](
@@ -878,14 +880,21 @@ fn copy_drain_handle(
     }
 }
 
-fn reader_has_local_subs[G: send](s: WireSession[G], named: NamedReaderWire) -> bool noalloc {
-    list.len(s.seat.subs) != 0u64
-        || option.is_some(s.seat.joining)
+fn reader_has_local_subs_seat(seat: WireServiceSeat, named: NamedReaderWire) -> bool noalloc {
+    list.len(seat.subs) != 0u64
+        || option.is_some(seat.joining)
         || list.len(named.pending_reads) != 0u64
 }
 
-fn reader_queue_call[G: send](
-    mut s: WireSession[G],
+fn reader_has_local_subs[G: send](s: WireSession[G], named: NamedReaderWire) -> bool noalloc {
+    reader_has_local_subs_seat(s.seat, named)
+}
+
+fn reader_queue_call_core(
+    mut seat: WireServiceSeat,
+    clock: Clock,
+    mut refusals: u64,
+    mut held_map: Map[Bytes, WireHeld],
     mut work: WireWork,
     take sent: Send,
     stream: StreamId,
@@ -895,7 +904,7 @@ fn reader_queue_call[G: send](
     let p = sent.p
     let stream_bytes = result.unwrap(store.stream_key_bytes(sent.stream))
     let k = slot_key(stream_bytes, p)
-    let (forwarded, queued) = match map.get(s.calls.held, k) {
+    let (forwarded, queued) = match map.get(held_map, k) {
         Some(h) => {
             if h.digest != sent.digest {
                 return Error(1008u16)
@@ -904,32 +913,34 @@ fn reader_queue_call[G: send](
         },
         None => (false, 0u64),
     }
-    if wire_admission_closed(work, s.origin.clock) && !forwarded {
-        return wire_refused(mut s, mut work, stream, p, Overloaded)
+    if wire_admission_closed(work, clock) && !forwarded {
+        let credit = wire_owner_credit(mut work)
+        return wire_funded_refusal_core(mut refusals, seat.last, mut work, stream, p, Overloaded, take credit)
     }
     if !forwarded && option.is_none(work.state.writes.reader_named) {
-        return wire_refused(mut s, mut work, stream, p, Overloaded)
+        let credit = wire_owner_credit(mut work)
+        return wire_funded_refusal_core(mut refusals, seat.last, mut work, stream, p, Overloaded, take credit)
     }
-    s.seat.generation += 1u64
-    let generation = s.seat.generation
+    seat.generation += 1u64
+    let generation = seat.generation
     let until = match work.state.retained.deadline {
         Some(cut) => order.min(cut, sent.deadline),
         None => sent.deadline,
     }
-    map.reserve(mut s.calls.held, 1u64)
+    map.reserve(mut held_map, 1u64)
     let (take owner_credit, _) = wire_split_credit(mut work)
     let owed = WireOwed(generation, reply: take reply, credit: take owner_credit)
     if forwarded {
-        let mut held = option.unwrap(map.remove(mut s.calls.held, k))
+        let mut held = option.unwrap(map.remove(mut held_map, k))
         list.push(mut held.owed, take owed)
-        map.insert(mut s.calls.held, take k, take held)
+        map.insert(mut held_map, take k, take held)
     } else {
         let Send(key: take sent_key, arg: take sent_arg, digest: sent_digest, ..) = take sent
-        let wire_slot = reader_entry_slot(s.seat.handshake, sent_key)
+        let wire_slot = reader_entry_slot(seat.handshake, sent_key)
         let mut sends: List[WireOwed] = list.new()
         list.push(mut sends, take owed)
         map.insert(
-            mut s.calls.held,
+            mut held_map,
             take k,
             WireHeld(stream, p, digest: sent_digest, forwarded: true, queued, owed: take sends),
         )
@@ -951,6 +962,27 @@ fn reader_queue_call[G: send](
     }
     wire_set_deadline(mut work, until, Tick(stream: take stream_bytes, p, generation))
     Ok(())
+}
+
+fn reader_queue_call[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+    take sent: Send,
+    stream: StreamId,
+    take reply: Bytes,
+    recovered: bool,
+) -> Result[(), u16] {
+    reader_queue_call_core(
+        mut s.seat,
+        s.origin.clock,
+        mut s.calls.refusals,
+        mut s.calls.held,
+        mut work,
+        take sent,
+        stream,
+        take reply,
+        recovered,
+    )
 }
 
 fn reader_queue_local[G: send](
@@ -1208,8 +1240,12 @@ fn reader_has_leg_sub(named: NamedReaderWire, sub: u32) -> bool noalloc {
     false
 }
 
-fn reader_drain_held[G: send](
-    mut s: WireSession[G],
+fn reader_drain_held_core(
+    seat: WireServiceSeat,
+    clock: Clock,
+    mut held: Map[Bytes, WireHeld],
+    mut local_inflight: Map[u64, Option[CreditPart]],
+    mut stream_head_credits: Map[Bytes, CreditPart],
     mut work: WireWork,
     up_to: Option[u64],
     mut groups_out: List[Group],
@@ -1218,7 +1254,7 @@ fn reader_drain_held[G: send](
     mut marks_out: List[WireMark],
     mut completed: List[u64],
 ) -> Result[u64, u16] {
-    let Some(caller) = reader_handshake_caller(s.seat.handshake) else {
+    let Some(caller) = reader_handshake_caller(seat.handshake) else {
         return Ok(0u64)
     }
     let drain = copy_drain_handle(work.state.retained.drain)
@@ -1254,8 +1290,11 @@ fn reader_drain_held[G: send](
         for take d in take ds {
             let Done(stream, p, outcome: take outcome) = take d
             let named_stream = wire_stream(caller, stream)
-            wire_answer(
-                mut s,
+            wire_answer_core(
+                clock,
+                seat.reply_bounds,
+                mut stream_head_credits,
+                mut held,
                 mut completed,
                 copy_drain_handle(drain),
                 KeyedDone(stream: take named_stream, p, outcome: take outcome),
@@ -1266,14 +1305,63 @@ fn reader_drain_held[G: send](
         }
         for take l in take ls {
             let LocalDone(id, outcome: take outcome) = take l
-            if let Some(take credit) = map.remove(mut s.calls.local_inflight, id) {
-                map.insert(mut s.calls.local_inflight, id, None)
+            if let Some(take credit) = map.remove(mut local_inflight, id) {
+                map.insert(mut local_inflight, id, None)
                 list.push(mut local_out, LocalDone(id, outcome: take outcome))
                 list.push(mut marks_out, WireMark(kind: LocalUnit(id), credit: take credit))
             }
         }
     }
     Ok(max_v)
+}
+
+fn reader_drain_held[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+    up_to: Option[u64],
+    mut groups_out: List[Group],
+    mut done_out: List[Done],
+    mut local_out: List[LocalDone],
+    mut marks_out: List[WireMark],
+    mut completed: List[u64],
+) -> Result[u64, u16] {
+    reader_drain_held_core(
+        s.seat,
+        s.origin.clock,
+        mut s.calls.held,
+        mut s.calls.local_inflight,
+        mut s.calls.stream_head_credits,
+        mut work,
+        up_to,
+        mut groups_out,
+        mut done_out,
+        mut local_out,
+        mut marks_out,
+        mut completed,
+    )
+}
+
+fn reader_emit_leg_batch_seat(
+    mut seat: WireServiceSeat,
+    mut work: WireWork,
+    version: u64,
+    by: Server,
+    age_ms: u64,
+    take groups: List[Group],
+    take done: List[Done],
+    take local: List[LocalDone],
+    take marks: List[WireMark],
+) {
+    if list.len(groups) == 0u64 && list.len(done) == 0u64 && list.len(local) == 0u64 {
+        return
+    }
+    seat.last = order.max(seat.last, version)
+    wire_queue(
+        mut work.state.writes.output,
+        Batch(seat.last, by, age_ms, take groups, take done, take local, list.new(), None, None),
+        take marks,
+        list.new(),
+    )
 }
 
 fn reader_emit_leg_batch[G: send](
@@ -1287,20 +1375,26 @@ fn reader_emit_leg_batch[G: send](
     take local: List[LocalDone],
     take marks: List[WireMark],
 ) {
-    if list.len(groups) == 0u64 && list.len(done) == 0u64 && list.len(local) == 0u64 {
-        return
-    }
-    s.seat.last = order.max(s.seat.last, version)
-    wire_queue(
-        mut work.state.writes.output,
-        Batch(s.seat.last, by, age_ms, take groups, take done, take local, list.new(), None, None),
+    reader_emit_leg_batch_seat(
+        mut s.seat,
+        mut work,
+        version,
+        by,
+        age_ms,
+        take groups,
+        take done,
+        take local,
         take marks,
-        list.new(),
     )
 }
 
-fn reader_apply_leg_frame[G: send](
-    mut s: WireSession[G],
+fn reader_apply_leg_frame_core(
+    mut seat: WireServiceSeat,
+    clock: Clock,
+    publisher: Option[PublisherPost],
+    mut held: Map[Bytes, WireHeld],
+    mut local_inflight: Map[u64, Option[CreditPart]],
+    mut stream_head_credits: Map[Bytes, CreditPart],
     mut work: WireWork,
     take frame: Frame,
 ) -> Result[(), u16] {
@@ -1321,10 +1415,7 @@ fn reader_apply_leg_frame[G: send](
                         list.push(mut filtered_groups, take g)
                     }
                 }
-                due = std.clock.deadline_after_ms(
-                    host.mono_ns(s.origin.clock),
-                    named.head.config.upgrade_ms,
-                )
+                due = std.clock.deadline_after_ms(host.mono_ns(clock), named.head.config.upgrade_ms)
                 for i in 0 .. list.len(done) {
                     if let Some(
                         (call_due, generation),
@@ -1343,11 +1434,11 @@ fn reader_apply_leg_frame[G: send](
                     && list.len(local) == 0u64 {
                     return Ok(())
                 }
-                local_subs = reader_has_local_subs(s, named)
+                local_subs = reader_has_local_subs_seat(seat, named)
                 must_hold = local_subs
                     && (
                         version > named.pub_version
-                            || option.is_some(s.seat.joining)
+                            || option.is_some(seat.joining)
                             || list.len(named.pending_reads) != 0u64
                             || list.len(named.held) != 0u64
                     )
@@ -1372,8 +1463,12 @@ fn reader_apply_leg_frame[G: send](
                 let mut local_out: List[LocalDone] = list.new()
                 let mut marks_out: List[WireMark] = list.new()
                 let mut completed: List[u64] = list.new()
-                let max_v = reader_drain_held(
-                    mut s,
+                let max_v = reader_drain_held_core(
+                    seat,
+                    clock,
+                    mut held,
+                    mut local_inflight,
+                    mut stream_head_credits,
                     mut work,
                     Some(version),
                     mut groups_out,
@@ -1390,8 +1485,8 @@ fn reader_apply_leg_frame[G: send](
                 } else {
                     (Holder, 0u64)
                 }
-                reader_emit_leg_batch(
-                    mut s,
+                reader_emit_leg_batch_seat(
+                    mut seat,
                     mut work,
                     order.max(version, max_v),
                     by,
@@ -1418,7 +1513,7 @@ fn reader_apply_leg_frame[G: send](
                 }
             }
             if matched {
-                wire_end(mut s, mut work.state.writes.output, sub, take outcome)
+                wire_end_seat(mut seat, publisher, mut work.state.writes.output, sub, take outcome)
             }
             Ok(())
         },
@@ -1426,8 +1521,13 @@ fn reader_apply_leg_frame[G: send](
             if let Some(mut named) = work.state.writes.reader_named {
                 named.leg_subs = list.new()
             }
-            reader_apply_leg_frame(
-                mut s,
+            reader_apply_leg_frame_core(
+                mut seat,
+                clock,
+                publisher,
+                mut held,
+                mut local_inflight,
+                mut stream_head_credits,
                 mut work,
                 Batch(
                     version,
@@ -1446,10 +1546,12 @@ fn reader_apply_leg_frame[G: send](
                 None => true,
             }
             if empty_held {
-                wire_reset_rows(
-                    mut s,
+                let target_v = order.max(seat.last, version)
+                wire_reset_rows_seat(
+                    mut seat,
+                    publisher,
                     mut work.state.writes.output,
-                    order.max(s.seat.last, version),
+                    target_v,
                     list.new(),
                     list.new(),
                     list.new(),
@@ -1478,27 +1580,49 @@ fn reader_apply_leg_frame[G: send](
     }
 }
 
-fn reader_apply_version_reached[G: send](
+fn reader_apply_leg_frame[G: send](
     mut s: WireSession[G],
+    mut work: WireWork,
+    take frame: Frame,
+) -> Result[(), u16] {
+    reader_apply_leg_frame_core(
+        mut s.seat,
+        s.origin.clock,
+        s.publisher,
+        mut s.calls.held,
+        mut s.calls.local_inflight,
+        mut s.calls.stream_head_credits,
+        mut work,
+        take frame,
+    )
+}
+
+fn reader_apply_version_reached_core(
+    mut seat: WireServiceSeat,
+    origin: Arc[WireServiceGeneration],
+    publisher: Option[PublisherPost],
+    mut held: Map[Bytes, WireHeld],
+    mut local_inflight: Map[u64, Option[CreditPart]],
+    mut stream_head_credits: Map[Bytes, CreditPart],
     mut work: WireWork,
     version: u64,
     age_ms: u64,
 ) -> Result[(), u16] {
-    wire_poll_admit(mut s, mut work)
+    wire_poll_admit_seat(mut seat, publisher, mut work)
     if option.is_none(work.state.writes.reader_named) {
         return Ok(())
     }
     if let Some(mut named) = work.state.writes.reader_named {
         named.reader_age_ms = age_ms
     }
-    if let Some(who) = s.seat.joined {
+    if let Some(who) = seat.joined {
         if let Some(mut named) = work.state.writes.reader_named {
             named.pending_sync = None
         }
-        let _ = try_input(wire_publisher(s), ReaderSync(who, version))
+        let _ = try_input(wire_pub_post(publisher), ReaderSync(who, version))
         return Ok(())
     }
-    if option.is_some(s.seat.joining) {
+    if option.is_some(seat.joining) {
         if let Some(mut named) = work.state.writes.reader_named {
             named.pending_sync = Some(version)
         }
@@ -1512,8 +1636,12 @@ fn reader_apply_version_reached[G: send](
     let mut local_out: List[LocalDone] = list.new()
     let mut marks_out: List[WireMark] = list.new()
     let mut completed: List[u64] = list.new()
-    let max_v = reader_drain_held(
-        mut s,
+    let max_v = reader_drain_held_core(
+        seat,
+        origin.clock,
+        mut held,
+        mut local_inflight,
+        mut stream_head_credits,
         mut work,
         Some(version),
         mut groups_out,
@@ -1525,8 +1653,8 @@ fn reader_apply_version_reached[G: send](
     for id in completed {
         wire_clear_deadline(mut work, id)
     }
-    reader_emit_leg_batch(
-        mut s,
+    reader_emit_leg_batch_seat(
+        mut seat,
         mut work,
         order.max(version, max_v),
         Reader,
@@ -1539,14 +1667,45 @@ fn reader_apply_version_reached[G: send](
     Ok(())
 }
 
-fn reader_apply_r5_reset[G: send](mut s: WireSession[G], mut work: WireWork) -> Result[(), u16] {
+fn reader_apply_version_reached[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+    version: u64,
+    age_ms: u64,
+) -> Result[(), u16] {
+    reader_apply_version_reached_core(
+        mut s.seat,
+        s.origin,
+        s.publisher,
+        mut s.calls.held,
+        mut s.calls.local_inflight,
+        mut s.calls.stream_head_credits,
+        mut work,
+        version,
+        age_ms,
+    )
+}
+
+fn reader_apply_r5_reset_core(
+    mut seat: WireServiceSeat,
+    clock: Clock,
+    publisher: Option[PublisherPost],
+    mut held: Map[Bytes, WireHeld],
+    mut local_inflight: Map[u64, Option[CreditPart]],
+    mut stream_head_credits: Map[Bytes, CreditPart],
+    mut work: WireWork,
+) -> Result[(), u16] {
     let mut groups_out: List[Group] = list.new()
     let mut done_out: List[Done] = list.new()
     let mut local_out: List[LocalDone] = list.new()
     let mut marks_out: List[WireMark] = list.new()
     let mut completed: List[u64] = list.new()
-    let max_v = reader_drain_held(
-        mut s,
+    let max_v = reader_drain_held_core(
+        seat,
+        clock,
+        mut held,
+        mut local_inflight,
+        mut stream_head_credits,
         mut work,
         None,
         mut groups_out,
@@ -1569,10 +1728,11 @@ fn reader_apply_r5_reset[G: send](mut s: WireSession[G], mut work: WireWork) -> 
         named.pending_frames = list.new()
         named.pending_sync = None
     }
-    let reset_v = order.max(s.seat.last, max_v)
-    s.seat.last = reset_v
-    wire_reset_frame(
-        mut s,
+    let reset_v = order.max(seat.last, max_v)
+    seat.last = reset_v
+    wire_reset_frame_seat(
+        mut seat,
+        publisher,
         mut work.state.writes.output,
         reset_v,
         Some(age_ms),
@@ -1582,14 +1742,27 @@ fn reader_apply_r5_reset[G: send](mut s: WireSession[G], mut work: WireWork) -> 
     )
 }
 
-fn reader_apply_leg_lost[G: send](
-    mut s: WireSession[G],
+fn reader_apply_r5_reset[G: send](mut s: WireSession[G], mut work: WireWork) -> Result[(), u16] {
+    reader_apply_r5_reset_core(
+        mut s.seat,
+        s.origin.clock,
+        s.publisher,
+        mut s.calls.held,
+        mut s.calls.local_inflight,
+        mut s.calls.stream_head_credits,
+        mut work,
+    )
+}
+
+fn reader_apply_leg_lost_core(
+    mut seat: WireServiceSeat,
+    clock: Clock,
+    publisher: Option[PublisherPost],
     mut work: WireWork,
-    _code: u16,
 ) -> Result[(), u16] {
     let mut lost_unrecovered = false
     let mut had_leg_subs = false
-    let now = host.mono_ns(s.origin.clock)
+    let now = host.mono_ns(clock)
     if let Some(mut named) = work.state.writes.reader_named {
         named.leg = None
         named.leg_opening = false
@@ -1620,9 +1793,10 @@ fn reader_apply_leg_lost[G: send](
         }
     }
     if had_leg_subs {
-        let version = s.seat.last
-        wire_reset_rows(
-            mut s,
+        let version = seat.last
+        wire_reset_rows_seat(
+            mut seat,
+            publisher,
             mut work.state.writes.output,
             version,
             list.new(),
@@ -1633,8 +1807,21 @@ fn reader_apply_leg_lost[G: send](
     Ok(())
 }
 
-fn reader_apply_leg_failed[G: send](
+fn reader_apply_leg_lost[G: send](
     mut s: WireSession[G],
+    mut work: WireWork,
+    _code: u16,
+) -> Result[(), u16] {
+    reader_apply_leg_lost_core(mut s.seat, s.origin.clock, s.publisher, mut work)
+}
+
+fn reader_apply_leg_failed_core(
+    mut seat: WireServiceSeat,
+    clock: Clock,
+    publisher: Option[PublisherPost],
+    mut held: Map[Bytes, WireHeld],
+    mut local_inflight: Map[u64, Option[CreditPart]],
+    mut stream_head_credits: Map[Bytes, CreditPart],
     mut work: WireWork,
     err: ReaderLegError,
 ) -> Result[(), u16] {
@@ -1663,7 +1850,7 @@ fn reader_apply_leg_failed[G: send](
     let mut dropped_calls: List[ReaderLegCall] = list.new()
     let mut had_latest = false
     let mut reader_age = 0u64
-    let now = host.mono_ns(s.origin.clock)
+    let now = host.mono_ns(clock)
     if let Some(mut named) = work.state.writes.reader_named {
         named.leg = None
         named.leg_opening = false
@@ -1691,17 +1878,25 @@ fn reader_apply_leg_failed[G: send](
             Some(applied) => Behind(applied),
             None => Overloaded,
         }
-        wire_end(mut s, mut work.state.writes.output, ls.sub, Refused(take why))
+        wire_end_seat(mut seat, publisher, mut work.state.writes.output, ls.sub, Refused(take why))
     }
     if had_latest {
         work.state.reading = false
         return Error(1013u16)
     }
     for take l in take locals {
-        let _ = map.remove(mut s.calls.local_inflight, l.id)
-        wire_local_reply(mut s, mut work, l.id, Refused(Overloaded))?;
+        let _ = map.remove(mut local_inflight, l.id)
+        let credit = wire_owner_credit(mut work)
+        wire_funded_local_core(
+            mut local_inflight,
+            seat.last,
+            mut work,
+            l.id,
+            Refused(Overloaded),
+            take credit,
+        )?;
     }
-    let caller_opt = reader_handshake_caller(s.seat.handshake)
+    let caller_opt = reader_handshake_caller(seat.handshake)
     let drain = copy_drain_handle(work.state.retained.drain)
     for take removed in take dropped_calls {
         wire_clear_deadline(mut work, removed.generation)
@@ -1710,8 +1905,11 @@ fn reader_apply_leg_failed[G: send](
             let mut done_out: List[Done] = list.new()
             let mut marks_out: List[WireMark] = list.new()
             let mut completed: List[u64] = list.new()
-            wire_answer(
-                mut s,
+            wire_answer_core(
+                clock,
+                seat.reply_bounds,
+                mut stream_head_credits,
+                mut held,
                 mut completed,
                 copy_drain_handle(drain),
                 KeyedDone(stream: take stream_bytes, p: removed.p, outcome: Refused(Overloaded)),
@@ -1719,10 +1917,11 @@ fn reader_apply_leg_failed[G: send](
                 mut marks_out,
                 mut work.state.writes.freed,
             )?;
-            reader_emit_leg_batch(
-                mut s,
+            let last = seat.last
+            reader_emit_leg_batch_seat(
+                mut seat,
                 mut work,
-                s.seat.last,
+                last,
                 Reader,
                 reader_age,
                 list.new(),
@@ -1733,6 +1932,23 @@ fn reader_apply_leg_failed[G: send](
         }
     }
     Ok(())
+}
+
+fn reader_apply_leg_failed[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+    err: ReaderLegError,
+) -> Result[(), u16] {
+    reader_apply_leg_failed_core(
+        mut s.seat,
+        s.origin.clock,
+        s.publisher,
+        mut s.calls.held,
+        mut s.calls.local_inflight,
+        mut s.calls.stream_head_credits,
+        mut work,
+        err,
+    )
 }
 
 fn reader_forget_expired(mut work: WireWork, generation: u64) {

@@ -38,6 +38,64 @@ fn drive_inline[R, A](
     Ok(take out)
 }
 
+type RetryInlineOutcome =
+    RetryInlineContinue(txn.CallRun)
+    | RetryInlineRefused(StoreCapacity)
+    | RetryInlineParked(u64)
+
+cold fn retry_inline_stopped(
+    mut db: Db,
+    i: u64,
+    take state: pager.TieredTouchSet,
+    take call_in: txn.CallRun,
+    mut revoked: bool,
+    mut pin_session: manifest.CheckpointPinSession,
+    checkpoint_miss: bool,
+) -> Result[RetryInlineOutcome, Error] waits {
+    let mut call = take call_in
+    match state.stopped {
+        // A write into a replay overlay waits for the fold cut, then reruns
+        // at the head it publishes (§13.3); fold does not count as an attempt.
+        Some(AttemptFold(_)) => {
+            failure_result_from_rep(manifest.flush_checkpoint_pin_session(mut pin_session))?
+            match cut_install(mut db, NoHolderChange) {
+                Ok(_) => {
+                    call.attempts -= 1
+                    Ok(RetryInlineContinue(take call))
+                },
+                Error(Full(problem)) => Ok(RetryInlineRefused(problem)),
+                Error(take problem) => Error(take problem),
+            }
+        },
+        Some(AttemptHydrate) => {
+            failure_result_from_rep(manifest.flush_checkpoint_pin_session(mut pin_session))?
+            hydrate_checkpoint_holders(mut db)?
+            call.attempts -= 1
+            Ok(RetryInlineContinue(take call))
+        },
+        Some(
+            AttemptMiss(_),
+        ) => match handle_call_miss_in_session(
+            mut db,
+            i,
+            take state,
+            take call,
+            mut revoked,
+            mut pin_session,
+        )? {
+            MissRetried(take retry) => {
+                let mut next = take retry
+                if checkpoint_miss {
+                    next.attempts -= 1
+                }
+                Ok(RetryInlineContinue(take next))
+            },
+            MissParked(id) => Ok(RetryInlineParked(id)),
+        },
+        _ => fail("store: expected a retryable attempt"),
+    }
+}
+
 fn drive_inline_in_session[R, A](
     mut db: Db,
     b: Branch,
@@ -121,52 +179,29 @@ fn drive_inline_in_session[R, A](
                 )))))
             }
         }
-        match state.stopped {
-            // A write into a replay overlay waits for the fold cut, then reruns
-            // at the head it publishes (§13.3); fold does not count as an attempt.
-            Some(AttemptFold(_)) => {
-                failure_result_from_rep(manifest.flush_checkpoint_pin_session(mut pin_session))?
-                match cut_install(mut db, NoHolderChange) {
-                    Ok(_) => {
-                        call.attempts -= 1
-                    },
-                    Error(Full(problem)) => return Ok(InlineDecided(Over(Refused(problem)))),
-                    Error(take problem) => return Error(take problem),
-                }
+        match retry_inline_stopped(
+            mut db,
+            i,
+            take state,
+            take call,
+            mut revoked,
+            mut pin_session,
+            checkpoint_miss,
+        )? {
+            RetryInlineContinue(take retry) => {
+                call = take retry
             },
-            Some(AttemptHydrate) => {
-                failure_result_from_rep(manifest.flush_checkpoint_pin_session(mut pin_session))?
-                hydrate_checkpoint_holders(mut db)?
-                call.attempts -= 1
-            },
-            Some(
-                AttemptMiss(_),
-            ) => match handle_call_miss_in_session(
-                mut db,
-                i,
-                take state,
-                take call,
-                mut revoked,
-                mut pin_session,
-            )? {
-                MissRetried(take retry) => {
-                    call = take retry
-                    if checkpoint_miss {
-                        call.attempts -= 1
-                    }
-                },
-                MissParked(
-                    id,
-                ) => return Ok(InlineParked(ParkedRun(
-                    id: id,
-                    branch: b,
-                    steps: steps,
-                    remaining: remaining,
-                    at: call_at,
-                    force_frame: force_frame,
-                ))),
-            },
-            _ => fail("store: expected a retryable attempt"),
+            RetryInlineRefused(problem) => return Ok(InlineDecided(Over(Refused(problem)))),
+            RetryInlineParked(
+                id,
+            ) => return Ok(InlineParked(ParkedRun(
+                id: id,
+                branch: b,
+                steps: steps,
+                remaining: remaining,
+                at: call_at,
+                force_frame: force_frame,
+            ))),
         }
     }
 }

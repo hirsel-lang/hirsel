@@ -1,5 +1,14 @@
 use super::*;
 
+/// Non-generic closed control functions above this instruction count (or
+/// marked `cold`) keep one shared installed body instead of cloning per
+/// caller callback record.
+const CLOSED_CONTROL_INST_LIMIT: usize = 256;
+
+fn closed_control(m: &Module, f: FuncId, function: &Function, body: &Body) -> bool {
+    origins::repeats(m, f, body) || function.cold || body.insts.len() > CLOSED_CONTROL_INST_LIMIT
+}
+
 enum Carry {
     Forwarded(Target, Vec<u32>),
     Local,
@@ -19,11 +28,11 @@ impl Work<'_, '_> {
         }
         let mut keys = Vec::new();
         let mut carries = Vec::new();
-        let mut repeating = false;
+        let mut closed = false;
         if let Some(body) = self.body(t)?.as_deref()
             && (!body.callable_parameters.is_empty() || takes_code(m, t.function))
         {
-            repeating = origins::repeats(m, t.function, body);
+            closed = closed_control(m, t.function, function, body);
             let signature = &m.signatures[function.signature.index()];
             let recipes = self.recipes(t.unit);
             let entry = body.blocks[0].params.get(&body.pools.values).unwrap();
@@ -63,8 +72,12 @@ impl Work<'_, '_> {
                     })
                     .collect();
                 keys.retain(|d| {
-                    o.uses(d.param)
-                        || called.contains(&origins::Origin::Parameter(d.param, d.offset))
+                    let used = if d.callable {
+                        o.uses(d.param)
+                    } else {
+                        o.uses_word(d.param, d.offset)
+                    };
+                    used || called.contains(&origins::Origin::Parameter(d.param, d.offset))
                 });
                 carries.extend(
                     keys.iter()
@@ -79,7 +92,7 @@ impl Work<'_, '_> {
                 );
             }
         }
-        if repeating {
+        if closed {
             for demand in &mut keys {
                 demand.carries = false;
             }
@@ -188,7 +201,7 @@ pub fn binds_code(m: &Module, f: FuncId) -> bool {
     let Some(body) = function.body.as_ref() else {
         return false;
     };
-    if !takes_code(m, f) || origins::repeats(m, f, body) {
+    if !takes_code(m, f) || closed_control(m, f, function, body) {
         return false;
     }
     let mut recipes = Vec::new();
@@ -215,7 +228,8 @@ pub fn binds_code(m: &Module, f: FuncId) -> bool {
                 .unwrap_or_default()
                 .into_iter()
                 .any(|offset| {
-                    o.uses(param) || called.contains(&origins::Origin::Parameter(param, offset))
+                    o.uses_word(param, offset)
+                        || called.contains(&origins::Origin::Parameter(param, offset))
                 })
         });
     if records {

@@ -63,7 +63,7 @@ fn prepare_commit_publication(
 
 // A follower publication or a retained-root settle needs the proposed roots
 // before admission. Apply the same plan to a private holder for that case.
-fn candidate_for_admission[R, A](mut db: Db, i: u64, mut draft: Ran[R, A]) -> Result[(), Error] {
+fn candidate_for_admission(mut db: Db, i: u64, mut draft: RanDraft) -> Result[(), Error] {
     if let MaterializedRan(_) = view draft.pages {
         return Ok(())
     }
@@ -109,10 +109,10 @@ fn candidate_for_admission[R, A](mut db: Db, i: u64, mut draft: Ran[R, A]) -> Re
     Ok(())
 }
 
-fn prepare_draft_directory[R, A](
+fn prepare_draft_directory(
     mut db: Db,
     i: u64,
-    mut draft: Ran[R, A],
+    mut draft: RanDraft,
     mut reserves: InlineReserves,
 ) -> Result[(), Error] {
     // A Memory insert adds a key to the directory even when its row fits in the existing leaf.
@@ -165,10 +165,10 @@ fn prepare_draft_directory[R, A](
     Ok(())
 }
 
-fn prepare_run_commit[R, A](
+fn prepare_run_commit(
     mut db: Db,
     i: u64,
-    mut draft: Ran[R, A],
+    mut draft: RanDraft,
     mut reserves: InlineReserves,
 ) -> Result[CommitAdmission, Error] {
     if over_bound(db, draft) {
@@ -268,7 +268,7 @@ fn prepare_run_commit[R, A](
 
 // §13.8's charge for the commit's replaced and dropped rows, checked and
 // reserved once the commit is otherwise decided, so applying it cannot fail.
-fn reserve_tiered_freed[R, A](mut db: Db, ran: Ran[R, A]) -> Option[StoreCapacity] {
+fn reserve_tiered_freed(mut db: Db, ran: RanDraft) -> Option[StoreCapacity] {
     let Some(freed) = view ran.freed else {
         return None
     }
@@ -289,13 +289,13 @@ fn reserve_tiered_freed[R, A](mut db: Db, ran: Ran[R, A]) -> Option[StoreCapacit
     }
 }
 
-fn commit_prepared[R, A](
+fn commit_prepared_draft(
     mut db: Db,
     i: u64,
-    mut ran: Ran[R, A],
+    mut ran: RanDraft,
     take publication: CommitPublication,
     mut reserves: InlineReserves,
-) -> (Outcome[R, A], Option[format.DraftFrame]) {
+) -> (Ticket, CallInfo, List[Read], Option[format.DraftFrame]) {
     db.call_streams.keyed_credit = txn.draft_credit(db.call_streams.keyed_credit, ran.keyed)
     let had_stream_ops = i == 0u64 && pages.data_row_count(ran.replies) != 0u64
     let had_general_stream_ops = had_stream_ops && option.is_none(ran.window_commit)
@@ -445,6 +445,22 @@ fn commit_prepared[R, A](
         ),
     )
     let seen = replace(mut ran.reads, list.new())
+    (commit_ticket, ci, take seen, take frame)
+}
+
+fn commit_prepared[R, A](
+    mut db: Db,
+    i: u64,
+    mut ran: Ran[R, A],
+    take publication: CommitPublication,
+    mut reserves: InlineReserves,
+) -> (Outcome[R, A], Option[format.DraftFrame]) {
+    let (
+        commit_ticket,
+        ci,
+        take seen,
+        take frame,
+    ) = commit_prepared_draft(mut db, i, mut ran.draft, take publication, mut reserves)
     let outcome: Outcome[R, A] = match option.unwrap(replace(mut ran.value, None)) {
         Ok(
             take v,
@@ -454,13 +470,14 @@ fn commit_prepared[R, A](
             info: Some(ci),
             reads: take seen,
         )),
-        Error(take a) => Aborted(Undone(value: take a, ticket: Some(commit_ticket)))
+        Error(take a) => Aborted(Undone(value: take a, ticket: Some(commit_ticket))),
     }
     (take outcome, take frame)
 }
 
 fn commit_skipped[R, A](db: Db, i: u64, take ran: Ran[R, A]) -> Outcome[R, A] {
-    let txn.Ran(value: take value, reads: take seen, ..) = take ran
+    let txn.Ran(value: take value, draft: take draft) = take ran
+    let txn.RanDraft(reads: take seen, ..) = take draft
     let sent_sequence = if !is_disk(db) {
         db.accounting.changes
     } else {
@@ -509,10 +526,10 @@ fn draft_row_account(db: Db, i: u64, proposed: pages.Roots) -> Result[u64, Error
 
 // AP15: an over-bound retained-root draft is admitted on its proposed union,
 // the exact walk, and that figure becomes A. The commit plans no cut (TEND-5).
-fn settle_draft[R, A](
+fn settle_draft(
     mut db: Db,
     i: u64,
-    mut ran: Ran[R, A],
+    mut ran: RanDraft,
     mut reserves: InlineReserves,
 ) -> Result[CommitAdmission, Error] waits {
     if ran.skipped {
@@ -635,10 +652,10 @@ fn settled_by_walk(db: Db) -> bool {
     accounts(db).exact && db.accounting.resident == result.unwrap(memory_cut_account(walked))
 }
 
-fn settle_and_prepare[R, A](
+fn settle_and_prepare(
     mut db: Db,
     i: u64,
-    mut draft: Ran[R, A],
+    mut draft: RanDraft,
     mut reserves: InlineReserves,
 ) -> Result[CommitAdmission, Error] waits {
     let checked = settle_draft(mut db, i, mut draft, mut reserves)?
@@ -658,12 +675,15 @@ fn settle_and_prepare[R, A](
     Ok(take checked)
 }
 
-fn settle_admit[R, A](
+type AdmittedDraft =
+    AdmittedDone(Ticket, Option[CallInfo], List[Read])
+    | AdmittedRefused(StoreCapacity)
+
+fn settle_admit_draft(
     mut db: Db,
     i: u64,
-    take ran: Ran[R, A],
-) -> Result[Outcome[R, A], Error] waits {
-    let mut draft = take ran
+    mut draft: RanDraft,
+) -> Result[AdmittedDraft, Error] waits {
     let mut reserves = empty_inline_reserves()
     let checked = settle_and_prepare(mut db, i, mut draft, mut reserves)?
     match take checked {
@@ -671,32 +691,76 @@ fn settle_admit[R, A](
             if draft.skipped {
                 let _ = take publication
                 fence_skipped_commit(mut db)?
-                return Ok(commit_skipped(db, i, take draft))
+                let sent_sequence = if !is_disk(db) {
+                    db.accounting.changes
+                } else {
+                    db.frame_seq
+                }
+                let commit_ticket = Ticket(
+                    store: db.store,
+                    open: open_number(db),
+                    mark: Journal(
+                        sent_sequence,
+                        pages.holder_heads(db.holders)[i].id,
+                        pages.holder_heads(db.holders)[i].head,
+                    ),
+                )
+                let seen = replace(mut draft.reads, list.new())
+                return Ok(AdmittedDone(commit_ticket, None, take seen))
             }
             let room = match draft.frame {
                 Some(raw) => match reserve_entry_room(db, format.frame_length(raw)) {
                     Ok(take entry) => take entry,
-                    Error(problem) => return Ok(Refused(Allocation(problem))),
+                    Error(problem) => return Ok(AdmittedRefused(Allocation(problem))),
                 },
                 None => None,
             }
             if let Some(problem) = reserve_tiered_freed(mut db, draft) {
-                return Ok(Refused(problem))
+                return Ok(AdmittedRefused(problem))
             }
             match secure_direct_writes(mut db, draft.edits, draft.pages) {
                 Ok(()) => (),
-                Error(Full(problem)) => return Ok(Refused(problem)),
+                Error(Full(problem)) => return Ok(AdmittedRefused(problem)),
                 Error(take problem) => return Error(take problem),
             }
             seal_commit_prefix(mut db, draft.frame)?
             let (
-                take outcome,
+                commit_ticket,
+                ci,
+                take seen,
                 take frame,
-            ) = commit_prepared(mut db, i, mut draft, take publication, mut reserves)
+            ) = commit_prepared_draft(mut db, i, mut draft, take publication, mut reserves)
             handoff(mut db, take frame, take room)?
-            Ok(take outcome)
+            Ok(AdmittedDone(commit_ticket, Some(ci), take seen))
         },
-        OverLimit(c) => Ok(Refused(c)),
+        OverLimit(c) => Ok(AdmittedRefused(c)),
+    }
+}
+
+fn settle_admit[R, A](
+    mut db: Db,
+    i: u64,
+    take ran: Ran[R, A],
+) -> Result[Outcome[R, A], Error] waits {
+    let mut held = take ran
+    match settle_admit_draft(mut db, i, mut held.draft)? {
+        AdmittedDone(commit_ticket, info, take seen) => match option
+            .unwrap(replace(mut held.value, None)) {
+            Ok(
+                take v,
+            ) => Ok(Committed(Done(
+                value: take v,
+                ticket: commit_ticket,
+                info: info,
+                reads: take seen,
+            ))),
+            Error(take a) => if option.is_none(info) {
+                fail("store: skipped commit must return Ok")
+            } else {
+                Ok(Aborted(Undone(value: take a, ticket: Some(commit_ticket))))
+            },
+        },
+        AdmittedRefused(c) => Ok(Refused(c)),
     }
 }
 
@@ -727,7 +791,7 @@ cold fn fence_skipped_commit(mut db: Db) -> Result[(), Error] waits {
     Ok(())
 }
 
-fn over_bound[R, A](db: Db, ran: Ran[R, A]) -> bool {
+fn over_bound(db: Db, ran: RanDraft) -> bool {
     ran.admits_rows
         && ran.live
             > txn.available_resident(

@@ -154,7 +154,8 @@ pub struct Origins<'a> {
     projections: Vec<Option<FieldTy>>,
     writes: BTreeMap<Root, Vec<Write>>,
     escaped: BTreeSet<Root>,
-    used: BTreeSet<u32>,
+    used_whole: BTreeSet<u32>,
+    used_ranges: BTreeMap<u32, Vec<(u64, u64)>>,
     cells: BTreeMap<(Root, u64), Option<Origin>>,
     visiting: BTreeSet<(Root, u64)>,
 }
@@ -272,7 +273,8 @@ impl<'a> Origins<'a> {
             projections: vec![None; body.addresses.len()],
             writes: BTreeMap::new(),
             escaped: BTreeSet::new(),
-            used: BTreeSet::new(),
+            used_whole: BTreeSet::new(),
+            used_ranges: BTreeMap::new(),
             cells: BTreeMap::new(),
             visiting: BTreeSet::new(),
         };
@@ -328,7 +330,7 @@ impl<'a> Origins<'a> {
                 Inst::Store { address, value } => {
                     followed.insert(values + address.index());
                     if let Some(&p) = s.callables.get(&value) {
-                        s.used.insert(p);
+                        s.used_whole.insert(p);
                     }
                     let len = width(body.values[value.index()], physical);
                     s.write(address, Some(len), Source::Value(value));
@@ -351,10 +353,10 @@ impl<'a> Origins<'a> {
                 Inst::Closure { to, code, env } => {
                     followed.insert(values + to.index());
                     if let Some(&p) = s.callables.get(&code) {
-                        s.used.insert(p);
+                        s.used_whole.insert(p);
                     }
                     if let Some(&p) = s.callables.get(&env) {
-                        s.used.insert(p);
+                        s.used_whole.insert(p);
                     }
                     let ptr_bytes = physical.pointer_bytes();
                     s.write_at(to, 0, Some(ptr_bytes), Source::Value(code));
@@ -426,12 +428,20 @@ impl<'a> Origins<'a> {
                             }
                         }
                     }
-                    if let Some(Location {
-                        root: Root::Parameter(p),
-                        ..
-                    }) = s.addresses[from.index()]
+                    if let Some(loc) = s.addresses[from.index()]
+                        && let Root::Parameter(p) = loc.root
                     {
-                        s.used.insert(p);
+                        match (loc.offset, len) {
+                            (Some(off), Some(size)) => {
+                                s.used_ranges
+                                    .entry(p)
+                                    .or_default()
+                                    .push((off, off.saturating_add(size)));
+                            }
+                            _ => {
+                                s.used_whole.insert(p);
+                            }
+                        }
                     }
                 }
                 Inst::Call { call } => {
@@ -453,27 +463,60 @@ impl<'a> Origins<'a> {
                             ..
                         }) = s.addresses[addr.index()]
                         {
-                            s.used.insert(p);
+                            s.used_whole.insert(p);
                         }
                     }
                     let sig = &module.signatures[c.signature.index()];
                     let dest = usize::from(sig.dest.is_some());
                     for (i, arg) in c.args.get(&body.pools.args).unwrap().iter().enumerate() {
-                        let loc = match *arg {
-                            Arg::Address(a) => s.addresses[a.index()],
-                            Arg::Value(v) => s.pointer(v),
+                        let (loc, arg_len) = match *arg {
+                            Arg::Address(a) => {
+                                let len = match body.addresses[a.index()].ty {
+                                    PlaceTy::Declared(t) => {
+                                        recipes.get(t.index()).and_then(|r| match &r.layout {
+                                            Layout::Fixed(layout) => Some(layout.size),
+                                            _ => None,
+                                        })
+                                    }
+                                    PlaceTy::Value(t) => Some(width(t, physical)),
+                                };
+                                (s.addresses[a.index()], len)
+                            }
+                            Arg::Value(v) => {
+                                let len = match s.defs[v.index()] {
+                                    Def::Pointer(a) => match body.addresses[a.index()].ty {
+                                        PlaceTy::Declared(t) => {
+                                            recipes.get(t.index()).and_then(|r| match &r.layout {
+                                                Layout::Fixed(layout) => Some(layout.size),
+                                                _ => None,
+                                            })
+                                        }
+                                        PlaceTy::Value(t) => Some(width(t, physical)),
+                                    },
+                                    _ => None,
+                                };
+                                (s.pointer(v), len)
+                            }
                         };
-                        if let Some(Location {
-                            root: Root::Parameter(p),
-                            ..
-                        }) = loc
+                        if let Some(loc) = loc
+                            && let Root::Parameter(p) = loc.root
                         {
-                            s.used.insert(p);
+                            match (loc.offset, arg_len) {
+                                (Some(off), Some(size)) => {
+                                    s.used_ranges
+                                        .entry(p)
+                                        .or_default()
+                                        .push((off, off.saturating_add(size)));
+                                }
+                                _ => {
+                                    s.used_whole.insert(p);
+                                }
+                            }
                         }
                         if let Arg::Value(v) = *arg
                             && let Some(&p) = s.callables.get(&v)
                         {
-                            s.used.insert(p);
+                            s.used_whole.insert(p);
                         }
                         if i == 0
                             && let Some(dest_ty) = sig.dest

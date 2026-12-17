@@ -49,12 +49,7 @@ pub enum Refusal {
     ResultPlace,
 }
 
-pub fn waits_owned(module: &Module, f: FuncId) -> bool {
-    module.functions[f.index()]
-        .body
-        .as_ref()
-        .is_some_and(|b| b.calls.iter().any(|c| leaf(c.callee).is_some()))
-}
+pub use sites::waits_owned;
 
 fn leaf(callee: Callee) -> Option<Wait> {
     match callee {

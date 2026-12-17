@@ -421,20 +421,13 @@ impl ProductWriter {
                 self.limits.product_bytes
             ))));
         }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len as usize).map_err(|_| {
-            NativeStop::Input(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "could not reserve a packed module's bytes",
-            ))
-        })?;
-        File::open(sealed.path()?)?.read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != len {
+        let mut reader = File::open(sealed.path()?)?;
+        if reader.metadata()?.len() != len {
             return Err(NativeStop::Input(io::Error::other(
                 "a packed module changed length while sealed",
             )));
         }
-        let digest = hirsel_mod::digest(&bytes);
+        let digest = hirsel_mod::digest_file(&mut reader, len)?;
         if digest != reported {
             return Err(NativeStop::Input(io::Error::other(
                 "a packed module's bytes disagree with the digest its build reported",

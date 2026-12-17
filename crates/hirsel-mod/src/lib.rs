@@ -183,7 +183,7 @@ impl Header {
     }
 }
 
-pub use geometry::digest;
+pub use geometry::{digest, digest_file};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]

@@ -81,6 +81,8 @@ pub(super) struct Frames<'a> {
     reread: Reread<'a>,
     pub(super) next: DevFrames,
     pub(super) replayed_packed_pairs: u64,
+    pub(super) installed_pairs: u64,
+    pub(super) unpacked_bodies: u64,
     // Speculative workers must not prime the runtime cache for a serial fallback.
     pub(super) deferred: Option<Vec<ContentHash>>,
 }
@@ -107,6 +109,8 @@ impl<'a> Frames<'a> {
                 ..DevFrames::default()
             },
             replayed_packed_pairs: 0,
+            installed_pairs: 0,
+            unpacked_bodies: 0,
             deferred: None,
         }
     }
@@ -393,6 +397,7 @@ impl<'a> Frames<'a> {
         let wire_scratch = budget.scratch();
         let body_bytes =
             packed::unpack_verified_body(root, pack, pack_entry, &pair.body, &wire_scratch)?;
+        self.unpacked_bodies += 1;
         // A repacked member can keep its verified pair. Authenticate its
         // current bytes before using the facts from its previous pack.
         if let Some(cached) = self.reusable(pair) {

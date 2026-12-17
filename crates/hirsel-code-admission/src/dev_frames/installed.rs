@@ -55,6 +55,7 @@ impl<'a> Frames<'a> {
         self.next
             .installed_bodies
             .insert((key(&pair.body), key(&pair.annex)), Arc::clone(hit));
+        self.installed_pairs += 1;
         hirsel_meter::trace::count("admission installed pairs", 1);
         Ok(summary)
     }
@@ -144,6 +145,7 @@ impl<'a> Frames<'a> {
                 }),
             );
         }
+        self.installed_pairs += 1;
         hirsel_meter::trace::count("admission installed pairs", 1);
         Ok(Some(summary))
     }

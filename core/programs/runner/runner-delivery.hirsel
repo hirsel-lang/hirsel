@@ -111,8 +111,11 @@ fn materialize_outcomes(take frame: Frame, take packed: List[EncodedDone]) -> Fr
     )
 }
 
-fn wire_encoded_answer[G: send](
-    mut s: WireSession[G],
+fn wire_encoded_answer_core(
+    clock: Clock,
+    reply_bounds: List[u64],
+    mut stream_head_credits: Map[Bytes, CreditPart],
+    mut held: Map[Bytes, WireHeld],
     mut completed: List[u64],
     drain: Option[Latest[Option[DrainWindow]]],
     take told: DeliveryRow,
@@ -120,7 +123,7 @@ fn wire_encoded_answer[G: send](
     mut marks: List[WireMark],
     mut freed: List[CreditPart],
 ) -> Result[(), u16] {
-    if wire_cut_at(drain, s.origin.clock) {
+    if wire_cut_at(drain, clock) {
         return Ok(())
     }
     let DeliveryRow(
@@ -136,13 +139,13 @@ fn wire_encoded_answer[G: send](
     let tag = result.unwrap(std.codec.take_u32(raw, mut at))
     if tag == 0u32 {
         let payload = result.unwrap(std.codec.take_bytes_view(raw, mut at))
-        if list.len(payload) > returned_room(reply_slots_max(s.seat.reply_bounds)) {
+        if list.len(payload) > returned_room(reply_slots_max(reply_bounds)) {
             return Error(1009u16)
         }
     }
     let key = slot_key(stream, p)
-    credit_free_some(mut freed, map.remove(mut s.calls.stream_head_credits, key))
-    if let Some(take found) = map.remove(mut s.calls.held, key) {
+    credit_free_some(mut freed, map.remove(mut stream_head_credits, key))
+    if let Some(take found) = map.remove(mut held, key) {
         let mut h = take found
         h.forwarded = false
         let owed = replace(mut h.owed, list.new())
@@ -173,10 +176,124 @@ fn wire_encoded_answer[G: send](
             }
         }
         if h.queued != 0u64 {
-            map.insert(mut s.calls.held, take key, take h)
+            map.insert(mut held, take key, take h)
         }
     }
     Ok(())
+}
+
+fn wire_encoded_answer[G: send](
+    mut s: WireSession[G],
+    mut completed: List[u64],
+    drain: Option[Latest[Option[DrainWindow]]],
+    take told: DeliveryRow,
+    mut done: List[EncodedDone],
+    mut marks: List[WireMark],
+    mut freed: List[CreditPart],
+) -> Result[(), u16] {
+    wire_encoded_answer_core(
+        s.origin.clock,
+        s.seat.reply_bounds,
+        mut s.calls.stream_head_credits,
+        mut s.calls.held,
+        mut completed,
+        drain,
+        take told,
+        mut done,
+        mut marks,
+        mut freed,
+    )
+}
+
+fn wire_answer_core(
+    clock: Clock,
+    reply_bounds: List[u64],
+    mut stream_head_credits: Map[Bytes, CreditPart],
+    mut held: Map[Bytes, WireHeld],
+    mut completed: List[u64],
+    drain: Option[Latest[Option[DrainWindow]]],
+    told: KeyedDone,
+    mut done: List[Done],
+    mut marks: List[WireMark],
+    mut freed: List[CreditPart],
+) -> Result[(), u16] {
+    if wire_cut_at(drain, clock) {
+        return Ok(())
+    }
+    if let Returned(b) = told.outcome {
+        if list.len(b) > returned_room(reply_slots_max(reply_bounds)) {
+            return Error(1009u16)
+        }
+    }
+    let key = slot_key(told.stream, told.p)
+    credit_free_some(mut freed, map.remove(mut stream_head_credits, key))
+    if let Some(take found) = map.remove(mut held, key) {
+        let mut h = take found
+        h.forwarded = false
+        let owed = replace(mut h.owed, list.new())
+        let count = list.len(owed)
+        h.queued += count
+        for take owing in owed {
+            let WireOwed(
+                generation: generation,
+                reply: take backing,
+                credit: take credit,
+            ) = take owing
+            list.push(mut completed, generation)
+            let outcome: Outcome = match told.outcome {
+                Returned(payload) => {
+                    let mut reply = take backing
+                    if list.len(payload) + 32u64 > list.capacity(reply) {
+                        return Error(1009u16)
+                    }
+                    list.append(mut reply, payload)
+                    let updated: Outcome = Returned(take reply)
+                    take updated
+                },
+                _ => clone(told.outcome),
+            }
+            let mark_key: Bytes = clone(key)
+            let mark: WireMarkKind = match outcome {
+                Returned(_) => WriteUnit(take mark_key),
+                Failed(_) => WriteUnit(take mark_key),
+                _ => Unit(take mark_key),
+            }
+            list.push(mut done, Done(stream: h.stream, p: h.p, outcome: take outcome))
+            list.push(mut marks, WireMark(kind: take mark, credit: take credit))
+            if prof.enabled() {
+                if let Some(mut part) = marks[list.len(marks) - 1u64].credit {
+                    part.request = prof.word((h.stream.n << 40) | (h.p & 0xFFFFFFFFFFu64))
+                }
+            }
+        }
+        if h.queued != 0u64 {
+            map.insert(mut held, take key, take h)
+        }
+    }
+    Ok(())
+}
+
+fn wire_answer[G: send](
+    mut s: WireSession[G],
+    mut completed: List[u64],
+    drain: Option[Latest[Option[DrainWindow]]],
+    told: KeyedDone,
+    mut done: List[Done],
+    mut marks: List[WireMark],
+    mut freed: List[CreditPart],
+) -> Result[(), u16] {
+    wire_answer_core(
+        s.origin.clock,
+        s.seat.reply_bounds,
+        mut s.calls.stream_head_credits,
+        mut s.calls.held,
+        mut completed,
+        drain,
+        told,
+        mut done,
+        mut marks,
+        mut freed,
+    )
 }
 
 fn encoded_done_bytes(rows: List[EncodedDone]) -> u64 {
@@ -243,33 +360,52 @@ fn append_receipt_frame(
     )
 }
 
+fn pack_owner_frame_core(
+    mut writes: WireWriteProgress,
+    framing: RowFraming,
+    max_frame: u64,
+    first_write_none: bool,
+    auth_end_none: bool,
+    auth_guarded: bool,
+    take f: Frame,
+    grant: bool,
+    check: Option[u64],
+) -> Result[Bytes, std.wsock.Error] {
+    let groups = replace(mut writes.packing, list.new())
+    let rows = replace(mut writes.encoded, list.new())
+    let collect = (list.len(rows) != 0u64 || grant)
+        && list.len(writes.output) != 0u64
+        && option.is_none(check)
+        && held_external_bytes(writes.sending) == 0u64
+        && first_write_none
+        && auth_end_none
+        && !auth_guarded
+        && option.is_none(writes.reader_relay)
+        && option.is_none(writes.reader_named)
+    let mut packet = shared_pack(framing, take f, take groups, take rows)?
+    if collect {
+        append_front_receipts(framing, max_frame, mut packet, mut writes)
+    }
+    Ok(take packet)
+}
+
 fn pack_owner_frame[C: send](
     mut st: WireRow[C],
     take f: Frame,
     grant: bool,
     check: Option[u64],
 ) -> Result[Bytes, std.wsock.Error] {
-    let groups = replace(mut st.work.state.writes.packing, list.new())
-    let rows = replace(mut st.work.state.writes.encoded, list.new())
-    let collect = (list.len(rows) != 0u64 || grant)
-        && list.len(st.work.state.writes.output) != 0u64
-        && option.is_none(check)
-        && held_external_bytes(st.work.state.writes.sending) == 0u64
-        && option.is_none(st.turn.output.first_write)
-        && option.is_none(st.transport.auth_end)
-        && !std.stream_watch.guarded(st.turn.binding.auth_guard)
-        && option.is_none(st.work.state.writes.reader_relay)
-        && option.is_none(st.work.state.writes.reader_named)
-    let mut packet = shared_pack(st.turn.framing, take f, take groups, take rows)?
-    if collect {
-        append_front_receipts(
-            st.turn.framing,
-            st.turn.turn_route.c.max_frame,
-            mut packet,
-            mut st.work.state.writes,
-        )
-    }
-    Ok(take packet)
+    pack_owner_frame_core(
+        mut st.work.state.writes,
+        st.turn.framing,
+        st.turn.turn_route.c.max_frame,
+        option.is_none(st.turn.output.first_write),
+        option.is_none(st.transport.auth_end),
+        std.stream_watch.guarded(st.turn.binding.auth_guard),
+        take f,
+        grant,
+        check,
+    )
 }
 
 fn append_front_receipts(

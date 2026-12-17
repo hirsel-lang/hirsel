@@ -1,6 +1,69 @@
-use super::{leaf, receive};
-use crate::{Body, Callee, FuncId, Inst, RtOp};
+use super::{
+    Refusal, forwarded, homed_slots_with_sites, leaf, live_after, receive, refusal, shape,
+    slot_checks,
+};
+use crate::{Body, Callee, FuncId, Inst, Module, RtOp};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub fn waits_owned(module: &Module, f: FuncId) -> bool {
+    let function = &module.functions[f.index()];
+    let Some(body) = function.body.as_ref() else {
+        return false;
+    };
+    if !body.calls.iter().any(|c| leaf(c.callee).is_some()) {
+        return false;
+    }
+    if refusal(module, function, body).is_some() {
+        return false;
+    }
+    let Ok(recipes) = hirsel_core_layout::compute(&module.types) else {
+        return false;
+    };
+    let form = forwarded(body);
+    let mut leaf_sites = BTreeMap::new();
+    for (k, inst) in form.insts.iter().enumerate() {
+        if let Inst::Call { call } = *inst
+            && let Some(op) = leaf(form.calls[call.index()].callee)
+        {
+            leaf_sites.insert(k, Site::Leaf(RtOp::Returnable(op)));
+        }
+    }
+    if leaf_sites.is_empty() {
+        return false;
+    }
+    let sig = &module.signatures[function.signature.index()];
+    match shape(module, &recipes, &form, sig, leaf_sites, &BTreeMap::new()) {
+        Ok(_) => true,
+        Err(Refusal::LiveAddress) => {
+            let has_extern_view = form.calls.iter().any(|c| {
+                matches!(c.callee, Callee::Direct(g) if module.functions[g.index()].body.is_none())
+                    && {
+                        let s = &module.signatures[c.signature.index()];
+                        s.dest.is_none() && !s.anchors.is_empty()
+                    }
+            });
+            if !has_extern_view {
+                return false;
+            }
+            let wanted: BTreeSet<usize> = form
+                .insts
+                .iter()
+                .enumerate()
+                .filter_map(|(k, inst)| match *inst {
+                    Inst::Call { call } if leaf(form.calls[call.index()].callee).is_some() => {
+                        Some(k)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let live = live_after(&form, &wanted);
+            let (homed, _) = homed_slots_with_sites(&form, &module.signatures, &wanted, &live);
+            !(slot_checks::homed_slot_stores_borrow(module, sig, &form, &homed)
+                || slot_checks::homed_slot_needs_storage_live(module, &form, &homed))
+        }
+        Err(_) => false,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Site {

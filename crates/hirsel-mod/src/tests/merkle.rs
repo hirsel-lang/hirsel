@@ -185,3 +185,46 @@ fn fixup_order_tracks_moved_sites_and_current_values_across_writes() {
         assert_eq!(file.get_ref(), &expected.encode());
     }
 }
+
+#[test]
+fn streamed_file_digest_matches_in_memory_digest_for_sealed_and_malformed_bytes() {
+    use std::io::{Seek, SeekFrom, Write};
+    let sealed = sized(32).encode();
+    let mut cases = vec![sealed.clone()];
+    for at in [0, 40, sealed.len() / 2, sealed.len() - 1] {
+        let mut flipped = sealed.clone();
+        flipped[at] ^= 0x5a;
+        cases.push(flipped);
+    }
+    cases.push(sealed[..sealed.len() - 1].to_vec());
+    cases.push([sealed.as_slice(), &[0]].concat());
+    cases.push(sealed[..8].to_vec());
+    for (case, bytes) in cases.iter().enumerate() {
+        let mut file = tempfile();
+        file.write_all(bytes).unwrap();
+        let streamed = crate::digest_file(&mut file, bytes.len() as u64).unwrap();
+        assert_eq!(streamed, crate::digest(bytes), "case {case}");
+    }
+    let mut longer = tempfile();
+    longer.write_all(&sealed).unwrap();
+    longer.seek(SeekFrom::Start(0)).unwrap();
+    assert!(crate::digest_file(&mut longer, sealed.len() as u64 - 1).is_err());
+}
+
+fn tempfile() -> std::fs::File {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "hirsel-mod-digest-file-test-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    file
+}

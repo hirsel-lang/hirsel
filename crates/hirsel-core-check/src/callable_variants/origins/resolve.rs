@@ -2,7 +2,15 @@ use super::*;
 
 impl<'a> Origins<'a> {
     pub(crate) fn uses(&self, p: u32) -> bool {
-        self.used.contains(&p)
+        self.used_whole.contains(&p) || self.used_ranges.contains_key(&p)
+    }
+    pub(crate) fn uses_word(&self, p: u32, offset: u64) -> bool {
+        self.used_whole.contains(&p)
+            || self.used_ranges.get(&p).is_some_and(|ranges| {
+                ranges
+                    .iter()
+                    .any(|&(start, end)| offset >= start && offset < end)
+            })
     }
     pub(crate) fn word(&mut self, a: Arg, k: u64) -> Option<Origin> {
         let loc = match a {

@@ -48,13 +48,10 @@ pub fn decode_pack(
     chunk_scratch: &Debit<'_>,
 ) -> Result<PackedClosure, AdmissionError> {
     let max_bytes = chunk_scratch.limit_bytes();
-    let raw_scratch = chunk_scratch.scratch();
-    let raw = decompress_pack(compressed, pack_hash, max_bytes, &raw_scratch)?;
-    let decoded = PackedClosure::decode(&raw, chunk_scratch).map_err(|e| {
+    let raw = decompress_pack(compressed, pack_hash, max_bytes, chunk_scratch)?;
+    PackedClosure::decode_owned(raw, chunk_scratch).map_err(|e| {
         AdmissionError::from(e).with_limit_context(None, Some(ObjectKind::Body), Some(pack_hash))
-    })?;
-    drop((raw, raw_scratch));
-    Ok(decoded)
+    })
 }
 
 pub(super) fn merge_groups(

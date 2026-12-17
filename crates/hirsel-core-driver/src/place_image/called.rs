@@ -9,13 +9,51 @@ pub(super) fn retain_called<'a>(
     units: &mut BTreeMap<Identity, Unit>,
     roots: impl Iterator<Item = &'a Identity>,
 ) {
+    retain_called_with_deps(units, roots, None);
+}
+
+pub(super) fn retain_called_verified<'a>(
+    units: &mut BTreeMap<Identity, Unit>,
+    roots: impl Iterator<Item = &'a Identity>,
+    verified_deps: &BTreeMap<Identity, Arc<[ContentHash]>>,
+    revisions: &[(Identity, ContentHash)],
+) {
+    let addr_to_id: BTreeMap<ContentHash, Identity> = revisions
+        .iter()
+        .filter(|(id, _)| verified_deps.contains_key(id))
+        .map(|(id, addr)| (*addr, id.clone()))
+        .collect();
+    retain_called_with_deps(units, roots, Some((verified_deps, &addr_to_id)));
+}
+
+fn retain_called_with_deps<'a>(
+    units: &mut BTreeMap<Identity, Unit>,
+    roots: impl Iterator<Item = &'a Identity>,
+    verified_deps: Option<(
+        &BTreeMap<Identity, Arc<[ContentHash]>>,
+        &BTreeMap<ContentHash, Identity>,
+    )>,
+) {
     let mut called = BTreeSet::new();
     let mut work: Vec<Identity> = roots.cloned().collect();
     while let Some(identity) = work.pop() {
         let Some(unit) = units.get(&identity) else {
             continue;
         };
-        if !called.insert(identity) {
+        if !called.insert(identity.clone()) {
+            continue;
+        }
+        if let Some((deps, addr_to_id)) = verified_deps
+            && matches!(unit.module, UnitModule::Admitted(_))
+            && let Some(edges) = deps.get(&identity)
+        {
+            work.extend(
+                edges
+                    .iter()
+                    .filter_map(|addr| addr_to_id.get(addr))
+                    .filter(|callee| !called.contains(*callee))
+                    .cloned(),
+            );
             continue;
         }
         let module = unit.unbound();

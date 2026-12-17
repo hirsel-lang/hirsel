@@ -118,30 +118,34 @@ impl crate::code_admission::RuntimeRelease {
             crate::program_exports::adapter_identity(&placement.factory.identity);
         let mut precomputed_facts = (options.backend != Backend::Llvm).then(BTreeMap::new);
         let toolchain = &self.recipe().toolchain;
-        let mut export = project_place(
-            &self.closure.export,
-            &place.bodies,
-            &body_source,
-            |identity, module| {
-                let Some(facts) = precomputed_facts.as_mut() else {
-                    return Ok(module);
-                };
-                let module = module.into_module();
-                // Stream non-entry, non-view Core IR. Emission loads cold
-                // modules from the body source as it needs them.
-                let fact = place_members::Facts::compute(&module, toolchain)?;
-                let keep_module = fact.view
-                    || identity == &placement.factory.identity
-                    || identity == &server_adapter_id
-                    || identity == &placement.activation.identity;
-                facts.insert(identity.clone(), Arc::new(fact));
-                Ok(AdmittedModule::owned(if keep_module {
-                    module
-                } else {
-                    Module::default()
-                }))
-            },
-        )?;
+        let mut export = if precomputed_facts.is_none() {
+            project_place_lazy(&self.closure.export, &place.bodies, &body_source)?
+        } else {
+            project_place(
+                &self.closure.export,
+                &place.bodies,
+                &body_source,
+                |identity, module| {
+                    let facts = precomputed_facts
+                        .as_mut()
+                        .expect("non-LLVM projection computes facts");
+                    let module = module.into_module();
+                    // Stream non-entry, non-view Core IR. Emission loads cold
+                    // modules from the body source as it needs them.
+                    let fact = place_members::Facts::compute(&module, toolchain)?;
+                    let keep_module = fact.view
+                        || identity == &placement.factory.identity
+                        || identity == &server_adapter_id
+                        || identity == &placement.activation.identity;
+                    facts.insert(identity.clone(), Arc::new(fact));
+                    Ok(AdmittedModule::owned(if keep_module {
+                        module
+                    } else {
+                        Module::default()
+                    }))
+                },
+            )?
+        };
         let roles = class_install::roles(
             &self.closure.export,
             &self.recipe().toolchain,
@@ -229,6 +233,43 @@ pub(super) fn project_place(
         );
     }
     source.clear_pack_cache();
+    Ok(ExportClosure {
+        units,
+        addresses: Arc::new(addresses),
+    })
+}
+
+pub(super) fn project_place_lazy(
+    serving: &ExportClosure<()>,
+    bodies: &[ContentHash],
+    source: &Arc<BodySource>,
+) -> Result<ExportClosure<AdmittedModule>, NativeStop> {
+    let mut units = BTreeMap::new();
+    let mut addresses = BTreeMap::new();
+    for (identity, unit) in serving
+        .units
+        .iter()
+        .filter(|(_, unit)| bodies.binary_search(&unit.code.body.hash).is_ok())
+    {
+        addresses.insert(identity.clone(), serving.addresses[identity]);
+        for builtin in unit.builtin_identities.iter() {
+            addresses.insert(builtin.clone(), serving.addresses[builtin]);
+        }
+        units.insert(
+            identity.clone(),
+            AssemblyUnit {
+                code: unit.code,
+                module: AdmittedModule::new(source.clone(), unit.code, unit.values.clone()),
+                values: unit.values.clone(),
+                annex: unit.annex.for_source(source),
+                builtins: unit.builtins.clone(),
+                dependencies: Arc::clone(&unit.dependencies),
+                builtin_identities: Arc::clone(&unit.builtin_identities),
+                has_pack_exports: unit.has_pack_exports,
+            },
+        );
+    }
+    debug_assert_eq!(units.len(), bodies.len());
     Ok(ExportClosure {
         units,
         addresses: Arc::new(addresses),

@@ -632,3 +632,107 @@ pub fn digest(bytes: &[u8]) -> ContentHash {
     };
     checked().unwrap_or_else(|_| malformed(bytes))
 }
+
+/// Stream-verify a sealed module file's blocks against its Merkle table without
+/// buffering the entire file in memory. Matches [`digest`] for both valid and
+/// malformed bytes; returns `InvalidData` if the file length differs from
+/// `expected_len`.
+pub fn digest_file(file: &mut std::fs::File, expected_len: u64) -> std::io::Result<ContentHash> {
+    use std::io::{Read, Seek, SeekFrom};
+    let checked = (|| -> std::io::Result<Option<ContentHash>> {
+        if expected_len < HEADER as u64 {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut header = [0u8; HEADER];
+        if file.read_exact(&mut header).is_err() {
+            return Ok(None);
+        }
+        if header[..8] != MAGIC {
+            return Ok(None);
+        }
+        let (geometry_len, _) = front_lengths(&header);
+        let Some(front_len) = HEADER.checked_add(geometry_len) else {
+            return Ok(None);
+        };
+        if front_len as u64 > expected_len {
+            return Ok(None);
+        }
+        let mut front = vec![0u8; front_len];
+        front[..HEADER].copy_from_slice(&header);
+        if file.read_exact(&mut front[HEADER..]).is_err() {
+            return Ok(None);
+        }
+        let Ok((_, layout)) = read_front_with_mode(&front, crate::AdmissionMode::Historical) else {
+            return Ok(None);
+        };
+        if layout.len as u64 != expected_len {
+            return Ok(None);
+        }
+        let table_len = DIGEST * layout.blocks;
+        let table_end = layout.front + table_len;
+        let mut table = vec![0u8; table_len];
+        if file.read_exact(&mut table).is_err() {
+            return Ok(None);
+        }
+        let pad_len = layout.sections[0].0.saturating_sub(table_end);
+        let mut buf = vec![0u8; BLOCK];
+        let mut rem_pad = pad_len;
+        while rem_pad > 0 {
+            let step = rem_pad.min(buf.len());
+            if file.read_exact(&mut buf[..step]).is_err() {
+                return Ok(None);
+            }
+            if !is_all_zero(&buf[..step]) {
+                return Ok(None);
+            }
+            rem_pad -= step;
+        }
+        let mut pos = (table_end + pad_len) as u64;
+        for ((id, index, offset, len), expected) in layout.blocks().zip(table.chunks_exact(DIGEST))
+        {
+            if offset != pos {
+                file.seek(SeekFrom::Start(offset))?;
+                pos = offset;
+            }
+            let len_usize = len as usize;
+            if buf.len() < len_usize {
+                buf.resize(len_usize, 0);
+            }
+            if file.read_exact(&mut buf[..len_usize]).is_err() {
+                return Ok(None);
+            }
+            pos += len as u64;
+            if block_digest(id, index, offset, &buf[..len_usize]).0 != expected {
+                return Ok(None);
+            }
+        }
+        if pos != expected_len {
+            file.seek(SeekFrom::Start(expected_len))?;
+        }
+        let mut extra = [0u8; 1];
+        if file.read(&mut extra)? != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "a packed module changed length while sealed",
+            ));
+        }
+        Ok(Some(composed(&front, &table)))
+    })()?;
+    if let Some(hash) = checked {
+        return Ok(hash);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    ContentHash::of_parts_stream("hirsel.mod.v2.malformed", |hasher| {
+        hasher.part_with(expected_len, |writer| {
+            let copied = std::io::copy(file, writer)?;
+            if copied != expected_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "a packed module changed length while sealed",
+                ));
+            }
+            Ok(())
+        })
+    })
+}

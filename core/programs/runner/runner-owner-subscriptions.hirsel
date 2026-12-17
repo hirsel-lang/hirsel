@@ -62,13 +62,39 @@ fn owner_subscription_hold(
     }
 }
 
+fn wire_end_seat(
+    mut seat: WireServiceSeat,
+    publisher: Option[PublisherPost],
+    mut output: List[WireOutput],
+    sub: u32,
+    take outcome: Outcome,
+) {
+    wire_end_checked_seat(mut seat, publisher, mut output, sub, take outcome, None)
+}
+
 fn wire_end[G: send](
     mut s: WireSession[G],
     mut output: List[WireOutput],
     sub: u32,
     take outcome: Outcome,
 ) {
-    wire_end_checked(mut s, mut output, sub, take outcome, None)
+    wire_end_checked_seat(mut s.seat, s.publisher, mut output, sub, take outcome, None)
+}
+
+fn wire_end_checked_seat(
+    mut seat: WireServiceSeat,
+    publisher: Option[PublisherPost],
+    mut output: List[WireOutput],
+    sub: u32,
+    take outcome: Outcome,
+    check: Option[u64],
+) {
+    let mut generations: List[(u32, u64)] = list.new()
+    if let Some(generation) = sub_generation(seat.subs, sub) {
+        stamp_rows(mut generations, sub, generation)
+    }
+    wire_stop_sub_seat(mut seat, publisher, mut output, sub)
+    wire_queue_checked(mut output, Ended(sub, take outcome), list.new(), take generations, check)
 }
 
 fn wire_end_checked[G: send](
@@ -78,12 +104,7 @@ fn wire_end_checked[G: send](
     take outcome: Outcome,
     check: Option[u64],
 ) {
-    let mut generations: List[(u32, u64)] = list.new()
-    if let Some(generation) = sub_generation(s.seat.subs, sub) {
-        stamp_rows(mut generations, sub, generation)
-    }
-    wire_stop_sub(mut s, mut output, sub)
-    wire_queue_checked(mut output, Ended(sub, take outcome), list.new(), take generations, check)
+    wire_end_checked_seat(mut s.seat, s.publisher, mut output, sub, take outcome, check)
 }
 
 type DeferredSub: send {
@@ -92,13 +113,45 @@ type DeferredSub: send {
     input: SubscriptionInput
 }
 
-fn wire_has_leaving[G: send](s: WireSession[G]) -> bool {
-    for sub in s.seat.pub_subs {
-        if let None = sub_generation(s.seat.subs, sub) {
+fn wire_has_leaving_seat(seat: WireServiceSeat) -> bool {
+    for sub in seat.pub_subs {
+        if let None = sub_generation(seat.subs, sub) {
             return true
         }
     }
     false
+}
+
+fn wire_has_leaving[G: send](s: WireSession[G]) -> bool {
+    wire_has_leaving_seat(s.seat)
+}
+
+fn wire_subscribed_seat(
+    mut seat: WireServiceSeat,
+    publisher: Option[PublisherPost],
+    mut work: WireWork,
+    sub: u32,
+    take input: SubscriptionInput,
+) {
+    let who = option.unwrap(seat.joined)
+    seat.sub_generation += 1u64
+    let generation = seat.sub_generation
+    reserve_seat_entry(mut seat.subs)
+    if wire_has_leaving_seat(seat) {
+        list.push(
+            mut seat.deferred_subs,
+            DeferredSub(sub: sub, generation: generation, input: take input),
+        )
+    } else {
+        reserve_seat_entry(mut seat.pub_subs)
+        let sent = try_input(wire_pub_post(publisher), WireSubscribed(who, sub, generation, take input))
+        if let Error(_) = take sent {
+            wire_end_seat(mut seat, publisher, mut work.state.writes.output, sub, Refused(Overloaded));
+            return
+        }
+        list.push(mut seat.pub_subs, sub)
+    }
+    list.push(mut seat.subs, (sub, generation))
 }
 
 fn wire_subscribed[G: send](
@@ -107,25 +160,7 @@ fn wire_subscribed[G: send](
     sub: u32,
     take input: SubscriptionInput,
 ) {
-    let who = option.unwrap(s.seat.joined)
-    s.seat.sub_generation += 1u64
-    let generation = s.seat.sub_generation
-    reserve_seat_entry(mut s.seat.subs)
-    if wire_has_leaving(s) {
-        list.push(
-            mut s.seat.deferred_subs,
-            DeferredSub(sub: sub, generation: generation, input: take input),
-        )
-    } else {
-        reserve_seat_entry(mut s.seat.pub_subs)
-        let sent = try_input(wire_publisher(s), WireSubscribed(who, sub, generation, take input))
-        if let Error(_) = take sent {
-            wire_end(mut s, mut work.state.writes.output, sub, Refused(Overloaded));
-            return
-        }
-        list.push(mut s.seat.pub_subs, sub)
-    }
-    list.push(mut s.seat.subs, (sub, generation))
+    wire_subscribed_seat(mut s.seat, s.publisher, mut work, sub, take input)
 }
 
 fn entry_reads[G: send, H: shareable + inert + send](r: Registry[G, H], key: Bytes) -> Reads {
@@ -314,18 +349,21 @@ fn wire_plan_subscribe[G: send, H: shareable + inert + send](
     }
 }
 
-fn wire_apply_subscribe[G: send](
-    mut s: WireSession[G],
+fn wire_apply_subscribe_seat(
+    mut seat: WireServiceSeat,
+    origin: Arc[WireServiceGeneration],
+    me: Option[WirePort],
+    publisher: Option[PublisherPost],
     mut work: WireWork,
     sub: u32,
     take input: SubscriptionInput,
 ) -> Result[(), u16] {
-    if wire_admission_closed(work, s.origin.clock) {
-        wire_end(mut s, mut work.state.writes.output, sub, Refused(Overloaded))
+    if wire_admission_closed(work, origin.clock) {
+        wire_end_seat(mut seat, publisher, mut work.state.writes.output, sub, Refused(Overloaded))
         return Ok(())
     }
-    if let Some(_) = s.seat.joined {
-        wire_subscribed(mut s, mut work, sub, take input);
+    if let Some(_) = seat.joined {
+        wire_subscribed_seat(mut seat, publisher, mut work, sub, take input);
         return Ok(())
     }
     let (told, hear): (Sender[Admit], Receiver[Admit]) = channel.new(1u64)
@@ -336,36 +374,36 @@ fn wire_apply_subscribe[G: send](
         },
         _ => latest.new(arc.new(std.http.ReleaseFence(prior: 0u64, latest: 0u64))),
     }
-    let token = latest.new(arc.share(s.origin.quiet))
-    let progress = DrainFlag(latest.handle(token), arc.share(s.origin.quiet))
+    let token = latest.new(arc.share(origin.quiet))
+    let progress = DrainFlag(latest.handle(token), arc.share(origin.quiet))
     let identity = match wire_join_identity(mut work.state.retained.head) {
         Ok(take root) => take root,
         Error(_) => {
-            wire_end(mut s, mut work.state.writes.output, sub, Refused(Overloaded))
+            wire_end_seat(mut seat, publisher, mut work.state.writes.output, sub, Refused(Overloaded))
             return Ok(())
         },
     }
-    reserve_seat_entry(mut s.seat.subs)
-    reserve_seat_entry(mut s.seat.pub_subs)
+    reserve_seat_entry(mut seat.subs)
+    reserve_seat_entry(mut seat.pub_subs)
     let taken = latest.new(arc.new(Taken(n: 0u64)))
-    s.seat.sub_generation += 1u64
-    let generation = s.seat.sub_generation
+    seat.sub_generation += 1u64
+    let generation = seat.sub_generation
     let first = Some(JoinSubscribe(sub: sub, generation: generation, input: take input, plan: None))
-    reserve_seat_entry(mut s.seat.leaving)
+    reserve_seat_entry(mut seat.leaving)
     let lease = match WireJoinLease(
         register: latest.handle(taken),
-        retired: arc.share(s.origin.retired_join),
-        publisher: wire_publisher(s),
+        retired: arc.share(origin.retired_join),
+        publisher: wire_pub_post(publisher),
     ) {
         Ok(take l) => take l,
         Error(_) => {
-            wire_end(mut s, mut work.state.writes.output, sub, Refused(Overloaded));
+            wire_end_seat(mut seat, publisher, mut work.state.writes.output, sub, Refused(Overloaded));
             return Ok(())
         }
     }
-    s.seat.join_lease = Some(take lease)
+    seat.join_lease = Some(take lease)
     let join = Join(
-        to: wire_me(s),
+        to: wire_me_port(me),
         told: take told,
         mark: None,
         closed: None,
@@ -378,90 +416,129 @@ fn wire_apply_subscribe[G: send](
     )
     work.state.writes.join = Some(box.new(take join))
     work.state.retained.fence = Some(take fence)
-    s.seat.progress = Some(take token)
-    s.seat.taken = Some(take taken)
-    s.seat.completes = 0u64
+    seat.progress = Some(take token)
+    seat.taken = Some(take taken)
+    seat.completes = 0u64
     // A fresh join can wait for its id while an old terminal frame is queued.
-    wire_prune_output(mut s, mut work.state.writes.output, Some(sub))
-    s.seat.joining = Some(box.new(WireJoinWait(answer: take hear, sub, generation)))
+    wire_prune_output_seat(mut seat, publisher, mut work.state.writes.output, Some(sub))
+    seat.joining = Some(box.new(WireJoinWait(answer: take hear, sub, generation)))
     Ok(())
 }
 
-fn wire_remove_sub[G: send](mut s: WireSession[G], mut output: List[WireOutput], sub: u32) {
+fn wire_apply_subscribe[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+    sub: u32,
+    take input: SubscriptionInput,
+) -> Result[(), u16] {
+    wire_apply_subscribe_seat(mut s.seat, s.origin, s.me, s.publisher, mut work, sub, take input)
+}
+
+fn wire_remove_sub_seat(
+    mut seat: WireServiceSeat,
+    publisher: Option[PublisherPost],
+    mut output: List[WireOutput],
+    sub: u32,
+) {
     let mut i = 0u64
-    while i < list.len(s.seat.subs) {
-        if s.seat.subs[i].0 == sub {
-            let _ = list.remove(mut s.seat.subs, i)
+    while i < list.len(seat.subs) {
+        if seat.subs[i].0 == sub {
+            let _ = list.remove(mut seat.subs, i)
         } else {
             i += 1u64
         }
     }
-    wire_prune_output(mut s, mut output, Some(sub))
+    wire_prune_output_seat(mut seat, publisher, mut output, Some(sub))
 }
 
-fn wire_stop_sub[G: send](mut s: WireSession[G], mut output: List[WireOutput], sub: u32) {
-    wire_remove_sub(mut s, mut output, sub)
+fn wire_remove_sub[G: send](mut s: WireSession[G], mut output: List[WireOutput], sub: u32) {
+    wire_remove_sub_seat(mut s.seat, s.publisher, mut output, sub)
+}
+
+fn wire_stop_sub_seat(
+    mut seat: WireServiceSeat,
+    publisher: Option[PublisherPost],
+    mut output: List[WireOutput],
+    sub: u32,
+) {
+    wire_remove_sub_seat(mut seat, publisher, mut output, sub)
     let mut at = 0u64
-    while at < list.len(s.seat.deferred_subs) {
-        if s.seat.deferred_subs[at].sub == sub {
-            let _ = list.remove(mut s.seat.deferred_subs, at)
+    while at < list.len(seat.deferred_subs) {
+        if seat.deferred_subs[at].sub == sub {
+            let _ = list.remove(mut seat.deferred_subs, at)
         } else {
             at += 1u64
         }
     }
+}
+
+fn wire_stop_sub[G: send](mut s: WireSession[G], mut output: List[WireOutput], sub: u32) {
+    wire_stop_sub_seat(mut s.seat, s.publisher, mut output, sub)
 }
 
 // A reset drops the join, after the writer retires a unit that can still use
 // that join's read set.
-fn wire_leave[G: send](mut s: WireSession[G]) {
-    while let Some(_) = list.pop(mut s.seat.deferred_subs) {}
-    if let Some(take lease) = replace(mut s.seat.join_lease, None) {
-        if s.seat.holding {
-            list.push(mut s.seat.leaving, take lease)
+fn wire_leave_seat(mut seat: WireServiceSeat) {
+    while let Some(_) = list.pop(mut seat.deferred_subs) {}
+    if let Some(take lease) = replace(mut seat.join_lease, None) {
+        if seat.holding {
+            list.push(mut seat.leaving, take lease)
         }
     }
 }
 
-fn wire_flush_subscriptions[G: send](mut s: WireSession[G], mut work: WireWork) -> List[PubIn] {
+fn wire_leave[G: send](mut s: WireSession[G]) {
+    wire_leave_seat(mut s.seat)
+}
+
+fn wire_flush_subscriptions_seat(
+    mut seat: WireServiceSeat,
+    publisher: Option[PublisherPost],
+    mut work: WireWork,
+) -> List[PubIn] {
     let mut owed: List[PubIn] = list.new()
     if let Some(_) = work.state.writes.check {
         return take owed
     }
-    s.seat.holding = false
-    while let Some(_) = list.pop(mut s.seat.leaving) {}
-    let Some(who) = s.seat.joined else {
+    seat.holding = false
+    while let Some(_) = list.pop(mut seat.leaving) {}
+    let Some(who) = seat.joined else {
         return take owed
     }
     let mut at = 0u64
-    while at < list.len(s.seat.pub_subs) {
-        let sub = s.seat.pub_subs[at]
-        if let None = sub_generation(s.seat.subs, sub) {
+    while at < list.len(seat.pub_subs) {
+        let sub = seat.pub_subs[at]
+        if let None = sub_generation(seat.subs, sub) {
             list.push(mut owed, Unsubscribed(who, sub))
-            let _ = list.remove(mut s.seat.pub_subs, at)
+            let _ = list.remove(mut seat.pub_subs, at)
         } else {
             at += 1u64
         }
     }
-    while list.len(s.seat.deferred_subs) != 0u64 {
+    while list.len(seat.deferred_subs) != 0u64 {
         let DeferredSub(
             sub: sub,
             generation: generation,
             input: take input,
-        ) = list.remove(mut s.seat.deferred_subs, 0u64)
-        reserve_seat_entry(mut s.seat.pub_subs)
+        ) = list.remove(mut seat.deferred_subs, 0u64)
+        reserve_seat_entry(mut seat.pub_subs)
         list.push(mut owed, WireSubscribed(who, sub, generation, take input))
-        list.push(mut s.seat.pub_subs, sub)
+        list.push(mut seat.pub_subs, sub)
     }
-    if list.len(s.seat.subs) == 0u64 {
-        wire_leave(mut s)
-        s.seat.joined = None
-        if let Some(pub_to) = view s.publisher {
+    if list.len(seat.subs) == 0u64 {
+        wire_leave_seat(mut seat)
+        seat.joined = None
+        if let Some(pub_to) = view publisher {
             if is_cross_pub_post(pub_to) {
                 list.push(mut owed, Left(who))
             }
         }
     }
     take owed
+}
+
+fn wire_flush_subscriptions[G: send](mut s: WireSession[G], mut work: WireWork) -> List[PubIn] {
+    wire_flush_subscriptions_seat(mut s.seat, s.publisher, mut work)
 }
 
 fn wire_flush_post(to: PublisherPost, take owed: List[PubIn]) waits {
@@ -561,21 +638,25 @@ fn wire_join_send(mut work: WireWork, to: PublisherPost) waits {
     let _ = wire_join_send_checked(mut work, to)
 }
 
-fn wire_poll_admit[G: send](mut s: WireSession[G], mut work: WireWork) {
+fn wire_poll_admit_seat(
+    mut seat: WireServiceSeat,
+    publisher: Option[PublisherPost],
+    mut work: WireWork,
+) {
     if let Some(_) = work.state.writes.join {
         return
     }
-    if option.is_none(s.seat.joining) {
+    if option.is_none(seat.joining) {
         return
     }
     // Cross-unit Joins drop `Join.told` in `encode_pub_in_to_cross` and receive
     // their admission asynchronously via `WCrossAdmit`.
-    if let Some(pub_to) = view s.publisher {
+    if let Some(pub_to) = view publisher {
         if is_cross_pub_post(pub_to) {
             return
         }
     }
-    let received: Option[Option[Admit]] = match s.seat.joining {
+    let received: Option[Option[Admit]] = match seat.joining {
         Some(pending) => match channel.try_receive(pending.answer) {
             Ok(take a) => Some(Some(take a)),
             Error(Empty) => None,
@@ -586,25 +667,29 @@ fn wire_poll_admit[G: send](mut s: WireSession[G], mut work: WireWork) {
     let Some(take answer) = take received else {
         return
     }
-    let pending = option.unwrap(replace(mut s.seat.joining, None))
+    let pending = option.unwrap(replace(mut seat.joining, None))
     let sub = pending.sub
     match take answer {
         Some(Admit(who: who, round: take register)) if who != 0u64 => {
-            s.seat.joined = Some(who)
+            seat.joined = Some(who)
             work.state.retained.round = Some(take register)
-            list.push(mut s.seat.subs, (sub, pending.generation))
-            list.push(mut s.seat.pub_subs, sub)
+            list.push(mut seat.subs, (sub, pending.generation))
+            list.push(mut seat.pub_subs, sub)
             if let Some(mut named) = work.state.writes.reader_named {
                 if let Some(target_v) = replace(mut named.pending_sync, None) {
-                    let _ = try_input(wire_publisher(s), ReaderSync(who, target_v))
+                    let _ = try_input(wire_pub_post(publisher), ReaderSync(who, target_v))
                 }
             }
         },
         _ => {
-            let _ = replace(mut s.seat.join_lease, None)
-            let _ = replace(mut s.seat.taken, None)
+            let _ = replace(mut seat.join_lease, None)
+            let _ = replace(mut seat.taken, None)
             work.state.retained.fence = None
-            wire_end(mut s, mut work.state.writes.output, sub, Refused(Overloaded))
+            wire_end_seat(mut seat, publisher, mut work.state.writes.output, sub, Refused(Overloaded))
         },
     }
+}
+
+fn wire_poll_admit[G: send](mut s: WireSession[G], mut work: WireWork) {
+    wire_poll_admit_seat(mut s.seat, s.publisher, mut work)
 }
