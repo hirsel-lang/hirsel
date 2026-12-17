@@ -163,7 +163,7 @@ A `wss://` caller passes the halves `tls.connect` returns.
 
 `offer_bearer` builds an offer with `Authorization: Bearer <token>` for a token the
 program holds. `offer_sealed` reserves that field for a `Secret`, and only
-`open_sealed` sends such an offer: `tls.send_secret` writes the request as one message
+`open_sealed` sends such an offer: `tls.send_secret_checked` writes the request as one message
 with the token placed outside program memory (TLS-5), and a half that is not TLS under
 a name the secret covers is `Network(Denied)` before any byte. `open` refuses an
 `offer_sealed` offer with `InvalidRequest`.

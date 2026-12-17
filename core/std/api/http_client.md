@@ -127,7 +127,7 @@ redirects, decoding and pooling to callers. [Fetch](#fetch) below adds them in o
 call. Cookies stay with callers.
 
 The writer sends a request with protected fields or protected body segments
-as one [`tls.send_secret`](tls.md) message, so the runtime writes the
+as one [`tls.send_secret_checked`](tls.md) message, so the runtime writes the
 `Content-Length` or chunk size that counts the secrets. Every secret must cover
 the stream's name before any byte is sent; otherwise, and on plain TCP, the
 request gives `Write(Denied)` with nothing sent. `encode_request` writes public

@@ -23,7 +23,7 @@ Use ordinary `host.recv_bounded` and `host.send_pair` on the returned halves.
 A receive of zero bytes means the peer closed TLS cleanly. Transport EOF
 without a TLS close notification gives `Tls(Truncated)`.
 
-`tls.send_secret(w, wire, secrets, marks, until)` writes one message: the
+`tls.send_secret_checked(w, wire, secrets, marks, until)` writes one message: the
 public `wire` bytes with insertions that `marks` places, in groups of four
 words `[at, kind, a, b]`. Kind 0 inserts `secrets[a]`, kind 1 inserts it
 form-urlencoded, and kinds 2 and 3 insert the decimal or hexadecimal length of
@@ -34,9 +34,10 @@ index `a` as one run (`b >= 1`). Kind 5 inserts the JSON-escaped contents of
 encoded bytes. [TLS-5](../../../docs/spec/tls.md#tls-5-secrets).
 
 Malformed marks raise `Bounds`. Every secret must cover the stream's verified name.
-A plain TCP half or a name outside any secret's patterns gives `Denied` before sending any bytes.
-Failure after a partial commit spends the write half. Later sends on it give
-`Reset`.
+A failure returns `tls.SendFailure` with the network error in `cause` and possible
+commit in `spent`. A plain TCP half or a name outside any secret's patterns gives
+`Denied` with `spent = false` before sending any bytes. A partial commit spends
+the write half. Later sends on it give `Reset`.
 
 To serve TLS on a socket from `host.accept`, call `tls.hello(s, until)`. It reads
 the ClientHello and returns a `Hello`; `tls.server_name(h)` is the client's SNI,
@@ -51,14 +52,14 @@ preference chose, if any. Dropping the `Hello` declines the connection with the
 The key never leaves the provider: it must be a P-256, Ed25519 or 2048 to 4096
 bit RSA PKCS#8 key matching the leaf, else `Tls(Key)`; a chain that is empty,
 longer than 8 entries, malformed, or over a 65,535-byte Certificate message
-gives `Tls(Chain)`. A server half has no verified name, so `send_secret` and
+gives `Tls(Chain)`. A server half has no verified name, so `send_secret_checked` and
 SCRAM on it give `Denied` ([server handshake](../../../docs/spec/tls.md#tls-9-server-handshake)).
 To require a client certificate, call `tls.accept_verified(n, h, chain, key,
 roots, identity, alpn, until)` with PEM `roots` and a `Net` granted a `TlsClient`
 rule for the listener's port and those roots. Use `SingleSan` for a leaf with
 exactly one concrete DNS or IP SAN, or `Expected(name)` to require one matching
 SAN on a leaf that may carry multiple names. The same rule must cover that name.
-`tls.verified_name(w)` returns the bound name and `send_secret` checks its
+`tls.verified_name(w)` returns the bound name and `send_secret_checked` checks its
 patterns against that name. A client that offers no certificate gets
 `Tls(Certificate(Absent))`.
 

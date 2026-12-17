@@ -1,4 +1,4 @@
-//! `tls.send_secret`'s message: plain `wire` bytes with the secret and
+//! `tls.send_secret_checked`'s message: plain `wire` bytes with the secret and
 //! length insertions that `marks` names (TLS-5, "The sink"). The runtime and
 //! the evaluator check the marks from the arguments alone. The native
 //! provider builds the message in memory the program never sees.
