@@ -295,9 +295,10 @@ one estimate per connected dispatcher, worker and class. Discard it on path
 invalidation or disconnect. A worker stream or ownership change invalidates
 earlier evidence. The report carries its age at receipt. Add elapsed desk
 time with saturation, never subtract clocks on different hosts. Ignore
-out-of-order samples. Treat missing evidence, clock rollback and samples at
-least 30 seconds old as cold. Use the class's finite positive initial cost
-while cold. A saturated measurement ranks last.
+out-of-order samples. Treat missing evidence, a reported cost of zero,
+clock rollback and samples at least 30 seconds old as cold. Use the class's
+finite positive initial cost while cold. An invalid exchange interval or
+a saturated measurement ranks last.
 
 A worse sample raises the estimate immediately. For better evidence retain
 a fraction of the excess over the measured baseline, rounding the retained

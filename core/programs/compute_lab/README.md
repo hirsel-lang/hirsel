@@ -8,7 +8,10 @@ its offline receipt checker belongs in a helper's source workspace.
 ## Tower vectors
 
 The MIT [Tower revision](https://github.com/tower-rs/tower/tree/df06d70dbea345facbffb5881fe8647f53bf424d)
-has the same notice at the repository and crate roots. See [LICENSE-Tower](LICENSE-Tower).
+has identical notices for Tower and tower-test. See [LICENSE-Tower](LICENSE-Tower).
+Tower declares tokio-test 0.4. The [tokio-test 0.4.6 notice](https://github.com/tokio-rs/tokio/blob/b1ad42971fd0ea99fbb189127131d7a38d7dd0d5/tokio-test/LICENSE)
+is preserved in [LICENSE-Tokio](LICENSE-Tokio). The mock and clock behavior
+is expressed in Hirsel. No Rust helper implementation is linked.
 The tests use synthetic data. The source files have no additional terms.
 The selectors below follow `local/compute_lab@1/tower/`. The upstream
 assertions supply the oracle. No Rust runtime or reference executable is
@@ -32,9 +35,29 @@ The paused Clock tracks starts and CompleteOnResponse timestamps. Its
 pending multiplier and zero idle baseline reproduce Tower's load oracle
 on the production integer decay function.
 
+## Integer clock oracle
+
+For a 100 ms step, round the product of the preceding nanoseconds and
+904837418 up after dividing by 1000000000. Starting at 10 million ns, the
+two successive rounded values are 9048375 and 8187309. The desk keeps
+the unobserved class at 10 million ns throughout.
+
+Starting at 20 million ns gives 18096749 and 16374616. With the new
+request and the outstanding calls the load multipliers are 2 and 3.
+The two completion durations are (300 − 100) and (400 − 200) ms, each
+200 million ns. One call remains at the first response and none at the
+second, so the multipliers are 2 then 1. Compute keeps the measured
+baseline through 11 seconds of idle time and uses the 20 million ns
+class cost at age 30 seconds. A twofold charge on 2⁶³ ns saturates at
+the maximum unsigned 64-bit value.
+
 ## Compute-specific checks
 
-Run the whole package with `hirsel test core/programs/compute_lab --rerun --json`.
+Compute registers the seeded draw and zero-duration recovery checks in
+its [own manifest](../compute/hirsel.hcfg). Run them with
+`hirsel test core/programs/compute --rerun --json`.
+
+Run the whole lab package with `hirsel test core/programs/compute_lab --rerun --json`.
 The `selection` module checks the different Compute contract. A waiting
 request competes by exact weight and class first. The exhaustive two-worker
 case covers seeds 1 through 16 and all 15 nonempty subsets of four slots.
