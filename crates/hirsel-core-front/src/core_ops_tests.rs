@@ -47,6 +47,11 @@ fn narrow(d:Dir) waits { let _ = host.open_dir_bytes(d, b"x") }
 fn remove(d:Dir) waits { let _ = host.remove_bytes(d, b"x") }
 fn rename(d:Dir) waits { let _ = host.rename_bytes(d, b"x", b"y") }
 fn rename_dir(d:Dir) waits { let _ = host.rename_dir_bytes(d, b"x", b"y") }
+fn regular(d:Dir) waits { let _ = host.open_regular_bytes(d, b"x") }
+fn link(d:Dir, mut b:Bytes) waits { let _ = host.read_link_bytes(d, b"x", mut b) }
+fn executable(d:Dir) waits { let _ = host.create_executable_bytes(d, b"x") }
+fn make_link(d:Dir) waits { let _ = host.create_link_bytes(d, b"x", b"y") }
+fn restrict(d:Dir) waits { let _ = host.dir_restrict(d, 1u8) }
 fn forge() -> host.Component { host.Component(raw: b"x/y") }
 "#,
     );
@@ -61,6 +66,42 @@ fn forge() -> host.Component { host.Component(raw: b"x/y") }
         );
         assert_eq!(resolved.diagnostics[0].rule, "PROG-2", "item {i}");
     }
+    let (index, modules) = canonical(
+        r#"
+fn use_dir(d: Dir, n: host.Component, mut f: HostFile, mut out: Bytes, target: Bytes) waits {
+    let _ = host.open_regular(d, n)
+    let _ = host.classify_executable(mut f)
+    let _ = host.read_link(d, n, mut out)
+    let _ = host.create_executable(d, n)
+    let _ = host.create_link(d, n, target)
+    let _ = host.restrict(d, [host.ReadLinkData, host.ClassifyExecutable])
+}
+"#,
+    );
+    let p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
+    let mut bodies = 0;
+    for (f, item) in p.fns.iter().enumerate().filter(|(_, f)| {
+        f.path.package_is("app", "1")
+            || f.path.0.modules == ["host"]
+                && matches!(
+                    f.path.0.name.as_str(),
+                    "open_regular" | "read_link" | "create_executable" | "create_link" | "restrict"
+                )
+            || f.path.0.modules == ["provide"]
+                && matches!(f.path.0.name.as_str(), "dir_op" | "dir_reply")
+    }) {
+        let mut emitter = Emitter::new();
+        let checked = p.check_lower(f, &mut emitter);
+        assert!(
+            checked.refusals.is_empty() && checked.gaps.is_empty(),
+            "{}: {checked:?}",
+            item.path
+        );
+        wf::module(&emitter.module).unwrap_or_else(|e| panic!("{}: {e}", item.path));
+        bodies += 1;
+    }
+    assert_eq!(bodies, 8);
 }
 
 #[test]
@@ -115,6 +156,20 @@ fn cap6_ambient_kernels_take_authority() {
     let (index, modules) = canonical("");
     let p = Program::declare(&index, &modules);
     crate::body::core_ops::assert_no_ambient_input(&p);
+    use hirsel_core_ir::{HostOp::*, normal::host_tag};
+    for (op, tag, code) in [
+        (OpenRegular, 260, Some(81)),
+        (ClassifyExecutable, 261, Some(82)),
+        (ReadLink, 262, Some(83)),
+        (CreateExecutable, 263, Some(84)),
+        (CreateLink, 264, Some(85)),
+        (DirRestrict, 265, None),
+    ] {
+        assert_eq!(host_tag(&op), tag);
+        assert_eq!(op.provider_code(), code);
+        assert_eq!(op.authority(), &[hirsel_core_ids::launch::GrantKind::Dir]);
+        assert_eq!(op.dir_entry(), code.is_some());
+    }
 }
 
 #[test]

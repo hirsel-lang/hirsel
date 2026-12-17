@@ -476,6 +476,7 @@ fn host_rename_and_sleep_rows_are_replayable_in_evaluator() {
 
 #[test]
 fn host_rename_dir_invariants_in_evaluator() {
+    directory_views();
     let source = r#"fn io(r: Result[(), IoError]) -> u64 {
         match r {
             Ok(()) => 0u64,
@@ -484,6 +485,7 @@ fn host_rename_dir_invariants_in_evaluator() {
             Error(Exists) => 3u64,
             Error(Closed) => 4u64,
             Error(Other(_)) => 5u64,
+            Error(NoSpace) => 6u64,
         }
     }
     fn f(d: Dir) -> u64 waits {
@@ -724,4 +726,203 @@ fn pq_exchange_guest_law() {
         assert_eq!(run.outcome, eval::Outcome::Returned(vec![1]), "{case}");
         assert_eq!(run.used, 0);
     }
+}
+
+fn directory_views() {
+    use hirsel_core_ids::launch::dir_view_slot;
+    use std::fmt::Write;
+    let names = [
+        ("read_link_data", "host.ReadLinkData"),
+        ("classify_executable", "host.ClassifyExecutable"),
+        ("create_executable", "host.CreateExecutable"),
+        ("create_link", "host.CreateLink"),
+    ];
+    let selected = |mask: u8| {
+        names
+            .into_iter()
+            .enumerate()
+            .filter_map(move |(i, n)| (mask & (1 << i) != 0).then_some(n))
+    };
+    let slot = |mask| {
+        dir_view_slot(
+            "root",
+            false,
+            &selected(mask).map(|p| p.0).collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let mut source = String::from(
+        r#"
+    fn name(b: Bytes) -> host.Component { result.unwrap(host.component(clone(b))) }
+    fn probe(d: Dir) -> u64 waits {
+        let mut got = 0u64
+        let mut out: Bytes = list.with_capacity(8)
+        match host.read_link(d, name(b"link"), mut out) {
+            Ok(3) => { if out != b"/xy" { return 64u64 }; got += 1 },
+            Error(Denied) => (),
+            _ => return 65u64
+        }
+        let mut f = result.unwrap(host.open_regular(d, name(b"program")))
+        match host.classify_executable(mut f) {
+            Ok(true) => { got += 2 },
+            Error(Denied) => (),
+            _ => return 66u64
+        }
+        result.unwrap(host.close(take f))
+        match host.create_executable(d, name(b"new")) {
+            Ok(take file) => { result.unwrap(host.close(take file)); got += 4 },
+            Error(WriteError(written: 0, error: Denied)) => (),
+            _ => return 67u64
+        }
+        match host.create_link(d, name(b"alias"), b"../absent") {
+            Ok(()) => { got += 8 },
+            Error(Denied) => (),
+            _ => return 68u64
+        }
+        got
+    }
+    fn check(d: Dir, seed: Dir, ro: bool) -> u64 waits {
+        result.unwrap(host.mkdir(seed, "sub"))
+        let setup = result.unwrap(host.open_dir(seed, "sub"))
+        result.unwrap(host.create_link(setup, name(b"link"), b"/xy"))
+        let file = result.unwrap(host.create_executable(setup, name(b"program")))
+        result.unwrap(host.close(take file))
+        let parent = if ro { host.read_only(d) } else { d }
+        let child = result.unwrap(host.open_dir(parent, "sub"))
+        result.unwrap(host.rename_dir(seed, "sub", "saved"))
+        probe(child)
+    }
+    fn alias(d: Dir, seed: Dir) -> u64 waits {
+        for invalid in [b"", b".", b"..", b"a/b", b"a\x00b"] {
+            if let Ok(take attempted) = host.component(clone(invalid)) {
+                let _ = host.create_link(seed, attempted, b"x")
+                return 19u64
+            }
+        }
+        match host.create_link(d, name(b"link"), b"x") { Error(Denied) => (), _ => return 1u64 }
+        match host.create_link(host.read_only(seed), name(b"link"), b"x") { Error(Denied) => (), _ => return 2u64 }
+        match host.create_link(seed, name(b"link"), b"") { Error(Denied) => (), _ => return 3u64 }
+        match host.create_link(seed, name(b"link"), [1u8, 0u8, 2u8]) { Error(Denied) => (), _ => return 4u64 }
+        let mut too_long: Bytes = list.with_capacity(4096)
+        list.fill(mut too_long, 4096, 65u8)
+        match host.create_link(seed, name(b"link"), too_long) { Error(Denied) => (), _ => return 14u64 }
+        let raw: Bytes = [47u8, 255u8, 120u8]
+        result.unwrap(host.create_link(seed, name(b"link"), raw))
+        let mut short: Bytes = list.with_capacity(3)
+        list.push(mut short, 42u8)
+        match host.read_link(d, name(b"link"), mut short) { Error(NoSpace) => (), _ => return 5u64 }
+        if list.len(short) != 1 || short[0] != 42u8 { return 6u64 }
+        let mut exact: Bytes = list.with_capacity(4)
+        list.push(mut exact, 42u8)
+        if result.unwrap(host.read_link(d, name(b"link"), mut exact)) != 3 { return 7u64 }
+        if exact != [42u8, 47u8, 255u8, 120u8] { return 8u64 }
+        match host.create_executable(seed, name(b"link")) { Error(WriteError(written: 0, error: Exists)) => (), _ => return 9u64 }
+        match host.open_regular(seed, name(b"link")) { Error(Denied) => (), _ => return 10u64 }
+        let mut f = result.unwrap(host.open(seed, "ordinary", CreateNew))
+        match host.classify_executable(mut f) { Error(Denied) => (), _ => return 11u64 }
+        result.unwrap(host.close(take f))
+        let mut opened = result.unwrap(host.open_regular(seed, name(b"ordinary")))
+        result.unwrap(host.rename(seed, "ordinary", "moved"))
+        let mut fresh = result.unwrap(host.create_executable(seed, name(b"ordinary")))
+        match host.read(mut fresh, mut short) { Error(Denied) => (), _ => return 15u64 }
+        match host.write(mut opened, b"x") { Error(WriteError(written: 0, error: Denied)) => (), _ => return 16u64 }
+        let narrowed = result.unwrap(host.restrict(seed, [host.ReadLinkData]))
+        match host.restrict(narrowed, [host.CreateExecutable]) { Error(Denied) => (), _ => return 17u64 }
+        match host.create_link(narrowed, name(b"also"), b"x") { Error(Denied) => (), _ => return 18u64 }
+        result.unwrap(host.close(take fresh))
+        if result.unwrap(host.classify_executable(mut opened)) { return 12u64 }
+        result.unwrap(host.close(take opened))
+        match host.restrict(seed, [host.ReadLinkData, host.ReadLinkData]) { Error(Denied) => (), _ => return 13u64 }
+        0u64
+    }
+    "#,
+    );
+    for subset in 0..16 {
+        let rights = selected(subset).map(|p| p.1).collect::<Vec<_>>().join(", ");
+        writeln!(
+            source,
+            r#"fn subset{subset}(d: Dir, ro: bool) -> u64 waits {{
+            let parent = if ro {{ host.read_only(d) }} else {{ d }}
+            match host.restrict(parent, [{rights}]) {{
+                Error(Denied) => 0u64,
+                Ok(child) => {{
+                    match host.restrict(child, [{rights}]) {{
+                        Ok(_) => 1u64,
+                        _ => 2u64
+                    }}
+                }},
+                _ => 3u64
+            }}
+        }}"#
+        )
+        .unwrap();
+    }
+    let (index, modules) = canonical(&source);
+    let (module, functions) =
+        crate::SourceProgram::from_inputs(&index, &modules, |d| d.package_is("app", "1"));
+    let seed = slot(15);
+    let run = |entry: &str, roots: &[(u32, &str)], args: &[u64], expected: u64, deliveries: u64| {
+        let (report, issued) =
+            eval::run_directories(&module, functions[entry], roots, args, 65536).unwrap();
+        assert_eq!(
+            report.outcome,
+            eval::Outcome::Returned(vec![expected]),
+            "{entry} {roots:?} {args:?}"
+        );
+        assert_eq!(issued, deliveries, "{entry} {roots:?} {args:?}");
+        assert_eq!(report.used, 0);
+    };
+    for mask in 0..16 {
+        let view = slot(mask);
+        for ro in [0, 1] {
+            let effective = if ro == 1 { mask & 3 } else { mask };
+            run(
+                "check",
+                &[(1, &view), (1, &seed)],
+                &[ro],
+                u64::from(effective),
+                3 + u64::from(effective.count_ones()),
+            );
+            for subset in 0..16 {
+                run(
+                    &format!("subset{subset}"),
+                    &[(1, &view)],
+                    &[ro],
+                    u64::from(subset & !effective == 0),
+                    0,
+                );
+            }
+        }
+    }
+    run("alias", &[(1, &slot(1)), (1, &seed)], &[], 0, 8);
+
+    // A served root starts empty. Only the regular open reaches the
+    // provider, even after restriction, descent and a write through a sibling.
+    let entry = "served";
+    let (module, functions) = crate::SourceProgram::lower(
+        r#"// library: std
+fn served(tasks: Tasks) -> u64 waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (root, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 8192, bytes 262144)
+    result.unwrap(host.mkdir(root, "sub"))
+    let f = result.unwrap(host.open(root, "sub/f", CreateNew))
+    result.unwrap(host.close(take f))
+    let parent = result.unwrap(std.dir.restrict(root, []))
+    let child = result.unwrap(std.dir.narrow(parent, "sub"))
+    let leaf = result.unwrap(std.dir.component(b"f"))
+    let mut regular = result.unwrap(std.dir.open_regular(child, leaf))
+    let Error(Denied) = std.dir.classify_executable(mut regular) else { return 1 }
+    let Error(Denied) = std.dir.restrict(child, [host.CreateLink]) else { return 2 }
+    let Error(Denied) = std.dir.create_link(child, leaf, b"/missing") else { return 3 }
+    result.unwrap(host.close(take regular))
+    drop(take root)
+    let _ = result.unwrap(task.join(take server))
+    0
+}"#,
+        None,
+    );
+    let (report, issued) =
+        eval::run_directories(&module, functions[entry], &[], &[1], 1 << 20).unwrap();
+    assert_eq!(report.outcome, eval::Outcome::Returned(vec![0]));
+    assert_eq!(issued, 1);
 }
