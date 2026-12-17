@@ -204,7 +204,7 @@ fn text(input: &mut &[u8]) -> Option<()> {
     std::str::from_utf8(take_field(input)?).ok().map(|_| ())
 }
 
-fn publication_reply(op: u8, tag: u8, mut body: &[u8]) -> Option<()> {
+pub(super) fn publication_reply(op: u8, tag: u8, mut body: &[u8]) -> Option<()> {
     match tag {
         0 if op == STAGE_ASSETS => return Some(()),
         0 => {
@@ -221,6 +221,7 @@ fn publication_reply(op: u8, tag: u8, mut body: &[u8]) -> Option<()> {
             }
         }
         1 => return super::valid_full(body).then_some(()),
+        2 | 3 | INTENT_IN_DOUBT if op == PUBLISH => (),
         4 if body.is_empty() => (),
         4 | 7 | 9 => text(&mut body)?,
         8 => {

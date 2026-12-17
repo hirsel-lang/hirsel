@@ -139,11 +139,12 @@ fn exchange(stream: &mut UnixStream, frame: &[u8]) -> std::io::Result<Answer> {
 }
 
 fn guarded_intent(op: u8) -> bool {
-    matches!(op, UPGRADE | RESOLVE_CUT | ENSURE_FROM)
+    matches!(op, PUBLISH | UPGRADE | RESOLVE_CUT | ENSURE_FROM)
 }
 
 fn valid_management_reply(request: Option<u8>, tag: u8, reply: &[u8]) -> bool {
     match request {
+        Some(PUBLISH) => delegate::publication_reply(PUBLISH, tag, reply).is_some(),
         Some(UPGRADE) => fork::valid_upgrade_reply(tag, reply),
         Some(INSPECT) if tag == OK => fork::valid_inspection(reply),
         Some(REMOVE | INSPECT) if tag != FULL => {
@@ -665,7 +666,7 @@ pub unsafe extern "C" fn hirsel_core_places_call(
             let provider = *entry::hirsel_core_capability_provider(context, grant);
             if hirsel_rt_kernel::recording::owns(&provider)
                 && (guarded_intent(request[0])
-                    || matches!(request[0], INSPECT | PUBLISH | STAGE_ASSETS | 16..=20)
+                    || matches!(request[0], INSPECT | STAGE_ASSETS | 16..=20)
                     || (called && request[0] == REMOVE))
             {
                 return Outcome {

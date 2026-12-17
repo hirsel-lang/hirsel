@@ -106,7 +106,7 @@ def stage(root, hirsel):
         },
         Some(v) if v == b"open" => {
             let tree = places.Tree(package: ".", grants: [], files: [''' + files + '''], assets: None)
-            let publication = match places.publish(app.open, tree) {
+            let publication = match places.publish(app.open, tree, b"publish-00000001", None) {
                 Ok(take value) => take value,
                 Error(Invalid(why)) => {
                     return Ok(Reply(std.http.response(500u16, clone(string.as_bytes(why)), false)?))
@@ -124,6 +124,7 @@ def stage(root, hirsel):
                 Error(Full(ImageBytes(_))) => return Ok(Reply(std.http.response(500u16, b"image bytes", false)?)),
                 Error(Full(Wall)) => return Ok(Reply(std.http.response(500u16, b"wall limit", false)?)),
                 Error(Full(_)) => return Ok(Reply(std.http.response(500u16, b"publication full", false)?)),
+                Error(InDoubt) | Error(Gone) | Error(Conflict) => return Ok(Reply(std.http.response(500u16, b"publication unresolved", false)?)),
                 Error(Busy) => return Ok(Reply(std.http.response(500u16, b"publication busy", false)?)),
                 Error(Unavailable) => return Ok(Reply(std.http.response(500u16, b"publication unavailable", false)?)),
             }

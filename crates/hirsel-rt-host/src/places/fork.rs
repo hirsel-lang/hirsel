@@ -125,7 +125,7 @@ pub fn check_management_reply_shapes() -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
-    for op in [UPGRADE, RESOLVE_CUT, ENSURE_FROM] {
+    for op in [super::PUBLISH, UPGRADE, RESOLVE_CUT, ENSURE_FROM] {
         assert_eq!(delegate::transport_status(op, 24), 25);
         assert_eq!(delegate::transport_status(op, 23), 25);
         assert_eq!(delegate::transport_status(op, 21), 5);

@@ -60,9 +60,10 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     let Ok(()) = places.put(hub, upload, digest, 0, b"abc") else { return Error(Exit(status: 45)) }
     let Ok(assets) = places.finish_assets(hub, upload) else { return Error(Exit(status: 46)) }
     let release = places.Tree(package: ".", grants: list.new(), files: list.new(), assets: Some(assets))
-    let Ok(a) = places.publish(hub, release) else {
+    let Ok(a) = places.publish(hub, release, b"publish-00000000", None) else {
         return Error(Exit(status: 16))
     }
+    let Error(InDoubt) = places.publication(hub, b"publish-00000000") else { return Error(Exit(status: 16)) }
     for limited in [
         places.within(hub, b"a/"),
         places.within(hub, b""),
@@ -70,16 +71,16 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         places.on(hub, a.template),
         places.within(places.ensure_only(hub), b"a/"),
     ] {
-        let Error(Denied(..)) = places.publish(limited, tree) else { return Error(Exit(status: 47)) }
+        let Error(Denied(..)) = places.publish(limited, tree, b"publish-00000001", None) else { return Error(Exit(status: 47)) }
         let Error(Denied(..)) = places.begin_assets(limited, manifest) else { return Error(Exit(status: 48)) }
         let Error(Denied(..)) = places.need(limited, upload, 0) else { return Error(Exit(status: 49)) }
         let Error(Denied(..)) = places.put(limited, upload, digest, 0, b"abc") else { return Error(Exit(status: 50)) }
         let Error(Denied(..)) = places.finish_assets(limited, upload) else { return Error(Exit(status: 51)) }
     }
-    let Ok(b) = places.publish(hub, tree) else {
+    let Ok(b) = places.publish(hub, tree, b"publish-00000002", None) else {
         return Error(Exit(status: 16))
     }
-    match places.publish(hub, tree) {
+    match places.publish(hub, tree, b"publish-00000003", None) {
         Error(Red(rows)) if list.len(rows) == 1 && rows[0] == "t" => {},
         _ => return Error(Exit(status: 16)),
     }
@@ -127,7 +128,9 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     let Error(InDoubt) = places.upgrade(target, b"a/x", before.place, before.activation, id, fates) else {
         return Error(Exit(status: 58))
     }
-    match places.remove(places.on(places.on(hub, a.template), b.template), b"k", first.place) {
+    let selected = places.on(hub, a.template)
+    let Error(Denied) = places.remove(places.on(selected, b.template), b"k", first.place) else { return Error(Exit(status: 59)) }
+    match places.remove(selected, b"k", first.place) {
         Ok(()) => {},
         _ => return Error(Exit(status: 21)),
     }
@@ -148,7 +151,7 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
             return Error(Exit(status: 33))
         }
     }
-    let Error(Denied(..)) = places.publish(pool, tree) else {
+    let Error(Denied(..)) = places.publish(pool, tree, b"publish-00000004", None) else {
         return Error(Exit(status: 34))
     }
     let Ok(Created(..)) = places.ensure(places.in_pool(pool, "project-42"), b"a/z", b"seed") else {
@@ -321,6 +324,7 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
                     2 => {}
                     subtag => panic!("unexpected staging subtag {subtag}"),
                 },
+                5 if frame[25] == 2 => reply = vec![25],
                 5 => {
                     publishes += 1;
                     if publishes < 3 {
@@ -410,19 +414,21 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     let mut listing = vec![3, 0];
     listing.extend_from_slice(&10u64.to_le_bytes());
     listing.extend_from_slice(&suffix(Some(b"a/"), None));
-    let mut publish = vec![5];
-    let mut tree = Vec::new();
-    field(&mut tree, b"");
-    field(&mut tree, b".");
-    tree.extend_from_slice(&0u64.to_le_bytes());
-    tree.extend_from_slice(&0u64.to_le_bytes());
-    field(&mut publish, &tree);
-    publish.extend_from_slice(&suffix(None, None));
-    let stage = |body: &[u8]| {
-        let mut frame = vec![14];
+    let framed = |tag: u8, body: &[u8]| {
+        let mut frame = vec![tag];
         field(&mut frame, body);
         frame.extend_from_slice(&suffix(None, None));
         frame
+    };
+    let stage = |body: &[u8]| framed(14, body);
+    let publish = |id: &[u8; 16], assets: &[u8]| {
+        let mut tree = id.to_vec();
+        tree.push(0);
+        field(&mut tree, assets);
+        field(&mut tree, b".");
+        tree.extend_from_slice(&0u64.to_le_bytes());
+        tree.extend_from_slice(&0u64.to_le_bytes());
+        framed(5, &tree)
     };
     let mut manifest = vec![0];
     manifest.extend_from_slice(&1u64.to_le_bytes());
@@ -441,12 +447,6 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     put.extend_from_slice(b"abc");
     let mut finish = vec![3];
     finish.extend_from_slice(&[7; 16]);
-    let mut release = vec![5];
-    let mut selected = Vec::new();
-    field(&mut selected, &[7; 16]);
-    selected.extend_from_slice(&tree[8..]);
-    field(&mut release, &selected);
-    release.extend_from_slice(&suffix(None, None));
     let mut inspect = vec![15];
     field(&mut inspect, b"a/x");
     inspect.extend_from_slice(&suffix(Some(b"a/"), None));
@@ -497,9 +497,10 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         stage(&need),
         stage(&put),
         stage(&finish),
-        release,
-        publish.clone(),
-        publish,
+        publish(b"publish-00000000", &[7; 16]),
+        framed(5, b"publish-00000000\x02"),
+        publish(b"publish-00000002", b""),
+        publish(b"publish-00000003", b""),
         inspect,
         upgrade.clone(),
         upgrade.clone(),
@@ -547,7 +548,7 @@ pub fn main(sessions: places.Places) -> Result[(), Exit] waits {
     let Error(Denied) = places.inspect(sessions, broken) else { return Error(Exit(status: 9)) }
     let Error(Denied) = places.ensure_from(sessions, broken, b"", key, reach.place, Latest, b"fork-00000000001") else { return Error(Exit(status: 10)) }
     let Error(Denied) = places.ensure_from(sessions, key, b"", broken, reach.place, Latest, b"fork-00000000001") else { return Error(Exit(status: 11)) }
-    let Error(Denied(..)) = places.publish(places.within(sessions, partition), places.Tree(package: ".", grants: list.new(), files: list.new(), assets: None)) else { return Error(Exit(status: 12)) }
+    let Error(Denied(..)) = places.publish(places.within(sessions, partition), places.Tree(package: ".", grants: list.new(), files: list.new(), assets: None), b"publish-00000005", None) else { return Error(Exit(status: 12)) }
     let Ok(found) = places.inspect(selected, key) else { return Error(Exit(status: 13)) }
     if found.place != reach.place || found.activation != 3u64 { return Error(Exit(status: 14)) }
     let Error(Denied) = places.remove(selected, key, reach.place) else { return Error(Exit(status: 15)) }

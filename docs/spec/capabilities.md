@@ -288,7 +288,7 @@ operations of a `Places` grant. Forking through `ensure_from` additionally requi
 [explicit class approval](launch.md#ensure_from); it confers no Store or backup grant. Their provider is the platform host that granted the class, reached
 through the launcher's `places` service. Each waits, and its issue and delivery pass the
 replay point ([CAP-8](#cap-8-the-replay-point)). [Place classes](launch.md#place-classes)
-states what each one answers. A Published class adds `places.publish` and `places.upgrade`, which
+states what each one answers. A Published class adds `places.publish`, `places.publication` and `places.upgrade`, which
 are provider operations of the same grant, and the narrowing `places.on`
 ([Published classes](launch.md#published-classes)). `publish` takes
 source and `on` takes the hash of a recipe the host admitted itself, so the sentence below
@@ -318,7 +318,8 @@ pub type TreeFile: codec + send { path: String, content: Bytes }
 pub type PinUse: codec + send = NeedsApproval | SuppliedPure
 pub type PinRow: codec + send { id: String, root: Inline[u8, 32], usage: PinUse }
 pub type Published: codec + send { template: Template, describe: Bytes, pins: List[PinRow] }
-pub type PublishRefused: codec + send = Uncompiled(String) | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable
+pub type PublicationGuard: codec + send = None | Installed(Bytes)
+pub type PublishRefused: codec + send = Uncompiled(String) | Conflict | Gone | InDoubt | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable
 pub type Moved: codec + send = Moved | Current
 pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable | Conflict | InDoubt
 pub type HeldFate: codec + key + send = Release | Cancel
@@ -335,7 +336,8 @@ pub fn cut_id_bytes(id: CutId) -> Bytes
 pub fn cut_id_of_bytes(raw: Bytes) -> Result[CutId, ForkRefused]
 pub fn remove(p: Places, key: Bytes, expected: PlaceKey) -> Result[(), Refused] waits
 pub fn list(p: Places, after: Option[PlaceKey], limit: u32) -> Result[List[Child], Refused] waits
-pub fn publish(p: Places, tree: Tree) -> Result[Published, PublishRefused] waits
+pub fn publish(p: Places, tree: Tree, request_id: Bytes, guard: PublicationGuard) -> Result[Published, PublishRefused] waits
+pub fn publication(p: Places, request_id: Bytes) -> Result[Published, PublishRefused] waits
 pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, activation: u64, request_id: Bytes, fates: Fates) -> Result[Moved, MoveRefused] waits
 
 pub fn seed_bytes(s: Seed) -> Bytes
@@ -405,9 +407,9 @@ key was built, so a caller that builds composite keys must make them prefix-free
 keys of the form tenant id followed by session id, `within(sessions, "ab")` also reaches
 the sessions of tenant `abc`. In `hirsel.ai/tenants@1`, keys are built only by `keys.join`, which
 writes each component length-prefixed, and `keys.prefix` returns the encoded leading
-components to narrow by ([TEN-1](tenants.md#ten-1-keys)). `on` keeps one template of an
-Published class ([Published classes](launch.md#published-classes)): narrowing to two different templates
-leaves none, so `ensure`, `ensure_from`, `list` and `upgrade` then answer `Error(Denied)`
+components to narrow by ([TEN-1](tenants.md#ten-1-keys)). `on` keeps one template of a
+[Published class](launch.md#published-classes). Narrowing to two different templates
+leaves no permitted operations. Every call, including `remove`, then answers `Error(Denied)`
 without a host effect, as `upgrade` does through a grant with no template. A Published class
 requires `.on` for `ensure_from`; the host checks current and historical template scope.
 `in_pool` keeps one manager partition: a label of 1–64 bytes of `[a-z0-9][a-z0-9_-]*`,

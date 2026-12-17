@@ -3820,7 +3820,8 @@ pub type TreeFile: codec + send { path: String, content: Bytes }
 pub type PinUse: codec + send = NeedsApproval | SuppliedPure
 pub type PinRow: codec + send { id: String, root: Inline[u8, 32], usage: PinUse }
 pub type Published: codec + send { template: Template, describe: Bytes, pins: List[PinRow] }
-pub type PublishRefused: codec + send = Uncompiled(String) | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable
+pub type PublicationGuard: codec + send = None | Installed(Bytes)
+pub type PublishRefused: codec + send = Uncompiled(String) | Conflict | Gone | InDoubt | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable
 pub type Moved: codec + send = Moved | Current
 pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable | Conflict | InDoubt
 
@@ -3831,7 +3832,8 @@ pub fn finish_packages(p: Places, upload: Upload) -> Result[(), PublishRefused] 
 pub fn need(p: Places, upload: Upload, cursor: u64) -> Result[AssetPage, PublishRefused] waits
 pub fn put(p: Places, upload: Upload, digest: Inline[u8, 32], offset: u64, chunk: Bytes) -> Result[(), PublishRefused] waits
 pub fn finish_assets(p: Places, upload: Upload) -> Result[AssetSet, PublishRefused] waits
-pub fn publish(p: Places, tree: Tree) -> Result[Published, PublishRefused] waits
+pub fn publish(p: Places, tree: Tree, request_id: Bytes, guard: PublicationGuard) -> Result[Published, PublishRefused] waits
+pub fn publication(p: Places, request_id: Bytes) -> Result[Published, PublishRefused] waits
 pub fn on(p: Places, template: Template) -> Places
 pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, activation: u64, request_id: Bytes, fates: Fates) -> Result[Moved, MoveRefused] waits
 ```
@@ -3880,9 +3882,25 @@ limits `ensure`'s.
 
 **`publish`.** The Hub supplies source and an optional staged file set. It never supplies a recipe, a
 code object, an image or a verdict ("What an untrusted author submits"), and the grant
-list in its tree is a request the host checks, never a statement the host trusts. One
-`publish` is one admission. Every step below reads bytes the launcher built or the host
-computed, a refusal at any step records nothing, and nothing holds for a person:
+list in its tree is a request the host checks, never a statement the host trusts.
+
+The Hub chooses a fresh 16-byte request ID and retains it with the exact tree and
+guard. An installed Hub supplies `Installed(revision)` with its 32-byte installation
+head. An ordinary Hub supplies `None`. Inside the tag 5 field, the ID precedes one
+byte selecting ordinary publication (0), installed publication (1, followed by
+the revision), or readback (2, no further bytes). A submission continues with the
+length-prefixed asset handle and tree.
+
+Before dispatch the Catalog durably records the intent digest, Hub birth and
+activation, issuer, class birth and line, installation guard, toolchain, package
+roots and file generation. One unresolved request excludes another publication
+of that class and a successor installation. `places.publication(p, request_id)`
+returns `Gone` for an unknown ID, `InDoubt` for pending work, or the recorded
+answer. A different Hub, issuer or birth cannot use the receipt. Replay the
+identical request to resume pending admission. A changed request conflicts.
+The template and successful reply commit together. A lost reply never requires
+a new ID. A terminal refusal records the answer without changing the templates.
+Each admission uses the following checks.
 
 1. **The tree.** `Tree` follows the rules of `launcher.Tree` and has no `--dir` binding.
    A tree over `host.operator.source_bytes` answers `Error(Full(SourceBytes(n)))`.
@@ -3924,14 +3942,14 @@ bytes ("Describe launch") and the checked usage for each exact package pin in th
 lock, in receipt order. An asset-only change can reuse the checked backend. The Catalog rechecks
 the class line, binding approvals, toolchain and tenant quota at commit. A
 tree whose template the class already holds answers from the class row and compiles
-nothing. Concurrent calls for the same tree, file set and held package roots share one admission.
+nothing. Concurrent calls for the same request share one admission.
 
 **Templates held.** The class holds at most `templates` templates. A template that a
 child runs, or that a child is moving to, is never dropped. Any other template is kept
 as a cache: when a `publish` needs a place, the host drops the one least recently
 published or used, and with none to drop answers `Error(Full(Templates(n)))`. An
 operation that names a dropped template answers `Error(Unpublished)`, and publishing its
-tree again gives the same `Template`. The class's templates are roots of the launcher's
+tree again under a fresh request ID gives the same `Template`. The class's templates are roots of the launcher's
 collection ("Collect") beside `groups`, `deploys` and `pins`.
 
 **`ensure`.** Through `on(p, template)`, `ensure` is the transaction of "`ensure`" with
@@ -4088,7 +4106,7 @@ build. The Hub's publish step turns one proposal into one template and one move:
    `grants` the tree asks for, and every file. The workspace includes its `hirsel.lock`,
    and each root the lock pins must be one of the line's `package_roots` or be supplied
    through class-scoped package staging and proven pure by the build.
-2. **Publish.** It calls `places.publish(p, tree)`. One tree gives one `Template`, and a
+2. **Publish.** It calls `places.publish(p, tree, request_id, guard)`. One tree gives one `Template`, and a
    tree the class holds answers from the class row, so a step that runs again after a
    crash or a lost answer compiles nothing twice.
 3. **The entries.** It reads `Published.describe` and checks each entry the Hub calls on
