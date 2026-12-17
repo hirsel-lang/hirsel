@@ -215,8 +215,9 @@ fn wasm_differential_smoke() {
     );
 }
 
-#[path = "support/spans.rs"]
-mod spans;
+mod spans {
+    include!("../../hirsel-core-program-tests/tests/support/spans.rs");
+}
 
 #[test]
 fn span_residue_wasm_parity() {

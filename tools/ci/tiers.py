@@ -80,7 +80,7 @@ FIXED = (
     "//:hirsel-pkg-registry-unittest",
     "//:hirsel-core-net-unittest", "//:hirsel-rt-reactor-unittest", "//:test-wasm32-compute-dx",
     "//:test-compute-parity", "//:test-native-compute",
-    "//:hirsel-core-program-tests-test-wasm_differential", "//:core-wasm-parity-smoke",
+    "//:hirsel-core-program-tests-wasm-test-differential", "//:core-wasm-parity-smoke",
 )
 DESCRIPTION = 140
 # More affected leaves than this beyond the fixed set make tier M run the fixed set only (B1 measured
