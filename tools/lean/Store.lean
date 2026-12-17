@@ -25,6 +25,11 @@ structure StoreId where
   lo : UInt64
   deriving DecidableEq, Repr, Inhabited
 
+structure Branch where
+  store : StoreId
+  id : UInt32
+  deriving DecidableEq, Repr, Inhabited
+
 structure CallId where
   store : StoreId
   branch : UInt32

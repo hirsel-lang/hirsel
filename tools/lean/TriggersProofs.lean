@@ -21,6 +21,23 @@ def localId (id : Id) (tx : T) : Prop :=
 
 instance (id : Id) (tx : T) : Decidable (localId id tx) := by unfold localId; infer_instance
 
+@[simp] theorem run_read_owned_on (id : Id) (tx : T) :
+    run (read_owned_with_key_on Tables.handle ⟨tx.info.id.store, tx.info.id.branch⟩ id) tx =
+      (if localId id tx then
+        match tx.data.rows.get id.key with
+        | some row => (.ok (.ok (some (id.key, row))), tx)
+        | none => (.ok (.ok none), tx)
+       else (.ok (.error .StaleAttempt), tx)) := by
+  by_cases h : localId id tx
+  · rw [ite_eq_left h]
+    obtain ⟨h₁, h₂, h₃⟩ := h
+    cases hr : tx.data.rows.get id.key <;>
+      simp [Id.key, h₁, h₂, h₃] at hr <;>
+      simp [read_owned_with_key_on, stored, Tables.handle, Id.key, h₁, h₂, h₃, hr]
+  · have ho : (id.store_hi ≠ tx.info.id.store.hi ∨ id.store_lo ≠ tx.info.id.store.lo) ∨
+        id.branch ≠ tx.info.id.branch := by unfold localId at h; grind
+    simp [read_owned_with_key_on, h, ho]
+
 @[simp] theorem run_read (id : Id) (tx : T) :
     run (read_with_key Tables.handle id) tx =
       (if localId id tx then
@@ -28,20 +45,13 @@ instance (id : Id) (tx : T) : Decidable (localId id tx) := by unfold localId; in
         | some row => (.ok (.ok (id.key, row)), tx)
         | none => (.ok (.error .StaleAttempt), tx)
        else (.ok (.error .StaleAttempt), tx)) := by
-  by_cases h : localId id tx
-  · rw [ite_eq_left h]
-    obtain ⟨h₁, h₂, h₃⟩ := h
-    cases hr : tx.data.rows.get id.key <;>
-      simp [Id.key, h₁, h₂, h₃] at hr <;>
-      simp [read_with_key, read_owned_with_key, stored, Tables.handle, Id.key, h₁, h₂, h₃, hr]
-  · have ho : (id.store_hi ≠ tx.info.id.store.hi ∨ id.store_lo ≠ tx.info.id.store.lo) ∨
-        id.branch ≠ tx.info.id.branch := by unfold localId at h; grind
-    simp [read_with_key, read_owned_with_key, h, ho]
+  by_cases h : localId id tx <;> cases hr : tx.data.rows.get id.key <;>
+    simp [read_with_key, read_owned_with_key, h, hr]
 
 theorem fence_stale (a : Attempt) (tx : T) (row : StoredSubRow)
     (h : tx.data.rows.get a.id.key = some row) (hne : row.attempt ≠ a.number) :
     run (fence Tables.handle a) tx = (.ok (.error .StaleAttempt), tx) := by
-  by_cases ho : localId a.id tx <;> simp [fence, current_with_key, current_attempt, ho, h, hne]
+  by_cases ho : localId a.id tx <;> simp [fence, fence_on, current_attempt, ho, h, hne]
 
 theorem finish_stale (a : Attempt) (t : Terminal) (tx : T) (row : StoredSubRow)
     (h : tx.data.rows.get a.id.key = some row) (hne : row.attempt ≠ a.number) :
