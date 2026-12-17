@@ -345,6 +345,15 @@ packaging. `--cc PROGRAM` selects a C driver to supply another recipe.
 `--target aarch64-unknown-linux-gnu` builds for AArch64; `run` and `test` then need
 `--emulator QEMU` and `--sysroot DIR` for the AArch64 runtime libraries.
 
+## Call compute from a native host
+
+Use `hirsel build DIR --product compute --emit staticlib -o OUT` to build
+a [native library](spec/sdk.md#native-compute-library) and C header for the
+host. Use `hirsel sdk swift DIR --product compute -o OUT` to generate an Apple
+package. The compiler needs an installed Compute kit. Hosting the library
+requires no Wasm engine. Check the [qualification table](spec/sdk.md#native-compute-qualification)
+before shipping on a particular target.
+
 ## Record and replay
 
 `hirsel run app --record session.tape [grants] [-- arguments...]` runs the

@@ -67,6 +67,18 @@ pub(crate) enum Violation {
 }
 
 pub(crate) fn check(row: &Row, target: Target, bytes: &[u8]) -> Result<(), Vec<Violation>> {
+    check_object(row.entry, row.providers, &[], target, bytes)
+}
+
+/// Common closed-object policy. Required providers must actually be linked,
+/// while optional intrinsics depend on instruction selection for this target.
+pub(crate) fn check_object(
+    entry_name: &str,
+    required: &[&'static str],
+    optional: &[&str],
+    target: Target,
+    bytes: &[u8],
+) -> Result<(), Vec<Violation>> {
     let file =
         object::File::parse(bytes).map_err(|e| vec![Violation::Unreadable(e.to_string())])?;
     let arch = match target.arch() {
@@ -98,12 +110,16 @@ pub(crate) fn check(row: &Row, target: Target, bytes: &[u8]) -> Result<(), Vec<V
         let name = raw.strip_prefix(prefix);
         if symbol.is_undefined() {
             match name {
-                Some(name) if row.providers.contains(&name) || INTRINSICS.contains(&name) => {
+                Some(name)
+                    if required.contains(&name)
+                        || optional.contains(&name)
+                        || INTRINSICS.contains(&name) =>
+                {
                     imported.insert(name);
                 }
                 _ => found.push(Violation::Import(name.unwrap_or(raw).into())),
             }
-        } else if name == Some(row.entry) {
+        } else if name == Some(entry_name) {
             entry = true;
             if symbol.kind() != SymbolKind::Text {
                 found.push(Violation::EntryNotCode);
@@ -115,7 +131,7 @@ pub(crate) fn check(row: &Row, target: Target, bytes: &[u8]) -> Result<(), Vec<V
     if !entry {
         found.push(Violation::NoEntry);
     }
-    for provider in row.providers {
+    for provider in required {
         if !imported.contains(*provider) {
             found.push(Violation::MissingProvider(provider));
         }

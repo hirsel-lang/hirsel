@@ -316,6 +316,11 @@ impl CompilerFlags {
                 Opt::ProfileFront => flags.profile_front = true,
                 Opt::Image(v) => flags.image_path = Some(PathBuf::from(v)),
                 Opt::ComputeState(_) => raw.push((12, String::new())),
+                // A package build selects its product before reading native
+                // flags; only an App build can still carry it here.
+                Opt::Product(_) => {
+                    return Err("--product selects a package build product, not an App's".into());
+                }
                 Opt::DebugOut(_)
                 | Opt::Dependents(_)
                 | Opt::FixMaybe

@@ -107,3 +107,86 @@ fn prof_run_shares_native_build_options_and_keeps_guest_arguments() {
     );
     assert_eq!(request.arguments, ["--opt-goal", "speed"]);
 }
+
+#[test]
+fn product_selects_build_and_swift_products_once() {
+    use crate::CompilerOption;
+    let parse = |args: &[&str]| parse(args.iter().map(|word| (*word).to_owned()));
+    let Action::Invoke(Invocation::Compiler(build)) = parse(&[
+        "build",
+        "pkg",
+        "--product",
+        "compute",
+        "--emit",
+        "staticlib",
+        "--target",
+        "aarch64-apple-ios",
+        "--state",
+        "a@1/m/T",
+    ])
+    .unwrap() else {
+        panic!("expected a compiler request");
+    };
+    assert!(
+        build
+            .options
+            .contains(&CompilerOption::Product("compute".into()))
+    );
+    assert!(
+        build
+            .options
+            .contains(&CompilerOption::ComputeState("a@1/m/T".into()))
+    );
+    let Action::Invoke(Invocation::Sdk(swift)) = parse(&[
+        "sdk",
+        "swift",
+        "pkg",
+        "--product",
+        "compute",
+        "--state",
+        "a@1/m/T",
+        "-o",
+        "out",
+    ])
+    .unwrap() else {
+        panic!("expected an SDK request");
+    };
+    assert!(
+        swift
+            .options
+            .contains(&SdkOption::Product("compute".into()))
+    );
+    assert!(
+        swift
+            .options
+            .contains(&SdkOption::ComputeState("a@1/m/T".into()))
+    );
+    for args in [
+        &["build", "--product", "compute", "--product", "place"][..],
+        &[
+            "sdk",
+            "swift",
+            "pkg",
+            "--product",
+            "compute",
+            "--product",
+            "compute",
+        ],
+        &["build", "--product"],
+    ] {
+        assert!(parse(args).is_err(), "{args:?}");
+    }
+    for command in [
+        &["run"][..],
+        &["test"],
+        &["sdk", "ts", "pkg"],
+        &["sdk", "hirsel", "pkg"],
+    ] {
+        let args: Vec<_> = command
+            .iter()
+            .chain(&["--product", "compute"])
+            .copied()
+            .collect();
+        assert!(parse(&args).is_err(), "{command:?}");
+    }
+}

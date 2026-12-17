@@ -10,6 +10,7 @@ Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cl
 | Places: Store, Runner, and SDKs | Linux qualified; macOS in qualification | [Place Store](https://hirsel.ai/docs/place-store/) · [Places](PLACES.md) |
 | Testing, simulation, and formal verification | Working; new runtime surfaces lag on tape recording | [Testing and simulation](https://hirsel.ai/docs/testing-and-simulation/) · [Verification](https://hirsel.ai/docs/verification/) |
 | Multi-host Fleet and public registry | Preview | [Fleet and scaling](https://hirsel.ai/docs/fleet-and-scaling/) · [Packages](https://hirsel.ai/docs/packages/) |
+| Native compute library for C and Swift | Experimental, no target qualified | [Native compute library](spec/sdk.md#native-compute-library) |
 | Windows WSL2 and iOS embed | Preview / early; native Windows not planned | [Install](https://hirsel.ai/docs/install/) · [Embed](spec/embed.md) |
 
 ## Toward 1.0

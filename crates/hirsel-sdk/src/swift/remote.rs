@@ -1,5 +1,5 @@
 //! Source-only Swift packages from Describe and the reflected Runner contract.
-use super::{Error, codec, upper_camel};
+use super::{Error, codec, export_identifier, upper_camel};
 use crate::binding::BindingIr;
 use crate::binding::SlotAccess;
 use crate::contract::{CLIENT_CONTRACT_DIGEST, ClientSchema, ROW_KEY_TABLE_ID, SUBPROTOCOL};
@@ -302,17 +302,6 @@ fn descriptor(swift: &mut String, entry: &Value, prefix: &str, i: usize) -> Resu
         "granted" | "transact" | "compute" => format!("CallBinding({args}, result: {result})"),
         other => return Err(format!("unknown Place entry kind {other}").into()),
     })
-}
-
-fn export_identifier(source: &str) -> String {
-    let verbatim = !matches!(
-        source,
-        "" | "_" | "Self" | "self" | "super" | "Type" | "Protocol"
-    ) && !source.as_bytes()[0].is_ascii_digit()
-        && source
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_');
-    format!("`{}`", crate::stubs::export_ident(source, verbatim))
 }
 
 #[derive(Default)]

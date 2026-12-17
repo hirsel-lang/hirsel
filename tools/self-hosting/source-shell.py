@@ -375,7 +375,7 @@ def exercise_workers(observe, compare):
     compare("test_report", b"\0" + failure(7, b"a") + failure(4, b"b") + failure(2, b"a"))
     compare("test_report", b"\0" + b"".join(failure(i, str(i % 23).encode()) for i in range(60)))
     compare("lean_bindings", b"runner@1/triggers")
-    compare("compute_frame", bytes(18) + fields(b"// base\n", b"", b"", b""))
+    compare("compute_frame", bytes(17) + fields(b"// base\n"))
     compare("compute_map", fields(b"    Addr      Off     Size Out     In      Symbol\n") + words(80) + bytes(9))
     foreign = (b"\x01" + fields(b"any") + words(1) + fields(b"api_call") + b"\x01" + words(2)
                + fields(b"src") + b"\x01" + fields(b"i16") + b"\x00"

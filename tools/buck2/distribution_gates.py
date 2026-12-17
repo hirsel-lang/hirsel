@@ -82,7 +82,7 @@ def compute_kit_gate(out, call, Raw, host):
         "genrule", name="wasm32-compute-install", out="install",
         cmd='mkdir -p "$OUT/bin" && cp -R $(location :wasm32-compute-kit) "$OUT/compute" && '
             'cp $(location //tools/buck2/native-toolchain:kit)/ld.lld "$OUT/bin/ld.lld"'))
-    out.append("\n" + call("hirsel_script_test", name="test-wasm32-compute-dx",
+    out.append("\n" + call("hirsel_script_test", name="test-wasm32-compute-dx", args=["--case", "exports"],
                             script="//tools/toolchain-dist:compute_smoke.py",
                             data=["//tools/toolchain-dist:compute_smoke.py", "crates/hirsel-sdk/src/compute_loader_bytes",
                                   "//tools/toolchain-dist:fixtures/compute-packet.hirsel",
@@ -96,6 +96,25 @@ def compute_kit_gate(out, call, Raw, host):
                                        "HIRSEL_NATIVE_RUNTIME": "//:core-driver-runtime-pic",
                                        "HIRSEL_NODE": "//tools/buck2:sdk-node[bin/node]",
                                        "HIRSEL_TYPESCRIPT": "//tools/buck2:sdk-typescript"},
+                            extra_env={"HIRSEL_JOBS": "1", "HIRSEL_NATIVE_TARGET": host}))
+    # Keep the independent machine and parity cases off the wide-wire test's
+    # critical path. Both leaves install their own kit and run in tier M.
+    out.append("\n" + call("hirsel_script_test", name="test-compute-parity", args=["--case", "parity"],
+                            script="//tools/toolchain-dist:compute_smoke.py",
+                            data=["//tools/toolchain-dist:compute_smoke.py"],
+                            files_env={"HIRSEL_COMPUTE_COMPILER": "//:hirsel-cli-bin-hirsel",
+                                       "HIRSEL_COMPUTE_KIT": kit,
+                                       "HIRSEL_NATIVE_LINK_KIT": "//tools/buck2/native-toolchain:kit",
+                                       "HIRSEL_NATIVE_RUNTIME": "//:core-driver-runtime-pic",
+                                       "HIRSEL_NODE": "//tools/buck2:sdk-node[bin/node]"},
+                            extra_env={"HIRSEL_JOBS": "1", "HIRSEL_NATIVE_TARGET": host}))
+    out.append("\n" + call("hirsel_script_test", name="test-native-compute",
+                            script="tools/tests/native_compute/test.py",
+                            data=Raw('glob(["tools/tests/native_compute/**"], exclude = ["**/__pycache__/**"])'),
+                            files_env={"HIRSEL_COMPUTE_COMPILER": "//:hirsel-cli-bin-hirsel",
+                                       "HIRSEL_COMPUTE_KIT": kit,
+                                       "HIRSEL_NATIVE_LINK_KIT": "//tools/buck2/native-toolchain:kit",
+                                       "HIRSEL_NATIVE_RUNTIME": "//:core-driver-runtime-pic"},
                             extra_env={"HIRSEL_JOBS": "1", "HIRSEL_NATIVE_TARGET": host}))
     return kit
 

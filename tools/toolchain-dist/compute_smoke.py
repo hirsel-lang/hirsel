@@ -917,7 +917,7 @@ def check_sizes(compiler, work):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--case', choices=['packet_sdk'])
+    parser.add_argument('--case', choices=['packet_sdk', 'exports', 'parity'])
     case = parser.parse_args().case
     with tempfile.TemporaryDirectory(prefix='compute-dx-') as temporary:
         scratch = Path(temporary)
@@ -929,6 +929,11 @@ if __name__ == '__main__':
         subprocess.run([compiler, 'core-product', '--install', root, '--target', os.environ['HIRSEL_NATIVE_TARGET'],
                         '--runtime', runtime, '--link-kit', link_kit], env=env, check=True)
         shutil.copytree(os.environ['HIRSEL_COMPUTE_KIT'], root / 'compute')
+        node = Path(os.environ['HIRSEL_NODE']).resolve()
+        if case == 'parity':
+            parity(root / 'hirsel', scratch, env)
+            check_machine_sdk(root / 'hirsel', scratch, env, node)
+            raise SystemExit(0)
         packet_oracle = Path(os.environ['HIRSEL_WASM_PACKET_ORACLE']).resolve()
         subprocess.run([packet_oracle, root / 'compute'], env=env, check=True)
         packet_fixture = Path(os.environ['HIRSEL_COMPUTE_PACKET_FIXTURE']).resolve()
@@ -940,7 +945,6 @@ if __name__ == '__main__':
         print(fixture.stdout.decode(), flush=True)
         fixture.check_returncode()
         assert b'1 passed' in fixture.stdout, fixture.stdout
-        node = Path(os.environ['HIRSEL_NODE']).resolve()
         check_packet_sdk(root / 'hirsel', scratch, env, node)
         if case == 'packet_sdk':
             raise SystemExit(0)
@@ -949,5 +953,7 @@ if __name__ == '__main__':
         with tarfile.open(os.environ['HIRSEL_TYPESCRIPT']) as archive:
             archive.extractall(scratch, filter='data')
         check_dx(root / 'hirsel', scratch, node, scratch / 'package/lib/tsc.js')
+        if case == 'exports':
+            raise SystemExit(0)
         parity(root / 'hirsel', scratch, env)
         check_machine_sdk(root / 'hirsel', scratch, env, node)

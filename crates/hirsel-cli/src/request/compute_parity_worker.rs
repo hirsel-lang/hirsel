@@ -6,7 +6,11 @@ use hirsel_core_contained::{
 };
 use hirsel_core_driver::prelude::*;
 use hirsel_core_driver::{
-    Driver, Meter, compute::Role, host::HOST_TARGET, installation::Flavour, native::NativeOptions,
+    Driver, Meter,
+    compute::{NativeCompute, Role, link_compute_host, native_compute},
+    host::HOST_TARGET,
+    installation::Flavour,
+    native::NativeOptions,
 };
 use hirsel_core_ids::{
     DefPath,
@@ -20,6 +24,7 @@ use std::{
     fs,
     io::{Seek, Write},
     path::Path,
+    process::Output,
     sync::LazyLock,
 };
 
@@ -186,32 +191,62 @@ pub(super) fn extract_compute_section(wasm: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(call::<Result<_, String>>((2u8, wasm))?)
 }
 
-pub(super) fn encode_native_input(
-    wire_bytes: u64,
-    bytes: u64,
-    steps: u64,
-    frames: &[(u32, &[u8])],
-) -> Vec<u8> {
-    call((3u8, wire_bytes, bytes, steps, frames))
+pub(super) fn encode_native_input(wire_bytes: u32, opens: bool, frames: &[Frame<'_>]) -> Vec<u8> {
+    call((3u8, wire_bytes, opens, BYTES, STEPS, KEYS[0], frames))
 }
 
 pub(super) fn decode_native_trace(
-    stdout: &[u8],
-    stderr: &str,
-    exit_code: Option<u32>,
-    exit_success: bool,
-    status_text: String,
-    roles: &[u8],
+    output: &Output,
+    frame_count: usize,
+    sites: &SiteResolver,
 ) -> Result<Vec<OutcomeWire>, Error> {
-    Ok(call::<Result<_, String>>((
-        4u8,
-        stdout,
-        stderr,
-        exit_code,
-        exit_success,
-        status_text,
-        roles,
-    ))?)
+    if !output.status.success() {
+        let mut message = format!("compute host {}", output.status);
+        if !output.stderr.is_empty() {
+            message.push_str(": ");
+            message.push_str(&String::from_utf8_lossy(&output.stderr));
+        }
+        return Err(message.into());
+    }
+    let mut outcomes: Vec<OutcomeWire> =
+        call::<Result<_, String>>((4u8, &output.stdout, frame_count as u64))?;
+    for outcome in &mut outcomes {
+        for cause in &mut outcome.causes {
+            (cause.site_tag, cause.site_str, cause.site_raw) =
+                sites.resolve(cause.site_raw.try_into()?);
+        }
+    }
+    Ok(outcomes)
+}
+
+pub(super) fn host_ir(product: &NativeCompute) -> String {
+    use std::fmt::Write as _;
+    let len = product.descriptor.len();
+    let mut ir = format!("@expected = private constant [{len} x i8] c\"");
+    for byte in &product.descriptor {
+        write!(ir, "\\{byte:02X}").unwrap();
+    }
+    ir.push_str("\"\n");
+    ir.push_str(
+        &include_str!("compute_parity_host.ll")
+            .replace("HC_PRODUCT", &product.symbol)
+            .replace("HC_LENGTH", &len.to_string()),
+    );
+    ir
+}
+
+fn build_host(
+    product: &NativeCompute,
+    options: &NativeOptions,
+    scratch: &Path,
+) -> Result<(), Error> {
+    let host = hirsel_llvm_lazy::compile_ir_for_target(&host_ir(product), false, HOST_TARGET)?;
+    let object = scratch.join("parity.o");
+    let archive = scratch.join("libhirsel_compute.a");
+    fs::write(&object, host)?;
+    fs::write(&archive, &product.archive)?;
+    link_compute_host(options, &[object, archive])?;
+    Ok(())
 }
 
 pub(super) fn compare_traces(native: &[OutcomeWire], wasm: &[OutcomeWire]) -> Vec<(u64, String)> {
@@ -238,7 +273,7 @@ pub(in super::super) fn parity(
     let target = HOST_TARGET.triple();
     let runtime = crate::toolchain::installed_runtime(&installed, target, Flavour::PLAIN)?;
     let link = crate::toolchain::installed_link(&installed, target)?;
-    let mut options = NativeOptions::development(
+    let options = NativeOptions::development(
         compiler,
         target.into(),
         runtime,
@@ -246,8 +281,7 @@ pub(in super::super) fn parity(
         scratch.path().join("compute"),
         request.store.clone(),
     );
-    use hirsel_core_ids::launch::GrantKind;
-    options.grant_mask = GrantKind::Stdin.bit() | GrantKind::Stdout.bit();
+    let kit = kit(&installed)?;
     let mut driver = Driver::new(compiler);
     let mut meter = Meter::new(false);
     let (descriptor, wasm) = build_wasm(
@@ -256,31 +290,18 @@ pub(in super::super) fn parity(
         &package,
         &roots,
         state.as_ref(),
-        &kit(&installed)?,
+        &kit,
         profile,
         hirsel_core_ids::CodegenProfile::Speed,
         wire_bytes,
         &mut meter,
     )?;
-    let (native, sources) = driver.compile_compute_native(
-        request,
-        &package,
-        &descriptor.exports,
-        state.as_ref(),
-        &options,
-        &mut meter,
-    )?;
-    let sites = SiteResolver::new(&wasm, &sources)?;
-    let engine =
-        hirsel_rt_kernel::fiber::with_chained_fault_installer(Engine::default).map_err(|err| {
-            hirsel_rt_kernel::run_stop::Stop::from(err)
-                .name()
-                .to_owned()
-        })?;
-    let module = Module::new(&engine, &wasm)?;
+    if descriptor.packet_grants() {
+        return Err("compute parity does not supply browser traffic grants".into());
+    }
     let entries: BTreeMap<_, _> = descriptor
         .exports
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(id, export)| (export.definition.to_string(), (id as u32, export.role)))
         .collect();
@@ -295,6 +316,43 @@ pub(in super::super) fn parity(
         })
         .collect();
     let labels = validate_traces_plan(wire_bytes, validation_input)?;
+    let (admitted, image) = driver.compile_native_compute_abi(
+        request.clone(),
+        &package,
+        &roots,
+        state.as_ref(),
+        &kit,
+        profile,
+        hirsel_core_ids::CodegenProfile::Speed,
+        wire_bytes,
+        HOST_TARGET,
+        &mut meter,
+    )?;
+    if admitted.exports != descriptor.exports || admitted.state != descriptor.state {
+        return Err("native and Wasm32 compute interfaces differ".into());
+    }
+    let native = native_compute(&image, HOST_TARGET, &options)?;
+    let wasm_descriptor = DescriptorSites::read(&extract_compute_section(&wasm)?)?;
+    let native_descriptor = DescriptorSites::read(&native.descriptor)?;
+    let sources = hirsel_core_ids::published::catch_io(|| {
+        let checked = driver.check(request, &mut meter)?;
+        let paths = wasm_descriptor
+            .site_definitions()
+            .chain(native_descriptor.site_definitions())
+            .filter(|path| checked.headers.get(path).is_some())
+            .collect::<Vec<_>>();
+        checked.native_sources(&paths)
+    })?;
+    let wasm_sites = wasm_descriptor.resolve(&sources)?;
+    let native_sites = native_descriptor.resolve(&sources)?;
+    build_host(&native, &options, scratch.path())?;
+    let engine =
+        hirsel_rt_kernel::fiber::with_chained_fault_installer(Engine::default).map_err(|err| {
+            hirsel_rt_kernel::run_stop::Stop::from(err)
+                .name()
+                .to_owned()
+        })?;
+    let module = Module::new(&engine, &wasm)?;
     let mut failures = 0;
     let mut calls = 0;
     for (trace, row_labels) in traces.iter().zip(&labels) {
@@ -302,18 +360,24 @@ pub(in super::super) fn parity(
             .1
             .iter()
             .chain(&trace.2)
-            .map(|(exp, bytes)| (entries[exp], bytes.as_slice()))
+            .map(|(exp, bytes)| (entries[exp].0, bytes.as_slice()))
             .collect();
-        let host = native_trace(&native.executable, &frames, wire_bytes, &sites)
-            .map_err(|error| format!("{} native: {error}", row_labels[0]))?;
+        let host = native_trace(
+            &options.output,
+            &frames,
+            trace.1.is_some(),
+            wire_bytes,
+            &native_sites,
+        )
+        .map_err(|error| format!("{} native: {error}", row_labels[0]))?;
         let mut reported = BTreeSet::new();
         for key in KEYS {
-            let wasm = wasm_trace(&module, &frames, trace.1.is_some(), key, &sites)
+            let wasm = wasm_trace(&module, &frames, trace.1.is_some(), key, &wasm_sites)
                 .map_err(|error| format!("{} Wasm32: {error}", row_labels[0]))?;
             for (at, diff) in compare_traces(&host, &wasm) {
                 let at = at as usize;
                 if reported.insert(at) {
-                    eprintln!("{}: {diff}", row_labels[at]);
+                    eprintln!("{}: {diff}", row_labels.get(at).unwrap_or(&row_labels[0]));
                     failures += 1;
                 }
             }
@@ -326,99 +390,78 @@ pub(in super::super) fn parity(
     Ok(i32::from(failures != 0))
 }
 
-struct SiteResolver<'a> {
-    sources: &'a hirsel_core_ir::source::SourceMap,
-    starts: Vec<u64>,
-    wasm_sites: Vec<(u8, String, u64)>,
+#[derive(Deserialize)]
+pub(super) struct DescriptorSites {
+    definitions: Vec<String>,
+    sites: Vec<(usize, u32)>,
 }
 
-impl<'a> SiteResolver<'a> {
-    fn new(wasm: &[u8], sources: &'a hirsel_core_ir::source::SourceMap) -> Result<Self, Error> {
+impl DescriptorSites {
+    pub(super) fn read(body: &[u8]) -> Result<Self, Error> {
         #[derive(Deserialize)]
         struct Envelope {
             descriptor: DescriptorSites,
         }
-        #[derive(Deserialize)]
-        struct DescriptorSites {
-            definitions: Vec<String>,
-            sites: Vec<(usize, u32)>,
-        }
-        let body = extract_compute_section(wasm)?;
-        let env: Envelope = serde_json::from_slice(&body)?;
-        let starts = sources.site_starts().map_err(Error::from)?;
-        let positions = sources.positions();
-        let wasm_sites = env
-            .descriptor
-            .sites
-            .into_iter()
-            .map(|(def_idx, offset)| {
-                let def = env
-                    .descriptor
-                    .definitions
-                    .get(def_idx)
-                    .ok_or("compute descriptor site references missing definition")?;
-                let loc = DefPath::from_full(def)
-                    .and_then(|path| positions.position(&path, offset))
-                    .map_or_else(
-                        || format!("{def}+{offset}"),
-                        |(file, line, col)| format!("{}:{line}:{col}", file.path),
-                    );
-                Ok((1u8, loc, 0u64))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        Ok(Self {
-            sources,
-            starts,
-            wasm_sites,
-        })
+        Ok(serde_json::from_slice::<Envelope>(body)?.descriptor)
     }
 
-    fn wasm(&self, site: u32) -> (u8, String, u64) {
+    fn site_definitions(&self) -> impl Iterator<Item = DefPath> + '_ {
+        self.sites
+            .iter()
+            .filter_map(|&(idx, _)| self.definitions.get(idx))
+            .filter_map(|name| DefPath::from_full(name))
+    }
+
+    pub(super) fn resolve(
+        self,
+        sources: &hirsel_core_ir::source::SourceMap,
+    ) -> Result<SiteResolver, Error> {
+        let positions = sources.positions();
+        let mut sites = Vec::with_capacity(self.sites.len());
+        for (def_idx, offset) in self.sites {
+            let def = self
+                .definitions
+                .get(def_idx)
+                .ok_or("compute descriptor site references missing definition")?;
+            let loc = DefPath::from_full(def)
+                .and_then(|path| positions.position(&path, offset))
+                .map_or_else(
+                    || format!("{def}+{offset}"),
+                    |(file, line, col)| format!("{}:{line}:{col}", file.path),
+                );
+            sites.push(loc);
+        }
+        Ok(SiteResolver(sites))
+    }
+}
+
+pub(super) struct SiteResolver(Vec<String>);
+
+impl SiteResolver {
+    pub(super) fn resolve(&self, site: u32) -> (u8, String, u64) {
         if site == 0 {
             (0, String::new(), 0)
-        } else if let Some(resolved) = self.wasm_sites.get(site as usize - 1) {
-            resolved.clone()
+        } else if let Some(resolved) = self.0.get(site as usize - 1) {
+            (1, resolved.clone(), 0)
         } else {
             (2, String::new(), u64::from(site))
         }
     }
-
-    fn native(&self, site: u64) -> (u8, String, u64) {
-        if site == 0 {
-            return (0, String::new(), 0);
-        }
-        let Some(row) = self
-            .starts
-            .partition_point(|&start| start <= site)
-            .checked_sub(1)
-        else {
-            return (2, String::new(), site);
-        };
-        let offset = (site - self.starts[row]) as usize;
-        match self.sources.positions().file_position(row, offset) {
-            Some((line, col)) => (
-                1,
-                format!("{}:{line}:{col}", self.sources.files[row].path),
-                0,
-            ),
-            None => (2, String::new(), site),
-        }
-    }
 }
 
-type Frame<'a> = ((u32, Role), &'a [u8]);
+type Frame<'a> = (u32, &'a [u8]);
 
 fn wasm_trace(
     module: &Module,
     frames: &[Frame<'_>],
     opens: bool,
     key: [u64; 2],
-    sites: &SiteResolver<'_>,
+    sites: &SiteResolver,
 ) -> Result<Vec<OutcomeWire>, Error> {
     let mut guest = Guest::new(module)?;
     let mut ended: Option<u8> = None;
     let mut outcomes = Vec::with_capacity(frames.len());
-    for (at, &((id, _), input)) in frames.iter().enumerate() {
+    for (at, &(id, input)) in frames.iter().enumerate() {
         if let Some(tag) = ended {
             outcomes.push(OutcomeWire::simple(tag));
             continue;
@@ -451,7 +494,7 @@ fn wasm_trace(
                 causes: causes
                     .into_iter()
                     .map(|cause| {
-                        let (site_tag, site_str, site_raw) = sites.wasm(cause.site);
+                        let (site_tag, site_str, site_raw) = sites.resolve(cause.site);
                         CauseWire {
                             kind: cause.kind,
                             site_tag,
@@ -480,42 +523,16 @@ fn wasm_trace(
 fn native_trace(
     executable: &Path,
     frames: &[Frame<'_>],
+    opens: bool,
     wire_bytes: u32,
-    sites: &SiteResolver<'_>,
+    sites: &SiteResolver,
 ) -> Result<Vec<OutcomeWire>, Error> {
     let mut input = tempfile::tempfile()?;
-    let wire_frames: Vec<(u32, &[u8])> = frames.iter().map(|&((id, _), b)| (id, b)).collect();
-    input.write_all(&encode_native_input(
-        u64::from(wire_bytes),
-        BYTES,
-        STEPS,
-        &wire_frames,
-    ))?;
+    input.write_all(&encode_native_input(wire_bytes, opens, frames))?;
     input.rewind()?;
     let output = Runner::Native
         .test_command(executable)?
         .stdin(input)
         .output()?;
-    let roles: Vec<u8> = frames.iter().map(|&((_, r), _)| role_tag(r)).collect();
-    let mut outcomes = decode_native_trace(
-        &output.stdout,
-        &String::from_utf8_lossy(&output.stderr),
-        output.status.code().and_then(|c| u32::try_from(c).ok()),
-        output.status.success(),
-        output.status.to_string(),
-        &roles,
-    )?;
-    for outcome in &mut outcomes {
-        if outcome.tag == 2 {
-            for cause in &mut outcome.causes {
-                if cause.site_tag == 2 {
-                    let (tag, s, raw) = sites.native(cause.site_raw);
-                    cause.site_tag = tag;
-                    cause.site_str = s;
-                    cause.site_raw = raw;
-                }
-            }
-        }
-    }
-    Ok(outcomes)
+    decode_native_trace(&output, frames.len(), sites)
 }

@@ -3,7 +3,6 @@ use super::*;
 use crate::native::NativeOptions;
 use crate::prelude::*;
 pub use crate::source_rows::SourceRow;
-use hirsel_core_ir::source::SourceMap;
 
 pub trait NativeSourcesProduct {
     /// Link the development objects, rebuilding any whose stored bytes fail
@@ -16,22 +15,6 @@ pub trait NativeSourcesProduct {
     ) -> Result<BuildProduct, NativeStop>;
 }
 
-pub(crate) trait NativeSourcesSteps {
-    fn build_with_sources(
-        &self,
-        entry: &DefPath,
-        options: &NativeOptions,
-    ) -> Result<(BuildProduct, SourceMap), NativeStop>;
-
-    fn build_objects_inner(
-        &self,
-        entry: &DefPath,
-        reached: &mut crate::native::ReachedObjects<'_>,
-        options: &NativeOptions,
-        out_sources: Option<&mut Option<SourceMap>>,
-    ) -> Result<BuildProduct, NativeStop>;
-}
-
 impl NativeSourcesProduct for CheckProduct {
     fn build_objects(
         &self,
@@ -39,42 +22,13 @@ impl NativeSourcesProduct for CheckProduct {
         reached: &mut crate::native::ReachedObjects<'_>,
         options: &NativeOptions,
     ) -> Result<BuildProduct, NativeStop> {
-        self.build_objects_inner(entry, reached, options, None)
-    }
-}
-
-impl NativeSourcesSteps for CheckProduct {
-    fn build_with_sources(
-        &self,
-        entry: &DefPath,
-        options: &NativeOptions,
-    ) -> Result<(BuildProduct, SourceMap), NativeStop> {
-        let mut reached = self.reachable_objects(entry, options)?;
-        let mut sources = None;
-        let product = self.build_objects_inner(entry, &mut reached, options, Some(&mut sources))?;
-        Ok((product, sources.unwrap_or_default()))
-    }
-
-    fn build_objects_inner(
-        &self,
-        entry: &DefPath,
-        reached: &mut crate::native::ReachedObjects<'_>,
-        options: &NativeOptions,
-        mut out_sources: Option<&mut Option<SourceMap>>,
-    ) -> Result<BuildProduct, NativeStop> {
         self.walk_program_exports(entry, reached, options, |_, _, _| Ok(()))?;
         let options = &options.with_bound_exec()?;
         let mut refused = BTreeSet::new();
         let mut rebuild = BTreeSet::new();
         let mut compiled = 0;
         let mut work = crate::reach::ReachCounters::default();
-        let mut linked = self.build_once(
-            entry,
-            reached,
-            options,
-            &rebuild,
-            out_sources.as_deref_mut(),
-        )?;
+        let mut linked = self.build_once(entry, reached, options, &rebuild)?;
         loop {
             match linked {
                 crate::native::Linked::Built(mut product) => {
@@ -102,13 +56,7 @@ impl NativeSourcesSteps for CheckProduct {
                     }
                     rebuild = instances;
                     let mut again = self.reachable_rebuilding(entry, options, &rebuild, false)?;
-                    linked = self.build_once(
-                        entry,
-                        &mut again,
-                        options,
-                        &rebuild,
-                        out_sources.as_deref_mut(),
-                    )?;
+                    linked = self.build_once(entry, &mut again, options, &rebuild)?;
                 }
             }
         }

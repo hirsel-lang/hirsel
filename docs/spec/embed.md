@@ -16,6 +16,8 @@ probes have a case and which are pending.
 it selects its output. `--emit staticlib` requests a static archive on a target that
 admits it. Commands that execute the built program require executable output.
 `hirsel sdk swift` builds its own static archives and refuses an explicit `--emit`.
+A [native compute library](sdk.md#native-compute-library) is a separate experimental
+product. It exports no [EMB-4](#emb-4-the-c-embed-abi) symbol and can be linked beside one Place archive.
 Request validation checks the command and target before installation lookup, front work
 or output creation (EMB-8).
 

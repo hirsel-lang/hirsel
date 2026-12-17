@@ -292,11 +292,7 @@ struct FrameRequest<'a> {
     existing_packages: Vec<(&'a str, &'a str)>,
     state: Option<PathFact<'a>>,
     exports: Vec<ExportFact<'a>>,
-    native: bool,
     base_template: &'a str,
-    native_frame_template: &'a str,
-    native_calls_template: &'a str,
-    native_machine_template: &'a str,
 }
 
 #[derive(Debug, Eq, PartialEq, serde::Deserialize)]
@@ -325,7 +321,6 @@ pub fn install_frames(
     subject: &PackageId,
     exports: &[ComputeExport],
     state: Option<&DefPath>,
-    native: bool,
 ) -> io::Result<BTreeMap<DefPath, Identity>> {
     let request = FrameRequest {
         existing_packages: inputs
@@ -349,11 +344,7 @@ pub fn install_frames(
                 result_tag: schema_tag(&export.result),
             })
             .collect(),
-        native,
         base_template: include_str!("frame.hirsel"),
-        native_frame_template: include_str!("native_frame.hirsel"),
-        native_calls_template: include_str!("native_calls.hirsel"),
-        native_machine_template: include_str!("native_machine.hirsel"),
     };
     let facts = encoding::encode_fixed(&request)?;
     let bytes = hirsel_core_eval::validate::run_program(
@@ -763,7 +754,7 @@ mod frame_tests {
                 Schema::value(json!([1]), vec![]),
             ),
         ];
-        let entries = install_frames(&mut corpus, &subject, &exports, Some(&state), true).unwrap();
+        let entries = install_frames(&mut corpus, &subject, &exports, Some(&state)).unwrap();
         assert_eq!(entries.len(), 3);
         let entry_0 = &entries[&exports[0].definition];
         assert_eq!(entry_0.definition.0.package.name, "hirsel.compute/frames_");
@@ -788,7 +779,6 @@ mod frame_tests {
         assert!(
             generated.contains("fn invoke_1[A0: codec](f: fn(mut subject.Machine, take A0) -> u64")
         );
-        assert!(generated.contains("let mut held: Option[subject.Machine] = None"));
 
         let bad_mut = vec![export(
             "local/app@1/app/bad",
@@ -798,7 +788,7 @@ mod frame_tests {
             vec![Schema::value(json!([5]), vec![])],
             Schema::value(json!([5]), vec![]),
         )];
-        let err = install_frames(&mut corpus, &subject, &bad_mut, None, false)
+        let err = install_frames(&mut corpus, &subject, &bad_mut, None)
             .unwrap_err()
             .to_string();
         assert_eq!(err, "mutable export parameter");
@@ -811,7 +801,7 @@ mod frame_tests {
             vec![],
             Schema::value(json!([0]), vec![]),
         )];
-        let err = install_frames(&mut corpus, &subject, &missing_state, None, false)
+        let err = install_frames(&mut corpus, &subject, &missing_state, None)
             .unwrap_err()
             .to_string();
         assert_eq!(err, "stateful compute export requires a state type");

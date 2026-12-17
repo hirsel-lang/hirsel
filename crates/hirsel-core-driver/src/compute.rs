@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 mod calls;
+mod native;
 use crate::codec_schema as schema;
+pub use native::{NativeCompute, link_compute_host, native_compute};
 mod walk;
 
 use hirsel_compute::Units;
@@ -122,6 +124,22 @@ pub trait ComputeDriver {
         meter: &mut Meter,
     ) -> io::Result<(ComputeDescriptor, Vec<u8>)>;
 
+    /// Resolve target-dependent source before lowering to the fixed-offset arena.
+    #[allow(clippy::too_many_arguments)]
+    fn compile_native_compute_abi(
+        &mut self,
+        request: CheckRequest,
+        package: &PackageId,
+        roots: &[DefPath],
+        state: Option<&DefPath>,
+        kit: &ComputeKit,
+        profile: ComputeProfile,
+        goal: hirsel_core_ids::CodegenProfile,
+        input_bytes: u32,
+        target: hirsel_core_layout::Target,
+        meter: &mut Meter,
+    ) -> io::Result<(ComputeDescriptor, Vec<u8>)>;
+
     /// Link the framed product and record the symbols retained by the final linker.
     fn measure_compute_abi(
         &mut self,
@@ -135,18 +153,6 @@ pub trait ComputeDriver {
         input_bytes: u32,
         meter: &mut Meter,
     ) -> io::Result<(Vec<u8>, Vec<RetainedSymbol>)>;
-
-    /// Build the same framed exports for the native executable runner, returning
-    /// its linked source map for cause-site comparison.
-    fn compile_compute_native(
-        &mut self,
-        request: CheckRequest,
-        package: &PackageId,
-        exports: &[ComputeExport],
-        state: Option<&DefPath>,
-        options: &crate::native::NativeOptions,
-        meter: &mut Meter,
-    ) -> Result<(crate::BuildProduct, hirsel_core_ir::source::SourceMap), crate::NativeStop>;
 }
 
 pub(crate) trait ComputeSteps {
@@ -157,6 +163,7 @@ pub(crate) trait ComputeSteps {
         roots: &[DefPath],
         state: Option<&DefPath>,
         grants: &[GrantBinding],
+        target: BuildTarget,
         meter: &mut Meter,
     ) -> io::Result<BTreeMap<DefPath, Identity>>;
 
@@ -171,6 +178,7 @@ pub(crate) trait ComputeSteps {
         goal: hirsel_core_ids::CodegenProfile,
         input_bytes: Option<u32>,
         symbols: Option<&mut Vec<RetainedSymbol>>,
+        target: BuildTarget,
         meter: &mut Meter,
     ) -> io::Result<(ComputeDescriptor, Vec<u8>)>;
 
@@ -201,7 +209,15 @@ impl ComputeDriver for Driver {
         cached: Option<&ComputeDescriptor>,
         meter: &mut Meter,
     ) -> io::Result<ComputeDescriptor> {
-        let adapters = self.compute_frames(&mut request, package, roots, state, grants, meter)?;
+        let adapters = self.compute_frames(
+            &mut request,
+            package,
+            roots,
+            state,
+            grants,
+            BuildTarget::Wasm32,
+            meter,
+        )?;
         self.compute_selection(
             request,
             package,
@@ -237,6 +253,7 @@ impl ComputeDriver for Driver {
             hirsel_core_ids::CodegenProfile::Speed,
             None,
             None,
+            BuildTarget::Wasm32,
             meter,
         )
     }
@@ -297,6 +314,37 @@ impl ComputeDriver for Driver {
             goal,
             Some(input_bytes),
             None,
+            BuildTarget::Wasm32,
+            meter,
+        )
+    }
+
+    /// Resolve target-dependent source before lowering to the fixed-offset arena.
+    #[allow(clippy::too_many_arguments)]
+    fn compile_native_compute_abi(
+        &mut self,
+        request: CheckRequest,
+        package: &PackageId,
+        roots: &[DefPath],
+        state: Option<&DefPath>,
+        kit: &ComputeKit,
+        profile: ComputeProfile,
+        goal: hirsel_core_ids::CodegenProfile,
+        input_bytes: u32,
+        target: hirsel_core_layout::Target,
+        meter: &mut Meter,
+    ) -> io::Result<(ComputeDescriptor, Vec<u8>)> {
+        self.compile_compute_boundary(
+            request,
+            package,
+            roots,
+            state,
+            kit,
+            profile,
+            goal,
+            Some(input_bytes),
+            None,
+            BuildTarget::Native(target),
             meter,
         )
     }
@@ -325,52 +373,10 @@ impl ComputeDriver for Driver {
             goal,
             Some(input_bytes),
             Some(&mut symbols),
+            BuildTarget::Wasm32,
             meter,
         )?;
         Ok((wasm, symbols))
-    }
-
-    fn compile_compute_native(
-        &mut self,
-        mut request: CheckRequest,
-        package: &PackageId,
-        exports: &[ComputeExport],
-        state: Option<&DefPath>,
-        options: &crate::native::NativeOptions,
-        meter: &mut Meter,
-    ) -> Result<(crate::BuildProduct, hirsel_core_ir::source::SourceMap), crate::NativeStop> {
-        if exports.iter().any(|export| export.packet_grants) {
-            return Err(crate::NativeStop::Entry(
-                "compute parity does not supply browser traffic grants".into(),
-            ));
-        }
-        let adapters =
-            hirsel_compute::install_frames(&mut request.inputs, package, exports, state, true)?;
-        let roots: Vec<_> = exports.iter().map(|e| e.definition.clone()).collect();
-        let target = hirsel_core_layout::Target::from_triple(&options.target).ok_or_else(|| {
-            crate::NativeStop::Entry(format!(
-                "unsupported native compute target {}",
-                options.target
-            ))
-        })?;
-        self.compute_selection(
-            request.clone(),
-            package,
-            &roots,
-            state,
-            &[],
-            None,
-            meter,
-            BuildTarget::Native(target),
-            false,
-            None,
-            Some(&adapters),
-        )?;
-        let mut entry = adapters[&roots[0]].definition.clone();
-        entry.item_mut().name = "main".into();
-        request.entry = Some(entry.clone());
-        let checked = self.check(request, meter)?;
-        checked.build_with_sources(&entry, options)
     }
 }
 
@@ -382,6 +388,7 @@ impl ComputeSteps for Driver {
         roots: &[DefPath],
         state: Option<&DefPath>,
         grants: &[GrantBinding],
+        target: BuildTarget,
         meter: &mut Meter,
     ) -> io::Result<BTreeMap<DefPath, Identity>> {
         request.capture_sources()?;
@@ -393,12 +400,12 @@ impl ComputeSteps for Driver {
             grants,
             None,
             meter,
-            BuildTarget::Wasm32,
-            true,
+            target,
+            target == BuildTarget::Wasm32,
             None,
             None,
         )?;
-        hirsel_compute::install_frames(&mut request.inputs, package, &source.exports, state, false)
+        hirsel_compute::install_frames(&mut request.inputs, package, &source.exports, state)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -413,13 +420,14 @@ impl ComputeSteps for Driver {
         goal: hirsel_core_ids::CodegenProfile,
         input_bytes: Option<u32>,
         symbols: Option<&mut Vec<RetainedSymbol>>,
+        target: BuildTarget,
         meter: &mut Meter,
     ) -> io::Result<(ComputeDescriptor, Vec<u8>)> {
         profile.admit(input_bytes)?;
         let mut request = request;
         let store = request.store.clone();
         let adapters = if input_bytes.is_some() {
-            self.compute_frames(&mut request, package, roots, state, &[], meter)?
+            self.compute_frames(&mut request, package, roots, state, &[], target, meter)?
         } else {
             BTreeMap::new()
         };
@@ -432,8 +440,8 @@ impl ComputeSteps for Driver {
             &[],
             None,
             meter,
-            BuildTarget::Wasm32,
-            input_bytes.is_some(),
+            target,
+            target == BuildTarget::Wasm32 && input_bytes.is_some(),
             Some(&mut units),
             Some(&adapters),
         )?;
@@ -727,7 +735,7 @@ impl Selection<'_> {
             ComputeDescriptor {
                 abi: 2,
                 target: self.target.triple().into(),
-                layout: self.target.layout_id().into(),
+                layout: BuildTarget::Wasm32.layout_id().into(),
                 features: if self.target == BuildTarget::Wasm32 {
                     BuildTarget::Wasm32
                         .llvm_features()

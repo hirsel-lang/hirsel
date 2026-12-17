@@ -109,7 +109,6 @@ pub mod prelude {
     pub use crate::native_debug::bundle::BundleProduct;
     pub(crate) use crate::native_entry::NativeEntryProduct;
     pub use crate::native_sources::NativeSourcesProduct;
-    pub(crate) use crate::native_sources::NativeSourcesSteps;
     pub use crate::prebuild::PrebuildProduct;
     pub(crate) use crate::prebuild::PrebuildSteps;
     pub use crate::test_eval::TestEvalProduct;

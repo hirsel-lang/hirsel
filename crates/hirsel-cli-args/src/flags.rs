@@ -390,6 +390,7 @@ flags! {
     ComputeInput ["--input"] "HEX" => "Call each selected export with this hex-encoded argument tuple.";
     ComputeInputs ["--inputs"] "FILE" => "Read a JSON array of export and hex input pairs and traces.";
     ComputeState ["--state"] "DEFINITION" => "Name the compute state type as <package>@<major>/<module>/<type>.";
+    Product ["--product"] "place|compute" => "Select the product: place (default) builds the program, compute the selected freestanding exports as Wasm or, with --emit staticlib, a native C library.";
     Metrics ["--metrics"] "FILE" => "Write exclusive stage instruction measurements.";
     ProfileFront ["--profile-front"] => "Include nested published-image work in --metrics (adds profiling overhead).";
     Image ["--image"] "DIRECTORY" => "Load a published library image.";

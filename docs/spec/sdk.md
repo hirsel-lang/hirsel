@@ -1395,6 +1395,8 @@ Offsets and lengths are unsigned. The ABI reserves offset zero and uses little-e
 One instance holds at most one **state**: a value of the artifact's
 [state type](cli.md#compute-export-roles) that stays in linear memory between
 calls. An instance that holds a state is a **machine**.
+The [native compute library](#native-compute-library) carries the same
+operations with an explicit instance argument.
 
 | Export | Type | Operation |
 | --- | --- | --- |
@@ -1773,3 +1775,185 @@ after importing fewer than two inputs. A spent reservation requires a fresh
 mint even when the open failed. `seat.close()`, carrier abort, or grant
 revocation prevents a pending claim from installing a state and closes any
 machine the seat holds. The SDK discards late traffic inputs.
+
+## Native compute library
+
+> **Experimental.** No native target is qualified for this
+> product yet. [Qualification](#native-compute-qualification) lists the evidence
+> each target still needs. Until a target is qualified, the
+> [Wasm32 module](#freestanding-compute-bindings) is the only compute artifact
+> to ship.
+
+A native compute library is the [compute call ABI v2](#compute-call-abi-v2)
+machine compiled ahead of time to machine code for one native target and linked
+into a C or Swift host. It runs in process, on the caller's thread. Entries,
+roles, [transitions](#transitions), statuses, the control record, details,
+budgets and the [machine laws](#machine-laws) are those of a Wasm32 instance.
+There are three differences. Each operation takes an explicit instance. The
+host owns instance storage. Status 8 reports an engine fault.
+
+### Building a native library
+
+`hirsel build DIR --product compute --emit staticlib --target TRIPLE -o OUT`
+builds the selected compute exports for one native target. It takes the
+`--entry`, `--state` and `--opt-goal` options and the package's
+`compute_exports`, `compute_state` and [`compute`](hcfg.md#compute) profile, as
+a Wasm32 build does ([output kinds](cli.md#output-kinds)). Without `--product compute`,
+a native `--emit staticlib` still builds the [embed](embed.md#emb-1-output-kinds)
+Place archive. A selection with a [directional grant open](#browser-packet-grants)
+is refused, because packet grants are browser-only.
+
+The build resolves target-dependent expressions such as `target.arch` for the
+requested native target. It then uses the shared compute pipeline to produce a
+verified, linked module with 32-bit arena offsets.
+This includes admission, frame generation, the installed compute kit's
+`compute-rt.a` and the stack and engine proofs. The build then translates that
+module into native LLVM IR and compiles it for the target. The installed compute
+kit is therefore required, and the build refuses a missing or mismatched kit as
+a Wasm32 build does. The portable module is an internal input. It is neither
+written to `OUT` nor embedded in the archive. The output contains no Wasm
+engine, interpreter or JIT. The translation lowers each portable trap to the
+engine fault below. It makes no process-wide fault handler or call into the
+host's unwinder.
+
+`OUT` is a directory that holds three files:
+
+| File | Contents |
+| --- | --- |
+| `libhirsel_compute.a` | The archive. Its one exported symbol is the product function below. The closed-object audit checks its target, entry, C library imports, thread-local storage and initializers. |
+| `hirsel_compute.h` | The C header for this product. |
+| `compute.json` | The descriptor. |
+
+The API table and `compute.json` contain the same bytes from the linked
+module’s `hirsel.compute.v2` section. The descriptor names the native target.
+Its `layout` describes the arena, where data retains the Wasm32 layout.
+Two targets may have different function revisions and source sites even
+when they have identical entry IDs, roles, schemas and fingerprints.
+
+### The C ABI
+
+The header declares the shared types behind one include guard. A translation
+unit can therefore name the types of several products. Every function pointer
+uses the C calling convention.
+
+```c
+typedef struct HcInstance HcInstance;
+typedef struct { uint32_t version, phase, input_offset, input_length,
+                 result_offset, result_length, detail_tag, detail_site,
+                 held_low, held_high; } HcControl;
+typedef struct { uint32_t kind, site; uint64_t a, b;
+                 uint32_t message_offset, message_bytes; } HcDetail;
+typedef struct {
+  uint32_t abi, size; uint64_t memory_bytes;
+  const uint8_t *descriptor; uint64_t descriptor_length;
+  HcInstance *(*create)(void);
+  void (*destroy)(HcInstance *);
+  uint8_t *(*memory)(HcInstance *);
+  const HcControl *(*control)(HcInstance *);
+  uint32_t (*begin)(HcInstance *, uint32_t entry, uint32_t length,
+                    uint64_t bytes, uint64_t steps, uint64_t lo, uint64_t hi);
+  uint32_t (*run)(HcInstance *);
+  uint32_t (*detail)(HcInstance *, uint32_t index);
+  uint32_t (*release)(HcInstance *);
+  uint32_t (*close)(HcInstance *);
+} HcApi;
+const HcApi *HC_PRODUCT(void);
+static inline const HcApi *hirsel_compute(void) { return HC_PRODUCT(); }
+```
+
+**One symbol per build.** `HC_PRODUCT` names the archive's only export,
+`hirsel_compute_v2_<hex>`. `<hex>` identifies the build, so two distinct
+archives never export the same name and can be linked into one host. The
+function returns an immutable table. `abi` is 2, and `size` is
+`sizeof(HcApi)`. A host checks both, and it compares `descriptor` against the
+`compute.json` it was generated from. The archive holds no mutable global or
+thread-local state. All mutable data lives in an instance.
+
+**Operations.** `begin`, `run`, `detail`, `release` and `close` are `hc_begin`,
+`hc_run`, `hc_detail`, `hc_release` and `hc_close`, with the same arguments
+after the instance and the same statuses and phases. `control` returns the
+40-byte control record, and the `HcControl` fields are its ten words in order.
+A detail projection has the `HcDetail` layout. `memory` returns the instance
+base. Every offset in the control record and in a detail is relative to that
+base and lies within `memory_bytes`, which is `memory_pages` × 64 KiB.
+
+| Status | Value | Phase |
+| --- | --- | --- |
+| Engine fault | 8 | Retired, with no release. A check the portable module would have trapped on failed, such as an out-of-bounds address or a bad indirect call. |
+
+Status 8 differs from every language outcome and from a run stop, in the same
+way that a trap differs on Wasm32. The other statuses are those of the
+[ABI v2 table](#compute-call-abi-v2).
+
+**Instances belong to the host.** `create` reserves one contiguous instance with
+its memory and context. It returns `NULL` and publishes nothing on failure.
+`destroy` releases an instance in any phase and invalidates every pointer into
+it. Neither `close` nor `destroy` runs guest finalizers. The host serializes
+all calls on one instance and keeps the instance alive until they return.
+Distinct instances share no mutable storage and can run on different threads. A
+raw C caller that breaks these rules, or writes outside the staged input span,
+voids the machine laws for that instance. No check in freed storage can detect a
+dangling pointer.
+
+### Stack requirement
+
+Guest recursion runs on the activation stack in instance memory, under
+[`stack_bytes`](hcfg.md#compute). It fails with `Stack` as on Wasm32. Every
+other frame runs on the caller's native stack. The build measures the
+emitted machine code. It reads the frame size of each function in the final
+object and sums them along every path from an exported operation, counting an
+indirect call as a call to each table target of that signature. It refuses a
+dynamically sized frame or an unbounded cycle. The two recursive functions
+allowed for formatting an abort each have an instance-local depth counter.
+The eighth entry faults before the function body runs and counts toward the
+bound. The header defines `HC_STACK_BYTES` for generated frames plus a 64 KiB
+allowance for caller and external helper work. Hosts whose allocator or C
+library needs more stack must supply the excess. A host calls
+each operation with at least that much stack free. The bound comes from the
+emitted code, not from the portable module's `compute.engine_stack:` proof,
+and it differs per target.
+
+### Swift
+
+`hirsel sdk swift DIR --product compute -o OUT` builds
+one archive for each Apple slice of [EMB-2](embed.md#emb-2-apple-target-records)
+with target selection performed separately for each slice. The state and
+entry signatures must agree. Each slice in the XCFramework has its own header,
+entry symbol and descriptor. It also generates typed calls through the shared SEM-10 Swift
+codec and an owning machine type. That type holds one instance, refuses reentry,
+copies results before release, releases on every conversion error and never
+replays a step. Without `--product compute`,
+`sdk swift` builds the [embed](embed.md#emb-5-swift-bindings-and-the-xcframework)
+Place package as before. A compute archive exports no
+[EMB-4](embed.md#emb-4-the-c-embed-abi) symbol and owns no Place lifecycle. A
+host can link several compute products alongside at most one Place archive.
+
+### Native compute qualification
+
+A successful build does not qualify a target. A target is qualified once its
+generated C consumer, and its Swift consumer on Apple slices, passes the
+following on that target:
+
+- M1–M5 through `create`, `begin`, `run`, `detail`, `release`, `close` and
+  `destroy`, against the two-key Wasm32 run of the
+  [parity command](cli.md#checking-compute-parity);
+- hand-derived transition, cause and charge sequences, including a step that
+  mutates and returns `Error`, a failed view followed by a read, and a failed
+  step followed by a refused call;
+- forced engine faults, invalid phases, short destinations, binding reentry,
+  repeated teardown, and a run stop on one instance while a second instance
+  survives intact;
+- two products and a Place archive linked in both orders, with an audit that
+  finds no writable global, thread-local or cross-archive binding;
+- each operation run with exactly `HC_STACK_BYTES` of free stack.
+
+| Target | Contract | Qualification evidence |
+| --- | --- | --- |
+| `x86_64-unknown-linux-gnu` | Unqualified | None |
+| `aarch64-unknown-linux-gnu` | Unqualified | None |
+| `aarch64-apple-darwin` | Unqualified | None |
+| `aarch64-apple-ios` | Unqualified | None. A signed device is required ([EMB-9](embed.md#emb-9-qualification)). |
+| `aarch64-apple-ios-sim` | Unqualified | None |
+
+The table records evidence, not intent. A target moves out of `None` only when
+its qualification run has been recorded.

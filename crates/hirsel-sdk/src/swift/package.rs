@@ -1,4 +1,5 @@
 use super::{Error, Slice, entries, remote, upper_camel};
+use hirsel_core_layout::AppleRecord;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -35,7 +36,13 @@ pub fn generate(
     let mut files = vec![
         (
             "Package.swift".into(),
-            package(&module, &core, &bundle, slices, &kernel),
+            package(
+                &module,
+                &core,
+                &bundle,
+                slices.iter().map(|s| s.apple),
+                &kernel,
+            ),
         ),
         (source.join("Place.swift"), place),
         (
@@ -54,7 +61,10 @@ pub fn generate(
             source.join("LocalTransport.swift"),
             format!("import {core}\n{}", include_str!("LocalTransport.swift")),
         ),
-        (xcframework.join("Info.plist"), plist(&archive, slices)),
+        (
+            xcframework.join("Info.plist"),
+            plist(&archive, slices.iter().map(|s| s.apple)),
+        ),
     ];
     for slice in slices {
         let headers = xcframework
@@ -74,15 +84,26 @@ pub fn generate(
     })
 }
 
-fn package(module: &str, core: &str, bundle: &str, slices: &[Slice], kernel: &str) -> String {
-    let platforms = slices
-        .iter()
-        .map(|s| (s.apple.swiftpm_platform, s.apple.floor))
+/// SwiftPM platform floors of a slice set.
+pub(super) fn platforms(apples: impl IntoIterator<Item = &'static AppleRecord>) -> String {
+    apples
+        .into_iter()
+        .map(|apple| (apple.swiftpm_platform, apple.floor))
         .collect::<BTreeMap<_, _>>()
         .iter()
         .map(|(platform, floor)| format!(".{platform}(\"{floor}\")"))
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+}
+
+fn package(
+    module: &str,
+    core: &str,
+    bundle: &str,
+    apples: impl IntoIterator<Item = &'static AppleRecord>,
+    kernel: &str,
+) -> String {
+    let platforms = platforms(apples);
     format!(
         r#"// swift-tools-version: 6.0
 import PackageDescription
@@ -101,8 +122,11 @@ let package = Package(
     )
 }
 
-fn plist(archive: &str, slices: &[Slice]) -> String {
-    let mut rows: Vec<_> = slices.iter().map(|slice| slice.apple).collect();
+pub(super) fn plist(
+    archive: &str,
+    apples: impl IntoIterator<Item = &'static AppleRecord>,
+) -> String {
+    let mut rows: Vec<_> = apples.into_iter().collect();
     rows.sort_by_key(|apple| apple.xcframework_slice);
     let mut xml = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?>

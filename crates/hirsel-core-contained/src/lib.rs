@@ -10,7 +10,7 @@ use wasmtime::{Config, OperatorCost};
 #[cfg(test)]
 hirsel_guard::install!();
 
-#[cfg(feature = "compile")]
+#[cfg(any(test, feature = "compile"))]
 pub mod compile;
 #[cfg(feature = "compute-run")]
 pub mod compute_run;

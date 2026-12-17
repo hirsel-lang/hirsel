@@ -653,6 +653,9 @@ admits the kinds its row in EMB-1's table names. `hirsel build` takes either kin
 native command that runs what it builds (`run`, `prof run`, `test`, `sdk ts`, `sdk json`) takes only `exe`;
 `sdk swift` <!-- doc-ref: planned --> builds static libraries itself and refuses `--emit` <!-- doc-ref: planned -->.
 Any other pair is refused at request validation, before installation lookup or work.
+`--product compute` selects a
+[native compute library](sdk.md#native-compute-library) in place of the Place
+archive for `--emit staticlib` and `sdk swift`.
 
 Source executable builds, runs (including `prof run`) and native tests accept
 `--opt-goal speed|size` once. Release builds default to `speed`.
@@ -816,7 +819,14 @@ dependency's checked definitions and does not depend on what a compute export re
 `hirsel compute parity DIR --export DEFINITION --input HEX` builds the selected
 compute exports from one source snapshot for the host native target and
 Wasm32. The installed toolchain must supply the native runtime, link kit and
-Wasm32 compute kit. `--export` takes the same full definition path as `--entry`.
+Wasm32 compute kit. The native participant is the
+[native compute library](sdk.md#native-compute-library) for the host target,
+linked through its generated header into a test host. A passing run is part
+of a target's [qualification](sdk.md#native-compute-qualification) evidence,
+not the whole of it. The test host runs in a
+child process and implements no machine state or accounting of its own. An
+unexpected exit of that process fails the command. It never counts as a guest
+outcome. `--export` takes the same full definition path as `--entry`.
 Repeat `--export` or `--input` to run each supplied input against each selected
 export. An empty hex string encodes an empty argument frame.
 
@@ -855,7 +865,8 @@ numbers after it start at one.
 Each pair, open and frame gets the same SEM-10 argument frame, 32 MiB of logical byte credit
 and 20 million steps. On both targets the credit of a frame covers the state
 its machine holds. The command accepts at most `compute.wire_bytes` per frame
-(1 MiB by default). It reports
+(1 MiB by default). Each target must report exactly one outcome for each requested frame
+before any comparison. A missing or extra outcome is a divergence. It reports
 the first differing byte or the differing outcome for each pair and each
 trace frame on stderr.
 Input numbers start at one and byte offsets start at zero. It exits 0 when

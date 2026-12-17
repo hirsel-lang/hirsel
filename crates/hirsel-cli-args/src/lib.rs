@@ -405,7 +405,7 @@ commands! {
         " [options]",
         "Build native or freestanding Wasm output, the selected App members, or publish a release recipe.";
         [Build] Compiler(CompilerOption), One: NativeBuild, DevMember as Repeatable, ShowSettings, Recipe, CodeStore,
-            ReleaseManifest, Remote as Once, Workspace, ComputeState, NoDebugBundle;
+            ReleaseManifest, Remote as Once, Workspace, ComputeState, Product as Once, NoDebugBundle;
         exits Finite [Interrupted];
     "manifest", "manifest <show>", "Read a release manifest.";
         Simple(NoOption), Namespace: HELP;
@@ -760,11 +760,11 @@ commands! {
         [SdkSchema] Sdk(SdkOption), One: Setting as Repeatable,
             PackageStore, Locked, Offline, Frozen, HELP, SourceCore, SourceStd, CoreProduct,
             Release, DebugLines, Backend, Runtime, Cc, Target, Entry, Libraries, Store, Inputs, Emit;
-    "sdk swift", "sdk swift <program> -o DIR [options]", "Generate Swift bindings and an Apple XCFramework.";
+    "sdk swift", "sdk swift <program> -o DIR [--product compute] [options]", "Generate Swift bindings and an Apple XCFramework for a Place or the selected Compute exports.";
         Sdk(SdkOption), One: Setting as Repeatable,
             PackageStore, Locked, Offline, Frozen, HELP, SourceCore, SourceStd, CoreProduct,
             Release, DebugLines, Backend, Runtime, Cc, Target, Output, Entry, Libraries, Store,
-            Inputs, Emit;
+            Inputs, Emit, ComputeState, Product as Once;
     "sdk swift-remote", "sdk swift-remote <program> -o DIR [options]", "Generate source-only Swift remote bindings for a Place.";
         Sdk(SdkOption), One: Setting as Repeatable,
             PackageStore, Locked, Offline, Frozen, HELP, SourceCore, SourceStd, CoreProduct,

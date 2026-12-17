@@ -15,6 +15,25 @@ pub(crate) fn place<K: AsRef<str>, V: AsRef<str>>(
     files: &BTreeMap<K, V>,
     optional: &[&str],
 ) -> Result<(), Error> {
+    package(
+        out,
+        &files
+            .iter()
+            .map(|(k, v)| (Path::new(k.as_ref()), v.as_ref().as_bytes()))
+            .collect(),
+        |path| optional.iter().any(|old| path == Path::new(old)),
+        "Place",
+    )
+}
+
+/// Accept only the inventory of this publisher, including known optional
+/// files that can disappear or appear between generations.
+pub(crate) fn package<K: AsRef<Path>, V: AsRef<[u8]>>(
+    out: &Path,
+    files: &BTreeMap<K, V>,
+    optional: impl Fn(&Path) -> bool,
+    kind: &str,
+) -> Result<(), Error> {
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -26,7 +45,7 @@ pub(crate) fn place<K: AsRef<str>, V: AsRef<str>>(
         fs::create_dir_all(file.parent().unwrap())?;
         fs::write(file, source.as_ref())?;
     }
-    // All Place publishers in this parent see the same inode across an exchange.
+    // All SDK publishers in this parent see the same inode across an exchange.
     let parent_dir = File::open(parent)?;
     parent_dir.lock()?;
     match durable_publish(stage.path(), out) {
@@ -41,11 +60,9 @@ pub(crate) fn place<K: AsRef<str>, V: AsRef<str>>(
     // Check the fixed inventory before replacing anything. Optional route files
     // may disappear when the last HTTP binding is removed.
     for name in files.keys().map(AsRef::as_ref) {
-        if !optional.contains(&name)
-            && !out.join(name).symlink_metadata().is_ok_and(|m| m.is_file())
-        {
+        if !optional(name) && !out.join(name).symlink_metadata().is_ok_and(|m| m.is_file()) {
             return Err(format!(
-                "{} does not contain a complete generated Place SDK",
+                "{} does not contain a complete generated {kind} SDK",
                 out.display()
             )
             .into());
@@ -59,11 +76,9 @@ pub(crate) fn place<K: AsRef<str>, V: AsRef<str>>(
             let relative = path.strip_prefix(out)?;
             let kind = entry.file_type()?;
             let staged = stage.path().join(relative);
-            if kind.is_dir() && staged.is_dir() {
+            if kind.is_dir() && (staged.is_dir() || optional(relative)) {
                 directories.push(path);
-            } else if !(kind.is_file()
-                && (staged.is_file() || optional.iter().any(|old| relative == Path::new(old))))
-            {
+            } else if !(kind.is_file() && (staged.is_file() || optional(relative))) {
                 return Err(format!("SDK output contains another file: {}", path.display()).into());
             }
         }

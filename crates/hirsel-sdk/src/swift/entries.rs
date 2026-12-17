@@ -1,4 +1,4 @@
-use super::{Error, Slice, identifier};
+use super::{Error, Slice, identifier, slice_condition};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
@@ -19,13 +19,7 @@ pub(super) fn render(projection: &[u8], slices: &[Slice]) -> Result<String, Erro
     )?;
     for (i, slice) in slices.iter().enumerate() {
         let conditional = if i == 0 { "#if" } else { "#elseif" };
-        let os = slice.apple.swiftpm_platform;
-        let variant = match (slice.apple.family, slice.apple.llvm_environment) {
-            ("ios", "simulator") => " && targetEnvironment(simulator)",
-            ("ios", _) => " && !targetEnvironment(simulator)",
-            _ => "",
-        };
-        writeln!(swift, "    {conditional} os({os}){variant}")?;
+        writeln!(swift, "    {conditional} {}", slice_condition(slice.apple))?;
         // Entries.swift also imports the module that supplies this slice's header.
         writeln!(
             swift,

@@ -28,7 +28,6 @@ pub(crate) trait NativeSteps {
         reached: &mut ReachedObjects<'_>,
         options: &NativeOptions,
         damaged: &BTreeSet<Identity>,
-        out_sources: Option<&mut Option<hirsel_core_ir::source::SourceMap>>,
     ) -> Result<Linked, NativeStop>;
 
     /// The entry's ABI from its declaration part and its body's IR, and its
@@ -280,7 +279,6 @@ impl NativeSteps for CheckProduct {
         reached: &mut ReachedObjects<'_>,
         options: &NativeOptions,
         damaged: &BTreeSet<Identity>,
-        out_sources: Option<&mut Option<hirsel_core_ir::source::SourceMap>>,
     ) -> Result<Linked, NativeStop> {
         let (link_archives, foreign_modules, address, files, recorded_items, item_paths) = {
             let inputs = &reached.native;
@@ -514,13 +512,6 @@ impl NativeSteps for CheckProduct {
                 vec![]
             };
         let link = source_link(&link_archives, inputs, options, entry_plan.engine())?;
-        if let Some(slot) = out_sources {
-            let map = match &source_rows {
-                Some(rows) => self.source_map(rows)?,
-                None => self.source_map(&rows()?)?,
-            };
-            *slot = Some(map);
-        }
         link_objects(
             &entry_plan,
             &module_exports,

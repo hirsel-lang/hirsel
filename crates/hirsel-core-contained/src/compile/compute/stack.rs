@@ -29,6 +29,7 @@ pub struct CallGraph {
     engine: Vec<u64>,
     calls: Vec<Vec<u32>>,
     roots: Vec<u32>,
+    native_guards: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -177,11 +178,73 @@ impl CallGraph {
             engine,
             calls,
             roots,
+            native_guards: Vec::new(),
         }
     }
 
     pub fn functions(&self) -> usize {
         self.frames.len()
+    }
+
+    fn cyclic(&self, members: &[u32]) -> bool {
+        members.len() > 1 || self.calls[members[0] as usize].contains(&members[0])
+    }
+
+    /// The abort renderer visits depths zero through HIRSEL_ABORT_DEPTH inclusive.
+    pub const NATIVE_RECURSION_LIMIT: u32 = 7;
+
+    /// Select the entry guards for native emission. Each returned function must
+    /// fault before exceeding the limit on its own simultaneous activations.
+    /// The linked image no longer carries the abort_value and abort_parts names.
+    pub fn native_recursion(&mut self) -> Result<Vec<u32>, String> {
+        let mut guards: Vec<_> = strongly_connected(&self.calls)
+            .into_iter()
+            .filter(|members| self.cyclic(members))
+            .flatten()
+            .collect();
+        if guards.len() > 2 {
+            return Err("native compute recursion exceeds the abort renderer".into());
+        }
+        guards.sort_unstable();
+        self.native_guards.clone_from(&guards);
+        Ok(guards)
+    }
+
+    /// Bound generated calls from every export. Missing frames may only belong
+    /// to functions outside that closure. The emitter must install every guard
+    /// selected by [Self::native_recursion] on this graph.
+    pub fn native_stack(&self, frames: &[Option<u64>]) -> Result<u64, String> {
+        if frames.len() != self.functions() {
+            return Err("native stack frame count differs from the call graph".into());
+        }
+        // In addition to LLVM's fixed frame (including spills), reserve a full
+        // 16-byte slot per parameter even when pushed at the call site. The
+        // engine base covers the three hidden pointers, return PC, alignment
+        // and the 128-byte ABI red zone.
+        let weights: Vec<_> = frames
+            .iter()
+            .zip(&self.engine)
+            .map(|(&frame, &extra)| frame.unwrap_or(u64::MAX).saturating_add(extra))
+            .collect();
+        let walk = self
+            .walk(&weights, |members| {
+                // The failing entry already has a machine frame.
+                members
+                    .iter()
+                    .all(|f| self.native_guards.contains(f))
+                    .then_some(Self::NATIVE_RECURSION_LIMIT + 1)
+            })
+            .map_err(|error| format!("unguarded native compute recursion: {error:?}"))?;
+        let (bytes, path) = self.root_path(&walk);
+        if bytes == u64::MAX {
+            for f in path.iter().flat_map(|step| &step.functions) {
+                if frames[*f as usize].is_none() {
+                    return Err(format!("missing native stack map for function {f}"));
+                }
+            }
+            return Err("native compute stack size overflow".into());
+        }
+        Ok(bytes)
     }
 
     fn walk(
@@ -201,13 +264,16 @@ impl CallGraph {
         let mut next = vec![None; components.len()];
         let mut cost = vec![0u64; components.len()];
         for (c, members) in components.iter().enumerate() {
-            let cyclic = members.len() > 1 || self.calls[members[0] as usize].contains(&members[0]);
-            let weight: u64 = members.iter().map(|&f| weights[f as usize]).sum();
-            cost[c] = if cyclic {
+            // MAX propagates unknown or overflowing costs to every caller.
+            let weight = members
+                .iter()
+                .map(|&f| weights[f as usize])
+                .fold(0, u64::saturating_add);
+            cost[c] = if self.cyclic(members) {
                 let mut sorted = members.clone();
                 sorted.sort_unstable();
                 let activations = bounded(&sorted).ok_or(StackRefusal::Cycle(sorted))?;
-                weight * u64::from(activations)
+                weight.saturating_mul(u64::from(activations))
             } else {
                 weight
             };
@@ -220,7 +286,7 @@ impl CallGraph {
                     }
                 }
             }
-            depth[c] = cost[c] + best.0;
+            depth[c] = cost[c].saturating_add(best.0);
             next[c] = best.1;
         }
         Ok(Walk {
@@ -338,4 +404,75 @@ fn strongly_connected(calls: &[Vec<u32>]) -> Vec<Vec<u32>> {
         }
     }
     components
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph(calls: Vec<Vec<u32>>) -> CallGraph {
+        let n = calls.len();
+        CallGraph::new(vec![0; n], vec![672; n], calls, vec![0])
+    }
+
+    #[test]
+    fn native_charge_follows_the_heaviest_chain_and_requires_all_reachable_frames() {
+        let graph = graph(vec![vec![1, 2], vec![3], vec![], vec![], vec![]]);
+        let mut frames = [Some(16), Some(32), Some(800), Some(48), None];
+        assert_eq!(graph.native_stack(&frames).unwrap(), 2 * 672 + 16 + 800);
+        frames[3] = Some(128);
+        assert_eq!(
+            graph.native_stack(&frames).unwrap(),
+            3 * 672 + 16 + 32 + 128
+        );
+        frames[2] = None;
+        assert!(
+            graph
+                .native_stack(&frames)
+                .unwrap_err()
+                .contains("function 2")
+        );
+        assert!(graph.native_stack(&frames[..4]).is_err());
+    }
+
+    #[test]
+    fn native_cycles_require_guards_and_charge_the_failed_entry() {
+        let mut renderer = graph(vec![vec![1], vec![1, 2, 3], vec![1], vec![]]);
+        let frames = [Some(16), Some(32), Some(48), Some(64)];
+        assert!(
+            renderer
+                .native_stack(&frames)
+                .unwrap_err()
+                .contains("unguarded")
+        );
+        assert_eq!(renderer.native_recursion().unwrap(), [1, 2]);
+        assert_eq!(
+            renderer.native_stack(&frames).unwrap(),
+            672 + 16 + 8 * (2 * 672 + 32 + 48) + 672 + 64
+        );
+        let mut oversized = graph(vec![vec![1], vec![2], vec![0]]);
+        assert!(oversized.native_recursion().is_err());
+        assert!(oversized.native_stack(&[Some(0); 3]).is_err());
+    }
+
+    #[test]
+    fn native_frame_path_and_cycle_overflows_are_refused() {
+        let chain = graph(vec![vec![1], vec![]]);
+        for frames in [[Some(u64::MAX - 1), Some(0)], [Some(u64::MAX / 2); 2]] {
+            assert!(
+                chain
+                    .native_stack(&frames)
+                    .unwrap_err()
+                    .contains("overflow")
+            );
+        }
+        let mut cycle = graph(vec![vec![0]]);
+        assert_eq!(cycle.native_recursion().unwrap(), [0]);
+        assert!(
+            cycle
+                .native_stack(&[Some(u64::MAX / 7)])
+                .unwrap_err()
+                .contains("overflow")
+        );
+    }
 }

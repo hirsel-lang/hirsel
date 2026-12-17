@@ -44,7 +44,7 @@ pub fn check_compute_packet_fixture_abi(bytes: &[u8], pages: u32) -> Result<Call
     check(bytes, pages, &exports)
 }
 
-fn address(expr: &ConstExpr) -> Result<Option<u32>, String> {
+pub(super) fn address(expr: &ConstExpr) -> Result<Option<u32>, String> {
     let mut ops = expr.get_operators_reader();
     let first = ops.read().map_err(|e| e.to_string())?;
     let second = ops.read().map_err(|e| e.to_string())?;

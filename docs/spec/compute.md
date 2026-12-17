@@ -11,12 +11,13 @@ A **principal** owns the grants under which compute runs. Each create names one 
 The [compute parity command](cli.md#checking-compute-parity) exercises the
 closed, synchronous exports used by the
 [freestanding compute ABI](sdk.md#freestanding-compute-bindings). Each backend
-admits the selected exports for its own target. The native executable and the
-Wasm32 module use the same generated frame adapters for decoding arguments
-and encoding the result.
+admits the selected exports for its own target. The native participant is the
+[native compute library](sdk.md#native-compute-library), built with the
+native target’s constants. Both builds use the same frame generator to
+decode arguments and encode results.
 
-Admission follows the [reached set](cli.md#compute-admission) of the export and its frame, the
-same set for the native executable and the Wasm32 module. A codec
+Admission follows the [reached set](cli.md#compute-admission) of the export and its frame
+after target specialization. A target-specific branch can change that set. A codec
 descriptor can retain an encoder for its identity when a frame only needs
 the decoder. Each executable indirect call must resolve to checked targets
 from the selected product.
@@ -24,16 +25,16 @@ from the selected product.
 The command compares returned SEM-10 bytes, codec refusal kinds and offsets,
 and language failure kinds in cause order. It compares kinds independently of
 target-specific source site IDs. A Wasm32 engine trap or instance stop
-differs from any native language outcome. A build or launch failure ends
-the command with an error.
+differs from any native language outcome. So does a native engine fault
+(status 8 of the [native compute library](sdk.md#native-compute-library)). A
+build or launch failure ends the command with an error.
 
 A trace runs against one [machine](sdk.md#compute-call-abi-v2) per target.
-The native executable keeps the state in one owner for the whole trace and
-passes it to each step as a `mut` argument and to each view as a view. It
-runs every frame under a root limit of the frame's byte credit less the
-charge of the state, as `hc_begin` does, and it ends the state after a failed
-step, so both targets answer `Retired` from then on. A state whose charge
-exceeds the credit gives the outcome `Held` on that target. The command
+On both targets the machine is one instance driven through the ABI v2
+operations, so the same `hc_begin` checks and release transitions apply. A
+failed step retires the instance, and both targets answer `Retired` from then
+on. A state whose charge exceeds the credit gives the outcome `Held` on that
+target. The command
 compares outcomes and returned bytes frame by frame. It does not compare held
 bytes across targets, because a build may charge less than the logical charge
 ([MEM-28](budgets.md#mem-28-charges-are-an-upper-bound)).

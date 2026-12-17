@@ -349,6 +349,15 @@ pub(super) fn run(
                 compute::sdk(compiler, request)?;
                 return conclude(Outcome::Exit(0));
             }
+            if request.command.name == "sdk swift" {
+                match compute::swift_product(&mut request.options)? {
+                    compute::Product::Compute => {
+                        compute::swift(compiler, request)?;
+                        return conclude(Outcome::Exit(0));
+                    }
+                    compute::Product::Place => {}
+                }
+            }
             let emit = request
                 .options
                 .extract_if(.., |option| matches!(option, SdkOption::Emit(_)))
@@ -737,7 +746,9 @@ pub(in crate::request) fn run_compiler(
     if invocation.command.name == "replay" {
         return conclude(Outcome::Exit(replay::run(compiler, invocation)?));
     }
-    if invocation.command.name == "build" && compute::requested(&invocation.options) {
+    if invocation.command.name == "build"
+        && compute::build_product(&mut invocation.options)? == compute::Product::Compute
+    {
         if show_settings {
             return Err("--show-settings currently requires a native build target".into());
         }

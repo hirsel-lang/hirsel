@@ -151,7 +151,7 @@ impl<'a, 'p> Proof<'a, 'p> {
         }
         inspect(self.program, module, target, self.packet_grants)?;
         self.calls
-            .collect(module, chain, target.physical_layout())?;
+            .collect(module, chain, BuildTarget::Wasm32.physical_layout())?;
         self.resolver.add(&made.children);
         let mut children: Vec<_> = made
             .children

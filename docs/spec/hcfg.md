@@ -447,8 +447,9 @@ Recipe emission and embedded-image builds ignore the manifest's worker count and
 ### Compute
 
 The [`Compute` schema][pkg-schema] declares the memory profile of the selected
-package's [Wasm32 builds and SDKs](cli.md#output-kinds). Every Wasm32 build
-reads the profile from the package. The CLI has no option for it. The schema
+package's [Wasm32 builds and SDKs](cli.md#output-kinds) and of the proposed
+[native compute library](sdk.md#native-compute-library), which compiles the same
+verified module. Every compute build reads the profile from the package. The CLI has no option for it. The schema
 gives each field's default, and an omitted `compute` or an omitted field takes it.
 
 | Field | Type | Meaning |
@@ -485,6 +486,9 @@ function's locals and operand stack along the same paths and refuses a module
 whose deepest path needs more than the engine budget, so the module runs in
 every [supported host](sdk.md#compute-call-abi-v2). The diagnostic starts with
 `compute.engine_stack:` and names each function on that path with its weight.
+A native compute library proves its caller stack again from its emitted code
+and publishes it as `HC_STACK_BYTES`
+([stack requirement](sdk.md#stack-requirement)).
 
 ### Tests
 
