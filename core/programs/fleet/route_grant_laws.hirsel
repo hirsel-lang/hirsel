@@ -1,7 +1,8 @@
 type RouteEnd {
     node: u64,
     book: place_data_remote.RouteBook,
-    client: place_data_remote.RemoteRouteClient,
+    bridge: place_data_remote.IngressBridge,
+    link: Option[place_data_remote.IngressLink],
     verifier: Option[platform.Host],
     events: List[host_links.PlaceDataEvent],
     serving: List[(u64, quic.StreamId)],
@@ -25,7 +26,8 @@ fn route_end(clock: Clock, random: Random, node: u64, incarnation: u64) -> Route
     RouteEnd(
         node,
         book: route_fresh_book(random),
-        client: place_data_remote.remote_route_client(100 * (node + 1)),
+        bridge: place_data_remote.ingress_bridge(),
+        link: None,
         verifier: if node == 0 {
             None
         } else {
@@ -81,7 +83,7 @@ fn route_receive(
     let outcome = place_data_remote.apply_route_order(
         mut end.book,
         mut hub,
-        mut end.client,
+        mut end.bridge,
         0,
         order,
         signature,
@@ -144,14 +146,7 @@ fn route_serve(mut end: RouteEnd, mut hub: host_links.HostLinks) {
     }
 }
 
-fn route_turn(
-    mut cl: MoveCluster,
-    mut e0: RouteEnd,
-    mut e1: RouteEnd,
-    mut e2: RouteEnd,
-    d0: runner.FrontDirectory,
-    d2: runner.FrontDirectory,
-) waits {
+fn route_turn(mut cl: MoveCluster, mut e0: RouteEnd, mut e1: RouteEnd, mut e2: RouteEnd) waits {
     move_step(mut cl, cl.clock, cl.random)
     let now = host.mono_ns(cl.clock)
     if let Some((take nonce, challenge)) = place_data_remote.route_challenge(mut e1.book, now) {
@@ -190,8 +185,31 @@ fn route_turn(
     route_serve(mut e0, mut cl.root.hub)
     route_serve(mut e1, mut cl.b.hub)
     route_serve(mut e2, mut cl.c.hub)
-    place_data_remote.step_remote_client(mut e0.client, mut cl.root.hub, d0, cl.tasks, e0.events)
-    place_data_remote.step_remote_client(mut e2.client, mut cl.c.hub, d2, cl.tasks, e2.events)
+    route_bridge(mut e0, mut cl.root.hub, cl.clock)
+    route_bridge(mut e2, mut cl.c.hub, cl.clock)
+}
+
+fn route_bridge(mut end: RouteEnd, mut hub: host_links.HostLinks, clock: Clock) waits {
+    let mut dialing: List[host_links.PlaceDataEvent] = list.new()
+    for ev in end.events {
+        let served = match ev {
+            PlaceDataSessionOpened(..) => true,
+            PlaceDataSessionFrame(node: from, stream: s, ..)
+                | PlaceDataSessionClosed(node: from, stream: s, ..)
+                | PlaceDataSessionReset(
+                    node: from,
+                    stream: s,
+                    ..,
+                ) => list.contains(end.serving, (from, s)),
+            _ => false,
+        }
+        if !served {
+            list.push(mut dialing, clone(ev))
+        }
+    }
+    if !place_data_remote.pump_route_link(mut end.link, mut end.bridge, mut hub, clock, dialing) {
+        fail("the ingress route stream ended")
+    }
 }
 
 fn route_applied(end: RouteEnd, grant: platform.operator.RouteGrant) -> bool {
@@ -209,7 +227,7 @@ fn route_installed(
 ) waits {
     let started = host.mono_ns(cl.clock)
     loop {
-        route_turn(mut cl, mut e0, mut e1, mut e2, d0, d2)
+        route_turn(mut cl, mut e0, mut e1, mut e2)
         let served = if grant.serving_node == 1 {
             route_applied(e1, grant)
         } else {
@@ -358,6 +376,10 @@ fn fleet_route_grants_same_host_synthetic(
     let mut e2 = route_end(clock, random, 2, 7)
     let (take d0, take d0_task) = result.unwrap(runner.front_directory(tasks, None))
     let (take d2, take d2_task) = result.unwrap(runner.front_directory(tasks, None))
+    let (take link0, take ingress0) = law_ingress(d0, network, clock, tasks)
+    let (take link2, take ingress2) = law_ingress(d2, network, clock, tasks)
+    e0.link = Some(take link0)
+    e2.link = Some(take link2)
     assert(route_reader_report(mut cl, 2, 1, true) == 1)
     assert(route_reader_report(mut cl, 0, 1, true) == 1)
     let first2 = option.unwrap(route_row(cl, 2, 1))
@@ -395,7 +417,7 @@ fn fleet_route_grants_same_host_synthetic(
     let mut got0 = false
     let opened = host.mono_ns(clock)
     while !got2 || !got0 {
-        route_turn(mut cl, mut e0, mut e1, mut e2, d0, d2)
+        route_turn(mut cl, mut e0, mut e1, mut e2)
         if let Ok(note) = channel.try_receive(held2_rx) {
             let DialReplied(reply) = note else {
                 fail("the granted peer's session did not carry its write")
@@ -426,7 +448,7 @@ fn fleet_route_grants_same_host_synthetic(
     let cut = host.mono_ns(clock)
     let mut reset = false
     while !reset {
-        route_turn(mut cl, mut e0, mut e1, mut e2, d0, d2)
+        route_turn(mut cl, mut e0, mut e1, mut e2)
         if let Ok(note) = channel.try_receive(held2_rx) {
             let DialEnded = note else {
                 fail("the revoked live session kept delivering")
@@ -436,12 +458,12 @@ fn fleet_route_grants_same_host_synthetic(
         check_time(clock, cut, "revocation did not reach the live session")
     }
     let _ = task.join(take held2)
-    let _ = place_data_remote.take_remote_refusals(mut e2.client)
+    let _ = place_data_remote.take_remote_refusals(mut e2.bridge)
     let (take again2, again2_rx) = route_dial(tasks, d2, clock, b"x2", false)
     let retry = host.mono_ns(clock)
     let mut refused = false
     while !refused {
-        route_turn(mut cl, mut e0, mut e1, mut e2, d0, d2)
+        route_turn(mut cl, mut e0, mut e1, mut e2)
         if let Ok(note) = channel.try_receive(again2_rx) {
             let DialRefused(_) = note else {
                 fail("a revoked peer reconnected")
@@ -451,13 +473,13 @@ fn fleet_route_grants_same_host_synthetic(
         check_time(clock, retry, "the revoked peer's reconnection was not answered")
     }
     let _ = task.join(take again2)
-    assert(place_data_remote.take_remote_refusals(mut e2.client) == [(b"orders", PlaceDataDenied)])
+    assert(place_data_remote.take_remote_refusals(mut e2.bridge) == [(b"orders", PlaceDataDenied)])
     assert(list.len(e1.frames) == 2 && list.len(e1.opened) == 2)
     assert(
         place_data_remote.apply_route_order(
             mut e1.book,
             mut cl.b.hub,
-            mut e1.client,
+            mut e1.bridge,
             0,
             GrantRoute(clone(first2.grant)),
             first2.signature,
@@ -471,7 +493,7 @@ fn fleet_route_grants_same_host_synthetic(
     let replayed = place_data_remote.apply_route_order(
         mut e1.book,
         mut cl.b.hub,
-        mut e1.client,
+        mut e1.bridge,
         0,
         GrantRoute(clone(first2.grant)),
         first2.signature,
@@ -481,7 +503,7 @@ fn fleet_route_grants_same_host_synthetic(
     let restarted = host.mono_ns(clock)
     let mut denied = false
     while !denied || e1.learned == 0 || !route_applied(e1, first0.grant) {
-        route_turn(mut cl, mut e0, mut e1, mut e2, d0, d2)
+        route_turn(mut cl, mut e0, mut e1, mut e2)
         if let Ok(note) = channel.try_receive(replay2_rx) {
             let DialRefused(_) = note else {
                 fail("a restarted helper revived a revoked route")
@@ -491,7 +513,7 @@ fn fleet_route_grants_same_host_synthetic(
         check_time(clock, restarted, "the restarted helper did not relearn its routes")
     }
     let _ = task.join(take replay2)
-    assert(place_data_remote.take_remote_refusals(mut e2.client) == [(b"orders", PlaceDataDenied)])
+    assert(place_data_remote.take_remote_refusals(mut e2.bridge) == [(b"orders", PlaceDataDenied)])
     assert(list.len(e1.frames) == 2 && list.len(e1.opened) == 2)
     for (applied, outcome) in e1.applied {
         if let GrantRoute(grant) = applied {
@@ -502,7 +524,7 @@ fn fleet_route_grants_same_host_synthetic(
         place_data_remote.apply_route_order(
             mut e1.book,
             mut cl.b.hub,
-            mut e1.client,
+            mut e1.bridge,
             0,
             GrantRoute(clone(first2.grant)),
             first2.signature,
@@ -514,7 +536,7 @@ fn fleet_route_grants_same_host_synthetic(
     let sibling = host.mono_ns(clock)
     let mut carried = false
     while !carried {
-        route_turn(mut cl, mut e0, mut e1, mut e2, d0, d2)
+        route_turn(mut cl, mut e0, mut e1, mut e2)
         if let Ok(note) = channel.try_receive(sib_rx) {
             let DialReplied(reply) = note else {
                 fail("revoking one route broke its sibling")
@@ -553,7 +575,7 @@ fn fleet_route_grants_same_host_synthetic(
     while !map.contains(cl.control.witness, 1)
         || !map.contains(cl.control.witness, 2)
         || list.len(e2.applied) == 0 {
-        route_turn(mut cl, mut e0, mut e1, mut e2, d0, d2)
+        route_turn(mut cl, mut e0, mut e1, mut e2)
         check_time(clock, taken, "the successor controller did not redeliver route state")
     }
     assert(e2.applied[0] == (RevokeRoute(clone(first2.grant)), RouteApplied))
@@ -575,13 +597,13 @@ fn fleet_route_grants_same_host_synthetic(
     e0.deaf = true
     let _ = result.unwrap(ask_move(mut cl, 1, 2))
     while routed(cl, 1) != (2, 2) || !live.settled(cl.control, cl.db, 1) {
-        route_turn(mut cl, mut e0, mut e1, mut e2, d0, d2)
+        route_turn(mut cl, mut e0, mut e1, mut e2)
         check_time(clock, moving, "the move did not settle from the head")
     }
     let stale = host.mono_ns(clock)
     let mut left = false
     while !left {
-        route_turn(mut cl, mut e0, mut e1, mut e2, d0, d2)
+        route_turn(mut cl, mut e0, mut e1, mut e2)
         if let Ok(note) = channel.try_receive(held0_rx) {
             let DialEnded = note else {
                 fail("the previous holder kept a session after the move")
@@ -592,13 +614,13 @@ fn fleet_route_grants_same_host_synthetic(
     }
     let _ = task.join(take held0)
     assert(option.is_some(option.unwrap(route_row(cl, 0, 1)).revoked))
-    let _ = place_data_remote.take_remote_refusals(mut e0.client)
+    let _ = place_data_remote.take_remote_refusals(mut e0.bridge)
     let before = list.len(e1.opened)
     let (take late0, late0_rx) = route_dial(tasks, d0, clock, b"late", false)
     let old = host.mono_ns(clock)
     let mut turned = false
     while !turned {
-        route_turn(mut cl, mut e0, mut e1, mut e2, d0, d2)
+        route_turn(mut cl, mut e0, mut e1, mut e2)
         if let Ok(note) = channel.try_receive(late0_rx) {
             let DialRefused(_) = note else {
                 fail("the previous holder served a stale grant")
@@ -608,7 +630,7 @@ fn fleet_route_grants_same_host_synthetic(
         check_time(clock, old, "the stale grant was not answered")
     }
     let _ = task.join(take late0)
-    assert(place_data_remote.take_remote_refusals(mut e0.client) == [(b"orders", PlaceDataDenied)])
+    assert(place_data_remote.take_remote_refusals(mut e0.bridge) == [(b"orders", PlaceDataDenied)])
     assert(list.len(e1.opened) == before && list.len(e1.frames) == 3)
 
     e0.deaf = false
@@ -642,7 +664,7 @@ fn fleet_route_grants_same_host_synthetic(
     let recovering = host.mono_ns(clock)
     let mut recovered = false
     while !recovered {
-        route_turn(mut cl, mut e0, mut e1, mut e2, d0, d2)
+        route_turn(mut cl, mut e0, mut e1, mut e2)
         if let Ok(note) = channel.try_receive(fresh0_rx) {
             let DialReplied(reply) = note else {
                 fail("the moved Place refused its re-issued grant")
@@ -659,10 +681,18 @@ fn fleet_route_grants_same_host_synthetic(
     let check = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000))
     assert(runner.front_directory_remote_holder(d0, b"orders", check) == Some(2))
 
-    let RouteEnd(client: take c0, ..) = take e0
-    let RouteEnd(client: take c2, ..) = take e2
-    place_data_remote.shutdown_remote_client(take c0)
-    place_data_remote.shutdown_remote_client(take c2)
+    place_data_remote.close_ingress_link(
+        option.unwrap(replace(mut e0.link, None)),
+        mut e0.bridge,
+        mut cl.root.hub,
+    )
+    place_data_remote.close_ingress_link(
+        option.unwrap(replace(mut e2.link, None)),
+        mut e2.bridge,
+        mut cl.c.hub,
+    )
+    let _ = task.join(take ingress0)
+    let _ = task.join(take ingress2)
     drop(take d0)
     drop(take d2)
     let _ = task.join(take d0_task)

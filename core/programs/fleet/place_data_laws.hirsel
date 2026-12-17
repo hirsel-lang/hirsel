@@ -778,6 +778,57 @@ fn place_data_auth_stale_tenure_and_revocation_refused(
     Ok(())
 }
 
+fn law_ingress(
+    directory: runner.FrontDirectory,
+    network: Net,
+    clock: Clock,
+    tasks: Tasks,
+) -> (place_data_remote.IngressLink, Task[()]) waits {
+    let (take helper, take ingress) = seat_stream(network)
+    let serving = task.spawn(
+        tasks,
+        bytes 16777216u64,
+        (take ingress, runner.share_directory(directory), tasks, clock),
+        fn(take job: (Socket, runner.FrontDirectory, Tasks, Clock)) waits {
+            let (take socket, take dir, workers, c) = take job
+            runner.serve_fleet_ingress(take socket, dir, workers, c)
+        },
+    )
+    (option.unwrap(place_data_remote.open_ingress_link(take helper, tasks)), take serving)
+}
+
+fn law_pump(
+    mut link: place_data_remote.IngressLink,
+    mut bridge: place_data_remote.IngressBridge,
+    mut end: PlaceDataTestHost,
+    clock: Clock,
+) waits {
+    if !place_data_remote.pump_ingress_link(mut link, mut bridge, mut end.hub, clock, end.pd) {
+        fail("the ingress route stream ended")
+    }
+}
+
+fn law_remote_holder(
+    mut link: place_data_remote.IngressLink,
+    mut bridge: place_data_remote.IngressBridge,
+    mut end: PlaceDataTestHost,
+    directory: runner.FrontDirectory,
+    clock: Clock,
+    wanted: Option[u64],
+    what: String,
+) waits {
+    let started = host.mono_ns(clock)
+    loop {
+        list.clear(mut end.pd)
+        law_pump(mut link, mut bridge, mut end, clock)
+        let soon = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 100u64))
+        if runner.front_directory_remote_holder(directory, b"orders", soon) == wanted {
+            return
+        }
+        check_time(clock, started, what)
+    }
+}
+
 @test
 fn place_data_remote_route_producer_end_to_end(
     network: Net,
@@ -796,7 +847,9 @@ fn place_data_remote_route_producer_end_to_end(
     let mut root = pd_host(clock, random, 0, 5, take k0, take s0, clone(roster), pd_cfg)
     let mut peer = pd_host(clock, random, 1, 6, take k1, take s1, take roster, pd_cfg)
     let (take reader_dir, take reader_dir_task) = result.unwrap(runner.front_directory(tasks, None))
-    let mut client = place_data_remote.remote_route_client(100u64)
+    let mut client = place_data_remote.ingress_bridge()
+    let (take reader_link, take reader_ingress) = law_ingress(reader_dir, network, clock, tasks)
+    let mut link = take reader_link
     let tenure = pd_tenure(8, 0x88)
     let auth = pd_auth(3, 0, clone(b"orders-auth"))
     place_data_remote.set_remote_route(
@@ -809,7 +862,7 @@ fn place_data_remote_route_producer_end_to_end(
             auth: clone(auth),
         ),
     )
-    place_data_remote.sync_remote_routes(mut client, peer.hub, reader_dir, tasks)
+    law_pump(mut link, mut client, mut peer, clock)
     let due0 = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
     if runner.front_directory_remote_holder(reader_dir, clone(b"orders"), due0) != None {
         fail("RemoteRoute was advertised before hirsel-place-data/1 connected")
@@ -829,11 +882,15 @@ fn place_data_remote_route_producer_end_to_end(
         clone(tenure),
     ))
     result.unwrap(host_links.place_data_authorize_route(mut root.hub, b"orders", 1, clone(auth)))
-    place_data_remote.sync_remote_routes(mut client, peer.hub, reader_dir, tasks)
-    let due1 = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
-    if runner.front_directory_remote_holder(reader_dir, clone(b"orders"), due1) != Some(0u64) {
-        fail("RemoteRoute(0) was not advertised after hirsel-place-data/1 connected")
-    }
+    law_remote_holder(
+        mut link,
+        mut client,
+        mut peer,
+        reader_dir,
+        clock,
+        Some(0u64),
+        "RemoteRoute(0) was not advertised after hirsel-place-data/1 connected",
+    )
     let late = task.spawn(
         tasks,
         bytes 262144u64,
@@ -865,13 +922,7 @@ fn place_data_remote_route_producer_end_to_end(
             }
         }
         if !admitted {
-            place_data_remote.step_remote_client(
-                mut client,
-                mut peer.hub,
-                reader_dir,
-                tasks,
-                peer.pd,
-            )
+            law_pump(mut link, mut client, mut peer, clock)
         }
         check_time(clock, started, "no delayed admission")
     }
@@ -887,35 +938,27 @@ fn place_data_remote_route_producer_end_to_end(
             auth: clone(auth),
         ),
     )
-    place_data_remote.step_remote_client(mut client, mut peer.hub, reader_dir, tasks, peer.pd)
+    law_pump(mut link, mut client, mut peer, clock)
     assert(result.unwrap(task.join(take late)))
-    assert(place_data_remote.remote_active_session_count(client) == 0)
+    assert(place_data_remote.ingress_leg_count(client) == 0)
     let live_auth = pd_auth(4, 0, b"sibling")
     result
         .unwrap(host_links.place_data_authorize_route(mut root.hub, b"orders", 1, clone(live_auth)))
     host_links.place_data_revoke_route(mut root.hub, b"orders", 1, auth)
-    let mut server = place_data_remote.remote_route_server()
-    let (take holder, take holder_task) = result.unwrap(runner.front_directory(tasks, None))
-    let (
-        take input,
-        take output,
-        take serving,
-    ) = attach_front_group(AttachHolder, holder, network, clock, tasks)
-    place_data_remote.step_remote_server(mut server, mut root.hub, holder, clock, delayed)
-    assert(place_data_remote.remote_server_session_count(server) == 0)
-    let mut rd = take input
-    let mut wr = take output
-    let due = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000))
-    assert(runner.send_frame(mut wr, b"\x14\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00", 128, due))
-    assert(
-        runner.read_frame(mut rd, 262144, due)
-            == Some(b"\x07\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00"),
+    let mut server = place_data_remote.ingress_bridge()
+    place_data_remote.step_ingress_bridge(mut server, mut root.hub, list.new(), delayed)
+    assert(list.len(place_data_remote.take_ingress_orders(mut server)) == 0)
+    assert(place_data_remote.ingress_leg_count(server) == 0)
+    place_data_remote.clear_remote_route(mut client, b"orders")
+    law_remote_holder(
+        mut link,
+        mut client,
+        mut peer,
+        reader_dir,
+        clock,
+        None,
+        "the revoked route grant stayed advertised",
     )
-    drop(take rd)
-    drop(take wr)
-    let _ = task.join(take serving)
-    drop(take holder)
-    let _ = task.join(take holder_task)
     place_data_remote.set_remote_route(
         mut client,
         b"orders",
@@ -926,7 +969,15 @@ fn place_data_remote_route_producer_end_to_end(
             auth: take live_auth,
         ),
     )
-    place_data_remote.sync_remote_routes(mut client, peer.hub, reader_dir, tasks)
+    law_remote_holder(
+        mut link,
+        mut client,
+        mut peer,
+        reader_dir,
+        clock,
+        Some(0u64),
+        "the replacement route grant was not advertised",
+    )
     let (dial_done_tx, dial_done_rx): (Sender[bool], Receiver[bool]) = channel.new(1u64)
     let dial_task = task.spawn(
         tasks,
@@ -958,7 +1009,32 @@ fn place_data_remote_route_producer_end_to_end(
             let _ = channel.send(done, ok)
         },
     )
-    let mut srv_stream: Option[quic.StreamId] = None
+    let mut holding = place_data_remote.ingress_bridge()
+    let (take helper_end, take ingress_end) = seat_stream(network)
+    let mut holding_link = option
+        .unwrap(place_data_remote.open_ingress_link(take helper_end, tasks))
+    let (take ingress_in, take ingress_out) = net.split(take ingress_end)
+    let mut notify = take ingress_out
+    let (
+        take ordered,
+        orders,
+    ): (Sender[runner.FleetIngressOrder], Receiver[runner.FleetIngressOrder]) = channel.new(16u64)
+    let ordering = task.spawn(
+        tasks,
+        bytes 2097152u64,
+        (take ingress_in, take ordered),
+        fn(take job: (ReadHalf, Sender[runner.FleetIngressOrder])) waits {
+            let (take source, take out) = take job
+            let mut input = take source
+            while let Some(take raw) = runner.read_frame(mut input, 262144u64, Never) {
+                let order = option.unwrap(runner.decode_fleet_ingress_order(raw))
+                if let Error(_) = channel.send(out, clone(order)) {
+                    return
+                }
+            }
+        },
+    )
+    let mut srv_leg: Option[u64] = None
     let mut srv_cred: Bytes = list.new()
     let mut srv_frames: List[Bytes] = list.new()
     let mut replied = false
@@ -967,41 +1043,37 @@ fn place_data_remote_route_producer_end_to_end(
     while dial_ok == None {
         pd_tick(mut peer, clock)
         pd_tick(mut root, clock)
-        place_data_remote.step_remote_client(mut client, mut peer.hub, reader_dir, tasks, peer.pd)
-        for ev in root.pd {
-            match ev {
-                PlaceDataSessionOpened(
-                    node: 1,
-                    stream: s,
-                    place_key: k,
-                    tenure_epoch: 8,
-                    credential: cred,
-                    ..,
-                ) => {
-                    if k == b"orders" {
-                        srv_stream = Some(s)
-                        srv_cred = clone(cred)
-                    }
+        law_pump(mut link, mut client, mut peer, clock)
+        law_pump(mut holding_link, mut holding, mut root, clock)
+        let soon = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
+        while let Ok(order) = channel.try_receive(orders) {
+            match order {
+                DialHolder(id, key, credential) => {
+                    assert(id == 2u64 && key == b"orders" && srv_leg == None)
+                    srv_leg = Some(id)
+                    srv_cred = clone(credential)
+                    assert(runner.send_frame(
+                        mut notify,
+                        runner.encode_fleet_ingress_notice(HolderDialed(id)),
+                        262144u64,
+                        soon,
+                    ))
                 },
-                PlaceDataSessionFrame(node: 1, stream: s, payload: p, ..) => {
-                    if Some(s) == srv_stream {
-                        list.push(mut srv_frames, clone(p))
-                    }
+                LegFrame(id, payload) => {
+                    assert(Some(id) == srv_leg)
+                    list.push(mut srv_frames, clone(payload))
                 },
-                _ => (),
+                _ => fail("the serving helper sent an unexpected ingress order"),
             }
         }
         if list.len(srv_frames) == 2u64 && !replied {
-            if let Some(s) = srv_stream {
-                result
-                    .unwrap(host_links.place_data_send_frame(
-                    mut root.hub,
-                    1,
-                    s,
-                    clone(b"welcome-wire"),
-                ))
-                replied = true
-            }
+            assert(runner.send_frame(
+                mut notify,
+                runner.encode_fleet_ingress_notice(LegData(2u64, b"welcome-wire")),
+                262144u64,
+                soon,
+            ))
+            replied = true
         }
         if let Ok(result_ok) = channel.try_receive(dial_done_rx) {
             dial_ok = Some(result_ok)
@@ -1017,6 +1089,9 @@ fn place_data_remote_route_producer_end_to_end(
         || srv_frames[1] != b"hello-wire-2" {
         fail("end-to-end RemoteRoute frames or credential mismatched")
     }
+    drop(take notify)
+    place_data_remote.close_ingress_link(take holding_link, mut holding, mut root.hub)
+    let _ = task.join(take ordering)
     let (
         take incoming_hint,
         take hint_out,
@@ -1029,9 +1104,8 @@ fn place_data_remote_route_producer_end_to_end(
         version: 42u64,
     )
     result.unwrap(host_links.send_place_hint(mut root.hub, 1, clone(b"orders"), hint_pos))
-    let mut hints_delivered = 0u64
     let hint_start = host.mono_ns(clock)
-    while hints_delivered == 0u64 {
+    let hint = loop {
         pd_tick(mut root, clock)
         result
             .unwrap(host_links.drive(
@@ -1042,11 +1116,13 @@ fn place_data_remote_route_producer_end_to_end(
             mut peer.incoming,
         ))
         host_links.place_data_events(mut peer.hub, mut peer.pd)
-        hints_delivered += place_data_remote.deliver_place_hints(mut peer.hub, reader_dir)
+        law_pump(mut link, mut client, mut peer, clock)
+        let soon = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 100))
+        if let Some(take frame) = runner.read_frame(mut hint_in, 128, soon) {
+            break take frame
+        }
         check_time(clock, hint_start, "lossy Advanced hint over hirsel-fleet-5 did not arrive")
     }
-    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000))
-    let hint = option.unwrap(runner.read_frame(mut hint_in, 128, until))
     let mut at = 0u64
     assert(result.unwrap(std.codec.take_u32(hint, mut at)) == 9u32)
     let position: std.codec.Codec[store.Position] = std.codec.of()
@@ -1062,14 +1138,15 @@ fn place_data_remote_route_producer_end_to_end(
     loop {
         pd_tick(mut root, clock)
         pd_tick(mut peer, clock)
-        place_data_remote.step_remote_client(mut client, mut peer.hub, reader_dir, tasks, peer.pd)
+        law_pump(mut link, mut client, mut peer, clock)
         let due_w = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 500u64))
         if runner.front_directory_remote_holder(reader_dir, clone(b"orders"), due_w) == None {
             break
         }
         check_time(clock, withdraw_start, "ControlTenureRevoke did not withdraw RemoteRoute(0)")
     }
-    place_data_remote.shutdown_remote_client(take client)
+    place_data_remote.close_ingress_link(take link, mut client, mut peer.hub)
+    let _ = task.join(take reader_ingress)
     let (
         take from_holder,
         take to_holder,

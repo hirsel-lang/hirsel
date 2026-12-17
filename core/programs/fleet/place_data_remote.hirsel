@@ -5,6 +5,12 @@ pub type RemoteRouteSpec: codec + key + send {
     auth: host_links.PlaceDataRouteAuth,
 }
 
+const INGRESS_LINK_FRAME: u64 = 262144u64
+
+const INGRESS_LINK_SEND_NS: u64 = 1000000000u64
+
+const INGRESS_LEG_ENDED: u64 = 1u64
+
 type SessionKey = (u64, quic.StreamId, u64)
 
 type RequestedRoute {
@@ -12,83 +18,69 @@ type RequestedRoute {
     spec: RemoteRouteSpec,
 }
 
-type ClientLeg {
+type IngressLeg {
+    session: SessionKey,
     key: Bytes,
     revision: u64,
-    bridge: BridgedLeg,
+    outbound: bool,
+    ready: bool,
 }
 
-type ActiveProducer {
-    revision: u64,
-    spec: RemoteRouteSpec,
-    producer: runner.RemoteRouteProducer,
-    legs: Receiver[runner.RemoteWriteLeg],
-}
-
-type PendingLeg {
-    revision: u64,
-    key: Bytes,
-    leg: runner.RemoteWriteLeg,
-}
-
-type BridgedLeg {
-    to_local: core.Client[Bytes],
-    from_local: Inbox[Bytes],
-}
-
-pub opaque type RemoteRouteClient {
+pub opaque type IngressBridge {
     specs: Map[Bytes, RequestedRoute],
-    producers: Map[Bytes, ActiveProducer],
-    pending: Map[SessionKey, PendingLeg],
-    active: Map[SessionKey, ClientLeg],
+    registered: Map[Bytes, u64],
+    legs: Map[u64, IngressLeg],
+    sessions: Map[SessionKey, u64],
     refusals: List[(Bytes, host_links.PlaceDataRefusal)],
     resets: List[(u64, quic.StreamId, u64)],
-    next_origin: u64,
+    orders: List[runner.FleetIngressOrder],
+    next_revision: u64,
+    next_leg: u64,
 }
 
-pub fn remote_route_client(origin_base: u64) -> RemoteRouteClient {
-    RemoteRouteClient(
+pub fn ingress_bridge() -> IngressBridge {
+    IngressBridge(
         specs: map.new(),
-        producers: map.new(),
-        pending: map.new(),
-        active: map.new(),
+        registered: map.new(),
+        legs: map.new(),
+        sessions: map.new(),
         refusals: list.new(),
         resets: list.new(),
-        next_origin: origin_base,
+        orders: list.new(),
+        next_revision: 1,
+        next_leg: 2,
     )
 }
 
-pub fn set_remote_route(
-    mut client: RemoteRouteClient,
-    take key: Bytes,
-    take spec: RemoteRouteSpec,
-) {
-    if let Some(old) = map.get(client.specs, key) {
+pub fn set_remote_route(mut b: IngressBridge, take key: Bytes, take spec: RemoteRouteSpec) {
+    if let Some(old) = map.get(b.specs, key) {
         if old.spec == spec {
             return
         }
     }
-    let revision = client.next_origin
-    client.next_origin += 1
-    map.insert(mut client.specs, take key, RequestedRoute(revision, spec: take spec))
+    let revision = b.next_revision
+    b.next_revision += 1
+    map.insert(mut b.specs, take key, RequestedRoute(revision, spec: take spec))
 }
 
-pub fn clear_remote_route(mut client: RemoteRouteClient, key: Bytes) {
-    let _ = map.remove(mut client.specs, key)
+pub fn clear_remote_route(mut b: IngressBridge, key: Bytes) {
+    let _ = map.remove(mut b.specs, key)
 }
 
-pub fn take_remote_refusals(
-    mut client: RemoteRouteClient,
-) -> List[(Bytes, host_links.PlaceDataRefusal)] {
-    replace(mut client.refusals, list.new())
+pub fn take_remote_refusals(mut b: IngressBridge) -> List[(Bytes, host_links.PlaceDataRefusal)] {
+    replace(mut b.refusals, list.new())
 }
 
-pub fn take_remote_resets(mut client: RemoteRouteClient) -> List[(u64, quic.StreamId, u64)] {
-    replace(mut client.resets, list.new())
+pub fn take_remote_resets(mut b: IngressBridge) -> List[(u64, quic.StreamId, u64)] {
+    replace(mut b.resets, list.new())
 }
 
-pub fn remote_active_session_count(client: RemoteRouteClient) -> u64 noalloc {
-    map.len(client.active)
+pub fn take_ingress_orders(mut b: IngressBridge) -> List[runner.FleetIngressOrder] {
+    replace(mut b.orders, list.new())
+}
+
+pub fn ingress_leg_count(b: IngressBridge) -> u64 noalloc {
+    map.len(b.legs)
 }
 
 fn map_refusal(why: host_links.PlaceDataRefusal) -> runner.RemoteRouteRefusal noalloc {
@@ -130,57 +122,7 @@ fn spec_live(h: host_links.HostLinks, spec: RemoteRouteSpec) -> bool {
     }
 }
 
-pub fn sync_remote_routes(
-    mut client: RemoteRouteClient,
-    h: host_links.HostLinks,
-    directory: runner.FrontDirectory,
-    tasks: Tasks,
-) waits {
-    let mut existing_keys: List[Bytes] = list.new()
-    for (k, _) in client.producers {
-        list.push(mut existing_keys, clone(k))
-    }
-    for k in existing_keys {
-        let keep = match map.get(client.specs, k) {
-            Some(route) => match map.get(client.producers, k) {
-                Some(active) => active.revision == route.revision && spec_live(h, route.spec),
-                None => false,
-            },
-            None => false,
-        }
-        if !keep {
-            if let Some(take old) = map.remove(mut client.producers, k) {
-                let ActiveProducer(producer: take prod, ..) = take old
-                runner.withdraw_remote_route(take prod)
-            }
-        }
-    }
-    let mut desired: List[(Bytes, u64, RemoteRouteSpec)] = list.new()
-    for (k, route) in client.specs {
-        if !map.contains(client.producers, k) && spec_live(h, route.spec) {
-            list.push(mut desired, (clone(k), route.revision, clone(route.spec)))
-        }
-    }
-    for (k, origin, spec) in desired {
-        let binding = spec_binding(spec)
-        if let Ok(
-            (take producer, take legs),
-        ) = runner.start_remote_route_producer(directory, tasks, origin, clone(k), take binding) {
-            map.insert(
-                mut client.producers,
-                clone(k),
-                ActiveProducer(
-                    revision: origin,
-                    spec: clone(spec),
-                    producer: take producer,
-                    legs: take legs,
-                ),
-            )
-        }
-    }
-}
-
-fn reset_bridge(mut h: host_links.HostLinks, id: SessionKey) {
+fn reset_session(mut h: host_links.HostLinks, id: SessionKey) {
     if host_links.place_data_session_id(h, id.0, id.1) == Some(id.2) {
         let _ = host_links.place_data_reset_session(
             mut h,
@@ -191,339 +133,435 @@ fn reset_bridge(mut h: host_links.HostLinks, id: SessionKey) {
     }
 }
 
-fn current_route(
-    client: RemoteRouteClient,
-    h: host_links.HostLinks,
-    id: SessionKey,
-    key: Bytes,
-    revision: u64,
-) -> bool {
-    let Some(route) = map.get(client.specs, key) else {
+fn leg_live(b: IngressBridge, h: host_links.HostLinks, leg: IngressLeg) -> bool {
+    let id = leg.session
+    if !leg.outbound {
+        return host_links.place_data_session_live(h, id.0, id.1, id.2, false)
+    }
+    let Some(route) = map.get(b.specs, leg.key) else {
         return false
     }
-    route.revision == revision
+    route.revision == leg.revision
+        && map.get_or(b.registered, leg.key, 0u64) == leg.revision
         && route.spec.node == id.0
         && host_links.place_data_session_id(h, id.0, id.1) == Some(id.2)
         && host_links.place_data_session_matches(
             h,
             id.0,
             id.1,
-            key,
+            leg.key,
             route.spec.tenure,
             route.spec.auth,
         )
+        && (!leg.ready || host_links.place_data_session_live(h, id.0, id.1, id.2, true))
 }
 
-fn client_live(
-    client: RemoteRouteClient,
-    h: host_links.HostLinks,
-    id: SessionKey,
-    key: Bytes,
-    revision: u64,
-) -> bool {
-    current_route(client, h, id, key, revision)
-        && host_links.place_data_session_live(h, id.0, id.1, id.2, true)
+fn forget_leg(mut b: IngressBridge, id: u64) -> Option[IngressLeg] {
+    let Some(take leg) = map.remove(mut b.legs, id) else {
+        return None
+    }
+    let _ = map.remove(mut b.sessions, leg.session)
+    Some(take leg)
 }
 
-fn flush_bridge(mut h: host_links.HostLinks, id: SessionKey, bridge: BridgedLeg) -> bool {
-    loop {
-        match conn.try_receive(bridge.from_local) {
-            Ok(take data) => {
-                if let Error(_) = host_links.place_data_send_frame(mut h, id.0, id.1, take data) {
-                    reset_bridge(mut h, id)
-                    return false
-                }
-            },
-            Error(Empty) => return true,
-            Error(Closed) | Error(Capacity(_)) => {
-                let _ = host_links.place_data_close_session(mut h, id.0, id.1, 1000u16)
-                return false
-            },
-        }
+fn end_leg(mut b: IngressBridge, id: u64, why: runner.RemoteRouteRefusal, code: Option[u64]) {
+    let Some(leg) = forget_leg(mut b, id) else {
+        return
+    }
+    if leg.outbound && !leg.ready {
+        list.push(mut b.orders, LegRefused(id, why))
+    } else {
+        list.push(mut b.orders, LegClose(id, code))
     }
 }
 
-fn refuse_pending(mut client: RemoteRouteClient, id: SessionKey, why: runner.RemoteRouteRefusal) {
-    if let Some(take held) = map.remove(mut client.pending, id) {
-        let PendingLeg(leg: take leg, ..) = take held
-        runner.remote_leg_refuse(take leg, why)
-    }
-}
-
-pub fn step_remote_client(
-    mut client: RemoteRouteClient,
+fn open_leg(
+    mut b: IngressBridge,
     mut h: host_links.HostLinks,
-    directory: runner.FrontDirectory,
-    tasks: Tasks,
-    events: List[host_links.PlaceDataEvent],
-) waits {
-    for ev in events {
-        if let PlaceDataControlMsg(node, msg: ControlTenureRevoke(key, epoch)) = ev {
-            let withdraw = match map.get(client.specs, key) {
+    id: u64,
+    take key: Bytes,
+    binding: runner.RemoteHolderBinding,
+    take credential: Bytes,
+) {
+    if id % 2u64 == 0u64 || map.contains(b.legs, id) {
+        list.push(mut b.orders, LegRefused(id, Denied))
+        return
+    }
+    let route = match map.get(b.specs, key) {
+        Some(
+            route,
+        ) if map.get_or(b.registered, key, 0u64) == route.revision
+            && spec_binding(route.spec) == binding
+            && spec_live(h, route.spec) => clone(route),
+        _ => {
+            list.push(mut b.orders, LegRefused(id, StaleTenure))
+            return
+        },
+    }
+    let node = route.spec.node
+    let open = host_links.PlaceDataOpen(
+        place_key: clone(key),
+        target_node: node,
+        target_incarnation: route.spec.incarnation,
+        tenure: clone(route.spec.tenure),
+        auth: clone(route.spec.auth),
+        credential: take credential,
+    )
+    let Ok(stream) = host_links.place_data_open_session(mut h, node, take open) else {
+        list.push(mut b.orders, LegRefused(id, Busy))
+        return
+    }
+    let Some(sid) = host_links.place_data_session_id(h, node, stream) else {
+        list.push(mut b.orders, LegRefused(id, Unavailable))
+        return
+    }
+    let session = (node, stream, sid)
+    map.insert(mut b.sessions, session, id)
+    map.insert(
+        mut b.legs,
+        id,
+        IngressLeg(session, key: take key, revision: route.revision, outbound: true, ready: false),
+    )
+}
+
+fn step_event(mut b: IngressBridge, mut h: host_links.HostLinks, ev: host_links.PlaceDataEvent) {
+    match ev {
+        PlaceDataControlMsg(node, msg: ControlTenureRevoke(key, epoch)) => {
+            let withdraw = match map.get(b.specs, key) {
                 Some(route) => route.spec.node == node && route.spec.tenure.epoch == epoch,
                 None => false,
             }
             if withdraw {
-                clear_remote_route(mut client, key)
+                clear_remote_route(mut b, key)
             }
-        }
-    }
-    for ev in events {
-        match ev {
-            PlaceDataSessionAdmitted(node, stream, session_id: sid, tenure_epoch: epoch) => {
-                let id = (node, stream, sid)
-                let Some(take held) = map.remove(mut client.pending, id) else {
-                    continue
-                }
-                let PendingLeg(key: take key, revision, leg: take leg) = take held
-                if epoch != leg.binding.tenure_epoch || !client_live(client, h, id, key, revision) {
-                    runner.remote_leg_refuse(take leg, StaleTenure)
-                    reset_bridge(mut h, id)
-                    continue
-                }
-                let current = match map.get(client.specs, key) {
-                    Some(route) => Some(spec_binding(route.spec)),
-                    None => None,
-                }
-                match runner.remote_leg_accept(take leg, key, current) {
-                    Ok((take to_local, take from_local)) => {
-                        let bridge = BridgedLeg(
-                            to_local: take to_local,
-                            from_local: take from_local,
-                        )
-                        map.insert(
-                            mut client.active,
-                            id,
-                            ClientLeg(key: take key, revision, bridge: take bridge),
-                        )
-                    },
-                    Error(_) => reset_bridge(mut h, id),
-                }
-            },
-            PlaceDataSessionRefused(node, stream, why, session_id: sid) => {
-                let id = (node, stream, sid)
-                if let Some(take held) = map.remove(mut client.pending, id) {
-                    let PendingLeg(key: take key, leg: take leg, ..) = take held
-                    list.push(mut client.refusals, (take key, why))
-                    runner.remote_leg_refuse(take leg, map_refusal(why))
-                }
-            },
-            PlaceDataSessionFrame(node, stream, payload, session_id: sid) => {
-                let id = (node, stream, sid)
-                let delivered = match map.get(client.active, id) {
-                    Some(
-                        active,
-                    ) => client_live(client, h, id, active.key, active.revision)
-                        && deliver_bridge(active.bridge, payload),
-                    None => continue,
-                }
-                if !delivered {
-                    let _ = map.remove(mut client.active, id)
-                    reset_bridge(mut h, id)
-                }
-            },
-            PlaceDataSessionClosed(node, stream, code: _, session_id: sid) => {
-                let id = (node, stream, sid)
-                let _ = map.remove(mut client.active, id)
-                refuse_pending(mut client, id, Unavailable)
-            },
-            PlaceDataSessionReset(node, stream, code, session_id: sid) => {
-                let id = (node, stream, sid)
-                let _ = map.remove(mut client.active, id)
-                refuse_pending(mut client, id, SessionReset(code))
-                list.push(mut client.resets, (node, stream, code))
-            },
-            _ => (),
-        }
-    }
-    let mut stale: List[SessionKey] = list.new()
-    for (id, held) in client.pending {
-        if !current_route(client, h, id, held.key, held.revision) {
-            list.push(mut stale, id)
-        }
-    }
-    for id in stale {
-        refuse_pending(mut client, id, Unavailable)
-        reset_bridge(mut h, id)
-    }
-    sync_remote_routes(mut client, h, directory, tasks)
-    let mut prod_keys: List[Bytes] = list.new()
-    for (k, _) in client.producers {
-        list.push(mut prod_keys, clone(k))
-    }
-    for k in prod_keys {
-        if let Some(take active) = map.remove(mut client.producers, k) {
-            while let Ok(take leg) = channel.try_receive(active.legs) {
-                if let Error(
-                    why,
-                ) = runner.check_remote_leg(leg, k, Some(spec_binding(active.spec))) {
-                    runner.remote_leg_refuse(take leg, why)
-                    continue
-                }
-                let open = host_links.PlaceDataOpen(
-                    place_key: clone(leg.key),
-                    target_node: active.spec.node,
-                    target_incarnation: active.spec.incarnation,
-                    tenure: clone(active.spec.tenure),
-                    auth: clone(active.spec.auth),
-                    credential: clone(leg.credential),
-                )
-                let node = active.spec.node
-                match host_links.place_data_open_session(mut h, node, take open) {
-                    Ok(stream) => {
-                        let Some(sid) = host_links.place_data_session_id(h, node, stream) else {
-                            runner.remote_leg_refuse(take leg, Unavailable)
-                            continue
-                        }
-                        map.insert(
-                            mut client.pending,
-                            (node, stream, sid),
-                            PendingLeg(key: clone(k), revision: active.revision, leg: take leg),
-                        )
-                    },
-                    Error(_) => runner.remote_leg_refuse(take leg, Busy),
-                }
+        },
+        PlaceDataSessionOpened(
+            node,
+            stream,
+            session_id: sid,
+            place_key: key,
+            tenure_epoch: epoch,
+            credential,
+        ) => {
+            let session = (node, stream, sid)
+            if map.contains(b.sessions, session) {
+                return
             }
-            map.insert(mut client.producers, clone(k), take active)
-        }
-    }
-    let mut active_ids: List[SessionKey] = list.new()
-    for (id, _) in client.active {
-        list.push(mut active_ids, id)
-    }
-    for id in active_ids {
-        let Some(take active) = map.remove(mut client.active, id) else {
-            continue
-        }
-        if !client_live(client, h, id, active.key, active.revision) {
-            reset_bridge(mut h, id)
-        } else if flush_bridge(mut h, id, active.bridge) {
-            map.insert(mut client.active, id, take active)
-        }
+            if !host_links.place_data_session_live(h, node, stream, sid, false)
+                || !host_links.place_data_session_target(h, node, stream, key, epoch) {
+                reset_session(mut h, session)
+                return
+            }
+            let id = b.next_leg
+            b.next_leg += 2
+            map.insert(mut b.sessions, session, id)
+            map.insert(
+                mut b.legs,
+                id,
+                IngressLeg(session, key: clone(key), revision: 0, outbound: false, ready: false),
+            )
+            list.push(mut b.orders, DialHolder(id, clone(key), clone(credential)))
+        },
+        PlaceDataSessionAdmitted(node, stream, session_id: sid, tenure_epoch: epoch) => {
+            let session = (node, stream, sid)
+            let Some(id) = option.copied(map.get(b.sessions, session)) else {
+                return
+            }
+            let Some(take held) = map.remove(mut b.legs, id) else {
+                return
+            }
+            let mut leg = take held
+            if !leg.outbound || leg.ready {
+                map.insert(mut b.legs, id, take leg)
+                return
+            }
+            let current = match map.get(b.specs, leg.key) {
+                Some(route) => route.spec.tenure.epoch == epoch,
+                None => false,
+            }
+            leg.ready = true
+            if current && leg_live(b, h, leg) {
+                map.insert(mut b.legs, id, take leg)
+                list.push(mut b.orders, LegAccepted(id))
+            } else {
+                let _ = map.remove(mut b.sessions, session)
+                list.push(mut b.orders, LegRefused(id, StaleTenure))
+                reset_session(mut h, session)
+            }
+        },
+        PlaceDataSessionRefused(node, stream, why, session_id: sid) => {
+            let Some(id) = option.copied(map.get(b.sessions, (node, stream, sid))) else {
+                return
+            }
+            if let Some(leg) = forget_leg(mut b, id) {
+                list.push(mut b.refusals, (clone(leg.key), why))
+                list.push(mut b.orders, LegRefused(id, map_refusal(why)))
+            }
+        },
+        PlaceDataSessionFrame(node, stream, payload, session_id: sid) => {
+            let session = (node, stream, sid)
+            let Some(id) = option.copied(map.get(b.sessions, session)) else {
+                return
+            }
+            let live = match map.get(b.legs, id) {
+                Some(leg) => leg_live(b, h, leg),
+                None => false,
+            }
+            if live {
+                list.push(mut b.orders, LegFrame(id, clone(payload)))
+            } else {
+                end_leg(mut b, id, StaleTenure, Some(INGRESS_LEG_ENDED))
+                reset_session(mut h, session)
+            }
+        },
+        PlaceDataSessionClosed(node, stream, code: _, session_id: sid) => {
+            if let Some(id) = option.copied(map.get(b.sessions, (node, stream, sid))) {
+                end_leg(mut b, id, Unavailable, None)
+            }
+        },
+        PlaceDataSessionReset(node, stream, code, session_id: sid) => {
+            list.push(mut b.resets, (node, stream, code))
+            if let Some(id) = option.copied(map.get(b.sessions, (node, stream, sid))) {
+                end_leg(mut b, id, SessionReset(code), Some(code))
+            }
+        },
+        _ => (),
     }
 }
 
-fn deliver_bridge(bridge: BridgedLeg, payload: Bytes) -> bool waits {
-    match conn.send(bridge.to_local, clone(payload)) {
-        Ok(()) => true,
-        Error(_) => false,
-    }
-}
-
-pub fn shutdown_remote_client(take client: RemoteRouteClient) waits {
-    let RemoteRouteClient(producers: take held, ..) = take client
-    let mut producers = take held
-    let mut keys: List[Bytes] = list.new()
-    for (k, _) in producers {
-        list.push(mut keys, clone(k))
-    }
-    for k in keys {
-        if let Some(take active) = map.remove(mut producers, k) {
-            let ActiveProducer(producer: take prod, ..) = take active
-            runner.withdraw_remote_route(take prod)
-        }
-    }
-}
-
-pub opaque type RemoteRouteServer {
-    active: Map[SessionKey, BridgedLeg],
-}
-
-pub fn remote_route_server() -> RemoteRouteServer {
-    RemoteRouteServer(active: map.new())
-}
-
-pub fn remote_server_session_count(server: RemoteRouteServer) -> u64 noalloc {
-    map.len(server.active)
-}
-
-pub fn step_remote_server(
-    mut server: RemoteRouteServer,
+fn step_notice(
+    mut b: IngressBridge,
     mut h: host_links.HostLinks,
-    directory: runner.FrontDirectory,
-    clock: Clock,
-    events: List[host_links.PlaceDataEvent],
-) waits {
-    for ev in events {
-        match ev {
-            PlaceDataSessionOpened(
-                node,
-                stream,
-                session_id: sid,
-                place_key: key,
-                tenure_epoch: epoch,
-                credential,
-            ) => {
-                let id = (node, stream, sid)
-                if map.contains(server.active, id) {
-                    continue
+    notice: runner.FleetIngressNotice,
+) {
+    match notice {
+        LegOpen(
+            id,
+            key,
+            binding,
+            credential,
+        ) => open_leg(mut b, mut h, id, clone(key), binding, clone(credential)),
+        HolderDialed(id) => {
+            if let Some(take held) = map.remove(mut b.legs, id) {
+                let mut leg = take held
+                leg.ready = !leg.outbound
+                map.insert(mut b.legs, id, take leg)
+            }
+        },
+        HolderRefused(id, _) => {
+            let inbound = match map.get(b.legs, id) {
+                Some(leg) => !leg.outbound,
+                None => false,
+            }
+            if inbound {
+                if let Some(leg) = forget_leg(mut b, id) {
+                    reset_session(mut h, leg.session)
                 }
-                if !host_links.place_data_session_live(h, node, stream, sid, false)
-                    || !host_links.place_data_session_target(h, node, stream, key, epoch) {
-                    reset_bridge(mut h, id)
-                    continue
+            }
+        },
+        LegData(id, payload) => {
+            let session = match map.get(b.legs, id) {
+                Some(leg) if leg.ready && leg_live(b, h, leg) => Some(leg.session),
+                Some(_) => None,
+                None => return,
+            }
+            let sent = match session {
+                Some(s) => match host_links.place_data_send_frame(mut h, s.0, s.1, clone(payload)) {
+                    Ok(_) => true,
+                    Error(_) => false,
+                },
+                None => false,
+            }
+            if !sent {
+                if let Some(leg) = forget_leg(mut b, id) {
+                    reset_session(mut h, leg.session)
+                    list.push(mut b.orders, LegClose(id, Some(INGRESS_LEG_ENDED)))
                 }
-                let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
-                match runner.dial_local_place_holder(
-                    directory,
-                    clone(key),
-                    clone(credential),
-                    clock,
-                    until,
-                ) {
-                    Ok((take to_local, take from_local)) => {
-                        map.insert(
-                            mut server.active,
-                            id,
-                            BridgedLeg(to_local: take to_local, from_local: take from_local),
-                        )
-                    },
-                    Error(_) => reset_bridge(mut h, id),
-                }
-            },
-            PlaceDataSessionFrame(node, stream, payload, session_id: sid) => {
-                let id = (node, stream, sid)
-                let delivered = match map.get(server.active, id) {
-                    Some(
-                        bridge,
-                    ) => host_links.place_data_session_live(h, node, stream, sid, false)
-                        && deliver_bridge(bridge, payload),
-                    None => continue,
-                }
-                if !delivered {
-                    let _ = map.remove(mut server.active, id)
-                    reset_bridge(mut h, id)
-                }
-            },
-            PlaceDataSessionClosed(node, stream, code: _, session_id: sid)
-                | PlaceDataSessionReset(node, stream, code: _, session_id: sid) => {
-                let _ = map.remove(mut server.active, (node, stream, sid))
-            },
-            _ => (),
-        }
-    }
-    let mut active_ids: List[SessionKey] = list.new()
-    for (id, _) in server.active {
-        list.push(mut active_ids, id)
-    }
-    for id in active_ids {
-        let Some(take bridge) = map.remove(mut server.active, id) else {
-            continue
-        }
-        if !host_links.place_data_session_live(h, id.0, id.1, id.2, false) {
-            reset_bridge(mut h, id)
-        } else if flush_bridge(mut h, id, bridge) {
-            map.insert(mut server.active, id, take bridge)
-        }
+            }
+        },
+        LegClosed(id, code) => {
+            let Some(leg) = forget_leg(mut b, id) else {
+                return
+            }
+            let s = leg.session
+            if option.is_none(code) && leg.ready {
+                let _ = host_links.place_data_close_session(mut h, s.0, s.1, 1000u16)
+            } else {
+                reset_session(mut h, s)
+            }
+        },
     }
 }
 
-pub fn deliver_place_hints(mut h: host_links.HostLinks, directory: runner.FrontDirectory) -> u64 {
+fn sync_routes(mut b: IngressBridge, h: host_links.HostLinks) {
+    let mut gone: List[Bytes] = list.new()
+    for (key, revision) in b.registered {
+        let keep = match map.get(b.specs, key) {
+            Some(route) => route.revision == revision && spec_live(h, route.spec),
+            None => false,
+        }
+        if !keep {
+            list.push(mut gone, clone(key))
+        }
+    }
+    for key in gone {
+        let _ = map.remove(mut b.registered, key)
+        list.push(mut b.orders, WithdrawRoute(clone(key)))
+    }
+    let mut wanted: List[(Bytes, u64, runner.RemoteHolderBinding)] = list.new()
+    for (key, route) in b.specs {
+        if !map.contains(b.registered, key) && spec_live(h, route.spec) {
+            list.push(mut wanted, (clone(key), route.revision, spec_binding(route.spec)))
+        }
+    }
+    for (key, revision, binding) in wanted {
+        map.insert(mut b.registered, clone(key), revision)
+        list.push(mut b.orders, RegisterRoute(clone(key), clone(binding)))
+    }
+}
+
+pub fn step_ingress_bridge(
+    mut b: IngressBridge,
+    mut h: host_links.HostLinks,
+    notices: List[runner.FleetIngressNotice],
+    events: List[host_links.PlaceDataEvent],
+) {
+    for ev in events {
+        step_event(mut b, mut h, ev)
+    }
+    for notice in notices {
+        step_notice(mut b, mut h, notice)
+    }
+    sync_routes(mut b, h)
+    let mut stale: List[(u64, SessionKey)] = list.new()
+    for (id, leg) in b.legs {
+        if !leg_live(b, h, leg) {
+            list.push(mut stale, (id, leg.session))
+        }
+    }
+    for (id, session) in stale {
+        end_leg(mut b, id, Unavailable, Some(INGRESS_LEG_ENDED))
+        reset_session(mut h, session)
+    }
     let mut hints: List[host_links.PlaceHintEvent] = list.new()
     host_links.place_hints(mut h, mut hints)
-    let count = list.len(hints)
     for hint in hints {
-        runner.hint_front_place(directory, clone(hint.key), hint.at)
+        list.push(mut b.orders, PlaceHint(clone(hint.key), hint.at))
     }
-    count
+}
+
+pub fn ingress_bridge_lost(mut b: IngressBridge, mut h: host_links.HostLinks) {
+    let mut sessions: List[SessionKey] = list.new()
+    for (session, _) in b.sessions {
+        list.push(mut sessions, session)
+    }
+    for session in sessions {
+        reset_session(mut h, session)
+    }
+    b.legs = map.new()
+    b.sessions = map.new()
+    b.registered = map.new()
+    b.orders = list.new()
+}
+
+pub type IngressLink {
+    output: WriteHalf,
+    notices: Receiver[Option[runner.FleetIngressNotice]],
+    reading: Task[()],
+}
+
+fn read_ingress_notices(take job: (ReadHalf, Sender[Option[runner.FleetIngressNotice]])) waits {
+    let (take source, take notices) = take job
+    let mut input = take source
+    while let Some(take raw) = runner.read_frame(mut input, INGRESS_LINK_FRAME, Never) {
+        let Some(take notice) = runner.decode_fleet_ingress_notice(raw) else {
+            break
+        }
+        if let Error(_) = channel.send(notices, Some(take notice)) {
+            return
+        }
+    }
+    let _ = channel.send(notices, None)
+}
+
+pub fn open_ingress_link(take socket: Socket, tasks: Tasks) -> Option[IngressLink] {
+    let (take input, take output) = net.split(take socket)
+    let (
+        take to,
+        take from,
+    ): (
+        Sender[Option[runner.FleetIngressNotice]],
+        Receiver[Option[runner.FleetIngressNotice]],
+    ) = channel.new(64u64)
+    let Ok(
+        take reading,
+    ) = task.try_spawn(tasks, bytes 2097152u64, (take input, take to), read_ingress_notices) else {
+        return None
+    }
+    Some(IngressLink(output: take output, notices: take from, reading: take reading))
+}
+
+pub fn pump_ingress_link(
+    mut link: IngressLink,
+    mut b: IngressBridge,
+    mut h: host_links.HostLinks,
+    c: Clock,
+    events: List[host_links.PlaceDataEvent],
+) -> bool waits {
+    let mut notices: List[runner.FleetIngressNotice] = list.new()
+    let mut lost = false
+    loop {
+        match channel.try_receive(link.notices) {
+            Ok(Some(take notice)) => list.push(mut notices, take notice),
+            Ok(None) | Error(Closed) => {
+                lost = true
+                break
+            },
+            Error(_) => break,
+        }
+    }
+    step_ingress_bridge(mut b, mut h, notices, events)
+    if lost {
+        return false
+    }
+    let until = At(c, int.saturating_add(host.mono_ns(c), INGRESS_LINK_SEND_NS))
+    for order in take_ingress_orders(mut b) {
+        let raw = runner.encode_fleet_ingress_order(order)
+        if list.len(raw) == 0u64
+            || !runner.send_frame(mut link.output, raw, INGRESS_LINK_FRAME, until) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pump_route_link(
+    mut link: Option[IngressLink],
+    mut b: IngressBridge,
+    mut h: host_links.HostLinks,
+    c: Clock,
+    events: List[host_links.PlaceDataEvent],
+) -> bool waits {
+    let Some(take held) = replace(mut link, None) else {
+        step_ingress_bridge(mut b, mut h, list.new(), events)
+        ingress_bridge_lost(mut b, mut h)
+        return true
+    }
+    let mut open = take held
+    if pump_ingress_link(mut open, mut b, mut h, c, events) {
+        link = Some(take open)
+        return true
+    }
+    close_ingress_link(take open, mut b, mut h)
+    false
+}
+
+pub fn close_ingress_link(
+    take link: IngressLink,
+    mut b: IngressBridge,
+    mut h: host_links.HostLinks,
+) waits {
+    let IngressLink(reading: take reading, ..) = take link
+    let _ = task.cancel_join(take reading)
+    ingress_bridge_lost(mut b, mut h)
 }

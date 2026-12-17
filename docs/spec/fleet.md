@@ -1238,9 +1238,18 @@ RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
   controller resends them with their original signatures. It never reuses a route epoch: the
   highest row for a peer and Place is kept while the Place exists, revoked or not. It issues
   only against the Place's current durable serving node and tenure.
-- **Unbuilt.** The link helper applies route orders to its `hirsel-place-data/1` links, but
-  no production socket yet joins the helper to the ingress Front directory, so the directory
-  does not advertise a `RemoteRoute` and no session is carried in a running Fleet.
+- **Helper and ingress.** The link helper and the ingress Front directory are joined by one
+  launcher-provided stream, and possession of that stream is the helper's authority over the
+  directory's remote routes. Over it the helper registers and withdraws the route of each
+  installed grant it dials, opens a `hirsel-place-data/1` session for each leg the ingress
+  offers, and asks the ingress to dial the local holder for each session a peer opens under a
+  grant it serves. It rechecks the grant, tenure and session on every frame in both
+  directions and ends the leg when any of them no longer holds. A helper without the stream
+  resets every session and registers nothing. When the stream ends the helper exits, and its
+  successor starts with no routes.
+- **Unbuilt.** The launcher does not yet create that stream or hand its ends to the helper
+  and the ingress, so in a running Fleet the directory advertises no `RemoteRoute` and no
+  session is carried.
 - **Per-session loss and refusal.** A stream reset is ordinary per-session loss for that single
   session and never triggers transport replay or disturbs sibling streams. Until a reliable
   `hirsel-place-data/1` data binding exists for a target, the Front directory advertises no
