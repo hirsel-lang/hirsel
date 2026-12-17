@@ -1,0 +1,151 @@
+"""Private x86-64 Linux inputs for the offline development bootstrap."""
+
+from dataclasses import dataclass
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tools/buck2/native-toolchain'))
+from deb_unpack import data_member
+from tools.lib import hcfg
+
+
+TRIPLE = 'x86_64-unknown-linux-gnu'
+LOADER = '/lib64/ld-linux-x86-64.so.2'
+LIBRARIES = ('libc.so.6', 'libpthread.so.0', 'libdl.so.2')
+
+
+def host_abi():
+    inventory = ROOT / 'crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg'
+    hosts = hcfg.projected(inventory, 'product_v1.HostInventoryV1',
+                           projections=ROOT / hcfg.PROJECTIONS)['value']['hosts']
+    floor, = dict(hosts)[TRIPLE]['fields']
+    if (os.uname().machine != 'x86_64' or sys.platform != 'linux' or floor['glibc'] != '2.28'
+            or floor['interpreter'] != LOADER or not set(LIBRARIES) <= set(floor['shared_libraries'])):
+        raise ValueError('incompatible bootstrap host ABI')
+    return floor
+
+
+def elf_dependencies(data):
+    """Read the program headers, including for a static PIE with PT_DYNAMIC."""
+    if data[:7] != b'\x7fELF\x02\x01\x01' or data[18:20] != b'\x3e\0':
+        raise ValueError('expected an x86-64 ELF')
+    phoff, = struct.unpack_from('<Q', data, 32)
+    stride, count = struct.unpack_from('<HH', data, 54)
+    if stride != 56 or not count or phoff + count * stride > len(data):
+        raise ValueError('invalid program headers')
+    loads, interpreters, needed = [], [], []
+    strings = None
+    for at in range(phoff, phoff + count * stride, stride):
+        kind, _, offset, address, _, size = struct.unpack_from('<IIQQQQ', data, at)
+        if offset + size > len(data):
+            raise ValueError('truncated segment')
+        if kind == 1:
+            loads.append((address, offset, size))
+        elif kind == 3:
+            interpreters.append(data[offset:offset + size])
+        elif kind == 2:
+            for tag, value in struct.iter_unpack('<QQ', data[offset:offset + size]):
+                if tag == 0:
+                    break
+                if tag == 1:
+                    needed.append(value)
+                if tag == 5:
+                    strings = value
+                if tag in (15, 29):
+                    raise ValueError('unexpected runtime search path')
+    names = []
+    if needed:
+        if strings is None:
+            raise ValueError('missing dynamic string table')
+        base, = [offset + strings - addr for addr, offset, size in loads if addr <= strings < addr + size]
+        for index in needed:
+            names.append(data[base + index:data.index(b'\0', base + index)].decode('ascii'))
+    return interpreters, sorted(names)
+
+
+def check_abi(data, dynamic, role):
+    expected = ([LOADER.encode() + b'\0'], sorted((*LIBRARIES, Path(LOADER).name))) if dynamic else ([], [])
+    try:
+        if elf_dependencies(data) != expected:
+            raise ValueError('runtime dependencies differ from kit')
+    except (ValueError, struct.error) as error:
+        raise ValueError(f'{role} ABI: {error}') from error
+
+
+def runtime(archive):
+    """Derive the four bindings only from the verified glibc_floor package."""
+    pin = json.loads((ROOT / 'tools/native-toolchain/native.lock.json').read_bytes())['link_kit']['glibc:amd64']
+    data = Path(archive).read_bytes()
+    if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
+        raise ValueError(f'{archive}: expected {TRIPLE} runtime package {pin["sha256"]}')
+    mode, offset, size = data_member(io.BytesIO(data))
+    with tarfile.open(fileobj=io.BytesIO(data[offset:offset + size]), mode=mode) as package:
+        directory = '/lib/x86_64-linux-gnu'
+        paths = [LOADER, *(f'{directory}/{name}' for name in LIBRARIES)]
+        files = {path: package.extractfile(f'.{directory}/{Path(path).name}').read() for path in paths}
+    return pin['sha256'], files
+
+
+@dataclass(frozen=True)
+class Binding:
+    origin: str
+    inventory: str
+    archive: str
+    files: dict
+
+    def freeze(self, directory):
+        directory.mkdir()
+        objects = []
+        for path, data in self.files.items():
+            frozen = directory / Path(path).name
+            frozen.write_bytes(data)
+            frozen.chmod(0o555)
+            objects.append(dict(path=path, frozen=str(frozen), sha256=hashlib.sha256(data).hexdigest()))
+        pin = dict(triple=TRIPLE, origin=self.origin, inventory=self.inventory, runtime=self.archive)
+        return dict(pin=pin, objects=objects)
+
+
+@dataclass(frozen=True)
+class Kit:
+    shell: tuple
+    producer: Binding
+    target: Binding
+    abi: dict
+    reader_sha256: str
+
+
+def load(args):
+    abi = host_abi()
+    p, pi, t, ti = args.kit_edge.split(':')
+    target = Binding(t, ti, *runtime(args.target_runtime))
+    if args.producer_runtime == 'static':
+        producer = Binding(p, pi, 'static', {})
+    else:
+        producer = Binding(p, pi, *runtime(args.producer_runtime))
+    with tempfile.TemporaryDirectory() as scratch:
+        reader = Path(scratch) / 'direct-kit'
+        data = args.direct_kit.read_bytes()
+        if hashlib.sha256(data).hexdigest() != args.direct_kit_sha256:
+            raise ValueError('private kit reader differs from pin')
+        reader.write_bytes(data)
+        reader.chmod(0o500)
+        result = subprocess.run([reader, 'shell', args.kit_root, args.kit_edge], capture_output=True, env={})
+        if result.returncode:
+            raise ValueError(f'private kit refused: {result.stderr.decode(errors="replace").strip()}')
+    registration = json.loads((args.kit_root / 'hirsel-core-toolchain.json').read_bytes())
+    row, = registration['native_kits']
+    if bytes(dict(row['target']['inputs'])[10]).hex() != args.shell_descriptor:
+        raise ValueError('registered shell descriptor differs from pin')
+    check_abi(result.stdout, True, 'target shell')
+    return Kit((result.stdout, args.shell_descriptor), producer, target, abi, args.direct_kit_sha256)

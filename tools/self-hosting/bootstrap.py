@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Offline bootstrap of the self-hosted compiler on the registered target shell: a pinned seed lays
-out C1, C1 lays out C2, C2 lays out C3.
+"""Offline development bootstrap of the self-hosted compiler on the registered target shell.
 
-    bootstrap.py run --seed ELF --seed-sha256 HEX --work DIR       S -> C1 -> C2 -> C3, then C3 again
-    bootstrap.py controls --seed ELF --seed-sha256 HEX --work DIR  the negative controls, each must refuse
-
-Both commands compose the private dev kit and read its verified x86-64 target shell back first, as
-the registered shell test does, so they need that test's kit inputs in the environment.
+Run `bootstrap.py {run,controls} --help` for the required inputs. Both commands reopen an
+already composed private kit against the separately retained edge and reader digest. Supply the
+locked //tools/buck2/native-toolchain:link-kit-glibc-amd64 package for the target and for a
+dynamic seed. Supply `static` for a seed without runtime dependencies. Prepare the checkout's
+host inventory projection before going offline.
 
 Every stage runs the compiler's standalone writer over one frozen input: the registered shell,
 then the sources of `compiler/hirsel-compiler` with its path dependencies first, as the package's
@@ -14,9 +13,9 @@ then the sources of `compiler/hirsel-compiler` with its path dependencies first,
 input. A stage runs in its own fresh store, `DIR/<stage>`, which must not exist yet.
 The stage copies its predecessor's bytes there only after they match the SHA-256 recorded when
 they were produced (the seed: `--seed-sha256`). `bwrap --unshare-all --clearenv` gives the copy no
-network, no environment and an empty root apart from `/program` and the C runtime the registered
-shell is linked against: its interpreter and the objects that interpreter resolves for it, frozen
-into the work directory once and checked with the rest of the input before every stage. It runs
+network, no environment and an empty root apart from `/program` and its producer runtime. The
+target bindings are checked before each build and become the producer bindings when the output
+runs. Each stage runs
 inside a `systemd-run --user --scope` with a hard memory cap, no swap, a task limit and a runtime
 limit. A stage must exit 0 with a nonempty ELF on standard output. The
 predecessor copy is deleted when its stage ends, so the seed is gone after C1, and C1 is deleted
@@ -30,13 +29,13 @@ time and its cgroup's peak memory.
 """
 
 import argparse
+from dataclasses import replace
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -135,47 +134,6 @@ def freeze_input(package, work):
     return {'stream': str(stream), 'sha256': sha256(stream), 'bytes': stream.stat().st_size, 'units': args}
 
 
-def freeze_runtime(kit, work):
-    """Freeze the C runtime the registered shell is linked against: its interpreter and the objects
-    that interpreter resolves for it, each to be bound read-only at the path it was found."""
-    directory = Path(work) / 'input' / 'runtime'
-    directory.mkdir()
-    data = kit[0]
-    if data[:4] != ELF_MAGIC:
-        raise Refused('the registered shell is not an ELF image')
-    shell = directory / 'shell'
-    shell.write_bytes(data)
-    phoff, = struct.unpack_from('<Q', data, 32)
-    phentsize, phnum = struct.unpack_from('<HH', data, 54)
-    interpreter = None
-    for at in range(phoff, phoff + phentsize * phnum, phentsize):
-        kind, _, offset, _, _, size = struct.unpack_from('<IIQQQQ', data, at)
-        if kind == 3:
-            interpreter = data[offset:offset + size].rstrip(b'\0').decode()
-    if interpreter is None:
-        shell.unlink()
-        return []
-    listed = subprocess.run(['/usr/bin/env', '-i', interpreter, '--list', str(shell)],
-                            capture_output=True, text=True)
-    shell.unlink()
-    if listed.returncode:
-        raise Refused(f'{interpreter} cannot resolve the registered shell: {listed.stderr.strip()}')
-    paths = [interpreter]
-    for line in listed.stdout.splitlines():
-        found = re.fullmatch(r'\s*\S+ => (/\S+) \(0x[0-9a-f]+\)', line)
-        if found:
-            paths.append(found.group(1))
-        elif re.fullmatch(r'\s*\S+ => not found', line):
-            raise Refused(f'registered shell runtime: {line.strip()}')
-    runtime = []
-    for index, path in enumerate(paths):
-        frozen = directory / f'{index}-{Path(path).name}'
-        shutil.copyfile(path, frozen)
-        frozen.chmod(0o555)
-        runtime.append({'path': path, 'frozen': str(frozen), 'sha256': sha256(frozen)})
-    return runtime
-
-
 def freeze_layout(kit, units, sources, path):
     """Freeze one standalone layout's standard input, the shell then `sources`, as `path`."""
     shell, descriptor = kit
@@ -189,24 +147,38 @@ def freeze_layout(kit, units, sources, path):
 
 def compiler_input(package, kit, work):
     inputs = freeze_input(package, work)
-    layout = freeze_layout(kit, inputs['units'], Path(inputs['stream']).read_bytes(),
+    layout = freeze_layout(kit.shell, inputs['units'], Path(inputs['stream']).read_bytes(),
                            Path(work) / 'input' / 'standalone')
-    return dict(inputs, **layout, runtime=freeze_runtime(kit, work))
+    directory = Path(work) / 'input'
+    return dict(inputs, **layout, producer=kit.producer.freeze(directory / 'producer'),
+                target=kit.target.freeze(directory / 'target'))
 
 
 def program_input(kit, source, path, runtime):
-    return dict(freeze_layout(kit, [f'main:{len(source)}'], source, path), runtime=runtime)
+    return dict(freeze_layout(kit.shell, [f'main:{len(source)}'], source, path), producer=runtime, target=runtime)
 
 
 def _sandboxed(store, name, program, inputs, memory_max, runtime_max):
     """Run the store's `program` alone on `inputs`; returns (rc, record)."""
-    frozen = [(inputs['stdin'], inputs['sha256'])] + [(o['frozen'], o['sha256']) for o in inputs['runtime']]
-    for path, digest in frozen:
+    from bootstrap_kit import check_abi
+
+    producer, target = inputs['producer'], inputs.get('target')
+    try:
+        check_abi(program.read_bytes(), producer['pin']['runtime'] != 'static', 'producer')
+    except ValueError as error:
+        raise Refused(f'stage {name}: {error}') from error
+    frozen = {inputs['stdin']: inputs['sha256']}
+    for binding in (producer, target):
+        if binding:
+            frozen.update((o['frozen'], o['sha256']) for o in binding['objects'])
+    for path, digest in frozen.items():
+        if not Path(path).is_file():
+            raise Refused(f'stage {name}: missing frozen input {path}')
         if sha256(path) != digest:
             raise Refused(f'stage {name}: input {path} changed since it was frozen')
     out, err, peak = store / 'out', store / 'stderr', store / 'memory.peak'
     os.close(os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
-    binds = [arg for o in inputs['runtime'] for arg in ('--ro-bind', o['frozen'], o['path'])]
+    binds = [arg for o in producer['objects'] for arg in ('--ro-bind', o['frozen'], o['path'])]
     command = [SYSTEMD_RUN, '--user', '--quiet', '--scope', f'--unit=hirsel-bootstrap-{os.getpid()}-{name}',
                '-p', f'MemoryMax={memory_max}', '-p', 'MemorySwapMax=0', '-p', 'TasksMax=128',
                '-p', f'RuntimeMaxSec={runtime_max}',
@@ -218,7 +190,8 @@ def _sandboxed(store, name, program, inputs, memory_max, runtime_max):
     with open(err, 'wb') as stderr:
         rc = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=stderr).returncode
     wall = time.monotonic() - started
-    return rc, {'stage': name, 'rc': rc, 'wall_s': round(wall, 2),
+    return rc, {'stage': name, 'producer': producer['pin'], 'target': target['pin'] if target else None,
+                'rc': rc, 'wall_s': round(wall, 2),
                 'peak_bytes': int(peak.read_text()) if peak.is_file() and peak.read_text().strip() else None}
 
 
@@ -283,7 +256,7 @@ def programs(work, compiler, expected, kit, runtime, memory_max, runtime_max, lo
     store, program, _ = _store(work, f'{name}-run', layout['output'], layout['produced'])
     try:
         rc, run = _sandboxed(store, f'{name}-run', program, {'stdin': str(empty), 'sha256': sha256(empty),
-                                                             'args': [], 'runtime': runtime}, memory_max, runtime_max)
+                                                             'args': [], 'producer': runtime}, memory_max, runtime_max)
     finally:
         program.unlink()
     if rc != code or (store / 'out').stat().st_size or (store / 'stderr').stat().st_size:
@@ -297,7 +270,7 @@ def programs(work, compiler, expected, kit, runtime, memory_max, runtime_max, lo
     except Refused as refused:
         if str(refused) != f'stage {name}: {refusal}':
             raise Refused(f'program {name}: refused for another reason: {refused}') from None
-        records[name] = {'refused': str(refused)}
+        records[name] = {'refused': str(refused), 'producer': runtime['pin'], 'target': runtime['pin']}
         log(f'program {name}: {refused}')
         return records
     raise Refused(f'program {name}: was laid out')
@@ -307,11 +280,13 @@ def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', ru
     """S -> C1 -> C2 -> C3 and C3 -> C3 again, then C3's programs; returns the receipt or raises Refused."""
     work = Path(work)
     try:
-        work.mkdir(parents=True)
+        work.mkdir(mode=0o700, parents=True)
     except FileExistsError:
         raise Refused(f'work directory {work} already exists') from None
-    receipt = {'source': str(package), 'seed': {'path': str(seed), 'sha256': seed_sha256},
-               'shell': {'sha256': hashlib.sha256(kit[0]).hexdigest(), 'bytes': len(kit[0]), 'descriptor': kit[1]},
+    shell, descriptor = kit.shell
+    receipt = {'host_abi': kit.abi, 'direct_kit_sha256': kit.reader_sha256,
+               'source': str(package), 'seed': {'path': str(seed), 'sha256': seed_sha256},
+               'shell': {'sha256': hashlib.sha256(shell).hexdigest(), 'bytes': len(shell), 'descriptor': descriptor},
                'stages': [], 'compared': {}}
     inputs = compiler_input(package, kit, work)
     receipt['input'] = inputs
@@ -336,13 +311,14 @@ def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', ru
                 receipt['compared']['c1 = c2'] = identical(outputs['c1'][0], outputs['c2'][0])
             outputs[retire][0].unlink()
         previous, expected = outputs[name]
+        inputs = dict(inputs, producer=inputs['target'])
     receipt['compared']['c3 = c3-again'] = identical(outputs['c3'][0], outputs['c3-again'][0])
     for pair, same in receipt['compared'].items():
         log(f'{pair}: {"identical" if same else "DIFFERENT"}')
     if not (receipt['compared']['c2 = c3'] and receipt['compared']['c3 = c3-again']):
         (work / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
         raise Refused('no fixed point: ' + ', '.join(p for p, same in receipt['compared'].items() if not same))
-    receipt['programs'] = programs(work, *outputs['c3'], kit, inputs['runtime'], memory_max, runtime_max, log)
+    receipt['programs'] = programs(work, *outputs['c3'], kit, inputs['target'], memory_max, runtime_max, log)
     (work / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
     return receipt
 
@@ -371,10 +347,21 @@ def _flip(path):
         f.write(bytes([byte[0] ^ 1]))
 
 
-def controls(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', runtime_max=300, log=print):
+def load_kit(args):
+    import bootstrap_kit
+
+    try:
+        return bootstrap_kit.load(args)
+    except (OSError, ValueError) as error:
+        raise Refused(str(error)) from error
+
+
+def controls(args, kit, log=print):
     """Each control must be refused for its own reason; returns {control: refusal}."""
-    work = Path(work)
-    work.mkdir(parents=True)
+    work, package = args.work.resolve(), args.package.resolve()
+    seed, seed_sha256 = args.seed.resolve(), args.seed_sha256
+    memory_max, runtime_max = args.memory_max, args.runtime_max
+    work.mkdir(mode=0o700, parents=True)
     results = {}
 
     def expect(name, reason, action):
@@ -392,6 +379,19 @@ def controls(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', run
         store = work / name
         store.mkdir()
         return store, compiler_input(package, kit, store)
+
+    def offered(**changes):
+        return load_kit(argparse.Namespace(**(vars(args) | changes)))
+
+    altered = work / 'altered.deb'
+    shutil.copyfile(args.target_runtime, altered)
+    _flip(altered)
+    for role in ('producer_runtime', 'target_runtime'):
+        expect(f'changed {role}', 'expected x86_64-unknown-linux-gnu runtime package',
+               lambda: offered(**{role: altered}))
+    p, pi, t, ti = args.kit_edge.split(':')
+    expect('swapped native kits', 'installed native kit differs from authorized pin',
+           lambda: offered(kit_edge=':'.join((t, ti, p, pi))))
 
     def missing_input():
         with tempfile.TemporaryDirectory(dir=work) as copy:
@@ -427,17 +427,37 @@ def controls(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', run
         run_stage(store, 'c1', seed, seed_sha256, inputs, memory_max, runtime_max)
     expect('altered frozen input', 'changed since it was frozen', altered_input)
 
+    def runtime_control(name, reason, change):
+        store, inputs = private_store(name)
+        change(inputs)
+        expect(name, reason, lambda: run_stage(store, 'c1', seed, seed_sha256, inputs, memory_max, runtime_max))
+        if (store / 'c1' / 'out').exists():
+            raise Refused(f'control {name}: stage executed')
+
+    runtime_control('missing loader', 'missing frozen input',
+                    lambda i: Path(i['target']['objects'][0]['frozen']).unlink())
+    runtime_control('changed libc', 'changed since it was frozen',
+                    lambda i: _flip(Path(i['target']['objects'][1]['frozen'])))
+
+    def wrong_kit(inputs):
+        if kit.producer.files:
+            inputs['producer'] = replace(kit.producer, archive='static', files={}).freeze(work / 'static')
+        else:
+            inputs['producer'] = inputs['target']
+    runtime_control('wrong producer kit', 'producer ABI: runtime dependencies differ from kit', wrong_kit)
+
     def unregistered_shell():
-        shell = bytearray(kit[0])
+        shell = bytearray(kit.shell[0])
         shell[len(shell) // 2] ^= 1
         store = work / 'unregistered-shell'
         store.mkdir()
-        inputs = compiler_input(package, (bytes(shell), kit[1]), store)
+        inputs = compiler_input(package, replace(kit, shell=(bytes(shell), kit.shell[1])), store)
         run_stage(store, 'c1', seed, seed_sha256, inputs, memory_max, runtime_max)
     expect('unregistered shell', 'shell descriptor differs from pin', unregistered_shell)
 
     def cached_no_op():
         store, inputs = private_store('cached-no-op')
+        inputs['producer'] = replace(kit.producer, archive='static', files={}).freeze(store / 'static')
         noop = store / 'noop.elf'
         noop.write_bytes(_exit_zero_elf())
         run_stage(store, 'c1', noop, sha256(noop), inputs, memory_max, runtime_max)
@@ -458,6 +478,13 @@ def main(argv=None):
     parser.add_argument('command', choices=['run', 'controls'])
     parser.add_argument('--seed', required=True, type=Path, help='the predecessor compiler executable')
     parser.add_argument('--seed-sha256', required=True, help='the SHA-256 the seed bytes must have')
+    parser.add_argument('--direct-kit', required=True, type=Path, help='private direct-kit reader')
+    parser.add_argument('--direct-kit-sha256', required=True, help='independently retained reader digest')
+    parser.add_argument('--kit-root', required=True, type=Path, help='private direct-kit prefix')
+    parser.add_argument('--kit-edge', required=True, help='external producer-origin:inventory:target-origin:inventory')
+    parser.add_argument('--shell-descriptor', required=True, help='registered target shell descriptor')
+    parser.add_argument('--producer-runtime', required=True, help='static or locked glibc:amd64 package for the seed')
+    parser.add_argument('--target-runtime', required=True, type=Path, help='locked glibc:amd64 package for the output')
     parser.add_argument('--work', required=True, type=Path, help='a directory that does not exist yet')
     parser.add_argument('--package', type=Path, default=PACKAGE, help='the compiler package to build')
     parser.add_argument('--memory-max', default='2G', help='hard memory cap per stage (systemd MemoryMax)')
@@ -465,14 +492,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not re.fullmatch(r'[0-9a-f]{64}', args.seed_sha256):
         parser.error('--seed-sha256 takes 64 lowercase hex digits')
-    import registered_shell
-    action = bootstrap if args.command == 'run' else controls
     try:
-        with tempfile.TemporaryDirectory() as composed:
-            kit = registered_shell.registered_shell(Path(composed))
-        action(args.seed.resolve(), args.seed_sha256, args.work.resolve(), kit, args.package.resolve(),
-               args.memory_max, args.runtime_max)
-    except Refused as refusal:
+        kit = load_kit(args)
+        if args.command == 'controls':
+            controls(args, kit)
+        else:
+            bootstrap(args.seed.resolve(), args.seed_sha256, args.work.resolve(), kit, args.package.resolve(),
+                      args.memory_max, args.runtime_max)
+    except (Refused, OSError, ValueError) as refusal:
         print(f'bootstrap: {refusal}', file=sys.stderr)
         return 1
     return 0
