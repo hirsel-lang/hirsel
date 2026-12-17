@@ -187,21 +187,280 @@ const INGRESS_CHECK_SITE: u8 = 10u8
 
 const INGRESS_SITE: u8 = 12u8
 
-fn ingress_site(e: Edge, authority: Bytes) -> bool {
-    let Some(host) = front_authority(authority) else {
-        return false
+pub const EDGE_ROUTES_MAX: u64 = 262144u64
+
+pub type EdgeFeedForward: codec + send =
+    EdgeFeedHttp(String, List[EdgePolicy])
+    | EdgeFeedStream(String, u64)
+    | EdgeFeedTurn(String, u32)
+    | EdgeFeedBirths(EdgeBirths)
+
+pub type EdgeFeedName: codec + shareable + send {
+    name: String,
+    challenge: EdgeChallenge,
+}
+
+pub type EdgeFeedRow: codec + send {
+    group: String,
+    incarnation: u64,
+    names: List[EdgeFeedName],
+    forward: EdgeFeedForward,
+}
+
+pub type EdgeRoutesTable: codec + send {
+    catalog: store.StoreId,
+    position: u64,
+    rows: List[EdgeFeedRow],
+}
+
+pub fn encode_edge_routes(table: EdgeRoutesTable) -> Option[Bytes] {
+    let Ok(names_bytes) = std.codec.encoded_len(std.codec.of(), edge_names(table)) else {
+        return None
     }
-    let routes = edge_routes_snapshot(e)
-    let BirthOrigin(_, _) = edge_birth_host(routes.items, host, None) else {
-        return false
+    if names_bytes > WIRE_FRAME_MAX - CALL_FRAME_HEADER_BYTES - CALL_ITEM_HEADER_BYTES {
+        return None
     }
-    for name in std.https.serving_names(e.certs) {
-        if std.http1.equal_ascii(string.as_bytes(name), string.as_bytes(host.name))
-            || std.https.wildcard_covers(name, host.name) {
-            return true
+    let mut out: Bytes = list.new()
+    let codec: std.codec.Codec[EdgeRoutesTable] = std.codec.of()
+    let Ok(size) = std.codec.encoded_len(codec, table) else {
+        return None
+    }
+    if size > EDGE_ROUTES_MAX {
+        return None
+    }
+    if let Error(_) = list.try_reserve(mut out, size) {
+        return None
+    }
+    if let Error(_) = std.codec.encode(codec, mut out, table) {
+        return None
+    }
+    Some(take out)
+}
+
+fn decode_edge_table(raw: Bytes) -> Option[EdgeRoutesTable] {
+    if list.len(raw) > EDGE_ROUTES_MAX {
+        return None
+    }
+    let codec: std.codec.Codec[EdgeRoutesTable] = std.codec.of()
+    match std.codec.decode(codec, raw) {
+        Ok(take table) => Some(take table),
+        Error(_) => None,
+    }
+}
+
+pub fn decode_edge_routes(raw: Bytes) -> Option[List[EdgeRoute]] {
+    let table = decode_edge_table(raw)?
+    compile_edge_routes(table.rows)
+}
+
+fn edge_names(table: EdgeRoutesTable) -> EdgeNames {
+    let mut groups: List[EdgeNameGroup] = list.new()
+    let mut index: Map[(String, u64), u64] = map.new()
+    let mut seen: Map[(u64, String), ()] = map.new()
+    for row in table.rows {
+        if list.len(row.names) == 0u64 {
+            continue
+        }
+        let id = (string.from(row.group), row.incarnation)
+        let prior: Option[u64] = match map.get(index, id) {
+            Some(existing) => Some(clone(existing)),
+            None => None,
+        }
+        let position = match prior {
+            Some(existing) => existing,
+            None => {
+                let added = list.len(groups)
+                map.insert(mut index, take id, added)
+                list.push(
+                    mut groups,
+                    EdgeNameGroup(
+                        group: clone(row.group),
+                        incarnation: row.incarnation,
+                        names: list.new(),
+                    ),
+                )
+                added
+            },
+        }
+        for name in row.names {
+            let key = (position, string.from(name.name))
+            if !map.contains(seen, key) {
+                map.insert(mut seen, take key, ())
+                list.push(mut groups[position].names, clone(name))
+            }
         }
     }
-    false
+    EdgeNames(catalog: table.catalog, position: table.position, groups: take groups)
+}
+
+// A rejected table never consumes its serial. The next valid candidate can still replace it.
+fn accept_edge_candidate(
+    mut serial: u64,
+    proposed: u64,
+    raw: Bytes,
+) -> Option[(EdgeRoutesTable, List[EdgeRoute])] {
+    if proposed <= serial {
+        return None
+    }
+    let table = decode_edge_table(raw)?
+    let routes = compile_edge_routes(table.rows)?
+    serial = proposed
+    Some((take table, take routes))
+}
+
+type EdgeReview: shareable + send {
+    issuer: Bytes,
+    until_ms: u64,
+    generation: u64,
+}
+
+type EdgeReviews = Latest[Map[String, EdgeReview]]
+
+type EdgeServed: send {
+    certs: std.https.Server,
+    reviews: EdgeReviews,
+    generation: u64,
+    evidence: std.https.ServedEvidence,
+}
+
+fn edge_review_current(site: EdgeServed, clock: Clock) -> bool waits {
+    let policies = latest.read(site.reviews)
+    let Some(policy) = map.get(policies, site.evidence.sni) else {
+        return false
+    }
+    policy.generation == site.generation
+        && policy.issuer == site.evidence.issuer_spki_sha256
+        && host.wall_ms(clock) < policy.until_ms
+        && result.is_ok(std.https.recheck_served(site.certs, site.evidence, clock))
+        && host.wall_ms(clock) < policy.until_ms
+}
+
+fn edge_arrival_current(e: Edge, lease: EdgeLease, clock: Clock) -> bool waits {
+    match view lease.wake {
+        ServedWake(_, site) => edge_review_current(site, clock),
+        HttpsWake(_) => match view lease.binding.sni {
+            Some(name) => {
+                let policies = latest.read(e.reviews)
+                !map.contains(policies, name)
+            },
+            None => true,
+        },
+        PlainWake(_) => true,
+    }
+}
+
+const INGRESS_SITE_MAX: u64 = 10u64 + 80u64 + 253u64
+
+fn ingress_cut_site(mut group: FrontGroup, name: String) waits {
+    let mut stale: List[u64] = list.new()
+    for (id, conn) in group.connections {
+        let Some(relay) = view conn.relay else {
+            continue
+        }
+        let Some(lease) = view relay.lease else {
+            continue
+        }
+        if let Some(sni) = view lease.binding.sni {
+            if sni == name {
+                list.push(mut stale, id)
+            }
+        }
+    }
+    for id in stale {
+        h1_cut_protected(mut group, id, 1u64)
+        if map.contains(group.connections, id) {
+            let _ = front_abort_origin(mut group, id)
+            let _ = stop_front_client_notify(mut group, id, false)
+        }
+    }
+}
+
+fn ingress_review(e: Edge, mut h2: Option[IngressH2], name: String, pin: Bytes, end: u64) waits {
+    let current = latest.read(e.reviews)
+    let generation = match map.get(current, name) {
+        Some(old) if old.issuer == pin && old.until_ms == end => return,
+        Some(old) => old.generation + 1u64,
+        None => 1u64,
+    }
+    let mut next: Map[String, EdgeReview] = clone(current)
+    map.insert(
+        mut next,
+        string.from(name),
+        EdgeReview(issuer: clone(pin), until_ms: end, generation),
+    )
+    latest.publish(e.reviews, arc.new(take next))
+    if let Some(mut transport) = h2 {
+        ingress_cut_site(mut transport.group, name)
+    }
+}
+
+fn ingress_site(e: Edge, mut h2: Option[IngressH2], order: Bytes, clock: Clock) -> Bytes waits {
+    let size = list.len(order)
+    if size < 11u64 || size > 303u64 {
+        return b"\x00"
+    }
+    let kind = order[9u64]
+    let start = if kind == 1u8 {
+        50u64
+    } else {
+        10u64
+    }
+    if kind > 2u8 || size <= start {
+        return b"\x00"
+    }
+    let raw = list.slice(order, start, size)
+    let Some(authority) = front_authority(raw) else {
+        return b"\x00"
+    }
+    if string.as_bytes(authority.name) != raw
+        || !std.edge_claim.name_valid(authority.name)
+        || !names_birth(authority.name) {
+        return b"\x00"
+    }
+    if kind == 2u8 {
+        // Keep a denied entry so withdrawal cannot restore unreviewed delivery.
+        ingress_review(e, mut h2, authority.name, b"", 0u64)
+        return b"\x00"
+    }
+    let mut at = 42u64
+    let end = if kind == 1u8 {
+        let expires = result.unwrap(std.codec.take_u64(order, mut at))
+        ingress_review(e, mut h2, authority.name, list.slice(order, 10u64, 42u64), expires)
+        expires
+    } else {
+        0u64
+    }
+    let routes = edge_routes_snapshot(e)
+    let BirthOrigin(_, _) = edge_birth_host(routes.items, authority, None) else {
+        return b"\x00"
+    }
+    if option.is_none(h2) {
+        return b"\x00"
+    }
+    if kind == 0u8 {
+        for name in std.https.serving_names(e.certs) {
+            if std.http1.equal_ascii(string.as_bytes(name), raw)
+                || std.https.wildcard_covers(name, authority.name) {
+                return b"\x01"
+            }
+        }
+        return b"\x00"
+    }
+    let Ok(
+        bound,
+    ) = std.https.check_site(e.certs, authority.name, list.slice(order, 10u64, 42u64), clock) else {
+        return b"\x00"
+    }
+    if host.wall_ms(clock) >= end {
+        return b"\x00"
+    }
+    let mut body: Bytes = b"\x02"
+    list.append(mut body, bound.issuer_spki_sha256)
+    std.codec.put_u64(mut body, bound.not_after)
+    std.codec.put_u64(mut body, bound.version)
+    list.append(mut body, bound.chain_sha256)
+    list.append(mut body, string.as_bytes(bound.sni))
+    take body
 }
 
 type IngressEvent: send =
@@ -1256,6 +1515,12 @@ fn supervise_ingress_loop(
                 continue
             },
             IngressEdge(take arrival) => {
+                let Some(e) = view running_edge else {
+                    continue
+                }
+                if !edge_arrival_current(e, arrival.lease, clock) {
+                    continue
+                }
                 let EdgeArrival(
                     transport: take transport,
                     reader: take reader,
@@ -1317,6 +1582,14 @@ fn supervise_ingress_loop(
                 continue
             },
             IngressH2Event(H1Protected(kind, id, serial, take data)) => {
+                if kind != INGRESS_STOPPED {
+                    let Some(transport) = view edge_h2 else {
+                        continue
+                    }
+                    if !map.contains(transport.group.connections, id) {
+                        continue
+                    }
+                }
                 let mut body: Bytes = list.with_capacity(17u64 + list.len(data))
                 std.codec.put_u8(mut body, kind)
                 std.codec.put_u64(mut body, id)
@@ -1415,23 +1688,15 @@ fn supervise_ingress_loop(
                         },
                     }
                 } else if wanted == INGRESS_CHECK_SITE {
-                    let available = match view running_edge {
-                        Some(
-                            e,
-                        ) if tls_configured
-                            && option.is_some(edge_h2)
-                            && list.len(order) - at
-                                <= 257u64 => ingress_site(
-                            e,
-                            list.slice(order, at, list.len(order)),
-                        ),
-                        _ => false,
+                    let status = match view running_edge {
+                        Some(e) if tls_configured => ingress_site(e, mut edge_h2, order, clock),
+                        _ => b"\x00",
                     }
                     let mut answer: Bytes = list.new()
                     std.codec.put_u8(mut answer, INGRESS_SITE)
                     std.codec.put_u64(mut answer, named)
-                    std.codec.put_bool(mut answer, available)
-                    if !send_frame(mut output, answer, INGRESS_FRAME, Never) {
+                    list.append(mut answer, status)
+                    if !send_frame(mut output, answer, INGRESS_SITE_MAX, Never) {
                         break
                     }
                     continue
