@@ -501,7 +501,7 @@ impl Host<'_> {
         let root = served.map_err(|error| format!("serve: {error:?}"))?;
         board.tell(Notice::Started(child.clone()));
         match early {
-            Some(status) => board.tell(Notice::Ended(child, status)),
+            Some(status) => board.tell_early(child, status),
             None => {
                 board.places.insert(
                     child.clone(),

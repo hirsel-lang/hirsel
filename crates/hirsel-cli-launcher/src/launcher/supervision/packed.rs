@@ -786,19 +786,6 @@ impl ChildSupervisor {
             .ok()
     }
 
-    pub(super) fn awaiting_dev_stage(&self, child: &Child) -> bool {
-        self.dev_members.is_some() && self.packs().any(|pack| pack.answering.contains(child))
-    }
-
-    pub(super) fn answer_packed(&mut self, child: &Child, accepted: bool) {
-        let Some(pack) = self.pack_for_child(child) else {
-            return;
-        };
-        if pack.answering.remove(child) && !accepted {
-            pack.tell(&Order::Abandon(child.clone()));
-        }
-    }
-
     pub(super) fn turn_pack_host(
         &mut self,
         events: &[ReadyEvent],
@@ -886,7 +873,14 @@ impl ChildSupervisor {
                         self.fail_active_start(&child, Refusal::Spawn(why), notices);
                     }
                 }
-                Notice::Ended(child, status) => {
+                terminal @ (Notice::Ended(..) | Notice::Stopped(..)) => {
+                    let (child, status, cause) = match terminal {
+                        Notice::Ended(child, status) => (child, status, "Exit"),
+                        Notice::Stopped(child, cause) => {
+                            (child, Status::Signal(libc::SIGKILL), cause.name())
+                        }
+                        _ => unreachable!("only terminal notices match"),
+                    };
                     pack.replaced.remove(&child);
                     pack.relays.retain(|relay| relay.child != child);
                     pack.answering.remove(&child);
@@ -894,6 +888,9 @@ impl ChildSupervisor {
                     super::tail::stop_pack_tails(&mut pack.tailing, Some(&child), notices);
                     let cold = pack.cold.remove(&child);
                     if pack.serving.remove(&child) {
+                        if let Some(kept) = self.children.get_mut(&child) {
+                            kept.packed_end = Some(cause);
+                        }
                         self.ended(&child, status, None, notices)?;
                         notices.extend(cold.map(ChildNotice::Restart));
                     }
@@ -970,6 +967,9 @@ impl ChildSupervisor {
                 self.fail_active_start(&child, why, notices);
             }
             for child in serving {
+                if let Some(kept) = self.children.get_mut(&child) {
+                    kept.packed_end = Some("PackLoss");
+                }
                 self.ended(&child, Status::Signal(libc::SIGKILL), None, notices)?;
             }
         }

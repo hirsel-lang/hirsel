@@ -343,6 +343,8 @@ impl ChildSupervisor {
         self.children.insert(
             child.clone(),
             Kept {
+                packed_end: None,
+                control_refusal: None,
                 process: None,
                 install_reply: None,
                 owed: None,

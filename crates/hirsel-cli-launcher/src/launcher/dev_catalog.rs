@@ -9,6 +9,10 @@ pub struct StartupCause {
     code: &'static str,
     #[serde(flatten)]
     shortage: Option<Shortage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packed_end: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control_refusal_delivered: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -27,6 +31,8 @@ impl StartupCause {
             source: "control",
             code,
             shortage: None,
+            packed_end: None,
+            control_refusal_delivered: None,
         }
     }
 
@@ -132,9 +138,27 @@ impl Opening {
         self.cause.get_or_insert(cause);
     }
 
-    fn failure(self, end: &session::End) -> Option<StartupCause> {
+    fn failure(
+        self,
+        end: &session::End,
+        packed: Option<(&'static str, Option<StartupCause>)>,
+    ) -> Option<StartupCause> {
         if self.opened || end.ordered_stop || end.status == Status::Code(0) {
             return None;
+        }
+        if let Some((reason, refusal)) = packed {
+            let first = self.cause.or(refusal).unwrap_or(StartupCause {
+                source: "pack",
+                code: reason,
+                shortage: None,
+                packed_end: None,
+                control_refusal_delivered: None,
+            });
+            return Some(StartupCause {
+                packed_end: Some(reason),
+                control_refusal_delivered: Some(refusal.is_some()),
+                ..first
+            });
         }
         let code = if end.oom_kills.is_some_and(|kills| kills > 0) {
             "OomKilled"
@@ -147,6 +171,8 @@ impl Opening {
             source: "launcher",
             code,
             shortage: None,
+            packed_end: None,
+            control_refusal_delivered: None,
         }))
     }
 }
@@ -238,7 +264,7 @@ impl CatalogLink {
                         .running
                         .remove(child)
                         .filter(|_| matches!(child.role, session::Role::Serving(_)))
-                        .and_then(|opening| opening.failure(end));
+                        .and_then(|opening| opening.failure(end, supervisor.packed_outcome(child)));
                     let change = ClassChild::Ended {
                         child: child.clone(),
                         status: end.status,

@@ -81,6 +81,8 @@ struct Process {
 }
 
 struct Kept {
+    packed_end: Option<&'static str>,
+    control_refusal: Option<super::dev::StartupCause>,
     process: Option<Process>,
     install_reply: Option<HostReply>,
     owed: Option<HostReply>,
@@ -571,21 +573,6 @@ impl ChildSupervisor {
         }
     }
 
-    pub(super) fn record_refusal(&mut self, child: &Child) {
-        self.control.record(control::Change::Refused(child));
-    }
-
-    pub(super) fn acknowledge(&mut self, child: &Child) {
-        if self
-            .children
-            .get(child)
-            .is_some_and(|kept| kept.process.is_none())
-        {
-            self.control.record(control::Change::Acknowledged(child));
-            self.children.remove(child);
-        }
-    }
-
     pub(super) fn send_command(&mut self, child: &Child, command: &HostCommand) -> bool {
         if matches!(command, HostCommand::ExecutionReceipt(_)) && !self.can_attest(child) {
             return false;
@@ -899,6 +886,12 @@ impl ChildSupervisor {
                 ) && (!awaiting_dev_stage || staged.is_some()))
             {
                 reply = HostReply::Uncertain;
+            }
+            if process.child.is_none()
+                && let HostReply::Refused(why) = &reply
+            {
+                kept.control_refusal
+                    .get_or_insert_with(|| super::dev::StartupCause::refused(why));
             }
             staged = dev::stage_verdict(&reply).or(staged);
             if let HostReply::Child(key, ..) = &reply {

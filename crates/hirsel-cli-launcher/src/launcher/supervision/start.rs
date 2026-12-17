@@ -370,6 +370,29 @@ impl ChildSupervisor {
         }
     }
 
+    pub(in crate::launcher) fn record_refusal(&mut self, child: &Child) {
+        self.control.record(control::Change::Refused(child));
+    }
+
+    pub(in crate::launcher) fn packed_outcome(
+        &self,
+        child: &Child,
+    ) -> Option<(&'static str, Option<crate::launcher::dev::StartupCause>)> {
+        let kept = self.children.get(child)?;
+        Some((kept.packed_end?, kept.control_refusal))
+    }
+
+    pub(in crate::launcher) fn acknowledge(&mut self, child: &Child) {
+        if self
+            .children
+            .get(child)
+            .is_some_and(|kept| kept.process.is_none())
+        {
+            self.control.record(control::Change::Acknowledged(child));
+            self.children.remove(child);
+        }
+    }
+
     pub(in crate::launcher) fn release_claim(&mut self, child: &Child) {
         self.control
             .dispatch(0, control::Input::ReleaseClaim(child));
@@ -659,6 +682,8 @@ impl ChildSupervisor {
         self.children.insert(
             child.clone(),
             Kept {
+                packed_end: None,
+                control_refusal: None,
                 process: Some(process),
                 install_reply: None,
                 owed: None,

@@ -1,5 +1,35 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::launcher) enum StopCause {
+    HostStop,
+    RunStop,
+    CloseFailure,
+}
+
+impl StopCause {
+    pub(in crate::launcher) fn name(self) -> &'static str {
+        match self {
+            Self::HostStop => "HostStop",
+            Self::RunStop => "RunStop",
+            Self::CloseFailure => "CloseFailure",
+        }
+    }
+
+    pub(super) fn of(error: PackedError) -> Self {
+        use hirsel_rt_kernel::run_stop::EndReason;
+        match error {
+            PackedError::Worker(hirsel_pack::RunError::Ended(EndReason::HostStop)) => {
+                Self::HostStop
+            }
+            PackedError::Worker(hirsel_pack::RunError::Ended(EndReason::RunStop(_))) => {
+                Self::RunStop
+            }
+            _ => Self::CloseFailure,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::launcher) struct Start {
     pub(in crate::launcher) dev: bool,
@@ -58,6 +88,7 @@ pub(in crate::launcher) enum Notice {
     Started(Child),
     Refused(Child, String),
     Ended(Child, Status),
+    Stopped(Child, StopCause),
     Staged(Child),
     Published(Child),
     Unstaged(Child, Unstaged),
@@ -210,6 +241,15 @@ impl Wire for Notice {
                 child.put(w);
                 w.bytes(why.as_bytes());
             }
+            Self::Stopped(child, cause) => {
+                w.u32(9);
+                child.put(w);
+                w.u32(match cause {
+                    StopCause::HostStop => 0,
+                    StopCause::RunStop => 1,
+                    StopCause::CloseFailure => 2,
+                });
+            }
             Self::Ended(child, status) => {
                 w.u32(3);
                 child.put(w);
@@ -264,6 +304,15 @@ impl Wire for Notice {
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         Ok(match r.u32()? {
             1 => Self::Started(Child::get(r)?),
+            9 => Self::Stopped(
+                Child::get(r)?,
+                match r.u32()? {
+                    0 => StopCause::HostStop,
+                    1 => StopCause::RunStop,
+                    2 => StopCause::CloseFailure,
+                    _ => return Err(malformed("packed stop cause")),
+                },
+            ),
             2 => Self::Refused(Child::get(r)?, r.string()?),
             3 => {
                 let child = Child::get(r)?;

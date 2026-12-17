@@ -341,3 +341,90 @@ orders.recv(4)
     }
     assert_eq!(events.iter().filter(|e| **e == answer).count(), 1);
 }
+
+#[test]
+fn packed_early_end_keeps_the_first_delivered_refusal_and_distinguishes_loss() {
+    use crate::launcher::dev::{CatalogLink, ClassChild};
+    let dir = tempfile::tempdir().unwrap();
+    let state = super::super::private_dir(dir.path().join("state")).unwrap();
+    let launcher =
+        Launcher::new(&state, Leader, || Ok(Modules(images(dir.path(), &[""])))).unwrap();
+    let mut rig = Rig { dir, launcher };
+    rig.bind();
+    let work = rig.work();
+    let host = work.join("early-host");
+    fs::write(
+        &host,
+        r#"#!/usr/bin/env python3
+import socket, struct
+from pathlib import Path
+orders = socket.socket(fileno=3)
+header, rights, _, _ = socket.recv_fds(orders, 4, 8)
+orders.recv(struct.unpack("<I", header)[0], socket.MSG_WAITALL)
+life = socket.socket(fileno=rights[0])
+life.sendall(Path("control").read_bytes())
+orders.sendall(Path("notices").read_bytes())
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).unwrap();
+    rig.launcher.supervise_pack_host(
+        host,
+        crate::launcher::pack_host::WorkspaceSettings::DEFAULT,
+        3,
+        work.clone(),
+    );
+    rig.launcher.dev = Some(CatalogLink::default());
+    for (generation, tag, cause, delivered) in [
+        (1, Some(0u32), "HostStop", true),
+        (2, Some(1), "RunStop", false),
+        (3, Some(2), "CloseFailure", true),
+        (4, None, "PackLoss", false),
+    ] {
+        let child = serving(generation);
+        let mut control = Vec::new();
+        if delivered {
+            for reason in ["Held", "private guest text"] {
+                write_frame(&mut control, &HostReply::Refused(reason.into())).unwrap();
+            }
+        }
+        fs::write(work.join("control"), control).unwrap();
+        let mut notices = Vec::new();
+        write_frame(
+            &mut notices,
+            &crate::launcher::pack_host::Notice::Started(child.clone()),
+        )
+        .unwrap();
+        if let Some(tag) = tag {
+            let mut wire = Writer::default();
+            wire.u32(9);
+            child.put(&mut wire);
+            wire.u32(tag);
+            notices.extend_from_slice(&(wire.0.len() as u32).to_le_bytes());
+            notices.extend(wire.0);
+        }
+        fs::write(work.join("notices"), notices).unwrap();
+        rig.launcher
+            .handle(launch(0, Mode::Serving(generation, serve(0, None))));
+        rig.until(|events| ended(events, &child));
+        let changes = rig.launcher.dev.as_mut().unwrap().take_children();
+        let [
+            ClassChild::Started { .. },
+            ClassChild::Ended {
+                child: who,
+                status,
+                startup_cause: Some(first),
+            },
+        ] = changes.as_slice()
+        else {
+            panic!("{changes:?}")
+        };
+        assert_eq!(who, &child);
+        assert_eq!(status, &Status::Signal(libc::SIGKILL));
+        let json = serde_json::to_value(first).unwrap();
+        assert_eq!(json["packed_end"], cause);
+        assert_eq!(json["control_refusal_delivered"], delivered);
+        assert_eq!(json["code"], if delivered { "Held" } else { cause });
+        assert!(!json.to_string().contains("private"));
+    }
+}

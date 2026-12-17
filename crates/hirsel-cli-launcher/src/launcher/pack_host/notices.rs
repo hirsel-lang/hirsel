@@ -1,4 +1,4 @@
-use super::{Child, Notice, PackedError, Phase, Status, Wire};
+use super::{Child, Notice, PackedError, Phase, Status, Wire, wire::StopCause};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -28,6 +28,7 @@ pub(super) struct Board {
     reap_tx: UnixStream,
     reap_rx: Option<UnixStream>,
     stalled: bool,
+    early_stop: Option<StopCause>,
     pub(super) places: BTreeMap<Child, Phase>,
     pub(super) ended: Vec<Child>,
 }
@@ -43,6 +44,7 @@ impl Board {
             reap_tx,
             reap_rx: Some(reap_rx),
             stalled: false,
+            early_stop: None,
             places: BTreeMap::new(),
             ended: Vec::new(),
         })
@@ -56,28 +58,41 @@ impl Board {
         let _ = self.reap_tx.write(&[1]);
     }
 
-    pub(super) fn completed(&mut self, ended: Child, result: Result<u8, PackedError>) {
-        let status = match result {
-            Ok(code) => Status::Code(code.into()),
-            Err(_) => Status::Signal(libc::SIGKILL),
+    pub(super) fn completed(&mut self, child: Child, result: Result<u8, PackedError>) {
+        let (status, cause) = match result {
+            Ok(code) => (Status::Code(code.into()), None),
+            Err(error) => (Status::Signal(libc::SIGKILL), Some(StopCause::of(error))),
         };
-        match self.places.get_mut(&ended) {
-            Some(Phase::Starting(early)) => *early = Some(status),
-            _ => {
-                if let Some(removed) = self.places.remove(&ended) {
-                    if let Phase::Serving {
-                        control: Some(control),
-                        ..
-                    } = removed
-                    {
-                        control.revoke();
-                    }
-                    self.ended.push(ended.clone());
-                }
-                self.tell(Notice::Ended(ended, status));
-                self.notify_reap();
-            }
+        if let Some(Phase::Starting(early)) = self.places.get_mut(&child) {
+            // One order reader starts a single Place at a time.
+            *early = Some(status);
+            self.early_stop = cause;
+            return;
         }
+        if let Some(removed) = self.places.remove(&child) {
+            if let Phase::Serving {
+                control: Some(control),
+                ..
+            } = removed
+            {
+                control.revoke();
+            }
+            self.ended.push(child.clone());
+        }
+        self.tell_end(child, status, cause);
+        self.notify_reap();
+    }
+
+    pub(super) fn tell_early(&mut self, child: Child, status: Status) {
+        let cause = self.early_stop.take();
+        self.tell_end(child, status, cause);
+    }
+
+    fn tell_end(&mut self, child: Child, status: Status, cause: Option<StopCause>) {
+        self.tell(match cause {
+            Some(cause) => Notice::Stopped(child, cause),
+            None => Notice::Ended(child, status),
+        });
     }
 
     pub(super) fn tell(&mut self, notice: Notice) {
@@ -293,5 +308,49 @@ mod tests {
         let mut byte = [0u8; 1];
         reader.read_exact(&mut byte).unwrap();
         assert!(!order_pending(&reader));
+    }
+
+    #[test]
+    fn early_completion_preserves_the_stop_before_started() {
+        use crate::launcher::pack_host::retirement_law::notice;
+        use crate::launcher::session::{Role, Status};
+        use hirsel_pack::RunError;
+        use hirsel_rt_kernel::run_stop::{EndReason, Stop};
+        let (host, mut launcher) = UnixStream::pair().unwrap();
+        let mut board = Board::new(host).unwrap();
+        for (generation, error, expected) in [
+            (
+                1,
+                PackedError::Worker(RunError::Ended(EndReason::HostStop)),
+                StopCause::HostStop,
+            ),
+            (
+                2,
+                PackedError::Worker(RunError::Ended(EndReason::RunStop(Stop::from_static(
+                    b"synthetic",
+                )))),
+                StopCause::RunStop,
+            ),
+            (
+                3,
+                PackedError::Worker(RunError::Startup(1)),
+                StopCause::CloseFailure,
+            ),
+        ] {
+            let child = Child {
+                group: crate::launcher::laws::group(),
+                role: Role::Serving(generation),
+            };
+            board.places.insert(child.clone(), Phase::Starting(None));
+            board.completed(child.clone(), Err(error));
+            let Some(Phase::Starting(Some(status))) = board.places.remove(&child) else {
+                panic!("missing early completion")
+            };
+            assert_eq!(status, Status::Signal(libc::SIGKILL));
+            board.tell(Notice::Started(child.clone()));
+            board.tell_early(child.clone(), status);
+            assert_eq!(notice(&mut launcher), Notice::Started(child.clone()));
+            assert_eq!(notice(&mut launcher), Notice::Stopped(child, expected));
+        }
     }
 }
