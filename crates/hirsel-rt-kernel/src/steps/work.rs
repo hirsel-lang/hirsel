@@ -374,6 +374,7 @@ pub unsafe extern "C" fn hirsel_core_work_progress(
 /// # Safety
 /// The running task owns the context. The callback accesses only immutable
 /// inputs and private output. No resource needing cleanup may span a switch.
+#[inline(always)]
 pub unsafe fn run_work(
     context: *mut Context,
     work: Work,
