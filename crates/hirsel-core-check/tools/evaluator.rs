@@ -108,6 +108,24 @@ fn main() -> io::Result<()> {
             Some("hirsel.registry-check.v3"),
             &["hirsel.ai/registry_check@1/manifest/worker"],
         )
+    } else if program == "edge_policy" {
+        packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
+        packages.insert(
+            0,
+            modules(
+                &sources.join("core/programs/runner"),
+                "runner",
+                &[
+                    ("edge-policy-schema", "runner"),
+                    ("edge-policy-wire", "runner"),
+                ],
+                &["core", "std"],
+            ),
+        );
+        (
+            Some("hirsel.edge-policy.v1"),
+            &["runner@1/runner/encode_edge_policies"],
+        )
     } else if program == "evaluator" {
         packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
         packages.insert(

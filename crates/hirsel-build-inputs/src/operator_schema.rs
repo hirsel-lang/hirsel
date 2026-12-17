@@ -3,6 +3,11 @@ use std::{fmt::Write, fs, path::Path};
 
 const OPERATOR_TYPES: &[(&str, ParseMode, &[&str])] = &[
     (
+        "core/programs/runner/edge-policy-schema.hirsel",
+        ParseMode::Source,
+        &["runner.EdgePeer", "runner.EdgeRate", "runner.Exposure"],
+    ),
+    (
         "core/programs/platform/operator.hirsel",
         ParseMode::Source,
         &[],
@@ -71,7 +76,6 @@ const OPERATOR_TYPES: &[(&str, ParseMode, &[&str])] = &[
         ],
     ),
 ];
-const EDGE_POLICY: &str = "core/programs/runner/edge-policy-schema.hirsel";
 
 pub fn generate(repository: &Path) -> String {
     let source = |file: &str| {
@@ -84,12 +88,6 @@ pub fn generate(repository: &Path) -> String {
     for &(file, mode, names) in OPERATOR_TYPES {
         generate_types(&mut out, file, &source(file), mode, names);
     }
-    generate_external_wire(
-        &mut out,
-        EDGE_POLICY,
-        &source(EDGE_POLICY),
-        "hirsel_config_schema::pkg_v1",
-    );
     out
 }
 
@@ -121,14 +119,22 @@ fn generate_types(out: &mut String, label: &str, source: &str, mode: ParseMode, 
         {
             continue;
         }
-        let permission_type = match name {
-            "Kind" if names.contains(&"runner.Kind") => Some("PermissionKind"),
-            "Recovery" if names.contains(&"runner.Recovery") => Some("PermissionRecovery"),
-            "PermissionOffer" => Some("PermissionOffer"),
+        let external = match name {
+            "EdgePeer" | "EdgeRate" | "Exposure" => {
+                Some(format!("hirsel_config_schema::pkg_v1::{name}"))
+            }
+            "Kind" if names.contains(&"runner.Kind") => {
+                Some("hirsel_core_driver::app::distribution::PermissionKind".into())
+            }
+            "Recovery" if names.contains(&"runner.Recovery") => {
+                Some("hirsel_core_driver::app::distribution::PermissionRecovery".into())
+            }
+            "PermissionOffer" => {
+                Some("hirsel_core_driver::app::distribution::PermissionOffer".into())
+            }
             _ => None,
         };
-        if let Some(ty) = permission_type {
-            let target = format!("hirsel_core_driver::app::distribution::{ty}");
+        if let Some(target) = external {
             for &node in children {
                 match schema.kind(node) {
                     NodeKind::Fields => schema.external_record(out, name, &target, node),
@@ -144,41 +150,6 @@ fn generate_types(out: &mut String, label: &str, source: &str, mode: ParseMode, 
                 NodeKind::Variants => schema.sum(out, name, node),
                 NodeKind::Generics | NodeKind::CodecVia => {
                     panic!("unsupported operator codec declaration {name}");
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-fn generate_external_wire(out: &mut String, label: &str, source: &str, module_path: &str) {
-    let parsed = parse(source, ParseMode::Source, &mut Symbols::default());
-    assert!(
-        parsed.diagnostics.is_empty() && parsed.resource_refusal.is_none(),
-        "cannot parse {label}: {:?}",
-        parsed.diagnostics
-    );
-    let file = &parsed.syntax;
-    for item in file.items() {
-        if file.tree.node(item.root).kind != NodeKind::TypeDecl {
-            continue;
-        }
-        let schema = Schema {
-            file,
-            offset: item.file_offset as usize,
-        };
-        let children = file.tree.children(item.root);
-        if !schema.has_codec_bound(children) {
-            continue;
-        }
-        let name = schema.name(item.root);
-        let target = format!("{module_path}::{name}");
-        for &node in children {
-            match schema.kind(node) {
-                NodeKind::Fields => schema.external_record(out, name, &target, node),
-                NodeKind::Variants => schema.external_sum(out, name, &target, node),
-                NodeKind::Generics | NodeKind::CodecVia => {
-                    panic!("unsupported {label} codec declaration {name}");
                 }
                 _ => {}
             }
@@ -634,34 +605,5 @@ pub type Decision: codec = Admit(runner.ExecutionHistory) | Refuse
             super::ParseMode::Source,
             &[],
         );
-    }
-
-    #[test]
-    fn generates_external_edge_policy_wire_and_skips_non_codec_types() {
-        let edge_policy = r#"
-pub type EdgePeer: codec + shareable + send {
-    cidrs: List[String],
-    header: String,
-}
-pub type Exposure: key + codec + shareable + send = Public | Private
-pub opaque type CompiledEdgePolicy: shareable + send {
-    prefix: Option[String],
-}
-"#;
-        let mut out = String::new();
-        super::generate_external_wire(
-            &mut out,
-            super::EDGE_POLICY,
-            edge_policy,
-            "hirsel_config_schema::pkg_v1",
-        );
-        assert!(out.contains("impl Wire for hirsel_config_schema::pkg_v1::EdgePeer {"));
-        assert!(out.contains("self.cidrs.put(w);\n        self.header.put(w);"));
-        assert!(out.contains("impl Wire for hirsel_config_schema::pkg_v1::Exposure {"));
-        assert!(out.contains("0 => Self::Public,"));
-        assert!(out.contains("1 => Self::Private,"));
-        assert!(!out.contains("struct EdgePeer"));
-        assert!(!out.contains("enum Exposure"));
-        assert!(!out.contains("CompiledEdgePolicy"));
     }
 }

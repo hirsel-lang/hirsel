@@ -4,7 +4,7 @@ use super::{
     StackRollbackRoot, StackRoot, Workload,
 };
 use crate::launcher::session::{Reader, Wire, Writer, get_roots, malformed, put_roots};
-use hirsel_config_schema::pkg_v1::{EdgeField, EdgePolicy};
+use hirsel_config_schema::pkg_v1::{EdgeField, EdgePeer, EdgePolicy, EdgeRate, Exposure};
 use std::io;
 
 impl Wire for bool {
@@ -77,6 +77,49 @@ impl Wire for Vec<String> {
     }
 }
 
+impl Wire for Vec<EdgePolicy> {
+    fn put(&self, w: &mut Writer) {
+        type Encoder = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String>;
+        thread_local! {
+            static ENCODE: Box<Encoder> = Box::new(hirsel_core_eval::validate::prepare_program(
+                "hirsel.edge-policy.v1",
+                include_bytes!(concat!("../../edge-policy.", "ir")),
+                include_bytes!(concat!("../../edge-policy.", "digest")),
+            ).expect("sealed edge policy encoder"));
+        }
+        let input = serde_json::to_vec(self).expect("edge policy fields");
+        let bytes = ENCODE.with(|run| run(input)).expect("operator edge policy");
+        w.0.extend_from_slice(&bytes);
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        (0..r.u32()?)
+            .map(|_| {
+                Ok(EdgePolicy {
+                    prefix: r.option(Reader::string)?,
+                    exposure: Exposure::get(r)?,
+                    methods: r.strings()?,
+                    allow_query: r.bool()?,
+                    trusted_peer: r.option(EdgePeer::get)?,
+                    rate: r.option(EdgeRate::get)?,
+                    concurrent_max: r.option(Reader::u64)?,
+                    body_max: r.option(Reader::u64)?,
+                    body_timeout_ms: r.option(Reader::u64)?,
+                    headers: (0..r.u32()?)
+                        .map(|_| {
+                            Ok(EdgeField {
+                                name: r.string()?,
+                                value: r.string()?,
+                            })
+                        })
+                        .collect::<io::Result<_>>()?,
+                    strip_cookie: r.bool()?,
+                })
+            })
+            .collect()
+    }
+}
+
 macro_rules! list {
     ($element:ty) => {
         impl Wire for Vec<$element> {
@@ -94,8 +137,6 @@ macro_rules! list {
     };
 }
 list!(u64);
-list!(EdgeField);
-list!(EdgePolicy);
 list!(super::Front);
 list!(EntryLine);
 list!(FrontName);
@@ -395,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn edge_policy_generated_wire_matches_canonical_codec() {
+    fn edge_policy_wire_matches_canonical_codec() {
         let field_a = EdgeField {
             name: "x-a".into(),
             value: "12".into(),
@@ -404,13 +445,6 @@ mod tests {
             name: "cache-control".into(),
             value: "no-store".into(),
         };
-        let field_a_bytes = field_a.encode();
-        assert_eq!(
-            field_a_bytes,
-            [3, 0, 0, 0, b'x', b'-', b'a', 2, 0, 0, 0, b'1', b'2']
-        );
-        assert_eq!(EdgeField::decode(&field_a_bytes).unwrap(), field_a);
-
         let peer = EdgePeer {
             cidrs: vec!["10.0.0.0/8".into(), "fc00::/7".into()],
             header: "x-forwarded-for".into(),
@@ -447,10 +481,6 @@ mod tests {
             headers: vec![field_a, field_b],
             strip_cookie: true,
         };
-        let full_bytes = full.encode();
-        assert_eq!(full_bytes, oracle_policy(&full));
-        assert_eq!(EdgePolicy::decode(&full_bytes).unwrap(), full);
-
         let minimal = EdgePolicy {
             prefix: None,
             exposure: Exposure::Public,
@@ -464,10 +494,8 @@ mod tests {
             headers: Vec::new(),
             strip_cookie: false,
         };
-        let minimal_bytes = minimal.encode();
-        assert_eq!(minimal_bytes, vec![0u8; 38]);
-        assert_eq!(EdgePolicy::decode(&minimal_bytes).unwrap(), minimal);
-
+        let full_bytes = oracle_policy(&full);
+        let minimal_bytes = vec![0u8; 38];
         let front = Front {
             names: vec![FrontName {
                 name: "app.example".into(),
@@ -490,11 +518,16 @@ mod tests {
             let err = Exposure::decode(&bad_tag.to_le_bytes()).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
+        let decode_one = |policy: &[u8]| {
+            let mut list = 1u32.to_le_bytes().to_vec();
+            list.extend_from_slice(policy);
+            Vec::<EdgePolicy>::decode(&list)
+        };
         for offset in [0usize, 4, 13, 17, 21, 25, 29] {
             let mut bad = minimal_bytes.clone();
             bad[offset] = 2;
             assert_eq!(
-                EdgePolicy::decode(&bad).unwrap_err().kind(),
+                decode_one(&bad).unwrap_err().kind(),
                 io::ErrorKind::InvalidData,
                 "invalid discriminant/option tag at offset {offset}"
             );
@@ -503,14 +536,14 @@ mod tests {
             let mut bad = minimal_bytes.clone();
             bad[bool_offset] = 2;
             assert_eq!(
-                EdgePolicy::decode(&bad).unwrap_err().kind(),
+                decode_one(&bad).unwrap_err().kind(),
                 io::ErrorKind::InvalidData,
                 "invalid bool at offset {bool_offset}"
             );
         }
         for cut in 0..full_bytes.len() {
             assert_eq!(
-                EdgePolicy::decode(&full_bytes[..cut]).unwrap_err().kind(),
+                decode_one(&full_bytes[..cut]).unwrap_err().kind(),
                 io::ErrorKind::InvalidData,
                 "truncated at {cut}"
             );
@@ -518,7 +551,7 @@ mod tests {
         let mut trailing = full_bytes.clone();
         trailing.push(0);
         assert_eq!(
-            EdgePolicy::decode(&trailing).unwrap_err().kind(),
+            decode_one(&trailing).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }

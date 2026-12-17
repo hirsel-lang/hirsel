@@ -102,6 +102,9 @@ fn main() {
                     continue;
                 }
                 let n = &nominal.name;
+                if (module, name) == ("pkg_v1", "EdgePolicy") {
+                    writeln!(out, "#[derive(serde::Serialize)]").unwrap();
+                }
                 match &nominal.body {
                     Body::Record(fields) => {
                         let decl = field_decls(&schema, fields, true);
