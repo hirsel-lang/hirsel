@@ -233,32 +233,12 @@ fn main() -> io::Result<()> {
             "module_plan" => "hirsel.module-plan.v2",
             _ => return Err(io::Error::other("unknown closed program")),
         };
-        let deps: &[&str] = if matches!(
-            name,
-            "ci_oidc"
-                | "dns_providers"
-                | "package_consent"
-                | "sizing_evidence"
-                | "dev_classes"
-                | "dev_history_desk"
-                | "dev_history_image"
-                | "compute_descriptor"
-                | "lean_syntax"
-                | "request_envelope"
-                | "interface_view"
-                | "saved_plan"
-                | "show_settings"
-                | "mcp_schema"
-                | "suggestions"
-                | "operator_preview"
-                | "tape_report"
-                | "tape_verdict"
-                | "test_report"
-                | "test_session_row"
-                | "package_report"
-                | "release_manifest"
-        ) {
-            packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
+        // The build stages core/std only for workers that import it, so the
+        // staged tree is the sole std selector. A staged std without its
+        // complete inventory fails in source_std.
+        let std = sources.join("core/std");
+        let deps: &[&str] = if std.try_exists()? {
+            packages.push(CheckRequest::source_std(&std)?);
             &["core", "std"]
         } else {
             &["core"]
