@@ -75,13 +75,21 @@ pub(super) struct State {
     history: Option<Arc<super::history::DevHistory>>,
 }
 
+// Every serving crash in the session: the first keeps the initiating failure
+// visible after later restarts overwrite the last.
+struct Crashes {
+    count: u64,
+    first: Value,
+    last: Value,
+}
+
 struct Session {
     id: String,
     counter: u64,
     active: Option<Value>,
     sdk: Value,
     receipts: VecDeque<Receipt>,
-    last_crash: Option<Value>,
+    crashes: Option<Crashes>,
     stopping: bool,
 }
 
@@ -192,7 +200,7 @@ impl State {
                 active: None,
                 sdk: Value::Null,
                 receipts: VecDeque::new(),
-                last_crash: None,
+                crashes: None,
                 stopping: false,
             })),
             link,
@@ -343,7 +351,20 @@ impl State {
         if let Some(message) = store_error {
             crash["store_error"] = message.into();
         }
-        self.session.lock().unwrap().last_crash = Some(crash.clone());
+        let mut session = self.session.lock().unwrap();
+        match &mut session.crashes {
+            Some(crashes) => {
+                crashes.count += 1;
+                crashes.last = crash.clone();
+            }
+            None => {
+                session.crashes = Some(Crashes {
+                    count: 1,
+                    first: crash.clone(),
+                    last: crash.clone(),
+                });
+            }
+        }
         crash
     }
 
@@ -503,8 +524,12 @@ fn serve(mut peer: UnixStream, state: &State) -> io::Result<()> {
         let session = state.session.lock().unwrap();
         reply["stopping"] = json!(session.stopping || stopped());
         reply["session"] = json!(session.id);
-        if let Some(crash) = &session.last_crash {
-            reply["last_crash"] = crash.clone();
+        if let Some(crashes) = &session.crashes {
+            reply["crashes"] = json!({
+                "count": crashes.count.to_string(),
+                "first": crashes.first,
+                "last": crashes.last,
+            });
         }
     }
     if let Some(change) = state.first_failure.get() {

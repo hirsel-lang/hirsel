@@ -1625,9 +1625,11 @@ appears once, and the next edit to a watched input starts the Place once more. B
 attaching ingress, dev and production validate the opening report against the selected
 activation, Store ID, registration binding and allowance. A recovery open with missing
 or conflicting evidence is refused. Successful recovery reports `Restarted`.
-Status and selected-edit wait retain the member’s most recent `last_crash` for the
-session, including the serving generation, exit reason and any Store error from
-the packed child’s bounded stderr tail. Recovery leaves the edit outcome intact.
+Status and selected-edit wait retain the member’s `crashes` for the session: their
+`count` and the `first` and `last` crash, each with the serving generation, exit
+reason and any Store error from the packed child’s bounded stderr tail. A failure
+that recovery hides stays visible after later restarts. Recovery leaves the edit
+outcome intact.
 A managed class child that fails before its opening report has a
 `startup_cause` on its `child` end event. Its `source` is `control` for a lifecycle
 refusal or `launcher` for observed exit evidence. The `code` names a fixed

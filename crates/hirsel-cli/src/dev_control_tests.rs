@@ -73,7 +73,7 @@ fn first_child_startup_failure_survives_restart_in_json_and_text() {
         let reply = query(&path, request).unwrap().unwrap();
         assert_eq!(reply["first_child_startup_failure"], expected);
         assert!(reply["cause"].is_null());
-        assert!(reply.get("last_crash").is_none());
+        assert!(reply.get("crashes").is_none());
         let mut env = Envelope::read("dev");
         env.set_result(reply);
         present_edit_diagnostic(&mut env);
@@ -99,21 +99,35 @@ fn serving_crash_survives_reopen_in_status_and_wait() {
         query(&path, b"status")
             .unwrap()
             .unwrap()
-            .get("last_crash")
+            .get("crashes")
             .is_none()
     );
     state.active(None);
-    let message = "place: store: JournalStopped(RelayClosed)";
-    state.crashed(1, "Code(1)".to_owned(), Some(message.to_owned()));
+    let first = "place: store: Io(Closed): an I/O error in the store directory";
+    state.crashed(1, "Code(1)".to_owned(), Some(first.to_owned()));
+    state.active(Some(json!({"generation":"2"})));
+    state.active(None);
+    state.crashed(2, "Code(1)".to_owned(), None);
     state.active(Some(active.clone()));
     for request in [b"status".as_slice(), edit.as_bytes()] {
         let reply = query(&path, request).unwrap().unwrap();
         assert_eq!(reply["active"], active);
         assert_eq!(reply["state"], "Activated");
         assert!(reply["cause"].is_null());
-        assert_eq!(reply["last_crash"]["generation"], "1");
-        assert_eq!(reply["last_crash"]["reason"], "Code(1)");
-        assert_eq!(reply["last_crash"]["store_error"], message);
+        let crashes = &reply["crashes"];
+        assert_eq!(crashes["count"], "2");
+        assert_eq!(crashes["first"]["generation"], "1");
+        assert_eq!(crashes["first"]["store_error"], first);
+        assert_eq!(crashes["last"]["generation"], "2");
+        assert!(crashes["last"].get("store_error").is_none());
+        let mut env = Envelope::read("dev");
+        env.set_result(reply);
+        present_edit_diagnostic(&mut env);
+        assert!(
+            env.text
+                .iter()
+                .any(|line| line.contains(&format!("{first:?}")))
+        );
     }
 }
 
