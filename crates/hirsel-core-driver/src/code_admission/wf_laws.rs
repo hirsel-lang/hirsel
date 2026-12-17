@@ -413,8 +413,117 @@ fn f2 = n2 g2 extern
     }
 }
 
+// Fix expected refusals independently. Both verifiers see the same
+// canonical body, including its writer-assigned local numbers.
+fn parity_laws(cases: &[(&str, &str)]) {
+    use hirsel_core_ir::{decode::DecodeBudget, text, wf};
+    for &(source, expected) in cases {
+        let module = text::parse(source).unwrap_or_else(|e| panic!("{}: {}", e.line, e.message));
+        let positions = hirsel_core_ir::source::SourceMap::default();
+        let (body, _) = normal::encode_with_annex(&module, FuncId(0), &positions.positions());
+        let budget = DecodeBudget::fixture();
+        let decoded = normal::decode(&body.bytes, &budget.debit()).unwrap();
+        let result = wf::metering_with_budget(&decoded.module, &budget.debit());
+        if expected.is_empty() {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), expected, "{source}");
+        }
+    }
+    body_laws(cases, false);
+}
+
+fn projected_writes() {
+    let pair = r#"core v1
+type t0 = own "app@1/main/Pair" { a: u64, b: u64 }
+sig g0 = () -> (u64)
+inst n0 = app@1/main/entry [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  addr a0 = s0 : t0
+  addr a1 = a0 field 0 : u64
+  addr a2 = s0 field 1 : u64
+b0:
+  live s0
+  address a0
+  address a1
+  address a2
+  v0: u64 = const 7
+  store a1, v0
+  v1: u64 = read a2
+  return v1
+}
+"#;
+    let guarded = pair
+        .replace("  addr a0", "  slot s1 = bool\n  addr a0")
+        .replace("b0:", "  addr a3 = s1 : bool\nb0:")
+        .replace(
+            "  store a1, v0",
+            r#"  live s1
+  address a3
+  v2: bool = const true
+  v3: bool = const false
+  branch v2, b1, b2
+b1:
+  store a2, v0
+  store a3, v2
+  jump b3
+b2:
+  store a1, v0
+  store a3, v3
+  jump b3
+b3:
+  v4: bool = read a3
+  branch v4, b4, b5
+b4:"#,
+        )
+        .replace("  return v1", "  return v1\nb5:\n  return v0");
+    let drops = r#"core v1
+type t0 = own "app@1/main/Empty" { }
+type t1 = own "app@1/main/Pair" { a: t0, b: t0 }
+sig g0 = () -> ()
+inst n0 = app@1/main/entry [] []
+fn f0 = n0 g0 {
+  slot s0 = t1
+  addr a0 = s0 : t1
+  addr a1 = a0 field 0 : t0
+  addr a2 = s0 field 1 : t0
+b0:
+  live s0
+  address a0
+  address a1
+  address a2
+  drop a1 t0
+  drop a2 t0
+  return
+}
+"#;
+    parity_laws(&[
+        (drops, ""),
+        (
+            &drops.replace("s0 field 1", "s0 field 0"),
+            "f0: b0: a2: drops s0.0 where it may be dropped already",
+        ),
+        (
+            pair,
+            "f0: b0: s0.1 is read on a path that does not write it",
+        ),
+        (&pair.replace("s0 field 1", "s0 field 0"), ""),
+        (
+            &pair.replace("s0 field 1", "s0 field 2"),
+            "f0: a2: t0 has no such field",
+        ),
+        (&guarded, ""),
+        (
+            &guarded.replace("store a3, v3", "store a3, v2"),
+            "f0: b3: s0.1 is read on a path that does not write it",
+        ),
+    ]);
+}
+
 #[test]
 fn admission_rejects_use_after_drop_before_codegen() {
+    projected_writes();
     let uad_entry = r#"core v1
 type t0 = resource "app@1/main/R" drop f3 { id: u64 }
 sig g0 = () -> ()

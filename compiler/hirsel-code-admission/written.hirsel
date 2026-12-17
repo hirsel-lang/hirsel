@@ -1,0 +1,301 @@
+// Track writes to exact projections. A parent can cover a child and
+// vice versa at a read, but the control-flow meet is on exact paths.
+type Touch {
+    reads: List[u64],
+    writes: List[u64],
+    reset: Option[u64],
+}
+
+fn empty_touch() -> Touch {
+    Touch(reads: list.new(), writes: list.new(), reset: None)
+}
+
+fn touch_place(p: Places, r: Reference, mut t: Touch, read: bool, write: bool, whole: bool, mut d: Debit) -> Result[(), AdmissionError] {
+    let a = view p.addresses[int.widen(r.id)]
+    if let Some(node) = a.deref {
+        charge(mut d, 32)?
+        list.push(mut t.reads, node)
+    }
+    let Some(node) = a.node else { return Ok(()) }
+    if read && !a.empty {
+        charge(mut d, 32)?
+        list.push(mut t.reads, node)
+    }
+    if write {
+        charge(mut d, 32)?
+        list.push(mut t.writes, if whole { p.roots[node] } else { node })
+    }
+    Ok(())
+}
+
+fn touches(raw: Bytes, m: Module, b: LocalBody, p: Places, inst: Instruction, mut d: Debit) -> Result[Touch, AdmissionError] {
+    let mut t = empty_touch()
+    let op = inst.opcode
+    let r = view inst.operands.refs
+    match op {
+        11 => touch_place(p, r[0], mut t, false, false, false, mut d)?,
+        12 | 24 => touch_place(p, r[1], mut t, true, false, false, mut d)?,
+        13 | 25 | 42 | 54 => touch_place(p, r[0], mut t, false, true, false, mut d)?,
+        14 | 15 => {
+            charge(mut d, 8)?
+            t.reset = Some(int.widen(r[0].id))
+        },
+        17 => {
+            let call = view b.calls[int.widen(r[0].id)]
+            let sig = call_sig(m, call)
+            let dest = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
+            let closure = raw[call.row.start] == 4
+            let skip = if closure { 1u64 } else { 0u64 }
+            if closure { touch_place(p, call.row.refs[0], mut t, true, false, false, mut d)? }
+            for i in call.args .. call.results.start {
+                let arg = view call.row.refs[i]
+                if arg.kind != AddressRef { continue }
+                let index = i-call.args
+                let write = index < dest || sig.params[index-dest+skip].loan == 0
+                touch_place(p, arg, mut t, !write, write, false, mut d)?
+            }
+        },
+        18 => touch_place(p, r[1], mut t, false, true, true, mut d)?,
+        22 | 44 => {
+            touch_place(p, r[1], mut t, true, false, false, mut d)?
+            touch_place(p, r[0], mut t, false, true, false, mut d)?
+        },
+        23 => touch_place(p, r[2], mut t, true, true, false, mut d)?,
+        31 => touch_place(p, r[0], mut t, true, false, false, mut d)?,
+        55 => {
+            if list.len(r) > 1 && r[1].kind == AddressRef {
+                let frame = raw[r[0].end] == 8
+                touch_place(p, r[1], mut t, !frame, frame, frame, mut d)?
+            }
+            touch_place(p, r[0], mut t, false, true, false, mut d)?
+        },
+        56 | 59 => {
+            touch_place(p, r[1], mut t, true, op == 59, false, mut d)?
+            touch_place(p, r[0], mut t, true, true, false, mut d)?
+        },
+        57 | 58 => {
+            touch_place(p, r[0], mut t, true, true, false, mut d)?
+            if op == 57 { touch_place(p, r[1], mut t, false, true, false, mut d)? }
+        },
+        _ => {},
+    }
+    Ok(take t)
+}
+
+type Writes {
+    by_slot: List[List[u64]],
+    insts: List[Touch],
+    flags: List[Option[u64]],
+    constants: Bytes,
+    flag_slots: Bytes,
+    words: u64,
+    guarded: bool,
+}
+
+fn write_facts(raw: Bytes, m: Module, b: LocalBody, p: Places, mut d: Debit) -> Result[Writes, AdmissionError] {
+    let slots = list.len(b.slots)
+    let values = list.len(b.values)
+    let count = list.len(b.instructions)
+    let words = (list.len(p.paths)+63)/64
+    charge(mut d, slots*25 + values*17 + count*72)?
+    let mut w = Writes(by_slot: adjacency(slots), insts: list.with_capacity(count), flags: absent_ids(values),
+        constants: filled(values, 0), flag_slots: filled(slots, 0), words: words, guarded: false)
+    for i in 0u64 .. slots {
+        if storage_type(raw, b.slots[i].place_at)? == Word(0) { w.flag_slots[i] = 1 }
+    }
+    for i in 0u64 .. list.len(p.paths) {
+        let s = p.roots[i]
+        row(mut d, list.len(w.by_slot[s]), 8)?
+        list.push(mut w.by_slot[s], i)
+    }
+    for inst in b.instructions {
+        let r = view inst.operands.refs
+        if inst.opcode == 0 {
+            w.constants[int.widen(r[0].id)] = if const_bits(raw, inst) == 0 { 1u8 } else { 2u8 }
+        } else if inst.opcode == 12 {
+            let a = view p.addresses[int.widen(r[1].id)]
+            if let Some(s) = a.node {
+                if a.flag && w.flag_slots[s] != 0 { w.flags[int.widen(r[0].id)] = Some(s) }
+            }
+        }
+        let t = touches(raw, m, b, p, inst, mut d)?
+        list.push(mut w.insts, take t)
+    }
+    for block in b.blocks {
+        if block.term.opcode == 1 && option.is_some(w.flags[int.widen(block.term.row.refs[0].id)]) {
+            w.guarded = true
+        }
+    }
+    Ok(take w)
+}
+
+fn apply_writes(w: Writes, t: Touch, mut now: List[u64]) {
+    if let Some(slot) = t.reset {
+        for k in w.by_slot[slot] { now[k/64] = now[k/64] & (0xffffffffffffffffu64 ^ (1u64 << (k%64))) }
+    }
+    for k in t.writes { now[k/64] = now[k/64] | (1u64 << (k%64)) }
+}
+
+fn meet_writes(mut old: List[u64], incoming: List[u64]) -> bool {
+    let mut changed = false
+    for i in 0u64 .. list.len(old) {
+        let word = old[i] & incoming[i]
+        changed = changed || word != old[i]
+        old[i] = word
+    }
+    changed
+}
+
+type WritePass {
+    start: List[List[u64]],
+    visited: Bytes,
+    queued: Bytes,
+    pending: List[u64],
+}
+
+fn write_edge(mut pass: WritePass, target: u64, now: List[u64], mut d: Debit) -> Result[(), AdmissionError] {
+    if target == 0 { return Ok(()) }
+    if pass.visited[target] == 0 {
+        charge(mut d, 8*list.len(now))?
+        pass.visited[target] = 1
+        pass.start[target] = clone(now)
+    } else if !meet_writes(mut pass.start[target], now) { return Ok(()) }
+    if pass.queued[target] == 0 {
+        pass.queued[target] = 1
+        list.push(mut pass.pending, target)
+    }
+    Ok(())
+}
+
+fn solve_writes(w: Writes, b: LocalBody, guards: List[List[u64]], mut d: Debit) -> Result[WritePass, AdmissionError] {
+    let n = list.len(b.blocks)
+    charge(mut d, 34*n+24*w.words)?
+    let mut pass = WritePass(start: adjacency(n), visited: filled(n, 0), queued: filled(n, 0), pending: list.with_capacity(n))
+    pass.start[0] = zeros(w.words)
+    pass.visited[0] = 1
+    list.push(mut pass.pending, 0u64)
+    while let Some(bi) = list.pop(mut pass.pending) {
+        pass.queued[bi] = 0
+        let mut now = clone(pass.start[bi])
+        let block = view b.blocks[bi]
+        for i in block.insts.start .. block.insts.end {
+            if let Some(target) = fail_target(b, b.instructions[i]) { write_edge(mut pass, target, now, mut d)? }
+            apply_writes(w, w.insts[i], mut now)
+        }
+        let term = view block.term
+        if term.opcode == 1 {
+            let r = view term.row.refs
+            let mut yes = clone(now)
+            if let Some(s) = w.flags[int.widen(r[0].id)] {
+                for k in 0u64 .. w.words {
+                    if list.is_empty(guards) { yes[k] = 0xffffffffffffffffu64 }
+                    else { yes[k] = yes[k] | guards[s][k] }
+                }
+            }
+            write_edge(mut pass, successor(b, r[1]), yes, mut d)?
+            write_edge(mut pass, successor(b, r[2]), now, mut d)?
+        } else {
+            for r in term.row.refs {
+                if r.kind == EdgeRef || r.kind == BlockRef { write_edge(mut pass, successor(b, r), now, mut d)? }
+            }
+        }
+    }
+    Ok(take pass)
+}
+
+// A true flag proves only the writes common to all stores of true.
+// Unknown stores destroy the implication. Recompute the meet until flags
+// feeding other guarded blocks can no longer weaken one another.
+fn write_guards(w: Writes, b: LocalBody, pass: WritePass, mut d: Debit) -> Result[List[List[u64]], AdmissionError] {
+    let n = list.len(b.slots)
+    charge(mut d, n*25 + 16*w.words)?
+    let mut next = adjacency(n)
+    let mut seen = filled(n, 0)
+    let zero = zeros(w.words)
+    for bi in 0u64 .. list.len(b.blocks) {
+        if pass.visited[bi] == 0 { continue }
+        let mut now = clone(pass.start[bi])
+        let block = view b.blocks[bi]
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            let t = view w.insts[i]
+            for s in t.writes {
+                if s >= n || w.flag_slots[s] == 0 { continue }
+                let value = if inst.opcode == 13 { w.constants[int.widen(inst.operands.refs[1].id)] } else { 0u8 }
+                if value == 1 { continue }
+                let proof = if value == 0 { view zero } else { view now }
+                if seen[s] == 0 {
+                    charge(mut d, 8*w.words)?
+                    seen[s] = 1
+                    next[s] = clone(proof)
+                } else { let _ = meet_writes(mut next[s], proof) }
+            }
+            apply_writes(w, t, mut now)
+        }
+    }
+    for i in 0u64 .. n {
+        if seen[i] == 0 && w.flag_slots[i] != 0 {
+            charge(mut d, 8*w.words)?
+            next[i] = clone(zero)
+        }
+    }
+    Ok(take next)
+}
+
+fn check_reads(p: Places, w: Writes, now: List[u64], t: Touch, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    for node in t.reads {
+        let mut found = false
+        for k in w.by_slot[p.roots[node]] {
+            if ((now[k/64] >> (k%64)) & 1) != 0 && (place_contains(p, node, k) || place_contains(p, k, node)) {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Error(invalid_block(f, bi, "\(show_place(p, node)) is read on a path that does not write it"))
+        }
+    }
+    Ok(())
+}
+
+fn written(raw: Bytes, m: Module, b: LocalBody, p: Places, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    if list.is_empty(b.slots) { return Ok(()) }
+    let held = d.decoded
+    let w = write_facts(raw, m, b, p, mut d)?
+    let mut guards: List[List[u64]] = list.new()
+    let base = d.decoded
+    loop {
+        let pass = solve_writes(w, b, guards, mut d)?
+        if w.guarded {
+            let at = d.decoded
+            let next = write_guards(w, b, pass, mut d)?
+            if next != guards {
+                guards = take next
+                d.decoded = base+(d.decoded-at)
+                continue
+            }
+            d.decoded = at
+        }
+        for bi in 0u64 .. list.len(b.blocks) {
+            if pass.visited[bi] == 0 { continue }
+            let mut now = clone(pass.start[bi])
+            let block = view b.blocks[bi]
+            for i in block.insts.start .. block.insts.end {
+                let t = view w.insts[i]
+                check_reads(p, w, now, t, f, bi)?
+                apply_writes(w, t, mut now)
+            }
+            if block.term.opcode == 5 {
+                for r in block.term.row.refs {
+                    if r.kind != AddressRef { continue }
+                    let mut t = empty_touch()
+                    touch_place(p, r, mut t, true, false, false, mut d)?
+                    check_reads(p, w, now, t, f, bi)?
+                }
+            }
+        }
+        break
+    }
+    d.decoded = held
+    Ok(())
+}

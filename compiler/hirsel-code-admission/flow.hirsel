@@ -4,6 +4,7 @@
 type Flow {
     missing: Bytes,
     slots: Bytes,
+    dropped: Bytes,
     origins: Bytes,
     anchors: Bytes,
 }
@@ -41,7 +42,8 @@ fn send_flow(mut work: Worklist, target: u64, state: Flow) {
         let b = union_bits(mut acc.slots, state.slots)
         let c = union_bits(mut acc.origins, state.origins)
         let d = union_bits(mut acc.anchors, state.anchors)
-        changed = a || b || c || d
+        let e = union_bits(mut acc.dropped, state.dropped)
+        changed = a || b || c || d || e
         work.incoming[target] = Some(take acc)
     } else {
         changed = true
@@ -84,15 +86,21 @@ fn make_address(b: LocalBody, mut now: Flow, r: Reference, f: u64, bi: u64) -> R
     Ok(())
 }
 
-fn check_place(b: LocalBody, now: Flow, r: Reference, f: u64, bi: u64, dropping: bool, reading: bool) -> Result[(), AdmissionError] {
+fn check_place(p: Places, b: LocalBody, now: Flow, r: Reference, f: u64, bi: u64, dropping: bool) -> Result[(), AdmissionError] {
     let n = list.len(now.slots)
     let pos = local_id(b, r)*n
     for s in 0u64 .. n-1 {
         if now.origins[pos+s] == 0 { continue }
         let status = now.slots[s]
         if (status & 2) != 0 { return Error(invalid_block(f, bi, "s\(s) is used after its storage ends")) }
-        if reading && (status & 4) != 0 {
-            return Error(invalid_block(f, bi, "s\(s) is read on a path that does not write it"))
+        let place = view p.addresses[int.widen(r.id)]
+        let node = option.unwrap_or(place.node, s)
+        for k in list.len(b.slots) .. list.len(now.dropped) {
+            if now.dropped[k] == 0 || p.roots[k] != s { continue }
+            if !place_contains(p, node, k) && !place_contains(p, k, node) { continue }
+            let name = show_place(p, k)
+            if dropping { return Error(invalid_block(f, bi, "a\(r.id): drops \(name) where it may be dropped already")) }
+            return Error(invalid_block(f, bi, "a\(r.id): \(name) is used where it may be dropped"))
         }
         if (status & 1) != 0 {
             if dropping { return Error(invalid_block(f, bi, "a\(r.id): drops s\(s) where it may be dropped already")) }
@@ -110,7 +118,7 @@ fn end_place(mut now: Flow, slot: u64, mask: u8) {
     }
 }
 
-fn write_place(b: LocalBody, mut now: Flow, r: Reference) {
+fn write_place(p: Places, b: LocalBody, mut now: Flow, r: Reference) {
     let n = list.len(now.slots)
     let pos = local_id(b, r)*n
     let mut hits = 0u64
@@ -122,6 +130,12 @@ fn write_place(b: LocalBody, mut now: Flow, r: Reference) {
         }
     }
     if hits == 1 {
+        let place = view p.addresses[int.widen(r.id)]
+        let node = option.unwrap_or(place.node, slot)
+        for k in list.len(b.slots) .. list.len(now.dropped) {
+            if p.roots[k] == slot && place_contains(p, node, k) { now.dropped[k] = 0 }
+        }
+        if node != slot { return }
         now.slots[slot] = now.slots[slot] & 2
         list.fill_slice(mut now.anchors, slot*n, n, 0u8)
     }
@@ -143,15 +157,15 @@ fn keep_from(b: LocalBody, mut now: Flow, dest: Reference, source: Reference) {
     }
 }
 
-fn call_effect(raw: Bytes, m: Module, b: LocalBody, mut now: Flow, c: Call, f: u64, bi: u64) -> Result[(), AdmissionError] {
+fn call_effect(p: Places, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, c: Call, f: u64, bi: u64) -> Result[(), AdmissionError] {
     let sig = call_sig(m, c)
     let dest = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
     let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
     let args = list.slice(c.row.refs, c.args, c.results.start)
     for i in dest .. list.len(args) {
-        if args[i].kind == AddressRef { check_place(b, now, args[i], f, bi, false, false)? }
+        if args[i].kind == AddressRef { check_place(p, b, now, args[i], f, bi, false)? }
     }
-    if dest != 0 { write_place(b, mut now, args[0]) }
+    if dest != 0 { write_place(p, b, mut now, args[0]) }
     for a in sig.anchors {
         let src: u64 = int.widen(a.param)
         let to: u64 = int.widen(a.target)
@@ -165,7 +179,7 @@ fn call_effect(raw: Bytes, m: Module, b: LocalBody, mut now: Flow, c: Call, f: u
     Ok(())
 }
 
-fn step_flow(raw: Bytes, m: Module, b: LocalBody, mut now: Flow, mut work: Worklist, f: u64, bi: u64, i: u64) -> Result[(), AdmissionError] {
+fn step_flow(p: Places, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, mut work: Worklist, f: u64, bi: u64, i: u64) -> Result[(), AdmissionError] {
     let inst = view b.instructions[i]
     let t = inst.opcode
     let refs = view inst.operands.refs
@@ -175,11 +189,11 @@ fn step_flow(raw: Bytes, m: Module, b: LocalBody, mut now: Flow, mut work: Workl
     let results = result_refs(b, i)
     for j in 0u64 .. list.len(operands) {
         let link = view operands[j]
-        if link.kind == BlockRef { send_flow(mut work, int.widen(link.id), now) }
+        if link.kind == BlockRef && t != 31 { send_flow(mut work, int.widen(link.id), now) }
         if (j >= first && j < first+list.len(results)) || (t == 11 && j == 0) { continue }
         available(b, now, link, f, bi)?
-        if link.kind == AddressRef && t != 17 && !((t == 13 || t == 22 || t == 44 || t == 55) && j == 0) {
-            check_place(b, now, link, f, bi, t == 31, t == 12)?
+        if link.kind == AddressRef && t != 17 && !((t == 13 || t == 22 || t == 25 || t == 42 || t == 44 || t == 54 || t == 55) && j == 0) {
+            check_place(p, b, now, link, f, bi, t == 31)?
         }
     }
     let n = list.len(now.slots)
@@ -192,34 +206,45 @@ fn step_flow(raw: Bytes, m: Module, b: LocalBody, mut now: Flow, mut work: Workl
         make_address(b, mut now, refs[0], f, bi)?
     } else if t == 14 {
         let k: u64 = int.widen(refs[0].id)
-        now.slots[k] = 4
+        now.slots[k] = 0
+        for path in list.len(b.slots) .. list.len(now.dropped) {
+            if p.roots[path] == k { now.dropped[path] = 0 }
+        }
         list.fill_slice(mut now.anchors, k*n, n, 0u8)
     } else if t == 15 {
         end_place(mut now, int.widen(refs[0].id), 2)
     } else if t == 17 {
-        call_effect(raw, m, b, mut now, b.calls[int.widen(refs[0].id)], f, bi)?
+        call_effect(p, raw, m, b, mut now, b.calls[int.widen(refs[0].id)], f, bi)?
     } else if t == 18 {
         let target = local_id(b, refs[0])*n
         let from = local_id(b, refs[1])*n
         for k in 0u64 .. n { now.origins[target+k] = now.origins[from+k] }
-    } else if t == 13 || t == 22 || t == 44 || t == 55 {
-        write_place(b, mut now, refs[0])
+    } else if t == 13 || t == 22 || t == 25 || t == 42 || t == 44 || t == 54 || t == 55 {
+        write_place(p, b, mut now, refs[0])
     } else if t == 31 {
-        let from = local_id(b, refs[0])*n
-        for k in 0u64 .. n {
-            if now.origins[from+k] != 0 { end_place(mut now, k, 1) }
+        let place = view p.addresses[int.widen(refs[0].id)]
+        if let Some(node) = place.node {
+            if node >= list.len(b.slots) { now.dropped[node] = 1 }
+            else { end_place(mut now, node, 1) }
+        } else {
+            let from = local_id(b, refs[0])*n
+            for k in 0u64 .. n {
+                if now.origins[from+k] != 0 { end_place(mut now, k, 1) }
+            }
         }
+        // A failing finalizer has consumed the place on the cleanup edge too.
+        if let Some(target) = fail_target(b, inst) { send_flow(mut work, target, now) }
     }
     Ok(())
 }
 
-fn terminate_flow(b: LocalBody, now: Flow, mut work: Worklist, f: u64, bi: u64) -> Result[(), AdmissionError] {
+fn terminate_flow(p: Places, b: LocalBody, now: Flow, mut work: Worklist, f: u64, bi: u64) -> Result[(), AdmissionError] {
     let n = list.len(now.slots)
     let term = view b.blocks[bi].term
     for r in term.row.refs {
         available(b, now, r, f, bi)?
         if r.kind == AddressRef {
-            check_place(b, now, r, f, bi, false, false)?
+            check_place(p, b, now, r, f, bi, false)?
         } else if r.kind == BlockRef {
             send_flow(mut work, int.widen(r.id), now)
         } else if r.kind == EdgeRef {
@@ -252,15 +277,15 @@ fn terminate_flow(b: LocalBody, now: Flow, mut work: Worklist, f: u64, bi: u64) 
     Ok(())
 }
 
-fn flow(raw: Bytes, m: Module, b: LocalBody, sig: TableRow, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+fn flow(p: Places, raw: Bytes, m: Module, b: LocalBody, sig: TableRow, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let held = d.decoded
     let count = list.len(b.blocks)
     let width = list.len(b.values)+list.len(b.addresses)
     let n = list.len(b.slots)+1
     // At most one incoming state per block, plus the active and edge copies.
     let state_bytes = int.saturating_mul(width+n, n+1)
-    charge(mut d, int.saturating_mul(count+2, int.saturating_add(state_bytes, 112)))?
-    let mut initial = Flow(missing: filled(width, 1), slots: filled(n, 4), origins: filled(width*n, 0), anchors: filled(n*n, 0))
+    charge(mut d, int.saturating_mul(count+2, int.saturating_add(state_bytes, 136+list.len(p.paths))))?
+    let mut initial = Flow(missing: filled(width, 1), slots: filled(n, 0), dropped: filled(list.len(p.paths), 0), origins: filled(width*n, 0), anchors: filled(n*n, 0))
     if option.is_some(sig.dest) {
         let v = local_id(b, b.blocks[0].params.refs[0])
         initial.origins[v*n+n-1] = 1
@@ -276,9 +301,9 @@ fn flow(raw: Bytes, m: Module, b: LocalBody, sig: TableRow, f: u64, mut d: Debit
         let block = view b.blocks[bi]
         for p in block.params.refs { now.missing[int.widen(p.id)] = 0 }
         for i in block.insts.start .. block.insts.end {
-            step_flow(raw, m, b, mut now, mut work, f, bi, i)?
+            step_flow(p, raw, m, b, mut now, mut work, f, bi, i)?
         }
-        terminate_flow(b, now, mut work, f, bi)?
+        terminate_flow(p, b, now, mut work, f, bi)?
     }
     d.decoded = held
     Ok(())

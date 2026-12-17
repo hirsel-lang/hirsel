@@ -1,0 +1,192 @@
+// Intern paths by parent and projection. An address formed in several
+// instructions and the same projection written inline name one place.
+type Projection: key {
+    parent: u64,
+    tag: u8,
+    x: u32,
+    y: u32,
+}
+
+type LocalPlace {
+    node: Option[u64],
+    deref: Option[u64],
+    empty: bool,
+    flag: bool,
+}
+
+type Places {
+    paths: List[Projection],
+    roots: List[u64],
+    addresses: List[LocalPlace],
+}
+
+fn place_contains(p: Places, parent: u64, child: u64) -> bool {
+    let mut at = child
+    while at > parent {
+        let next = p.paths[at].parent
+        if at == next { return false }
+        at = next
+    }
+    at == parent
+}
+
+fn show_place(p: Places, node: u64) -> String {
+    let mut at = node
+    let mut path: List[u64] = list.new()
+    while p.paths[at].parent != at {
+        list.push(mut path, at)
+        at = p.paths[at].parent
+    }
+    let mut out = "s\(at)"
+    while let Some(i) = list.pop(mut path) {
+        let part = view p.paths[i]
+        match part.tag {
+            1 => string.push(mut out, ".\(part.x)"),
+            2 => string.push(mut out, ".case\(part.x).\(part.y)"),
+            _ => string.push(mut out, ".seq\(part.x)"),
+        }
+    }
+    take out
+}
+
+fn projected_row(raw: Bytes, m: Module, b: LocalBody, base: Reference) -> Result[Option[u32], AdmissionError] {
+    let id: u64 = int.widen(base.id)
+    let offset = if base.kind == SlotRef { b.slots[id].place_at }
+        else if base.kind == AddressRef { b.addresses[id].place_at }
+        else {
+            let Pointer(pt) = value_type(b, base.id) else { return Ok(None) }
+            let row = view m.tables.pointees[int.widen(pt)]
+            if raw[row.start] != 0 { return Ok(None) }
+            row.place_at
+        }
+    if let Declared(t) = storage_type(raw, offset)? { return Ok(Some(t)) }
+    Ok(None)
+}
+
+fn field_projection(raw: Bytes, m: Module, ty: u32, step: Projection, f: u64, a: u64) -> Result[Option[u32], AdmissionError] {
+    let row = view m.tables.shapes[int.widen(ty)]
+    let c: u64 = if step.tag == 1 { 0u64 } else { int.widen(step.x) }
+    let field: u64 = if step.tag == 1 { int.widen(step.x) } else { int.widen(step.y) }
+    if row.is_variant != (step.tag == 2) || c >= list.len(row.cases) || field >= row.cases[c].end-row.cases[c].start {
+        return Error(InvalidCoreIr("f\(f): a\(a): t\(ty) has no such field"))
+    }
+    let start = row.field_ranges[row.cases[c].start+field].start
+    if raw[start] == 1 || raw[start] == 6 {
+        let mut at = start+1
+        return Ok(Some(index(raw, mut at)?))
+    }
+    Ok(None)
+}
+
+// A zero-length array or an inline tree of empty records needs no
+// initializing store. Visit shared subtrees once without recursion.
+fn empty_records(raw: Bytes, m: Module, mut d: Debit) -> Result[Bytes, AdmissionError] {
+    let n = list.len(m.tables.shapes)
+    charge(mut d, n*41)?
+    let mut empty = filled(n, 0)
+    let mut dependents = adjacency(n)
+    let mut left = zeros(n)
+    let mut pending: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let r = view m.tables.shapes[i]
+        if r.is_variant { continue }
+        for field in r.field_ranges {
+            let mut start = field.start
+            let mut end = field.end
+            let mut zero = false
+            while raw[start] == 7 {
+                end -= 8
+                let len: u64 = list.word_le(raw, end)
+                if len == 0 {
+                    zero = true
+                    break
+                }
+                start += 1
+            }
+            if zero { continue }
+            left[i] += 1
+            if raw[start] == 1 {
+                let mut at = start+1
+                let k: u64 = int.widen(index(raw, mut at)?)
+                row(mut d, list.len(dependents[k]), 8)?
+                list.push(mut dependents[k], i)
+            }
+        }
+        if left[i] == 0 { list.push(mut pending, i) }
+    }
+    while let Some(i) = list.pop(mut pending) {
+        empty[i] = 1
+        for parent in dependents[i] {
+            left[parent] -= 1
+            if left[parent] == 0 { list.push(mut pending, parent) }
+        }
+    }
+    Ok(take empty)
+}
+
+fn local_places(raw: Bytes, m: Module, b: LocalBody, f: u64, mut d: Debit) -> Result[Places, AdmissionError] {
+    let n = list.len(b.slots)
+    charge(mut d, list.len(b.addresses)*40)?
+    let mut p = Places(paths: list.new(), roots: list.new(), addresses: list.with_capacity(list.len(b.addresses)))
+    let mut ids: Map[Projection, u64] = map.new()
+    for s in 0u64 .. n {
+        row(mut d, s, 32)?
+        list.push(mut p.paths, Projection(parent: s, tag: 0, x: 0, y: 0))
+        list.push(mut p.roots, s)
+    }
+    let empty = empty_records(raw, m, mut d)?
+    for i in 0u64 .. list.len(b.addresses) {
+        let a = view b.addresses[i]
+        let base = view a.refs[0]
+        let mut item = LocalPlace(node: None, deref: None, empty: false, flag: false)
+        if base.kind == SlotRef {
+            item.node = Some(int.widen(base.id))
+        } else if base.kind == AddressRef {
+            let prior = view p.addresses[int.widen(base.id)]
+            item.node = prior.node
+            item.deref = prior.deref
+        }
+        let mut ty = projected_row(raw, m, b, base)?
+        let mut at = base.end
+        let count = number(raw, mut at)?
+        let mut cut = false
+        for _ in 0u64 .. count {
+            let t = byte(raw, mut at)?
+            if t == 0 {
+                if option.is_some(item.node) { item.deref = item.node }
+                item.node = None
+                ty = None
+                continue
+            }
+            let x: u32 = if t == 6 { int.widen(byte(raw, mut at)?) } else { index(raw, mut at)? }
+            let y = if t == 2 { index(raw, mut at)? } else { 0u32 }
+            if t >= 3 && t <= 5 {
+                cut = true
+                ty = None
+                continue
+            }
+            let step = Projection(parent: option.unwrap_or(item.node, 0u64), tag: t, x: x, y: y)
+            if let Some(id) = ty {
+                ty = if t == 6 { None } else { field_projection(raw, m, id, step, f, i)? }
+            }
+            if cut || !option.is_some(item.node) { continue }
+            if let Some(k) = map.get(ids, step) {
+                item.node = Some(k)
+            } else {
+                let k = list.len(p.paths)
+                row(mut d, k, 32)?
+                charge(mut d, 64)?
+                let root = p.roots[step.parent]
+                list.push(mut p.roots, root)
+                list.push(mut p.paths, step)
+                map.insert(mut ids, step, k)
+                item.node = Some(k)
+            }
+        }
+        let declared = storage_type(raw, a.place_at)?
+        if let Declared(t) = declared { item.empty = empty[int.widen(t)] != 0 }
+        if let Some(node) = item.node { item.flag = node < n && declared == Word(0) }
+        list.push(mut p.addresses, take item)
+    }
+    Ok(take p)
+}
