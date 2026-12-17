@@ -29,7 +29,7 @@ time and its cgroup's peak memory.
 """
 
 import argparse
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -91,7 +91,10 @@ def _list(text, key):
 
 def package_units(package):
     """`(path, unit)` for every source of `package`, path dependencies first, as `hirsel.hcfg` orders them."""
-    package = Path(package)
+    return _package_inventory(Path(package))[1]
+
+
+def _package_inventory(package):
     config = package / 'hirsel.hcfg'
     if not config.is_file():
         raise Refused(f'missing input: {config}')
@@ -116,7 +119,67 @@ def package_units(package):
     missing = [str(path) for path, _ in units if not path.is_file()]
     if missing:
         raise Refused('missing input: ' + ', '.join(missing))
-    return units
+    return text, units
+
+
+@dataclass(frozen=True)
+class GuestProducer:
+    """One frozen input for the Direct worker and its private Path reference."""
+
+    manifest: str
+    sources: tuple[tuple[Path, str, bytes], ...]
+
+    @property
+    def units(self):
+        return tuple((unit, data) for _, unit, data in self.sources)
+
+    @property
+    def identity(self):
+        # A file split can leave both the unit name and concatenated bytes unchanged.
+        digest = hashlib.sha256(b'hirsel.guest-producer.v1\0')
+        digest.update(hashlib.sha256(self.manifest.encode()).digest())
+        for path, unit, data in self.sources:
+            for field in (path.as_posix().encode(), unit.encode(), data):
+                digest.update(len(field).to_bytes(8, 'little'))
+                digest.update(field)
+        return digest.digest()
+
+    def write_package(self, directory):
+        """Stage beside the reference worker's existing hirsel-source dependency."""
+        directory = Path(directory).resolve()
+        directory.mkdir()
+        for path, unit, data in self.sources:
+            if not unit.startswith('source.'):
+                dest = directory / path.relative_to('hirsel-compiler')
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+        (directory / 'hirsel.hcfg').write_text(self.manifest)
+        staged = tuple((path.relative_to(directory.parent), unit, path.read_bytes())
+                       for path, unit in package_units(directory))
+        if staged != self.sources:
+            raise Refused('reference guest producer differs from Direct input')
+
+
+def guest_producer(package=PACKAGE):
+    """Select the closed checker from the compiler inventory, preserving source order."""
+    package = Path(package).resolve()
+    modules = {'ir', 'types', 'check', 'patterns', 'intrinsic', 'pack_export', 'closed'}
+    text, inventory = _package_inventory(package)
+    sources = []
+    for path, unit in inventory:
+        if unit.startswith('source.'):
+            if path.parent != package.parent / 'hirsel-source':
+                raise Refused(f'unexpected guest source dependency: {path}')
+        elif unit in modules or (unit == 'standalone' and path.name == 'standalone_sha256.hirsel'):
+            if path.parent != package:
+                raise Refused(f'unexpected guest producer path: {path}')
+        else:
+            continue
+        sources.append((path.relative_to(package.parent), unit, path.read_bytes()))
+    rows = ''.join(f'        ("{path.relative_to(package.name)}", "{unit}"),\n'
+                   for path, unit, _ in sources if not unit.startswith('source.'))
+    manifest = text.replace(_list(text, 'sources'), '\n' + rows + '    ', 1) + '\n)\n'
+    return GuestProducer(manifest, tuple(sources))
 
 
 def freeze_input(package, work):
