@@ -82,7 +82,7 @@ the mapping and relative PC when neither source is available.
 The default path is `profile.hprof`.
 
 A `.hprof` is a self-contained SQLite database with `application_id =
-0x48505246` and `user_version = 8`. Readers open the current version
+0x48505246` and `user_version = 9`. Readers open the current version
 read-only and refuse other versions. A `cpu_sample` row's `cpu` is NULL when
 the host does not report which CPU ran the sampled thread.
 Source snippets and symbol names are recorded in the database so it can travel
@@ -256,16 +256,24 @@ Rolling capture keeps recent runtime task and join history for an explicitly
 profiled run, so an operator can save it while the program keeps running.
 
 ```text
-hirsel prof run --tasks --set host.prof.recorder_bytes=BYTES [--set host.prof.snapshot_after_ns=NS] [--out FILE.hprof] ...
+hirsel prof run --tasks --set host.prof.recorder_bytes=BYTES [--set host.prof.cpu_hz=HZ] [--set host.prof.snapshot_after_ns=NS] [--out FILE.hprof] ...
 hirsel prof snapshot FILE.hprof
 ```
 
 `host.prof.recorder_bytes` selects rolling capture and caps all of its
 memory at that many bytes, at least 1048576. The cap covers producer buffers,
 retained history, bookkeeping and snapshot working space. Rolling capture
-requires `--tasks` and records no CPU samples or memory. It refuses `--mem`,
-`--pmu`, `--kernel`, `host.prof.cpu_hz`, `host.prof.stack_bytes`,
-`prof replay` and `prof attach`. Both settings come from `--set` only.
+requires `--tasks` and refuses `--mem`, `--pmu`, `--kernel`, `prof replay` and
+`prof attach`. The recorder settings come from `--set` only.
+
+Add `--set host.prof.cpu_hz=HZ` to retain CPU stacks. Without this explicit
+option rolling capture does no sampling. Only a sampled Linux run accepts
+`host.prof.stack_bytes`. Sampling reserves half the recorder budget for CPU
+evidence. The other half must still cover the minimum task recorder.
+Linux also needs space for 70 pages per online CPU inside the CPU share.
+An insufficient budget fails before launch. For example, on a 32-CPU Linux
+host with 4 KiB pages, use `--set host.prof.recorder_bytes=67108864`
+with `--set host.prof.cpu_hz=199`.
 
 `host.prof.snapshot_after_ns` saves one snapshot for each request observed
 open for that many nanoseconds, before the request finishes.
@@ -285,6 +293,158 @@ runtime events and their disjoint fates (`runtime_events_retained`,
 `runtime_workers_pooled`, `trigger_tracking_gaps` and `verdict`. It uses
 the names in `quality`. A null value is unavailable. `prof losses` reports
 what the retained history cannot support.
+
+### Producer events and retained incidents
+
+A native UI host or a local tool can report timed operations during
+`prof run --tasks`. Full and rolling runs share a private Unix stream socket
+in a mode-0700 directory. The launched host receives its absolute path in
+`HIRSEL_PROFILE_EVENTS`. In rolling mode a local client can also read the
+link `FILE.hprof.control/events`. The client runs with the operator's own
+authority. No network listener, application grant, UI library or runtime
+marker is required. Treat other clients with access to that account as
+trusted reporters. The target PID identifies the observed process. It
+does not authenticate the reporter or prove a causal link.
+
+Use a separate producer worker with a bounded queue and nonblocking
+enqueue from rendering. Count enqueue failures locally. The observer
+cannot count messages it never received. Serialize one request per line,
+UTF-8 JSON, at most 2048 bytes including LF. Read one line in response
+per request. Use exact unsigned JSON integers on the socket. Each
+connection starts with `{"op":"hello","version":1}`. The observer returns
+`ok`, `version`, `session` (random 128-bit hexadecimal string), `pid`,
+`source` (connection lifetime), `rolling`, `clock`, `start_ns` (capture
+origin) and `now_ns`. Linux uses `CLOCK_MONOTONIC` and macOS uses
+`CLOCK_UPTIME_RAW`. All times are absolute nanoseconds in that clock.
+Refuse alignment if the recorder cannot read the same clock. A callback
+arrival or a different clock's zero point cannot supply a missing time.
+
+All other requests carry `op`, `session`, `pid`, `source`, `window` and
+`sequence`. The last two are u64. Give every new window lifetime a fresh
+number even when the OS reuses its handle. Use zero for a windowless
+stream. Begin sequences increase strictly within the window. An end or
+callback repeats its begin's identity. A reconnect always gets a new
+source. A successful write returns `{"ok":true}`. A refusal returns
+`{"ok":false,"error":"..."}`. Oversized lines and connections over capacity
+can be closed. An unanswered request has unknown delivery.
+
+| Operation | Additional fields |
+| --- | --- |
+| `begin` | `kind` is `frame`, `input`, `layout`, `paint`, `gpu`, `work` or `wait`. Supply `start_ns`, `tid` and `thread_start_ns`. Optional fields are `correlation`, paired `unit_id` and `runtime_id`, boolean `clipped`, frame `expected_ns` and rolling `threshold_ns`. |
+| `end` | `end_ns` records application completion. A frame can also carry `submitted_ns`, the time of actual submission on the reported thread. |
+| `present` | After submission send `callback_ns` and `presentation`. Use `presented` with a positive `presented_ns` between submission and callback, `missing` for a callback without a usable timestamp, or `unavailable` for an explicit lack of presentation evidence. |
+
+The producer's `thread_start_ns` is the thread's birth in this clock or a
+conservative first observation of this lifetime. Keep it constant for the
+lifetime. No observation applies backward beyond it. Use a new lifetime
+for a recycled thread number. A frame starts pending. An open end with
+no submission is still in progress. A submitted frame stays pending until
+a callback. Ending without a submission leaves presentation unavailable.
+`expected_ns` is an explicit target, independent of actual display.
+`clipped` declares incomplete producer timing. Neither overlap nor a
+nominal refresh interval establishes a missed presentation or its cause.
+
+A positive `threshold_ns` opts a rolling span into disk retention. The
+observer watches from `start_ns` through completion, including an outstanding
+presentation callback. It checks the clock independently of the producer,
+pins the current event history on crossing and requests a runtime cut
+through the same token used by `prof snapshot`. It accepts subsequent
+updates for those pinned identities for 250 ms from detection. The
+runtime cut stays fixed. A later callback cannot extend its coverage.
+A stopped target can shorten the tail. A busy cut can lose a trigger.
+Additional simultaneous breaches count as overlaps. A publication error
+is reported on stderr and counted in subsequent profiles.
+
+There are at most 16 simultaneous clients and 128 window lifetimes per
+connection. The observer keeps at most 1024 recent events, one pinned
+copy and one copy in publication. It evicts unwatched records first and
+refuses new begins if all slots have alarms. These are observer resources
+separate from the target recorder. The one retained incident is
+`FILE.hprof.incident.hprof`. It has no time expiry. A successful new
+incident replaces it atomically. Each staged or retained SQLite image
+is limited to 64 MiB. A failed stage leaves the previous complete file
+in place. Existing manual and runtime request snapshots keep their
+independent numbered names.
+
+Here is a minimal Linux producer for a worker in the observed host.
+The sleep stands in for an operation. In a UI, enqueue the begin before
+starting the work and send updates from the producer worker. The render
+thread never waits for a socket or disk write.
+
+```python
+import json, os, socket, threading, time
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+    sock.settimeout(1)
+    sock.connect(os.environ["HIRSEL_PROFILE_EVENTS"])
+    with sock.makefile("rb") as reader:
+        def send(**request):
+            sock.sendall(json.dumps(request).encode() + b"\n")
+            reply = json.loads(reader.readline(2048))
+            if not reply["ok"]:
+                raise RuntimeError(reply["error"])
+            return reply
+
+        h = send(op="hello", version=1)
+        if h["pid"] != os.getpid() or h["clock"] != "CLOCK_MONOTONIC":
+            raise RuntimeError("unmatched process or clock")
+        key = dict(session=h["session"], pid=h["pid"], source=h["source"],
+                   window=1, sequence=1)
+        now = time.monotonic_ns
+        first = now()
+        watch = dict(threshold_ns=50_000_000) if h["rolling"] else {}
+        send(**key, op="begin", kind="work", start_ns=first,
+             tid=threading.get_native_id(), thread_start_ns=first, **watch)
+        time.sleep(0.080)
+        send(**key, op="end", end_ns=now())
+```
+
+### Offline timeline
+
+```text
+hirsel prof timeline FILE.hprof.incident.hprof --json
+hirsel prof timeline FILE.hprof --start-ns LO --end-ns HI --limit 512 --json
+hirsel prof view FILE.hprof.incident.hprof --incident ID -o incident.html
+```
+
+Timeline JSON is a standalone version-1 object. The viewer embeds exactly
+that selection and works offline. Open the local HTML directly, or
+drag the timeline JSON onto [hirsel.ai/profiler/](https://hirsel.ai/profiler/).
+The page reads the file locally without uploading it. To exercise
+the browser controls on a host with Chrome for Testing, run
+`python3 crates/hirsel-prof/tests/viewer_browser.py`. Add
+`--report FILE.html --timeline FILE.json` to check an embedded incident
+against the corresponding timeline output. Both commands accept the same half-open
+range and optional incident ID. The incident ID is
+`session:source:window:sequence`. A stale ID refuses selection after
+replacement. The event ID omits the session prefix. Selection preserves
+the trigger even when the row cap or time range would exclude it.
+Intervals crossing the left edge retain their original bounds. All
+integers except the version are decimal strings, missing values are null
+and `clipped` lists out-of-range fields plus `producer` when reported.
+The default cap is 1024 rows per track, configurable from 1 to 4096.
+Stacks are leaf first, up to 64 frames. The selection reports truncation
+and uses a five-second SQLite execution budget.
+
+`incident` separates threshold crossing, observer detection, runtime
+cut and finalization. Compare those with the per-worker retained bounds
+and `coverage` before drawing conclusions. A runtime writer's registration
+and an OS thread observed by sampling have distinct worker IDs even with
+the same TID. Writer bounds begin at the first retained event, possibly
+unknown. An active writer or unfinished task has a null end. A slice's
+`pool_index` is local to the scheduler. A producer task link names an
+explicit scheduler and runtime ID and is labeled `producer`. The query
+resolves only an observed compatible lifetime. A wait's `on_task_id`
+requires a witnessed wake without a boundary. No task, sample or worker
+is linked to an event by temporal proximity. Correlation values belong
+to the producer. Unrelated producers can reuse them.
+
+The selection includes task lifetimes, slices, waits, located gaps,
+sample stacks and coverage counters. It excludes command lines, source,
+paths, raw PCs, window titles, input payloads and thread names. Symbols
+outside the short identifier vocabulary become frame IDs. The full
+profile can contain sensitive source and command information. Share the
+selection only after reviewing its identifiers and symbols.
 
 ## Memory and budgets
 
@@ -360,7 +520,7 @@ would miss everything the process allocated before it.
 ## Query results
 
 `--limit` sets the row limit. It defaults to 20 rows, or 500 for SQL.
-Every JSON query includes `quality` and `result`. `quality` contains the
+Except for the standalone timeline, every JSON query includes `quality` and `result`. `quality` contains the
 `run_meta` fields, an `unresolved_pct`, a `host_stack_share` between zero
 and one, a `verdict` and `warnings`. A host-root stack is a successful
 unwind, whether it ends at a native thread's root or at a host stack
@@ -527,7 +687,38 @@ serialized cut. A writer that cannot take its slot immediately records a
 drop. The reader copies only complete events under exclusive access to one
 slot at a time. It releases all slots before writing the cut. The offline
 profiler converts the finished stream to SQLite outside the target process.
-CPU, mappings and memory collection are disabled for rolling captures.
+Memory collection stays disabled.
+
+With sampling, each cut includes only CPU samples through `snapshot_ns`.
+The observer resolves stacks into the same thread, mapping, callsite and
+`cpu_sample` tables as a full run. Use `prof top`, `prof callers` and
+`prof annotate` on the saved file after the target exits.
+
+Linux arms per-CPU user `cpu-clock` events at exec. The allocation includes
+the perf mappings, copy buffer, live and pinned histories, mapping and
+thread records and sort index. Samples wrap independently of lifetime records. Import
+replays the retained records by timestamp. Separate perf rings protect
+mapping and thread records from sample overflow. A loss in those rings
+increments `cpu_lifetime_dropped` and clears active identities. Exhausting lifetime storage stops CPU recording
+and leaves partial evidence. A failed perf open leaves runtime capture
+active with the host diagnostic in `fallback_reason`.
+
+On macOS the recorder samples running threads of its own process with
+Mach. Its fixed slots hold up to 256 PCs each, with separate space for the
+serialized cut. The main executable remains mapped for the process
+lifetime. Frames outside that image stay unresolved. Thread intervals begin
+at the first retained observation and end at the cut. Unrepresentable
+thread IDs are omitted. No attach grant is required.
+
+`cpu_status` is `disabled`, `unavailable`, `empty`, `sampled` or `partial`.
+For a requested sampler, `cpu_requested_hz` and `cpu_recorder_bytes` record
+the requested frequency and reserved bytes. `cpu_pin_ns` records when the
+observer froze the CPU evidence. `cpu_first_ns` and `cpu_last_ns` bound
+retained samples when present. `cpu_samples_evicted` counts overwritten
+samples through the pin and `cpu_evicted_through_ns` bounds their latest
+timestamp. `cpu_samples_dropped` counts reported perf losses or failed
+Mach probes. `stacks_truncated` counts truncated retained stacks.
+Neither an empty interval nor a gap establishes a wait.
 
 A manual, threshold or exit cut records its trigger time. A threshold cut
 keeps the ID and begin time of the request that was open at the trigger,
@@ -572,7 +763,7 @@ version, because an older reader refuses it.
 
 For a host-stack sample, import pairs the thread ID and monotonic timestamp
 with the calling task and source site in `host_stack_interval`. Every other
-sample takes the task of the `running` `task_slice` that covers its
+sample takes the task of the unique closed `running` `task_slice` that covers its
 timestamp on the same thread, so a task that moves between workers is
 attributed on each worker it ran on. A sample outside every closed running
 slice keeps a null `task_id`. The launch
@@ -652,7 +843,7 @@ every request it released and once in `stage_busy`.
 
 `prof stages` also returns three tables computed from the profile. Each
 [query](../../crates/hirsel-prof/src/linked_waits.sql) can run through
-`prof sql` on a v8 profile.
+`prof sql` on a v9 profile.
 
 - `linked_waits` follows membership from each request and its members to
   their containers. A wait reached through several paths appears once per
@@ -681,7 +872,7 @@ every request it released and once in `stage_busy`.
   summaries carry no request membership. Separate totals can describe
   the same work and must not be added together.
 
-`prof stages` also computes `post_release` from existing v8 tables without
+`prof stages` also computes `post_release` from existing tables without
 changing `request` or `request_stage_span`. Each closed `request` joins its
 reply unit through an explicit `entity_link` from `request` to `reply` (and
 optional transitive `reply` to `reply` write-batch containers), then measures

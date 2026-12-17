@@ -182,6 +182,15 @@ pub(crate) fn quality(db: &Connection) -> Result<Value> {
     if header.get("runtime_events_lost").is_some() && count("runtime_events_lost")? != 0 {
         warnings.push("lost_runtime_events");
     }
+    match header.get("cpu_status").and_then(Value::as_str) {
+        Some("unavailable") => warnings.push("cpu_sampling_unavailable"),
+        Some("partial") => warnings.push("incomplete_cpu_sampling"),
+        Some("empty") => warnings.push("no_cpu_samples"),
+        _ => {}
+    }
+    if header.contains_key("cpu_samples_evicted") && count("cpu_samples_evicted")? != 0 {
+        warnings.push("evicted_cpu_samples");
+    }
     match header.get("kernel_capture").and_then(Value::as_str) {
         Some("unavailable") => warnings.push("kernel_samples_unavailable"),
         Some("enabled") if count("kernel_samples")? == 0 => warnings.push("no_kernel_samples"),

@@ -91,12 +91,23 @@ pub fn run(
     }
     command.envs(observation.environment(false)?);
     command.env(ObservationOptions::KEYS[3], options.freq.to_string());
+    let endpoint = observation
+        .tasks
+        .then(crate::flight::Endpoint::bind)
+        .transpose()?;
+    if let Some(e) = &endpoint {
+        command.env("HIRSEL_PROFILE_EVENTS", &e.path);
+    }
     let start = monotonic_ns()?;
     launch.redirect(&mut command)?;
     let mut child = command.spawn()?;
     let pid = child.id();
+    let producer = endpoint.map(|e| e.start(pid, start, false)).transpose()?;
     let status = child.wait()?;
     let end = monotonic_ns()?;
+    if let Some(observer) = producer {
+        observer.store(profile.connection(), false)?;
+    }
     let observations = Observation::read(observation.path).map_err(|error| {
         format!(
             "{}: no runtime samples ({error}); profile a Hirsel program built with the profiling runtime",

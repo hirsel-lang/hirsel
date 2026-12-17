@@ -441,17 +441,6 @@ impl Run {
             std::env::remove_var("HIRSEL_PROFILE_TASKS");
             std::env::remove_var("HIRSEL_PROFILE_CPU_HZ");
         }
-        if rolling.is_some() || delay.is_some() {
-            if replay || !tasks || memory.is_some() || hz.is_some() || rolling.is_none() {
-                eprintln!("hirsel: rolling capture requires live runtime tasks only");
-                return None;
-            }
-            let budget = rolling.and_then(|s| s.to_str()?.parse().ok()).unwrap_or(0);
-            let threshold = delay.map(|s| s.to_str().and_then(|v| v.parse().ok()).unwrap_or(0));
-            return rolling::start(std::path::Path::new(&path), budget, threshold)
-                .map_err(|error| eprintln!("hirsel: cannot start rolling profile: {error}"))
-                .ok();
-        }
         let hz = match hz {
             None => None,
             Some(value) => match value.to_str().and_then(|text| text.parse::<u64>().ok()) {
@@ -464,6 +453,22 @@ impl Run {
                 }
             },
         };
+        if rolling.is_some() || delay.is_some() {
+            if replay
+                || !tasks
+                || memory.is_some()
+                || (hz.is_some() && crate::host::ROLLING_CPU_IMAGE.is_none())
+                || rolling.is_none()
+            {
+                eprintln!("hirsel: rolling capture requires live runtime tasks only");
+                return None;
+            }
+            let budget = rolling.and_then(|s| s.to_str()?.parse().ok()).unwrap_or(0);
+            let threshold = delay.map(|s| s.to_str().and_then(|v| v.parse().ok()).unwrap_or(0));
+            return rolling::start(std::path::Path::new(&path), budget, threshold, hz)
+                .map_err(|error| eprintln!("hirsel: cannot start rolling profile: {error}"))
+                .ok();
+        }
         let live_memory = !replay && memory.is_some();
         let default_size = if live_memory {
             LIVE_MEMORY_CHUNK_BYTES

@@ -9,6 +9,7 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+pub(crate) mod rolling_cpu;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")

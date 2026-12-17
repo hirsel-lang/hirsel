@@ -60,7 +60,7 @@ fn sampler() -> io::Result<Box<dyn hirsel_rt_kernel::prof_sampler::Sampler>> {
 }
 
 impl hirsel_rt_kernel::prof_sampler::Sampler for Sampler {
-    fn round(&mut self, stack: &mut Stack, emit: &mut dyn FnMut(&Stack)) {
+    fn round(&mut self, stack: &mut Stack, emit: &mut dyn FnMut(&Stack)) -> u64 {
         // SAFETY: mach_task_self_ is the task's own port, set before main.
         let task = unsafe { mach_task_self_ };
         let mut threads: *mut Port = std::ptr::null_mut();
@@ -68,36 +68,43 @@ impl hirsel_rt_kernel::prof_sampler::Sampler for Sampler {
         // SAFETY: the kernel writes an array of send rights it allocated in
         // this task; both outputs are live.
         if unsafe { task_threads(task, &mut threads, &mut count) } != 0 {
-            return;
+            return 1;
         }
+        let mut missed = 0;
         // SAFETY: task_threads returned `count` ports at `threads`.
         let ports = unsafe { std::slice::from_raw_parts(threads, count as usize) };
         for &thread in ports {
-            if let Some(tid) = running(thread)
-                && tid != self.own
-                && walk(task, thread, stack)
-            {
-                stack.tid = tid;
-                emit(stack);
+            match running(thread) {
+                Ok(Some(tid)) if tid != self.own => {
+                    if walk(task, thread, stack) {
+                        stack.tid = tid;
+                        emit(stack);
+                    } else {
+                        missed += 1;
+                    }
+                }
+                Err(()) => missed += 1,
+                _ => {}
             }
             // SAFETY: each port is a send right task_threads gave us.
             unsafe { mach_port_deallocate(task, thread) };
         }
         // SAFETY: the array is the kernel's allocation of `count` ports.
         unsafe { vm_deallocate(task, threads.addr(), count as usize * size_of::<Port>()) };
+        missed
     }
 }
 
 /// The thread's id when it is running and not idle.
-fn running(thread: Port) -> Option<u64> {
+fn running(thread: Port) -> Result<Option<u64>, ()> {
     let mut basic = [0i32; THREAD_BASIC_INFO_COUNT as usize];
     let mut count = THREAD_BASIC_INFO_COUNT;
     // SAFETY: basic holds THREAD_BASIC_INFO_COUNT words.
-    if unsafe { thread_info(thread, THREAD_BASIC_INFO, basic.as_mut_ptr(), &mut count) } != 0
-        || basic[RUN_STATE] != TH_STATE_RUNNING
-        || basic[FLAGS] & TH_FLAGS_IDLE != 0
-    {
-        return None;
+    if unsafe { thread_info(thread, THREAD_BASIC_INFO, basic.as_mut_ptr(), &mut count) } != 0 {
+        return Err(());
+    }
+    if basic[RUN_STATE] != TH_STATE_RUNNING || basic[FLAGS] & TH_FLAGS_IDLE != 0 {
+        return Ok(None);
     }
     let mut identifier = [0u64; 3];
     let mut count = THREAD_IDENTIFIER_INFO_COUNT;
@@ -110,7 +117,7 @@ fn running(thread: Port) -> Option<u64> {
             &mut count,
         )
     };
-    (rc == 0).then_some(identifier[0])
+    (rc == 0).then_some(Some(identifier[0])).ok_or(())
 }
 
 /// Suspend `thread`, record its PC and frame-pointer chain in `stack`, and

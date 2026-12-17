@@ -41,7 +41,7 @@ pub struct ObservationOptions<'a> {
 impl<'a> ObservationOptions<'a> {
     /// The runtime's observation settings, then the rate at which a runtime
     /// that samples its own threads does so.
-    pub(crate) const KEYS: [&str; 11] = [
+    pub(crate) const KEYS: [&str; 12] = [
         "HIRSEL_PROFILE",
         "HIRSEL_PROFILE_TASKS",
         "HIRSEL_PROFILE_MEM",
@@ -53,6 +53,7 @@ impl<'a> ObservationOptions<'a> {
         "HIRSEL_PROFILE_MEM_ENTRIES",
         "HIRSEL_OBSERVER_RECORDER_BYTES",
         "HIRSEL_OBSERVER_SNAPSHOT_AFTER_NS",
+        "HIRSEL_PROFILE_EVENTS",
     ];
 
     pub(crate) fn environment(

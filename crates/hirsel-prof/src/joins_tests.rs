@@ -524,7 +524,7 @@ fn finish_profile(path: &std::path::Path, stream: Stream) {
 }
 
 #[test]
-fn stage_duration_unit_summary_and_cli_queries_expose_v8_views_and_gaps() {
+fn stage_duration_unit_summary_and_cli_queries_expose_profile_views_and_gaps() {
     let mut s = Stream::new(4 * MARK_BYTES);
     for id in 1..=2 {
         interval(&mut s, (1, 1), (id * 10, 200), Stage::Request, request(id));
@@ -586,7 +586,7 @@ fn stage_duration_unit_summary_and_cli_queries_expose_v8_views_and_gaps() {
     mark(&mut s, 4, 500, Stage::Serve, Edge::Point, request(200));
 
     let dir = tempfile::tempdir().unwrap();
-    let profile = dir.path().join("v8.hprof");
+    let profile = dir.path().join("views.hprof");
     finish_profile(&profile, s);
 
     let stages = crate::query(&profile, crate::Query::Stages, 20).unwrap();

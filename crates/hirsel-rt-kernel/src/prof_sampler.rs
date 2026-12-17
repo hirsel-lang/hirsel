@@ -17,8 +17,8 @@ impl Stack {
 
 pub trait Sampler {
     /// Walk every other running thread once and pass each stack to `emit`
-    /// after its thread resumed.
-    fn round(&mut self, stack: &mut Stack, emit: &mut dyn FnMut(&Stack));
+    /// after its thread resumed. Returns failed probes, including a failed census.
+    fn round(&mut self, stack: &mut Stack, emit: &mut dyn FnMut(&Stack)) -> u64;
 }
 
 unsafe extern "Rust" {

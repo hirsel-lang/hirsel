@@ -13,6 +13,11 @@ pub mod sys;
 #[cfg(target_vendor = "apple")]
 #[path = "sys_darwin.rs"]
 pub mod sys;
+
+#[cfg(all(feature = "prof", target_os = "macos"))]
+pub(crate) const ROLLING_CPU_IMAGE: Option<fn(&mut Vec<u8>)> = Some(sys::executable_mapping);
+#[cfg(all(feature = "prof", not(target_os = "macos")))]
+pub(crate) const ROLLING_CPU_IMAGE: Option<fn(&mut Vec<u8>)> = None;
 #[cfg(target_os = "linux")]
 #[path = "warm_linux.rs"]
 pub mod warm;

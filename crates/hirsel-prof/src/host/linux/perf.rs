@@ -346,65 +346,7 @@ impl PerfGroup {
         event: Event,
         settings: Option<PerfSettings>,
     ) -> io::Result<()> {
-        let mut flags = (1 << 0) | (1 << 6) | (1 << 18) | (1 << 25);
-        if !settings.as_ref().is_some_and(|settings| settings.kernel) {
-            flags |= 1 << 5; // exclude_kernel
-        }
-        if settings.as_ref().is_none_or(|settings| settings.sideband) {
-            flags |= (1 << 8) | (1 << 9) | (1 << 13) | (1 << 23) | (1 << 24);
-        }
-        let (freq, sample_type, sample_regs_user, sample_stack_user) =
-            if let Some(settings) = settings {
-                flags |= (1 << 10) | (1 << 21); // Frequency mode, user callchain only.
-                if settings.enable_on_exec {
-                    flags |= 1 << 12;
-                    if cpu != -1 {
-                        flags |= (1 << 1) | (1 << 35); // Inherit within the thread group.
-                    }
-                }
-                (
-                    settings.freq,
-                    SAMPLE_FIELDS,
-                    REGISTERS,
-                    settings.stack_bytes,
-                )
-            } else {
-                (0, RECORD_ID, 0, 0)
-            };
-        let attr = PerfAttr {
-            kind: event.kind,
-            size: size_of::<PerfAttr>() as u32,
-            config: event.config,
-            freq,
-            sample_type,
-            read_format: 0,
-            flags,
-            wakeup_events: 1,
-            bp_type: 0,
-            config1: 0,
-            config2: 0,
-            branch_sample_type: 0,
-            sample_regs_user,
-            sample_stack_user,
-            clockid: libc::CLOCK_MONOTONIC,
-        };
-        // SAFETY: the kernel reads a properly laid out, initialized attribute.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_perf_event_open,
-                &attr,
-                tid,
-                cpu,
-                -1,
-                PERF_FLAG_FD_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: a successful syscall transfers the descriptor to this process.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        lock(&self.rings).push(Ring::map(tid, fd, event)?);
+        lock(&self.rings).push(Ring::open(tid, cpu, event, settings)?);
         // Drain from the first ring on, before the target runs.
         self.start()
     }
@@ -492,7 +434,7 @@ impl Drop for PerfGroup {
     }
 }
 
-struct Ring {
+pub(crate) struct Ring {
     tid: i32,
     fd: OwnedFd,
     base: NonNull<u8>,
@@ -510,11 +452,86 @@ const OFFSET: usize = 1040;
 const SIZE: usize = 1048;
 
 impl Ring {
-    fn map(tid: i32, fd: OwnedFd, event: Event) -> io::Result<Self> {
+    pub(crate) fn open(
+        tid: i32,
+        cpu: i32,
+        event: Event,
+        settings: Option<PerfSettings>,
+    ) -> io::Result<Self> {
+        let mut flags = (1 << 0) | (1 << 6) | (1 << 18) | (1 << 25);
+        if !settings.as_ref().is_some_and(|settings| settings.kernel) {
+            flags |= 1 << 5; // exclude_kernel
+        }
+        if settings.as_ref().is_none_or(|settings| settings.sideband) {
+            flags |= (1 << 8) | (1 << 9) | (1 << 13) | (1 << 23) | (1 << 24);
+        }
+        let lifetime = settings.is_none() && cpu != -1;
+        if lifetime || settings.as_ref().is_some_and(|s| s.enable_on_exec) {
+            flags |= 1 << 12;
+            if cpu != -1 {
+                flags |= (1 << 1) | (1 << 35); // Inherit within the thread group.
+            }
+        }
+        let (freq, sample_type, sample_regs_user, sample_stack_user) =
+            if let Some(settings) = settings {
+                flags |= (1 << 10) | (1 << 21); // Frequency mode, user callchain only.
+                (
+                    settings.freq,
+                    SAMPLE_FIELDS,
+                    REGISTERS,
+                    settings.stack_bytes,
+                )
+            } else {
+                (0, RECORD_ID, 0, 0)
+            };
+        let attr = PerfAttr {
+            kind: event.kind,
+            size: size_of::<PerfAttr>() as u32,
+            config: event.config,
+            freq,
+            sample_type,
+            read_format: 0,
+            flags,
+            wakeup_events: 1,
+            bp_type: 0,
+            config1: 0,
+            config2: 0,
+            branch_sample_type: 0,
+            sample_regs_user,
+            sample_stack_user,
+            clockid: libc::CLOCK_MONOTONIC,
+        };
+        // SAFETY: the kernel reads a properly laid out, initialized attribute.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_perf_event_open,
+                &attr,
+                tid,
+                cpu,
+                -1,
+                PERF_FLAG_FD_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a successful syscall transfers the descriptor to this process.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        Self::map(tid, fd, event, lifetime)
+    }
+
+    pub(crate) fn mapped_bytes(lifetime: bool) -> io::Result<usize> {
         // SAFETY: sysconf has no pointer argument.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page = usize::try_from(page).map_err(|_| io::Error::last_os_error())?;
-        let map_len = page * 65;
+        Ok(page * if lifetime { 5 } else { 65 })
+    }
+
+    fn map(tid: i32, fd: OwnedFd, event: Event, lifetime: bool) -> io::Result<Self> {
+        // SAFETY: sysconf has no pointer argument.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = usize::try_from(page).map_err(|_| io::Error::last_os_error())?;
+        let map_len = Self::mapped_bytes(lifetime)?;
         // SAFETY: this maps the kernel-owned perf metadata and ring at offset zero.
         let raw = unsafe {
             libc::mmap(
@@ -574,6 +591,20 @@ impl Ring {
     }
 
     fn read(&mut self, records: &mut Vec<Record>) -> Result<()> {
+        let event = self.event;
+        self.visit(&mut Vec::new(), |kind, misc, payload| {
+            if let Some(record) = decode(kind, misc, payload, event)? {
+                records.push(record);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn visit(
+        &mut self,
+        payload: &mut Vec<u8>,
+        mut visit: impl FnMut(u32, u16, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         // SAFETY: the aligned ABI fields live in the metadata page.
         let head = unsafe { AtomicU64::from_ptr(self.base.as_ptr().add(HEAD).cast()) }
             .load(Ordering::Acquire);
@@ -596,12 +627,10 @@ impl Ring {
             if size < header.len() || size as u64 > remaining {
                 return Err("invalid kernel perf record size".into());
             }
-            let mut payload = vec![0; size - header.len()];
-            self.copy(self.tail.wrapping_add(header.len() as u64), &mut payload);
+            payload.resize(size - header.len(), 0);
+            self.copy(self.tail.wrapping_add(header.len() as u64), payload);
             self.tail = self.tail.wrapping_add(size as u64);
-            if let Some(record) = decode(kind, misc, &payload, self.event)? {
-                records.push(record);
-            }
+            visit(kind, misc, payload)?;
         }
         // SAFETY: tail is an aligned, writable ABI field in the metadata page.
         unsafe { AtomicU64::from_ptr(self.base.as_ptr().add(TAIL).cast()) }
@@ -666,7 +695,7 @@ impl<'a> Bytes<'a> {
     }
 }
 
-pub(super) fn decode(kind: u32, misc: u16, bytes: &[u8], event: Event) -> Result<Option<Record>> {
+pub(crate) fn decode(kind: u32, misc: u16, bytes: &[u8], event: Event) -> Result<Option<Record>> {
     let mut payload = Bytes(bytes);
     if kind == 9 {
         let pc = payload.u64()?;
@@ -832,8 +861,51 @@ pub(super) fn decode(kind: u32, misc: u16, bytes: &[u8], event: Event) -> Result
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn deny_perf() {
+        // The child blocks one syscall and leaves the host's perf policy intact.
+        let mut instructions = [
+            libc::sock_filter {
+                code: 0x20,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            }, // seccomp_data.nr
+            libc::sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 1,
+                k: libc::SYS_perf_event_open as u32,
+            },
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
+            },
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ALLOW,
+            },
+        ];
+        let program = libc::sock_fprog {
+            len: instructions.len() as u16,
+            filter: instructions.as_mut_ptr(),
+        };
+        // SAFETY: the filter points to initialized instructions. The changes
+        // apply to this isolated test thread and its descendants.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(
+                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
+                0
+            );
+        }
+    }
 
     #[test]
     fn decodes_the_probe_register_and_the_following_stack_bytes() {
@@ -883,46 +955,7 @@ mod tests {
             return;
         }
 
-        // The child blocks one syscall and leaves the host's perf policy intact.
-        let mut instructions = [
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            }, // seccomp_data.nr
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 1,
-                k: libc::SYS_perf_event_open as u32,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ALLOW,
-            },
-        ];
-        let program = libc::sock_fprog {
-            len: instructions.len() as u16,
-            filter: instructions.as_mut_ptr(),
-        };
-        // SAFETY: the filter points to initialized instructions. The changes
-        // apply to this isolated test thread and its descendants.
-        unsafe {
-            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-            assert_eq!(
-                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
-                0
-            );
-        }
+        deny_perf();
         let mut group = PerfGroup::new();
         let failure = group
             .open(

@@ -32,6 +32,11 @@ pub enum Job {
         limit: usize,
         json: bool,
     },
+    Timeline {
+        profile: OsString,
+        selection: Selection,
+        html: Option<OsString>,
+    },
     ExportPprof {
         input: OsString,
         out: OsString,
@@ -146,4 +151,59 @@ pub enum Query {
 pub enum Outcome {
     Exited(i32),
     Failed(String),
+}
+
+/// Records accepted by the private, local profiler control socket. Only the
+/// producer handshake introduces an identity. No producer supplies text labels.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EventRequest {
+    Hello {
+        version: u32,
+    },
+    Begin {
+        session: String,
+        pid: u32,
+        source: u64,
+        window: u64,
+        sequence: u64,
+        kind: String,
+        start_ns: u64,
+        tid: u64,
+        thread_start_ns: u64,
+        expected_ns: Option<u64>,
+        threshold_ns: Option<u64>,
+        correlation: Option<u64>,
+        unit_id: Option<u64>,
+        runtime_id: Option<u64>,
+        #[serde(default)]
+        clipped: bool,
+    },
+    End {
+        session: String,
+        pid: u32,
+        source: u64,
+        window: u64,
+        sequence: u64,
+        end_ns: u64,
+        submitted_ns: Option<u64>,
+    },
+    Present {
+        session: String,
+        pid: u32,
+        source: u64,
+        window: u64,
+        sequence: u64,
+        presentation: String,
+        presented_ns: Option<u64>,
+        callback_ns: u64,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Selection {
+    pub start_ns: Option<u64>,
+    pub end_ns: Option<u64>,
+    pub incident: Option<String>,
+    pub limit: usize,
 }

@@ -210,7 +210,10 @@ flags! {
     ProfEvent ["--event"] "NAME" => "Rank samples of this event (default primary event).";
     ProfGroup ["--group"] "def_path|instance" => "Combine instances of one definition or show them separately.";
     ProfFilter ["--filter"] "GLOB" => "Keep matching definitions or symbols.";
-    ProfRows ["--limit"] "ROWS" => "Return at most this many rows (default 20, or 500 for SQL).";
+    ProfStartNs ["--start-ns"] "NS" => "Select from this absolute monotonic timestamp, inclusive.";
+    ProfEndNs ["--end-ns"] "NS" => "Select until this absolute monotonic timestamp, exclusive.";
+    ProfIncident ["--incident"] "ID" => "Require this retained incident identity.";
+    ProfRows ["--limit"] "ROWS" => "Return at most this many rows (default 20, 500 for SQL, 1024 per timeline track).";
     ProfDepth ["--depth"] "FRAMES" => "Include at most this many frames above or below the function (default 5).";
     ProfMinDeltaPct ["--min-delta-pct"] "PERCENT" => "Omit matched functions below this absolute change (default 1.0).";
     ProfTimeout ["--timeout-ms"] "MS" => "Interrupt the statement after this many milliseconds (default 5000).";

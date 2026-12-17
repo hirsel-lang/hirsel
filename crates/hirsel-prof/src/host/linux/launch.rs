@@ -39,10 +39,36 @@ impl SuspendedLaunchedProcess {
         record: Option<&OsStr>,
         observation: Option<ObservationOptions<'_>>,
         stdio: Option<&[File; 2]>,
+        events: Option<&Path>,
     ) -> io::Result<Self> {
-        let program = CString::new(path.as_os_str().as_bytes())?;
-        let arguments = arguments
-            .iter()
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the target inherits the caller's session minus observer overrides"
+        )]
+        let mut command = std::process::Command::new(path);
+        command.args(arguments);
+        for key in ObservationOptions::KEYS {
+            command.env_remove(key);
+        }
+        if let Some(record) = record {
+            command.env("HIRSEL_RECORD", record);
+        }
+        if let Some(observation) = observation {
+            command.envs(observation.environment(false)?);
+        }
+        if let Some(events) = events {
+            command.env("HIRSEL_PROFILE_EVENTS", events);
+        }
+        Self::fork_command(&command, stdio)
+    }
+
+    pub(crate) fn fork_command(
+        command: &std::process::Command,
+        stdio: Option<&[File; 2]>,
+    ) -> io::Result<Self> {
+        let program = CString::new(command.get_program().as_bytes())?;
+        let arguments = command
+            .get_args()
             .map(|arg| CString::new(arg.as_bytes()))
             .collect::<Result<Vec<_>, _>>()?;
         let argv: Vec<_> = std::iter::once(program.as_ptr())
@@ -50,30 +76,20 @@ impl SuspendedLaunchedProcess {
             .chain(std::iter::once(ptr::null()))
             .collect();
 
-        let mut env = Vec::new();
-        for (key, value) in std::env::vars_os() {
-            if (record.is_some() && key == "HIRSEL_RECORD")
-                || ObservationOptions::KEYS.iter().any(|name| key == *name)
-            {
-                continue;
+        let mut vars = std::env::vars_os().collect::<std::collections::BTreeMap<_, _>>();
+        for (key, value) in command.get_envs() {
+            if let Some(value) = value {
+                vars.insert(key.to_owned(), value.to_owned());
+            } else {
+                vars.remove(key);
             }
+        }
+        let mut env = Vec::new();
+        for (key, value) in vars {
             let mut entry = key.into_encoded_bytes();
             entry.push(b'=');
             entry.extend_from_slice(value.as_bytes());
             env.push(CString::new(entry)?);
-        }
-        if let Some(value) = record {
-            let mut entry = b"HIRSEL_RECORD=".to_vec();
-            entry.extend_from_slice(value.as_bytes());
-            env.push(CString::new(entry)?);
-        }
-        if let Some(observation) = observation {
-            for (key, value) in observation.environment(false)? {
-                let mut entry = key.as_bytes().to_vec();
-                entry.push(b'=');
-                entry.extend_from_slice(value.as_bytes());
-                env.push(CString::new(entry)?);
-            }
         }
         let envp: Vec<_> = env
             .iter()

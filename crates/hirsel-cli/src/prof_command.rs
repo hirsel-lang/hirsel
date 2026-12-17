@@ -64,7 +64,8 @@ impl Sampling {
         }
         let replay = observer == Observer::Replay;
         self.rolling = self.bind_rolling(&mut cli, observer, mem)?;
-        let sampled = !replay && self.rolling.is_none();
+        let rolling = self.rolling.is_some();
+        let sampled = !replay && (!rolling || cli.keys().any(|key| key == prof::CPU_HZ.key));
         let config = hirsel_config_schema::user_config::load()?;
         let file = config
             .as_ref()
@@ -88,7 +89,7 @@ impl Sampling {
             Ok(value.map(|n| field.check(n)).transpose()?)
         };
         self.freq = read(prof::CPU_HZ, file.and_then(|f| f.cpu_hz), sampled)?
-            .unwrap_or(prof::CPU_HZ.default);
+            .unwrap_or(if rolling { 0 } else { prof::CPU_HZ.default });
         self.stack_bytes = read(
             prof::STACK_BYTES,
             file.and_then(|f| f.stack_bytes),
@@ -123,8 +124,6 @@ impl Sampling {
         Ok(())
     }
 
-    /// Rolling capture records runtime tasks and joins only, so it refuses every
-    /// other observer and the CPU sampler's own flags.
     fn bind_rolling(
         &self,
         cli: &mut Assignments,
@@ -163,11 +162,9 @@ impl Sampling {
             Observer::Run => None,
         };
         if let Some(refusal) = refusal {
-            return Err(format!(
-                "{} is unavailable with {refusal}: a rolling capture records runtime tasks and joins only",
-                prof::RECORDER_BYTES.key
-            )
-            .into());
+            return Err(
+                format!("{} is unavailable with {refusal}", prof::RECORDER_BYTES.key).into(),
+            );
         }
         Ok(Some(prof_job::Rolling {
             recorder_bytes,
@@ -450,13 +447,22 @@ pub(crate) fn query(invocation: Request<ProfileQueryOption>) -> Result<()> {
     let mut group = Group::DefPath;
     let mut event = None;
     let mut filter = None;
-    let mut limit = if command == "prof sql" { 500 } else { 20 };
+    let mut limit = match command {
+        "prof sql" => 500,
+        "prof timeline" | "prof view" => 1024,
+        _ => 20,
+    };
+    let (mut start_ns, mut end_ns, mut incident, mut html) = (None, None, None, None);
     let mut depth = 5;
     let mut min_delta_pct = 1.0;
     let mut timeout = Duration::from_millis(5000);
     let mut json = false;
     for option in invocation.options {
         match option {
+            ProfileQueryOption::ProfStartNs(value) => start_ns = Some(value.parse()?),
+            ProfileQueryOption::ProfEndNs(value) => end_ns = Some(value.parse()?),
+            ProfileQueryOption::ProfIncident(value) => incident = Some(value),
+            ProfileQueryOption::Output(value) => html = Some(value.into()),
             ProfileQueryOption::Json => json = true,
             ProfileQueryOption::ProfBy(value) => {
                 by = match value.as_str() {
@@ -481,6 +487,21 @@ pub(crate) fn query(invocation: Request<ProfileQueryOption>) -> Result<()> {
                 timeout = Duration::from_millis(value.as_str().parse()?)
             }
         }
+    }
+    if matches!(command, "prof timeline" | "prof view") {
+        if command == "prof view" && html.is_none() {
+            return Err("prof view requires -o FILE.html".into());
+        }
+        return hand_off(&Job::Timeline {
+            profile: path.into(),
+            selection: prof_job::Selection {
+                start_ns,
+                end_ns,
+                incident,
+                limit,
+            },
+            html,
+        });
     }
     let request = match command {
         "prof summary" => Query::Summary,
@@ -583,9 +604,6 @@ mod tests {
         Run::read(&mut request).map_err(|error| error.to_string())
     }
 
-    /// Rolling capture records runtime tasks and joins only. Accepting it next
-    /// to another observer or a CPU sampler flag would drop that evidence
-    /// without saying so.
     #[test]
     fn rolling_capture_refuses_everything_it_cannot_record() {
         const ROLLING: &str = "host.prof.recorder_bytes=1048576";
@@ -655,9 +673,9 @@ mod tests {
                     "--set",
                     ROLLING,
                     "--set",
-                    "host.prof.cpu_hz=99",
+                    "host.prof.stack_bytes=4096",
                 ],
-                "host.prof.cpu_hz is unavailable",
+                "host.prof.stack_bytes is unavailable",
             ),
             (
                 &[
@@ -690,6 +708,18 @@ mod tests {
         let Mode::Rolling(rolling) = run.mode() else {
             panic!("expected a rolling capture");
         };
+        assert_eq!(run.sampling.job().freq, 0);
+        let sampled = read_run(&[
+            "prof",
+            "run",
+            "--tasks",
+            "--set",
+            ROLLING,
+            "--set",
+            "host.prof.cpu_hz=99",
+        ])
+        .unwrap();
+        assert_eq!(sampled.sampling.job().freq, 99);
         assert_eq!(rolling.recorder_bytes, 1_048_576);
         assert_eq!(rolling.snapshot_after_ns, Some(250_000_000));
         assert!(matches!(
@@ -699,8 +729,8 @@ mod tests {
     }
 
     #[test]
-    fn prof_v7_query_subcommands_parse_limit_and_json() {
-        for subcommand in ["stages", "units", "losses"] {
+    fn prof_query_subcommands_parse_limit_and_json() {
+        for subcommand in ["stages", "units", "losses", "timeline"] {
             let args = vec![
                 "prof".to_owned(),
                 subcommand.to_owned(),

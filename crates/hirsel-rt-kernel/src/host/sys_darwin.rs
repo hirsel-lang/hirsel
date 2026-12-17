@@ -717,13 +717,25 @@ pub fn resident_bytes() -> Option<u64> {
 #[cfg(feature = "prof")]
 #[inline]
 pub fn mappings() -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    // SAFETY: dyld provides the process image census.
+    image_mappings(&mut out, unsafe { libc::_dyld_image_count() }, false);
+    Some(out)
+}
+
+#[cfg(all(feature = "prof", target_os = "macos"))]
+pub fn executable_mapping(out: &mut Vec<u8>) {
+    // Only the main image is guaranteed to remain loaded across the cut.
+    image_mappings(out, 1, true);
+}
+
+#[cfg(feature = "prof")]
+fn image_mappings(out: &mut Vec<u8>, count: u32, bounded: bool) {
     use std::io::Write as _;
     use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
     const MH_MAGIC_64: u32 = 0xfeed_facf;
     const LC_SEGMENT_64: u32 = 0x19;
-    let mut out = Vec::new();
-    // SAFETY: dyld's image list; an index below the count names a loaded image.
-    for index in 0..unsafe { libc::_dyld_image_count() } {
+    for index in 0..count {
         // SAFETY: as above; dyld keeps the header and name while it is loaded.
         let (header, slide, name) = unsafe {
             (
@@ -745,7 +757,10 @@ pub fn mappings() -> Option<Vec<u8>> {
             // SAFETY: as above.
             unsafe { header.add(at).cast::<u64>().read_unaligned() }
         };
-        if read32(0) != MH_MAGIC_64 || path.contains(&b'\n') {
+        if read32(0) != MH_MAGIC_64
+            || path.contains(&b'\n')
+            || (bounded && path.len() + 128 > out.capacity())
+        {
             continue;
         }
         let (dev, inode) = std::fs::metadata(std::ffi::OsStr::from_bytes(path))
@@ -767,11 +782,13 @@ pub fn mappings() -> Option<Vec<u8>> {
                 );
                 out.extend_from_slice(path);
                 out.push(b'\n');
+                if bounded {
+                    return;
+                }
             }
             at += size;
         }
     }
-    Some(out)
 }
 
 #[cfg(target_os = "ios")]

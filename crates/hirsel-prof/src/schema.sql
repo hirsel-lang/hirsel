@@ -1,5 +1,5 @@
 PRAGMA application_id = 0x48505246;
-PRAGMA user_version = 8;
+PRAGMA user_version = 9;
 
 CREATE TABLE run_meta (
     key TEXT PRIMARY KEY,
@@ -200,6 +200,7 @@ CREATE TABLE task_slice (
     task_id INTEGER NOT NULL REFERENCES task,
     tid INTEGER,
     worker_id INTEGER,
+    writer_sequence INTEGER,
     state TEXT NOT NULL,
     wait_reason TEXT,
     object_id ANY,
@@ -633,3 +634,29 @@ WHERE coalesce((SELECT value FROM run_meta WHERE key = 'runtime_trace_complete')
 UNION ALL
 SELECT 'wait', 'open', tid, count(*), min(start_ns), max(start_ns)
 FROM task_slice WHERE state IN ('waiting','provider') AND end_ns IS NULL GROUP BY tid;
+
+-- Local producer IDs are scoped to one capture and one connection lifetime.
+CREATE TABLE producer_event (
+    source ANY NOT NULL, window ANY NOT NULL, sequence ANY NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('frame','input','layout','paint','gpu','work','wait')),
+    start_ns ANY NOT NULL, end_ns ANY, tid ANY NOT NULL, thread_start_ns ANY NOT NULL,
+    correlation ANY, unit_id ANY, runtime_id ANY,
+    expected_ns ANY, submitted_ns ANY,
+    presentation TEXT NOT NULL CHECK(presentation IN ('pending','presented','missing','unavailable')),
+    presented_ns ANY, callback_ns ANY, clipped INTEGER NOT NULL,
+    PRIMARY KEY (source, window, sequence),
+    CHECK(thread_start_ns <= start_ns AND start_ns <= end_ns),
+    CHECK((unit_id IS NULL) = (runtime_id IS NULL)),
+    CHECK((presentation = 'presented') = (presented_ns IS NOT NULL)),
+    CHECK(submitted_ns BETWEEN start_ns AND end_ns),
+    CHECK(presented_ns BETWEEN submitted_ns AND callback_ns)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE incident (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    source ANY NOT NULL, window ANY NOT NULL, sequence ANY NOT NULL,
+    crossing_ns ANY NOT NULL, detected_ns ANY NOT NULL, finalized_ns ANY NOT NULL,
+    tail_complete INTEGER NOT NULL, replaced ANY NOT NULL,
+    FOREIGN KEY(source,window,sequence) REFERENCES producer_event,
+    CHECK(crossing_ns <= detected_ns AND detected_ns <= finalized_ns)
+) STRICT;

@@ -285,7 +285,7 @@ fn bounded_streaming_assembly_handles_large_out_of_order_stream_within_budget() 
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let slices: i64 = db
         .query_row("SELECT count(*) FROM task_slice", [], |row| row.get(0))
         .unwrap();
@@ -358,4 +358,20 @@ fn samples_take_the_task_of_the_covering_running_slice_on_their_thread() {
         .collect::<rusqlite::Result<Vec<(i64, i64, Option<i64>)>>>()
         .unwrap();
     assert_eq!(found, samples);
+    // Two recorded dispatches cover one sample. Neither can claim it.
+    db.execute_batch(
+        "INSERT INTO task_slice(task_id,tid,state,start_ns,end_ns)
+         SELECT id,1,'running',140,170 FROM task WHERE runtime_id=8;
+         UPDATE cpu_sample SET task_id=NULL WHERE ts_ns=150;",
+    )
+    .unwrap();
+    attribute_host_samples(db).unwrap();
+    assert!(
+        db.query_row(
+            "SELECT task_id IS NULL FROM cpu_sample WHERE ts_ns=150",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
 }

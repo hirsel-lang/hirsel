@@ -46,12 +46,18 @@ pub fn run(
     // Validate an explicit event list even when the runtime stream can
     // carry on without perf.
     perf::events(options.pmu.unwrap_or("cycles"))?;
+    let endpoint = launch
+        .observation
+        .filter(|o| o.tasks)
+        .map(|_| crate::flight::Endpoint::bind())
+        .transpose()?;
     let mut child = SuspendedLaunchedProcess::fork(
         &program,
         &arguments,
         launch.record,
         launch.observation,
         launch.stdio,
+        endpoint.as_ref().map(|e| e.path.as_path()),
     )?;
     let pid = child.pid() as u32;
     let sampling = perf::online_cpus().and_then(|cpus| open_perf(pid, &cpus, options, true));
@@ -72,6 +78,7 @@ pub fn run(
         Err(error) => return Err(error),
     };
     let start = perf::monotonic_ns()?;
+    let producer = endpoint.map(|e| e.start(pid, start, false)).transpose()?;
     child
         .resume()
         .map_err(|err| format!("exec {}: {err}", program.display()))?;
@@ -100,6 +107,9 @@ pub fn run(
         }
     };
     let end = perf::monotonic_ns()?;
+    if let Some(observer) = producer {
+        observer.store(profile.connection(), false)?;
+    }
     if let Some(group) = &mut group {
         for record in group.collect(true)? {
             import.record(record)?;

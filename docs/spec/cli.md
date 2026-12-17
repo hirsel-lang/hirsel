@@ -2963,6 +2963,8 @@ hirsel prof run [package-dir] [build-opts] [--tasks] [--mem[=sampled]] [--out FI
 hirsel prof replay [package-dir | --inputs MANIFEST] --tape TAPE [--entry DEFINITION] [--tasks] [--mem[=exact|sampled]] [--set KEY=VALUE] [--out FILE.hprof]
 hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR] [--out FILE.hprof]
 hirsel prof snapshot <FILE.hprof>
+hirsel prof timeline <FILE.hprof> [--incident ID] [--start-ns NS] [--end-ns NS] [--limit N] [--json]
+hirsel prof view <FILE.hprof> -o FILE.html [--incident ID] [--start-ns NS] [--end-ns NS] [--limit N]
 hirsel prof symbolize PANIC-LOG IMAGE
 hirsel prof residue MODULE --inputs MANIFEST --store DIRECTORY -o FILE -- FUNCTION...
 hirsel prof summary <FILE.hprof> [--json]
@@ -2987,7 +2989,10 @@ hirsel prof export <FILE.hprof> --format pprof --out <PATH>
 native executable and refuses emulation. With `--tasks`, the
 `host.prof.recorder_bytes` setting makes `prof run` a
 [rolling capture](profiling.md#rolling-capture). `prof snapshot` saves that
-capture's recent history while the program runs.
+capture's recent history while the program runs. A local producer can
+[register timed events and arm an incident](profiling.md#producer-events-and-retained-incidents).
+Use [the offline timeline](profiling.md#offline-timeline) to select a
+redacted interval as JSON or a self-contained HTML file.
 
 The residue command checks and links the named functions and writes a tab-separated
 report for their call closure. Each row identifies the function, enclosing natural

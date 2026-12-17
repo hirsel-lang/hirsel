@@ -6,7 +6,7 @@ use rusqlite::{Connection, OpenFlags, ToSql};
 use tempfile::NamedTempFile;
 
 const APPLICATION_ID: i64 = 0x48505246;
-const HPROF_VERSION: i64 = 8;
+const HPROF_VERSION: i64 = 9;
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -259,7 +259,19 @@ pub struct Profile {
 
 impl Profile {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::read(path, false)
+    }
+
+    pub(crate) fn read(path: &Path, timed: bool) -> Result<Self> {
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if timed {
+            let start = std::time::Instant::now();
+            db.busy_timeout(std::time::Duration::from_secs(1))?;
+            db.progress_handler(
+                1000,
+                Some(move || start.elapsed() >= std::time::Duration::from_secs(5)),
+            )?;
+        }
         db.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON; BEGIN DEFERRED;")?;
         let application: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
         if application != APPLICATION_ID {
@@ -283,6 +295,9 @@ impl Profile {
             })?
         {
             return Err("inconsistent rolling profile evidence".into());
+        }
+        if capture_mode == CaptureMode::Rolling {
+            crate::rolling_cpu::validate(&db)?;
         }
         Ok(Self { db, capture_mode })
     }
@@ -581,7 +596,7 @@ mod tests {
             );
         }
 
-        for version in [1, 7] {
+        for version in [1, 8] {
             let path = dir.path().join(format!("v{version}.hprof"));
             Connection::open(&path)
                 .unwrap()

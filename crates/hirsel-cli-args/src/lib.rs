@@ -637,6 +637,10 @@ commands! {
         [ProfQuery] ProfileQuery(ProfileQueryOption), One: HELP, ProfRows, Json;
     "prof units", "prof units <FILE.hprof> [--limit 20] [--json]", "Report per-Unit non-overlapping state breakdowns, causes, pending work and losses.";
         [ProfQuery] ProfileQuery(ProfileQueryOption), One: HELP, ProfRows, Json;
+    "prof timeline", "prof timeline <FILE.hprof> [--incident ID] [--start-ns NS] [--end-ns NS] [--limit N] [--json]", "Select a bounded, redacted timeline of events and runtime evidence.";
+        [ProfQuery] ProfileQuery(ProfileQueryOption), One: HELP, ProfStartNs, ProfEndNs, ProfIncident, ProfRows, Json;
+    "prof view", "prof view <FILE.hprof> -o FILE.html [--incident ID] [--start-ns NS] [--end-ns NS] [--limit N]", "Write a self-contained offline timeline viewer.";
+        [ProfQuery] ProfileQuery(ProfileQueryOption), One: HELP, ProfStartNs, ProfEndNs, ProfIncident, ProfRows, Output;
     "prof losses", "prof losses <FILE.hprof> [--limit 20] [--json]", "Report the loss ledger, writer gaps, incomplete boundaries and unlocated drops.";
         [ProfQuery] ProfileQuery(ProfileQueryOption), One: HELP, ProfRows, Json;
     "prof callers", "prof callers <FILE.hprof> <DEF_OR_SYM> [--depth 5] [--json]", "Show sampled callers of a function.";

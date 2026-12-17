@@ -39,6 +39,7 @@ struct Control(PathBuf);
 impl Drop for Control {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.0.join("manual"));
+        let _ = fs::remove_file(self.0.join("events"));
         let _ = fs::remove_dir(&self.0);
     }
 }
@@ -52,41 +53,72 @@ fn accept(listener: &UnixListener) -> io::Result<Option<UnixStream>> {
 }
 
 fn refuse_overlaps(listener: &UnixListener) -> io::Result<()> {
-    while let Some(mut other) = accept(listener)? {
+    for _ in 0..16 {
+        let Some(mut other) = accept(listener)? else {
+            break;
+        };
         let _ = other.write_all(&0u64.to_le_bytes());
     }
     Ok(())
 }
 
-fn publish(
-    raw: &Path,
-    out: &Path,
-    final_cut: bool,
-    provenance: &Provenance,
-    command: &str,
+struct Publisher<'a> {
+    provenance: &'a Provenance,
+    command: &'a str,
     start: u64,
-) -> Result<()> {
-    let observation = Observation::read(raw)?;
-    if (observation.snapshot_trigger()? == "exit") != final_cut {
-        return Err("unexpected rolling snapshot trigger".into());
-    }
-    let writer = ProfileWriter::create(out)?;
-    observation.store(writer.connection())?;
-    finish(
-        writer,
-        Capture {
+    observer: &'a crate::flight::Observer,
+    cpu: crate::rolling_cpu::RollingCpu,
+    roots: &'a crate::SourceRoots,
+}
+
+impl Publisher<'_> {
+    fn publish(&mut self, raw: &Path, out: &Path, final_cut: bool, incident: bool) -> Result<()> {
+        let observation = Observation::read(raw)?;
+        if (observation.snapshot_trigger()? == "exit") != final_cut {
+            return Err("unexpected rolling snapshot trigger".into());
+        }
+        let writer = ProfileWriter::create(out)?;
+        if incident {
+            // Bound both the staged and last successful SQLite images to 64 MiB apiece.
+            let page_size: i64 =
+                writer
+                    .connection()
+                    .pragma_query_value(None, "page_size", |r| r.get(0))?;
+            writer
+                .connection()
+                .pragma_update(None, "max_page_count", (64 << 20) / page_size)?;
+        }
+        observation.store(writer.connection())?;
+        self.observer.store(writer.connection(), incident)?;
+        let mut capture = Capture {
             mode: CaptureMode::Rolling,
-            cmdline: command.to_owned(),
-            start,
+            cmdline: self.command.to_owned(),
+            start: self.start,
             end: observation.snapshot_end()?,
             samples_lost: 0,
             freq: 0,
             fallback: String::new(),
             kernel_capture: None,
             event: RUNTIME,
-            provenance: provenance.clone(),
-        },
-    )
+            provenance: self.provenance.clone(),
+        };
+        self.cpu
+            .store(&writer, &mut capture, &observation, self.roots)?;
+        finish(writer, capture)
+    }
+
+    fn retain(&mut self, raw: &Path, stage: &Path, out: &Path, replace: bool) -> Result<()> {
+        self.publish(raw, stage, false, true)?;
+        let result = if replace {
+            hirsel_durable_publish::durable_publish(stage, out)
+        } else {
+            hirsel_durable_publish::durable_publish_new(stage, out)
+        };
+        if result.is_err() {
+            let _ = fs::remove_file(stage);
+        }
+        Ok(result?)
+    }
 }
 
 /// Launch an explicitly task-profiled executable and publish independent live cuts.
@@ -105,8 +137,8 @@ pub fn run_rolling(
     let Some(observation) = launch.observation.filter(|o| o.tasks && o.mem.is_none()) else {
         return Err("rolling capture requires runtime tasks without memory profiling".into());
     };
-    if options.pmu.is_some() || options.kernel || options.stack_bytes.is_some() {
-        return Err("rolling capture collects runtime tasks and joins only".into());
+    if options.pmu.is_some() || options.kernel {
+        return Err("rolling capture does not support PMU or kernel events".into());
     }
     let out = options.out;
     if out.try_exists()? {
@@ -127,6 +159,12 @@ pub fn run_rolling(
     let listener = UnixListener::bind(&endpoint)?;
     listener.set_nonblocking(true)?;
     symlink(&endpoint, control.0.join("manual"))?;
+    let endpoint = crate::flight::Endpoint::bind()?;
+    symlink(&endpoint.path, control.0.join("events"))?;
+    let incident_path = sibling(out, ".incident.hprof");
+    if incident_path.try_exists()? {
+        return Err("incident destination already exists".into());
+    }
     let scratch = tempfile::tempdir_in(&control.0)?;
     let raw = scratch.path().join("capture");
     File::create_new(&raw)?;
@@ -158,18 +196,48 @@ pub fn run_rolling(
         }
         .environment(false)?,
     );
-    child.env("HIRSEL_OBSERVER_RECORDER_BYTES", recorder_bytes.to_string());
+    let mut cpu = crate::rolling_cpu::RollingCpu::new(options, recorder_bytes)?;
+    child.env(
+        "HIRSEL_OBSERVER_RECORDER_BYTES",
+        cpu.runtime_bytes().to_string(),
+    );
     if let Some(delay) = snapshot_after_ns {
         child.env("HIRSEL_OBSERVER_SNAPSHOT_AFTER_NS", delay.to_string());
     }
+    child.env("HIRSEL_PROFILE_EVENTS", &endpoint.path);
     launch.redirect(&mut child)?;
     let start = crate::host::monotonic_ns()?;
-    let mut child = child.spawn()?;
+    let mut child = cpu.spawn(child, launch, start)?;
+    let observer = endpoint.start(child.id(), start, true)?;
+    let mut publisher = Publisher {
+        cpu,
+        roots: launch.source_roots,
+        provenance: &provenance,
+        command: &command,
+        start,
+        observer: &observer,
+    };
+    let stage = scratch.path().join("incident");
+    let mut pinned = false;
+    let mut incident = false;
+    let mut replace = false;
     let mut client = None::<UnixStream>;
     let mut index = 0u64;
     let status = loop {
         let exited = child.try_wait()?;
-        if client.is_none()
+        publisher.cpu.poll();
+        if !incident && client.is_none() && exited.is_none() && observer.pending() {
+            match fs::rename(&idle, &request) {
+                Ok(()) => incident = true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    observer.complete(false);
+                    eprintln!("hirsel: incident lost, another runtime cut in progress");
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !incident
+            && client.is_none()
             && exited.is_none()
             && let Some(mut control) = accept(&listener)?
         {
@@ -181,18 +249,40 @@ pub fn run_rolling(
                 Err(error) => return Err(error.into()),
             }
         }
-        if client.is_some() {
+        if client.is_some() || incident {
             refuse_overlaps(&listener)?;
         }
         let failure = failed.try_exists()?;
         if failure || ready.try_exists()? {
-            index += 1;
-            let name = numbered(out, index);
+            if !failure && !pinned {
+                publisher.cpu.pin();
+                pinned = true;
+            }
+            if incident && !failure && exited.is_none() && !observer.tail_ready()? {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let name = if incident {
+                incident_path.clone()
+            } else {
+                index += 1;
+                numbered(out, index)
+            };
             let result = if failure {
                 Err("runtime snapshot write failed".into())
             } else {
-                publish(&pending, &name, false, &provenance, &command, start)
+                if incident {
+                    publisher.retain(&pending, &stage, &name, replace)
+                } else {
+                    publisher.publish(&pending, &name, false, false)
+                }
             };
+            pinned = false;
+            if incident {
+                observer.complete(result.is_ok());
+                replace |= result.is_ok();
+                incident = false;
+            }
             let reply = match result {
                 Ok(()) => {
                     eprintln!("hirsel: wrote {}", name.display());
@@ -220,7 +310,12 @@ pub fn run_rolling(
     if let Some(mut stream) = client {
         let _ = stream.write_all(&u64::MAX.to_le_bytes());
     }
-    publish(&raw, out, true, &provenance, &command, start)?;
+    if observer.pending() {
+        observer.complete(false);
+        eprintln!("hirsel: target exited before the incident cut");
+    }
+    publisher.cpu.pin();
+    publisher.publish(&raw, out, true, false)?;
     Ok(status)
 }
 

@@ -3,6 +3,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 mod compact;
+mod flight;
 mod image;
 mod import;
 mod joins;
@@ -14,9 +15,12 @@ mod profile;
 mod query;
 mod record;
 mod rolling;
+use host::rolling_cpu;
 mod runtime_names;
 pub use rolling::{run_rolling, snapshot};
 mod tail;
+mod timeline;
+pub use timeline::timeline;
 mod unwind;
 
 pub use panic_trace::{PanicFrame, symbolize_panic};

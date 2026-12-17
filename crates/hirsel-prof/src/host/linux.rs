@@ -1,7 +1,7 @@
 mod attach;
 mod capture;
-mod launch;
-mod perf;
+pub(crate) mod launch;
+pub(crate) mod perf;
 mod procfs;
 
 pub use attach::attach;

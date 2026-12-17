@@ -8,6 +8,9 @@ use hirsel_observation_format::{Edge, Entity, Stage};
 use std::path::Path;
 use std::sync::atomic::Ordering::SeqCst;
 
+mod cpu;
+use cpu::Cpu;
+
 const STACK: usize = 256 * 1024;
 const RESERVE: usize = STACK + 64 * 1024;
 const OPEN: usize = 8;
@@ -183,7 +186,12 @@ fn reserved<T>(count: usize) -> io::Result<Vec<T>> {
 }
 
 impl Recorder {
-    fn new(budget: usize, threshold: Option<u64>) -> io::Result<(Arc<Self>, Vec<u8>, Vec<Life>)> {
+    fn new(
+        total: usize,
+        threshold: Option<u64>,
+        cpu_bytes: usize,
+    ) -> io::Result<(Arc<Self>, Vec<u8>, Vec<Life>)> {
+        let budget = total - cpu_bytes;
         if !(1 << 20..=isize::MAX as usize).contains(&budget) || threshold == Some(0) {
             return Err(io::Error::other(
                 "rolling capture requires at least 1048576 bytes and a positive threshold",
@@ -197,6 +205,12 @@ impl Recorder {
         let depth = ((budget - RESERVE - FIXED_WIRE) / count - overhead)
             / (size_of::<Event>() + HEADER_BYTES + 7 * 8);
         let wire_bytes = count * ((HEADER_BYTES + 7 * 8) * depth + WINDOW_BYTES * 25) + FIXED_WIRE;
+        let cpu_wire = if cpu_bytes == 0 {
+            0
+        } else {
+            Cpu::capacity(cpu_bytes)?.1
+        };
+        let wire_bytes = wire_bytes + cpu_wire;
         let mut wire = reserved(wire_bytes)?;
         wire.resize(wire_bytes, 0);
         let census = reserved(count)?;
@@ -214,6 +228,7 @@ impl Recorder {
         let mut open = reserved(OPEN * count)?;
         open.resize_with(OPEN * count, Watch::default);
         let charged = RESERVE
+            + (cpu_bytes - cpu_wire)
             + wire.capacity()
             + size_of::<Slot>() * slots.capacity()
             + size_of::<Life>() * (lives.capacity() + census.capacity())
@@ -229,7 +244,7 @@ impl Recorder {
                         * size_of::<Event>()
                 })
                 .sum::<usize>();
-        if charged > budget {
+        if charged > total {
             return Err(io::Error::other("rolling storage exceeds budget"));
         }
         Ok((
@@ -237,6 +252,7 @@ impl Recorder {
                 slots,
                 registry: Mutex::new(Registry {
                     lives,
+                    registered: u64::from(cpu_bytes != 0),
                     ..Default::default()
                 }),
                 overflow: Default::default(),
@@ -244,7 +260,7 @@ impl Recorder {
                 generation: 1.into(),
                 uncertain: 0.into(),
                 threshold,
-                budget,
+                budget: total,
                 charged,
             }),
             wire,
@@ -373,6 +389,7 @@ impl Recorder {
         trigger: u64,
         request: Option<Request>,
         at: u64,
+        cpu: Option<&Cpu>,
     ) -> io::Result<usize> {
         let capacity = wire.len();
         let mut output = wire;
@@ -441,6 +458,9 @@ impl Recorder {
                     now_ns(),
                 )?;
             }
+            if let Some(cpu) = cpu {
+                cpu.write(&mut output, trigger == 3)?;
+            }
             end(&mut output, registered, true, false)?;
             Ok(capacity - output.len())
         })();
@@ -485,8 +505,15 @@ fn evidence(
     )
 }
 
-pub(super) fn start(path: &Path, budget: usize, threshold: Option<u64>) -> io::Result<Run> {
-    let (recorder, mut wire, mut census) = Recorder::new(budget, threshold)?;
+pub(super) fn start(
+    path: &Path,
+    budget: usize,
+    threshold: Option<u64>,
+    hz: Option<u64>,
+) -> io::Result<Run> {
+    let cpu_bytes = if hz.is_some() { budget / 2 } else { 0 };
+    let (recorder, mut wire, mut census) = Recorder::new(budget, threshold, cpu_bytes)?;
+    let mut cpu = hz.map(|hz| Cpu::new(cpu_bytes, hz)).transpose()?;
     let final_file = File::options().write(true).truncate(true).open(path)?;
     let idle = path.with_extension("idle");
     let automatic = path.with_extension("automatic");
@@ -510,14 +537,17 @@ pub(super) fn start(path: &Path, budget: usize, threshold: Option<u64>) -> io::R
         .name("hirsel-profile".into())
         .stack_size(STACK)
         .spawn(move || {
+            let mut host = cpu.as_mut().and_then(|cpu| cpu.open());
             while !reader.done.load(Ordering::Acquire) {
                 // A single pre-existing token moves between states. A failed
                 // write can be acknowledged even if creating a file now fails.
-                let at = now_ns();
+                if let (Some(cpu), Some(host)) = (&mut cpu, &mut host) {
+                    cpu.round(&mut **host);
+                }
                 let trigger = if request.try_exists()? {
                     Some((&request, None))
                 } else if idle.try_exists()?
-                    && let Some(due) = recorder.due(at)
+                    && let Some(due) = recorder.due(now_ns())
                 {
                     match std::fs::rename(&idle, &automatic) {
                         Ok(()) => Some((&automatic, Some(due))),
@@ -537,7 +567,10 @@ pub(super) fn start(path: &Path, budget: usize, threshold: Option<u64>) -> io::R
                             &mut census,
                             if due.is_some() { 2 } else { 1 },
                             due,
-                            at,
+                            // A manual token can arrive between checking the clock
+                            // and testing the path. Stamp only after claiming it.
+                            now_ns(),
+                            cpu.as_ref(),
                         )
                         .and_then(|length| {
                             let mut file = File::create_new(&pending)?;
@@ -551,9 +584,16 @@ pub(super) fn start(path: &Path, budget: usize, threshold: Option<u64>) -> io::R
                         std::fs::rename(claim, &ready)?;
                     }
                 }
-                reader.drain.park(Some(now_ns().saturating_add(5_000_000)));
+                let mut deadline = now_ns().saturating_add(5_000_000);
+                if host.is_some()
+                    && let Some(cpu) = &cpu
+                {
+                    deadline = deadline.min(cpu.deadline());
+                }
+                reader.drain.park(Some(deadline));
             }
-            let length = recorder.capture(&mut wire, &mut census, 3, None, now_ns())?;
+            let length =
+                recorder.capture(&mut wire, &mut census, 3, None, now_ns(), cpu.as_ref())?;
             (&final_file).write_all(&wire[..length])
         })?;
     *RUN.lock()
@@ -585,7 +625,7 @@ pub mod harness {
 
     impl Rolling {
         pub fn new(budget: usize, threshold: Option<u64>) -> io::Result<Self> {
-            let (recorder, wire, census) = Recorder::new(budget, threshold)?;
+            let (recorder, wire, census) = Recorder::new(budget, threshold, 0)?;
             Ok(Self {
                 recorder,
                 wire,
@@ -600,7 +640,7 @@ pub mod harness {
         pub fn snapshot(&mut self, output: &mut impl Write) -> io::Result<()> {
             let length =
                 self.recorder
-                    .capture(&mut self.wire, &mut self.census, 1, None, now_ns())?;
+                    .capture(&mut self.wire, &mut self.census, 1, None, now_ns(), None)?;
             output.write_all(&self.wire[..length])
         }
 
@@ -612,7 +652,7 @@ pub mod harness {
                 .ok_or_else(|| io::Error::other("no open request due"))?;
             let length =
                 self.recorder
-                    .capture(&mut self.wire, &mut self.census, 2, Some(due), at)?;
+                    .capture(&mut self.wire, &mut self.census, 2, Some(due), at, None)?;
             output.write_all(&self.wire[..length])
         }
 

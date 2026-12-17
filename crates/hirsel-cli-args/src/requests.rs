@@ -277,6 +277,10 @@ pub enum AttachOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileQueryOption {
+    ProfStartNs(String),
+    ProfEndNs(String),
+    ProfIncident(String),
+    Output(String),
     Json,
     ProfBy(String),
     ProfDepth(String),

@@ -460,7 +460,10 @@ impl Observation {
         Ok(records)
     }
 
-    fn for_each_record(&self, mut visit: impl FnMut(Record) -> Result<()>) -> Result<()> {
+    pub(crate) fn for_each_record(
+        &self,
+        mut visit: impl FnMut(Record) -> Result<()>,
+    ) -> Result<()> {
         let mut words_buf = Vec::new();
         self.runs.for_each_raw(|header, payload| {
             let ts = u64::from_le_bytes(header[..8].try_into()?);
@@ -690,21 +693,21 @@ fn read_record_part(input: &mut impl Read, bytes: &mut [u8]) -> std::io::Result<
     }
 }
 
-fn attribute_host_samples(db: &Connection) -> Result<()> {
+pub(crate) fn attribute_host_samples(db: &Connection) -> Result<()> {
     db.execute_batch(
         "UPDATE cpu_sample AS s SET host_stack_interval_id = (
-             SELECT h.id FROM host_stack_interval h JOIN thread t ON t.id = s.thread_id
+             SELECT min(h.id) FROM host_stack_interval h JOIN thread t ON t.id = s.thread_id
              WHERE h.boundary IS NULL AND h.tid = t.tid AND s.ts_ns >= h.start_ns AND s.ts_ns < h.end_ns
-             ORDER BY h.start_ns DESC LIMIT 1
+             AND t.start_ns<=s.ts_ns AND (t.end_ns IS NULL OR t.end_ns>=s.ts_ns) HAVING count(*)=1
          ) WHERE s.stack_root = 'host';
          UPDATE cpu_sample SET task_id = (
              SELECT task_id FROM host_stack_interval WHERE id = cpu_sample.host_stack_interval_id
          ) WHERE host_stack_interval_id IS NOT NULL;
          UPDATE cpu_sample AS s SET task_id = (
-             SELECT r.task_id FROM task_slice r JOIN thread t ON t.id = s.thread_id
+             SELECT min(r.task_id) FROM task_slice r JOIN thread t ON t.id = s.thread_id
              WHERE r.boundary IS NULL AND r.state = 'running' AND r.tid = t.tid
                AND s.ts_ns >= r.start_ns AND s.ts_ns < r.end_ns
-             ORDER BY r.start_ns DESC LIMIT 1
+             AND t.start_ns<=s.ts_ns AND (t.end_ns IS NULL OR t.end_ns>=s.ts_ns) HAVING count(*)=1
          ) WHERE s.task_id IS NULL;",
     )?;
     Ok(())
@@ -791,9 +794,9 @@ impl<'a> Import<'a> {
                 } else if state != "running" {
                     let object = (object != 0).then_some(Unsigned(object));
                     self.db.execute(
-                        "INSERT INTO task_slice(task_id,tid,state,wait_reason,object_id,start_ns)
-                         VALUES (?1,?2,?3,?4,?5,?6)",
-                        (id, tid, state, reason, object, time),
+                        "INSERT INTO task_slice(task_id,tid,state,wait_reason,object_id,start_ns,writer_sequence)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                        (id, tid, state, reason, object, time,writer_id(record.sequence)?),
                     )?;
                     self.states.insert(key, self.db.last_insert_rowid());
                 }
@@ -804,9 +807,9 @@ impl<'a> Import<'a> {
                 }
                 let id = self.task(key)?;
                 self.db.execute(
-                    "INSERT INTO task_slice(task_id,tid,worker_id,state,start_ns)
-                     VALUES (?1,?2,?3,'running',?4)",
-                    (id, tid, worker, time),
+                    "INSERT INTO task_slice(task_id,tid,worker_id,state,start_ns,writer_sequence)
+                     VALUES (?1,?2,?3,'running',?4,?5)",
+                    (id, tid, worker, time, writer_id(record.sequence)?),
                 )?;
                 if self
                     .dispatches
