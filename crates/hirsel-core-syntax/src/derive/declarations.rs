@@ -19,12 +19,21 @@ impl<'a> File<'a> {
     fn children(&self, n: NodeId) -> &'a [NodeId] {
         self.syntax.tree.children(n)
     }
-    fn ty(&self, item: &Item<'a>, n: NodeId) -> Ty<'a> {
-        let c = self.children(n);
-        match self.kind(n) {
-            NodeKind::UnitType => Ty::Scalar("unit", 0),
-            NodeKind::GroupType => self.ty(item, c[0]),
-            NodeKind::TypePath => match self.text(item, n) {
+    fn literal_count(&self, n: NodeId) -> Option<u64> {
+        let node = self.syntax.tree.node(n);
+        let token = node.token?;
+        if node.kind != NodeKind::Literal
+            || self.syntax.tree.tokens[token.0 as usize].kind != TokenKind::Integer
+        {
+            return None;
+        }
+        let literal = self.syntax.tree.token_text(&self.syntax.source, token);
+        literal.strip_suffix("u64").unwrap_or(literal).parse().ok()
+    }
+    fn codec_arg(&self, item: &Item<'a>, n: NodeId) -> Ty<'a> {
+        match (self.kind(n), self.children(n)) {
+            (NodeKind::UnitType, _) => Ty::Scalar("unit", 0),
+            (NodeKind::TypePath, _) => match self.text(item, n) {
                 "bool" => Ty::Scalar("bool", 1),
                 "char" => Ty::Scalar("char", 4),
                 "u8" => Ty::Scalar("u8", 1),
@@ -41,6 +50,22 @@ impl<'a> File<'a> {
                 "Bytes" => Ty::List("u8", self.text(item, n), None),
                 other => Ty::With(other),
             },
+            (NodeKind::TypeArguments, &[head, element, count])
+                if self.text(item, head) == "Inline" =>
+            {
+                Ty::Inline(
+                    self.text(item, n),
+                    Box::new(self.codec_arg(item, element)),
+                    self.literal_count(count),
+                )
+            }
+            _ => Ty::With(self.text(item, n)),
+        }
+    }
+    fn ty(&self, item: &Item<'a>, n: NodeId) -> Ty<'a> {
+        let c = self.children(n);
+        match self.kind(n) {
+            NodeKind::GroupType => self.ty(item, c[0]),
             NodeKind::TypeArguments => {
                 let arg = |i: usize| self.text(item, c[i]);
                 match (self.text(item, c[0]), c.len()) {
@@ -53,11 +78,15 @@ impl<'a> File<'a> {
                     }
                     ("Option", 2) => Ty::Option(arg(1)),
                     ("Map", 3) => Ty::Map(arg(1), arg(2)),
-                    ("Result", 3) => Ty::Result(arg(1), arg(2)),
-                    _ => Ty::With(self.text(item, n)),
+                    ("Result", 3) => Ty::Result(
+                        arg(1),
+                        arg(2),
+                        Box::new([self.codec_arg(item, c[1]), self.codec_arg(item, c[2])]),
+                    ),
+                    _ => self.codec_arg(item, n),
                 }
             }
-            _ => Ty::With(self.text(item, n)),
+            _ => self.codec_arg(item, n),
         }
     }
     fn mentions(&self, item: &Item<'a>, n: NodeId, into: &mut BTreeSet<&'a str>) {

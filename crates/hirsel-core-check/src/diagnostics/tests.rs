@@ -176,3 +176,65 @@ fn refusal_renders_the_frame_then_the_explain_hint_only_for_catalogued_rules() {
         (&"gap".into(), &"resource".into())
     );
 }
+
+#[test]
+fn derived_inline_counts_keep_their_declaration_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
+    let check = |source: &str| {
+        std::fs::write(app.join("main.hirsel"), source).unwrap();
+        let mut req = crate::CheckRequest::program(&app, &core, &dir.path().join("store")).unwrap();
+        req.entry = None;
+        Driver::new(hirsel_compiler_id::IDENTITY)
+            .check(req, &mut Meter::new(false))
+            .unwrap()
+    };
+    let valid = "type Grid: codec { xs: Inline[Inline[u8, 4,], 2,] }
+type Mixed: codec { xs: Inline[(u16, u8), 3u8], ys: Inline[Result[u8, u16], 2] }
+fn mixed() -> std.codec.Codec[Mixed] { std.codec.of() }
+";
+    let good = check(valid);
+    assert!(
+        good.accepted(),
+        "{:?} {:?}",
+        good.diagnostics,
+        good.incomplete
+    );
+
+    let source = format!(
+        "{valid}type Overflow: codec {{ xs: Inline[u8, 18446744073709551616] }}
+type Narrow: codec {{ xs: Inline[u8, 256u8] }}
+type NonConstant: codec {{ xs: Inline[u8, Grid] }}
+type Short: codec {{ xs: Inline[u8] }}
+type Long: codec {{ xs: Inline[u8, 2, 3] }}
+"
+    );
+    let product = check(&source);
+    let rows = product.machine_diagnostics().unwrap();
+    let mut sites: Vec<_> = rows
+        .iter()
+        .map(|d| {
+            let p = d.primary.as_ref().unwrap();
+            assert_eq!(p.module, "local/app@1/main");
+            (
+                p.span.start as usize,
+                d.rule.as_deref().unwrap(),
+                &source[p.span.start as usize..p.span.end as usize],
+            )
+        })
+        .collect();
+    sites.sort();
+    let expected = [
+        ("LANG-3", "18446744073709551616"),
+        ("LANG-3", "256u8"),
+        ("SEM-9", "Grid"),
+        ("LANG-12", "Inline[u8]"),
+        ("LANG-12", "Inline[u8, 2, 3]"),
+    ];
+    assert_eq!(
+        sites,
+        expected.map(|(rule, text)| (source.rfind(text).unwrap(), rule, text))
+    );
+}

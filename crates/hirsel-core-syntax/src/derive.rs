@@ -352,7 +352,8 @@ enum Ty<'a> {
     List(&'a str, &'a str, Option<&'a str>),
     Map(&'a str, &'a str),
     Option(&'a str),
-    Result(&'a str, &'a str),
+    Result(&'a str, &'a str, Box<[Ty<'a>; 2]>),
+    Inline(&'a str, Box<Ty<'a>>, Option<u64>),
     With(&'a str),
 }
 
@@ -489,7 +490,7 @@ impl<'a> Gen<'a> {
             Ty::Scalar(_, n) => Least::fixed(n),
             Ty::List(..) | Ty::Map(..) => Least::fixed(4),
             Ty::Option(_) | Ty::Result(..) => Least::fixed(4),
-            Ty::With(t) => {
+            Ty::With(t) | Ty::Inline(t, ..) => {
                 let c = self.of(t);
                 Least {
                     fixed: 0,
@@ -837,8 +838,8 @@ impl<'a> Gen<'a> {
     fn empty_fields(&mut self, fields: impl Iterator<Item = &'a Ty<'a>>) -> Option<String> {
         let tests: Vec<_> = fields
             .filter_map(|ty| match *ty {
-                Ty::With(t) => Some(self.empty_codec(t)),
-                Ty::Result(ok, err) => Some(format!(
+                Ty::With(t) | Ty::Inline(t, ..) => Some(self.empty_codec(t)),
+                Ty::Result(ok, err, _) => Some(format!(
                     "({} && {})",
                     self.empty_codec(ok),
                     self.empty_codec(err)

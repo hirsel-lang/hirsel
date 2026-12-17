@@ -43,42 +43,15 @@ pub(super) fn reaches(
         .any(|&n| n == to || (seen.insert(n) && reaches(decls, names, n, to, seen)))
 }
 
-fn parse_inline_array(t: &str) -> Option<(&str, u64)> {
-    let inner = t.trim().strip_prefix("Inline[")?.strip_suffix(']')?;
-    let (elem, count) = inner.rsplit_once(',')?;
-    let count = count.trim().strip_suffix("u64").unwrap_or(count.trim());
-    let n = count.parse::<u64>().ok()?;
-    Some((elem.trim(), n))
-}
-
-fn scalar_wire_bytes(name: &str) -> Option<u64> {
-    Some(match name {
-        "()" => 0,
-        "bool" | "u8" | "i8" => 1,
-        "u16" | "i16" => 2,
-        "char" | "u32" | "i32" | "f32" | "String" | "Bytes" => 4,
-        "u64" | "i64" | "f64" => 8,
-        _ => return None,
-    })
-}
-
 fn ty_non_empty(ty: &Ty<'_>, non_empty: &BTreeSet<&str>) -> bool {
-    match *ty {
+    match ty {
         Ty::Scalar(..) | Ty::List(..) | Ty::Map(..) | Ty::Option(..) => true,
-        Ty::Result(ok, err) => text_non_empty(ok, non_empty) || text_non_empty(err, non_empty),
-        Ty::With(t) => text_non_empty(t, non_empty),
+        Ty::Result(_, _, arms) => arms.iter().any(|arm| ty_non_empty(arm, non_empty)),
+        Ty::Inline(_, element, count) => {
+            count.is_some_and(|n| n == 0 || ty_non_empty(element, non_empty))
+        }
+        Ty::With(t) => non_empty.contains(t),
     }
-}
-
-fn text_non_empty(text: &str, non_empty: &BTreeSet<&str>) -> bool {
-    let t = text.trim();
-    if scalar_wire_bytes(t).is_some() || non_empty.contains(t) {
-        return true;
-    }
-    if let Some((elem, n)) = parse_inline_array(t) {
-        return n == 0 || text_non_empty(elem, non_empty);
-    }
-    false
 }
 
 fn statically_non_empty<'a>(
@@ -147,22 +120,11 @@ pub(super) fn ty_static_min(ty: &Ty<'_>, mins: &BTreeMap<&str, u64>) -> u64 {
     match *ty {
         Ty::Scalar(_, n) => n,
         Ty::List(..) | Ty::Map(..) | Ty::Option(..) | Ty::Result(..) => 4,
-        Ty::With(t) => text_static_min(t, mins),
+        Ty::Inline(_, ref element, count) => {
+            count.map_or(0, |n| ty_static_min(element, mins).saturating_mul(n))
+        }
+        Ty::With(t) => mins.get(t).copied().unwrap_or(0),
     }
-}
-
-fn text_static_min(text: &str, mins: &BTreeMap<&str, u64>) -> u64 {
-    let t = text.trim();
-    if let Some(n) = scalar_wire_bytes(t) {
-        return n;
-    }
-    if let Some(&n) = mins.get(t) {
-        return n;
-    }
-    if let Some((elem, count)) = parse_inline_array(t) {
-        return text_static_min(elem, mins).saturating_mul(count);
-    }
-    0
 }
 
 fn static_min_bytes<'a>(

@@ -73,8 +73,8 @@ impl<'a> Group<'a> {
                     Ty::List(e, _, None) => (Edge::List, member(e).ok()??),
                     Ty::Option(e) => (Edge::Option, member(e).ok()??),
                     Ty::Map(k, e) if !named(k) => (Edge::Map(k), member(e).ok()??),
-                    Ty::Result(t, e) if !named(e) => (Edge::Ok(e), member(t).ok()??),
-                    Ty::Result(t, e) if !named(t) => (Edge::Error(t), member(e).ok()??),
+                    Ty::Result(t, e, _) if !named(e) => (Edge::Ok(e), member(t).ok()??),
+                    Ty::Result(t, e, _) if !named(t) => (Edge::Error(t), member(e).ok()??),
                     _ => return None,
                 })
             };
@@ -134,7 +134,7 @@ impl<'a> Group<'a> {
             (None, Ty::Scalar(_, n)) => Some(*n),
             (None, Ty::List(..) | Ty::Map(..)) => Some(4),
             (None, Ty::Option(_) | Ty::Result(..)) => Some(4),
-            (None, Ty::With(_)) => None,
+            (None, Ty::With(_) | Ty::Inline(..)) => None,
         };
         let shape = |s: &Shape| s.steps.iter().map(step).sum::<Option<u64>>();
         let live = self.shapes[m].iter().filter(|s| !s.removed).map(shape);

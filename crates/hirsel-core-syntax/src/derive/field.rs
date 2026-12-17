@@ -107,11 +107,11 @@ impl<'a> Gen<'a> {
             Ty::List(e, source, _) => format!("{c}emit_list({v}, {}, out$)", self.of_at(e, source)),
             Ty::Option(e) => format!("{c}emit_option({v}, {}, out$)", self.of(e)),
             Ty::Map(k, w) => format!("{c}emit_map({v}, {}, {}, out$)", self.of(k), self.of(w)),
-            Ty::Result(t, e) => {
+            Ty::Result(t, e, _) => {
                 format!("{c}emit_result({v}, {}, {}, out$)", self.of(t), self.of(e))
             }
             Ty::With(t) if self.direct.encode.contains(t) => format!("{t}$encode({v}, out$)"),
-            Ty::With(t) => format!("{c}emit_with({v}, {}, out$)", self.of(t)),
+            Ty::With(t) | Ty::Inline(t, ..) => format!("{c}emit_with({v}, {}, out$)", self.of(t)),
         };
         if !matches!(*ty, Ty::Scalar(name, _) if name != "string") {
             stmt.push('?');
@@ -128,13 +128,15 @@ impl<'a> Gen<'a> {
             }
             Ty::Option(e) => format!("{c}take_option(b$, mut at$, {})?", self.of(e)),
             Ty::Map(k, w) => format!("{c}take_map(b$, mut at$, {}, {})?", self.of(k), self.of(w)),
-            Ty::Result(t, e) => format!(
+            Ty::Result(t, e, _) => format!(
                 "{c}take_result(b$, mut at$, {}, {})?",
                 self.of(t),
                 self.of(e)
             ),
             Ty::With(t) if self.direct.decode.contains(t) => format!("{t}$decode(b$, mut at$)?"),
-            Ty::With(t) => format!("{c}take_with(b$, mut at$, {})?", self.of(t)),
+            Ty::With(t) | Ty::Inline(t, ..) => {
+                format!("{c}take_with(b$, mut at$, {})?", self.of(t))
+            }
         }
     }
 }
