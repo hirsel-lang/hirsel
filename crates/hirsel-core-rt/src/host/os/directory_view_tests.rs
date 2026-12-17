@@ -210,7 +210,6 @@ fn mode_failure_preserves_created_phase_and_never_unlinks_a_replacement() {
 #[test]
 fn regular_capture_binds_bytes_and_classification_before_a_name_swap() {
     use std::io::Read;
-    use std::os::fd::{AsRawFd, FromRawFd};
     crate::openat2_required::require();
     let scratch = tempfile::tempdir().unwrap();
     let p = scratch.path();
@@ -229,27 +228,15 @@ fn regular_capture_binds_bytes_and_classification_before_a_name_swap() {
     assert_eq!(bytes, b"original");
     assert!(!view.open_regular(b"next").unwrap().executable().unwrap());
     let fifo = std::ffi::CString::new(p.join("fifo").as_os_str().as_bytes()).unwrap();
-    // SAFETY: the name is live and a successful inotify_init1 returns a fresh descriptor.
-    let mut events = unsafe {
-        assert_eq!(libc::mkfifo(fifo.as_ptr(), 0o600), 0);
-        let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
-        assert!(fd >= 0);
-        File::from_raw_fd(fd)
-    };
+    // SAFETY: fifo is a live terminated path inside scratch.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
     let _peer = File::options()
         .read(true)
         .write(true)
         .open(p.join("fifo"))
         .unwrap();
-    // SAFETY: the monitor and FIFO name stay live for the call.
-    assert!(
-        unsafe { libc::inotify_add_watch(events.as_raw_fd(), fifo.as_ptr(), libc::IN_OPEN) } >= 0
-    );
-    denied(view.open_regular(b"fifo"));
-    assert_eq!(
-        events.read(&mut [0; 128]).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
-    drop(File::open(p.join("fifo")).unwrap());
-    assert!(events.read(&mut [0; 128]).unwrap() > 0);
+    linux::refuses_without_opening(&view, &p.join("fifo"));
 }
+
+#[cfg(target_os = "linux")]
+mod linux;

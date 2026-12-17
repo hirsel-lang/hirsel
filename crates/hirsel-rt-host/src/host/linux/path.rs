@@ -195,15 +195,11 @@ pub(crate) fn unlink_at(parent: RawFd, name: &CStr, flags: i32) -> io::Result<()
     checked(unsafe { libc::unlinkat(parent, name.as_ptr(), flags) }).map(drop)
 }
 
-pub(crate) fn reopen_regular(
-    pin: std::os::fd::BorrowedFd<'_>,
-    identity: (libc::dev_t, libc::ino_t),
-) -> io::Result<OwnedFd> {
-    use std::{ffi::CString, os::fd::AsFd};
-    // SAFETY: literal pathname. The O_PATH directory pins the procfs verified below.
+fn pin_proc_directory(path: &CStr) -> io::Result<OwnedFd> {
+    // SAFETY: path is terminated. The O_PATH directory pins the procfs verified below.
     let directory = checked(unsafe {
         libc::open(
-            c"/proc/self/fd".as_ptr(),
+            path.as_ptr(),
             libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     })?;
@@ -216,8 +212,36 @@ pub(crate) fn reopen_regular(
     if unsafe { fs.assume_init() }.f_type != libc::PROC_SUPER_MAGIC {
         return Err(io::Error::from_raw_os_error(libc::EACCES));
     }
+    Ok(directory)
+}
+
+type ProcDirectory = std::sync::OnceLock<Option<(u32, OwnedFd)>>;
+
+fn proc_directory<'a>(cache: &'a ProcDirectory, path: &CStr) -> io::Result<&'a OwnedFd> {
+    let pid = std::process::id();
+    // Remember failure too. A fork must never interpret its fd numbers in the parent's table.
+    match cache.get_or_init(|| Some((pid, pin_proc_directory(path).ok()?))) {
+        Some((owner, directory)) if *owner == pid => Ok(directory),
+        _ => Err(io::Error::from_raw_os_error(libc::EACCES)),
+    }
+}
+
+#[cfg(feature = "unit-check")]
+pub fn probe_directories(paths: [&CStr; 2]) -> [io::Result<()>; 2] {
+    let cache = ProcDirectory::new();
+    paths.map(|path| proc_directory(&cache, path).map(|_| ()))
+}
+
+pub(crate) fn reopen_regular(
+    pin: std::os::fd::BorrowedFd<'_>,
+    identity: (libc::dev_t, libc::ino_t),
+) -> io::Result<OwnedFd> {
+    use std::{ffi::CString, os::fd::AsFd};
+    static PROC_FD: ProcDirectory = ProcDirectory::new();
+    let directory = proc_directory(&PROC_FD, c"/proc/self/fd")?;
     let name = CString::new(pin.as_raw_fd().to_string())?;
-    // SAFETY: procfs reaches the still-pinned regular descriptor, never the source name.
+    // SAFETY: follow only the procfs magic link. Its target is the already checked
+    // O_PATH | O_NOFOLLOW regular descriptor, never another lookup by the source name.
     let raw = checked(unsafe {
         libc::openat(
             directory.as_raw_fd(),
