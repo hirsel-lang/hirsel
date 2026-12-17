@@ -25,6 +25,7 @@ fn install_publications(
 }
 
 pub(in crate::operator_cli) mod approval;
+mod attachment;
 pub(in crate::operator_cli) mod site;
 
 pub(in crate::operator_cli) struct Install<'a> {
@@ -73,6 +74,12 @@ impl Install<'_> {
                 .any(|prefix| s.starts_with(prefix))
         });
         inputs.settings = settings;
+        let attachment = attachment::Request::parse(&mut inputs.settings, self.update)?;
+        if attachment.is_some() && (self.static_only || resolved.app.release.is_none()) {
+            return Err(bad(
+                "Hub attachment requires an authenticated release and a live owner context".into(),
+            ));
+        }
         let guard = inputs
             .settings
             .iter()
@@ -129,6 +136,12 @@ impl Install<'_> {
                             "installation receipt does not match lookup",
                         ));
                     }
+                    if receipt.plan.attachment.is_some() != attachment.is_some() {
+                        return Err(bad("installation kind cannot change".into()));
+                    }
+                    if attachment.is_some() && !receipt.settled {
+                        return Err(bad("resume the unresolved Hub operation first".into()));
+                    }
                     let prior = previous(receipt)?;
                     let saved = match host
                         .exchange(authority, &Ask::InstallationIntent(prior.revision.to_vec()))?
@@ -159,9 +172,17 @@ impl Install<'_> {
         } else {
             None
         };
-        let (bindings, mut report) = resolved
-            .review(self.alias, self.update, previous.as_ref(), guard, &sites)
-            .map_err(bad)?;
+        let (bindings, mut report) = if attachment.as_ref().is_some_and(|a| a.retire) {
+            resolved.review_retirement(
+                self.alias,
+                previous.as_ref().ok_or_else(approval::stale)?,
+                guard,
+                &sites,
+            )
+        } else {
+            resolved.review(self.alias, self.update, previous.as_ref(), guard, &sites)
+        }
+        .map_err(bad)?;
         let capture = evaluator.revalidate(&resolved.app.plan).map_err(refusal)?;
         let mut plan = evaluator
             .check_at(&capture, &selection, &bindings)
@@ -281,6 +302,61 @@ impl Install<'_> {
         }
         if let Some(host) = &target {
             env.set_target(json!(host));
+            if let Some(attachment) = attachment {
+                let mut install = declaration
+                    .installation
+                    .clone()
+                    .ok_or_else(approval::stale)?;
+                let [row] = install.publications.as_slice() else {
+                    return Err(bad("expected one checked publication".into()));
+                };
+                if !inputs.recipes.is_empty()
+                    || !install.sites.is_empty()
+                    || install.members != [row.hub.clone()]
+                    || !plan.release.jobs.is_empty()
+                    || plan
+                        .unresolved
+                        .iter()
+                        .any(|u| u != &format!("missing required recipe {}", row.hub))
+                {
+                    return Err(bad(
+                        "an attachment uses one existing manager, no new roots, recipes or sites"
+                            .into(),
+                    ));
+                }
+                resolved
+                    .app
+                    .content
+                    .publication_input(&capture, &plan, &row.hub, &row.param)
+                    .map_err(|why| bad(why.to_string()))?;
+                let group = declaration
+                    .plan_group(&row.hub)
+                    .map_err(|why| bad(why.to_string()))?;
+                if group.registration.tenant != install.tenant {
+                    return Err(bad(
+                        "attachment tenant differs from the checked class".into()
+                    ));
+                }
+                install.members.clear();
+                for field in ["added", "physical_groups", "unresolved"] {
+                    report[field] = json!([]);
+                }
+                report["effective_grants"] = json!({});
+                let decision = attachment.review(
+                    host,
+                    &group.registration.classes,
+                    install,
+                    previous.as_ref(),
+                    approved,
+                    &mut report,
+                )?;
+                evaluator.revalidate(&plan).map_err(refusal)?;
+                decision.apply(host, compiler, report, self.approval, env)?;
+                if self.approval.is_none() {
+                    approval::save(&self, &original, &resolved, previous, host, &operation, env)?;
+                }
+                return Ok(());
+            }
             let bounds = host.bounds(host.authority()?, None)?;
             report["target"] = json!(bounds.target);
             report["host_bounds"] = json!({

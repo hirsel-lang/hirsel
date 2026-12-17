@@ -137,7 +137,37 @@ fn app_snapshot_reopens_offline() {
             .review("personal", true, Some(&prior), None, &[])
             .is_err()
     );
+    assert!(
+        resolved
+            .review_retirement("personal", &prior, None, &[])
+            .is_err()
+    );
+    let members = std::mem::take(&mut prior.members);
+    resolved
+        .review_retirement("personal", &prior, Some(prior.revision), &[])
+        .unwrap();
+    assert!(
+        resolved
+            .review_retirement("personal", &prior, Some([4; 32]), &[])
+            .is_err()
+    );
+    assert!(
+        resolved
+            .review_retirement(
+                "personal",
+                &prior,
+                None,
+                &["deploy.origin.web=other.example".into()]
+            )
+            .is_err()
+    );
     prior.repair = true;
+    assert!(
+        resolved
+            .review_retirement("personal", &prior, None, &[])
+            .is_err()
+    );
+    prior.members = members;
     resolved
         .review("personal", true, Some(&prior), None, &[])
         .unwrap();
@@ -150,6 +180,13 @@ fn app_snapshot_reopens_offline() {
     prior.repair = false;
     statement.version = "2.0.0".into();
     resolved.app.release = Some(statement);
+    let members = std::mem::take(&mut prior.members);
+    assert!(
+        resolved
+            .review_retirement("personal", &prior, None, &[])
+            .is_err()
+    );
+    prior.members = members;
     let update = |guard| resolved.review("personal", true, Some(&prior), Some(guard), &[]);
     assert_eq!(update([0; 32]).unwrap_err(), "App predecessor conflict");
     let (inherited, report) = update([2; 32]).unwrap();

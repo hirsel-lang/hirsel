@@ -332,3 +332,44 @@ the package selector, ordered grants, projected manifest, lock and files.
 payload separately. `assets` maps each named root to relative file names
 and hex contents, including empty roots. `asset_generation` is the reviewed
 generation in hex or null. Inspection conveys no permission to publish.
+
+### Attach a signed publication to a running Hub
+
+The installation owner can review a signed release with one published
+member against an existing manager. The release must declare the same
+Published class and the same recovered transaction the owner selects on
+the running manager. The transaction is the application's own interface
+for accepting work. The CLI has no generic manager RPC.
+
+```sh
+hirsel call --instance site --tenant test --member hub --list
+hirsel deploy child.hpkg --as notes --set deploy.tenant.hub=test \
+  --set deploy.attach.hub.items=site,01,create \
+  --set "deploy.manager=$SELECTION" --plan --plan-out child.json
+hirsel op decide @child.json --json
+```
+
+Choose the complete selection shown for the intended manager operation.
+The attachment value gives the manager alias, a fresh nonempty child key
+in lowercase hex and the action. Review the existing manager's revision,
+birth, activation, Store, class policy and ceiling, the selected operation,
+the child release, tree, assets and permissions. This saves no new roots,
+service recipes, sites or manager grants. Each child starts a separate
+installation with its own publisher, version floor and empty consent.
+
+A saved intent awaiting the manager returns `AwaitManager` with exit 75.
+Use the manager's reviewed interface to submit the checked publication
+input, the original 16-byte `result.distribution.operation`, the 32-byte
+`result.revision`, the child key and the installation ID. Only the manager
+stages packages and assets, retains the finished handle and calls
+`places.publish(p, tree, operation, Installed(revision))`. It can recover
+with `places.publication(p, operation)`. On creation it uses the installation
+ID as the seed and wakes the child. Reuse the saved decision to check
+settlement. A saved revision alone does not confirm a serving child.
+
+For `update --instance notes`, use the same manager and key with
+`site,01,upgrade,empty` for an upgrade with no held entries, or explicitly
+choose `release` or `cancel` for all held entries. The manager uses the
+reviewed predecessor and activation, the same operation and those fates.
+For `site,01,retire` supply the exact current release and bindings. The
+manager removes the reviewed birth under the existing class disposition.

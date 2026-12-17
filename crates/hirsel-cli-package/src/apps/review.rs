@@ -49,6 +49,30 @@ impl Resolved {
         guard: Option<[u8; 32]>,
         settings: &[String],
     ) -> Result<(SiteBindings, serde_json::Value), String> {
+        self.review_action(alias, updating, previous, guard, settings, false)
+    }
+
+    /// Retiring a published child repeats the accepted mapping exactly. It
+    /// cannot authorize a different release, including a version increase.
+    pub fn review_retirement(
+        &self,
+        alias: &str,
+        previous: &Previous,
+        guard: Option<[u8; 32]>,
+        settings: &[String],
+    ) -> Result<(SiteBindings, serde_json::Value), String> {
+        self.review_action(alias, true, Some(previous), guard, settings, true)
+    }
+
+    fn review_action(
+        &self,
+        alias: &str,
+        updating: bool,
+        previous: Option<&Previous>,
+        guard: Option<[u8; 32]>,
+        settings: &[String],
+        retiring: bool,
+    ) -> Result<(SiteBindings, serde_json::Value), String> {
         if alias.is_empty()
             || alias.len() > 64
             || !alias.bytes().all(|c| {
@@ -91,7 +115,12 @@ impl Resolved {
                     .ok_or("raw App has no publisher update channel")?;
                 // Only an exact retained mapping may repair a mixed revision or return
                 // from rollback. The host checks both the floor and actual settlement.
-                if !p.repair || *floor != Floor::from_release(release)? {
+                if retiring {
+                    if p.repair || !p.members.is_empty() || *floor != Floor::from_release(release)?
+                    {
+                        return Err("retirement requires the exact settled attachment".into());
+                    }
+                } else if !p.repair || *floor != Floor::from_release(release)? {
                     floor.check(release)?;
                 }
                 for key in &p.members {
@@ -100,6 +129,9 @@ impl Resolved {
                     }
                 }
                 carried = bindings.inherit(&p.bindings, &plan.release.sites)?;
+                if retiring && bindings.encode() != p.bindings {
+                    return Err("retirement changed the accepted bindings".into());
+                }
                 report["installation"] = hirsel_core_ids::hex::encode(&p.id).into();
                 report["previous"] = hirsel_core_ids::hex::encode(&p.revision).into();
             } else {
