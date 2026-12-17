@@ -3,9 +3,11 @@
 fn derived_function(m: source.syntax.Module, c: Ctx, n: u32) -> Option[u32] {
     if list.len(c.generic.types) != 1 { return None }
     let ty = c.generic.types[0]
-    let (u, t) = match c.tys[int.widen(ty)] {
-        types.RecordOf(r) => (m.records[int.widen(r)].unit, m.records[int.widen(r)].name),
-        types.SumOf(s) => (m.sums[int.widen(s)].unit, m.sums[int.widen(s)].name),
+    let (u, key) = match c.tys[int.widen(ty)] {
+        types.RecordOf(r) => (m.records[int.widen(r)].unit, "\(m.records[int.widen(r)].name)"),
+        types.SumOf(s) => (m.sums[int.widen(s)].unit, "\(m.sums[int.widen(s)].name)"),
+        _ if ty == types.UNIT => (c.unit, "unit"),
+        _ if ty == types.BOOL || types.is_integer(ty) => (c.unit, text(m, c, ty)),
         _ => return None,
     }
     let prefix = if spelled(m, n, "derived_put") {
@@ -15,12 +17,14 @@ fn derived_function(m: source.syntax.Module, c: Ctx, n: u32) -> Option[u32] {
     } else {
         "schema"
     }
-    let name = "codec_\(prefix)_\(t)"
+    let name = "codec_\(prefix)_\(key)"
     let start = m.units[int.widen(program_units(m))].start
-    for i in 0u64 .. list.len(m.functions) {
-        let f = m.functions[i]
-        if f.unit == u && spelled(m, f.name, name) && int.widen(source.syntax.token(m, f.name).span.start) >= start {
-            return Some(int.narrow(i))
+    let rows = map.get(m.symbols, string.as_bytes(name))?
+    for row in rows {
+        if row.unit != u || row.kind != source.syntax.FUNCTION_NAME { continue }
+        let f = m.functions[int.widen(row.row)]
+        if int.widen(source.syntax.token(m, f.name).span.start) >= start {
+            return Some(row.row)
         }
     }
     None
@@ -51,14 +55,57 @@ fn methods(ty: String, key: String, least: u64) -> Wire {
     )
 }
 
+// Root methods live in the codec unit itself. Field methods live with the
+// declaring type and refer to the library by its full name.
+fn codec_path(d: Derivation) -> String {
+    if d.unit == NONE { "" } else { "std.codec." }
+}
+
 fn emit_methods(mut d: Derivation, w: Wire, put: String, read: String, schema: String) {
+    let codec = codec_path(d)
     string.push(mut d.code,
-        "fn \(w.put)(mut out: Bytes, x: \(w.ty)) -> Result[(), std.codec.EncodeError] {\n\(put)Ok(())\n}\n")
+        "fn \(w.put)(mut out: Bytes, x: \(w.ty)) -> Result[(), \(codec)EncodeError] {\n\(put)Ok(())\n}\n")
     string.push(mut d.code,
-        "fn \(w.read)(b: Bytes, mut at: u64) -> Result[\(w.ty), std.codec.DecodeError] {\n\(read)\n}\n")
+        "fn \(w.read)(b: Bytes, mut at: u64) -> Result[\(w.ty), \(codec)DecodeError] {\n\(read)\n}\n")
     string.push(mut d.code,
-        "fn \(w.schema)(mut s: std.codec.Schema) -> Result[(), std.codec.EncodeError] {\n\(schema)\n}\n")
+        "fn \(w.schema)(mut s: \(codec)Schema) -> Result[(), \(codec)EncodeError] {\n\(schema)\n}\n")
     list.push(mut d.seen, clone(w))
+}
+
+// A leaf has the same wire operations as a field and as a codec root.
+fn primitive_wire(mut d: Derivation, name: String) -> Option[Wire] {
+    let codec = codec_path(d)
+    if name == "()" {
+        let w = methods(name, "unit", 0)
+        emit_methods(mut d, w, "", "Ok(())", "\(codec)schema_unit(mut s)\nOk(())")
+        return Some(take w)
+    }
+    let size = match name {
+        "bool" | "u8" | "i8" => 1u64,
+        "u16" | "i16" => 2u64,
+        "u32" | "i32" | "String" | "Bytes" => 4u64,
+        "u64" | "i64" => 8u64,
+        _ => return None,
+    }
+    let w = methods(name, name, size)
+    let schema = match name {
+        "String" => "\(codec)schema_string(mut s)\nOk(())",
+        "Bytes" => "\(codec)schema_list_head(mut s)\n\(codec)schema_u8(mut s)\nOk(())",
+        _ => "\(codec)schema_\(name)(mut s)\nOk(())",
+    }
+    if name == "String" || name == "Bytes" {
+        let octets = if name == "String" { "string.as_bytes(x)" } else { "x" }
+        emit_methods(mut d, w, "\(codec)put_bytes(mut out, \(octets))?\n", "\(codec)read_\(name)(b, mut at)", schema)
+    } else if name == "bool" {
+        emit_methods(mut d, w, "list.push(mut out, if x { 1u8 } else { 0u8 })\n", "\(codec)read_bool(b, mut at)", schema)
+    } else {
+        let put = if size == 1 { "list.push(mut out, int.truncate(x))\n" } else { "list.put_word_le(mut out, x)\n" }
+        let value = if size == 1 { "int.truncate(b[at])" } else { "list.word_le(b, at)" }
+        emit_methods(mut d, w, put,
+            "if list.len(b) - at < \(size) { return Error(Truncated(at)) }\nlet v: \(name) = \(value)\nat += \(size)\nOk(v)",
+            schema)
+    }
+    Some(take w)
 }
 
 // A type named in unit `from`, where a nominal type is spelled with `qual` before its name.
@@ -70,6 +117,12 @@ fn wire_type(
     id: source.syntax.TypeId,
 ) -> Option[Wire] {
     let (from, qual, t, args) = match source.syntax.type_expr_of(m, id) {
+        UnitType(..) => {
+            for w in d.seen {
+                if w.ty == "()" { return Some(clone(w)) }
+            }
+            return primitive_wire(mut d, "()")
+        }
         Named(name: t, args: a) => (from, clone(qual), t, a),
         Qualified(module: q, name: t, args: a) if string.is_empty(qual) && a.len == 0 => {
             let (u, _, _) = named_in(m, from, id)?
@@ -94,32 +147,8 @@ fn wire_type(
         for w in d.seen {
             if w.ty == nominal { return Some(clone(w)) }
         }
-        let size = match name {
-            "bool" | "u8" | "i8" => 1u64,
-            "u16" | "i16" => 2u64,
-            "u32" | "i32" | "String" | "Bytes" => 4u64,
-            "u64" | "i64" => 8u64,
-            _ => return nominal_wire(m, mut d, from, qual, t),
-        }
-        let w = methods(name, name, size)
-        let schema = match name {
-            "String" => "std.codec.schema_string(mut s)\nOk(())",
-            "Bytes" => "std.codec.schema_list_head(mut s)\nstd.codec.schema_u8(mut s)\nOk(())",
-            _ => "std.codec.schema_\(name)(mut s)\nOk(())",
-        }
-        if name == "String" || name == "Bytes" {
-            let octets = if name == "String" { "string.as_bytes(x)" } else { "x" }
-            emit_methods(mut d, w, "std.codec.put_bytes(mut out, \(octets))?\n", "std.codec.read_\(name)(b, mut at)", schema)
-        } else if name == "bool" {
-            emit_methods(mut d, w, "list.push(mut out, if x { 1u8 } else { 0u8 })\n", "std.codec.read_bool(b, mut at)", schema)
-        } else {
-            let put = if size == 1 { "list.push(mut out, int.truncate(x))\n" } else { "list.put_word_le(mut out, x)\n" }
-            let value = if size == 1 { "int.truncate(b[at])" } else { "list.word_le(b, at)" }
-            emit_methods(mut d, w, put,
-                "if list.len(b) - at < \(size) { return Error(Truncated(at)) }\nlet v: \(name) = \(value)\nat += \(size)\nOk(v)",
-                schema)
-        }
-        return Some(take w)
+        if let Some(take w) = primitive_wire(mut d, name) { return Some(take w) }
+        return nominal_wire(m, mut d, from, qual, t)
     }
     if args.len != 1 || name != "List" && name != "Option" { return None }
     let item = wire_type(m, mut d, from, qual, m.type_args[low(args)])?
@@ -243,7 +272,16 @@ fn derive_view(
     source.syntax.read_units(take text, units, stops, max_bytes)
 }
 
+fn root_wire(mut roots: Derivation, name: String) {
+    for w in roots.seen {
+        if w.ty == name { return }
+    }
+    let _ = primitive_wire(mut roots, name)
+}
+
 fn derive_units(m: source.syntax.Module, mut all: Bytes, mut names: List[String], mut ends: List[u64]) {
+    let mut roots = Derivation(unit: NONE, code: string.new(), seen: list.new(), path: list.new())
+    let leaves: List[String] = ["()", "bool", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64"]
     for u in 0u64 .. list.len(m.units) {
         let unit = m.units[u]
         let mut d = Derivation(unit: int.narrow(u), code: string.new(), seen: list.new(), path: list.new())
@@ -252,7 +290,35 @@ fn derive_units(m: source.syntax.Module, mut all: Bytes, mut names: List[String]
             if !spelled(m, n, "Codec") || args.len != 1 { continue }
             let pos: u64 = int.widen(source.syntax.token(m, n).span.start)
             if pos < unit.start || pos >= unit.start + unit.len { continue }
-            let _ = wire_type(m, mut d, int.narrow(u), "", m.type_args[low(args)])
+            let id = m.type_args[low(args)]
+            let leaf = match source.syntax.type_expr_of(m, id) {
+                UnitType(..) => "()",
+                Named(name: t, args: a) if a.len == 0 => token_text(m, t),
+                _ => "",
+            }
+            let mut primitive = false
+            for key in leaves {
+                if leaf == key {
+                    primitive = true
+                    break
+                }
+            }
+            if primitive {
+                root_wire(mut roots, leaf)
+                continue
+            }
+            // A generic Codec[T] only knows its concrete type at instantiation.
+            // Its methods belong to the implicit codec unit, never the caller.
+            if !string.is_empty(leaf) && list.len(roots.seen) < list.len(leaves) {
+                for param in m.generics {
+                    if !spelled(m, param.name, leaf) { continue }
+                    let at: u64 = int.widen(source.syntax.token(m, param.name).span.start)
+                    if at < unit.start || at >= unit.start + unit.len { continue }
+                    for key in leaves { root_wire(mut roots, key) }
+                    break
+                }
+            }
+            let _ = wire_type(m, mut d, int.narrow(u), "", id)
             list.clear(mut d.path)
         }
         if !string.is_empty(d.code) {
@@ -260,6 +326,11 @@ fn derive_units(m: source.syntax.Module, mut all: Bytes, mut names: List[String]
             list.push(mut names, clone(unit.name))
             list.push(mut ends, list.len(all))
         }
+    }
+    if !string.is_empty(roots.code) {
+        list.append(mut all, string.as_bytes(roots.code))
+        list.push(mut names, "std.codec")
+        list.push(mut ends, list.len(all))
     }
     if missing_module(names, "std.utf8") {
         list.append(mut all, string.as_bytes(UTF8_STD_SOURCE))
