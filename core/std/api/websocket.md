@@ -56,11 +56,13 @@ close deadline. The driver also owns the composite upgrade deadline and idle
 Ping/Pong timers. The runner applies its binary-only policy above this module.
 
 Frames and assembled messages share the configured payload cap. The decoder
-reserves nothing from a declared length. Its inline header is at most 14 bytes;
-control payloads use 125 inline bytes. Arriving data grows one assembly buffer
-by powers of two starting at four, capped at max_frame. The configured cap
-must be a nonzero power of two. New storage is admitted before old
-storage is refunded; each allocation rounds to eight bytes. For the default
+reserves nothing from a declared length. Its inline header is at most 14 bytes.
+Control payloads use 125 inline bytes. While the message is incomplete, the
+assembly buffer grows by powers of two starting at four, capped at max_frame
+and the admission limit. If the last arrival needs more space, the buffer
+grows to the exact message length. The configured cap must be a nonzero power
+of two. New storage is admitted before old storage is refunded. Each allocation
+rounds to eight bytes. For the default
 power-of-two cap, growth peaks at 1.5 times that cap, plus rounding. With receive scratch S = 8192, the peak bound is
 `g(k) = S + round8(cap(k)) + round8(cap(k)/2)`, where
 `cap(k) = min(next_pow2(max(k, 4)), max_frame)`. Thus g(3) is 8208 bytes
