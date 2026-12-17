@@ -108,6 +108,7 @@ fn call_malformed_tags_refuse_as_wrong_typed_arguments() {
 #[derive(Default)]
 struct StreamPlace {
     latest: std::collections::HashMap<(u64, u64), (u64, Vec<u8>, wire::Outcome)>,
+    evicted: std::collections::HashSet<(u64, u64)>,
     rows: Vec<u64>,
     ran: Vec<u64>,
     deadlines: Vec<u32>,
@@ -119,6 +120,9 @@ impl StreamPlace {
         use sha2::Digest as _;
         let digest = sha2::Sha256::digest(arg).to_vec();
         let key = (stream.t, stream.n);
+        if self.evicted.contains(&key) {
+            return wire::Outcome::Refused(wire::Refusal::HistoryUnavailable);
+        }
         match self.latest.get(&key) {
             Some((q, stored, outcome)) if p == *q => {
                 return if *stored == digest {
@@ -449,7 +453,7 @@ fn call_catalog_lists_and_selects_canonical_export_keys() {
     );
 }
 
-fn call_each(url: &Url, lines: &str) -> Result<i32, String> {
+fn call_each(url: &Url, stream: (u64, u64), lines: &str) -> Result<i32, String> {
     let entry: Entry = serde_json::from_value(put_entry()).unwrap();
     let launch = Launch {
         digest: Vec::new(),
@@ -467,7 +471,7 @@ fn call_each(url: &Url, lines: &str) -> Result<i32, String> {
         cancel: None,
     };
     let lines = each::lines(&entry.args, lines).map_err(|e| e.to_string())?;
-    each::run(request, &entry.result, (5, 6), &lines, std::io::sink()).map_err(|e| e.to_string())
+    each::run(request, &entry.result, stream, &lines, std::io::sink()).map_err(|e| e.to_string())
 }
 
 fn stream_place() -> (
@@ -636,33 +640,95 @@ fn call_each_rerun_applies_nothing() {
     assert_eq!(place.lock().unwrap().rows, [1, 2, 3, 4]);
 }
 
+const RESTORE: &str = "restore the original file and resume on the same stream with the same caller; a new stream starts at the first line, so submit only work you have confirmed is still needed";
+
 #[test]
 fn call_each_resumes_past_a_spent_line_without_rerunning_it() {
     let (place, url, _peer) = stream_place();
     let file = "{\"arg\": 1}\n{\"arg\": 2}\n{\"arg\": 0}\n{\"arg\": 4}\n{\"arg\": 5}\n";
-    assert_eq!(call_each(&url, file), Ok(1));
+    assert_eq!(call_each(&url, (5, 6), file), Ok(1));
     assert_eq!(place.lock().unwrap().rows, [1, 2]);
-    assert_eq!(call_each(&url, file), Ok(0));
+    assert_eq!(call_each(&url, (5, 6), file), Ok(0));
     let place = place.lock().unwrap();
     assert_eq!(place.rows, [1, 2, 4, 5]);
     assert_eq!(place.ran, [0, 1, 2, 3, 4]);
 }
 
 #[test]
-fn call_each_refuses_a_line_edited_after_it_ran() {
+fn call_each_refuses_a_changed_or_short_file_and_resumes_the_restored_one() {
+    let (place, url, _peer) = stream_place();
+    let original = "{\"arg\": 1}\n{\"arg\": 2}\n{\"arg\": 3}\n";
+    assert_eq!(call_each(&url, (5, 6), original), Ok(0));
+    let sent = place.lock().unwrap().deadlines.len();
+    assert_eq!(
+        call_each(
+            &url,
+            (5, 6),
+            "{\"arg\": 1}\n{\"arg\": 2}\n{\"arg\": 9}\n{\"arg\": 4}\n"
+        ),
+        Err(format!(
+            "line 3 differs from the line that ran on this stream; {RESTORE}"
+        ))
+    );
+    assert_eq!(place.lock().unwrap().deadlines.len(), sent + 1);
+    assert_eq!(
+        call_each(&url, (5, 6), "{\"arg\": 1}\n{\"arg\": 2}\n"),
+        Err(format!(
+            "the stream's latest position is 2, past this file's 2 lines; {RESTORE}"
+        ))
+    );
+    assert_eq!(place.lock().unwrap().deadlines.len(), sent + 1);
+    assert_eq!(place.lock().unwrap().rows, [1, 2, 3]);
+
+    assert_eq!(
+        call_each(&url, (5, 6), &format!("{original}{{\"arg\": 4}}\n")),
+        Ok(0)
+    );
+    let place = place.lock().unwrap();
+    assert_eq!(place.rows, [1, 2, 3, 4]);
+    assert_eq!(place.ran, [0, 1, 2, 3]);
+}
+
+#[test]
+fn call_each_on_a_new_stream_applies_the_whole_file_again() {
     let (place, url, _peer) = stream_place();
     assert_eq!(
-        call_each(&url, "{\"arg\": 1}\n{\"arg\": 2}\n{\"arg\": 3}\n"),
+        call_each(&url, (5, 6), "{\"arg\": 1}\n{\"arg\": 2}\n{\"arg\": 3}\n"),
         Ok(0)
     );
     assert_eq!(
         call_each(
             &url,
+            (5, 7),
             "{\"arg\": 1}\n{\"arg\": 2}\n{\"arg\": 9}\n{\"arg\": 4}\n"
         ),
-        Err("line 3 changed after it ran on this stream; use a new --stream".into())
+        Ok(0)
     );
-    assert_eq!(place.lock().unwrap().rows, [1, 2, 3]);
+    assert_eq!(place.lock().unwrap().rows, [1, 2, 3, 1, 2, 9, 4]);
+}
+
+#[test]
+fn call_each_refuses_lost_history_without_submitting_more_work() {
+    let (place, url, _peer) = stream_place();
+    let file = "{\"arg\": 1}\n{\"arg\": 2}\n{\"arg\": 3}\n";
+    assert_eq!(call_each(&url, (5, 6), file), Ok(0));
+    let sent = {
+        let mut place = place.lock().unwrap();
+        place.latest.remove(&(5, 6));
+        place.evicted.insert((5, 6));
+        place.deadlines.len()
+    };
+    assert_eq!(
+        call_each(&url, (5, 6), file),
+        Err(
+            "line 1: this stream's progress can no longer be recovered; check what committed before submitting more work"
+                .into()
+        )
+    );
+    let place = place.lock().unwrap();
+    assert_eq!(place.deadlines.len(), sent + 1);
+    assert_eq!(place.rows, [1, 2, 3]);
+    assert_eq!(place.ran, [0, 1, 2]);
 }
 
 #[test]

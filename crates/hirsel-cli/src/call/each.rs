@@ -30,6 +30,7 @@ enum Fate {
     Applied,
     Spent,
     Mismatch,
+    Lost,
     Unsettled,
 }
 
@@ -38,12 +39,19 @@ fn fate(outcome: &Value) -> Fate {
         Some("Returned") if outcome["value"]["tag"] == "Ok" => Fate::Applied,
         Some("Returned" | "Failed") => Fate::Spent,
         Some("Refused") if outcome["value"]["tag"] == "RequestMismatch" => Fate::Mismatch,
+        Some("Refused") if outcome["value"]["tag"] == "HistoryUnavailable" => Fate::Lost,
         _ => Fate::Unsettled,
     }
 }
 
+const RESTORE: &str = "restore the original file and resume on the same stream with the same caller; a new stream starts at the first line, so submit only work you have confirmed is still needed";
+
 fn changed(line: usize) -> Error {
-    format!("line {line} changed after it ran on this stream; use a new --stream").into()
+    format!("line {line} differs from the line that ran on this stream; {RESTORE}").into()
+}
+
+fn lost(line: usize) -> Error {
+    format!("line {line}: this stream's progress can no longer be recovered; check what committed before submitting more work").into()
 }
 
 pub(super) fn run(
@@ -65,7 +73,7 @@ pub(super) fn run(
                 .filter(|&at| at < lines.len())
                 .ok_or_else(|| {
                     format!(
-                        "the stream's latest position is {q}, past this file's {} lines; use a new --stream",
+                        "the stream's latest position is {q}, past this file's {} lines; {RESTORE}",
                         lines.len()
                     )
                 })?,
@@ -79,6 +87,7 @@ pub(super) fn run(
         let fate = fate(&outcome);
         match fate {
             Fate::Mismatch => return Err(changed(i + 1)),
+            Fate::Lost => return Err(lost(i + 1)),
             Fate::Applied | Fate::Spent if resent == Some(i) => {
                 writeln!(out, "line {}: already ran: {outcome}", i + 1)?;
                 continue;
@@ -89,7 +98,7 @@ pub(super) fn run(
             Fate::Applied => {}
             Fate::Spent => {
                 eprintln!(
-                    "stopped at line {}: positions 0..{i} are spent; rerunning this file resumes at line {}; to retry line {}, run it on a new stream",
+                    "stopped at line {}: positions 0..{i} are spent; rerunning this file resumes at line {}; to retry line {}, submit only that line on a new stream",
                     i + 1,
                     i + 2,
                     i + 1
@@ -98,7 +107,7 @@ pub(super) fn run(
             }
             _ => {
                 eprintln!(
-                    "stopped at line {}; rerunning this file resumes from the stream's latest position",
+                    "stopped at line {}; rerunning this unchanged file on the same stream resumes from its latest position",
                     i + 1
                 );
                 return Ok(1);

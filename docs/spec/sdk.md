@@ -275,6 +275,29 @@ the same Caller, the same `id` and `fence` still renew and complete. An item
 whose lease ends without a renew is handed out again under the next fence, and
 calls under the old fence are refused.
 
+The fence names a handout, not the work. An effect outside the Place is not
+undone when a worker dies, and the next worker cannot learn it from the queue:
+
+1. Worker A takes item K under fence 1. A shipping service accepts a booking
+   for K, and A dies before completing K.
+2. A's lease ends without a renew. Worker B takes K and receives the same `id`
+   with fence 2. B renews and completes with fence 2; A's fence 1 is refused.
+3. B asks the service about the same booking, under an operation key that
+   stays the same across handouts. For one booking per item, derive it from
+   the full item `id` and the operation's name, for example `ship:` followed by
+   the item ID. When the same booking can be enqueued as separate items, use the
+   booking's own durable business ID instead. A key that contains the fence
+   names a new booking at every handout. On reuse of a key, check that the
+   request's arguments match the ones first sent under it.
+4. Resend under the key only when the service recognizes it for at least as
+   long as an item can be retried. Otherwise reconcile first: ask the service
+   what it holds for the key, then complete K with what it reports. A missing
+   completion in the Place does not mean the service did nothing, and a
+   timeout from the service is as uncertain as A's death.
+
+Completing K records the result once; the key is what keeps the service from
+acting twice. Neither the queue nor the fence supplies that key.
+
 ### Event subscriptions
 
 Call `api.subscribeDecoded.<module>.<feed>(topic)` to subscribe with the
@@ -1290,18 +1313,31 @@ whole file runs on one session.
   (CLIENT-SPEC §4 "Latest position"). An empty stream starts at line 0.
   Otherwise the kernel's named stream starts at q: the run resends line q at
   position q, prints it as already ran with its stored reply, and continues at
-  line q + 1. A stream past the file's last line is refused.
+  line q + 1. A stream past the file's last line is refused before any call is
+  sent.
 - `RequestMismatch` on that resend refuses the whole run and applies nothing:
-  line q changed after it ran on this stream; use a new `--stream`. Only the
-  latest position keeps a request digest, so lines before q are not compared.
+  line q differs from the line that ran. Only the latest position keeps a
+  request digest, so lines before q are not compared.
+- A changed or shortened file is refused with one remedy: restore the original
+  file and resume on the same stream with the same Caller. A new stream starts
+  at line 0, so running the edited file on one submits every line again; an
+  entry without its own deduplication then applies the earlier lines twice.
+  Submit on a new stream only work you have confirmed is still needed.
 - The run stops at the first entry `Error` (or stored `Failed`) at line k and
   exits 1. Positions 0 through k are spent. Rerunning the file reports line k
-  as already ran, failed, and resumes at line k + 1. To retry line k, run it on
-  a new stream.
-- Any other outcome (a refusal, `Abandoned`, `LocallyUnknown`) stops the run
-  with exit 1. Rerunning the file resumes from the stream's latest position.
-- Idempotency lasts while Store retains the stream. A stream that retention
-  removed reads as empty, and a rerun then starts again at line 0.
+  as already ran, failed, and resumes at line k + 1. To retry line k, submit
+  that line alone on a new stream.
+- `HistoryUnavailable` refuses the run at its line and sends nothing further.
+  The stream's progress can no longer be recovered, and the refusal does not
+  say whether earlier lines took effect. Check what committed before submitting
+  more work. The CLI never moves to another stream on its own.
+- Any other outcome (another refusal, `Abandoned`, `LocallyUnknown`) stops the
+  run with exit 1. Rerunning the unchanged file on the same stream resumes from
+  the stream's latest position.
+- Idempotency lasts while Store retains the stream. A removed stream reads as
+  empty, so a rerun asks for position 0 again; Store's expiry and caller
+  floors refuse that position with `HistoryUnavailable` rather than run the
+  file again.
 
 Each call is printed as `line N: OUTCOME`, N counting from one. The JSONL file
 is a convenience for calling an entry, not a platform format: it carries no
