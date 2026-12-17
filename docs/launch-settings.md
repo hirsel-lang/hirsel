@@ -658,6 +658,12 @@ Accepts an `IP:PORT` at launcher startup and has no default. With an operator so
 
 Accepts an `IP:PORT` at launcher startup and has no default. Binds only with an operator socket. On an enrolled host the launcher runs the Fleet link helper `fleet_link` on this UDP address; without it the host runs no link endpoint.
 
+<a id="host-fleet-region"></a>
+
+## `host.fleet.region`
+
+Sets the host's optional, case-sensitive Fleet region label for reader placement. The label must be 1 to 128 UTF-8 bytes. The launcher reserves `-` for no label. Set it once, either in `host_v1.Host` or with `--set host.fleet.region=LABEL`. It requires an operator socket via `--operator-listen` or `LISTEN_FDS`. The Catalog pins the label at enrollment and refuses a different label at startup.
+
 <a id="host-bucket-credentials"></a>
 
 ## `host.bucket` credentials
