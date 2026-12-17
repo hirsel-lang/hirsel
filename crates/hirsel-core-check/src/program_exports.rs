@@ -65,6 +65,7 @@ impl PackExportDecl {
 /// comes from the checked Serve body, so recover it on every request.
 pub(crate) struct Adapters {
     key: ContentHash,
+    startup: Option<constructor::Prepared>,
     pack: BTreeMap<ExportSelection, PackExportDecl>,
     replay: BTreeMap<DefPath, PackExportDecl>,
     schema: Option<(hirsel_core_materialize::Child, Vec<u8>)>,
@@ -430,14 +431,14 @@ pub(crate) fn check(
                     implemented,
                 ),
             )?;
-            if let Some(hit) = slot.as_ref().filter(|hit| hit.key == key) {
+            if let Some(hit) = slot.as_mut().filter(|hit| hit.key == key) {
                 product.pack_exports.clone_from(&hit.pack);
                 product.replay_adapters.clone_from(&hit.replay);
                 product.pack_schema.clone_from(&hit.schema);
                 product.export_declarations.clone_from(&hit.declarations);
                 product.launch_thunks.clone_from(&hit.launch_thunks);
                 product.serving_selection = selection;
-                constructor::prepare(product, program)?;
+                constructor::prepare(product, program, Some(&mut hit.startup))?;
                 return check_driver(host_functions, driver, program, product);
             }
             Some((key, slot))
@@ -455,17 +456,20 @@ pub(crate) fn check(
     )?;
     product.serving_selection = selection;
     check_roles(exports, program, product, test_sources)?;
-    if let Some((key, slot)) = retained {
-        *slot = Some(Adapters {
-            key,
-            pack: product.pack_exports.clone(),
-            replay: product.replay_adapters.clone(),
-            schema: product.pack_schema.clone(),
-            declarations: product.export_declarations.clone(),
-            launch_thunks: product.launch_thunks.clone(),
-        });
-    }
-    constructor::prepare(product, program)?;
+    let startup = retained.map(|(key, slot)| {
+        &mut slot
+            .insert(Adapters {
+                key,
+                startup: None,
+                pack: product.pack_exports.clone(),
+                replay: product.replay_adapters.clone(),
+                schema: product.pack_schema.clone(),
+                declarations: product.export_declarations.clone(),
+                launch_thunks: product.launch_thunks.clone(),
+            })
+            .startup
+    });
+    constructor::prepare(product, program, startup)?;
     check_driver(host_functions, driver, program, product)
 }
 

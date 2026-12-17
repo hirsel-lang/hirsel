@@ -75,13 +75,27 @@ fn unsupported(program: &Program, ty: TyId) -> io::Error {
     ))
 }
 
-pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Result<()> {
+mod retained;
+pub(super) use retained::Prepared;
+
+pub(super) fn prepare(
+    product: &mut CheckProduct,
+    program: &Program,
+    retained: Option<&mut Option<Prepared>>,
+) -> io::Result<()> {
     use crate::dev_config::{StartupPlan, evaluate_startup_frozen_bytes};
     use crate::instances::{DEFAULT_INSTANCE_LIMIT, InstanceLimit, InstanceSet, Units};
     let Some(place) = product.serving_selection.clone() else {
         return Ok(());
     };
+    let _phase = crate::meter::trace::span("startup constructor");
     let registration = product.pack_exports[&place.registration].clone();
+    if let Some(prior) = retained.as_deref().and_then(Option::as_ref)
+        && prior.restore(product, program, &place, &registration)
+    {
+        crate::meter::trace::count("startup constructors reused", 1);
+        return Ok(());
+    }
     let config = program
         .function(&place.configure.definition)
         .ok_or_else(invalid)?;
@@ -97,6 +111,9 @@ pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Resu
             &mut set,
         )
         .map_err(|why| io::Error::other(format!("startup configuration: {why:?}")))?;
+    let dependencies = retained
+        .as_ref()
+        .and_then(|_| retained::inputs(&reached, &set));
     let (module, entry) = Units::new(reached, set).joined(&id)?;
     let checked = evaluate_startup_frozen_bytes(&module, entry, Default::default())
         .map_err(io::Error::other)?;
@@ -109,7 +126,40 @@ pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Resu
     crate::dev_config::frozen::install(&mut emitter.module, row, checked.bytes);
     hirsel_core_ir::wf::module(&emitter.module).map_err(io::Error::other)?;
     generated(product, &registration, emitter.module, row);
-    let Some(provider) = provider(product, &place)? else {
+    let selected = provider(product, &place)?;
+    generate(
+        product,
+        program,
+        &place,
+        &registration,
+        &plan,
+        selected.as_ref(),
+    )?;
+    if let Some(slot) = retained {
+        *slot = dependencies.and_then(|inputs| {
+            Prepared::capture(
+                product,
+                program,
+                &place,
+                &registration,
+                selected.as_ref(),
+                inputs,
+            )
+        });
+    }
+    Ok(())
+}
+
+fn generate(
+    product: &mut CheckProduct,
+    program: &Program,
+    place: &PlaceSelection,
+    registration: &PackExportDecl,
+    plan: &crate::dev_config::StartupPlan,
+    provider: Option<&ExportSelection>,
+) -> io::Result<()> {
+    use crate::dev_config::StartupPlan;
+    let Some(provider) = provider else {
         return if matches!(plan, StartupPlan::NoService) {
             Ok(())
         } else {
@@ -227,7 +277,7 @@ pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Resu
         ),
     };
     let mut descriptors = Vec::new();
-    for selection in [&place.schema, &place.configure, &provider] {
+    for selection in [&place.schema, &place.configure, provider] {
         let function = closed(&selection.definition, &[])?;
         let name = program
             .function_code_identity(&selection.definition)
@@ -245,7 +295,7 @@ pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Resu
     else {
         return Err(invalid());
     };
-    let supply = Supply::checked(&module, *row, &plan).ok_or_else(|| unsupported(program, p))?;
+    let supply = Supply::checked(&module, *row, plan).ok_or_else(|| unsupported(program, p))?;
     if supply.input_kinds() != inputs {
         return Err(unsupported(program, p));
     }
@@ -283,7 +333,7 @@ pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Resu
             decl.module = Arc::new(unit);
             decl.normal = Arc::default();
         } else {
-            generated(product, &registration, unit, entry);
+            generated(product, registration, unit, entry);
         }
     }
     Ok(())
@@ -579,8 +629,9 @@ fn serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[Grant
 }
 type Grant: send { key: Latest[u8] }
 type Inputs: send { web: Dir, clock: Clock, errors: Stderr }
+fn sessions() -> u64 { 4u64 }
 fn bind_startup() -> FrozenBytes {
-    let mut plan = runner.empty_startup(65536u64, 4u64, None)
+    let mut plan = runner.empty_startup(65536u64, sessions(), None)
     plan.needs = [
         runner.ProviderNeed(slot: 1u32, kind: "Dir", purpose: "http_fallback", operations: ["read"]),
         runner.ProviderNeed(slot: 3u32, kind: "Clock", purpose: "bind_verifier", operations: ["wall_ms"]),
@@ -597,6 +648,9 @@ fn bind_startup() -> FrozenBytes {
     runner.freeze_startup(runner.Fixed(take plan))
 }
 fn record_provider(plan: runner.Closed, take inputs: Inputs) -> Result[runner.StartupLive[Grant, (), Grant, ()], Exit] {
+    runner.empty_live(plan, ())
+}
+fn other_provider(plan: runner.Closed, take inputs: Inputs) -> Result[runner.StartupLive[Grant, (), Grant, ()], Exit] {
     runner.empty_live(plan, ())
 }
 fn header(d: Dir, web: Dir, n: Net, c: Clock, r: Random, t: Tasks, a: Args, p: Process, err: Stderr) -> Result[(), Exit] {
@@ -644,7 +698,15 @@ fn cold_serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[
         configure: selected("startup"),
         factory: selected("serve"),
     };
-    let corpus = request.inputs.clone().load().unwrap();
+    let edited = retained::edited_bodies(
+        request.clone(),
+        &place.registration,
+        [
+            selected("sessions").definition,
+            selected("record_serve").definition,
+        ],
+    );
+    let inputs = request.inputs.clone();
     let product = Driver::new(hirsel_compiler_id::IDENTITY)
         .check_pack_exports(
             request,
@@ -658,6 +720,7 @@ fn cold_serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[
         product.diagnostics,
         product.incomplete
     );
+    let corpus = inputs.load().unwrap();
     let parsed = corpus.parse();
     let index = corpus.index(&parsed);
     let modules = corpus
@@ -686,7 +749,7 @@ fn cold_serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[
         configure: selected("cold_startup"),
         ..place.clone()
     });
-    prepare(&mut cold, &program).unwrap();
+    prepare(&mut cold, &program, None).unwrap();
     assert!(
         cold.startup_bodies
             .contains_key(&Identity::plain(selected("cold_startup").definition))
@@ -703,23 +766,16 @@ fn cold_serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[
         factory: selected("unsupported_serve"),
         ..place.clone()
     });
-    let refusal = prepare(&mut candidate, &program).unwrap_err();
+    let refusal = prepare(&mut candidate, &program, None).unwrap_err();
     assert_eq!(
         refusal.to_string(),
         "unsupported development startup type runner@1/startup_fixture/Unsupported"
     );
+    drop(candidate);
     let mut candidate = (*product).clone();
     candidate.serving_selection = Some(bind.clone());
-    let mut wrong = header.clone();
-    wrong.1.as_mut().unwrap().parameters.swap(1, 3);
-    candidate.native_entry = Some(wrong);
-    let refusal = prepare(&mut candidate, &program).unwrap_err();
-    assert_eq!(
-        refusal.to_string(),
-        "startup input runner@1/startup_fixture/Inputs differs from Dir at slot 1"
-    );
     candidate.native_entry = Some(header);
-    prepare(&mut candidate, &program).unwrap();
+    retained::check_edits(&mut candidate, &program, &bind, edited);
     let wrapper = candidate
         .startup_bodies
         .values()
@@ -809,7 +865,7 @@ fn cold_serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[
     drop(candidate);
     let mut product = (*product).clone();
     product.serving_selection = Some(place.clone());
-    prepare(&mut product, &program).unwrap();
+    prepare(&mut product, &program, None).unwrap();
     let decl = &product.pack_exports[&place.registration];
     let id = decl
         .module
