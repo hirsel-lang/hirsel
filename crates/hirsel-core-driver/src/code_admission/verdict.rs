@@ -662,104 +662,109 @@ impl AdmissionStore {
         passes: &Verdicts,
     ) -> Result<AdmittedRelease<'_, RuntimeRelease>, AdmissionError> {
         let compiler = passes.compiler;
-        self.admit_exchange(
-            connection,
-            HostInstallation::Current(compiler),
-            limits,
-            deadline,
-            recording,
-            foreign,
-            exec,
-            attested,
-            |recipe| {
-                use crate::foreign_archive::late_load::{require_installed_p3, require_stored_p3};
-                match retained_link {
-                    Some(closure) => require_stored_p3(compiler, recipe, closure),
-                    None => require_installed_p3(compiler, recipe, recording),
-                }
-            },
-            |root, recipe_bytes, recipe, reservation, held| {
-                let hit = passes
-                    .live
-                    .lock()
-                    .unwrap()
-                    .upgrade()
-                    .filter(|pass| pass.root == root && pass.limits == *limits);
-                let load = |kind, object: &ObjectRef, budget: &Debit<'_>| {
-                    reservation.read_unverified(kind, object, budget)
-                };
-                let release = if let Some(pass) = hit {
-                    for (&key, row) in &reservation.objects {
-                        if !row.received && key.kind != ObjectKind::ForeignArchive {
-                            reservation.check_bytes(key, row.len, held)?;
-                        }
-                    }
-                    let backend = recipe.launch.backend;
-                    if !semantics.supports_target(backend, &recipe.launch.target) {
-                        return Err(AdmissionError::Unsupported("native backend target"));
-                    }
-                    for (identity, version) in &pass.requirements.builtins {
-                        held.check()?;
-                        if !semantics.supports_builtin(backend, identity, *version) {
-                            return Err(AdmissionError::Unsupported(
-                                "builtin identity and version",
-                            ));
-                        }
-                    }
-                    for &tag in &pass.requirements.tags {
-                        held.check()?;
-                        if !semantics.supports_tag(backend, tag) {
-                            return Err(AdmissionError::Unsupported("engine operation tag"));
-                        }
-                    }
-                    let link_archives =
-                        verify_archives(root, &recipe, held, |kind, object, budget| {
-                            let bytes = load(kind, object, budget)?;
-                            check_object(kind, object, &bytes)?;
-                            Ok(bytes)
-                        })?;
-                    RuntimeRelease {
-                        closure: pass,
-                        recipe_bytes,
-                        recipe,
-                        link_archives,
-                    }
-                } else {
-                    let observed = Observe(semantics, RefCell::default());
-                    let source = Arc::new(reservation.body_source(&recipe.packs));
-                    let mut verified = verify_release::<true>(
-                        root,
-                        recipe_bytes,
-                        recipe,
-                        &reservation.objects,
-                        held,
-                        &observed,
-                        VerifyCore::Runtime(&passes.bodies),
-                        reservation.prepared.as_ref(),
-                        source,
-                        load,
-                    )?;
-                    let place = verified.runtime_place(held)?;
-                    let pass = Arc::new(ServingClosure {
-                        root,
-                        limits: *limits,
-                        export: verified.serving(true, None, |_| ()),
-                        place,
-                        requirements: observed.1.into_inner(),
-                    });
-                    let release = RuntimeRelease {
-                        closure: pass.clone(),
-                        recipe_bytes: verified.recipe_bytes,
-                        recipe: verified.recipe,
-                        link_archives: verified.link_archives,
+        let admitted = passes.bodies.admit(|verify| {
+            self.admit_exchange(
+                connection,
+                HostInstallation::Current(compiler),
+                limits,
+                deadline,
+                recording,
+                foreign,
+                exec,
+                attested,
+                |recipe| {
+                    use crate::foreign_archive::late_load::{
+                        require_installed_p3, require_stored_p3,
                     };
-                    held.check()?;
-                    *passes.live.lock().unwrap() = Arc::downgrade(&pass);
-                    release
-                };
-                Ok(release)
-            },
-        )
+                    match retained_link {
+                        Some(closure) => require_stored_p3(compiler, recipe, closure),
+                        None => require_installed_p3(compiler, recipe, recording),
+                    }
+                },
+                |root, recipe_bytes, recipe, reservation, held| {
+                    let hit = passes
+                        .live
+                        .lock()
+                        .unwrap()
+                        .upgrade()
+                        .filter(|pass| pass.root == root && pass.limits == *limits);
+                    let load = |kind, object: &ObjectRef, budget: &Debit<'_>| {
+                        reservation.read_unverified(kind, object, budget)
+                    };
+                    let release = if let Some(pass) = hit {
+                        for (&key, row) in &reservation.objects {
+                            if !row.received && key.kind != ObjectKind::ForeignArchive {
+                                reservation.check_bytes(key, row.len, held)?;
+                            }
+                        }
+                        let backend = recipe.launch.backend;
+                        if !semantics.supports_target(backend, &recipe.launch.target) {
+                            return Err(AdmissionError::Unsupported("native backend target"));
+                        }
+                        for (identity, version) in &pass.requirements.builtins {
+                            held.check()?;
+                            if !semantics.supports_builtin(backend, identity, *version) {
+                                return Err(AdmissionError::Unsupported(
+                                    "builtin identity and version",
+                                ));
+                            }
+                        }
+                        for &tag in &pass.requirements.tags {
+                            held.check()?;
+                            if !semantics.supports_tag(backend, tag) {
+                                return Err(AdmissionError::Unsupported("engine operation tag"));
+                            }
+                        }
+                        let link_archives =
+                            verify_archives(root, &recipe, held, |kind, object, budget| {
+                                let bytes = load(kind, object, budget)?;
+                                check_object(kind, object, &bytes)?;
+                                Ok(bytes)
+                            })?;
+                        RuntimeRelease {
+                            closure: pass,
+                            recipe_bytes,
+                            recipe,
+                            link_archives,
+                        }
+                    } else {
+                        let observed = Observe(semantics, RefCell::default());
+                        let source = Arc::new(reservation.body_source(&recipe.packs));
+                        let mut verified = verify_release::<true>(
+                            root,
+                            recipe_bytes,
+                            recipe,
+                            &reservation.objects,
+                            held,
+                            &observed,
+                            verify,
+                            reservation.prepared.as_ref(),
+                            source,
+                            load,
+                        )?;
+                        let place = verified.runtime_place(held)?;
+                        let pass = Arc::new(ServingClosure {
+                            root,
+                            limits: *limits,
+                            export: verified.serving(true, None, |_| ()),
+                            place,
+                            requirements: observed.1.into_inner(),
+                        });
+                        let release = RuntimeRelease {
+                            closure: pass,
+                            recipe_bytes: verified.recipe_bytes,
+                            recipe: verified.recipe,
+                            link_archives: verified.link_archives,
+                        };
+                        held.check()?;
+                        release
+                    };
+                    Ok(release)
+                },
+            )
+        })?;
+        *passes.live.lock().unwrap() = Arc::downgrade(&admitted.release().closure);
+        Ok(admitted)
     }
 }
 

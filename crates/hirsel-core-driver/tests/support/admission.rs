@@ -319,3 +319,91 @@ impl Fixture {
         )
     }
 }
+
+impl Fixture {
+    pub fn pack(&mut self) {
+        let bytes = |kind, hash| &self.objects[&ObjectKey { kind, hash }];
+
+        let mut builder = hirsel_core_ir::normal::PackedClosureBuilder::default();
+        for pair in &self.recipe.bodies {
+            builder
+                .add_body(
+                    pair.body.hash,
+                    bytes(ObjectKind::Body, pair.body.hash),
+                    bytes(ObjectKind::Annex, pair.annex.hash),
+                )
+                .unwrap();
+        }
+        let pack = self.object(
+            ObjectKind::Body,
+            crate::code_admission::packed::compress_pack(&builder.encode()).unwrap(),
+        );
+        self.recipe.packs.push(pack);
+        for pair in &mut self.recipe.bodies {
+            pair.pack = Some(0);
+        }
+    }
+
+    pub fn constant(bits: u64, claimed: Option<ContentHash>) -> (Self, ContentHash) {
+        use hirsel_core_ir::{Static, StaticValue, static_data};
+        let module = hirsel_core_ir::text::parse("core v1\nstatic d0 = computed u64 app@1/main/limit\nsig g0 = () -> ()\ninst n0 = app@1/main/entry [] []\nfn f0 = n0 g0 {\nb0:\n v0: ptr(static d0) = static d0\n return\n}").unwrap();
+        let Static::Computed { ty, .. } = &module.statics[0] else {
+            unreachable!()
+        };
+        let value = StaticValue::Bits(bits);
+        let claim = claimed.unwrap_or_else(|| {
+            static_data::value_hash(
+                static_data::value_closure(&module, ty).unwrap(),
+                ty,
+                &value,
+                &module.types,
+                &hirsel_core_layout::compute(&module.types).unwrap(),
+            )
+        });
+        let mut fixture = Fixture::new("entry");
+        let body = fixture.module_body("entry", module, Vec::new());
+        let object = fixture.object(
+            ObjectKind::Value,
+            static_data::encode_value_object(claim, &value),
+        );
+        fixture.recipe.values.push(object);
+        fixture.recipe.exports[0].address =
+            fixture.group(&[(body, vec![Binding::Value(claim)])], 0);
+        (fixture, claim)
+    }
+}
+
+impl Fixture {
+    pub fn packed_foreign() -> Self {
+        use hirsel_core_ids::launch::GrantKind;
+        use hirsel_core_ir::release_recipe::GrantBinding;
+        let mut a = Fixture::new("entry");
+        let entry = a.foreign_entry("app@1/main/I", "", "return");
+        a.recipe.exports[0].address = a.group(&[(entry, vec![])], 0);
+        a.recipe.launch.grants.push(GrantBinding {
+            ordinal: 0,
+            kind: GrantKind::Foreign,
+            values: vec!["app@1/main/I".into()],
+            archive: None,
+            policy: None,
+        });
+        a.pack();
+        a
+    }
+
+    pub fn packed_call() -> Self {
+        let mut fixture = Self::new("entry");
+        let leaf = fixture.body("leaf", "()", "", "return");
+        let target = fixture.group(&[(leaf, vec![])], 0);
+        let entry = fixture.body(
+            "entry",
+            "()",
+            "inst n1 = app@1/main/leaf [] []\nfn f1 = n1 g0 extern\n",
+            "call f1 g0 ()\nreturn",
+        );
+        fixture.recipe.exports[0].address =
+            fixture.group(&[(entry, vec![Binding::External(target)])], 0);
+        fixture.pack();
+        fixture
+    }
+}

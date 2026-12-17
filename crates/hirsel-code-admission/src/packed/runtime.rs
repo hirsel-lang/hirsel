@@ -42,6 +42,16 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    pub(crate) fn publish(mut self, cache: &Mutex<Self>) {
+        if self.order.is_empty() {
+            return;
+        }
+        let mut cache = cache.lock().unwrap();
+        for key in self.order {
+            cache.insert(key, self.packs.remove(&key).unwrap());
+        }
+    }
+
     fn insert(&mut self, key: Key, pack: Arc<Pack>) {
         let weight = pack.weight();
         if weight > CAP || self.packs.contains_key(&key) {
@@ -60,7 +70,7 @@ impl Cache {
 pub(crate) struct Request<'a> {
     cache: &'a Mutex<Cache>,
     scope: ContentHash,
-    pending: Mutex<Cache>,
+    pending: &'a Mutex<Cache>,
 }
 
 impl<'a> Request<'a> {
@@ -72,7 +82,7 @@ impl<'a> Request<'a> {
         let VerifyCore::Runtime(rows) = verifier else {
             return Ok(None);
         };
-        let Some(cache) = &rows.packs else {
+        let Some(cache) = &rows.prior.packs else {
             return Ok(None);
         };
         // The installed digest authenticates the library's supplier table.
@@ -91,20 +101,12 @@ impl<'a> Request<'a> {
         Ok(Some(Self {
             cache,
             scope,
-            pending: Mutex::default(),
+            pending: &rows.packs,
         }))
     }
 
     pub(super) fn requirements(&self, len: usize) -> Option<Vec<[u8; engine::ROW]>> {
         (len <= CAP / size_of::<Member>()).then(|| Vec::with_capacity(len))
-    }
-
-    pub(crate) fn commit(self) {
-        let mut pending = self.pending.into_inner().unwrap();
-        let mut cache = self.cache.lock().unwrap();
-        for key in pending.order {
-            cache.insert(key, pending.packs.remove(&key).unwrap());
-        }
     }
 
     /// Replay only if every cold debit fits. Otherwise decode normally so a

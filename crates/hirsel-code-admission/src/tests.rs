@@ -188,11 +188,11 @@ fn fresh_admission_rejects_mutated_body_under_stale_digest_and_preserves_normal_
         .verify(&release.objects, VerifyCore::Admission)
         .expect("fresh admission with matching digest must pass");
     let verdicts = BodyVerdicts::default();
-    release
-        .verify(&release.objects, VerifyCore::Runtime(&verdicts))
+    verdicts
+        .admit(|verify| release.verify(&release.objects, verify))
         .expect("first runtime admission must populate verdict");
-    release
-        .verify(&release.objects, VerifyCore::Runtime(&verdicts))
+    verdicts
+        .admit(|verify| release.verify(&release.objects, verify))
         .expect("second runtime admission with matching bytes must hit");
 
     // DevFrames positive normal-hit control (reread enabled).
@@ -229,7 +229,7 @@ fn fresh_admission_rejects_mutated_body_under_stale_digest_and_preserves_normal_
         Err(AdmissionError::Hash(hash)) if hash == release.body_ref.hash
     ));
     assert!(matches!(
-        release.verify(&mutated_same_len, VerifyCore::Runtime(&verdicts)),
+        verdicts.admit(|verify| release.verify(&mutated_same_len, verify)),
         Err(AdmissionError::Hash(hash)) if hash == release.body_ref.hash
     ));
     assert!(matches!(
@@ -252,7 +252,7 @@ fn fresh_admission_rejects_mutated_body_under_stale_digest_and_preserves_normal_
         Err(AdmissionError::Hash(hash)) if hash == release.body_ref.hash
     ));
     assert!(matches!(
-        release.verify(&mutated_longer, VerifyCore::Runtime(&verdicts)),
+        verdicts.admit(|verify| release.verify(&mutated_longer, verify)),
         Err(AdmissionError::Hash(hash)) if hash == release.body_ref.hash
     ));
 }

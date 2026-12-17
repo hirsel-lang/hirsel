@@ -68,12 +68,46 @@ impl BodyVerdicts {
         }
     }
 
-    pub(super) fn record(&self, (key, cost): Verdict) {
-        let mut rows = self.wf.lock().unwrap();
-        if rows.len() == GENERATION_ROWS {
-            rows.clear();
+    /// Keep a request's new facts private until the caller has accepted the
+    /// entire exchange, including its projection and final deadline check.
+    pub fn admit<T>(
+        &self,
+        check: impl FnOnce(VerifyCore<'_>) -> Result<T, AdmissionError>,
+    ) -> Result<T, AdmissionError> {
+        let request = Runtime {
+            prior: self,
+            wf: Default::default(),
+            packs: Default::default(),
+        };
+        let result = check(VerifyCore::Runtime(&request))?;
+        let checked = request.wf.into_inner().unwrap();
+        if !checked.is_empty() {
+            let mut rows = self.wf.lock().unwrap();
+            for (key, cost) in checked {
+                if rows.len() == GENERATION_ROWS {
+                    rows.clear();
+                }
+                rows.insert(key, cost);
+            }
         }
-        rows.insert(key, cost);
+        if let Some(cache) = &self.packs {
+            request.packs.into_inner().unwrap().publish(cache);
+        }
+        Ok(result)
+    }
+}
+
+pub struct Runtime<'a> {
+    pub(super) prior: &'a BodyVerdicts,
+    wf: std::sync::Mutex<Vec<Verdict>>,
+    pub(super) packs: std::sync::Mutex<packed::runtime::Cache>,
+}
+
+impl Runtime<'_> {
+    pub(super) fn record(&self, checked: impl IntoIterator<Item = Verdict>) {
+        let mut pending = self.wf.lock().unwrap();
+        let room = GENERATION_ROWS - pending.len();
+        pending.extend(checked.into_iter().take(room));
     }
 }
 
@@ -85,7 +119,7 @@ pub enum VerifyCore<'a> {
         hold: bool,
     },
     Admission,
-    Runtime(&'a BodyVerdicts),
+    Runtime(&'a Runtime<'a>),
     Strict,
 }
 
@@ -119,7 +153,7 @@ impl VerifyCore<'_> {
             _ => None,
         };
         if let Some((rows, key)) = verdict
-            && let Some(cost) = rows.wf.lock().unwrap().get(&key).copied()
+            && let Some(cost) = rows.prior.wf.lock().unwrap().get(&key).copied()
             && cost.replay(budget)?
         {
             return Ok(());
@@ -132,7 +166,7 @@ impl VerifyCore<'_> {
             if let Some(pending) = deferred {
                 pending.push(checked);
             } else {
-                rows.record(checked);
+                rows.record([checked]);
             }
         }
         Ok(())

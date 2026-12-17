@@ -526,6 +526,17 @@ fn registered_work(
     fixture: &Fixture,
     limits: AdmissionLimits,
 ) -> Result<(u64, u64), AdmissionError> {
+    registered_with_policy(harness, passes, fixture, limits, &NativeSemantics, None)
+}
+
+fn registered_with_policy(
+    harness: &Harness,
+    passes: &Verdicts,
+    fixture: &Fixture,
+    limits: AdmissionLimits,
+    semantics: &(impl BackendSemantics + Sync),
+    foreign: Option<&std::collections::BTreeSet<String>>,
+) -> Result<(u64, u64), AdmissionError> {
     thread::scope(|scope| {
         let host = scope.spawn(|| {
             let mut connection = ControlConnection::accept(&harness.control).unwrap();
@@ -534,9 +545,9 @@ fn registered_work(
                 &mut connection,
                 &limits,
                 deadline(&limits).unwrap(),
-                &NativeSemantics,
+                semantics,
                 false,
-                None,
+                foreign,
                 None,
                 None,
                 None,
@@ -554,29 +565,6 @@ fn registered_work(
         fixture.send(&mut UnixStream::connect(harness.root.path().join("control")).unwrap());
         host.join().unwrap()
     })
-}
-
-fn pack_fixture(fixture: &mut Fixture) {
-    let bytes = |kind, hash| &fixture.objects[&ObjectKey { kind, hash }];
-
-    let mut builder = hirsel_core_ir::normal::PackedClosureBuilder::default();
-    for pair in &fixture.recipe.bodies {
-        builder
-            .add_body(
-                pair.body.hash,
-                bytes(ObjectKind::Body, pair.body.hash),
-                bytes(ObjectKind::Annex, pair.annex.hash),
-            )
-            .unwrap();
-    }
-    let pack = fixture.object(
-        ObjectKind::Body,
-        packed::compress_pack(&builder.encode()).unwrap(),
-    );
-    fixture.recipe.packs.push(pack);
-    for pair in &mut fixture.recipe.bodies {
-        pair.pack = Some(0);
-    }
 }
 
 #[test]
@@ -598,7 +586,7 @@ fn runtime_reuses_wf_for_authenticated_packed_bodies() {
             hash: leaf.body.hash,
         }]
             .clone();
-        pack_fixture(&mut fixture);
+        fixture.pack();
         (fixture, leaf_bytes)
     }
     let harness = Harness::new(LARGE);
@@ -620,33 +608,7 @@ fn runtime_reuses_wf_for_authenticated_packed_bodies() {
 
 #[test]
 fn runtime_rechecks_wf_when_a_constant_binding_changes() {
-    use hirsel_core_ir::{Static, StaticValue, static_data};
-    let fixture = |bits, claimed: Option<ContentHash>| {
-        let module = hirsel_core_ir::text::parse("core v1\nstatic d0 = computed u64 app@1/main/limit\nsig g0 = () -> ()\ninst n0 = app@1/main/entry [] []\nfn f0 = n0 g0 {\nb0:\n v0: ptr(static d0) = static d0\n return\n}").unwrap();
-        let Static::Computed { ty, .. } = &module.statics[0] else {
-            unreachable!()
-        };
-        let value = StaticValue::Bits(bits);
-        let claim = claimed.unwrap_or_else(|| {
-            static_data::value_hash(
-                static_data::value_closure(&module, ty).unwrap(),
-                ty,
-                &value,
-                &module.types,
-                &hirsel_core_layout::compute(&module.types).unwrap(),
-            )
-        });
-        let mut fixture = Fixture::new("entry");
-        let body = fixture.module_body("entry", module, Vec::new());
-        let object = fixture.object(
-            ObjectKind::Value,
-            static_data::encode_value_object(claim, &value),
-        );
-        fixture.recipe.values.push(object);
-        fixture.recipe.exports[0].address =
-            fixture.group(&[(body, vec![Binding::Value(claim)])], 0);
-        (fixture, claim)
-    };
+    let fixture = Fixture::constant;
     let harness = Harness::new(LARGE);
     let passes = Verdicts::new(COMPILER);
     let register = |fixture: &Fixture| registered_wf_checks(&harness, &passes, fixture);
@@ -674,13 +636,14 @@ fn runtime_rechecks_wf_when_a_constant_binding_changes() {
     let mut changed = changed;
     let mut wrong_value = wrong_value;
     for row in [&mut first, &mut changed, &mut wrong_value] {
-        pack_fixture(row);
+        row.pack();
     }
     let private = Verdicts::private_session(COMPILER);
     let run =
         |passes: &Verdicts, fixture: &Fixture| registered_work(&harness, passes, fixture, limits());
     assert_eq!(run(&private, &first).unwrap(), (1, 0));
     assert_eq!(run(&private, &changed).unwrap(), (1, 1));
+    assert_eq!(run(&private, &first).unwrap(), (0, 1));
     let refused = run(&private, &wrong_value).unwrap_err();
     assert!(matches!(
         refused,
@@ -767,7 +730,12 @@ fn runtime_pack_workers_preserve_cumulative_edges_and_verdicts() {
         .unwrap(),
         (0, 2)
     );
-    let AdmissionError::Limit(Limit::Edges, ctx) = check(&passes, 1).unwrap_err() else {
+    let refused = check(&passes, 1).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        check(&Verdicts::new(COMPILER), 1).unwrap_err().to_string()
+    );
+    let AdmissionError::Limit(Limit::Edges, ctx) = refused else {
         panic!("cached WF cannot bypass the cumulative edge limit");
     };
     assert_eq!(
@@ -778,30 +746,46 @@ fn runtime_pack_workers_preserve_cumulative_edges_and_verdicts() {
 
 #[test]
 fn private_runtime_reauthenticates_packs_and_rechecks_grants() {
-    use hirsel_core_ids::launch::GrantKind;
-    use hirsel_core_ir::release_recipe::GrantBinding;
     let harness = Harness::new(LARGE);
     let session = Verdicts::private_session(COMPILER);
     let shared = Verdicts::new(COMPILER);
-    let mut a = Fixture::new("entry");
-    let entry = a.foreign_entry("app@1/main/I", "", "return");
-    a.recipe.exports[0].address = a.group(&[(entry, vec![])], 0);
-    a.recipe.launch.grants.push(GrantBinding {
-        ordinal: 0,
-        kind: GrantKind::Foreign,
-        values: vec!["app@1/main/I".into()],
-        archive: None,
-        policy: None,
-    });
-    pack_fixture(&mut a);
+    let mut a = Fixture::packed_foreign();
     let mut b = Fixture::leaf();
-    pack_fixture(&mut b);
+    b.pack();
     let run = |session: &Verdicts, fixture: &Fixture| {
         registered_work(&harness, session, fixture, limits())
     };
+    // The failed request reaches WF before the grant mismatch. Neither
+    // body nor pack facts may escape that request.
+    let grants = std::mem::take(&mut a.recipe.launch.grants);
+    assert!(matches!(
+        run(&session, &a),
+        Err(AdmissionError::Binding(
+            "launch grant ordinals differ from entry parameters"
+        ))
+    ));
+    a.recipe.launch.grants = grants;
     assert_eq!(run(&session, &a).unwrap(), (1, 0));
     assert_eq!(run(&session, &b).unwrap(), (1, 0));
     assert_eq!(run(&session, &a).unwrap(), (0, 1));
+    let denied = std::collections::BTreeSet::new();
+    let approval = |passes| {
+        registered_with_policy(
+            &harness,
+            passes,
+            &a,
+            limits(),
+            &NativeSemantics,
+            Some(&denied),
+        )
+        .unwrap_err()
+    };
+    let why = approval(&session);
+    assert!(matches!(why, AdmissionError::Refused(_)));
+    assert_eq!(
+        why.to_string(),
+        approval(&Verdicts::new(COMPILER)).to_string()
+    );
     assert_eq!(run(&shared, &a).unwrap(), (1, 0));
     assert_eq!(run(&shared, &a).unwrap(), (0, 0));
     assert_eq!(
@@ -859,17 +843,28 @@ fn private_runtime_reauthenticates_packs_and_rechecks_grants() {
 fn private_runtime_requires_exact_pair_order_and_annexes() {
     let harness = Harness::new(LARGE);
     let session = Verdicts::private_session(COMPILER);
-    let mut fixture = Fixture::new("entry");
-    let leaf = fixture.body("leaf", "()", "", "return");
-    let target = fixture.group(&[(leaf, vec![])], 0);
-    let entry = fixture.body("entry", "()", &uses("leaf"), "call f1 g0 ()\nreturn");
-    fixture.recipe.exports[0].address =
-        fixture.group(&[(entry, vec![Binding::External(target)])], 0);
-    pack_fixture(&mut fixture);
+    let mut fixture = Fixture::packed_call();
     let run =
         |passes: &Verdicts, fixture: &Fixture| registered_work(&harness, passes, fixture, limits());
     assert_eq!(run(&session, &fixture).unwrap(), (2, 0));
     assert_eq!(run(&session, &fixture).unwrap(), (0, 1));
+    let unavailable = TestSemantics {
+        version: 1,
+        disabled: Some(EngineTag::Terminator(3)),
+    };
+    let engine = |passes| {
+        registered_with_policy(&harness, passes, &fixture, limits(), &unavailable, None)
+            .unwrap_err()
+    };
+    let why = engine(&session);
+    assert!(matches!(
+        why,
+        AdmissionError::Unsupported("engine operation tag")
+    ));
+    assert_eq!(
+        why.to_string(),
+        engine(&Verdicts::new(COMPILER)).to_string()
+    );
     let refused = |fixture: &Fixture| {
         let warm = run(&session, fixture).unwrap_err();
         let cold = run(&Verdicts::new(COMPILER), fixture).unwrap_err();

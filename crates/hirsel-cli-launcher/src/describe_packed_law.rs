@@ -433,3 +433,167 @@ fn verify_packed_launch_and_cached_describe(
         .unwrap();
     assert_eq!(removed, 3);
 }
+
+#[test]
+fn private_writer_replays_only_authenticated_packs() {
+    use hirsel_core_driver::{
+        code_admission::{AdmissionLimits, ObjectKey, ObjectKind},
+        test_fixtures::admission::{Fixture, limits, read_need},
+    };
+    use hirsel_core_layout::{Arch, Target};
+    use std::{
+        io::{BufRead, BufReader},
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        sync::atomic::AtomicBool,
+    };
+
+    const CHILD: &str = "HIRSEL_PACK_ADMISSION_LAW_CHILD";
+    if let Some(mode) = std::env::var_os(CHILD) {
+        let args = if mode == "resident" {
+            vec![mode]
+        } else {
+            vec![]
+        };
+        return crate::run_packed_writer(hirsel_compiler_id::IDENTITY, &args).unwrap();
+    }
+
+    // Use the writer's inherited control channel in both modes. A recognized
+    // non-host target stops a successful admission just before code generation.
+    // No failed control may reach that point or return a launchable product.
+    let target = match hirsel_core_driver::host::HOST_TARGET.arch() {
+        Arch::X86_64 => Target::Aarch64Linux,
+        Arch::Aarch64 => Target::X86_64Linux,
+    };
+    let run = |private| {
+        let (mut control, inherited) = UnixStream::pair().unwrap();
+        let (trace, output) = UnixStream::pair().unwrap();
+        trace.set_read_timeout(limits().timeout).unwrap();
+        let mut lines = BufReader::new(trace).lines();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "describe::packed_law::private_writer_replays_only_authenticated_packs",
+                "--nocapture",
+            ])
+            .env(CHILD, if private { "private" } else { "resident" })
+            .env(
+                hirsel_core_ids::dev_diag::DevDiag::TraceRequestPhases
+                    .key()
+                    .unwrap(),
+                "1",
+            )
+            .stdin(Stdio::from(OwnedFd::from(inherited)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(OwnedFd::from(output)))
+            .spawn()
+            .unwrap();
+        let mut submit = |fixture: &mut Fixture, limits: AdmissionLimits| {
+            fixture.recipe.launch.target = target.triple().into();
+            let (client, peer) = UnixStream::pair().unwrap();
+            crate::fd_message::write_message(&mut control, &[], &[peer.as_raw_fd()]).unwrap();
+            drop(peer);
+            let (root, offer) = fixture.request();
+            let result = crate::packed_writer::build(
+                client,
+                root,
+                &limits,
+                Instant::now() + limits.timeout.unwrap(),
+                &AtomicBool::new(false),
+                |stream| {
+                    stream.write_all(&offer)?;
+                    if let Some(keys) = read_need(stream) {
+                        // A corrupt frame can close the socket before a separate end marker.
+                        stream.write_all(&fixture.objects(&keys))?;
+                    }
+                    Ok(())
+                },
+            );
+            assert!(result.is_err(), "unexpected packed product");
+            let mut reason = None;
+            let work = loop {
+                let line = lines
+                    .next()
+                    .expect("writer exited before tracing admission")
+                    .unwrap();
+                if let Some(why) = line.strip_prefix("packed compiler request: ") {
+                    reason = Some(why.to_owned());
+                }
+                if let Some(data) = line.strip_prefix("hirsel-request-phases ") {
+                    let event: serde_json::Value = serde_json::from_str(data).unwrap();
+                    assert_eq!(event["pid"], child.id());
+                    break event["work"].clone();
+                }
+            };
+            assert!(
+                work.get("packed products built").is_none()
+                    && work.get("packed products opened").is_none()
+            );
+            (
+                reason.unwrap(),
+                work["admission packs reused"].as_u64().unwrap_or(0),
+            )
+        };
+        let mut a = Fixture::packed_call();
+        let mut b = Fixture::packed_foreign();
+        let (mut c, claim) = Fixture::constant(5, None);
+        c.pack();
+        let (mut wrong, _) = Fixture::constant(6, Some(claim));
+        wrong.pack();
+        const ACCEPTED: &str = "packed compiler requires a local target";
+        assert_eq!(submit(&mut a, limits()), (ACCEPTED.into(), 0));
+        assert_eq!(submit(&mut b, limits()), (ACCEPTED.into(), 0));
+        assert_eq!(
+            submit(&mut a, limits()),
+            (ACCEPTED.into(), u64::from(private))
+        );
+        assert_eq!(submit(&mut c, limits()), (ACCEPTED.into(), 0));
+
+        let mut failures = Vec::new();
+        let mut refuse = |fixture: &mut Fixture, limits, expected: &str, replay: bool| {
+            let (why, hits) = submit(fixture, limits);
+            assert!(why.starts_with(expected), "{why}");
+            assert_eq!(hits, u64::from(private && replay), "{why}");
+            failures.push(why);
+        };
+        let pack = ObjectKey {
+            kind: ObjectKind::Body,
+            hash: a.recipe.packs[0].hash,
+        };
+        a.objects.get_mut(&pack).unwrap()[0] ^= 1;
+        refuse(&mut a, limits(), "Hash(", false);
+        a.objects.get_mut(&pack).unwrap()[0] ^= 1;
+        a.recipe.bodies.reverse();
+        refuse(
+            &mut a,
+            limits(),
+            "Malformed(unordered body references)",
+            false,
+        );
+        a.recipe.bodies.reverse();
+        refuse(&mut wrong, limits(), "Binding(a value object differs", true);
+        refuse(
+            &mut a,
+            AdmissionLimits {
+                edges: 1,
+                ..limits()
+            },
+            "Limit(Edges",
+            false,
+        );
+        b.recipe.launch.grants.clear();
+        refuse(
+            &mut b,
+            limits(),
+            "Binding(launch grant ordinals differ",
+            true,
+        );
+        assert_eq!(
+            submit(&mut a, limits()),
+            (ACCEPTED.into(), u64::from(private))
+        );
+        drop(control);
+        assert!(child.wait().unwrap().success());
+        failures
+    };
+    assert_eq!(run(true), run(false));
+}

@@ -321,9 +321,7 @@ pub(super) fn verify_packs<'a>(
             budget.charge_slots(range.edges)?;
             if let VerifyCore::Runtime(rows) = verifier {
                 hirsel_meter::trace::count("admission body WF checks", range.verdicts.len() as u64);
-                for key in range.verdicts {
-                    rows.record(key);
-                }
+                rows.record(range.verdicts);
             }
             for tag in range.tags {
                 if engine_error.is_none()

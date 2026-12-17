@@ -473,9 +473,6 @@ fn verify_frames<A>(
     budget
         .check()
         .map_err(|e| AdmissionError::from(e).with_limit_context(Some(root), None, None))?;
-    if let Some(runtime) = runtime {
-        runtime.commit();
-    }
     let live = identity_ids
         .iter()
         .map(|ids| 1 + ids.slots.len())
