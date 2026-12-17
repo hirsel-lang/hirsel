@@ -1,5 +1,6 @@
-use super::super::session::Launch;
+use super::super::session::{Group, Launch, Role};
 use hirsel_rt_host::secret::rights::Workspace;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,35 @@ impl WorkspaceSettings {
 pub(in crate::launcher) struct WorkspacePool {
     bytes: u64,
     reserve: u64,
-    lent: Mutex<u64>,
+    ledger: Mutex<Ledger>,
+}
+
+#[derive(Default)]
+struct Ledger {
+    lent: u64,
+    groups: BTreeMap<Group, Budget>,
+}
+
+struct Budget {
+    ceiling: Option<u64>,
+    serving: BTreeMap<u64, Debit>,
+}
+
+struct Debit {
+    root: u64,
+    loan: u64,
+}
+
+impl Budget {
+    fn room(&self) -> u64 {
+        self.serving
+            .values()
+            .fold(self.ceiling.unwrap_or(u64::MAX), |room, debit| {
+                room.checked_sub(debit.root)
+                    .and_then(|n| n.checked_sub(debit.loan))
+                    .expect("admitted commitments")
+            })
+    }
 }
 
 impl WorkspacePool {
@@ -46,7 +75,7 @@ impl WorkspacePool {
         Arc::new(Self {
             bytes: settings.bytes,
             reserve: settings.reserve,
-            lent: Mutex::new(0),
+            ledger: Mutex::default(),
         })
     }
 
@@ -54,24 +83,100 @@ impl WorkspacePool {
         self.bytes.saturating_sub(self.reserve)
     }
 
-    fn take(&self, bytes: u64, closing: bool) -> Result<(), u64> {
-        let mut lent = self.lent.lock().unwrap_or_else(|e| e.into_inner());
-        let usable = self.usable();
-        let kept = if closing { 0 } else { self.reserve };
-        let available = self.bytes.saturating_sub(kept).saturating_sub(*lent);
-        if bytes > usable {
-            return Err(usable.min(available));
+    fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(in crate::launcher) fn reserve(
+        self: &Arc<Self>,
+        launch: &Launch,
+        root: u64,
+    ) -> Result<Arc<Reservation>, u64> {
+        let Role::Serving(generation) = launch.mode.role() else {
+            return Err(0);
+        };
+        let mut ledger = self.lock();
+        let ceiling = launch.memory;
+        let room = match ledger.groups.get(&launch.group) {
+            Some(group) if group.ceiling != ceiling || group.serving.contains_key(&generation) => {
+                return Err(0);
+            }
+            Some(group) => group.room(),
+            None => ceiling.unwrap_or(u64::MAX),
+        };
+        if root > room {
+            return Err(room);
         }
+        let group = ledger
+            .groups
+            .entry(launch.group.clone())
+            .or_insert_with(|| Budget {
+                ceiling,
+                serving: BTreeMap::new(),
+            });
+        group.serving.insert(generation, Debit { root, loan: 0 });
+        Ok(Arc::new(Reservation {
+            pool: self.clone(),
+            group: launch.group.clone(),
+            generation,
+        }))
+    }
+}
+
+pub(in crate::launcher) struct Reservation {
+    pool: Arc<WorkspacePool>,
+    group: Group,
+    generation: u64,
+}
+
+impl Reservation {
+    fn lend(&self, bytes: u64, closing: bool, state: &mut HoldState) -> Result<u64, u64> {
+        let mut ledger = self.pool.lock();
+        let usable = self.pool.usable();
+        let limit = if closing { self.pool.bytes } else { usable };
+        let pool_room = usable.min(limit.saturating_sub(ledger.lent));
+        let group = &ledger.groups[&self.group];
+        let available = group.room().min(pool_room);
         if bytes > available {
             return Err(available);
         }
-        *lent += bytes;
-        Ok(())
+        let lent = ledger.lent.checked_add(bytes).ok_or(available)?;
+        let group = ledger.groups.get_mut(&self.group).unwrap();
+        let debit = group.serving.get_mut(&self.generation).unwrap();
+        debit.loan = debit.loan.checked_add(bytes).ok_or(available)?;
+        if bytes != 0 && state.since.is_none() {
+            state.since = Some(Instant::now());
+        }
+        let ceiling = group.ceiling.unwrap_or(u64::MAX);
+        ledger.lent = lent;
+        Ok(ceiling)
     }
 
-    fn put(&self, bytes: u64) {
-        let mut lent = self.lent.lock().unwrap_or_else(|e| e.into_inner());
-        *lent = lent.saturating_sub(bytes);
+    fn repay(&self, amount: Option<u64>, state: &mut HoldState) {
+        let mut ledger = self.pool.lock();
+        let group = ledger.groups.get_mut(&self.group).unwrap();
+        let debit = group.serving.get_mut(&self.generation).unwrap();
+        let bytes = amount.unwrap_or(debit.loan);
+        let Some(remaining) = debit.loan.checked_sub(bytes) else {
+            return;
+        };
+        debit.loan = remaining;
+        if debit.loan == 0 {
+            state.since = None;
+        }
+        ledger.lent = ledger.lent.checked_sub(bytes).expect("pool loan return");
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut ledger = self.pool.lock();
+        let group = ledger.groups.get_mut(&self.group).unwrap();
+        let debit = group.serving.remove(&self.generation).unwrap();
+        debug_assert_eq!(debit.loan, 0);
+        if group.serving.is_empty() {
+            ledger.groups.remove(&self.group);
+        }
     }
 }
 
@@ -81,7 +186,6 @@ pub(in crate::launcher) struct Hold {
 
 #[derive(Default)]
 struct HoldState {
-    lent: u64,
     since: Option<Instant>,
     stopping: Option<Instant>,
     killed: bool,
@@ -118,9 +222,7 @@ impl Hold {
 }
 
 pub(in crate::launcher) struct SeatWorkspace {
-    pool: Arc<WorkspacePool>,
-    ceiling: u64,
-    root_limit: u64,
+    root: Result<Arc<Reservation>, u64>,
     hold: Arc<Hold>,
 }
 
@@ -131,13 +233,15 @@ impl SeatWorkspace {
         root_limit: u64,
     ) -> Self {
         Self {
-            pool,
-            ceiling: launch.memory.unwrap_or(u64::MAX),
-            root_limit,
+            root: pool.reserve(launch, root_limit),
             hold: Arc::new(Hold {
-                state: Mutex::new(HoldState::default()),
+                state: Mutex::default(),
             }),
         }
+    }
+
+    pub(in crate::launcher) fn reservation(&self) -> Result<Arc<Reservation>, u64> {
+        self.root.clone()
     }
 
     pub(in crate::launcher) fn hold(&self) -> Arc<Hold> {
@@ -147,38 +251,73 @@ impl SeatWorkspace {
 
 impl Workspace for SeatWorkspace {
     fn lend(&self, bytes: u64) -> Result<u64, u64> {
+        let root = self.reservation()?;
         let mut state = self.hold.state.lock().unwrap_or_else(|e| e.into_inner());
-        let room = self
-            .ceiling
-            .saturating_sub(self.root_limit.saturating_add(state.lent));
-        let closing = state.stopping.is_some();
-        if bytes > room {
-            return Err(room);
-        }
-        self.pool
-            .take(bytes, closing)
-            .map_err(|available| available.min(room))?;
-        if state.lent == 0 && bytes > 0 {
-            state.since = Some(Instant::now());
-        }
-        state.lent += bytes;
-        Ok(self.ceiling)
+        root.lend(bytes, state.stopping.is_some(), &mut state)
     }
 
     fn repay(&self, bytes: u64) {
-        let mut state = self.hold.state.lock().unwrap_or_else(|e| e.into_inner());
-        let back = bytes.min(state.lent);
-        state.lent -= back;
-        self.pool.put(back);
-        if state.lent == 0 {
-            state.since = None;
+        if let Ok(root) = &self.root {
+            let mut state = self.hold.state.lock().unwrap_or_else(|e| e.into_inner());
+            root.repay(Some(bytes), &mut state);
         }
     }
 }
 
 impl Drop for SeatWorkspace {
     fn drop(&mut self) {
-        let state = self.hold.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.pool.put(state.lent);
+        if let Ok(root) = &self.root {
+            let mut state = self.hold.state.lock().unwrap_or_else(|e| e.into_inner());
+            root.repay(None, &mut state);
+        }
     }
+}
+
+#[test]
+fn seat_destruction_clears_only_the_residual_loan_before_root_retirement() {
+    use crate::launcher::session::{Mode, tests::serve_fixture};
+    let pool = WorkspacePool::new(WorkspaceSettings {
+        bytes: 100,
+        reserve: 10,
+        hold_ms: 1000,
+    });
+    let launch = |generation| Launch {
+        group: Group {
+            name: "child".into(),
+            incarnation: 3,
+        },
+        mode: Mode::Serving(generation, serve_fixture(0, None)),
+        assembly: vec![0; 32],
+        args: Vec::new(),
+        recording: None,
+        generation: [0; 32],
+        place: None,
+        seat: None,
+        memory: Some(200),
+        core_allowances: None,
+        net_allowances: None,
+    };
+    let a = SeatWorkspace::new(pool.clone(), &launch(1), 60);
+    let b = SeatWorkspace::new(pool.clone(), &launch(2), 60);
+    let root = a.reservation().unwrap();
+    let balances = || {
+        let ledger = pool.lock();
+        (ledger.lent, ledger.groups[&launch(1).group].room())
+    };
+    assert_eq!(a.lend(50), Ok(200));
+    assert_eq!(b.lend(31), Err(30));
+    assert_eq!(b.lend(30), Ok(200));
+    assert_eq!(balances(), (80, 0));
+    a.repay(20);
+    assert_eq!(balances(), (60, 20));
+    drop(a);
+    assert_eq!(balances(), (30, 50));
+    drop(root);
+    assert_eq!(balances(), (30, 110));
+    assert_eq!(b.lend(61), Err(60));
+    assert_eq!(b.lend(60), Ok(200));
+    drop(b);
+    let ledger = pool.lock();
+    assert_eq!(ledger.lent, 0);
+    assert!(ledger.groups.is_empty());
 }
