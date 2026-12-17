@@ -84,8 +84,9 @@ the module.
 **Policy bits.** Bit 0: the code carries tape recording instrumentation. Every other bit is zero. A pool
 installs a module only when its policy bits equal the pool's.
 
-**Density.** The Cranelift backend links at edit density and the LLVM backend at packed
-density. Packed tables have one slot per item. At edit density the linker reserves
+**Density.** Installed and exported modules use packed density on both backends.
+Only a development link that retains its layout for in-place edits uses edit density.
+Packed tables have one slot per item. At edit density the linker reserves
 the power of two at least twice the count for cell tables and section capacities,
 except that a module with a serving factory always packs its text cells. This keeps
 unused slots out of the code slab. Edits that preserve the text cell keys, alignments

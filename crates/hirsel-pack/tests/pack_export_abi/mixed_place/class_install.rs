@@ -151,12 +151,7 @@ pub(super) fn exercise(artifacts: &Path) {
             admit_prepare(&prepare, &altered).err(),
             Some(Refusal::NotAdmitted)
         );
-        if Module::parse(&bytes).unwrap().header.density == hirsel_mod::Density::Edit {
-            let again = admit(&recipe, &altered).unwrap();
-            assert!(Arc::ptr_eq(again.bindings(), installed.bindings()));
-        } else {
-            assert_eq!(admit(&recipe, &altered).err(), Some(Refusal::NotAdmitted));
-        }
+        assert_eq!(admit(&recipe, &altered).err(), Some(Refusal::NotAdmitted));
         let module = Module::parse(&bytes).unwrap();
         let entries = module.geometry().file().sections[hirsel_mod::SectionId::Entries as usize].0;
         for (old, new) in [

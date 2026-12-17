@@ -17,6 +17,29 @@ fn live(
     pool.live_place(recipe, digest).unwrap()
 }
 
+fn assert_installed_size(bytes: &[u8], module: &hirsel_mod::Module<'_>) {
+    assert_eq!(module.header.density, hirsel_mod::Density::Packed);
+    // Only the front, block digests and eight-byte section alignment
+    // may add to the populated records of an installed image.
+    let used = [
+        module.text().len(),
+        module.data().len(),
+        4 * module.imports().len(),
+        16 * module.text_fixups().len(),
+        16 * module.data_fixups().len(),
+        80 * module.entry_records().len(),
+        12 * module.spans().len(),
+        module.spans().map(|(_, name)| name.len()).sum(),
+        module.cfi().len(),
+        module.sites().len(),
+    ];
+    let sections: usize = used
+        .into_iter()
+        .map(|len| len.next_multiple_of(8) + 32 * len.div_ceil(hirsel_mod::BLOCK))
+        .sum();
+    assert_eq!(bytes.len(), module.geometry().file().front + sections);
+}
+
 pub(super) fn exercise(images: &[(Vec<u8>, ServingRecipe)]) {
     let pool = installer(Mask::PROVIDER);
     let digests: Vec<_> = images
@@ -46,22 +69,21 @@ pub(super) fn exercise(images: &[(Vec<u8>, ServingRecipe)]) {
 
     let tamper = |bytes: &[u8]| {
         let module = hirsel_mod::Module::parse(bytes).unwrap();
+        assert_installed_size(bytes, &module);
         let text = module.geometry().file().sections[hirsel_mod::SectionId::Text as usize].0;
         let mut tampered = bytes.to_vec();
         tampered[text] ^= 1;
-        (module.header.density, tampered)
+        tampered
     };
-    let (density, tampered) = tamper(bytes);
-    assert_eq!(density, hirsel_mod::Density::Edit);
-    assert!(same(
-        &pool.install_place(recipe, &tampered, digest).unwrap(),
-        &held[0]
-    ));
+    let tampered = tamper(bytes);
+    assert_eq!(
+        pool.install_place(recipe, &tampered, digest).err(),
+        Some(Refusal::NotAdmitted)
+    );
     let (packed, packed_recipe) = &images[1];
     pool.install_place(packed_recipe, packed, digests[1])
         .unwrap();
-    let (density, packed_tampered) = tamper(packed);
-    assert_eq!(density, hirsel_mod::Density::Packed);
+    let packed_tampered = tamper(packed);
     assert_eq!(
         pool.install_place(packed_recipe, &packed_tampered, digests[1])
             .err(),

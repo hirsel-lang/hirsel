@@ -459,20 +459,7 @@ fn assemble_place_closure(
             waits: prepare_recipe.entry.waits,
         },
     ];
-    let header = hirsel_mod::Header {
-        target,
-        backend: match options.backend {
-            Backend::Cranelift => hirsel_mod::Backend::Cranelift,
-            Backend::Llvm => hirsel_mod::Backend::Llvm,
-        },
-        policy: u64::from(options.recording),
-        abi: hirsel_mod::abi(),
-        compiler: options.compiler.0,
-        coreir: root,
-        text_align: 64,
-        data_align: 64,
-        density: options.backend.density(),
-    };
+    let header = options.module_header(target, root);
     let mut table = module_link::Binding {
         schema,
         prepare: Some(prepare_recipe.entry.descriptor),
@@ -775,7 +762,10 @@ fn assemble_place_closure(
             probe.sample("link", 0, 0);
         }
         module_link::link_members_in_place(
-            header,
+            hirsel_mod::Header {
+                density: hirsel_mod::Density::Edit,
+                ..header
+            },
             &inputs,
             &link_roots,
             &link_local_callables,

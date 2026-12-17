@@ -114,16 +114,7 @@ impl std::str::FromStr for Backend {
 pub use crate::native_stop::NativeStop;
 /// Dev Cranelift allocator totals of this process (`hirsel-build-work`).
 pub use hirsel_cranelift::core::allocator_counts as cranelift_allocator_counts;
-impl Backend {
-    /// How a module this backend builds places its cells: a development backend leaves
-    /// room for edits, a release backend packs.
-    pub fn density(self) -> hirsel_mod::Density {
-        match self {
-            Self::Cranelift => hirsel_mod::Density::Edit,
-            Self::Llvm => hirsel_mod::Density::Packed,
-        }
-    }
-}
+
 /// The libLLVM an LLVM object's key takes (`tool_inputs::llvm_library`):
 /// none for Cranelift, which is part of the compiler executable.
 fn engine_library(backend: Backend) -> io::Result<Option<ContentHash>> {

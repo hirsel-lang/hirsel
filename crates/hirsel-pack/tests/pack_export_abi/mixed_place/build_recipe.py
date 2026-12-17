@@ -1,7 +1,9 @@
 """Build the independent, cold Serve references for the retained-link laws."""
+import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -60,15 +62,25 @@ def build(arm, part, output, core, base, packages=None):
             (package / "main.hirsel").write_text(text)
             (directory / "main.hirsel").write_text(text)
             with tempfile.TemporaryDirectory(dir=work) as cache:
-                result = subprocess.run(
-                    [driver, "build", package, "--locked", "--backend", "cranelift",
-                     "--emit", "module", "--entry", "local/mixed@1/main/main",
-                     "-o", directory / "place.mod", "--code-store", directory / "release", *libraries],
-                    cwd=work, env=dict(env, XDG_CACHE_HOME=cache, HIRSEL_TRACE_REQUEST_PHASES="1"),
-                    stderr=subprocess.PIPE)
-                if result.returncode:
+                # Compare the retained link with the first build of a fresh dev
+                # session. A public module build packs its image for installation.
+                args = ["build", package, "--locked", "--backend", "cranelift",
+                        "--emit", "module", "--entry", "local/mixed@1/main/main",
+                        "-o", directory / "place.mod", "--code-store", directory / "release", *libraries]
+                client, worker = socket.socketpair()
+                with client, client.makefile("rb") as stream:
+                    with worker:
+                        request = json.dumps([list(map(str, args)), {"Build": None}])
+                        client.sendall(request.encode() + b"\n")
+                        client.shutdown(socket.SHUT_WR)
+                        result = subprocess.run(
+                            [driver, "--dev-build-worker"], stdin=worker, cwd=work,
+                            env=dict(env, XDG_CACHE_HOME=cache, HIRSEL_TRACE_REQUEST_PHASES="1"),
+                            stderr=subprocess.PIPE)
+                    replies = [json.loads(line) for line in stream]
+                if result.returncode or not replies or "Built" not in replies[-1].get("Finished", {}):
                     sys.stderr.buffer.write(result.stderr)
-                    result.check_returncode()
+                    raise RuntimeError(f"cold dev build failed: {result.returncode} {replies}")
                 (directory / "trace").write_bytes(result.stderr)
 
 

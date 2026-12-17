@@ -308,6 +308,8 @@ impl NativeOptions {
         options
     }
 
+    /// One-shot links pack the image. Only the in-place Place linker needs
+    /// spare cells and section capacity for its next edit.
     pub(crate) fn module_header(
         &self,
         target: hirsel_core_layout::Target,
@@ -325,7 +327,7 @@ impl NativeOptions {
             coreir,
             text_align: 64,
             data_align: 64,
-            density: self.backend.density(),
+            density: hirsel_mod::Density::Packed,
         }
     }
 

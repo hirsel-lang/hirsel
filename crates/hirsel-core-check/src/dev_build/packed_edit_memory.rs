@@ -47,20 +47,64 @@ fn packed_body_edits_keep_the_worker_bounded() {
     let app = dir.path().join("app");
     let originals = ["main.hirsel", "auth.hirsel"]
         .map(|file| (file, fs::read_to_string(app.join(file)).unwrap()));
-    let (parent, socket) = UnixStream::pair().unwrap();
+    let worker = |cache: &str, log: &Path| {
+        let (parent, socket) = UnixStream::pair().unwrap();
+        let child = Command::new(&hirsel)
+            .current_dir(&app)
+            .arg("--dev-build-worker")
+            .env("XDG_CACHE_HOME", dir.path().join(cache))
+            .env("HIRSEL_MEMORY_LIMIT", "4G")
+            .env("HIRSEL_TRACE_REQUEST_PHASES", "1")
+            .stdin(Stdio::from(OwnedFd::from(socket)))
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(log).unwrap())
+            .spawn()
+            .unwrap();
+        (child, BufReader::new(parent))
+    };
+    let build = |channel: &mut BufReader<UnixStream>,
+                 store: &str,
+                 image: &Path,
+                 active: Value,
+                 log: &Path| {
+        let args = json!([
+            "build",
+            ".",
+            "--backend",
+            "cranelift",
+            "--store",
+            dir.path().join(store),
+            "--emit",
+            "module",
+            "--code-store",
+            dir.path().join("code"),
+            "--output",
+            image
+        ]);
+        writeln!(channel.get_mut(), "{}", json!([args, { "Build": active }])).unwrap();
+        let mut reply = String::new();
+        loop {
+            reply.clear();
+            channel.read_line(&mut reply).unwrap();
+            let response = serde_json::from_str::<Value>(&reply).unwrap_or(Value::Null);
+            if response.get("Admitted").is_some() {
+                continue;
+            }
+            break response["Finished"]
+                .get("Built")
+                .cloned()
+                .unwrap_or_else(|| {
+                    let log = fs::read_to_string(log).unwrap();
+                    let lines = log.lines().collect::<Vec<_>>();
+                    panic!(
+                        "dev reply {reply}: {}",
+                        lines[lines.len().saturating_sub(30)..].join("\n")
+                    )
+                });
+        }
+    };
     let log = dir.path().join("worker.log");
-    let mut child = Command::new(&hirsel)
-        .current_dir(&app)
-        .arg("--dev-build-worker")
-        .env("XDG_CACHE_HOME", dir.path().join("cache"))
-        .env("HIRSEL_MEMORY_LIMIT", "4G")
-        .env("HIRSEL_TRACE_REQUEST_PHASES", "1")
-        .stdin(Stdio::from(OwnedFd::from(socket)))
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(&log).unwrap())
-        .spawn()
-        .unwrap();
-    let mut channel = BufReader::new(parent);
+    let (child, mut channel) = worker("cache", &log);
     let mut active = Value::Null;
     let mut previous_root = None;
     let mut resident_image = None;
@@ -69,37 +113,7 @@ fn packed_body_edits_keep_the_worker_bounded() {
             edit(&app, &originals, generation);
         }
         let image = dir.path().join("gen.mod");
-        let args = vec![
-            json!("build"),
-            json!("."),
-            json!("--backend"),
-            json!("cranelift"),
-            json!("--store"),
-            json!(dir.path().join("compiler")),
-            json!("--emit"),
-            json!("module"),
-            json!("--code-store"),
-            json!(dir.path().join("code")),
-            json!("--output"),
-            json!(image),
-        ];
-        writeln!(channel.get_mut(), "{}", json!([args, { "Build": active }])).unwrap();
-        let mut reply = String::new();
-        channel.read_line(&mut reply).unwrap();
-        let log_tail = || {
-            let log = fs::read_to_string(&log).unwrap();
-            let lines = log.lines().collect::<Vec<_>>();
-            lines[lines.len().saturating_sub(30)..].join("\n")
-        };
-        if reply.is_empty() {
-            let status = child.wait().unwrap();
-            panic!("generation {generation}: worker {status}:\n{}", log_tail());
-        }
-        let reply: Value = serde_json::from_str(&reply).unwrap();
-        let key = reply
-            .get("Built")
-            .unwrap_or_else(|| panic!("{reply}: {}", log_tail()));
-        active = key.clone();
+        active = build(&mut channel, "compiler", &image, active, &log);
         let bytes = fs::read(&image).unwrap();
         let module = hirsel_mod::Module::parse(&bytes).unwrap();
         assert_ne!(previous_root, Some(module.header.coreir));
@@ -156,31 +170,17 @@ fn packed_body_edits_keep_the_worker_bounded() {
         }
     }
     let clean = dir.path().join("clean.mod");
-    let args = vec![
-        "build".into(),
-        ".".into(),
-        "--backend".into(),
-        "cranelift".into(),
-        "--store".into(),
-        dir.path().join("clean-compiler").into_os_string(),
-        "--emit".into(),
-        "module".into(),
-        "--code-store".into(),
-        dir.path().join("code").into_os_string(),
-        "--output".into(),
-        clean.clone().into_os_string(),
-    ];
-    let result = Command::new(&hirsel)
-        .current_dir(&app)
-        .env("XDG_CACHE_HOME", dir.path().join("clean-cache"))
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+    let clean_log = dir.path().join("clean.log");
+    let (mut fresh, mut channel) = worker("clean-cache", &clean_log);
+    build(
+        &mut channel,
+        "clean-compiler",
+        &clean,
+        Value::Null,
+        &clean_log,
     );
+    drop(channel);
+    assert!(fresh.wait().unwrap().success());
     assert_eq!(
         resident_image,
         Some(hirsel_mod::digest(&fs::read(clean).unwrap()))
