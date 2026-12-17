@@ -13,8 +13,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE = Path(__file__).with_name("fixtures") / "front.tar.gz"
-REVISION = "04e9d28c7e63cc39b9560578759180ae5db91000"
-SHA256 = "3c145b3c7cb3a871526c23fb1f60a0cc7458ddfe6fc7aa2925bfd944ab36c76c"
+REVISION = "3603cd07a6eeef550051a168a973c31c15740dbe"
+SHA256 = "dfc6840857ed72fd6c8b1bdcf51247cb2dfd1e28a1cbf405a4de6c200979b2d9"
 DRIVER_CASES = (
     "front_reload_fixture::direct_front_coalesces_hup_and_retains_its_listeners",
     "front_reload_fixture::front_hup_law::hup_reloads_the_compiled_front_and_coalesces_wakes",
