@@ -192,7 +192,16 @@ fn m2_requires_exact_closure() {
         matches!(error, AdmissionError::Extra(hash) if hash == extra_body.body.hash),
         "M2 unreachable body refused: {error:?}"
     );
+    let main_group = fixture.recipe.groups[0].hash;
     fixture.group(&[(extra_body, vec![])], 0);
+    let extra_group = fixture
+        .recipe
+        .groups
+        .iter()
+        .find(|row| row.hash != main_group)
+        .unwrap()
+        .hash;
+    publication::reachability(&fixture, extra_group);
     let error = failure(harness.admit(&fixture));
     assert!(
         matches!(error, AdmissionError::Extra(_)),

@@ -1,0 +1,251 @@
+fn append_text(mut out: Bytes, s: String) {
+    let mut n = string.byte_len(s)
+    while n >= 128 {
+        let v: u8 = int.truncate(n)
+        list.push(mut out, v | 128)
+        n = n >> 7
+    }
+    list.push(mut out, int.truncate(n))
+    list.append(mut out, string.as_bytes(s))
+}
+
+fn foreign_code(raw: Bytes, start: u64, end: u64, code: ForeignCode, prefix: String) -> Result[Bytes, AdmissionError] {
+    if let Wasm(module: pin, imports: _) = view code {
+        let mut at = start+32
+        let _ = number(raw, mut at)?
+        let mut suffix: Bytes = list.new()
+        append_text(mut suffix, prefix)
+        let h = hash_parts("hirsel.contained-imports.v4", list.slice(raw, at, end), suffix)
+        let mut out = pin_bytes(pin.hash)
+        list.append(mut out, pin_bytes(h))
+        return Ok(take out)
+    }
+    // Archive-set identity includes the thread and each target row but
+    // excludes the recipe's target count.
+    let mut at = start+1
+    let _ = number(raw, mut at)?
+    let mut h = std.sha256.start()
+    std.sha256.add(mut h, raw, start, start+1)
+    std.sha256.add(mut h, raw, at, end)
+    Ok(pin_bytes(std.sha256.finish(h)))
+}
+
+fn foreign_name(path: String) -> Result[String, AdmissionError] {
+    let b = string.as_bytes(path)
+    let mut pos = list.len(b)
+    while pos > 0 && b[pos-1] != b'/' { pos -= 1 }
+    let mut out: Bytes = list.new()
+    while pos < list.len(b) {
+        if b[pos] == b'%' {
+            if list.len(b)-pos < 3 { return Error(noncanonical()) }
+            let ch = (hex_nibble(b[pos+1])? << 4) | hex_nibble(b[pos+2])?
+            list.push(mut out, ch)
+            pos += 3
+        } else {
+            list.push(mut out, b[pos])
+            pos += 1
+        }
+    }
+    let Ok(take name) = string.from_utf8(take out) else { return Error(noncanonical()) }
+    Ok(take name)
+}
+
+fn foreign_address(header: Bytes, id: Identity, code: ForeignCode, prefix: String, pin: Bytes) -> Result[Inline[u8, 32], AdmissionError] {
+    let name = foreign_name(id.definition)?
+    let mut symbol = "\(prefix)\(name)"
+    let mut domain = "hirsel.code-foreign.v1"
+    if let Wasm(module: _, imports: table) = view code {
+        domain = "hirsel.code-contained.v2"
+        for pair in table.exports {
+            let (key, value) = view pair
+            if key == name { symbol = string.from(value) }
+        }
+    }
+    let mut tail: Bytes = list.new()
+    append_text(mut tail, symbol)
+    list.append(mut tail, pin)
+    Ok(hash_parts(domain, header, tail))
+}
+
+fn require_archive(recipe: Recipe, obj: ObjectRef, mut used: Bytes) -> Result[(), AdmissionError] {
+    let mut lo = 0u64
+    let mut hi = list.len(recipe.archives)
+    while lo < hi {
+        let i = lo + (hi-lo)/2
+        let row = view recipe.archives[i]
+        match hash_order(row.hash, obj.hash) {
+            Less => { lo = i+1 },
+            Greater => { hi = i },
+            Equal => {
+                if row.len != obj.len { return Error(Binding("inconsistent lengths for a foreign archive")) }
+                used[i] = 1
+                return Ok(())
+            },
+        }
+    }
+    Error(Missing(obj.hash))
+}
+
+fn archive_pins(c: Candidate, mut d: Debit) -> Result[(), AdmissionError] {
+    let recipe = view c.recipe
+    let n = list.len(recipe.archives)
+    charge(mut d, n)?
+    let mut used = filled(n, 0)
+    for leaf in recipe.foreign_modules {
+        match leaf.code {
+            Wasm(module: obj, imports: _) => require_archive(recipe, obj, mut used)?,
+            Native(thread: _, targets: rows) => {
+                let mut found = false
+                for target in rows {
+                    if target.target == recipe.launch.target {
+                        require_archive(recipe, target.archive, mut used)?
+                        found = true
+                        break
+                    }
+                }
+                if !found { return Error(Refused("Missing(archive of \(leaf.module) for \(recipe.launch.target))")) }
+            },
+        }
+    }
+    for g in recipe.launch.grants {
+        if let Some(obj) = view g.archive { require_archive(recipe, obj, mut used)? }
+    }
+    for i in 0u64 .. n {
+        let obj = view recipe.archives[i]
+        if used[i] == 0 { return Error(Extra(obj.hash)) }
+        d.object = Some(Key(kind: 4, digest: obj.hash))
+        let _ = member(c, 4, obj)?
+    }
+    d.object = None
+    d.decoded -= n
+    Ok(())
+}
+
+type ForeignIndex {
+    addresses: Map[Inline[u8, 32], (u64, u64)],
+    reached: Map[Inline[u8, 32], bool],
+}
+
+fn foreign_index(r: Recipe, mut d: Debit) -> Result[ForeignIndex, AdmissionError] {
+    let mut entries = ForeignIndex(addresses: map.new(), reached: map.new())
+    for i in 0u64 .. list.len(r.foreign_modules) {
+        let leaf = view r.foreign_modules[i]
+        if list.is_empty(leaf.functions) { return Error(Refused("Extra(foreign module \(leaf.module))")) }
+        for j in 0u64 .. list.len(leaf.functions) {
+            edges(mut d, 1)?
+            charge(mut d, 192)?
+            let address = leaf.addresses[j]
+            if let Some(_) = map.get(entries.addresses, address) {
+                return Error(Binding("duplicate foreign address"))
+            }
+            map.insert(mut entries.addresses, address, (i, j))
+        }
+    }
+    Ok(take entries)
+}
+
+fn foreign_slot(r: Recipe, mut foreign: ForeignIndex, g: GroupIndex, bodies: List[BodySummary],
+                source: u64, slot: PreparedSlot,
+                address: Inline[u8, 32], mut out: List[u64], mut d: Debit) -> Result[(), AdmissionError] {
+    let Some((i, j)) = map.get(foreign.addresses, address) else { return Error(Missing(address)) }
+    let leaf = view r.foreign_modules[i]
+    let (id, _) = view leaf.functions[j]
+    if !same_id(slot.identity, id) || !option.is_some(slot.signature) {
+        return Error(Binding("slot identity differs from its bound foreign function"))
+    }
+    map.insert(mut foreign.reached, address, true)
+    if let Wasm(module: _, imports: table) = view leaf.code {
+        for row in table.rows {
+            let Some(loc) = map.get(g.members, row.target.address) else { return Error(Missing(row.target.address)) }
+            let (group, _) = loc
+            if !same_id(bodies[body_at(g, loc)?].abi.identity, row.target.identity) {
+                return Error(Binding("an import target's identity differs from its address"))
+            }
+            if group != source {
+                charge(mut d, 8)?
+                list.push(mut out, group)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn grant_interface(path: String) -> Result[String, AdmissionError] {
+    let Some(sep) = std.string.find(path, 0, "@") else { return Error(Binding("invalid foreign grant interface")) }
+    let Some(slash) = std.string.find(path, sep+1, "/") else { return Error(Binding("invalid foreign grant interface")) }
+    let raw = string.as_bytes(path)
+    if sep == 0 || !version_ok(list.slice(raw, sep+1, slash)) || slash+1 == list.len(raw) {
+        return Error(Binding("invalid foreign grant interface"))
+    }
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. list.len(raw) {
+        let v = raw[i]
+        if alpha(v) || digit(v) || v == b'_' || i == sep || (i >= slash && v == b'/') {
+            list.push(mut out, v)
+        } else {
+            let (hi, lo) = std.hex.encode_byte(v, true)
+            list.push(mut out, b'%')
+            list.push(mut out, hi)
+            list.push(mut out, lo)
+        }
+    }
+    Ok(result.unwrap(string.from_utf8(take out)))
+}
+
+fn same_archive(a: Option[ObjectRef], b: Option[ObjectRef]) -> bool {
+    let Some(first) = view a else { return !option.is_some(b) }
+    let Some(second) = view b else { return false }
+    first.hash == second.hash && first.len == second.len
+}
+
+fn archive_grants(r: Recipe, mut d: Debit) -> Result[(), AdmissionError] {
+    let held = d.decoded
+    let grants = view r.launch.grants
+    charge(mut d, list.len(grants)*97)?
+    let mut names: Map[String, u64] = map.new()
+    let mut used = filled(list.len(grants), 0)
+    for i in 0u64 .. list.len(grants) {
+        if grants[i].kind != 12 { continue }
+        charge(mut d, 3*string.byte_len(grants[i].values[0]))?
+        let key = grant_interface(grants[i].values[0])?
+        if let Some(first) = map.get(names, key) {
+            if !same_archive(grants[first].archive, grants[i].archive) {
+                return Error(Binding("one foreign interface has different archive grants"))
+            }
+            used[i] = 1
+        } else { map.insert(mut names, take key, i) }
+    }
+    let prefix = "(core@1/core/Foreign["
+    for leaf in r.foreign_modules {
+        let mut selected: Option[ObjectRef] = None
+        match leaf.code {
+            Wasm(module: pin, imports: _) => { selected = Some(clone(pin)) },
+            Native(thread: _, targets: rows) => {
+                for item in rows {
+                    if item.target == r.launch.target { selected = Some(clone(item.archive)) }
+                }
+            },
+        }
+        for f in leaf.functions {
+            let (_, header) = view f
+            let Some(end) = std.string.find(header, 0, "]") else { return Error(Binding("invalid foreign function header")) }
+            if !std.string.starts_with(header, prefix) || end <= string.byte_len(prefix) {
+                return Error(Binding("invalid foreign function header"))
+            }
+            let key = string.slice(header, string.byte_len(prefix), end)
+            if let Some(i) = map.get(names, key) {
+                if !option.is_some(selected) || !same_archive(grants[i].archive, selected) {
+                    return Error(Binding("foreign function has no matching archive grant"))
+                }
+                used[i] = 1
+            }
+        }
+    }
+    for i in 0u64 .. list.len(grants) {
+        if option.is_some(grants[i].archive) && used[i] == 0 {
+            return Error(Binding("archive grant has no reached foreign function"))
+        }
+    }
+    d.decoded = held
+    Ok(())
+}

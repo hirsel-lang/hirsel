@@ -1,0 +1,210 @@
+type Group {
+    hash: Inline[u8, 32],
+    items: List[GroupMember],
+}
+
+type GroupIndex {
+    groups: List[Group],
+    bodies: Map[Inline[u8, 32], u64],
+    members: Map[Inline[u8, 32], (u64, u64)],
+    uses: List[List[(u64, u64)]],
+}
+
+fn member_address(h: Inline[u8, 32], ordinal: u64) -> Inline[u8, 32] {
+    let mut data = pin_bytes(h)
+    let id: u32 = int.truncate(ordinal)
+    list.put_word_le(mut data, id)
+    hash_parts("hirsel.code-address.v1", b"", data)
+}
+
+fn group_index(c: Candidate, mut d: Debit) -> Result[GroupIndex, AdmissionError] {
+    let r = view c.recipe
+    let n = list.len(r.groups)+list.len(r.inline_groups)
+    charge(mut d, n*56 + list.len(r.bodies)*104)?
+    let mut g = GroupIndex(groups: list.with_capacity(n), bodies: map.new(), members: map.new(), uses: list.new())
+    for i in 0u64 .. list.len(r.bodies) {
+        map.insert(mut g.bodies, r.bodies[i].body.hash, i)
+        list.push(mut g.uses, list.new())
+    }
+    for obj in r.groups {
+        d.object = Some(Key(kind: 2, digest: obj.hash))
+        let data = member(c, 2, obj)?
+        let rows = decode_group(data, mut d)?
+        list.push(mut g.groups, Group(hash: obj.hash, items: take rows))
+    }
+    d.object = None
+    for pair in r.inline_groups {
+        let (pin, item) = view pair
+        charge(mut d, 56 + 36*list.len(item.slots))?
+        let mut rows: List[GroupMember] = list.new()
+        list.push(mut rows, clone(item))
+        list.push(mut g.groups, Group(hash: pin, items: take rows))
+    }
+    for i in 0u64 .. n {
+        let group = view g.groups[i]
+        charge(mut d, list.len(group.items)*112)?
+        for j in 0u64 .. list.len(group.items) {
+            let address = member_address(group.hash, j)
+            if let Some(_) = map.get(g.members, address) { return Error(Binding("duplicate member address")) }
+            map.insert(mut g.members, address, (i, j))
+            if let Some(at) = map.get(g.bodies, group.items[j].body) {
+                list.push(mut g.uses[at], (i, j))
+            }
+        }
+    }
+    Ok(take g)
+}
+
+fn summarize_pair(g: GroupIndex, ordinal: u64, raw: Bytes, annex: Bytes, pair: BodyRef, mut values: ValueIndex, mut d: Debit) -> Result[BodySummary, AdmissionError] {
+    let held = d.decoded
+    d.object = Some(Key(kind: 0, digest: pair.body.hash))
+    let body = decode_body(raw, mut d)?
+    for loc in g.uses[ordinal] {
+        let (i, j) = view loc
+        bind_values(raw, body, g.groups[i].items[j], mut values, mut d)?
+    }
+    let summary = summarize(raw, annex, body, mut d)?
+    d.decoded = held
+    d.object = None
+    charge(mut d, 256+list.len(summary.abi.slots)*105)?
+    identity_cost(summary.abi.identity.definition, mut d)?
+    for slot in summary.abi.slots { identity_cost(slot.identity.definition, mut d)? }
+    Ok(take summary)
+}
+
+fn summaries(c: Candidate, g: GroupIndex, mut d: Debit) -> Result[List[BodySummary], AdmissionError] {
+    let mut values = value_index(c, mut d)?
+    let mut rows: List[BodySummary] = list.new()
+    let pairs = view c.recipe.bodies
+    let mut loaded: Option[Pack] = None
+    let mut current = 0u64
+    let mut pack_cost = 0u64
+    for i in 0u64 .. list.len(pairs) {
+        let pair = view pairs[i]
+        let summary = if pair.pack == 0 {
+            let raw = member(c, 0, pair.body)?
+            let annex = member(c, 1, pair.annex)?
+            summarize_pair(g, i, raw, annex, pair, mut values, mut d)?
+        } else {
+            if current != pair.pack {
+                loaded = None
+                d.decoded -= pack_cost
+                let before = d.decoded
+                current = pair.pack
+                let obj = view c.recipe.packs[current-1]
+                let encoded = member(c, 0, obj)?
+                let raw = inflate_pack(encoded, obj.hash, mut d)?
+                let p = decode_pack(take raw, mut d)?
+                exact_pack(p, pairs, current)?
+                loaded = Some(take p)
+                pack_cost = d.decoded-before
+            }
+            let Some(p) = view loaded else { return Error(bad_pack()) }
+            let pos = pack_entry(p, pair.body.hash)?
+            let raw = unpack_body(p, pos, pair.body, mut d)?
+            let annex = packed_annex(p, pos, pair.annex)?
+            let result = summarize_pair(g, i, raw, annex, pair, mut values, mut d)?
+            d.decoded -= list.len(raw)
+            take result
+        }
+        list.push(mut rows, take summary)
+    }
+    d.decoded -= pack_cost
+    for i in 0u64 .. list.len(values.used) {
+        if values.used[i] == 0 { return Error(Extra(c.recipe.values[i].hash)) }
+    }
+    Ok(take rows)
+}
+
+fn body_at(g: GroupIndex, loc: (u64, u64)) -> Result[u64, AdmissionError] {
+    let (i, j) = loc
+    let h = g.groups[i].items[j].body
+    let Some(at) = map.get(g.bodies, h) else { return Error(Missing(h)) }
+    Ok(at)
+}
+
+fn member_slot(slot: PreparedSlot, target: MemberAbi) -> Result[(), AdmissionError] {
+    if !same_id(slot.identity, target.identity) || !option.is_some(slot.signature) {
+        return Error(Binding("slot identity differs from its bound member"))
+    }
+    if slot.signature != Some(target.signature) { return Error(Conflict(clone(slot.identity))) }
+    Ok(())
+}
+
+fn connected(arcs: List[List[u64]]) -> bool {
+    let n = list.len(arcs)
+    let mut marked = filled(n, 0)
+    let mut pending: List[u64] = list.with_capacity(n)
+    marked[0] = 1
+    list.push(mut pending, 0u64)
+    let mut count = 0u64
+    while let Some(node) = list.pop(mut pending) {
+        count += 1
+        for to in arcs[node] {
+            if marked[to] == 0 {
+                marked[to] = 1
+                list.push(mut pending, to)
+            }
+        }
+    }
+    count == n
+}
+
+fn adjacency(n: u64) -> List[List[u64]] {
+    let mut out: List[List[u64]] = list.with_capacity(n)
+    for _ in 0u64 .. n { list.push(mut out, list.new()) }
+    take out
+}
+
+fn group_edges(recipe: Recipe, g: GroupIndex, summaries: List[BodySummary], i: u64, mut foreign: ForeignIndex, mut d: Debit) -> Result[List[u64], AdmissionError] {
+    let rows = view g.groups[i].items
+    let n = list.len(rows)
+    let held = d.decoded
+    charge(mut d, n*57)?
+    let mut forward = adjacency(n)
+    let mut reverse = adjacency(n)
+    let mut out: List[u64] = list.new()
+    for j in 0u64 .. n {
+        let row = view rows[j]
+        let b = view summaries[body_at(g, (i, j))?]
+        if j > 0 {
+            let prev = view summaries[body_at(g, (i, j-1))?].abi.identity
+            if prev.definition > b.abi.identity.definition || same_id(prev, b.abi.identity) {
+                return Error(Binding("group members are not in ascending identity order"))
+            }
+        }
+        let count = list.len(b.abi.slots)
+        if list.len(row.slots) != count+b.constants { return Error(Binding("group binding count differs from the body slots")) }
+        charge(mut d, list.len(row.slots)*16)?
+        for k in 0u64 .. count {
+            let slot = view b.abi.slots[k]
+            match row.slots[k] {
+                Internal(id) => {
+                    let target: u64 = int.widen(id)
+                    if target >= n { return Error(Binding("internal member index is out of range")) }
+                    list.push(mut forward[j], target)
+                    list.push(mut reverse[target], j)
+                    member_slot(slot, summaries[body_at(g, (i, target))?].abi)?
+                },
+                External(address) => {
+                    if let Some(loc) = map.get(g.members, address) {
+                        let (to, _) = loc
+                        if to == i { return Error(Binding("external binding stays within the group")) }
+                        list.push(mut out, to)
+                        member_slot(slot, summaries[body_at(g, loc)?].abi)?
+                    } else {
+                        foreign_slot(recipe, mut foreign, g, summaries, i, slot, address, mut out, mut d)?
+                    }
+                },
+                Builtin(_) => {
+                    if option.is_some(slot.signature) { return Error(Unsupported("builtin identity and version")) }
+                },
+                Value(_) => return Error(Binding("a value binds exactly the constant slots")),
+            }
+        }
+    }
+    if n > 1 && (!connected(forward) || !connected(reverse)) { return Error(Binding("group is not strongly connected")) }
+    d.decoded = held
+    charge(mut d, list.len(out)*8)?
+    Ok(take out)
+}

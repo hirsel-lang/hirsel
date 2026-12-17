@@ -1,0 +1,160 @@
+fn serve(role: Role) -> bool {
+    match role {
+        Program | Place(_) => true,
+        Replay | Publish => false,
+    }
+}
+
+fn adapter_for(g: GroupIndex, bodies: List[BodySummary], export: Export) -> Result[Option[(u64, u64)], AdmissionError] {
+    if serve(export.role) { return Ok(None) }
+    let publish = match export.role { Publish => true, _ => false }
+    let suffix = if publish { "%24pack_export" } else { "%24replay_entry" }
+    let mut expected = clone(export.target.identity)
+    expected.definition = "\(export.target.identity.definition)\(suffix)"
+    for i in 0u64 .. list.len(g.groups) {
+        let group = view g.groups[i]
+        for j in 0u64 .. list.len(group.items) {
+            let Some(k) = map.get(g.bodies, group.items[j].body) else { continue }
+            let abi = view bodies[k].abi
+            if (!publish || abi.pack_export) && same_id(abi.identity, expected) { return Ok(Some((i,j))) }
+        }
+    }
+    Ok(None)
+}
+
+fn check_export(r: Recipe, export: Export, body: BodySummary, adapter: Option[u64], bodies: List[BodySummary]) -> Result[(), AdmissionError] {
+    let abi = view body.abi
+    let signature = if let Some(decl) = view abi.export {
+        hash_pair("hirsel.release-export-signature.v1", abi.signature, pin_bytes(decl.adapter))
+    } else { abi.signature }
+    if !same_id(abi.identity, export.target.identity) || signature != export.signature {
+        return Error(Binding("export differs from its member"))
+    }
+    if serve(export.role) {
+        if option.is_some(abi.export) { return Error(Binding("Serve export carries a factory declaration")) }
+        return Ok(())
+    }
+    let Some(decl) = view abi.export else { return Error(Binding("export requires a public non-waiting declaration")) }
+    if !decl.visible || decl.waiting { return Error(Binding("export requires a public non-waiting declaration")) }
+    if body.entry || decl.capability_kinds != 0 { return Error(Binding("member does not fit its export role")) }
+    if let Publish = export.role {
+        let Some(at) = adapter else { return Error(Unsupported("publication has no PACK-15 adapter")) }
+        let dispatch = view bodies[at]
+        for i in 0u64 .. list.len(dispatch.abi.slots) {
+            if dispatch.called[i] != 0 && same_id(dispatch.abi.slots[i].identity, abi.identity) { return Ok(()) }
+        }
+        return Error(Binding("Publish adapter does not call its member"))
+    }
+    let mut runner = false
+    for package in r.toolchain {
+        let (name, major) = view package
+        if name == "runner" && major == "1" { runner = true }
+    }
+    if !runner || !body.replay || decl.parameters != 0 || !list.is_empty(r.foreign_modules) {
+        return Error(Binding("member does not fit its export role"))
+    }
+    Ok(())
+}
+
+fn group_cycles(out: List[List[u64]]) -> Result[(), AdmissionError] {
+    let n = list.len(out)
+    let mut incoming = zeros(n)
+    for targets in out {
+        for target in targets { incoming[target] += 1 }
+    }
+    let mut pending: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        if incoming[i] == 0 { list.push(mut pending, i) }
+    }
+    let mut count = 0u64
+    while let Some(i) = list.pop(mut pending) {
+        count += 1
+        for to in out[i] {
+            incoming[to] -= 1
+            if incoming[to] == 0 { list.push(mut pending, to) }
+        }
+    }
+    if count != n { return Error(Binding("external group bindings form a cycle")) }
+    Ok(())
+}
+
+fn add_group(mut marked: Bytes, mut pending: List[u64], i: u64) {
+    if marked[i] == 0 {
+        marked[i] = 1
+        list.push(mut pending, i)
+    }
+}
+
+fn export_walk(r: Recipe, g: GroupIndex, bodies: List[BodySummary], mut d: Debit) -> Result[List[List[u64]], AdmissionError] {
+    let n = list.len(g.groups)
+    let count = list.len(r.exports)
+    charge(mut d, n*56 + count*56 + list.len(bodies))?
+    let mut foreign = foreign_index(r, mut d)?
+    let mut root_ids: List[u64] = list.new()
+    let mut adapters: List[Option[u64]] = list.new()
+    let mut reached = filled(n, 0)
+    let mut live = filled(list.len(bodies), 0)
+    let mut out = adjacency(n)
+    let mut walks = adjacency(count)
+    let mut main = false
+    for i in 0u64 .. count {
+        let export = view r.exports[i]
+        if (export.name == "main") != serve(export.role) || (i > 0 && export.name == r.exports[i-1].name) {
+            return Error(Conflict(clone(export.target.identity)))
+        }
+        if serve(export.role) { main = true }
+        let Some(loc) = map.get(g.members, export.target.address) else { return Error(Conflict(clone(export.target.identity))) }
+        let (root, _) = loc
+        list.push(mut root_ids, body_at(g, loc)?)
+        let mut pending: List[u64] = list.with_capacity(n)
+        let mut seen = filled(n, 0)
+        add_group(mut seen, mut pending, root)
+        if let Some(dispatch) = adapter_for(g, bodies, export)? {
+            let (group, _) = dispatch
+            add_group(mut seen, mut pending, group)
+            list.push(mut adapters, Some(body_at(g, dispatch)?))
+        } else { list.push(mut adapters, None) }
+        if let Place(links) = view export.role {
+            for link in links {
+                let Some(endpoint) = map.get(g.members, link.address) else { return Error(Missing(link.address)) }
+                let (group, _) = endpoint
+                if !same_id(link.identity, bodies[body_at(g, endpoint)?].abi.identity) {
+                    return Error(Binding("export differs from its member"))
+                }
+                add_group(mut seen, mut pending, group)
+            }
+        }
+        while let Some(group) = list.pop(mut pending) {
+            row(mut d, list.len(walks[i]), 8)?
+            list.push(mut walks[i], group)
+            if reached[group] == 0 {
+                reached[group] = 1
+                for item in g.groups[group].items {
+                    let Some(k) = map.get(g.bodies, item.body) else { return Error(Missing(item.body)) }
+                    live[k] = 1
+                }
+                out[group] = group_edges(r, g, bodies, group, mut foreign, mut d)?
+            }
+            for to in out[group] { add_group(mut seen, mut pending, to) }
+        }
+        list.sort_ordered(mut walks[i])
+    }
+    if !main { return Error(Binding("missing Serve export named main")) }
+    for i in 0u64 .. n { if reached[i] == 0 { return Error(Extra(g.groups[i].hash)) } }
+    for i in 0u64 .. list.len(live) { if live[i] == 0 { return Error(Extra(r.bodies[i].body.hash)) } }
+    for leaf in r.foreign_modules {
+        for address in leaf.addresses {
+            if let None = map.get(foreign.reached, address) { return Error(Extra(address)) }
+        }
+    }
+    for i in 0u64 .. count { check_export(r, r.exports[i], bodies[root_ids[i]], adapters[i], bodies)? }
+    group_cycles(out)?
+    archive_grants(r, mut d)?
+    Ok(take walks)
+}
+
+fn export_groups(c: Candidate, mut d: Debit) -> Result[List[List[u64]], AdmissionError] {
+    let g = group_index(c, mut d)?
+    let bodies = summaries(c, g, mut d)?
+    export_walk(c.recipe, g, bodies, mut d)
+}

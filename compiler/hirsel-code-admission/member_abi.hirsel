@@ -1,0 +1,130 @@
+type Contract {
+    identity: Identity,
+    signature: Inline[u8, 32],
+}
+
+type BodySummary {
+    abi: MemberAbi,
+    called: Bytes,
+    constants: u64,
+    entry: bool,
+    replay: bool,
+}
+
+fn pin_bytes(pin: Inline[u8, 32]) -> Bytes {
+    let mut out: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 { list.push(mut out, pin[i]) }
+    take out
+}
+
+fn hash_pair(domain: String, pin: Inline[u8, 32], data: Bytes) -> Inline[u8, 32] {
+    let mut prefix = pin_bytes(pin)
+    list.put_word_le(mut prefix, list.len(data))
+    let mut frame: Bytes = list.new()
+    list.put_word_le(mut frame, string.byte_len(domain))
+    list.append(mut frame, string.as_bytes(domain))
+    list.put_word_le(mut frame, 32u64)
+    list.append(mut frame, prefix)
+    let mut h = std.sha256.start()
+    std.sha256.add(mut h, frame, 0, list.len(frame))
+    std.sha256.add(mut h, data, 0, list.len(data))
+    std.sha256.finish(h)
+}
+
+fn same_id(a: Identity, b: Identity) -> bool {
+    if a.definition != b.definition || list.len(a.dictionaries) != list.len(b.dictionaries) ||
+        list.len(a.closures) != list.len(b.closures) { return false }
+    for i in 0u64 .. list.len(a.dictionaries) { if a.dictionaries[i] != b.dictionaries[i] { return false } }
+    for i in 0u64 .. list.len(a.closures) { if a.closures[i] != b.closures[i] { return false } }
+    true
+}
+
+type AbiCursor {
+    signature: bool,
+    id: u64,
+    next: u64,
+    offset: u64,
+}
+
+// The ABI substitutes nested signatures and pointees for their local
+// indices. Expand iteratively under the debit even on a highly shared DAG.
+fn abi_hash(raw: Bytes, m: Module, id: u32, mut d: Debit) -> Result[Inline[u8, 32], AdmissionError] {
+    let held = d.decoded
+    let mut stack: List[AbiCursor] = list.new()
+    let mut g = growth()
+    reserve_rows(mut d, mut g, 1, 32)?
+    list.push(mut stack, AbiCursor(signature: true, id: int.widen(id), next: 0, offset: 0))
+    let mut out = ClosureWire(data: list.new(), growth: growth())
+    while let Some(take cursor) = list.pop(mut stack) {
+        g.len -= 1
+        let r = if cursor.signature { view m.tables.signatures[cursor.id] } else { view m.tables.pointees[cursor.id] }
+        let start = if cursor.next == 0 { r.start } else { cursor.offset }
+        if cursor.next == list.len(r.refs) {
+            wide_data(mut out, list.slice(raw, start, r.end), mut d)?
+            continue
+        }
+        let link = view r.refs[cursor.next]
+        wide_data(mut out, list.slice(raw, start, link.start), mut d)?
+        reserve_rows(mut d, mut g, 1, 32)?
+        list.push(mut stack, AbiCursor(signature: cursor.signature, id: cursor.id, next: cursor.next+1, offset: link.end))
+        if link.kind == LayoutRef {
+            let hash = closure_hash(raw, m, link.id, 0, mut d)?
+            wide_data(mut out, pin_bytes(hash), mut d)?
+        } else if link.kind == PointeeRef || link.kind == SignatureRef {
+            reserve_rows(mut d, mut g, 1, 32)?
+            list.push(mut stack, AbiCursor(signature: link.kind == SignatureRef, id: int.widen(link.id), next: 0, offset: 0))
+        } else {
+            wide_data(mut out, list.slice(raw, link.start, link.end), mut d)?
+        }
+    }
+    let h = hash_parts("hirsel.code-signature.v4", b"", out.data)
+    d.decoded = held
+    Ok(h)
+}
+
+fn contract(raw: Bytes, m: Module, id: u64, mut d: Debit) -> Result[Contract, AdmissionError] {
+    let f = view m.functions[id]
+    let Some(key) = view m.tables.instances[int.widen(f.instance)].identity else { return Error(noncanonical()) }
+    let h = abi_hash(raw, m, f.signature, mut d)?
+    Ok(Contract(identity: clone(key), signature: h))
+}
+
+fn summarize(raw: Bytes, annex: Bytes, body: DecodedBody, mut d: Debit) -> Result[BodySummary, AdmissionError] {
+    let m = view body.module
+    let a = decode_annex(annex, m, mut d)?
+    check_core(raw, m, mut d)?
+    let root = contract(raw, m, 0, mut d)?
+    let f = view m.functions[0]
+    let Some(local) = view f.body else { return Error(noncanonical()) }
+    let mut called = filled(list.len(m.functions), 0)
+    for call in local.calls {
+        if raw[call.row.start] == 0 { called[int.widen(call.row.refs[0].id)] = 1 }
+    }
+    let mut slots: List[PreparedSlot] = list.new()
+    let mut used: Bytes = list.new()
+    for id in body.external {
+        let index: u64 = int.widen(id)
+        let slot = contract(raw, m, index, mut d)?
+        list.push(mut slots, PreparedSlot(identity: clone(slot.identity), signature: Some(slot.signature), function: Some(id)))
+        list.push(mut used, called[index])
+    }
+    let mut replay = false
+    if let Some(t) = m.tables.signatures[int.widen(f.signature)].dest {
+        let name = view m.tables.shapes[int.widen(t)].name
+        replay = std.string.starts_with(name, "runner@1/runner/ReplayEntry[") && std.string.ends_with(name, "]")
+    }
+    for name in body.builtins {
+        let id = Identity(definition: string.from(name), dictionaries: list.new(), closures: list.new())
+        list.push(mut slots, PreparedSlot(identity: take id, signature: None, function: None))
+        list.push(mut used, 0u8)
+    }
+    let mut packs = false
+    for func in m.functions {
+        if (func.flags & 4) != 0 && option.is_some(func.body) { packs = true }
+    }
+    let abi = MemberAbi(identity: clone(root.identity), signature: root.signature, slots: take slots,
+        pack_export: (f.flags & 4) != 0, has_pack_exports: packs, has_error_desc: option.is_some(a.error),
+        export: clone(a.export), function_count: list.len(m.functions))
+    Ok(BodySummary(abi: take abi, called: take used, constants: list.len(body.constants),
+        entry: option.is_some(a.parameters), replay: replay))
+}

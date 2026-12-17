@@ -505,6 +505,7 @@ fn slot_cost() -> u64 {{ {slot_size} }}
 pub(super) fn foreign_rows(recipe: &Recipe) {
     let mut fixture = Fixture::new("entry");
     fixture.recipe = recipe.clone();
+    fixture.object(ObjectKind::ForeignArchive, b"abc".to_vec());
     fixture_source(&fixture, "tests/foreign_rows", "");
 }
 
@@ -513,9 +514,13 @@ pub(super) fn packed_inline() {
     use hirsel_core_ir::release_recipe::InlineGroup;
     let mut fixture = Fixture::packed_call();
     let pack = fixture.recipe.packs[0];
+    fixture.objects.retain(|key, _| {
+        key.kind == ObjectKind::Group || (key.kind == ObjectKind::Body && key.hash == pack.hash)
+    });
+    fixture_source(&fixture, "tests/packed_walk", "");
     fixture
         .objects
-        .retain(|key, _| key.kind == ObjectKind::Body && key.hash == pack.hash);
+        .retain(|key, _| key.kind == ObjectKind::Body);
     let mut group = Group {
         members: vec![Member {
             body: fixture.recipe.bodies[0].body.hash,
@@ -555,4 +560,28 @@ pub(in crate::code_admission) fn body_laws(cases: &[(&str, &str)], scratch: bool
     }
     code.push_str("    0\n}\n");
     evaluate(&code, "tests/body", None);
+}
+
+pub(super) fn reachability(fixture: &Fixture, surplus: ContentHash) {
+    fixture_source(
+        fixture,
+        "tests/reachability",
+        &format!("fn surplus() -> Inline[u8, 32] {{ {:?} }}", surplus.0),
+    );
+}
+
+pub(super) fn factory(fixture: &Fixture, publish: bool) {
+    fixture_source(
+        fixture,
+        "tests/exports",
+        &format!("fn publishing() -> bool {{ {publish} }}"),
+    );
+}
+
+pub(super) fn constant_slot(fixture: &Fixture, mismatch: bool) {
+    fixture_source(
+        fixture,
+        "tests/values",
+        &format!("fn wrong_claim() -> bool {{ {mismatch} }}"),
+    );
 }

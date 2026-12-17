@@ -141,6 +141,8 @@ fn replay_export_roles() {
         fixture
     };
     let mut good = factory(Replay, replay_declaration(), false);
+    publication::factory(&good, false);
+    publication::factory(&factory(Publish, replay_declaration(), false), true);
     let admitted = harness
         .admit(&good)
         .expect("the role accepts a public grant-free factory");
@@ -620,6 +622,8 @@ fn runtime_rechecks_wf_when_a_constant_binding_changes() {
     assert_eq!(first.recipe.bodies, changed.recipe.bodies);
     assert_eq!(register(&changed).unwrap(), 1);
     let (wrong_value, _) = fixture(6, Some(original_claim));
+    publication::constant_slot(&first, false);
+    publication::constant_slot(&wrong_value, true);
     assert!(matches!(
         register(&wrong_value),
         Err(AdmissionError::Binding(
