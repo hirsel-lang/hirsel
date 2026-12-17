@@ -42,3 +42,25 @@ those bytes as `Roots` and pins them in its `Tls` rule. `certificate(ca)`
 gives the DER. The CA key never leaves the
 run's provider, so a run's certificates are trusted only by clients handed
 that run's roots.
+
+## Reviewed issuer
+
+`check_site(server, sni, issuer_spki_sha256, clock)` selects and validates the
+current chain for an exact DNS name. Supply the reviewed SHA-256 digest of the
+direct issuer's DER SubjectPublicKeyInfo as 32 bytes. The issuer certificate
+must follow the leaf. The result is a snapshot for a preflight check.
+
+`accept_served(take hello, server, alpn, issuer_spki_sha256, clock, until)`
+uses the ClientHello SNI and a single certificate set snapshot. It validates
+the SAN and [ordered chain](x509_key.md), then completes a full TLS handshake
+without session tickets. A missing issuer, expired certificate, pin mismatch
+or invalid chain fails the call. There is no system trust lookup.
+
+`served(stream)` borrows the completed handshake's `ServedEvidence`.
+`into_parts(take stream)` returns the reader, writer, ALPN selection and that
+evidence. The record carries `sni`, the verified `issuer_spki_sha256`,
+`not_after` (earliest chain expiry in Unix milliseconds) and the set
+`version`. It stays fixed even during rotation. Before releasing data, check
+the current review policy and call `recheck_served(server, bound, clock)`
+on the same server. Any set revision, including renewal under the same key,
+invalidates the binding. Rotating the issuing key needs a new review.

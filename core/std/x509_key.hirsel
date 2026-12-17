@@ -45,10 +45,21 @@ fn optional_field(data: Bytes, mut at: u64, end: u64, tag: u8) -> Result[(), ()]
     Ok(())
 }
 
-// The certificate's subjectPublicKeyInfo, its range, the body of its
-// extensions field, empty when absent, and the body of its version field,
-// empty when absent.
-fn subject_public_key_info(data: Bytes) -> Result[(Body, SpkiRange, Body, Body), ()] noalloc {
+type Fields {
+    tbs: Body,
+    algorithm: Body,
+    signature: Body,
+    signed_algorithm: Body,
+    issuer: Body,
+    validity: Body,
+    subject: Body,
+    spki: Body,
+    range: SpkiRange,
+    extensions: Body,
+    version: Body
+}
+
+fn fields(data: Bytes) -> Result[Fields, ()] noalloc {
     let end = list.len(data)
     let mut at = 0u64
     let cert = field(data, mut at, end, 0x30)?
@@ -57,8 +68,8 @@ fn subject_public_key_info(data: Bytes) -> Result[(Body, SpkiRange, Body, Body),
     }
     at = cert.start
     let tbs = field(data, mut at, cert.end, 0x30)?
-    let _ = field(data, mut at, cert.end, 0x30)? // signatureAlgorithm
-    let _ = field(data, mut at, cert.end, 0x03)? // signatureValue
+    let algorithm = field(data, mut at, cert.end, 0x30)?
+    let signature = field(data, mut at, cert.end, 0x03)?
     if at != cert.end {
         return Error(())
     }
@@ -69,10 +80,10 @@ fn subject_public_key_info(data: Bytes) -> Result[(Body, SpkiRange, Body, Body),
         Body(start: at, end: at)
     }
     let _ = field(data, mut at, tbs.end, 0x02)? // serialNumber
-    let _ = field(data, mut at, tbs.end, 0x30)? // signature
-    let _ = field(data, mut at, tbs.end, 0x30)? // issuer
-    let _ = field(data, mut at, tbs.end, 0x30)? // validity
-    let _ = field(data, mut at, tbs.end, 0x30)? // subject
+    let signed_algorithm = field(data, mut at, tbs.end, 0x30)?
+    let issuer = field(data, mut at, tbs.end, 0x30)?
+    let validity = field(data, mut at, tbs.end, 0x30)?
+    let subject = field(data, mut at, tbs.end, 0x30)?
     let start = at
     let spki = field(data, mut at, tbs.end, 0x30)?
     let range = SpkiRange(start: start, end: at)
@@ -86,11 +97,23 @@ fn subject_public_key_info(data: Bytes) -> Result[(Body, SpkiRange, Body, Body),
     if at != tbs.end {
         return Error(())
     }
-    Ok((take spki, range, take extensions, take version))
+    Ok(Fields(
+        tbs: Body(start: cert.start, end: tbs.end),
+        algorithm,
+        signature,
+        signed_algorithm,
+        issuer,
+        validity,
+        subject,
+        spki,
+        range,
+        extensions,
+        version,
+    ))
 }
 
 fn subject_dns_names(data: Bytes, mut out: List[String]) -> Result[(), ()] {
-    let (_, _, outer, version) = subject_public_key_info(data)?
+    let Fields(extensions: outer, version, ..) = fields(data)?
     if outer.start == outer.end {
         return Ok(())
     }
@@ -162,7 +185,7 @@ fn subject_dns_names(data: Bytes, mut out: List[String]) -> Result[(), ()] {
 }
 
 fn read_spki(data: Bytes) -> Result[PublicKey, ()] {
-    let (spki, _, _, _) = subject_public_key_info(data)?
+    let spki = fields(data)?.spki
     let mut at = spki.start
     let algorithm = field(data, mut at, spki.end, 0x30)?
     let bits = field(data, mut at, spki.end, 0x03)?
@@ -218,8 +241,8 @@ pub fn read(der: Bytes) -> PublicKey {
 
 /// Locate the complete DER SubjectPublicKeyInfo, including its tag and length.
 pub fn spki_range(der: Bytes) -> Option[SpkiRange] noalloc {
-    match subject_public_key_info(der) {
-        Ok((_, range, _, _)) => Some(range),
+    match fields(der) {
+        Ok(parsed) => Some(parsed.range),
         Error(_) => None,
     }
 }
@@ -235,4 +258,244 @@ pub fn dns_names(der: Bytes) -> Option[List[String]] {
         Ok(()) => Some(take names),
         Error(_) => None,
     }
+}
+
+fn body(data: Bytes, span: Body) -> View[Bytes] in data noalloc {
+    list.slice(data, span.start, span.end)
+}
+
+fn instant(data: Bytes, mut at: u64, end: u64) -> Result[u64, ()] noalloc {
+    if at >= end {
+        return Error(())
+    }
+    let tag = data[at]
+    let span = field(data, mut at, end, tag)?
+    let size = span.end - span.start
+    if !((tag == 0x17 && size == 13) || (tag == 0x18 && size == 15)) || data[span.end - 1] != b'Z' {
+        return Error(())
+    }
+    let mut parts: Inline[u8, 7] = [0, 0, 0, 0, 0, 0, 0]
+    for i in 0 .. size / 2 {
+        let a = data[span.start + i * 2]
+        let b = data[span.start + i * 2 + 1]
+        if a < b'0' || a > b'9' || b < b'0' || b > b'9' {
+            return Error(())
+        }
+        parts[7 - size / 2 + i] = (a - b'0') * 10 + (b - b'0')
+    }
+    if tag == 0x17 {
+        parts[0] = if parts[1] >= 50 {
+            19
+        } else {
+            20
+        }
+    }
+    let year: u16 = int.widen(parts[0]) * 100 + int.widen(parts[1])
+    let Some(date) = time.date(year, parts[2], parts[3]) else {
+        return Error(())
+    }
+    let Some(civil) = time.at(date, parts[4], parts[5], parts[6], 0) else {
+        return Error(())
+    }
+    let Some(stamp) = time.timestamp(civil, 0) else {
+        return Error(())
+    }
+    let Some(ms) = (int.try_narrow(time.unix_ms(stamp)) : Option[u64]) else {
+        return Error(())
+    }
+    Ok(ms)
+}
+
+fn server_usage(value: Bytes) -> Result[(), ()] {
+    let mut at = 0u64
+    let list_body = field(value, mut at, list.len(value), 0x30)?
+    if at != list.len(value) {
+        return Error(())
+    }
+    at = list_body.start
+    let mut allowed = false
+    while at < list_body.end {
+        let oid = field(value, mut at, list_body.end, 0x06)?
+        if body(value, oid) == b"\x2b\x06\x01\x05\x05\x07\x03\x01" {
+            allowed = true
+        }
+    }
+    if !allowed {
+        return Error(())
+    }
+    Ok(())
+}
+
+fn constraints(value: Bytes, depth: u64) -> Result[(), ()] {
+    let mut at = 0u64
+    let sequence = field(value, mut at, list.len(value), 0x30)?
+    if at != list.len(value) {
+        return Error(())
+    }
+    at = sequence.start
+    if depth > 0 {
+        let ca = field(value, mut at, sequence.end, 0x01)?
+        if body(value, ca) != b"\xff" {
+            return Error(())
+        }
+        if at < sequence.end {
+            let path = field(value, mut at, sequence.end, 0x02)?
+            if path.end - path.start != 1
+                || value[path.start] >= 128
+                || depth - 1 > int.widen(value[path.start]) {
+                return Error(())
+            }
+        }
+    }
+    if at != sequence.end {
+        return Error(())
+    }
+    Ok(())
+}
+
+fn usage(data: Bytes, cert: Fields, depth: u64) -> Result[(), ()] {
+    if body(data, cert.version) != b"\x02\x01\x02" {
+        return Error(())
+    }
+    let mut at = cert.extensions.start
+    let all = field(data, mut at, cert.extensions.end, 0x30)?
+    if at != cert.extensions.end {
+        return Error(())
+    }
+    at = all.start
+    let mut seen: set.Set[Bytes] = set.new()
+    while at < all.end {
+        let ext = field(data, mut at, all.end, 0x30)?
+        let mut inner = ext.start
+        let oid = field(data, mut inner, ext.end, 0x06)?
+        let id = body(data, oid)
+        if !set.insert(mut seen, clone(id)) {
+            return Error(())
+        }
+        let critical = inner < ext.end && data[inner] == 0x01
+        if critical {
+            let flag = field(data, mut inner, ext.end, 0x01)?
+            if body(data, flag) != b"\xff" {
+                return Error(())
+            }
+        }
+        let content = field(data, mut inner, ext.end, 0x04)?
+        if inner != ext.end {
+            return Error(())
+        }
+        let value = body(data, content)
+        if id == b"\x55\x1d\x13" {
+            constraints(value, depth)?
+        } else if id == b"\x55\x1d\x0f" {
+            let mut k = 0u64
+            let bits = field(value, mut k, list.len(value), 0x03)?
+            let required = if depth == 0 {
+                0x80u8
+            } else {
+                0x04u8
+            }
+            if k != list.len(value)
+                || bits.end - bits.start < 2
+                || value[bits.start] > 7
+                || (value[bits.start + 1] & required) == 0
+                || (depth == 0 && (value[bits.start + 1] & 4) != 0)
+                || (value[k - 1] & ((1u8 << value[bits.start]) - 1)) != 0 {
+                return Error(())
+            }
+        } else if id == b"\x55\x1d\x25" {
+            server_usage(value)?
+        } else if id == b"\x55\x1d\x1e" || (critical && !(depth == 0 && id == b"\x55\x1d\x11")) {
+            return Error(())
+        }
+    }
+    if depth > 0 && !set.contains(seen, b"\x55\x1d\x13") {
+        return Error(())
+    }
+    Ok(())
+}
+
+fn valid_signature(der: Bytes, cert: Fields, issuer: Bytes, ca: Fields) -> bool {
+    if body(der, cert.issuer) != body(issuer, ca.subject)
+        || body(der, cert.signed_algorithm) != body(der, cert.algorithm)
+        || cert.signature.end - cert.signature.start < 2
+        || der[cert.signature.start] != 0 {
+        return false
+    }
+    let algorithm = body(der, cert.algorithm)
+    let msg = body(der, cert.tbs)
+    let sig = list.slice(der, cert.signature.start + 1, cert.signature.end)
+    match read(issuer) {
+        P256(
+            point,
+        ) => algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02"
+            && p256.verify_der(point, msg, sig),
+        P384(
+            point,
+        ) => algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03"
+            && p384.verify_der(point, msg, sig),
+        Ed25519(key) => algorithm == b"\x06\x03\x2b\x65\x70" && ed25519.verify(key, msg, sig),
+        Invalid => false,
+    }
+}
+
+fn window(der: Bytes, cert: Fields) -> Result[(u64, u64), ()] noalloc {
+    let mut at = cert.validity.start
+    let start = instant(der, mut at, cert.validity.end)?
+    let end = instant(der, mut at, cert.validity.end)?
+    if at != cert.validity.end || start >= end {
+        return Error(())
+    }
+    Ok((start, end))
+}
+
+/// Verify an ordered TLS server chain against its pinned direct issuer key.
+/// Returns the observed SPKI digest and earliest expiry in Unix milliseconds.
+/// The caller checks the leaf SAN against the requested DNS name.
+pub fn verify_issuer(
+    chain: List[Bytes],
+    pin: Bytes,
+    now: u64,
+) -> Result[(Bytes, u64), CertFailure] {
+    if list.len(chain) < 2 {
+        return Error(Absent)
+    }
+    let Some(range) = spki_range(chain[1]) else {
+        return Error(Invalid)
+    }
+    let digest = sha256.hash(list.slice(chain[1], range.start, range.end))
+    if bytebuf.view_inline(digest, 0, 32) != pin {
+        return Error(UnknownIssuer)
+    }
+    let mut expiry = 0xffffffffffffffffu64
+    for i in 0 .. list.len(chain) {
+        let der = view chain[i]
+        let Ok(cert) = fields(der) else {
+            return Error(Invalid)
+        }
+        let Ok((start, end)) = window(der, cert) else {
+            return Error(Invalid)
+        }
+        if now < start {
+            return Error(NotYetValid)
+        }
+        if now >= end {
+            return Error(Expired)
+        }
+        expiry = order.min(expiry, end)
+        if result.is_err(usage(der, cert, i)) {
+            return Error(Invalid)
+        }
+        if i + 1 < list.len(chain) {
+            let issuer = view chain[i + 1]
+            let Ok(ca) = fields(issuer) else {
+                return Error(Invalid)
+            }
+            if list.slice(der, cert.range.start, cert.range.end)
+                == list.slice(issuer, ca.range.start, ca.range.end)
+                || !valid_signature(der, cert, issuer, ca) {
+                return Error(Invalid)
+            }
+        }
+    }
+    Ok((clone(bytebuf.view_inline(digest, 0, 32)), expiry))
 }

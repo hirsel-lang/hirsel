@@ -226,6 +226,23 @@ pub fn ticket_keys(s: Server, rows: List[TicketRow]) -> List[tls.TicketKey] {
     take keys
 }
 
+fn serving_key(s: Server, cert: Certificate) -> Result[Secret, NetError] {
+    let key = match cert.key {
+        Held(k) => secret.share(s.keys[k]),
+        Wrapped(generation, blob) => {
+            let at = match kek_of(s, generation) {
+                Some(i) => i,
+                None => return Error(Tls(Key)),
+            }
+            match secret.unwrap(s.keks[at].key, blob, "tls_serve") {
+                Ok(take k) => take k,
+                Error(_) => return Error(Tls(Key)),
+            }
+        },
+    }
+    Ok(take key)
+}
+
 /// Completes a TLS 1.3 server handshake (TLS-9) on a read Hello with the
 /// certificate chosen by its server name, offering alpn and using `tickets`
 /// for stateless TLS 1.3 resumption. An empty `tickets` list issues no
@@ -245,19 +262,7 @@ pub fn accept_with_tickets(
         Some(i) => i,
         None => return Error(Tls(Name)),
     }
-    let key = match set[index].key {
-        Held(k) => secret.share(s.keys[k]),
-        Wrapped(generation, blob) => {
-            let at = match kek_of(s, generation) {
-                Some(i) => i,
-                None => return Error(Tls(Key)),
-            }
-            match secret.unwrap(s.keks[at].key, blob, "tls_serve") {
-                Ok(take k) => take k,
-                Error(_) => return Error(Tls(Key)),
-            }
-        },
-    }
+    let key = serving_key(s, set[index])?
     if list.len(tickets) == 0 {
         tls.accept(take hello, set[index].chain, key, alpn, until)
     } else {
@@ -558,4 +563,135 @@ pub fn issue(
         }
     }
     Ok(Identity(names: take dns, chain: take chain, key: take key))
+}
+
+/// The issuer digest is over DER SubjectPublicKeyInfo. not_after is the
+/// earliest expiry in the served chain, in Unix milliseconds.
+pub type ServedEvidence: send {
+    sni: String,
+    issuer_spki_sha256: Bytes,
+    not_after: u64,
+    version: u64
+}
+
+pub opaque type ServedStream: send {
+    reader: ReadHalf,
+    writer: WriteHalf,
+    protocol: Option[u64],
+    evidence: ServedEvidence
+}
+
+pub fn served(stream: ServedStream) -> View[ServedEvidence] in stream noalloc {
+    view stream.evidence
+}
+
+pub fn into_parts(
+    take stream: ServedStream,
+) -> (ReadHalf, WriteHalf, Option[u64], ServedEvidence) noalloc {
+    let ServedStream(
+        reader: take reader,
+        writer: take writer,
+        protocol,
+        evidence: take evidence,
+    ) = take stream
+    (take reader, take writer, protocol, take evidence)
+}
+
+fn reviewed(
+    s: Server,
+    snapshot: CertificateSet,
+    name: String,
+    pin: Bytes,
+    now: u64,
+) -> Result[(u64, ServedEvidence), NetError] {
+    if !edge_claim.name_valid(name) || string.as_bytes(name)[0] == b'*' {
+        return Error(Tls(Name))
+    }
+    let Some(index) = chosen(s, snapshot.items, name) else {
+        return Error(Tls(Name))
+    }
+    let chain = view snapshot.items[index].chain
+    let (take digest, expiry) = match x509_key.verify_issuer(chain, pin, now) {
+        Ok(take checked) => take checked,
+        Error(reason) => return Error(Tls(Certificate(reason))),
+    }
+    let Some(names) = x509_key.dns_names(chain[0]) else {
+        return Error(Tls(Certificate(Invalid)))
+    }
+    for san in names {
+        if edge_claim.name_valid(san)
+            && (
+                http1.equal_ascii(string.as_bytes(san), string.as_bytes(name))
+                    || wildcard_covers(san, name)
+            ) {
+            return Ok((
+                index,
+                ServedEvidence(
+                    sni: string.from(name),
+                    issuer_spki_sha256: take digest,
+                    not_after: expiry,
+                    version: snapshot.version,
+                ),
+            ))
+        }
+    }
+    Error(Tls(Certificate(NameMismatch)))
+}
+
+/// Checks the currently selected chain before a connection exists. Only
+/// accept_served associates evidence with a completed handshake.
+pub fn check_site(
+    s: Server,
+    sni: String,
+    issuer_spki_sha256: Bytes,
+    clock: Clock,
+) -> Result[ServedEvidence, NetError] waits {
+    let snapshot = latest.read(s.set)
+    let (_, take evidence) = reviewed(s, snapshot, sni, issuer_spki_sha256, host.wall_ms(clock))?
+    if host.wall_ms(clock) >= evidence.not_after {
+        return Error(Tls(Certificate(Expired)))
+    }
+    if version(s) != evidence.version {
+        return Error(Tls(Chain))
+    }
+    Ok(take evidence)
+}
+
+pub fn recheck_served(
+    s: Server,
+    bound: ServedEvidence,
+    clock: Clock,
+) -> Result[(), NetError] waits {
+    let current = check_site(s, bound.sni, bound.issuer_spki_sha256, clock)?
+    if current.version != bound.version || current.not_after != bound.not_after {
+        return Error(Tls(Chain))
+    }
+    Ok(())
+}
+
+/// Resumption can omit the Certificate message. Always run a full handshake
+/// with the same immutable snapshot used to validate the chain.
+pub fn accept_served(
+    take hello: tls.Hello,
+    s: Server,
+    alpn: List[String],
+    issuer_spki_sha256: Bytes,
+    clock: Clock,
+    until: Until,
+) -> Result[ServedStream, NetError] waits {
+    let snapshot = latest.read(s.set)
+    let (
+        index,
+        take evidence,
+    ) = reviewed(s, snapshot, tls.server_name(hello), issuer_spki_sha256, host.wall_ms(clock))?
+    let key = serving_key(s, snapshot.items[index])?
+    let (
+        take reader,
+        take writer,
+        protocol,
+    ) = tls.accept(take hello, snapshot.items[index].chain, key, alpn, until)?
+    if host.wall_ms(clock) >= evidence.not_after {
+        return Error(Tls(Certificate(Expired)))
+    }
+    Ok(ServedStream(reader: take reader, writer: take writer, protocol, evidence: take evidence))
 }

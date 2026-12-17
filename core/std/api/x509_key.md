@@ -22,3 +22,13 @@ a version 3 certificate, a `critical` flag that is not DER, a second
 `Invalid` covers malformed framing, including non-minimal lengths and trailing
 bytes, and unsupported key encodings. The reader treats other certificate field
 contents as opaque. Point coordinates are returned as encoded.
+
+`verify_issuer(chain, pin, now)` checks an ordered DER server chain against
+the pinned direct issuer key. It checks each link's issuer name, signature,
+validity at Unix millisecond `now`, CA constraints and TLS key usage, and
+returns the direct issuer's SHA-256 SPKI digest and earliest expiry. Supported
+signatures are ECDSA P-256 with SHA-256, ECDSA P-384 with SHA-384 and Ed25519.
+Unsupported signatures, name constraints and unknown critical extensions
+fail closed. The trust decision rests on the direct issuer pin. This check
+does not establish public trust or check revocation. The caller must match
+the leaf SAN separately.

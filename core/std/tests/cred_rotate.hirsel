@@ -213,3 +213,229 @@ fn rotate_tls_serving_key() -> bool waits {
     let names = https.serving_names(edge)
     held && list.len(names) == 1 && names[0] == "edge.test"
 }
+
+type ServedClient: send {
+    n: Net,
+    address: Addr,
+    roots: Bytes
+}
+
+fn served_client(take job: ServedClient) -> bool waits {
+    let ServedClient(n, address, roots: take roots) = take job
+    let socket = result.unwrap(host.connect(n, address, Never))
+    let none: List[String] = list.new()
+    let Ok(
+        (take input, take _output, _),
+    ) = tls.connect(n, take socket, "ws.test", Roots(take roots), none, Never) else {
+        return false
+    }
+    let mut reader = take input
+    let mut data: Bytes = list.with_capacity(1)
+    result.unwrap(net.read_exact(mut reader, mut data, 1, Never)) && data == b"x"
+}
+
+fn served_issuer(seed: u64, name: String) -> (x509_build.Issuer, Bytes, Bytes) {
+    let r = provide.random(seed)
+    let mut point: Bytes = list.with_capacity(65)
+    let key = result.unwrap(secret.sign_key(P256, r, "sign(p256)", mut point))
+    let mut spki = clone(
+        b"\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00",
+    )
+    list.append(mut spki, point)
+    let digest = sha256.hash(spki)
+    let issuer = x509_build.Issuer(
+        key: take key,
+        public: take point,
+        common_name: string.from(name),
+    )
+    let mut ca: Bytes = list.new()
+    result
+        .unwrap(x509_build.ca_p256(
+        mut ca,
+        issuer,
+        r,
+        1,
+        option.unwrap(time.from_unix_ms(0)),
+        option.unwrap(time.from_unix_ms(4102444800000)),
+    ))
+    let mut roots: Bytes = list.new()
+    result.unwrap(pem.write(mut roots, Certificate, ca, 65536))
+    (take issuer, take roots, clone(bytebuf.view_inline(digest, 0, 32)))
+}
+
+fn served_finish(
+    take stream: https.ServedStream,
+    take client: Task[bool],
+    pin: Bytes,
+    rev: u64,
+) waits {
+    let (take _r, take output, alpn, take bound) = https.into_parts(take stream)
+    assert(alpn == None && bound.sni == "ws.test")
+    assert(bound.issuer_spki_sha256 == pin && bound.version == rev)
+    let mut writer = take output
+    result.unwrap(net.send_all(mut writer, b"x", b"", Never))
+    assert(result.unwrap(task.join(take client)))
+}
+
+// test-native-only: host-capability: requires the native TLS provider.
+// test-net: Connect 127.0.0.0/8 1-65535
+// test-net: Listen 127.0.0.0/8 1-65535
+// test-net: Tls ws.test 0-65535 Roots=sha256:2bd658bb5fe4e87bf309b5a49e04b42a99db7afd0b98d5c8ab827f19b107b8a3
+// test-net: Tls ws.test 0-65535 Roots=sha256:53906a94010232965ca60d2a9d442f91dd1e70eab302bc5099f527e0db425d85
+// expect: run served_stream_rotation(network) = true
+fn served_stream_rotation(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let (a, roots_a, pin_a) = served_issuer(9049, "edge law CA")
+    let (b, roots_b, pin_b) = served_issuer(6455, "wss law CA")
+    assert(pin_a != pin_b)
+    let r = provide.random(44)
+    let mut raw: Bytes = list.with_capacity(32)
+    host.random(r, mut raw)
+    let kek = result.unwrap(secret.seal(take raw, "wrap"))
+    let edge = https.edge([https.Kek(generation: 1, key: secret.share(kek))])
+    let far = 4102444800000000000u64
+    let mut first = serving_row(kek, a, r, "ws.test", "ws.test", 2, far)
+    list.append(mut first.chain, roots_a)
+    result.unwrap(https.install(edge, take first, r, 1000))
+    let pre = result.unwrap(https.check_site(edge, "ws.test", pin_a, c))
+    assert(pre.version == 1 && pre.not_after == 4102444800000)
+    assert(result.is_err(https.check_site(edge, "ws.test", pin_b, c)))
+    let (take listener, address) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let mut listening = take listener
+    let none: List[String] = list.new()
+    let old = task.spawn(
+        tasks,
+        bytes 1048576,
+        ServedClient(n, address, roots: take roots_a),
+        served_client,
+    )
+    let (socket, _) = result.unwrap(host.accept(mut listening, Never))
+    let hello = result.unwrap(tls.hello(take socket, Never))
+    let stream = result.unwrap(https.accept_served(take hello, edge, none, pin_a, c, Never))
+    result.unwrap(https.recheck_served(edge, https.served(stream), c))
+    let mut second = serving_row(kek, b, r, "ws.test", "ws.test", 3, far)
+    list.append(mut second.chain, roots_b)
+    result.unwrap(https.install(edge, take second, r, 1000))
+    assert(result.is_err(https.recheck_served(edge, https.served(stream), c)))
+    let fresh = task.spawn(
+        tasks,
+        bytes 1048576,
+        ServedClient(n, address, roots: clone(roots_b)),
+        served_client,
+    )
+    let (socket2, _) = result.unwrap(host.accept(mut listening, Never))
+    let hello2 = result.unwrap(tls.hello(take socket2, Never))
+    let next = result.unwrap(https.accept_served(take hello2, edge, none, pin_b, c, Never))
+    assert(https.served(stream).issuer_spki_sha256 == pin_a)
+    assert(https.served(next).issuer_spki_sha256 == pin_b)
+    result.unwrap(https.recheck_served(edge, https.served(next), c))
+    let (past, _) = provide.clock(0, 4102444800000)
+    let Error(
+        Tls(Certificate(Expired)),
+    ) = https.recheck_served(edge, https.served(next), past) else {
+        return false
+    }
+    let mut renewal = serving_row(kek, b, r, "ws.test", "ws.test", 4, far)
+    list.append(mut renewal.chain, roots_b)
+    result.unwrap(https.install(edge, take renewal, r, 1000))
+    let Error(Tls(Chain)) = https.recheck_served(edge, https.served(next), c) else {
+        return false
+    }
+    assert(result.unwrap(https.check_site(edge, "ws.test", pin_b, c)).version == 3)
+    served_finish(take stream, take old, pin_a, 1)
+    served_finish(take next, take fresh, pin_b, 2)
+    true
+}
+
+// test-native-only: host-capability: requires the native TLS provider.
+// test-net: Connect 127.0.0.0/8 1-65535
+// test-net: Listen 127.0.0.0/8 1-65535
+// test-net: Tls ws.test 0-65535 Roots=sha256:53906a94010232965ca60d2a9d442f91dd1e70eab302bc5099f527e0db425d85
+// expect: run served_refusals(network) = true
+fn served_refusals(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let (a, roots, pin) = served_issuer(6455, "wss law CA")
+    let (b, _, wrong) = served_issuer(9049, "wss law CA")
+    let r = provide.random(45)
+    let (take listener, address) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let mut listening = take listener
+    for mode in 0 .. 7u64 {
+        let start = option.unwrap(time.from_unix_ms(0))
+        let end = option.unwrap(time.from_unix_ms(
+            if mode == 0 {
+                1000
+            } else {
+                4102444800000
+            },
+        ))
+        let mut public: Bytes = list.with_capacity(65)
+        let key = result.unwrap(secret.sign_key(P256, r, "sign(p256) tls_serve", mut public))
+        let mut leaf: Bytes = list.new()
+        let name = if mode == 1 {
+            "other.test"
+        } else {
+            "ws.test"
+        }
+        if mode == 2 {
+            result
+                .unwrap(x509_build.self_signed_p256(mut leaf, key, r, public, 2, name, start, end))
+        } else {
+            result
+                .unwrap(x509_build.leaf_p256(
+                mut leaf,
+                a,
+                r,
+                public,
+                2,
+                name,
+                [Dns(string.from(name))],
+                start,
+                end,
+            ))
+        }
+        let mut chain: List[Bytes] = list.new()
+        list.push(mut chain, take leaf)
+        if mode != 3 {
+            let mut issuer: Bytes = list.new()
+            let expiry = option.unwrap(time.from_unix_ms(
+                if mode == 6 {
+                    1000
+                } else {
+                    4102444800000
+                },
+            ))
+            if mode == 4 {
+                result.unwrap(x509_build.ca_p256(mut issuer, b, r, 1, start, expiry))
+            } else {
+                result.unwrap(x509_build.ca_p256(mut issuer, a, r, 1, start, expiry))
+            }
+            list.push(mut chain, take issuer)
+        }
+        let server = option
+            .unwrap(https
+            .server([https.Identity(names: ["ws.test"], chain: take chain, key: take key)]))
+        let selected = if mode == 4 || mode == 5 {
+            clone(wrong)
+        } else {
+            clone(pin)
+        }
+        assert(result.is_err(https.check_site(server, "ws.test", selected, c)))
+        let client = task.spawn(
+            tasks,
+            bytes 1048576,
+            ServedClient(n, address, roots: clone(roots)),
+            served_client,
+        )
+        let (socket, _) = result.unwrap(host.accept(mut listening, Never))
+        let hello = result.unwrap(tls.hello(take socket, Never))
+        let none: List[String] = list.new()
+        match https.accept_served(take hello, server, none, selected, c, Never) {
+            Error(Tls(Certificate(Expired))) => assert(mode == 0 || mode == 6),
+            Error(Tls(Certificate(NameMismatch))) => assert(mode == 1),
+            Error(Tls(Certificate(Invalid))) => assert(mode == 2 || mode == 4),
+            Error(Tls(Certificate(Absent))) => assert(mode == 3),
+            Error(Tls(Certificate(UnknownIssuer))) => assert(mode == 5),
+            _ => return false,
+        }
+        assert(!result.unwrap(task.join(take client)))
+    }
+    true
+}
