@@ -83,7 +83,7 @@ def law(driver, root, fault_runtime=None):
     cached.parent.mkdir(parents=True)
     cached.write_bytes(body.read_bytes())
     body.unlink()
-    with socket.socket() as reservation:
+    with socket.socket(type=socket.SOCK_DGRAM) as reservation:
         reservation.bind(("127.0.0.1", 0))
         address = f"127.0.0.1:{reservation.getsockname()[1]}"
     settings = root / "host.hcfg"
