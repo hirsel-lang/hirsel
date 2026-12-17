@@ -411,7 +411,7 @@ impl OsProcess {
             if stream && (host_control.is_none() || host_front.is_none() || listener.is_none()) {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
             }
-            if let Some(evidence) = launch.supervision() {
+            if !OUTPUT_ONLY && let Some(evidence) = launch.supervision() {
                 if !crate::host::inherited::supervised(evidence)?
                     || options.generation != Some(evidence.generation)
                     || (evidence.prior_retired && !stream)
