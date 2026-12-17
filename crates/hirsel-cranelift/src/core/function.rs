@@ -685,8 +685,7 @@ impl Function<'_, '_, '_> {
                 {
                     self.begin_repeat(&body.calls[call.index()], cursor.unwrap())?;
                 } else if let Some(pair) = pairs.get(&index) {
-                    let site = self.site()?;
-                    self.emit_pair(pair, site, inst.fail(body), cursor)?;
+                    self.emit_pair(pair, inst.fail(body), cursor)?;
                 } else if offset == 0
                     || !pairs
                         .get(&(index - 1))

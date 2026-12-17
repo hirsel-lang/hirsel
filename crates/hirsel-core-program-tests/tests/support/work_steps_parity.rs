@@ -576,6 +576,12 @@ fn digest(raw: Bytes, offset: u64) -> u64 {
     }
     int.widen(b[31])
 }
+fn order(a: Bytes, b: Bytes) -> u64 {
+    match list.compare_bytes(a, b) { Less => 1, Equal => 2, Greater => 3 }
+}
+fn shift(mut raw: Bytes, src: u64, dst: u64, count: u64) {
+    list.copy_within(mut raw, src, dst, count)
+}
 fn page(mut raw: Bytes, at: u64, count: u64) {
     list.fill_slice(mut raw, at, count, 0u8)
 }
@@ -635,6 +641,31 @@ fn cancelled(tasks: Tasks) -> u64 waits {
     let ir =
         emit_ir_for_test_with_facts(&program, Target::X86_64Linux, false, false, true).unwrap();
     verify_ir(&ir);
+    let native = emit_ir(&program).unwrap();
+    verify_ir(&native);
+    for (name, op, helper) in [
+        ("shift", "@llvm.memmove", "@hirsel_core_copy_work"),
+        ("order", "@core_compare_bytes", "@hirsel_core_compare_work"),
+    ] {
+        let code = emitted_body(&native, &symbol(&program, names[name]));
+        let (before, hit) = code
+            .split_once("\npair_paid")
+            .unwrap_or_else(|| panic!("{code}"));
+        let (hit, miss) = hit.split_once("\npair_checked").unwrap();
+        assert!(before.contains("icmp sgt i64"), "{code}");
+        assert_eq!(hit.matches("sub i64").count(), 1, "{code}");
+        assert!(hit.contains(op) && !hit.contains(helper), "{code}");
+        assert!(
+            miss.contains(helper) && !code.contains("@hirsel_core_work_steps"),
+            "{code}"
+        );
+        if name == "order" {
+            assert!(
+                miss.contains("phi i8") && !hit.contains("load i8"),
+                "{code}"
+            );
+        }
+    }
     let body = |name| emitted_body(&ir, &symbol(&program, names[name]));
     for (name, count) in [("digest", 1), ("page", 1), ("init", 2), ("annotate", 1)] {
         let ir = body(name);
@@ -690,6 +721,47 @@ static void check_bytes(HirselCoreContext *ctx) {{
         }}
         for (unsigned i=0; i<32; ++i) assert(out[i] == (i<=budget ? 7 : 0));
     }}
+    for (unsigned len=4095; len<=4097; ++len) {{
+        // Each builtin consumes one source step before the byte row.
+        unsigned cost = 1 + (len + 4095) / 4096;
+        for (unsigned budget=cost-1; budget<=cost+1; ++budget) {{
+            uint8_t expected[8195];
+            for (unsigned i=0; i<sizeof page; ++i) page[i] = i % 251;
+            memcpy(expected, page, sizeof page);
+            assert(hirsel_core_step_enter(ctx, slot, budget));
+            if (budget < cost) {{
+                assert({shift}(ctx, &b, 0, 1, len, 0));
+                assert(hirsel_core_step_catch(ctx).caught);
+            }} else {{
+                assert(!{shift}(ctx, &b, 0, 1, len, 0));
+                assert(hirsel_core_step_remaining(ctx) == budget-cost);
+                hirsel_core_step_leave(ctx);
+                memmove(expected+1, expected, len);
+            }}
+            assert(!memcmp(expected, page, sizeof page));
+        }}
+    }}
+    Buffer empty = {{NULL, 0, 0}}, one = {{page+2, 1, 1}}, long_span = {{page, 4096, 4096}};
+    for (unsigned budget=2; budget<=4; ++budget) {{
+        assert(hirsel_core_step_enter(ctx, slot, budget));
+        R{order_id} result = {order}(ctx, &one, &long_span, 0);
+        if (budget == 2) {{
+            assert(result.r1 && hirsel_core_step_catch(ctx).caught);
+        }} else {{
+            assert(!result.r1 && result.r0 == 3);
+            assert(hirsel_core_step_remaining(ctx) == budget-3);
+            hirsel_core_step_leave(ctx);
+        }}
+    }}
+    for (unsigned budget=2; budget<=3; ++budget) {{
+        assert(hirsel_core_step_enter(ctx, slot, budget));
+        assert(!{shift}(ctx, &empty, 0, 0, 0, 0));
+        R{order_id} result = {order}(ctx, &empty, &empty, 0);
+        assert(!result.r1 && result.r0 == 2);
+        assert(hirsel_core_step_remaining(ctx) == budget-2);
+        hirsel_core_step_leave(ctx);
+    }}
+    memset(page, 7, sizeof page);
     b.len=1;
     for (unsigned budget=0; budget<=1; ++budget) {{
         uint8_t out[32] = {{0}};
@@ -706,6 +778,9 @@ static void check_bytes(HirselCoreContext *ctx) {{
 }}
 #define SETUP_CASE(ctx) check_bytes(ctx)
 "#,
+        shift = symbol(&program, names["shift"]),
+        order = symbol(&program, names["order"]),
+        order_id = names["order"].index(),
         page = symbol(&program, names["page"]),
         transfer = symbol(&program, names["transfer"])
     );
@@ -716,10 +791,25 @@ static void check_bytes(HirselCoreContext *ctx) {{
         injection: None,
     });
     let expected = [49 + 100 + 50 + 100 + 120 + 1, 1].map(|v| eval::Outcome::Returned(vec![v]));
-    let exports = ["exercise", "cancelled", "page", "transfer"].map(|name| names[name]);
+    let exports = [
+        "exercise",
+        "cancelled",
+        "page",
+        "transfer",
+        "shift",
+        "order",
+    ]
+    .map(|name| names[name]);
     let cranelift = program.cranelift_object("x86_64-unknown-linux-gnu", false, false, false);
     let llvm = program.llvm_program(Target::X86_64Linux, false, false, &exports);
-    for (mode, object) in [(Optimization::None, cranelift), (Optimization::Speed, llvm)] {
+    let direct = program.verified_cranelift_object(Target::X86_64Linux, None);
+    let optimized = hirsel_llvm_lazy::compile_ir(&native, true).unwrap();
+    for (mode, object) in [
+        (Optimization::None, cranelift),
+        (Optimization::Speed, llvm),
+        (Optimization::Speed, direct),
+        (Optimization::Speed, optimized),
+    ] {
         let reports = execute_object(&program, &cases, &bindings, "", mode, Some(object));
         for (report, outcome) in reports.into_iter().zip(&expected) {
             assert_eq!(&report.outcome, outcome, "{mode:?}");

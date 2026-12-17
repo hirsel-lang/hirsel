@@ -5,7 +5,6 @@ impl Function<'_, '_, '_> {
     pub(in crate::core) fn emit_pair(
         &mut self,
         pair: &Pair,
-        site: Value,
         fail: Option<BlockId>,
         cursor: Option<Value>,
     ) -> Result<()> {
@@ -44,18 +43,78 @@ impl Function<'_, '_, '_> {
                 }
             });
         }
+        let fast = self.paid_pair(pair, &args)?;
         if pair.symbol != hirsel_core_work_progress {
             params.push(U);
-            args.push(site);
+            args.push(self.site()?);
         }
         let status = self.ctx_call(pair.symbol, &params, &[K], &args)?[0];
         self.call_failure(status, fail)?;
         if let Some((v, slot)) = output {
             let t = ty(self.body.values[v.index()]);
             let value = self.b.ins().load(t, MemFlagsData::trusted(), slot, 0);
+            let value = if let Some(join) = fast {
+                self.b.ins().jump(join, &[value.into()]);
+                self.b.switch_to_block(join);
+                self.b.block_params(join)[0]
+            } else {
+                value
+            };
             self.set(v, value);
+        } else if let Some(join) = fast {
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(join);
         }
         Ok(())
+    }
+
+    fn paid_pair(&mut self, pair: &Pair, args: &[Value]) -> Result<Option<ir::Block>> {
+        if self.observe_charge || self.testing {
+            return Ok(None);
+        }
+        let units = match pair.symbol {
+            hirsel_core_copy_work => args[2],
+            hirsel_core_compare_work => self.b.ins().iadd(args[1], args[3]),
+            _ => return Ok(None),
+        };
+        // ceil(units / quantum) without overflowing the sum of two spans.
+        let work = hirsel_core_ids::work_steps::table::COPY;
+        let bulk = self.b.ins().ushr_imm(units, i64::from(work.shift));
+        let rem = self.b.ins().band_imm(units, (work.quantum() - 1) as i64);
+        let extra = self
+            .b
+            .ins()
+            .icmp_imm(ir::condcodes::IntCC::NotEqual, rem, 0);
+        let extra = self.b.ins().uextend(types::I64, extra);
+        let count = self.b.ins().iadd(bulk, extra);
+        let mut room = count;
+        self.step_room(count, &mut room);
+        let paid = self.b.create_block();
+        let checked = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.set_cold_block(checked);
+        self.b.ins().brif(room, paid, &[], checked, &[]);
+        self.b.switch_to_block(paid);
+        self.step_paid(count);
+        if pair.symbol == hirsel_core_copy_work {
+            // A zero length may accompany a null pointer. Avoid libc then.
+            let copy = self.b.create_block();
+            self.b.ins().brif(units, copy, &[], join, &[]);
+            self.b.switch_to_block(copy);
+            self.c_call(native_import::memmove, &[P, P, U], &[P], &args[..3])?;
+            self.b.ins().jump(join, &[]);
+        } else {
+            let order = self.c_call(
+                hirsel_core_compare_bytes,
+                &[P, U, P, U],
+                &[Ty::Scalar(Scalar::I8)],
+                &args[..4],
+            )?[0];
+            self.b.append_block_param(join, types::I8);
+            self.b.ins().jump(join, &[order.into()]);
+        }
+        self.b.switch_to_block(checked);
+        Ok(Some(join))
     }
 }
 

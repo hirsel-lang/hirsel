@@ -91,6 +91,7 @@ impl FunctionEmitter<'_> {
                 }
             });
         }
+        let fast = self.paid_pair(pair, &args[1..]);
         if pair.symbol != hirsel_core_work_progress {
             args.push(word(self.site_word()));
         }
@@ -99,8 +100,61 @@ impl FunctionEmitter<'_> {
         self.branch_failure(&failed, fail, None);
         if let Some((v, t, slot)) = output {
             let value = self.load(&t, &slot, 8);
+            let value = if let Some((join, Some(result))) = fast {
+                let checked = self.current.unwrap();
+                self.br(join);
+                self.block(join);
+                self.emit(Operation::Phi(&t, &[result, (value, checked)]))
+            } else {
+                value
+            };
             self.put(v, &value);
+        } else if let Some((join, None)) = fast {
+            self.br(join);
+            self.block(join);
         }
+    }
+
+    /// The pair proof fixes the COPY row, including both lengths for an
+    /// order comparison. Only the miss can suspend or publish through a slot.
+    fn paid_pair(&mut self, pair: &Pair, args: &[CArg]) -> Option<(Label, Option<(Value, Label)>)> {
+        if self.observe_charge || self.test_hooks {
+            return None;
+        }
+        let units = match pair.symbol {
+            hirsel_core_copy_work => args[2].1.clone(),
+            hirsel_core_compare_work => self.bin(Binary::Add, &Type::I64, &args[1].1, &args[3].1),
+            _ => return None,
+        };
+        let work = hirsel_core_ids::work_steps::table::COPY;
+        let count = self.work_count(&units, &int(work.shift), &int(work.weight));
+        let room = self.step_room(&count);
+        let id = self.counter();
+        let paid = Label::new("pair_paid", id);
+        let checked = Label::new("pair_checked", id);
+        let join = Label::new("pair_ready", id);
+        self.likely(&room, paid, checked);
+        self.block(paid);
+        self.step_paid(&count);
+        let result = if pair.symbol == hirsel_core_copy_work {
+            // The intrinsic permits null pointers for an empty range.
+            self.intrinsic_void(
+                "llvm.memmove.p0.p0.i64",
+                &[
+                    args[0].clone(),
+                    args[1].clone(),
+                    word(units),
+                    arg(Type::I1, FALSE),
+                ],
+            );
+            None
+        } else {
+            let inputs: [_; 4] = std::array::from_fn(|i| args[i].1.clone());
+            Some((self.compare_bytes(&inputs), paid))
+        };
+        self.br(join);
+        self.block(checked);
+        Some((join, result))
     }
 }
 

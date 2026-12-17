@@ -89,19 +89,13 @@ impl FunctionEmitter<'_> {
         let room = self.step_room(count);
         vec![self.zext(&Type::I1, &room, &Type::I8)]
     }
-    /// Debit inline only when the work fits strictly inside the window.
-    /// Equality must reach the runtime for a turn point or account redraw.
-    pub(in crate::core) fn work_steps(
+    pub(in crate::core) fn work_count(
         &mut self,
         units: &Value,
         shift: &Value,
         weight: &Value,
-        fail: Option<BlockId>,
-    ) {
-        if self.items.component {
-            return;
-        }
-        let count = match (units, shift, weight) {
+    ) -> Value {
+        match (units, shift, weight) {
             (&Value::Int(u), &Value::Int(s), &Value::Int(w)) => {
                 let work = hirsel_core_ids::work_steps::Work::from_operands(s as u64, w as u64);
                 int(work.steps(u as u64))
@@ -142,7 +136,22 @@ impl FunctionEmitter<'_> {
                     )
                 }
             }
-        };
+        }
+    }
+
+    /// Debit inline only when the work fits strictly inside the window.
+    /// Equality must reach the runtime for a turn point or account redraw.
+    pub(in crate::core) fn work_steps(
+        &mut self,
+        units: &Value,
+        shift: &Value,
+        weight: &Value,
+        fail: Option<BlockId>,
+    ) {
+        if self.items.component {
+            return;
+        }
+        let count = self.work_count(units, shift, weight);
         if matches!(count, Value::Int(n) if n as u64 >= memory_layout::STEP_SLICE as u64) {
             return self.work_steps_slow(units, shift, weight, fail);
         }

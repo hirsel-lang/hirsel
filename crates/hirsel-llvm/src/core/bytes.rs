@@ -265,7 +265,10 @@ impl FunctionEmitter<'_> {
             &compare_bytes_signature(),
             &Value::global("core_compare_bytes"),
             arguments,
-            &CallAttrs::default(),
+            &CallAttrs {
+                step_neutral: true,
+                ..CallAttrs::default()
+            },
         )
     }
 }
