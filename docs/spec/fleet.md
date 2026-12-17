@@ -652,6 +652,18 @@ can request local founder placement, which also verifies its Catalog attestation
   The trace records the request alias, Place, policy and snapshot revisions, window end,
   observation time and sorted eligible candidates. A replay refers to the original verdict
   without collecting another page. Preview cannot issue a grant or write to the Store.
+  - **Reviewed input.** [The placement projection](../../core/programs/fleet/reviewed_placement.hirsel)
+    takes a verified intent and an observation page for the same Catalog child, exact
+    Placement command, full review and policy digests, snapshot and policy revisions.
+    The issuing Catalog and its 16-byte request identify the child. Compare the entire
+    command separately, including its own request and Place. Trace aliases must be
+    one-to-one within the trace. They cannot establish equality or confer approval.
+    A mismatch refuses the projection. Never fall back to an unconstrained command.
+    Only reviewed node and incarnation pairs allowed by the command can contribute
+    sites. Preserve local denials, require each mandatory domain and its surviving
+    slot floor, and take all removal scenarios and the optional host-loss scenario
+    from the review. Measurements, reservations and current tenures stay outside
+    the receipt. The projection neither verifies Catalog admission nor submits a command.
   - **Domain capacity.** When required by the reviewed policy, each mandatory site must
     have eligible residual capacity in its roster failure domain. Check the surviving slot
     floor after loss of any one domain by subtracting the largest domain from the total.
