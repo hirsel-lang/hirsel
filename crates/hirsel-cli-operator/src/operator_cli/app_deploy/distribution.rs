@@ -104,9 +104,7 @@ impl Install<'_> {
                     self.offline,
                     &original,
                 )?;
-                if saved["result"]["distribution"]["evidence"] != hex::encode(&resolved.evidence) {
-                    return Err(approval::stale());
-                }
+                approval::check_declarations(&saved["result"]["distribution"], &resolved)?;
             }
             Some(target)
         };

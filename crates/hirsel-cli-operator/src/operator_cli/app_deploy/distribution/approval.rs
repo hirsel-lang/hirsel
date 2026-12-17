@@ -224,6 +224,23 @@ pub(super) fn archive(host: &Target, id: &[u8]) -> Result<PathBuf, Failure> {
     Ok(file(host.authority()?, id)?.with_extension("hpkg"))
 }
 
+// A member can resume independently of the original stack decision. Check the
+// saved rows against the archive on both paths, including offers on publications.
+pub(super) fn check_declarations(
+    report: &Value,
+    resolved: &hirsel_cli_package::apps::Resolved,
+) -> Result<(), Failure> {
+    let content = &resolved.app.content;
+    if report["evidence"] != hex::encode(&resolved.evidence)
+        || report["declarations"] != hex::encode(&content.declarations().0)
+        || report["permissions"] != json!(content.permissions())
+        || report["publications"] != json!(content.publications())
+    {
+        return Err(stale());
+    }
+    Ok(())
+}
+
 pub(in crate::operator_cli) fn reopen(
     compiler: CompilerIdentity,
     inputs: &Inputs,
@@ -260,10 +277,8 @@ pub(in crate::operator_cli) fn reopen(
         frozen.offline,
     )
     .map_err(|e| bad(e.to_string()))?;
-    if report["evidence"] != hex::encode(&resolved.evidence)
-        || report["recipes"] != json!(inputs.recipes)
-        || inputs.code != frozen.code
-    {
+    check_declarations(report, &resolved)?;
+    if report["recipes"] != json!(inputs.recipes) || inputs.code != frozen.code {
         return Err(stale());
     }
     let sites: Vec<String> =
@@ -325,4 +340,80 @@ pub(super) fn check(
         return Err(stale());
     }
     Ok(frozen.previous)
+}
+
+#[test]
+fn resumed_member_refuses_permissions_outside_the_checked_declarations() {
+    use hirsel_core_driver::app::{Command, Discovery, Evaluator, Selection, discover};
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let project = crate::operator_cli::app_deploy_law::project();
+    let Discovery::Composition(capture) =
+        discover(project.path(), Path::new("app.hirsel")).unwrap()
+    else {
+        panic!("expected an App");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = hirsel_compiler_id::IDENTITY;
+    let mut evaluator = Evaluator::new(compiler, dir.path()).unwrap();
+    let selection = Selection {
+        command: Command::Deploy,
+        offline: true,
+        ..Default::default()
+    };
+    let (content, _) = evaluator.portable(&capture, &selection).unwrap();
+    let inputs = Inputs {
+        manifest: dir.path().join("operations/app.hpkg"),
+        member: Some("api".into()),
+        ..Default::default()
+    };
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir.path().join("operations"))
+        .unwrap();
+    fs::write(&inputs.manifest, content.archive(None).unwrap()).unwrap();
+    let resolved = hirsel_cli_package::apps::resolve(
+        &mut evaluator,
+        inputs.manifest.to_str().unwrap(),
+        Some(&format!("sha256:{}", hex::encode(&content.root().0))),
+        &selection,
+        None,
+        true,
+    )
+    .unwrap();
+    let (_, mut report) = resolved.review("example", false, None, None, &[]).unwrap();
+    report["recipes"] = json!(inputs.recipes);
+    assert_eq!(
+        report["declarations"],
+        hex::encode(&content.declarations().0)
+    );
+    assert_eq!(report["permissions"]["api"], json!([]));
+    let mut frozen = Frozen {
+        previous: None,
+        context: None,
+        package_store: None,
+        code: None,
+        settings: vec![],
+        offline: true,
+        registry: None,
+        target: Value::Null,
+        result: json!({"distribution":report}),
+    };
+    let path = inputs.manifest.with_extension("json");
+    persist(&path, &frozen).unwrap();
+    reopen(compiler, &inputs).unwrap();
+
+    // Keep the original archive, evidence and D. Only the saved offer map changes.
+    frozen.result["distribution"]["permissions"]["api"] = json!([{
+        "member":"api", "key":"double", "interface":"numbers", "identity":[3, 1],
+        "kind":"Compute", "recovery":null, "args_fp":10214084778917392428u64,
+        "result_fp":10214084778917392428u64, "args_max":8, "reply_max":8192,
+        "review":"Double a number"
+    }]);
+    fs::write(path, serde_json::to_vec(&frozen).unwrap()).unwrap();
+    let failure = reopen(compiler, &inputs)
+        .err()
+        .expect("unreviewed offer accepted");
+    assert_eq!(failure.to_string(), stale().to_string());
 }

@@ -470,11 +470,20 @@ def lifecycle(hirsel, work, env, data, phase):
         if phase == "review":
             plans = {alias: plan(alias, 1) for alias in aliases}
             releases[1][0].unlink()
-            changed = json.loads(plans["work"].read_text())
-            changed["result"]["distribution"]["bindings"][0] = "deploy.origin.web=other.example"
-            tampered = work / "changed.json"
-            tampered.write_text(json.dumps(changed))
-            assert "APP-STALE" in str(submit(tampered, 2))
+            for field in ("bindings", "permissions"):
+                changed = json.loads(plans["work"].read_text())
+                review = changed["result"]["distribution"]
+                if field == "bindings":
+                    review["bindings"][0] = "deploy.origin.web=other.example"
+                else:
+                    [offer] = review["permissions"]["worker"]
+                    assert offer["review"] == "Double a number"
+                    offer["review"] = "Double one number"
+                assert review["declarations"] == releases[1][2]["declarations"]
+                tampered = work / f"changed-{field}.json"
+                tampered.write_text(json.dumps(changed))
+                refusal = submit(tampered, 2)
+                assert "APP-STALE" in str(refusal) and refusal["outcome"]["effect"] == "none", refusal
         elif phase in aliases:
             saved = work / f"{phase}-1.json"
             first = submit(saved)["result"]
