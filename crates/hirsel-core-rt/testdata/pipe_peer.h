@@ -151,7 +151,8 @@ static inline hirsel_bytes peer_outcome(pipe_peer *p) {
         }
         assert(tail+8 <= p->size && word32(p->data+tail)==0); /* no queue replies */
         uint32_t credit=word32(p->data+tail+4);
-        assert(credit<=1 && tail+8+28*credit==p->size);
+        assert(credit<=1 && tail+8+28*credit+4==p->size);
+        assert(word32(p->data+p->size-4)==0); /* no queue round */
         if (credit) peer_grant(p,p->data+tail+8);
         return (hirsel_bytes){p->data+start,len};
     }

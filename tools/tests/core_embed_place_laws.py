@@ -594,13 +594,21 @@ class EmbedRealPlaceLaws(unittest.TestCase):
                 self.assertEqual(kv_embed["diff_get999"], ws_get999)
             finally:
                 sock.close()
-            # The Front's manifest, Room slots included, is `hirsel sdk json` of the same release.
             front = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
             try:
                 front.request("GET", "/hirsel/manifest.json")
                 served = front.getresponse()
                 self.assertEqual(served.status, 200)
-                self.assertEqual(json.loads(served.read()), self.manifest)
+                live = json.loads(served.read())
+                projected = [entry for entry in self.manifest["entries"] if entry["slots"]]
+                self.assertEqual({entry["kind"] for entry in projected}, {"query", "room", "event"})
+                for entry in projected:
+                    if entry["kind"] in ("room", "event"):
+                        self.assertEqual({slot["kind"] for slot in entry["slots"]},
+                                         {"table", "cell", "log", "groups", "seqtable"})
+                        self.assertEqual({slot["disclosure"] for slot in entry["slots"]},
+                                         {"opaque", "disclosed"})
+                self.assertEqual(live, self.manifest)
             finally:
                 front.close()
         finally:
