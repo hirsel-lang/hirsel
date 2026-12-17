@@ -605,6 +605,11 @@ fn substituted_cursor_source_is_refused_before_native_emission() {
     }));
 }
 
+/// Both backends keep paired helpers for charge observation and test hooks.
+/// Those children set `HIRSEL_TEST_WORK_CEILING=1` before the runtime caches it
+/// on first use. Release children unset it and check the same debits and refusal
+/// sites. As with inline `work_steps`, changing the environment after emission
+/// cannot switch release code to the instrumented path.
 #[test]
 fn metered_byte_loops() {
     let source = r#"
@@ -947,8 +952,6 @@ static void check_bytes(HirselCoreContext *ctx) {{
     )
     .unwrap()
     .bytes;
-    // The runtime caches the ceiling on first use. Configure each child before
-    // context creation, independently of the test runner's environment.
     let checked = format!(
         r#"
 extern int setenv(const char *, const char *, int);
