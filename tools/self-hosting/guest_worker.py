@@ -24,11 +24,66 @@ def worker_sources(compiler=bootstrap.PACKAGE):
     return tuple((path.relative_to(compiler.parent), unit, path.read_bytes()) for path, unit in paths)
 
 
+def package_inputs(directory):
+    """Freeze the production manifest and exactly its declared source files."""
+    config = directory / "hirsel.hcfg"
+    text = config.read_text().split("\n    tests:", 1)[0]
+    declared = bootstrap._list(text, "sources") or ""
+    pattern = re.compile(r'\s*\("([^"]+)",\s*"([^"]+)"\),\s*')
+    if not declared or pattern.sub("", declared):
+        raise bootstrap.Refused(f"unsupported source inventory in {config}")
+    rows = [(Path("hirsel.hcfg"), "manifest", text.encode())]
+    for path, module in pattern.findall(declared):
+        name = Path(path)
+        if name.is_absolute() or ".." in name.parts or name.as_posix() != path:
+            raise bootstrap.Refused(f"invalid source path in {config}: {path}")
+        rows.append((name, module, (directory / name).read_bytes()))
+    return tuple(rows)
+
+
+def workspace_inputs(workspace):
+    rows = [(Path(name), "workspace", (workspace / name).read_bytes())
+            for name in ("hirsel.hcfg", "hirsel.lock")]
+    for package in ("hirsel-source", "hirsel-guest-eval"):
+        rows.extend((package / path, unit, data)
+                    for path, unit, data in package_inputs(workspace / package))
+    return tuple(rows)
+
+
+def worker_identity(producer, sources, workspace, standard, core):
+    """Portable implementation inputs only. The launch binding pins the executable separately."""
+    digest = hashlib.sha256(b"hirsel.closed-guest-worker.v1\0")
+    digest.update(producer.identity)
+    seen = set()
+    for prefix, rows in (("compiler", sources), ("compiler", workspace),
+                         ("core/std", standard), ("core/core", core)):
+        for path, unit, data in rows:
+            logical = (prefix / path).as_posix()
+            if logical in seen:
+                raise bootstrap.Refused(f"duplicate worker input: {logical}")
+            seen.add(logical)
+            for field in (logical.encode(), unit.encode(), data):
+                digest.update(len(field).to_bytes(8, "little"))
+                digest.update(hashlib.sha256(field).digest())
+    return digest.digest()
+
+
 def stage_reference(root, compiler=bootstrap.PACKAGE):
     """Use the compiler's existing test dependencies without granting the reader program."""
     sources = worker_sources(compiler)
     producer = bootstrap.guest_producer(compiler)
+    workspace = workspace_inputs(compiler.parent)
+    std = compiler.parents[1] / "core/std"
+    standard = package_inputs(std)
+    core = std.parent / "core"
+    providers = tuple((path.relative_to(core), "core", path.read_bytes())
+                      for path in sorted(core.rglob("*.hirsel")))
+    if not providers:
+        raise bootstrap.Refused("missing core provider sources")
+    identity = worker_identity(producer, sources, workspace, standard, providers)
     shutil.copytree(compiler.parent, root, ignore=shutil.ignore_patterns(compiler.name))
+    if workspace_inputs(root) != workspace:
+        raise bootstrap.Refused("staged guest workspace differs from captured inputs")
     package = root / compiler.name
     producer.write_package(package)
     rows = []
@@ -40,24 +95,21 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
     for name in ("guest_inputs.hirsel", "guest_overlay_laws.hirsel"):
         shutil.copyfile(compiler / "tests" / name, package / name)
         rows.append(f'            ("{name}", "laws"),')
-    std = compiler.parents[1] / "core/std"
-    declared = bootstrap._list((std / "hirsel.hcfg").read_text(), "sources")
     modules = {"codec", "codec_mismatch", "codec_sink", "codec_storage", "utf8", "int",
                "key_sink", "sha256", "float", "crc64avro", "guest"}
     inputs = []
     found = set()
-    for path, module in re.findall(r'\("([^"]+)", "([^"]+)"\)', declared):
+    for path, module, data in standard:
         if module not in modules:
             continue
         found.add(module)
-        data = (std / path).read_bytes()
         literal = "".join(f"\\x{b:02x}" for b in data)
         digest = ", ".join(str(b) for b in hashlib.sha256(data).digest())
         inputs.append(f'    guest_worker.StandardSource(path: "{path}", module: "{module}", '
                       f'digest: [{digest}], text: b"{literal}"),')
     if found != modules:
         raise bootstrap.Refused(f"missing std inputs for guest laws: {sorted(modules - found)}")
-    identity = ", ".join(str(b) for b in producer.identity)
+    identity = ", ".join(str(b) for b in identity)
     (package / "installation.hirsel").write_text(
         'fn guest_library() -> List[guest_worker.StandardSource] {\n    [\n'
         + "\n".join(inputs) + '\n    ]\n}\n'
