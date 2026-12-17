@@ -17,6 +17,7 @@ type Writer {
     base: u32,
     result: u32,
     borrowed: u32,
+    output: u32,
     terminated: bool,
 }
 
@@ -164,14 +165,21 @@ fn write(mut w: Writer, at: u32, value: u32) {
     id(mut w, value)
 }
 
-fn empty_bytes(mut w: Writer) -> Result[u32, Issue] {
-    let at = declared_slot(mut w, 0, 24)
-    let zero = literal(mut w, types.U64, 0)?
-    for k in [0u8, 1u8, 2u8] {
-        let field = place(mut w, 2, at, Some(k), types.U64)?
-        write(mut w, field, zero)
+fn empty_bytes(mut w: Writer, output: u32) -> u32 {
+    let at = if output == check.NONE {
+        declared_slot(mut w, 0, 24)
+    } else {
+        output
     }
-    Ok(at)
+    op(mut w, 52)
+    id(mut w, at)
+    byte(mut w, 0)
+    let ptr = address_of(mut w, at, 0)
+    if output != check.NONE {
+        check.NONE
+    } else {
+        ptr
+    }
 }
 
 fn binary(mut w: Writer, operator: u8, ty: u32, a: u32, b: u32) -> Result[u32, Issue] {
@@ -237,6 +245,7 @@ fn writer(base: u32) -> Writer {
         base: base,
         result: types.UNIT,
         borrowed: 0,
+        output: check.NONE,
         terminated: false,
     )
 }
@@ -302,6 +311,9 @@ fn body_at(
     let parameters = w.registers
     start(mut w, first, parameters)
     for k in 0u64 .. list.len(sig.params) {
+        if sig.modes[k] != source.syntax.MUT {
+            continue
+        }
         if let Some(layout) = declared(c, ids, sig.params[k]) {
             let reg = w.locals[k]
             let addr = declared_place(mut w, 1, reg, layout.row)
@@ -315,11 +327,16 @@ fn body_at(
     if let Some(id) = lifted {
         open_captures(c, ids, mut w, env, id)?
     }
-    w.borrowed = w.paths
+    w.borrowed = w.registers
     w.result = sig.result
     op(mut w, 50) // stack check on source entry
     byte(mut w, 0)
-    let v = expression(m, c, ids, mut w, body)?
+    if let Some(layout) = destination {
+        let dst = declared_place(mut w, 1, 0, layout.row)
+        w.output = dst
+    }
+    let output = w.output
+    let v = expression_to(m, c, ids, mut w, body, output)?
     if !w.terminated {
         return_value(c, ids, mut w, v, body.index)?
     }
@@ -337,8 +354,11 @@ fn return_value(
         if octets(c, w.result) && v < w.borrowed {
             return Error(Expression(site))
         }
-        let dst = declared_place(mut w, 1, 0, layout.row)
-        transfer(mut w, dst, v)
+        if v != check.NONE {
+            let from = declared_place(mut w, 1, v, layout.row)
+            let dst = w.output
+            transfer(mut w, dst, from)
+        }
         returned(mut w, check.NONE)
     } else {
         returned(mut w, v)
@@ -400,6 +420,11 @@ fn statement(
                 let at = slot(mut w, t)?
                 write(mut w, at, v)
                 at
+            } else if mutable && t != types.UNIT {
+                let Some(layout) = declared(c, ids, t) else {
+                    return Error(Layout(t))
+                }
+                declared_place(mut w, 1, v, layout.row)
             } else {
                 v
             }
@@ -447,12 +472,13 @@ fn call(
     target: u32,
     args: source.syntax.Range,
     indirect: Option[source.syntax.ExprId],
+    output: u32,
 ) -> Result[u32, Issue] {
     let (kind, callee, signature) = if let Some(x) = indirect {
         let Some(sig) = map.get(ids.signatures, target) else {
             return Error(Layout(target))
         }
-        let addr = expression(m, c, ids, mut w, x)?
+        let addr = operand(m, c, ids, mut w, x)?
         (
             if types.scoped_callable(c.tys, target) {
                 2u8
@@ -477,6 +503,7 @@ fn call(
             signature,
             args,
             c.signatures[int.widen(target)],
+            output,
         )
     }
     apply_call(
@@ -489,6 +516,7 @@ fn call(
         signature,
         args,
         ids.callables[int.widen(signature - ids.direct)].1,
+        output,
     )
 }
 
@@ -502,58 +530,103 @@ fn apply_call(
     signature: u32,
     args: source.syntax.Range,
     sig: check.Signature,
+    output: u32,
+) -> Result[u32, Issue] {
+    let mut values: List[u32] = list.new()
+    for k in check.low(args) .. check.high(args) {
+        let x = m.args[k].value
+        let t = sig.params[k - check.low(args)]
+        let v = if sig.modes[k - check.low(args)] == source.syntax.MUT && t != types.UNIT {
+            let home = mutable_place(m, c, ids, mut w, x)?
+            address_of(mut w, home, pointee(c, ids, t)?)
+        } else {
+            expression(m, c, ids, mut w, x)?
+        }
+        list.push(mut values, v)
+    }
+    let env = if kind == 1 {
+        let null = pointer(mut w, ENV)
+        op(mut w, 0)
+        id(mut w, null)
+        list.put_word_le(mut w.blocks[w.here], 0u64)
+        null
+    } else {
+        check.NONE
+    }
+    step(mut w)
+    emit_call(c, ids, mut w, kind, callee, signature, sig, values, env, output)
+}
+
+// Materialize argument places after argument evaluation and the source
+// step. A tail call can initialize its caller's result in place. A named
+// function adapter instead owns the intermediate result until it returns.
+fn emit_call(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    kind: u8,
+    callee: u32,
+    signature: u32,
+    sig: check.Signature,
+    values: List[u32],
+    env: u32,
+    output: u32,
 ) -> Result[u32, Issue] {
     let mut operands: Bytes = list.new()
     let mut n = 0u32
     let destination = declared(c, ids, sig.result)
-    let dest = option.is_some(destination)
-    let mut result = check.NONE
+    let mut result = output
     if let Some(layout) = destination {
-        result = declared_slot(mut w, layout.row, layout.size)
+        if result == check.NONE {
+            result = declared_slot(mut w, layout.row, layout.size)
+        }
         list.push(mut operands, 1u8)
         list.put_word_le(mut operands, result)
         n += 1
     }
-    if kind == 1 {
-        let env = pointer(mut w, ENV)
-        op(mut w, 0)
-        id(mut w, env)
-        list.put_word_le(mut w.blocks[w.here], 0u64)
+    if env != check.NONE {
         list.push(mut operands, 0u8)
         list.put_word_le(mut operands, env)
         n += 1
     }
-    for k in check.low(args) .. check.high(args) {
-        let x = m.args[k].value
-        let t = sig.params[k - check.low(args)]
-        let mutable = sig.modes[k - check.low(args)] == source.syntax.MUT
-        let v = if mutable {
-            mutable_place(m, c, ids, mut w, x)?
-        } else {
-            expression(m, c, ids, mut w, x)?
+    for k in 0u64 .. list.len(sig.params) {
+        let t = sig.params[k]
+        if t == types.UNIT {
+            continue
         }
-        if t != types.UNIT {
-            list.push(
-                mut operands,
-                if mutable || option.is_some(declared(c, ids, t)) {
-                    1u8
-                } else {
-                    0u8
-                },
-            )
+        let v = values[k]
+        if let Some(layout) = declared(c, ids, t) {
+            let addr = declared_place(mut w, 1, v, layout.row)
+            list.push(mut operands, 1u8)
+            list.put_word_le(mut operands, addr)
+        } else if sig.modes[k] == source.syntax.MUT {
+            let addr = place(mut w, 1, v, None, t)?
+            list.push(mut operands, 1u8)
+            list.put_word_le(mut operands, addr)
+        } else {
+            list.push(mut operands, 0u8)
             list.put_word_le(mut operands, v)
-            n += 1
         }
+        n += 1
     }
-    step(mut w)
-    let returned = invoke(mut w, kind, callee, signature, n, operands, sig.result, dest)?
-    Ok(
-        if dest {
-            result
-        } else {
-            returned
-        },
-    )
+    let returned = invoke(
+        mut w,
+        kind,
+        callee,
+        signature,
+        n,
+        operands,
+        sig.result,
+        option.is_some(destination),
+    )?
+    if let Some(layout) = destination {
+        let ptr = address_of(mut w, result, layout.row)
+        if output != check.NONE {
+            return Ok(check.NONE)
+        }
+        return Ok(ptr)
+    }
+    Ok(returned)
 }
 
 fn invoke(
@@ -584,12 +657,44 @@ fn invoke(
     Ok(result)
 }
 
+// A declared value is a typed pointer. Only a use as a place creates
+// an address, so an unused input does not reserve a path in the frame.
+fn operand(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[u32, Issue] {
+    let i: u64 = int.widen(x.index)
+    let t = c.types[i]
+    if let Some(layout) = declared(c, ids, t) {
+        if c.kind[i] == check.LOCAL && c.local_mut[int.widen(c.target[i])] {
+            return local(w, c.target[i])
+        }
+        let v = expression(m, c, ids, mut w, x)?
+        return Ok(declared_place(mut w, 1, v, layout.row))
+    }
+    expression(m, c, ids, mut w, x)
+}
+
 fn expression(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
     mut w: Writer,
     x: source.syntax.ExprId,
+) -> Result[u32, Issue] {
+    expression_to(m, c, ids, mut w, x, check.NONE)
+}
+
+fn expression_to(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    output: u32,
 ) -> Result[u32, Issue] {
     let i: u64 = int.widen(x.index)
     let t = c.types[i]
@@ -605,7 +710,7 @@ fn expression(
         return literal(mut w, t, c.bits[int.widen(bound.index)])
     }
     if c.kind[i] == check.VARIANT || c.kind[i] == check.RECORD {
-        return construct(m, c, ids, mut w, x)
+        return construct(m, c, ids, mut w, x, output)
     }
     if c.kind[i] == check.CLOSURE {
         return make_closure(c, ids, mut w, c.target[i])
@@ -619,7 +724,10 @@ fn expression(
     if c.kind[i] == check.LOCAL {
         let key = c.target[i]
         let home = local(w, key)?
-        if c.local_mut[int.widen(key)] && t != types.UNIT && option.is_none(declared(c, ids, t)) {
+        if c.local_mut[int.widen(key)] && t != types.UNIT {
+            if let Some(layout) = declared(c, ids, t) {
+                return Ok(address_of(mut w, home, layout.row))
+            }
             return read(mut w, home, t)
         }
         return Ok(home)
@@ -632,7 +740,7 @@ fn expression(
         },
         For(pattern: p, iter: r, body: b, ..) => interval(m, c, ids, mut w, p, r, b),
         Call(args: args, ..) if c.kind[i] == check.UNWRAP => {
-            let v = expression(m, c, ids, mut w, m.args[check.low(args)].value)?
+            let v = operand(m, c, ids, mut w, m.args[check.low(args)].value)?
             step(mut w)
             unwrap_value(c, ids, mut w, v, c.target[i], t)
         },
@@ -692,7 +800,8 @@ fn expression(
         Try(value: v, ..) => propagate(m, c, ids, mut w, x, v),
         Return(value: v, ..) => {
             let r = if let Some(value) = v {
-                expression(m, c, ids, mut w, value)?
+                let dest = w.output
+                expression_to(m, c, ids, mut w, value, dest)?
             } else {
                 check.NONE
             }
@@ -703,7 +812,8 @@ fn expression(
         },
         Call(args: args, ..) if c.kind[i] == check.FAIL => {
             let message = m.args[check.low(args)].value
-            let place = static_value(ids, mut w, message)?
+            let text = static_value(ids, mut w, message)?
+            let place = declared_place(mut w, 1, text, ids.text)
             step(mut w)
             end(mut w, 69)
             byte(mut w, 2)
@@ -712,10 +822,10 @@ fn expression(
             Ok(check.NONE)
         },
         Field(base: b, ..) if c.kind[i] == check.FIELD => {
-            let from = expression(m, c, ids, mut w, b)?
+            let from = operand(m, c, ids, mut w, b)?
             get_field(c, ids, mut w, from, 0, c.target[i], t)
         },
-        Tuple(..) => construct(m, c, ids, mut w, x),
+        Tuple(..) => construct(m, c, ids, mut w, x, output),
         Block(stmts: stmts, tail: tail, ..) => {
             for s in check.low(stmts) .. check.high(stmts) {
                 statement(m, c, ids, mut w, s)?
@@ -724,11 +834,11 @@ fn expression(
                 }
             }
             if let Some(y) = tail {
-                return expression(m, c, ids, mut w, y)
+                return expression_to(m, c, ids, mut w, y, output)
             }
             Ok(check.NONE)
         },
-        Ascribe(value: v, ..) => expression(m, c, ids, mut w, v),
+        Ascribe(value: v, ..) => expression_to(m, c, ids, mut w, v, output),
         Moved(
             operand: v,
             mode: mode,
@@ -742,12 +852,13 @@ fn expression(
         Call(
             args: args,
             ..,
-        ) if c.kind[i] == check.FUNCTION => call(m, c, ids, mut w, c.target[i], args, None),
+        ) if c.kind[i] == check.FUNCTION => call(m, c, ids, mut w, c.target[i], args, None, output),
         Call(
             callee: f,
             args: args,
             ..,
-        ) if c.kind[i] == check.CALL_VALUE => call(m, c, ids, mut w, c.target[i], args, Some(f)),
+        ) if c.kind[i]
+            == check.CALL_VALUE => call(m, c, ids, mut w, c.target[i], args, Some(f), output),
         Call(
             args: args,
             ..,
@@ -755,15 +866,16 @@ fn expression(
             || c.kind[i] == check.PUT_WORD_LE => word_call(m, c, ids, mut w, x, args),
         Call(..) if c.kind[i] == check.LIST_NEW && octets(c, t) => {
             step(mut w)
-            empty_bytes(mut w)
+            Ok(empty_bytes(mut w, output))
         },
         Call(args: args, ..) if c.kind[i] == check.LIST_LEN => {
             let arg = m.args[check.low(args)].value
             if !octets(c, c.types[int.widen(arg.index)]) {
                 return Error(Expression(x.index))
             }
-            let base = expression(m, c, ids, mut w, arg)?
+            let ptr = expression(m, c, ids, mut w, arg)?
             step(mut w)
+            let base = declared_place(mut w, 1, ptr, 0)
             let addr = place(mut w, 2, base, Some(1), types.U64)?
             read(mut w, addr, types.U64)
         },
