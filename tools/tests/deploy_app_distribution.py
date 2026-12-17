@@ -406,12 +406,16 @@ def lifecycle(hirsel, work, env, data, phase):
 PHASES = ("stage", "review", "personal", "work", "update", "crash", "rollback")
 
 
+HUB_PHASES = ("hub-stage",)
+
+
 def check_lifecycle(hirsel, work, boot, phase):
     """Run each phase once in a fresh bounded scope with the same private working directory."""
-    if phase == "stage":
+    phases = HUB_PHASES if phase in HUB_PHASES else PHASES
+    if phase == phases[0]:
         work.mkdir(mode=0o700)
     assert work.stat().st_uid == os.getuid() and work.stat().st_mode & 0o077 == 0
-    position = PHASES.index(phase)
+    position = phases.index(phase)
     # Refuse to repeat a phase after a lost reply. Inspect the saved operations first.
     (work / f"{phase}.started").touch(exist_ok=False)
     env = dict(os.environ, XDG_CONFIG_HOME=str(work / "config"), XDG_STATE_HOME=str(work / "state"),
@@ -419,21 +423,26 @@ def check_lifecycle(hirsel, work, boot, phase):
     for key in ("SSL_CERT_DIR", "SSH_AUTH_SOCK", "HIRSEL_OWNER_KEY", "HIRSEL_SIGNING_KEY",
                 "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
         env.pop(key, None)
-    if phase == "stage":
+    if phase == "hub-stage":
+        from deploy_app_hub import sign_children
+        data = {"releases": stage(hirsel, work, env, boot, sign_children)}
+    elif phase == "stage":
         data = {"releases": stage(hirsel, work, env, boot)}
         data["addresses"] = {alias: {m: free_address() for m in ("api", "worker")} for alias in ("personal", "work")}
     else:
-        data = json.loads((work / f"{PHASES[position - 1]}.done").read_text())
+        data = json.loads((work / f"{phases[position - 1]}.done").read_text())
         lifecycle(hirsel, work, env, data, phase)
     (work / f"{phase}.done").write_text(json.dumps(data))
     print("verified", phase, flush=True)
 
 
-def stage(hirsel, work, env, boot):
+def stage(hirsel, work, env, boot, prepare=None):
     from deploy_app_registry import enroll
     with subprocess.Popen([boot.resolve()], stdout=subprocess.PIPE, text=True) as proc:
         try:
             info = json.loads(proc.stdout.readline())
+            if prepare:
+                return prepare(hirsel, work, env, info)
             name, pem = enroll(info, work)
             (work / "config").chmod(0o700)
             (work / "config/hirsel").chmod(0o700)
@@ -452,12 +461,12 @@ def stage(hirsel, work, env, boot):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hirsel", type=Path)
-    parser.add_argument("--phase", choices=PHASES)
+    parser.add_argument("--phase", choices=PHASES + HUB_PHASES)
     parser.add_argument("--work", type=Path, help="new private directory for stage, then reuse it in phase order")
     parser.add_argument("--registry-boot", type=Path, help="disposable loopback registry for stage only")
     args = parser.parse_args()
-    if bool(args.phase) != bool(args.work) or (args.phase == "stage") != bool(args.registry_boot):
-        parser.error("use --work with --phase and provide --registry-boot only for stage")
+    if bool(args.phase) != bool(args.work) or (args.phase in ("stage", "hub-stage")) != bool(args.registry_boot):
+        parser.error("use --work with --phase and provide --registry-boot only for stage or hub-stage")
     if args.phase:
         check_lifecycle(args.hirsel.resolve(), args.work.resolve(), args.registry_boot, args.phase)
         return

@@ -1,5 +1,6 @@
 """Exercise the owner-selected recovered inbox of a synthetic installed Hub."""
 
+from copy import deepcopy
 import hashlib
 from pathlib import Path
 import shutil
@@ -109,6 +110,7 @@ def staged(review, inspected):
         return len(data).to_bytes(8, "little") + data
 
     assert (review["root"], review["declarations"]) == (inspected["root"], inspected["declarations"])
+    assert review["evidence"] == inspected["evidence"] and review["release"] == inspected["release"]
     [row] = review["publications"]
     assert row == inspected["publications"][0]
     source = inspected["publication_input"]
@@ -143,3 +145,79 @@ def check_inbox(hirsel, work, env):
     refused = work / "private-attempt.hpkg"
     response = run_json(hirsel, env, "pack", source, "--offline", "-o", refused, "--json", expected_code=2)
     assert "not registered by the selected Place" in str(response) and not refused.exists(), response
+
+
+def inbox_message(result, inspected):
+    """Build the argument to the synthetic Hub, retaining the reviewed operation."""
+    review = result["distribution"]
+    binding = review["attachment"]
+    expected = binding["expected"]
+    assert binding["fates"] in (None, "empty")
+    seed = bytes.fromhex(review["installation"])
+    operation = bytes.fromhex(review["operation"])
+    revision = bytes.fromhex(result["revision"])
+    assert len(seed) == len(operation) == 16 and len(revision) == 32
+    return (field(operation) + field(revision) + field(seed) + field(bytes.fromhex(binding["key"]))
+            + field(expected["name"].encode() if expected else b"")
+            + (expected["activation"] if expected else 0).to_bytes(8, "little")
+            + bytes([binding["retire"]]) + staged(review, inspected))
+
+
+def sign_children(hirsel, work, env, info):
+    from deploy_app_registry import enroll
+
+    publishers = [enroll(info, work, i) for i in range(2)]
+    (work / "config").chmod(0o700)
+    (work / "config/hirsel").chmod(0o700)
+    env["SSL_CERT_FILE"] = info["ca"]
+    releases = {}
+    for alias, index, edition in (("a", 0, 1), ("b", 1, 1), ("b", 1, 2)):
+        tag = f"{alias}{edition}"
+        name, pem = publishers[index]
+        checkout = work / tag
+        source = sources(checkout, edition)
+        archive = work / f"{tag}.hpkg"
+        report = run_json(hirsel, env, "pack", source, "--app-name", name, "--key", pem,
+                          "--version", f"1.{edition - 1}.0", "-o", archive, "--json")["result"]
+        inspected = run_json(hirsel, env, "inspect", archive, "--member", "api", "--offline",
+                             "--package-store", work / "recipient", "--json")["result"]
+        assert report["root"] == inspected["root"] and report["declarations"] == inspected["declarations"]
+        staged(inspected, inspected)
+        releases[tag] = inspected
+        if tag != "a1":
+            shutil.rmtree(checkout)
+    assert publishers[0][0] != publishers[1][0]
+    for _, pem in publishers:
+        pem.unlink()
+    a, b, next_b = releases["a1"], releases["b1"], releases["b2"]
+    assert a["release"]["lineage"] != b["release"]["lineage"] == next_b["release"]["lineage"]
+    assert a["root"] == b["root"] and a["evidence"] != b["evidence"]
+    # Exercise the fixture codec before an installed host supplies real receipt IDs.
+    operation, revision, seed = bytes(range(16)), bytes(range(32)), bytes(range(16, 32))
+    binding = {"expected": None, "fates": None, "key": "02", "retire": False}
+    review = dict(b, operation=operation.hex(), installation=seed.hex(), attachment=binding)
+    message = inbox_message({"distribution": review, "revision": revision.hex()}, b)
+    assert message == (field(operation) + field(revision) + field(seed) + field(b"\x02")
+                       + field(b"") + bytes(9) + staged(b, b))
+    for change in ("source", "lock", "assets", "publisher", "version"):
+        wrong = deepcopy({"publisher": a, "version": next_b}.get(change, b))
+        item = wrong["publication_input"]
+        if change == "source":
+            item["payload"] = item["payload"].replace(b"sidecar-v1".hex(), b"sidecar-v2".hex())
+        if change == "lock":
+            payload = bytearray.fromhex(item["payload"])
+            name = len(b"hirsel.lock").to_bytes(8, "little") + b"hirsel.lock"
+            start = payload.index(name) + len(name)
+            size = int.from_bytes(payload[start:start + 8], "little")
+            assert 0 < size <= len(payload) - start - 8
+            payload[start + 8 + size // 2] ^= 1
+            item["payload"] = payload.hex()
+        if change == "assets":
+            item["assets"]["site"]["version.txt"] = b"edition 2".hex()
+        try:
+            staged(b, wrong)
+        except AssertionError:
+            continue
+        raise AssertionError(f"manager accepted changed {change}")
+    assert releases["b2"]["root"] != releases["b1"]["root"]
+    return releases

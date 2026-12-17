@@ -22,18 +22,34 @@ def compact(data):
     return json.dumps(data, separators=(",", ":")).encode()
 
 
-def enroll(info, work):
+def publisher(index):
+    # RFC 8032 section 7.1, test vectors 1 and 2.
+    seed = (
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+    )[index]
+    key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed))
+    public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    subject = ["ed25519", base64.b64encode(public).decode()]
+    grants = [["owner", subject]]
+
+    def part(raw):
+        return len(raw).to_bytes(8, "little") + raw
+
+    digest = hashlib.sha256(part(b"hirsel.key-scope.v1") + part(compact(grants))).digest()
+    scope = "k.hirsel.ai/" + base64.b32encode(digest).decode().lower()[:26]
+    return scope, key, grants
+
+
+def enroll(info, work, index=0):
+    """Enroll each fixture publisher in order, before either publishes."""
     url = info["url"]
     port = int(url.rsplit(":", 1)[1])
     assert url == f"https://127.0.0.1:{port}"
     context = ssl.create_default_context(cafile=info["ca"])
-    scope = "k.hirsel.ai/extsg2wc7ffcngafcg7uyk4nvd"
-    # RFC 8032 section 7.1, test 1.
-    key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(
-        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
-    ))
-    subject = ["ed25519", "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="]
-    intent = ["hirsel-intent-v1", url, "enroll", scope, "0", None, [["owner", subject]]]
+    scope, key, grants = publisher(index)
+    subject = grants[0][1]
+    intent = ["hirsel-intent-v1", url, "enroll", scope, "0", None, grants]
     signature = base64.b64encode(key.sign(compact(intent))).decode()
     data = compact([intent, subject, signature, [], []])
     conn = http.client.HTTPSConnection("127.0.0.1", port, context=context)
@@ -41,13 +57,15 @@ def enroll(info, work):
         conn.request("POST", "/v1/submit", len(data).to_bytes(4, "big") + data,
                      {"Content-Type": "application/octet-stream"})
         response = conn.getresponse()
-        assert response.status == 200 and json.load(response) == [url[8:] + "/log", "0", "1", None]
+        assert response.status == 200 and json.load(response) == [url[8:] + "/log", str(index), str(index + 1), None]
     finally:
         conn.close()
-    pem = work / "publisher.pem"
+    pem = work / ("publisher.pem" if index == 0 else "second.pem")
     pem.touch(mode=0o600)
     pem.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                       serialization.NoEncryption()))
+    if index:
+        return scope + "/notes", pem
     config = work / "config/hirsel"
     config.mkdir(parents=True)
     fields = ", ".join(f"{k}: {json.dumps(info[k])}" for k in ("url", "release_key", "status_key", "legal_key"))
@@ -95,9 +113,7 @@ def exercise(hirsel, work, info):
     logged = work / "logged.hpkg"
     other = work / "other.pem"
     other.touch(mode=0o600)
-    second_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(
-        "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
-    ))
+    _, second_key, _ = publisher(1)
     other.write_bytes(second_key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
     ))
