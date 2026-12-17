@@ -264,6 +264,28 @@ struct Member {
 }
 
 impl Member {
+    fn selection_error(&self, why: impl std::fmt::Display) -> Error {
+        let mut argv = vec![
+            "hirsel".into(),
+            "call".into(),
+            "--instance".into(),
+            self.alias.clone(),
+            "--tenant".into(),
+            self.tenant.clone(),
+            "--member".into(),
+            self.member.clone(),
+        ];
+        if let Some(context) = &self.context {
+            argv.extend(["--context".into(), context.clone()]);
+        }
+        argv.push("--list".into());
+        format!(
+            "{why}\nRun {}\nReview the offer and pass its complete selection to --allow.",
+            hirsel_cli_output::shell_words(&argv)
+        )
+        .into()
+    }
+
     fn current(&self, host: &Target) -> Result<AppPermissions, Error> {
         let ask = Ask::AppPermissions(self.tenant.clone(), self.alias.clone(), self.member.clone());
         let reply = host.exchange(host.authority()?, &ask)?;
@@ -360,12 +382,6 @@ pub(crate) fn run(req: Request<Opt>) -> Result<i32, Error> {
             }
         }
     }
-    if req.positional.is_some()
-        || (listing && (allow.is_some() || id.is_some() || !req.arguments.is_empty()))
-        || (!listing && (allow.is_none() || req.arguments.is_empty()))
-    {
-        return Err("select either --list or --allow SELECTION -- ENTRY [--FLAG VALUE...]".into());
-    }
     let nonempty = |s: &String| !s.is_empty();
     let member = Member {
         tenant: tenant.filter(nonempty).ok_or("expected --tenant")?,
@@ -373,6 +389,14 @@ pub(crate) fn run(req: Request<Opt>) -> Result<i32, Error> {
         member: member.filter(nonempty).ok_or("expected --member")?,
         context,
     };
+    if req.positional.is_some()
+        || (listing && (allow.is_some() || id.is_some() || !req.arguments.is_empty()))
+        || (!listing && (allow.is_none() || req.arguments.is_empty()))
+    {
+        return Err(member.selection_error(
+            "select either --list or --allow SELECTION -- ENTRY [--FLAG VALUE...]",
+        ));
+    }
     let host = Target::resolve(member.context.as_deref())?;
     let authority = host.authority()?;
     let page = member.current(&host)?;
@@ -380,10 +404,11 @@ pub(crate) fn run(req: Request<Opt>) -> Result<i32, Error> {
         println!("{}", describe(authority, page)?);
         return Ok(0);
     }
-    let (selection, offer) = approved(&page, authority, allow.as_deref().unwrap())?;
+    let (selection, offer) = approved(&page, authority, allow.as_deref().unwrap())
+        .map_err(|why| member.selection_error(why))?;
     let path = hirsel_sdk::ExportKey::from_identity(&selection.identity)?.to_string();
     if req.arguments[0] != path {
-        return Err("entry differs from the selected App offer".into());
+        return Err(member.selection_error("entry differs from the selected App offer"));
     }
     let operation = match id {
         Some(id) => hex::decode(&id)
@@ -654,12 +679,42 @@ mod tests {
         assert_eq!(req.arguments, ["main/double", "--arg", "7"]);
         assert!(req.options.contains(&Opt::AppAllow("exact".into())));
         assert!(parse("call --instance work --instance other --list").is_err());
-        let Action::Invoke(Invocation::Call(req)) =
-            parse("call --instance work --url ws://localhost --list").unwrap()
-        else {
-            panic!()
-        };
-        assert!(run(req).is_err());
+        for extra in ["--url ws://localhost", "--credential-env PLACE_KEY"] {
+            let target = "--instance work --tenant test --member api";
+            let Action::Invoke(Invocation::Call(req)) =
+                parse(&format!("call {target} {extra} --list")).unwrap()
+            else {
+                panic!()
+            };
+            let why = run(req).unwrap_err().to_string();
+            assert!(why.contains("installed App calls"), "{why}");
+            let Action::Invoke(Invocation::Mcp(req)) =
+                parse(&format!("mcp {target} {extra}")).unwrap()
+            else {
+                panic!()
+            };
+            let why = Session::open(req.options).err().unwrap().to_string();
+            assert!(why.contains("installed MCP"), "{why}");
+        }
+        for extra in [
+            "--list --allow exact",
+            "--list --request-id id",
+            "--list -- main/double",
+            "-- main/double",
+        ] {
+            let args = "call --instance work --tenant test --member api --context"
+                .split_ascii_whitespace()
+                .chain(["/private/work pin"])
+                .chain(extra.split_ascii_whitespace());
+            let Action::Invoke(Invocation::Call(req)) =
+                hirsel_cli_args::parse(args.map(str::to_owned)).unwrap()
+            else {
+                panic!()
+            };
+            let why = run(req).unwrap_err().to_string();
+            assert!(why.contains("hirsel call --instance work --tenant test --member api --context '/private/work pin' --list"), "{why}");
+            assert!(why.contains("--allow"), "{why}");
+        }
         let Action::Invoke(Invocation::Mcp(req)) =
             parse("mcp --instance work --member api --tenant test --allow first --allow second")
                 .unwrap()

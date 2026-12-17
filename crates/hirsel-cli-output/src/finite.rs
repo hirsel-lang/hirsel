@@ -502,7 +502,7 @@ impl Envelope {
     }
 }
 
-fn shell_words(argv: &[String]) -> String {
+pub fn shell_words(argv: &[String]) -> String {
     let words: Vec<String> = argv
         .iter()
         .map(|word| {

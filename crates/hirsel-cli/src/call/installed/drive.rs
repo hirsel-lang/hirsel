@@ -48,10 +48,11 @@ impl Session {
         let page = member.current(&host)?;
         let mut entries = BTreeMap::new();
         for arg in allowed {
-            let (selection, offer) = approved(&page, authority, &arg)?;
+            let (selection, offer) =
+                approved(&page, authority, &arg).map_err(|why| member.selection_error(why))?;
             let path = hirsel_sdk::ExportKey::from_identity(&selection.identity)?.to_string();
             if entries.insert(path, (selection, offer.clone())).is_some() {
-                return Err("select only one exact binding per MCP entry".into());
+                return Err(member.selection_error("select only one exact binding per MCP entry"));
             }
         }
         if entries.is_empty() {
