@@ -188,7 +188,216 @@ def check_capabilities(compiler, kit, work):
         raise SystemExit(f"moved grant root was not refused: {refused}")
 
 
+def task_program(driver, work, name, source, grants="", policy=None):
+    package = work / name
+    package.mkdir()
+    if policy is not None:
+        (package / "profiles.hcfg").write_text(policy)
+    (package / "hirsel.hcfg").write_text(f"""pkg_v1.Package(
+    name: "local/{name}", version: "1.0.0", min_hirsel: "0.6.0",
+    charge: ChargeV1, sources: [("main.hirsel", "main")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    program: Some(Program(module: Some("main"), grants: Some([{grants}]))),
+)
+""")
+    (package / "main.hirsel").write_bytes(source)
+    program = package / "program"
+    subprocess.run([driver, "build", package, "--backend", "cranelift", "-o", program],
+                   cwd=package, env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
+    return program
+
+
+def check_task_graphs(driver, compiler, work):
+    """Check all bodies on both paths. Only Cranelift can mount the task root."""
+    manifest = json.loads((driver.parent / "hirsel-core-toolchain.json").read_text())
+    std = driver.parent / manifest["products"]["std"] / "sources/std"
+    library = (std / "exec.hirsel").read_bytes()
+
+    def direct(mode, source):
+        return subprocess.run([compiler, mode, f"std.exec:{len(library)}", f"main:{len(source)}"],
+                              input=library + source, capture_output=True)
+
+    body = b"""fn add(take n: u64) -> u64 { n + 1 }
+fn observe(take n: u64) -> u64 {
+    while n == 0 { task.check_cancel() }
+    n
+}
+fn broken(take n: u64) -> u64 { fail("child") }
+fn exercise(t: Tasks) waits {
+    let Ok(()) = (bound bytes 295 {
+        let Error((cap, n)) = task.try_spawn(t, bytes 0, 41u64, add) else { fail("admitted") }
+        assert(cap.requested == 296 && cap.available == 295 && n == 41)
+    }) else { fail("limit") }
+    let Ok(()) = (bound bytes 296 {
+        let h = task.spawn(t, bytes 0, 41u64, add)
+        let Ok(42) = task.join(take h) else { fail("join") }
+    }) else { fail("charge") }
+    let observer = task.spawn(t, bytes 64, 0u64, observe)
+    let Error(take h) = task.try_join(take observer) else { fail("early") }
+    let mut pending = take h
+    task.cancel(mut pending)
+    let Error(Cancelled(_)) = task.join(take pending) else { fail("cancel") }
+    let bad = task.spawn(t, bytes 64, 0u64, broken)
+    let Error(Failed(_)) = task.join(take bad) else { fail("failure") }
+}
+"""
+    dormant = body + b"pub fn main() -> Result[(), Exit] { Error(Exit(status: 42)) }\n"
+    active = body + b"pub fn main(t: Tasks) -> Result[(), Exit] waits { exercise(t)\n    Ok(()) }\n"
+
+    unused = task_program(driver, work, "unused_tasks", dormant)
+    oracle = subprocess.run([unused], capture_output=True)
+    expect(oracle, 42, b"")
+    image = direct("native", dormant)
+    expect(image, 0, image.stdout)
+    program = work / "unused-direct"
+    program.write_bytes(image.stdout)
+    program.chmod(0o700)
+    expect(subprocess.run([program], capture_output=True), oracle.returncode, oracle.stdout, oracle.stderr)
+
+    # An unused body still has to pass ownership checking on both backends.
+    invalid = dormant.replace(b"try_spawn(t, bytes 0,", b"try_spawn(t, 0,")
+    (unused.parent / "main.hirsel").write_bytes(invalid)
+    refused = subprocess.run([driver, "build", unused.parent, "--backend", "cranelift", "-o", work / "invalid"],
+                             cwd=unused.parent, env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), capture_output=True)
+    if refused.returncode != 1 or b"OWN-7 this parameter needs a `bytes` argument" not in refused.stderr:
+        raise SystemExit(f"Cranelift accepted or misdiagnosed an unmarked reservation: {refused}")
+    expect(direct("native", invalid), 65, b"", b"main:9:49: argument and parameter differ in `bytes` mark\n")
+
+    live = task_program(driver, work, "live_tasks", active, "Tasks")
+    expect(subprocess.run([live], capture_output=True), 0, b"")
+    expect(direct("check", active), 0, b"accepted: 11 functions\n")
+    expect(direct("native", active), 70, b"", b"unsupported entry capability\n")
+
+    check_task_turns(driver, work, direct)
+    check_task_output(driver, work, direct)
+
+
+def check_task_turns(driver, work, direct):
+    # Fresh countdown per child. Entry, spawn, n backedges and try_join
+    # reach 65,535 / 65,536 / 65,537 charged steps (MEM-30).
+    turns = b"""fn ready(take x: u64) -> u64 { x }
+fn turn(take input: (Tasks, u64)) -> bool waits {
+    let (t, count) = input
+    let peer = task.spawn(t, bytes 0, 7u64, ready)
+    for _ in 0u64 .. count {}
+    match task.try_join(take peer) {
+        Ok(Ok(7)) => true,
+        Error(take h) => {
+            let Ok(7) = task.join(take h) else { fail("late") }
+            false
+        }
+        _ => fail("peer"),
+    }
+}
+
+pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    for n in 65532u64 .. 65535u64 {
+        let h = task.spawn(t, bytes 1024, (t, n), turn)
+        let Ok(ran) = task.join(take h) else { fail("turn") }
+        assert(ran == (n >= 65533))
+    }
+    Ok(())
+}
+"""
+    probe = task_program(driver, work, "turns", turns, "Tasks")
+    expect(subprocess.run([probe], capture_output=True), 0, b"")
+    expect(direct("check", turns), 0, b"accepted: 9 functions\n")
+    expect(direct("native", turns), 70, b"", b"unsupported entry capability\n")
+
+    # std/tests/task.hirsel's cancel_join_steps boundary, on a fresh handle.
+    steps = b"""fn plain(take n: u64) -> u64 { n }
+pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    for budget in 1u64 .. 3u64 {
+        let h = task.spawn(t, bytes 64, 1u64, plain)
+        let spent = bound steps budget {
+            let mut pending = take h
+            task.cancel(mut pending)
+            let _ = task.join(take pending)
+        }
+        match spent {
+            Ok(()) => assert(budget == 2),
+            Error(OutOfTime(steps: 1, ..)) => assert(budget == 1),
+            _ => fail("steps"),
+        }
+    }
+    Ok(())
+}
+"""
+    measured = task_program(driver, work, "charged_steps", steps, "Tasks")
+    expect(subprocess.run([measured], capture_output=True), 0, b"")
+    expect(direct("native", steps), 65, b"", b"main:5:21: step limits are outside the subset\n")
+
+
+def check_task_output(driver, work, direct):
+    # Alternate full bursts on both pipes after stdin EOF. Each stream alone
+    # exceeds the default pipe capacity even when the other is being drained.
+    read, write = os.pipe()
+    try:
+        blocks = fcntl.fcntl(write, fcntl.F_GETPIPE_SZ) // 4096 + 2
+    finally:
+        os.close(read)
+        os.close(write)
+    child = b"""pub fn main(i: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let mut eof: Bytes = list.with_capacity(1)
+    let Ok(0) = stdin.read(i, mut eof, Never) else { return Error(Exit(status: 1)) }
+    let mut a: Bytes = list.with_capacity(4096)
+    let mut b: Bytes = list.with_capacity(4096)
+    list.fill(mut a, 4096, b'o')
+    list.fill(mut b, 4096, b'e')
+    for _ in 0u64 .. BLOCKS {
+        result.unwrap(stderr.write_bytes(err, b))
+        result.unwrap(stdout.write_bytes(out, a))
+    }
+    Error(Exit(status: 23))
+}
+""".replace(b"BLOCKS", str(blocks).encode())
+    writer = task_program(driver, work, "pipe_writer", child, "Stdin, Stdout, Stderr")
+    pin = hashlib.sha256(writer.read_bytes()).hexdigest()
+    anchor = work / "pipe_cwd"
+    anchor.mkdir()
+    policy = f"""exec_v1.Policy(profiles: [("writer", Profile(
+    image: {json.dumps(str(writer))}, sha256: "{pin}", argv0: "writer", args: [[]],
+    env: [], dirs: [("work", {json.dumps(str(anchor))})]))])
+"""
+    capture = b"""fn launch() -> Launch {
+    Launch(program: "writer", args: [], env: [], dir: "work", path: "",
+           io: Streams(stdin: Piped, stdout: Piped, stderr: Piped))
+}
+
+fn verify(t: Tasks, e: Exec, n: u64, m: u64) waits {
+    let l = launch()
+    let Ok(take output) = std.exec.output(t, e, l, bytes n, bytes m, Never) else { fail("drain") }
+    let Exited(23) = output.termination else { fail("child") }
+    assert(list.len(output.stdout.data) == n && list.len(output.stderr.data) == m)
+    assert(output.stdout.truncated == (n < SIZE) && output.stderr.truncated == (m < SIZE))
+    for byte in output.stdout.data { assert(byte == b'o') }
+    for byte in output.stderr.data { assert(byte == b'e') }
+}
+
+pub fn main(t: Tasks, e: Exec, c: Clock) -> Result[(), Exit] waits {
+    verify(t, e, SIZE, SIZE)
+    verify(t, e, 9, 0)
+    verify(t, e, SIZE - 1, SIZE)
+    let l = launch()
+    let Error(Process(TimedOut)) = std.exec.output(t, e, l, bytes 9, bytes 0, At(c, 0)) else {
+        fail("deadline")
+    }
+    Ok(())
+}
+""".replace(b"SIZE", f"{blocks * 4096}u64".encode())
+    grants = 'Tasks, Exec(policy: "profiles.hcfg", profiles: ["writer"]), Clock'
+    reader = task_program(driver, work, "pipe_reader", capture, grants, policy)
+    result = subprocess.run([reader, "--hirsel-exec=profiles.hcfg writer"], cwd=reader.parent, capture_output=True)
+    approval = f"exec: writer: image {writer}, sha256 {pin}, interpreter none, policy ".encode()
+    if not result.stderr.startswith(approval) or len(result.stderr.splitlines()) != 1:
+        raise SystemExit(f"unexpected writer approval: {result}")
+    expect(result, 0, b"", result.stderr)
+    expect(direct("check", capture), 0, b"accepted: 9 functions\n")
+    expect(direct("native", capture), 70, b"", b"unsupported entry capability\n")
+
+
 def check_process(compiler, kit, work):
+    check_task_graphs(Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve() / "hirsel", compiler, work)
     tool = standalone(compiler, kit, [("main", Path("tools/target-shell/child.hirsel").read_bytes())],
                       ["--dir", ".", "--grant", "Env=INPUT,FIXED"], work / "tool")
     pin = hashlib.sha256(tool.read_bytes()).hexdigest().upper()
