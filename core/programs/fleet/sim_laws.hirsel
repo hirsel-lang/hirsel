@@ -116,7 +116,8 @@ fn compute_transport_backpressure(
     let mut settings = host_links.compute_transport_defaults()
     settings.send_bytes = Some(16384)
     let mut live = live_fleet(network, clock, random, fast, fast, fast, settings, true)
-    let s = result.unwrap(host_links.compute_open(mut live.b.hub, 0))
+    let g = compute_now(live.b, 0)
+    let s = result.unwrap(host_links.compute_open(mut live.b.hub, 0, g))
     let mut sent: Bytes = list.new()
     let mut refused: Option[Bytes] = None
     while refused == None {
@@ -124,7 +125,7 @@ fn compute_transport_backpressure(
             fail("the send budget admitted frames beyond it")
         }
         let frame = compute_payload(4000, b'q', list.len(sent) == 0)
-        match host_links.compute_send(mut live.b.hub, 0, s, clone(frame)) {
+        match host_links.compute_send(mut live.b.hub, 0, g, s, clone(frame)) {
             Ok(()) => list.append(mut sent, frame),
             Error(Transport(Limit)) => {
                 refused = Some(frame)
@@ -143,13 +144,13 @@ fn compute_transport_backpressure(
         live_round(mut live, clock)
         arrive(mut live.root, 1, mut got, clock)
         for e in live.b.compute {
-            if let ComputeWritable(node: 0, stream: w) = e {
+            if let ComputeWritable(node: 0, stream: w, ..) = e {
                 writable = writable || w == s
             }
         }
         check_time(clock, draining, "a full Compute stream never reported room")
     }
-    result.unwrap(host_links.compute_send(mut live.b.hub, 0, s, clone(retry)))
+    result.unwrap(host_links.compute_send(mut live.b.hub, 0, g, s, clone(retry)))
     list.append(mut sent, retry)
     let finishing = host.mono_ns(clock)
     while list.len(got.data) < list.len(sent) {
@@ -234,8 +235,9 @@ fn compute_desk_stream_reset(network: Net, clock: Clock, random: Random) -> Resu
         host_links.compute_transport_defaults(),
         true,
     )
-    let s = result.unwrap(host_links.compute_open(mut live.b.hub, 0))
-    result.unwrap(host_links.compute_send(mut live.b.hub, 0, s, compute_payload(16, b'd', true)))
+    let g = compute_now(live.b, 0)
+    let s = result.unwrap(host_links.compute_open(mut live.b.hub, 0, g))
+    result.unwrap(host_links.compute_send(mut live.b.hub, 0, g, s, compute_payload(16, b'd', true)))
     let mut got = arrival()
     let opening = host.mono_ns(clock)
     while got.stream == None {
@@ -243,14 +245,14 @@ fn compute_desk_stream_reset(network: Net, clock: Clock, random: Random) -> Resu
         arrive(mut live.root, 1, mut got, clock)
         check_time(clock, opening, "the desk stream did not open at the peer")
     }
-    let peer = option.unwrap(got.stream)
-    result.unwrap(host_links.compute_reset(mut live.b.hub, 0, s, 9))
+    let (_, peer) = option.unwrap(got.stream)
+    result.unwrap(host_links.compute_reset(mut live.b.hub, 0, g, s, 9))
     let mut reset = false
     let resetting = host.mono_ns(clock)
     while !reset {
         live_round(mut live, clock)
         for e in live.root.compute {
-            if let ComputeReset(node: 1, stream: r, code: code) = e {
+            if let ComputeReset(node: 1, stream: r, code: code, ..) = e {
                 if r == peer && code != 9 {
                     fail("the peer saw a different reset code")
                 }
@@ -261,8 +263,143 @@ fn compute_desk_stream_reset(network: Net, clock: Clock, random: Random) -> Resu
     }
     if let Ok(
         (),
-    ) = host_links.compute_send(mut live.b.hub, 0, s, compute_payload(16, b'd', false)) {
+    ) = host_links.compute_send(mut live.b.hub, 0, g, s, compute_payload(16, b'd', false)) {
         fail("a reset desk stream admitted another frame")
+    }
+    Ok(())
+}
+
+@test
+fn compute_stale_generation_refused(
+    network: Net,
+    clock: Clock,
+    random: Random,
+) -> Result[(), ()] waits {
+    let fast = (Some(1000000000u64), Some(1000000000u64))
+    let mut live = live_fleet(
+        network,
+        clock,
+        random,
+        fast,
+        fast,
+        fast,
+        host_links.compute_transport_defaults(),
+        true,
+    )
+    let first = compute_now(live.b, 0)
+    let s = result.unwrap(host_links.compute_open(mut live.b.hub, 0, first))
+    let opening_frame = compute_payload(16, b'a', true)
+    result.unwrap(host_links.compute_send(mut live.b.hub, 0, first, s, clone(opening_frame)))
+    let mut old = arrival()
+    let opening = host.mono_ns(clock)
+    while list.len(old.data) < list.len(opening_frame) {
+        live_round(mut live, clock)
+        arrive(mut live.root, 1, mut old, clock)
+        check_time(clock, opening, "the first connection did not carry its stream")
+    }
+    let (queued_generation, queued_stream) = option.unwrap(old.stream)
+    host_links.lose_compute(mut live.b.hub, 0)
+    let replacing = host.mono_ns(clock)
+    loop {
+        live_round(mut live, clock)
+        let dialed = host_links.compute_generation(live.b.hub, 0)
+        let served = host_links.compute_generation(live.root.hub, 1)
+        if dialed != None
+            && dialed != Some(first)
+            && served != None
+            && served != Some(queued_generation) {
+            break
+        }
+        check_time(clock, replacing, "a lost Compute connection was not replaced")
+    }
+    let second = compute_now(live.b, 0)
+    let t = result.unwrap(host_links.compute_open(mut live.b.hub, 0, second))
+    if t != s {
+        fail("the replacement did not reuse the lost connection's stream identity")
+    }
+    let mut sent = compute_payload(16, b'b', true)
+    result.unwrap(host_links.compute_send(mut live.b.hub, 0, second, t, clone(sent)))
+    let mut fresh = arrival()
+    let carrying = host.mono_ns(clock)
+    while list.len(fresh.data) < list.len(sent) {
+        live_round(mut live, clock)
+        arrive(mut live.root, 1, mut fresh, clock)
+        check_time(clock, carrying, "the replacement did not carry its stream")
+    }
+    let (served, replacement_stream) = option.unwrap(fresh.stream)
+    if served == queued_generation || replacement_stream != queued_stream {
+        fail("the replacement stream is not the lost stream's successor")
+    }
+    let stale = compute_payload(16, b'z', false)
+    match host_links.compute_send(
+        mut live.root.hub,
+        1,
+        queued_generation,
+        queued_stream,
+        clone(stale),
+    ) {
+        Error(NotConnected) => (),
+        _ => fail("a completion queued on a lost connection published to its replacement"),
+    }
+    match host_links.compute_reset(mut live.root.hub, 1, queued_generation, queued_stream, 7) {
+        Error(NotConnected) => (),
+        _ => fail("a close queued on a lost connection reset its replacement's stream"),
+    }
+    let mut unread: Bytes = list.with_capacity(64)
+    match host_links.compute_read(
+        mut live.root.hub,
+        1,
+        queued_generation,
+        queued_stream,
+        mut unread,
+    ) {
+        Error(NotConnected) => (),
+        _ => fail("a read queued on a lost connection consumed its replacement's bytes"),
+    }
+    match host_links.compute_send(mut live.b.hub, 0, first, s, clone(stale)) {
+        Error(NotConnected) => (),
+        _ => fail("the dialer wrote a lost connection's stream onto its replacement"),
+    }
+    let next = compute_payload(16, b'c', false)
+    result.unwrap(host_links.compute_send(mut live.b.hub, 0, second, t, clone(next)))
+    list.append(mut sent, next)
+    let reply = compute_payload(16, b'r', false)
+    result
+        .unwrap(host_links.compute_send(
+        mut live.root.hub,
+        1,
+        served,
+        replacement_stream,
+        clone(reply),
+    ))
+    let mut answered: Bytes = list.new()
+    let finishing = host.mono_ns(clock)
+    while list.len(fresh.data) < list.len(sent) || list.len(answered) < list.len(reply) {
+        live_round(mut live, clock)
+        arrive(mut live.root, 1, mut fresh, clock)
+        for e in live.b.compute {
+            match e {
+                ComputeReset(node: 0, ..) | ComputeStopped(node: 0, ..) => {
+                    fail("the replacement stream was ended by its predecessor")
+                },
+                _ => (),
+            }
+        }
+        loop {
+            let mut part: Bytes = list.with_capacity(64)
+            let (
+                n,
+                _,
+            ) = result.unwrap(host_links.compute_read(mut live.b.hub, 0, second, t, mut part))
+            if n == 0 {
+                break
+            }
+            list.append(mut answered, part)
+        }
+        check_time(clock, finishing, "the replacement stream stopped carrying frames")
+    }
+    if fresh.data != sent || answered != reply {
+        fail("the replacement stream carried bytes other than its own")
     }
     Ok(())
 }

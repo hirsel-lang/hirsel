@@ -289,19 +289,20 @@ fn finish_compute_release(
 }
 
 pub type ComputeEvent =
-    ComputeUp(node: u64, incarnation: u64)
-    | ComputeDown(node: u64)
+    ComputeUp(node: u64, incarnation: u64, generation: u64)
+    | ComputeDown(node: u64, generation: u64)
     | ComputeRefused(node: u64, why: ComputeRateRefusal)
-    | ComputeOpened(node: u64, stream: quic.StreamId)
-    | ComputeReadable(node: u64, stream: quic.StreamId)
-    | ComputeWritable(node: u64, stream: quic.StreamId)
-    | ComputeReset(node: u64, stream: quic.StreamId, code: u64)
-    | ComputeStopped(node: u64, stream: quic.StreamId, code: u64)
+    | ComputeOpened(node: u64, generation: u64, stream: quic.StreamId)
+    | ComputeReadable(node: u64, generation: u64, stream: quic.StreamId)
+    | ComputeWritable(node: u64, generation: u64, stream: quic.StreamId)
+    | ComputeReset(node: u64, generation: u64, stream: quic.StreamId, code: u64)
+    | ComputeStopped(node: u64, generation: u64, stream: quic.StreamId, code: u64)
 
 type ComputeLink {
     handle: quic.ConnectionHandle,
     node: u64,
     ready: bool,
+    generation: u64,
     incarnation: u64,
     release: ComputeRelease,
     receive_burst: u64,
@@ -314,6 +315,7 @@ type ComputeLinks {
     funded: bool,
     packet_bytes: u16,
     links: Map[u64, ComputeLink],
+    last_generation: u64,
     retry: Map[u64, u64],
     refused: Map[u64, ComputeRateRefusal],
     uplink: Option[ComputeUplink],
@@ -339,6 +341,7 @@ fn compute_links(policy: ComputeTransportPolicy, funded: bool, packet_bytes: u16
         funded,
         packet_bytes,
         links: map.new(),
+        last_generation: 0,
         retry: map.new(),
         refused: map.new(),
         uplink: None,
@@ -389,27 +392,40 @@ pub fn compute_connected(h: HostLinks, node: u64) -> bool {
     false
 }
 
-fn ready_compute(h: HostLinks, node: u64) -> Result[ComputeLink, LinkError] {
+pub fn compute_generation(h: HostLinks, node: u64) -> Option[u64] {
+    let link = compute_link(h, node)?
+    if link.ready && compute_link_valid(h, node) {
+        return Some(link.generation)
+    }
+    None
+}
+
+fn ready_compute(h: HostLinks, node: u64, generation: u64) -> Result[ComputeLink, LinkError] {
     if let Some(link) = compute_link(h, node) {
-        if link.ready && compute_link_valid(h, node) {
+        if link.ready && link.generation == generation && compute_link_valid(h, node) {
             return Ok(link)
         }
     }
     Error(NotConnected)
 }
 
-pub fn compute_open(mut h: HostLinks, node: u64) -> Result[quic.StreamId, LinkError] {
-    let link = ready_compute(h, node)?
+pub fn compute_open(
+    mut h: HostLinks,
+    node: u64,
+    generation: u64,
+) -> Result[quic.StreamId, LinkError] {
+    let link = ready_compute(h, node, generation)?
     Ok(quic.open(mut h.ep, link.handle, true) ?=> |e| Transport(e))
 }
 
 pub fn compute_send(
     mut h: HostLinks,
     node: u64,
+    generation: u64,
     s: quic.StreamId,
     take frame: Bytes,
 ) -> Result[(), LinkError] {
-    let link = ready_compute(h, node)?
+    let link = ready_compute(h, node, generation)?
     let data = quic.payload_whole(shared.new(take frame))
     if !(quic.write_shared(mut h.ep, link.handle, s, take data, false) ?=> |e| Transport(e)) {
         return Error(Transport(Limit))
@@ -425,10 +441,11 @@ pub fn compute_send(
 pub fn compute_read(
     mut h: HostLinks,
     node: u64,
+    generation: u64,
     s: quic.StreamId,
     mut into: Bytes,
 ) -> Result[(u64, bool), LinkError] {
-    let link = ready_compute(h, node)?
+    let link = ready_compute(h, node, generation)?
     let spare = list.capacity(into) - list.len(into)
     if link.read_left == 0 && spare > 0 {
         return Ok((0, false))
@@ -454,10 +471,11 @@ pub fn compute_read(
 pub fn compute_reset(
     mut h: HostLinks,
     node: u64,
+    generation: u64,
     s: quic.StreamId,
     code: u64,
 ) -> Result[(), LinkError] {
-    let link = ready_compute(h, node)?
+    let link = ready_compute(h, node, generation)?
     quic.reset(mut h.ep, link.handle, s, code, 0) ?=> |e| Transport(e)
     quic.stop(mut h.ep, link.handle, s, code) ?=> |e| Transport(e)
     Ok(())
@@ -494,7 +512,10 @@ fn close_compute(mut h: HostLinks, node: u64) {
     if let Some(link) = map.remove(mut h.compute.links, node) {
         quic.close(mut h.ep, link.handle, 1, b"compute link withdrawn")
         if link.ready {
-            list.push(mut h.compute.events, ComputeDown(node: link.node))
+            list.push(
+                mut h.compute.events,
+                ComputeDown(node: link.node, generation: link.generation),
+            )
         }
     }
 }
@@ -610,6 +631,7 @@ fn compute_maintain(mut h: HostLinks, now: u64) {
                     handle,
                     node: m.node,
                     ready: false,
+                    generation: 0,
                     incarnation: m.incarnation,
                     release: compute_release(0, 0, h.compute.policy.incoming),
                     receive_burst: 0,
@@ -647,6 +669,10 @@ fn accept_compute(mut h: HostLinks, c: quic.ConnectionHandle) -> bool {
     let Some(ingress) = m.compute_ingress_bps else {
         return false
     }
+    if h.compute.last_generation == 0xffffffffffffffff {
+        return false
+    }
+    let generation = h.compute.last_generation + 1
     let _ = quic.release_gate(mut h.ep, c, GATE_CLOSED, 0)
     let previous = compute_link(h, m.node)
     map.insert(
@@ -656,6 +682,7 @@ fn accept_compute(mut h: HostLinks, c: quic.ConnectionHandle) -> bool {
             handle: c,
             node: m.node,
             ready: true,
+            generation,
             incarnation: m.incarnation,
             release: compute_release(ingress, send, h.compute.policy.incoming),
             receive_burst: receive,
@@ -672,7 +699,8 @@ fn accept_compute(mut h: HostLinks, c: quic.ConnectionHandle) -> bool {
         }
         return false
     }
-    list.push(mut h.compute.events, ComputeUp(node: m.node, incarnation: m.incarnation))
+    h.compute.last_generation = generation
+    list.push(mut h.compute.events, ComputeUp(node: m.node, incarnation: m.incarnation, generation))
     true
 }
 
@@ -688,7 +716,10 @@ fn compute_event(mut h: HostLinks, event: quic.Event, at: u64) {
                 map.insert(mut h.compute.retry, node, int.saturating_add(at, RETRY_NS))
                 if let Some(link) = map.remove(mut h.compute.links, node) {
                     if link.ready {
-                        list.push(mut h.compute.events, ComputeDown(node: link.node))
+                        list.push(
+                            mut h.compute.events,
+                            ComputeDown(node: link.node, generation: link.generation),
+                        )
                     }
                 }
             }
@@ -699,7 +730,14 @@ fn compute_event(mut h: HostLinks, event: quic.Event, at: u64) {
             if let Some(node) = compute_node(h, c) {
                 if let Some(link) = compute_link(h, node) {
                     if link.ready {
-                        list.push(mut h.compute.events, ComputeWritable(node: link.node, stream: s))
+                        list.push(
+                            mut h.compute.events,
+                            ComputeWritable(
+                                node: link.node,
+                                generation: link.generation,
+                                stream: s,
+                            ),
+                        )
                     }
                 }
             }
@@ -738,12 +776,12 @@ fn compute_stream_event(
         return
     }
     let event = match ended {
-        Some((code, true)) => ComputeReset(node, stream: s, code),
-        Some((code, false)) => ComputeStopped(node, stream: s, code),
+        Some((code, true)) => ComputeReset(node, generation: link.generation, stream: s, code),
+        Some((code, false)) => ComputeStopped(node, generation: link.generation, stream: s, code),
         None => if readable {
-            ComputeReadable(node, stream: s)
+            ComputeReadable(node, generation: link.generation, stream: s)
         } else {
-            ComputeOpened(node, stream: s)
+            ComputeOpened(node, generation: link.generation, stream: s)
         },
     }
     list.push(mut h.compute.events, event)
