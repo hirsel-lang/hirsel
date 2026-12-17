@@ -1,26 +1,30 @@
 use super::*;
-use crate::instances::InstanceSet;
+use crate::instances::InstanceBody;
 
-type Inputs = BTreeMap<DefPath, Option<ContentHash>>;
+type Inputs = Vec<(DefPath, Option<ContentHash>)>;
 
-// The root is closed. Its checked record fixes every outgoing identity,
-// including generic arguments and glue. All instances of one definition
-// read the same record and target-specific constant values.
-pub(super) fn inputs(reached: &[Identity], set: &InstanceSet) -> Option<Inputs> {
-    let mut inputs = BTreeMap::new();
-    for id in reached {
-        let body = set.get(id);
-        if body.is_placement
-            || body
-                .product
-                .as_ref()
-                .is_some_and(|p| p.record == ContentHash::default())
-        {
-            return None;
-        }
-        inputs.insert(id.definition.clone(), body.own);
+pub(super) fn observe(inputs: &mut Option<Inputs>, id: &Identity, body: &InstanceBody) {
+    let Some(rows) = inputs else { return };
+    if body.is_placement
+        || body
+            .product
+            .as_ref()
+            .is_some_and(|p| p.record == ContentHash::default())
+    {
+        *inputs = None;
+        return;
     }
-    Some(inputs)
+    // The join visits identities in definition order. Specializations share
+    // the same checked record and target-specific constant values.
+    if let Some((path, own)) = rows.last()
+        && *path == id.definition
+    {
+        if *own != body.own {
+            *inputs = None;
+        }
+        return;
+    }
+    rows.push((id.definition.clone(), body.own));
 }
 
 fn current(product: &CheckProduct, path: &DefPath, own: Option<ContentHash>) -> bool {
@@ -47,40 +51,28 @@ fn current(product: &CheckProduct, path: &DefPath, own: Option<ContentHash>) -> 
         .is_ok_and(|values| own == Some(crate::comptime::own_with_values(body.record, &values)))
 }
 
-// The enclosing adapter key binds the declaration layout, environment and
-// image. Resolve the factory's actual descriptors again even on a shape hit.
-fn selection(
+pub(super) fn selection(
     product: &CheckProduct,
-    program: &Program,
     place: &PlaceSelection,
-    provider: Option<&ExportSelection>,
-) -> Option<ContentHash> {
-    let mut descriptors = Vec::new();
-    for selected in [&place.schema, &place.configure]
-        .into_iter()
-        .chain(provider)
-    {
+    descriptors: &[(&ExportSelection, Vec<u8>)],
+) -> Option<Vec<u8>> {
+    let mut records = Vec::with_capacity(descriptors.len());
+    for (selected, _) in descriptors {
         let body = product.demand_body(&selected.definition).ok()?;
         if body.is_damaged() || body.record == ContentHash::default() {
             return None;
         }
-        descriptors.push((
-            body.record,
-            program.function_code_identity(&selected.definition)?,
-        ));
+        records.push(body.record);
     }
-    hirsel_core_ids::encoding::key(
-        "hirsel.dev-startup-constructor.v1",
-        &(place, provider, descriptors, &product.native_entry),
-    )
-    .ok()
+    hirsel_core_ids::encoding::encode_fixed(&(place, descriptors, records, &product.native_entry))
+        .ok()
 }
 
 #[cfg_attr(test, derive(Clone))]
 pub(in crate::program_exports) struct Prepared {
     compiler: hirsel_core_ids::CompilerIdentity,
     adapter: Arc<Module>,
-    selected: ContentHash,
+    selected: Vec<u8>,
     inputs: Inputs,
     registration: PackExportDecl,
     bodies: BTreeMap<Identity, PackExportDecl>,
@@ -89,20 +81,19 @@ pub(in crate::program_exports) struct Prepared {
 impl Prepared {
     pub(super) fn capture(
         product: &CheckProduct,
-        program: &Program,
         place: &PlaceSelection,
         registration: &PackExportDecl,
-        provider: Option<&ExportSelection>,
+        selected: Vec<u8>,
         inputs: Inputs,
-    ) -> Option<Self> {
-        Some(Self {
+    ) -> Self {
+        Self {
             compiler: product.compiler,
             adapter: Arc::clone(&registration.module),
-            selected: selection(product, program, place, provider)?,
+            selected,
             inputs,
             registration: product.pack_exports[&place.registration].clone(),
             bodies: product.startup_bodies.clone(),
-        })
+        }
     }
 
     pub(super) fn restore(
@@ -124,7 +115,10 @@ impl Prepared {
         let Ok(provider) = provider(product, place) else {
             return false;
         };
-        if selection(product, program, place, provider.as_ref()) != Some(self.selected) {
+        let Some(names) = descriptor_names(program, place, provider.as_ref()) else {
+            return false;
+        };
+        if selection(product, place, &names).as_ref() != Some(&self.selected) {
             return false;
         }
         product.startup_bodies.clone_from(&self.bodies);
@@ -179,24 +173,50 @@ pub(super) fn check_edits(
     edited: [Arc<crate::DefinitionProduct>; 2],
 ) {
     use crate::meter::trace;
-    let base = candidate.clone();
+    let mut next = candidate.clone();
+    let original = candidate.pack_exports[&place.registration].clone();
+    let reset = |next: &mut CheckProduct| {
+        next.startup_bodies.clear();
+        next.pack_exports
+            .insert(place.registration.clone(), original.clone());
+    };
     let mut retained = None;
     trace::begin();
     prepare(candidate, program, Some(&mut retained)).unwrap();
-    let mut same = base.clone();
-    prepare(&mut same, program, Some(&mut retained)).unwrap();
+    let inputs = &retained.as_ref().unwrap().inputs;
+    assert!(inputs.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    assert!(inputs.iter().any(|(path, _)| path.0.name == "sessions"));
+    assert!(trace::work("startup constructor instances") >= inputs.len() as u64);
+    assert_eq!(trace::work("startup descriptor identities"), 3);
+    assert_eq!(trace::work("startup constructor joins"), 1);
+    assert_eq!(trace::work("startup module copies"), 2);
+    assert_eq!(trace::work("startup constructors reused"), 0);
+    trace::finish();
+    prepare(&mut next, program, None).unwrap();
+    assert_eq!(
+        next.pack_exports[&place.registration].adapter_hash(),
+        candidate.pack_exports[&place.registration].adapter_hash()
+    );
+    assert_eq!(next.startup_bodies.len(), candidate.startup_bodies.len());
+    for (id, body) in &candidate.startup_bodies {
+        assert_eq!(next.startup_bodies[id].adapter_hash(), body.adapter_hash());
+    }
+    reset(&mut next);
+    trace::begin();
+    prepare(&mut next, program, Some(&mut retained)).unwrap();
     assert_eq!(trace::work("startup constructors reused"), 1);
+    assert_eq!(trace::work("startup constructor instances"), 0);
+    assert_eq!(trace::work("startup descriptor identities"), 3);
+    assert_eq!(trace::work("startup constructor joins"), 0);
+    assert_eq!(trace::work("startup module copies"), 0);
     trace::finish();
     for (id, body) in &candidate.startup_bodies {
-        assert!(Arc::ptr_eq(&body.module, &same.startup_bodies[id].module));
+        assert!(Arc::ptr_eq(&body.module, &next.startup_bodies[id].module));
     }
     let adapter = |p: &CheckProduct| Arc::clone(&p.pack_exports[&place.registration].module);
-    assert!(Arc::ptr_eq(&adapter(candidate), &adapter(&same)));
-    drop(same);
-
-    let mut wrong = base.clone();
-    wrong
-        .native_entry
+    assert!(Arc::ptr_eq(&adapter(candidate), &adapter(&next)));
+    reset(&mut next);
+    next.native_entry
         .as_mut()
         .unwrap()
         .1
@@ -204,20 +224,20 @@ pub(super) fn check_edits(
         .unwrap()
         .parameters
         .swap(1, 3);
-    let refusal = prepare(&mut wrong, program, Some(&mut retained)).unwrap_err();
+    let refusal = prepare(&mut next, program, Some(&mut retained)).unwrap_err();
     assert_eq!(
         refusal.to_string(),
         "startup input runner@1/startup_fixture/Inputs differs from Dir at slot 1"
     );
-    drop(wrong);
+    reset(&mut next);
+    next.native_entry.clone_from(&candidate.native_entry);
 
-    let [mut changed, mut swapped] = edited.map(|body| {
-        let mut next = base.clone();
+    let [sessions, factory] = edited;
+    let replace = |next: &mut CheckProduct, body: Arc<crate::DefinitionProduct>| {
         let path = body.definition.clone();
         assert_ne!(body.record, next.definitions[&path].record);
-        next.definitions.insert(path, body);
-        next
-    });
+        next.definitions.insert(path, body).unwrap()
+    };
     let frozen = |product: &CheckProduct| {
         let body = &product.startup_bodies[&Identity::plain(place.configure.definition.clone())];
         let (_, module) = hirsel_core_ir::normal::retain(&body.module, body.adapter);
@@ -225,7 +245,8 @@ pub(super) fn check_edits(
             .unwrap()
             .bytes
     };
-    prepare(&mut swapped, program, Some(&mut retained.clone())).unwrap();
+    let original_factory = replace(&mut next, factory);
+    prepare(&mut next, program, Some(&mut retained.clone())).unwrap();
     let wrapper = |p: &CheckProduct| {
         p.startup_bodies
             .values()
@@ -233,9 +254,12 @@ pub(super) fn check_edits(
             .unwrap()
             .adapter_hash()
     };
-    assert_ne!(wrapper(candidate), wrapper(&swapped));
-    prepare(&mut changed, program, Some(&mut retained)).unwrap();
-    let updated = frozen(&changed);
+    assert_ne!(wrapper(candidate), wrapper(&next));
+    reset(&mut next);
+    replace(&mut next, original_factory);
+    replace(&mut next, sessions);
+    prepare(&mut next, program, Some(&mut retained)).unwrap();
+    let updated = frozen(&next);
     assert_ne!(updated, frozen(candidate));
     let plan = crate::dev_config::StartupPlan::decode(&updated).unwrap();
     assert_eq!(plan.resolve(&[]).unwrap().max_sessions, 5);

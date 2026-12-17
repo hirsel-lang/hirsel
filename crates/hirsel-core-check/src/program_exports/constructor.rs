@@ -111,10 +111,15 @@ pub(super) fn prepare(
             &mut set,
         )
         .map_err(|why| io::Error::other(format!("startup configuration: {why:?}")))?;
-    let dependencies = retained
-        .as_ref()
-        .and_then(|_| retained::inputs(&reached, &set));
-    let (module, entry) = Units::new(reached, set).joined(&id)?;
+    #[cfg(test)]
+    {
+        crate::meter::trace::count("startup constructor instances", reached.len() as u64);
+        crate::meter::trace::count("startup constructor joins", 1);
+    }
+    let mut dependencies = retained.as_ref().map(|_| Vec::with_capacity(reached.len()));
+    let (module, entry) = Units::new(reached, set).joined_with(&id, |identity, body| {
+        retained::observe(&mut dependencies, identity, body)
+    })?;
     let checked = evaluate_startup_frozen_bytes(&module, entry, Default::default())
         .map_err(io::Error::other)?;
     let plan = StartupPlan::decode(&checked.bytes).map_err(io::Error::other)?;
@@ -127,27 +132,60 @@ pub(super) fn prepare(
     hirsel_core_ir::wf::module(&emitter.module).map_err(io::Error::other)?;
     generated(product, &registration, emitter.module, row);
     let selected = provider(product, &place)?;
-    generate(
-        product,
-        program,
-        &place,
-        &registration,
-        &plan,
-        selected.as_ref(),
-    )?;
+    let dev = match (selected.as_ref(), &plan) {
+        (None, StartupPlan::NoService) => None,
+        (None, _) => return Err(invalid()),
+        (Some(_), StartupPlan::NoService) => {
+            return Err(io::Error::other("NoService cannot supply a serving root"));
+        }
+        (Some(provider), plan) => plan.dev_provider().map(|kind| (provider, kind)),
+    };
+    let names = if dev.is_some() || dependencies.is_some() {
+        descriptor_names(program, &place, selected.as_ref())
+    } else {
+        None
+    };
+    let memo = dependencies.and_then(|inputs| {
+        Some((
+            inputs,
+            retained::selection(product, &place, names.as_ref()?)?,
+        ))
+    });
+    if let Some((provider, kind)) = dev {
+        generate(
+            product,
+            program,
+            &place,
+            &registration,
+            &plan,
+            (provider, kind),
+            names,
+        )?;
+    }
     if let Some(slot) = retained {
-        *slot = dependencies.and_then(|inputs| {
-            Prepared::capture(
-                product,
-                program,
-                &place,
-                &registration,
-                selected.as_ref(),
-                inputs,
-            )
-        });
+        *slot = memo
+            .map(|(inputs, key)| Prepared::capture(product, &place, &registration, key, inputs));
     }
     Ok(())
+}
+
+fn descriptor_names<'a>(
+    program: &Program,
+    place: &'a PlaceSelection,
+    provider: Option<&'a ExportSelection>,
+) -> Option<Vec<(&'a ExportSelection, Vec<u8>)>> {
+    [&place.schema, &place.configure]
+        .into_iter()
+        .chain(provider)
+        .map(|selection| {
+            #[cfg(test)]
+            crate::meter::trace::count("startup descriptor identities", 1);
+            Some((
+                selection,
+                program.function_code_identity(&selection.definition)?,
+            ))
+        })
+        .collect()
 }
 
 fn generate(
@@ -156,23 +194,9 @@ fn generate(
     place: &PlaceSelection,
     registration: &PackExportDecl,
     plan: &crate::dev_config::StartupPlan,
-    provider: Option<&ExportSelection>,
+    (provider, dev): (&ExportSelection, DevProvider<'_>),
+    names: Option<Vec<(&ExportSelection, Vec<u8>)>>,
 ) -> io::Result<()> {
-    use crate::dev_config::StartupPlan;
-    let Some(provider) = provider else {
-        return if matches!(plan, StartupPlan::NoService) {
-            Ok(())
-        } else {
-            Err(invalid())
-        };
-    };
-    if matches!(plan, StartupPlan::NoService) {
-        return Err(io::Error::other("NoService cannot supply a serving root"));
-    }
-    let Some(dev) = plan.dev_provider() else {
-        // Only the serving factory can construct this plan's external resources.
-        return Ok(());
-    };
     let Some(function) = program.function(&provider.definition) else {
         return Err(invalid());
     };
@@ -276,13 +300,10 @@ fn generate(
             Some(closed(&path("capture_dev_mint"), &[g, h, s])?),
         ),
     };
-    let mut descriptors = Vec::new();
-    for selection in [&place.schema, &place.configure, provider] {
-        let function = closed(&selection.definition, &[])?;
-        let name = program
-            .function_code_identity(&selection.definition)
-            .ok_or_else(invalid)?;
-        descriptors.push((function, name));
+    let names = names.ok_or_else(invalid)?;
+    let mut descriptors = Vec::with_capacity(names.len());
+    for (selection, name) in names {
+        descriptors.push((closed(&selection.definition, &[])?, name));
     }
     emitter.seal();
     let mut module = emitter.module;
@@ -317,25 +338,20 @@ fn generate(
     body.inst_anchors.push(None);
     block.insts.len += 1;
     hirsel_core_ir::wf::module(&module).map_err(io::Error::other)?;
-    for entry in [wrapper, handoff.adapter, meta.adapter] {
+    let entries = [wrapper, handoff.adapter];
+    let bodies = entries.map(|entry| module.functions[entry.index()].body.take());
+    let activation = module.functions[meta.adapter.index()].body.take();
+    for (entry, body) in entries.into_iter().zip(bodies) {
+        #[cfg(test)]
+        crate::meter::trace::count("startup module copies", 1);
         let mut unit = module.clone();
-        for (i, f) in unit.functions.iter_mut().enumerate() {
-            if i != entry.index()
-                && [wrapper, handoff.adapter, meta.adapter]
-                    .iter()
-                    .any(|id| id.index() == i)
-            {
-                f.body = None;
-            }
-        }
-        if entry == meta.adapter {
-            let decl = product.pack_exports.get_mut(&place.registration).unwrap();
-            decl.module = Arc::new(unit);
-            decl.normal = Arc::default();
-        } else {
-            generated(product, registration, unit, entry);
-        }
+        unit.functions[entry.index()].body = body;
+        generated(product, registration, unit, entry);
     }
+    module.functions[meta.adapter.index()].body = activation;
+    let decl = product.pack_exports.get_mut(&place.registration).unwrap();
+    decl.module = Arc::new(module);
+    decl.normal = Arc::default();
     Ok(())
 }
 
@@ -863,9 +879,13 @@ fn cold_serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[
         }
     );
     drop(candidate);
-    let mut product = (*product).clone();
+    let mut product = Arc::unwrap_or_clone(product);
     product.serving_selection = Some(place.clone());
     prepare(&mut product, &program, None).unwrap();
+    drop(program);
+    drop(modules);
+    drop(index);
+    drop(corpus);
     let decl = &product.pack_exports[&place.registration];
     let id = decl
         .module

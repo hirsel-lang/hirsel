@@ -52,9 +52,18 @@ impl Units {
     /// bodies are taken: the consumer of a compact walk holds the joined
     /// program and one unit, never a decoding of every unit beside it.
     pub fn joined(&self, entry: &Identity) -> io::Result<(Module, FuncId)> {
+        self.joined_with(entry, |_, _| {})
+    }
+
+    pub(crate) fn joined_with(
+        &self,
+        entry: &Identity,
+        mut observe: impl FnMut(&Identity, &InstanceBody),
+    ) -> io::Result<(Module, FuncId)> {
         let mut join = hirsel_core_materialize::Join::new(entry);
         for identity in &self.reached {
             let body = self.instances.get(identity);
+            observe(identity, body);
             join.add(identity, body.transient_ir()?, body.function)
                 .map_err(io::Error::other)?;
         }
