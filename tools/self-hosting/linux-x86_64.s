@@ -2079,3 +2079,178 @@
     mov eax, 11
     syscall
     finish
+
+# The parent of the checked path from rbx to its NUL at r8 opens beneath the Dir in r9 as
+# its descriptor at rbp-fd, "." when the path has no separator, and the leaf sits at rbp-leaf.
+.macro parent_open fd, leaf, fail
+    mov r10, r8
+.Lparent_back\@:
+    cmp r10, rbx
+    je .Lparent_dot\@
+    sub r10, 1
+    movzx eax, BYTE PTR [r10]
+    cmp eax, 47
+    jne .Lparent_back\@
+    xor eax, eax
+    mov [r10], al
+    add r10, 1
+    mov [rbp-\leaf], r10
+    mov rsi, rbx
+    jmp .Lparent_open\@
+.Lparent_dot\@:
+    mov [rbp-\leaf], rbx
+    mov eax, 46
+    mov [rbp-240], rax
+    lea rsi, [rbp-240]
+.Lparent_open\@:
+    mov QWORD PTR [rbp-24], 0x290000  # O_PATH | O_DIRECTORY | O_CLOEXEC
+    mov QWORD PTR [rbp-16], 0
+    mov QWORD PTR [rbp-8], 10        # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
+    mov edi, r9d
+    lea rdx, [rbp-24]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    js \fail
+    mov [rbp-\fd], rax
+.endm
+
+# The descriptor at rbp-fd closes unless it is negative; rax survives.
+.macro parent_close fd
+    mov rdi, [rbp-\fd]
+    test rdi, rdi
+    js .Lparent_kept\@
+    mov [rbp-232], rax
+    mov eax, 3
+    syscall
+    mov rax, [rbp-232]
+.Lparent_kept\@:
+.endm
+
+# dir_rename_file(dir, from, to) renames a regular file within a writable Dir, replacing a
+# regular file at the destination. Both parents open beneath the Dir; neither leaf is followed.
+.section .text.dir_rename_file,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4352
+    mov r9, rdi
+    mov QWORD PTR [rbp-200], -1
+    mov QWORD PTR [rbp-216], -1
+    mov [rbp-232], rdx
+    mov rax, 0x100000000
+    and rax, r9
+    jnz .Lmove_denied
+    beneath_path .Lmove_denied, .Lmove_long
+    mov [rbp-248], rdx
+    sub rsp, 4112
+    mov rsi, [rbp-232]
+    beneath_path .Lmove_denied, .Lmove_long
+    mov [rbp-224], rdx
+    lea rbx, [rbp-4352]
+    mov r8, [rbp-248]
+    parent_open 200, 208, .Lmove_done
+    mov edi, eax
+    mov rsi, [rbp-208]
+    lea rdx, [rbp-192]
+    mov r10d, 0x100                  # AT_SYMLINK_NOFOLLOW
+    mov eax, 262
+    syscall
+    xor ecx, ecx
+    cmp rax, -2
+    je .Lmove_source
+    test rax, rax
+    js .Lmove_done
+    mov ecx, [rbp-168]
+    and ecx, 0xf000
+.Lmove_source:
+    mov [rbp-248], rcx
+    mov rbx, rsp
+    mov r8, [rbp-224]
+    parent_open 216, 224, .Lmove_done
+    mov rcx, [rbp-248]
+    test rcx, rcx
+    jz .Lmove_absent
+    cmp ecx, 0x8000
+    jne .Lmove_denied
+    mov rdi, [rbp-216]
+    mov rsi, [rbp-224]
+    lea rdx, [rbp-192]
+    mov r10d, 0x100
+    mov eax, 262
+    syscall
+    cmp rax, -2
+    je .Lmove_go
+    test rax, rax
+    js .Lmove_done
+    mov ecx, [rbp-168]
+    and ecx, 0xf000
+    cmp ecx, 0x8000
+    jne .Lmove_denied
+.Lmove_go:
+    mov rdi, [rbp-200]
+    mov rsi, [rbp-208]
+    mov rdx, [rbp-216]
+    mov r10, [rbp-224]
+    xor r8d, r8d
+    mov eax, 316
+    syscall
+    jmp .Lmove_done
+.Lmove_absent:
+    mov rax, -2
+    jmp .Lmove_done
+.Lmove_long:
+    mov rax, -36
+    jmp .Lmove_done
+.Lmove_denied:
+    mov rax, -13
+.Lmove_done:
+    parent_close 200
+    parent_close 216
+    leave
+    finish
+
+# dir_remove(dir, path) unlinks a name in a writable Dir, or removes it as an empty directory
+# when unlinkat refuses a directory. A name that is no directory keeps the first error.
+.section .text.dir_remove,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4352
+    mov r9, rdi
+    mov QWORD PTR [rbp-200], -1
+    mov rax, 0x100000000
+    and rax, r9
+    jnz .Lunlink_denied
+    beneath_path .Lunlink_denied, .Lunlink_long
+    mov rbx, rsp
+    mov r8, rdx
+    parent_open 200, 208, .Lunlink_done
+    mov edi, eax
+    mov rsi, [rbp-208]
+    xor edx, edx
+    mov eax, 263
+    syscall
+    cmp rax, -21                     # EISDIR
+    je .Lunlink_directory
+    cmp rax, -1                      # EPERM
+    jne .Lunlink_done
+.Lunlink_directory:
+    mov [rbp-248], rax
+    mov rdi, [rbp-200]
+    mov rsi, [rbp-208]
+    mov edx, 0x200                   # AT_REMOVEDIR
+    mov eax, 263
+    syscall
+    cmp rax, -20                     # ENOTDIR
+    jne .Lunlink_done
+    mov rax, [rbp-248]
+    jmp .Lunlink_done
+.Lunlink_long:
+    mov rax, -36
+    jmp .Lunlink_done
+.Lunlink_denied:
+    mov rax, -13
+.Lunlink_done:
+    parent_close 200
+    leave
+    finish

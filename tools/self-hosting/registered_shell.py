@@ -113,6 +113,7 @@ def check_capabilities(compiler, kit, work):
     (child / "from/marker").write_bytes(b"")
     (child / "file").write_bytes(b"")
     os.symlink("taken", child / "aim")
+    os.symlink("taken", child / "unlinked")
     deep = child.joinpath("tree", *(f"d{i}" for i in range(20)))
     deep.mkdir(parents=True)
     (deep / "leaf").write_bytes(b"")
@@ -151,6 +152,10 @@ def check_capabilities(compiler, kit, work):
         raise SystemExit("directory creation made the wrong entries")
     if (child / "tree").exists() or (child / "made/inner").exists() or not (child / "made").is_dir():
         raise SystemExit("tree removal removed the wrong entries")
+    gone = ("staged", "kept", "over", "made/over", "spare", "full", "unlinked", "other")
+    if ((child / "renamed").read_bytes() != b"staged" or any(os.path.lexists(child / n) for n in gone)
+            or not (child / "taken").is_dir()):
+        raise SystemExit("file rename or removal changed the wrong entries")
     temps = sorted(child / n for n in os.listdir(child) if n.startswith(("tmp-", "h")) or n == "a")
     pid = f"tmp-h{result.args:x}x"
     if (len(temps) != 2 or not all(t.name.startswith(pid) and t.name[len(pid):].isalnum()
