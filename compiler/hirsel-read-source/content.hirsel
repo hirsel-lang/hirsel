@@ -1,4 +1,4 @@
-// A library's canonical C bytes (packages §1, encoding 7) decoded the way the registry admits
+// A library's canonical C bytes (packages §1, encodings 7 and 8) decoded the way the registry admits
 // them: header, bindings, source files, foreign modules and assets, with every name, order,
 // path, pin and limit rule. Any departure refuses the whole archive; the reader keeps no
 // partial result. Source members are byte ranges of the caller's buffer, never copies.
@@ -9,7 +9,7 @@ pub const ENCODING: u64 = 7
 pub const LIMIT: u64 = 67108864
 
 /// Source files, archive rows, Wasm modules and assets together.
-const FILE_LIMIT: u64 = 65536
+pub const FILE_LIMIT: u64 = 65536
 
 const ASSET_COUNT: u64 = 64
 
@@ -95,8 +95,8 @@ pub type Member {
     len: u64
 }
 
-/// A decoded archive: members in path order, and the module paths compiled as foreign
-/// declarations.
+/// The two count offsets and the start of the unchanged tail delimit the
+/// canonical tables. Foreign archive paths and asset paths stay in wire order.
 pub type Archive {
     name: String,
     major: u32,
@@ -130,7 +130,8 @@ fn is_local(r: Release) -> bool {
 
 type Reader {
     data: Bytes,
-    at: u64
+    at: u64,
+    declarations: bool,
 }
 
 fn raw(mut r: Reader, len: u64) -> Result[u64, String] {
@@ -148,6 +149,9 @@ fn number(mut r: Reader, max: u64) -> Result[u64, String] {
     let mut value = 0u64
     let mut shift = 0u64
     while shift <= 63 {
+        if r.declarations && r.at == list.len(r.data) {
+            return Error("malformed driver record: number past the end")
+        }
         let at = raw(mut r, 1)?
         let b = r.data[at]
         if shift == 63 && b > 1 {
@@ -156,6 +160,12 @@ fn number(mut r: Reader, max: u64) -> Result[u64, String] {
         let group: u64 = int.widen(b & 127)
         value = value | (group << shift)
         if b & 128 == 0 {
+            if r.declarations && shift != 0 && b == 0 {
+                return Error("malformed driver record: non-minimal number")
+            }
+            if r.declarations && value > max {
+                return Error("malformed driver record: number over 32 bits")
+            }
             if (shift != 0 && b == 0) || value > max {
                 break
             }
@@ -163,11 +173,18 @@ fn number(mut r: Reader, max: u64) -> Result[u64, String] {
         }
         shift += 7
     }
+    if r.declarations {
+        return Error("malformed driver record: number over 64 bits")
+    }
     Error("bad number at byte \(start)")
 }
 
 fn count(mut r: Reader) -> Result[u64, String] {
-    number(mut r, U64_MAX)
+    let n = number(mut r, U64_MAX)?
+    if r.declarations && (n > 16777216 || n > list.len(r.data) - r.at) {
+        return Error("malformed driver record: count past the end")
+    }
+    Ok(n)
 }
 
 fn small(mut r: Reader) -> Result[u32, String] {
@@ -187,7 +204,11 @@ fn text(mut r: Reader) -> Result[String, String] {
     list.append(mut piece, list.slice(r.data, start, start + len))
     match string.from_utf8(take piece) {
         Ok(take s) => Ok(take s),
-        Error(_) => Error("bad text at byte \(start)"),
+        Error(_) => if r.declarations {
+            Error("malformed driver record: text is not UTF-8")
+        } else {
+            Error("bad text at byte \(start)")
+        },
     }
 }
 
@@ -217,7 +238,7 @@ fn component(part: String) -> bool {
     }
 }
 
-fn joined(parts: List[String]) -> String {
+pub fn joined(parts: List[String]) -> String {
     let mut name = string.new()
     for i in 0u64 .. list.len(parts) {
         if i > 0 {
@@ -266,7 +287,7 @@ fn module_before(a: List[String], b: List[String]) -> bool {
 fn ends_with(s: String, suffix: String) -> bool {
     let n = string.byte_len(s)
     let k = string.byte_len(suffix)
-    k <= n && string.slice(s, n - k, n) == suffix
+    k <= n && list.slice(string.as_bytes(s), n - k, n) == string.as_bytes(suffix)
 }
 
 fn lower(b: u8) -> bool {
@@ -668,7 +689,7 @@ fn system_library(p: Policy, target: String, name: String, minimum: Release, fie
     if linux || target == "aarch64-apple-darwin" {
         for row in p.system {
             if row.linux == linux && row.name == name {
-                if release_before(minimum, row.since) {
+                if !is_local(minimum) && release_before(minimum, row.since) {
                     let v = release_text(row.since)
                     return Error("min_hirsel: \(name) is a system library of \(target) from Hirsel \(v); declare at least \"\(v)\"")
                 }
@@ -897,6 +918,323 @@ fn assets(mut r: Reader, minimum: Release, mut tree: Map[String, Prefix], total:
     Ok(take paths)
 }
 
+// Encoding 8 appends one length-delimited declaration table, followed by
+// the driver entry and exports only when there is an Open alias.
+fn required(value: String, field: String) -> Result[(), String] {
+    if string.is_empty(value) {
+        return Error("\(field) is empty")
+    }
+    Ok(())
+}
+
+fn ordered_name(previous: String, current: String, what: String) -> Result[(), String] {
+    if previous == current {
+        return Error("duplicate \(what) \(quoted(current))")
+    }
+    if before(current, previous) {
+        return Error("\(what) are not in canonical order")
+    }
+    Ok(())
+}
+
+fn bound_endpoint(mut r: Reader) -> Result[Option[u64], String] {
+    let tag = number(mut r, U64_MAX)?
+    if tag == 0 {
+        return Ok(Some(number(mut r, U64_MAX)?))
+    }
+    if tag != 1 {
+        return Error("malformed driver record: bound endpoint tag")
+    }
+    required(text(mut r)?, "bound constant module")?
+    required(text(mut r)?, "bound constant name")?
+    Ok(None())
+}
+
+fn field_bounds(mut r: Reader) -> Result[u64, String] {
+    let n = count(mut r)?
+    let mut previous: List[String] = list.new()
+    for i in 0u64 .. n {
+        if number(mut r, U64_MAX)? != 0 {
+            return Error("malformed driver record: field bound tag")
+        }
+        let key: List[String] = [text(mut r)?, text(mut r)?, text(mut r)?]
+        {
+            let m = view key[0u64]
+            let record = view key[1u64]
+            let field = view key[2u64]
+            if i > 0 && !module_before(previous, key) {
+                if previous == key {
+                    return Error("duplicate field bound (\(quoted(m)), \(quoted(record)), \(quoted(field)))")
+                }
+                return Error("field bound are not in canonical order")
+            }
+            required(m, "bound module")?
+            required(record, "bound record")?
+            required(field, "bound field")?
+            let low = bound_endpoint(mut r)?
+            let high = bound_endpoint(mut r)?
+            if let (Some(a), Some(b)) = (low, high) {
+                if a > b {
+                    return Error("bound on \(m).\(record).\(field) is reversed: \(a)..=\(b)")
+                }
+            }
+        }
+        previous = take key
+    }
+    Ok(n)
+}
+
+fn provider_inputs(mut r: Reader) -> Result[u64, String] {
+    let n = count(mut r)?
+    let mut previous = string.new()
+    let mut types: Map[(String, String), bool] = map.new()
+    for i in 0u64 .. n {
+        let key = text(mut r)?
+        let m = text(mut r)?
+        let name = text(mut r)?
+        if number(mut r, U64_MAX)? > 2 {
+            return Error("malformed driver record: provider binding tag")
+        }
+        if number(mut r, U64_MAX)? != 0 {
+            return Error("malformed driver record: provider ABI tag")
+        }
+        if i > 0 {
+            ordered_name(previous, key, "provider input")?
+        }
+        required(key, "provider input key")?
+        required(m, "provider input module")?
+        required(name, "provider input type name")?
+        let id = (clone(m), clone(name))
+        if option.is_some(map.get(types, id)) {
+            return Error("duplicate provider input type (\(quoted(m)), \(quoted(name)))")
+        }
+        map.insert(mut types, take id, true)
+        previous = take key
+    }
+    Ok(n)
+}
+
+fn parameters(mut r: Reader, generic: bool) -> Result[u64, String] {
+    let n = count(mut r)?
+    let mut seen: Map[String, bool] = map.new()
+    for _ in 0u64 .. n {
+        let name = text(mut r)?
+        if !generic {
+            text(mut r)?
+            if number(mut r, U64_MAX)? > 2 {
+                return Error("malformed driver record: parameter mode tag")
+            }
+        }
+        if option.is_some(map.get(seen, name)) {
+            let what = if generic { "operation type parameter" } else { "operation parameter" }
+            return Error("duplicate \(what) \(quoted(name))")
+        }
+        map.insert(mut seen, take name, true)
+    }
+    Ok(n)
+}
+
+fn protocol_names(mut r: Reader, what: String, provider: bool) -> Result[List[String], String] {
+    let n = count(mut r)?
+    if provider && n > 64 {
+        return Error("\(n) \(what)s; at most 64")
+    }
+    let mut names: List[String] = list.new()
+    for i in 0u64 .. n {
+        let name = text(mut r)?
+        if provider {
+            required(name, what)?
+        }
+        if i > 0 {
+            ordered_name(names[i - 1], name, what)?
+        }
+        list.push(mut names, take name)
+    }
+    Ok(take names)
+}
+
+type Operation {
+    key: String,
+    phases: List[String],
+    resources: List[String],
+}
+
+fn provider_operation(mut r: Reader) -> Result[Operation, String] {
+    let key = text(mut r)?
+    required(key, "provider operation key")?
+    required(text(mut r)?, "provider operation module")?
+    required(text(mut r)?, "provider operation function")?
+    parameters(mut r, true)?
+    let params = parameters(mut r, false)?
+    required(text(mut r)?, "provider operation result")?
+    let operands = count(mut r)?
+    let mut last = 0u64
+    for i in 0u64 .. operands {
+        let operand = number(mut r, U32_MAX)?
+        if i > 0 && operand == last {
+            return Error("duplicate authority operand \(operand)")
+        }
+        if operand < last {
+            return Error("authority operand are not in canonical order")
+        }
+        last = operand
+    }
+    required(text(mut r)?, "provider operation origin")?
+    let resources = protocol_names(mut r, "operation resource class", false)?
+    let phases = protocol_names(mut r, "operation phase", false)?
+    number(mut r, U64_MAX)?
+    number(mut r, U64_MAX)?
+    if small(mut r)? == 0 {
+        return Error("provider operation \(key) has ABI revision 0")
+    }
+    if operands > 0 && last >= params {
+        return Error("provider operation \(key) names authority operand \(last) of \(params)")
+    }
+    Ok(Operation(key: take key, resources: take resources, phases: take phases))
+}
+
+fn declared_names(key: String, what: String, used: List[String], names: List[String]) -> Result[(), String] {
+    let mut at = 0u64
+    for name in used {
+        while at < list.len(names) && before(names[at], name) {
+            at += 1
+        }
+        if at == list.len(names) || names[at] != name {
+            return Error("provider operation \(key) names \(what) \(quoted(name)), which the provider does not declare")
+        }
+    }
+    Ok(())
+}
+
+fn declarations(take data: Bytes) -> Result[bool, String] {
+    let mut r = Reader(data: take data, at: 0, declarations: true)
+    let bounds = field_bounds(mut r)?
+    let inputs = provider_inputs(mut r)?
+    let n = count(mut r)?
+    let mut operations: List[Operation] = list.new()
+    for i in 0u64 .. n {
+        let op = provider_operation(mut r)?
+        if i > 0 {
+            ordered_name(operations[i - 1].key, op.key, "provider operation")?
+        }
+        list.push(mut operations, take op)
+    }
+    let provider = number(mut r, U64_MAX)?
+    if provider > 1 {
+        return Error("malformed driver record: provider protocol presence")
+    }
+    if provider == 1 {
+        if small(mut r)? == 0 {
+            return Error("provider protocol version 0")
+        }
+        let phases = protocol_names(mut r, "provider phase", true)?
+        let resources = protocol_names(mut r, "provider resource class", true)?
+        for op in operations {
+            declared_names(op.key, "phase", op.phases, phases)?
+            declared_names(op.key, "resource class", op.resources, resources)?
+        }
+    } else if n > 0 {
+        return Error("provider operation \(operations[0u64].key) belongs to no provider protocol")
+    }
+    if r.at != list.len(r.data) {
+        return Error("malformed driver record: trailing bytes")
+    }
+    Ok(bounds > 0 || inputs > 0 || provider == 1)
+}
+
+fn driver_protocol(mut r: Reader, alias: String) -> Result[(), String] {
+    let provider = text(mut r)?
+    let version = small(mut r)?
+    let mut last = string.new()
+    let mut empty = false
+    for i in 0u64 .. count(mut r)? {
+        let key = text(mut r)?
+        if i > 0 && !before(last, key) {
+            return Error("protocol references out of order at \(key)")
+        }
+        empty = empty || string.is_empty(key)
+        module(mut r)?
+        last = take key
+    }
+    if provider == alias || provider == "core" || !identifier(provider) {
+        return Error("program.protocol.provider: \(quoted(provider)) is not a closed dependency alias")
+    }
+    if version == 0 {
+        return Error("program.protocol.version: a protocol version is at least 1")
+    }
+    if empty {
+        return Error("program.protocol.references.: names no function of the client")
+    }
+    Ok(())
+}
+
+fn driver(mut r: Reader, alias: String) -> Result[(), String] {
+    let entry = number(mut r, 2)?
+    let mut hosted = string.new()
+    if entry == 1 {
+        hosted = text(mut r)?
+        if number(mut r, 1)? == 1 {
+            let _ = module(mut r)?
+        }
+    }
+    if number(mut r, 1)? == 1 {
+        driver_protocol(mut r, alias)?
+    }
+    let mut last = string.new()
+    let mut host_export = false
+    for i in 0u64 .. count(mut r)? {
+        let key = text(mut r)?
+        if i > 0 && !before(last, key) {
+            return Error("driver exports out of order at \(key)")
+        }
+        if string.is_empty(key) || key == "main" {
+            return Error("bad driver export key \(quoted(key))")
+        }
+        let host = number(mut r, 1)? == 1
+        module(mut r)?
+        if !component(text(mut r)?) {
+            return Error("bad function of driver export \(key)")
+        }
+        if host && (entry == 2 || hosted == key) {
+            host_export = true
+        }
+        last = take key
+    }
+    if entry == 2 && !host_export {
+        return Error("program.entry: an ExportsOnly driver declares at least one Host export")
+    }
+    if entry == 1 && !host_export {
+        return Error("program.entry: Hosted(\(quoted(hosted))) does not name a Host export of program.exports")
+    }
+    Ok(())
+}
+
+fn extension(mut r: Reader, bound: List[Bound]) -> Result[(), String] {
+    let alias = text(mut r)?
+    if !string.is_empty(alias) {
+        if alias == "core" || !identifier(alias) {
+            return Error("bad Open alias \(quoted(alias))")
+        }
+        for row in bound {
+            if row.alias == alias {
+                return Error("Open alias \(alias) is also a closed binding")
+            }
+        }
+    }
+    let start = frame(mut r)?
+    let declared = match declarations(clone(list.slice(r.data, start, r.at))) {
+        Ok(value) => value,
+        Error(why) => return Error("bad header declarations: \(why)"),
+    }
+    if !string.is_empty(alias) {
+        return driver(mut r, alias)
+    }
+    if !declared {
+        return Error("encoding 8 carries no Open alias or header declarations")
+    }
+    Ok(())
+}
+
 fn version_text(major: u32, minor: u32, patch: u32, pre: String) -> String {
     if string.is_empty(pre) {
         "\(major).\(minor).\(patch)"
@@ -927,10 +1265,14 @@ pub fn decode(data: Bytes, p: Policy) -> Result[Archive, ()] {
 /// Decode canonical library bytes with a verified root as the fallback
 /// subject for a release refusal when the identity itself is unreadable.
 pub fn decode_verified(data: Bytes, p: Policy, subject: String) -> Result[Archive, String] {
+    decode_library(data, p, subject, false)
+}
+
+pkg fn decode_library(data: Bytes, p: Policy, subject: String, installed_head: bool) -> Result[Archive, String] {
     if list.len(data) > LIMIT {
         return Error("over the limit of \(LIMIT) bytes")
     }
-    let mut r = Reader(data: clone(data), at: 0)
+    let mut r = Reader(data: clone(data), at: 0, declarations: false)
     let version = count(mut r)?
     if version < ENCODING {
         return Error("unknown version \(version)")
@@ -945,14 +1287,15 @@ pub fn decode_verified(data: Bytes, p: Policy, subject: String) -> Result[Archiv
         }
         return Error("\(label) requires Hirsel \(release_text(minimum)) or later; this is Hirsel \(release_text(p.running))\n  this compiler was selected by direct path")
     }
-    if version != ENCODING {
+    if version > 8 {
         return Error("unknown version \(version)")
     }
     let name = text(mut r)?
-    if !registry_name(name) {
+    let bare = !registry_name(name)
+    if bare && !(installed_head && option.is_some(toolchain_major(p, name))) {
         return Error("bad package name \(quoted(name))")
     }
-    if is_local(minimum) || release_before(minimum, p.base) {
+    if bare != is_local(minimum) || (!bare && release_before(minimum, p.base)) {
         return Error("bad minimum \(release_text(minimum))")
     }
     let major = small(mut r)?
@@ -998,6 +1341,9 @@ pub fn decode_verified(data: Bytes, p: Policy, subject: String) -> Result[Archiv
     let mut rows: List[String] = list.new()
     let (foreign, after) = foreign_modules(mut r, p, minimum, members, mut tree, total, mut rows)?
     let asset_paths = assets(mut r, minimum, mut tree, after)?
+    if version == 8 {
+        extension(mut r, bound)?
+    }
     if r.at != list.len(r.data) {
         return Error("trailing bytes at \(r.at)")
     }
