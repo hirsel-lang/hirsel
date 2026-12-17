@@ -225,7 +225,7 @@ fn post_link_executable_commit_streams_phase_samples_and_publishes_without_heap_
             &staged,
             Instant::now() + Duration::from_secs(300),
             &|phase, bytes| probe.sample(phase, 0, bytes),
-            || Ok((None, None)),
+            || Ok(Default::default()),
             || {},
             |record, hub_image, description| {
                 Ok(Note::Assembled {

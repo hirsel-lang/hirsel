@@ -240,6 +240,7 @@ impl Packed {
             .as_ref()
             .expect("package dev admission")
             .admission();
+        *admission.dev_approval.lock().unwrap() = Some(self.approval.digest());
         let held = admission.dev_recipes.get_or_init(|| recipes.clone());
         let mut timing = self.timing;
         let per_pin = Duration::from_millis(hirsel_config_schema::host_v1::DEFAULT_ADMISSION_MS);

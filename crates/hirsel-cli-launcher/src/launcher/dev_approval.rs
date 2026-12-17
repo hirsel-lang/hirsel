@@ -77,22 +77,33 @@ impl ClassApproval {
                 "the approved class children need {charged} bytes; the host has {memory}"
             )));
         }
+        let mut file = tempfile::NamedTempFile::new_in(state)?;
+        io::Write::write_all(&mut file, &next.encode())?;
+        let (_, staged) = file.into_parts();
+        hirsel_durable_publish::durable_publish(&staged, &state.join(APPROVAL_FILE))?;
+        staged.keep()?;
+        *self = next;
+        Ok(headroom)
+    }
+
+    fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.len(next.members.len());
-        for (key, lines) in &next.members {
+        w.len(self.members.len());
+        for (key, lines) in &self.members {
             w.bytes(key.as_bytes());
             w.len(lines.len());
             for line in lines {
                 line.put(&mut w);
             }
         }
-        let mut file = tempfile::NamedTempFile::new_in(state)?;
-        io::Write::write_all(&mut file, &w.0)?;
-        let (_, staged) = file.into_parts();
-        hirsel_durable_publish::durable_publish(&staged, &state.join(APPROVAL_FILE))?;
-        staged.keep()?;
-        *self = next;
-        Ok(headroom)
+        w.0
+    }
+
+    pub(super) fn digest(&self) -> hirsel_core_ids::ContentHash {
+        hirsel_core_ids::ContentHash::of_parts(
+            "hirsel.dev-class-approval.v1",
+            [self.encode().as_slice()],
+        )
     }
 
     /// Each member and every child its approval admits may be live at once, and each live

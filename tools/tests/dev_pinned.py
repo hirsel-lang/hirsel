@@ -1,8 +1,10 @@
 """Run with a complete native toolchain prefix, including code_publish and local_bucket."""
 
 import base64
+import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -272,6 +274,68 @@ def exercise(prefix, work, phase):
         return
     digest = digest_file.read_text()
     approved = [*command, *bindings(), "--approve-classes", digest]
+    if phase == "reuse":
+        select = ["--prepare-class", "hub/manager"]
+
+        def prepare(expected):
+            p = subprocess.run([*approved, *select], cwd=root, text=True, stdin=subprocess.DEVNULL,
+                               capture_output=True, env=dict(os.environ, HIRSEL_TRACE_ASSEMBLY_MEMORY="1"))
+            print(p.stderr, file=sys.stderr, end="")
+            assert p.returncode == 0, (p.stdout, p.stderr)
+            rows = [json.loads(line)["payload"] for line in p.stdout.splitlines()]
+            assert rows[-1]["outcome"]["kind"] == "ClassPrepared", rows
+            results = re.findall(r"hirsel-describe phase=result .*? joined=(\d+) evaluations=(\d+)", p.stderr)
+            assert len(results) == 1, results
+            joined, evaluations = map(int, results[0])
+            assert joined > 1 and (evaluations == 1 if expected else evaluations > 1), results
+            return joined
+
+        joined = prepare(True)
+        directory, = root.rglob("objects/preparations")
+        path, = [file for file in directory.iterdir()
+                 if (directory.parent / "assemblies" / file.name).read_bytes()[:32].hex() == roots["manager"]]
+        original = path.read_bytes()
+
+        def install(data):
+            replacement = path.with_suffix(".new")
+            replacement.write_bytes(data)
+            replacement.chmod(0o400)
+            replacement.replace(path)
+
+        def sealed(payload):
+            h = hashlib.sha256()
+            for item in (b"hirsel.describe-preparation.v1", bytes.fromhex(path.name), payload):
+                h.update(struct.pack("<Q", len(item)))
+                h.update(item)
+            return h.digest() + payload
+
+        def flip(data, index):
+            return data[:index] + bytes([data[index] ^ 1]) + data[index + 1:]
+
+        try:
+            install(flip(original, len(original) - 1))
+            refusal("corrupt Describe preparation", *bindings(), "--approve-classes", digest, *select)
+            install(sealed(flip(original[32:], 32)))
+            refusal("prepared Describe result mismatch", *bindings(), "--approve-classes", digest, *select)
+            install(sealed(original[32:96]))
+            refusal("incomplete prepared Describe", *bindings(), "--approve-classes", digest, *select)
+            install(original)
+            app = root / "app.hirsel"
+            source = app.read_text()
+            approval = directory.parent.parent / "class-approval"
+            prior = approval.read_bytes()
+            try:
+                app.write_text(source.replace("children: 2u64", "children: 3u64", 1))
+                changed = refusal("APP-APPROVAL", *bindings(), *select)
+                approved[-1] = changed["digest"]
+                assert prepare(False) == joined
+                assert path.read_bytes() != original
+            finally:
+                app.write_text(source)
+                approval.write_bytes(prior)
+        finally:
+            install(original)
+        return
     if phase in PINS or phase == "prepare":
         if phase == "pieces":
             # The manager's successful preparation grants no authority over an absent pin.
@@ -400,5 +464,5 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory() as directory:
             setup(prefix, Path(directory))
-            for phase in ("review", "prepare", "launch", "publish", "collision", "restart", "refusals"):
+            for phase in ("review", "prepare", "reuse", "launch", "publish", "collision", "restart", "refusals"):
                 exercise(prefix, Path(directory), phase)

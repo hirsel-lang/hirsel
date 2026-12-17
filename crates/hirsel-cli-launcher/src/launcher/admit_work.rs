@@ -231,7 +231,7 @@ pub(super) fn work(
     match assemble(
         ad,
         admitted,
-        approvals.recording,
+        approvals,
         executor,
         source_store,
         hub,

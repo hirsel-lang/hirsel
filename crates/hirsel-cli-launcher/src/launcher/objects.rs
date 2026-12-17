@@ -30,7 +30,13 @@ impl Records {
             .truncate(false)
             .open(root.join("LOCK"))?;
         owner.try_lock()?;
-        for name in ["images", "assemblies", "modules", "descriptions"] {
+        for name in [
+            "images",
+            "assemblies",
+            "modules",
+            "descriptions",
+            "preparations",
+        ] {
             let dir = root.join(name);
             fs::create_dir_all(&dir)?;
             sync_dir(&dir)?;
@@ -210,6 +216,60 @@ impl Records {
         self.key("modules", assembly)
     }
 
+    pub(super) fn preparation(
+        &self,
+        assembly: ContentHash,
+        binding: ContentHash,
+        member_limit: usize,
+    ) -> io::Result<Option<(ContentHash, Vec<[u8; 32]>)>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.key("preparations", assembly);
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "corrupt Describe preparation");
+        let meta = file.metadata()?;
+        let limit = (member_limit as u64).saturating_add(3).saturating_mul(32);
+        if !meta.is_file() || meta.len() > limit {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        let (words, tail) = bytes.as_chunks::<32>();
+        let [checksum, key, result, members @ ..] = words else {
+            return Err(invalid());
+        };
+        if !tail.is_empty()
+            || members.is_empty()
+            || members.len() > member_limit
+            || *checksum != preparation_hash(assembly, &bytes[32..]).0
+        {
+            return Err(invalid());
+        }
+        Ok((*key == binding.0).then(|| (ContentHash(*result), members.to_vec())))
+    }
+
+    pub(super) fn put_preparation(
+        &self,
+        assembly: ContentHash,
+        binding: ContentHash,
+        result: ContentHash,
+        members: &[[u8; 32]],
+    ) -> io::Result<()> {
+        let mut bytes = vec![0; 32];
+        bytes.extend_from_slice(&binding.0);
+        bytes.extend_from_slice(&result.0);
+        bytes.extend_from_slice(members.as_flattened());
+        let hash = preparation_hash(assembly, &bytes[32..]);
+        bytes[..32].copy_from_slice(&hash.0);
+        write_record(&self.key("preparations", assembly), &bytes, 0o400, false)
+    }
+
     pub(crate) fn put_description(&self, record: &AssemblyRecord, bytes: &[u8]) -> io::Result<()> {
         let description = hirsel_sdk::Describe::read(bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
@@ -310,6 +370,7 @@ impl Records {
             ("assemblies", assemblies),
             ("modules", assemblies),
             ("descriptions", assemblies),
+            ("preparations", assemblies),
             ("images", images),
         ] {
             let dir = self.root.join(name);
@@ -336,6 +397,10 @@ impl Records {
     fn key(&self, directory: &str, hash: ContentHash) -> PathBuf {
         self.root.join(directory).join(hash.to_string())
     }
+}
+
+fn preparation_hash(assembly: ContentHash, payload: &[u8]) -> ContentHash {
+    ContentHash::of_parts("hirsel.describe-preparation.v1", [&assembly.0[..], payload])
 }
 
 pub(crate) fn read_assembly(path: &Path, identity: ContentHash) -> io::Result<AssemblyRecord> {

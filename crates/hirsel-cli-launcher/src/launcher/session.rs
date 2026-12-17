@@ -635,6 +635,29 @@ macro_rules! session_wire {
     };
 }
 
+impl Wire for Approvals {
+    fn put(&self, w: &mut Writer) {
+        w.bool(self.recording);
+        w.strings(&self.foreign);
+        w.strings(&self.exec);
+        w.option(&self.old, |w, old| w.bytes(old));
+        put_roots(w, &self.packages);
+        w.option(&self.publish, |w, publish| publish.put(w));
+        w.option(&self.room, |w, room| room.put(w));
+    }
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok(Approvals {
+            recording: r.bool()?,
+            foreign: r.strings()?,
+            exec: r.strings()?,
+            old: r.option(Reader::bytes)?,
+            packages: get_roots(r)?,
+            publish: r.option(PublishLimits::get)?,
+            room: r.option(crate::operator::ClassRoom::get)?,
+        })
+    }
+}
+
 session_wire!(Request, "request tag", w, r;
     0 => Hello => Self::Hello,
     1 => Bind(g, address, stream) {
@@ -728,27 +751,13 @@ session_wire!(Request, "request tag", w, r;
         g.put(w);
         a.put(w);
         input.put(w);
-        w.bool(approvals.recording);
-        w.strings(&approvals.foreign);
-        w.strings(&approvals.exec);
-        w.option(&approvals.old, |w, old| w.bytes(old));
-        put_roots(w, &approvals.packages);
-        w.option(&approvals.publish, |w, publish| publish.put(w));
-        w.option(&approvals.room, |w, room| room.put(w));
+        approvals.put(w);
         w.u64(*deadline_ms);
     } => Self::Admit(
         Group::get(r)?,
         Attempt::get(r)?,
         Input::get(r)?,
-        Approvals {
-            recording: r.bool()?,
-            foreign: r.strings()?,
-            exec: r.strings()?,
-            old: r.option(Reader::bytes)?,
-            packages: get_roots(r)?,
-            publish: r.option(PublishLimits::get)?,
-            room: r.option(crate::operator::ClassRoom::get)?,
-        },
+        Approvals::get(r)?,
         r.u64()?,
     ),
     13 => AdmitData(a, bytes) {

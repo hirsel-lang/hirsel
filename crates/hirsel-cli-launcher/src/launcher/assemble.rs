@@ -85,6 +85,33 @@ fn check_image_bytes(
     Err(Failure::ImageFull(allowed))
 }
 
+#[derive(Default)]
+struct Inspected {
+    hub_image: Option<open_publish::Image>,
+    description: Option<Vec<u8>>,
+    preparation: Option<(ContentHash, ContentHash, Vec<[u8; 32]>)>,
+}
+
+impl Inspected {
+    fn commit(
+        self,
+        ad: &Admission,
+        record: &AssemblyRecord,
+        note: impl FnOnce(
+            &AssemblyRecord,
+            Option<open_publish::Image>,
+            Option<Vec<u8>>,
+        ) -> Result<Note, Failure>,
+    ) -> Result<Note, Failure> {
+        if let Some((binding, result, members)) = self.preparation {
+            ad.records
+                .put_preparation(record.identity, binding, result, &members)
+                .map_err(|why| Failure::Unassembled(why.to_string()))?;
+        }
+        note(record, self.hub_image, self.description)
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "post-link executable commit context"
@@ -95,7 +122,7 @@ fn commit_assembled_executable<'a>(
     executable: &Path,
     deadline: Instant,
     sample: &impl Fn(&'static str, u64),
-    inspect: impl FnOnce() -> Result<(Option<open_publish::Image>, Option<Vec<u8>>), Failure>,
+    inspect: impl FnOnce() -> Result<Inspected, Failure>,
     release_lease: impl FnOnce(),
     note: impl FnOnce(
         &AssemblyRecord,
@@ -117,7 +144,7 @@ fn commit_assembled_executable<'a>(
     let staged_bytes = fs::metadata(executable).map_err(|e| unassembled(&e))?.len();
     sample("post-link", staged_bytes);
     sample("describe", staged_bytes);
-    let (hub_image, description) = inspect()?;
+    let inspected = inspect()?;
     sample("publish-lock", staged_bytes);
     let guard = ad.publish.lock().unwrap_or_else(|e| e.into_inner());
     within_deadline()?;
@@ -128,7 +155,7 @@ fn commit_assembled_executable<'a>(
     within_deadline()?;
     release_lease();
     sample("note", staged_bytes);
-    let result = note(record, hub_image, description)?;
+    let result = inspected.commit(ad, record, note)?;
     sample("assembled", staged_bytes);
     Ok((result, guard))
 }
@@ -148,7 +175,7 @@ fn native_assembly_failure(error: NativeStop) -> Failure {
 pub(super) fn assemble<'a>(
     ad: &'a Admission,
     admitted: AdmittedRelease<'_, RuntimeRelease>,
-    recording: bool,
+    approvals: &Approvals,
     executor: hirsel_core_driver::native::recipe_build::ServingExecutor,
     source_store: Option<PathBuf>,
     hub: Option<open_publish::Hub<'_>>,
@@ -165,6 +192,7 @@ pub(super) fn assemble<'a>(
     use super::super::objects::AssembledArtifact;
     use hirsel_core_driver::native::recipe_build::ServingExecutor;
 
+    let recording = approvals.recording;
     let memory = hirsel_core_driver::assembly_memory::Probe::enabled();
     let sample = |phase: &'static str, bytes: u64| {
         if let Some(probe) = &memory {
@@ -326,33 +354,31 @@ pub(super) fn assemble<'a>(
             ad.release_memory();
         }
         within_deadline()?;
-        let mut inspect = |hub: Option<&open_publish::Hub<'_>>| {
+        sample("describe", len);
+        let inspected = if hub.is_some() || describe {
+            if let Some(hub) = &hub {
+                check_image_bytes(executor, len, hub.image_bytes, io::stderr())?;
+            }
             drop(guard.take());
             describe_template(
                 verified
                     .describe_view(&lease, &record, &file)
                     .map_err(native_assembly_failure)?,
-                root,
-                record.digest,
+                ad,
+                &record,
+                approvals,
+                &launch_target,
+                len,
                 launch_allowance,
                 &installed.libexec("pack_host"),
                 staging.path(),
                 cancel,
                 deadline,
-                ad.diagnostics_bytes as usize,
-                hub,
-                ad.limits.decoded_bytes as u64,
-            )
+                hub.as_ref(),
+            )?
+        } else {
+            Inspected::default()
         };
-        sample("describe", len);
-        let hub_image = hub
-            .as_ref()
-            .map(|hub| {
-                check_image_bytes(executor, len, hub.image_bytes, io::stderr())?;
-                Ok((len, recipe_bytes, inspect(Some(hub))?))
-            })
-            .transpose()?;
-        let description = describe.then(|| inspect(None)).transpose()?;
         let publish_module = guard.is_none();
         sample("publish-lock", len);
         let guard = guard.unwrap_or_else(|| ad.publish.lock().unwrap_or_else(|e| e.into_inner()));
@@ -367,7 +393,7 @@ pub(super) fn assemble<'a>(
         within_deadline()?;
         drop(lease);
         sample("note", len);
-        let result = note(&record, hub_image, description)?;
+        let result = inspected.commit(ad, &record, note)?;
         sample("assembled", len);
         return Ok((result, guard));
     }
@@ -379,32 +405,28 @@ pub(super) fn assemble<'a>(
         .then(|| verified.describe_executable(&lease))
         .transpose()
         .map_err(native_assembly_failure)?;
-    let inspect = |image: &Path, digest| {
+    let inspect = |image: &Path, record: &AssemblyRecord| {
         let Some(bind) = executable else {
-            return Ok((None, None));
+            return Ok(Inspected::default());
         };
         let len = image.metadata().map_err(|why| unassembled(&why))?.len();
         if let Some(hub) = &hub {
             check_image_bytes(executor, len, hub.image_bytes, io::stderr())?;
         }
-        let answer = describe_template(
-            bind(digest),
-            root,
-            digest,
+        describe_template(
+            bind(record.digest),
+            ad,
+            record,
+            approvals,
+            &launch_target,
+            len,
             launch_allowance,
             &installed.libexec("pack_host"),
             staging.path(),
             cancel,
             deadline,
-            ad.diagnostics_bytes as usize,
             hub.as_ref(),
-            ad.limits.decoded_bytes as u64,
-        )?;
-        if hub.is_some() {
-            Ok((Some((len, recipe_bytes, answer)), None))
-        } else {
-            Ok((None, Some(answer)))
-        }
+        )
     };
     publish_locked()?;
     within_deadline()?;
@@ -426,9 +448,8 @@ pub(super) fn assemble<'a>(
                 .map_err(|e| unassembled(&e))?;
         }
         within_deadline()?;
-        let (hub_image, description) =
-            inspect(&ad.records.image_path(record.digest), record.digest)?;
-        return Ok((note(&record, hub_image, description)?, guard));
+        let inspected = inspect(&ad.records.image_path(record.digest), &record)?;
+        return Ok((inspected.commit(ad, &record, note)?, guard));
     }
     let library = if native.codegen.optimized() {
         installed
@@ -463,9 +484,8 @@ pub(super) fn assemble<'a>(
                     .map_err(|e| unassembled(&e))?;
             }
             within_deadline()?;
-            let (hub_image, description) =
-                inspect(&ad.records.image_path(record.digest), record.digest)?;
-            Ok((note(&record, hub_image, description)?, guard))
+            let inspected = inspect(&ad.records.image_path(record.digest), &record)?;
+            Ok((inspected.commit(ad, &record, note)?, guard))
         }
         Err(product) => {
             let record = product
@@ -483,7 +503,7 @@ pub(super) fn assemble<'a>(
                 &product.executable,
                 deadline,
                 &sample,
-                || inspect(&product.executable, record.digest),
+                || inspect(&product.executable, &record),
                 || drop(lease),
                 note,
             )
@@ -497,17 +517,22 @@ pub(super) fn assemble<'a>(
 )]
 fn describe_template(
     mut view: hirsel_core_driver::native::recipe_build::DescribeView,
-    root: ContentHash,
-    digest: ContentHash,
+    ad: &Admission,
+    record: &AssemblyRecord,
+    approvals: &Approvals,
+    target: &str,
+    image_bytes: u64,
     n_place: u64,
     pack_host: &Path,
     scratch: &Path,
     cancel: &AtomicBool,
     deadline: Instant,
-    diagnostics_bytes: usize,
     hub: Option<&open_publish::Hub<'_>>,
-    decoded_bytes: u64,
-) -> Result<Vec<u8>, Failure> {
+) -> Result<Inspected, Failure> {
+    let diagnostics_bytes = ad.diagnostics_bytes as usize;
+    let decoded_bytes = ad.limits.decoded_bytes as u64;
+    let root = record.recipe;
+    let digest = record.digest;
     let _phase = hirsel_meter::trace::span("admitted Describe");
     let deadline = hub.map_or(deadline, |hub| deadline.min(hub.deadline));
     let checkpoint = || {
@@ -525,6 +550,19 @@ fn describe_template(
         }
     };
     let failed = |e: &dyn std::fmt::Display| Failure::Invalid(format!("template describe: {e}"));
+    checkpoint().map_err(|why| failed(&why))?;
+    let binding =
+        inspection_binding(ad, record, target, approvals, hub).map_err(|why| failed(&why))?;
+    let prepared = ad
+        .records
+        .preparation(record.identity, binding, view.member_limit())
+        .map_err(|why| failed(&why))?;
+    let expected = if let Some((expected, members)) = prepared {
+        view.preload(&members).map_err(|why| failed(&why))?;
+        Some(expected)
+    } else {
+        None
+    };
     let mut command = crate::child_env::command(pack_host, crate::child_env::Kind::Inspection);
     command.current_dir(scratch);
     let inspection = crate::describe::Inspection::new(&mut command, root, digest, decoded_bytes)
@@ -579,10 +617,64 @@ fn describe_template(
     }
     served.map_err(|why| failed(&why))?;
     let description = hirsel_sdk::Describe::read(&got.stdout).map_err(|why| failed(&why))?;
-    if description.digest != digest.0 || description.n_place != n_place {
+    if description.digest != digest.0
+        || description.n_place != n_place
+        || description.target != target
+    {
         return Err(Failure::Invalid(
-            "Describe names a different packed assembly or allowance".into(),
+            "Describe names a different assembly, allowance or target".into(),
         ));
     }
-    Ok(got.stdout)
+    let result = ContentHash::of_parts("hirsel.describe-result.v1", [got.stdout.as_slice()]);
+    if expected.is_some_and(|expected| expected != result) {
+        return Err(Failure::Invalid("prepared Describe result mismatch".into()));
+    }
+    checkpoint().map_err(|why| failed(&why))?;
+    let preparation = expected
+        .is_none()
+        .then(|| (binding, result, view.into_member_order()));
+    let (hub_image, description) = if hub.is_some() {
+        (Some((image_bytes, record.recipe_len, got.stdout)), None)
+    } else {
+        (None, Some(got.stdout))
+    };
+    Ok(Inspected {
+        hub_image,
+        description,
+        preparation,
+    })
+}
+
+fn inspection_binding(
+    ad: &Admission,
+    record: &AssemblyRecord,
+    target: &str,
+    approvals: &Approvals,
+    hub: Option<&open_publish::Hub<'_>>,
+) -> io::Result<ContentHash> {
+    use crate::launcher::session::{Wire, Writer};
+    let mut inputs = Writer::default();
+    inputs.u32(hirsel_core_ids::launch::DESCRIBE_VERSION);
+    inputs.bytes(&record.identity.0);
+    inputs.bytes(&ad.identity.0.0);
+    inputs.bytes(&ad.identity.checker().0.0);
+    inputs.option(&ad.identity.reviewed_x86_closure(), |w, hash| {
+        w.bytes(&hash.0)
+    });
+    inputs.bytes(target.as_bytes());
+    inputs.u64(ad.limits.decoded_bytes as u64);
+    approvals.put(&mut inputs);
+    inputs.option(&*ad.dev_approval.lock().unwrap(), |w, hash| {
+        w.bytes(&hash.0)
+    });
+    inputs.bool(hub.is_some());
+    if let Some(hub) = hub {
+        inputs.u64(hub.image_bytes);
+        hub.limits.put(&mut inputs);
+        inputs.bytes(&hub.evidence.encode().map_err(io::Error::other)?);
+    }
+    Ok(ContentHash::of_parts(
+        "hirsel.describe-inputs.v1",
+        [inputs.0.as_slice()],
+    ))
 }
