@@ -687,22 +687,6 @@ impl Heap {
         kind: u8,
         growable: bool,
     ) -> NonNull<u8> {
-        // SAFETY: the context pins this open heap under exclusive custody.
-        let payload = unsafe { Self::allocate_owned(heap, payer, bytes, align, kind, growable) };
-        payload
-    }
-
-    /// # Safety
-    /// The caller has exclusive context custody. The heap is open.
-    #[inline]
-    unsafe fn allocate_owned(
-        heap: &Arc<Self>,
-        payer: Payer,
-        bytes: usize,
-        align: usize,
-        kind: u8,
-        growable: bool,
-    ) -> NonNull<u8> {
         #[cfg(not(any(
             feature = "prof",
             feature = "unit-check",

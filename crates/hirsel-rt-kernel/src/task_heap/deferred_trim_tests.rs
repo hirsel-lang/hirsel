@@ -279,30 +279,52 @@ fn repeated_parks_reserve_the_scan_total_without_accessing_page_lists() {
 
 #[test]
 fn scattered_slot_refill_preserves_live_words_and_refunds_the_new_payer() {
+    use crate::{object_abi::hirsel_core_free_value, steps};
+
     const COUNT: u64 = 4096;
+    let mut slot = steps::Slot::new();
     let mut ctx = context::new(COUNT * 8);
+    // SAFETY: the test owns this context and keeps the bound slot through leave.
+    unsafe {
+        assert!(steps::hirsel_core_step_enter(&mut ctx, slot.get(), 37));
+        assert!(steps::take_charge(&mut ctx, 6, 0));
+    }
+    let check = |ctx: &crate::Context, available| {
+        assert_eq!(ctx.available(), available);
+        assert_eq!(steps::remaining(ctx), Some(31));
+    };
     let allocate = |ctx: &crate::Context, value: u64| {
         let b = block::Block::new(ctx, Some(8), 8, 8).unwrap();
         // SAFETY: the newly allocated payload holds one aligned word.
         unsafe { b.pointer().cast::<u64>().write(value) };
         (b, value)
     };
-    let mut live: Vec<_> = (0..COUNT).map(|i| allocate(&ctx, i)).collect();
+    let mut live = Vec::new();
+    for i in 0..COUNT {
+        live.push(allocate(&ctx, i));
+        check(&ctx, (COUNT - i - 1) * 8);
+    }
     let mut kept = Vec::new();
+    let mut holes = 0;
     for (b, i) in live.drain(..) {
         if i % 5 == 0 && !(1024..2048).contains(&i) {
             kept.push((b, i));
         } else {
             // SAFETY: the custodian returns each removed slot with its exact charge.
             unsafe { block::free_in(&ctx, b.into_raw(), 8) };
+            holes += 1;
+            check(&ctx, holes * 8);
         }
     }
     // SAFETY: the context owns its open heap exclusively.
     unsafe { ctx.existing_heap().unwrap().trim() };
-    let holes = COUNT - kept.len() as u64;
-    assert_eq!(ctx.available(), holes * 8);
+    check(&ctx, holes * 8);
     ctx.limit_enter(holes * 8).unwrap();
-    live.extend((0..holes).map(|i| allocate(&ctx, !i)));
+    check(&ctx, holes * 8);
+    for i in 0..holes {
+        live.push(allocate(&ctx, !i));
+        check(&ctx, (holes - i - 1) * 8);
+    }
     assert_eq!(
         block::Block::new(&ctx, Some(1), 1, 8).err(),
         Some(crate::limit::Capacity {
@@ -310,15 +332,64 @@ fn scattered_slot_refill_preserves_live_words_and_refunds_the_new_payer() {
             available: 0
         })
     );
+    check(&ctx, 0);
     for (b, value) in kept.iter().chain(&live) {
         // SAFETY: every surviving and refilled block still owns its initialized word.
         assert_eq!(unsafe { b.pointer().cast::<u64>().read() }, *value);
     }
-    drop(live);
-    assert_eq!(ctx.available(), holes * 8);
+    for (i, (b, _)) in live.into_iter().enumerate() {
+        drop(b);
+        check(&ctx, (i as u64 + 1) * 8);
+    }
     ctx.limit_exit();
-    drop(kept);
-    assert_eq!(ctx.available(), COUNT * 8);
+    check(&ctx, holes * 8);
+    for (i, (b, _)) in kept.into_iter().enumerate() {
+        // SAFETY: each surviving word transfers once with its original charge.
+        unsafe { hirsel_core_free_value(&ctx, b.into_raw(), 8) };
+        check(&ctx, (holes + i as u64 + 1) * 8);
+    }
+    let full = COUNT * 8;
+    for kind in [block::PLAIN, block::GRAPH] {
+        let round_trip = || {
+            let ptr = block::allocate(&ctx, ctx.payer(), Some(8), 8, 8, kind).unwrap();
+            check(&ctx, full - 8);
+            // SAFETY: these blocks have no live fields and carry exactly eight bytes.
+            unsafe { hirsel_core_free_value(&ctx, ptr, 8) };
+            check(&ctx, full);
+            ptr.addr()
+        };
+        assert_eq!(round_trip(), round_trip());
+    }
+    // SAFETY: the key stays live through the tail claim. Each range transfers once.
+    unsafe {
+        let key = crate::split_bytes::key(&ctx, 8, Some(8)).unwrap();
+        check(&ctx, full - 8);
+        let tail = crate::split_bytes::tail(&ctx, Some(key), 24, Some(24)).unwrap();
+        check(&ctx, full - 32);
+        hirsel_core_free_value(&ctx, key, 8);
+        check(&ctx, full - 24);
+        hirsel_core_free_value(&ctx, tail, 24);
+        check(&ctx, full);
+    }
+    // SAFETY: no fields or finalizer have run. Return storage, cell and unused grant.
+    unsafe {
+        let resource = crate::causes::resource_new(&ctx, 8, 17, 8, 8).unwrap();
+        check(&ctx, full - 8 - 32 - 17);
+        hirsel_core_free_value(&ctx, resource, 8 + 32 + 17);
+        check(&ctx, full);
+    }
+    // SAFETY: the context owns the idle heap exclusively.
+    unsafe {
+        let heap = ctx.existing_heap().unwrap();
+        heap.trim();
+        heap.release_spares();
+        assert_eq!(heap.check_trim_bytes(), 0);
+        assert_eq!(heap.spare_bytes.get(), 0);
+    }
+    check(&ctx, full);
+    steps::leave(&mut ctx);
+    assert_eq!(steps::remaining(&ctx), None);
+    assert_eq!(ctx.available(), full);
 }
 
 #[test]

@@ -848,18 +848,12 @@ pub unsafe fn resource_free(pointer: std::ptr::NonNull<u8>, storage: u64) {
 
 /// # Safety
 /// As [`resource_free`]; `context` (if any) is the running task's.
-pub(crate) unsafe fn resource_free_with(
-    pointer: std::ptr::NonNull<u8>,
-    storage: u64,
-    context: Option<&Context>,
-) {
+pub(crate) unsafe fn resource_free_with(ptr: NonNull<u8>, storage: u64, context: Option<&Context>) {
     // SAFETY: take ownership of the resource's native metadata exactly once.
-    let resource = unsafe { Box::from_raw(resource_state_checked(pointer)) };
+    let resource = unsafe { Box::from_raw(resource_state_checked(ptr)) };
     if resource.private_bytes != 0 {
         // SAFETY: this resource owns these payload bytes until block::free_with.
-        unsafe {
-            crate::abi::hirsel_core_ct_erase(pointer.as_ptr(), resource.private_bytes as u64)
-        };
+        unsafe { crate::abi::hirsel_core_ct_erase(ptr.as_ptr(), resource.private_bytes as u64) };
     }
     if let Some(grant) = &resource.grant {
         // SAFETY: this owner is closing its live reservation.
@@ -868,7 +862,7 @@ pub(crate) unsafe fn resource_free_with(
     drop(resource); // unused cell refunds here; a used cell belongs to Causes.
     // SAFETY: grant/cell charges are settled separately; refund all container storage.
     unsafe {
-        block::free_with(pointer, storage, context);
+        block::free_with(ptr, storage, context);
     }
 }
 
@@ -930,11 +924,7 @@ pub unsafe fn resource_step(
             return false;
         }
         let (payload, storage) = ((*resource).payload, (*resource).storage);
-        resource_free_with(
-            std::ptr::NonNull::new_unchecked(payload),
-            storage,
-            Some(&*context),
-        );
+        resource_free_with(NonNull::new_unchecked(payload), storage, Some(&*context));
         true
     }
 }
@@ -944,11 +934,29 @@ pub unsafe fn resource_step(
 /// The caller owns a live block and has moved or cleaned all fields. A resource
 /// has not begun finalization, and `charge` is its complete remaining charge.
 #[inline(always)]
-pub unsafe fn free_value(context: &Context, pointer: std::ptr::NonNull<u8>, charge: u64) {
+pub unsafe fn free_value(context: &Context, pointer: NonNull<u8>, charge: u64) {
     // SAFETY: the caller owns the block and its initialized allocation metadata.
     unsafe {
         let page = crate::task_heap::release::page_of(pointer);
         let kind = crate::task_heap::Page::kind(page);
+        if matches!(kind, block::PLAIN | block::GRAPH) {
+            block::free_on_page_with_kind(page, pointer, kind, charge, Some(context));
+        } else {
+            free_special_value(context, page, pointer, kind, charge);
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn free_special_value(
+    context: &Context,
+    page: NonNull<crate::task_heap::Page>,
+    pointer: NonNull<u8>,
+    kind: u8,
+    charge: u64,
+) {
+    // SAFETY: free_value supplies the live page and its exact kind.
+    unsafe {
         if kind == block::RESOURCE {
             let resource = block::resource_state(pointer);
             if !resource.is_null() {
@@ -964,7 +972,7 @@ pub unsafe fn free_value(context: &Context, pointer: std::ptr::NonNull<u8>, char
 #[inline(never)]
 unsafe fn free_unused_resource(
     context: &Context,
-    pointer: std::ptr::NonNull<u8>,
+    pointer: NonNull<u8>,
     resource: *mut Resource,
     charge: u64,
 ) {
