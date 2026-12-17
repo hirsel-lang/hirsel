@@ -625,7 +625,7 @@ decoder.
 ### Links and admission
 
 - **One Compute link per peer pair.** A Compute link is a second pinned QUIC connection
-  between two enrolled hosts, with ALPN `hirsel-compute-1`. It is dialed in the same
+  between two enrolled hosts, with ALPN `hirsel-compute-2`. It is dialed in the same
   direction as the pair's Fleet link, from the same endpoint and UDP socket through a
   second listener profile (QUIC-3). Each end authenticates the roster pin and binds it
   to the peer's `NodeId` and incarnation exactly as FLT-6 requires: a Compute link rides

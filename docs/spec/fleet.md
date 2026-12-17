@@ -1258,7 +1258,7 @@ readers follow an `Advanced` hint by calling `fresh`.
 
 Ordered cross-host Front and Wire sessions (such as a remote reader write leg in
 RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
-`hirsel-place-data/2`, separate from `hirsel-fleet-6` and `hirsel-compute-1`.
+`hirsel-place-data/2`, separate from `hirsel-fleet-6` and `hirsel-compute-2`.
 Both the QUIC endpoint and the Front require this version. A previous profile
 cannot open a data link or register a route. Upgrade both hosts and the Front
 together before enabling remote legs. There is no protocol fallback.

@@ -81,7 +81,7 @@ There is no Directory-to-bucket or loopback-to-external conversion command. To g
 
 ### Enroll hosts
 
-On the controller host, `hirsel fleet invite --state DIR [--failure-domain LABEL]` prints a single-use token. Transfer it privately. On the new host, `sudo hirsel up --join TOKEN` dials the pinned controller and enrolls. `hirsel fleet status --state DIR` lists each node as `serving`, `draining` or `drained` with the Places it holds. Control traffic rides over a pinned link. Inter-host compute uses a separate pinned QUIC connection (`hirsel-compute-1`) with egress burst caps (`COMP-10`), so compute traffic cannot starve control packets.
+On the controller host, `hirsel fleet invite --state DIR [--failure-domain LABEL]` prints a single-use token. Transfer it privately. On the new host, `sudo hirsel up --join TOKEN` dials the pinned controller and enrolls. `hirsel fleet status --state DIR` lists each node as `serving`, `draining` or `drained` with the Places it holds. Control traffic rides over a pinned link. Inter-host compute uses a separate pinned QUIC connection (`hirsel-compute-2`) with egress burst caps (`COMP-10`), so compute traffic cannot starve control packets.
 
 ### Admission, placement and readiness are separate
 
