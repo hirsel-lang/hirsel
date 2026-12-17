@@ -16,16 +16,58 @@ fn unit(mut l: Lower, all: List[ir.ValueId], regs: u64, i: u64) -> ir.ValueId {
 /// returns only its other words, and its callers rebuild the listed ones.
 pub type Program {
     helpers: List[(u8, u32)],
-    known: List[List[(u32, u64)]]
+    known: List[List[(u32, u64)]],
+    positions: List[u64],
+    captured: List[bool],
+    need: List[u8],
+    unwind: bool
 }
 
-pub fn blank() -> Program {
-    Program(helpers: list.new(), known: list.new())
+fn blank() -> Program {
+    Program(
+        helpers: list.new(),
+        known: list.new(),
+        positions: list.new(),
+        captured: list.new(),
+        need: list.new(),
+        unwind: false,
+    )
+}
+
+type Local {
+    id: u64,
+    words: List[ir.ValueId],
+    slot: u32,
+    ptr: u32,
+    held: u64
+}
+
+fn empty_local(id: u64) -> Local {
+    Local(id: id, words: list.new(), slot: check.NONE, ptr: check.NONE, held: NO_MARK)
+}
+
+// Row zero describes every unbound local. A lifted body can bind a capture
+// with the same checked id as its enclosing body but a different address.
+fn binding(l: Lower, id: u64) -> View[Local] in l {
+    view l.locals[l.program.positions[id]]
+}
+
+fn has_home(l: Lower, id: u64) -> bool {
+    let b = binding(l, id)
+    b.slot != check.NONE || b.ptr != check.NONE
+}
+
+fn bind_local(mut l: Lower, id: u64) -> u64 {
+    let at = l.program.positions[id]
+    if at != 0 { return at }
+    let next = list.len(l.locals)
+    list.push(mut l.locals, empty_local(id))
+    l.program.positions[id] = next
+    next
 }
 
 fn fresh(c: check.Checked, result: u32, take p: Program) -> Lower {
-    let Program(helpers: take helpers, known: take known) = take p
-    let mut l = Lower(
+    Lower(
         values: 0,
         drafts: list.new(),
         calls: list.new(),
@@ -37,9 +79,8 @@ fn fresh(c: check.Checked, result: u32, take p: Program) -> Lower {
         steps: list.new(),
         spelling: string.new(),
         slots: 0,
-        words: list.new(),
-        slot: list.new(),
-        ptr: list.new(),
+        locals: [empty_local(0)],
+        program: take p,
         out: check.NONE,
         loops: list.new(),
         bounds: list.new(),
@@ -53,33 +94,12 @@ fn fresh(c: check.Checked, result: u32, take p: Program) -> Lower {
         taking: VIEW,
         owned: false,
         tail: NO_MARK,
-        held: list.new(),
-        captured: list.new(),
         scope: list.new(),
         taken: list.new(),
-        need: list.new(),
-        helpers: take helpers,
-        known: take known,
         own: list.new(),
         first_helper: list.len(c.signatures),
         returns: OWN,
     )
-    let locals = list.len(c.local_ty)
-    for _ in 0u64 .. locals {
-        list.push(mut l.words, list.new())
-    }
-    list.fill(mut l.slot, locals, check.NONE)
-    list.fill(mut l.ptr, locals, check.NONE)
-    list.fill(mut l.held, locals, NO_MARK)
-    list.fill(mut l.captured, locals, false)
-    for k in 0u64 .. list.len(c.lifted) {
-        let caps = view c.lifted[k].captures
-        for i in 0u64 .. list.len(caps) {
-            l.captured[int.widen(caps[i])] = true
-        }
-    }
-    list.fill(mut l.need, list.len(c.tys), 0u8)
-    l
 }
 
 /// The body of function `index` of a checked module, or why it is outside the subset; the
@@ -123,12 +143,12 @@ fn build(
         l.cur = Some(entry)
         return Ok(())
     }
-    l.unwind = needs_unwind(c)
+    l.unwind = l.program.unwind
     if view_result(m, c, index) {
         l.returns = PASS
     }
-    if index < list.len(l.known) {
-        l.own = clone(l.known[index])
+    if index < list.len(l.program.known) {
+        l.own = clone(l.program.known[index])
     }
     let owning = owns_params(m, c, index)
     let hidden = !whole && list.len(l.own) == 0 && words(m, c, sig.result) > 2
@@ -167,7 +187,8 @@ fn build(
         if sig.modes[k] == source.syntax.MUT
             || (w >= LARGE_ARGUMENT && sig.modes[k] != source.syntax.TAKE && k >= skip) {
             let at = unit(mut l, all, regs, next)
-            l.ptr[base + k - skip] = at.id
+            let row = bind_local(mut l, base + k - skip)
+            l.locals[row].ptr = at.id
             next += 1
             continue
         }
@@ -192,7 +213,7 @@ fn build(
         }
         let local = base + k - skip
         if sig.modes[k] == source.syntax.TAKE && needs_drop(m, c, mut l, sig.params[k]) {
-            if !owning || l.captured[local] {
+            if !owning || l.program.captured[local] {
                 return Error("captured or indirect parameter cleanup is outside the native subset")
             }
             settle(mut l, local, x)
@@ -200,7 +221,8 @@ fn build(
         } else if sig.modes[k] == source.syntax.TAKE {
             settle(mut l, local, x)
         } else {
-            l.words[local] = x
+            let row = bind_local(mut l, local)
+            l.locals[row].words = x
         }
     }
     if skip == 1 {
@@ -224,6 +246,16 @@ fn build(
 pub fn program(m: source.syntax.Module, c: check.Checked) -> Program {
     let n = list.len(c.signatures)
     let mut p = blank()
+    let locals = list.len(c.local_ty)
+    list.fill(mut p.positions, locals, 0)
+    list.fill(mut p.captured, locals, false)
+    for lifted in c.lifted {
+        for id in lifted.captures {
+            p.captured[int.widen(id)] = true
+        }
+    }
+    list.fill(mut p.need, list.len(c.tys), 0u8)
+    p.unwind = needs_unwind(c)
     let mut open: List[bool] = list.new()
     let mut queued: List[bool] = list.new()
     let mut users: List[List[u64]] = list.new()
@@ -423,11 +455,14 @@ fn assemble(take l: Lower, mut p: Program) -> Result[ir.Body, String] {
         steps: take steps,
         spelling: take spelling,
         out: out,
-        helpers: take helpers,
-        known: take known,
+        program: take shared,
+        locals: take locals,
         ..,
     ) = take l
-    p = Program(helpers: take helpers, known: take known)
+    p = take shared
+    for i in 1u64 .. list.len(locals) {
+        p.positions[locals[i].id] = 0
+    }
     b.calls = take calls
     b.edges = take edges
     b.arms = take arms
