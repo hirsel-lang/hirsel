@@ -15,7 +15,7 @@ use super::{
     AdmittedDriver, DriverAuthority, DriverRefusal, Installation, ReleaseRefusal, admit_release,
     release_of,
 };
-use crate::launcher::pack_host::{DevDriverAdmission, DevDriverRefusal, DevModule};
+use crate::launcher::pack_host::{DevAdmission, DevDriverAdmission, DevDriverRefusal, DevModule};
 use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
 use hirsel_core_driver::driver_inventory::DriverReleaseRecipe;
 use hirsel_core_ids::ContentHash;
@@ -76,6 +76,22 @@ fn a_dev_driver_release_is_refused_without_its_installed_provider_and_independen
     let dir = tempfile::tempdir().unwrap();
     let code = dir.path();
     let client = stored(code, 21, None);
+    let as_place = |hash| {
+        DevAdmission::check(hirsel_compiler_id::IDENTITY, code.to_owned(), hash, None)
+            .err()
+            .unwrap()
+    };
+    assert!(as_place(client.0).contains("operator's approval"));
+    let mut broken = DriverReleaseRecipe {
+        inventory: inventory(21),
+    }
+    .encode()
+    .unwrap();
+    broken.pop();
+    let bad = CodeStore::new(code)
+        .put(ObjectKind::Recipe, &broken)
+        .unwrap();
+    assert_eq!(as_place(bad.hash), r#"Malformed("count past the end")"#);
     let release = inventory(21);
     let genuine = installed(provider());
     let approved = approve(&release, &genuine);

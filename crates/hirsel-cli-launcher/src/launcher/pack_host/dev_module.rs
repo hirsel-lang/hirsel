@@ -23,14 +23,17 @@ pub fn driver_release(
     code: &Path,
     root: ContentHash,
 ) -> Option<Result<Box<DriverReleaseRecipe>, String>> {
-    let mut object = CodeStore::new(code).open(ObjectKind::Recipe, root).ok()?;
+    read_driver_release(CodeStore::new(code).open(ObjectKind::Recipe, root).ok()?)
+}
+
+fn read_driver_release(mut object: impl Read) -> Option<Result<Box<DriverReleaseRecipe>, String>> {
     let magic = DRIVER_RELEASE_RECIPE_MAGIC.as_bytes();
-    let mut head = vec![0; 1 + magic.len()];
+    let mut head = [0; 1 + DRIVER_RELEASE_RECIPE_MAGIC.len()];
     object.read_exact(&mut head).ok()?;
     if usize::from(head[0]) != magic.len() || head[1..] != *magic {
         return None;
     }
-    let mut bytes = head;
+    let mut bytes = head.to_vec();
     let read = object.read_to_end(&mut bytes);
     Some(
         read.map_err(|error| error.to_string())
@@ -57,17 +60,17 @@ impl DevAdmission {
         hash: ContentHash,
         mut frames: Option<&mut DevFrames>,
     ) -> Result<Self, String> {
-        if let Some(driver) = driver_release(&code, hash) {
+        let object = CodeStore::new(&code)
+            .open(ObjectKind::Recipe, hash)
+            .map_err(|e| format!("recipe: {e}"))?;
+        let root = ObjectRef {
+            hash,
+            len: object.len(),
+        };
+        if let Some(driver) = read_driver_release(object) {
             driver?;
             return Err(DRIVER_RELEASE_HOLD.into());
         }
-        let root = CodeStore::new(&code)
-            .open(ObjectKind::Recipe, hash)
-            .map(|recipe| ObjectRef {
-                hash,
-                len: recipe.len(),
-            })
-            .map_err(|e| format!("recipe: {e}"))?;
         let decoded_bytes = limits::control_limits().decoded_bytes as u64;
         let (release, plan) =
             admit_packed(identity, &code, root, decoded_bytes, frames.as_deref_mut())
