@@ -331,9 +331,13 @@ a restart or cutover. A WireOnly surface cannot serve browser assets.
 
 For a bound BrowserAssets surface, the installation owner uses a
 key-authenticated operator connection and a live session with consent
-for the exact child selection. `AppHandoffAsk(grant, selection, publication,
-origin)` takes the service publication number from `Bound` and the
-approved initiating Origin. Keep the one-use answer in memory for the
+for the exact child selection. `AppSiteAsk(grant, selection)` answers
+`Private` when the class has no BrowserAssets front, `Unavailable` when
+no reviewed site is live, and `Bound(publication, origins)` with the live
+service publication number and the reviewed initiating Origins. It asks
+the Front nothing and issues no handoff. `AppHandoffAsk(grant, selection,
+publication, origin)` takes that publication number and one of those
+Origins. Keep the one-use answer in memory for the
 [browser form submission](../../core/programs/runner/RUNNER-SPEC.md).
 The session must remain live while the browser uses the site.
 
