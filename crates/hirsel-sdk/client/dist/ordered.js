@@ -666,9 +666,7 @@ export class OrderedDispatch {
                 return this.claimAndPump(next, window, queues);
             this.opening.clear();
         }
-        const result = this.pumpQueues(queues, window, 0);
-        empty(queues);
-        return result;
+        return this.pumpQueues(queues, window, 0);
     }
     /**
      * @param {Queue} next
@@ -729,6 +727,20 @@ export class OrderedDispatch {
                 }
     }
     /**
+     * @returns {void}
+     */
+    clearDispatch() {
+        empty(this.scratchQueues);
+        empty(this.scratchBatchClaims);
+        empty(this.scratchBatchItems);
+        empty(this.scratchBatchPrices);
+    }
+    rejectDispatch = (/**
+     * @param {unknown} error
+     * @returns {never}
+     */
+    (error) => { this.clearDispatch(); throw error; });
+    /**
      * @param {Queue[]} queues
      * @param {SendWindow} window
      * @param {number} startQueue
@@ -737,7 +749,9 @@ export class OrderedDispatch {
     pumpQueues(queues, window, startQueue) {
         const claims = this.scratchBatchClaims, items = this.scratchBatchItems, prices = this.scratchBatchPrices;
         const candidates = this.scratchCandidates, hasOpening = this.opening.size !== 0;
-        let count = 0, size = 0, availCalls = window.availableCallsNum, availBytes = window.availableBytesNum;
+        // The session waits for this pump before dispatching again. Keep the batch
+        // through the issue write, then release it before any continuation refills it.
+        let deferred = false, count = 0, size = 0, availCalls = window.availableCallsNum, availBytes = window.availableBytesNum;
         try {
             for (let qi = startQueue; qi < queues.length; qi++) {
                 const queue = queues[qi], claim = queue.claim;
@@ -768,7 +782,12 @@ export class OrderedDispatch {
                             return;
                         if (issued !== true && issued instanceof Promise) {
                             const savedQueues = queues === this.scratchQueues ? queues.slice() : queues, rest = candidates.slice(ci);
-                            return issued.then(ok => ok ? this.pumpContinue(savedQueues, window, qi, claim, rest) : undefined);
+                            deferred = true;
+                            return issued.then(ok => {
+                                this.clearDispatch();
+                                if (ok)
+                                    return this.pumpContinue(savedQueues, window, qi, claim, rest);
+                            }, this.rejectDispatch);
                         }
                         availCalls = window.availableCallsNum;
                         availBytes = window.availableBytesNum;
@@ -788,16 +807,22 @@ export class OrderedDispatch {
                     : this.issueBatch(claims, items, prices, count, size, window);
                 count = 0;
                 if (issued !== true && issued !== false && issued instanceof Promise) {
-                    const savedQueues = queues === this.scratchQueues ? queues.slice() : queues;
-                    return issued.then(() => this.finishPumpQueues(savedQueues));
+                    deferred = true;
+                    return issued.then(() => {
+                        try {
+                            this.finishPumpQueues(queues);
+                        }
+                        finally {
+                            this.clearDispatch();
+                        }
+                    }, this.rejectDispatch);
                 }
             }
             this.finishPumpQueues(queues);
         }
         finally {
-            empty(claims);
-            empty(items);
-            empty(prices);
+            if (!deferred)
+                this.clearDispatch();
             empty(candidates);
         }
     }
@@ -1105,7 +1130,7 @@ export class OrderedDispatch {
                 this.host.send(frame);
             return true;
         }
-        return issueStored(this.storedAccess, claims === this.scratchBatchClaims ? claims.slice(0, count) : claims, items === this.scratchBatchItems ? items.slice(0, count) : items, prices === this.scratchBatchPrices ? prices.slice(0, count) : prices, count, window);
+        return issueStored(this.storedAccess, claims, items, prices, count, window);
     }
     /**
      * @param {MemoryLedger} ledger

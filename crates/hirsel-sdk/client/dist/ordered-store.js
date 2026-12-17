@@ -224,6 +224,7 @@ export function receiptStored(access, savedItems, publish) {
          * @type {Record<string, Stored | null>}
          */
         const edits = {};
+        let hasRetained = false;
         for (const item of savedItems) {
             const claim = item.queue.claim, stored = state.intent(item.key), debt = stored?.delivery;
             if (!claim || (!claim.retired && claim.handle === undefined) || !access.authority(state, claim, true) || !debt ||
@@ -234,6 +235,7 @@ export function receiptStored(access, savedItems, publish) {
             if (item.record.retained) {
                 const { delivery, ...retained } = item.record;
                 edits[item.key] = retained;
+                hasRetained = true;
             }
             else
                 edits[item.key] = null;
@@ -241,7 +243,8 @@ export function receiptStored(access, savedItems, publish) {
         const mismatch = access.peekMismatch();
         if (mismatch && (!access.authority(state, mismatch.claim) || state.intent(mismatch.item.key)?.position !== mismatch.position))
             return false;
-        host.queues.present(savedItems);
+        if (hasRetained)
+            host.queues.present(savedItems);
         if (!publish())
             return false;
         if (mismatch) {

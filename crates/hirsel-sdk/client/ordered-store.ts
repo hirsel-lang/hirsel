@@ -104,17 +104,21 @@ export function receiptStored(access: StoredOrderedAccess, savedItems: readonly 
   const {host} = access;
   const write = host.rows(state => {
     const edits: Record<string, Stored | null> = {};
+    let hasRetained = false;
     for (const item of savedItems) {
       const claim = item.queue.claim, stored = state.intent(item.key), debt = stored?.delivery;
       if (!claim || (!claim.retired && claim.handle === undefined) || !access.authority(state, claim, true) || !debt ||
           stored.intent !== item.record.intent || stored.managedScope !== item.record.managedScope || !sameCaller(stored.caller, host.caller()) ||
           debt.stream !== claim.queue.stream || debt.epoch > claim.record.ordered.epoch ||
           debt.unit !== item.record.delivery?.unit || debt.index !== item.record.delivery.index) return false;
-      if (item.record.retained) { const {delivery, ...retained} = item.record; edits[item.key] = retained; } else edits[item.key] = null;
+      if (item.record.retained) {
+        const {delivery, ...retained} = item.record;
+        edits[item.key] = retained; hasRetained = true;
+      } else edits[item.key] = null;
     }
     const mismatch = access.peekMismatch();
     if (mismatch && (!access.authority(state, mismatch.claim) || state.intent(mismatch.item.key)?.position !== mismatch.position)) return false;
-    host.queues.present(savedItems);
+    if (hasRetained) host.queues.present(savedItems);
     if (!publish()) return false;
     if (mismatch) { access.takeMismatch(); return host.fence().then(() => true); }
     const commit = () => {

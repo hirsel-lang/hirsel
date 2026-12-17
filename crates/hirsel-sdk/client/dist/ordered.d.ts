@@ -55,6 +55,8 @@ export declare class OrderedDispatch {
     private claimAndPump;
     private pumpOwed;
     private finishPumpQueues;
+    private clearDispatch;
+    private readonly rejectDispatch;
     private pumpQueues;
     private pumpRefuse;
     private pumpContinue;

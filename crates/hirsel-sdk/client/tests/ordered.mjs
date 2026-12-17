@@ -353,6 +353,90 @@ test('adjacent settlement publishes each unit before its own receipt, even when 
   assert.deepEqual((await storage.read()).queue, {});
 });
 
+test('a suspended issue preserves its batch across a new submission and presents mixed receipts in order', async t => {
+  const {client, storage, calls, emit} = await openOrdered(t, [want], 8);
+  const patch = storage.patch.bind(storage), issues = [], seen = [];
+  let release;
+  storage.patch = async (scope, streams, edits) => {
+    const starts = Object.values(edits).filter(row => row?.position !== undefined && !row.delivery && !row.retained);
+    if (starts.length) {
+      issues.push(starts.map(row => [row.position, row.args[0]]));
+      if (issues.length === 1) await new Promise(resolve => { release = resolve; });
+    }
+    return patch(scope, streams, edits);
+  };
+  const submit = n => client.call(want, bytes(n), raw => raw[0] === 2 ? {tag: 'Error'} : raw[0]);
+  const pending = [1, 2, 3, 4].map(submit);
+  await t.waitFor(() => assert.deepEqual(issues, [[[0n, 1], [1n, 2], [2n, 3], [3n, 4]]]));
+  pending.push(submit(5));
+  assert.deepEqual(calls, []);
+  assert.ok(Object.values((await storage.read()).queue).every(row => row.position === undefined));
+  release();
+  await pending[4].stored;
+  assert.deepEqual(client.pending().map(row => row.phase.tag), ['Sent', 'Sent', 'Sent', 'Sent', 'Queued']);
+  assert.deepEqual(calls.map(c => [c.position, c.arg[0]]), issues.flat());
+  client.observe(unit => {
+    if (unit.tag === 'Batch' && unit.fates.length) seen.push([unit.version, unit.fates.map(fate => fate.intent),
+      client.pending('arguments').filter(row => row.phase.tag === 'Retained').map(row => row.arguments[0])]);
+  });
+  const reply = (version, group) => emit({tag: 'Batch', values: [version, {tag: 'Holder'}, 0n, [], [], [],
+    group.map(({handle, epoch, position, send_id, arg}) => ({handle, epoch, position, send_id,
+      result: {tag: 'Decided', value: {tag: 'Returned', value: arg}}})), none, none]});
+  reply(1n, calls.slice(0, 4));
+  await t.waitFor(() => assert.equal(calls.length, 5));
+  assert.deepEqual(issues[1], [[4n, 5]]);
+  assert.deepEqual([calls[4].position, calls[4].arg[0]], [4n, 5]);
+  reply(2n, calls.slice(4));
+  assert.deepEqual(await Promise.all(pending), [1, {tag: 'Error'}, 3, 4, 5].map(value => ({tag: 'Returned', value})));
+  assert.deepEqual(seen, [[1n, pending.slice(0, 4).map(p => p.intent), [2]], [2n, [pending[4].intent], [2]]]);
+  await client.acknowledge(pending[1].intent);
+  assert.deepEqual((await storage.read()).queue, {});
+});
+
+test('a stored issue split at the frame limit sends the remaining arguments exactly once', async t => {
+  const {client, storage, calls, emit} = await openOrdered(t, [want], 3);
+  const patch = storage.patch.bind(storage), issues = [];
+  storage.patch = async (scope, streams, edits) => {
+    const positions = Object.values(edits).filter(row => row?.position !== undefined && !row.delivery).map(row => row.position);
+    if (positions.length) issues.push(positions);
+    return patch(scope, streams, edits);
+  };
+  // Three starts cost 65,526 bytes, within credit but too large with the 12-byte frame header.
+  const args = [1, 2, 3].map(n => new Uint8Array(21772).fill(n));
+  const pending = args.map(arg => client.call(want, arg, raw => raw[0]));
+  await t.waitFor(() => assert.equal(calls.length, 3));
+  assert.deepEqual(issues, [[0n, 1n], [2n]]);
+  assert.deepEqual(calls.map(c => c.arg), args);
+  const replies = calls.map(({handle, epoch, position, send_id, arg}) =>
+    ({handle, epoch, position, send_id, result: {tag: 'Decided', value: {tag: 'Returned', value: arg.slice(0, 1)}}}));
+  emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [], replies, none, none]});
+  assert.deepEqual(await Promise.all(pending), [1, 2, 3].map(value => ({tag: 'Returned', value})));
+  await t.waitFor(async () => assert.deepEqual((await storage.read()).queue, {}));
+});
+
+test('a rejected issue write sends no calls and leaves every queued position unallocated', async t => {
+  const {client, storage, calls} = await openOrdered(t, [want], 8);
+  const patch = storage.patch.bind(storage);
+  let refused;
+  storage.patch = async (scope, streams, edits) => {
+    if (Object.values(edits).some(row => row?.position !== undefined)) {
+      refused = Object.values(edits).map(row => row.position);
+      throw new Error('issue write failed');
+    }
+    return patch(scope, streams, edits);
+  };
+  const pending = [1, 2, 3, 4].map(n => client.call(want, bytes(n), raw => raw[0]));
+  const done = Promise.allSettled(pending);
+  await t.waitFor(() => assert.equal(client.state, 'StorageUnavailable'));
+  assert.deepEqual(refused, [0n, 1n, 2n, 3n]);
+  assert.deepEqual(calls, []);
+  const saved = await storage.read();
+  assert.deepEqual(Object.values(saved.queue).map(row => [row.args[0], row.position]), [1, 2, 3, 4].map(n => [n, undefined]));
+  assert.ok(Object.values(saved.streams).every(row => row.ordered?.allocated === undefined));
+  await client.close();
+  assert.ok((await done).every(result => result.value?.tag !== 'Returned'));
+});
+
 test('a suspended settlement and receipt keep adjacent replies separate from reentrant work', async t => {
   const {client, storage, calls, emit} = await openOrdered(t, [want], 8);
   const submit = n => client.call(want, bytes(n), raw => raw[0]);

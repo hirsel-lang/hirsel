@@ -295,8 +295,7 @@ export class OrderedDispatch {
       if (next) return this.claimAndPump(next, window, queues);
       this.opening.clear();
     }
-    const result = this.pumpQueues(queues, window, 0);
-    empty(queues); return result;
+    return this.pumpQueues(queues, window, 0);
   }
   private claimAndPump(next: Queue, window: SendWindow, queues: Queue[]): Promise<void> {
     const savedQueues = queues.slice();
@@ -318,10 +317,16 @@ export class OrderedDispatch {
   private finishPumpQueues(queues: readonly Queue[]): void {
     if (!this.opening.size && !this.claiming) for (let i = 0; i < queues.length; i++) if (!queues[i].claim) { this.host.pump(); break; }
   }
+  private clearDispatch(): void {
+    empty(this.scratchQueues); empty(this.scratchBatchClaims); empty(this.scratchBatchItems); empty(this.scratchBatchPrices);
+  }
+  private readonly rejectDispatch = (error: unknown): never => { this.clearDispatch(); throw error; };
   private pumpQueues(queues: Queue[], window: SendWindow, startQueue: number): void | Promise<void> {
     const claims = this.scratchBatchClaims, items = this.scratchBatchItems, prices = this.scratchBatchPrices;
     const candidates = this.scratchCandidates, hasOpening = this.opening.size !== 0;
-    let count = 0, size = 0, availCalls = window.availableCallsNum, availBytes = window.availableBytesNum;
+    // The session waits for this pump before dispatching again. Keep the batch
+    // through the issue write, then release it before any continuation refills it.
+    let deferred = false, count = 0, size = 0, availCalls = window.availableCallsNum, availBytes = window.availableBytesNum;
     try {
       for (let qi = startQueue; qi < queues.length; qi++) {
         const queue = queues[qi], claim = queue.claim;
@@ -351,7 +356,11 @@ export class OrderedDispatch {
             if (issued === false) return;
             if (issued !== true && issued instanceof Promise) {
               const savedQueues = queues === this.scratchQueues ? queues.slice() : queues, rest = candidates.slice(ci);
-              return issued.then(ok => ok ? this.pumpContinue(savedQueues, window, qi, claim, rest) : undefined);
+              deferred = true;
+              return issued.then(ok => {
+                this.clearDispatch();
+                if (ok) return this.pumpContinue(savedQueues, window, qi, claim, rest);
+              }, this.rejectDispatch);
             }
             availCalls = window.availableCallsNum; availBytes = window.availableBytesNum;
           }
@@ -365,12 +374,14 @@ export class OrderedDispatch {
           : this.issueBatch(claims, items, prices, count, size, window);
         count = 0;
         if (issued !== true && issued !== false && issued instanceof Promise) {
-          const savedQueues = queues === this.scratchQueues ? queues.slice() : queues;
-          return issued.then(() => this.finishPumpQueues(savedQueues));
+          deferred = true;
+          return issued.then(() => {
+            try { this.finishPumpQueues(queues); } finally { this.clearDispatch(); }
+          }, this.rejectDispatch);
         }
       }
       this.finishPumpQueues(queues);
-    } finally { empty(claims); empty(items); empty(prices); empty(candidates); }
+    } finally { if (!deferred) this.clearDispatch(); empty(candidates); }
   }
   private async pumpRefuse(queues: Queue[], window: SendWindow, qi: number, claims: Claim[], items: Item[],
     prices: number[], size: number, item: Item, why: string | {tag: 'Failed'; value: {tag: 'Gone'}}): Promise<void> {
@@ -517,11 +528,7 @@ export class OrderedDispatch {
       for (const frame of window.frames(starts, room => this.cursors(room, false))) this.host.send(frame);
       return true;
     }
-    return issueStored(this.storedAccess,
-      claims === this.scratchBatchClaims ? claims.slice(0, count) : claims,
-      items === this.scratchBatchItems ? items.slice(0, count) : items,
-      prices === this.scratchBatchPrices ? prices.slice(0, count) : prices,
-      count, window);
+    return issueStored(this.storedAccess, claims, items, prices, count, window);
   }
   private authorityMemory(ledger: MemoryLedger, claim: Claim, localRetirement = false): boolean {
     if (!claim.retired && claim.owned && claim.queue.lease && this.host.current() &&
