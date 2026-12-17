@@ -183,7 +183,7 @@ def worker_units(work):
             units.extend([*floats, "std.sha256 sha256"])
         if "dev_classes" in members or group in ("reports", "requests"):
             units.append("std.sha256 sha256")
-        if group == "requests":
+        if group in ("reports", "requests"):
             units.append("std.cursor cursor")
         if "release_manifest" in members:
             units.extend(lock)
