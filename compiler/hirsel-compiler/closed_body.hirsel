@@ -406,79 +406,6 @@ fn returned(mut w: Writer, v: u32) {
     }
 }
 
-fn statement(
-    m: source.syntax.Module,
-    c: check.Checked,
-    ids: Indices,
-    mut w: Writer,
-    s: u64,
-) -> Result[(), Issue] {
-    match m.stmts[s] {
-        Let(mutable: mutable, value: x, ..) => {
-            let key = c.binds[s]
-            if key != check.NONE && key == w.returned_local {
-                let output = w.output
-                let _ = expression_to(m, c, ids, mut w, x, output)?
-                w.output_live = true
-                bind(mut w, key, output)
-                return Ok(())
-            }
-            let v = expression(m, c, ids, mut w, x)?
-            let t = c.local_ty[int.widen(key)]
-            let home = if mutable && t != types.UNIT && option.is_none(declared(c, ids, t)) {
-                let at = slot(mut w, t)?
-                write(mut w, at, v)
-                at
-            } else if mutable && t != types.UNIT {
-                let Some(layout) = declared(c, ids, t) else {
-                    return Error(Layout(t))
-                }
-                declared_place(mut w, 1, v, layout.row)
-            } else {
-                v
-            }
-            if !w.source_steps
-                && !mutable
-                && octets(c, t)
-                && c.kind[int.widen(x.index)] == check.LIST_NEW {
-                own_bytes(mut w, key, v)?
-            }
-            bind(mut w, key, home)
-        },
-        Eval(x) => {
-            let _ = expression(m, c, ids, mut w, x)?
-        },
-        Assign(op: operator, target: x, value: y, ..) => {
-            let i: u64 = int.widen(x.index)
-            if !types.is_integer(c.types[i]) {
-                return Error(Expression(x.index))
-            }
-            let at = if let source.syntax.Index(
-                base: b,
-                index: idx,
-                ..,
-            ) = source.syntax.expr(m, x) {
-                byte_index(m, c, ids, mut w, b, idx, true)?
-            } else {
-                mutable_place(m, c, ids, mut w, x)?
-            }
-            let prior = if operator == source.syntax.SET {
-                check.NONE
-            } else {
-                read(mut w, at, c.types[i])?
-            }
-            let rhs = expression(m, c, ids, mut w, y)?
-            let value = if operator == source.syntax.SET {
-                rhs
-            } else {
-                binary(mut w, operator, c.types[i], prior, rhs)?
-            }
-            write(mut w, at, value)
-        },
-    }
-    Ok(())
-}
-
 fn call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -739,10 +666,13 @@ fn expression_to(
 ) -> Result[u32, Issue] {
     let i: u64 = int.widen(x.index)
     let t = c.types[i]
-    if c.constant[i] {
+    if c.constant[i] && c.kind[i] != check.NARROW {
         return literal(mut w, t, c.bits[i])
     }
     if c.kind[i] == check.CONSTANT {
+        if option.is_some(types.inline_parts(c.tys, t)) {
+            return array_value(c, ids, mut w, c.target[i], t)
+        }
         let k: u64 = int.widen(c.target[i])
         let bound = m.constants[k].value
         if !c.constant[int.widen(bound.index)] {
@@ -779,10 +709,48 @@ fn expression_to(
     }
     match source.syntax.expr(m, x) {
         Unit(..) => Ok(check.NONE),
+        Call(
+            args: args,
+            ..,
+        ) if c.kind[i] == check.WORK_STEPS
+            || c.kind[i] == check.NARROW
+            || c.kind[i] == check.LEADING_ZEROS
+            || c.kind[i] == check.WRAPPING
+            || c.kind[i] == check.SATURATING => integer_call(m, c, ids, mut w, x, args),
+        Unary(
+            op: operator,
+            operand: v,
+            ..,
+        ) if operator == source.syntax.NEG && types.is_integer(t) => {
+            let input = expression(m, c, ids, mut w, v)?
+            let dst = register(mut w, t)?
+            op(mut w, 4)
+            id(mut w, dst)
+            byte(mut w, 0)
+            id(mut w, input)
+            failure_edge(mut w)
+            Ok(dst)
+        },
+        Loop(body: b, limit: None, ..) if t == types.NEVER => {
+            let head = block(mut w)
+            jump_to(mut w, head)
+            let _ = expression(m, c, ids, mut w, b)?
+            if !w.terminated {
+                step(mut w)
+                end(mut w, 64)
+                edge(mut w, head)
+            }
+            Ok(check.NONE)
+        },
         Index(base: b, index: idx, ..) => {
             let at = byte_index(m, c, ids, mut w, b, idx, false)?
-            read(mut w, at, types.U8)
+            read(mut w, at, t)
         },
+        Repeat(value: a, ..) => repeated(m, c, ids, mut w, t, a, output),
+        Call(
+            args: args,
+            ..,
+        ) if c.kind[i] == check.INLINE_WORD => array_word(m, c, ids, mut w, x, args),
         For(pattern: p, iter: r, body: b, ..) => interval(m, c, ids, mut w, p, r, b),
         Call(args: args, ..) if c.kind[i] == check.UNWRAP => {
             let v = operand(m, c, ids, mut w, m.args[check.low(args)].value)?
@@ -873,6 +841,14 @@ fn expression_to(
             if w.terminated {
                 return Ok(check.NONE)
             }
+            if !w.source_steps {
+                let place = declared_place(mut w, 1, text, ids.text)
+                end(mut w, 69)
+                byte(mut w, 2)
+                id(mut w, place)
+                failure_edge(mut w)
+                return Ok(check.NONE)
+            }
             // The step can stop before the message moves into the cause.
             // After Raise only the other live owners still need cleanup.
             let cleanup = block(mut w)
@@ -928,6 +904,9 @@ fn expression_to(
             ..,
         ) if mode == source.syntax.TAKE => expression(m, c, ids, mut w, v),
         Binary(op: operator, left: left, right: right, ..) => {
+            if operator == source.syntax.OR || operator == source.syntax.AND {
+                return short_circuit(m, c, ids, mut w, operator, left, right)
+            }
             let a = expression(m, c, ids, mut w, left)?
             let b = expression(m, c, ids, mut w, right)?
             binary(mut w, operator, c.types[int.widen(left.index)], a, b)
