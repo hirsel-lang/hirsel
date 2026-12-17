@@ -4362,6 +4362,16 @@ or replacement. A forced end supplies no clean report. Other Places in the pool 
 their routes, Store handles and executions. A pool process
 loss ends each of its live children without a clean report.
 
+For a seated class child with a memory ceiling, a fixed-template rollout and a
+Published upgrade both use a cold cut. The Catalog records the candidate in
+Pending and forwards the cutover to OLD while OLD still has room to borrow for
+installation and close. A matching Installed requests OLD's stop. Only an Ended
+after execution retirement releases its reservation and allows the selected
+candidate to start. A Store-control owner also exits before its successor starts.
+Uncertainty waits for that exit before probing. Restart reconstructs this choice
+from the group and its seat. Drift and refusal have no speculative candidate to
+stop. The configured overlap checks still apply before preparing a rollout.
+
 The serving pack host starts under a memory limit of its own (`HIRSEL_MEMORY_LIMIT`;
 on Linux the launcher also sets it as the pack host's soft `RLIMIT_DATA`, never above
 the hard limit, because a process's guard only lowers the limit it inherits). When the
