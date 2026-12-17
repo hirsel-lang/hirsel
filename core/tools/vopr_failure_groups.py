@@ -9,7 +9,7 @@ import shutil
 import sys
 import tempfile
 
-from sim_campaign import CANARY
+from vopr_canary import CANARY, expected_canary
 
 
 # The runtime's cause line (crates/hirsel-core-rt/src/abi_host.rs format_cause_at):
@@ -50,15 +50,6 @@ def result_rows(receipt):
 
 def has_seed_results(rows):
     return any((row.get("seed") or 0) > 0 for row in rows)
-
-
-def expected_canary(row):
-    seed = row["seed"]
-    return (seed > 0 and row["status"] == seed % 2
-            and row["stdout"] == ""
-            and row["stderr"] == ("error: ()\n" if seed % 2 else "")
-            and (row.get("tape_replay") or {}).get("status") == 0
-            and not any(key in row for key in ("recorded_run", "tape_divergence", "timed_out")))
 
 
 def copy_artifact(source, destination):

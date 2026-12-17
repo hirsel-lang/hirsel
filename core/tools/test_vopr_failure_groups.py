@@ -84,6 +84,19 @@ class FailureGroups(unittest.TestCase):
             self.assertEqual(publish(run), 0)
             self.assertEqual(json.loads((run / "failure-groups.jsonl").read_text())["causality"], report)
 
+    def test_campaign_counts_the_canary_against_its_oracle_and_preserves_raw_status(self):
+        law = sim_campaign.Law(prepare.CANARY, Path("control"), 2, None)
+        replay = {"tape_replay": {"status": 0, "stdout": "", "stderr": ""}, "record_replay_seconds": 0.1}
+        even = red("", prepare.CANARY, 0) | replay | {"seed": 8}
+        odd = red("error: ()\n", prepare.CANARY, 1) | replay
+        for first, failures in ((odd, 0), (odd | {"status": 0, "stderr": ""}, 1),
+                                (odd | {"tape_divergence": "changed"}, 1)):
+            with self.subTest(first=first):
+                ledger = io.StringIO()
+                result = sim_campaign.record([(7, 9)], map(json.dumps, [first, even]), ledger, None, [law])
+                self.assertEqual(result, (True, failures))
+                self.assertEqual(json.loads(ledger.getvalue().splitlines()[0])["status"], first["status"])
+
     def test_nightly_requires_two_canary_results_in_every_batch(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)

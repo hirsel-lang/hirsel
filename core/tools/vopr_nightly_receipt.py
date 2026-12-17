@@ -8,7 +8,8 @@ from pathlib import Path
 import sys
 
 from sim_campaign import CANARY
-from vopr_failure_groups import expected_canary, publish, result_rows
+from vopr_canary import expected_canary
+from vopr_failure_groups import publish, result_rows
 from vopr_nightly_negative import CONTROL_NAMES
 
 

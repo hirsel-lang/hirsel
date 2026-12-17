@@ -273,7 +273,7 @@ def python_gates(out, reads, root):
          ["core/std/tests/io.hirsel", "core/tools/std_native_owners.json"] + std_inputs),
         ("test-boat-dispatch", "tools/test_boat_dispatch.py", ["tools/boat-dispatch", "tools/perf_board_guest.py",
                                                              "tools/perf_core_lease.py", "core/tools/bench_cpus.py"]),
-        ("test-sim-campaign", "tools/test_sim_campaign.py", ["tools/sim-campaign"]),
+        ("test-sim-campaign", "tools/test_sim_campaign.py", ["tools/sim-campaign", "core/tools/vopr_canary.py"]),
         ("test-perf-nightly", "tools/tests/perf_nightly.py", nightly_inputs),
         ("test-perf-producer-flows", "tools/perf_producers/test_run_flows.py",
          ["tools/perf_producers/run_flows.py", "tools/perf_producers/producers.py",

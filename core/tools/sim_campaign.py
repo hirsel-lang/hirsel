@@ -24,6 +24,7 @@ from pinned_workspace import stage as external_workspace
 import runner_tests
 import scratch_owner
 import std_native
+from vopr_canary import CANARY
 from contract_exec import fixture_source
 
 
@@ -33,7 +34,6 @@ DEFAULT_SEEDS = 32
 SEED_TIMEOUT_SECONDS = 300
 STALL_SECONDS = 900
 STALL_POLL_SECONDS = 10
-CANARY = 'std@1/tests/campaign_canary/seed_residue'
 GENERATED_KINDS = ('contracts', 'runner-adapters', 'canary')
 RUNNER_ARGUMENTS = {
     'Net': 'network',
