@@ -587,7 +587,10 @@ export class MemoryStorage {
      */
     [readInstallationRows](scope) {
         const state = this.installation;
-        if (!this.unoverridden() || !state || !matchesScope(state, scope))
+        // A custom patch still runs for every write. It doesn't change which
+        // installation the original read would snapshot under this lease.
+        if (this.lock !== memoryLock || this.read !== memoryRead || this.write !== memoryWrite ||
+            this.extraQueue?.size || !state || !matchesScope(state, scope))
             return;
         if (this.isIntact === undefined)
             this.isIntact = intact(state);
@@ -597,8 +600,10 @@ export class MemoryStorage {
             caller: state.caller,
             stream: name => state.streams[name],
             intent: key => this.findByKey(key),
-            nextDeliveryUnit: lastGroup => this.deliveryNext + BigInt(lastGroup) <= maxU64
-                ? this.deliveryNext : this.scanNextDeliveryUnit(),
+            // Patch overrides can observe unit numbers. Preserve the exact snapshot
+            // maximum if other deliveries remain after a partial receipt.
+            nextDeliveryUnit: lastGroup => this.deliveryCount && this.patch !== memoryPatch
+                ? this.scanNextDeliveryUnit() : this.ledgerApi.nextDeliveryUnit(lastGroup),
         };
     }
     /**

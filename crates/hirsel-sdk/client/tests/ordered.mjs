@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import {mkdtemp, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {after, test} from 'node:test';
 import {loadRuntime} from '../../../../core/programs/runner/tests/client.mjs';
 import {Frame} from '../protocol/frame.js';
@@ -113,8 +116,8 @@ test('memory ledger isolates colliding queues, replacement slots and retained re
 });
 
 const none = {tag: 'None'};
-async function openOrdered(t, wants, credit, settings, clock) {
-  const storage = new sdk.MemoryStorage(), calls = [], windows = [];
+async function openOrdered(t, wants, credit, settings, clock, storage = new sdk.MemoryStorage()) {
+  const calls = [], windows = [];
   let emit, handle = 0n;
   const client = await sdk.Client.open({
     storage, settings, clock, url: 'wss://service.invalid/', wants, kinds: wants.map(() => 'transact'),
@@ -477,6 +480,88 @@ test('a suspended settlement and receipt keep adjacent replies separate from ree
   assert.deepEqual(seen, [[1n, [pending[0].intent, pending[1].intent]], [2n, [pending[2].intent]],
     [3n, [pending[3].intent]], [4n, [extra.intent]]]);
   await t.waitFor(async () => assert.deepEqual((await storage.read()).queue, {}));
+});
+
+test('ordered WAL settlement follows another writer through partial receipts, replacement and reopen', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'hirsel-ordered-'));
+  const storage = new sdk.NodeStorage(dir), other = new sdk.NodeStorage(dir);
+  const {client, calls, emit} = await openOrdered(t, [want], 8, undefined, undefined, storage);
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const pending = [0, 1, 2, 3, 4, 5].map(n => client.call(want, bytes(n), raw => raw[0]));
+  await t.waitFor(() => assert.equal(calls.length, 6));
+  const state = await storage.read(), stream = state.directory.find(name => state.streams[name].ordered);
+  const key = order => sdk.queueKey(7n, order);
+  const owed = (order, unit, index = 0) => ({queue: 7n, key: 'other', order, intent: order, caller: state.caller,
+    want, args: bytes(80), at: 1, delivery: {stream, epoch: 1n, unit, index, outcome: {tag: 'Returned', value: bytes(80)}}});
+  const edit = async (driver, work) => {
+    const lease = await driver.lock('install', true);
+    try { await work(driver); } finally { await lease.release(); }
+  };
+  const patch = storage.patch.bind(storage), batches = [];
+  storage.patch = async (scope, streams, edits) => {
+    const rows = Object.values(edits).filter(r => r?.delivery?.version !== undefined);
+    const ok = await patch(scope, streams, edits);
+    if (ok && rows.length) batches.push(rows.map(r => [r.delivery.unit, r.delivery.index]));
+    return ok;
+  };
+  const reply = async (start, end) => {
+    const rows = calls.slice(start, end).map(({handle, epoch, position, send_id, arg}) =>
+      ({handle, epoch, position, send_id, result: {tag: 'Decided', value: {tag: 'Returned', value: arg}}}));
+    emit({tag: 'Batch', values: [BigInt(end), {tag: 'Holder'}, 0n, [], [], [], rows, none, none]});
+    assert.deepEqual(await Promise.all(pending.slice(start, end)), rows.map(r => ({tag: 'Returned', value: Number(r.position)})));
+  };
+  await reply(0, 1);
+  await edit(other, async db => assert.equal(await db.patch(state, {}, {
+    [key(1n)]: owed(1n, 6n), [key(2n)]: owed(2n, 12n), [key(3n)]: owed(3n, 12n, 1),
+  }), true));
+  await reply(1, 3);
+  await edit(storage, async db => {
+    assert.equal(await db.patch({...state, generation: state.generation ^ 1n}, {}, {[key(1n)]: owed(1n, 99n)}), false);
+    assert.equal(await db.patch(state, {}, {[key(2n)]: null}), true);
+  });
+  await reply(3, 4);
+  await edit(storage, async db => assert.equal(await db.patch(state, {}, {[key(3n)]: owed(3n, 2n)}), true));
+  await reply(4, 5);
+  await edit(storage, async db => {
+    const snapshot = await db.read();
+    snapshot.queue[key(1n)] = owed(1n, 22n);
+    await db.write(snapshot);
+  });
+  await reply(5, 6);
+  assert.deepEqual(batches, [[[0n, 0]], [[13n, 0], [13n, 1]], [[13n, 0]], [[7n, 0]], [[23n, 0]]]);
+  await edit(new sdk.NodeStorage(dir), async db => {
+    assert.deepEqual((await db.read()).queue, {[key(1n)]: owed(1n, 22n), [key(3n)]: owed(3n, 2n)});
+    const next = async () => (await db[sdk.readInstallationRows](state)).nextDeliveryUnit(0);
+    assert.equal(await next(), 23n);
+    assert.equal(await db.patch(state, {}, {[key(3n)]: owed(3n, sdk.maxU64)}), true);
+    assert.equal(await next(), sdk.maxU64 + 1n);
+    assert.equal(await db.patch(state, {}, {[key(3n)]: null}), true);
+    assert.equal(await next(), 23n);
+    assert.equal(await db.patch(state, {}, {[key(1n)]: null}), true);
+    assert.equal(await next(), 0n);
+  });
+});
+
+test('a patch override preserves exact partial receipt units and cannot bypass a read override', async () => {
+  const storage = new sdk.MemoryStorage(), state = sdk.fresh();
+  const patch = storage.patch.bind(storage);
+  storage.patch = async (...args) => patch(...args);
+  const lease = await storage.lock('install', true);
+  try {
+    const key = order => sdk.queueKey(1n, order);
+    for (const [order, unit] of [[1n, 3n], [2n, 9n]]) {
+      state.queue[key(order)] = {queue: 1n, key: 'one', order, intent: order, caller: null, want, args: bytes(1), at: 1,
+        delivery: {unit, index: 0, stream: 's', epoch: 1n, outcome: {tag: 'Returned', value: bytes(1)}}};
+    }
+    await storage.write(state);
+    assert.equal(storage[sdk.memoryLedger](state), undefined);
+    assert.equal(storage[sdk.readInstallationRows](state).nextDeliveryUnit(0), 10n);
+    assert.equal(await storage.patch(state, {}, {[key(2n)]: null}), true);
+    assert.equal(storage[sdk.readInstallationRows](state).nextDeliveryUnit(0), 4n);
+    assert.equal(storage[sdk.readInstallationRows]({...state, generation: state.generation ^ 1n}), undefined);
+    storage.read = async () => null;
+    assert.equal(storage[sdk.readInstallationRows](state), undefined);
+  } finally { await lease.release(); }
 });
 
 test('batch delivery units follow the largest committed unit through partial receipts and overflow', async () => {

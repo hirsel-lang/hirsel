@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { open, mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { admitImage, applyPatch, applyQueue, CorruptState, decodeState, encodeEdits, encodePatch, encodeState, installationRows, intact, matchesRecords, matchesScope, readInstallationRows, RECOVERY_VERSION, } from './persistence.js';
+import { admitImage, applyPatch, CorruptState, decodeState, encodeEdits, encodePatch, encodeState, installationRows, intact, matchesRecords, matchesScope, readInstallationRows, RECOVERY_VERSION, } from './persistence.js';
 import { NodeKept } from './node-kept.js';
 export { KeptImages } from './kept.js';
 export { NodeKept } from './node-kept.js';
@@ -13,6 +13,46 @@ const magic = 0x48535731; // HSW1
 const headerBytes = 16;
 const compactAfterRecords = 128;
 const compactAfterBytes = 1024 * 1024;
+// A unit can cover several intents. Only the last receipt for the highest
+// outstanding unit can lower the next number, even across different owners.
+class DeliveryUnits {
+    counts = new Map();
+    next = 0n;
+    constructor(queue) {
+        for (const key in queue)
+            if (Object.hasOwn(queue, key)) {
+                const debt = queue[key].delivery;
+                if (debt)
+                    this.add(debt.unit);
+            }
+    }
+    add(unit) {
+        this.counts.set(unit, (this.counts.get(unit) ?? 0) + 1);
+        if (this.next !== undefined && unit >= this.next)
+            this.next = unit + 1n;
+    }
+    remove(unit) {
+        const count = this.counts.get(unit);
+        if (count > 1) {
+            this.counts.set(unit, count - 1);
+            return;
+        }
+        this.counts.delete(unit);
+        if (!this.counts.size)
+            this.next = 0n;
+        else if (this.next === unit + 1n)
+            this.next = undefined;
+    }
+    nextUnit() {
+        if (this.next === undefined) {
+            this.next = 0n;
+            for (const unit of this.counts.keys())
+                if (unit >= this.next)
+                    this.next = unit + 1n;
+        }
+        return this.next;
+    }
+}
 export class NodeStorage {
     version = RECOVERY_VERSION;
     durability = 'crash';
@@ -100,9 +140,9 @@ export class NodeStorage {
                 return null;
             throw error;
         });
-        const state = journal?.state;
-        if (state && matchesScope(state, scope) && intact(state))
-            return installationRows(state);
+        if (!journal || !matchesScope(journal.state, scope) || !intact(journal.state))
+            return;
+        return installationRows(journal.state, () => (journal.units ??= new DeliveryUnits(journal.state.queue)).nextUnit());
     }
     async load() {
         const stamp = await stat(this.walPath, { bigint: true }).catch(missing);
@@ -151,7 +191,21 @@ export class NodeStorage {
                 state.streams[name] = { ...record, ...(record.pending && { pending: { ...record.pending } }) };
             }
             // A stored record is replaced whole and never edited in place, so the journal keeps it as given.
-            applyQueue(state.queue, queue);
+            for (const [key, record] of Object.entries(queue)) {
+                if (previous.units) {
+                    const before = state.queue[key]?.delivery, after = record?.delivery;
+                    if (before?.unit !== after?.unit) {
+                        if (before)
+                            previous.units.remove(before.unit);
+                        if (after)
+                            previous.units.add(after.unit);
+                    }
+                }
+                if (record === null)
+                    delete state.queue[key];
+                else
+                    state.queue[key] = record;
+            }
             return state;
         });
         return true;
@@ -210,8 +264,11 @@ export class NodeStorage {
             await file.writeFile(frame);
             await file.sync();
             const stamp = await file.stat({ bigint: true });
+            // Compaction keeps the same state. A full replacement or external WAL
+            // change gets a new index on its first settlement.
+            const state = committed(journal.state);
             this.cached = {
-                state: committed(journal.state), stamp,
+                state, units: state === previous.state ? previous.units : undefined, stamp,
                 end: journal.end + frame.length, records: journal.records + 1,
                 deltaBytes: journal.deltaBytes + frame.length, published: true,
             };
