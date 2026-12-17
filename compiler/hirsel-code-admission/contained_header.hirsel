@@ -1,0 +1,177 @@
+// PROG-9 describes the host signature. The capability, owned instance,
+// and optional borrowed host state never cross the guest boundary.
+fn guest_scalar(name: String) -> u8 {
+    match name {
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" => 127,
+        "i64" | "u64" => 126,
+        "f32" => 125,
+        "f64" => 124,
+        _ => 0,
+    }
+}
+
+fn guest_inner(value: String, prefix: String) -> Option[View[String]] in value {
+    let Some(rest) = std.string.strip_prefix(value, prefix) else { return None }
+    std.string.strip_suffix(rest, "]")
+}
+
+fn guest_handle(value: String, mut d: Debit) -> Result[bool, AdmissionError] {
+    let Some(path) = guest_inner(value, "core@1/foreign/Ptr[") else { return Ok(false) }
+    match check_definition(string.as_bytes(path), mut d) {
+        Ok(_) => Ok(true),
+        Error(Malformed(_)) => Ok(false),
+        Error(take e) => Error(take e),
+    }
+}
+
+fn header_error(site: String) -> AdmissionError {
+    Refused("FFI-12: \(site) is not a contained foreign header")
+}
+
+fn guest_parameters(text: String, site: String, has_state: bool, special_result: bool,
+                    mut ty: WasmType, mut d: Debit) -> Result[(bool, bool), AdmissionError] {
+    let mut loans = false
+    let mut handles = false
+    let mut start = 0u64
+    let end = string.byte_len(text)
+    while start < end {
+        let comma = option.unwrap_or(std.string.find(text, start, ","), end)
+        let arg = string.slice(text, start, comma)
+        if comma+1 == end { return Error(header_error(site)) }
+        let v = guest_scalar(arg)
+        if v != 0 { list.push(mut ty.params, v) }
+        else if std.string.starts_with(arg, "core@1/core/List[") || std.string.starts_with(arg, "mut core@1/core/List[") {
+            let item = if let Some(s) = std.string.strip_prefix(arg, "mut ") { s } else { arg }
+            let Some(name) = guest_inner(item, "core@1/core/List[") else { return Error(header_error(site)) }
+            if guest_scalar(name) == 0 { return Error(header_error(site)) }
+            list.append(mut ty.params, b"\x7f\x7f")
+            loans = true
+        } else {
+            if let Some(kind) = std.string.strip_prefix(arg, "take ") {
+                if start != 0 || comma != end || special_result || !guest_handle(kind, mut d)? { return Error(header_error(site)) }
+            } else if !guest_handle(arg, mut d)? {
+                if !has_state && start == 0 {
+                    if let Some(state) = std.string.strip_prefix(arg, "mut ") {
+                        return Error(Refused("FFI-12: \(site) takes host state \(state), which no import target of its interface takes"))
+                    }
+                }
+                return Error(header_error(site))
+            }
+            handles = true
+            list.push(mut ty.params, 127)
+        }
+        start = comma+1
+    }
+    Ok((loans, handles))
+}
+
+fn guest_header(header: String, site: String, name: String, table: Imports, mut d: Debit) -> Result[(Option[WasmType], bool), AdmissionError] {
+    charge(mut d, 4*string.byte_len(header))?
+    let Some((head, tail)) = std.string.split_once(header, ")->") else {
+        if let Some((params, result_type)) = std.string.split_once(header, ")waits->") {
+            return guest_signature(params, result_type, site, name, table, mut d)
+        }
+        return Error(Refused("FFI-12: \(site) is not a PROG-9 foreign header"))
+    }
+    guest_signature(head, tail, site, name, table, mut d)
+}
+
+fn guest_signature(head: String, tail: String, site: String, name: String, table: Imports, mut d: Debit) -> Result[(Option[WasmType], bool), AdmissionError] {
+    let Some(result_text) = std.string.strip_prefix(tail, "core@1/core/Result[") else {
+        return Error(Refused("FFI-12: \(site) must return Result[T, foreign.GuestStop]"))
+    }
+    let Some(ret) = std.string.strip_suffix(result_text, ",core@1/foreign/GuestStop]") else {
+        return Error(Refused("FFI-12: \(site) must return Result[T, foreign.GuestStop]"))
+    }
+    let Some(body) = std.string.strip_prefix(head, "(core@1/core/Foreign[") else { return Error(header_error(site)) }
+    let Some((interface, rest)) = std.string.split_once(body, "]") else { return Error(header_error(site)) }
+    match check_definition(string.as_bytes(interface), mut d) {
+        Ok(_) => {},
+        Error(Malformed(_)) => return Error(header_error(site)),
+        Error(take e) => return Error(take e),
+    }
+    let owned = table.instances == 2
+    let instance = "core@1/foreign/Instance[\(interface)]"
+    let byte_result = ret == "core@1/core/List[u8]"
+    let mut declared = false
+    for row in table.results {
+        let (key, _, _) = view row
+        if key == name { declared = true }
+    }
+    if declared != byte_result {
+        return Error(Refused("FFI-12: \(site) requires matching Bytes header and byte_results declaration"))
+    }
+    if ret == instance {
+        if rest != "" { return Error(header_error(site)) }
+        if !owned || name != "instantiate" { return Error(Refused("FFI-13: \(site) cannot instantiate this interface")) }
+        return Ok((None, false))
+    }
+    let first = ",mut \(instance)"
+    let has_instance = std.string.starts_with(rest, first)
+    let mut from = if has_instance { string.byte_len(first) } else { 0u64 }
+    let end = string.byte_len(rest)
+    if let Some(state) = view table.state {
+        let expected = ",mut \(state)"
+        if !std.string.starts_with(string.slice(rest, from, end), expected) {
+            return Error(Refused("FFI-12: \(site) does not take mut s: \(state) immediately after Foreign, the host state its interface's import targets take"))
+        }
+        from += string.byte_len(expected)
+    }
+    if from != end {
+        if string.as_bytes(rest)[from] != b',' || from+1 == end { return Error(header_error(site)) }
+        from += 1
+    }
+    let mut ty = WasmType(params: list.new(), results: list.new())
+    let new_handle = if let Some(kind) = guest_inner(ret, "core@1/core/Option[") {
+        guest_handle(kind, mut d)?
+    } else { false }
+    if byte_result { list.push(mut ty.results, 126) }
+    else if new_handle { list.push(mut ty.results, 127) }
+    else if ret != "()" {
+        let v = guest_scalar(ret)
+        if v == 0 { return Error(header_error(site)) }
+        list.push(mut ty.results, v)
+    }
+    let (loans, handles) = guest_parameters(string.slice(rest, from, end), site, option.is_some(table.state), byte_result || new_handle, mut ty, mut d)?
+    if handles || new_handle {
+        if let Some(state) = view table.state {
+            return Error(Refused("FFI-12: \(site) takes or makes a foreign handle, which no function of an interface with host state \(state) does"))
+        }
+    }
+    if owned != has_instance || (owned && name == "instantiate") { return Error(Refused("FFI-13: \(site) has the wrong instance operand")) }
+    if table.instances == 1 && (handles || new_handle) { return Error(Refused("FFI-13: \(site) takes or makes a handle in PerCall mode")) }
+    Ok((Some(take ty), loans))
+}
+
+fn reached_headers(m: WasmModule, leaf: ForeignLeaf, table: Imports, module: String, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut loans = false
+    let mut reached: List[(String, WasmType, u64)] = list.new()
+    for i in 0u64 .. list.len(leaf.functions) {
+        let (id, header) = view leaf.functions[i]
+        let name = foreign_name(id.definition)?
+        let (take signature, needs) = guest_header(header, id.definition, name, table, mut d)?
+        let Some(take ty) = signature else { continue }
+        loans = loans || needs
+        let mut symbol = "\(leaf.symbols)\(name)"
+        for pair in table.exports {
+            let (key, value) = view pair
+            if key == name { symbol = string.from(value) }
+        }
+        row(mut d, list.len(reached), 80)?
+        list.push(mut reached, (take symbol, take ty, i))
+    }
+    for entry in reached {
+        let (symbol, ty, i) = view entry
+        let (id, _) = view leaf.functions[i]
+        export_type(m, symbol, ty, module, id.definition)?
+    }
+    if loans {
+        if let Some(a) = view table.allocator { if a.place_inputs { return Ok(()) } }
+        let mut name = string.from(table.loans)
+        if name == "" && leaf.symbols != "" { name = "\(leaf.symbols)loan_area" }
+        if name == "" { return Error(Refused("\(module) has loan parameters but no declared allocator")) }
+        let ty = WasmType(params: b"\x7f", results: b"\x7f")
+        export_type(m, name, ty, module, "FFI-12")?
+    }
+    Ok(())
+}

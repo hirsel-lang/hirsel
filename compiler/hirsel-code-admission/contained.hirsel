@@ -1,0 +1,160 @@
+fn core_lane(tag: u8) -> u8 {
+    match tag { 1 | 2 => 127, 3 | 4 => 126, 5 => 125, 6 => 124, _ => 0 }
+}
+
+fn lane_name(tag: u8) -> String {
+    match tag {
+        1 | 127 => "i32", 2 => "u32", 3 | 126 => "i64", 4 => "u64",
+        5 | 125 => "f32", 6 | 124 => "f64", _ => "()",
+    }
+}
+
+fn lane_names(types: Bytes, separator: String) -> String {
+    let mut out = ""
+    for ty in types {
+        if out != "" { string.push(mut out, separator) }
+        string.push(mut out, lane_name(ty))
+    }
+    take out
+}
+
+fn wasm_signature(ty: WasmType) -> String {
+    let params = lane_names(ty.params, " ")
+    let results = lane_names(ty.results, " ")
+    "[\(params)] -> [\(results)]"
+}
+
+fn import_refusal(module: String, pin: String, i: u64, row: WasmImport, why: String) -> AdmissionError {
+    let ns = std.json.quote(row.namespace)
+    let name = std.json.quote(row.field)
+    Refused("\(module) imports (\(ns), \(name)): \(why) (import \(i) of sha256 \(pin))")
+}
+
+type ImportKey: key {
+    namespace: String,
+    field: String,
+}
+
+fn recorded_imports(m: WasmModule, table: Imports, module: String, pin: String, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut seen: Map[ImportKey, bool] = map.new()
+    let mut spaces: Map[String, bool] = map.new()
+    for row in table.rows {
+        charge(mut d, 96+string.byte_len(row.namespace))?
+        map.insert(mut spaces, string.from(row.namespace), false)
+    }
+    for i in 0u64 .. list.len(m.imports) {
+        let row = view m.imports[i]
+        charge(mut d, 128+string.byte_len(row.namespace)*2+string.byte_len(row.field))?
+        let key = ImportKey(namespace: string.from(row.namespace), field: string.from(row.field))
+        if let Some(_) = map.get(seen, key) {
+            return Error(import_refusal(module, pin, i, row, "the pair is imported twice"))
+        }
+        map.insert(mut seen, take key, true)
+        let ty = view m.types[row.signature]
+        if list.len(ty.results) > 1 {
+            return Error(import_refusal(module, pin, i, row, "unsupported lanes in \(wasm_signature(ty))"))
+        }
+        if let None = map.get(spaces, row.namespace) {
+            return Error(import_refusal(module, pin, i, row, "the namespace is not bound"))
+        }
+        map.insert(mut spaces, string.from(row.namespace), true)
+        if i >= list.len(table.rows) || table.rows[i].namespace != row.namespace || table.rows[i].field != row.field {
+            return Error(import_refusal(module, pin, i, row, "the recorded import table has another row here"))
+        }
+        let bound = view table.rows[i]
+        charge(mut d, list.len(bound.params)+1)?
+        let mut expected = WasmType(params: list.with_capacity(list.len(bound.params)), results: list.new())
+        for lane in bound.params { list.push(mut expected.params, core_lane(lane)) }
+        if bound.result != 0 { list.push(mut expected.results, core_lane(bound.result)) }
+        if expected.params != ty.params || expected.results != ty.results {
+            let args = lane_names(bound.params, ", ")
+            let result_name = lane_name(bound.result)
+            let why = "the binding expects (\(args)) -> \(result_name) as \(wasm_signature(expected)), but the import has type \(wasm_signature(ty))"
+            return Error(import_refusal(module, pin, i, row, why))
+        }
+    }
+    let mut missing: Option[String] = None
+    for row in table.rows {
+        if let Some(false) = map.get(spaces, row.namespace) {
+            if let Some(prev) = view missing { if prev <= row.namespace { continue } }
+            missing = Some(string.from(row.namespace))
+        }
+    }
+    if let Some(take name) = missing {
+        return Error(Refused("\(module) binds the namespace \(std.json.quote(name)), which it does not import"))
+    }
+    Ok(())
+}
+
+fn export_type(m: WasmModule, symbol: String, expected: WasmType, module: String, site: String) -> Result[(), AdmissionError] {
+    let Some((0, idx)) = map.get(m.exports, symbol) else {
+        return Error(Refused("\(module) does not export \(symbol), declared at \(site)"))
+    }
+    let ty = view m.types[m.functions[idx]]
+    if ty.params != expected.params || ty.results != expected.results {
+        return Error(Refused("\(module) exports \(symbol) as \(wasm_signature(ty)), but its header gives \(wasm_signature(expected))"))
+    }
+    Ok(())
+}
+
+fn check_initializer(m: WasmModule, table: Imports, module: String) -> Result[(), AdmissionError] {
+    if m.start { return Error(Refused("\(module) has a start function")) }
+    if option.is_some(map.get(m.exports, "_start")) { return Error(Refused("\(module) exports _start")) }
+    let name = if table.initialize == "" { "_initialize" } else { string.from(table.initialize) }
+    if !option.is_some(map.get(m.exports, name)) {
+        if table.initialize != "" { return Error(Refused("\(module) does not export \(name), declared at FFI-10")) }
+        return Ok(())
+    }
+    let ty = WasmType(params: list.new(), results: list.new())
+    if let Error(_) = export_type(m, name, ty, module, "FFI-10") {
+        return Error(Refused("\(module) exports \(name) with a type other than [] -> []"))
+    }
+    if table.instances == 2 && option.is_some(table.state) {
+        return Error(Refused("\(module) cannot initialize an owned instance with borrowed host state"))
+    }
+    Ok(())
+}
+
+// The raw member stays borrowed. Only the engine's private argument is
+// replaced when the recorded contract supplies memory zero.
+fn checked_wasm(leaf: ForeignLeaf, raw: Bytes, mut d: Debit) -> Result[Option[Bytes], AdmissionError] {
+    let Wasm(module: obj, imports: table) = view leaf.code else {
+        return Error(Binding("a native foreign leaf is not contained"))
+    }
+    if list.len(raw) != obj.len || std.sha256.hash(raw) != obj.hash { return Error(Hash(obj.hash)) }
+    let pin = hex_pin(obj.hash)
+    let module = "FFI-11: module \(pin) of \(leaf.module)"
+    if list.len(raw) < 8 || list.slice(raw, 0, 8) != b"\x00asm\x01\x00\x00\x00" {
+        return Error(Refused("\(module) is not a core WebAssembly module"))
+    }
+    let m = wasm_module(raw, mut d) ?=> |error| match error {
+        Malformed(take why) => Refused("\(module) is not valid with the admitted features: \(why)"),
+        _ => take error,
+    }
+    let name = if table.memory == "" { "memory" } else { string.from(table.memory) }
+    memory_contract(m, table, name, module)?
+    recorded_imports(m, table, module, pin, mut d)?
+    check_initializer(m, table, module)?
+    allocator_contract(m, table, module)?
+    let lowered = if let Some((_, _, initial, maximum)) = view table.imported {
+        Some(lower_private(raw, m, initial, maximum, name, mut d)?)
+    } else { None }
+    reached_headers(m, leaf, table, module, mut d)?
+    let count = list.len(m.imports)
+    let recorded = list.len(table.rows)
+    if count != recorded {
+        return Error(Refused("FFI-16: module \(pin) of \(leaf.module) has \(count) imports, but its recorded table has \(recorded) rows"))
+    }
+    Ok(take lowered)
+}
+
+fn compile_contained(service: TargetService, target: String, leaf: ForeignLeaf, raw: Bytes, mut d: Debit) -> Result[(), AdmissionError] waits {
+    let held = d.decoded
+    let lowered = checked_wasm(leaf, raw, mut d)?
+    let verdict = match lowered {
+        Some(engine) => precompile(service, target, engine),
+        None => precompile(service, target, raw),
+    }
+    d.decoded = held
+    take verdict
+}

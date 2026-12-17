@@ -1,0 +1,243 @@
+// Contained modules are length-delimited independently of the recipe.
+// In particular, Wasm permits padded LEBs. Every reader below gets the
+// current section (or function body) as its entire input.
+type WasmType {
+    params: Bytes,
+    results: Bytes,
+}
+
+type WasmImport {
+    namespace: String,
+    field: String,
+    signature: u64,
+}
+
+type WasmModule {
+    sections: List[(u8, u64, u64)],
+    types: List[WasmType],
+    functions: List[u64],
+    imports: List[WasmImport],
+    memory: Option[(u64, u64)],
+    imported: Option[(String, String)],
+    globals: List[(u8, bool)],
+    exports: Map[String, (u8, u64)],
+    start: bool,
+    code: u64,
+    segments: List[(u64, u64)],
+    data_count: Option[u64],
+    data: u64,
+}
+
+fn wasm_invalid(why: String) -> AdmissionError {
+    Malformed(string.from(why))
+}
+
+fn wasm_uint(raw: Bytes, mut at: u64) -> Result[u64, AdmissionError] {
+    let mut value = 0u64
+    for i in 0u64 .. 5 {
+        let v = byte(raw, mut at)?
+        if i == 4 && v >= 16 { return Error(wasm_invalid("integer representation too large")) }
+        let bits: u64 = int.widen(v & 127)
+        value = value | (bits << (7*i))
+        if v < 128 { return Ok(value) }
+    }
+    Error(wasm_invalid("integer representation too long"))
+}
+
+fn wasm_int(raw: Bytes, mut at: u64, width: u64) -> Result[u64, AdmissionError] {
+    let mut value = 0u64
+    let mut shift = 0u64
+    while shift < width {
+        let b = byte(raw, mut at)?
+        let bits: u64 = int.widen(b & 127)
+        if shift+7 >= width {
+            let sign = 1u64 << (width-shift-1)
+            if bits >= sign && bits < 128-sign { return Error(wasm_invalid("integer too large")) }
+        }
+        value = value | (bits << shift)
+        shift += 7
+        if b < 128 {
+            if shift < width && b >= 64 { value = value | (0xffffffffffffffffu64 << shift) }
+            return Ok(value)
+        }
+    }
+    Error(wasm_invalid("integer representation too long"))
+}
+
+fn wasm_name(raw: Bytes, mut at: u64, mut d: Debit) -> Result[String, AdmissionError] {
+    let n = wasm_uint(raw, mut at)?
+    let start = span(raw, mut at, n)?
+    let Some(s) = string.view_utf8(list.slice(raw, start, at)) else { return Error(wasm_invalid("invalid UTF-8")) }
+    charge(mut d, n)?
+    Ok(string.from(s))
+}
+
+fn wasm_numeric(v: u8) -> bool { v >= 124 && v <= 127 }
+
+fn wasm_values(raw: Bytes, mut at: u64, mut d: Debit) -> Result[Bytes, AdmissionError] {
+    let n = wasm_uint(raw, mut at)?
+    let start = span(raw, mut at, n)?
+    let values = list.slice(raw, start, at)
+    for v in values {
+        if !wasm_numeric(v) { return Error(wasm_invalid("invalid value type")) }
+    }
+    charge(mut d, n)?
+    Ok(clone(values))
+}
+
+fn wasm_memory(raw: Bytes, mut at: u64, mut m: WasmModule) -> Result[(), AdmissionError] {
+    if option.is_some(m.memory) { return Error(wasm_invalid("multiple memories")) }
+    let flags = byte(raw, mut at)?
+    if flags > 1 { return Error(wasm_invalid("invalid memory limits flags")) }
+    let initial = wasm_uint(raw, mut at)?
+    let maximum = if flags == 1 { wasm_uint(raw, mut at)? } else { 65536u64 }
+    if initial > maximum || maximum > 65536 { return Error(wasm_invalid("invalid memory limits")) }
+    m.memory = Some((initial, maximum))
+    Ok(())
+}
+
+fn wasm_const(raw: Bytes, mut at: u64, ty: u8) -> Result[u64, AdmissionError] {
+    let op = byte(raw, mut at)?
+    if !wasm_numeric(ty) || op != 192-ty { return Error(wasm_invalid("invalid constant expression")) }
+    let value = match op {
+        65 => wasm_int(raw, mut at, 32)? & 0xffffffff,
+        66 => wasm_int(raw, mut at, 64)?,
+        67 => span(raw, mut at, 4)?,
+        _ => span(raw, mut at, 8)?,
+    }
+    if byte(raw, mut at)? != 11 { return Error(wasm_invalid("invalid constant expression")) }
+    Ok(value)
+}
+
+fn wasm_section(id: u8, raw: Bytes, offset: u64, mut m: WasmModule, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut at = 0u64
+    if id == 0 {
+        let _ = wasm_name(raw, mut at, mut d)?
+        return Ok(())
+    }
+    let n = wasm_uint(raw, mut at)?
+    if id == 8 {
+        if n >= list.len(m.functions) { return Error(wasm_invalid("unknown start function")) }
+        let sig = view m.types[m.functions[n]]
+        if !list.is_empty(sig.params) || !list.is_empty(sig.results) { return Error(wasm_invalid("invalid start function type")) }
+        m.start = true
+    } else if id == 12 {
+        m.data_count = Some(n)
+    } else {
+        if n > list.len(raw)-at { return Error(wasm_invalid("unexpected end-of-file")) }
+        if id == 10 && n != list.len(m.functions)-list.len(m.imports) {
+            return Error(wasm_invalid("function and code section have inconsistent lengths"))
+        }
+        for i in 0u64 .. n {
+            match id {
+                1 => {
+                    if byte(raw, mut at)? != 96 { return Error(wasm_invalid("invalid function type")) }
+                    row(mut d, i, 48)?
+                    let params = wasm_values(raw, mut at, mut d)?
+                    let results = wasm_values(raw, mut at, mut d)?
+                    list.push(mut m.types, WasmType(params: take params, results: take results))
+                },
+                2 => {
+                    let ns = wasm_name(raw, mut at, mut d)?
+                    let field = wasm_name(raw, mut at, mut d)?
+                    match byte(raw, mut at)? {
+                        0 => {
+                            let sig = wasm_uint(raw, mut at)?
+                            if sig >= list.len(m.types) { return Error(wasm_invalid("unknown type")) }
+                            row(mut d, list.len(m.imports), 64)?
+                            list.push(mut m.imports, WasmImport(namespace: take ns, field: take field, signature: sig))
+                            list.push(mut m.functions, sig)
+                        },
+                        2 => {
+                            wasm_memory(raw, mut at, mut m)?
+                            m.imported = Some((take ns, take field))
+                        },
+                        _ => return Error(wasm_invalid("unsupported import kind")),
+                    }
+                },
+                3 => {
+                    let sig = wasm_uint(raw, mut at)?
+                    if sig >= list.len(m.types) { return Error(wasm_invalid("unknown type")) }
+                    row(mut d, list.len(m.functions), 8)?
+                    list.push(mut m.functions, sig)
+                },
+                5 => wasm_memory(raw, mut at, mut m)?,
+                6 => {
+                    let ty = byte(raw, mut at)?
+                    let mutable = flag(raw, mut at)?
+                    let _ = wasm_const(raw, mut at, ty)?
+                    row(mut d, i, 2)?
+                    list.push(mut m.globals, (ty, mutable))
+                },
+                7 => {
+                    let name = wasm_name(raw, mut at, mut d)?
+                    let kind = byte(raw, mut at)?
+                    let idx = wasm_uint(raw, mut at)?
+                    let valid = match kind {
+                        0 => idx < list.len(m.functions),
+                        2 => idx == 0 && option.is_some(m.memory),
+                        3 => idx < list.len(m.globals),
+                        _ => false,
+                    }
+                    if !valid { return Error(wasm_invalid("invalid export index")) }
+                    if let Some(_) = map.get(m.exports, name) { return Error(wasm_invalid("duplicate export name")) }
+                    charge(mut d, 96)?
+                    map.insert(mut m.exports, take name, (kind, idx))
+                },
+                10 => {
+                    let len = wasm_uint(raw, mut at)?
+                    let from = span(raw, mut at, len)?
+                    let held = d.decoded
+                    wasm_function(list.slice(raw, from, at), offset+from, m, list.len(m.imports)+i, mut d)?
+                    d.decoded = held
+                    m.code += 1
+                },
+                11 => {
+                    let mode = wasm_uint(raw, mut at)?
+                    if mode > 2 || (mode == 2 && wasm_uint(raw, mut at)? != 0) { return Error(wasm_invalid("invalid data segment")) }
+                    let mut offset = 0u64
+                    if mode != 1 {
+                        if !option.is_some(m.memory) { return Error(wasm_invalid("unknown memory")) }
+                        offset = wasm_const(raw, mut at, 127)?
+                    }
+                    let len = wasm_uint(raw, mut at)?
+                    let _ = span(raw, mut at, len)?
+                    if mode != 1 && len != 0 {
+                        row(mut d, list.len(m.segments), 16)?
+                        list.push(mut m.segments, (offset, offset+len))
+                    }
+                    m.data += 1
+                },
+                _ => return Error(wasm_invalid("unsupported section")),
+            }
+        }
+    }
+    if at != list.len(raw) { return Error(wasm_invalid("section size mismatch")) }
+    Ok(())
+}
+
+fn wasm_module(raw: Bytes, mut d: Debit) -> Result[WasmModule, AdmissionError] {
+    let mut m = WasmModule(sections: list.new(), types: list.new(), functions: list.new(), imports: list.new(),
+        memory: None, imported: None, globals: list.new(), exports: map.new(), start: false, code: 0,
+        segments: list.new(), data_count: None, data: 0)
+    let mut at = 8u64
+    let mut last = 0u8
+    while at < list.len(raw) {
+        let id = byte(raw, mut at)?
+        let rank = match id { 12 => 10u8, 10 => 11u8, 11 => 12u8, _ => id }
+        if id > 12 || (id != 0 && rank <= last) { return Error(wasm_invalid("section out of order")) }
+        if id != 0 { last = rank }
+        let n = wasm_uint(raw, mut at)?
+        let from = span(raw, mut at, n)?
+        row(mut d, list.len(m.sections), 24)?
+        list.push(mut m.sections, (id, from, at))
+        wasm_section(id, list.slice(raw, from, at), from, mut m, mut d)?
+    }
+    if list.len(m.functions) != list.len(m.imports)+m.code {
+        return Error(wasm_invalid("function and code section have inconsistent lengths"))
+    }
+    if let Some(n) = m.data_count {
+        if n != m.data { return Error(wasm_invalid("data count and data section have inconsistent lengths")) }
+    }
+    Ok(take m)
+}
