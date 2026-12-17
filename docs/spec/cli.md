@@ -2798,8 +2798,13 @@ its own to read one package-relative source file.
 
 ## Adding a dependency
 
-`hirsel add SOURCE [--as ALIAS] [--allow KIND,...] [--root sha256:HEX] [--workspace] [--plan] [--package-store DIR] [--libraries ROOT] [--json]`
-binds one dependency in the nearest package manifest and updates `hirsel.lock`. The row's key
+`hirsel add SOURCE... [--as ALIAS] [--allow KIND,...] [--root sha256:HEX] [--workspace | --test] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]`
+binds dependencies in the nearest package manifest and updates `hirsel.lock` by default.
+Use `hirsel add ../support --test --as probe` to bind a workspace member in
+`tests.dependencies` and `hirsel remove probe --test` to remove it. Both commands
+update only the [test lock](packages.md#8-hirsellock) and the package manifest.
+
+The row's key
 is the alias, the last component of the package name unless `--as` gives another; the row
 holds the package's scoped name, major, root and source. `SOURCE` is an
 `https://` URL (one archive), a git source `git+https://HOST/PATH[?dir=DIR][#REF]` or its

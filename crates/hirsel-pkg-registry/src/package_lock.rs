@@ -139,6 +139,33 @@ pub fn scaffold(directory: &Path) -> std::io::Result<()> {
     )?)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LockFile {
+    Production,
+    Test,
+}
+
+impl LockFile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Production => NAME,
+            Self::Test => TEST_NAME,
+        }
+    }
+
+    pub fn capture(self, workspace: &Workspace) -> Result<Option<Captured>, String> {
+        Lock::capture_named(workspace, self.name())
+    }
+
+    pub fn compare(
+        self,
+        resolution: &Resolution,
+        captured: Option<&Captured>,
+    ) -> Result<Lock, String> {
+        Lock::compare_named(resolution, Mode::UPDATE, captured, self.name())
+    }
+}
+
 pub struct Lock {
     name: &'static str,
     pending: Option<(String, String)>,
@@ -213,6 +240,23 @@ impl Lock {
     ) -> Result<Self, String> {
         let workspace = &resolution.workspace;
         let name = Self::workspace_name(workspace, workspace.includes_test_dependencies());
+        Self::compare_named(resolution, mode, captured, name)
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub fn recapture(&self, workspace: &Workspace) -> Result<Option<Captured>, String> {
+        Self::capture_named(workspace, self.name)
+    }
+
+    fn compare_named(
+        resolution: &Resolution,
+        mode: Mode,
+        captured: Option<&Captured>,
+        name: &'static str,
+    ) -> Result<Self, String> {
         let refresh = if name == NAME {
             "hirsel lock ."
         } else {

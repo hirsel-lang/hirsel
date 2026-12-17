@@ -105,7 +105,7 @@ impl Constraints {
     ) -> Self {
         let mut edges = BTreeMap::<Id, Vec<(Id, Binding)>>::new();
         for (member_id, member) in &workspace.members {
-            for (alias, id) in &member.aliases {
+            for (alias, id) in workspace.linked_aliases(member, true) {
                 if !mutable(member_id, alias)
                     && let Edge::Published(root, _) = &member.edges[id]
                 {

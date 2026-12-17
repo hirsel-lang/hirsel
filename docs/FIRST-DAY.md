@@ -88,7 +88,15 @@ Hirsel resolves this package through the preview registry. Naming an exact versi
 
 ### Add a test-only dependency
 
-Put a binding used only by tests in [`tests.dependencies`](spec/hcfg.md#tests). Inside `Tests(...)` use `dependencies: Some([("alias", dependency_binding)])` with the same binding syntax as production dependencies. Only the files listed in `tests.sources` can use its alias, even when they share a module with production files. Commit [`hirsel.test.lock`](spec/packages.md#8-hirsellock) with that change. Production builds and published libraries use the production closure.
+Run `hirsel add SOURCE --test` from the package directory to add a binding to
+[`tests.dependencies`](spec/hcfg.md#tests). For example, if `../support` is a
+member of your workspace, `hirsel add ../support --test --as probe` makes
+`probe` available only in the files listed in `tests.sources`. This holds even
+when they share a module with production files. Use `hirsel remove probe --test`
+to drop the binding.
+
+Commit `hirsel.hcfg` and [`hirsel.test.lock`](spec/packages.md#8-hirsellock)
+together. Both commands leave the production lock unchanged.
 
 ## Develop a Place
 

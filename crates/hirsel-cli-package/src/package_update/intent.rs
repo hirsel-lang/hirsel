@@ -3,7 +3,7 @@ use hirsel_durable_publish::durable_publish;
 use hirsel_host_tools::fd_path;
 use hirsel_pkg::package_dir::MANIFEST;
 use hirsel_pkg::package_files::walk;
-use hirsel_pkg::package_lock::NAME as LOCK;
+use hirsel_pkg::package_lock::{NAME as LOCK, TEST_NAME};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -47,13 +47,16 @@ impl WriteFile {
         })
     }
 
+    fn is_lock(&self) -> bool {
+        self.path == Path::new(LOCK) || self.path == Path::new(TEST_NAME)
+    }
+
     fn target(&self, scope: &File) -> Result<(File, PathBuf), Failure> {
         if !self
             .path
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
-            || !(self.path == Path::new(LOCK)
-                || self.path.file_name().is_some_and(|n| n == MANIFEST))
+            || !(self.is_lock() || self.path.file_name().is_some_and(|n| n == MANIFEST))
             || self.mode & !0o777 != 0
         {
             return Err(format!("invalid package intent target: {}", self.path.display()).into());
@@ -160,7 +163,7 @@ pub(super) fn apply(
             stage.write_all(file.contents.as_bytes())
         })?;
         durable_publish(&stage_path, &target.path)?;
-        if file.path == Path::new(LOCK) {
+        if file.is_lock() {
             hirsel_pkg::package_store::trace_work(|| {
                 serde_json::json!({
                     "lock_payload_bytes": file.contents.len(), "lock_file_syncs": 1,

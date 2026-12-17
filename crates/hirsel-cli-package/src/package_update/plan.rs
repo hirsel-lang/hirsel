@@ -7,7 +7,7 @@ use hirsel_pkg::package_content::{
     Content, Id, Root, archive_digest, check_identity, toolchain_bindings,
 };
 use hirsel_pkg::package_files::Captured;
-use hirsel_pkg::package_lock::{NAME as LOCK, Row, RowKind, Rows};
+use hirsel_pkg::package_lock::{Row, RowKind, Rows};
 use hirsel_pkg::package_manifest::{Dependency, Manifest, Selections};
 use hirsel_pkg::package_store::Entry as StoreEntry;
 use hirsel_pkg::package_workspace::{Edge, Workspace};
@@ -170,20 +170,26 @@ impl Plan {
             } else {
                 Manifest::parse(&new.bytes, &at)?
             };
+            let empty = BTreeMap::new();
             for (table, old, new) in [
                 (
+                    "tests.dependencies",
+                    old_config.package.as_ref().map(|p| &p.test_dependencies),
+                    new_config.package.as_ref().map(|p| &p.test_dependencies),
+                ),
+                (
                     "dependencies",
-                    old_config.package.map(|p| p.dependencies),
-                    new_config.package.map(|p| p.dependencies),
+                    old_config.package.as_ref().map(|p| &p.dependencies),
+                    new_config.package.as_ref().map(|p| &p.dependencies),
                 ),
                 (
                     "workspace.dependencies",
-                    old_config.workspace.map(|w| w.dependencies),
-                    new_config.workspace.map(|w| w.dependencies),
+                    old_config.workspace.as_ref().map(|w| &w.dependencies),
+                    new_config.workspace.as_ref().map(|w| &w.dependencies),
                 ),
             ] {
-                let old = old.unwrap_or_default();
-                let new = new.unwrap_or_default();
+                let old = old.unwrap_or(&empty);
+                let new = new.unwrap_or(&empty);
                 for alias in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
                     let left = old.get(alias).map(Binding::from);
                     let right = new.get(alias).map(Binding::from);
@@ -225,7 +231,7 @@ impl Plan {
             .collect();
         if let Some((bytes, _)) = lock.pending() {
             files.push(file(
-                LOCK.into(),
+                lock.name().into(),
                 prior_lock.map(|(lock, _)| lock.bytes.as_ref()),
                 bytes.as_bytes(),
             ));

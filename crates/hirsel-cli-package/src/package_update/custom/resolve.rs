@@ -94,10 +94,12 @@ pub(super) fn prepare(
             "consumer/hirsel.hcfg",
             edit::binding(
                 consumer.bytes(MANIFEST)?,
+                edit::Table::Package,
                 "subject",
                 &subject.id,
                 &form,
                 Some(0),
+                false,
             )?,
         );
         next.put(MANIFEST, "pkg_v1.Workspace(members: [\"consumer\"])\n");

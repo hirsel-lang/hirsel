@@ -279,10 +279,12 @@ fn workspace(mut state: Tree, source: &Tree, consumer: &Tree) -> Result<Tree> {
         MANIFEST,
         edit::binding(
             consumer.bytes(MANIFEST)?,
+            edit::Table::Package,
             "subject",
             &p.id,
             &edit::Form::Member("../source"),
             Some(0),
+            false,
         )?,
     );
     state.put(

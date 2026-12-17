@@ -184,8 +184,8 @@ commands! {
             Record, RebindDir as Repeatable, Emulator, Sysroot;
         exits Finite [] forwards;
     #[first_day]
-    "add", "add SOURCE... [--as ALIAS] [--allow KIND,...] [--root sha256:HEX] [--workspace] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Bind verified libraries in the current package. To move an existing binding to a newer release, use update.";
-        [PackageEdit] Add(AddOption), Many: Setting as Repeatable, AddAs, AddAllow, AddRoot, AddWorkspace, PackagePlan, PackageStore, Libraries, Locked, Offline, Frozen, HELP, Json;
+    "add", "add SOURCE... [--as ALIAS] [--allow KIND,...] [--root sha256:HEX] [--workspace | --test] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Bind verified libraries in the current package. To move an existing binding to a newer release, use update.";
+        [PackageEdit] Add(AddOption), Many: Setting as Repeatable, AddAs, AddAllow, AddRoot, AddWorkspace, TestDependency, PackagePlan, PackageStore, Libraries, Locked, Offline, Frozen, HELP, Json;
         exits Finite [NeedsFlag];
     #[first_day]
     "dev", "dev [DIR]"
@@ -339,8 +339,8 @@ commands! {
         exits Finite [Rejected, Missing];
     "update", "update --instance NAME REF [--plan] [--offline] [--set KEY=VALUE] | update [ALIAS|ID[@VERSION]] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Move existing dependency bindings, in every member that shares them, to the newest compatible release or to ID@VERSION.";
         [PackageEdit] Update(UpdateOption), One: Instance as Once, AppRoot as Once, Context as Once, RequestId as Once, ReviewSource as Once, DiscardSource as Once, Customize as Once, Checks as Once, Incoming as Once, Trial as Once, Draft as Once, Accept as Once, Retire as Once, ProposalRef as Once, TrialBudget as Once, Repair as Once, Output as Once, Setting as Repeatable, PackagePlan, PackageStore, Locked, Offline, Frozen, Libraries, HELP, Json;
-    "remove", "remove ALIAS [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Drop a dependency binding and the lock rows only it reached.";
-        [PackageEdit] Remove(RemoveOption), One: Setting as Repeatable, PackagePlan, PackageStore, Offline, Libraries, HELP, Json;
+    "remove", "remove ALIAS [--test] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Drop a dependency binding and the lock rows only it reached.";
+        [PackageEdit] Remove(RemoveOption), One: Setting as Repeatable, TestDependency, PackagePlan, PackageStore, Offline, Libraries, HELP, Json;
     "audit", "audit [DIR] [--since REV] [--release] [--locked] [--offline] [--frozen] [--package-store DIR] [--libraries ROOT] [--json]", "Report the authority reached by dependencies, or what the workspace's own packages gained since a revision.";
         [Audit] Audit(AuditOption), One: Setting as Repeatable, AuditSince as Once, AuditRelease as Once, PackageStore, Libraries, Locked, Offline, Frozen, HELP, Json;
     "registry", "registry COMMAND", "Administer and inspect registry scopes.";

@@ -145,6 +145,7 @@ pub enum RegistryAdminOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AddOption {
+    TestDependency,
     Setting(String),
     PackagePlan,
     AddRoot(String),
@@ -190,6 +191,7 @@ pub enum UpdateOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoveOption {
+    TestDependency,
     Setting(String),
     PackagePlan,
     Json,

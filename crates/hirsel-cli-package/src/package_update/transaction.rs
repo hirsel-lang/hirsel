@@ -3,7 +3,6 @@ use super::*;
 use crate::package_add::Checkpoint;
 use crate::receipt::EditReceipt;
 use hirsel_host_tools::fd_path;
-use hirsel_pkg::package_lock::NAME as LOCK;
 
 pub(super) struct Edit {
     pub(super) dir: File,
@@ -68,14 +67,15 @@ pub(crate) fn commit<'a>(
             scope,
             scope,
             Path::new(""),
-            LOCK,
+            lock.name(),
             bytes.as_bytes(),
         )?);
     }
     let current = crate::package_add::current_scope_for(cwd, scope, command, workspace.incomplete)?;
-    if !workspace.same_manifests(&current) || Lock::capture(&current)?.as_ref() != before_lock {
+    if !workspace.same_manifests(&current) || lock.recapture(&current)?.as_ref() != before_lock {
         return Err(format!(
-            "a manifest or hirsel.lock changed while hirsel {command} ran; nothing was written"
+            "a manifest or {} changed while hirsel {command} ran; nothing was written",
+            lock.name()
         )
         .into());
     }

@@ -394,6 +394,7 @@ impl EditReceipt {
             AddOption::Libraries(value) => pair(args, "--libraries", value),
             AddOption::AddWorkspace => args.push("--workspace".into()),
             AddOption::Locked => args.push("--locked".into()),
+            AddOption::TestDependency => args.push("--test".into()),
             AddOption::Offline => args.push("--offline".into()),
             AddOption::Frozen => args.push("--frozen".into()),
         }));
@@ -406,6 +407,7 @@ impl EditReceipt {
             RemoveOption::Setting(value) => pair(args, "--set", value),
             RemoveOption::PackageStore(value) => pair(args, "--package-store", value),
             RemoveOption::Libraries(value) => pair(args, "--libraries", value),
+            RemoveOption::TestDependency => args.push("--test".into()),
             RemoveOption::Offline => args.push("--offline".into()),
         }));
     }

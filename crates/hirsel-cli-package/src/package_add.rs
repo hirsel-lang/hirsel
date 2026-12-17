@@ -5,7 +5,7 @@ use hirsel_cli_output::Failure as EditFailure;
 use hirsel_pkg::package_content::{ARCHIVE_LIMIT, Library, PackageArchive, Root, toolchain_major};
 use hirsel_pkg::package_dir::MANIFEST;
 use hirsel_pkg::package_files::{Captured, walk};
-use hirsel_pkg::package_lock::{Mode, parse_rows};
+use hirsel_pkg::package_lock::parse_rows;
 use hirsel_pkg::package_manifest::{Dependency, Manifest, SourceLocation};
 use hirsel_pkg::package_store::{Entry, fetch_https};
 use hirsel_pkg::package_workspace::{Edge, Workspace, archive_path, identity};
@@ -708,9 +708,16 @@ pub(crate) fn execute(
 ) -> Result<(), Failure> {
     receipt.add_intent(cwd, &invocation);
     let options = Options::read(invocation, receipt.machine())?;
-    let scope = lock_scope_for(cwd, options.workspace)?;
+    let scope = lock_scope_for(cwd, options.table == edit::Table::Workspace)?;
     let libraries = options.libraries.as_ref().map(|root| cwd.join(root));
-    let workspace = current_scope_for(cwd, &scope, "add", options.workspace)?
+    let workspace = options
+        .table
+        .with_edges(current_scope_for(
+            cwd,
+            &scope,
+            "add",
+            options.table == edit::Table::Workspace,
+        )?)?
         .with_library_root(libraries.as_deref());
     receipt.target(
         &workspace.directory,
@@ -771,7 +778,7 @@ fn add(
     checkpoint: &mut dyn FnMut(Checkpoint),
     receipt: &mut EditReceipt,
 ) -> Result<Attempt, Failure> {
-    let old_lock = Lock::capture(workspace)?;
+    let old_lock = options.table.lock().capture(workspace)?;
     let source = &options.sources[0];
     let prepare::Prepared {
         id,
@@ -791,11 +798,21 @@ fn add(
         .map(|write| (&write.directory, &write.proposed))
         .collect();
     let overlay = workspace
-        .with_manifests_for(cwd, &edits, needs_package, options.workspace)?
+        .with_manifests_for(
+            cwd,
+            &edits,
+            needs_package,
+            options.table == edit::Table::Workspace,
+        )?
         .ok_or("the workspace changed while hirsel add ran")?;
     let named_root = root.filter(|_| matches!(source, Source::Registry(_)));
     let trial = registry
-        .resolve_add(entries, named_root, overlay, &mut report.fetched)
+        .resolve_add(
+            entries,
+            named_root,
+            options.table.with_edges(overlay)?,
+            &mut report.fetched,
+        )
         .map_err(|error| report.with_fetches(error))?;
     let mut checked = None;
     if let (Source::Registry(_), Some(SourceLocation::Registry(origin)), Some(root)) =
@@ -808,14 +825,14 @@ fn add(
             &id,
             root,
             origin,
-            options.workspace.then_some(options.allow),
+            (options.table == edit::Table::Workspace).then_some(options.allow),
             alias,
         )?;
         report.registry = findings;
         let card = audit.cards.get(&id.compiler_id());
         let facts = registry.release_facts(&id.name, origin, root)?;
         let version = trial.libraries[&root].content.version.to_string();
-        let shared = if options.workspace {
+        let shared = if options.table == edit::Table::Workspace {
             let captured = workspace
                 .captured_manifest(scope)?
                 .ok_or("missing workspace manifest")?;
@@ -854,7 +871,7 @@ fn add(
     let lock = if trial.workspace.incomplete {
         Lock::unchanged(old_lock.as_ref())
     } else {
-        Lock::compare_captured(&trial, Mode::UPDATE, old_lock.as_ref())?
+        options.table.lock().compare(&trial, old_lock.as_ref())?
     };
     let baseline = (!workspace.incomplete)
         .then(|| workspace.with_manifests(cwd, &[], false))
@@ -862,7 +879,7 @@ fn add(
         .flatten()
         .and_then(|before| {
             Resolution::resolve_cached(
-                before,
+                options.table.with_edges(before).ok()?,
                 trial.store.clone(),
                 true,
                 Default::default(),

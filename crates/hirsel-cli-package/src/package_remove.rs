@@ -10,7 +10,7 @@ use hirsel_pkg::package_lock::{Mode, parse_rows};
 use hirsel_pkg::package_manifest::{Dependency, Selections};
 use hirsel_pkg::package_store::{Entry, Libraries};
 use hirsel_pkg::package_workspace::{Edge, Workspace};
-use hirsel_pkg_registry::package_lock::{Lock, make_rows};
+use hirsel_pkg_registry::package_lock::make_rows;
 use hirsel_pkg_registry::package_resolve::Resolution;
 use hirsel_pkg_registry::package_sources::PackageSources;
 use serde::Serialize;
@@ -37,8 +37,8 @@ struct Report {
 }
 
 impl Report {
-    fn summary(&self, plan: bool) -> Result<String, String> {
-        crate::receipt::render("remove", (plan, self))
+    fn summary(&self, plan: bool, lock: &str) -> Result<String, String> {
+        crate::receipt::render("remove", (plan, lock, self))
     }
 }
 
@@ -105,11 +105,13 @@ pub(crate) fn execute(
     let mut settings = hirsel_config_schema::launch::Assignments::default();
     let mut path = None;
     let mut offline = false;
+    let mut table = edit::Table::Package;
     let mut libraries = None;
     for option in &request.options {
         match option {
             RemoveOption::Setting(value) => settings.insert(value)?,
             RemoveOption::Libraries(root) => libraries = Some(Path::new(root)),
+            RemoveOption::TestDependency => table = edit::Table::Tests,
             RemoveOption::Offline => offline = true,
             RemoveOption::PackageStore(store) => path = Some(PathBuf::from(store)),
             RemoveOption::PackagePlan | RemoveOption::Json => {}
@@ -125,7 +127,9 @@ pub(crate) fn execute(
     };
     let store = PackageSources::with_transport(path, mode.transport())?.bind_registry(settings)?;
     let scope = lock_scope(cwd)?;
-    let workspace = current_scope(cwd, &scope, "remove")?.with_library_root(libraries);
+    let workspace = table
+        .with_edges(current_scope(cwd, &scope, "remove")?)?
+        .with_library_root(libraries);
     receipt.target(
         &workspace.directory,
         workspace.member.as_ref().map(ToString::to_string),
@@ -136,16 +140,28 @@ pub(crate) fn execute(
         .map(|id| &workspace.members[id])
         .ok_or("hirsel remove edits a package; run it in a member's directory")?;
     let manifest = member.directory.join(MANIFEST);
-    let id = match member.package.dependencies.get(alias) {
-        Some(Dependency::Inherited) => member.aliases.get(alias).map(ToString::to_string),
+    let id = match table.dependencies(&member.package).get(alias) {
+        Some(Dependency::Inherited) => workspace
+            .linked_aliases(member, true)
+            .find(|(name, _)| name.as_str() == alias)
+            .map(|(_, id)| id.to_string()),
         Some(
             Dependency::Published(id, ..) | Dependency::Member(id, ..) | Dependency::Toolchain(id),
         ) => Some(id.to_string()),
         None => {
-            return Err(format!("no dependency alias {alias:?} in {}", manifest.display()).into());
+            let kind = if table == edit::Table::Tests {
+                "test "
+            } else {
+                ""
+            };
+            return Err(format!(
+                "no {kind}dependency alias {alias:?} in {}",
+                manifest.display()
+            )
+            .into());
         }
     };
-    let before_lock = Lock::capture(&workspace)?;
+    let before_lock = table.lock().capture(&workspace)?;
     let before_rows = before_lock
         .as_ref()
         .map(|lock| parse_rows(&lock.bytes))
@@ -154,24 +170,28 @@ pub(crate) fn execute(
     let mut root = Edit::new(&workspace, scope.try_clone()?, PathBuf::new())?;
     let mut edits = Vec::new();
     if member.directory.as_os_str().is_empty() {
-        let text = edit::remove(&root.after.bytes, alias)?;
+        let text = edit::remove(&root.after.bytes, table, alias)?;
         root.replace(text);
     } else {
         let dir = directory(&workspace, &member.directory)?;
         let mut file = Edit::new(&workspace, dir, member.directory.clone())?;
-        let text = edit::remove(&file.after.bytes, alias)?;
+        let text = edit::remove(&file.after.bytes, table, alias)?;
         file.replace(text);
         edits.push(file);
     }
     edits.push(root);
-    let kept = reached(&overlay(&workspace, cwd, &edits)?, &store);
+    let kept = if table == edit::Table::Tests {
+        workspace.selections.clone()
+    } else {
+        reached(&overlay(&workspace, cwd, &edits)?, &store)
+    };
     let root = edits.last_mut().expect("the workspace root edit");
     let text = edit::selections(&root.after.bytes, &workspace.selections, &kept)?;
     root.replace(text);
 
     let mut fetched = BTreeSet::new();
     let trial = Resolution::resolve_cached(
-        overlay(&workspace, cwd, &edits)?,
+        table.with_edges(overlay(&workspace, cwd, &edits)?)?,
         store.clone(),
         offline,
         Libraries::new(),
@@ -181,7 +201,7 @@ pub(crate) fn execute(
         .with_manifests(cwd, &[], false)?
         .and_then(|before| {
             Resolution::resolve_cached(
-                before,
+                table.with_edges(before).ok()?,
                 store.clone(),
                 true,
                 trial.libraries.clone(),
@@ -190,7 +210,7 @@ pub(crate) fn execute(
             .ok()
         });
     let checked = crate::package_audit::check(compiler, &trial, None)?;
-    let lock = Lock::compare_captured(&trial, Mode::UPDATE, before_lock.as_ref())?;
+    let lock = table.lock().compare(&trial, before_lock.as_ref())?;
     let mut plan = Plan::new(
         &workspace,
         &trial,
@@ -231,7 +251,7 @@ pub(crate) fn execute(
     };
     receipt.describe("removed", &plan, serde_json::to_value(&report)?)?;
     if !receipt.machine() {
-        receipt.summary(report.summary(plan_only)?);
+        receipt.summary(report.summary(plan_only, lock.name())?);
     }
     if !checked.authority.is_empty() {
         return Err(crate::package_add::consent::authority_denied(

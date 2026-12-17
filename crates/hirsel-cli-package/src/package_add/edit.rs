@@ -4,6 +4,43 @@ use hirsel_config_schema::{Document, Edit, Limits, PathPart, quote};
 use hirsel_pkg::package_content::{Id, Root};
 use hirsel_pkg::package_manifest::{Selections, SourceLocation, package_document};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Table {
+    Package,
+    Workspace,
+    Tests,
+}
+
+impl Table {
+    pub(crate) fn lock(self) -> hirsel_pkg_registry::package_lock::LockFile {
+        use hirsel_pkg_registry::package_lock::LockFile;
+        match self {
+            Self::Tests => LockFile::Test,
+            Self::Package | Self::Workspace => LockFile::Production,
+        }
+    }
+
+    pub(crate) fn with_edges(
+        self,
+        mut workspace: super::Workspace,
+    ) -> Result<super::Workspace, Failure> {
+        if self == Self::Tests {
+            workspace.include_test_dependencies()?;
+        }
+        Ok(workspace)
+    }
+
+    pub(crate) fn dependencies(
+        self,
+        package: &hirsel_pkg::package_manifest::Package,
+    ) -> &std::collections::BTreeMap<String, super::Dependency> {
+        match self {
+            Self::Tests => &package.test_dependencies,
+            Self::Package | Self::Workspace => &package.dependencies,
+        }
+    }
+}
+
 pub(crate) enum Form<'a> {
     Published(Root, Option<&'a SourceLocation>),
     Toolchain,
@@ -144,16 +181,37 @@ impl Editor {
         }
         Ok(())
     }
+    fn dependencies(&mut self, table: Table) -> Result<Vec<PathPart>, Failure> {
+        let mut parent = match table {
+            Table::Workspace => Vec::new(),
+            _ => self.member()?,
+        };
+        if table == Table::Tests {
+            parent.push(Field("tests".into()));
+            if self
+                .document()?
+                .at(&parent)
+                .is_none_or(|v| v["case"] == "None")
+            {
+                self.field(
+                    &parent[..parent.len() - 1],
+                    "tests",
+                    "Some(Tests(sources: [], root_limit: None, grants: [], runs: []))",
+                )?;
+            }
+            parent.push(Index(0));
+        }
+        self.map(parent, "dependencies", table != Table::Package)
+    }
     fn binding(
         &mut self,
-        shared: bool,
+        table: Table,
         alias: &str,
         id: &Id,
         form: &Form<'_>,
         authority: Option<u32>,
     ) -> Result<bool, Failure> {
-        let parent = if shared { vec![] } else { self.member()? };
-        let map = self.map(parent, "dependencies", shared)?;
+        let map = self.dependencies(table)?;
         let key = Key(alias.into());
         let mut row = map.clone();
         row.push(key.clone());
@@ -210,7 +268,7 @@ impl Editor {
         Ok(previous.is_some())
     }
     fn inherit(&mut self, alias: &str) -> Result<(), Failure> {
-        let map = self.map(self.member()?, "dependencies", false)?;
+        let map = self.dependencies(Table::Package)?;
         self.set(&map, Key(alias.into()), "Inherit")
     }
 }
@@ -357,17 +415,7 @@ pub fn stage(
 
 pub(crate) fn binding(
     input: &[u8],
-    alias: &str,
-    id: &Id,
-    form: &Form<'_>,
-    authority: Option<u32>,
-) -> Result<String, Failure> {
-    let mut editor = Editor::new(input)?;
-    let replaced = editor.binding(false, alias, id, form, authority)?;
-    editor.finish(replaced)
-}
-pub(crate) fn shared(
-    input: &[u8],
+    table: Table,
     alias: &str,
     id: &Id,
     form: &Form<'_>,
@@ -375,7 +423,7 @@ pub(crate) fn shared(
     inherit: bool,
 ) -> Result<String, Failure> {
     let mut editor = Editor::new(input)?;
-    let replaced = editor.binding(true, alias, id, form, authority)?;
+    let replaced = editor.binding(table, alias, id, form, authority)?;
     if inherit {
         editor.inherit(alias)?;
     }
@@ -425,10 +473,9 @@ pub(crate) fn ceiling(
     })
 }
 
-pub(crate) fn remove(input: &[u8], alias: &str) -> Result<String, Failure> {
+pub(crate) fn remove(input: &[u8], table: Table, alias: &str) -> Result<String, Failure> {
     let mut editor = Editor::new(input)?;
-    let mut map = editor.member()?;
-    map.push(Field("dependencies".into()));
+    let map = editor.dependencies(table)?;
     let edit = editor
         .document()?
         .remove_key(&map, alias, Limits::default())?;
@@ -498,7 +545,7 @@ pub(super) fn check_source(
         }
     };
     for member in workspace.members.values() {
-        for (alias, id) in &member.aliases {
+        for (alias, id) in workspace.linked_aliases(member, true) {
             if let Edge::Published(root, Some(locator)) = &member.edges[id]
                 && (!matches!(locator, SourceLocation::Registry(_)) || id == selected_id)
             {

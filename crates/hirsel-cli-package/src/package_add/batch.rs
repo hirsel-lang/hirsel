@@ -10,7 +10,7 @@ pub(super) fn add(
     checkpoint: &mut dyn FnMut(Checkpoint),
     receipt: &mut EditReceipt,
 ) -> Result<Attempt, Failure> {
-    let old_lock = Lock::capture(workspace)?;
+    let old_lock = options.table.lock().capture(workspace)?;
     let old_rows = old_lock
         .as_ref()
         .map(|lock| parse_rows(&lock.bytes))
@@ -38,9 +38,16 @@ pub(super) fn add(
             .map(|write| (&write.directory, &write.proposed))
             .collect::<Vec<_>>();
         overlay = Some(
-            current
-                .with_manifests_for(cwd, &edits, prepared.needs_package, options.workspace)?
-                .ok_or("the workspace changed while hirsel add ran")?,
+            options.table.with_edges(
+                current
+                    .with_manifests_for(
+                        cwd,
+                        &edits,
+                        prepared.needs_package,
+                        options.table == edit::Table::Workspace,
+                    )?
+                    .ok_or("the workspace changed while hirsel add ran")?,
+            )?,
         );
         for write in prepared.writes.drain(..) {
             match writes.entry(write.path()) {
@@ -68,7 +75,7 @@ pub(super) fn add(
     let lock = if trial.workspace.incomplete {
         Lock::unchanged(old_lock.as_ref())
     } else {
-        Lock::compare_captured(&trial, Mode::UPDATE, old_lock.as_ref())?
+        options.table.lock().compare(&trial, old_lock.as_ref())?
     };
     let baseline = (!workspace.incomplete)
         .then(|| workspace.with_manifests(cwd, &[], false))
@@ -76,7 +83,7 @@ pub(super) fn add(
         .flatten()
         .and_then(|before| {
             Resolution::resolve_cached(
-                before,
+                options.table.with_edges(before).ok()?,
                 trial.store.clone(),
                 true,
                 Default::default(),
@@ -106,7 +113,7 @@ pub(super) fn add(
                 &binding.id,
                 root,
                 origin,
-                options.workspace.then_some(options.allow),
+                (options.table == edit::Table::Workspace).then_some(options.allow),
                 &binding.report.alias,
             )?;
             binding.report.registry = findings;

@@ -1625,9 +1625,9 @@ packages between a Git revision and the working tree (section 12).
 | `hirsel inspect DIR\|ARCHIVE.hpkg\|DEPENDENCY` | prints the selected package's public interface by default |
 | `hirsel inspect DIR --driver [--json]` | prints the driver a program selects: its entry, exports and phases, each client reference with the declaration it resolved to, the producer, the protocol provider and the grants; a refused check prints what resolved as a partial result beside its diagnostics, and a package that selects no driver is refused |
 | `hirsel new DIR\|SCOPED_NAME` | writes the [new package](cli.md#creating-packages) manifest, sources, tests and first lock |
-| `hirsel add SOURCE` | binds one dependency in a manifest and updates the lock |
+| `hirsel add SOURCE... [--test]` | binds dependencies in a manifest and updates the selected lock |
 | `hirsel update [ALIAS\|ID[@VERSION]]` | re-reads sources and selects one root per identity (below) |
-| `hirsel remove ALIAS` | drops one dependency row and the lock rows only it reached (below) |
+| `hirsel remove ALIAS [--test]` | drops one dependency row and the lock rows only it reached (below) |
 | `hirsel audit [DIR] [--release]` | prints each bound package's binding, tested root and card (section 11) |
 | `hirsel audit [DIR] --since REV [--release]` | prints the per-export diff of the workspace's own packages since a Git revision (below) |
 
@@ -1689,6 +1689,14 @@ source, the pair (`git`, `dir`), resolving to another commit is refused the same
 whether a tag moved or a branch now names another commit (GIT-11). Another `REF` or a commit
 id for the same pair, or a different source for an alias already bound, replaces the binding
 and prints the old and new roots: the user named the new source.
+
+**Test dependencies.** With `--test`, add edits the current package's
+`tests.dependencies`, creating the test record with empty sources, grants and
+runs if needed. The alias and package identity must both be distinct from
+the package's production bindings. A test binding belongs to a package, so
+`--test` and `--workspace` cannot be combined. Test edits resolve the workspace
+with its test edges and publish the manifest and `hirsel.test.lock` together,
+leaving `hirsel.lock` untouched.
 
 **Paths and placement.** Resolve input paths from the invocation directory. Write
 member and archive paths relative to the [declaring manifest](hcfg.md#dependency-bindings).
@@ -1979,7 +1987,14 @@ acceptance publishes a package, grants authority or activates a service.
 
 ### Removing dependencies
 
-`hirsel remove ALIAS [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]`
+`hirsel remove ALIAS [--test] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]`
+
+With `--test`, remove looks up the alias only in `tests.dependencies`, keeps
+production selections and updates only `hirsel.test.lock` alongside the manifest.
+After the last test dependency is removed, that file records the remaining
+graph and subsequent checks use `hirsel.lock` (§8).
+
+For a production dependency, removal follows these steps.
 
 1. **Find the row.** `ALIAS` names a row of the current package's `dependencies`, in its own
    manifest or in the workspace root's `root_package`. Any other alias is refused, naming it,

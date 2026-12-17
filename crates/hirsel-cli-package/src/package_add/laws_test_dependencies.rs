@@ -16,14 +16,6 @@ fn test_dependencies_are_scoped_to_test_files_and_the_test_lock() {
         "work/app",
         r#"dependencies: [], tests: Some(Tests(
             sources: [("answer.hirsel", "main")], root_limit: None, grants: [], runs: [],
-            dependencies: Some([
-                ("probe", Path(package: "fixture.test/support", major: 1,
-                    path: "../support", authority: [])),
-                ("main", Path(package: "fixture.test/support", major: 1,
-                    path: "../support", authority: [])),
-                ("option", Path(package: "fixture.test/support", major: 1,
-                    path: "../support", authority: [])),
-            ]),
         )),"#,
     );
     law.write(
@@ -49,6 +41,29 @@ fn test_dependencies_are_scoped_to_test_files_and_the_test_lock() {
     assert_eq!(status, Some(0), "{out}\n{err}");
     let saved = std::fs::read(&production).unwrap();
 
+    for alias in ["probe", "main", "option"] {
+        PackageLaw::pass(invoke(
+            &law,
+            "work/app",
+            &["../support", "--test", "--as", alias],
+        ));
+        assert_eq!(fs::read(&production).unwrap(), saved);
+    }
+    let rows = hirsel_pkg::package_lock::parse_rows(&fs::read(&test_lock).unwrap()).unwrap();
+    let app = rows
+        .iter()
+        .find(|(id, _)| id.to_string() == "local/app@1")
+        .unwrap();
+    assert_eq!(
+        app.1
+            .edges
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["fixture.test/support@1"]
+    );
+    PackageLaw::pass(law.run(&["check", "work/app", "--locked"]));
+    fs::remove_file(&test_lock).unwrap();
     let (status, _, err) = law.run(&["check", "work/app", "--locked"]);
     assert_ne!(status, Some(0));
     assert!(
@@ -90,6 +105,140 @@ fn test_dependencies_are_scoped_to_test_files_and_the_test_lock() {
 }
 
 #[test]
+fn test_dependency_edits_refresh_only_the_test_lock() {
+    let law = a7_fixture();
+    PackageLaw::pass(law.run(&["lock", "app"]));
+    let production = law.path("app/hirsel.lock");
+    let tests = law.path("app/hirsel.test.lock");
+    let saved = fs::read(&production).unwrap();
+    let snapshot = || {
+        [
+            law.path("app/hirsel.hcfg"),
+            production.clone(),
+            tests.clone(),
+        ]
+        .map(|p| fs::read(p).ok())
+    };
+    for (command, operand, adding) in [("add", "json.hpkg", true), ("remove", "json", false)] {
+        let run = |args: &[&str]| {
+            let out = PackageLaw::pass(result(
+                invocation_command(&law, "app", command, args)
+                    .output()
+                    .unwrap(),
+            ));
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()
+        };
+        let before = snapshot();
+        let planned = run(&[operand, "--test", "--plan", "--json"]);
+        assert_eq!(snapshot(), before);
+        let applied = run(&[operand, "--test", "--json"]);
+        assert_eq!(applied["result"]["plan"], planned["result"]["plan"]);
+        assert_eq!(
+            applied["result"]["plan"]["bindings"][0]["table"],
+            "tests.dependencies"
+        );
+        assert_eq!(
+            applied["result"]["committed"],
+            serde_json::json!(["hirsel.hcfg", "hirsel.test.lock"])
+        );
+        assert_eq!(fs::read(&production).unwrap(), saved);
+        let rows = hirsel_pkg::package_lock::parse_rows(&fs::read(&tests).unwrap()).unwrap();
+        let json = rows
+            .iter()
+            .find(|(id, _)| id.to_string() == "fixture.test/json@1");
+        assert_eq!(
+            json.and_then(|(_, row)| row.root()).map(|r| r.to_string()),
+            adding.then(|| PACKAGE_X.to_owned())
+        );
+        PackageLaw::pass(law.run(&["check", "app", "--frozen"]));
+        PackageLaw::pass(law.with_store(&["fetch", "app", "--frozen"], "empty"));
+        assert_eq!(fs::read(&production).unwrap(), saved);
+    }
+}
+
+#[test]
+fn test_dependency_refuses_production_alias_and_identity() {
+    let law = a7_fixture();
+    PackageLaw::pass(invoke(&law, "app", &["json.hpkg"]));
+    let snapshot = || {
+        ["hirsel.hcfg", "hirsel.lock", "hirsel.test.lock"]
+            .map(|p| fs::read(law.path(&format!("app/{p}"))).ok())
+    };
+    let saved = snapshot();
+    for (source, alias) in [
+        ("json.hpkg", "json"),
+        ("json.hpkg", "other"),
+        ("wrap.hpkg", "json"),
+    ] {
+        let (status, out, err) = invoke(&law, "app", &[source, "--test", "--as", alias]);
+        assert_eq!(status, Some(2), "{out}\n{err}");
+        assert!(
+            err.contains("dependencies.json already binds fixture.test/json@1 in production"),
+            "{err}"
+        );
+        assert_eq!(snapshot(), saved);
+    }
+    PackageLaw::refuse(
+        remove(&law, &["json", "--test"]),
+        "no test dependency alias \"json\" in hirsel.hcfg",
+    );
+    PackageLaw::refuse(
+        invoke(&law, "app", &["json.hpkg", "--test", "--workspace"]),
+        "--test and --workspace cannot be combined",
+    );
+    assert_eq!(snapshot(), saved);
+}
+
+#[test]
+fn test_dependency_batch_rechecks_the_test_lock_before_publication() {
+    let law = a7_fixture();
+    PackageLaw::pass(law.run(&["lock", "app"]));
+    let before = ["app/hirsel.hcfg", "app/hirsel.lock"].map(|p| fs::read(law.path(p)).unwrap());
+    let store = law.path("packages");
+    let args = [
+        "add",
+        "json.hpkg",
+        "wrap.hpkg",
+        "--test",
+        "--package-store",
+        store.to_str().unwrap(),
+    ];
+    let tests = law.path("app/hirsel.test.lock");
+    let error = run_at(
+        hirsel_compiler_id::IDENTITY,
+        invocation(&args),
+        &law.path("app"),
+        |step| {
+            if step == Checkpoint::ArchiveCaptured {
+                fs::write(&tests, "concurrent edit").unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("hirsel.test.lock changed while hirsel add ran"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&tests).unwrap(), "concurrent edit");
+    assert_eq!(
+        ["app/hirsel.hcfg", "app/hirsel.lock"].map(|p| fs::read(law.path(p)).unwrap()),
+        before
+    );
+    fs::remove_file(&tests).unwrap();
+    PackageLaw::pass(invoke(&law, "app", &["json.hpkg", "wrap.hpkg", "--test"]));
+    PackageLaw::pass(remove(&law, &["wrap", "--test"]));
+    PackageLaw::pass(law.run(&["check", "app", "--frozen"]));
+    let rows = hirsel_pkg::package_lock::parse_rows(&fs::read(tests).unwrap()).unwrap();
+    assert_eq!(
+        rows.keys().map(ToString::to_string).collect::<Vec<_>>(),
+        ["fixture.test/json@1", "local/app@1"]
+    );
+    assert_eq!(fs::read(law.path("app/hirsel.lock")).unwrap(), before[1]);
+}
+
+#[test]
 fn staging_a_toolchain_package_checks_only_production_sources_and_bindings() {
     let law = PackageLaw::new();
     let toolchain = |dir: &str, name: &str, fields: &str| {
@@ -126,10 +275,6 @@ fn staging_a_toolchain_package_checks_only_production_sources_and_bindings() {
         ],
         tests: Some(Tests(
             sources: [("kernel_law.hirsel", "kernel")], root_limit: None, grants: [], runs: [],
-            dependencies: Some([
-                ("helper", Path(package: "fixture.test/helper", major: 1,
-                    path: "../helper", authority: [])),
-            ]),
         )),"#,
     );
     law.write(
@@ -140,6 +285,21 @@ fn staging_a_toolchain_package_checks_only_production_sources_and_bindings() {
         "stage/fleet_kernel/kernel_law.hirsel",
         "@test\nfn probe() -> Result[(), ()] { assert(helper.probe() == 7u64); Ok(()) }\n",
     );
+    law.write(
+        "stage/hirsel.hcfg",
+        r#"pkg_v1.Workspace(members: ["claim_rule", "fleet_kernel", "helper"])"#,
+    );
+    PackageLaw::pass(invoke(
+        &law,
+        "stage/fleet_kernel",
+        &[
+            "../helper",
+            "--test",
+            "--libraries",
+            law.libraries.to_str().unwrap(),
+        ],
+    ));
+    fs::remove_file(law.path("stage/hirsel.hcfg")).unwrap();
     // The same libraries root tools/toolchain-dist/toolchain_programs.py stages.
     let libraries = law.path("libraries");
     std::fs::create_dir_all(libraries.join("programs")).unwrap();

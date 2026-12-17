@@ -28,7 +28,7 @@ pub(super) fn binding(
         .cloned()
         .ok_or("the workspace changed while hirsel add ran")?;
     let selected = workspace.member.clone();
-    if selected.is_none() && !options.workspace {
+    if selected.is_none() && options.table != edit::Table::Workspace {
         return Err(format!(
             "{}: no package manifest here; pass --workspace to declare it for the workspace",
             root_manifest.display()
@@ -36,7 +36,7 @@ pub(super) fn binding(
         .into());
     }
     let member = selected.as_ref().map(|id| &workspace.members[id]);
-    let shared = if options.workspace {
+    let shared = if options.table == edit::Table::Workspace {
         let declared = Manifest::parse_tolerant(&root_captured.bytes, &root_manifest)?;
         Some(declared.workspace.ok_or_else(|| {
             format!(
@@ -72,7 +72,7 @@ pub(super) fn binding(
                 query,
                 &libs,
                 options.alias_for(&query.name),
-                options.workspace,
+                options.table == edit::Table::Workspace,
                 workspace,
                 |wait, version, age| options.cooldown(&query.name, wait, version, age),
             )?;
@@ -115,9 +115,6 @@ pub(super) fn binding(
         (None, Some((id, _))) => id.clone(),
         (None, None) => unreachable!("every source names an archive or a local package"),
     };
-    if let (Some(source), Some(root)) = (&locator, root) {
-        edit::check_source(workspace, source, root, &id)?;
-    }
 
     if local.is_none() && hirsel_pkg::package_manifest::name::local(&id.name) {
         return Err(format!("{id} has a local name; only a workspace member can have one").into());
@@ -126,9 +123,32 @@ pub(super) fn binding(
     if matches!(source, Source::Toolchain(_)) && alias != id.name {
         return Err(format!("a toolchain package must use its bare name {id}").into());
     }
-    let prior = member.and_then(|member| member.package.dependencies.get(alias));
+    if options.table == edit::Table::Tests
+        && let Some(member) = member
+    {
+        if let Some((name, existing)) = member
+            .aliases
+            .iter()
+            .find(|(name, existing)| name.as_str() == alias || **existing == id)
+        {
+            return Err(format!("{}: tests.dependencies.{alias}: dependencies.{name} already binds {existing} in production", member.manifest_path.display()).into());
+        }
+        if member.package.open_alias.as_deref() == Some(alias) {
+            return Err(format!(
+                "{}: tests.dependencies.{alias}: dependencies.{alias} is the driver's Open alias",
+                member.manifest_path.display()
+            )
+            .into());
+        }
+    }
+    if let (Some(source), Some(root)) = (&locator, root) {
+        edit::check_source(workspace, source, root, &id)?;
+    }
+    let prior = member.and_then(|member| options.table.dependencies(&member.package).get(alias));
     let bound = member.and_then(|member| {
-        let bound = member.aliases.get(alias)?;
+        let (_, bound) = workspace
+            .linked_aliases(member, true)
+            .find(|(name, _)| name.as_str() == alias)?;
         member.edges.get_key_value(bound)
     });
     if let Some((name, _)) = bound
@@ -137,7 +157,11 @@ pub(super) fn binding(
     {
         return Err(edit::alias_taken(
             &member.manifest_path,
-            "dependencies",
+            if options.table == edit::Table::Tests {
+                "tests.dependencies"
+            } else {
+                "dependencies"
+            },
             alias,
             name,
         ));
@@ -231,8 +255,9 @@ pub(super) fn binding(
             root_captured.clone()
         } else {
             Captured {
-                bytes: edit::shared(
+                bytes: edit::binding(
                     &root_captured.bytes,
+                    edit::Table::Workspace,
                     alias,
                     &id,
                     &edit::form(path.as_deref(), root, locator.as_ref()),
@@ -317,10 +342,12 @@ pub(super) fn binding(
             Captured {
                 bytes: edit::binding(
                     &before.bytes,
+                    options.table,
                     alias,
                     &id,
                     &edit::form(path.as_deref(), root, declared.as_ref()),
                     edit_ceiling(prior),
+                    false,
                 )?
                 .into_bytes()
                 .into(),
@@ -401,7 +428,7 @@ pub(super) fn binding(
 }
 
 pub(crate) mod options {
-    use super::super::{Failure, git};
+    use super::super::{Failure, edit::Table, git};
     use hirsel_cli_args::{AddOption as Opt, Request};
     use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
     use hirsel_pkg::package_content::{Id, Root};
@@ -483,7 +510,7 @@ pub(crate) mod options {
         pub(crate) store: PackageSources,
         pub(crate) libraries: Option<PathBuf>,
         pub(crate) alias: Option<String>,
-        pub(crate) workspace: bool,
+        pub(crate) table: Table,
         pub(crate) plan: bool,
         pub(crate) allow: u32,
     }
@@ -509,15 +536,17 @@ pub(crate) mod options {
                     Opt::Offline => opts.push((7, String::new())),
                     Opt::PackageStore(v) => opts.push((8, v)),
                     Opt::Libraries(v) => opts.push((9, v)),
+                    Opt::TestDependency => opts.push((10, String::new())),
                 }
             }
             let input = encode_fixed(&(1u8, opts, inv.positional, inv.arguments))?;
-            let (raw, expected, store, libraries, alias, workspace, plan, offline, allow): (
+            let (raw, expected, store, libraries, alias, workspace, tests, plan, offline, allow): (
                 Vec<Wire>,
                 Option<[u8; 32]>,
                 Option<String>,
                 Option<String>,
                 Option<String>,
+                bool,
                 bool,
                 bool,
                 bool,
@@ -536,7 +565,13 @@ pub(crate) mod options {
                     .bind_registry(settings)?,
                 libraries: libraries.map(PathBuf::from),
                 alias,
-                workspace,
+                table: if tests {
+                    Table::Tests
+                } else if workspace {
+                    Table::Workspace
+                } else {
+                    Table::Package
+                },
                 plan,
                 allow,
             })
@@ -555,7 +590,8 @@ pub(crate) mod options {
                 ver.to_string(),
                 age,
                 &self.alias,
-                self.workspace,
+                self.table == Table::Workspace,
+                self.table == Table::Tests,
             );
             match crate::receipt::render("cooldown", facts) {
                 Ok(t) => hirsel_cli_output::Failure::blocked(
@@ -659,7 +695,7 @@ pub(crate) mod options {
             assert_eq!(ok.sources.len(), 1);
             assert_eq!(ok.expected, Some(Root([0xaa; 32])));
             assert_eq!(ok.alias.as_deref(), Some("dep"));
-            assert!(ok.workspace && ok.plan && ok.allow != 0);
+            assert!(ok.table == Table::Workspace && ok.plan && ok.allow != 0);
         }
     }
 }

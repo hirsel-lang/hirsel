@@ -66,6 +66,7 @@ flags! {
     AdoptCodeSource ["--code-source"] "PATH" => "Use this host's Place source profile to fetch code.";
     AddAs ["--as"] "ALIAS" => "Bind the dependency under this alias.";
     AddAllow ["--allow"] "KIND,..." => "Consent to these authority kinds and write them as the binding's ceiling; required when the package reaches any kind.";
+    TestDependency ["--test"] => "Edit tests.dependencies and hirsel.test.lock for the current package.";
     AddWorkspace ["--workspace"] => "Declare the binding in the workspace root's dependencies.";
     ReviewSource ["--review"] "DIR" => "Inspect a saved proposal and check its source identity.";
     DiscardSource ["--discard"] "DIGEST" => "Discard the unchanged proposal named by --review.";

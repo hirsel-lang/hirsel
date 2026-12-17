@@ -256,11 +256,12 @@ impl Refresh<'_> {
             _ => fresh.clone(),
         };
         let form = edit::Form::Published(root, Some(&declared));
-        let text = if shared {
-            edit::shared(&file.after.bytes, alias, id, &form, None, false)?
+        let table = if shared {
+            edit::Table::Workspace
         } else {
-            edit::binding(&file.after.bytes, alias, id, &form, None)?
+            edit::Table::Package
         };
+        let text = edit::binding(&file.after.bytes, table, alias, id, &form, None, false)?;
         file.replace(text);
         self.rebound.push(Rebound {
             row: format!(
