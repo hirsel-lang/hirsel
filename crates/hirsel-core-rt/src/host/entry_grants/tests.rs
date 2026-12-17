@@ -648,6 +648,83 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
         unsafe { run_contained_worker(&execution, &config_no, non_accepting_entry) },
         Ok(0)
     );
+
+    // 3. Under recording the hosted request answers Unavailable (5) and nothing reaches
+    //    the stream; the peer answers any frame it does receive so a send fails the run.
+    #[cfg(feature = "record")]
+    {
+        use std::io::Read;
+        let taped = crate::tape::test_taped_provider();
+        let (stream, mut peer) = UnixStream::pair()?;
+        let (_dir_taped, grants_taped) = open_serving_plan(true, Some(stream));
+        let grants_taped = grants_taped.expect("accept-only run admits places stream");
+        let mut config_taped = grants_taped.config();
+        config_taped.provider = &raw const taped;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = done.clone();
+        peer.set_read_timeout(Some(std::time::Duration::from_millis(50)))?;
+        let received = std::thread::spawn(move || -> std::io::Result<usize> {
+            let mut seen = Vec::new();
+            let mut chunk = [0; 64];
+            loop {
+                let read = match peer.read(&mut chunk) {
+                    Ok(read) => read,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        0
+                    }
+                    Err(error) => return Err(error),
+                };
+                if read == 0 && finished.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(seen.len());
+                }
+                seen.extend_from_slice(&chunk[..read]);
+                if read != 0 && seen.len() == 8 + HOSTED_ASK.len() {
+                    peer.write_all(&[1, 0, 0, 0, 0, 0, 0, 0, 0])?;
+                }
+            }
+        });
+
+        unsafe extern "C" fn recorded_entry(
+            context: *mut Context,
+            _config: *const Config,
+            _result: *mut MainResult,
+        ) -> u8 {
+            let entry =
+                unsafe { hirsel_rt_host::runner_bindings::hirsel_core_serving_entry(context, 4) };
+            assert_ne!(entry, 0);
+            let ask = View {
+                data: HOSTED_ASK.as_ptr(),
+                len: HOSTED_ASK.len(),
+            };
+            let mut reply = Buffer {
+                data: std::ptr::null_mut(),
+                len: 0,
+                capacity: 0,
+            };
+            let outcome = unsafe {
+                hirsel_core_place_hosted(context, entry, &raw const ask, &raw mut reply, 0)
+            };
+            assert_eq!(
+                (outcome.status, outcome.error, outcome.value, reply.len),
+                (0, IoError::OK, 5, 0)
+            );
+            0
+        }
+
+        let execution = Execution::contained();
+        grants_taped.bind_factory(&execution)?.ready(&execution)?;
+        assert_eq!(
+            unsafe { run_contained_worker(&execution, &config_taped, recorded_entry) },
+            Ok(0)
+        );
+        done.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(received.join().expect("recording peer")?, 0);
+    }
     Ok(())
 }
 
