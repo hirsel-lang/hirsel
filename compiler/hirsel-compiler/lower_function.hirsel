@@ -17,6 +17,7 @@ fn unit(mut l: Lower, all: List[ir.ValueId], regs: u64, i: u64) -> ir.ValueId {
 pub type Program {
     helpers: List[(u8, u32)],
     known: List[List[(u32, u64)]],
+    header_counts: List[u64],
     positions: List[u64],
     captured: List[bool],
     need: List[u8],
@@ -28,6 +29,7 @@ fn blank() -> Program {
     Program(
         helpers: list.new(),
         known: list.new(),
+        header_counts: list.new(),
         positions: list.new(),
         captured: list.new(),
         need: list.new(),
@@ -84,6 +86,7 @@ fn fresh(c: check.Checked, result: u32, take p: Program) -> Lower {
         locals: [empty_local(0)],
         program: take p,
         out: check.NONE,
+        view_out: check.NONE,
         loops: list.new(),
         bounds: list.new(),
         cur: None,
@@ -155,7 +158,7 @@ fn build(
     }
     l.unwind = l.program.unwind
     if view_result(m, c, index) {
-        l.returns = PASS
+        l.returns = ANCHORED
     }
     if index < list.len(l.program.known) {
         l.own = clone(l.program.known[index])
@@ -175,6 +178,8 @@ fn build(
             value_words += words(m, c, sig.params[k])
         }
     }
+    let headers = l.program.header_counts[index] != 0
+    if headers { value_words += 1 }
     let (regs, n) = in_registers(fixed + value_words)
     let entry = block(mut l, n)
     let all = params_of(l, entry)
@@ -235,6 +240,10 @@ fn build(
             l.locals[row].words = x
         }
     }
+    if headers {
+        let dest = unit(mut l, all, regs, word)
+        l.view_out = dest.id
+    }
     if skip == 1 {
         unpack(c, mut l, index - nf, env)
     }
@@ -273,6 +282,15 @@ pub fn program(m: source.syntax.Module, c: check.Checked) -> Program {
     for i in 0u64 .. n {
         let e = eligible(m, c, i)
         list.push(mut p.known, list.new())
+        let mut count = 0u64
+        if i >= list.len(m.functions) || m.functions[i].generics.len == 0 {
+            let t = c.signatures[i].result
+            let borrowed = view_result(m, c, i)
+            if borrowed || borrows_temp(m, c.tys, t) {
+                count = list.len(headers_for(m, c, t, borrowed))
+            }
+        }
+        list.push(mut p.header_counts, count)
         list.push(mut open, e)
         list.push(mut queued, e)
         list.push(mut users, list.new())
@@ -483,4 +501,99 @@ fn assemble(take l: Lower, mut p: Program) -> Result[ir.Body, String] {
     b.spelling = take spelling
     forward_destinations(mut b, out)
     Ok(b)
+}
+
+type ViewHeader {
+    word: u64,
+    tags: List[(u64, u64)]
+}
+
+fn headers_for(m: source.syntax.Module, c: check.Checked, t: u32, borrowed: bool) -> List[ViewHeader] {
+    let mut out: List[ViewHeader] = list.new()
+    header_words(m, c, t, 0, borrowed, mut out)
+    out
+}
+
+fn header_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    base: u64,
+    borrowed: bool,
+    mut out: List[ViewHeader],
+) {
+    if borrowed && (t == types.STRING || types.element(c.tys, t) != None) {
+        list.push(mut out, ViewHeader(word: base, tags: list.new()))
+        return
+    }
+    if int.widen(t) < types.FIRST_COMPOSITE { return }
+    match c.tys[int.widen(t)] {
+        types.OptionViewOf(payload: p, ..) => header_words(m, c, p, base + 1, true, mut out),
+        types.OptionOf(p) => header_words(m, c, p, base + 1, false, mut out),
+        types.ResultOf(ok: o, err: e) => {
+            let start = list.len(out)
+            header_words(m, c, o, base + 1, false, mut out)
+            let errors = list.len(out)
+            header_words(m, c, e, base + 1, false, mut out)
+            for i in start .. list.len(out) {
+                let tag = if i < errors { 0u64 } else { 1u64 }
+                list.push(mut out[i].tags, (base, tag))
+            }
+        }
+        types.TupleOf(head: h, rest: r) => {
+            header_words(m, c, h, base, borrowed, mut out)
+            header_words(m, c, r, base + words(m, c, h), borrowed, mut out)
+        }
+        types.RecordOf(r) if m.records[int.widen(r)].is_scoped => {
+            let fs = m.records[int.widen(r)].fields
+            let mut at = base
+            for i in check.low(fs) .. check.high(fs) {
+                if check.direct_view(m, m.fields[i].ty) {
+                    header_words(m, c, c.field_ty[i], at, true, mut out)
+                }
+                at += words(m, c, c.field_ty[i])
+            }
+        }
+        _ => {}
+    }
+}
+
+// A retained assignment can outlive this iteration's call or slice.
+fn keep_headers(m: source.syntax.Module, c: check.Checked, mut l: Lower, t: u32, mut values: List[ir.ValueId]) {
+    if list.is_empty(l.loops) || !borrows_temp(m, c.tys, t) { return }
+    let headers = headers_for(m, c, t, false)
+    if list.is_empty(headers) { return }
+    let dest = scratch_words(mut l, 3 * list.len(headers))
+    copy_headers(mut l, headers, dest, mut values)
+}
+
+// Copy descriptors only. None has a zero payload, while an inactive
+// Result payload can contain arbitrary words from the other variant.
+fn copy_headers(mut l: Lower, headers: List[ViewHeader], dest: ir.ValueId, mut values: List[ir.ValueId]) {
+    for k in 0u64 .. list.len(headers) {
+        let i = headers[k].word
+        let src = values[i]
+        let zero = constant(mut l, 0)
+        let mut active = compare(mut l, ir.Ne, types.U64, src, zero)
+        for tag in headers[k].tags {
+            let expected = constant(mut l, tag.1)
+            let matches = compare(mut l, ir.Eq, types.U64, values[tag.0], expected)
+            active = wrap(mut l, ir.BitAnd, active, matches)
+        }
+        let present = block(mut l, 0)
+        let done = block(mut l, 1)
+        let yes = edge(mut l, present, list.new())
+        let no = edge(mut l, done, [src])
+        close(mut l, ir.Branch(condition: active, yes: yes, no: no))
+        l.cur = Some(present)
+        let offset = constant(mut l, k * 24)
+        let ptr = wrap(mut l, ir.Add, dest, offset)
+        for j in 0u32 .. 3 {
+            let v = read_word(mut l, src, j)
+            store_word(mut l, ptr, j, v)
+        }
+        jump(mut l, done, [ptr])
+        l.cur = Some(done)
+        values[i] = one(params_of(l, done))
+    }
 }

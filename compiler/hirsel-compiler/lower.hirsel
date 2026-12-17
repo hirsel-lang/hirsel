@@ -50,6 +50,7 @@ type Lower {
     locals: List[Local],
     program: Program,
     out: u32,
+    view_out: u32,
     loops: List[Frame],
     bounds: List[ir.ValueId],
     cur: Option[u32],
@@ -477,7 +478,7 @@ fn form(
                 if let Call(args: args, ..) = source.syntax.expr(m, e) {
                     // A view result or an argument for the call: the payload words are
                     // only borrowed, so nothing may come to own them.
-                    if level > PASS || level == PASS && l.returns != PASS {
+                    if level > PASS || level == PASS && l.returns != ANCHORED {
                         return refuse(m, e, "a borrowed option requires a view result")
                     }
                     let mut vs: List[ir.ValueId] = list.new()
@@ -540,7 +541,7 @@ fn form(
                 },
                 None => list.new(),
             }
-            let kept = keep_past(m, c, mut l, e, ty, r, mark)?
+            let kept = keep_past(m, c, mut l, e, ty, r, mark, level)?
             let owned = l.owned
             if !borrows_temp(m, c.tys, ty) {
                 close_to(m, c, mut l, mark)
@@ -602,7 +603,9 @@ fn value_form(
                 l.owned = true
                 v
             } else {
-                local_value(m, c, mut l, local)
+                let mut v = local_value(m, c, mut l, local)
+                if c.local_mut[local] { keep_headers(m, c, mut l, ty, mut v) }
+                v
             }
         },
         Closure(..) => closure_value(m, c, mut l, int.widen(c.target[at])),
@@ -820,7 +823,7 @@ fn value_form(
             l.locals[row].words = take arena
             let result = tail_value(m, c, mut l, b, level, least(tail, mark))?
             let kept = match result {
-                Some(v) => Some(keep_past(m, c, mut l, e, ty, v, mark)?),
+                Some(v) => Some(keep_past(m, c, mut l, e, ty, v, mark, level)?),
                 None => None,
             }
             let owned = l.owned
@@ -1334,7 +1337,9 @@ fn call_expr(
         let slot = reserve_one(mut l, values[2], 8)
         let zero = constant(mut l, 0)
         store_word(mut l, slot, 0, zero)
-        let header = slice_of(m, c, mut l, values[0], lo, hi, types.U8)
+        let (data, len) = slice_range(m, c, mut l, values[0], lo, hi, types.U8)
+        let header = one(runtime(mut l, "list_new", list.new(), 1, true))
+        write_slice(mut l, header, data, len)
         store_word(mut l, slot, 0, header)
         let text = view_utf8(mut l, header)
         if kind == check.COMPACT_ENTRY {
@@ -1539,7 +1544,8 @@ fn call_expr(
         let Some(el) = list_element(c, ty) else {
             return refuse(m, e, "slice of a non-list")
         }
-        [slice_of(m, c, mut l, values[0], values[1], values[2], el)]
+        let (data, len) = slice_range(m, c, mut l, values[0], values[1], values[2], el)
+        [local_slice(mut l, data, len)]
     } else if kind == check.LIST_APPEND {
         let Some(el) = list_element(c, first) else {
             return refuse(m, e, "append to a non-list")
@@ -1728,7 +1734,7 @@ fn call_expr(
     } else if kind == check.FIND_BYTE {
         find_byte(mut l, values[0], values[1], c.target[at])
     } else if kind == check.RSPLIT_BYTE {
-        rsplit_byte(m, c, mut l, values[0], c.target[at])
+        rsplit_byte(mut l, values[0], c.target[at])
     } else if kind == check.STARTS_WITH {
         let zero = constant(mut l, 0)
         [starts_with_at(mut l, values[0], zero, values[1])]
@@ -1783,7 +1789,7 @@ fn statement(
                 close_to(m, c, mut l, mark)
                 return Ok(())
             }
-            let kept = keep_past(m, c, mut l, v, t, x, mark)?
+            let kept = keep_past(m, c, mut l, v, t, x, mark, MOVE)?
             let owned = l.owned && needs_drop(m, c, mut l, t) && !l.program.captured[local]
             // A reader or borrowed option may still refer to a temporary argument of its initializer.
             if !borrows_temp(m, c.tys, t) {
@@ -1832,7 +1838,8 @@ fn statement(
                     close_to(m, c, mut l, mark)
                     return Ok(())
                 }
-                let value = keep_past(m, c, mut l, v, t, y, mark)?
+                let mut value = keep_past(m, c, mut l, v, t, y, mark, level)?
+                keep_headers(m, c, mut l, t, mut value)
                 let mut old: List[ir.ValueId] = list.new()
                 for j in 0u64 .. list.len(value) {
                     let a = spot(mut l, p, j)
@@ -1848,12 +1855,13 @@ fn statement(
                 close_to(m, c, mut l, mark)
                 return Ok(())
             }
-            let value = sub(m, c, mut l, v)?
+            let mut value = sub(m, c, mut l, v)?
             if l.cur == None {
                 close_to(m, c, mut l, mark)
                 return Ok(())
             }
             if op == source.syntax.SET {
+                keep_headers(m, c, mut l, t, mut value)
                 for j in 0u64 .. list.len(value) {
                     let a = spot(mut l, p, j)
                     emit(mut l, ir.Store(address: a, value: value[j]))
@@ -1878,6 +1886,11 @@ fn ret(m: source.syntax.Module, c: check.Checked, mut l: Lower, r: List[ir.Value
     drop_above(m, c, mut l, 0)
     leave_bounds(mut l, 0)
     let mut values = clone(r)
+    if l.view_out != check.NONE {
+        let headers = headers_for(m, c, l.result, l.returns == ANCHORED)
+        let dest = ir.ValueId(id: l.view_out)
+        copy_headers(mut l, headers, dest, mut values)
+    }
     if l.out != check.NONE {
         let p = ir.ValueId(id: l.out)
         for j in 0u64 .. list.len(values) {
