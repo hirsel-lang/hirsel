@@ -285,7 +285,7 @@ impl<'a> Supervisor<'a> {
         self.prune_superseded();
         let previous = self.locator.generations();
         self.reported(image.reference);
-        self.locator.active = Some(image.reference);
+        self.locator.set_active(&image);
         self.locator.pending = None;
         self.directory.save(&self.locator)?;
         if let Some(generation) = generation {
@@ -635,7 +635,10 @@ impl<'a> Supervisor<'a> {
             && active.image.same_executable(&candidate)
         {
             active.image.reference.build = candidate.reference.build;
-            self.locator.active = Some(active.image.reference);
+            self.locator.set_active(&active.image);
+            if active.image.packed.is_some() {
+                self.directory.save(&self.locator)?;
+            }
             return Ok(true);
         }
         if let Some(memory) = self.options.release_memory {

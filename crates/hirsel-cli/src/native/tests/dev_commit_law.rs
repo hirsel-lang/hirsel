@@ -1,5 +1,12 @@
 use super::*;
 
+pub(super) fn commits(log: &str) -> Vec<Value> {
+    log.lines()
+        .filter_map(|line| line.strip_prefix("hirsel-build-commit "))
+        .map(|json| serde_json::from_str(json).unwrap())
+        .collect()
+}
+
 #[test]
 fn dev_save_pack_commit_budget() {
     let mut fixture = Fixture::dedicated();
@@ -32,12 +39,8 @@ fn dev_save_pack_commit_budget() {
         let report: Value = serde_json::from_slice(&reply.stdout).unwrap();
         assert_eq!(report["result"]["state"], expected, "{report}");
     };
-    let work_since = |start, log: &str| {
-        let rows: Vec<Value> = log[start..]
-            .lines()
-            .filter_map(|line| line.strip_prefix("hirsel-build-commit "))
-            .map(|json| serde_json::from_str(json).unwrap())
-            .collect();
+    let work_since = |start: usize, log: &str| {
+        let rows = commits(&log[start..]);
         assert_eq!(rows.len(), 1, "{log}");
         rows.into_iter().next().unwrap()
     };

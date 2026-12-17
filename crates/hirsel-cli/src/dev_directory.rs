@@ -1,4 +1,4 @@
-use super::{ADDRESSES, Error, ImageRef, Pending};
+use super::{ADDRESSES, ContentHash, Error, Image, ImageRef, Pending};
 use crate::host::wsl_storage;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,9 +28,61 @@ pub(super) struct Directory {
 pub(super) struct Locator {
     pub active: Option<ImageRef>,
     pub pending: Option<Pending>,
+    resume: Option<Resume>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct Resume {
+    build: ContentHash,
+    digest: ContentHash,
+    binding: ContentHash,
+}
+
+impl Resume {
+    fn binding(image: ImageRef, build: ContentHash, digest: ContentHash) -> ContentHash {
+        ContentHash::of_parts(
+            "hirsel.dev.packed.v1",
+            [
+                &build.0[..],
+                &digest.0,
+                &image.identity,
+                &image.number.to_le_bytes(),
+                &image.root_limit.to_le_bytes(),
+            ],
+        )
+    }
 }
 
 impl Locator {
+    pub(super) fn set_active(&mut self, image: &Image) {
+        let reference = image.reference;
+        self.active = Some(reference);
+        self.resume = reference
+            .build
+            .zip(image.packed.as_ref())
+            .map(|(build, packed)| {
+                let digest = ContentHash(packed.digest);
+                Resume {
+                    build,
+                    digest,
+                    binding: Resume::binding(reference, build, digest),
+                }
+            });
+    }
+
+    pub(super) fn resume(&self, root_limit: u64) -> Option<(ImageRef, ContentHash)> {
+        let mut active = self.active?;
+        let resume = self.resume?;
+        if active.root_limit != root_limit
+            || active.identity == super::packed::UNREPORTED
+            || Resume::binding(active, resume.build, resume.digest) != resume.binding
+        {
+            return None;
+        }
+        active.build = Some(resume.build);
+        Some((active, resume.digest))
+    }
+
     pub(super) fn generations(&self) -> [Option<u64>; 3] {
         [
             self.active.map(|image| image.number),

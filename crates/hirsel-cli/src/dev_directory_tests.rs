@@ -29,7 +29,7 @@ fn state_reopens_with_an_escaped_store_path_at_the_host_limit() {
     directory
         .save(&Locator {
             active: Some(image),
-            pending: None,
+            ..Locator::default()
         })
         .unwrap();
     drop(directory);
@@ -96,7 +96,7 @@ fn app_member_state_survives_a_reordered_restart() {
         directory
             .save(&Locator {
                 active: Some(image(number)),
-                pending: None,
+                ..Locator::default()
             })
             .unwrap();
     }
@@ -282,6 +282,7 @@ fn reopening_dev_directory_sweeps_orphan_generations_and_keeps_referenced_ones()
             store: (1, 2),
             installed: None,
         }),
+        ..Locator::default()
     })
     .unwrap();
     drop(dir);

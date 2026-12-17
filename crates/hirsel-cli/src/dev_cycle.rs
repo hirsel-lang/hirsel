@@ -389,16 +389,38 @@ impl Supervisor<'_> {
         if let Some(why) = announce {
             eprintln!("hirsel dev: the Place serves in its own process: {why}");
         }
+        let resume = if self.active.is_none()
+            && !self.announced
+            && self.restart.is_none()
+            && initial == InitialRequest::Module
+            && !inputs.has_driver
+        {
+            self.locator.resume(root_limit)
+        } else {
+            None
+        };
         let pins = self.check_pins()?;
         let mut answer = match initial {
             InitialRequest::Probe(key) => self.compile(&program_args, RequestKind::Probe(key)),
             InitialRequest::Program => self.compile(&program_args, RequestKind::Build(active)),
-            InitialRequest::Module => self.compile(&args, RequestKind::Build(active)),
+            InitialRequest::Module => {
+                let key = active.or_else(|| resume.and_then(|(image, _)| image.build));
+                self.compile(&args, RequestKind::Build(key))
+            }
         };
         if stopped() {
             return Ok(Cycle::Settled);
         }
-        if pins.is_none() {
+        if let Some(pins) = pins {
+            if matches!(
+                answer,
+                Ok((ResultKind::Built(_) | ResultKind::Unchanged, _))
+            ) && let Err(error) = pins.recv()?
+            {
+                self.broken("class admission refused", error);
+                return Ok(Cycle::Settled);
+            }
+        } else {
             self.reap()?;
         }
         if matches!(answer, Ok((ResultKind::Changed, _)))
@@ -406,6 +428,36 @@ impl Supervisor<'_> {
         {
             if changed() {
                 return Ok(Cycle::Superseded);
+            }
+            if let Some((reference, digest)) = resume
+                && matches!(answer, Ok((ResultKind::Unchanged, _)))
+                && let Ok(bound) = crate::launcher::Image::dev_retained_module(
+                    self.options.compiler,
+                    self.directory.code(),
+                    self.directory.image(reference.number),
+                    digest,
+                )
+            {
+                if stopped() || changed() {
+                    return Ok(Cycle::Superseded);
+                }
+                let mut image = super::Image::packed(reference, bound);
+                match self.open(&mut image, None, None) {
+                    Ok(super::Open::Ready(child, proof)) => {
+                        self.attempt(reference.number, reference.identity);
+                        self.serve(image, child, proof, None)?;
+                        return Ok(Cycle::Unchanged);
+                    }
+                    Ok(super::Open::Refused(super::HostReply::Refused(reason)))
+                        if reason == "Held" =>
+                    {
+                        return Err(super::HeldStore.into());
+                    }
+                    _ => {}
+                }
+                if stopped() || changed() {
+                    return Ok(Cycle::Superseded);
+                }
             }
             // An executable probe miss reselects the serving mode. An image
             // that exited during capture can no longer answer Unchanged.
@@ -436,12 +488,6 @@ impl Supervisor<'_> {
                     )
                 };
                 if stopped() {
-                    return Ok(Cycle::Settled);
-                }
-                if let Some(pins) = pins
-                    && let Err(error) = pins.recv()?
-                {
-                    self.broken("class admission refused", error);
                     return Ok(Cycle::Settled);
                 }
                 if let Ok(candidate) = &image {

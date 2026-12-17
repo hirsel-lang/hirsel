@@ -7,6 +7,58 @@ use std::time::Duration;
 use std::{fs::File, path::Path};
 
 impl Image {
+    /// Recover launch facts for a previously admitted dev module after the compiler
+    /// matched its build inputs. The pack host verifies the blocks against this digest.
+    pub fn dev_retained_module(
+        compiler: CompilerIdentity,
+        code: std::path::PathBuf,
+        module: std::path::PathBuf,
+        digest: hirsel_core_ids::ContentHash,
+    ) -> Result<(Self, hirsel_mod::ServingRecipe, String), Box<dyn std::error::Error>> {
+        use hirsel_core_driver::{
+            code_admission::{limits, read_listed_recipe},
+            code_store::{CodeStore, ObjectKind},
+            native::recipe_build::read_packed_launch,
+        };
+        let (header, actual) = hirsel_mod::named(&File::open(&module)?)
+            .map_err(|error| format!("module: {error:?}"))?;
+        if actual != digest || header.compiler != compiler.0 {
+            return Err("retained module or compiler mismatch".into());
+        }
+        let store = CodeStore::new(&code);
+        let root = hirsel_core_ir::release_recipe::ObjectRef {
+            hash: header.coreir,
+            len: store.open(ObjectKind::Recipe, header.coreir)?.len(),
+        };
+        let decoded_bytes = limits::control_limits().decoded_bytes as u64;
+        let (serving, plan) = read_packed_launch(&store, root, decoded_bytes, compiler)?;
+        let services = hirsel_core_driver::native_entry::launch_config::services(&plan);
+        if let Some(why) = super::pack_host::dev_pack_service_refusal(&services) {
+            return Err(why.into());
+        }
+        let recipe = read_listed_recipe(&store, root, decoded_bytes)?;
+        let image = Self {
+            sealed: super::sealed::Entry::packed_recipe(&recipe.launch.grants)?,
+            artifact: Artifact::Packed(super::PackedRelease {
+                code,
+                root,
+                decoded_bytes,
+                module,
+            }),
+            services,
+            digest: digest.0,
+            assembly: digest.0,
+            recipe: Some(root.hash.0),
+            n_place: recipe.launch.n_place,
+            place: true,
+            recording: false,
+            prefix: Vec::new(),
+            edge: None,
+            env: None,
+        };
+        Ok((image, serving, plan.target))
+    }
+
     pub fn dev_executable(path: &Path, n_place: u64, prefix: Vec<String>) -> io::Result<Self> {
         let mut file = File::open(path)?;
         let mut hash = hirsel_core_ids::sha256::Sha256Writer::default();

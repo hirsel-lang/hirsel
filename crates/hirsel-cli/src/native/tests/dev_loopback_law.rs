@@ -3,6 +3,7 @@ mod exec_law;
 
 use super::{
     Fixture, PUBLIC,
+    commit_law::commits,
     diff_law::{dev_call_entry, dev_public_address, write_dev_diff_fixture},
     place_starter,
 };
@@ -103,7 +104,7 @@ fn rows(fixture: &Fixture) -> String {
 
 #[test]
 fn package_dev_loopback_serves_a_streamed_store() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     let prior = fixture.law.path("prior-head.json");
     write_dev_diff_fixture(&fixture);
     let mut dev = fixture.dev("streamed", &[]);
@@ -119,7 +120,7 @@ fn package_dev_loopback_serves_a_streamed_store() {
     let old = fs::read_to_string(&source).unwrap();
     let edit = old.replace("value + DEV_FIXTURE_RELEASE", "value + 2u64");
     assert_ne!(edit, old);
-    fs::write(&source, edit).unwrap();
+    fs::write(&source, &edit).unwrap();
     dev.wait_for("hirsel dev: serving generation 2,");
     assert!(rows(&fixture).contains("9455"));
     head(&fixture.store().join("fleet"), Some(&prior));
@@ -128,6 +129,8 @@ fn package_dev_loopback_serves_a_streamed_store() {
     assert!(!log.contains("installed activation"), "{log}");
     assert!(!fixture.store().join("LOCK").exists());
 
+    fixture.trace_commit = true;
+    let saved = fixture.state()[2]["active"].clone();
     let mut restarted = fixture.dev("streamed-restart", &[]);
     restarted.wait_for(PUBLIC);
     let recovered = rows(&fixture);
@@ -136,12 +139,25 @@ fn package_dev_loopback_serves_a_streamed_store() {
     let log = restarted.stop();
     assert!(log.contains("(objects@1)"), "{log}");
 
-    let active = fixture.state()[2]["active"]["identity"].clone();
-    let edit = fs::read_to_string(&source).unwrap().replace(
+    let work = commits(&log);
+    assert_eq!(work.len(), 1, "{log}");
+    assert_eq!(work[0]["compiled"], 0, "{log}");
+    assert_eq!(work[0]["linked"], false, "{log}");
+    assert_eq!(fixture.state()[2]["active"], saved);
+
+    let changed_source = edit.replace(
         "DEV_FIXTURE_RELEASE: u64 = 0u64",
         "DEV_FIXTURE_RELEASE: u64 = 4u64",
     );
-    fs::write(&source, edit).unwrap();
+    assert_ne!(changed_source, edit);
+    fs::write(&source, changed_source).unwrap();
+    let mut changed = fixture.dev("streamed-changed", &[]);
+    changed.wait_for("hirsel-build-commit ");
+    let log = changed.stop();
+    let work = commits(&log);
+    assert_eq!(work.len(), 1, "{log}");
+    assert_eq!(work[0]["linked"], true, "{log}");
+
     let mut installed = fixture.dev(
         "predecessor-install",
         &[
@@ -151,7 +167,7 @@ fn package_dev_loopback_serves_a_streamed_store() {
     );
     installed.wait_for("installed activation");
     installed.wait_for(PUBLIC);
-    assert_ne!(fixture.state()[2]["active"]["identity"], active);
+    assert_ne!(fixture.state()[2]["active"]["identity"], saved["identity"]);
     assert!(rows(&fixture).contains("9455"));
     head(&fixture.store().join("fleet"), Some(&prior));
     assert!(installed.stop().contains("(objects@1)"));

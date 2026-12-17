@@ -369,7 +369,8 @@ impl Dev {
             }
             assert!(
                 self.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                "waiting for {needle:?}\n{}",
+                "waiting for {needle:?} in {}\n{}",
+                self.error.display(),
                 self.log()
             );
             std::thread::sleep(Duration::from_millis(30));

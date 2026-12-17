@@ -371,7 +371,22 @@ impl Image {
         number: u64,
         root_limit: u64,
     ) -> Result<Self, String> {
-        let (image, recipe, target) = module.bind(*admission)?;
+        let bound = module.bind(*admission)?;
+        Ok(Self::packed(
+            ImageRef {
+                number,
+                identity: UNREPORTED,
+                root_limit,
+                build: None,
+            },
+            bound,
+        ))
+    }
+
+    pub(super) fn packed(
+        reference: ImageRef,
+        (image, recipe, target): (crate::launcher::Image, hirsel_mod::ServingRecipe, String),
+    ) -> Self {
         let packed = Stageable {
             digest: image.digest,
             revision: recipe.factory.revision.0.to_vec(),
@@ -379,17 +394,12 @@ impl Image {
             schema: recipe.schema,
             host: Some(image),
         };
-        Ok(Self {
-            reference: ImageRef {
-                number,
-                identity: UNREPORTED,
-                root_limit,
-                build: None,
-            },
+        Self {
+            reference,
             describe: None,
             packed: Some(packed),
             exec: Vec::new(),
-        })
+        }
     }
 
     /// Why a vouched driver release's module does not serve: its module
