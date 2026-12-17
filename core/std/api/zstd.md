@@ -30,6 +30,7 @@ pub type Profile { level: Level, window_log: u8, checksum: bool }
 pub type Bounded = Fit | Over
 pub fn zstd.encoder(level: Level) -> Encoder
 pub fn zstd.encoder_bytes(p: Profile, max_input: u64) -> u64 noalloc
+pub fn zstd.encode_bound(p: Profile, input_len: u64) -> Option[u64] noalloc
 pub fn zstd.try_encoder(p: Profile, max_input: u64) -> Result[Encoder, Capacity]
 pub fn zstd.reset_encoder(mut e: Encoder, input_len: u64) noalloc
 pub fn zstd.encode_bounded(mut e: Encoder, mut out: Bytes, input: Bytes, limit: u64) -> Bounded noalloc
@@ -99,8 +100,10 @@ window log, hash log, chain depth, search length and target length.
 bytes under a `Profile`: its level, a window log (clamped to 10 through 30) and whether
 frames carry the XXH64 checksum. Store's profile is `{level 1, window_log 17, checksum
 false}`. `encoder_bytes` is the exact byte charge `try_encoder` admits, so a caller can
-reserve it. `encode_bounded` appends one whole frame of `input` to `out` without allocating:
-Single_Segment set, the narrowest exact content size, and the checksum flag and trailer only
+reserve it. [`encode_bound`](zstd_encode.md#output-bound) gives the maximum appended frame
+size for a given input length, or `None` on overflow. `encode_bounded` appends one whole
+frame of `input` to `out` without allocating, with Single_Segment set when the input fits
+the window, the narrowest exact content size, and the checksum flag and trailer only
 when the profile asks. It writes into `out`'s spare capacity and at most `limit` bytes; when
 the frame would exceed either, it returns `Over` and leaves `out` at its entry length.
 `reset_encoder` starts a new frame of `input_len` bytes for the push protocol. Each frame
