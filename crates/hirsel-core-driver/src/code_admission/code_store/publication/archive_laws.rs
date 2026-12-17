@@ -93,6 +93,7 @@ pub(super) fn cases(recipe: &Recipe) -> String {
     }
     law.push_str("    0\n}\n");
     object_cases(&recipe.foreign_modules[0], &mut law);
+    link_cases(&mut law);
     law
 }
 
@@ -252,4 +253,56 @@ fn object_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut St
         .unwrap();
     }
     law.push_str("    0\n}\n");
+}
+
+fn link_cases(law: &mut String) {
+    use hirsel_code_admission::foreign::{ArchiveOrigin, check_distinct_definitions};
+    let unit = elf_member(false, true, false);
+    let build = |name| {
+        let mut raw = indexed("/", b"\0\0\0\x01\0\0\0\x52hfl_f\0");
+        member(&mut raw, name, &unit);
+        let object = ObjectRef {
+            hash: ObjectKind::ForeignArchive.hash(&raw),
+            len: raw.len() as u64,
+        };
+        (raw, object)
+    };
+    let (a, first) = build("one.o/");
+    let (b, second) = build("two.o/");
+    let left = DefPath::from_full("app@1/a").unwrap();
+    let right = DefPath::from_full("app@1/b").unwrap();
+    let origin = ArchiveOrigin {
+        object: first,
+        module: &left,
+        path: None,
+    };
+    let other = ArchiveOrigin {
+        object: second,
+        module: &right,
+        path: None,
+    };
+    let budget = DecodeBudget::fixture();
+    let debit = budget.debit();
+    let one = SealedArchive::open(a.clone(), first, &left, TARGET, None, &debit).unwrap();
+    let two = SealedArchive::open(b.clone(), second, &right, TARGET, None, &debit).unwrap();
+    let repeated =
+        check_distinct_definitions(vec![(&one, origin, &[]), (&one, origin, &[])], &debit).unwrap();
+    assert_eq!(repeated.defined.len(), 1);
+    let Err(hirsel_code_admission::AdmissionError::Refused(why)) =
+        check_distinct_definitions(vec![(&one, origin, &[]), (&two, other, &[])], &debit)
+    else {
+        panic!("expected duplicate archive definition");
+    };
+    let expected = format!(
+        "FFI-3: symbol hfl_f is defined by archive object {} of app@1/a and by archive object {} of app@1/b",
+        first.hash, second.hash
+    );
+    assert_eq!(why, expected);
+    writeln!(
+        law,
+        "fn link_laws(leaf: ForeignLeaf) -> bool {{ link_case(leaf, {}, {}, {expected:?}) }}",
+        bytes_literal(&a),
+        bytes_literal(&b)
+    )
+    .unwrap();
 }

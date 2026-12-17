@@ -1,0 +1,111 @@
+// Origins arrive in module order. One object may be selected under
+// several grants. Only distinct pins can collide.
+type NativeArchive {
+    pin: Inline[u8, 32],
+    module_name: String,
+    members: List[NativeMember],
+}
+
+type NativeLink {
+    definitions: Map[Bytes, u64],
+    unresolved: Map[Bytes, bool],
+}
+
+fn symbol_base(name: Bytes, macho: bool) -> u64 {
+    if !macho {
+        for i in 0u64 .. list.len(name) { if name[i] == 64 { return i } }
+    }
+    list.len(name)
+}
+
+fn archive_label(row: NativeArchive) -> String {
+    "archive object \(hex_pin(row.pin)) of \(row.module_name)"
+}
+
+fn link_archives(rows: List[NativeArchive], macho: bool, mut d: Debit) -> Result[NativeLink, AdmissionError] {
+    let mut seen: Map[Inline[u8, 32], bool] = map.new()
+    let mut provided: Map[Bytes, bool] = map.new()
+    let mut out = NativeLink(definitions: map.new(), unresolved: map.new())
+    let mut scratch = 0u64
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        if option.is_some(map.get(seen, row.pin)) { continue }
+        map.insert(mut seen, row.pin, true)
+        for obj in row.members {
+            for symbol in obj.symbols {
+                edges(mut d, 1)?
+                let name = view symbol.name
+                let split = symbol_base(name, macho)
+                let base = list.slice(name, 0, split)
+                let default_version = split+1 < list.len(name) && name[split+1] == 64
+                charge(mut d, 64+list.len(name))?
+                scratch += 64+list.len(name)
+                if default_version {
+                    // foo@@v provides both foo@v and the unversioned foo.
+                    let mut qualified = clone(base)
+                    list.append(mut qualified, list.slice(name, split+1, list.len(name)))
+                    map.insert(mut provided, take qualified, true)
+                    charge(mut d, 64+split)?
+                    scratch += 64+split
+                    map.insert(mut provided, clone(base), true)
+                } else { map.insert(mut provided, clone(name), true) }
+                if let Some(first) = map.get(out.definitions, base) {
+                    if first != i {
+                        let start = if macho && std.list.starts_with(base, b"_") { 1u64 } else { 0u64 }
+                        let text = object_text(list.slice(base, start, split))
+                        return Error(Refused("FFI-3: symbol \(text) is defined by \(archive_label(rows[first])) and by \(archive_label(row))"))
+                    }
+                } else {
+                    charge(mut d, 80+split)?
+                    map.insert(mut out.definitions, clone(base), i)
+                }
+            }
+        }
+    }
+    seen = map.new()
+    for row in rows {
+        if option.is_some(map.get(seen, row.pin)) { continue }
+        map.insert(mut seen, row.pin, true)
+        for obj in row.members {
+            for item in obj.imports {
+                if option.is_some(map.get(provided, item.name)) { continue }
+                edges(mut d, 1)?
+                if option.is_some(map.get(out.unresolved, item.name)) { continue }
+                charge(mut d, 32+list.len(item.name))?
+                map.insert(mut out.unresolved, clone(item.name), true)
+            }
+        }
+    }
+    d.decoded -= scratch
+    Ok(take out)
+}
+
+// The inventory and grant checks precede this pass. Keep each module's
+// header requirements even when several leaves name one pinned archive.
+fn native_links(c: Candidate, mut d: Debit) -> Result[NativeLink, AdmissionError] {
+    let target = view c.recipe.launch.target
+    let mut rows: List[NativeArchive] = list.new()
+    let held = d.decoded
+    for leaf in c.recipe.foreign_modules {
+        let Native(thread: _, targets: targets) = view leaf.code else { continue }
+        let mut selected = false
+        for item in targets {
+            if item.target != target { continue }
+            let pin = item.archive.hash
+            d.object = Some(Key(kind: 4, digest: pin))
+            let raw = member(c, 4, item.archive)?
+            let members = native_objects(raw, leaf, target, pin, mut d)?
+            row(mut d, list.len(rows), 80)?
+            charge(mut d, string.byte_len(leaf.module))?
+            list.push(mut rows, NativeArchive(pin: pin, module_name: string.from(leaf.module), members: take members))
+            d.object = None
+            selected = true
+            break
+        }
+        if !selected { return Error(Refused("Missing(archive of \(leaf.module) for \(target))")) }
+    }
+    let before = d.decoded
+    let result = link_archives(rows, apple_platform(target) != 0, mut d)?
+    d.decoded -= before-held
+    Ok(take result)
+}
