@@ -1,40 +1,48 @@
 //! Child task spawn, cancellation, retirement and join entry points.
 use super::*;
 
-#[repr(C)]
-struct Spawned {
-    task: *mut TaskHandle,
-    available: u64,
-}
 /// # Safety
 /// Layout is emitter-produced. Input is initialized X and moves only on success;
 /// body consumes it and initializes R only on success. Handle stays with parent.
 #[expect(clippy::unwrap_used, reason = "a spawned task has a stack")]
-unsafe fn spawn_in(
-    stack: &mut Option<Stack>,
+unsafe fn spawn_committed(
     context: *mut Context,
+    #[cfg_attr(not(feature = "record"), allow(unused_variables))] tasks: u64,
     bytes: u64,
     input: *mut u8,
     body: Body,
     layout: TaskLayout,
-    #[cfg(feature = "record")] group: Option<crate::recording::group::Group>,
-) -> Spawned {
+    site: u64,
+) -> Spawn {
     // SAFETY: spawn is invoked by the current parent in its exclusive context.
     unsafe {
         crate::process::deny_describe_capability(context);
         before_commit();
+        #[cfg(feature = "record")]
+        if tasks != 0
+            && let Err(status) = crate::recording::check_tasks(context, tasks)
+        {
+            return Spawn {
+                task: ptr::null_mut(),
+                available: (*context).available(),
+                status,
+            };
+        }
+        let parent = crate::tasks::current_task();
+        let run = (*parent).run;
+        let stack = (*run).stacks.take();
         let mut record =
             match Block::new(&*context, charge::task(layout.result.logical, bytes), 1, 8) {
                 Ok(record) => record,
                 Err(Capacity { available, .. }) => {
-                    return Spawned {
+                    (*run).stacks.recycle(stack);
+                    return Spawn {
                         task: ptr::null_mut(),
                         available,
+                        status: 0,
                     };
                 }
             };
-        let parent = crate::tasks::current_task();
-        let run = (*parent).run;
         let id = (*run).id();
         let child_context = abi::task_child(context, &mut record, bytes, id, (*run).share_heap);
         let (storage, input_slot, result_slot) = Storage::for_task(&mut (*run).spare_task, layout);
@@ -57,12 +65,12 @@ unsafe fn spawn_in(
                 let running = crate::tasks::running::RunningTask::new(id, POLLS_PER_TURN);
                 #[cfg(feature = "record")]
                 let running = crate::tasks::running::RunningTask {
-                    group: group.map(|group| group.child()),
+                    group: crate::tasks::running::current_group().map(|group| group.child()),
                     ..running
                 };
                 running
             },
-            stack: stack.take(),
+            stack: Some(stack),
             sp: ptr::null_mut(),
             body,
             input: input_slot,
@@ -70,7 +78,7 @@ unsafe fn spawn_in(
             storage_layout: storage.layout,
             layout,
             failed: 0,
-            spawn_site: 0,
+            spawn_site: site,
             record: Some(abi::ChildRecord::new(record)),
             frame: None,
             stackless: false,
@@ -109,12 +117,14 @@ unsafe fn spawn_in(
         (*run).ready(task);
         let handle = (*run).tasks.handle((*task).key);
         event(SPAWN, (*task).running.id, bytes);
-        Spawned {
+        Spawn {
             task: handle,
             available: 0,
+            status: 0,
         }
     }
 }
+
 #[repr(C)]
 pub struct Spawn {
     pub task: *mut TaskHandle,
@@ -124,7 +134,8 @@ pub struct Spawn {
 /// Spawn through the supplied Tasks capability's provider. The reservation
 /// admitted by spawn is the child's fresh accounting boundary (CONC-3).
 /// # Safety
-/// Same operands as `hirsel_core_spawn`, plus a live Tasks grant of this run.
+/// The current parent owns the input and pins the generated layout and body.
+/// A nonzero Tasks word designates a grant in this run.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_spawn(
     context: *mut Context,
@@ -137,17 +148,11 @@ pub unsafe extern "C" fn hirsel_core_spawn(
 ) -> Spawn {
     // SAFETY: generated operands belong to the active parent and run.
     unsafe {
-        // A refused spawn returns its fresh stack to the run's stock.
-        let stock = &raw mut (*(*crate::tasks::current_task()).run).stacks;
-        let mut stack = Some((*stock).take());
         #[cfg(all(hirsel_fault_laws, feature = "testing"))]
         crate::fault_fixture::at_site(crate::fault_fixture::Site::Spawn, site, true);
-        let spawn = spawn_committed(context, tasks, bytes, input, body, layout, site, &mut stack);
+        let spawn = spawn_committed(context, tasks, bytes, input, body, layout, site);
         #[cfg(all(hirsel_fault_laws, feature = "testing"))]
         crate::fault_fixture::at_site(crate::fault_fixture::Site::Spawn, site, false);
-        if let Some(stack) = stack {
-            (*stock).recycle(stack);
-        }
         #[cfg(all(hirsel_fault_laws, feature = "testing"))]
         // SAFETY: this operation pins its live arguments through the point.
         crate::fault_fixture::hit(
@@ -157,44 +162,6 @@ pub unsafe extern "C" fn hirsel_core_spawn(
             0,
         );
         spawn
-    }
-}
-
-/// # Safety
-/// As for `hirsel_core_spawn`; stack is taken only by a successful spawn.
-#[allow(clippy::too_many_arguments)]
-unsafe fn spawn_committed(
-    context: *mut Context,
-    _tasks: u64,
-    bytes: u64,
-    input: *mut u8,
-    body: Body,
-    layout: TaskLayout,
-    site: u64,
-    stack: &mut Option<Stack>,
-) -> Spawn {
-    // SAFETY: the caller passes its generated operands through unchanged.
-    unsafe {
-        #[cfg(feature = "record")]
-        let spawned = spawn_in(
-            stack,
-            context,
-            bytes,
-            input,
-            body,
-            layout,
-            crate::tasks::running::current_group(),
-        );
-        #[cfg(not(feature = "record"))]
-        let spawned = spawn_in(stack, context, bytes, input, body, layout);
-        if !spawned.task.is_null() {
-            (*TaskHandle::mounted(spawned.task)).spawn_site = site;
-        }
-        Spawn {
-            task: spawned.task,
-            available: spawned.available,
-            status: 0,
-        }
     }
 }
 

@@ -62,7 +62,7 @@ use std::path::Path;
 
 /// # Safety
 /// The context and handle meet `hirsel_core_capability_provider`'s contract.
-pub(crate) unsafe fn capability_provider_and_handle(
+pub unsafe fn capability_provider_and_handle(
     context: *const Context,
     handle: u64,
 ) -> (*const Provider, u64) {

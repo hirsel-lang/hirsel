@@ -51,6 +51,25 @@ pub(crate) fn owns(provider: &Provider) -> bool {
     ptr::fn_addr_eq(provider.issue, ISSUE)
 }
 
+#[unsafe(export_name = "hirsel_rt_recording_check_tasks")]
+unsafe fn check_tasks(context: *const hirsel_rt_kernel::Context, word: u64) -> Result<(), u8> {
+    // SAFETY: the spawning task pins the grant and its provider through the check.
+    let (provider, handle) = unsafe {
+        let (provider, handle) =
+            hirsel_rt_host::entry::capability_provider_and_handle(context, word);
+        (provider.as_ref(), handle)
+    };
+    let Some(provider) = provider.filter(|p| owns(p)) else {
+        return Ok(());
+    };
+    Group::root(cell_of(provider.state), generation_of(handle))
+        .check()
+        .map_err(|fault| {
+            refuse(fault);
+            REFUSED.status
+        })
+}
+
 /// True iff the running task belongs to a live recording or replaying tape unit
 /// (false for unrecorded runs and `Side::Opaque` units).
 #[unsafe(export_name = "hirsel_rt_recording_active")]

@@ -93,6 +93,11 @@ unsafe extern "Rust" {
     #[link_name = "hirsel_rt_recording_owns"]
     pub safe fn owns(provider: &crate::provider::Provider) -> bool;
 
+    /// # Safety
+    /// The active task pins the run and its nonzero Tasks grant word.
+    #[link_name = "hirsel_rt_recording_check_tasks"]
+    pub(crate) unsafe fn check_tasks(context: *const crate::Context, word: u64) -> Result<(), u8>;
+
     /// The source of a substituted capability, present only during recording.
     #[link_name = "hirsel_rt_recording_source"]
     pub safe fn source(
