@@ -22,6 +22,15 @@ PROFILES = {
     'text': (3, 18, True),
 }
 MODES = ('fresh', 'warm', 'stream', 'fresh-stream')
+# input SHA-256, profile, modes, stream chunk, libzstd 1.5.7 frame length and SHA-256
+CONTROLS = {
+    'std': ('25ad0229dcd7aba689019ac5d4a79c329e8e6f98ddf8aee0d6e9d5b66113910b',
+            'stdlib', ('fresh',), 16384,
+            59257, '0399d47a7636ef80c9f161e1d9955ecff7fc86b3cb8c53c17d9af405c2861e60'),
+    'package': ('3bb21ca80f938b38fd3d400ccaddda233dba36f8f819a74dad21e4d6534b2e84',
+                'package', ('warm', 'stream'), 8192,
+                41246, '6f868b4545184a222c9956c312f8957253debc6d9d8bdc3cd49b9d42f2df6a31'),
+}
 
 
 def sha(data):
@@ -160,25 +169,53 @@ def exercise(args, work, plain, mode):
         time_pairs(args, work, settings, 'encode', plain, plain, encoded, f'{mode}/encode')
         for name, frame in frames.items():
             time_pairs(args, work, settings, 'decode', frame, plain, decode[name], f'{mode}/decode/{name}')
-    return {arm: sha(data) for arm, data in encoded.items()}
+    return encoded
+
+
+def control(name, frames):
+    """Every mode must give one frame per arm, and the peer frame must be the pinned one."""
+    digest, _, _, _, peer_len, peer_sha = CONTROLS[name]
+    wire = {}
+    for arm in core.ARMS:
+        found = {mode: encoded[arm] for mode, encoded in frames.items()}
+        if len(set(found.values())) != 1:
+            raise ValueError(f'{arm} frames differ between modes {sorted(found)}')
+        wire[arm] = next(iter(found.values()))
+    if len(wire['sota']) != peer_len or sha(wire['sota']) != peer_sha:
+        raise ValueError(f'peer frame {len(wire["sota"])} B {sha(wire["sota"])} is not the pinned control')
+    native = wire['hirsel']
+    print(json.dumps(dict(control=name, input_sha256=digest, modes=list(frames), native=len(native),
+                          native_sha256=sha(native), peer=peer_len, delta=len(native) - peer_len)), flush=True)
+    if len(native) > peer_len:
+        raise ValueError(f'native {name} frame is {len(native) - peer_len} B larger than the peer')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('arms', type=Path)
     parser.add_argument('input', type=Path)
-    parser.add_argument('--profile', required=True, choices=PROFILES)
+    parser.add_argument('--profile', choices=PROFILES)
+    parser.add_argument('--control', choices=CONTROLS,
+                        help='pinned input, profile, modes and chunk with a pinned peer frame')
     parser.add_argument('--compare-publication', action='store_true',
                         help='compare reused native encoder to the direct level 1 publication call')
     parser.add_argument('--sha256', help='refuse unverified input bytes when a corpus digest is available')
     parser.add_argument('--frame', type=Path, help='additional original frame for both decoders')
-    parser.add_argument('--mode', choices=MODES, nargs='+', default=MODES)
-    parser.add_argument('--chunk', type=int, default=16384)
+    parser.add_argument('--mode', choices=MODES, nargs='+')
+    parser.add_argument('--chunk', type=int)
     parser.add_argument('--iters', type=int, default=1)
     parser.add_argument('--samples', type=int, default=0, help='alternating pairs after preflight, zero checks only')
     parser.add_argument('--perf', help='perf command to measure gated instructions and cycles')
     parser.add_argument('--calibrate-ms', type=int, default=0, help='run native adaptive timer before fixed work')
     args = parser.parse_args()
+    if args.control:
+        if args.profile or args.sha256 or args.mode or args.chunk is not None or args.compare_publication:
+            parser.error('--control fixes the profile, digest, modes and chunk')
+        args.sha256, args.profile, args.mode, args.chunk, _, _ = CONTROLS[args.control]
+    elif not args.profile:
+        parser.error('--profile or --control required')
+    args.mode = args.mode or MODES
+    args.chunk = 16384 if args.chunk is None else args.chunk
     if args.chunk < 1 or args.iters < 1 or args.samples < 0 or args.calibrate_ms < 0:
         parser.error('positive chunk and iteration count, nonnegative samples and calibration required')
     if args.compare_publication and (args.profile != 'publication' or args.mode != ['warm']):
@@ -196,11 +233,14 @@ def main():
             (work / binary).symlink_to((args.arms / binary).resolve(strict=True))
         (work / core.FILL).write_bytes(bytes(2))
         seen = {}
+        frames = {}
         for mode in args.mode:
-            encoded = exercise(args, work, plain, mode)
+            frames[mode] = exercise(args, work, plain, mode)
             key = mode.endswith('stream')
-            if seen.setdefault(key, encoded) != encoded:
+            if seen.setdefault(key, frames[mode]) != frames[mode]:
                 raise ValueError(f'{mode} fresh and reused frames differ')
+        if args.control:
+            control(args.control, frames)
 
 
 if __name__ == '__main__':

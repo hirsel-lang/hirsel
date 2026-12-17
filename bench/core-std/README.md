@@ -56,6 +56,19 @@ at 0, 50, 95 and 100 percent matches, automatic literals and seed zero.
 The matching digests are in the conformance corpus's `reference.json`.
 Keep release and application inputs outside the checkout.
 
+`--control std` and `--control package` fix the input digest, profile, modes
+and chunk for two size controls with a pinned libzstd 1.5.7 frame:
+
+| Control | Input | Profile | Modes | libzstd frame |
+|---|---|---|---|---:|
+| std | 495196-byte uncompressed release std pack (not in the checkout) | stdlib | fresh | 59257 |
+| package | `core/vendor/5d/c62a4f52…` (179626 B) | package | warm, stream with 8192-byte chunks | 41246 |
+
+Beyond the full cross-decoding above, each arm must give the same frame in
+every listed mode, the peer frame must equal the pinned SHA-256, and the
+native frame must be no larger than the peer. The last JSON line reports
+both sizes and their difference.
+
 | Profile | Level | Window log | Checksum |
 |---|---:|---:|---|
 | store | 1 | 17 | off |
