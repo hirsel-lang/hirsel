@@ -1,7 +1,7 @@
 use super::*;
 
 impl<const BORROWED: bool> Parser<'_, BORROWED> {
-    pub(super) fn subject(&mut self, mut n: NodeId) -> Parsed<()> {
+    pub(super) fn subject(&mut self, mut n: NodeId, description: &str) -> Parsed<()> {
         let whole = n;
         loop {
             let node = self.tree.node(n);
@@ -31,13 +31,15 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
                             end: self.base + span.end,
                         });
                     }
-                    let message = if self.two_key_comparison(whole) {
-                        "subject cannot end in an unparenthesized block; wrap the subject in \
-                         parentheses, or compare tuples: `(k1, v1) < (k2, v2)`"
+                    let alternative = if self.two_key_comparison(whole) {
+                        ", or compare tuples: `(k1, v1) < (k2, v2)`"
                     } else {
-                        "subject cannot end in an unparenthesized block; wrap the subject in \
-                         parentheses"
+                        ""
                     };
+                    let message = format!(
+                        "{description} cannot end in an unparenthesized block; wrap the \
+                         {description} in parentheses{alternative}"
+                    );
                     self.diagnostics.push(
                         Diagnostic::error(
                             "LANG-5",

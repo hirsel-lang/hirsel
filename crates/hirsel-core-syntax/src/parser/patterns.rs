@@ -14,7 +14,7 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             self.node(s, NodeKind::ConditionLet, None, &[p, e])
         } else {
             let n = self.expr(0)?;
-            self.subject(n)?;
+            self.subject(n, "subject")?;
             Ok(n)
         }
     }

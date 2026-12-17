@@ -697,7 +697,7 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             if initialized {
                 c.push(self.required(|p| p.expr(0))?);
                 if self.eat(sym::ELSE) {
-                    self.subject(*c.last().unwrap())?;
+                    self.subject(*c.last().unwrap(), "let-else initializer")?;
                     c.push(self.block()?);
                 }
             }
@@ -1016,7 +1016,7 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
         }
         if self.eat(sym::MATCH) {
             let subject = self.expr(0)?;
-            self.subject(subject)?;
+            self.subject(subject, "subject")?;
             self.expect(sym::LBRACE)?;
             let mut c: Nodes = smallvec![subject];
             while !self.eat(sym::RBRACE) {

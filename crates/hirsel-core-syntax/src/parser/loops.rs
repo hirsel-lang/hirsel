@@ -24,7 +24,7 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             return Ok(None);
         }
         let n = self.expr(0)?;
-        self.subject(n)?;
+        self.subject(n, "subject")?;
         self.node(s, NodeKind::LoopLimit, None, &[n]).map(Some)
     }
 }

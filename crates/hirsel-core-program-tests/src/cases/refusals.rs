@@ -163,6 +163,22 @@ fn lexical_value_shadowing_cases() {
 }
 
 #[test]
+fn let_else_block_initializer_names_the_fix() {
+    let source = "// expect: refuse LANG-5 at 6:17
+// expect: message LANG-5 at 6:17 | let-else initializer cannot end in an unparenthesized block; wrap the let-else initializer in parentheses
+// expect: shape LANG-5 at 6:17 | unparenthesized_subject
+
+fn read() -> u64 {
+    let Ok(n) = bound bytes 0 { 1u64 } else { return 0u64 }
+    n
+}
+";
+    let path = std::path::Path::new("let-else-block-initializer.hirsel");
+    let failures = super::run_source_case(path, source.to_owned());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn shaped_example_refuses_with_its_asserted_detail() {
     let failures = super::run_case(&super::root().join("cases/body/diag-missing-arm.hirsel"));
     assert!(failures.is_empty(), "{}", failures.join("\n"));
