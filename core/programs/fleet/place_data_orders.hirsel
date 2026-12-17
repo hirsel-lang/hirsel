@@ -1,14 +1,53 @@
-pub type RouteOrderOutcome: key + send = RouteApplied | RouteStale | RouteNotLocal | RouteRefused
+const ROUTE_CHALLENGE_NS: u64 = 1000000000u64
+
+pub type RouteOrderOutcome: key + send =
+    RouteApplied
+    | RouteStale
+    | RouteNotLocal
+    | RouteRefused
+    | RouteUnconfirmed
+
+type RouteInstalled {
+    key: Bytes,
+    route_epoch: u64,
+    serves: bool,
+}
 
 pub opaque type RouteBook {
-    floors: Map[(Bytes, u64), u64],
+    nonce: Bytes,
+    challenge: u64,
+    answered: u64,
+    asked_ns: u64,
+    current: Map[(u64, u64), u64],
+    floors: Map[(u64, u64), u64],
+    installed: Map[(u64, u64), RouteInstalled],
     tenures: Map[Bytes, host_links.PlaceDataTenure],
     served: Map[(Bytes, u64), host_links.PlaceDataRouteAuth],
     dialed: Map[Bytes, u64],
 }
 
-pub fn route_book() -> RouteBook {
-    RouteBook(floors: map.new(), tenures: map.new(), served: map.new(), dialed: map.new())
+pub fn route_book(take nonce: Bytes) -> RouteBook {
+    RouteBook(
+        nonce: take nonce,
+        challenge: 1,
+        answered: 0,
+        asked_ns: 0,
+        current: map.new(),
+        floors: map.new(),
+        installed: map.new(),
+        tenures: map.new(),
+        served: map.new(),
+        dialed: map.new(),
+    )
+}
+
+pub fn route_challenge(mut book: RouteBook, now: u64) -> Option[(Bytes, u64)] {
+    if book.answered == book.challenge
+        || (book.asked_ns != 0 && now - book.asked_ns < ROUTE_CHALLENGE_NS) {
+        return None
+    }
+    book.asked_ns = std.order.max(now, 1u64)
+    Some((clone(book.nonce), book.challenge))
 }
 
 fn forget_served(mut book: RouteBook, key: Bytes) {
@@ -74,6 +113,68 @@ fn serve_route(
     }
 }
 
+fn withdraw_route(
+    mut book: RouteBook,
+    mut h: host_links.HostLinks,
+    mut client: RemoteRouteClient,
+    pair: (u64, u64),
+    upto: u64,
+) {
+    let held = match map.get(book.installed, pair) {
+        Some(held) if held.route_epoch <= upto => clone(held),
+        _ => return,
+    }
+    let _ = map.remove(mut book.installed, pair)
+    if held.serves {
+        revoke_served(mut book, mut h, (clone(held.key), pair.0), upto)
+    } else if map.get_or(book.dialed, held.key, 0u64) <= upto {
+        let _ = map.remove(mut book.dialed, held.key)
+        clear_remote_route(mut client, held.key)
+    }
+}
+
+fn raise_floor(mut book: RouteBook, pair: (u64, u64), floor: u64) {
+    if floor > map.get_or(book.floors, pair, 0u64) {
+        map.insert(mut book.floors, pair, floor)
+    }
+}
+
+fn learn_routes(
+    mut book: RouteBook,
+    mut h: host_links.HostLinks,
+    mut client: RemoteRouteClient,
+    roster: platform.operator.RouteRoster,
+) -> RouteOrderOutcome {
+    if roster.node != host_links.local_node(h)
+        || roster.incarnation != host_links.local_incarnation(h) {
+        return RouteNotLocal
+    }
+    if roster.nonce != book.nonce || roster.challenge != book.challenge {
+        return RouteStale
+    }
+    book.answered = roster.challenge
+    book.current = map.new()
+    for mark in roster.marks {
+        let pair = (mark.peer_node, mark.place)
+        if mark.revoked {
+            raise_floor(mut book, pair, mark.route_epoch)
+        } else if mark.route_epoch > 0 {
+            raise_floor(mut book, pair, mark.route_epoch - 1)
+            map.insert(mut book.current, pair, mark.route_epoch)
+        }
+    }
+    let mut held: List[((u64, u64), u64)] = list.new()
+    for (pair, installed) in book.installed {
+        list.push(mut held, (pair, installed.route_epoch))
+    }
+    for (pair, route_epoch) in held {
+        if option.copied(map.get(book.current, pair)) != Some(route_epoch) {
+            withdraw_route(mut book, mut h, mut client, pair, route_epoch)
+        }
+    }
+    RouteApplied
+}
+
 pub fn apply_route_order(
     mut book: RouteBook,
     mut h: host_links.HostLinks,
@@ -85,6 +186,7 @@ pub fn apply_route_order(
     let (grant, revoking) = match order {
         GrantRoute(grant) => (grant, false),
         RevokeRoute(grant) => (grant, true),
+        CurrentRoutes(roster) => return learn_routes(mut book, mut h, mut client, roster),
     }
     let local = host_links.local_node(h)
     let incarnation = host_links.local_incarnation(h)
@@ -93,29 +195,24 @@ pub fn apply_route_order(
     if grant.serving_node == grant.peer_node || grant.route_epoch == 0 || !(serves || dials) {
         return RouteNotLocal
     }
-    let id = (clone(grant.key), grant.peer_node)
-    let floor = map.get_or(book.floors, id, 0u64)
+    let pair = (grant.peer_node, grant.place)
     if revoking {
-        if grant.route_epoch > floor {
-            map.insert(mut book.floors, clone(id), grant.route_epoch)
+        raise_floor(mut book, pair, grant.route_epoch)
+        if map.get_or(book.current, pair, 0u64) <= grant.route_epoch {
+            let _ = map.remove(mut book.current, pair)
         }
-        if serves {
-            revoke_served(mut book, mut h, clone(id), grant.route_epoch)
-        }
-        if dials {
-            let installed = match map.get(book.dialed, grant.key) {
-                Some(epoch) => epoch <= grant.route_epoch,
-                None => false,
-            }
-            if installed {
-                let _ = map.remove(mut book.dialed, grant.key)
-                clear_remote_route(mut client, grant.key)
-            }
-        }
+        withdraw_route(mut book, mut h, mut client, pair, grant.route_epoch)
         return RouteApplied
     }
-    if grant.route_epoch <= floor {
+    if grant.route_epoch <= map.get_or(book.floors, pair, 0u64) {
         return RouteStale
+    }
+    if option.copied(map.get(book.current, pair)) != Some(grant.route_epoch) {
+        if book.answered == book.challenge {
+            book.challenge += 1
+            book.asked_ns = 0
+        }
+        return RouteUnconfirmed
     }
     let auth = host_links.PlaceDataRouteAuth(
         route_epoch: grant.route_epoch,
@@ -145,8 +242,12 @@ pub fn apply_route_order(
         )
         RouteApplied
     }
-    if outcome == RouteApplied && grant.route_epoch - 1 > floor {
-        map.insert(mut book.floors, take id, grant.route_epoch - 1)
+    if outcome == RouteApplied {
+        map.insert(
+            mut book.installed,
+            pair,
+            RouteInstalled(key: clone(grant.key), route_epoch: grant.route_epoch, serves),
+        )
     }
     outcome
 }

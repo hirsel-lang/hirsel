@@ -1221,10 +1221,19 @@ RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
 - **Selective revocation.** The controller revokes a grant, durably and with a signed
   revocation, when the peer leaves the reader plan, when either incarnation changes, or when
   the Place's serving node or tenure changes. It resends unacknowledged orders every second and
-  refreshes acknowledged ones every 30 seconds, which bounds how long a restarted link helper
-  runs without its routes. A host keeps the highest route epoch it has seen revoked for each
-  peer and key and refuses any grant at or below it, so a grant that arrives after its
-  revocation installs nothing.
+  refreshes acknowledged ones every 30 seconds. A host keeps the highest route epoch it has
+  seen revoked for each peer and Place and refuses any grant at or below it, so a grant that
+  arrives after its revocation installs nothing.
+- **Helper restart.** The helper's route state, including those revoked epochs, is memory
+  only. A starting helper draws a random boot nonce and asks the controller, once a second
+  until answered, for its current routes. The controller answers with a signed roster naming
+  the helper's node and incarnation, the nonce, the challenge number, and the highest route
+  epoch of every peer and Place that the node serves or dials, each marked revoked or not;
+  it then resends that node's orders. A helper installs a grant only when a roster for its
+  own nonce and newest challenge names exactly that route epoch as current, and withdraws
+  any installed route the roster does not. A grant it cannot confirm installs nothing and
+  makes it ask again. So a validly signed grant replayed to a restarted helper never revives
+  a revoked route, and a helper that cannot reach the controller serves no routes.
 - **Takeover.** Grants and revocations are rows of the control Store, so a successor
   controller resends them with their original signatures. It never reuses a route epoch: the
   highest row for a peer and Place is kept while the Place exists, revoked or not. It issues

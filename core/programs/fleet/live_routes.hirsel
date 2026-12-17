@@ -352,8 +352,73 @@ pub fn route_rows(c: Control, db: store.Db) -> Result[List[RouteRow], MoveError]
     Ok(take out)
 }
 
+fn route_roster(
+    mut c: Control,
+    d: Deliveries,
+    db: store.Db,
+    node: u64,
+    incarnation: u64,
+    nonce: Bytes,
+    challenge: u64,
+) -> Result[(platform.operator.RouteOrder, Bytes), MoveError] waits {
+    let mut resend: List[((u64, u64, u64, u64), bool)] = list.new()
+    for (id, sent) in c.routes.sent {
+        if id.3 == node && sent.settled {
+            list.push(mut resend, (id, sent.revoked))
+        }
+    }
+    for (id, revoked) in resend {
+        map.insert(mut c.routes.sent, id, RouteSent(revoked, at_ns: 0, settled: false))
+    }
+    c.routes.pumped_ns = 0
+    let mut top: Map[(u64, u64), platform.operator.RouteMark] = map.new()
+    for (key, row) in route_scan(c, db, None)? {
+        if row.grant.serving_node == node || row.grant.peer_node == node {
+            map.insert(
+                mut top,
+                (key.0, key.1),
+                platform.operator.RouteMark(
+                    peer_node: key.0,
+                    place: key.1,
+                    route_epoch: key.2,
+                    revoked: option.is_some(row.revoked),
+                ),
+            )
+        }
+    }
+    let mut marks: List[platform.operator.RouteMark] = list.new()
+    for (_, mark) in top {
+        list.push(mut marks, clone(mark))
+    }
+    let order: platform.operator.RouteOrder = CurrentRoutes(platform.operator.RouteRoster(
+        node,
+        incarnation,
+        nonce: clone(nonce),
+        challenge,
+        marks: take marks,
+    ))
+    let signature = sign_route_order(d.signer, clone(order)) ?=> |_| Storage
+    Ok((take order, take signature))
+}
+
 pub fn route_local_orders(mut c: Control) -> List[(platform.operator.RouteOrder, Bytes)] {
     replace(mut c.routes.local, list.new())
+}
+
+pub fn route_local_roster(
+    mut c: Control,
+    d: Deliveries,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    mut book: place_data_remote.RouteBook,
+    now: u64,
+) -> Option[(platform.operator.RouteOrder, Bytes)] waits {
+    let (nonce, challenge) = place_data_remote.route_challenge(mut book, now)?
+    let incarnation = host_links.local_incarnation(hub)
+    match route_roster(mut c, d, db, c.me, incarnation, nonce, challenge) {
+        Ok(take current) => Some(take current),
+        Error(_) => None,
+    }
 }
 
 pub fn route_local_pump(
@@ -362,9 +427,18 @@ pub fn route_local_pump(
     mut hub: host_links.HostLinks,
     mut book: place_data_remote.RouteBook,
     mut client: place_data_remote.RemoteRouteClient,
+    db: store.Db,
     clock: Clock,
 ) waits {
-    let orders = route_local_orders(mut c)
+    let mut orders: List[(platform.operator.RouteOrder, Bytes)] = list.new()
+    if let Some(
+        take current,
+    ) = route_local_roster(mut c, d, db, hub, mut book, host.mono_ns(clock)) {
+        list.push(mut orders, take current)
+    }
+    for queued in route_local_orders(mut c) {
+        list.push(mut orders, clone(queued))
+    }
     let Some(net) = d.local_catalog_net else {
         return
     }
@@ -374,10 +448,6 @@ pub fn route_local_pump(
         ) = local_catalog(clock, net, RouteOrderAsk(clone(order), clone(signature))) else {
             continue
         }
-        let (grant, revoked) = match order {
-            GrantRoute(grant) => (grant, false),
-            RevokeRoute(grant) => (grant, true),
-        }
         let outcome = place_data_remote.apply_route_order(
             mut book,
             mut hub,
@@ -386,6 +456,11 @@ pub fn route_local_pump(
             order,
             signature,
         )
+        let (grant, revoked) = match order {
+            GrantRoute(grant) => (grant, false),
+            RevokeRoute(grant) => (grant, true),
+            CurrentRoutes(_) => continue,
+        }
         if outcome == RouteApplied || outcome == RouteStale {
             route_settled(mut c, c.me, grant.peer_node, grant.place, grant.route_epoch, revoked)
         }

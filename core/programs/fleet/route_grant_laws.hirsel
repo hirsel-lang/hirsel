@@ -9,7 +9,14 @@ type RouteEnd {
     frames: List[(u64, Bytes)],
     deaf: bool,
     applied: List[(platform.operator.RouteOrder, place_data_remote.RouteOrderOutcome)],
+    learned: u64,
     asked: u64,
+}
+
+fn route_fresh_book(random: Random) -> place_data_remote.RouteBook {
+    let mut nonce: Bytes = list.with_capacity(16)
+    host.random(random, mut nonce)
+    place_data_remote.route_book(take nonce)
 }
 
 type RouteDial: send = DialReplied(Bytes) | DialRefused(runner.RemoteRouteRefusal) | DialEnded
@@ -17,7 +24,7 @@ type RouteDial: send = DialReplied(Bytes) | DialRefused(runner.RemoteRouteRefusa
 fn route_end(clock: Clock, random: Random, node: u64, incarnation: u64) -> RouteEnd waits {
     RouteEnd(
         node,
-        book: place_data_remote.route_book(),
+        book: route_fresh_book(random),
         client: place_data_remote.remote_route_client(100 * (node + 1)),
         verifier: if node == 0 {
             None
@@ -30,6 +37,7 @@ fn route_end(clock: Clock, random: Random, node: u64, incarnation: u64) -> Route
         frames: list.new(),
         deaf: false,
         applied: list.new(),
+        learned: 0,
         asked: 0,
     )
 }
@@ -78,16 +86,21 @@ fn route_receive(
         order,
         signature,
     )
+    let done = match order {
+        GrantRoute(grant) => (grant.peer_node, grant.place, grant.route_epoch, false),
+        RevokeRoute(grant) => (grant.peer_node, grant.place, grant.route_epoch, true),
+        CurrentRoutes(_) => {
+            if outcome == RouteApplied {
+                end.learned += 1
+            }
+            return None
+        },
+    }
     list.push(mut end.applied, (clone(order), outcome))
     if outcome != RouteApplied && outcome != RouteStale {
         return None
     }
-    Some(
-        match order {
-            GrantRoute(grant) => (grant.peer_node, grant.place, grant.route_epoch, false),
-            RevokeRoute(grant) => (grant.peer_node, grant.place, grant.route_epoch, true),
-        },
-    )
+    Some(done)
 }
 
 fn route_mail(incoming: List[host_links.Incoming]) -> List[(platform.operator.RouteOrder, Bytes)] {
@@ -140,6 +153,25 @@ fn route_turn(
     d2: runner.FrontDirectory,
 ) waits {
     move_step(mut cl, cl.clock, cl.random)
+    let now = host.mono_ns(cl.clock)
+    if let Some((take nonce, challenge)) = place_data_remote.route_challenge(mut e1.book, now) {
+        live.send(mut cl.b.hub, 0, 0, RouteChallenge(take nonce, challenge))
+    }
+    if let Some((take nonce, challenge)) = place_data_remote.route_challenge(mut e2.book, now) {
+        live.send(mut cl.c.hub, 0, 0, RouteChallenge(take nonce, challenge))
+    }
+    if let Some(
+        (order, signature),
+    ) = live.route_local_roster(
+        mut cl.control,
+        cl.deliveries,
+        cl.db,
+        cl.root.hub,
+        mut e0.book,
+        now,
+    ) {
+        let _ = route_receive(mut e0, mut cl.root.hub, order, signature)
+    }
     for (order, signature) in route_mail(cl.b.incoming) {
         if let Some(done) = route_receive(mut e1, mut cl.b.hub, order, signature) {
             live.send(mut cl.b.hub, 0, 0, RouteSettled(done.0, done.1, done.2, done.3))
@@ -421,6 +453,51 @@ fn fleet_route_grants_same_host_synthetic(
     let _ = task.join(take again2)
     assert(place_data_remote.take_remote_refusals(mut e2.client) == [(b"orders", PlaceDataDenied)])
     assert(list.len(e1.frames) == 2 && list.len(e1.opened) == 2)
+    assert(
+        place_data_remote.apply_route_order(
+            mut e1.book,
+            mut cl.b.hub,
+            mut e1.client,
+            0,
+            GrantRoute(clone(first2.grant)),
+            first2.signature,
+        )
+            == RouteStale,
+    )
+
+    e1.book = route_fresh_book(random)
+    e1.learned = 0
+    list.clear(mut e1.applied)
+    let replayed = place_data_remote.apply_route_order(
+        mut e1.book,
+        mut cl.b.hub,
+        mut e1.client,
+        0,
+        GrantRoute(clone(first2.grant)),
+        first2.signature,
+    )
+    assert(replayed == RouteUnconfirmed)
+    let (take replay2, replay2_rx) = route_dial(tasks, d2, clock, b"y2", false)
+    let restarted = host.mono_ns(clock)
+    let mut denied = false
+    while !denied || e1.learned == 0 || !route_applied(e1, first0.grant) {
+        route_turn(mut cl, mut e0, mut e1, mut e2, d0, d2)
+        if let Ok(note) = channel.try_receive(replay2_rx) {
+            let DialRefused(_) = note else {
+                fail("a restarted helper revived a revoked route")
+            }
+            denied = true
+        }
+        check_time(clock, restarted, "the restarted helper did not relearn its routes")
+    }
+    let _ = task.join(take replay2)
+    assert(place_data_remote.take_remote_refusals(mut e2.client) == [(b"orders", PlaceDataDenied)])
+    assert(list.len(e1.frames) == 2 && list.len(e1.opened) == 2)
+    for (applied, outcome) in e1.applied {
+        if let GrantRoute(grant) = applied {
+            assert(grant == first0.grant || outcome != RouteApplied)
+        }
+    }
     assert(
         place_data_remote.apply_route_order(
             mut e1.book,
