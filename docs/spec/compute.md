@@ -664,6 +664,10 @@ kind. A receiver resets a stream whose kind byte is unknown, whose length exceed
 `host.compute.transport.frame_bytes`, or whose frame fails to decode. Any other ALPN is
 refused. There is no version negotiation inside a link.
 
+A stream belongs to the connection that opened it. When a Compute link is lost, its
+streams end with it, and a send, read or reset addressed to one of them is refused even
+after a replacement link reuses the same stream number.
+
 ### Bursts and the two clocks
 
 A **Compute packet** is a packet of a Compute link that carries stream data, including a
