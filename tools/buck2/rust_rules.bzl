@@ -259,10 +259,10 @@ RUNTIME_CLIPPY_LINTS = ["-Dclippy::" + lint for lint in ["disallowed_methods", "
 def component_target(label):
     return label + "-component"
 
-def _component_deps(deps):
+def _check_identity_deps(deps):
     identities = [dep for dep in deps if dep == "//:hirsel-compiler-id" or dep.startswith("//:hirsel-compiler-id-features-")]
     if len(identities) != 1:
-        fail("the component producer requires exactly one compiler identity")
+        fail("expected exactly one compiler identity")
     return [component_target(dep) if dep == identities[0] else dep for dep in deps]
 
 _PACKAGE_PROGRAMS = {
@@ -472,7 +472,7 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
                 "//:compiler-identity[checker]": "crates/hirsel-compiler-id/checker.digest",
                 "//:compiler-identity[darwin-aarch64]": "crates/hirsel-compiler-id/darwin-aarch64.digest",
             },
-            "rustc_flags": _flags(manifest_dir, target = name) + ["--cfg=hirsel_component_producer"],
+            "rustc_flags": _flags(manifest_dir, target = name) + ["--cfg=hirsel_check_identity"],
         }
     _rust(
         native.rust_library,
@@ -509,8 +509,10 @@ def hirsel_binary(name, bin_name, crate, crate_root, srcs, features, deps, manif
     if name == "hirsel-cli-bin-hirsel":
         # Only the bootstrap compiler must interpret validation rules. It emits
         # the archive that the shipped compiler links and includes in its identity.
-        component = {"deps": _component_deps(deps), "rustc_flags": flags}
+        component = {"deps": _check_identity_deps(deps), "rustc_flags": flags}
         flags = flags + ["--cfg=hirsel_native_settings"] + _DECODE_LINK
+    elif bin_name == "hirsel-worker":
+        deps = _check_identity_deps(deps)
     _rust(
         native.rust_binary,
         name = name,
