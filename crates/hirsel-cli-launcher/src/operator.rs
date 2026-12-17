@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 mod wire;
 pub use wire::{InlineBytes, StoreClaim};
-include!(concat!(env!("OUT_DIR"), "/operator_wire.rs"));
+include!(concat!("../operator_wire.", "rs"));
 
 impl InstallPlan {
     pub fn stack_name(&self) -> String {

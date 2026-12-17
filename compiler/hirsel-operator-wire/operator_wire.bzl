@@ -1,13 +1,20 @@
 """Generate the launcher and compiler identity input from one pinned program."""
 
+OPERATOR_WIRE_MAPPED_SRCS = {
+    "//:operator-wire[source]": "crates/hirsel-cli-launcher/operator_wire.rs",
+}
+
 def _operator_wire_impl(ctx):
-    out = ctx.actions.declare_output("OUT_DIR", dir = True)
+    out = ctx.actions.declare_output("wire", dir = True)
     ctx.actions.run(
         cmd_args(ctx.attrs.producer[DefaultInfo].default_outputs[0], "--operator-wire",
                  ctx.attrs.program, ctx.attrs.digest, out.as_output(), ctx.attrs.schemas),
         category = "operator_wire",
     )
-    return [DefaultInfo(default_output = out)]
+    return [DefaultInfo(
+        default_output = out,
+        sub_targets = {"source": [DefaultInfo(default_output = out.project("operator_wire.rs"))]},
+    )]
 
 _operator_wire = rule(
     impl = _operator_wire_impl,
