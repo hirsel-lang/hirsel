@@ -21,7 +21,7 @@ pub use read::{
     InstallEntry, Malformed, Module, PinnedDescriptor, PrepareRecipe, RegistrationKind,
     ServingRecipe, has_bindings_getter,
 };
-pub use rows::{ROWS, private_runner_row, registered_row};
+pub use rows::{ROWS, abi, private_runner_row, registered_row, rows_digest};
 
 #[cfg(test)]
 hirsel_guard::install!();
@@ -96,25 +96,9 @@ pub fn row(symbol: &str) -> Option<u32> {
         .map(|i| i as u32)
 }
 
-pub fn rows_digest() -> ContentHash {
-    let classes: Vec<[u8; 1]> = ROWS.iter().map(|(_, c)| [*c as u8]).collect();
-    let parts = ROWS
-        .iter()
-        .zip(&classes)
-        .flat_map(|((name, _), class)| [name.as_bytes(), &class[..]]);
-    ContentHash::of_parts("hirsel.mod-rows.v1", parts)
-}
-
 /// The runtime ABI revision: the layouts and calling rules loaded code shares with the
 /// runtime. A change to either adds one.
 pub const ABI: u32 = 21;
-
-pub fn abi() -> ContentHash {
-    ContentHash::of_parts(
-        "hirsel.mod-abi.v1",
-        [&ABI.to_le_bytes()[..], &rows_digest().0],
-    )
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
