@@ -666,10 +666,93 @@ fn step_fleet_bridge(mut b: FleetBridge, take event: FleetEvent) -> bool waits {
     }
 }
 
-fn serve_fleet_bridge(take job: (Socket, FrontDirectory, Tasks, Clock)) waits {
-    let (take socket, take directory, tasks, clock) = take job
-    let (take input, take output) = net.split(take socket)
+type FleetBridgeJob: send {
+    socket: Socket,
+    directory: FrontDirectory,
+    tasks: Tasks,
+    clock: Clock,
+    events: Sender[FleetEvent],
+    incoming: Receiver[FleetEvent],
+    stopped: Latest[bool],
+}
+
+type FleetStream {
+    transfer: u64,
+    active: Option[(Latest[bool], Sender[FleetEvent], Task[()])],
+}
+
+fn fleet_bridge_job(
+    take socket: Socket,
+    directory: FrontDirectory,
+    tasks: Tasks,
+    clock: Clock,
+) -> FleetBridgeJob {
     let (events, incoming): (Sender[FleetEvent], Receiver[FleetEvent]) = channel.new(8u64)
+    FleetBridgeJob(
+        socket: take socket,
+        directory: share_directory(directory),
+        tasks,
+        clock,
+        events: take events,
+        incoming: take incoming,
+        stopped: latest.new(arc.new(false)),
+    )
+}
+
+fn stop_fleet_stream(mut fleet: FleetStream) waits {
+    if let Some((take stopped, take wake, take running)) = replace(mut fleet.active, None) {
+        latest.publish(stopped, arc.new(true))
+        // wake-only: a full queue already wakes the bridge to read the stop flag.
+        let _ = channel.try_send(wake, FleetLost)
+        let _ = task.join(take running)
+    }
+}
+
+fn attach_fleet_stream(
+    mut fleet: FleetStream,
+    transfer: u64,
+    take socket: Socket,
+    directory: FrontDirectory,
+    tasks: Tasks,
+    clock: Clock,
+) -> u8 waits {
+    if transfer <= fleet.transfer {
+        return INGRESS_REFUSED
+    }
+    stop_fleet_stream(mut fleet)
+    fleet.transfer = transfer
+    let job = fleet_bridge_job(take socket, directory, tasks, clock)
+    let stopped = latest.handle(job.stopped)
+    let wake = channel.sender(job.events)
+    let Ok(
+        take running,
+    ) = task.try_spawn(tasks, bytes FLEET_BRIDGE_BYTES, take job, serve_fleet_bridge) else {
+        return INGRESS_REFUSED
+    }
+    fleet.active = Some((take stopped, take wake, take running))
+    INGRESS_ATTACHED
+}
+
+pub fn serve_fleet_ingress(
+    take socket: Socket,
+    directory: FrontDirectory,
+    tasks: Tasks,
+    clock: Clock,
+) waits {
+    serve_fleet_bridge(fleet_bridge_job(take socket, directory, tasks, clock))
+}
+
+fn serve_fleet_bridge(take job: FleetBridgeJob) waits {
+    let FleetBridgeJob(
+        socket: take socket,
+        directory: take directory,
+        tasks,
+        clock,
+        events: take events,
+        incoming: take incoming,
+        stopped: take stopped,
+    ) = take job
+    let (take input, take output) = net.split(take socket)
     let reading = task.spawn(
         tasks,
         bytes 2097152u64,
@@ -709,8 +792,11 @@ fn serve_fleet_bridge(take job: (Socket, FrontDirectory, Tasks, Clock)) waits {
             At(clock, next)
         }
         match channel.receive_until(incoming, until) {
-            Ok(take event) => if !step_fleet_bridge(mut b, take event) {
-                break
+            Ok(take event) => {
+                let retired: bool = latest.read(stopped)
+                if retired || !step_fleet_bridge(mut b, take event) {
+                    break
+                }
             },
             Error(Empty) => continue,
             Error(_) => break,
