@@ -66,6 +66,7 @@ impl Files {
 }
 
 pub struct Portable {
+    publications: Vec<super::Publication>,
     permissions: BTreeMap<String, Vec<super::PermissionOffer>>,
     pub(super) record: Vec<u8>,
     pub(super) files: Files,
@@ -84,6 +85,9 @@ impl Portable {
     }
     pub fn requirements(&self) -> &Requirements {
         &self.requirements
+    }
+    pub fn publications(&self) -> &[super::Publication] {
+        &self.publications
     }
     pub fn permissions(&self) -> &BTreeMap<String, Vec<super::PermissionOffer>> {
         &self.permissions
@@ -107,7 +111,11 @@ fn selector(path: &Path) -> Result<String> {
     .to_owned())
 }
 
-fn declarations(plan: &CheckedPlan, manifests: &BTreeMap<String, Hash>) -> DeclarationDigest {
+fn declarations(
+    plan: &CheckedPlan,
+    manifests: &BTreeMap<String, Hash>,
+    publications: &[super::Publication],
+) -> DeclarationDigest {
     let mut out = Output::default();
     out.text(&plan.key);
     out.sorted(plan.release.sites.iter().map(|(key, s)| {
@@ -213,6 +221,7 @@ fn declarations(plan: &CheckedPlan, manifests: &BTreeMap<String, Hash>) -> Decla
         row.0
     }));
     super::permissions::encode(&plan.release.permissions, &mut out);
+    super::publication::encode(publications, &mut out);
     DeclarationDigest(hash("hirsel.app-declaration.v1", &out.0))
 }
 
@@ -516,7 +525,8 @@ fn collect(capture: &mut Capture, plan: &CheckedPlan) -> Result<Portable> {
         };
         members.insert(key, root);
     }
-    let declarations = declarations(plan, &manifests);
+    let publications = super::publication::collect(capture, plan, &files)?;
+    let declarations = declarations(plan, &manifests, &publications);
     let mut out = Output::default();
     out.number(1);
     out.fixed(&requirements.encode());
@@ -534,6 +544,7 @@ fn collect(capture: &mut Capture, plan: &CheckedPlan) -> Result<Portable> {
     files.encode(&mut out);
     out.fixed(&declarations.0);
     Ok(Portable {
+        publications,
         permissions: plan.release.permissions.clone(),
         record: out.0,
         files,

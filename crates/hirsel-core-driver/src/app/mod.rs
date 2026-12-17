@@ -125,6 +125,7 @@ pub enum Kind {
     LocalProgram,
     Grants,
     RootLimit,
+    Publication,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -323,6 +324,8 @@ pub struct CheckedPlan {
 
 mod discovery;
 pub mod distribution;
+mod publication_grants;
+pub use publication_grants::publication_grants;
 mod inventory;
 pub use inventory::{class_grants, grant_text};
 mod plan;

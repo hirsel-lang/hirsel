@@ -30,7 +30,14 @@ manager and pinned code. A declaration alone never opens an ingress.
 A class names its manager, template, code policy, limits, room and fork
 policy. Any pinned use requires a template recipe. A template used only
 through `published` may provide a manifest with explicit grants and no
-executable. Use `template_sdk_from` to name the separate source package.
+executable. A ceiling alone cannot authorize a child. Use
+`publication(manager, param, child)` to bind a Published class to a captured
+Place with an exposed Runner interface. Declare the child with `local` as
+a source input. It cannot be a hosted root. The manager needs a matching
+`places.Places` parameter. A publication binds the
+child source tree, requested grants, immutable assets and its checked offers.
+A pinned template cannot also supply this binding. Use `template_sdk_from`
+to name the separate source package.
 
 `project` checks the complete value and returns decisions referring to
 the flattened declarations. Composition and projection are pure. They

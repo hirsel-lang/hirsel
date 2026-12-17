@@ -80,7 +80,6 @@ fn validate(member: &str, interfaces: &BTreeSet<&str>, rows: &[PermissionOffer])
     if rows.len() > 64 {
         return Err("more than 64 permission offers".into());
     }
-    let mut identities = BTreeSet::new();
     let mut previous = None;
     for offer in rows {
         if offer.member != member
@@ -93,10 +92,6 @@ fn validate(member: &str, interfaces: &BTreeSet<&str>, rows: &[PermissionOffer])
                 "invalid permission member, interface or key for {member}"
             ));
         }
-        let key = (offer.key.len(), &offer.key);
-        if previous.replace(key).is_some_and(|p| p >= key) || !identities.insert(&offer.identity) {
-            return Err(format!("duplicate or unordered permission {}", offer.key));
-        }
         if !(1..=1024).contains(&offer.identity.len())
             || (offer.kind == PermissionKind::Transact) != offer.recovery.is_some()
             || !(1..=262144).contains(&offer.args_max)
@@ -107,6 +102,14 @@ fn validate(member: &str, interfaces: &BTreeSet<&str>, rows: &[PermissionOffer])
         {
             return Err(format!("invalid permission {}", offer.key));
         }
+        let mut key = Output::default();
+        key.text(&offer.key);
+        key.text(&offer.interface);
+        key.bytes(&offer.identity);
+        if previous.as_ref().is_some_and(|p| p >= &key.0) {
+            return Err(format!("duplicate or unordered permission {}", offer.key));
+        }
+        previous = Some(key.0);
     }
     Ok(())
 }
@@ -234,4 +237,47 @@ struct Proof {
     package: PackageId,
     entry: Option<DefPath>,
     offers: Option<Vec<PermissionOffer>>,
+}
+
+#[test]
+fn permission_order_compares_encoded_binding_tuples() {
+    let offer = |key: &str, interface: &str, n: usize| PermissionOffer {
+        key: key.into(),
+        member: "api".into(),
+        interface: interface.into(),
+        identity: vec![3; n],
+        kind: PermissionKind::Compute,
+        recovery: None,
+        args_fp: 0,
+        result_fp: 0,
+        args_max: 1,
+        reply_max: 8192,
+        review: "Read".into(),
+    };
+    let interfaces = BTreeSet::from(["z", "aa"]);
+    let valid = [
+        offer("z", "z", 256),
+        offer("z", "z", 255),
+        offer("z", "aa", 256),
+        offer("aa", "z", 256),
+    ];
+    validate("api", &interfaces, &valid).unwrap();
+    for pair in valid.windows(2) {
+        let [a, b] = pair else {
+            unreachable!("windows(2) yields exactly two offers")
+        };
+        assert!(
+            validate("api", &interfaces, &[b.clone(), a.clone()])
+                .unwrap_err()
+                .contains("unordered")
+        );
+    }
+    let mut different = valid[0].clone();
+    different.review = "Other limit".into();
+    different.args_max = 2;
+    assert!(
+        validate("api", &interfaces, &[valid[0].clone(), different])
+            .unwrap_err()
+            .contains("duplicate")
+    );
 }

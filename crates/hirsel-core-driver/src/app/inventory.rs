@@ -106,6 +106,7 @@ impl Package {
             Kind::Entry
                 | Kind::LocalProgram
                 | Kind::Host
+                | Kind::Publication
                 | Kind::Local
                 | Kind::Job
                 | Kind::Assets
@@ -118,7 +119,7 @@ impl Package {
             let (entry, parameters) = if function.is_empty()
                 && matches!(
                     r.kind,
-                    Kind::Host | Kind::Local | Kind::Job | Kind::PlaceAssets
+                    Kind::Host | Kind::Local | Kind::Job | Kind::PlaceAssets | Kind::Publication
                 )
                 && let Some((name, params)) = &self.hosted
             {
@@ -139,6 +140,19 @@ impl Package {
                         .ok_or("missing public entry")?,
                 )
             };
+            if r.kind == Kind::Publication
+                && (!parameters
+                    .iter()
+                    .any(|(param, ty)| param == &r.slot && ty == "places.Places")
+                    || self
+                        .grants
+                        .iter()
+                        .any(|g| matches!(g,Grant::Places{parameter,..} if parameter == &r.slot)))
+            {
+                return Err(
+                    "publication requires a matching Places parameter on the manager".into(),
+                );
+            }
             if matches!(r.kind, Kind::Assets | Kind::PlaceAssets) {
                 let index = parameters
                     .iter()
