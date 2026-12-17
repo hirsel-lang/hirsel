@@ -523,13 +523,8 @@ fn native_kit_missing_consumed_input_refuses_and_unconsumed_omission_admits() {
             out.path(),
         );
         if role == (Role::DirectLayout { standalone: true }) {
-            assert!(matches!(
-                result,
-                Err(NativeRunRefusal::Kit(KitRefusal::MissingInput {
-                    side: Side::Target,
-                    input: KitInput::TargetShell,
-                }))
-            ));
+            // Admitted, then refused: the compiler's standalone writer owns this role.
+            assert!(matches!(result, Err(NativeRunRefusal::Standalone)));
             assert!(provider.calls.is_empty());
             assert!(listing(out.path()).is_empty());
         } else {

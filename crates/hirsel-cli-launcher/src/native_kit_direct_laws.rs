@@ -65,13 +65,8 @@ fn native_kit_direct_roles_run_as_operations_10_and_11_without_engine_or_linker(
             let admitted = admit_edge(role, HOST, OUTPUT, &edge, &producer, Some(&target)).unwrap();
             assert_eq!(admitted.role.operation().tag(), wire);
             assert_eq!(admitted.input_digests(), expected);
-            assert!(matches!(
-                outcome,
-                Err(NativeRunRefusal::Kit(KitRefusal::MissingInput {
-                    side: Side::Target,
-                    input: KitInput::TargetShell,
-                }))
-            ));
+            // Admitted, then refused: the compiler's standalone writer owns this role.
+            assert!(matches!(outcome, Err(NativeRunRefusal::Standalone)));
             assert!(provider.calls.is_empty());
             assert!(listing(out.path()).is_empty());
             continue;
