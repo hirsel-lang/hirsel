@@ -13,6 +13,10 @@ use crate::profile::Result;
 pub(crate) use crate::record::{CPU_CLOCK, Event, Kind, Mapping, RUNTIME, Record, Sample};
 use crate::unwind::Registers;
 
+mod buffer;
+pub(super) use buffer::Plan;
+use buffer::{BASE_PAGES, Pressure, Rings, page_size};
+
 const RECORD_ID: u64 = (1 << 1) | (1 << 2) | (1 << 7); // TID, TIME, CPU
 const SAMPLE_FIELDS: u64 = RECORD_ID | (1 << 0) // IP
     | (1 << 5) // CALLCHAIN
@@ -133,6 +137,9 @@ pub(crate) fn validate_settings(freq: u64, bytes: Option<u32>) -> Result<()> {
 }
 
 pub(crate) fn open_error(err: io::Error, event: Event) -> String {
+    if err.raw_os_error().is_none() {
+        return format!("perf({}): {err}", event.name);
+    }
     let mut result = format!("perf_event_open({}): {err}", event.name);
     match err.raw_os_error() {
         Some(libc::EACCES | libc::EPERM | libc::ENOSYS) => {
@@ -186,12 +193,9 @@ pub(crate) struct PerfSettings {
 /// PERF_RECORD_LOST, which the profile reports as samples_lost.
 const BACKLOG_BYTES: usize = 64 << 20;
 
-/// The perf rings of one capture. A drain thread empties them as they fill,
-/// as `perf record` does, so the importer's unwinding and symbolization never
-/// hold up the kernel's producer: each ring holds only a few samples of
-/// copied user stack.
 pub(crate) struct PerfGroup {
-    rings: Arc<Mutex<Vec<Ring>>>,
+    rings: Arc<Mutex<Rings>>,
+    pub(super) plan: Option<Plan>,
     backlog: Arc<Backlog>,
     drain: Option<JoinHandle<()>>,
     sorter: EventSorter,
@@ -227,10 +231,11 @@ fn record_bytes(record: &Record) -> usize {
         }
 }
 
-fn poll_rings(rings: &Mutex<Vec<Ring>>, timeout: libc::c_int) -> io::Result<()> {
+fn poll_rings(rings: &Mutex<Rings>, timeout: libc::c_int) -> io::Result<()> {
     let mut fds: Vec<_> = lock(rings)
+        .live
         .iter()
-        .map(|ring| libc::pollfd {
+        .map(|(ring, _)| libc::pollfd {
             fd: ring.fd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
@@ -247,14 +252,12 @@ fn poll_rings(rings: &Mutex<Vec<Ring>>, timeout: libc::c_int) -> io::Result<()> 
     Ok(())
 }
 
-fn drain(rings: &Mutex<Vec<Ring>>, backlog: &Backlog) -> Result<()> {
+fn drain(rings: &Mutex<Rings>, backlog: &Backlog) -> Result<()> {
     loop {
         poll_rings(rings, 10)?;
         let watermark = monotonic_ns()?;
         let mut records = Vec::new();
-        for ring in lock(rings).iter_mut() {
-            ring.read(&mut records)?;
-        }
+        lock(rings).read(&mut records)?;
         if records.is_empty() {
             // An exited target's ring polls as hung up until the group drops it.
             std::thread::sleep(Duration::from_millis(1));
@@ -283,10 +286,20 @@ impl PerfGroup {
     pub(crate) fn new() -> Self {
         Self {
             rings: Arc::default(),
+            plan: None,
             backlog: Arc::default(),
             drain: None,
             sorter: EventSorter::default(),
         }
+    }
+
+    pub(super) fn store_buffers(
+        &self,
+        db: &rusqlite::Connection,
+        stack: Option<u32>,
+        lost: u64,
+    ) -> Result<()> {
+        lock(&self.rings).store(db, self.plan, stack.unwrap_or(STACK_BYTES), lost)
     }
 
     fn start(&mut self) -> io::Result<()> {
@@ -334,8 +347,10 @@ impl PerfGroup {
     pub(crate) fn open_tracking(&mut self, tid: i32) -> io::Result<()> {
         self.add(tid, -1, TRACKING, None)?;
         lock(&self.rings)
+            .live
             .last()
             .expect("new tracking ring")
+            .0
             .control(PERF_ENABLE)
     }
 
@@ -346,7 +361,13 @@ impl PerfGroup {
         event: Event,
         settings: Option<PerfSettings>,
     ) -> io::Result<()> {
-        lock(&self.rings).push(Ring::open(tid, cpu, event, settings)?);
+        let pages = self.plan.map_or(BASE_PAGES, |p| p.pages);
+        let ring = Ring::open_pages(tid, cpu, event, settings, pages)?;
+        {
+            let mut rings = lock(&self.rings);
+            rings.live.push((ring, cpu));
+            rings.peak_rings = rings.peak_rings.max(rings.live.len());
+        }
         // Drain from the first ring on, before the target runs.
         self.start()
     }
@@ -372,9 +393,7 @@ impl PerfGroup {
         }
         self.sorter.pending.extend(records);
         if done {
-            for ring in lock(&self.rings).iter_mut() {
-                ring.read(&mut self.sorter.pending)?;
-            }
+            lock(&self.rings).read(&mut self.sorter.pending)?;
         }
         Ok(self.sorter.advance(watermark, done))
     }
@@ -393,33 +412,33 @@ impl PerfGroup {
     }
 
     pub(crate) fn enable(&self, from: usize) -> io::Result<()> {
-        for ring in &lock(&self.rings)[from..] {
+        for (ring, _) in &lock(&self.rings).live[from..] {
             ring.control(PERF_ENABLE)?;
         }
         Ok(())
     }
 
     pub(crate) fn size(&self) -> usize {
-        lock(&self.rings).len()
+        lock(&self.rings).live.len()
     }
 
     pub(crate) fn disable(&self) -> io::Result<()> {
-        for ring in lock(&self.rings).iter() {
+        for (ring, _) in &lock(&self.rings).live {
             ring.control(PERF_DISABLE)?;
         }
         Ok(())
     }
     pub(crate) fn truncate(&mut self, len: usize) {
-        lock(&self.rings).truncate(len);
+        lock(&self.rings).live.truncate(len);
     }
 
     pub(crate) fn remove_tid(&mut self, tid: u32) -> Result<()> {
         let mut rings = lock(&self.rings);
         let mut index = 0;
-        while index < rings.len() {
-            if rings[index].tid as u32 == tid {
-                let mut ring = rings.swap_remove(index);
-                ring.read(&mut self.sorter.pending)?;
+        while index < rings.live.len() {
+            if rings.live[index].0.tid as u32 == tid {
+                let (mut ring, cpu) = rings.live.swap_remove(index);
+                ring.read(cpu, &mut rings.pressure, &mut self.sorter.pending)?;
             } else {
                 index += 1;
             }
@@ -457,6 +476,17 @@ impl Ring {
         cpu: i32,
         event: Event,
         settings: Option<PerfSettings>,
+    ) -> io::Result<Self> {
+        let pages = Self::rolling_pages(settings.is_none() && cpu != -1);
+        Self::open_pages(tid, cpu, event, settings, pages)
+    }
+
+    fn open_pages(
+        tid: i32,
+        cpu: i32,
+        event: Event,
+        settings: Option<PerfSettings>,
+        pages: usize,
     ) -> io::Result<Self> {
         let mut flags = (1 << 0) | (1 << 6) | (1 << 18) | (1 << 25);
         if !settings.as_ref().is_some_and(|settings| settings.kernel) {
@@ -517,21 +547,20 @@ impl Ring {
         }
         // SAFETY: a successful syscall transfers the descriptor to this process.
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        Self::map(tid, fd, event, lifetime)
+        Self::map(tid, fd, event, pages)
+    }
+
+    fn rolling_pages(lifetime: bool) -> usize {
+        if lifetime { 4 } else { BASE_PAGES }
     }
 
     pub(crate) fn mapped_bytes(lifetime: bool) -> io::Result<usize> {
-        // SAFETY: sysconf has no pointer argument.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let page = usize::try_from(page).map_err(|_| io::Error::last_os_error())?;
-        Ok(page * if lifetime { 5 } else { 65 })
+        Ok(page_size()? * (1 + Self::rolling_pages(lifetime)))
     }
 
-    fn map(tid: i32, fd: OwnedFd, event: Event, lifetime: bool) -> io::Result<Self> {
-        // SAFETY: sysconf has no pointer argument.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let page = usize::try_from(page).map_err(|_| io::Error::last_os_error())?;
-        let map_len = Self::mapped_bytes(lifetime)?;
+    fn map(tid: i32, fd: OwnedFd, event: Event, pages: usize) -> io::Result<Self> {
+        let page = page_size()?;
+        let map_len = page * (1 + pages);
         // SAFETY: this maps the kernel-owned perf metadata and ring at offset zero.
         let raw = unsafe {
             libc::mmap(
@@ -544,7 +573,7 @@ impl Ring {
             )
         };
         if raw == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+            return Err(buffer::map_error(io::Error::last_os_error(), map_len));
         }
         let base: NonNull<u8> = NonNull::new(raw.cast()).expect("mmap with a null hint");
         // SAFETY: the mapping is live, page-aligned, and both fields lie in its metadata page.
@@ -564,7 +593,7 @@ impl Ring {
             tail: 0,
             event,
         };
-        if offset < page || !size.is_power_of_two() || offset.checked_add(size) != Some(map_len) {
+        if offset != page || !size.is_power_of_two() || offset.checked_add(size) != Some(map_len) {
             return Err(io::Error::other("unexpected perf mmap ring layout"));
         }
         Ok(ring)
@@ -590,25 +619,33 @@ impl Ring {
         }
     }
 
-    fn read(&mut self, records: &mut Vec<Record>) -> Result<()> {
+    fn read(&mut self, cpu: i32, pressure: &mut Pressure, records: &mut Vec<Record>) -> Result<()> {
         let event = self.event;
-        self.visit(&mut Vec::new(), |kind, misc, payload| {
+        let pending = self.visit(&mut Vec::new(), |kind, misc, payload| {
             if let Some(record) = decode(kind, misc, payload, event)? {
+                pressure.record(cpu, event, &record)?;
                 records.push(record);
             }
             Ok(())
-        })
+        })?;
+        if pending > pressure.peak {
+            pressure.peak = pending;
+            pressure.peak_cpu = u32::try_from(cpu).ok();
+            pressure.peak_event = Some(event.name);
+        }
+        Ok(())
     }
 
     pub(crate) fn visit(
         &mut self,
         payload: &mut Vec<u8>,
         mut visit: impl FnMut(u32, u16, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         // SAFETY: the aligned ABI fields live in the metadata page.
         let head = unsafe { AtomicU64::from_ptr(self.base.as_ptr().add(HEAD).cast()) }
             .load(Ordering::Acquire);
-        if head.wrapping_sub(self.tail) > self.data_size as u64 {
+        let pending = head.wrapping_sub(self.tail);
+        if pending > self.data_size as u64 {
             return Err("invalid kernel perf ring head".into());
         }
         loop {
@@ -635,7 +672,7 @@ impl Ring {
         // SAFETY: tail is an aligned, writable ABI field in the metadata page.
         unsafe { AtomicU64::from_ptr(self.base.as_ptr().add(TAIL).cast()) }
             .store(self.tail, Ordering::Release);
-        Ok(())
+        Ok(pending as usize)
     }
 }
 
@@ -861,124 +898,4 @@ pub(crate) fn decode(kind: u32, misc: u16, bytes: &[u8], event: Event) -> Result
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    pub(crate) fn deny_perf() {
-        // The child blocks one syscall and leaves the host's perf policy intact.
-        let mut instructions = [
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            }, // seccomp_data.nr
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 1,
-                k: libc::SYS_perf_event_open as u32,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ALLOW,
-            },
-        ];
-        let program = libc::sock_fprog {
-            len: instructions.len() as u16,
-            filter: instructions.as_mut_ptr(),
-        };
-        // SAFETY: the filter points to initialized instructions. The changes
-        // apply to this isolated test thread and its descendants.
-        unsafe {
-            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-            assert_eq!(
-                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
-                0
-            );
-        }
-    }
-
-    #[test]
-    fn decodes_the_probe_register_and_the_following_stack_bytes() {
-        #[cfg(target_arch = "x86_64")]
-        let regs = [0x8000, 0x7000, 0x2000, 0x6000];
-        #[cfg(target_arch = "aarch64")]
-        let regs = [0x6000, 0x8000, 0x3000, 0x7000, 0x2000];
-        let pid_tid = (1u64 << 32) | 1;
-        let payload: Vec<u8> = [0x2000, pid_tid, 1, 0, 17, 0, 2]
-            .into_iter()
-            .chain(regs)
-            .chain([8, 0xaaff, 8])
-            .flat_map(u64::to_ne_bytes)
-            .collect();
-        let Kind::Sample(sample) = decode(9, 2, &payload, CPU_CLOCK).unwrap().unwrap().kind else {
-            panic!("expected a CPU sample");
-        };
-        let registers = sample.registers.unwrap();
-        assert_eq!(
-            (registers.pc, registers.sp, registers.fp, registers.probe),
-            (0x2000, 0x7000, Some(0x8000), Some(0x6000))
-        );
-        #[cfg(target_arch = "x86_64")]
-        assert_eq!(registers.link, Some(0x2000));
-        #[cfg(target_arch = "aarch64")]
-        assert_eq!(registers.link, Some(0x3000));
-        assert_eq!(sample.stack, 0xaaffu64.to_ne_bytes());
-    }
-
-    #[test]
-    fn perf_permission_errors_include_host_settings_for_a_blocked_syscall() {
-        const CASE: &str = "host::linux::perf::tests::perf_permission_errors_include_host_settings_for_a_blocked_syscall";
-        const CHILD: &str = "HIRSEL_PROF_TEST_PERF_DENIED";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([CASE, "--exact", "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            // Verify the child executed this body rather than reporting an empty filter.
-            assert!(String::from_utf8_lossy(&output.stdout).contains("checked perf refusal"));
-            return;
-        }
-
-        deny_perf();
-        let mut group = PerfGroup::new();
-        let failure = group
-            .open(
-                0,
-                -1,
-                CPU_CLOCK,
-                PerfSettings {
-                    freq: 997,
-                    stack_bytes: 32768,
-                    kernel: false,
-                    sideband: false,
-                    enable_on_exec: false,
-                },
-            )
-            .unwrap_err();
-        assert_eq!(failure.raw_os_error(), Some(libc::EACCES));
-        let diagnostic = open_error(failure, CPU_CLOCK);
-        assert!(diagnostic.contains("perf_event_paranoid="), "{diagnostic}");
-        assert!(
-            diagnostic.contains("seccomp filter is active"),
-            "{diagnostic}"
-        );
-        assert!(diagnostic.contains("CAP_PERFMON"), "{diagnostic}");
-        println!("checked perf refusal");
-    }
-}
+pub(crate) mod tests;

@@ -155,6 +155,27 @@ diagnostic in `fallback_reason`.
 Sampling uses `CLOCK_MONOTONIC`, per-CPU mmap rings and a timestamp merge across CPUs. The
 capture records kernel-reported losses. The observer binds [CPU frequency](../operator-settings.md#host-prof-cpu-hz) and [Linux stack bytes](../operator-settings.md#host-prof-stack-bytes) at capture start.
 
+Full Linux captures choose power-of-two data pages per ring from the stack
+copy size and frequency. Growth above 64 data pages accounts for all CPU
+and event mappings, including their metadata pages, available memory and
+the estimated perf locked-memory allowance. Attach reserves room for new
+threads up to the descriptor limit. If a larger mapping cannot be funded,
+the profiler tries smaller rings down to 64 pages before sampling, keeping
+the same stacks, frequency and event selection. Rolling captures use their
+own recorder budget.
+
+When present, the `perf_buffers` JSON value in `run_meta` appears as an
+object in summary quality. It reports target and actual data bytes per ring,
+the growth budget and limiting reason, peak simultaneous rings and mapped
+bytes, and the highest pending byte count and fill fraction observed at a
+drain. A burst can fill a ring between observations. The `losses` list
+groups kernel-reported lost records by ring CPU and event. A migrating
+thread's ring has a null CPU because the reporting CPU can differ from
+the CPU that lost records. A ring may also carry metadata. Its event
+identifies the stream, not the contents of each missing record.
+`samples_lost` remains the sum. When there is loss, `perf_loss_advice`
+describes ways to reduce pressure and the risk of stack truncation.
+
 The default event is `cycles`. The profiler uses `cpu-clock` if the PMU lacks
 hardware cycles and records the reason in `fallback_reason`. Each `--pmu`
 event contributes its own samples. Each `cpu_sample` row stores one

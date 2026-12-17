@@ -233,6 +233,15 @@ pub(crate) fn quality(db: &Connection) -> Result<Value> {
         header.insert("loss_ledger_entries".into(), unsigned(entries));
         header.insert("loss_ledger_total".into(), unsigned(total_loss));
     }
+    if let Some(raw) = header.get("perf_buffers") {
+        let buffers: Value = serde_json::from_str(raw.as_str().ok_or("invalid perf buffers")?)?;
+        if lost != 0 {
+            header.insert("perf_loss_advice".into(), json!(
+                "Loss counts kernel records, which can include metadata. Try fewer --pmu events or a lower host.prof.cpu_hz. Check available memory and the perf locked-memory allowance. Smaller host.prof.stack_bytes can truncate stacks. Check stacks_truncated and unwind_failed."
+            ));
+        }
+        header.insert("perf_buffers".into(), buffers);
+    }
     let received_and_lost = total as f64 + lost as f64;
     let lost_fraction = (received_and_lost > 0.0).then(|| lost as f64 / received_and_lost);
     if header.contains_key("runtime_events_retained") {

@@ -143,6 +143,7 @@ pub fn attach(
     let missing_sources = import.missing_sources();
     let samples_lost = import.samples_lost;
     drop(import);
+    group.store_buffers(profile.connection(), options.stack_bytes, samples_lost)?;
     finish(
         profile,
         Capture {

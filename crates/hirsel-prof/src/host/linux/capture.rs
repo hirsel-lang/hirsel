@@ -130,6 +130,9 @@ pub fn run(
     import.close(end)?;
     let samples_lost = import.samples_lost;
     drop(import);
+    if let Some(group) = &group {
+        group.store_buffers(profile.connection(), options.stack_bytes, samples_lost)?;
+    }
     finish(
         profile,
         Capture {
@@ -156,18 +159,33 @@ pub(super) fn open_perf(
 ) -> Result<(PerfGroup, Vec<Event>, String, bool)> {
     let mut events = perf::events(options.pmu.unwrap_or("cycles"))?;
     let open = |events: &[Event]| {
+        let plan = perf::Plan::sampling(
+            cpus.len(),
+            events.len(),
+            options.freq,
+            options.stack_bytes.unwrap_or(perf::STACK_BYTES),
+            enable_on_exec,
+        )
+        .map_err(|e| (e, events[0]))?;
         let open = |kernel| {
-            let mut group = PerfGroup::new();
-            open_rings(
-                &mut group,
-                pid,
-                cpus,
-                events,
-                options,
-                kernel,
-                enable_on_exec,
-            )?;
-            Ok::<_, (io::Error, Event)>(group)
+            let mut plan = plan;
+            loop {
+                let mut group = PerfGroup::new();
+                group.plan = Some(plan);
+                match open_rings(
+                    &mut group,
+                    pid,
+                    cpus,
+                    events,
+                    options,
+                    kernel,
+                    enable_on_exec,
+                ) {
+                    Ok(()) => return Ok(group),
+                    Err((ref err, _)) if plan.reduce(err) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
         };
         match open(options.kernel) {
             Ok(group) => Ok((group, String::new(), options.kernel)),
@@ -377,6 +395,22 @@ int main(void) {
         fs::remove_file(&source).unwrap();
         let opened = Profile::open(&profile).unwrap();
         assert_eq!(opened.capture_mode(), CaptureMode::Run);
+        let quality = opened.quality().unwrap();
+        let buffers = &quality["perf_buffers"];
+        assert_eq!(
+            buffers["stack_bytes"],
+            if frame_pointers { 65408 } else { 32768 }
+        );
+        assert!(buffers["peak_pending_bytes"].as_u64().unwrap() > 0);
+        assert!(buffers["peak_fill_fraction"].as_f64().unwrap() <= 1.0);
+        assert_eq!(buffers["peak_event"], "cpu-clock");
+        let page = perf::Ring::mapped_bytes(false).unwrap() as u64 / 65;
+        let data = buffers["data_bytes_per_ring"].as_u64().unwrap();
+        assert!(data.is_power_of_two() && data >= 64 * page);
+        assert_eq!(
+            buffers["peak_mapped_bytes"],
+            (data + page) * buffers["peak_rings"].as_u64().unwrap()
+        );
         let db = opened.connection();
         let samples: i64 = db
             .query_row("SELECT count(*) FROM cpu_sample", [], |r| r.get(0))

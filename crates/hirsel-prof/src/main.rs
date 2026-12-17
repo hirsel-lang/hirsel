@@ -260,6 +260,19 @@ fn report_capture(out: &Path) -> Result<()> {
         quality["lost_fraction"],
         quality["unresolved_fraction"],
     );
+    if let Some(buffers) = quality.get("perf_buffers") {
+        eprintln!(
+            "hirsel: perf rings={} data_bytes_per_ring={} peak_mapped_bytes={} peak_pending_bytes={} limited_by={}",
+            buffers["peak_rings"],
+            buffers["data_bytes_per_ring"],
+            buffers["peak_mapped_bytes"],
+            buffers["peak_pending_bytes"],
+            buffers["limited_by"],
+        );
+        if let Some(advice) = quality["perf_loss_advice"].as_str() {
+            eprintln!("hirsel: {} lost. {advice}", quality["samples_lost"]);
+        }
+    }
     if profile.capture_mode() == CaptureMode::Rolling {
         eprintln!(
             "hirsel: rolling snapshot_trigger={} snapshot_ns={} trigger_request={} retained_first_ns={} retained_last_ns={} runtime_events_attempted={} runtime_events_retained={} runtime_events_evicted={} runtime_events_dropped={} runtime_events_omitted={} runtime_workers_active={} runtime_workers_pooled={} trigger_tracking_gaps={} verdict={}",
