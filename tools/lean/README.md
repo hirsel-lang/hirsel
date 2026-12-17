@@ -59,7 +59,9 @@ extractor and its prelude against Hirsel:
   rejects both omitting the frame length and skipping its first byte. Object
   transport and retries stay outside the proof.
 - **Sequence rewrites.** The independent model in `SequenceProofs.lean` checks a
-  proposed rewrite of one sequence line. The input supplies a matched predecessor
+  proposed rewrite of one sequence line. The extracted
+  `store@1/transfer/sequence_successor` accepts exactly when this model publishes
+  the proposed successor. The input supplies a matched predecessor
   with a normalized origin, the first fresh ID, and the target schema count.
   Every accepted nonempty chain advances the row ID while retaining the original
   line and its one distinct allocator ID. A refused step prevents publication of

@@ -1,3 +1,5 @@
+import Generated.Sequence
+
 namespace SequenceProofs
 
 structure Line where
@@ -28,6 +30,17 @@ def publish (source : Line) : List Rewrite → Option Line
 theorem publish_one (source : Line) (r : Rewrite) :
     publish source [r] = some r.target ↔ permitted source r := by
   simp [publish]
+
+theorem successor_iff (source origin counter target first retained initial : UInt32) (schemas : Nat) :
+    store.transfer.sequence_successor source origin counter target first retained initial
+      (decide (schemas = 1)) = true ↔
+    publish ⟨source.toNat, origin.toNat, counter.toNat⟩
+      [⟨⟨target.toNat, first.toNat, retained.toNat⟩, initial.toNat, schemas⟩] =
+      some ⟨target.toNat, first.toNat, retained.toNat⟩ := by
+  rw [publish_one]
+  simp [store.transfer.sequence_successor, permitted, UInt32.lt_iff_toNat_lt,
+    UInt32.le_iff_toNat_le, ← UInt32.toNat_inj]
+  omega
 
 theorem custody (source result : Line) (r : Rewrite) (rs : List Rewrite)
     (accepted : publish source (r :: rs) = some result) :

@@ -39,6 +39,12 @@ TARGETS = {
         'OMapProofs',
         (('OMap(head: root(m))', 'OMap(head: None)'),),
     ),
+    'Sequence': (
+        'store@1/transfer', 'core/programs/store/transfer-prepared.hirsel',
+        ('sequence_successor',),
+        'SequenceProofs',
+        (('retained == counter', 'retained == origin'),),
+    ),
     'Register': (
         'store@1/history', 'core/programs/store/history-register.hirsel',
         ('history_claim_same',),

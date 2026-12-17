@@ -104,6 +104,14 @@ example (source : Line) (r : Rewrite) :
       r.target.origin = source.origin ∧ r.target.counter = source.counter ∧ r.schemas = 1 :=
   publish_one source r
 
+example (source origin counter target first retained initial : UInt32) (schemas : Nat) :
+    store.transfer.sequence_successor source origin counter target first retained initial
+      (decide (schemas = 1)) = true ↔
+    publish ⟨source.toNat, origin.toNat, counter.toNat⟩
+      [⟨⟨target.toNat, first.toNat, retained.toNat⟩, initial.toNat, schemas⟩] =
+      some ⟨target.toNat, first.toNat, retained.toNat⟩ :=
+  successor_iff source origin counter target first retained initial schemas
+
 example (source result : Line) (r : Rewrite) (rs : List Rewrite)
     (accepted : publish source (r :: rs) = some result) :
     result.counter = source.counter ∧ result.origin = source.origin ∧
