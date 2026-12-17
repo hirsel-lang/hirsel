@@ -262,6 +262,102 @@ fn chosen_arm(
     bind_parts(m, c, ids, mut w, p, ptr, site)
 }
 
+fn type_arguments(
+    m: source.syntax.Module,
+    ty: source.syntax.TypeId,
+) -> Option[source.syntax.Range] {
+    match source.syntax.type_expr_of(m, ty) {
+        Named(args: a, ..) | Qualified(args: a, ..) => Some(a),
+        _ => None,
+    }
+}
+
+fn local_type(
+    c: check.Checked,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> Option[source.syntax.TypeId] {
+    let i: u64 = int.widen(x.index)
+    if c.kind[i] != check.LOCAL {
+        return None
+    }
+    let t = map.get(w.written, c.target[i])?
+    Some(t)
+}
+
+// Two distinct template parameters can have the same concrete type.
+// Follow the written argument of the checked call, never type equality.
+fn result_parameter(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    subject: source.syntax.ExprId,
+    arm: u32,
+) -> Option[u32] {
+    let template = map.get(ids.templates, w.function)?
+    let params = m.functions[int.widen(template)].generics
+    let i: u64 = int.widen(subject.index)
+    let types.ResultOf(..) = c.tys[int.widen(c.types[i])] else {
+        return None
+    }
+    let source.syntax.Call(callee: f, args: args, ..) = source.syntax.expr(m, subject) else {
+        return None
+    }
+    if c.kind[i] == check.CALL_VALUE {
+        let ty = local_type(c, w, f)?
+        let source.syntax.FnType(
+            result: Some(result),
+            ..,
+        ) = source.syntax.type_expr_of(m, ty) else {
+            return None
+        }
+        let parts = type_arguments(m, result)?
+        if parts.len != 2 {
+            return None
+        }
+        return formal(m, params, m.type_args[check.low(parts) + int.widen(arm)])
+    }
+    if c.kind[i] != check.FUNCTION {
+        return None
+    }
+    let target = ids.functions[int.widen(c.target[i])]
+    let param = map.get(ids.formal_arms, (target, arm))?
+    let def = view m.functions[int.widen(map.get(ids.templates, target)?)]
+    let callee = def.generics
+    if let source.syntax.Explicit(types: ts, ..) = source.syntax.expr(m, f) {
+        let slot = param - callee.start
+        if slot < ts.len {
+            return formal(m, params, m.type_args[check.low(ts) + int.widen(slot)])
+        }
+    }
+    let inputs = def.params
+    for k in 0u64 .. int.widen(args.len) {
+        let Some(actual) = local_type(c, w, m.args[check.low(args) + k].value) else {
+            continue
+        }
+        let expected = m.params[check.low(inputs) + k].ty
+        if formal(m, callee, expected) == Some(param) {
+            return formal(m, params, actual)
+        }
+        let Some(a) = type_arguments(m, actual) else {
+            continue
+        }
+        let Some(b) = type_arguments(m, expected) else {
+            continue
+        }
+        if a.len != b.len {
+            continue
+        }
+        for j in 0u64 .. int.widen(b.len) {
+            if formal(m, callee, m.type_args[check.low(b) + j]) == Some(param) {
+                return formal(m, params, m.type_args[check.low(a) + j])
+            }
+        }
+    }
+    None
+}
+
 fn match_value(
     m: source.syntax.Module,
     c: check.Checked,
@@ -298,7 +394,19 @@ fn match_value(
         let no = block(mut w)
         tag_test(mut w, ptr, layout.row, c.pat_target[at], yes, no)?
         start(mut w, no, 0)
+        let prior = w.erased_drops
+        if types.plain(m, c.tys, c.field_ty, t) {
+            for arm in 0u32 .. 2 {
+                if let Some(g) = result_parameter(m, c, ids, w, subject, arm) {
+                    if !check.formal_bound(m, g, m.generics[int.widen(g)].bounds, "plain") {
+                        w.erased_drops += 1
+                        break
+                    }
+                }
+            }
+        }
         let _ = expression(m, c, ids, mut w, other.body)?
+        w.erased_drops = prior
         if !w.terminated {
             return Error(Expression(other.body.index))
         }
@@ -309,8 +417,6 @@ fn match_value(
         return expression_to(m, c, ids, mut w, a.body, output)
     }
     let mut j = join(c, ids, mut w, x, output)?
-    let head = block(mut w)
-    jump_to(mut w, head)
     for k in first .. end_at {
         let a = m.arms[k]
         let at: u64 = int.widen(a.pattern.index)
@@ -319,6 +425,12 @@ fn match_value(
         }
         let mut next = check.NONE
         if c.pat_kind[at] == patterns.P_TAG {
+            // Only a constructor whose inhabitance depends on a formal
+            // needs the entry edge for specialization.
+            if option.is_some(result_parameter(m, c, ids, w, subject, c.pat_target[at])) {
+                let head = block(mut w)
+                jump_to(mut w, head)
+            }
             let yes = block(mut w)
             next = block(mut w)
             tag_test(mut w, ptr, layout.row, c.pat_target[at], yes, next)?

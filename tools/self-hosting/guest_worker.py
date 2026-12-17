@@ -164,6 +164,8 @@ def run_laws(root, hirsel):
     """Run hirsel test against the projected worker and its actual provider inventory."""
     cases = (
         "local/hirsel_compiler@0/laws/guest_archive_calls_string_provider",
+        "local/hirsel_compiler@0/laws/guest_archive_charges_the_failed_generic_binding",
+        "local/hirsel_compiler@0/laws/guest_archive_matches_a_concrete_result_without_an_erasure_edge",
         "local/hirsel_compiler@0/laws/guest_archive_releases_borrowed_text_on_each_exit",
         "local/hirsel_compiler@0/laws/guest_archive_binds_sibling_roots_and_recharges_hits",
         "local/hirsel_compiler@0/laws/guest_archive_keeps_transitive_aliases_private",
