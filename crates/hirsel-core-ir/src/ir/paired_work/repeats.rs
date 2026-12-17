@@ -9,6 +9,10 @@ pub struct Repeat {
     pub row: usize,
     /// Nonempty fixed extent covered by the first offer, even on a miss.
     pub single: Option<u64>,
+    pub units: ValueId,
+    pub work: hirsel_core_ids::work_steps::Work,
+    pub index: ValueId,
+    pub bound: ValueId,
     pub initial: ValueId,
     pub next: ValueId,
     pub width: u64,
@@ -65,10 +69,8 @@ pub(super) fn repeats(module: &Module, body: &Body, constants: &[Option<u64>]) -
             &flow,
         ) {
             plan.starts.insert(repeat.row, repeat);
-            if repeat.single.is_some() {
-                let header = body.edges[edge.index()].target.index();
-                plan.exits.insert(header, repeat);
-            }
+            plan.exits
+                .insert(body.edges[edge.index()].target.index(), repeat);
             plan.latches.insert(latch, repeat);
         }
     }
@@ -305,6 +307,10 @@ fn recognize(
             single: value(*bytes)
                 .filter(|&n| n != 0 && n <= work.quantum())
                 .map(|n| work.steps(n)),
+            units: *bytes,
+            work,
+            index: *index,
+            bound: *bound,
             initial: *initial,
             next: *next,
             width,

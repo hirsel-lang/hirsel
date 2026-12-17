@@ -721,10 +721,9 @@ fn cancelled(tasks: Tasks) -> u64 waits {
     for (name, count) in [("digest", 1), ("page", 1), ("init", 2), ("annotate", 1)] {
         let ir = body(name);
         let production = emitted_body(&native, &symbol(&program, names[name]));
-        let single = if name == "page" { 0 } else { count };
         assert_eq!(
             production.matches("\nrepeat_paid").count(),
-            single,
+            count,
             "{name}: {production}"
         );
         for paid in production.split("\nrepeat_paid").skip(1) {
@@ -735,7 +734,7 @@ fn cancelled(tasks: Tasks) -> u64 waits {
         }
         assert_eq!(
             production.matches("\nrepeat_settle").count(),
-            single,
+            count,
             "{production}"
         );
         assert_eq!(bulk_fills(production).len(), count, "{name}: {production}");
@@ -748,6 +747,8 @@ fn cancelled(tasks: Tasks) -> u64 waits {
         assert_eq!(ir.matches("@hirsel_core_work_next(").count(), count, "{ir}");
         assert!(!ir.contains("work_advance"), "{ir}");
     }
+    let page = emitted_body(&native, &symbol(&program, names["page"]));
+    assert!(!page.contains("work_advance"), "{page}");
     let wide = emitted_body(&native, &symbol(&program, names["wide"]));
     assert!(
         wide.contains("\nrepeat_paid") && wide.contains("\nrepeat_settle"),
@@ -799,6 +800,23 @@ static void check_bytes(HirselCoreContext *ctx) {{
     assert({page}(ctx, &b, 1, 8193, 0));
     assert(hirsel_core_step_catch(ctx).caught);
     for (int i=0; i<8195; ++i) assert(page[i] == 7);
+    for (unsigned len=0; len<=8193; len += len ? 4096 : 1) {{
+        unsigned cost = 1 + (len + 4095) / 4096;
+        for (unsigned budget=cost-1; budget<=cost+1; ++budget) {{
+            memset(page, 7, sizeof page);
+            assert(hirsel_core_step_enter(ctx, slot, budget));
+            assert({page}(ctx, &b, 1, len, 0) == (budget < cost));
+            if (budget < cost) {{
+                assert(hirsel_core_step_catch(ctx).caught);
+            }} else {{
+                assert(hirsel_core_step_remaining(ctx) == budget-cost);
+                hirsel_core_step_leave(ctx);
+            }}
+            for (unsigned i=0; i<sizeof page; ++i)
+                assert(page[i] == ((budget>=cost && i>0 && i<=len) ? 0 : 7));
+        }}
+    }}
+    memset(page, 7, sizeof page);
     for (unsigned budget=0; budget<=33; ++budget) {{
         uint8_t out[32] = {{0}};
         assert(hirsel_core_step_enter(ctx, slot, budget));

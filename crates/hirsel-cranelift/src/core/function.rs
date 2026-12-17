@@ -700,9 +700,9 @@ impl Function<'_, '_, '_> {
                 if let Some(repeat) = repeats.starts.get(&index)
                     && let Inst::Call { call } = *inst
                 {
-                    let cost = repeat.single.filter(|_| inline);
+                    let fast = inline.then_some(*repeat);
                     if let Some(room) =
-                        self.begin_repeat(&body.calls[call.index()], cursor.unwrap(), cost)?
+                        self.begin_repeat(&body.calls[call.index()], cursor.unwrap(), fast)?
                     {
                         paid.insert(index, room);
                     }
@@ -727,7 +727,7 @@ impl Function<'_, '_, '_> {
             }
             self.flush_hash_state();
             if let Some(&repeat) = repeats.latches.get(&i)
-                && !(inline && repeat.single.is_some())
+                && !inline
             {
                 self.advance_repeat(repeat, cursor.unwrap())?;
             }
@@ -834,10 +834,8 @@ impl Function<'_, '_, '_> {
                     let yes = self.edge(*yes, &mut ya);
                     let no = self.edge(*no, &mut na);
                     if let Some(row) = repeats.exits.get(&i).filter(|_| inline) {
-                        let done = self.b.create_block();
-                        self.b.ins().brif(cond, yes, &ya, done, &[]);
-                        self.b.switch_to_block(done);
-                        self.finish_repeat(*row, cursor.unwrap(), paid[&row.row])?;
+                        debug_assert!(ya.is_empty());
+                        self.finish_repeat(*row, cursor.unwrap(), paid[&row.row], cond, yes)?;
                         self.b.ins().jump(no, &na);
                     } else {
                         self.b.ins().brif(cond, yes, &ya, no, &na);

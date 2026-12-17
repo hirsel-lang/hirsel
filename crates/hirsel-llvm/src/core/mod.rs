@@ -902,7 +902,7 @@ fn emit_prepared(
             let (pairs, repeats, words) =
                 paired_work::plan(module, body, e.constants, e.items.component)
                     .map_err(|e| Error::Llvm(e.into()))?;
-            let cursor = (words != 0).then(|| e.temp(Type::words(words)));
+            let cursor = e.repeat_storage(words, &repeats);
             let fills = hirsel_core_ir::fills::fills(module, body);
             let copies = e.byte_copies();
             e.set_flag(0, None);

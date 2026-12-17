@@ -1,7 +1,22 @@
 use super::*;
 use hirsel_core_ir::paired_work::{Operand, Pair};
 
+// Only one verified leaf can be live. This private scalar promotes to the
+// induction limit phi, independent of the address-taken runtime cursor.
+const REPEAT_END: Local = Local::Named("repeat_end");
+
 impl FunctionEmitter<'_> {
+    pub(super) fn repeat_storage(
+        &mut self,
+        words: u64,
+        repeats: &paired_work::Repeats,
+    ) -> Option<Value> {
+        if self.inline_repeats() && repeats.starts.values().any(|r| r.single.is_none()) {
+            self.sink.alloca(REPEAT_END, &Type::I64, 8);
+        }
+        (words != 0).then(|| self.temp(Type::words(words)))
+    }
+
     pub(super) fn paired_instruction(
         &mut self,
         index: usize,
@@ -17,7 +32,7 @@ impl FunctionEmitter<'_> {
         {
             self.anchor = body.inst_anchors[index];
             self.row = index;
-            self.begin_repeat(&body.calls[call.index()], cursor.unwrap(), repeat.single);
+            self.begin_repeat(&body.calls[call.index()], cursor.unwrap(), *repeat);
             self.ends_after(index);
             return true;
         }
@@ -173,7 +188,7 @@ impl FunctionEmitter<'_> {
             return Ok(());
         }
         if let Some(&row) = repeats.latches.get(&block)
-            && !(row.single.is_some() && self.inline_repeats())
+            && !self.inline_repeats()
         {
             self.advance_repeat(row, cursor.unwrap(), filled);
         }
@@ -188,9 +203,10 @@ impl FunctionEmitter<'_> {
             && self.coverage.is_none()
     }
 
-    fn begin_repeat(&mut self, call: &CallSite, cursor: &Value, single: Option<u64>) {
-        let join = single.filter(|_| self.inline_repeats()).map(|cost| {
-            let count = int(cost);
+    fn begin_repeat(&mut self, call: &CallSite, cursor: &Value, r: paired_work::Repeat) {
+        let join = self.inline_repeats().then(|| {
+            let units = self.numeric(r.units);
+            let count = self.work_count(&units, &int(r.work.shift), &int(r.work.weight));
             let room = self.step_room(&count);
             self.copy(Local::RepeatPaid(self.row), &Type::I1, &room);
             let n = self.counter();
@@ -200,6 +216,10 @@ impl FunctionEmitter<'_> {
             self.likely(&room, paid, checked);
             self.block(paid);
             self.step_paid(&count);
+            if r.single.is_none() {
+                let bound = self.numeric(r.bound);
+                self.store(&Type::I64, &bound, &REPEAT_END.into(), 8);
+            }
             self.br(ready);
             self.block(checked);
             ready
@@ -216,14 +236,25 @@ impl FunctionEmitter<'_> {
         let failed = self.cmp(Predicate::Ne, &Type::I8, &status, &int(0));
         self.branch_failure(&failed, call.fail, None);
         if let Some(join) = join {
+            if r.single.is_none() {
+                self.offered_end(r, cursor);
+            }
             self.br(join);
             self.block(join);
         }
     }
 
-    // The verified header only tests the induction variable. On a single
-    // offer, its false edge follows the last store without an intervening
-    // effect. Only the checked path has a cursor to settle.
+    // A column offer can end inside an item. Only publish whole items.
+    fn offered_end(&mut self, r: paired_work::Repeat, cursor: &Value) {
+        let end = self.load(&Type::I64, cursor, 8);
+        let count = self.bin(Binary::UDiv, &Type::I64, &end, &int(r.width));
+        let initial = self.numeric(r.initial);
+        let limit = self.bin(Binary::Add, &Type::I64, &initial, &count);
+        self.store(&Type::I64, &limit, &REPEAT_END.into(), 8);
+    }
+
+    // The same loop runs to the full bound on a hit and to the offered
+    // prefix on a miss. Only a nonempty checked prefix needs settlement.
     fn repeat_exit(&mut self, header: usize, r: paired_work::Repeat, cursor: &Value) {
         let Terminator::Branch { condition, yes, no } = self.body.terminators[header] else {
             unreachable!("verified repeat header")
@@ -235,12 +266,30 @@ impl FunctionEmitter<'_> {
         let settle = Label::new("repeat_settle", n);
         let ready = Label::new("repeat_exit", n);
         let body = self.edge_label(yes);
-        self.cond(&more, body, done);
-        self.block(done);
-        self.likely(&Local::RepeatPaid(r.row).into(), ready, settle);
+        let paid = Local::RepeatPaid(r.row).into();
+        if r.single.is_some() {
+            self.cond(&more, body, done);
+            self.block(done);
+            self.likely(&paid, ready, settle);
+        } else {
+            let i = self.numeric(r.index);
+            let limit = self.load(&Type::I64, &REPEAT_END.into(), 8);
+            let offered = self.cmp(Predicate::Ult, &Type::I64, &i, &limit);
+            self.cond(&offered, body, done);
+            self.block(done);
+            let initial = self.numeric(r.initial);
+            let empty = self.cmp(Predicate::Eq, &Type::I64, &i, &initial);
+            let finished = self.bin(Binary::Or, &Type::I1, &paid, &empty);
+            self.likely(&finished, ready, settle);
+        }
         self.block(settle);
         self.settle_repeat(r, cursor);
-        self.br(ready);
+        if r.single.is_some() {
+            self.br(ready);
+        } else {
+            self.offered_end(r, cursor);
+            self.cond(&more, body, ready);
+        }
         self.block(ready);
         let exit = self.edge(no);
         self.br(exit);
@@ -356,11 +405,15 @@ impl FunctionEmitter<'_> {
         else {
             return Ok(false);
         };
-        let end = match self.constant(*units) {
-            Some(n) if n <= hirsel_core_ids::work_steps::table::COPY.quantum() => int(n),
-            _ => self.load(&Type::I64, cursor, 8),
+        let next = if repeat.single.is_none() && self.inline_repeats() {
+            self.load(&Type::I64, &REPEAT_END.into(), 8)
+        } else {
+            let end = match self.constant(*units) {
+                Some(n) if n <= hirsel_core_ids::work_steps::table::COPY.quantum() => int(n),
+                _ => self.load(&Type::I64, cursor, 8),
+            };
+            self.bin(Binary::Add, &Type::I64, &initial, &end)
         };
-        let next = self.bin(Binary::Add, &Type::I64, &initial, &end);
         let bytes = self.bin(Binary::Sub, &Type::I64, &next, &start);
         // Project the last iteration so a failed settlement sees exactly
         // the scalar latch's index, address and successor.
