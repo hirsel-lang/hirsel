@@ -1667,3 +1667,157 @@
 .Ltree_return:
     leave
     finish
+
+# The lowest hex digits of a word, at least one, written at rdx.
+.macro hex_word reg
+    mov ecx, 64
+.Lhex_skip\@:
+    sub ecx, 4
+    jz .Lhex_emit\@
+    mov rax, \reg
+    shr rax, cl
+    and eax, 15
+    jz .Lhex_skip\@
+.Lhex_emit\@:
+    mov rax, \reg
+    shr rax, cl
+    and eax, 15
+    add eax, 48
+    cmp eax, 58
+    jb .Lhex_put\@
+    add eax, 39
+.Lhex_put\@:
+    mov [rdx], al
+    add rdx, 1
+    sub ecx, 4
+    jns .Lhex_emit\@
+.endm
+
+# dir_mkdtemp(dir, name) makes a 0700 directory named the prefix plus h{pid}x{n} in a
+# writable Dir and appends that suffix to the name. n starts at the monotonic clock and
+# moves past every taken name, at most 128 times. The new Dir opens beneath without links.
+.section .text.dir_mkdtemp,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4192
+    mov [rbp-8], rsi
+    mov [rbp-16], rdi
+    mov rax, 0x100000000
+    and rax, rdi
+    jnz .Ltemp_denied
+    mov rbx, [rsi]
+    add rsi, 8
+    mov rcx, [rsi]
+    cmp rcx, 4064
+    jae .Ltemp_long
+    mov rdx, rsp
+    test rcx, rcx
+    jz .Ltemp_prefixed
+.Ltemp_byte:
+    movzx eax, BYTE PTR [rbx]
+    test eax, eax
+    jz .Ltemp_denied
+    cmp eax, 47
+    je .Ltemp_denied
+    mov [rdx], al
+    add rdx, 1
+    add rbx, 1
+    sub rcx, 1
+    jnz .Ltemp_byte
+.Ltemp_prefixed:
+    mov [rbp-48], rdx
+    mov eax, 39
+    syscall
+    mov [rbp-24], rax
+    mov edi, 1
+    lea rsi, [rbp-96]
+    mov eax, 228
+    syscall
+    mov rax, [rbp-96]
+    mov edx, 1000000000
+    imul rax, rdx
+    mov rcx, [rbp-88]
+    add rax, rcx
+    mov [rbp-32], rax
+    mov QWORD PTR [rbp-40], 128
+.Ltemp_attempt:
+    mov rdx, [rbp-48]
+    mov eax, 104
+    mov [rdx], al
+    add rdx, 1
+    mov rbx, [rbp-24]
+    hex_word rbx
+    mov eax, 120
+    mov [rdx], al
+    add rdx, 1
+    mov rbx, [rbp-32]
+    hex_word rbx
+    mov [rbp-56], rdx
+    xor eax, eax
+    mov [rdx], al
+    mov rdi, [rbp-16]
+    mov edi, edi
+    mov rsi, rsp
+    mov edx, 448
+    mov eax, 258
+    syscall
+    mov rcx, [rbp-32]
+    add rcx, 1
+    mov [rbp-32], rcx
+    cmp rax, -17
+    jne .Ltemp_made
+    mov rcx, [rbp-40]
+    sub rcx, 1
+    mov [rbp-40], rcx
+    jnz .Ltemp_attempt
+    mov rax, -11
+    jmp .Ltemp_done
+.Ltemp_made:
+    test rax, rax
+    js .Ltemp_done
+    mov QWORD PTR [rbp-80], 0xb0000  # O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    mov QWORD PTR [rbp-72], 0
+    mov QWORD PTR [rbp-64], 10       # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
+    mov rdi, [rbp-16]
+    mov edi, edi
+    mov rsi, rsp
+    lea rdx, [rbp-80]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    jns .Ltemp_opened
+    mov [rbp-40], rax
+    mov rdi, [rbp-16]
+    mov edi, edi
+    mov rsi, rsp
+    mov edx, 0x200                   # AT_REMOVEDIR
+    mov eax, 263
+    syscall
+    mov rax, [rbp-40]
+    jmp .Ltemp_done
+.Ltemp_opened:
+    mov rsi, [rbp-8]
+    mov rdi, [rsi]
+    add rsi, 8
+    mov rcx, [rsi]
+    add rdi, rcx
+    mov rbx, [rbp-48]
+.Ltemp_copy:
+    movzx edx, BYTE PTR [rbx]
+    mov [rdi], dl
+    add rdi, 1
+    add rcx, 1
+    add rbx, 1
+    cmp [rbp-56], rbx
+    jne .Ltemp_copy
+    mov [rsi], rcx
+    jmp .Ltemp_done
+.Ltemp_long:
+    mov rax, -36
+    jmp .Ltemp_done
+.Ltemp_denied:
+    mov rax, -13
+.Ltemp_done:
+    leave
+    finish

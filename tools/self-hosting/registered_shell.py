@@ -123,7 +123,10 @@ def check_capabilities(compiler, kit, work):
            b"BUILD_INPUT": b"from snapshot\n"}
 
     def run(arg):
-        return subprocess.run([program, arg], cwd=cwd, env=env, capture_output=True)
+        with subprocess.Popen([program, arg], cwd=cwd, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as process:
+            stdout, stderr = process.communicate()
+        return subprocess.CompletedProcess(process.pid, process.returncode, stdout, stderr)
 
     result = run("observed")
     expect(result, 0, b"from snapshot\n")
@@ -141,6 +144,12 @@ def check_capabilities(compiler, kit, work):
         raise SystemExit("directory creation made the wrong entries")
     if (child / "tree").exists() or (child / "made/inner").exists() or not (child / "made").is_dir():
         raise SystemExit("tree removal removed the wrong entries")
+    temps = sorted(child / n for n in os.listdir(child) if n.startswith(("tmp-", "h")) or n == "a")
+    pid = f"tmp-h{result.args:x}x"
+    if (len(temps) != 2 or not all(t.name.startswith(pid) and t.name[len(pid):].isalnum()
+                                   and t.lstat().st_mode & 0o7777 == 0o700 for t in temps)
+            or sorted(os.listdir(t) for t in temps) != [[], ["in"]]):
+        raise SystemExit(f"temporary directories are wrong: {[t.name for t in temps]}")
     root.rename(cwd / "moved")
     refused = run("never")
     if refused.returncode != 103 or refused.stdout or (cwd / "moved/child/never").exists():
