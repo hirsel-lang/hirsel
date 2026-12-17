@@ -406,7 +406,7 @@ def lifecycle(hirsel, work, env, data, phase):
 PHASES = ("stage", "review", "personal", "work", "update", "crash", "rollback")
 
 
-HUB_PHASES = ("hub-stage",)
+HUB_PHASES = ("hub-stage", "hub-recipe", "hub-live")
 
 
 def check_lifecycle(hirsel, work, boot, phase):
@@ -431,7 +431,14 @@ def check_lifecycle(hirsel, work, boot, phase):
         data["addresses"] = {alias: {m: free_address() for m in ("api", "worker")} for alias in ("personal", "work")}
     else:
         data = json.loads((work / f"{phases[position - 1]}.done").read_text())
-        lifecycle(hirsel, work, env, data, phase)
+        if phase == "hub-recipe":
+            from deploy_app_hub import host_manager
+            host_manager(hirsel, work, env, data)
+        elif phase == "hub-live":
+            from deploy_app_hub import installed
+            installed(hirsel, work, env, data)
+        else:
+            lifecycle(hirsel, work, env, data, phase)
     (work / f"{phase}.done").write_text(json.dumps(data))
     print("verified", phase, flush=True)
 
