@@ -236,6 +236,21 @@ def move(hirsel, work, receipt):
         assert not bucket.denied
         receipt["checkpoint"] = "verify the recovery I/O budget"
         recovery_io_budget(bucket, started_ns, released_ns, acknowledged_ns, stale_attempted)
+        receipt["checkpoint"] = "fail the destination after its acknowledged write"
+        failed, = serving_pids(target.launcher)
+        kill_child(target.launcher, failed)
+        until("the destination host kept the failed child",
+              lambda: failed not in {pid for pid, _ in descendants(target.launcher.pid)})
+        receipt["checkpoint"] = "reopen the destination and read the acknowledged write"
+        assert swap(hirsel, env, target.state, target.listen, 176) == 175
+        replacement, = serving_pids(target.launcher)
+        assert replacement != failed
+        reopened = status(target)
+        assert reopened["health"] == "Serving" and reopened["store_id"] == opened["store_id"]
+        assert int.from_bytes(bucket.objects[HEAD][48:56], "little") >= epoch + 2
+        source_after = status(source)
+        assert source_after["health"] == "StartFailed" and not serving(source.launcher), source_after
+        assert not bucket.denied
         receipt["checkpoint"] = "assertions complete"
 
 
