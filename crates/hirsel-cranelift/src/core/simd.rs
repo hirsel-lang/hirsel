@@ -55,7 +55,9 @@ impl Function<'_, '_, '_> {
         let t = self.body.values[value.index()];
         for part in 0..=usize::from(simd::two_halves(t)) {
             let mut value = self.vector_part(value, part);
-            if returning && matches!(t, Ty::Vector(shape) if !shape.is_integer()) {
+            if returning && t.is_float() {
+                value = self.canonical(value);
+            } else if returning && matches!(t, Ty::Vector(shape) if !shape.is_integer()) {
                 value = self.canonical_packet(value);
             }
             into.push(reinterpret(&mut self.b, ty(t), value));

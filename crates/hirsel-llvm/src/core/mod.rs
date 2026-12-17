@@ -1,13 +1,11 @@
 //! Direct emission of CoreIR functions, failure edges and storage recipes.
 
 use hirsel_core_ids::native_import::{self, *};
-use hirsel_core_layout::{FieldTy, abi_layout as memory_layout, field_size};
-mod carrier;
-
 mod abi;
 mod alias;
 mod build;
 mod bytes;
+mod carrier;
 mod case;
 mod cleanup;
 mod closed;
@@ -105,7 +103,7 @@ use {build::Build, float_simd::FloatPackets, scalar::Scalars, simd::Packets};
 use hirsel_core_ir::{failure, *};
 const RAW_PTR: Ty = Ty::Ptr(hirsel_core_layout::PtRef(0));
 use hirsel_core_layout::{
-    Target,
+    FieldTy, Target, abi_layout as memory_layout, field_size,
     isa::{Level, X86_64_LEVELS},
 };
 
@@ -716,6 +714,7 @@ fn emit_prepared(
                 fixed_sites,
                 test_hooks: source.test_hooks,
                 value_slots: values::slots(body, &flow),
+                private_float_addresses: None,
                 static_vectors: f.versioned.then(|| simd::static_vectors(body)),
                 literals: Vec::new(),
                 address_slots: values::address_slots(body, &flow),
@@ -1205,6 +1204,7 @@ struct FunctionEmitter<'a> {
     fixed_sites: &'a [u64],
     test_hooks: bool,
     value_slots: Vec<bool>,
+    private_float_addresses: Option<Box<[bool]>>,
     static_vectors: Option<Box<[(ValueId, StaticId)]>>,
     literals: Vec<Option<Value>>,
     address_slots: Vec<bool>,
@@ -1498,7 +1498,7 @@ impl FunctionEmitter<'_> {
             }
             Inst::Store { address, value } => {
                 let p = self.address(address);
-                let x = self.numeric(value);
+                let x = self.stored_value(address, value);
                 let memory = Memory {
                     align: self.read_write_alignment(address, self.vty(value)),
                     scopes: self.access_facts(&[address]),

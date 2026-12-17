@@ -2,6 +2,18 @@
 //! and explicit failure successors.
 use super::*;
 
+pub(super) fn float_masks(lane: Ty) -> (i128, i128, i128) {
+    if lane == Ty::Scalar(Scalar::F32) {
+        (0x7fff_ffff, 0x7f80_0000, 0x7fc0_0000)
+    } else {
+        (
+            0x7fff_ffff_ffff_ffff,
+            0x7ff0_0000_0000_0000,
+            0x7ff8_0000_0000_0000,
+        )
+    }
+}
+
 /// Scalar lowering over [`Build`]. A target overrides the hooks whose LLVM
 /// lowering it cannot take (wide products, rounding, fused multiply-add).
 pub(super) trait Scalars: Build {
@@ -422,18 +434,15 @@ pub(super) trait Scalars: Build {
             return x.clone();
         }
         let lt = ty(t);
-        let nan = self.cmp(Predicate::Uno, &lt, x, x);
-        let bits = if size(t) == 4 {
-            2143289344
-        } else {
-            9221120237041090560
-        };
-        let quiet = Value::Bitcast {
-            from: bits_ty(t),
-            bits,
-            to: lt.clone(),
-        };
-        self.select(&lt, &nan, &quiet, x)
+        // LLVM can fold a floating NaN select after sqrt back to sqrt,
+        // whose hardware NaN need not have the SEM-2 sign and payload.
+        let bits = bits_ty(t);
+        let (unsigned, infinity, quiet) = float_masks(t);
+        let raw = self.cast(Cast::Bitcast, &lt, x, &bits);
+        let magnitude = self.bin(Binary::And, &bits, &raw, &int(unsigned));
+        let nan = self.cmp(Predicate::Ugt, &bits, &magnitude, &int(infinity));
+        let word = self.select(&bits, &nan, &int(quiet), &raw);
+        self.cast(Cast::Bitcast, &bits, &word, &lt)
     }
 
     fn scalar_fma(&mut self, result: ValueId, left: ValueId, right: ValueId, addend: ValueId) {
@@ -623,7 +632,7 @@ impl Scalars for FunctionEmitter<'_> {
         self.body.values[v.index()]
     }
     // Moves and numerical operations preserve arbitrary NaN representations.
-    // Reinterpret from a float is the sole bit observer.
+    // Reinterpretation, visible stores and ABI returns normalize their bits.
     fn numeric(&mut self, v: ValueId) -> Value {
         if let Some(Some(x)) = self.literals.get(v.index()) {
             return x.clone();

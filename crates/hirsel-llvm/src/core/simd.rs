@@ -449,7 +449,7 @@ impl FunctionEmitter<'_> {
             return;
         }
         let dest = self.address(to);
-        let vector = self.numeric(vector);
+        let vector = self.stored_value(to, vector);
         let count = self.numeric(count);
         // PutLanes reaches only the checked or reserved range in a scalar
         // buffer. Its prefix copy reads a fresh private LLVM stack temporary.

@@ -134,7 +134,10 @@ impl Function<'_, '_, '_> {
             self.store_vector(value, a);
             return Ok(());
         }
-        let v = self.get(value);
+        let mut v = self.get(value);
+        if self.body.values[value.index()].is_float() {
+            v = self.canonical(v);
+        }
         self.b
             .ins()
             .store(Self::program_mem_flags(), v, a.base, a.offset);

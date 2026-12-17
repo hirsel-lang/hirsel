@@ -20,6 +20,29 @@ fn memory_store(mut backing: Inline[f{width}, {extent}], at: u64, again: u64) {{
     }}
 }}
 
+fn memory_loop(mut backing: Inline[f{width}, {extent}], rounds: u64) {{
+    let mut packet: {packet} = inline.lanes(backing, 1)
+    for _ in 0u64 .. rounds {{
+        packet = simd.add(packet, packet)
+    }}
+    inline.set_lanes(mut backing, 1, packet)
+}}
+
+fn memory_splat(mut backing: Inline[f{width}, {extent}], x: f{width}) {{
+    let packet: {packet} = simd.splat(x)
+    inline.set_lanes(mut backing, 1, packet)
+}}
+
+fn memory_root(mut backing: Inline[f{width}, {extent}]) {{
+    let packet: {packet} = inline.lanes(backing, 1)
+    inline.set_lanes(mut backing, 1, simd.sqrt(packet))
+}}
+
+fn memory_scalar(mut backing: Inline[f{width}, {extent}], x: f{width}) -> f{width} {{
+    backing[1] = x
+    backing[2]
+}}
+
 fn memory_metered(mut backing: Inline[f{width}, {extent}]) {{
     let packet: {packet} = simd.splat(1.0f{width})
     inline.set_lanes(mut backing, 1, packet)
@@ -55,6 +78,12 @@ typedef uint{width}_t Word;
 typedef struct {{ uint64_t value; uint8_t status; }} ResultWord;
 extern ResultWord {load}(HirselCoreContext *, Word *, uint64_t, uint64_t);
 extern uint8_t {store}(HirselCoreContext *, Word *, uint64_t, uint64_t, uint64_t);
+extern uint8_t {update}(HirselCoreContext *, Word *, uint64_t, uint64_t);
+typedef {float} Lane;
+typedef struct {{ Lane value; uint8_t status; }} ResultLane;
+extern ResultLane {scalar}(HirselCoreContext *, Word *, Lane, uint64_t);
+extern uint8_t {splat}(HirselCoreContext *, Word *, Lane, uint64_t);
+extern uint8_t {root}(HirselCoreContext *, Word *, uint64_t);
 extern uint8_t {metered}(HirselCoreContext *, Word *, uint64_t);
 
 static void check_cause(HirselCoreContext *ctx, uint8_t kind) {{
@@ -107,11 +136,61 @@ static void check_memory(void) {{
     for (size_t i = 1; i <= {lanes}; i++) after[i] = UINT64_C({one_bits});
     assert(memcmp(backing, after, sizeof before) == 0);
 
+    // A raw payload can reach storage without passing through to_bits.
+    backing[1] = UINT{width}_MAX;
+    backing[{lanes}] = (Word)1 << ({width} - 1);
+    assert({update}(ctx, backing, 2, 0) == 0);
+    assert(backing[0] == before[0] && backing[1] == UINT64_C({nan_bits}));
+    for (size_t i = 2; i < {lanes}; i++) assert(backing[i] == UINT64_C({four_bits}));
+    assert(backing[{lanes}] == (Word)1 << ({width} - 1));
+    backing[1] = UINT64_C({signalling});
+    assert({update}(ctx, backing, 0, 0) == 0);
+    assert(backing[1] == UINT64_C({nan_bits}));
+    backing[1] = UINT64_C({negative});
+    assert({root}(ctx, backing, 0) == 0);
+    assert(backing[1] == UINT64_C({nan_bits}));
+    assert(backing[{lanes}] == (Word)1 << ({width} - 1));
+    Word raw = UINT{width}_MAX;
+    Lane arg;
+    memcpy(&arg, &raw, sizeof arg);
+    assert({splat}(ctx, backing, arg, 0) == 0);
+    assert(backing[0] == before[0]);
+    for (size_t i = 1; i <= {lanes}; ++i) assert(backing[i] == UINT64_C({nan_bits}));
+    backing[2] = UINT64_C({signalling});
+    ResultLane lane = {scalar}(ctx, backing, arg, 0);
+    memcpy(&raw, &lane.value, sizeof raw);
+    assert(!lane.status && raw == UINT64_C({nan_bits}));
+    assert(backing[1] == UINT64_C({nan_bits}) && backing[2] == UINT64_C({signalling}));
     hirsel_core_context_free(ctx);
     assert(munmap(pages, 2 * page) == 0);
 }}
 "#,
         width = shape.width,
+        update = symbol("memory_loop"),
+        scalar = symbol("memory_scalar"),
+        splat = symbol("memory_splat"),
+        root = symbol("memory_root"),
+        float = if shape.width == 32 { "float" } else { "double" },
+        signalling = if shape.width == 32 {
+            0x7f80_0001u64
+        } else {
+            0x7ff0_0000_0000_0001
+        },
+        negative = if shape.width == 32 {
+            0xbf80_0000u64
+        } else {
+            0xbff0_0000_0000_0000
+        },
+        nan_bits = if shape.width == 32 {
+            0x7fc0_0000u64
+        } else {
+            0x7ff8_0000_0000_0000
+        },
+        four_bits = if shape.width == 32 {
+            0x4080_0000u64
+        } else {
+            0x4010_0000_0000_0000
+        },
         one_bits = if shape.width == 32 {
             0x3f80_0000u64
         } else {

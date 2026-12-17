@@ -522,7 +522,12 @@ impl FunctionEmitter<'_> {
         let callee = self.callee(site.callee, abi.suffix(has_status));
         let site_word = self.call_site_word(site.callee);
         args.push(word(site_word));
-        if carrier_shadow.is_some() || abi.fields != self.abi.fields {
+        if carrier_shadow.is_some()
+            || abi.fields != self.abi.fields
+            || (!self.abi.pinned
+                && abi.pinned
+                && abi.fields.iter().copied().any(float_simd::is_float))
+        {
             // An infallible private callee has no status; the public caller
             // still returns its constant zero. Its destination can be forwarded
             // even though that return convention prevents a tail jump.
@@ -653,6 +658,20 @@ impl FunctionEmitter<'_> {
         }
     }
     fn return_abi_values(&mut self, values: &[Value]) {
+        // Normalize before the public ABI can pack a float and its status
+        // into an integer register. Private calls keep typed values.
+        let normalized;
+        let values =
+            if !self.abi.pinned && self.abi.fields.iter().copied().any(float_simd::is_float) {
+                normalized = values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| self.observable_float(self.abi.fields[i], x))
+                    .collect::<Vec<_>>();
+                &normalized[..]
+            } else {
+                values
+            };
         let abi_ty = self.abi.ty.clone();
         if self.abi.fields.len() <= 1 {
             if let Some(x) = values.first() {

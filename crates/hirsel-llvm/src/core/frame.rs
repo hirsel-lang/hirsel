@@ -141,6 +141,7 @@ pub(super) fn glue_emitter<'a>(
         fixed_sites: &[],
         test_hooks: cfg!(test),
         value_slots: Vec::new(),
+        private_float_addresses: None,
         static_vectors: None,
         literals: Vec::new(),
         address_slots: Vec::new(),

@@ -15,6 +15,41 @@ pub(super) trait FloatPackets: Scalars {
         ))
     }
 
+    fn float_bits(&mut self, shape: Vector, op: SimdOp, value: &Value) -> Value {
+        use SimdOp::*;
+        let lane = Ty::Scalar(shape.lane());
+        let count = shape.lanes();
+        let packet = ty(Ty::Vector(shape));
+        let bits = bits_ty(lane);
+        let mask = vector_type(count, 1);
+        let words = vector_type(count, size(lane) as u32 * 8);
+        let raw = if op == FromBits {
+            value.clone()
+        } else {
+            self.cast(LlvmCast::Bitcast, &packet, value, &words)
+        };
+        let (unsigned, infinity, quiet) = scalar::float_masks(lane);
+        let unsigned = self.splat(&words, &bits, count, &int(unsigned));
+        let magnitude = self.bin(Binary::And, &words, &raw, &unsigned);
+        let infinity = self.splat(&words, &bits, count, &int(infinity));
+        let compare = if op == IsFinite {
+            Predicate::Ult
+        } else {
+            Predicate::Ugt
+        };
+        let test = self.cmp(compare, &words, &magnitude, &infinity);
+        if matches!(op, IsNan | IsFinite) {
+            return self.cast(LlvmCast::SExt, &mask, &test, &words);
+        }
+        let quiet = self.splat(&words, &bits, count, &int(quiet));
+        let canonical = self.emit(Operation::VectorSelect(&words, &mask, &test, &quiet, &raw));
+        if op == FromBits {
+            self.cast(LlvmCast::Bitcast, &words, &canonical, &packet)
+        } else {
+            canonical
+        }
+    }
+
     fn float_simd(
         &mut self,
         op: SimdOp,
@@ -67,45 +102,7 @@ pub(super) trait FloatPackets: Scalars {
                 let test = self.cmp(cmp, &packet, &a, &b.unwrap());
                 self.cast(LlvmCast::SExt, &mask, &test, &output)
             }
-            IsNan | IsFinite | FromBits | ToBits => {
-                let bits = bits_ty(lane);
-                let words = vector_type(count, size(lane) as u32 * 8);
-                let raw = if op == FromBits {
-                    a
-                } else {
-                    self.cast(LlvmCast::Bitcast, &packet, &a, &words)
-                };
-                let (unsigned, infinity, quiet): (i128, i128, i128) =
-                    if lane == Ty::Scalar(Scalar::F32) {
-                        (0x7fff_ffff, 0x7f80_0000, 0x7fc0_0000)
-                    } else {
-                        (
-                            0x7fff_ffff_ffff_ffff,
-                            0x7ff0_0000_0000_0000,
-                            0x7ff8_0000_0000_0000,
-                        )
-                    };
-                let unsigned = self.splat(&words, &bits, count, &int(unsigned));
-                let magnitude = self.bin(Binary::And, &words, &raw, &unsigned);
-                let infinity = self.splat(&words, &bits, count, &int(infinity));
-                let compare = if op == IsFinite {
-                    Predicate::Ult
-                } else {
-                    Predicate::Ugt
-                };
-                let test = self.cmp(compare, &words, &magnitude, &infinity);
-                if matches!(op, IsNan | IsFinite) {
-                    return self.cast(LlvmCast::SExt, &mask, &test, &output);
-                }
-                let quiet = self.splat(&words, &bits, count, &int(quiet));
-                let canonical =
-                    self.emit(Operation::VectorSelect(&words, &mask, &test, &quiet, &raw));
-                if op == FromBits {
-                    self.cast(LlvmCast::Bitcast, &words, &canonical, &packet)
-                } else {
-                    canonical
-                }
-            }
+            IsNan | IsFinite | FromBits | ToBits => self.float_bits(shape, op, &a),
             MinNumber | MaxNumber => {
                 self.number_extreme(op == MinNumber, lane, count, &a, &b.unwrap())
             }
@@ -357,4 +354,148 @@ impl FloatPackets for FunctionEmitter<'_> {
             }
         }
     }
+}
+
+pub(super) fn is_float(t: Ty) -> bool {
+    t.is_float() || matches!(t, Ty::Vector(v) if !v.is_integer())
+}
+
+impl FunctionEmitter<'_> {
+    /// SEM-2 also covers NaNs produced by arithmetic after a load or an
+    /// ABI argument. Normalize when a raw observer could see the bits.
+    pub(super) fn observable_float(&mut self, t: Ty, x: &Value) -> Value {
+        if let Ty::Vector(v) = t
+            && !v.is_integer()
+        {
+            let words = vector_type(v.lanes(), v.lane().size() as u32 * 8);
+            let bits = self.float_bits(v, SimdOp::ToBits, x);
+            self.cast(LlvmCast::Bitcast, &words, &bits, &ty(t))
+        } else {
+            self.canonical(t, x)
+        }
+    }
+
+    pub(super) fn stored_value(&mut self, address: AddressId, value: ValueId) -> Value {
+        let t = self.vty(value);
+        let x = self.numeric(value);
+        if !is_float(t) {
+            return x;
+        }
+        let private = self.private_float_addresses.get_or_insert_with(|| {
+            private_float_addresses(self.module, self.body, &self.returns, self.constants)
+        });
+        if private.get(address.index()) == Some(&true) {
+            x
+        } else {
+            self.observable_float(t, &x)
+        }
+    }
+}
+
+/// Only private, typed float temporaries can carry an arbitrary NaN payload.
+/// Follow direct slot projections and their pointer aliases. Any untracked
+/// use (including a copy out, a call or a join) exposes the whole slot.
+fn private_float_addresses(
+    module: &Module,
+    body: &Body,
+    returns: &hirsel_core_ir::extent::ReturnSlots,
+    constants: &[Option<u64>],
+) -> Box<[bool]> {
+    use hirsel_core_ir::extent::{operands, terminator_uses};
+    let mut private = vec![false; body.slots.len()];
+    for (s, place) in body.slots.iter().enumerate() {
+        if returns.slots.get(s) == Some(&true) || returns.shared_home(s).is_some() {
+            continue;
+        }
+        private[s] = match *place {
+            PlaceTy::Value(t) => is_float(t),
+            PlaceTy::Declared(row) => {
+                let shape = &module.types[row.index()];
+                if let Some([field]) = shape.fields(None)
+                    && let FieldTy::Array(elem, _) = &field.ty
+                {
+                    shape.repr == hirsel_core_layout::Repr::Own
+                        && matches!(**elem, FieldTy::Scalar(Scalar::F32 | Scalar::F64))
+                } else {
+                    false
+                }
+            }
+        };
+    }
+    for s in 0..body.slots.len() {
+        if let Some(home) = returns.shared_home(s) {
+            private[home] = false;
+        }
+    }
+    if !private.contains(&true) {
+        return Box::default();
+    }
+
+    // Use the same numbering as extent::operands. Unresolved bases stay
+    // external. A deeper projection we cannot resolve exposes its parent.
+    let n = body.values.len();
+    let mut roots = vec![None; n + body.addresses.len()];
+    for (i, info) in body.addresses.iter().enumerate() {
+        if let AddressBase::Slot(slot) = info.base {
+            roots[n + i] = Some(slot.index());
+        }
+    }
+    for inst in &body.insts {
+        if let Inst::Pointer { result, address } = *inst {
+            roots[result.index()] = roots[n + address.index()];
+        }
+    }
+    for (i, info) in body.addresses.iter().enumerate() {
+        match info.base {
+            AddressBase::Address(a) => roots[n + i] = roots[n + a.index()],
+            AddressBase::Value(v) => roots[n + i] = roots[v.index()],
+            AddressBase::Slot(_) => {}
+        }
+        if let Some(slot) = roots[n + i]
+            && info
+                .steps
+                .get(&body.pools.steps)
+                .unwrap()
+                .iter()
+                .any(|s| !matches!(s, Step::Field(_) | Step::Element(_) | Step::Index(_)))
+        {
+            private[slot] = false;
+        }
+    }
+    let mut expose = |name: usize| {
+        if let Some(slot) = roots[name] {
+            private[slot] = false;
+        }
+    };
+    for inst in &body.insts {
+        match *inst {
+            Inst::Address { address, .. } if roots[n + address.index()].is_some() => {}
+            Inst::Pointer { result, .. } if roots[result.index()].is_some() => {}
+            Inst::Read { result, .. } if is_float(body.values[result.index()]) => {}
+            Inst::Store { value, .. } if is_float(body.values[value.index()]) => {}
+            Inst::PutLanes { vector, count, .. }
+                if is_float(body.values[vector.index()])
+                    && constants[count.index()] == Some(size(body.values[vector.index()])) => {}
+            Inst::Simd {
+                op: SimdOp::From | SimdOp::Lanes,
+                result,
+                ..
+            } if is_float(body.values[result.index()]) => {}
+            Inst::Copy {
+                from,
+                len: CopyLen::Whole,
+                ..
+            } => expose(n + from.index()),
+            _ => operands(body, inst).0.into_iter().for_each(&mut expose),
+        }
+    }
+    for block in 0..body.blocks.len() {
+        terminator_uses(body, block)
+            .into_iter()
+            .for_each(&mut expose);
+    }
+    roots[n..]
+        .iter()
+        .map(|root| root.is_some_and(|s| private[s]))
+        .collect()
 }
