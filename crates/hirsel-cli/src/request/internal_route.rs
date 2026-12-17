@@ -1,3 +1,5 @@
+#[path = "check_app/mod.rs"]
+mod check_app;
 use super::Outcome;
 use crate::request::launch::dev::compiler;
 use hirsel_core_driver::installation::Installed;
@@ -22,6 +24,7 @@ pub(super) enum Action {
     Invalid(String),
     Docs,
     InstallHelper,
+    CheckApp,
 }
 
 fn plan(args: &[String]) -> (bool, Action) {
@@ -41,6 +44,7 @@ fn plan(args: &[String]) -> (bool, Action) {
         compiler::WORKER,
         hirsel_compiler::grant::module::WORKER,
         hirsel_compiler::PUBLICATION_WORKER,
+        hirsel_compiler::grant::app::WORKER_ARG,
     );
     let input =
         encode_fixed(&(names, args.len(), &args[..args.len().min(6)])).expect("internal arguments");
@@ -60,6 +64,7 @@ impl Action {
     pub(super) fn compiler_worker(&self, compiler: CompilerIdentity) -> Option<i32> {
         Some(match self {
             Self::Dev => compiler::run_worker(compiler),
+            Self::CheckApp => check_app::serve(compiler),
             Self::Compile => crate::request::module::compile_source(compiler),
             Self::Publish => {
                 hirsel_core_driver::native::recipe_build::run_publication_worker(compiler)

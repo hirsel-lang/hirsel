@@ -38,7 +38,19 @@ pub(super) fn run(
     if frame[0] == 2 {
         return crate::workspace::query(input, grant.bounds, cancelled);
     }
-    let reply = build(grant, input, cancelled);
+    run_worker(grant, WORKER_ARG, input, cancelled)
+}
+
+pub(super) fn run_worker(
+    grant: &Designation,
+    arg: &str,
+    input: &[u8],
+    cancelled: &AtomicBool,
+) -> (u64, Vec<u8>) {
+    if cancelled.load(Ordering::Acquire) {
+        return (15, Vec::new());
+    }
+    let reply = build(grant, arg, input, cancelled);
     if cancelled.load(Ordering::Acquire) {
         return (15, Vec::new());
     }
@@ -47,6 +59,7 @@ pub(super) fn run(
 
 fn build(
     grant: &Designation,
+    arg: &str,
     input: &[u8],
     cancelled: &AtomicBool,
 ) -> Result<(u64, Vec<u8>), Refusal> {
@@ -54,7 +67,7 @@ fn build(
     let caps = grant.bounds;
     let reply = crate::worker::run(
         &service.service,
-        WORKER_ARG,
+        arg,
         crate::Caps {
             // The status byte is framing, outside the payload limit.
             output_bytes: caps.output_bytes.saturating_add(1),
@@ -76,10 +89,7 @@ fn build(
         },
     )?;
     if !reply.status.success() {
-        return Err(Refusal::Internal(format!(
-            "workspace worker: {}",
-            reply.status
-        )));
+        return Err(Refusal::Internal(format!("{arg} worker: {}", reply.status)));
     }
     decode(reply.bytes)
 }
@@ -89,7 +99,7 @@ fn decode(mut bytes: Vec<u8>) -> Result<(u64, Vec<u8>), Refusal> {
         [0, _, ..] => 0,
         [tag @ (1 | 2 | 9 | 10), message @ ..] if std::str::from_utf8(message).is_ok() => *tag,
         [tag @ (3..=8 | 15 | 16)] => *tag,
-        _ => return Err(Refusal::Internal("invalid workspace worker reply".into())),
+        _ => return Err(Refusal::Internal("invalid compiler worker reply".into())),
     };
     bytes.remove(0);
     Ok((u64::from(tag), bytes))

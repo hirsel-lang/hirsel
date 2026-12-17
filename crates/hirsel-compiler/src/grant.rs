@@ -14,6 +14,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
+pub mod app;
 pub mod module;
 pub mod workspace;
 
@@ -111,6 +112,9 @@ impl Designation {
             }
             return Ok(());
         }
+        if let Some(archive) = input.strip_prefix(app::MAGIC) {
+            return app::admit(archive, self.bounds).map_err(refusal);
+        }
         if let Some(frame) = input.strip_prefix(workspace::MAGIC) {
             return workspace::admit(frame, input.len(), self.bounds).map_err(refusal);
         }
@@ -191,6 +195,9 @@ impl Designation {
     }
 
     pub fn run_admitted(&self, input: &[u8], cancelled: &AtomicBool) -> (u64, Vec<u8>) {
+        if let Some(archive) = input.strip_prefix(app::MAGIC) {
+            return app::run(self, archive, cancelled);
+        }
         if let Some(frame) = input.strip_prefix(workspace::MAGIC) {
             return workspace::run(self, frame, input, cancelled);
         }

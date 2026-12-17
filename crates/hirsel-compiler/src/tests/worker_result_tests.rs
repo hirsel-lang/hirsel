@@ -615,6 +615,13 @@ fn guest_evaluate_worker_seals_before_reading_a_request() {
     worker_seals_before_reading_a_request(&read_source_worker_path(), read_source::WORKER_ARG);
 }
 
+#[test]
+fn check_app_worker_seals_before_reading_a_request() {
+    if super::host::seccomp_filters(std::process::id()).is_some() {
+        worker_seals_before_reading_a_request(&real_worker_path(), grant::app::WORKER_ARG);
+    }
+}
+
 fn worker_seals_before_reading_a_request(executable: &std::path::Path, arg: &str) {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};

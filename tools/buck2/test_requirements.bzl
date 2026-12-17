@@ -78,6 +78,9 @@ DRIVER_WORKSPACE_CASES = [
 
 # These laws create delegated systemd user scopes or measure their io.pressure.
 USER_SCOPE_TEST_CASES = {
+    "hirsel-cli-unittest": [
+        "request::dispatch::internal::check_app::tests::check_app_reopens_two_places_with_tested_and_selected_libraries",
+    ],
     "hirsel-driver-tests-test-native_laws": DRIVER_WORKSPACE_CASES,
     "hirsel-cli-package-unittest": [
         "registry_publish::laws::local_git::publish_local_git_proves_the_exact_closure_and_cold_install_needs_no_git",

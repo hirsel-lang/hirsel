@@ -33,6 +33,16 @@ fn empty(limit: usize) -> Reply {
 }
 
 pub fn serve(compiler: CompilerIdentity) -> i32 {
+    serve_bounded(
+        |caps| caps.total.saturating_add(caps.output as u64),
+        |store, caps, bytes| run_request(compiler, store, caps, bytes, |_| {}),
+    )
+}
+
+pub fn serve_bounded(
+    limit: impl FnOnce(&Bounds) -> u64,
+    check: impl FnOnce(&Path, &Bounds, &[u8]) -> Result<Vec<u8>, Refusal>,
+) -> i32 {
     let run = || {
         seal_worker().map_err(internal)?;
         let mut stdin = io::stdin().lock();
@@ -46,20 +56,21 @@ pub fn serve(compiler: CompilerIdentity) -> i32 {
             output: header.word()? as usize,
         };
         let mut bytes = Vec::new();
+        let limit = limit(&caps);
         stdin
-            .take(
-                caps.total
-                    .saturating_add(caps.output as u64)
-                    .saturating_add(1),
-            )
+            .take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(internal)?;
+        if bytes.len() as u64 > limit {
+            return Err(Refusal::Limit(Limit::Input));
+        }
         let store = worker_dir(STORE_ENV).map_err(internal)?;
-        run_request(compiler, &store, &caps, &bytes, |_| {})
+        check(&store, &caps, &bytes)
     };
     let (tag, bytes) = match run() {
         Ok(bytes) => (0, bytes),
         Err(Refusal::Limit(Limit::Input)) => (3, vec![]),
+        Err(Refusal::Limit(Limit::Memory)) => (6, vec![]),
         Err(Refusal::Limit(Limit::Output)) => (7, vec![]),
         Err(Refusal::Rejected(reason)) => (1, reason.into_bytes()),
         Err(Refusal::Unavailable(_)) => (16, vec![]),

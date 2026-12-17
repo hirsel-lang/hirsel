@@ -206,7 +206,7 @@ fn diagnostic(
 ) -> String {
     let cpu = cpu.map_or_else(|| "unavailable".into(), |t| t.as_millis().to_string());
     let prefix = match stage {
-        "workspace" | "check-library" | "read-source" => "host.registry.check.",
+        "workspace" | "check-app" | "check-library" | "read-source" => "host.registry.check.",
         _ => "",
     };
     format!(

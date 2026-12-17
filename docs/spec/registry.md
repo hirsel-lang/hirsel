@@ -615,6 +615,18 @@ process and its syscall allowlist has no `clone`, `clone3`, `fork`, `vfork` or `
 supervisor sets its stack limit before `exec`, and the worker evaluates constants on that
 stack. A cap or isolation failure yields a typed refusal and no registry writes.
 
+`compiler.check_app(c: Compiler, archive: Bytes) -> Result[CheckedApp, Refusal] waits`
+reopens a complete unsigned App archive in a confined worker under the same grant.
+It returns `root` and `declarations` as lowercase hexadecimal digests, the canonical
+`requirements` bytes and `libraries` as sorted, distinct lowercase hexadecimal roots.
+The list covers every external library in the verified closure, including a floor's
+tested root and the selected root. A private workspace member contributes no root.
+The archive must fit both 512 MiB and the designation's total byte limit. The
+library count, individual and total expanded library bytes and encoded reply must
+also fit the check limits. Embedded signatures are refused. The registry authenticates
+the release and archive separately, compares the three content fields and checks
+publication and status for every returned library before committing a new mapping.
+
 The same grant offers `compiler.read_source(c, content, path, limit) -> Result[String,
 SourceReadError] waits`. It decodes one expanded C archive with the package-content decoder,
 validates a canonical relative `.hirsel` path, and returns the member's UTF-8 text.
