@@ -757,6 +757,7 @@ mod reconcile;
 mod runner;
 
 pub use ready::ready;
+pub use runner::load_profile;
 
 #[cfg(test)]
 mod laws;
@@ -781,10 +782,12 @@ pub fn install(options: &[hirsel_cli_args::UpOption]) -> Result<(), Error> {
     let dir = config.units.as_path();
     let lock = fs::File::open(dir)?;
     lock.lock()?;
-    runner::check_role(dir, config.runner)?;
+    let mut plan = runner::Planner::open()?;
+    plan.check_role(dir, config.runner)?;
     if config.runner {
-        return runner::install(dir, &exe, config.runner_profile.as_deref());
+        return plan.install(dir, &exe, config.runner_profile.as_deref());
     }
+    drop(plan);
     for name in ["fleet_control", "fleet_ask"] {
         if !crate::operator_cli::installed(name)?.is_file() {
             return Err(format!("install the complete Hirsel release (missing {name})").into());

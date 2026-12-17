@@ -116,7 +116,7 @@ pub(in crate::request) fn serve(
         builder,
         custody: Mutex::new(Custody::recover(
             role,
-            &hirsel_config_schema::runner_profile::load(Some(installed))?,
+            &hirsel_cli_launcher::launcher::up::load_profile(installed)?,
         )?),
         changed: Condvar::new(),
     });

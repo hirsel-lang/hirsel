@@ -3,7 +3,7 @@ use super::{
     signing::{Signer, Submission},
 };
 use crate::request::remote_test::Error;
-use hirsel_config_schema::runner_profile::RunnerProfileV1;
+use hirsel_config_schema::runner_profile_v1::RunnerProfileV1;
 use hirsel_pkg::package_files::{open_directory, walk};
 use std::collections::HashSet;
 use std::fs::{self, File, TryLockError};

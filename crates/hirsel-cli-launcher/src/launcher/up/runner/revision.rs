@@ -1,6 +1,6 @@
 use super::{
-    BUILD_ATTEMPT, CONFIG, Error, SUPERVISOR, SYSTEMCTL, TEST_ATTEMPT, VOLUME, fs, provision_users,
-    read_system_tool, run,
+    BUILD_ATTEMPT, CONFIG, Check, Error, Planner, SUPERVISOR, SYSTEMCTL, TEST_ATTEMPT, VOLUME, fs,
+    provision_users, read_system_tool, run,
 };
 use crate::launcher::up::{is_hirsel_managed_unit, publish_install_file};
 use hirsel_durable_publish::sync_dir;
@@ -17,9 +17,6 @@ const INSTALLING: &str = "installing";
 const RULES: &str = "/etc/polkit-1/rules.d";
 const POLICY: &str = "49-hirsel-runner.rules";
 const BUSY: &str = "RunnerBusy: runner installation or attempt custody is active";
-const LEGACY: &str =
-    "RunnerBusy: drain and explicitly stop the pre-profile hirsel-runner.service before conversion";
-
 type Files<'a> = [(&'a Path, &'static str, u32); 6];
 /// Each installed file, or `None` where this role installs none.
 type Desired = [Option<String>; 6];
@@ -69,107 +66,98 @@ fn property(unit: &str, name: &str) -> Result<String, Error> {
     read_system_tool(SYSTEMCTL, &["show", "-p", name, "--value", unit])
 }
 
-fn active() -> Result<bool, Error> {
-    match property(SUPERVISOR, "ActiveState")?.trim() {
-        "active" => Ok(true),
-        "inactive" | "failed" => Ok(false),
-        _ => Err(BUSY.into()),
+impl Planner {
+    fn idle(&mut self, empty: bool) -> Result<(), Error> {
+        self.verify(Check::Idle, |w| w.bool(empty))
     }
-}
 
-fn running_with_profile() -> Result<bool, Error> {
-    let pid: std::num::NonZeroU32 = property(SUPERVISOR, "MainPID")?.trim().parse()?;
-    let command = crate::host::process_command_line(pid)?;
-    let mut args = command.split(|&byte| byte == 0).skip(1);
-    Ok(args.next() == Some(b"host")
-        && args.next() == Some(b"test-runner")
-        && args
-            .next()
-            .is_some_and(|path| path.ends_with(b"/runner-profile.hcfg")))
-}
+    fn supervisor(&mut self, replacing: bool, starting: bool) -> Result<bool, Error> {
+        if replacing {
+            self.idle(property(SUPERVISOR, "Job")?.trim().is_empty())?;
+        }
+        let state = property(SUPERVISOR, "ActiveState")?;
+        let active = self.answer(Check::Supervisor, |w| {
+            w.bytes(state.trim().as_bytes());
+            w.bool(starting);
+        })?;
+        if active {
+            let pid: std::num::NonZeroU32 = property(SUPERVISOR, "MainPID")?.trim().parse()?;
+            let command = crate::host::process_command_line(pid)?;
+            let mut args = command.split(|&byte| byte == 0).skip(1);
+            self.verify(Check::Process, |w| {
+                for _ in 0..3 {
+                    w.bytes(args.next().unwrap_or_default());
+                }
+                w.bool(starting);
+            })?;
+        } else if replacing && state.trim() == "failed" {
+            let command = property(SUPERVISOR, "ExecStart")?;
+            self.verify(Check::FailedUnit, |w| w.bytes(command.as_bytes()))?;
+        }
+        Ok(active)
+    }
 
-fn replaceable() -> Result<bool, Error> {
-    if !property(SUPERVISOR, "Job")?.trim().is_empty() {
-        return Err(BUSY.into());
-    }
-    match property(SUPERVISOR, "ActiveState")?.trim() {
-        "active" if running_with_profile()? => Ok(true),
-        "inactive" => Ok(false),
-        "failed" if property(SUPERVISOR, "ExecStart")?.contains("/runner-profile.hcfg") => {
-            Ok(false)
+    fn require_empty_custody(&mut self) -> Result<(), Error> {
+        for unit in [TEST_ATTEMPT, BUILD_ATTEMPT, VOLUME] {
+            let state = property(unit, "ActiveState")?;
+            self.verify(Check::Attempt, |w| w.bytes(state.trim().as_bytes()))?;
+            self.idle(property(unit, "Job")?.trim().is_empty())?;
         }
-        "active" | "failed" => Err(LEGACY.into()),
-        _ => Err(BUSY.into()),
-    }
-}
-
-fn require_empty_custody() -> Result<(), Error> {
-    for unit in [TEST_ATTEMPT, BUILD_ATTEMPT, VOLUME] {
-        if !matches!(property(unit, "ActiveState")?.trim(), "inactive" | "failed")
-            || !property(unit, "Job")?.trim().is_empty()
-        {
-            return Err(BUSY.into());
+        for unit in [TEST_ATTEMPT, BUILD_ATTEMPT] {
+            match fs::read_to_string(format!("/sys/fs/cgroup/system.slice/{unit}/cgroup.events")) {
+                Ok(events) => self.verify(Check::Group, |w| w.bytes(events.as_bytes()))?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-    }
-    for unit in [TEST_ATTEMPT, BUILD_ATTEMPT] {
-        match fs::read_to_string(format!("/sys/fs/cgroup/system.slice/{unit}/cgroup.events")) {
-            Ok(events) if events.lines().any(|line| line == "populated 0") => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Ok(_) => return Err(BUSY.into()),
-            Err(e) => return Err(e.into()),
+        for path in [
+            "/run/hirsel-runner/input",
+            "/run/hirsel-runner/build-input",
+            "/var/lib/hirsel-runner/collected",
+        ] {
+            self.idle(!Path::new(path).try_exists()?)?;
         }
-    }
-    for path in [
-        "/run/hirsel-runner/input",
-        "/run/hirsel-runner/build-input",
-        "/var/lib/hirsel-runner/collected",
-    ] {
-        if Path::new(path).try_exists()? {
-            return Err(BUSY.into());
-        }
-    }
-    match fs::read_dir("/run/hirsel-runner") {
-        Ok(entries) => {
-            for entry in entries {
-                if entry?.file_name() != LOCK {
-                    return Err(BUSY.into());
+        match fs::read_dir("/run/hirsel-runner") {
+            Ok(entries) => {
+                for entry in entries {
+                    self.idle(entry?.file_name() == LOCK)?;
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+        Ok(())
     }
-    Ok(())
-}
 
-fn snapshot(files: &Files<'_>, desired: &Desired) -> Result<[Option<Vec<u8>>; 6], Error> {
-    let mut previous = std::array::from_fn(|_| None);
-    for (i, ((dir, name, _), desired)) in files.iter().zip(desired).enumerate() {
-        let path = dir.join(name);
-        let old = present(&path)?;
-        if let Some(bytes) = &old
-            && Some(bytes.as_slice()) != desired.as_deref().map(str::as_bytes)
-            && !is_hirsel_managed_unit(name, bytes)
-        {
-            if *name != PROFILE {
-                return Err(format!(
-                    "{} contains a different file; inspect it before installing",
-                    path.display()
-                )
-                .into());
+    fn snapshot(
+        &mut self,
+        files: &Files<'_>,
+        desired: &Desired,
+    ) -> Result<([Option<Vec<u8>>; 6], bool), Error> {
+        let mut previous = std::array::from_fn(|_| None);
+        let mut unchanged = true;
+        for (i, ((dir, name, _), desired)) in files.iter().zip(desired).enumerate() {
+            let path = dir.join(name);
+            let old = present(&path)?;
+            let same = old.as_deref() == desired.as_deref().map(str::as_bytes);
+            let validate = self.answer(Check::Previous, |w| {
+                w.bytes(path.to_string_lossy().as_bytes());
+                w.bool(old.is_some());
+                w.bool(same);
+                w.bool(
+                    old.as_deref()
+                        .is_some_and(|bytes| is_hirsel_managed_unit(name, bytes)),
+                );
+                w.bool(*name == PROFILE);
+            })?;
+            if validate {
+                self.profile(Some(&path))?;
             }
-            hirsel_config_schema::runner_profile::load(Some(&path))?;
+            previous[i] = old;
+            unchanged &= same;
         }
-        previous[i] = old;
+        Ok((previous, unchanged))
     }
-    Ok(previous)
-}
-
-fn unchanged(previous: &[Option<Vec<u8>>; 6], desired: &Desired) -> bool {
-    previous
-        .iter()
-        .zip(desired)
-        .all(|(old, new)| old.as_deref() == new.as_deref().map(str::as_bytes))
 }
 
 fn remove(dir: &Path, name: &str) -> io::Result<()> {
@@ -187,15 +175,13 @@ fn guard(config: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn start() -> Result<(), Error> {
+fn start(plan: &mut Planner) -> Result<(), Error> {
     run(SYSTEMCTL, &["start", SUPERVISOR])?;
-    if !active()? || !running_with_profile()? {
-        return Err("Runner supervisor failed to reach readiness".into());
-    }
+    plan.supervisor(false, true)?;
     Ok(())
 }
 
-fn restore(files: &Files<'_>, old: &Revision) -> Result<(), Error> {
+fn restore(plan: &mut Planner, files: &Files<'_>, old: &Revision) -> Result<(), Error> {
     let config = Path::new(CONFIG);
     guard(config)?;
     if property(SUPERVISOR, "ActiveState")?.trim() != "inactive"
@@ -216,13 +202,13 @@ fn restore(files: &Files<'_>, old: &Revision) -> Result<(), Error> {
     run(SYSTEMCTL, &["daemon-reload"])?;
     remove(config, INSTALLING)?;
     if old.was_active {
-        start()?;
+        start(plan)?;
     }
     remove(config, RECOVERY)?;
     Ok(())
 }
 
-pub(super) fn install(units: &Path, desired: Desired) -> Result<(), Error> {
+pub(super) fn install(plan: &mut Planner, units: &Path, desired: Desired) -> Result<(), Error> {
     let units = units.canonicalize()?;
     let config = Path::new(CONFIG);
     let files = [
@@ -235,19 +221,22 @@ pub(super) fn install(units: &Path, desired: Desired) -> Result<(), Error> {
     ];
     let lock = open_fence(config)?;
     let meta = lock.metadata()?;
-    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o777 != 0o644 || meta.nlink() != 1 {
-        return Err("invalid installation-owned Runner admission lock".into());
-    }
+    plan.verify(Check::Fence, |w| {
+        w.bool(meta.is_file());
+        w.u32(meta.uid());
+        w.u32(meta.mode());
+        w.u64(meta.nlink());
+    })?;
     let recovery = config.join(RECOVERY);
     match lock.try_lock_shared() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Err(BUSY.into()),
         Err(TryLockError::Error(e)) => return Err(e.into()),
     }
-    if !recovery.try_exists()? && unchanged(&snapshot(&files, &desired)?, &desired) && active()? {
-        if !running_with_profile()? {
-            return Err(LEGACY.into());
-        }
+    if !recovery.try_exists()?
+        && plan.snapshot(&files, &desired)?.1
+        && plan.supervisor(false, false)?
+    {
         return Ok(());
     }
     lock.unlock()?;
@@ -256,25 +245,22 @@ pub(super) fn install(units: &Path, desired: Desired) -> Result<(), Error> {
         Err(TryLockError::WouldBlock) => return Err(BUSY.into()),
         Err(TryLockError::Error(e)) => return Err(e.into()),
     }
-    let mut was_active = replaceable()?;
+    let mut was_active = plan.supervisor(true, false)?;
     if let Some(bytes) = present(&recovery)? {
         let old: Revision = serde_json::from_slice(&bytes)?;
-        if old.units != units {
-            return Err(format!(
-                "finish Runner recovery with --units {}",
-                old.units.display()
-            )
-            .into());
-        }
-        require_empty_custody()?;
-        restore(&files, &old)?;
-        was_active = replaceable()?;
+        plan.verify(Check::Recovery, |w| {
+            w.bytes(old.units.to_string_lossy().as_bytes());
+            w.bool(old.units == units);
+        })?;
+        plan.require_empty_custody()?;
+        restore(plan, &files, &old)?;
+        was_active = plan.supervisor(true, false)?;
     }
-    let previous = snapshot(&files, &desired)?;
-    require_empty_custody()?;
-    if unchanged(&previous, &desired) {
+    let (previous, unchanged) = plan.snapshot(&files, &desired)?;
+    plan.require_empty_custody()?;
+    if unchanged {
         if !was_active {
-            start()?;
+            start(plan)?;
         }
         return Ok(());
     }
@@ -306,18 +292,20 @@ pub(super) fn install(units: &Path, desired: Desired) -> Result<(), Error> {
             .filter(|(_, contents)| contents.is_some())
         {
             let loaded = property(unit, "FragmentPath")?;
-            if Path::new(loaded.trim()).canonicalize()? != units.join(unit) {
-                return Err(format!("systemd did not load {unit} from --units").into());
-            }
+            let loaded = Path::new(loaded.trim()).canonicalize()?;
+            plan.verify(Check::Loaded, |w| {
+                w.bytes(unit.as_bytes());
+                w.bool(loaded == units.join(unit));
+            })?;
         }
         remove(config, INSTALLING)?;
-        start()?;
+        start(plan)?;
         run(SYSTEMCTL, &["enable", SUPERVISOR])?;
         remove(config, RECOVERY)?;
         Ok(())
     })();
     if let Err(error) = update {
-        restore(&files, &old).map_err(|recovery| {
+        restore(plan, &files, &old).map_err(|recovery| {
             format!("{error}; Runner installation recovery failed: {recovery}")
         })?;
         return Err(error);
