@@ -46,6 +46,7 @@ pub fn capture(e: &mut Evaluator, dir: &Path, sources: PackageSources) -> Result
 
 pub struct Resolved {
     pub app: Reopened,
+    pub prefix: Option<Value>,
     pub evidence: [u8; 32],
     pub provenance: &'static str,
 }
@@ -57,6 +58,7 @@ impl Resolved {
             "root":format!("sha256:{}",hex::encode(&p.root().0)),
             "declarations":hex::encode(&p.declarations().0),
             "requirements":hex::encode(&p.requirements().encode()),
+            "verified_file_prefix":self.prefix,
             "evidence":hex::encode(&self.evidence),
             "files":p.paths().collect::<Vec<_>>(),
             "libraries":p.libraries().map(|(r,_)|r.to_string()).collect::<Vec<_>>(),
@@ -145,8 +147,10 @@ pub fn resolve(
         registry = Some(statement);
         bytes
     };
+    let mut prefix = None;
     let app = e.reopen(&bytes, pin, selection, |statement, wire, proof| {
         crate::registry_publish::apps::verify(&store, statement, wire, proof)
+            .map(|p| prefix = Some(p))
             .map_err(|e| e.to_string())
     })?;
     if let Some(expected) = &registry
@@ -167,6 +171,7 @@ pub fn resolve(
         (Some(_), false, None) => "signed file, no registry inclusion claim",
     };
     Ok(Resolved {
+        prefix,
         app,
         evidence: Sha256::digest(&bytes).into(),
         provenance,

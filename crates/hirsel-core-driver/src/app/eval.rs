@@ -124,11 +124,13 @@ pub(super) fn composition(
             let name = &text
                 [(head.start + item.file_offset) as usize..(head.end + item.file_offset) as usize];
             if name == "app.region" {
+                edits.push((item.file_offset + head.start, "std.".to_owned()));
                 edits.push((item.file_offset + head.start + 4, "site_".to_owned()));
             }
             let args = tree.children(hirsel_core_syntax::NodeId(n));
             let arg = match name {
-                "http.site" | "http.site_path" | "app.Suffix" => args.get(1),
+                "http.site" | "http.site_path" | "http.private_path" | "turn.site"
+                | "app.Suffix" => args.get(1),
                 "app.placement" => args.get(2),
                 _ => None,
             };
@@ -140,7 +142,10 @@ pub(super) fn composition(
                 let spelling = &text[(span.start + item.file_offset) as usize
                     ..(span.end + item.file_offset) as usize];
                 let prefix = match (name, spelling) {
-                    ("http.site" | "http.site_path", "app.origin") => Some("origin_"),
+                    (
+                        "http.site" | "http.site_path" | "http.private_path" | "turn.site",
+                        "app.origin",
+                    ) => Some("origin_"),
                     ("http.site" | "http.site_path", "app.suffix") => Some("suffix_"),
                     ("app.placement", "app.region") => Some("region_"),
                     ("app.Suffix", "app.suffix") => Some("Named"),
@@ -226,6 +231,7 @@ pub(super) fn composition(
         }
     }
     edits.sort_by_key(|e| e.0);
+    edits.dedup_by(|a, b| a == b && a.1 == "std.");
     let mut source = String::new();
     let mut at = 0;
     for (pos, edit) in edits {

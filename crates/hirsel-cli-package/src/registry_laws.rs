@@ -766,3 +766,5 @@ fn parse_routes(config: &str) -> Result<Routes, String> {
         Default::default(),
     )
 }
+#[cfg(test)]
+mod apps;

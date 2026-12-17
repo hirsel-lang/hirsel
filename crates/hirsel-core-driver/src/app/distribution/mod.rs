@@ -198,3 +198,17 @@ impl ReleaseStatement {
 
 mod sites;
 pub use sites::{SiteBindings, SiteKind, SiteSlot};
+
+pub fn review_digest(
+    host_decision: Hash,
+    compiler: hirsel_core_ids::CompilerIdentity,
+    target: &str,
+) -> Hash {
+    let mut out = Output::default();
+    out.number(1);
+    out.text("installation");
+    out.fixed(&host_decision);
+    out.fixed(&(compiler.0).0);
+    out.text(target);
+    hash("hirsel.app-decision.v1", &out.0)
+}

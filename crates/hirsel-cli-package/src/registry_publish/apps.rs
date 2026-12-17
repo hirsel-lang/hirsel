@@ -7,7 +7,7 @@ use hirsel_core_ids::hex;
 use hirsel_pkg::{package_content::Root, package_manifest::name};
 use hirsel_pkg_registry::{
     package_sources::PackageSources,
-    registry_fetch::{Client, now},
+    registry_fetch::{AppEvidence, Client, now},
     registry_verify::{
         Action, ScopeBinding, ScopeHistory, decimal,
         notes::{Checkpoint, Log},
@@ -83,11 +83,15 @@ impl<'a> Publisher<'a> {
         if !name::scoped(name) {
             return Err("expected scoped App name".into());
         }
-        let (scope, _) = name.rsplit_once('/').unwrap();
         let client = store
             .registry()
             .package(name, None)
             .map_err(|e| e.to_string())?;
+        Self::from_client(client, name, selecting)
+    }
+
+    fn from_client(client: Client<'a>, name: &str, selecting: bool) -> Result<Self> {
+        let (scope, _) = name.rsplit_once('/').ok_or("missing publisher scope")?;
         let head = client
             .release_head(now().map_err(|e| e.to_string())?, selecting)
             .map_err(|e| e.to_string())?;
@@ -109,6 +113,13 @@ impl<'a> Publisher<'a> {
             scope: scope.into(),
             genesis: Sha256::digest(serde_json::to_vec(&genesis)?).into(),
         };
+        for pair in history.changes.windows(2) {
+            let owner = &pair[0].binding;
+            let row = client
+                .release_entry(&head, pair[1].index)
+                .map_err(|e| e.to_string())?;
+            verify_rotation(&lineage, owner, &row)?;
+        }
         Ok(Self {
             client,
             head,
@@ -141,6 +152,34 @@ impl<'a> Publisher<'a> {
     }
 }
 
+fn verify_rotation(lineage: &Lineage, previous: &ScopeBinding, row: &Value) -> Result<()> {
+    if row[0] != "scope-rebind"
+        || row[1] != lineage.scope
+        || number(&row[2])? != previous.generation
+    {
+        return Err("wrong App scope transition".into());
+    }
+    let intent = signer::Intent {
+        origin: &lineage.origin.to_string(),
+        scope: &lineage.scope,
+        action: "scope-rebind",
+        generation: previous.generation,
+        root: None,
+        body: row[3].clone(),
+    };
+    let bytes = serde_json::to_vec(&intent.value())?;
+    let auth = &row[5];
+    if auth[1] != hex::encode(&Sha256::digest(&bytes))
+        || !previous
+            .grants
+            .iter()
+            .any(|g| g.subject == auth[0] && g.permits(Action::Rebind))
+    {
+        return Err("unauthorized App publisher rotation".into());
+    }
+    verify_signature(&auth[0], &bytes, &auth[3])
+}
+
 fn check_proof(s: &ReleaseStatement, binding: &ScopeBinding, proof: &Value) -> Result<()> {
     let Some([subject, generation, signature, _]) = proof.as_array().map(Vec::as_slice) else {
         return Err("invalid App proof".into());
@@ -164,16 +203,19 @@ pub fn verify(
     s: &ReleaseStatement,
     wire: [u8; 32],
     bytes: &[u8],
-) -> Result<()> {
-    let proof: Value = serde_json::from_slice(bytes)?;
-    if serde_json::to_vec(&proof)? != bytes {
-        return Err("noncanonical App proof".into());
+) -> Result<Value> {
+    let client = store
+        .registry()
+        .package(&s.scoped_name, Some(&s.lineage.origin))?;
+    let (proof, report) = verify_file(&client, s, wire, bytes)?;
+    if store.transport.is_offline() {
+        return Ok(report);
     }
     let publisher = Publisher::load(store, &s.scoped_name, false)?;
     publisher
         .check(s, &proof, None)
         .map_err(|e| e.to_string())?;
-    verify_signature(&proof[0], &wire, &proof[3])?;
+
     let status = publisher
         .client
         .status_replay(now().map_err(|e| e.to_string())?, None)
@@ -184,7 +226,71 @@ pub fn verify(
     {
         return Err("inactive App release".into());
     }
-    Ok(())
+    Ok(report)
+}
+
+pub(crate) fn verify_file(
+    client: &Client<'_>,
+    s: &ReleaseStatement,
+    wire: [u8; 32],
+    bytes: &[u8],
+) -> Result<(Value, Value)> {
+    let (proof, evidence): (Value, AppEvidence) = serde_json::from_slice(bytes)?;
+    if serde_json::to_vec(&(&proof, &evidence))? != bytes {
+        return Err("noncanonical App file proof".into());
+    }
+    if client.route().origin() != &s.lineage.origin {
+        return Err("App registry origin mismatch".into());
+    }
+    verify_signature(&proof[0], &wire, &proof[3])?;
+    let prefix = client
+        .app_prefix(
+            &evidence,
+            &s.lineage.scope,
+            now().map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    let genesis = prefix.transitions.first().ok_or("missing scope genesis")?;
+    if genesis[0] != "scope-bind"
+        || genesis[1] != s.lineage.scope
+        || <[u8; 32]>::from(Sha256::digest(serde_json::to_vec(genesis)?)) != s.lineage.genesis
+    {
+        return Err("wrong App scope genesis".into());
+    }
+    for (prior, row) in prefix
+        .history
+        .changes
+        .iter()
+        .zip(prefix.transitions.iter().skip(1))
+    {
+        verify_rotation(&s.lineage, &prior.binding, row)?;
+    }
+    let current = prefix.history.changes.last().ok_or("missing publisher")?;
+    check_proof(s, &current.binding, &proof)?;
+    if prefix
+        .status
+        .state(Root(s.mapping()?))
+        .is_some_and(|state| state.disposition != Disposition::Active)
+    {
+        return Err("inactive App release".into());
+    }
+    let status = prefix
+        .status
+        .checkpoint()
+        .ok_or("missing status checkpoint")?;
+    let trust = if client.route().preview() {
+        "Preview, unwitnessed, no freshness promise or independent anti-equivocation guarantee"
+    } else {
+        "witnessed"
+    };
+    let report = json!({
+        "trust":trust,
+        "release_prefix":prefix.release.size().to_string(),
+        "release_head":hex::encode(&prefix.release.root()),
+        "status_prefix":status.size().to_string(),
+        "status_head":hex::encode(&status.root()),
+    });
+    Ok((proof, report))
 }
 
 pub fn sign(
@@ -205,11 +311,20 @@ pub fn sign(
         requirements: content.requirements().clone(),
     };
     s.encode()?;
+    let evidence = publisher
+        .client
+        .app_evidence(
+            &publisher.head,
+            &s.lineage.scope,
+            now().map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
     let mut signers = Signers::discover(key, agent)?;
     let mut sign = |wire| {
-        signers
+        let proof = signers
             .app(&s, publisher.binding(), wire)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        serde_json::to_vec(&(proof, &evidence)).map_err(|e| e.to_string())
     };
     Ok(content.archive(Some(Signing {
         statement: &s,
@@ -218,6 +333,17 @@ pub fn sign(
 }
 
 pub fn resolve(store: &PackageSources, reference: &str) -> Result<(ReleaseStatement, Vec<u8>)> {
+    let name = reference.rsplit_once('@').ok_or("missing App version")?.0;
+    if !name::scoped(name) {
+        return Err("expected scoped App name".into());
+    }
+    resolve_at(store.registry().package(name, None)?, reference)
+}
+
+pub(crate) fn resolve_at(
+    client: Client<'_>,
+    reference: &str,
+) -> Result<(ReleaseStatement, Vec<u8>)> {
     let (name, selector) = reference
         .rsplit_once('@')
         .ok_or("expected scoped App@MAJOR or App@VERSION")?;
@@ -228,7 +354,7 @@ pub fn resolve(store: &PackageSources, reference: &str) -> Result<(ReleaseStatem
     if major.is_none() {
         precedence(selector)?;
     }
-    let publisher = Publisher::load(store, name, true)?;
+    let publisher = Publisher::from_client(client, name, true)?;
     let client = &publisher.client;
     let rows = client
         .log_entries(&publisher.head, Log::Release, 0, |v| {
@@ -313,6 +439,21 @@ fn signed_registry_release_requires_generation_and_name_authority() {
         }],
     };
     check_proof(&statement, &binding, proof).unwrap();
+    let rotation:Value=serde_json::from_str(r#"["scope-rebind","acme.dev","1",[["owner",["ed25519","PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw="]]],"1730002002",[["ed25519","11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="],"757d9f293f60e39f2f812db01db063103e243ce374deff68fc4ca295238382aa",null,"9vi8hfD5cWpwFpFipgmWHsYOpUZF/p8rl/hSmFIBR56mfmf+V0YTprk9pWM1GrqzuE/StFToD4f9G9+hpTt2CQ=="]]"#).unwrap();
+    let owner = ScopeBinding {
+        generation: 1,
+        grants: vec![Grant {
+            subject: proof[0].clone(),
+            role: Role::Owner,
+        }],
+    };
+    verify_rotation(&statement.lineage, &owner, &rotation).unwrap();
+    assert_eq!(
+        verify_rotation(&statement.lineage, &binding, &rotation)
+            .unwrap_err()
+            .to_string(),
+        "unauthorized App publisher rotation"
+    );
     let mut raw = proof.clone();
     raw[2] =
         "7ybdjsLMmv3wsPe1x0cCFkylMDh1y5qDYvRkN6u99bYov02Y2Kr2pH65b5bR7ZAdemiT/LIgzu56S16ShKHOCg=="

@@ -51,9 +51,12 @@ fn fixture() -> TempDir {
     let t = app.template("item", "ceiling")
     app.new("notes", [
         app.host(a), app.host(b),
+        app.placement(a, app.region("home")),
+        turn.publish(turn.site(app.origin("voice"), b, 60)) ,
+        http.publish(http.site(app.suffix("children"), b)),
         http.publish(http.site(app.origin("web"), a)),
         app.place_assets(a, "static", "assets"),
-        app.class(b, "items", app.published(t, 3), app.ClassPolicy(children: 2, memory: 4096, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),
+        app.class(b, "items", app.published(t, 3), app.ClassPolicy(children: 2, memory: 4096, retire: app.Keep, room: app.Process, fork: false, origin: Some(app.Suffix(app.suffix("children"))), asset_bytes: 0, net_allowances: None, delegation: None)),
     ])
 }"#,
     );
@@ -111,9 +114,39 @@ fn two_place_offline() {
     assert!(!reopened.plan.workspace.join("unused").exists());
     assert!(reopened.plan.sources.0.transport.is_offline());
     let capture = evaluator.revalidate(&reopened.plan).unwrap();
+    assert!(
+        reopened
+            .plan
+            .unresolved
+            .iter()
+            .any(|p| p == "deploy.origin.web")
+    );
+    assert!(
+        SiteBindings::parse(&[
+            "deploy.origin.web=one.example".into(),
+            "deploy.origin.web=two.example".into()
+        ])
+        .is_err()
+    );
+    for first in [
+        "deploy.origin.web=voice.example",
+        "deploy.origin.unused=one.example",
+        "deploy.region.web=west",
+    ] {
+        let bindings =
+            SiteBindings::parse(&[first.into(), "deploy.origin.voice=voice.example".into()])
+                .unwrap();
+        assert!(evaluator.check_at(&capture, &deploy, &bindings).is_err());
+    }
     let mut previous = None;
     for value in ["one.example", "two.example"] {
-        let bindings = SiteBindings::parse(&[format!("deploy.origin.web={value}")]).unwrap();
+        let bindings = SiteBindings::parse(&[
+            format!("deploy.origin.web={value}"),
+            "deploy.origin.voice=voice.example".into(),
+            "deploy.region.home=west".into(),
+            "deploy.suffix.children=*.apps.example".into(),
+        ])
+        .unwrap();
         let bound = evaluator.check_at(&capture, &deploy, &bindings).unwrap();
         assert!(
             bound

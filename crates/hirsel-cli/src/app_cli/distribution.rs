@@ -192,6 +192,7 @@ pub(crate) fn run(compiler: CompilerIdentity, req: Request<Opt>) -> Result<i32, 
         &Selection::default(),
         |s, d, p| {
             hirsel_cli_package::registry_publish::apps::verify(&store, s, d, p)
+                .map(drop)
                 .map_err(|e| e.to_string())
         },
     )?;
@@ -215,9 +216,8 @@ pub(crate) fn update(
     req: Request<hirsel_cli_args::UpdateOption>,
 ) -> Result<Request<hirsel_cli_args::DeployOption>, Error> {
     use hirsel_cli_args::{DeployOption as D, UpdateOption as U};
-    let mut options = Vec::new();
-    for opt in req.options {
-        options.push(match opt {
+    let translate = |opt| -> Result<D, Error> {
+        Ok(match opt {
             U::Instance(s) => D::Instance(s),
             U::AppRoot(s) => D::AppRoot(s),
             U::Context(s) => D::Context(s),
@@ -233,13 +233,23 @@ pub(crate) fn update(
                 );
             }
         })
-    }
+    };
+    let options = req
+        .options
+        .into_iter()
+        .map(translate)
+        .collect::<Result<Vec<_>, _>>()?;
+    let typed = req
+        .typed
+        .into_iter()
+        .map(|(opt, words)| Ok((translate(opt)?, words)))
+        .collect::<Result<Vec<_>, Error>>()?;
     Ok(Request {
         command: req.command,
         options,
         positional: req.positional,
         arguments: req.arguments,
-        typed: Vec::new(),
+        typed,
     })
 }
 #[cfg(test)]

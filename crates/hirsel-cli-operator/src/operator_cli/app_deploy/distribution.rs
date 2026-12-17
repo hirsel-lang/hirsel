@@ -1,5 +1,9 @@
+use super::super::context::Target;
 use super::{Bindings, Envelope, Failure, Inputs, bind, config, refusal};
+use crate::operator::{Answer, Ask, InstallPlan, InstallRelease, InstallationReceipt};
 use hirsel_cli_package::apps;
+use hirsel_cli_package::apps::{Floor, Previous};
+use hirsel_core_driver::app::distribution::ReleaseStatement;
 use hirsel_core_driver::app::{Command, Evaluator, Selection};
 use hirsel_core_ids::{CompilerIdentity, hex};
 use serde_json::json;
@@ -53,8 +57,66 @@ impl Install<'_> {
             .find_map(|s| s.strip_prefix("deploy.stack.previous="))
             .map(|s| hex::decode_lower_32(s).ok_or_else(|| bad("invalid previous revision".into())))
             .transpose()?;
+        let tenant = installation_tenant(&inputs.settings)?;
+        let target = if self.offline {
+            None
+        } else {
+            Some(Target::resolve(self.context)?)
+        };
+        let previous = if let Some(host) = &target {
+            let authority = host.authority()?;
+            let receipt = match host.exchange(
+                authority,
+                &Ask::Installation(tenant.clone(), self.alias.to_owned()),
+            )? {
+                Answer::Installation(r) => r,
+                Answer::Error(c, v) => return Err(Failure::authority(c, v)),
+                _ => return Err(Failure::damaged("expected an installation receipt")),
+            };
+            match (self.update, receipt) {
+                (true, None) => {
+                    return Err(bad("no installation under this tenant and alias".into()));
+                }
+                (false, Some(_)) => return Err(bad("installation alias already occupied".into())),
+                (false, None) => None,
+                (true, Some(receipt)) => {
+                    if receipt.plan.tenant != tenant || receipt.plan.alias != self.alias {
+                        return Err(Failure::damaged(
+                            "installation receipt does not match lookup",
+                        ));
+                    }
+                    let prior = previous(receipt)?;
+                    let saved = match host
+                        .exchange(authority, &Ask::InstallationIntent(prior.revision.to_vec()))?
+                    {
+                        Answer::InstallationIntent(plan) => plan,
+                        Answer::Error(c, v) => return Err(Failure::authority(c, v)),
+                        _ => return Err(Failure::damaged("expected prior installation intents")),
+                    };
+                    let prior_install = saved
+                        .installation
+                        .ok_or_else(|| Failure::damaged("missing prior installation"))?;
+                    if prior_install.install_id != prior.id
+                        || prior_install.members != prior.members
+                        || saved.roots.len() != prior.members.len()
+                    {
+                        return Err(Failure::damaged("prior installation intent mismatch"));
+                    }
+                    for (member, root) in prior.members.iter().zip(saved.roots) {
+                        if root.job != resolved.app.plan.release.jobs.contains(member) {
+                            return Err(bad(
+                                "member role change requires reviewed retirement".into()
+                            ));
+                        }
+                    }
+                    Some(prior)
+                }
+            }
+        } else {
+            None
+        };
         let (bindings, mut report) = resolved
-            .review(self.alias, self.update, None, guard, &sites)
+            .review(self.alias, self.update, previous.as_ref(), guard, &sites)
             .map_err(bad)?;
         let capture = evaluator.revalidate(&resolved.app.plan).map_err(refusal)?;
         let mut plan = evaluator
@@ -92,10 +154,151 @@ impl Install<'_> {
             env.set_result(json!({"distribution":report}));
             return Ok(());
         }
-        let declaration = config::Declaration::from_plan(&plan, &capture, &inputs.settings)
+        let mut declaration = config::Declaration::from_plan(&plan, &capture, &inputs.settings)
             .map_err(|why| Failure::input("manifest", why))?;
-        super::super::offline::offline_plan(compiler, inputs, declaration, None, env)?;
+        if let Some(prior) = &previous {
+            declaration.previous = Some(prior.revision.to_vec());
+        }
+        if !self.update || previous.is_some() {
+            let id = match &previous {
+                Some(p) => p.id.to_vec(),
+                None => super::super::request_id(None)
+                    .map_err(|why| Failure::input("install-id", why))?,
+            };
+            let install = InstallPlan {
+                tenant,
+                alias: self.alias.to_owned(),
+                install_id: id,
+                operation: operation.clone(),
+                root: resolved.app.content.root().0.to_vec(),
+                declarations: resolved.app.content.declarations().0.to_vec(),
+                release: resolved
+                    .app
+                    .release
+                    .as_ref()
+                    .map(install_release)
+                    .transpose()
+                    .map_err(bad)?,
+                evidence: resolved.evidence.to_vec(),
+                bindings: bindings.encode(),
+                members: declaration
+                    .members()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                rollback: None,
+                decision: Vec::new(),
+            };
+            report["tenant"] = json!(install.tenant);
+            report["installation"] = hex::encode(&install.install_id).into();
+            report["physical_groups"] = json!(
+                install
+                    .members
+                    .iter()
+                    .map(|m| install.group_name(m))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| bad(e.into()))?
+            );
+            declaration.installation = Some(install);
+        }
+        if let Some(host) = &target {
+            env.set_target(json!(host));
+            let bounds = host.bounds(host.authority()?, None)?;
+            let mut verified = Vec::new();
+            for (key, recipe) in &inputs.recipes {
+                let (_, upload, _, _) = inputs.attested_submission(recipe, &[], &bounds)?;
+                if upload.is_none_or(|u| u.recipe.launch.target != bounds.target) {
+                    return Err(bad(format!("wrong recipe target for {key}")));
+                }
+                verified.push(key.clone());
+            }
+            plan.verify_recipes(&verified).map_err(bad)?;
+            report["unresolved"] = json!(plan.unresolved);
+            if plan.unresolved.is_empty() {
+                super::super::stack::submit(
+                    compiler,
+                    inputs,
+                    declaration,
+                    plan.key.clone(),
+                    host,
+                    &operation,
+                    true,
+                    None,
+                    None,
+                    env,
+                    &|| evaluator.revalidate(&plan).map(drop).map_err(refusal),
+                )?;
+                let digest = env.result_mut()["installation_decision"]
+                    .as_str()
+                    .and_then(hex::decode_lower_32)
+                    .ok_or_else(|| Failure::damaged("missing host installation review"))?;
+                report["stage_digest"] =
+                    hex::encode(&hirsel_core_driver::app::distribution::review_digest(
+                        digest,
+                        compiler,
+                        &bounds.target,
+                    ))
+                    .into();
+            } else {
+                env.set_outcome("Planned", super::super::finite::Effect::None);
+                env.set_result(json!({"mode":"static"}));
+            }
+        } else {
+            super::super::offline::offline_plan(compiler, inputs, declaration, None, env)?;
+        }
         env.result_mut()["distribution"] = report;
         Ok(())
     }
+}
+
+fn installation_tenant(settings: &[String]) -> Result<String, Failure> {
+    let mut tenants = settings.iter().filter_map(|s| {
+        s.strip_prefix("deploy.tenant.")
+            .and_then(|v| v.split_once('='))
+            .map(|(_, value)| value)
+    });
+    let tenant = tenants.next().unwrap_or("default");
+    if tenant.is_empty() || tenants.any(|other| other != tenant) {
+        return Err(Failure::input(
+            "tenant",
+            "an installation requires a single tenant",
+        ));
+    }
+    Ok(tenant.to_owned())
+}
+
+fn install_release(s: &ReleaseStatement) -> Result<InstallRelease, String> {
+    Ok(InstallRelease {
+        lineage: s.lineage.digest().to_vec(),
+        scoped_name: s.scoped_name.clone(),
+        version: s.version.clone(),
+        mapping: s.mapping()?.to_vec(),
+    })
+}
+fn previous(receipt: InstallationReceipt) -> Result<Previous, Failure> {
+    let fixed = |b: Vec<u8>| {
+        <[u8; 32]>::try_from(b).map_err(|_| Failure::damaged("invalid installation digest"))
+    };
+    let floor = receipt
+        .floor
+        .map(|r| {
+            Ok::<_, Failure>(Floor {
+                lineage: fixed(r.lineage)?,
+                mapping: fixed(r.mapping)?,
+                name: r.scoped_name,
+                version: r.version,
+            })
+        })
+        .transpose()?;
+    Ok(Previous {
+        revision: fixed(receipt.revision)?,
+        id: receipt
+            .plan
+            .install_id
+            .try_into()
+            .map_err(|_| Failure::damaged("invalid installation ID"))?,
+        floor,
+        bindings: receipt.plan.bindings,
+        members: receipt.plan.members,
+    })
 }

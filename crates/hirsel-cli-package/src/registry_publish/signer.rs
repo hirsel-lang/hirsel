@@ -784,7 +784,7 @@ impl Signers {
         statement: &hirsel_core_driver::app::distribution::ReleaseStatement,
         binding: &hirsel_pkg_registry::registry_verify::ScopeBinding,
         wire: [u8; 32],
-    ) -> Result<Vec<u8>, Failure> {
+    ) -> Result<Value, Failure> {
         let (scope, name) = statement
             .scoped_name
             .rsplit_once('/')
@@ -809,11 +809,11 @@ impl Signers {
         };
         let digest =
             statement.proof_digest(&serde_json::to_string(&grant.subject)?, binding.generation)?;
-        Ok(serde_json::to_vec(&json!([
+        Ok(json!([
             grant.subject,
             binding.generation.to_string(),
             sign(&digest)?,
             sign(&wire)?
-        ]))?)
+        ]))
     }
 }
