@@ -158,6 +158,7 @@ pub type Error: shareable + cross =
     | Unsupported(u64)             // an unsupported header field or unknown MUST kind
     | Io(IoError)                  // a host operation failed before anything was published
     | Poisoned(IoError)            // a write or a sync failed earlier; the Db accepts only close
+    | JournalStopped(types.JournalStop) // an object journal's channel or worker ended; the value names it; outstanding frames stay unacknowledged (§1.6, §12.3)
     | Full(StoreCapacity)          // the resource that refused the operation (§1.11)
     | Limit(Limit)
     | Schema(u64)                  // codec.resolve: the stored writer schema does not resolve; offset into it (SEM-10)

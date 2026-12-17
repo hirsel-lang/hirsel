@@ -1048,11 +1048,23 @@ host mutations.
 `allocator: Some(Allocator(slot: 0, heap_base: Some("base"), start: 128, end: 131072, alignment: 8, place_inputs: true, grow: false))`
 selects a function import by its zero-based position among function imports.
 That import has type `[i32] -> [i32]`. Its ordinary checked Hirsel target has
-the following signature, with the same body restrictions as every import.
+the signature below, with the same body restrictions as every import. This
+target bump-allocates within the declaration above. `state` holds the next
+free offset and stays zero until the first allocation. Inputs and ordinary
+allocations share one path. With `grow: false` the wrapper never resumes.
 
 ```hirsel
 pub fn alloc(mut state: u64, mut m: foreign.GuestMemory, n: u32,
-             alignment: u32, base: u32, input: u32, resume: u32, previous: u32) -> u64
+             alignment: u32, base: u32, input: u32, resume: u32, previous: u32) -> u64 {
+    assert(resume == 0 && previous == 0 && input <= 1 && base <= 128)
+    let a: u64 = int.widen(alignment)
+    let size: u64 = int.widen(n)
+    let next = if state == 0 { 128u64 } else { state }
+    let offset = (next + a - 1) / a * a
+    assert(offset + size <= 131072 && offset + size <= foreign.guest_size(m))
+    state = offset + size
+    offset
+}
 ```
 
 The runtime charges and zeros one private state word per instance before

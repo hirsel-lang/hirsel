@@ -135,7 +135,7 @@ Each transact registration chooses reply recovery. The direct forms take the sta
 
 **Live table windows.** A query can select a bounded part of a named table slot in its own transaction.
 
-```hirsel
+```hirsel signatures runner/runner
 pub type WindowDirection: codec + send = Ascending | Descending
 
 pub type WindowPage[K]: codec + send {

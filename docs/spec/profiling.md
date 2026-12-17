@@ -371,7 +371,8 @@ The sleep stands in for an operation. In a UI, enqueue the begin before
 starting the work and send updates from the producer worker. The render
 thread never waits for a socket or disk write.
 
-```python
+```sh
+python3 - <<'PY'
 import json, os, socket, threading, time
 
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -397,6 +398,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
              tid=threading.get_native_id(), thread_start_ns=first, **watch)
         time.sleep(0.080)
         send(**key, op="end", end_ns=now())
+PY
 ```
 
 ### Offline timeline
