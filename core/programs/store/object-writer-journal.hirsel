@@ -8,7 +8,7 @@ pub opaque type ObjectJournalStart: send {
     issued_generation: u64,
     next_pack: u64,
     export_lease: Option[ObjectExportLease],
-    reclaim: Option[ObjectReclaimCapture],
+    reclaim: ReclaimWork,
     weak: Option[WeakPublisher],
     // An attached Place's slot: its frames go to the host stream (§12.11.4).
     stream: Option[host_stream.SlotLink],
@@ -105,7 +105,7 @@ pub opaque type ObjectJournalSession {
     issued_generation: u64,
     next_pack: u64,
     export_lease: Option[ObjectExportLease],
-    reclaim: Option[ObjectReclaimCapture],
+    reclaim: ReclaimWork,
     weak: Option[WeakPublisher],
     // An attached Place's slot: its frames go to the host stream (§12.11.4).
     stream: Option[host_stream.SlotLink],
@@ -269,7 +269,7 @@ fn stream_enqueue(
 }
 
 fn object_journal_stream_send(
-    link: host_stream.SlotLink,
+    mut link: host_stream.SlotLink,
     input: ObjectJournalTask,
     mut queued: StreamQueue,
     mut deferred: Option[JournalMsg],
@@ -307,7 +307,7 @@ fn object_journal_stream_send(
         queued.front = replace(mut node.next, take group)
         group = Some(take node)
     }
-    host_stream.slot_send(link, take group)?
+    host_stream.slot_send(mut link, take group)?
     Ok((last_sequence, group_size))
 }
 
@@ -315,10 +315,11 @@ fn object_journal_stream_advance_batch(
     mut lane: ObjectJournalSession,
     batch_seq: u64,
     record_commit: bool,
-) {
+) -> Result[(), types.Failure] {
     if let Some(mut link) = lane.stream {
-        host_stream.slot_advance_batch(mut link, batch_seq, record_commit)
+        host_stream.slot_advance_batch(mut link, batch_seq, record_commit)?
     }
+    Ok(())
 }
 
 pub fn object_journal_stream_trim_batches(mut lane: ObjectJournalSession, from_seq: u64) {
@@ -342,258 +343,269 @@ fn give_back_page(page: Option[(u64, Latest[u64])]) {
 // conditional head GET wave (STORE-SPEC §1.3 F1).
 const SKIP_FENCE_COALESCE_MAX: u64 = 64
 
-fn object_journal_loop(
+// A foreground turn owns exactly the same state whether the worker was
+// waiting for a message or between two steps of a reclaim pass.
+type JournalTurns {
+    written: u64,
+    deferred: Option[JournalMsg],
+    idle_position: Option[u64],
+    stream_in_flight: Option[(u64, u64)],
+    is_stalled: bool,
+    stream_awaiting_fence: bool,
+    stream_queued: StreamQueue,
+    warm_hint: Option[Receiver[Option[Bytes]]],
+    warm_stored: u64
+}
+
+fn journal_dispatch(
     input: ObjectJournalTask,
-    take initial: ObjectJournalStart,
-) -> Result[(), types.Failure] waits {
-    let mut lane = object_journal_begin(take initial)
-    let mut written = 0u64
-    let mut deferred: Option[JournalMsg] = None
-    let mut idle_position: Option[u64] = None
-    // A failed reclaim stays pending and runs again only after the loop has
-    // taken a message (a write, the idle check, a pause), never back to back.
-    // Until a pass succeeds it is owed (§1.16).
-    let mut reclaim_due = true
-    // Attached Place streaming state (§12.11.4, §12.11.6, §12.11.12).
-    let mut stream_in_flight: Option[(u64, u64)] = None
-    let mut is_stalled = false
-    let mut stream_awaiting_fence = false
-    let mut stream_queued = StreamQueue(front: None, back: None)
-    // The pager's answer to the last cut's request for the warm hint (§13.2).
-    let mut warm_hint: Option[Receiver[Option[Bytes]]] = None
-    // The checksum of the last hint this worker stored, 0 before the first.
-    let mut warm_stored = 0u64
-    if let Some(mut link) = lane.stream {
-        let seq = host_stream.slot_last_batch(link)
-        host_stream.slot_report_head(
-            mut link,
-            history.register_head(lane.register).store,
-            history.register_attach(lane.register),
-            seq,
-        )
-    }
-    loop forever {
-        if let Some(terminal) = history.register_terminal(lane.register) {
-            return match terminal {
-                HistoryFault(problem) => Error(clone(problem)),
-                HistoryUnknown => Error(Undecided),
+    mut state: JournalTurns,
+    take active: ObjectJournalSession,
+    take selected: JournalMsg,
+) -> Result[Option[ObjectJournalSession], types.Failure] waits {
+    let mut lane = take active
+    match take selected {
+        Frame(take raw, sequence, take room) => {
+            let use_stream = match history.register_attach(lane.register) {
+                Some(a) => match a.live {
+                    Some(_) => true,
+                    None => false,
+                },
+                None => false,
             }
-        }
-        let selected = match replace(mut deferred, None) {
-            Some(take pending) => take pending,
-            None => match channel.try_receive(input.receive) {
-                Ok(take queued) => take queued,
-                Error(Empty) => {
-                    store_warm_hint(mut lane, mut warm_hint, mut warm_stored)
-                    if reclaim_due {
-                        if let Some(take pending_reclaim) = replace(mut lane.reclaim, None) {
-                            match history_execute_reclaim(mut lane, pending_reclaim) {
-                                Ok(()) => {
-                                    owe_reclaim(input.owed, None)
-                                    give_back_page(input.page)
-                                },
-                                Error(Fenced(e)) => return Error(Fenced(e)),
-                                Error(take problem) => {
-                                    lane.reclaim = Some(take pending_reclaim)
-                                    reclaim_due = false
-                                    owe_reclaim(input.owed, Some(types.owed_cause(problem)))
-                                },
+            if use_stream && option.is_some(lane.stream) {
+                let Some(StreamNode(take node)) = take room else {
+                    fail("stream frame without reserved link")
+                }
+                stream_enqueue(mut state.stream_queued, take node, take raw, sequence)
+                if state.stream_in_flight != None
+                    || state.is_stalled
+                    || state.stream_awaiting_fence {
+                    return Ok(Some(take lane))
+                }
+                if let Some(mut link) = lane.stream {
+                    let (
+                        last_sequence,
+                        group_size,
+                    ) = object_journal_stream_send(
+                        mut link,
+                        input,
+                        mut state.stream_queued,
+                        mut state.deferred,
+                    )?
+                    state.stream_in_flight = Some((last_sequence, group_size))
+                }
+                return Ok(Some(take lane))
+            }
+            let ctx = host_stream.history_group_context(history.register_head(lane.register))?
+            let standing = match take room {
+                Some(
+                    Buffers(take packet, take compare),
+                ) => Some(swap_entry_room(mut lane, (take packet, take compare))),
+                _ => None,
+            }
+            history.history_packet_header(
+                mut lane.buffers.packet,
+                ctx,
+                history.register_head(lane.register).pair.epoch,
+                history.register_head(lane.register).authority_kind,
+                history.register_head(lane.register).entry,
+            )?
+            object_journal_add(mut lane, ctx, raw)?
+            let mut group_size = list.len(raw)
+            let mut last_sequence = sequence
+            for _ in 1 .. input.group_commits {
+                match channel.try_receive(input.receive) {
+                    Ok(Frame(take follower_frame, following, None)) => {
+                        let width = list.len(follower_frame)
+                        if group_size + width > input.group_bytes {
+                            state.deferred = Some(Frame(take follower_frame, following, None))
+                            break
+                        }
+                        object_journal_add(mut lane, ctx, follower_frame)?
+                        group_size += width
+                        last_sequence = following
+                    },
+                    Ok(take control) => {
+                        state.deferred = Some(take control)
+                        break
+                    },
+                    Error(_) => break,
+                }
+            }
+            list.clear(mut lane.buffers.compare)
+            types
+                .capacity(list.try_reserve(
+                mut lane.buffers.compare,
+                list.len(lane.buffers.packet),
+            ))?
+            object_journal_advance(mut lane, last_sequence)?
+            // The standing pair returns; the on-demand pair is refunded
+            // to the caller that paid for it (MEM-20).
+            if let Some(take kept) = standing {
+                drop(swap_entry_room(mut lane, take kept))
+            }
+            state.written += group_size
+            if let Error(
+                _,
+            ) = channel.send(
+                input.acks,
+                ObjectJournaled(
+                    last_sequence,
+                    state.written,
+                    history.register_head(lane.register).entry.seq -
+                        history.register_head(lane.register).checkpoint.seq,
+                ),
+            ) {
+                return Ok(None)
+            }
+            if let Some(publisher) = lane.weak {
+                weak_notify_strong(publisher.notices)
+            }
+            // wake-only: a pending wake already wakes the receiver
+            let _ = channel.try_send(input.synced, ())
+            // A head advance confirms the head as a poll does (§1.16).
+            owe_head_poll(input.owed, None)
+        },
+        // The worker's failure is the pump's: object_journal_worker takes it at the join.
+        StreamPumpFailed => return Error(JournalStopped(PumpFailed)),
+        // The backing stream service closed this Place's answer connection.
+        // Ignore once detached (e.g. object_cut_close); otherwise fail closed
+        // promptly so in-flight and future frames cannot stall.
+        StreamRelayClosed(reason) => {
+            let attached_live = match history.register_attach(lane.register) {
+                Some(a) => option.is_some(a.live),
+                None => false,
+            }
+            if attached_live {
+                return Error(JournalStopped(
+                    match reason {
+                        Closed => RelayClosed,
+                        Capacity(cap) => RelayCapacity(cap),
+                    },
+                ))
+            }
+        },
+        StreamAnswer(take ack) => {
+            match take ack {
+                SlotAcked(through, batch_seq) => {
+                    object_journal_stream_advance_batch(mut lane, batch_seq, through > 0)?
+                    state.is_stalled = false
+                    if let Some((in_seq, in_bytes)) = state.stream_in_flight {
+                        if through >= in_seq {
+                            state.stream_in_flight = None
+                            state.written += in_bytes
+                            if let Error(
+                                _,
+                            ) = channel.send(
+                                input.acks,
+                                ObjectJournaled(
+                                    in_seq,
+                                    state.written,
+                                    history.register_head(lane.register).entry.seq -
+                                        history.register_head(lane.register).checkpoint.seq,
+                                ),
+                            ) {
+                                return Ok(None)
                             }
-                            continue
+                            // wake-only: a pending wake already wakes the receiver
+                            let _ = channel.try_send(input.synced, ())
                         }
                     }
-                    if idle_position == None {
-                        if let Some(timer) = input.idle {
-                            if let Ok(()) = channel.try_send(timer, ()) {
-                                idle_position = Some(written)
-                            }
+                    if !state.stream_awaiting_fence
+                        && state.stream_in_flight == None
+                        && (
+                            option.is_some(state.stream_queued.front)
+                                || option.is_some(state.stream_queued.back)
+                        ) {
+                        if let Some(mut link) = lane.stream {
+                            let (
+                                last_sequence,
+                                group_size,
+                            ) = object_journal_stream_send(
+                                mut link,
+                                input,
+                                mut state.stream_queued,
+                                mut state.deferred,
+                            )?
+                            state.stream_in_flight = Some((last_sequence, group_size))
                         }
-                    }
-                    match channel.receive(input.receive) {
-                        Ok(take received) => take received,
-                        Error(_) => return Ok(()),
                     }
                 },
-                Error(Closed) => return Ok(()),
-            },
-        }
-        reclaim_due = true
-        match take selected {
-            Frame(take raw, sequence, take room) => {
-                let use_stream = match history.register_attach(lane.register) {
-                    Some(a) => match a.live {
-                        Some(_) => true,
-                        None => false,
-                    },
-                    None => false,
-                }
-                if use_stream {
-                    if let Some(link) = lane.stream {
-                        let Some(StreamNode(take node)) = take room else {
-                            fail("stream frame without reserved link")
-                        }
-                        stream_enqueue(mut stream_queued, take node, take raw, sequence)
-                        if stream_in_flight != None || is_stalled || stream_awaiting_fence {
-                            continue
-                        }
+                SlotPollHead => {
+                    state.is_stalled = true
+                    if !state.stream_awaiting_fence {
                         let (
-                            last_sequence,
-                            group_size,
-                        ) = object_journal_stream_send(
-                            link,
-                            input,
-                            mut stream_queued,
-                            mut deferred,
-                        )?
-                        stream_in_flight = Some((last_sequence, group_size))
-                        continue
-                    }
-                }
-                let ctx = host_stream.history_group_context(history.register_head(lane.register))?
-                let standing = match take room {
-                    Some(
-                        Buffers(take packet, take compare),
-                    ) => Some(swap_entry_room(mut lane, (take packet, take compare))),
-                    _ => None,
-                }
-                history.history_packet_header(
-                    mut lane.buffers.packet,
-                    ctx,
-                    history.register_head(lane.register).pair.epoch,
-                    history.register_head(lane.register).authority_kind,
-                    history.register_head(lane.register).entry,
-                )?
-                object_journal_add(mut lane, ctx, raw)?
-                let mut group_size = list.len(raw)
-                let mut last_sequence = sequence
-                for _ in 1 .. input.group_commits {
-                    match channel.try_receive(input.receive) {
-                        Ok(Frame(take follower_frame, following, None)) => {
-                            let width = list.len(follower_frame)
-                            if group_size + width > input.group_bytes {
-                                deferred = Some(Frame(take follower_frame, following, None))
-                                break
+                            take polled,
+                            take outcome,
+                        ) = with_object_settle(take lane, host_stream.stream_poll_head)
+                        lane = take polled
+                        if let Ok(Some((moved_epoch, cutoff))) = outcome {
+                            state.stream_awaiting_fence = true
+                            if let Some(mut link) = lane.stream {
+                                let report: host_stream.SlotReport = ReportFenced(
+                                    host_stream.slot_number(link),
+                                    history.register_head(lane.register).store,
+                                    history.register_head(lane.register).pair.epoch,
+                                    moved_epoch,
+                                    cutoff,
+                                )
+                                host_stream.slot_report(mut link, take report)
                             }
-                            object_journal_add(mut lane, ctx, follower_frame)?
-                            group_size += width
-                            last_sequence = following
-                        },
-                        Ok(take control) => {
-                            deferred = Some(take control)
-                            break
-                        },
-                        Error(_) => break,
+                        }
                     }
-                }
-                list.clear(mut lane.buffers.compare)
-                types
-                    .capacity(list.try_reserve(
-                    mut lane.buffers.compare,
-                    list.len(lane.buffers.packet),
-                ))?
-                object_journal_advance(mut lane, last_sequence)?
-                // The standing pair returns; the on-demand pair is refunded
-                // to the caller that paid for it (MEM-20).
-                if let Some(take kept) = standing {
-                    drop(swap_entry_room(mut lane, take kept))
-                }
-                written += group_size
-                if let Error(
-                    _,
-                ) = channel.send(
-                    input.acks,
-                    ObjectJournaled(
-                        last_sequence,
-                        written,
-                        history.register_head(lane.register).entry.seq -
-                            history.register_head(lane.register).checkpoint.seq,
-                    ),
-                ) {
-                    return Ok(())
-                }
-                if let Some(publisher) = lane.weak {
-                    weak_notify_strong(publisher.notices)
-                }
-                // wake-only: a pending wake already wakes the receiver
-                let _ = channel.try_send(input.synced, ())
-                // A head advance confirms the head as a poll does (§1.16).
-                owe_head_poll(input.owed, None)
-            },
-            // The worker's failure is the pump's: object_journal_worker takes it at the join.
-            StreamPumpFailed => return Error(JournalStopped(PumpFailed)),
-            // The backing stream service closed this Place's answer connection.
-            // Ignore once detached (e.g. object_cut_close); otherwise fail closed
-            // promptly so in-flight and future frames cannot stall.
-            StreamRelayClosed(reason) => {
-                let attached_live = match history.register_attach(lane.register) {
-                    Some(a) => option.is_some(a.live),
-                    None => false,
-                }
-                if attached_live {
-                    return Error(JournalStopped(
-                        match reason {
-                            Closed => RelayClosed,
-                            Capacity(cap) => RelayCapacity(cap),
-                        },
-                    ))
-                }
-            },
-            StreamAnswer(take ack) => {
-                match take ack {
-                    SlotAcked(through, batch_seq) => {
-                        object_journal_stream_advance_batch(mut lane, batch_seq, through > 0)
-                        is_stalled = false
-                        if let Some((in_seq, in_bytes)) = stream_in_flight {
-                            if through >= in_seq {
-                                stream_in_flight = None
-                                written += in_bytes
-                                if let Error(
-                                    _,
-                                ) = channel.send(
-                                    input.acks,
-                                    ObjectJournaled(
-                                        in_seq,
-                                        written,
-                                        history.register_head(lane.register).entry.seq -
-                                            history.register_head(lane.register).checkpoint.seq,
-                                    ),
-                                ) {
-                                    return Ok(())
+                },
+                SlotSettle(settle_id, through_seq, next_seq) => {
+                    state.is_stalled = true
+                    if !state.stream_awaiting_fence {
+                        let (
+                            take settled,
+                            take outcome,
+                        ) = settle_object_stream(
+                            take lane,
+                            through_seq,
+                            next_seq,
+                            false,
+                            input.group_bytes,
+                            input.group_commits,
+                        )
+                        lane = take settled
+                        match take outcome {
+                            Ok(SettleApplied) => {
+                                object_journal_stream_advance_batch(mut lane, through_seq, false)?
+                                let (fseq, fframe) = match history.register_attach(lane.register) {
+                                    Some(a) => match a.live {
+                                        Some(r) => (r.from_seq, r.from_frame),
+                                        None => (0u64, 0u32),
+                                    },
+                                    None => (0u64, 0u32),
                                 }
-                                // wake-only: a pending wake already wakes the receiver
-                                let _ = channel.try_send(input.synced, ())
-                            }
-                        }
-                        if !stream_awaiting_fence
-                            && stream_in_flight == None
-                            && (
-                                option.is_some(stream_queued.front)
-                                    || option.is_some(stream_queued.back)
-                            ) {
-                            if let Some(link) = lane.stream {
-                                let (
-                                    last_sequence,
-                                    group_size,
-                                ) = object_journal_stream_send(
-                                    link,
-                                    input,
-                                    mut stream_queued,
-                                    mut deferred,
-                                )?
-                                stream_in_flight = Some((last_sequence, group_size))
-                            }
-                        }
-                    },
-                    SlotPollHead => {
-                        is_stalled = true
-                        if !stream_awaiting_fence {
-                            let (
-                                take polled,
-                                take outcome,
-                            ) = with_object_settle(take lane, host_stream.stream_poll_head)
-                            lane = take polled
-                            if let Ok(Some((moved_epoch, cutoff))) = outcome {
-                                stream_awaiting_fence = true
+                                object_journal_stream_trim_batches(mut lane, fseq)
+                                if let Some(mut link) = lane.stream {
+                                    host_stream.slot_report_head(
+                                        mut link,
+                                        history.register_head(lane.register).store,
+                                        history.register_attach(lane.register),
+                                        through_seq,
+                                    )
+                                    let slot = host_stream.slot_number(link)
+                                    host_stream.slot_report(
+                                        mut link,
+                                        ReportSettled(
+                                            slot,
+                                            history.register_head(lane.register).store,
+                                            history.register_head(lane.register).pair.epoch,
+                                            settle_id,
+                                            true,
+                                            history.register_head(lane.register).entry.seq,
+                                            fseq,
+                                            fframe,
+                                        ),
+                                    )
+                                }
+                            },
+                            Ok(SettleFenced(moved_epoch, cutoff)) => {
+                                state.stream_awaiting_fence = true
                                 if let Some(mut link) = lane.stream {
                                     let report: host_stream.SlotReport = ReportFenced(
                                         host_stream.slot_number(link),
@@ -604,264 +616,342 @@ fn object_journal_loop(
                                     )
                                     host_stream.slot_report(mut link, take report)
                                 }
-                            }
-                        }
-                    },
-                    SlotSettle(settle_id, through_seq, next_seq) => {
-                        is_stalled = true
-                        if !stream_awaiting_fence {
-                            let (
-                                take settled,
-                                take outcome,
-                            ) = settle_object_stream(
-                                take lane,
-                                through_seq,
-                                next_seq,
-                                false,
-                                input.group_bytes,
-                                input.group_commits,
-                            )
-                            lane = take settled
-                            match take outcome {
-                                Ok(SettleApplied) => {
-                                    object_journal_stream_advance_batch(
-                                        mut lane,
-                                        through_seq,
+                            },
+                            _ => {
+                                if let Some(mut link) = lane.stream {
+                                    let report: host_stream.SlotReport = ReportSettled(
+                                        host_stream.slot_number(link),
+                                        history.register_head(lane.register).store,
+                                        history.register_head(lane.register).pair.epoch,
+                                        settle_id,
                                         false,
+                                        0,
+                                        0,
+                                        0,
                                     )
-                                    let (
-                                        fseq,
-                                        fframe,
-                                    ) = match history.register_attach(lane.register) {
-                                        Some(a) => match a.live {
-                                            Some(r) => (r.from_seq, r.from_frame),
-                                            None => (0u64, 0u32),
-                                        },
-                                        None => (0u64, 0u32),
-                                    }
-                                    object_journal_stream_trim_batches(mut lane, fseq)
-                                    if let Some(mut link) = lane.stream {
-                                        host_stream.slot_report_head(
-                                            mut link,
-                                            history.register_head(lane.register).store,
-                                            history.register_attach(lane.register),
-                                            through_seq,
-                                        )
-                                        let slot = host_stream.slot_number(link)
-                                        host_stream.slot_report(
-                                            mut link,
-                                            ReportSettled(
-                                                slot,
-                                                history.register_head(lane.register).store,
-                                                history.register_head(lane.register).pair.epoch,
-                                                settle_id,
-                                                true,
-                                                history.register_head(lane.register).entry.seq,
-                                                fseq,
-                                                fframe,
-                                            ),
-                                        )
-                                    }
-                                },
-                                Ok(SettleFenced(moved_epoch, cutoff)) => {
-                                    stream_awaiting_fence = true
-                                    if let Some(mut link) = lane.stream {
-                                        let report: host_stream.SlotReport = ReportFenced(
-                                            host_stream.slot_number(link),
-                                            history.register_head(lane.register).store,
-                                            history.register_head(lane.register).pair.epoch,
-                                            moved_epoch,
-                                            cutoff,
-                                        )
-                                        host_stream.slot_report(mut link, take report)
-                                    }
-                                },
-                                _ => {
-                                    if let Some(mut link) = lane.stream {
-                                        let report: host_stream.SlotReport = ReportSettled(
-                                            host_stream.slot_number(link),
-                                            history.register_head(lane.register).store,
-                                            history.register_head(lane.register).pair.epoch,
-                                            settle_id,
-                                            false,
-                                            0,
-                                            0,
-                                            0,
-                                        )
-                                        host_stream.slot_report(mut link, take report)
-                                    }
-                                },
-                            }
+                                    host_stream.slot_report(mut link, take report)
+                                }
+                            },
+                        }
+                    }
+                },
+                SlotFenced(epoch, ok_through, missing) => {
+                    if !missing && ok_through > 0 {
+                        if let Some((_, in_bytes)) = state.stream_in_flight {
+                            state.written += in_bytes
+                        }
+                        let _ = channel.send(
+                            input.acks,
+                            ObjectJournaled(
+                                ok_through,
+                                state.written,
+                                history.register_head(lane.register).entry.seq -
+                                    history.register_head(lane.register).checkpoint.seq,
+                            ),
+                        )
+                        // wake-only: a pending wake already wakes the receiver
+                        let _ = channel.try_send(input.synced, ())
+                    }
+                    if missing {
+                        return Error(Undecided)
+                    }
+                    return Error(Fenced(epoch))
+                },
+                SlotLatched(cause) => return Error(Latched(cause)),
+                SlotGranted(_, _) => (),
+            }
+        },
+        ObjectStop => return Ok(None),
+        ObjectFinish(take reply) => {
+            store_warm_hint(mut lane, mut state.warm_hint, mut state.warm_stored)
+            let _ = channel.send(reply, object_journal_pause(take lane))
+            return Ok(None)
+        },
+        Barrier => {
+            // try_send-drop-ok: cap 2 is one Written per Barrier the head reads before its next one; acks travel on `acks`
+            let _ = channel.try_send(input.notices, Written)
+        },
+        IdleCheck => {
+            let armed_at = replace(mut state.idle_position, None)
+            if armed_at != None && armed_at != Some(state.written) {
+                return Ok(Some(take lane))
+            }
+            let due = s3.deadline_after_ms(lane.client, lane.op_ms)
+            let observed = history_probe_writer(
+                mut lane.client,
+                mut lane.register,
+                mut lane.buffers,
+                due,
+            )
+            match take observed {
+                Ok(()) => owe_head_poll(input.owed, None),
+                Error(Fenced(e)) => return Error(Fenced(e)),
+                Error(take problem) => owe_head_poll(input.owed, Some(types.owed_cause(problem))),
+            }
+        },
+        ObjectFresh(take destination, deadline) => {
+            let due = order.min(deadline, s3.deadline_after_ms(lane.client, lane.op_ms))
+            let observed = object_journal_fresh_probe(mut lane, due)
+            let terminal = match observed {
+                Error(Fenced(e)) => Some(e),
+                _ => None
+            }
+            // A probe that answers confirms the head (§1.16 O2); its
+            // failure is the caller's, so it records nothing.
+            if let Ok(()) = observed {
+                owe_head_poll(input.owed, None)
+            }
+            let _ = channel.send(destination, take observed)
+            if let Some(e) = terminal {
+                return Error(Fenced(e))
+            }
+        },
+        ObjectSkipFence(take first) => {
+            // Coalesce immediately-queued ObjectSkipFence waiters already
+            // in `input.receive` before issuing the conditional head GET
+            // (STORE-SPEC §1.3 F1). Only waiters queued before the probe
+            // starts share it; arrivals while the probe is in flight remain
+            // in `input.receive` for the next wave so ownership fencing
+            // stays linearizable. Any non-skip-fence message stops the
+            // drain and is held in `deferred` in exact FIFO order.
+            let mut extra: List[Sender[Result[(), types.Failure]]] = list.new()
+            for _ in 1u64 .. SKIP_FENCE_COALESCE_MAX {
+                match channel.try_receive(input.receive) {
+                    Ok(ObjectSkipFence(take next)) => {
+                        if let Ok(()) = list.try_reserve(mut extra, list.len(extra) + 1u64) {
+                            list.push(mut extra, take next)
+                        } else {
+                            state.deferred = Some(ObjectSkipFence(take next))
+                            break
                         }
                     },
-                    SlotFenced(epoch, ok_through, missing) => {
-                        if !missing && ok_through > 0 {
-                            if let Some((_, in_bytes)) = stream_in_flight {
-                                written += in_bytes
-                            }
-                            let _ = channel.send(
-                                input.acks,
-                                ObjectJournaled(
-                                    ok_through,
-                                    written,
-                                    history.register_head(lane.register).entry.seq -
-                                        history.register_head(lane.register).checkpoint.seq,
-                                ),
-                            )
-                            // wake-only: a pending wake already wakes the receiver
-                            let _ = channel.try_send(input.synced, ())
-                        }
-                        if missing {
-                            return Error(Undecided)
-                        }
-                        return Error(Fenced(epoch))
+                    Ok(take control) => {
+                        state.deferred = Some(take control)
+                        break
                     },
-                    SlotLatched(cause) => return Error(Latched(cause)),
-                    SlotGranted(_, _) => (),
+                    Error(_) => break,
                 }
-            },
-            ObjectStop => return Ok(()),
-            ObjectFinish(take reply) => {
-                store_warm_hint(mut lane, mut warm_hint, mut warm_stored)
-                let _ = channel.send(reply, object_journal_pause(take lane))
-                return Ok(())
-            },
-            Barrier => {
-                // try_send-drop-ok: cap 2 is one Written per Barrier the head reads before its next one; acks travel on `acks`
-                let _ = channel.try_send(input.notices, Written)
-            },
-            IdleCheck => {
-                let armed_at = replace(mut idle_position, None)
-                if armed_at != None && armed_at != Some(written) {
-                    continue
-                }
+            }
+            let observed: Result[(), types.Failure] = if state.stream_awaiting_fence {
+                let fenced: types.Failure = Fenced(history.register_head(lane.register).pair.epoch)
+                history.fence_register(mut lane.register, clone(fenced))
+                Error(fenced)
+            } else {
                 let due = s3.deadline_after_ms(lane.client, lane.op_ms)
-                let observed = history_probe_writer(
+                history_probe_writer_attach(
                     mut lane.client,
                     mut lane.register,
                     mut lane.buffers,
                     due,
                 )
-                match take observed {
-                    Ok(()) => owe_head_poll(input.owed, None),
-                    Error(Fenced(e)) => return Error(Fenced(e)),
-                    Error(
-                        take problem,
-                    ) => owe_head_poll(input.owed, Some(types.owed_cause(problem))),
+            }
+            let terminal = match observed {
+                Error(Fenced(e)) => Some(e),
+                _ => None
+            }
+            // A probe that answers confirms the head (§1.16 O2); its
+            // failure is the caller's, so it records nothing.
+            if let Ok(()) = observed {
+                owe_head_poll(input.owed, None)
+            }
+            if let Some(e) = terminal {
+                if let Some(signal) = input.health_signal {
+                    emit_health(signal, health_failure(Fenced(e)))
                 }
-            },
-            ObjectFresh(take destination, deadline) => {
-                let due = order.min(deadline, s3.deadline_after_ms(lane.client, lane.op_ms))
-                let observed = object_journal_fresh_probe(mut lane, due)
-                let terminal = match observed {
-                    Error(Fenced(e)) => Some(e),
-                    _ => None
+            }
+            if list.len(extra) == 0u64 {
+                let _ = channel.send(first, take observed)
+            } else {
+                let _ = channel.send(first, clone(observed))
+                let mut remaining = take extra
+                let last = option.unwrap(list.pop(mut remaining))
+                for take destination in take remaining {
+                    let _ = channel.send(destination, clone(observed))
                 }
-                // A probe that answers confirms the head (§1.16 O2); its
-                // failure is the caller's, so it records nothing.
-                if let Ok(()) = observed {
-                    owe_head_poll(input.owed, None)
-                }
-                let _ = channel.send(destination, take observed)
-                if let Some(e) = terminal {
-                    return Error(Fenced(e))
-                }
-            },
-            ObjectSkipFence(take first) => {
-                // Coalesce immediately-queued ObjectSkipFence waiters already
-                // in `input.receive` before issuing the conditional head GET
-                // (STORE-SPEC §1.3 F1). Only waiters queued before the probe
-                // starts share it; arrivals while the probe is in flight remain
-                // in `input.receive` for the next wave so ownership fencing
-                // stays linearizable. Any non-skip-fence message stops the
-                // drain and is held in `deferred` in exact FIFO order.
-                let mut extra: List[Sender[Result[(), types.Failure]]] = list.new()
-                for _ in 1u64 .. SKIP_FENCE_COALESCE_MAX {
-                    match channel.try_receive(input.receive) {
-                        Ok(ObjectSkipFence(take next)) => {
-                            if let Ok(()) = list.try_reserve(mut extra, list.len(extra) + 1u64) {
-                                list.push(mut extra, take next)
-                            } else {
-                                deferred = Some(ObjectSkipFence(take next))
-                                break
+                let _ = channel.send(last, take observed)
+            }
+            if let Some(e) = terminal {
+                return Error(Fenced(e))
+            }
+        },
+        ObjectExportRead(take request) => {
+            let journal.ObjectExportFetch(
+                object: take object,
+                buffer: take buffer,
+                reply: take outlet,
+            ) = take request
+            let read = object_export_read(mut lane, take object, take buffer)
+            let _ = channel.send(outlet, take read)
+        },
+        ObjectPause(take pause_response, take resuming) => {
+            let owner = object_journal_pause(take lane)
+            if let Error(_) = channel.send(pause_response, take owner) {
+                return Ok(None)
+            }
+            match channel.receive(resuming) {
+                Ok(take restored) => {
+                    lane = object_journal_begin(take restored)
+                },
+                _ => return Ok(None),
+            }
+        },
+        WarmHint(take body) => {
+            state.warm_hint = Some(take body)
+        },
+    }
+    Ok(Some(take lane))
+}
+
+fn journal_healthy(lane: ObjectJournalSession) -> Result[(), types.Failure] {
+    if let Some(terminal) = history.register_terminal(lane.register) {
+        return match terminal {
+            HistoryFault(problem) => Error(clone(problem)),
+            HistoryUnknown => Error(Undecided),
+        }
+    }
+    Ok(())
+}
+
+fn journal_next(input: ObjectJournalTask, mut state: JournalTurns) -> Option[JournalMsg] {
+    if let Some(take first) = replace(mut state.deferred, None) {
+        return Some(take first)
+    }
+    match channel.try_receive(input.receive) {
+        Ok(take next) => Some(take next),
+        Error(Empty) => None,
+        Error(Closed) => Some(ObjectStop),
+    }
+}
+
+fn object_journal_loop(
+    input: ObjectJournalTask,
+    take initial: ObjectJournalStart,
+) -> Result[(), types.Failure] waits {
+    let mut lane = object_journal_begin(take initial)
+    let mut state = JournalTurns(
+        written: 0,
+        deferred: None,
+        idle_position: None,
+        stream_in_flight: None,
+        is_stalled: false,
+        stream_awaiting_fence: false,
+        stream_queued: StreamQueue(front: None, back: None),
+        warm_hint: None,
+        warm_stored: 0,
+    )
+    let mut reclaim_due = true
+    if let Some(mut link) = lane.stream {
+        let seq = host_stream.slot_last_batch(link)
+        host_stream.slot_report_head(
+            mut link,
+            history.register_head(lane.register).store,
+            history.register_attach(lane.register),
+            seq,
+        )
+    }
+    loop forever {
+        journal_healthy(lane)?
+        if reclaim_due && !state.stream_awaiting_fence {
+            if let ReclaimPending(take fixed) = replace(mut lane.reclaim, ReclaimIdle) {
+                lane.reclaim = ReclaimRunning
+                let mut cursor = lane.sweep
+                let pooled = pager.pack_home_pooled(lane.home)
+                let mut owner = Some(take lane)
+                let mut stopped: Result[(), types.Failure] = Ok(())
+                let result = execute_reclaim(
+                    scoped fn(op: ReclaimOp) -> Result[(), types.Failure] waits {
+                        if option.is_none(owner) || state.stream_awaiting_fence {
+                            return Error(Undecided)
+                        }
+                        // Check the grant with all live scratch still charged,
+                        // before lending the turn to foreground traffic.
+                        reclaim_room(0)?
+                        if let Some(take msg) = journal_next(input, mut state) {
+                            let active = option.unwrap(replace(mut owner, None))
+                            match journal_dispatch(input, mut state, take active, take msg) {
+                                Ok(Some(take back)) => {
+                                    owner = Some(take back)
+                                },
+                                Ok(None) => return Error(Undecided),
+                                Error(take fault) => {
+                                    stopped = Error(take fault)
+                                    return Error(Undecided)
+                                },
                             }
-                        },
-                        Ok(take control) => {
-                            deferred = Some(take control)
-                            break
-                        },
-                        Error(_) => break,
-                    }
-                }
-                let observed: Result[(), types.Failure] = if stream_awaiting_fence {
-                    let fenced: types.Failure = Fenced(
-                        history.register_head(lane.register).pair.epoch,
-                    )
-                    history.fence_register(mut lane.register, clone(fenced))
-                    Error(fenced)
-                } else {
-                    let due = s3.deadline_after_ms(lane.client, lane.op_ms)
-                    history_probe_writer_attach(
-                        mut lane.client,
-                        mut lane.register,
-                        mut lane.buffers,
-                        due,
-                    )
-                }
-                let terminal = match observed {
-                    Error(Fenced(e)) => Some(e),
-                    _ => None
-                }
-                // A probe that answers confirms the head (§1.16 O2); its
-                // failure is the caller's, so it records nothing.
-                if let Ok(()) = observed {
-                    owe_head_poll(input.owed, None)
-                }
-                if let Some(e) = terminal {
-                    if let Some(signal) = input.health_signal {
-                        emit_health(signal, health_failure(Fenced(e)))
-                    }
-                }
-                if list.len(extra) == 0u64 {
-                    let _ = channel.send(first, take observed)
-                } else {
-                    let _ = channel.send(first, clone(observed))
-                    let mut remaining = take extra
-                    let last = option.unwrap(list.pop(mut remaining))
-                    for take destination in take remaining {
-                        let _ = channel.send(destination, clone(observed))
-                    }
-                    let _ = channel.send(last, take observed)
-                }
-                if let Some(e) = terminal {
-                    return Error(Fenced(e))
-                }
-            },
-            ObjectExportRead(take request) => {
-                let journal.ObjectExportFetch(
-                    object: take object,
-                    buffer: take buffer,
-                    reply: take outlet,
-                ) = take request
-                let read = object_export_read(mut lane, take object, take buffer)
-                let _ = channel.send(outlet, take read)
-            },
-            ObjectPause(take pause_response, take resuming) => {
-                let owner = object_journal_pause(take lane)
-                if let Error(_) = channel.send(pause_response, take owner) {
-                    return Ok(())
-                }
-                match channel.receive(resuming) {
-                    Ok(take restored) => {
-                        lane = object_journal_begin(take restored)
+                        }
+                        if state.stream_awaiting_fence {
+                            return Error(Undecided)
+                        }
+                        if let Some(mut held) = owner {
+                            journal_healthy(held)?
+                            reclaim_room(0)?
+                            let due = paused_deadline(held)
+                            return op(mut held, due)
+                        }
+                        Error(Undecided)
                     },
-                    _ => return Ok(()),
+                    fixed,
+                    pooled,
+                    mut cursor,
+                )
+                let Some(take back) = take owner else {
+                    return take stopped
                 }
-            },
-            WarmHint(take body) => {
-                warm_hint = Some(take body)
+                lane = take back
+                journal_healthy(lane)?
+                let finished = finish_reclaim(mut lane, cursor, take result)
+                let newer = match replace(mut lane.reclaim, ReclaimIdle) {
+                    ReclaimFollowing(take next) => {
+                        lane.reclaim = ReclaimPending(take next)
+                        true
+                    },
+                    ReclaimRunning => false,
+                    _ => fail("reclaim lost its running marker"),
+                }
+                match take finished {
+                    Ok(()) => {
+                        if !newer {
+                            owe_reclaim(input.owed, None)
+                            give_back_page(input.page)
+                        }
+                    },
+                    Error(Fenced(e)) => return Error(Fenced(e)),
+                    Error(take problem) => {
+                        if !newer {
+                            lane.reclaim = ReclaimPending(take fixed)
+                        }
+                        // A newer cut already supplied a message. Otherwise a
+                        // failed pass must wait for one, even when idle.
+                        reclaim_due = newer
+                        owe_reclaim(input.owed, Some(types.owed_cause(problem)))
+                    },
+                }
+                continue
+            }
+        }
+        let selected = match journal_next(input, mut state) {
+            Some(take next) => take next,
+            None => {
+                store_warm_hint(mut lane, mut state.warm_hint, mut state.warm_stored)
+                if state.idle_position == None {
+                    if let Some(timer) = input.idle {
+                        if let Ok(()) = channel.try_send(timer, ()) {
+                            state.idle_position = Some(state.written)
+                        }
+                    }
+                }
+                match channel.receive(input.receive) {
+                    Ok(take msg) => take msg,
+                    Error(_) => return Ok(()),
+                }
             },
         }
+        reclaim_due = true
+        let Some(take back) = journal_dispatch(input, mut state, take lane, take selected)? else {
+            return Ok(())
+        }
+        lane = take back
+
     }
 }
 

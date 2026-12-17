@@ -296,30 +296,38 @@ fn bucket_test_m2_fresh_holder(c: Clock, r: Random, tasks: Tasks) -> Result[(), 
 }
 
 fn reclaim_barrier(db: Db) -> Result[(), Error] waits {
-    let (
-        handover,
-        paused,
-    ): (
-        Sender[object_writer.ObjectJournalStart],
-        Receiver[object_writer.ObjectJournalStart],
-    ) = channel.new(1)
-    let (
-        resume,
-        resuming,
-    ): (
-        Sender[object_writer.ObjectJournalStart],
-        Receiver[object_writer.ObjectJournalStart],
-    ) = channel.new(1)
-    result
-        .unwrap(channel.send(
-        object_sender(disk_state(db)),
-        ObjectPause(take handover, take resuming),
-    ))
-    let parked = result.unwrap(channel.receive(paused))
-    let mut lane = object_writer.object_journal_begin(take parked)
-    let execution = failure_result_from_rep(object_writer.reclaim_law_barrier(mut lane))
-    result.unwrap(object_writer.return_object_journal(take lane, resume))
-    execution
+    // A pause can now meet a pass mid-page. Give the worker its lane
+    // back until it reaches the same pass boundary this law observes.
+    loop forever {
+        let (
+            handover,
+            paused,
+        ): (
+            Sender[object_writer.ObjectJournalStart],
+            Receiver[object_writer.ObjectJournalStart],
+        ) = channel.new(1)
+        let (
+            resume,
+            resuming,
+        ): (
+            Sender[object_writer.ObjectJournalStart],
+            Receiver[object_writer.ObjectJournalStart],
+        ) = channel.new(1)
+        result
+            .unwrap(channel.send(
+            object_sender(disk_state(db)),
+            ObjectPause(take handover, take resuming),
+        ))
+        let parked = result.unwrap(channel.receive(paused))
+        if object_writer.reclaim_worker_busy(parked) {
+            result.unwrap(channel.send(resume, take parked))
+            continue
+        }
+        let mut lane = object_writer.object_journal_begin(take parked)
+        let execution = failure_result_from_rep(object_writer.reclaim_law_barrier(mut lane))
+        result.unwrap(object_writer.return_object_journal(take lane, resume))
+        return execution
+    }
 }
 
 fn object_reclaim_law(
@@ -429,29 +437,37 @@ fn bucket_test_m2_reclaim_execution(c: Clock, r: Random, tasks: Tasks) -> Result
 // Hands the journal one message and returns its lane unchanged. The pause
 // is ordered after any reclaim pass the loop had already started.
 fn journal_turn(db: Db) -> Result[bool, Error] waits {
-    let (
-        handover,
-        paused,
-    ): (
-        Sender[object_writer.ObjectJournalStart],
-        Receiver[object_writer.ObjectJournalStart],
-    ) = channel.new(1)
-    let (
-        resume,
-        resuming,
-    ): (
-        Sender[object_writer.ObjectJournalStart],
-        Receiver[object_writer.ObjectJournalStart],
-    ) = channel.new(1)
-    result
-        .unwrap(channel.send(
-        object_sender(disk_state(db)),
-        ObjectPause(take handover, take resuming),
-    ))
-    let parked = result.unwrap(channel.receive(paused))
-    let pending = object_writer.reclaim_still_pending(parked)
-    result.unwrap(channel.send(resume, take parked))
-    Ok(pending)
+    // A pause can now meet a pass mid-page. Give the worker its lane
+    // back until it reaches the same pass boundary this law observes.
+    loop forever {
+        let (
+            handover,
+            paused,
+        ): (
+            Sender[object_writer.ObjectJournalStart],
+            Receiver[object_writer.ObjectJournalStart],
+        ) = channel.new(1)
+        let (
+            resume,
+            resuming,
+        ): (
+            Sender[object_writer.ObjectJournalStart],
+            Receiver[object_writer.ObjectJournalStart],
+        ) = channel.new(1)
+        result
+            .unwrap(channel.send(
+            object_sender(disk_state(db)),
+            ObjectPause(take handover, take resuming),
+        ))
+        let parked = result.unwrap(channel.receive(paused))
+        if object_writer.reclaim_worker_busy(parked) {
+            result.unwrap(channel.send(resume, take parked))
+            continue
+        }
+        let pending = object_writer.reclaim_still_pending(parked)
+        result.unwrap(channel.send(resume, take parked))
+        return Ok(pending)
+    }
 }
 
 // The bucket drops every attempt of the first two DELETE passes of a dead
@@ -502,17 +518,22 @@ fn object_reclaim_retry_law(
     ))?
     let (_, opened) = attention_mark(writer)
     let _ = law_table(mut writer, "kept", std.codec.key_u64(), std.codec.of_u64())?
-    result.unwrap(s3.sim.requested(sim.endpoint, "DELETE", orphan, RECLAIM_DELETE_ATTEMPTS))
+    // Queue the pause during the erase. Its transport retries are one
+    // indivisible operation. Waiting for the final dropped request before
+    // queuing can let the idle poll start the next pass first.
+    result.unwrap(s3.sim.requested(sim.endpoint, "DELETE", orphan, 1))
     if !journal_turn(writer)? {
         fail("the journal dropped a reclaim whose delete failed")
     }
+    result.unwrap(s3.sim.requested(sim.endpoint, "DELETE", orphan, RECLAIM_DELETE_ATTEMPTS))
     // L-OW2 Reclaim: the failed pass owes Reclaim, and the commit beside it
     // pays nothing.
     let failed = owed_law_check(writer, Some(Reclaim), opened, true)?
-    result.unwrap(s3.sim.requested(sim.endpoint, "DELETE", orphan, 2 * RECLAIM_DELETE_ATTEMPTS))
+    result.unwrap(s3.sim.requested(sim.endpoint, "DELETE", orphan, RECLAIM_DELETE_ATTEMPTS + 1))
     if !journal_turn(writer)? {
         fail("the journal dropped a reclaim whose second delete failed")
     }
+    result.unwrap(s3.sim.requested(sim.endpoint, "DELETE", orphan, 2 * RECLAIM_DELETE_ATTEMPTS))
     let repeated = owed_law_check(writer, Some(Reclaim), failed, false)?
     result.unwrap(s3.sim.requested(sim.endpoint, "DELETE", orphan, 2 * RECLAIM_DELETE_ATTEMPTS + 1))
     if journal_turn(writer)? {
@@ -563,11 +584,18 @@ fn bucket_test_m2_reclaim_retry(c: Clock, r: Random, tasks: Tasks) -> Result[(),
     let (dead_checkpoint, dead_manifest) = outcome?
     // The oracle is the bucket's own history: every DELETE the sim applied.
     let mut deleted: List[String] = list.new()
+    // The simulator counts dropped connections for requested(), but
+    // only records applied or answered deletes in its request report.
+    let mut applied = 0u64
     for request in report.requests {
+        if request.method == "DELETE" && request.key == orphan && request.applied {
+            applied += 1
+        }
         if request.method == "DELETE" && request.applied {
             list.push(mut deleted, clone(request.key))
         }
     }
+    assert(applied == 1)
     for name in [orphan, dead_checkpoint, dead_manifest] {
         if !list.contains(deleted, name) || map.contains(report.objects, name) {
             fail("a dead object of the failed pass survived its retry")
@@ -1707,4 +1735,171 @@ fn object_law_options(lanes: u64) -> OpenPlan {
     ))
     options.claim_auth = Some(bucket_law_adopt_auth())
     options
+}
+
+// Hold the first erase while a pause queues, then hand the journal a frame
+// and grant an export on the paused owner. Both must take effect before
+// another key in that very page is erased. A cut while the page is live
+// owes a second pass even when the first one succeeds.
+@test
+fn reclaim_frame_and_lease_between_erases(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    reclaim_interruption(c, r, tasks, false)
+}
+
+// The next key of an already listed page must observe a successor
+// claim even when the previous DELETE applied and lost its reply.
+@test
+fn reclaim_fenced_between_erases(c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    reclaim_interruption(c, r, tasks, true)
+}
+
+fn reclaim_interruption(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    overtake: bool,
+) -> Result[(), Error] waits {
+    let first = sweep_fixture_name(1, 1)
+    let held = sweep_fixture_name(1, 2)
+    let last = sweep_fixture_name(1, 100)
+    let late = sweep_fixture_name(1, 0)
+    let mut spec = s3.bucket.spec(537)
+    list.push(
+        mut spec.holds,
+        s3.sim.Hold(
+            method: "DELETE",
+            key: clone(first),
+            from: 1,
+            count: 1,
+            until: Applied("PUT", "release", 1),
+            then: if overtake {
+                ApplyLoseReply
+            } else {
+                Apply
+            },
+        ),
+    )
+    let sim = s3.bucket.start(tasks, c, take spec)
+    let mut options = object_law_options(1)
+    options.group_bytes = 65536
+    options.head_poll_ms = 10000
+    options.retain = 1
+    let mut writer = open_authority_funded(
+        tasks,
+        bucket_law_authority(sim, tasks, "s3.test", 1)?,
+        c,
+        r,
+        options,
+    )
+        ?=> |Refusal(error: take problem, ..)| take problem
+    let rows = bucket_law_rows_table(mut writer)?
+    reclaim_barrier(writer)?
+    let mut witness = bucket_law_client_lanes(sim, tasks, "s3.test", 2, true, 1)?
+    for i in 1u64 .. 101 {
+        horizon_debris_plant(mut witness, sweep_fixture_name(1, i))
+    }
+    let _ = checkpoint(mut writer)?
+    result.unwrap(s3.sim.requested(sim.endpoint, "DELETE", first, 1))
+    let (
+        to,
+        paused,
+    ): (
+        Sender[object_writer.ObjectJournalStart],
+        Receiver[object_writer.ObjectJournalStart],
+    ) = channel.new(1)
+    let (
+        resume,
+        from,
+    ): (
+        Sender[object_writer.ObjectJournalStart],
+        Receiver[object_writer.ObjectJournalStart],
+    ) = channel.new(1)
+    result.unwrap(channel.send(object_sender(disk_state(writer)), ObjectPause(take to, take from)))
+    horizon_debris_plant(mut witness, "release")
+    let parked = result.unwrap(channel.receive(paused))
+    assert(object_writer.reclaim_worker_busy(parked))
+    if overtake {
+        let (notify, notifications): (Sender[u64], Receiver[u64]) = channel.new(1)
+        on_unhealthy(mut writer, take notify, 17u64)?
+        options.create = false
+        let successor = open_authority_funded(
+            tasks,
+            bucket_law_authority(sim, tasks, "s3.test", 3)?,
+            c,
+            r,
+            options,
+        )
+            ?=> |Refusal(error: take problem, ..)| take problem
+        result.unwrap(channel.send(resume, take parked))
+        assert(result.unwrap(channel.receive(notifications)) == 17)
+        if let Error(Fenced(1)) = close(take writer) {} else {
+            fail("a resumed reclaim missed the successor")
+        }
+        assert(!horizon_debris_left(mut witness, first))
+        assert(horizon_debris_left(mut witness, held))
+        close(take successor)?
+        let _ = take witness
+        let report = bucket_law_finish(take sim)
+        for request in report.requests {
+            assert(request.method != "DELETE" || request.key != held)
+        }
+        return Ok(())
+    }
+    let mut lane = object_writer.object_journal_begin(take parked)
+    let mut names: Map[String, ()] = map.new()
+    map.insert(mut names, clone(held), ())
+    let (release, lease): (Sender[()], Receiver[()]) = channel.new(1)
+    let tail = object_writer.paused_head(lane).entry
+    object_writer.hold_export(mut lane, arc.new(take names), tail, take lease)
+    let Committed(
+        done,
+    ) = run(
+        mut writer,
+        None,
+        copy_env(rows),
+        fn(mut tx, table_ref) -> Result[(), Error] {
+            put(mut tx, table_ref, 7, b"ack")
+        },
+    )? else {
+        fail("queued frame refused")
+    }
+    failure_result_from_rep(object_writer.return_object_journal(take lane, resume))?
+    durable(mut writer, done.ticket)?
+    horizon_debris_plant(mut witness, late)
+    let _ = checkpoint(mut writer)?
+    assert(horizon_debris_left(mut witness, last))
+    reclaim_barrier(writer)?
+    assert(!horizon_debris_left(mut witness, late))
+    assert(!horizon_debris_left(mut witness, last))
+    assert(horizon_debris_left(mut witness, held))
+    result.unwrap(channel.send(release, ()))
+    let _ = checkpoint(mut writer)?
+    reclaim_barrier(writer)?
+    assert(!horizon_debris_left(mut witness, held))
+    close(take writer)?
+    options.create = false
+    let mut reopened = open_authority_funded(
+        tasks,
+        bucket_law_authority(sim, tasks, "s3.test", 3)?,
+        c,
+        r,
+        options,
+    )
+        ?=> |Refusal(error: take problem, ..)| take problem
+    let snap = snapshot(reopened)
+    let table_again = bucket_law_rows_table(mut reopened)?
+    assert(get(result.unwrap(reader(reopened)), snap, table_again, 7)? == Some(b"ack"))
+    close(take reopened)?
+    let _ = take witness
+    let _ = bucket_law_finish(take sim)
+    Ok(())
+}
+
+@test
+fn reclaim_unfunded_read() {
+    object_writer.reclaim_room_law()
 }

@@ -103,12 +103,35 @@ fn stream_sealed_step_attach(
     Ok(format.Attach(settles: base.settles + 1, live: base.live, sealed: take out))
 }
 
+// A reclaim read shares its grant with journal traffic. Check room
+// after any geometric buffer growth and before building the range request.
+// Settlement already runs in its own admitted workspace.
+pub const RECLAIM_RESERVE: u64 = 65536
+
+fn sealed_range(
+    reserve: u64,
+    mut client: s3.Client,
+    key: String,
+    lo: u64,
+    hi: u64,
+    mut into: Bytes,
+    deadline: u64,
+) -> Result[Option[()], types.Failure] waits {
+    if reserve != 0 {
+        list.clear(mut into)
+        types.capacity(list.try_reserve(mut into, hi - lo))?
+        types.capacity(bound bytes reserve {})?
+    }
+    stream_tail_range(mut client, key, lo, hi, mut into, deadline)
+}
+
 fn stream_sealed_tail_epoch(
     mut client: s3.Client,
     mut buffers: TailBuffers,
     root: String,
     st: format.SealedTail,
     store: types.StoreKey,
+    reserve: u64,
     deadline: u64,
 ) -> Result[u64, types.Failure] waits {
     let dir = stream_key(root, stream_dir(st.tail.sid))
@@ -118,7 +141,8 @@ fn stream_sealed_tail_epoch(
     stream_at_root(
         mut client,
         scoped fn(mut c: s3.Client) -> Result[u64, types.Failure] waits {
-            if let None = stream_tail_range(
+            if let None = sealed_range(
+                reserve,
                 mut c,
                 cut_key,
                 0,
@@ -139,7 +163,8 @@ fn stream_sealed_tail_epoch(
                 Term(_, _) => return Error(format.disk_fault(cut_key, 72, Malformed)),
             }
             if list.len(buffers.index) < batch_index.byte_len {
-                if let None = stream_tail_range(
+                if let None = sealed_range(
+                    reserve,
                     mut c,
                     cut_key,
                     0,
@@ -182,12 +207,14 @@ fn stream_sealed_fetch_slice(
     seq: u64,
     store: types.StoreKey,
     tail_epoch: u64,
+    reserve: u64,
     deadline: u64,
 ) -> Result[Option[format.BatchRow], types.Failure] waits {
     stream_at_root(
         mut client,
         scoped fn(mut c: s3.Client) -> Result[Option[format.BatchRow], types.Failure] waits {
-            if let None = stream_tail_range(
+            if let None = sealed_range(
+                reserve,
                 mut c,
                 key,
                 0,
@@ -208,7 +235,8 @@ fn stream_sealed_fetch_slice(
                 Term(_, _) => return Error(format.disk_fault(key, 72, Malformed)),
             }
             if list.len(buffers.index) < batch_index.byte_len {
-                if let None = stream_tail_range(
+                if let None = sealed_range(
+                    reserve,
                     mut c,
                     key,
                     0,
@@ -229,7 +257,8 @@ fn stream_sealed_fetch_slice(
                     if row.len == 0 {
                         return Error(format.disk_fault(key, row.offset, Malformed))
                     }
-                    if let None = stream_tail_range(
+                    if let None = sealed_range(
+                        reserve,
                         mut c,
                         key,
                         row.offset,
@@ -280,6 +309,7 @@ pub fn stream_settle_sealed_core(
             root,
             st,
             store,
+            0,
             due_ep,
         )?
         let dir = stream_key(root, stream_dir(st.tail.sid))
@@ -302,6 +332,7 @@ pub fn stream_settle_sealed_core(
                 seq,
                 store,
                 tail_epoch,
+                0,
                 due,
             )?
             if let Some(row) = fetched {
@@ -458,6 +489,7 @@ fn reclaim_batch_packs(
         seq,
         store,
         epoch,
+        RECLAIM_RESERVE,
         deadline,
     )?
     if let Some(found) = row {
@@ -499,39 +531,51 @@ fn reclaim_batch_packs(
 }
 
 pub fn reclaim_attached_packs(
-    mut client: s3.Client,
+    visit: scoped fn(
+        scoped fn(mut s3.Client, u64) -> Result[(), types.Failure] waits,
+    ) -> Result[(), types.Failure] waits,
     head: history.HistoryHead,
     attach: format.Attach,
     root: String,
     batches: List[u64],
     mut keep: Map[String, ()],
-    deadline: u64,
 ) -> Result[(), types.Failure] waits {
     if list.len(attach.sealed) == 0 && list.len(batches) == 0 {
         return Ok(())
     }
     let mut buffers = stream_tail_buffers()?
     for st in attach.sealed {
-        let epoch = stream_sealed_tail_epoch(
-            mut client,
-            mut buffers,
-            root,
-            st,
-            head.store,
-            deadline,
+        let mut epoch = 0u64
+        visit(
+            scoped fn(mut client: s3.Client, deadline: u64) -> Result[(), types.Failure] waits {
+                epoch = stream_sealed_tail_epoch(
+                    mut client,
+                    mut buffers,
+                    root,
+                    st,
+                    head.store,
+                    RECLAIM_RESERVE,
+                    deadline,
+                )?
+                Ok(())
+            },
         )?
         let mut seq = st.tail.from_seq
         loop limit int.saturating_sub(st.cutoff, seq) + 1 {
-            reclaim_batch_packs(
-                mut client,
-                mut buffers,
-                root,
-                st.tail,
-                seq,
-                head.store,
-                epoch,
-                mut keep,
-                deadline,
+            visit(
+                scoped fn(mut client: s3.Client, deadline: u64) -> Result[(), types.Failure] waits {
+                    reclaim_batch_packs(
+                        mut client,
+                        mut buffers,
+                        root,
+                        st.tail,
+                        seq,
+                        head.store,
+                        epoch,
+                        mut keep,
+                        deadline,
+                    )
+                },
             )?
             if seq == st.cutoff {
                 break
@@ -542,16 +586,23 @@ pub fn reclaim_attached_packs(
     if let Some(tail) = attach.live {
         for seq in batches {
             if seq >= tail.from_seq {
-                reclaim_batch_packs(
-                    mut client,
-                    mut buffers,
-                    root,
-                    tail,
-                    seq,
-                    head.store,
-                    head.pair.epoch,
-                    mut keep,
-                    deadline,
+                visit(
+                    scoped fn(
+                        mut client: s3.Client,
+                        deadline: u64,
+                    ) -> Result[(), types.Failure] waits {
+                        reclaim_batch_packs(
+                            mut client,
+                            mut buffers,
+                            root,
+                            tail,
+                            seq,
+                            head.store,
+                            head.pair.epoch,
+                            mut keep,
+                            deadline,
+                        )
+                    },
                 )?
             }
         }

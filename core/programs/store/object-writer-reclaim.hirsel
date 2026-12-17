@@ -71,17 +71,27 @@ pub type ReclaimPass {
     chain: List[history.HistoryLink],
     live: Map[String, ()],
     leased: Map[String, ()],
+    exported: Option[Arc[Map[String, ()]]],
     // The captured MANIFEST's HORIZON record and its base h (§12.6 "Reclaim
     // under a horizon"). Then `floor` is the smaller of the horizon and
     // `reclaimed`, and no full LIST of `m-`, `l-` or `p-` runs.
     horizon: Option[HorizonScope]
 }
 
+fn reclaim_leased(pass: ReclaimPass, key: String) -> bool {
+    if let Some(names) = pass.exported {
+        if map.contains(names, key) {
+            return true
+        }
+    }
+    map.contains(pass.leased, key)
+}
+
 pub fn history_dead_key(pass: ReclaimPass, key: String) -> bool {
     let Some(name) = history_parse_name(key) else {
         return false
     }
-    if name.kind == b'i' || name.epoch > pass.epoch || map.contains(pass.leased, key) {
+    if name.kind == b'i' || name.epoch > pass.epoch || reclaim_leased(pass, key) {
         return false
     }
     if name.kind == b'e' {
@@ -119,7 +129,7 @@ pub fn history_dead_upload(pass: ReclaimPass, key: String) -> bool {
     name.kind == b'p'
         && name.epoch < pass.epoch
         && !map.contains(pass.live, key)
-        && !map.contains(pass.leased, key)
+        && !reclaim_leased(pass, key)
 }
 
 pub type ReadProtection: send =
@@ -141,7 +151,7 @@ pub fn live_reclaim_name(
     lead: String,
     item: pages.HistoryRef,
 ) -> Result[(), types.Failure] {
-    let name = history.history_key(lead, item)
+    let name = history.history_read_key(lead, item)?
     types.capacity(map.try_reserve(mut live_bytes, 1))?
     map.insert(mut live_bytes, take name, ())
     Ok(())
@@ -202,105 +212,420 @@ fn retained_checkpoint_names(
     live_reclaim_checkpoint(mut client, at, item, mark, raw, mut keep, deadline, home)
 }
 
-fn reclaim_chain(
-    mut client: s3.Client,
-    fixed: ObjectReclaimCapture,
-    mark: history.HistoryMark,
-    deadline: u64,
-) -> Result[(u64, List[history.HistoryLink]), types.Failure] waits {
-    let at = fixed.head
-    if at.floor <= fixed.recovered.seq {
-        let chain = history.history_suffix(mut client, at, fixed.recovered, deadline)?
-        return Ok((fixed.recovered.seq, take chain))
-    }
-    let first = if list.len(mark.retained) == 0 {
-        at.checkpoint
-    } else {
-        mark.retained[0]
-    }
-    let suffix = history.history_suffix(mut client, at, first, deadline)?
-    let chain = manifest.disk_allocation(
-        scoped fn() -> Result[List[history.HistoryLink], types.Failure] {
-            let mut refs: List[history.HistoryLink] = list.with_capacity(1 + list.len(suffix))
-            list.push(
-                mut refs,
-                history.HistoryLink(epoch: first.epoch, len: first.len, digest: first.digest),
-            )
-            for item in suffix {
-                list.push(mut refs, item)
-            }
-            Ok(take refs)
+// The call stack is the pass cursor. Each step borrows the current owner
+// for one operation. Between steps the worker may service one FIFO turn,
+// including a pause that hands the whole session to a cut and back.
+type ReclaimOp = scoped fn(mut ObjectJournalSession, u64) -> Result[(), types.Failure] waits
+
+type ReclaimStep = scoped fn(ReclaimOp) -> Result[(), types.Failure] waits
+
+// Keep the attached idle grant and request scratch available while
+// pass data is live. A refused page loan cannot even start a pass.
+// The payload is additional to every buffer already charged to this task.
+fn reclaim_room(payload: u64) -> Result[(), types.Failure] {
+    let need = int.saturating_add(host_stream.RECLAIM_RESERVE, payload)
+    types.capacity(bound bytes need {})
+}
+
+fn reclaim_yield(step: ReclaimStep) -> Result[(), types.Failure] waits {
+    step(
+        fn(mut _lane: ObjectJournalSession, _due: u64) -> Result[(), types.Failure] waits {
+            Ok(())
+        },
+    )
+}
+
+fn reclaim_probe(step: ReclaimStep) -> Result[(), types.Failure] waits {
+    step(probe_paused_writer)
+}
+
+fn reclaim_read(
+    step: ReclaimStep,
+    key: String,
+    ref: pages.HistoryRef,
+) -> Result[Bytes, types.Failure] waits {
+    let mut raw: Bytes = list.new()
+    step(
+        scoped fn(mut lane: ObjectJournalSession, due: u64) -> Result[(), types.Failure] waits {
+            reclaim_room(ref.len)?
+            raw = history.history_read_object(mut lane.client, key, ref, due)?
+            Ok(())
         },
     )?
-    Ok((first.seq - 1, take chain))
+    Ok(take raw)
+}
+
+fn reclaim_list(
+    step: ReclaimStep,
+    mut members: List[s3.Entry],
+    lead: String,
+    after: String,
+    limit_rows: u64,
+) -> Result[s3.Page, types.Failure] waits {
+    list.clear(mut members)
+    let mut found: Option[s3.Page] = None
+    step(
+        scoped fn(mut lane: ObjectJournalSession, due: u64) -> Result[(), types.Failure] waits {
+            let n: u32 = int.narrow(order.min(limit_rows, list.capacity(members)))
+            let page = s3.list(mut lane.client, mut members, lead, after, n, due) ?=> Remote
+            found = Some(take page)
+            Ok(())
+        },
+    )?
+    reclaim_probe(step)?
+    Ok(option.unwrap(take found))
+}
+
+// One logical sweep page. A physical page may use only part of the
+// loan. Resume at the full last key, without skipping equal positions.
+// True means end of listing or stop at the floor, so wrap the cursor.
+fn reclaim_page(
+    step: ReclaimStep,
+    mut members: List[s3.Entry],
+    lead: String,
+    take start: String,
+    visit: scoped fn(s3.Entry) -> Result[bool, types.Failure] waits,
+) -> Result[bool, types.Failure] waits {
+    let mut after = take start
+    let mut left: u64 = int.widen(s3.LIST_PAGE_MAX)
+    while left != 0 limit left {
+        let page = reclaim_list(step, mut members, lead, after, left)?
+        for member in members {
+            reclaim_yield(step)?
+            if !visit(member)? {
+                return Ok(true)
+            }
+        }
+        if !page.truncated {
+            return Ok(true)
+        }
+        let mut next = string.new()
+        s3.push_key(mut next, page.after)
+        if list.len(members) == 0 || order.compare(next, after) != Greater {
+            return Error(format.disk_fault("authority", 0, Malformed))
+        }
+        after = take next
+        left -= list.len(members)
+    }
+    Ok(false)
+}
+
+// A pause may have granted an export since capture. Snapshot and tour
+// grants can only reach the frozen closure or newer, excluded names.
+// Recheck the export itself and the current writer on the erase turn.
+fn reclaim_erase(step: ReclaimStep, key: String) -> Result[(), types.Failure] waits {
+    step(
+        scoped fn(mut lane: ObjectJournalSession, due: u64) -> Result[(), types.Failure] waits {
+            if let Some(held) = lane.export_lease {
+                if map.contains(held.names, key) {
+                    return Ok(())
+                }
+            }
+            probe_paused_writer(mut lane, due)?
+            s3.erase(mut lane.client, key, due) ?=> Remote
+            Ok(())
+        },
+    )
+}
+
+fn reclaim_checkpoint_names(
+    step: ReclaimStep,
+    at: history.HistoryHead,
+    item: pages.HistoryRef,
+    mark: history.HistoryMark,
+    raw: Bytes,
+    mut names: Map[String, ()],
+    home: pager.PackHome,
+) -> Result[(), types.Failure] waits {
+    let located = history.history_locator_visiting(
+        at.store,
+        item,
+        mark,
+        raw,
+        clone(home),
+        reclaim_room,
+        scoped fn(
+            key: String,
+            child: Option[pages.HistoryRef],
+        ) -> Result[Bytes, types.Failure] waits {
+            if let Some(ref) = child {
+                return reclaim_read(step, key, ref)
+            }
+            reclaim_yield(step)?
+            Ok(list.new())
+        },
+    )?
+    live_reclaim_name(mut names, "m-", mark.manifest)?
+    let mut count = 0u64
+    for chunk in history.locator_chunks(located) {
+        live_reclaim_name(mut names, "l-", chunk)?
+        count += 1
+        if count % 64 == 0 {
+            reclaim_yield(step)?
+        }
+    }
+    // A pooled pack can never be a target of this Place's pass.
+    if !pager.pack_home_pooled(home) {
+        for (_, pack) in history.locator_rows(located) {
+            live_reclaim_pack(mut names, located, at.store, pack)?
+            count += 1
+            if count % 64 == 0 {
+                reclaim_yield(step)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reclaim_retained(
+    step: ReclaimStep,
+    at: history.HistoryHead,
+    item: pages.HistoryRef,
+    mut names: Map[String, ()],
+    home: pager.PackHome,
+) -> Result[(), types.Failure] waits {
+    let path = history.history_read_key("e-", item)?
+    let raw = reclaim_read(step, path, item)?
+    let mark = manifest.disk_allocation(
+        scoped fn() -> Result[history.HistoryMark, types.Failure] {
+            history.history_read_mark(path, at.store, item, raw)
+        },
+    )?
+    reclaim_checkpoint_names(step, at, item, mark, raw, mut names, home)
+}
+
+// The exact predecessor walk already needed for direct packs supplies
+// rule 2's witnesses too. Bind both ends and the recovered checkpoint
+// when it lies in the interval. No listing can fill a hole in the proof.
+fn reclaim_entries(
+    step: ReclaimStep,
+    at: history.HistoryHead,
+    newest: pages.HistoryRef,
+    first: pages.HistoryRef,
+    recovered: pages.HistoryRef,
+    home: pager.PackHome,
+    mut names: Map[String, ()],
+) -> Result[(u64, List[history.HistoryLink]), types.Failure] waits {
+    let after = if at.floor <= recovered.seq {
+        recovered.seq
+    } else {
+        first.seq - 1
+    }
+    if after > at.entry.seq || newest.seq < at.entry.seq {
+        return Error(format.disk_fault("head", 72, Malformed))
+    }
+    let mut chain = history.history_link_slots(at.entry.seq - after)?
+    let mut entry = newest
+    loop limit int.saturating_sub(newest.seq, first.seq) + 1 {
+        if (entry.seq == at.entry.seq && !history.history_ref_matches(entry, at.entry))
+            || (entry.seq == recovered.seq && !history.history_ref_matches(entry, recovered)) {
+            return Error(format.disk_fault("head", 72, Malformed))
+        }
+        if entry.seq > after && entry.seq <= at.entry.seq {
+            chain[
+                entry.seq - after - 1
+            ] = history.HistoryLink(epoch: entry.epoch, len: entry.len, digest: entry.digest)
+        }
+        if entry.seq <= first.seq {
+            break
+        }
+        let key = history.history_read_key("e-", entry)?
+        let raw = reclaim_read(step, key, entry)?
+        history.history_object_digest(key, entry, raw)?
+        let (ctx, pred) = history.history_entry_context(key, at.store, entry, raw)?
+        for (name, pack, place) in history.entry_direct_packs(key, at.store, home, ctx, raw)? {
+            step(
+                scoped fn(
+                    mut lane: ObjectJournalSession,
+                    due: u64,
+                ) -> Result[(), types.Failure] waits {
+                    reclaim_room(pack.len)?
+                    let packed = history.pack_read_object(
+                        mut lane.client,
+                        home,
+                        name,
+                        pages.pack_history_ref(pack),
+                        due,
+                    )?
+                    let _ = history.verify_group_pack(
+                        name,
+                        at.store,
+                        pack,
+                        place,
+                        packed,
+                        raw[29],
+                        entry.epoch,
+                    )?
+                    Ok(())
+                },
+            )?
+            types.capacity(map.try_reserve(mut names, 1))?
+            let copied_name = manifest.disk_allocation(
+                scoped fn() -> Result[String, types.Failure] {
+                    Ok(clone(name))
+                },
+            )?
+            map.insert(mut names, take copied_name, ())
+        }
+        types.capacity(map.try_reserve(mut names, 1))?
+        map.insert(mut names, take key, ())
+        entry = history.history_length(pred, entry.seq - 1)
+    }
+    if !history.history_ref_matches(entry, first) {
+        return Error(format.disk_fault("head", 72, Order))
+    }
+    Ok((after, take chain))
+}
+
+fn reclaim_manifest(
+    step: ReclaimStep,
+    at: history.HistoryHead,
+    mark: history.HistoryMark,
+    seq: u64,
+) -> Result[manifest.PageManifest, types.Failure] waits {
+    let mut found: Option[manifest.PageManifest] = None
+    step(
+        scoped fn(mut lane: ObjectJournalSession, due: u64) -> Result[(), types.Failure] waits {
+            reclaim_room(mark.manifest.len)?
+            found = Some(history.history_read_manifest(mut lane.client, at.store, mark, seq, due)?)
+            Ok(())
+        },
+    )?
+    Ok(option.unwrap(take found))
 }
 
 fn reclaim_capture(
-    mut client: s3.Client,
+    step: ReclaimStep,
     fixed: ObjectReclaimCapture,
-    newest: pages.HistoryRef,
-    deadline: u64,
-    home: pager.PackHome,
+    drop_released: bool,
 ) -> Result[ReclaimPass, types.Failure] waits {
     let at = fixed.head
-    let (
-        take selected_mark,
-        take selected_bytes,
-    ) = history.history_checkpoint(mut client, at, deadline)?
-    let loaded = history.history_read_manifest(
-        mut client,
-        at.store,
-        selected_mark,
-        at.checkpoint.seq,
-        deadline,
-    )?
-    let (scope, floor) = match clone(loaded.horizon) {
-        Some(take record) => {
-            let found = horizon_scope(
-                mut client,
-                at,
-                selected_mark,
-                take record,
-                deadline,
-                clone(home),
+    let mut current = at
+    let mut home: pager.PackHome = Own
+    let mut attached: Option[format.Attach] = None
+    let mut stream: Option[(String, List[u64])] = None
+    let mut tail_floor: Option[pages.HistoryRef] = None
+    let mut exported: Option[Arc[Map[String, ()]]] = None
+    let mut leased: Map[String, ()] = map.new()
+    // Snapshot the attachment with its matching predecessor. Settlement
+    // can subsequently move these batches into newer GROUPs.
+    step(
+        scoped fn(mut lane: ObjectJournalSession, _due: u64) -> Result[(), types.Failure] waits {
+            current = history.register_head(lane.register)
+            if !history.history_pair_matches(current.pair, at.pair) {
+                return Error(Fenced(at.pair.epoch))
+            }
+            let (
+                take base,
+                take tails,
+                take batches,
+            ) = manifest.disk_allocation(
+                scoped fn() -> Result[
+                    (pager.PackHome, Option[format.Attach], Option[(String, List[u64])]),
+                    types.Failure,
+                ] {
+                    let info = match lane.stream {
+                        Some(
+                            link,
+                        ) => Some((
+                            clone(host_stream.slot_root(link)),
+                            clone(host_stream.slot_commit_batches(link)),
+                        )),
+                        None => None,
+                    }
+                    Ok((clone(lane.home), clone(history.register_attach(lane.register)), take info))
+                },
             )?
+            home = take base
+            attached = take tails
+            stream = take batches
+            let mut released = false
+            if let Some(held) = lane.export_lease {
+                if let Error(Empty) = channel.try_receive(held.lifetime) {
+                    tail_floor = Some(held.tail_floor)
+                    exported = Some(clone(held.names))
+                } else {
+                    released = true
+                }
+            }
+            if released && drop_released {
+                lane.export_lease = None
+            }
+            Ok(())
+        },
+    )?
+    let mut selected: Option[(history.HistoryMark, Bytes)] = None
+    step(
+        scoped fn(mut lane: ObjectJournalSession, due: u64) -> Result[(), types.Failure] waits {
+            reclaim_room(at.checkpoint.len)?
+            selected = Some(history.history_checkpoint(mut lane.client, at, due)?)
+            Ok(())
+        },
+    )?
+    let (take mark, take raw) = option.unwrap(take selected)
+    let loaded = reclaim_manifest(step, at, mark, at.checkpoint.seq)?
+    let manifest.PageManifest(horizon: take window, ..) = take loaded
+    let (scope, floor) = match take window {
+        Some(take record) => {
+            let found = horizon_scope(step, at, mark, take record, clone(home))?
             let bound = horizon_sweep_bound(found)
             (Some(take found), bound)
         },
         None => (None, at.floor),
     }
-    let (after, take exact_names) = reclaim_chain(mut client, fixed, selected_mark, deadline)?
     let mut keep: Map[String, ()] = map.new()
-    live_reclaim_checkpoint(
-        mut client,
-        at,
-        at.checkpoint,
-        selected_mark,
-        selected_bytes,
-        mut keep,
-        deadline,
-        home,
-    )?
-    for item in selected_mark.retained {
-        retained_checkpoint_names(mut client, at, item, mut keep, deadline, home)?
+    reclaim_checkpoint_names(step, at, at.checkpoint, mark, raw, mut keep, home)?
+    for item in mark.retained {
+        reclaim_retained(step, at, item, mut keep, home)?
     }
-    let oldest = if list.len(selected_mark.retained) == 0 {
+    let oldest = if list.len(mark.retained) == 0 {
         at.checkpoint
     } else {
-        selected_mark.retained[0u64]
+        mark.retained[0]
     }
-    // Settlement can move a captured sealed slice into a newer GROUP while a
-    // scheduled pass waits. Both ends are bound by the predecessor chain.
-    let _ = history.retained_entry_names(
-        mut client,
-        home,
-        at.store,
-        newest,
-        oldest,
-        map.new(),
-        mut keep,
-        deadline,
-    )?
+    let (
+        after,
+        take chain,
+    ) = reclaim_entries(step, at, current.entry, oldest, fixed.recovered, home, mut keep)?
+    if let Some(attach) = attached {
+        if let Some((root, batches)) = stream {
+            host_stream.reclaim_attached_packs(
+                scoped fn(
+                    visit: scoped fn(mut s3.Client, u64) -> Result[(), types.Failure] waits,
+                ) -> Result[(), types.Failure] waits {
+                    step(
+                        scoped fn(
+                            mut lane: ObjectJournalSession,
+                            due: u64,
+                        ) -> Result[(), types.Failure] waits {
+                            visit(mut lane.client, due)
+                        },
+                    )
+                },
+                current,
+                attach,
+                root,
+                batches,
+                mut keep,
+            )?
+        } else if list.len(attach.sealed) != 0 || option.is_some(attach.live) {
+            return Error(Undecided)
+        }
+    }
+    add_lease_names(step, current, home, fixed.read_packs, mut leased)?
+    if let Some(first) = tail_floor {
+        if current.entry.seq > first.seq {
+            let _ = reclaim_entries(
+                step,
+                current,
+                current.entry,
+                first,
+                current.entry,
+                home,
+                mut leased,
+            )?
+        }
+    }
     Ok(ReclaimPass(
         epoch: at.pair.epoch,
         recovered_checkpoint: after,
@@ -309,35 +634,48 @@ fn reclaim_capture(
         floor,
         generation: fixed.generation,
         next_pack: fixed.next_pack,
-        chain: take exact_names,
+        chain: take chain,
         live: take keep,
-        leased: map.new(),
+        leased: take leased,
+        exported: take exported,
         horizon: take scope,
     ))
 }
 
 fn history_abort_reclaimed_uploads(
-    mut lane: ObjectJournalSession,
+    step: ReclaimStep,
     pass: ReclaimPass,
-    deadline: u64,
 ) -> Result[(), types.Failure] waits {
     let mut after: Option[s3.UploadCursor] = None
     loop forever {
         let mut uploads: List[s3.PendingUpload] = list.new()
-        let page = match list_reclaim_uploads(mut lane, after, mut uploads, deadline) {
-            Ok(take marker) => take marker,
-            Error(take problem) => return Error(Remote(take problem)),
-        }
-        history_probe_writer(mut lane.client, mut lane.register, mut lane.buffers, deadline)?
+        step(
+            scoped fn(mut lane: ObjectJournalSession, due: u64) -> Result[(), types.Failure] waits {
+                let page = list_reclaim_uploads(mut lane, after, mut uploads, due) ?=> Remote
+                after = take page
+                Ok(())
+            },
+        )?
+        reclaim_probe(step)?
         for take upload in take uploads {
             let s3.PendingUpload(key: take name, handle: take handle) = take upload
             if history_dead_upload(pass, name) {
-                if let Error(take problem) = s3.abort(mut lane.client, take handle, deadline) {
-                    return Error(Remote(take problem))
-                }
+                let mut pending = Some(take handle)
+                step(
+                    scoped fn(
+                        mut lane: ObjectJournalSession,
+                        due: u64,
+                    ) -> Result[(), types.Failure] waits {
+                        probe_paused_writer(mut lane, due)?
+                        s3.abort(mut lane.client, option.unwrap(replace(mut pending, None)), due)
+                            ?=> Remote
+                        Ok(())
+                    },
+                )?
+            } else {
+                reclaim_yield(step)?
             }
         }
-        after = take page
         if let None = after {
             return Ok(())
         }
@@ -360,60 +698,59 @@ pub fn history_entry_cursor(mark: manifest.SweepCursor) -> String {
 }
 
 fn history_sweep_entries(
-    mut lane: ObjectJournalSession,
+    mut cursor: manifest.SweepCursor,
+    step: ReclaimStep,
     pass: ReclaimPass,
     mut members: List[s3.Entry],
-    deadline: u64,
 ) -> Result[(), types.Failure] waits {
-    let after = if lane.sweep.position == 0 {
+    let after = if cursor.position == 0 {
         string.new()
     } else {
-        history_entry_cursor(lane.sweep)
+        history_entry_cursor(cursor)
     }
-    let page = s3.list(mut lane.client, mut members, "e-", after, s3.LIST_PAGE_MAX, deadline)
-        ?=> Remote
-    history_probe_writer(mut lane.client, mut lane.register, mut lane.buffers, deadline)?
-    for member in members {
-        let mut name = string.new()
-        s3.push_key(mut name, member.key)
-        let Some(parsed_name) = history_parse_name(name) else {
-            return Error(format.disk_fault(name, 0, Malformed))
-        }
-        if parsed_name.seq >= pass.floor {
-            lane.sweep = sweep_start()
-            return Ok(())
-        }
-        if history_dead_key(pass, name) {
-            s3.erase(mut lane.client, name, deadline) ?=> Remote
-        }
-        lane
-            .sweep = manifest.SweepCursor(
-            position: parsed_name.seq,
-            epoch: parsed_name.epoch,
-            digest: parsed_name.digest,
-        )
-    }
-    if !page.truncated {
-        lane.sweep = sweep_start()
+    let wrap = reclaim_page(
+        step,
+        mut members,
+        "e-",
+        take after,
+        scoped fn(member: s3.Entry) -> Result[bool, types.Failure] waits {
+            let mut name = string.new()
+            s3.push_key(mut name, member.key)
+            let Some(parsed_name) = history_parse_name(name) else {
+                return Error(format.disk_fault(name, 0, Malformed))
+            }
+            if parsed_name.seq >= pass.floor {
+                return Ok(false)
+            }
+            if history_dead_key(pass, name) {
+                reclaim_erase(step, name)?
+            }
+            cursor = manifest.SweepCursor(
+                position: parsed_name.seq,
+                epoch: parsed_name.epoch,
+                digest: parsed_name.digest,
+            )
+            Ok(true)
+        },
+    )?
+    if wrap {
+        cursor = sweep_start()
     }
     Ok(())
 }
 
 fn history_reclaim_prefix(
-    mut lane: ObjectJournalSession,
+    step: ReclaimStep,
     pass: ReclaimPass,
     lead: String,
     take start: String,
     mut members: List[s3.Entry],
-    deadline: u64,
 ) -> Result[(), types.Failure] waits {
     let mut after = take start
     loop forever {
-        list.clear(mut members)
-        let page = s3.list(mut lane.client, mut members, lead, after, s3.LIST_PAGE_MAX, deadline)
-            ?=> Remote
-        history_probe_writer(mut lane.client, mut lane.register, mut lane.buffers, deadline)?
+        let page = reclaim_list(step, mut members, lead, after, RECLAIM_PAGE_ROWS)?
         for member in members {
+            reclaim_yield(step)?
             let mut name = string.new()
             s3.push_key(mut name, member.key)
             if lead == "e-" {
@@ -428,7 +765,7 @@ fn history_reclaim_prefix(
                 }
             }
             if history_dead_key(pass, name) {
-                s3.erase(mut lane.client, name, deadline) ?=> Remote
+                reclaim_erase(step, name)?
             }
         }
         if !page.truncated {
@@ -444,18 +781,19 @@ fn history_reclaim_prefix(
 }
 
 fn add_lease_names(
-    mut lane: ObjectJournalSession,
+    step: ReclaimStep,
+    head: history.HistoryHead,
+    home: pager.PackHome,
     read_packs: ReadPackMaps,
     mut names: Map[String, ()],
-    drop_released: bool,
-    deadline: u64,
 ) -> Result[(), types.Failure] waits {
-    let head = history.register_head(lane.register)
     for item in read_packs {
+        reclaim_yield(step)?
         match item {
             ReadPacks(packs) => {
                 let mut cursor = std.omap.range(packs, Unbounded, Unbounded)
                 while let Some((_, pack)) = std.omap.next(mut cursor) forever {
+                    reclaim_yield(step)?
                     if let Some(ref) = pack.object {
                         live_reclaim_name(mut names, "p-", pages.pack_history_ref(ref))?
                     }
@@ -465,48 +803,10 @@ fn add_lease_names(
                 let path = history.history_key("e-", ref)
                 if !map.contains(names, path) {
                     live_reclaim_name(mut names, "e-", ref)?
-                    retained_checkpoint_names(
-                        mut lane.client,
-                        head,
-                        ref,
-                        mut names,
-                        deadline,
-                        lane.home,
-                    )?
+                    reclaim_retained(step, head, ref, mut names, home)?
                 }
             },
         }
-    }
-    let (released, tail_floor): (bool, Option[pages.HistoryRef]) = match lane.export_lease {
-        Some(leased) => {
-            if let Error(Empty) = channel.try_receive(leased.lifetime) {
-                types.capacity(map.try_reserve(mut names, map.len(leased.names)))?
-                for (name, _) in leased.names {
-                    map.insert(mut names, string.from(name), ())
-                }
-                (false, Some(leased.tail_floor))
-            } else {
-                (true, None)
-            }
-        },
-        None => (false, None),
-    }
-    if let Some(floor_ref) = tail_floor {
-        if head.entry.seq > floor_ref.seq {
-            let _ = history.retained_entry_names(
-                mut lane.client,
-                lane.home,
-                head.store,
-                head.entry,
-                floor_ref,
-                map.new(),
-                mut names,
-                deadline,
-            )?
-        }
-    }
-    if released && drop_released {
-        lane.export_lease = None
     }
     Ok(())
 }
@@ -531,80 +831,71 @@ pub fn reclaim_pass_for_lane(
     deadline: u64,
     drop_released: bool,
 ) -> Result[ReclaimPass, types.Failure] waits {
-    let current = history.register_head(lane.register)
-    let mut pass = reclaim_capture(mut lane.client, fixed, current.entry, deadline, lane.home)?
-    if let Some(attach) = history.register_attach(lane.register) {
-        if let Some(slot) = view lane.stream {
-            host_stream.reclaim_attached_packs(
-                mut lane.client,
-                current,
-                attach,
-                host_stream.slot_root(slot),
-                host_stream.slot_commit_batches(slot),
-                mut pass.live,
-                deadline,
-            )?
-        } else if list.len(attach.sealed) != 0 {
-            return Error(Undecided)
-        } else if let Some(_) = attach.live {
-            return Error(Undecided)
-        }
-    }
-    add_lease_names(mut lane, fixed.read_packs, mut pass.leased, drop_released, deadline)?
-    Ok(take pass)
+    reclaim_capture(
+        scoped fn(op: ReclaimOp) -> Result[(), types.Failure] waits {
+            op(mut lane, deadline)
+        },
+        fixed,
+        drop_released,
+    )
 }
 
-pub fn history_execute_reclaim(
-    mut lane: ObjectJournalSession,
+// With a loan of 1,000 Entry slots, 128 fund the physical LIST, leaving
+// the rest for the checked closure, request scratch and journal progress.
+const RECLAIM_PAGE_ROWS: u64 = 128
+
+fn execute_reclaim(
+    step: ReclaimStep,
     fixed: ObjectReclaimCapture,
-) -> Result[(), types.Failure] waits {
-    let deadline = s3.deadline_after_ms(lane.client, lane.op_ms)
-    history_probe_writer(mut lane.client, mut lane.register, mut lane.buffers, deadline)?
-    let pass = reclaim_pass_for_lane(mut lane, fixed, deadline, true)?
+    pooled: bool,
+    mut cursor: manifest.SweepCursor,
+) -> Result[Option[manifest.HorizonPassed], types.Failure] waits {
+    reclaim_probe(step)?
+    let pass = reclaim_capture(step, fixed, true)?
+    reclaim_room(option.unwrap(charge.seq(bytes[s3.Entry], RECLAIM_PAGE_ROWS)))?
     let mut members = manifest.disk_allocation(
         fn() -> Result[List[s3.Entry], types.Failure] {
-            Ok(list.with_capacity(int.widen(s3.LIST_PAGE_MAX)))
+            Ok(list.with_capacity(RECLAIM_PAGE_ROWS))
         },
     )?
+    let mut passed: Option[manifest.HorizonPassed] = None
     if let Some(scope) = view pass.horizon {
-        let cursor = lane.sweep
         let mut sink = horizon_sink(true, 0)
-        let outcome = horizon_reclaim_select(
-            mut lane,
-            pass,
-            scope,
-            cursor,
-            mut members,
-            mut sink,
-            deadline,
-        )?
-        let HorizonOutcome(sweep: moved, passed: take passed) = take outcome
-        lane.sweep = moved
-        // Rule 2 from the MARK floor: entries from the sweep bound up to it
-        // are retained bases' and `history_dead_key` keeps them anyway.
-        let start_run = history_entry_cursor(manifest.SweepCursor(
-            position: scope.head.floor,
-            epoch: 0,
-            digest: 0,
-        ))
-        history_reclaim_prefix(mut lane, pass, "e-", take start_run, mut members, deadline)?
-        history_abort_reclaimed_uploads(mut lane, pass, deadline)?
-        lane.horizon.passed = Some(take passed)
-        return Ok(())
+        let outcome = horizon_reclaim_steps(step, pass, scope, cursor, mut members, mut sink)?
+        let HorizonOutcome(sweep: moved, passed: take found) = take outcome
+        cursor = moved
+        passed = Some(take found)
+    } else {
+        history_sweep_entries(mut cursor, step, pass, mut members)?
     }
-    history_sweep_entries(mut lane, pass, mut members, deadline)?
-    let start_live = history_entry_cursor(manifest.SweepCursor(
-        position: pass.floor,
+    let start = history_entry_cursor(manifest.SweepCursor(
+        position: fixed.head.floor,
         epoch: 0,
         digest: 0,
     ))
-    history_reclaim_prefix(mut lane, pass, "e-", take start_live, mut members, deadline)?
-    history_abort_reclaimed_uploads(mut lane, pass, deadline)?
-    for lead in ["m-", "l-", "p-"] {
-        if lead == "p-" && pager.pack_home_pooled(lane.home) {
-            continue
+    history_reclaim_prefix(step, pass, "e-", take start, mut members)?
+    history_abort_reclaimed_uploads(step, pass)?
+    if option.is_none(pass.horizon) {
+        for lead in ["m-", "l-", "p-"] {
+            if lead == "p-" && pooled {
+                continue
+            }
+            history_reclaim_prefix(step, pass, lead, string.new(), mut members)?
         }
-        history_reclaim_prefix(mut lane, pass, lead, string.new(), mut members, deadline)?
+    }
+    Ok(take passed)
+}
+
+fn finish_reclaim(
+    mut lane: ObjectJournalSession,
+    cursor: manifest.SweepCursor,
+    take result: Result[Option[manifest.HorizonPassed], types.Failure],
+) -> Result[(), types.Failure] {
+    lane.sweep = cursor
+    if let Some(take passed) = result? {
+        if passed.checkpoint == history.register_head(lane.register).checkpoint.seq {
+            lane.horizon.passed = Some(take passed)
+        }
     }
     Ok(())
 }
@@ -613,6 +904,30 @@ pub const RECLAIM_FORMAT_VERSION: u64 = format.DISK_FORMAT
 
 pub const RECLAIM_TOOL_VERSION: u64 = 2u64
 
+// The active capture stays on the worker stack across a pause. A later
+// Advanced replaces only the waiting capture. The variants occupy the
+// same channel slot as Option[ObjectReclaimCapture].
+type ReclaimWork: send =
+    ReclaimIdle
+    | ReclaimPending(ObjectReclaimCapture)
+    | ReclaimRunning
+    | ReclaimFollowing(ObjectReclaimCapture)
+
+fn reclaim_running(work: ReclaimWork) -> bool {
+    match work {
+        ReclaimRunning => true,
+        ReclaimFollowing(_) => true,
+        _ => false,
+    }
+}
+
+fn reclaim_pending(work: ReclaimWork) -> bool {
+    match work {
+        ReclaimIdle => false,
+        _ => true,
+    }
+}
+
 pub fn schedule_reclaim(
     mut lane: ObjectJournalSession,
     recovered: pages.HistoryRef,
@@ -620,14 +935,18 @@ pub fn schedule_reclaim(
     next_pack: u64,
     take read_packs: ReadPackMaps,
 ) {
-    lane
-        .reclaim = Some(ObjectReclaimCapture(
+    let fixed = ObjectReclaimCapture(
         head: history.register_head(lane.register),
         recovered,
         generation,
         next_pack,
         read_packs: take read_packs,
-    ))
+    )
+    if reclaim_running(lane.reclaim) {
+        lane.reclaim = ReclaimFollowing(take fixed)
+    } else {
+        lane.reclaim = ReclaimPending(take fixed)
+    }
 }
 
 /// Whether this Store's packs are pooled, so reclaim names none of them.
@@ -643,7 +962,7 @@ pub fn probe_paused_writer(
     mut lane: ObjectJournalSession,
     deadline: u64,
 ) -> Result[(), types.Failure] waits {
-    history_probe_writer(mut lane.client, mut lane.register, mut lane.buffers, deadline)
+    history_probe_writer_attach(mut lane.client, mut lane.register, mut lane.buffers, deadline)
 }
 
 pub fn list_reclaim_objects(
