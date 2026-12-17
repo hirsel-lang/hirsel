@@ -4,7 +4,7 @@ use hirsel_core_front::{DataDeclarations, ItemRef, Library};
 use hirsel_core_ids::published::{Map, Publisher, Reader, Sparse, Table};
 use hirsel_core_resolve::Target;
 use hirsel_core_syntax::{Item, NodeId, NodeKind};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 mod package;
 mod produce;
@@ -70,6 +70,7 @@ impl CheckRequest {
     }
 
     pub fn includes_packages(&self, image: &CoreImage) -> io::Result<bool> {
+        let _phase = meter::trace::span("match image packages");
         let directory = image.directory()?;
         for in_image in &directory.inputs.packages {
             let Some(requested) = self
@@ -197,6 +198,15 @@ impl PackageStamp {
     }
 }
 
+static BUNDLED_TEXT: LazyLock<BTreeMap<&'static [u8], OnceLock<ContentHash>>> =
+    LazyLock::new(|| {
+        hirsel_bundled::SOURCES
+            .iter()
+            .chain(hirsel_bundled::STD_SOURCES)
+            .map(|&(_, _, text)| (text.as_bytes(), OnceLock::new()))
+            .collect()
+    });
+
 fn stamp(
     package: &PackageManifest,
     manifest: Option<&Path>,
@@ -205,6 +215,7 @@ fn stamp(
 ) -> io::Result<PackageStamp> {
     let mut files = Vec::with_capacity(package.sources.len());
     let mut contents = Vec::with_capacity(package.sources.len());
+    let mut hashed = 0;
     for source in &package.sources {
         let name = if canonical_names {
             None
@@ -213,11 +224,27 @@ fn stamp(
         };
         let test = source.captured.as_ref().is_some_and(|source| source.test);
         let logical = package.source_identity(source, name.as_deref())?;
-        let text = ContentHash::of_bytes(&source.read()?);
+        let bytes = source.read()?;
+        let mut digest = || {
+            hashed += bytes.len() as u64;
+            ContentHash::of_bytes(&bytes)
+        };
+        let text = if source.signatures
+            && source
+                .captured
+                .as_ref()
+                .is_some_and(|capture| !capture.on_disk)
+            && let Some(slot) = BUNDLED_TEXT.get(bytes.as_ref())
+        {
+            *slot.get_or_init(digest)
+        } else {
+            digest()
+        };
         let file = (logical, &source.modules, source.mode() as u8, test, text);
         contents.push(file.clone());
         files.push((name, file));
     }
+    meter::trace::count("image source bytes hashed", hashed);
     let owner = entry.filter(|entry| entry.0.package == package.package);
     let mut namespace = package.namespace.clone();
     if let Some(namespace) = &mut namespace {
@@ -697,6 +724,64 @@ impl CoreImage {
 }
 fn miss() -> io::Error {
     io::Error::other("core image cache miss: damaged or missing external bytes; rebuild the image")
+}
+
+#[test]
+fn bundled_image_matches_exact_captures_without_rehashing() {
+    use meter::trace;
+    let mut request = CheckRequest::library_request(None, Path::new(".")).unwrap();
+    request.inputs.normalise(None);
+    let image = ImageInput::prepare(request.clone(), true).unwrap();
+    let mut disk = request.clone();
+    let mut bytes = 0;
+    for package in &mut disk.inputs.packages {
+        for source in &mut package.sources {
+            let capture = source.captured.as_mut().unwrap();
+            capture.on_disk = true;
+            bytes += capture.bytes.len() as u64;
+        }
+    }
+    let matches = |request: &CheckRequest| {
+        image
+            .stamps
+            .iter()
+            .zip(&request.inputs.packages)
+            .all(|((id, stamp), package)| {
+                *id == package.package && stamp.matches(package, request).unwrap()
+            })
+    };
+    trace::begin();
+    {
+        let _phase = trace::span("disk captures");
+        assert!(matches(&disk));
+    }
+    assert_eq!(trace::work("image source bytes hashed"), bytes);
+    {
+        let _phase = trace::span("bundled captures");
+        assert!(matches(&request));
+    }
+    assert_eq!(trace::work("image source bytes hashed"), bytes);
+    trace::finish();
+
+    for index in 0..request.inputs.packages.len() {
+        let mut edited = request.clone();
+        let capture = edited.inputs.packages[index]
+            .sources
+            .iter_mut()
+            .filter_map(|s| s.captured.as_mut())
+            .max_by_key(|s| s.bytes.len())
+            .unwrap();
+        let mut changed = capture.bytes.to_vec();
+        changed[0] ^= 1;
+        capture.bytes = changed.into();
+        assert!(!matches(&edited));
+        let mut renamed = request.clone();
+        renamed.inputs.packages[index].sources[0]
+            .modules
+            .push("other".into());
+        assert!(!matches(&renamed));
+        assert!(matches(&request));
+    }
 }
 
 #[test]
