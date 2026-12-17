@@ -3,8 +3,8 @@
 
 With --limits alone, run just the served receive-limit test. The loopback and synthetic controls
 run separately under Node without BOARD_PLACE.
-Everything lives in one temporary directory; the dev session is stopped and its process group checked gone
-before the directory is removed.
+The dev session uses the shared compiler store. Its process group must exit before the temporary
+board directory is removed.
 """
 import argparse
 import json
@@ -59,7 +59,7 @@ def prepare_board(hirsel, platform, node, dest, libraries=()):
         if stale.exists():
             stale.unlink()
     dev_dir = package / '.hirsel-dev'
-    for name in ('gen', 'stores', 'scratch', 'addresses.json', 'state.json', 'trace.json', 'dev.lock', 'compiler.lock'):
+    for name in ('gen', 'stores', 'scratch', 'addresses.json', 'state.json', 'trace.json', 'dev.lock'):
         target = dev_dir / name
         if target.is_dir():
             shutil.rmtree(target)
@@ -68,15 +68,19 @@ def prepare_board(hirsel, platform, node, dest, libraries=()):
     print(f'BOARD_PREPARED={dest}')
 
 
-def restore_prepared(prep, package):
+def restore_prepared(hirsel, prep, package):
     prep = prep.resolve()
     required = (prep / 'sdk/main', prep / 'sdk/client', prep / 'board/main.hirsel',
-                prep / 'board/hirsel.hcfg', prep / 'board/.hirsel-dev/compiler')
+                prep / 'board/hirsel.hcfg', prep / 'board/.hirsel-dev')
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise SystemExit('Incomplete prepared board directory: ' + ', '.join(missing))
+    env = json.loads(subprocess.check_output([hirsel, 'env', '--json'], cwd=prep / 'board'))
+    store = Path(env['result']['store'])
+    if not (store / 'FORMAT').is_file():
+        raise SystemExit(f'Missing prepared compiler store: {store}')
     shutil.copytree(prep / 'board', package)
-    for private in (package / '.hirsel-dev', package / '.hirsel-dev/compiler', package / '.hirsel-dev/code'):
+    for private in (package / '.hirsel-dev', package / '.hirsel-dev/code'):
         if private.is_dir():
             private.chmod(0o700)
     return prep / 'sdk'
@@ -159,7 +163,7 @@ def main():
     p.add_argument('--node-modules', type=Path, help='a node_modules holding typescript and @types/node')
     p.add_argument('--libraries', type=Path, help='source library root for a kit without packaged libraries')
     p.add_argument('--sdk', type=Path, help='reuse the sdk directory emitted by hirsel sdk ts for this board')
-    p.add_argument('--prepare', type=Path, help='prebuild the board SDK and warm dev cache into DIR, then exit')
+    p.add_argument('--prepare', type=Path, help='stage the board and SDK in DIR and warm the shared compiler store')
     p.add_argument('--prepared', type=Path, help='reuse a directory produced by --prepare')
     p.add_argument('--observed', type=Path, help='run board.test.ts and write BOARD_OBSERVED JSONL records')
     p.add_argument('--traces', type=Path, help='separate JSONL for tally delivery examples')
@@ -195,7 +199,7 @@ def main():
         work = Path(tmp)
         package = work / 'board'
         if a.prepared:
-            sdk = restore_prepared(a.prepared, package)
+            sdk = restore_prepared(hirsel, a.prepared, package)
         else:
             package.mkdir()
             shutil.copy(BOARD / 'board.hirsel', package / 'main.hirsel')
