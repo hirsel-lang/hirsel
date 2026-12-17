@@ -186,6 +186,13 @@ impl Install<'_> {
                     .into_iter()
                     .map(str::to_owned)
                     .collect(),
+                permissions: declaration
+                    .members()
+                    .into_iter()
+                    .filter_map(|member| resolved.app.content.permissions().get(member))
+                    .flatten()
+                    .cloned()
+                    .collect(),
                 rollback: None,
                 decision: Vec::new(),
             };

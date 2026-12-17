@@ -33,6 +33,25 @@ const OPERATOR_TYPES: &[(&str, ParseMode, &[&str])] = &[
         &["pages.HistoryRef"],
     ),
     (
+        "core/programs/runner/runner.hirsel",
+        ParseMode::Source,
+        &["runner.Kind"],
+    ),
+    (
+        "core/programs/runner/runner-participating.hirsel",
+        ParseMode::Source,
+        &["runner.Recovery"],
+    ),
+    (
+        "core/programs/runner/runner-permissions.hirsel",
+        ParseMode::Source,
+        &[
+            "runner.PermissionOffer",
+            "runner.PermissionMember",
+            "runner.PermissionProjection",
+        ],
+    ),
+    (
         "core/programs/runner/runner-startup.hirsel",
         ParseMode::Source,
         &["runner.SupervisionEvidence"],
@@ -100,6 +119,23 @@ fn generate_types(out: &mut String, label: &str, source: &str, mode: ParseMode, 
                 .iter()
                 .any(|path| path.rsplit('.').next() == Some(name))
         {
+            continue;
+        }
+        let permission_type = match name {
+            "Kind" if names.contains(&"runner.Kind") => Some("PermissionKind"),
+            "Recovery" if names.contains(&"runner.Recovery") => Some("PermissionRecovery"),
+            "PermissionOffer" => Some("PermissionOffer"),
+            _ => None,
+        };
+        if let Some(ty) = permission_type {
+            let target = format!("hirsel_core_driver::app::distribution::{ty}");
+            for &node in children {
+                match schema.kind(node) {
+                    NodeKind::Fields => schema.external_record(out, name, &target, node),
+                    NodeKind::Variants => schema.external_sum(out, name, &target, node),
+                    _ => {}
+                }
+            }
             continue;
         }
         for &node in children {
@@ -223,6 +259,9 @@ impl<'a> Schema<'a> {
                     }
                     "launcher.Wanted" => "Needed".into(),
                     "places.Fates" => "Fates".into(),
+                    "PermissionOffer" | "runner.PermissionOffer" => {
+                        "hirsel_core_driver::app::distribution::PermissionOffer".into()
+                    }
                     "runner.EdgePolicy" => "hirsel_config_schema::pkg_v1::EdgePolicy".into(),
                     "runner.TriggerReport" => "TriggerReport".into(),
                     "runner.AwakeWhy" => "crate::launcher::session::AwakeWhy".into(),
@@ -403,6 +442,7 @@ impl<'a> Schema<'a> {
         }
         let error = match name {
             "Exposure" => "invalid route exposure".into(),
+            "Kind" | "Recovery" => format!("app permission {} tag", name.to_ascii_lowercase()),
             _ => format!("edge policy {} tag", name.to_ascii_lowercase()),
         };
         writeln!(out, "            _ => return Err(malformed({error:?})),").unwrap();

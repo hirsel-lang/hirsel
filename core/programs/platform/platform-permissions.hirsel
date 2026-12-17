@@ -1,0 +1,541 @@
+fn member_offers(install: operator.InstallPlan, member: String) -> List[runner.PermissionOffer] {
+    let mut offers: List[runner.PermissionOffer] = list.new()
+    for offer in install.permissions {
+        if offer.member == member {
+            list.push(mut offers, clone(offer))
+        }
+    }
+    take offers
+}
+
+fn checked_offers(plan: operator.StackPlan, install: operator.InstallPlan) -> bool {
+    if list.len(install.permissions) > list.len(install.members) * 64 {
+        return false
+    }
+    let mut matched = 0u64
+    for i in 0 .. list.len(install.members) {
+        let member = view install.members[i]
+        let offers = member_offers(install, member)
+        if list.len(offers) != 0 {
+            if plan.roots[i].job
+                || result.is_err(runner.check_permission_declarations(member, offers)) {
+                return false
+            }
+            matched += list.len(offers)
+        }
+    }
+    matched == list.len(install.permissions)
+}
+
+fn approved_offers(h: Host, name: String) -> Result[List[runner.PermissionOffer], Refused] waits {
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let Some(owner) = st(store.get(rd, snap, h.t.install_members, name))? else {
+        return Ok(list.new())
+    }
+    let head = st(store.get(rd, snap, h.t.stack_heads, "app-\(owner:x)"))?
+        ?=> |_| Missing("installation head")
+    let stack = st(store.get(rd, snap, h.t.stack_revisions, head))?
+        ?=> |_| Missing("installation revision")
+    let Some(state) = view stack.installation else {
+        return Error(Missing("installation"))
+    }
+    for member in state.plan.members {
+        if name == "\(stack.name)-\(member)" {
+            return Ok(member_offers(state.plan, member))
+        }
+    }
+    Error(Denied("member missing from installation"))
+}
+
+fn bind_permissions(
+    h: Host,
+    name: String,
+    description: runner.Describe,
+    executable: Bytes,
+    n_place: u64,
+    release: Bytes,
+) -> Result[Option[runner.PermissionProjection], Refused] waits {
+    let offers = approved_offers(h, name)?
+    if list.len(offers) == 0 {
+        return Ok(None)
+    }
+    let admitted = runner.PermissionMember(
+        member: clone(offers[0].member),
+        executable: clone(executable),
+        n_place,
+        revision: clone(description.revision),
+        release: clone(release),
+    )
+    let joined = runner.describe_permissions(description, admitted, offers)
+        ?=> |_| Denied("declared application permissions differ from the admitted Place")
+    Ok(Some(take joined))
+}
+
+fn permission_open(binding: Option[Binding], ready: runner.PlaceReady) -> bool {
+    let Some(selected) = view binding else {
+        return true
+    }
+    let Some(approved) = view selected.permissions else {
+        return true
+    }
+    let Some(read) = read_place(ready.read) else {
+        return false
+    }
+    let Ok(description) = runner.decode_description(ready.describe) else {
+        return false
+    }
+    let Ok(
+        joined,
+    ) = runner.describe_permissions(description, approved.member, approved.offers) else {
+        return false
+    }
+    ready.release == approved.member.release
+        && joined.digest == approved.digest
+        && matches_binding(binding, read)
+        && matches_binding(binding_of(description), read)
+        && read.store_hi == ready.store_hi
+        && read.store_lo == ready.store_lo
+}
+
+fn app_active(h: Host, revision: StackRevision, root: String) -> Result[bool, StackError] waits {
+    let mut needed: Map[String, ()] = map.new()
+    map.insert(mut needed, clone(root), ())
+    let mut members: List[StackMember] = list.new()
+    for id in revision.requests {
+        list.push(mut members, stack_member(h, id)?)
+    }
+    for _ in members {
+        let before = map.len(needed)
+        for member in members {
+            if map.contains(needed, member.name) {
+                for edge in member.dependencies {
+                    map.insert(mut needed, clone(edge.group), ())
+                }
+            }
+        }
+        if map.len(needed) == before {
+            break
+        }
+    }
+    for i in 0 .. list.len(members) {
+        let member = view members[i]
+        if !map.contains(needed, member.name) {
+            continue
+        }
+        let _ = map.remove(mut needed, member.name)
+        if option.is_some(member.dispatch_failure) {
+            return Ok(false)
+        }
+        if !member.already_at {
+            let id = view revision.requests[i]
+            let Some(row) = stack_request(h, id)? else {
+                return Ok(false)
+            }
+            let InstalledPhase(..) = phase_of(h, id, row) else {
+                return Ok(false)
+            }
+        }
+        if member.job {
+            let Some(result) = view member.job_result else {
+                return Ok(false)
+            }
+            if !result.succeeded {
+                return Ok(false)
+            }
+            continue
+        }
+        let Some(candidate) = view member.candidate else {
+            return Ok(false)
+        }
+        let Some(g) = group_row(h, member.name) ?=> |e| StackStore(take e) else {
+            return Ok(false)
+        }
+        let live = stack_selection(h, member.name, g)?
+        let v = vol_read(h, member.name)
+        if !stack_same_release(live, candidate)
+            || option.is_some(g.retiring)
+            || option.is_some(g.recovery)
+            || option.is_none(g.store_id)
+            || option.is_some(v.cut)
+            || option.is_some(v.prep)
+            || option.is_some(v.deposed)
+            || option.is_some(v.claim)
+            || v.reprobe {
+            return Ok(false)
+        }
+        let StackReady = stack_live(h, member.name, live, false) else {
+            return Ok(false)
+        }
+    }
+    Ok(map.len(needed) == 0)
+}
+
+fn app_permissions(
+    h: Host,
+    tenant: String,
+    alias: String,
+    member: String,
+) -> Result[Option[operator.AppPermissions], StackError] waits {
+    if h.failed || !h.binds_sent || option.is_some(h.unsynced) {
+        return Ok(None)
+    }
+    let Some(head) = stack_get(h, h.t.installations, install_key(tenant, alias))? else {
+        return Ok(None)
+    }
+    let revision = stack_current(h, head)?
+    let Some(saved) = view revision.installation else {
+        return Error(StackStore(Missing("installation")))
+    }
+    let plan = view saved.plan
+    let name = "\(revision.name)-\(member)"
+    if plan.tenant != tenant
+        || plan.alias != alias
+        || !app_active(h, revision, name)?
+        || !install_children_done(h, head, true)? {
+        return Ok(None)
+    }
+    let Some(g) = group_row(h, name) ?=> |e| StackStore(take e) else {
+        return Ok(None)
+    }
+    let Some(binding) = view g.open_binding else {
+        return Ok(None)
+    }
+    let Some(verified) = view binding.permissions else {
+        return Ok(None)
+    }
+    if verified.member.member != member
+        || plan_bytes(verified.offers) != plan_bytes(member_offers(plan, member)) {
+        return Ok(None)
+    }
+    let generation = run_gen(h, name) ?=> |_| StackUnknown
+    let scope = operator.AppScope(
+        tenant: clone(tenant),
+        alias: clone(alias),
+        install_id: clone(plan.install_id),
+        revision: take head,
+        root: clone(plan.root),
+        release: clone(plan.release),
+        member: clone(member),
+        birth: g.incarnation,
+        activation: g.activation,
+        generation,
+        digest: clone(verified.digest),
+    )
+    Ok(Some(operator.AppPermissions(version: 1u32, scope: take scope, projection: clone(verified))))
+}
+
+type AppSession {
+    grant: operator.AppGrant,
+    expires_ns: u64,
+    consented: bool,
+    selections: Map[Bytes, ()],
+}
+
+type AppCall {
+    conn: u64,
+    target: launcher.Child,
+    deadline: u64,
+    grant: Bytes,
+    selection: operator.AppSelection,
+}
+
+fn expire_sessions(mut h: Host, caller: Option[Bytes]) {
+    let mut stale: List[Bytes] = list.new()
+    for (id, session) in h.sessions {
+        if h.observed_ms >= session.grant.until_ms
+            || h.observed_mono_ns >= session.expires_ns
+            || caller == Some(clone(session.grant.caller)) {
+            list.push(mut stale, clone(id))
+        }
+    }
+    for id in stale {
+        let _ = map.remove(mut h.sessions, id)
+    }
+}
+
+fn app_session(
+    mut h: Host,
+    principal: OperatorIdentity,
+    until_ms: u64,
+) -> Result[operator.Answer, Refused] {
+    expire_sessions(mut h, None)
+    if until_ms <= h.observed_ms || !h.binds_sent || h.failed {
+        return Error(Denied("application session unavailable or expired"))
+    }
+    if map.len(h.sessions) >= 1024 {
+        return Error(Busy(0))
+    }
+    let grant = operator.AppGrant(
+        issuer: clone(h.catalog_instance),
+        caller: plan_bytes(principal),
+        session: fresh_claim_attempt(h),
+        grant: fresh_claim_attempt(h),
+        until_ms,
+    )
+    let expires_ns = std.clock.deadline_after_ms(h.observed_mono_ns, until_ms - h.observed_ms)
+    if map.contains(h.sessions, grant.grant) {
+        return Error(Busy(0))
+    }
+    map.insert(
+        mut h.sessions,
+        clone(grant.grant),
+        AppSession(grant: clone(grant), expires_ns, consented: false, selections: map.new()),
+    )
+    Ok(AppGrantAnswer(take grant))
+}
+
+fn app_offer(
+    h: Host,
+    selection: operator.AppSelection,
+) -> Result[Option[(runner.PermissionOffer, Bytes)], StackError] waits {
+    let scope = view selection.scope
+    let Some(page) = app_permissions(h, scope.tenant, scope.alias, scope.member)? else {
+        return Ok(None)
+    }
+    if plan_bytes(scope) != plan_bytes(page.scope) {
+        return Ok(None)
+    }
+    for offer in page.projection.offers {
+        if offer.key == selection.key && offer.identity == selection.identity {
+            let name = "app-\(scope.install_id:x)-\(scope.member)"
+            let group = stack_get(h, h.t.groups, name)? ?=> |_| StackUnknown
+            let assets = match group.assets {
+                Some(found) => clone(found),
+                None => list.new(),
+            }
+            return Ok(Some((
+                clone(offer),
+                runner.deployment_digest(page.projection.member.executable, assets),
+            )))
+        }
+    }
+    Ok(None)
+}
+
+fn app_denied() -> StackError {
+    StackStore(Denied("application permission is not active for this session"))
+}
+
+fn app_consent(
+    h: Host,
+    mut session: AppSession,
+    choices: List[operator.AppSelection],
+) -> Result[(), StackError] waits {
+    if session.consented || list.len(choices) > 64 {
+        return Error(app_denied())
+    }
+    let mut accepted: Map[Bytes, ()] = map.new()
+    for choice in choices {
+        let id = digest_of(plan_bytes(choice))
+        if map.contains(accepted, id) || option.is_none(app_offer(h, choice)?) {
+            return Error(app_denied())
+        }
+        map.insert(mut accepted, take id, ())
+    }
+    session.selections = take accepted
+    session.consented = true
+    Ok(())
+}
+
+fn app_dispatch(
+    mut h: Host,
+    mut session: AppSession,
+    conn: u64,
+    selection: operator.AppSelection,
+    args: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[(), StackError] waits {
+    let id = digest_of(plan_bytes(selection))
+    if !map.contains(session.selections, id) {
+        return Error(app_denied())
+    }
+    let Some((offer, release)) = app_offer(h, selection)? else {
+        let _ = map.remove(mut session.selections, id)
+        return Error(app_denied())
+    }
+    if list.len(args) > offer.args_max {
+        return Error(app_denied())
+    }
+    let scope = view selection.scope
+    let grant = view session.grant
+    let context = runner.PermissionContext(
+        issuer: clone(grant.issuer),
+        caller: clone(grant.caller),
+        session: clone(grant.session),
+        grant: clone(grant.grant),
+        install_id: clone(scope.install_id),
+        revision: clone(scope.revision),
+        birth: scope.birth,
+        activation: scope.activation,
+        generation: scope.generation,
+    )
+    let raw = plan_bytes(runner.FrontDelivery(
+        generation: scope.generation,
+        release: take release,
+        caller: runner.permission_caller(context),
+        request: InvokePermission(take context, take offer, clone(args)),
+    ))
+    if list.len(raw) > 65536 {
+        return Error(StackInvalid("application delivery exceeds the lifecycle frame limit"))
+    }
+    if calls_in_flight(h) >= 1024 {
+        return Error(StackWait("application call capacity"))
+    }
+    let origin = h.calls.origin ?=> |_| app_denied()
+    let remaining = order.min(10000u64, grant.until_ms - h.observed_ms)
+    let deadline = order.min(
+        session.expires_ns,
+        std.clock.deadline_after_ms(h.observed_mono_ns, remaining),
+    )
+    let end = int.checked_add(origin, deadline) ?=> |_| app_denied()
+    let ticket = next_hub_ticket(mut h) ?=> |_| app_denied()
+    let target = child_of(
+        "app-\(scope.install_id:x)-\(scope.member)",
+        scope.birth,
+        scope.generation,
+    )
+    map.insert(
+        mut h.calls.apps,
+        ticket,
+        AppCall(
+            conn,
+            target: clone(target),
+            deadline,
+            grant: clone(grant.grant),
+            selection: clone(selection),
+        ),
+    )
+    list.push(mut out, Command(take target, HostFrontDelivery(ticket.1, ticket, end, take raw)))
+    Ok(())
+}
+
+fn app_session_current(h: Host, principal: OperatorIdentity, grant: operator.AppGrant) -> bool {
+    let Some(session) = map.get(h.sessions, grant.grant) else {
+        return false
+    }
+    !h.failed
+        && h.binds_sent
+        && option.is_none(h.unsynced)
+        && grant.caller == plan_bytes(principal)
+        && grant.issuer == h.catalog_instance
+        && h.observed_ms < grant.until_ms
+        && h.observed_mono_ns < session.expires_ns
+        && plan_bytes(grant) == plan_bytes(session.grant)
+}
+
+fn app_selected(h: Host, id: Bytes, selection: operator.AppSelection) -> bool waits {
+    let Some(session) = map.get(h.sessions, id) else {
+        return false
+    }
+    if !map.contains(session.selections, digest_of(plan_bytes(selection))) {
+        return false
+    }
+    match app_offer(h, selection) {
+        Ok(Some(_)) => true,
+        _ => false,
+    }
+}
+
+fn app_selection_current(
+    h: Host,
+    principal: OperatorIdentity,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+) -> bool waits {
+    app_session_current(h, principal, grant) && app_selected(h, grant.grant, selection)
+}
+
+fn app_request(
+    mut h: Host,
+    principal: OperatorIdentity,
+    conn: u64,
+    grant: operator.AppGrant,
+    ask: operator.Ask,
+    mut out: List[launcher.Request],
+) waits {
+    expire_sessions(mut h, None)
+    if !app_session_current(h, principal, grant) {
+        stack_refuse(mut h, conn, app_denied())
+        return
+    }
+    let Some(take found) = map.remove(mut h.sessions, grant.grant) else {
+        stack_refuse(mut h, conn, app_denied())
+        return
+    }
+    if let AppEndAsk(_) = ask {
+        app_cancel(mut h, None, false, mut out)
+        say(mut h, conn, AppAcceptedAnswer, true)
+        return
+    }
+    let mut session = take found
+    let decision: Result[(), StackError] = match ask {
+        AppConsentAsk(_, choices) => app_consent(h, mut session, choices),
+        AppRevokeAsk(_, selection) => {
+            let _ = map.remove(mut session.selections, digest_of(plan_bytes(selection)))
+            Ok(())
+        },
+        AppDispatchAsk(
+            _,
+            selection,
+            args,
+        ) => app_dispatch(mut h, mut session, conn, selection, args, mut out),
+        _ => Error(app_denied()),
+    }
+    map.insert(mut h.sessions, clone(grant.grant), take session)
+    if let AppRevokeAsk(..) = ask {
+        app_cancel(mut h, None, false, mut out)
+    }
+    match decision {
+        Error(e) => stack_refuse(mut h, conn, e),
+        Ok(()) => match ask {
+            AppDispatchAsk(..) => (),
+            _ => say(mut h, conn, AppAcceptedAnswer, true),
+        },
+    }
+}
+
+fn app_answer(mut h: Host, ticket: runner.HubTicket, take reply: Bytes) waits {
+    let Some(call) = map.remove(mut h.calls.apps, ticket) else {
+        return
+    }
+    let valid = match map.get(h.sessions, call.grant) {
+        Some(
+            session,
+        ) => h.observed_mono_ns < call.deadline
+            && h.observed_ms < session.grant.until_ms
+            && app_selected(h, call.grant, call.selection),
+        None => false,
+    }
+    if valid {
+        say(mut h, call.conn, AppResultAnswer(take reply), true)
+    } else {
+        stack_refuse(mut h, call.conn, app_denied())
+    }
+}
+
+fn app_cancel(mut h: Host, conn: Option[u64], reset: bool, mut out: List[launcher.Request]) {
+    let mut expired: List[runner.HubTicket] = list.new()
+    for (ticket, call) in h.calls.apps {
+        let selected = match map.get(h.sessions, call.grant) {
+            Some(
+                session,
+            ) => h.observed_ms < session.grant.until_ms
+                && map.contains(session.selections, digest_of(plan_bytes(call.selection))),
+            None => false,
+        }
+        if reset || conn == Some(call.conn) || h.observed_mono_ns >= call.deadline || !selected {
+            list.push(mut expired, ticket)
+        }
+    }
+    for ticket in expired {
+        if let Some(call) = map.remove(mut h.calls.apps, ticket) {
+            if option.is_none(conn) {
+                refuse(mut h, call.conn, BusyClass, "application call outcome unknown")
+            }
+            if !reset {
+                list.push(mut out, Command(clone(call.target), HostCallCancel(ticket)))
+            }
+        }
+    }
+}
