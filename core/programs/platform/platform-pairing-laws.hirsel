@@ -1,0 +1,277 @@
+fn pairing_as(mut r: Rig, who: OperatorIdentity, ask: operator.Ask) -> u64 waits {
+    r.conns += 1
+    let conn = r.conns
+    let mut requests = asked(mut r.h, conn, who, operator.ask_bytes(ask), r.now)
+    hang_ups(mut r, mut requests)
+    pump(mut r, take requests)
+    conn
+}
+
+fn pairing_make(mut r: Rig, ask: operator.Ask) -> Bytes waits {
+    let conn = pairing_as(mut r, Uid(1001u32), ask)
+    for reply in got_on(r, conn) {
+        if let AppPairedAnswer(id) = reply {
+            return clone(id)
+        }
+    }
+    fail("owner could not pair")
+}
+
+fn pairing_session(mut r: Rig, pairing: Bytes) -> operator.AppGrant waits {
+    let until = r.now.wall_ms + 90000
+    let conn = pairing_as(mut r, Uid(1001u32), AppPairedSessionAsk(clone(pairing), until))
+    for reply in got_on(r, conn) {
+        if let AppGrantAnswer(grant) = reply {
+            return clone(grant)
+        }
+    }
+    fail("paired session refused")
+}
+
+fn pairing_proof(
+    rnd: Random,
+    peer: Bytes,
+    pairing: Bytes,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+) -> Bytes {
+    let id = digest_of(plan_bytes(selection))
+    let body = app_proof_message(peer, pairing, grant, id)
+    let mut raw: Bytes = list.new()
+    assert(std.hex.decode(mut raw, string.as_bytes(OTHER_PKCS8)))
+    let signer = result.unwrap(secret.seal(take raw, "sign(ed25519)"))
+    let mut signature: Bytes = list.with_capacity(64)
+    assert(result.unwrap(secret.sign(signer, Ed25519, rnd, body, mut signature)) == 64)
+    plan_bytes((clone(grant.grant), take id, take signature))
+}
+
+fn pairing_attempt(
+    mut r: Rig,
+    peer: Bytes,
+    pairing: Bytes,
+    proof: Bytes,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+    allowed: bool,
+) waits {
+    let current = app_stream_authority(r.h, peer, pairing, proof)
+    if let Some((_, id)) = view current {
+        if id != digest_of(plan_bytes(selection)) {
+            expect(!allowed, "rebound stream")
+        }
+    }
+    let expected = if allowed {
+        Some((clone(grant.grant), digest_of(plan_bytes(selection))))
+    } else {
+        None
+    }
+    if allowed {
+        expect(current == expected, "stream authority mismatch")
+    }
+    let before = store.version(store.snapshot(r.h.db))
+    r.conns += 1
+    let conn = r.conns
+    let mut requests: List[launcher.Request] = list.new()
+    let outcome = app_paired_dispatch(
+        mut r.h,
+        conn,
+        peer,
+        pairing,
+        proof,
+        selection,
+        plan_bytes(7u64),
+        r.now,
+        mut requests,
+    )
+    if !allowed {
+        let Error(StackStore(Denied(_))) = outcome else {
+            fail("paired call did not return denial")
+        }
+        expect(
+            list.len(requests) == 0 && before == store.version(store.snapshot(r.h.db)),
+            "rejected paired call caused an effect",
+        )
+        return
+    }
+    expect(result.is_ok(outcome) && list.len(requests) == 1, "wrong delivery count")
+    let Command(child, HostFrontDelivery(_, _, _, raw)) = view requests[0] else {
+        fail("missing private delivery")
+    }
+    let codec: std.codec.Codec[runner.FrontDelivery] = std.codec.of()
+    let delivery = result.unwrap(std.codec.decode(codec, raw))
+    let InvokePermission(context, offer, _) = view delivery.request else {
+        fail("not an app delivery")
+    }
+    expect(
+        context.caller == grant.caller
+            && context.grant == grant.grant
+            && offer.key == selection.key
+            && child.group.incarnation == selection.scope.birth,
+        "wrong scoped delivery",
+    )
+}
+
+@test
+fn synthetic_independent_hub_pairing(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut a = rig(c, rnd, 8)
+    let mut b = rig(c, rnd, 8)
+    a.h.calls.origin = Some(0)
+    b.h.calls.origin = Some(0)
+    let plan = consent_plan(a, 100, None)
+    consent_install(mut a, plan)
+    let other = consent_plan(b, 100, None)
+    consent_install(mut b, other)
+    let page = option.unwrap(consent_observe(mut a, "api"))
+    let one = consent_selection(page, 0)
+    let two = consent_selection(page, 1)
+    let peer = fleet_key()
+    let mut key = clone(peer)
+    key[0] = 81u8
+    let admin = fleet_key()
+    let OperatorKeyAnswer(_, true) = set_operator_key(mut a.h, admin, true) else {
+        fail("synthetic admin enrollment failed")
+    }
+    let ask = operator.AppPairAsk(clone(page.scope), clone(peer), foreign_key(), HubService)
+    for who in [Uid(1002u32), Key(clone(admin))] {
+        let before = store.version(store.snapshot(a.h.db))
+        let denied = pairing_as(mut a, who, ask)
+        expect(
+            errored(a, denied, DeniedClass) && before == store.version(store.snapshot(a.h.db)),
+            "non-owner paired a Hub",
+        )
+    }
+    let pairing = pairing_make(mut a, ask)
+    let sibling = pairing_make(
+        mut a,
+        AppPairAsk(clone(page.scope), clone(peer), foreign_key(), Device),
+    )
+    let grant = pairing_session(mut a, pairing)
+    let device = pairing_session(mut a, sibling)
+    expect(
+        grant.caller != device.caller
+            && grant.caller != plan_bytes((Key(clone(peer)) : OperatorIdentity)),
+        "device became an operator",
+    )
+    let first = pairing_proof(rnd, peer, pairing, grant, one)
+    let second = pairing_proof(rnd, peer, pairing, grant, two)
+    let alternate = pairing_proof(rnd, peer, sibling, device, one)
+    let withheld = pairing_proof(rnd, peer, sibling, device, two)
+    pairing_attempt(mut a, peer, pairing, first, grant, one, false)
+    let approve = operator.AppConsentAsk(clone(grant), [clone(one), clone(two)])
+    let denied = pairing_as(mut a, Key(clone(admin)), approve)
+    expect(errored(a, denied, DeniedClass), "non-owner approved a service")
+    send(mut a, 960, approve)
+    send(mut a, 961, AppConsentAsk(clone(device), [clone(one)]))
+    pairing_attempt(mut a, peer, pairing, first, grant, one, true)
+    pairing_attempt(mut a, peer, pairing, second, grant, two, true)
+    pairing_attempt(mut a, peer, sibling, alternate, device, one, true)
+    pairing_attempt(mut a, peer, sibling, withheld, device, two, false)
+    pairing_attempt(mut a, peer, pairing, alternate, device, one, false)
+    pairing_attempt(mut a, key, pairing, first, grant, one, false)
+    pairing_attempt(mut a, peer, pairing, first, grant, two, false)
+    pairing_attempt(mut b, peer, pairing, first, grant, one, false)
+    consent_attempt(mut a, grant, one, false)
+    send(mut a, 962, AppRevokeAsk(clone(grant), clone(one)))
+    let wake = app_take_wakes(mut a.h)
+    expect(
+        list.len(wake) == 1
+            && wake[0].pairing == pairing
+            && wake[0].selection == Some((clone(grant.grant), digest_of(plan_bytes(one)))),
+        "wrong scoped wake",
+    )
+    expect(map.len(a.h.calls.apps) == 2, "wrong pending selection cancelled")
+    pairing_attempt(mut a, peer, pairing, first, grant, one, false)
+    pairing_attempt(mut a, peer, pairing, second, grant, two, true)
+    let denied = pairing_as(mut a, Key(clone(admin)), AppUnpairAsk(clone(pairing)))
+    expect(errored(a, denied, DeniedClass), "non-owner withdrew a pairing")
+    send(mut a, 963, AppUnpairAsk(clone(pairing)))
+    let closed = app_take_wakes(mut a.h)
+    expect(
+        list.len(closed) == 1
+            && closed[0].pairing == pairing
+            && option.is_none(closed[0].selection),
+        "missing pairing wake",
+    )
+    expect(map.len(a.h.calls.apps) == 1, "pairing withdrawal lost sibling or kept pending calls")
+    pairing_attempt(mut a, peer, pairing, second, grant, two, false)
+    pairing_attempt(mut a, peer, sibling, alternate, device, one, true)
+    let mut a = stack_law_restart(take a)
+    let denied = pairing_as(mut a, Uid(1001u32), AppPairedSessionAsk(clone(pairing), T0 + 50000))
+    expect(errored(a, denied, DeniedClass), "withdrawn pairing reopened")
+    pairing_attempt(mut a, peer, pairing, second, grant, two, false)
+    unplug(mut a)
+    unplug(mut b)
+    Ok(())
+}
+
+@test
+fn synthetic_pairing_owner_and_birth_fence(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 8)
+    r.h.calls.origin = Some(0)
+    let plan = consent_plan(r, 100, None)
+    consent_install(mut r, plan)
+    let page = option.unwrap(consent_observe(mut r, "api"))
+    let one = consent_selection(page, 0)
+    let peer = fleet_key()
+    let pairing = pairing_make(
+        mut r,
+        AppPairAsk(clone(page.scope), clone(peer), foreign_key(), Device),
+    )
+    let grant = pairing_session(mut r, pairing)
+    let proof = pairing_proof(rnd, peer, pairing, grant, one)
+    send(mut r, 970, AppConsentAsk(clone(grant), [clone(one)]))
+    pairing_attempt(mut r, peer, pairing, proof, grant, one, true)
+    let name = "\(plan.name)-api"
+    let original = option.unwrap(must(group_row(r.h, name), "Hub group"))
+    let mut replacement = clone(original)
+    replacement.incarnation += 1
+    pairing_write_group(mut r, name, replacement)
+    pairing_attempt(mut r, peer, pairing, proof, grant, one, false)
+    pairing_write_group(mut r, name, original)
+    let admin = fleet_key()
+    let OperatorKeyAnswer(_, true) = set_operator_key(mut r.h, admin, true) else {
+        fail("synthetic admin enrollment failed")
+    }
+    let mut next = consent_plan(r, 200, Some(clone(page.scope.revision)))
+    let mut install = option.unwrap(clone(next.installation))
+    install.transfer = Some(clone(admin))
+    next.installation = Some(take install)
+    let reviewed = install_law_review(r, take next)
+    let before = store.version(store.snapshot(r.h.db))
+    let denied = pairing_as(mut r, Key(clone(admin)), StackSaveAsk(clone(reviewed)))
+    expect(
+        errored(r, denied, DeniedClass) && before == store.version(store.snapshot(r.h.db)),
+        "admin transferred ownership to itself",
+    )
+    send(mut r, 971, StackSaveAsk(clone(reviewed)))
+    let head = stack_law_saved(r, 971)
+    let updated = result.unwrap(stack_current(r.h, head))
+    let state = option.unwrap(clone(updated.installation))
+    expect(
+        state.owner == plan_bytes((Key(clone(admin)) : OperatorIdentity))
+            && !map.contains(r.h.sessions, grant.grant),
+        "owner transfer retained a grant",
+    )
+    let later = pairing_as(
+        mut r,
+        Key(clone(admin)),
+        AppPairedSessionAsk(clone(pairing), T0 + 50000),
+    )
+    expect(errored(r, later, DeniedClass), "new owner retained the previous pairing")
+    pairing_attempt(mut r, peer, pairing, proof, grant, one, false)
+    unplug(mut r)
+    Ok(())
+}
+
+fn pairing_write_group(mut r: Rig, name: String, row: GroupRow) waits {
+    let written = store.run(
+        mut r.h.db,
+        None,
+        (store.copy_env(r.h.t.groups), store.copy_env(name), store.copy_env(row)),
+        fn(mut tx, e) -> Result[(), Refused] {
+            st(store.put(mut tx, e.0, e.1, clone(e.2)))
+        },
+    )
+    must(decided(mut r.h, take written), "replace Hub birth")
+    must(synced(mut r.h), "sync Hub birth")
+}

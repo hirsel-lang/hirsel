@@ -1,0 +1,282 @@
+type AppPairing: codec + send {
+    install_id: Bytes,
+    epoch: Bytes,
+    hub: String,
+    birth: u64,
+    peer: Bytes,
+    subject: Bytes,
+    kind: operator.AppPeer,
+}
+
+type AppWake: send {
+    pairing: Bytes,
+    selection: Option[(Bytes, Bytes)],
+}
+
+fn app_pair_state(h: Host, install_id: Bytes) -> Result[(Bytes, InstallState), StackError] waits {
+    if h.failed || !h.binds_sent || option.is_some(h.unsynced) {
+        return Error(app_denied())
+    }
+    let head = stack_get(h, h.t.stack_heads, "app-\(install_id:x)")? ?=> |_| app_denied()
+    let revision = stack_current(h, head)?
+    let saved = clone(revision.installation) ?=> |_| app_denied()
+    if saved.plan.install_id != install_id {
+        return Error(app_denied())
+    }
+    Ok((take head, take saved))
+}
+
+fn app_receiving_hub(h: Host, head: Bytes, row: AppPairing) -> Result[(), StackError] waits {
+    let owner = stack_get(h, h.t.install_members, row.hub)? ?=> |_| app_denied()
+    let group = stack_get(h, h.t.groups, row.hub)? ?=> |_| app_denied()
+    if owner != row.install_id
+        || group.incarnation != row.birth
+        || !app_active(h, stack_current(h, head)?, row.hub)? {
+        return Error(app_denied())
+    }
+    Ok(())
+}
+
+fn app_pair(
+    mut h: Host,
+    principal: OperatorIdentity,
+    scope: operator.AppScope,
+    peer: Bytes,
+    subject: Bytes,
+    kind: operator.AppPeer,
+) -> Result[operator.Answer, StackError] waits {
+    let (head, state) = app_pair_state(h, scope.install_id)?
+    if state.owner != plan_bytes(principal)
+        || state.plan.tenant != scope.tenant
+        || state.plan.alias != scope.alias
+        || head != scope.revision
+        || list.len(peer) != 32
+        || list.len(subject) != 32
+        || peer == subject
+        || ed25519.weak_point(peer)
+        || ed25519.weak_point(subject) {
+        return Error(app_denied())
+    }
+    let row = AppPairing(
+        install_id: clone(scope.install_id),
+        epoch: clone(state.epoch),
+        hub: "app-\(scope.install_id:x)-\(scope.member)",
+        birth: scope.birth,
+        peer: clone(peer),
+        subject: clone(subject),
+        kind,
+    )
+    app_receiving_hub(h, head, row)?
+    let id = fresh_claim_attempt(h)
+    let written = {
+        let table = view h.t.app_pairings
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(table), store.copy_env(id), store.copy_env(row)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                if option.is_some(st(store.fetch(tx, e.0, e.1))?) {
+                    return Error(Denied("pairing reference already assigned"))
+                }
+                st(store.put(mut tx, e.0, e.1, clone(e.2)))
+            },
+        )
+    }
+    decided(mut h, take written) ?=> |e| StackStore(take e)
+    synced(mut h) ?=> |e| StackStore(take e)
+    Ok(AppPairedAnswer(take id))
+}
+
+fn app_pairing(h: Host, id: Bytes) -> Result[(AppPairing, Bytes), StackError] waits {
+    let row = stack_get(h, h.t.app_pairings, id)? ?=> |_| app_denied()
+    let (head, state) = app_pair_state(h, row.install_id)?
+    if row.epoch != state.epoch {
+        return Error(app_denied())
+    }
+    app_receiving_hub(h, head, row)?
+    Ok((take row, clone(state.owner)))
+}
+
+fn app_wake(mut h: Host, id: Bytes, selection: Option[(Bytes, Bytes)]) {
+    if list.len(h.app_wakes) < 1024 {
+        list.push(mut h.app_wakes, AppWake(pairing: clone(id), selection: clone(selection)))
+    }
+}
+
+fn app_take_wakes(mut h: Host) -> List[AppWake] {
+    replace(mut h.app_wakes, list.new())
+}
+
+fn app_drop_grants(
+    mut h: Host,
+    pairing: Option[Bytes],
+    install: Option[Bytes],
+    mut out: List[launcher.Request],
+) {
+    let mut stale: List[Bytes] = list.new()
+    for (id, session) in h.sessions {
+        if let Some((ref_id, owner)) = view session.paired {
+            if pairing == Some(clone(ref_id)) || install == Some(clone(owner)) {
+                list.push(mut stale, clone(id))
+                continue
+            }
+        }
+        if let Some(scope) = view install {
+            for (_, selection) in session.selections {
+                if selection.scope.install_id == scope {
+                    list.push(mut stale, clone(id))
+                    break
+                }
+            }
+        }
+    }
+    for id in stale {
+        if let Some(removed) = map.remove(mut h.sessions, id) {
+            if let Some((ref_id, _)) = view removed.paired {
+                app_wake(mut h, ref_id, None)
+            }
+        }
+    }
+    app_cancel(mut h, None, false, mut out)
+}
+
+fn app_unpair(
+    mut h: Host,
+    principal: OperatorIdentity,
+    id: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, StackError] waits {
+    let row = stack_get(h, h.t.app_pairings, id)? ?=> |_| app_denied()
+    let (_, state) = app_pair_state(h, row.install_id)?
+    if state.owner != plan_bytes(principal) || row.epoch != state.epoch {
+        return Error(app_denied())
+    }
+    let written = {
+        let table = view h.t.app_pairings
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(table), store.copy_env(id)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                let _ = st(store.delete(mut tx, e.0, e.1))?
+                Ok(())
+            },
+        )
+    }
+    decided(mut h, take written) ?=> |e| StackStore(take e)
+    app_drop_grants(mut h, Some(clone(id)), None, mut out)
+    synced(mut h) ?=> |e| StackStore(take e)
+    Ok(AppAcceptedAnswer)
+}
+
+fn app_paired_session(
+    mut h: Host,
+    principal: OperatorIdentity,
+    id: Bytes,
+    until_ms: u64,
+) -> Result[operator.Answer, StackError] waits {
+    let (row, owner) = app_pairing(h, id)?
+    if owner != plan_bytes(principal) {
+        return Error(app_denied())
+    }
+    let caller = plan_bytes(("hirsel.app-pair.v1", clone(id), row.kind, clone(row.subject)))
+    let reply = app_issue(
+        mut h,
+        principal,
+        take caller,
+        until_ms,
+        Some((clone(id), clone(row.install_id))),
+    )
+        ?=> |e| StackStore(take e)
+    Ok(take reply)
+}
+
+fn app_device_current(
+    h: Host,
+    verified_key: Bytes,
+    pairing: Bytes,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+) -> bool waits {
+    let Ok((row, manager)) = app_pairing(h, pairing) else {
+        return false
+    }
+    let Some(session) = map.get(h.sessions, grant.grant) else {
+        return false
+    }
+    row.peer == verified_key
+        && session.manager == manager
+        && session.paired == Some((clone(pairing), clone(row.install_id)))
+        && row.install_id == selection.scope.install_id
+        && app_live(h, session, grant)
+        && app_selected(h, grant.grant, selection)
+}
+
+fn app_proof_message(
+    peer: Bytes,
+    pairing: Bytes,
+    grant: operator.AppGrant,
+    digest: Bytes,
+) -> Bytes {
+    plan_bytes(("hirsel.app-proof.v1", clone(peer), clone(pairing), clone(grant), clone(digest)))
+}
+
+fn app_stream_authority(
+    h: Host,
+    verified_key: Bytes,
+    pairing: Bytes,
+    credential: Bytes,
+) -> Option[(Bytes, Bytes)] waits {
+    if list.len(credential) != 124 || list.len(verified_key) != 32 || list.len(pairing) != 16 {
+        return None
+    }
+    let codec: std.codec.Codec[(Bytes, Bytes, Bytes)] = std.codec.of()
+    let Ok((grant, id, signature)) = std.codec.decode(codec, credential) else {
+        return None
+    }
+    let Some(session) = map.get(h.sessions, grant) else {
+        return None
+    }
+    let Some(selection) = map.get(session.selections, id) else {
+        return None
+    }
+    let Ok((row, _)) = app_pairing(h, pairing) else {
+        return None
+    }
+    if !app_device_current(h, verified_key, pairing, session.grant, selection)
+        || !ed25519.verify(
+            row.subject,
+            app_proof_message(verified_key, pairing, session.grant, id),
+            signature,
+        ) {
+        return None
+    }
+    Some((take grant, take id))
+}
+
+fn app_paired_dispatch(
+    mut h: Host,
+    conn: u64,
+    peer: Bytes,
+    pairing: Bytes,
+    proof: Bytes,
+    selection: operator.AppSelection,
+    args: Bytes,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), StackError] waits {
+    h.observed_ms = now.wall_ms
+    h.observed_mono_ns = now.mono_ns
+    expire_sessions(mut h, None)
+    let (grant, id) = app_stream_authority(h, peer, pairing, proof) ?=> |_| app_denied()
+    if id != digest_of(plan_bytes(selection)) {
+        return Error(app_denied())
+    }
+    let Some(take found) = map.remove(mut h.sessions, grant) else {
+        return Error(app_denied())
+    }
+    let mut session = take found
+    let decision = app_dispatch(mut h, mut session, conn, selection, args, mut out)
+    map.insert(mut h.sessions, take grant, take session)
+    take decision
+}

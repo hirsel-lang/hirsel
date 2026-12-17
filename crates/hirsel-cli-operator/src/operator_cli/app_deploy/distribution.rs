@@ -193,6 +193,7 @@ impl Install<'_> {
                     .flatten()
                     .cloned()
                     .collect(),
+                transfer: None,
                 rollback: None,
                 decision: Vec::new(),
             };

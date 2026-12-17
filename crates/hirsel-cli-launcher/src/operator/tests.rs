@@ -660,6 +660,7 @@ fn installation_review_binds_authority_and_complete_member_identity() {
         bindings: vec![1, 0],
         members: vec!["db".into()],
         permissions: vec![],
+        transfer: None,
         rollback: None,
         decision: vec![],
     };
@@ -691,7 +692,7 @@ fn installation_review_binds_authority_and_complete_member_identity() {
     let decision = plan.installation_decision(10, 20).unwrap();
     assert_eq!(
         decision,
-        hex("e719a9cc5949f5c790e1bde5a160c55a621be7c262d2e1b29637e9dbd18575e4")
+        hex("a5c698d65671f9737e910c9c6e1cf15a6eded48fa1ad55921039787f62b24e5b")
     );
     plan.installation.as_mut().unwrap().decision = decision.clone();
     assert_eq!(plan.installation_decision(10, 20).unwrap(), decision);

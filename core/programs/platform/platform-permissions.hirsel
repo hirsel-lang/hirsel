@@ -229,7 +229,9 @@ type AppSession {
     grant: operator.AppGrant,
     expires_ns: u64,
     consented: bool,
-    selections: Map[Bytes, ()],
+    selections: Map[Bytes, operator.AppSelection],
+    manager: Bytes,
+    paired: Option[(Bytes, Bytes)],
 }
 
 type AppCall {
@@ -245,7 +247,7 @@ fn expire_sessions(mut h: Host, caller: Option[Bytes]) {
     for (id, session) in h.sessions {
         if h.observed_ms >= session.grant.until_ms
             || h.observed_mono_ns >= session.expires_ns
-            || caller == Some(clone(session.grant.caller)) {
+            || caller == Some(clone(session.manager)) {
             list.push(mut stale, clone(id))
         }
     }
@@ -259,6 +261,16 @@ fn app_session(
     principal: OperatorIdentity,
     until_ms: u64,
 ) -> Result[operator.Answer, Refused] {
+    app_issue(mut h, principal, plan_bytes(principal), until_ms, None)
+}
+
+fn app_issue(
+    mut h: Host,
+    principal: OperatorIdentity,
+    take caller: Bytes,
+    until_ms: u64,
+    take paired: Option[(Bytes, Bytes)],
+) -> Result[operator.Answer, Refused] {
     expire_sessions(mut h, None)
     if until_ms <= h.observed_ms || !h.binds_sent || h.failed {
         return Error(Denied("application session unavailable or expired"))
@@ -268,7 +280,7 @@ fn app_session(
     }
     let grant = operator.AppGrant(
         issuer: clone(h.catalog_instance),
-        caller: plan_bytes(principal),
+        caller: take caller,
         session: fresh_claim_attempt(h),
         grant: fresh_claim_attempt(h),
         until_ms,
@@ -280,7 +292,14 @@ fn app_session(
     map.insert(
         mut h.sessions,
         clone(grant.grant),
-        AppSession(grant: clone(grant), expires_ns, consented: false, selections: map.new()),
+        AppSession(
+            manager: plan_bytes(principal),
+            paired: take paired,
+            grant: clone(grant),
+            expires_ns,
+            consented: false,
+            selections: map.new(),
+        ),
     )
     Ok(AppGrantAnswer(take grant))
 }
@@ -325,13 +344,19 @@ fn app_consent(
     if session.consented || list.len(choices) > 64 {
         return Error(app_denied())
     }
-    let mut accepted: Map[Bytes, ()] = map.new()
+    let mut accepted: Map[Bytes, operator.AppSelection] = map.new()
     for choice in choices {
         let id = digest_of(plan_bytes(choice))
         if map.contains(accepted, id) || option.is_none(app_offer(h, choice)?) {
             return Error(app_denied())
         }
-        map.insert(mut accepted, take id, ())
+        if let Some((ref_id, owner)) = view session.paired {
+            let (_, manager) = app_pairing(h, ref_id)?
+            if choice.scope.install_id != owner || session.manager != manager {
+                return Error(app_denied())
+            }
+        }
+        map.insert(mut accepted, take id, clone(choice))
     }
     session.selections = take accepted
     session.consented = true
@@ -414,10 +439,15 @@ fn app_session_current(h: Host, principal: OperatorIdentity, grant: operator.App
     let Some(session) = map.get(h.sessions, grant.grant) else {
         return false
     }
+    option.is_none(session.paired)
+        && session.manager == plan_bytes(principal)
+        && app_live(h, session, grant)
+}
+
+fn app_live(h: Host, session: AppSession, grant: operator.AppGrant) -> bool {
     !h.failed
         && h.binds_sent
         && option.is_none(h.unsynced)
-        && grant.caller == plan_bytes(principal)
         && grant.issuer == h.catalog_instance
         && h.observed_ms < grant.until_ms
         && h.observed_mono_ns < session.expires_ns
@@ -455,7 +485,11 @@ fn app_request(
     mut out: List[launcher.Request],
 ) waits {
     expire_sessions(mut h, None)
-    if !app_session_current(h, principal, grant) {
+    let allowed = match map.get(h.sessions, grant.grant) {
+        Some(s) => s.manager == plan_bytes(principal) && app_live(h, s, grant),
+        None => false,
+    }
+    if !allowed {
         stack_refuse(mut h, conn, app_denied())
         return
     }
@@ -464,6 +498,9 @@ fn app_request(
         return
     }
     if let AppEndAsk(_) = ask {
+        if let Some((id, _)) = view found.paired {
+            app_wake(mut h, id, None)
+        }
         app_cancel(mut h, None, false, mut out)
         say(mut h, conn, AppAcceptedAnswer, true)
         return
@@ -472,9 +509,14 @@ fn app_request(
     let decision: Result[(), StackError] = match ask {
         AppConsentAsk(_, choices) => app_consent(h, mut session, choices),
         AppRevokeAsk(_, selection) => {
-            let _ = map.remove(mut session.selections, digest_of(plan_bytes(selection)))
+            let digest = digest_of(plan_bytes(selection))
+            let _ = map.remove(mut session.selections, digest)
+            if let Some((id, _)) = view session.paired {
+                app_wake(mut h, id, Some((clone(grant.grant), clone(digest))))
+            }
             Ok(())
         },
+        AppDispatchAsk(..) if option.is_some(session.paired) => Error(app_denied()),
         AppDispatchAsk(
             _,
             selection,
