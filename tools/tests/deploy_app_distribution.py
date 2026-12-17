@@ -1,11 +1,19 @@
-"""Check static permission contracts through the installed App commands."""
+"""Check portable App declarations and the signed local installation lifecycle."""
 
 import argparse
-from pathlib import Path
+import json
+import os
 import shutil
+import subprocess
+from pathlib import Path
 import tempfile
 
-from deploy_e2e_golden_path import run_json
+from deploy_e2e_processes import descendants, fence_store_owner, store_holders
+from deploy_e2e_golden_manifest import _package_manifest
+from deploy_e2e_golden_path import (
+    FIXTURE_ROOT, approve_creation, free_address, product_env, run_cli,
+    run_json, running_launcher, wait_ready, ws_call, ws_query,
+)
 
 
 FIXTURE = Path("crates/hirsel-core-driver/src/app/distribution/permissions/fixture")
@@ -148,10 +156,264 @@ fn check(_context: runner.PermissionContext, _offer: runner.PermissionOffer, _ar
         packed("refused", refusal)
 
 
+def stage_sources(checkout, version):
+    checkout.mkdir()
+    (checkout / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["api", "worker"])')
+    source = checkout / "app.hirsel"
+    source.write_text((FIXTURE / "app.hirsel").read_text().replace(
+        "app.host(b),", 'app.host(b),\n        http.publish(http.site(app.origin("web"), a)),'
+    ))
+    for member in ("api", "worker"):
+        directory = checkout / member
+        directory.mkdir()
+        package = f"local/{member}"
+        (directory / "hirsel.hcfg").write_text(_package_manifest(
+            package, f"1.{version - 1}.0", ['Dir(".")', 'Clock', 'Random', 'Tasks'],
+        ).replace("    program:", """    build: Some(Build(root_limit: Some(134217728))),
+    place: Some(Place(n_place: Some(1048576))),
+    program:"""))
+        body = (FIXTURE_ROOT / "sidecar/main.hirsel").read_text().replace(
+            "sidecar-v1", f"sidecar-v{version}"
+        )
+        if member == "api":
+            registration = (FIXTURE / "api/main.hirsel").read_text()
+            body = body.replace("    runner.query(mut reg, code.describe(total)", """
+    runner.on_permission(mut reg, check)?
+    runner.compute(mut reg, code.describe(double), 65536u64, runner.DEFAULT_STEPS)?
+    runner.query(mut reg, code.describe(total)""")
+            body += '\n' + registration[registration.index("fn double"):registration.index("fn register")]
+            body += registration[registration.index("fn app_permissions"):]
+            body += """
+fn check(context: runner.PermissionContext, offer: runner.PermissionOffer, args: Bytes) -> bool {
+    list.len(context.caller) > 0u64 && offer.key == "double" && list.len(args) == 8u64
+}
+"""
+        (directory / "main.hirsel").write_text(body)
+    return source
+
+
+def stage_release(hirsel, work, env, name, key, version):
+    """Build the same checked sources locally, then remove the checkout."""
+    checkout = work / f"release-{version}"
+    source = stage_sources(checkout, version)
+    recipes = {}
+    for member in ("api", "worker"):
+        directory = checkout / member
+        package = f"local/{member}"
+        recipe, _ = run_cli(
+            hirsel, product_env(env), "build", directory, "--entry", f"{package}@1/main/main",
+            "--emit", "recipe", "--backend", "cranelift", "--code-store", work / "code",
+            "--offline", cwd=work,
+        )
+        print("local recipe", member, version, flush=True)
+        recipes[member] = recipe.strip()
+        assert len(bytes.fromhex(recipes[member])) == 32
+    archive = work / f"release-{version}.hpkg"
+    packed = run_json(hirsel, env, "pack", source, "--app-name", name, "--key", key,
+                      "--version", f"1.{version - 1}.0", "-o", archive, "--json")["result"]
+    shutil.rmtree(checkout)
+    return archive, recipes, packed
+
+
+def lifecycle(hirsel, work, env, data, phase):
+    releases = {int(v): (work / f"release-{v}.hpkg", *row) for v, row in data["releases"].items()}
+    state = work / "host"
+    state.mkdir(mode=0o700, exist_ok=True)
+    log = work / "launcher.log"
+    recipient = work / "recipient"
+    aliases = ("personal", "work")
+    members = ("api", "worker")
+    addresses = data["addresses"]
+    groups = data.setdefault("groups", {})
+    stores = data.setdefault("stores", {})
+
+    def run(*args, expected=0):
+        return run_json(hirsel, env, *args, "--json", expected_code=expected)
+
+    def plan(alias, version, previous=None):
+        archive, recipes, packed = releases[version]
+        upgrading = previous is not None
+        command = ["update", "--instance", alias, archive] if upgrading else ["deploy", archive, "--as", alias]
+        if upgrading:
+            command.extend(["--set", f"deploy.stack.previous={previous}"])
+        else:
+            command.extend(["--set", f"deploy.origin.web={alias}.example"])
+        command.extend(["--offline", "--code-store", work / "code", "--package-store", recipient])
+        for member in members:
+            command.extend([
+                "--recipe", f"{member}={recipes[member]}",
+                "--set", f"deploy.listen.{member}={addresses[alias][member]}",
+                "--set", f"deploy.tenant.{member}=test",
+                "--set", f"deploy.trusted.{member}=true",
+                "--set", f'deploy.arguments.{member}=["--tag","counter"]',
+            ])
+        output = work / f"{alias}-{version}.json"
+        if upgrading:
+            swapped = command.copy()
+            swapped[swapped.index(f"api={recipes['api']}")] = f"api={recipes['worker']}"
+            wrong = run(*swapped, expected=2)
+            assert "recipe entry differs" in str(wrong) and wrong["outcome"]["effect"] == "none", wrong
+            stale = command.copy()
+            stale[stale.index(f"deploy.stack.previous={previous}")] = "deploy.stack.previous=" + "00" * 32
+            assert "predecessor conflict" in str(run(*stale, expected=2))
+        result = run(*command, "--plan-out", output)
+        assert result["outcome"]["effect"] == "none", result
+        review = result["result"]["distribution"]
+        assert review["reviewable"] and review["root"] == packed["root"], review
+        assert review["declarations"] == packed["declarations"]
+        assert review["bindings"] == [f"deploy.origin.web={alias}.example"]
+        assert review["permissions"]["api"][0]["key"] == "double"
+        assert review["recipes"] == recipes
+        assert result["result"]["previous"] == previous
+        physical = dict(zip(result["result"]["members"], review["physical_groups"], strict=True))
+        assert groups.setdefault(alias, physical) == physical
+        assert json.loads(output.read_text())["result"] == result["result"]
+        return output
+
+    def submit(path, expected=75):
+        return run("op", "decide", f"@{path}", "--wait", expected=expected)
+
+    def verify(alias, version, totals):
+        for member, amount in zip(members, totals, strict=True):
+            group = groups[alias][member]
+            status = run("status", "--group", group)["result"]
+            assert status["recipe"] == releases[version][1][member], status
+            assert status["store_id"] and stores.setdefault(group, status["store_id"]) == status["store_id"]
+            address = addresses[alias][member]
+            wait_ready(address, on_fail=lambda: log.read_text(errors="replace")[-2000:])
+            module = state / "objects/modules" / status["assembly"]
+            url = f"ws://{address}/hirsel"
+            assert ws_query(hirsel, env, module, url, "main/version") == f"sidecar-v{version}"
+            assert ws_query(hirsel, env, module, url, "main/total") == amount
+
+    def bump(member, value, total):
+        group = groups["work"][member]
+        status = run("status", "--group", group)["result"]
+        module = state / "objects/modules" / status["assembly"]
+        url = f'ws://{addresses["work"][member]}/hirsel'
+        assert ws_call(hirsel, env, module, url, "main/bump", str(value)) == total
+
+    def completed(path):
+        result = submit(path, 0)
+        assert result["outcome"] == {"kind": "StackSaved", "effect": "committed"}, result
+        rows = result["result"]["roots"]
+        assert len(rows) == 2 and {r["group"] for r in rows} == set(groups["work"].values())
+        for row in rows:
+            assert row["outcome"]["kind"] == "Completed" and row["result"]["phase"] == "installed", row
+        return result["result"]["revision"]
+
+    with running_launcher(hirsel, state, env, log) as proc:
+        if phase == "review":
+            plans = {alias: plan(alias, 1) for alias in aliases}
+            releases[1][0].unlink()
+            changed = json.loads(plans["work"].read_text())
+            changed["result"]["distribution"]["bindings"][0] = "deploy.origin.web=other.example"
+            tampered = work / "changed.json"
+            tampered.write_text(json.dumps(changed))
+            assert "APP-STALE" in str(submit(tampered, 2))
+        elif phase in aliases:
+            saved = work / f"{phase}-1.json"
+            first = submit(saved)["result"]
+            assert len(first["roots"]) == 2
+            for row in first["roots"]:
+                approve_creation(hirsel, env, row)
+            verify(phase, 1, [0, 0])
+            assert submit(saved, 0)["outcome"] == {"kind": "AlreadyAt", "effect": "none"}
+            if phase == "work":
+                assert len(set(stores.values())) == 4
+                bump("api", 7, 7)
+                bump("worker", 3, 3)
+                verify("personal", 1, [0, 0])
+                data["previous"] = first["revision"]
+        elif phase == "update":
+            verify("work", 1, [7, 3])
+            update = plan("work", 2, data["previous"])
+            releases[2][0].unlink()
+            data["revision"] = completed(update)
+        elif phase == "crash":
+            verify("work", 2, [7, 3])
+            bump("api", 4, 11)
+            group = groups["work"]["api"]
+            store = state / "groups" / group
+            before = run("status", "--group", group)["result"]
+            [pid] = store_holders(descendants(proc.pid), store)
+            assert subprocess.check_output(["ps", "-o", "comm=", "-p", str(pid)]).strip() == b"pack_host"
+            fence_store_owner(proc.pid, store, "pack_host")
+            verify("work", 2, [11, 3])
+            after = run("status", "--group", group)["result"]
+            assert int(after["generation"]) > int(before["generation"])
+            assert after["activation"] == before["activation"]
+            verify("personal", 1, [0, 0])
+        elif phase == "rollback":
+            rollback = work / "rollback.json"
+            review = run("rollback", "--revision", data["revision"], "--plan", "--plan-out", rollback)
+            assert review["outcome"] == {"kind": "Planned", "effect": "none"}
+            assert review["result"]["previous"] == data["revision"]
+            assert review["result"]["install_id"] == json.loads((work / "work-1.json").read_text())["result"]["install_id"]
+            assert completed(rollback) != data["revision"]
+            verify("work", 1, [11, 3])
+            verify("personal", 1, [0, 0])
+        assert subprocess.check_output(["ps", "-o", "comm=", "-p", str(proc.pid)]).strip() == b"hirsel"
+
+
+PHASES = ("stage", "review", "personal", "work", "update", "crash", "rollback")
+
+
+def check_lifecycle(hirsel, work, boot, phase):
+    """Run each phase once in a fresh bounded scope with the same private working directory."""
+    if phase == "stage":
+        work.mkdir(mode=0o700)
+    assert work.stat().st_uid == os.getuid() and work.stat().st_mode & 0o077 == 0
+    position = PHASES.index(phase)
+    # Refuse to repeat a phase after a lost reply. Inspect the saved operations first.
+    (work / f"{phase}.started").touch(exist_ok=False)
+    env = dict(os.environ, XDG_CONFIG_HOME=str(work / "config"), XDG_STATE_HOME=str(work / "state"),
+               XDG_CACHE_HOME=str(work / "cache"), NO_PROXY="127.0.0.1")
+    for key in ("SSL_CERT_DIR", "SSH_AUTH_SOCK", "HIRSEL_OWNER_KEY", "HIRSEL_SIGNING_KEY",
+                "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        env.pop(key, None)
+    if phase == "stage":
+        data = {"releases": stage(hirsel, work, env, boot)}
+        data["addresses"] = {alias: {m: free_address() for m in ("api", "worker")} for alias in ("personal", "work")}
+    else:
+        data = json.loads((work / f"{PHASES[position - 1]}.done").read_text())
+        lifecycle(hirsel, work, env, data, phase)
+    (work / f"{phase}.done").write_text(json.dumps(data))
+    print("verified", phase, flush=True)
+
+
+def stage(hirsel, work, env, boot):
+    from deploy_app_registry import enroll
+    with subprocess.Popen([boot.resolve()], stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            info = json.loads(proc.stdout.readline())
+            name, pem = enroll(info, work)
+            (work / "config").chmod(0o700)
+            (work / "config/hirsel").chmod(0o700)
+            env["SSL_CERT_FILE"] = info["ca"]
+            releases = {v: stage_release(hirsel, work, env, name, pem, v) for v in (1, 2)}
+        finally:
+            if proc.poll() is None:
+                assert subprocess.check_output(["ps", "-o", "comm=", "-p", str(proc.pid)]).strip() in (b"sh", b"dash", b"boot")
+                proc.terminate()
+            proc.wait(timeout=10)
+    print("two signed releases staged, registry stopped", flush=True)
+    pem.unlink()
+    return {v: (recipes, packed) for v, (_, recipes, packed) in releases.items()}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hirsel", type=Path)
+    parser.add_argument("--phase", choices=PHASES)
+    parser.add_argument("--work", type=Path, help="new private directory for stage, then reuse it in phase order")
+    parser.add_argument("--registry-boot", type=Path, help="disposable loopback registry for stage only")
     args = parser.parse_args()
+    if bool(args.phase) != bool(args.work) or (args.phase == "stage") != bool(args.registry_boot):
+        parser.error("use --work with --phase and provide --registry-boot only for stage")
+    if args.phase:
+        check_lifecycle(args.hirsel.resolve(), args.work.resolve(), args.registry_boot, args.phase)
+        return
     with tempfile.TemporaryDirectory() as work:
         check_permissions(args.hirsel.resolve(), Path(work), None)
         check_publication(args.hirsel.resolve(), Path(work), None)
