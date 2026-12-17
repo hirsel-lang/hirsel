@@ -15,7 +15,19 @@ pub type Sample: key + codec + send {
     boot: u64
 }
 
+// These directed provider observations are unauthenticated probes. They
+// carry no production grant or application identity. Keep both ends of a
+// successful delivery, and retain sends with no matching receive.
+pub type Packet: key + codec + send {
+    tag: u8,
+    source: u64,
+    destination: u64,
+    at_ns: u64,
+    received: bool
+}
+
 pub type Report: codec + send {
+    packets: List[Packet],
     samples: List[Sample],
     turns: u64,
     exercised_links: u64,
@@ -53,18 +65,36 @@ fn socket_options() -> UdpOptions {
     )
 }
 
-fn send(mut socket: UdpSocket, to: Addr, tag: u8) waits {
+fn send(mut socket: UdpSocket, to: Addr, tag: u8, clock: Clock, mut log: List[Packet]) waits {
+    let dst = if to.ip == V4(10, 0, 0, 2) {
+        2u64
+    } else {
+        1u64
+    }
     let tx = UdpTx(to, at: 0, len: 1, ecn: 0, dscp: 0)
     assert(result.unwrap(host.udp_send(mut socket, [tag], [tx], Never)) == 1)
+    list.push(
+        mut log,
+        Packet(tag, source: 3 - dst, destination: dst, at_ns: host.mono_ns(clock), received: false),
+    )
 }
 
-fn receive(mut socket: UdpSocket, clock: Clock, tag: u8) -> Addr waits {
+fn receive(mut socket: UdpSocket, clock: Clock, tag: u8, mut log: List[Packet]) -> Addr waits {
     let mut data: Bytes = list.with_capacity(1)
     let mut packets: List[UdpPacket] = list.with_capacity(1)
     let until = host.mono_ns(clock) + 50000
     assert(result.unwrap(host.udp_recv(mut socket, mut data, mut packets, At(clock, until))) == 1)
     assert(data[0] == tag)
     let UdpPacket(peer, ..) = packets[0]
+    let src = if peer.ip == V4(10, 0, 0, 2) {
+        2u64
+    } else {
+        1u64
+    }
+    list.push(
+        mut log,
+        Packet(tag, source: src, destination: 3 - src, at_ns: host.mono_ns(clock), received: true),
+    )
     peer
 }
 
@@ -77,7 +107,14 @@ fn absent(mut socket: UdpSocket, clock: Clock) -> bool waits {
     }
 }
 
-fn packets(n: Net, base: Clock, a: Ip, b: Ip, mut observer: carrier.Observer) -> u64 waits {
+fn packets(
+    n: Net,
+    base: Clock,
+    a: Ip,
+    b: Ip,
+    mut observer: carrier.Observer,
+    mut log: List[Packet],
+) -> u64 waits {
     let to_a = Addr(ip: a, port: 4000)
     let to_b = Addr(ip: b, port: 4000)
     let (take sa, _) = result.unwrap(host.udp_bind(n, to_a, socket_options()))
@@ -85,16 +122,16 @@ fn packets(n: Net, base: Clock, a: Ip, b: Ip, mut observer: carrier.Observer) ->
     let mut client = take sa
     let mut peer = take sb
     let mut links: Map[(Ip, Ip), bool] = map.new()
-    send(mut client, to_b, 1)
-    let src = receive(mut peer, base, 1)
+    send(mut client, to_b, 1, base, mut log)
+    let src = receive(mut peer, base, 1, mut log)
     assert(src == to_a)
     map.insert(mut links, (src.ip, b), true)
-    send(mut peer, to_a, 2)
-    let reply = receive(mut client, base, 2)
+    send(mut peer, to_a, 2, base, mut log)
+    let reply = receive(mut client, base, 2, mut log)
     assert(reply == to_b)
     map.insert(mut links, (reply.ip, a), true)
     // An already in-flight packet must survive a cut armed on validation.
-    send(mut client, to_b, 3)
+    send(mut client, to_b, 3, base, mut log)
     let Some(Cut(1, 2)) = carrier.arm(mut observer, Validation(2)) else {
         fail("missing cut")
     }
@@ -113,10 +150,10 @@ fn packets(n: Net, base: Clock, a: Ip, b: Ip, mut observer: carrier.Observer) ->
     let mut faults = std.sim.partition.faults(take schedule, [a, b], Some(n), None)
     result.unwrap(std.sim.partition.step(mut faults, start))
     assert(std.sim.partition.cuts(faults) == 1)
-    send(mut client, to_b, 4)
-    send(mut peer, to_a, 5)
-    assert(receive(mut peer, base, 3) == to_a)
-    assert(receive(mut client, base, 5) == to_b)
+    send(mut client, to_b, 4, base, mut log)
+    send(mut peer, to_a, 5, base, mut log)
+    assert(receive(mut peer, base, 3, mut log) == to_a)
+    assert(receive(mut client, base, 5, mut log) == to_b)
     assert(absent(mut peer, base) && carrier.confirm(mut observer, Cut(1, 2)))
     host.sleep_until(base, start + 10000)
     result.unwrap(std.sim.partition.step(mut faults, host.mono_ns(base)))
@@ -130,24 +167,24 @@ fn packets(n: Net, base: Clock, a: Ip, b: Ip, mut observer: carrier.Observer) ->
     )
     result.unwrap(std.sim.udp.link(n, a, b, Impaired(rule)))
     for _ in 0u64 .. 3 {
-        send(mut client, to_b, 6)
+        send(mut client, to_b, 6, base, mut log)
     }
     assert(absent(mut peer, base))
     rule.loss = 0
     rule.duplicate = 1000000
     rule.reorder = 1000000
     result.unwrap(std.sim.udp.link(n, a, b, Impaired(rule)))
-    send(mut client, to_b, 7)
+    send(mut client, to_b, 7, base, mut log)
     result.unwrap(std.sim.udp.restore(n, a, b))
-    send(mut client, to_b, 8)
-    assert(receive(mut peer, base, 8) == to_a)
-    assert(receive(mut peer, base, 7) == to_a)
-    assert(receive(mut peer, base, 7) == to_a)
+    send(mut client, to_b, 8, base, mut log)
+    assert(receive(mut peer, base, 8, mut log) == to_a)
+    assert(receive(mut peer, base, 7, mut log) == to_a)
+    assert(receive(mut peer, base, 7, mut log) == to_a)
     let mut mobile = result.unwrap(host.udp_open(n, false, socket_options()))
-    send(mut mobile, to_b, 9)
-    let old = receive(mut peer, base, 9)
-    send(mut mobile, to_b, 10)
-    let fresh = receive(mut peer, base, 10)
+    send(mut mobile, to_b, 9, base, mut log)
+    let old = receive(mut peer, base, 9, mut log)
+    send(mut mobile, to_b, 10, base, mut log)
+    let fresh = receive(mut peer, base, 10, mut log)
     assert(old.ip == fresh.ip && old.port != fresh.port)
     map.len(links)
 }
@@ -265,7 +302,8 @@ pub fn run(tasks: Tasks, s: std.sim.world.Script, seed: u64) -> Report waits {
     let pending = task.spawn(tasks, bytes 65536, node, timer)
     let a = config.source_v4
     let b = V4(10, 0, 0, 2)
-    let exercised_links = packets(net, base, a, b, mut cut)
+    let mut log: List[Packet] = list.new()
+    let exercised_links = packets(net, base, a, b, mut cut, mut log)
     let mut samples: List[Sample] = list.new()
     for t in oracle.LEASE - 1 .. oracle.LEASE + 2 {
         host.sleep_until(base, t)
@@ -281,6 +319,7 @@ pub fn run(tasks: Tasks, s: std.sim.world.Script, seed: u64) -> Report waits {
     result.unwrap(task.join(take server))
     let disk_dropped = crash(tasks, s, mut power)
     Report(
+        packets: take log,
         samples: take samples,
         turns,
         exercised_links,
