@@ -193,7 +193,21 @@ Path(os.environ['HIRSEL_LAWS']).write_text(%r)
         plan = {cell['cell']: cell for cell in cells.cells()}
         select = lambda name, path: cells.selected(plan[name], {path}, set())
         self.assertEqual({name for name in plan if name.startswith('fleet-')},
-                         {'fleet-FleetControl', 'fleet-Veil'})
+                         {'fleet-FleetControl', 'fleet-Veil', 'fleet-FleetTopology', 'fleet-FleetEvidence',
+                          'fleet-FleetAdmission', 'fleet-FleetIssuer'})
+
+        def affected(path):
+            return {name for name in plan if select(name, f'proofs/fleet/{path}')}
+
+        self.assertEqual(affected('FleetControl.tla'), {'fleet-FleetControl', 'fleet-FleetIssuer'})
+        self.assertEqual(affected('FleetProgress.tla'), {'fleet-FleetTopology', 'fleet-FleetEvidence',
+                                                        'fleet-FleetAdmission', 'fleet-FleetIssuer'})
+        self.assertEqual(affected('FleetIssuerCachedNegative.cfg'), {'fleet-FleetIssuer'})
+        self.assertEqual(affected('FleetTopologyUnfair.cfg'), {'fleet-FleetTopology'})
+        self.assertFalse(affected('FleetTopologyUnlisted.cfg'))
+        registered = [config for cell in plan.values() if cell['area'] == 'fleet'
+                      for _, config in cells.fleet_checks(cell)]
+        self.assertCountEqual(registered, [path.name for path in (ROOT / 'proofs/fleet').glob('*.cfg')])
         self.assertTrue(select('fleet-FleetControl', 'proofs/fleet/FleetControlWitness.cfg'))
         self.assertTrue(select('fleet-Veil', 'proofs/fleet/FleetMoveVeil.lean'))
         self.assertFalse(select('fleet-Veil', 'proofs/fleet/FleetControl.tla'))

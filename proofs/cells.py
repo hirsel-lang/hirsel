@@ -20,6 +20,7 @@ Each TLC invocation can then reuse a trusted verdict for its exact inputs.
 """
 
 import argparse
+import functools
 import json
 import os
 from pathlib import Path
@@ -47,6 +48,7 @@ def checker(area):
     return HERE / area / "check_proofs.py"
 
 
+@functools.cache
 def listed(area):
     """(module, check) for every check the area's runner has."""
     out = subprocess.run([sys.executable, str(checker(area)), "--list"], capture_output=True, text=True,
@@ -66,10 +68,18 @@ def cells():
     return out
 
 
+def fleet_checks(cell):
+    """Fleet lists tlc/MODEL/CONFIG.cfg, including shared progress instances."""
+    return [check.split("/")[1:] for module, check in listed("fleet")
+            if module == cell["module"] and check.startswith("tlc/")]
+
+
 def model_files(cell, removed=()):
     area = HERE / cell["area"]
     name = cell["module"].split("-", 1)[0]
     roots = [area / f"{name}.tla"]
+    if cell["area"] == "fleet":
+        roots.extend(area / f"{model}.tla" for model in sorted({m for m, _ in fleet_checks(cell)} - {name}))
     if name == cell["module"] and not name.startswith("Trace"):
         roots.append(area / f"Trace{name}.tla")
     files = {path for root in roots if root.is_file() or root in removed for path in local_closure(root, removed)}
@@ -112,7 +122,10 @@ def selected(cell, changed, mutants):
     models, roots = model_files(cell, {HERE / area / path for path in inputs if path.endswith(".tla")})
     if any(str(path.relative_to(ROOT)) in changed for path in models):
         return True
-    if any(path.endswith(".cfg") and any(path.startswith(root.stem) for root in roots) for path in inputs):
+    if area == "fleet":
+        if any(config in inputs for _, config in fleet_checks(cell)):
+            return True
+    elif any(path.endswith(".cfg") and any(path.startswith(root.stem) for root in roots) for path in inputs):
         return True
     if not any(root.stem.startswith("Trace") and root.is_file() for root in roots):
         return False

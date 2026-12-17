@@ -84,6 +84,48 @@ different from the incumbent has an open winner satisfying the register's
 current head pair to target that writer. A stale Continue can still name
 an earlier writer, but its CAS cannot win.
 
+## Adaptive Fleet closed worlds
+
+Each module owns its safety, witness, fault and progress configurations.
+A witness negates a reachable observation. A fault changes one rule and must
+violate the named safety property. Neither run replaces a complete safety
+exploration. The models use no symmetry, depth cut or state constraint.
+
+| Module | Finite world and observation |
+| --- | --- |
+| [FleetTopology](FleetTopology.tla) | One ordered pair with pinned participants and fixed tenure. Reader alone or Reader and Origin share one context. A verified relay can promote a direct path. Two connection generations, two revisions, one helper restart, one launcher transfer, two challenges per boot, one delayed answer and one queued completion. Local ticks 0–6, lease 3, renewal from tick 1 after first send. |
+| [FleetAdmission](FleetAdmission.tla) | Control and worker Catalogs each have two possible request IDs. Digest 1 names the reviewed release, 2 conflicts. One placement, one client crash, one host crash and at most two pending replies. Logical effects are counted across both IDs for the same child. |
+| [FleetEvidence](FleetEvidence.tla) | One controller and target, two witnesses, two windows. The second witness can share the first or target domain. Accumulate both legs and path changes over carriers R, S and unknown. An explicit timeout report differs from an absent report. Tenure and the disruption latch are fixed. Majority and thaw remain production obligations. |
+| [FleetIssuer](FleetIssuer.tla) | Two controllers, observation window 2, two PUTs, zero crashes, two epochs and one challenge batch. FleetControl decides the beat and takeover. A separate three-holder Place register checks the old permit, stale source and acknowledged 175 through loss, readback and advance to 176. The control head never grants Place tenure. |
+
+In topology, time can advance independently of cleanup. A delayed response
+stays in its slot across ticks, challenge replacement or restart. Withdrawal
+means local delivery. Non-delivery leaves the first-send bound in force.
+The two revisions index complete roster and grant snapshots in this world.
+The stream transfer, connection generation, boot nonce and challenge are
+independent. Path IDs are unique within each connection. A failed direct
+candidate cannot be recycled in that connection.
+
+The single outstanding intent slot records a queued switch or a pending
+result. A switch, refusal, wire write or no-effect decision precedes
+`SendResult`, which only frees the slot. Correlate by the original intent
+in the trace. Admission separates the durable `Reviewed` map and receipt
+query from original `ChildResult` deliveries, including refusals. Issuer
+uses a singleton digest list identified by the challenger, epoch and
+snapshot version. The conditional head decision, observed result, durable
+barrier, release attempt and receipt are separate actions. Time runs from
+0 to 4 with a lease of 3 in that instance. Neither a lost commit reply nor
+an unknown barrier permits signing.
+
+[FleetProgress](FleetProgress.tla) checks a cyclic abstraction for each
+module with one recurrent request and three remaining ticks per attempt.
+Strong fairness covers work and delivery enabled repeatedly across attempts.
+Weak fairness covers demand, timer service and eventual stabilization of
+authority, capacity, controller and bucket. Every attempt resolves, and
+stable demand reaches a usable result repeatedly. Omitting only delivery
+fairness must produce a loop violating `Usable`. This gives no WAN time
+bound and proves no refinement from the safety worlds or production code.
+
 ## Running
 
 External tools live outside the repository (`~/.local/opt/fleet-formal` for TLC and CommunityModules
@@ -104,5 +146,6 @@ python3 tools/lean/check.py --hirsel "$(command -v hirsel)" --check-fleet
 python3 proofs/fleet/check_proofs.py                      # every check
 python3 proofs/fleet/check_proofs.py --list               # each check and its module
 python3 proofs/fleet/check_proofs.py --module FleetControl
+python3 proofs/fleet/check_proofs.py --module FleetTopology
 python3 proofs/fleet/check_proofs.py --module Veil
 ```
