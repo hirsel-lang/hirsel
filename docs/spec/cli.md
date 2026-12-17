@@ -2026,6 +2026,12 @@ current head, and executed through the standard deploy and migration-refusal gat
 Roots already at the target activation and release jobs are reported as unchanged; if
 every root is already at its target, the command exits 0 with `AlreadyAt`.
 
+For an installed App, save and review the rollback with
+`hirsel rollback --revision REV --plan --plan-out rollback.json`.
+Submit that exact operation with `hirsel op decide @rollback.json`.
+The installation requires this separate decision and rejects `--approve`
+on the rollback command.
+
 ## Debug commands
 
 | Command | Result |

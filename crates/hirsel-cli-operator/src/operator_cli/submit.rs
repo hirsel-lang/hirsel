@@ -442,11 +442,15 @@ fn submit(
         }
         let target = Target::resolve(context.as_deref())?;
         super::stack::rollback(
+            compiler,
             &rev,
             &target,
             &d,
-            plan,
-            approve.as_ref(),
+            if plan {
+                super::stack::Rollback::Plan
+            } else {
+                super::stack::Rollback::Submit(approve.as_ref())
+            },
             wait.as_ref(),
             env,
         )?;
@@ -529,28 +533,13 @@ fn submit(
     {
         let alias = alias
             .ok_or_else(|| Failure::input("as", "distributed deployment requires --as NAME"))?;
-        let approval = match &approve {
-            Some(DeployApprove::File(path)) => Some(super::saved_plan::read(
-                path.to_str()
-                    .ok_or_else(|| Failure::input("approve", "invalid review path"))?,
-            )?),
-            Some(_) => {
-                return Err(Failure::input(
-                    "approve",
-                    "installation requires the exact @PLAN file",
-                ));
-            }
-            None => None,
-        };
-        if (approval.is_none() && wait.is_some()) || (approval.is_some() && plan_out.is_some()) {
+        if approve.is_some() || wait.is_some() {
             return Err(Failure::input(
-                "plan",
-                "use --wait only with a reviewed installation and --plan-out only when planning",
+                if approve.is_some() { "approve" } else { "wait" },
+                "review the installation plan and use hirsel op decide @PLAN.json [--wait]",
             ));
         }
-        if approval.is_none() {
-            env.contract = super::finite::ContractMode::Plan;
-        }
+        env.contract = super::finite::ContractMode::Plan;
         if name.is_some() || inputs.source.is_some() || inputs.rollback.is_some() {
             return Err(Failure::input(
                 "app",
@@ -572,8 +561,8 @@ fn submit(
             request,
             recipes: &bindings,
             static_only: offline && plan && context.is_none(),
-            approval: approval.as_ref(),
-            wait: wait.as_ref(),
+            approval: None,
+            wait: None,
         }
         .review(compiler, inputs, env)?;
         if let Some(path) = &plan_out {

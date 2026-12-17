@@ -282,15 +282,19 @@ preconditions. Include all required settings and recipe arguments. Adding
 `--plan` without a context selects static offline planning instead.
 
 Review the JSON and its unresolved checks. Only a host review marked
-`reviewable` can proceed. `hirsel op decide @review.json --wait` rechecks
-that exact decision and submits the stack. Creation and admission can each
+`reviewable` can proceed. For an installed App, submit the saved plan with
+`hirsel op decide @review.json --wait`. The command checks the qualified
+operation ID, installation digest, compiler, host target and limits before
+submitting the stack. Even a narrower limit requires a fresh review.
+Creation and admission can each
 hold a member for its own decision. Reuse the same review after a lost
 response. The host checks the original operation before comparing the head.
 An update keeps its reviewed predecessor, including when the plan obtained
 it from the host. A mixed revision can be repaired with the same mapping,
 and rollback preserves the version floor. Use `rollback --revision REV
 --plan --plan-out rollback.json` and review the result before
-`hirsel op decide @rollback.json`.
+`hirsel op decide @rollback.json`. Installation deployment, update and
+rollback all reject direct `--approve` options.
 
 ### Static Place permission offers
 

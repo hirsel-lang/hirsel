@@ -1,7 +1,5 @@
 use super::{Bindings, Envelope, Failure, Inputs, Install, Target, hex};
-use crate::operator_cli::{
-    decision::DeployApprove, finite::ContractMode, request_id, stack, wait::Wait,
-};
+use crate::operator_cli::{finite::ContractMode, request_id, stack, wait::Wait};
 use hirsel_cli_args::{DecideOption, Request};
 use hirsel_cli_launcher::operator_cli::receipt::{operations_dir, persist};
 use hirsel_core_ids::CompilerIdentity;
@@ -29,6 +27,15 @@ pub(super) fn stale() -> Failure {
         "approve",
         "APP-STALE: installation differs from its reviewed plan",
     )
+}
+
+pub(in crate::operator_cli) fn limits(bounds: &crate::operator::Bounds) -> Value {
+    json!({
+        "recipe_bytes":bounds.recipe_bytes, "closure_objects":bounds.closure_objects,
+        "object_bytes":bounds.object_bytes, "decoded_bytes":bounds.decoded_bytes,
+        "members":bounds.members, "edges":bounds.edges, "source_bytes":bounds.source_bytes,
+        "manifest_bytes":bounds.manifest_bytes, "reply_bytes":bounds.reply_bytes,
+    })
 }
 
 fn file(authority: u128, id: &[u8]) -> Result<PathBuf, Failure> {
@@ -134,40 +141,39 @@ pub(in crate::operator_cli) fn decide(
             }
         }
     }
-    if reply["outcome"]["effect"] != "none" || reply["outcome"]["kind"] != "Planned" {
+    if reply["contract"] != "plan"
+        || reply["exit"] != 0
+        || reply["outcome"]["effect"] != "none"
+        || reply["outcome"]["kind"] != "Planned"
+    {
         return Err(stale());
     }
     let operation = &reply["operation"];
     let request = operation["request_id"].as_str().ok_or_else(stale)?;
     let id = request_id(Some(request.into())).map_err(|_| stale())?;
-    if reply["command"] == "rollback" && operation["kind"] == "stack_rollback" {
-        let host = Target::resolve(context.as_deref())?;
-        if json!(host) != reply["target"] {
-            return Err(stale());
-        }
-        let path = req
-            .positional
-            .as_deref()
-            .and_then(|s| s.strip_prefix('@'))
-            .ok_or_else(stale)?;
-        return stack::rollback(
-            operation["rolled_back_revision"]
-                .as_str()
-                .ok_or_else(stale)?,
-            &host,
-            &id,
-            false,
-            Some(&DeployApprove::File(path.into())),
-            wait.as_ref(),
-            env,
-        );
-    }
     let authority = reply["target"]["authority"]
         .as_str()
         .and_then(hirsel_cli_args::catalog_id)
         .ok_or_else(stale)?;
     if operation["id"] != format!("app/{authority:032x}/{}", hex::encode(&id)) {
         return Err(stale());
+    }
+    if reply["command"] == "rollback" && operation["kind"] == "stack_rollback" {
+        let host = Target::resolve(context.as_deref())?;
+        if json!(host) != reply["target"] {
+            return Err(stale());
+        }
+        return stack::rollback(
+            compiler,
+            operation["rolled_back_revision"]
+                .as_str()
+                .ok_or_else(stale)?,
+            &host,
+            &id,
+            stack::Rollback::Decide(&reply),
+            wait.as_ref(),
+            env,
+        );
     }
     let path = file(authority, &id)?;
     let frozen = load(&path)?;

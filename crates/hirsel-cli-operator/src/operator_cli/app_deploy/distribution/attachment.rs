@@ -407,6 +407,7 @@ impl Decision {
         env.set_operation(json!({"kind":"stack","request_id":request}));
         let bounds = host.bounds(authority, None)?;
         report["target"] = json!(bounds.target);
+        report["host_bounds"] = approval::limits(&bounds);
         report["stage_digest"] =
             hex::encode(&review_digest(digest, compiler, &bounds.target)).into();
         report["reviewable"] = true.into();

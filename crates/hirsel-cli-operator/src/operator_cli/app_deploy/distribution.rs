@@ -359,12 +359,7 @@ impl Install<'_> {
             }
             let bounds = host.bounds(host.authority()?, None)?;
             report["target"] = json!(bounds.target);
-            report["host_bounds"] = json!({
-                "recipe_bytes":bounds.recipe_bytes, "closure_objects":bounds.closure_objects,
-                "object_bytes":bounds.object_bytes, "decoded_bytes":bounds.decoded_bytes,
-                "members":bounds.members, "edges":bounds.edges, "source_bytes":bounds.source_bytes,
-                "manifest_bytes":bounds.manifest_bytes, "reply_bytes":bounds.reply_bytes,
-            });
+            report["host_bounds"] = approval::limits(&bounds);
             let mut verified = Vec::new();
             for (key, recipe) in &inputs.recipes {
                 let (_, upload, _, _) = inputs.attested_submission(recipe, &[], &bounds)?;

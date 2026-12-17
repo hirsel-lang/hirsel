@@ -272,8 +272,6 @@ pub(crate) fn update(
             U::MemberRecipe(s) => D::MemberRecipe(s),
             U::CodeStore(s) => D::CodeStore(s),
             U::PlanOut(s) => D::PlanOut(s),
-            U::DeployApprove(s) => D::DeployApprove(s),
-            U::Wait(s) => D::Wait(s),
             U::AppRoot(s) => D::AppRoot(s),
             U::Context(s) => D::Context(s),
             U::RequestId(s) => D::RequestId(s),
@@ -381,6 +379,13 @@ mod tests {
             panic!()
         };
         assert!(update(u).is_err());
+        for flag in ["--approve", "--wait"] {
+            let mut args = vec!["update", "--instance", "personal", "x.hpkg", flag];
+            if flag == "--approve" {
+                args.push("@plan.json");
+            }
+            assert!(hirsel_cli_args::parse(args.into_iter().map(String::from)).is_err());
+        }
         let Invocation::Update(u) = parse(&["update"]) else {
             panic!()
         };

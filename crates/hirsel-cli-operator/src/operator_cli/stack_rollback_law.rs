@@ -27,6 +27,16 @@ fn stack_rollback_cli_grammar_and_validation() {
         parse(["deploy", "--revision", &rev].map(str::to_owned)).is_err(),
         "deploy must reject --revision"
     );
+    for approval in ["@plan.json", "held", "all"] {
+        let req = super::app_fixture::deploy(
+            &["app.hpkg", "--as", "personal", "--approve", approval],
+            &[],
+        );
+        let mut env = Envelope::read("deploy");
+        let error = submit::submit_for_test(req, &mut env).unwrap_err();
+        assert_eq!(error.field(), Some("approve"));
+        assert_eq!(env.outcome.effect.as_str(), "none");
+    }
 
     for bad in [
         vec!["rollback", "2", "--revision", &rev],
@@ -373,8 +383,8 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
             Answer::StackRollback(StackRollbackPlan {
                 installation: None,
                 stack: "example".into(),
-                revision: target_rev_s,
-                current_head: current_head_s,
+                revision: target_rev_s.clone(),
+                current_head: current_head_s.clone(),
                 is_current: false,
                 roots: vec![StackRollbackRoot {
                     name: "front".into(),
@@ -386,6 +396,68 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
             }),
         );
         drop(s);
+
+        let install = InstallPlan {
+            tenant: "example".into(),
+            alias: "personal".into(),
+            install_id: vec![1; 16],
+            operation: vec![],
+            root: vec![2; 32],
+            declarations: vec![3; 32],
+            release: None,
+            evidence: vec![4; 32],
+            bindings: vec![],
+            members: vec!["api".into()],
+            permissions: vec![],
+            transfer: None,
+            rollback: Some(target_rev_s.clone()),
+            publications: vec![],
+            sites: vec![],
+            attachment: None,
+            decision: vec![],
+        };
+        let name = install.group_name("api").unwrap();
+        let rollback = Answer::StackRollback(StackRollbackPlan {
+            stack: install.stack_name(),
+            installation: Some(install),
+            revision: target_rev_s.clone(),
+            current_head: current_head_s,
+            is_current: true,
+            roots: vec![StackRollbackRoot {
+                name: name.clone(),
+                job: false,
+                action: StackRollbackAction::RollbackRelease(
+                    make_pre(&name, 5, 2),
+                    Box::new(make_reg(&name, "127.0.0.1:8401")),
+                    1,
+                    vec![0x11; 32],
+                    vec![0x41; 32],
+                ),
+            }],
+        });
+        // Planning, direct approval, two altered digests, a narrower limit and the exact decision.
+        for _ in 0..6 {
+            let (mut socket, ask) = accept_pinned(&listener);
+            assert_eq!(ask, Ask::StackRollback(target_rev_s.clone()));
+            write_ans(&mut socket, rollback.clone());
+        }
+        let (mut socket, ask) = accept_pinned(&listener);
+        let Ask::StackSave(plan) = ask else {
+            panic!("expected exact installation rollback")
+        };
+        let install = plan.installation.as_ref().unwrap();
+        assert_eq!(install.operation, [0x55; 16]);
+        assert_eq!(
+            install.decision,
+            plan.installation_decision(hi, lo).unwrap()
+        );
+        write_ans(
+            &mut socket,
+            Answer::AlreadyAt {
+                recipe: vec![0x41; 32],
+                desired_digest: vec![0x22; 32],
+            },
+        );
     });
 
     let rev_hex = hex::encode(&target_rev);
@@ -448,5 +520,71 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
     assert_eq!(env2.outcome.kind, "AlreadyAt");
     assert_eq!(env2.result_ref()["already_at"], true);
 
+    let path = root.join("installation.json");
+    let saved = format!("@{}", path.display());
+    let rollback = |extra: &[&str]| {
+        let args = [
+            "rollback",
+            "--revision",
+            &rev_hex,
+            "--context",
+            pin.to_str().unwrap(),
+            "--request-id",
+            "55555555555555555555555555555555",
+        ];
+        let Action::Invoke(Invocation::Deploy(req)) = parse(
+            args.into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_owned),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let mut env = Envelope::read("rollback");
+        let result = submit::submit_for_test(req, &mut env);
+        assert_eq!(env.outcome.effect.as_str(), "none");
+        result
+    };
+    rollback(&["--plan", "--plan-out", path.to_str().unwrap()]).unwrap();
+    let original = super::saved_plan::read(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        original["operation"]["id"],
+        format!("app/{authority:032x}/{}", "55".repeat(16))
+    );
+    assert_eq!(
+        rollback(&["--approve", &saved]).unwrap_err().field(),
+        Some("approve")
+    );
+    let decide = |review: &serde_json::Value| {
+        fs::write(&path, serde_json::to_vec(review).unwrap()).unwrap();
+        let Action::Invoke(Invocation::Decide(req)) = parse(
+            [
+                "op",
+                "decide",
+                &saved,
+                "--context",
+                pin.to_str().unwrap(),
+                "--json",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        super::decision::decide(hirsel_compiler_id::IDENTITY, req)
+    };
+    let mut wrong_id = original.clone();
+    wrong_id["operation"]["id"] = serde_json::json!("app/foreign");
+    assert_eq!(decide(&wrong_id), 2);
+    for digest in ["installation_decision", "stage_digest"] {
+        let mut changed = original.clone();
+        assert_eq!(changed["result"][digest].as_str().unwrap().len(), 64);
+        changed["result"][digest] = serde_json::json!("00".repeat(32));
+        assert_eq!(decide(&changed), 2);
+    }
+    let mut narrowed = original.clone();
+    narrowed["result"]["host_bounds"]["reply_bytes"] = serde_json::json!(1);
+    assert_eq!(decide(&narrowed), 2);
+    assert_eq!(decide(&original), 0);
     server.join().unwrap();
 }

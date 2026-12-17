@@ -357,13 +357,18 @@ pub(super) fn submit(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) enum Rollback<'a> {
+    Plan,
+    Submit(Option<&'a DeployApprove>),
+    Decide(&'a serde_json::Value),
+}
+
 pub(super) fn rollback(
+    compiler: hirsel_core_ids::CompilerIdentity,
     revision_hex: &str,
     target: &Target,
     request: &[u8],
-    plan: bool,
-    approve: Option<&DeployApprove>,
+    mode: Rollback<'_>,
     wait: Option<&Wait>,
     env: &mut Envelope,
 ) -> Result<(), Failure> {
@@ -376,12 +381,29 @@ pub(super) fn rollback(
             )
         })?;
     let authority = target.authority()?;
-    let rb_plan = match target.query(authority, &Ask::StackRollback(rev_digest), wait)? {
-        Answer::StackRollback(plan) => plan,
+    let rb_plan = match target.query(authority, &Ask::StackRollback(rev_digest.clone()), wait)? {
+        Answer::StackRollback(plan) if plan.revision == rev_digest => plan,
         Answer::Error(c, v) => return Err(Failure::authority(c, v)),
         _ => return Err(Failure::damaged("expected stack rollback plan")),
     };
     let distributed = rb_plan.installation.is_some();
+    let plan = matches!(mode, Rollback::Plan);
+    let approve = match mode {
+        Rollback::Submit(_) if distributed => {
+            return Err(Failure::input(
+                "approve",
+                "installation rollback requires --plan followed by hirsel op decide @PLAN.json",
+            ));
+        }
+        Rollback::Decide(_) if !distributed => {
+            return Err(Failure::input(
+                "revision",
+                "expected a reviewed installation rollback",
+            ));
+        }
+        Rollback::Submit(approve) => approve,
+        _ => None,
+    };
     let rev_out = hex::encode(&rb_plan.revision);
     env.set_target(json!(target));
     env.set_operation(json!({
@@ -389,7 +411,11 @@ pub(super) fn rollback(
         "request_id": hex::encode(request),
         "rolled_back_revision": rev_out,
     }));
-    env.outcome.effect = super::finite::Effect::Possible;
+    if distributed {
+        env.operation_mut()["id"] = format!("app/{authority:032x}/{}", hex::encode(request)).into();
+    } else {
+        env.outcome.effect = super::finite::Effect::Possible;
+    }
 
     let mut cached_bounds: Option<crate::operator::Bounds> = None;
     let total = rb_plan.roots.len();
@@ -485,6 +511,12 @@ pub(super) fn rollback(
                 release_children.push((idx, name, activation, id, loc, ask, upload));
             }
             StackRollbackAction::RollbackRetire(subject) => {
+                if distributed {
+                    return Err(Failure::input(
+                        "revision",
+                        "installation retirement requires a separate review",
+                    ));
+                }
                 let mut hasher = Sha256::new();
                 hasher.update(b"hirsel.stack.rollback.v1");
                 hasher.update(request);
@@ -543,8 +575,20 @@ pub(super) fn rollback(
             revision.installation_decision((authority >> 64) as u64, authority as u64)
         {
             let install = revision.installation.as_mut().unwrap();
+            let bounds = target.bounds(authority, wait.map(Wait::observer))?;
+            let stage = hirsel_core_driver::app::distribution::review_digest(
+                decision
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Failure::damaged("invalid installation digest"))?,
+                compiler,
+                &bounds.target,
+            );
             let review = json!({
                 "installation_decision": hex::encode(&decision),
+                "stage_digest": hex::encode(&stage),
+                "target": bounds.target,
+                "host_bounds": super::app_deploy::distribution::approval::limits(&bounds),
                 "install_id": hex::encode(&install.install_id),
                 "revision": rev_out,
                 "previous": revision.previous.as_deref().map(hex::encode),
@@ -558,16 +602,8 @@ pub(super) fn rollback(
                 env.set_result(review);
                 return Ok(());
             }
-            let Some(DeployApprove::File(path)) = approve else {
-                return Err(Failure::input(
-                    "approve",
-                    "installation rollback requires its exact saved plan",
-                ));
-            };
-            let saved: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(path).map_err(Failure::io)?)
-                    .map_err(|why| Failure::input("approve", why))?;
-            if saved["result"] != review {
+            if !matches!(mode, Rollback::Decide(saved) if saved["result"] == review && env.operation.as_ref() == Some(&saved["operation"]))
+            {
                 return Err(Failure::input(
                     "approve",
                     "installation rollback plan changed",
@@ -576,6 +612,7 @@ pub(super) fn rollback(
             install.decision = decision;
         }
         fits_frame(&revision)?;
+        env.outcome.effect = super::finite::Effect::Possible;
         let saved = match target.query(authority, &Ask::StackSave(revision), wait)? {
             Answer::AlreadyAt {
                 recipe,
