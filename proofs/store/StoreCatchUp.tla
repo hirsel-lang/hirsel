@@ -34,9 +34,9 @@
  *            premise covers holder reopen, and the prepare child is the exception.
  * Mutant names one seeded one-rule bug, or "none". README.md lists them.
  *)
-EXTENDS Naturals, Sequences, FiniteSets, TLC
+EXTENDS Naturals, Sequences, FiniteSets, TLC, Json, IOUtils
 
-CONSTANTS Vals, MaxWrites, MaxDemote, MaxCrash, Rules, Mutant
+CONSTANTS Vals, MaxWrites, MaxDemote, MaxCrash, Rules, Mutant, Track, Disabled
 
 ASSUME Rules \in {"v2157", "v2161"}
 
@@ -88,14 +88,16 @@ VARIABLES
     log,             \* what the lease keeps after the copy, in version order: frames and steps
     shipped,         \* entries of log the child has applied
     child,           \* the child's copy: [v, xs, root, ov]
+    history, cursor,
     cErr             \* the child refused a valid round (Corrupt)
 
 vars == <<v, xs, x, base, jn, synced, n, acked, ovl, hErr, writes, demotes, crashes,
-          lease, log, shipped, child, cErr>>
+          lease, log, shipped, child, cErr, history, cursor>>
 
 ChildX == View(child.root, child.ov)
 
 Init ==
+    /\ history = "start" /\ cursor = 1
     /\ v = Pick(Vals) /\ xs = "P" /\ x = {v}
     /\ base = [v |-> v, xs |-> "P", x |-> {v}, n |-> 0]
     /\ jn = <<>> /\ synced = 0 /\ n = 0 /\ acked = 0
@@ -152,6 +154,7 @@ Checkpoint ==
 \* without reading the old one (§13.7 "Superseded"). The fold discards X's overlay.
 \* Mutant fold_superseded: the cut folds a reopened overlay into the empty root.
 Demote ==
+    /\ Disabled # "Demote"
     /\ demotes < MaxDemote /\ xs = "P"
     /\ LET folded == Apply(OpsOf(jn), {})
            nx == IF Mutant = "fold_superseded" /\ ovl THEN folded.x ELSE {}
@@ -168,6 +171,7 @@ Demote ==
 \* A build chunk: the builder reaches r, writes v's entry and makes X Public. It
 \* is a schema cut; a kept overlay folds first (§3.4 "An index_build_step chunk").
 Build ==
+    /\ Disabled # "Build"
     /\ xs = "B"
     /\ LET s == [t |-> "step", k |-> "P", root |-> {v},
                  mode |-> IF Rules = "v2161" THEN "chunk" ELSE "root", rows |-> <<Ins(v)>>]
@@ -180,6 +184,7 @@ Build ==
 \* the torn tail; open replays them as an overlay on the MANIFEST's X (§13.7),
 \* with the prior checks. The export attempt dies with the process.
 Crash ==
+    /\ Disabled # "Crash"
     /\ crashes < MaxCrash
     /\ \E k \in synced..Len(jn) :
         LET kept == SubSeq(jn, 1, k)
@@ -245,18 +250,73 @@ EndExport ==
     /\ lease' = FALSE /\ log' = <<>> /\ shipped' = 0
     /\ UNCHANGED <<v, xs, x, base, jn, synced, n, acked, ovl, hErr, writes, demotes, crashes, child, cErr>>
 
+Installable == lease /\ ~cErr /\ shipped = Len(log)
+Exact == ChildX = x /\ child.xs = xs /\ child.v = v
+
+\* A single shipped step pins the pre- and post-overlay to that step.
+RoundHistory ==
+    IF cErr' THEN "start"
+    ELSE IF history = "reexport" THEN "caught"
+    ELSE IF Len(log) = shipped + 1 /\ log[shipped + 1].t = "step"
+    THEN CASE /\ log[shipped + 1].mode = "supersede" /\ child.ov # NoOverlay
+              /\ child'.ov = NoOverlay /\ child'.xs = "B" -> "superseded"
+           [] /\ log[shipped + 1].mode = "chunk" /\ child.xs = "B"
+              /\ child'.xs = "P" /\ child'.ov.puts = {v} -> "built"
+           [] OTHER -> "start"
+    ELSE "start"
+
+FinishHistory ==
+    IF Installable /\ Exact THEN
+        CASE history = "superseded" -> "installedSupersession"
+          [] history = "built" -> "installedChunk"
+          [] history = "caught" -> "installedReexport"
+          [] OTHER -> "start"
+    ELSE "start"
+
 Next ==
-    \/ \E w \in Vals : Write(w)
-    \/ Sync
-    \/ Checkpoint
-    \/ Demote
-    \/ Build
-    \/ Crash
-    \/ BeginExport
-    \/ Round
-    \/ EndExport
+    /\ UNCHANGED cursor
+    /\ \/ /\ (\E w \in Vals : Write(w)) \/ Sync \/ Checkpoint \/ Demote \/ Build
+          /\ UNCHANGED history
+       \/ /\ Crash
+          /\ history' = IF Track /\ lease /\ shipped < Len(log) THEN "crashed" ELSE "start"
+       \/ /\ BeginExport
+          /\ history' = IF history = "crashed" THEN "reexport" ELSE "start"
+       \/ /\ Round
+          /\ history' = IF Track THEN RoundHistory ELSE "start"
+       \/ /\ EndExport
+          /\ history' = IF Track THEN FinishHistory ELSE "start"
 
 Spec == Init /\ [][Next]_vars
+
+NoSupersessionInstall == history # "installedSupersession"
+NoChunkInstall == history # "installedChunk"
+NoReexportInstall == history # "installedReexport"
+
+TraceLog == ndJsonDeserialize(IOEnv.TRACE_FILE)
+Row == TraceLog[cursor]
+
+Matches(value, state, entries) ==
+    /\ Row.value = value /\ Row.state = state
+    /\ Len(Row.entries) = Cardinality(entries)
+    /\ {Row.entries[i] : i \in DOMAIN Row.entries} = entries
+
+TraceNext ==
+    /\ cursor <= Len(TraceLog)
+    /\ cursor' = cursor + 1
+    /\ UNCHANGED history
+    /\ \/ /\ Row.kind = "begin" /\ BeginExport
+       \/ /\ Row.kind = "write" /\ Write(20)
+       \/ /\ Row.kind = "demote" /\ Demote
+       \/ /\ Row.kind = "build" /\ Build
+       \/ /\ Row.kind = "round" /\ Round
+       \/ /\ Row.kind = "install" /\ Installable /\ Exact /\ EndExport
+    /\ ~cErr'
+    /\ IF Row.kind \in {"begin", "round"}
+       THEN Matches(child'.v, child'.xs, ChildX')
+       ELSE Matches(v', xs', x')
+
+TraceSpec == Init /\ [][TraceNext]_vars
+TraceUnfinished == cursor <= Len(TraceLog)
 
 -----------------------------------------------------------------------------
 \* Safety invariants. README.md maps each to its STORE-SPEC section.
@@ -266,11 +326,7 @@ NoFalseCorrupt == ~cErr
 
 \* C2 (§3.5a, the demotion floor): a caught-up child installs exactly OLD's X and
 \* X's state: no frame below a demotion survives it, none above it is missed.
-InstallExact ==
-    (lease /\ ~cErr /\ shipped = Len(log)) =>
-        /\ ChildX = x
-        /\ child.xs = xs
-        /\ child.v = v
+InstallExact == Installable => Exact
 
 \* C3 (§1.2 index states, L68 (g)): Backfilling(None) holds no entry, at OLD and in
 \* the child.

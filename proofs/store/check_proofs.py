@@ -26,7 +26,8 @@ Checks, in order:
      StoreRetention; the hand-edited F1 trace (a cut that retires P while its
      queue still names P) is refused at its offending cut, and the
      idle_predicts_drain mutant model admits it. `--trace-only` runs only
-     these (the nightly board's laws stage, with the trace the run printed).
+     these by default. With --module StoreCatchUp it checks the export law
+     against StoreCatchUp actions, including a stale overlay refusal.
 
 A check passes only on the expected outcome: "pass" needs TLC's "No error has
 been found", a hole or mutant needs "Invariant <name> is violated" (or "Action
@@ -98,7 +99,7 @@ BOUNDS = {
         "WithTail": "FALSE", "WithInPlace": "TRUE",
     },
     "catchup": {
-        "Vals": '{"a", "b", "c"}', "MaxWrites": "4", "MaxDemote": "2", "MaxCrash": "1",
+        "Disabled": '"none"', "Vals": '{"a", "b", "c"}', "MaxWrites": "4", "MaxDemote": "2", "MaxCrash": "1",
     },
     "sequence": {},
     "janitor": {"MaxBatch": "5"},
@@ -213,15 +214,17 @@ HOLES = [
 
 # (witness invariant, bounds): each must be violated under the current rules, with
 # Track on, so every behaviour the v2.164 fold adds is reachable (not vacuous).
-COVER_MODULE = {"sequence": "StoreSequence",
+COVER_MODULE = {"catchup": "StoreCatchUp", "sequence": "StoreSequence",
                 "direct_replay": "StoreDirectReplay", "direct": "StoreDirectPack",
                 "follower_capture": "StoreFollowerCapture", "bucket_follower": "StoreBucketFollower",
                 "bucket_cycle": "StoreBucketResidency", "park": "StoreStreamPark", "horizon": "StoreHorizon",
                 "horizon_shorten": "StoreHorizon", "horizon_retire": "StoreHorizon"}
 UNRULED = ("sequence", "direct_replay", "direct", "follower_capture", "bucket_follower", "horizon", "horizon_shorten", "horizon_retire")
 # The rules a witness runs under; v2164 for the rest.
-COVER_RULES = {"tend": "tend", "retention_inplace_tend": "tend", "park": "lease_head"}
+COVER_RULES = {"catchup": "v2161", "tend": "tend", "retention_inplace_tend": "tend", "park": "lease_head"}
+CATCHUP_ACTIONS = {"NoSupersessionInstall": "Demote", "NoChunkInstall": "Build", "NoReexportInstall": "Crash"}
 COVERS = [
+    *((inv, "catchup") for inv in CATCHUP_ACTIONS),
     ("NoSequenceRecovery", "sequence"),
     ("NoRetainedRead", "bucket_follower"), ("NoPresentReclaim", "bucket_follower"),
     ("NoLostReplyRace", "bucket_follower"), ("NoLateCAS", "bucket_follower"),
@@ -274,11 +277,11 @@ PYTHON_MODELS = [
 ]
 
 
-def write_cfg(path, module, rules, mutant, bounds, invariants, track, properties=(), extra=None):
-    spec = {"direct": "DirectSpec", "bucket_cycle": "CycleSpec"}.get(bounds, "Spec")
+def write_cfg(path, module, rules, mutant, bounds, invariants, track, properties=(), extra=None, spec=None):
+    spec = spec or {"direct": "DirectSpec", "bucket_cycle": "CycleSpec"}.get(bounds, "Spec")
     lines = [f"SPECIFICATION {spec}", "CONSTANTS"]
     lines += [f"    {k} = {v}" for k, v in {**BOUNDS[bounds], **(extra or {})}.items()]
-    if module in ("StoreBucketResidency", "StoreRetention", "StoreDirectPack", "StoreStreamPark"):
+    if module in ("StoreCatchUp", "StoreBucketResidency", "StoreRetention", "StoreDirectPack", "StoreStreamPark"):
         lines.append(f"    Track = {'TRUE' if track else 'FALSE'}")
     if rules is not None:
         lines.append(f'    Rules = "{rules}"')
@@ -321,7 +324,7 @@ PACK_FIELDS = ("listed", "queue", "files", "removed", "leased")
 def load_trace(path):
     rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
     if not rows:
-        raise SystemExit(f"{path}: empty retention trace")
+        raise SystemExit(f"{path}: empty trace")
     return rows
 
 
@@ -434,32 +437,71 @@ def row_name(rows, stuck):
     return name + f"): {json.dumps({k: r[k] for k in r if k not in ('kind', 'step', 'generation')})}"
 
 
-TRACE_TEST = "store@1/store/test_store_retention_trace"
+RETENTION_TEST = "store@1/store/test_store_retention_trace"
+CATCHUP_TEST = "store@1/store/test_store_catchup_trace"
+CATCHUP_TRACE = HERE / "traces" / "catchup-trace-green.ndjson"
 
 
-def trace_from_tests(report, tmp):
-    """The trace a fresh run of the trace law printed, from `hirsel test --json`."""
+def trace_from_tests(report, tmp, definition):
+    """The trace a fresh run of the trace law printed, from hirsel test --json."""
     try:
         envelope = json.loads(Path(report).read_text())
         body = envelope.get("result") or {} if envelope.get("v") == 2 else envelope
+        if envelope.get("exit", 0) != 0 or body.get("passed") is False:
+            raise SystemExit(f"{report}: failed test report")
         tests = body.get("tests", [])
     except (OSError, ValueError) as e:
         raise SystemExit(f"{report}: no test report ({e})")
-    rows = [t for t in tests if t.get("definition") == TRACE_TEST]
+    rows = [t for t in tests if t.get("definition") == definition]
     if len(rows) != 1:
-        raise SystemExit(f"{report}: no {TRACE_TEST} row")
+        raise SystemExit(f"{report}: expected exactly one {definition} row")
     row = rows[0]
-    if not row.get("passed"):
-        raise SystemExit(f"{TRACE_TEST} failed (the crash sim's oracles): {row.get('stderr', '')[-2000:]}")
+    if row.get("passed") is not True:
+        raise SystemExit(f"{definition} failed: {row.get('stderr', '')[-2000:]}")
     if row.get("source") != "executed" or not row.get("stdout", "").strip():
-        raise SystemExit(f"{TRACE_TEST} did not run fresh (source {row.get('source')}): no trace")
-    path = Path(tmp) / "retention-trace-run.ndjson"
+        raise SystemExit(f"{definition} did not run fresh (source {row.get('source')}): no trace")
+    path = Path(tmp) / (definition.split("/")[-1] + ".ndjson")
     path.write_text(row["stdout"])
     return path
 
 
-def green_trace(args, tmp):
-    return trace_from_tests(args.trace_from_tests, tmp) if args.trace_from_tests else args.trace
+def check_catchup(path, tmp, failures):
+    rows = load_trace(path)
+    if [r["kind"] for r in rows] != ["begin", "write", "round", "demote", "round", "build", "round", "install"]:
+        raise SystemExit(f"{path}: expected the write, demotion and build rounds through installation")
+    cfg = Path(tmp) / "catchup.cfg"
+    write_cfg(cfg, "StoreCatchUp", "v2161", "none", "catchup", ["TraceUnfinished"], False,
+              extra={"Vals": "{10, 20, 30}"}, spec="TraceSpec")
+    stale = Path(tmp) / "stale-overlay.ndjson"
+    rows[4] = dict(rows[4], entries=rows[2]["entries"])
+    stale.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    for file, expect, claim in (
+        (path, Expect(violation="TraceUnfinished", witness=True), "all eight observations conform"),
+        (stale, Expect(depths=(5,), rejected_trace="stale overlay"), "stale overlay refused at row 5"),
+    ):
+        res, outcome = run_tlc(HERE / "StoreCatchUp.tla", cfg, Path(tmp) / f"meta-{file.stem}",
+                               workers=1, heap="1g", trace=file, expect=expect)
+        print(f"  {'PASS' if outcome else 'FAIL'}  {file.name}: {claim}", flush=True)
+        if not outcome:
+            failures.append(f"catchup/{file.name}")
+            print((res.stdout + res.stderr)[-4000:], file=sys.stderr)
+
+
+def selected_traces(args, checks, tmp, failures):
+    requested = args.module or "StoreRetention"
+    for module, definition, archived, check in (
+        ("StoreRetention", RETENTION_TEST, TRACE_GREEN, check_traces),
+        ("StoreCatchUp", CATCHUP_TEST, CATCHUP_TRACE, check_catchup),
+    ):
+        if not checks.want(module, str(archived.relative_to(HERE))):
+            continue
+        if args.trace_from_tests is not None and module == requested:
+            path = trace_from_tests(args.trace_from_tests, tmp, definition)
+            print(f"== fresh execution of {definition}", flush=True)
+        else:
+            path = Path(args.trace) if args.trace is not None and module == requested else archived
+            print(f"== archived replay of {path.name}", flush=True)
+        check(path, tmp, failures)
 
 
 def check_traces(green, tmp, failures):
@@ -518,26 +560,25 @@ def main():
     ap.add_argument("--deep", action="store_true",
                     help="also run the deep baselines (alone: --module StoreRetention-deep, StoreStreamPark-deep)")
     ap.add_argument("--skip-python", action="store_true", help="skip the §3.9 Python models")
-    ap.add_argument("--trace", default=str(TRACE_GREEN), help="retention NDJSON trace that must conform")
-    ap.add_argument("--trace-from-tests", metavar="JSON",
-                    help=f"take the trace from a `hirsel test --json` report of {TRACE_TEST}")
-    ap.add_argument("--trace-only", action="store_true", help="run only the retention trace checks")
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--trace", help="archived NDJSON to replay for the selected trace module")
+    source.add_argument("--trace-from-tests", metavar="JSON", help="fresh hirsel test --json report for the trace law")
+    ap.add_argument("--trace-only", action="store_true", help="only trace checks (default module StoreRetention)")
     checks = Checks.from_args(ap)
     args = ap.parse_args()
     checks.configure(args)
     failures = []
     started = time.monotonic()
 
-    if args.trace_only:
-        with tempfile.TemporaryDirectory(prefix="tlc-store-trace-") as tmp:
-            check_traces(green_trace(args, tmp), tmp, failures)
-        print(f"== {'FAILED: ' + ', '.join(failures) if failures else 'all checks passed'} "
-              f"({time.monotonic() - started:.0f}s)", flush=True)
-        return 1 if failures else 0
-
+    if (args.trace is not None or args.trace_from_tests is not None) and args.module not in (
+            None, "StoreRetention", "StoreCatchUp"):
+        ap.error("trace input requires StoreRetention or StoreCatchUp")
+    if args.trace_only and not args.module:
+        checks.module = "StoreRetention"
     with tempfile.TemporaryDirectory(prefix="tlc-store-") as tmp:
-        if checks.want("StoreRetention", "traces"):
-            check_traces(green_trace(args, tmp), tmp, failures)
+        selected_traces(args, checks, tmp, failures)
+        if args.trace_only:
+            return checks.finish(failures, started)
 
         print("== baselines (every invariant holds)", flush=True)
         for name, module, rules, bounds, deep in BASELINES:
@@ -585,7 +626,7 @@ def main():
                 failures.append(f"{module}/{mutant}")
         print(f"  {caught}/{seeded} mutants caught", flush=True)
 
-        print("== reachability witnesses (retention, replay and direct pack reads)", flush=True)
+        print("== reachability witnesses", flush=True)
         for inv, bounds in COVERS:
             module = COVER_MODULE.get(bounds, "StoreRetention")
             if not checks.want(module, f"cover/{inv}"):
@@ -596,6 +637,16 @@ def main():
             print(f"  {'REACHED' if hit else 'UNREACHED'}  {inv}; {stats}", flush=True)
             if not hit:
                 failures.append(f"cover/{inv}")
+
+        for inv, action in CATCHUP_ACTIONS.items():
+            if not checks.want("StoreCatchUp", f"disable/{action}"):
+                continue
+            closed, stats, out = tlc("StoreCatchUp", "v2161", "none", "catchup", [inv], tmp,
+                                     track=True, extra={"Disabled": f'"{action}"'})
+            print(f"  {'UNREACHED' if closed else 'FAIL'}  {inv} without {action}; {stats}", flush=True)
+            if not closed:
+                failures.append(f"disable/{action}")
+                print(trace_text(out), file=sys.stderr)
 
     if not args.skip_python:
         print("== STORE-SPEC §3.9 Python models", flush=True)

@@ -137,6 +137,9 @@ def selected(cell, changed, mutants):
         return any(path in inputs for _, *paths in fleet_inputs(cell) for path in paths)
     elif any(path.endswith(".cfg") and any(path.startswith(root.stem) for root in roots) for path in inputs):
         return True
+    if area == "store" and any(path.endswith(".ndjson") for path in inputs):
+        return any(module == cell["module"] and check in inputs for module, check in listed(area)) or (
+            cell["module"] == "StoreRetention" and "traces/retention-trace-f1.ndjson" in inputs)
     if not any(root.stem.startswith("Trace") and root.is_file() for root in roots):
         return False
     return any(path.startswith("traces/") and path.endswith(".ndjson") for path in inputs)

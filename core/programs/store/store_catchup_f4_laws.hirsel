@@ -539,3 +539,125 @@ fn test_tiered_catchup_reads_changed_leaves(
     deploy_result(close(take db))?
     Ok(())
 }
+
+fn catchup_observe(
+    mut trace: String,
+    kind: String,
+    db: Db,
+    dir: Dir,
+    rows: u32,
+    ix: u32,
+) -> Result[(), Error] waits {
+    let snap = snapshot(db)
+    let Some(
+        raw,
+    ) = pages.get_page_row(snap.roots.collections, law_read_key(rows, 1u64, None)) else {
+        fail("catch-up lost the table row")
+    }
+    let state = match lix_state(db, "by_v")? {
+        Public => "P",
+        Backfilling(None) => "B",
+        _ => fail("unexpected index state"),
+    }
+    let entries_seen = snapshot_collection_rows(
+        DirectPages(dir, identity(db), pager.pin_partition(db.pager)),
+        snap,
+        ix,
+        failure_result_from_rep(catalog.prefix(ix))?,
+        failure_result_from_rep(catalog.prefix(ix + 1))?,
+        2,
+    )?
+    let mut keys: List[u64] = list.new()
+    for (key, payload) in entries_seen {
+        if list.len(key) != 20 || list.word_be(key, 12) != 1u64 || list.len(payload) != 0 {
+            fail("unexpected Many entry")
+        }
+        let value: u64 = list.word_be(key, 4)
+        list.push(mut keys, value)
+    }
+    string.push(mut trace, "{\"kind\":\"")
+    string.push(mut trace, kind)
+    string.push(mut trace, "\",\"state\":\"")
+    string.push(mut trace, state)
+    string.push(mut trace, "\"")
+    rt_push_u64(mut trace, "value", format.read_le(raw, 2, 8))
+    rt_push_list(mut trace, "entries", keys)
+    string.push(mut trace, "}\n")
+    Ok(())
+}
+
+@test
+fn test_store_catchup_trace(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), DeployError] waits {
+    let dir = disk_test_directory(d)
+    let scratch = disk_test_directory(d)
+    let opts = deploy_result(f4_tiered_options())?
+    let mut db = deploy_result(open_funded(tasks, dir, c, r, opts))?
+    let init = deploy_result(declare(db, Migrate))?
+    let mut activation = deploy_result(finish_migration(db, take init))?
+    let desc = install_fixture_bytes(32, 65)
+    deploy_result(stage_activation(mut activation, 1, None, desc, std.codec.of_bytes(), desc))?
+    deploy_result(install_activation(mut db, take activation))?
+    let (rows, ix) = deploy_result(f4_tiered_setup(mut db))?
+    deploy_result(d7_index_write(mut db, rows, 1, 10))?
+    let prefix = deploy_result(failure_result_from_rep(catalog.prefix(ix.id)))?
+    deploy_result(residency_to_tiered(mut db, ix.id, take prefix, true))?
+    let _ = deploy_result(checkpoint(mut db))?
+    let attempt = install_fixture_bytes(16, 49)
+    let first = begin_export_copy(mut db, scratch, clone(attempt), 1)?
+    let exported = export_copy(take first)?
+    let mut child = open_export_funded(exported.dir, c, attempt, opts)?
+    let mut decl = deploy_result(declare_export(child))?
+    let key = std.codec.key_u64()
+    let mut table_decl = deploy_result(declare_table_with(
+        mut decl,
+        "rows",
+        key,
+        std.codec.of_u64(),
+    ))?
+    let _ = deploy_result(index(mut decl, mut table_decl, "by_v", Many, crash_value, key))?
+    let _ = deploy_result(finish(mut decl, take table_decl))?
+    let pad = deploy_result(declare_table_with(mut decl, "pad", key, std.codec.of_bytes()))?
+    let _ = deploy_result(finish(mut decl, take pad))?
+    let mut staged = deploy_result(finish_export_declaration(
+        child,
+        take decl,
+        install_fixture_bytes(32, 4),
+    ))?
+    let mut target = lcu_target()
+    target.resident_limit = opts.resident_limit
+    write_prepared(mut child, staged, exported.dir, take target, install_fixture_bytes(32, 24))?
+    let checked = validate_prepared(exported.dir)?
+    let work = reserve_import(mut db, take checked)?
+    let assembled = import_trees(take work)?
+    let digest = imported_digest(assembled)
+    keep_import(mut db, take assembled)?
+    let mut trace = string.new()
+    deploy_result(catchup_observe(mut trace, "begin", child.db, exported.dir, rows.id, ix.id))?
+    for action in ["write", "demote", "build"] {
+        if action == "write" {
+            deploy_result(d7_index_write(mut db, rows, 1, 20))?
+        } else if action == "demote" {
+            deploy_result(rebuild_index(mut db, ix))?
+        } else {
+            let Some(_) = deploy_result(index_build_step(mut db, 2))? else {
+                fail("no build chunk")
+            }
+        }
+        deploy_result(catchup_observe(mut trace, action, db, dir, rows.id, ix.id))?
+        if !lcu_follow(mut db, scratch, exported.dir, attempt, mut child, mut staged)? {
+            fail("catch-up unexpectedly renewed the export")
+        }
+        deploy_result(catchup_observe(mut trace, "round", child.db, exported.dir, rows.id, ix.id))?
+    }
+    let _ = crash_apply(mut db, attempt, digest)?
+    deploy_result(catchup_observe(mut trace, "install", db, dir, rows.id, ix.id))?
+    deploy_result(close(take db))?
+    let _ = stdout.write(out, trace)
+    Ok(())
+}

@@ -309,6 +309,30 @@ This is a bounded protocol trace. L62, L66, L68 and L70 specify the correspondin
 - **Janitor.** One stream and one Place. Elections, TERM, XINDEX and the forced settle are abstracted; a crash forgets the head summary and pins are rebuilt from durable state.
 - **No liveness.** Only safety is checked. A GC liveness property (every delisted pack is eventually removed once its leases end) is not.
 
+## Catch-up witnesses and trace
+
+At the ordinary catch-up bounds, each witness ends at a successful `EndExport` with
+a fully shipped log and the exact row, index and catalog state. One round must
+supersede a nonempty child overlay. Another history must ship a build chunk from
+Backfilling to Public. The third must crash with pending work under a lease, start
+a new export, ship new work and install. The checker disables `Demote`, `Build` and
+`Crash` in turn and requires the corresponding search to close without its witness.
+
+The StoreCatchUp cell replays the archived `traces/catchup-trace-green.ndjson`.
+For a fresh comparison run the Directory law and supply its successful test report.
+
+```sh
+hirsel test core/programs/store --libraries core --exact store@1/store/test_store_catchup_trace --rerun --test-timeout 300 --json > catchup.json
+python3 proofs/store/check_proofs.py --module StoreCatchUp --trace-only --trace-from-tests catchup.json
+```
+
+The law reads the row, index state and Many entries from the copied child, from
+the holder after each write, demotion and build, from the child after each round,
+and from the installed store. `TraceSpec` applies the model actions and compares
+their results with those observations. Reinstating the pre-demotion index entry
+in the second round must stop replay at row five. The live schedule covers one
+export. Crash and re-export are separate model evidence.
+
 ## Retention traces
 
 `test_store_retention_trace` (`core/programs/store/store_retention_trace_laws.hirsel`) runs one

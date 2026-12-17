@@ -229,6 +229,9 @@ Path(os.environ['HIRSEL_LAWS']).write_text(%r)
         self.assertFalse(select('store-StoreRetention', 'core/programs/store/store.hirsel'))
         self.assertTrue(select('store-StoreRetention', 'proofs/store/traces/retention-trace-green.ndjson'))
         self.assertFalse(select('store-StoreRetention-build', 'proofs/store/traces/retention-trace-green.ndjson'))
+        for trace, module in (('catchup-trace-green', 'StoreCatchUp'), ('retention-trace-f1', 'StoreRetention')):
+            self.assertEqual({name for name in plan if select(name, f'proofs/store/traces/{trace}.ndjson')},
+                             {f'store-{module}'})
         self.assertFalse(cells.uncovered(plan.values()))
 
 
