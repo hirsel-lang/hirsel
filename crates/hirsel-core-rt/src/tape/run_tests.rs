@@ -352,17 +352,21 @@ fn directory_view_prefix_refuses_before_record_or_replay_io() {
 
 #[test]
 fn live_directory_operations_refuse_in_recording_and_replay() {
-    use std::os::fd::AsRawFd;
+    use hirsel_core_ids::host_op::*;
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    crate::openat2_required::require();
     use std::sync::atomic::{AtomicUsize, Ordering};
     static VISITS: AtomicUsize = AtomicUsize::new(0);
-    unsafe extern "C" fn entry(ctx: *mut Context, _: *const Config, _: *mut MainResult) -> u8 {
-        use hirsel_core_ids::host_op::*;
-        use hirsel_rt_host::abi_host::{hirsel_core_host_dir_entry, hirsel_core_host_dir_restrict};
+    unsafe extern "C" fn entry(ctx: *mut Context, config: *const Config, _: *mut MainResult) -> u8 {
+        use hirsel_rt_host::abi_host::{
+            hirsel_core_host_dir_entry, hirsel_core_host_dir_restrict, hirsel_core_host_op,
+            hirsel_core_host_stat,
+        };
         use hirsel_rt_kernel::provider::Buffer;
         // SAFETY: this task owns the served root and pins its carriers until return.
         unsafe {
             let port = crate::provide::hirsel_core_provide_dir(ctx, 1024, 0);
-            let name = Buffer {
+            let mut name = Buffer {
                 data: b"x".as_ptr().cast_mut(),
                 len: 1,
                 capacity: 0,
@@ -376,6 +380,30 @@ fn live_directory_operations_refuse_in_recording_and_replay() {
             let denied = IoError::from_errno(libc::EACCES);
             if port.error != IoError::OK
                 || hirsel_core_host_dir_restrict(ctx, port.value, 0, 0).error != denied
+            {
+                return 1;
+            }
+            let dir = *(*config).grants;
+            let stat = hirsel_core_host_stat(ctx, STAT, dir, &mut name, 0, 0);
+            let opened = hirsel_core_host_op(ctx, OPEN, dir, &mut name, 0, 0);
+            if stat.outcome.error != IoError::OK || opened.error != IoError::OK {
+                return 1;
+            }
+            let classified = hirsel_core_host_dir_entry(
+                ctx,
+                CLASSIFY_EXECUTABLE,
+                opened.value,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+            );
+            let closed = hirsel_core_host_op(ctx, CLOSE, opened.value, ptr::null_mut(), 0, 0);
+            if (
+                classified.status,
+                classified.error,
+                classified.written,
+                closed.error,
+            ) != (0, denied, 0, IoError::OK)
             {
                 return 1;
             }
@@ -398,7 +426,31 @@ fn live_directory_operations_refuse_in_recording_and_replay() {
     let dir = tempfile::tempdir().unwrap();
     let stderr = std::fs::File::create(dir.path().join("stderr")).unwrap();
     let tape = dir.path().join("legacy");
-    let input = config(&[], b"legacy", -1, stderr.as_raw_fd());
+    let mut input = config(&[], b"legacy", -1, stderr.as_raw_fd());
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("x");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2))
+        .unwrap();
+    let mut expected = vec![0];
+    expected.extend_from_slice(&2_000_000_000u64.to_le_bytes());
+    expected.extend_from_slice(&file.metadata().unwrap().ino().to_le_bytes());
+    drop(file);
+    let req = hirsel_rt_kernel::entry::Requirement {
+        kind: GrantKind::Dir as u8,
+        index: 0,
+    };
+    let slot = root.as_os_str().as_bytes();
+    let directory = View {
+        data: slot.as_ptr(),
+        len: slot.len(),
+    };
+    input.parameters = &req;
+    input.parameters_len = 1;
+    input.directories = &directory;
+    input.directories_len = 1;
+    input.directory_ops = &hirsel_rt_host::os::hirsel_core_os_directory_ops;
     for mode in [0, 1] {
         // SAFETY: the fixture pins the identity and launch operands until completion.
         let status = unsafe {
@@ -427,5 +479,20 @@ fn live_directory_operations_refuse_in_recording_and_replay() {
             std::fs::read_to_string(dir.path().join("stderr")).unwrap()
         );
         assert_eq!(VISITS.load(Ordering::SeqCst), mode as usize + 1);
+        if mode == 0 {
+            crate::tape::writer::flush();
+            let frames = crate::tape::tests::tape_frames(&std::fs::read(&tape).unwrap());
+            let mut stat = None;
+            for frame in frames {
+                if let Frame::Op { op, out, .. } = frame {
+                    assert!(!(81..=85).contains(&op));
+                    if op == STAT {
+                        assert!(stat.replace(out.payload).is_none());
+                    }
+                }
+            }
+            assert_eq!(stat, Some(expected.clone()));
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 }
