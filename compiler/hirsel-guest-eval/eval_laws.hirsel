@@ -335,9 +335,11 @@ fn operation_blob(mut dst: Bytes, src: Bytes) {
     list.append(mut dst, src)
 }
 
-// Independent closed operations for a byte copy with one explicit work step.
+type GuestEnd: key = CopyBytes | RaiseText | Recur
+
+// Independent closed operations with one explicit work step per frame.
 // The two addresses refer to the destination and borrowed input respectively.
-fn byte_guest(frame: u64, mode: u8, raise: bool) -> Bytes {
+fn byte_guest(frame: u64, mode: u8, ending: GuestEnd) -> Bytes {
     let mut row: Bytes = list.new()
     list.fill(mut row, 36, 0u8)
     operation_blob(mut row, b"test/run")
@@ -410,11 +412,23 @@ fn byte_guest(frame: u64, mode: u8, raise: bool) -> Bytes {
         list.put_word_le(mut block, k)
         list.push(mut block, 0u8)
     }
-    list.append(mut block, [37u8, 0, 48])
-    list.put_word_le(mut block, 0u32)
-    list.put_word_le(mut block, 1u32)
-    list.push(mut block, 0u8)
-    if raise {
+    list.append(mut block, [37u8, 0])
+    if ending == Recur {
+        list.append(mut block, [17u8, 0]) // direct call, function and signature zero
+        list.fill(mut block, 8, 0u8)
+        list.put_word_le(mut block, 2u32)
+        for k in [0u32, 1u32] {
+            list.push(mut block, 1u8)
+            list.put_word_le(mut block, k)
+        }
+        list.fill(mut block, 5, 0u8) // no result registers or cleanup
+    } else {
+        list.push(mut block, 48u8)
+        list.put_word_le(mut block, 0u32)
+        list.put_word_le(mut block, 1u32)
+        list.push(mut block, 0u8)
+    }
+    if ending == RaiseText {
         list.append(mut block, [69u8, 2])
         list.put_word_le(mut block, 1u32)
         list.push(mut block, 0u8)
@@ -434,12 +448,12 @@ fn byte_guest(frame: u64, mode: u8, raise: bool) -> Bytes {
 @test
 fn typed_guest_byte_entry_charges_and_refusals() -> Result[(), ()] {
     let frame = 64u64 + 2 * 8 + 2 * 16 + 4
-    let image = byte_guest(frame, 1, false)
+    let image = byte_guest(frame, 1, CopyBytes)
     assert(result.is_err(hook_ops.guest(fixtures.operations(10))))
     assert(result.is_err(hook_ops.open(image)))
-    assert(result.is_err(hook_ops.guest(byte_guest(frame - 1, 1, false))))
-    assert(result.is_err(hook_ops.guest(byte_guest(frame + 1, 1, false))))
-    assert(result.is_err(hook_ops.guest(byte_guest(frame, 2, false))))
+    assert(result.is_err(hook_ops.guest(byte_guest(frame - 1, 1, CopyBytes))))
+    assert(result.is_err(hook_ops.guest(byte_guest(frame + 1, 1, CopyBytes))))
+    assert(result.is_err(hook_ops.guest(byte_guest(frame, 2, CopyBytes))))
     let Ok(g) = hook_ops.guest(take image) else {
         return Error(())
     }
@@ -458,12 +472,38 @@ fn typed_guest_byte_entry_charges_and_refusals() -> Result[(), ()] {
     assert(none.outcome == Error(Capacity) && none.spent == 0 && none.peak == 0)
     assert(hook_ops.evaluate(g, b"abc", 0, 8).outcome == Error(Steps))
     assert(hook_ops.evaluate(g, b"", 6, frame).outcome == Ok(b""))
-    let Ok(f) = hook_ops.guest(byte_guest(frame, 1, true)) else {
+    let Ok(f) = hook_ops.guest(byte_guest(frame, 1, RaiseText)) else {
         return Error(())
     }
     let failed = hook_ops.evaluate(f, b"\xc3\xa9 guest 41", 6, frame + 16)
     assert(failed.outcome == Error(Failed) && failed.causes == ["é guest 41"] && failed.spent == 6)
     let stopped = hook_ops.evaluate(f, b"hello", 5, need)
     assert(stopped.outcome == Error(Steps) && list.len(stopped.causes) == 0)
+    Ok(())
+}
+
+@test
+fn guest_activation_stop_preserves_budget_precedence() -> Result[(), ()] {
+    let frame = 64u64 + 2 * 8 + 2 * 16 + 4
+    let Ok(g) = hook_ops.guest(byte_guest(frame, 1, Recur)) else {
+        return Error(())
+    }
+    // A block entry, four instructions and one explicit debit per live frame.
+    // The attempted 65th frame reserves its bytes before the depth check.
+    let spent = 64u64 * 6
+    let peak = 8u64 + 65 * frame
+    for steps in [spent, spent + 1] {
+        for cap in [peak, peak + 1] {
+            let r = hook_ops.evaluate(g, b"x", steps, cap)
+            assert(r.outcome == Error(Failed) && r.causes == ["Stopped(Activations)"])
+            assert(r.spent == spent && r.peak == peak)
+        }
+    }
+    let short = hook_ops.evaluate(g, b"x", spent - 1, peak)
+    assert(short.outcome == Error(Steps) && short.spent == spent - 1)
+    assert(list.len(short.causes) == 0)
+    let small = hook_ops.evaluate(g, b"x", spent, peak - 1)
+    assert(small.outcome == Error(Capacity) && small.spent == spent)
+    assert(list.len(small.causes) == 0 && small.peak == peak - frame)
     Ok(())
 }
