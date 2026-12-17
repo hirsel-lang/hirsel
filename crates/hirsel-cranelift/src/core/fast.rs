@@ -313,18 +313,33 @@ impl Function<'_, '_, '_> {
         align: u64,
         charge: Value,
         overflow: Option<Value>,
+        growing: Option<Value>,
     ) -> Result<[Value; 2]> {
         if self.calls.component {
-            // No payer: the component's allocator service admits it.
+            // The streaming row checks the old backing before admitting a grow.
+            // Only the validator substitutes the native extent for its charge.
             let overflow = overflow.unwrap_or_else(|| self.b.ins().iconst(types::I8, 0));
-            let reserved = self.b.ins().iconst(types::I64, 0);
+            let reserved = growing
+                .filter(|_| self.calls.release_zstd)
+                .unwrap_or_else(|| self.b.ins().iconst(types::I64, 0));
             let align_value = self.b.ins().iconst(types::I64, align as i64);
             let native = self.b.ins().iconst(types::I8, i64::from(native_kind));
             let values = self.ctx_call(
                 hirsel_core_alloc,
                 &[P, P, U, U, U, B, K],
                 &[P, U, U],
-                &[reserved, size, align_value, size, overflow, native],
+                &[
+                    reserved,
+                    size,
+                    align_value,
+                    if self.calls.release_zstd {
+                        charge
+                    } else {
+                        size
+                    },
+                    overflow,
+                    native,
+                ],
             )?;
             return Ok([values[0], values[2]]);
         }

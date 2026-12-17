@@ -91,6 +91,14 @@ impl Function<'_, '_, '_> {
                 self.call_failure(values[0], call.fail)?;
                 0
             }
+            RtOp::StepRoom if self.calls.release_zstd => {
+                outputs[0] = self.component_room(args[0])?;
+                1
+            }
+            RtOp::StepPaid if self.calls.release_zstd => {
+                self.component_paid(args[0])?;
+                0
+            }
             RtOp::StepRoom => self.step_room(args[0], &mut outputs[0]),
             RtOp::StepPaid => self.step_paid(args[0]),
             RtOp::StepEnter => {

@@ -1,11 +1,14 @@
-//! A closed component's runtime. Each runtime name its code reaches is a
-//! local service over the frame (`hirsel_core_layout::component`) and the
-//! `data_decode/1` providers; its one global is the entry, which builds the
-//! frame, calls the root and settles the `NativeReturn`.
+//! Each closed component supplies a private frame and local services.
+//! Its single global entry settles either the validator return or a
+//! streaming codec reply without linking the guest runtime.
 use super::*;
+mod limits;
+mod release_zstd;
+mod work;
 use cranelift_codegen::ir::{
     InstructionData, MemFlagsData, Opcode, StackSlotData, StackSlotKind, Value, condcodes::IntCC,
 };
+use frame::release_zstd as z;
 use hirsel_core_layout::component as frame;
 
 /// The prefix of a service's local symbol.
@@ -17,6 +20,7 @@ const B: Ty = Ty::Scalar(Scalar::Bool);
 const K: Ty = Ty::Scalar(Scalar::U8);
 const I: Ty = Ty::Scalar(Scalar::I8);
 
+pub(super) const ZSTD: &str = "hirsel_release_zstd_v1";
 const ADMIT: &str = "hirsel_data_decode_admit";
 const ALLOC: &str = "hirsel_data_decode_alloc";
 const FREE: &str = "hirsel_data_decode_free";
@@ -62,6 +66,9 @@ pub fn emit_component(
 ) -> Result<Vec<u8>> {
     let target = Target::from_triple(options.target)
         .ok_or_else(|| Error::Target(format!("{}: not a Hirsel target", options.target)))?;
+    if component.entry == ZSTD {
+        release_zstd::validate(&input, layouts, component.root, target)?;
+    }
     let isas = reused_isas(target, options.codegen)?;
     let symbols = input.link_symbols();
     let mut scratch = None;
@@ -97,13 +104,27 @@ pub fn emit_component(
 pub(super) fn service(name: &str) -> bool {
     !matches!(
         name,
-        "memcpy" | "memmove" | "memset" | ADMIT | ALLOC | FREE | BLOCK
+        "memcpy"
+            | "memmove"
+            | "memset"
+            | ADMIT
+            | ALLOC
+            | FREE
+            | BLOCK
+            | limits::ALLOCATE
+            | limits::RELEASE
     )
 }
 
 /// The C signature each service is called with.
-fn row(name: &str) -> Option<(&'static [Ty], &'static [Ty])> {
+fn row(name: &str, zstd: bool) -> Option<(&'static [Ty], &'static [Ty])> {
     Some(match name {
+        limits::ENTER if zstd => (&[P, P, U], &[B, U]),
+        "hirsel_core_limit_exit" if zstd => (&[P], &[]),
+        work::STEP if zstd => (&[P], &[K]),
+        work::ROOM if zstd => (&[P, U], &[B]),
+        work::PAID if zstd => (&[P, U], &[]),
+        "hirsel_core_raise_assert_message" if zstd => (&[P, U, P, P, P, P, U, U], &[]),
         "hirsel_core_ct_barrier" => (&[U], &[U]),
         "hirsel_core_alloc" => (&[P, P, U, U, U, B, K], &[P, U, U]),
         "hirsel_core_free_value" => (&[P, P, U], &[]),
@@ -178,7 +199,7 @@ pub(super) fn define(
     let services = tables.runtimes.borrow().services();
     let unknown: Vec<_> = services
         .iter()
-        .filter(|(name, ..)| row(name).is_none())
+        .filter(|(name, ..)| row(name, tables.release_zstd).is_none())
         .map(|(name, ..)| *name)
         .collect();
     if !unknown.is_empty() {
@@ -189,7 +210,7 @@ pub(super) fn define(
     }
     let depth = drain_depth(tables)?;
     for (name, function, clif) in services {
-        let (params, results) = row(name).unwrap();
+        let (params, results) = row(name, tables.release_zstd).unwrap();
         let signature = abi::Signature::c(object, tables.c_abi, params, results);
         if signature.clif != clif {
             return Err(error(format!(
@@ -202,6 +223,14 @@ pub(super) fn define(
             // Cranelift compiles each function separately. The caller cannot
             // see through this local call's argument and result registers.
             "hirsel_core_ct_barrier" => s.ret(&[s.args[0]]),
+            limits::ENTER => s.enter(),
+            "hirsel_core_limit_exit" => s.exit(),
+            work::STEP => s.debit(true),
+            work::ROOM => s.room(),
+            work::PAID => s.paid(),
+            "hirsel_core_work_steps" if tables.release_zstd => s.debit(false),
+            "hirsel_core_alloc" if tables.release_zstd => s.allocate()?,
+            "hirsel_core_raise_capacity" if tables.release_zstd => s.status_return(z::CAPACITY),
             "hirsel_core_alloc" => s.alloc()?,
             "hirsel_core_free_value" => s.free_value()?,
             "hirsel_core_compare_bytes" => s.compare_bytes(),
@@ -213,6 +242,9 @@ pub(super) fn define(
         }
         s.finish();
         tables.define(observer, object, function, &mut scratch.codegen)?;
+    }
+    if tables.release_zstd {
+        return release_zstd::entry(object, tables, component, observer, scratch);
     }
     entry(object, tables, component, observer, scratch)
 }
@@ -331,8 +363,14 @@ impl<'f, 'o, 't> Service<'f, 'o, 't> {
     /// A stop the guest runtime would record: the component's fault, then
     /// the failure edge.
     fn fault(&mut self) {
-        let frame = self.args[0];
-        self.status(frame, FAULT);
+        self.status_return(if self.calls.release_zstd {
+            z::FAULT
+        } else {
+            FAULT
+        });
+    }
+    fn status_return(&mut self, status: i64) {
+        self.status(self.args[0], status);
         self.answer(1);
     }
 
@@ -395,6 +433,9 @@ impl<'f, 'o, 't> Service<'f, 'o, 't> {
 
     /// Return a block to the host with the size its charge allocated.
     fn release(&mut self, frame: Value, pointer: Value, charge: Value) -> Result<()> {
+        if self.calls.release_zstd {
+            return self.refund(frame, pointer, charge);
+        }
         let call = self.b.create_block();
         let done = self.b.create_block();
         self.b.ins().brif(charge, call, &[], done, &[]);
@@ -852,3 +893,6 @@ fn define_thunk(
     s.finish();
     tables.define(observer, object, id, &mut scratch.codegen)
 }
+
+#[cfg(test)]
+mod tests;

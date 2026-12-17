@@ -182,7 +182,7 @@ impl Function<'_, '_, '_> {
         )
     }
     pub(super) fn step_paid(&mut self, count: Value) -> usize {
-        // A closed component's work is the host's, not the guest's.
+        // The validator reports work through its own host callback.
         if self.calls.component {
             return 0;
         }
@@ -210,6 +210,9 @@ impl Function<'_, '_, '_> {
         1
     }
     fn step(&mut self, fail: Option<BlockId>) -> Result<()> {
+        if self.calls.release_zstd {
+            return self.component_step(fail);
+        }
         if self.calls.component {
             return Ok(());
         }
@@ -457,7 +460,8 @@ impl Function<'_, '_, '_> {
                     [r[0], r[1], r[2]]
                 } else if resource.is_none() && !matches!(place, AllocPlace::Region(_)) {
                     let overflow = overflow.map(|v| self.get(v));
-                    let values = self.own_alloc(native_kind, size, alignment, charge, overflow)?;
+                    let values =
+                        self.own_alloc(native_kind, size, alignment, charge, overflow, None)?;
                     [values[0], self.b.ins().iconst(types::I64, 0), values[1]]
                 } else if let Some(overflow) = overflow {
                     let overflow = self.get(overflow);
@@ -497,7 +501,7 @@ impl Function<'_, '_, '_> {
                         AllocPlace::Region(_) => {
                             self.region_alloc(payer, size, alignment, charge)?
                         }
-                        _ => self.own_alloc(native_kind, size, alignment, charge, None)?,
+                        _ => self.own_alloc(native_kind, size, alignment, charge, None, None)?,
                     };
                     [values[0], self.b.ins().iconst(types::I64, 0), values[1]]
                 };
@@ -927,6 +931,12 @@ impl Function<'_, '_, '_> {
                 bytes,
             } => {
                 let bytes = self.get(bytes);
+                if self.calls.release_zstd {
+                    let (ok, room) = self.component_enter(bytes)?;
+                    self.set(admitted, ok);
+                    self.set(available, room);
+                    return Ok(());
+                }
                 if self.fused_limit_enter(admitted, available, bytes)? {
                     return Ok(());
                 }
@@ -944,7 +954,11 @@ impl Function<'_, '_, '_> {
                 if self.empty_bounds.contains(self.contain.row) {
                     return self.empty_exit();
                 }
-                self.leave(hirsel_core_limit_exit)?;
+                if self.calls.release_zstd {
+                    self.ctx_call(hirsel_core_limit_exit, &[p], &[], &[])?;
+                } else {
+                    self.leave(hirsel_core_limit_exit)?;
+                }
             }
             Inst::RegionOpen { result } => {
                 use cranelift_codegen::ir::{StackSlotData, StackSlotKind};

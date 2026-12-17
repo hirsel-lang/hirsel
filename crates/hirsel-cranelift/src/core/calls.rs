@@ -42,6 +42,7 @@ impl Imports {
 pub(super) struct Calls<'a> {
     imports: &'a RefCell<Imports>,
     pub component: bool,
+    pub release_zstd: bool,
     c_abi: CAbi,
     references: HashMap<cranelift_module::FuncId, FuncRef>,
     indirect: HashMap<usize, SigRef>,
@@ -70,6 +71,7 @@ impl<'a> Calls<'a> {
         Self {
             imports: tables.runtimes,
             component: tables.component,
+            release_zstd: tables.release_zstd,
             c_abi: tables.c_abi,
             references: HashMap::new(),
             indirect: HashMap::new(),
@@ -302,6 +304,7 @@ mod tests {
             let mut calls = Calls {
                 imports: &imports,
                 component: false,
+                release_zstd: false,
                 c_abi: Target::X86_64Linux.c_abi(),
                 references: HashMap::new(),
                 indirect: HashMap::new(),

@@ -166,6 +166,7 @@ pub(super) struct Tables<'a> {
     runtimes: &'a std::cell::RefCell<calls::Imports>,
     refill: std::cell::Cell<Option<cranelift_module::FuncId>>,
     component: bool,
+    release_zstd: bool,
     optimized: bool,
 }
 
@@ -721,6 +722,7 @@ fn emit_with(
         native
     };
     let input = native.as_ref();
+    let release_zstd = component.is_some_and(|c| c.entry == component::ZSTD);
     let failures = c::failure::Failures::native(input, layouts, component.is_some());
     let c_abi = target.c_abi();
     let isa = isas.module.clone();
@@ -731,7 +733,7 @@ fn emit_with(
     let call_layouts = c::native_layout::CallLayouts::new(&input.types, layouts);
     let byte_scopes = c::byte_scopes::native_rows(
         input,
-        observe_charge || !matches!(test_hooks, TestHooks::None),
+        release_zstd || observe_charge || !matches!(test_hooks, TestHooks::None),
     );
     let (signatures, pack_signatures) = {
         let _span = observer.enter("signature_setup");
@@ -872,6 +874,7 @@ fn emit_with(
                 runtimes: &runtimes,
                 refill: Default::default(),
                 component: component.is_some(),
+                release_zstd,
                 optimized: fallback.is_none(),
             }
         };
