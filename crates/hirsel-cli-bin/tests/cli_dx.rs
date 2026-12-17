@@ -35,6 +35,8 @@ mod cache_store;
 mod envelope_schema_law;
 #[path = "cli_dx/new_package.rs"]
 mod new_package;
+#[path = "cli_dx/offline_plan_law.rs"]
+mod offline_plan_law;
 #[path = "cli_dx/toolchain.rs"]
 mod toolchain;
 

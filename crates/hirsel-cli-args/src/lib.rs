@@ -216,7 +216,7 @@ commands! {
             Json;
         exits Finite [Interrupted] forwards;
     #[first_day]
-    "deploy", "deploy [DIR|FILE|REF --as NAME [--root sha256:HEX]] [--package-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]", "Submit a release to a pinned group, or propose its creation.";
+    "deploy", "deploy [DIR|FILE|REF --as NAME [--root sha256:HEX]] [--package-store DIR] [--code-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--set KEY=VALUE]... [--context NAME|/FILE] [--group NAME] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D] [--json]", "Submit a release to a pinned group, or propose its creation. --plan reports its topology evidence, review digest and child operations with no effect.";
         [Deploy] Deploy(DeployOption), One: HELP, AppAlias as Once, AppRoot as Once, MemberRecipe as Repeatable, SourceDir as Once, PackageStore as Once, CodeStore as Once, Setting as Repeatable, Plan as Once, PlanOut as Once, DeployApprove as Once, Offline as Once, Wait as Once, RequestId as Once, Context as Once, GroupName as Once, Json as Once;
         exits Finite [NeedsFlag];
     #[first_day]

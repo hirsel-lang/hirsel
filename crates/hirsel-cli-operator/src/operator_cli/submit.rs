@@ -307,10 +307,12 @@ pub fn deploy(compiler: hirsel_core_ids::CompilerIdentity, req: Request<O>) -> i
     if let Err(error) = submit(compiler, req, &mut env) {
         let usage = error.field() == Some("manifest");
         env.fail(error);
+        super::topology::explain(&mut env);
         if usage {
             return env.render_usage_error(json);
         }
     }
+    super::topology::children_text(&mut env);
     env.render(json)
 }
 #[cfg(test)]

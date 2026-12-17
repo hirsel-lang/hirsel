@@ -89,6 +89,22 @@ fn offline_resolve_member(
     }
 }
 
+/// The first thing an operator can fix locally before planning online.
+fn local_blocker(member: &str, root: &Value) -> Option<String> {
+    if let Some(why) = root["recipe_unresolved"].as_str() {
+        return Some(format!("{member}: {why}"));
+    }
+    let unbound = root["unbound_templates"].as_array()?;
+    Some(format!(
+        "{member}: bind a recipe for templates {}",
+        unbound
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
 fn mark_unchecked(env: &mut Envelope, unchecked: &[String], stack: bool) {
     env.result_mut()["unchecked"] = json!(unchecked);
     if unchecked.is_empty() {
@@ -168,6 +184,8 @@ pub(super) fn offline_plan(
         let mut roots = Vec::new();
         let mut unresolved = Vec::new();
         let mut stack_roots = Some(Vec::new());
+        let mut topology = Vec::new();
+        let mut blocker = None;
         let mut desired = None;
         for member in declaration.members() {
             let group = declaration
@@ -200,7 +218,7 @@ pub(super) fn offline_plan(
             let mut root = json!({
                 "group": member,
                 "role": if job { "Job" } else { "Root" },
-                "dependencies": dependencies,
+                "dependencies": dependencies.clone(),
                 "secrets": secrets,
             });
             let (registration, input) = offline_resolve_member(
@@ -219,6 +237,17 @@ pub(super) fn offline_plan(
                 unresolved.push(member.to_owned());
             }
             super::pitr::offline_retention_refusal(member, &registration)?;
+            topology.push(super::topology::offline_root(
+                member,
+                &registration,
+                spread.as_deref(),
+                &bounds.target,
+                &json!(dependencies),
+                &root,
+            ));
+            if blocker.is_none() {
+                blocker = local_blocker(member, &root);
+            }
             root["create"] = registration_json(&registration, spread.as_deref());
             roots.push(root);
             if input.is_none() {
@@ -262,6 +291,7 @@ pub(super) fn offline_plan(
             "roots": roots,
             "unresolved": unresolved,
         }));
+        super::topology::offline(topology, blocker, env);
         mark_unchecked(env, &unchecked, true);
         return Ok(());
     }
@@ -294,8 +324,18 @@ pub(super) fn offline_plan(
         &mut env.text,
     )?;
     super::pitr::offline_retention_refusal(single, &registration)?;
+    let root = super::topology::offline_root(
+        single,
+        &registration,
+        spread.as_deref(),
+        &bounds.target,
+        &json!([]),
+        &result,
+    );
+    let blocker = local_blocker(single, &result);
     result["create"] = registration_json(&registration, spread.as_deref());
     env.set_result(result);
+    super::topology::offline(vec![root], blocker, env);
     if input.is_none() {
         unchecked.push(single.to_owned());
     }
