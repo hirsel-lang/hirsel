@@ -39,7 +39,9 @@ SOURCES = ("hirsel.hcfg", "place.hirsel", "probe.hirsel", "workload.hirsel", "li
 MINTED = {"tier0": "Tier 0", "tier1": "Tier 1", "public": None}
 MINT = re.compile(r"^hirsel host: link to registration (\d+): (Tier [01])$")
 METHOD = {
-    "version": 2, "warmup": WARMUP, "samples": SAMPLES,
+    "version": 3, "warmup": WARMUP, "samples": SAMPLES,
+    "near_memory": BUILD_LIMIT, "apart_memory": BUILD_LIMIT,
+    "publication": "kit sources and locked recipe hashes, published in the deployment's compiler cache",
     "placement": "Hub caller; callee a class child, packed beside it (tier0, public) or in its own process (tier1)",
     "transport": "serial warm Wire over a places.wire link (tier0, tier1) or the public loopback route (public)",
     "disk": "Directory", "place_backend": "cranelift",
@@ -137,8 +139,8 @@ def render_app():
         '\n'
         '    app.new("cross-place", [\n'
         '        app.host(caller),\n'
-        f'        app.class(caller, "near", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: {BUILD_LIMIT}u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
-        f'        app.class(caller, "apart", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: {BUILD_LIMIT}u64, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
+        f'        app.class(caller, "near", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: {METHOD["near_memory"]}u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
+        f'        app.class(caller, "apart", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: {METHOD["apart_memory"]}u64, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
         '    ])\n'
         '}\n'
     )

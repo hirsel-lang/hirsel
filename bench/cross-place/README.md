@@ -43,7 +43,10 @@ Build the pinned kit with `root//bench/perf-canary:board-cross-place` on
 hashes, and carries no code store: a recipe that uses core work cursors
 assembles only against the compiler cache that checked its sources. Each
 deployment checks the kit's sources with the kit's toolchain, requires the
-two locked hashes, and gives the launcher that same cache. For a private local integration smoke, run
+two locked hashes, and gives the launcher that same cache.
+
+The row contracts hash the method: its version, both class memory allowances
+and the publication mode. A kit locked under another method is refused. For a private local integration smoke, run
 `python3 bench/cross-place/cross_place_bench.py smoke KIT OUTPUT`. It runs
 two warmup and three measured calls per workload and arm. The smoke needs
 local loopback sockets and a disk-backed temporary directory.
