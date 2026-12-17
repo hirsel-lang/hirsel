@@ -1693,13 +1693,15 @@
     jns .Lhex_emit\@
 .endm
 
-# dir_mkdtemp(dir, name) makes a 0700 directory named the prefix plus h{pid}x{n} in a
-# writable Dir and appends that suffix to the name. n starts at the monotonic clock and
-# moves past every taken name, at most 128 times. The new Dir opens beneath without links.
-.section .text.dir_mkdtemp,"ax"
+# dir_mktemp(dir, name, file) makes a 0700 directory, or with file a 0600 write-only file,
+# named the prefix plus h{pid}x{n} in a writable Dir and appends that suffix to the name. n
+# starts at the monotonic clock and moves past every taken name, at most 128 times. The new
+# Dir or HostFile opens beneath without links.
+.section .text.dir_mktemp,"ax"
     push rbp
     mov rbp, rsp
-    sub rsp, 4192
+    sub rsp, 4208
+    mov [rbp-104], rdx
     mov [rbp-8], rsi
     mov [rbp-16], rdi
     mov rax, 0x100000000
@@ -1755,6 +1757,9 @@
     mov [rbp-56], rdx
     xor eax, eax
     mov [rdx], al
+    mov rcx, [rbp-104]
+    test rcx, rcx
+    jnz .Ltemp_file
     mov rdi, [rbp-16]
     mov edi, edi
     mov rsi, rsp
@@ -1772,6 +1777,34 @@
     jnz .Ltemp_attempt
     mov rax, -11
     jmp .Ltemp_done
+.Ltemp_file:
+    mov QWORD PTR [rbp-80], 0x800c1  # O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
+    mov QWORD PTR [rbp-72], 384
+    mov QWORD PTR [rbp-64], 10       # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
+    mov rdi, [rbp-16]
+    mov edi, edi
+    mov rsi, rsp
+    lea rdx, [rbp-80]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    mov rcx, [rbp-32]
+    add rcx, 1
+    mov [rbp-32], rcx
+    cmp rax, -17
+    jne .Ltemp_file_made
+    mov rcx, [rbp-40]
+    sub rcx, 1
+    mov [rbp-40], rcx
+    jnz .Ltemp_attempt
+    mov rax, -11
+    jmp .Ltemp_done
+.Ltemp_file_made:
+    test rax, rax
+    js .Ltemp_done
+    mov rcx, 0x200000000
+    add rax, rcx
+    jmp .Ltemp_opened
 .Ltemp_made:
     test rax, rax
     js .Ltemp_done
