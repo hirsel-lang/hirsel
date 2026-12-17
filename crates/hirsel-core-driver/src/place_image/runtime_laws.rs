@@ -5,13 +5,10 @@ use hirsel_core_ir::address::Binding;
 use hirsel_core_ir::normal::PackedClosureBuilder;
 use hirsel_core_ir::release_recipe::BodyRef;
 
-#[test]
-fn startup_projection_checks_the_scoped_installed_provider() {
-    let dir = tempfile::tempdir().unwrap();
+fn scoped_release(dir: &Path, fixed: bool) -> VerifiedRelease {
     let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
     let entry = DefPath::from_full("runner@1/runner/dev_fixture").unwrap();
-    let mut request =
-        CheckRequest::program(&core.join("programs/runner"), &core, dir.path()).unwrap();
+    let mut request = CheckRequest::program(&core.join("programs/runner"), &core, dir).unwrap();
     request.entry = Some(entry.clone());
     let runner = request
         .inputs
@@ -19,8 +16,19 @@ fn startup_projection_checks_the_scoped_installed_provider() {
         .iter_mut()
         .find(|p| p.package == entry.0.package)
         .unwrap();
+    let mut file = core.join("../crates/hirsel-cli/src/testdata/dev_place.hirsel");
+    if fixed {
+        let source = std::fs::read_to_string(&file).unwrap();
+        let frozen = source.replace(
+            r#"HasArg("inspect-held", dev_fixture_closed(false), dev_fixture_closed(true))"#,
+            "Fixed(dev_fixture_closed(true))",
+        );
+        assert_ne!(source, frozen);
+        file = dir.join("dev_place.hirsel");
+        std::fs::write(&file, frozen).unwrap();
+    }
     runner.sources.push(hirsel_core_resolve::ModuleSource::disk(
-        core.join("../crates/hirsel-cli/src/testdata/dev_place.hirsel"),
+        file,
         vec!["runner".into()],
         false,
     ));
@@ -40,31 +48,108 @@ fn startup_projection_checks_the_scoped_installed_provider() {
         PathBuf::new(),
         crate::native::Link::Driver(PathBuf::new()),
         PathBuf::new(),
-        dir.path().join("cas"),
+        dir.join("cas"),
     );
-    let store = CodeStore::new(dir.path().join("code"));
+    let store = CodeStore::new(dir.join("code"));
     let reached = product.reachable_recipe(&entry, &options).unwrap();
     let (root, _) = product
         .publish_recipe(&entry, &reached, &options, &store, 16 << 20)
         .unwrap();
     drop(reached);
     drop(product);
-    let mut release = admit_local(
+    admit_local(
         compiler,
         &store,
         root,
         &local_admission_limits(),
         &NativeSemantics,
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn fixed_wire_keeps_the_serving_root_without_a_development_supplier() {
+    let dir = tempfile::tempdir().unwrap();
+    let release = scoped_release(dir.path(), true);
+    assert!(matches!(
+        release.recipe().serve().unwrap().role,
+        wire::Role::Serve(wire::Serve::Place(_))
+    ));
+    assert!(release.checked_startup().unwrap().is_none());
+}
+
+#[test]
+fn startup_projection_checks_the_scoped_installed_provider() {
+    use dev_config::{DevProvider, StartupPlan};
+    let dir = tempfile::tempdir().unwrap();
+    let mut release = scoped_release(dir.path(), false);
     let mut export = release.serving(true, None, |_| ());
     let source = release.source();
     let startup = dev_config::project(release.recipe(), &export, &source)
         .unwrap()
         .unwrap();
+    assert!(matches!(
+        startup.plan.dev_provider(),
+        Some(DevProvider::Wire)
+    ));
+    assert!(startup.supply.input_kinds().is_empty());
     assert!(
-        matches!(startup.plan, dev_config::StartupPlan::HasArg { flag, .. } if flag == "inspect-held")
+        export
+            .units
+            .keys()
+            .any(|id| id.definition.0.name == "checked_dev_wire_bootstrap")
     );
+    assert!(
+        !export
+            .units
+            .keys()
+            .any(|id| id.definition.0.name == "capture_dev_mint")
+    );
+    for (args, expected) in [(vec!["inspect-held".to_string()], 0), (vec![], 1)] {
+        let (arm, selected) = startup.plan.select(&args).unwrap();
+        assert_eq!(arm, expected);
+        assert!(selected.is_unit_wire());
+        assert_eq!(selected.triggers.is_some(), arm == 1);
+        assert_eq!(selected.attempt.is_some(), arm == 1);
+        assert!(
+            startup
+                .supply
+                .initialize(5, arm, selected.n_place, 1000, &[])
+                .is_some()
+        );
+        assert!(
+            startup
+                .supply
+                .initialize(5, arm, selected.n_place, 1000, &[1])
+                .is_none()
+        );
+    }
+    let StartupPlan::HasArg { flag, yes, no } = &startup.plan else {
+        panic!("expected two scoped startup arms")
+    };
+    let refuses = |yes, no| {
+        let changed = StartupPlan::HasArg {
+            flag: flag.clone(),
+            yes,
+            no,
+        };
+        assert!(changed.dev_provider().is_none());
+    };
+    let mut wrong = yes.clone();
+    wrong.wire.as_mut().unwrap().limits[0].1 = 0;
+    refuses(wrong, no.clone());
+    let mut wrong = no.clone();
+    wrong.attempt = None;
+    refuses(yes.clone(), wrong);
+    let mut wrong = no.clone();
+    wrong.triggers = None;
+    refuses(yes.clone(), wrong);
+    let mut wrong = no.clone();
+    wrong.triggers.as_mut().unwrap().entries[0].granted = false;
+    refuses(yes.clone(), wrong);
+    let mut wrong = no.clone();
+    wrong.bind.as_mut().unwrap().slots.push(0);
+    refuses(yes.clone(), wrong);
 
     let wrapper = export
         .units

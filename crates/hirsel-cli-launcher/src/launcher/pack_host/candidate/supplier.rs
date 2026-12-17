@@ -47,11 +47,13 @@ pub(super) enum Input {
     Unit,
     Random,
     Bind(Bind),
+    Wire(u64),
 }
 
 enum Funded {
     Words(Option<u64>),
     Bind(Bind),
+    Wire(u64),
 }
 
 impl Input {
@@ -67,6 +69,7 @@ impl Input {
                 Ok(Funded::Words(Some(seed)))
             }
             Self::Bind(bind) => Ok(Funded::Bind(bind)),
+            Self::Wire(generation) => Ok(Funded::Wire(generation)),
         }
     }
 }
@@ -98,6 +101,14 @@ unsafe impl Supplier for Issuer {
         let grants;
         let inputs = match input.get() {
             Some(Funded::Words(seed)) => seed.as_slice(),
+            Some(Funded::Wire(generation)) => {
+                // SAFETY: the serving task pins both the run and its launch through take.
+                let launch = unsafe { (*ctx).run.as_ref().and_then(|run| run.launch.as_ref()) };
+                if launch.is_none_or(|launch| launch.serving_generation() != *generation) {
+                    return unsafe { no_entry(ctx) };
+                }
+                &[]
+            }
             Some(Funded::Bind(bind)) => {
                 // SAFETY: single take runs on the resident task with its pinned Config.
                 let Some(words) = (unsafe { (*ctx).run.as_ref().and_then(|run| bind.words(run)) })
@@ -188,9 +199,7 @@ pub(in super::super) fn startup(
     image: &PackedImage,
     plan: &LaunchPlan,
 ) -> Result<Startup, Error> {
-    let (expected, _) = image
-        .dev_constructor()
-        .ok_or("missing development constructor")?;
+    let (expected, _) = image.dev_constructor().ok_or(NO_SUPPLIER)?;
     Ok(Startup::read_packed(
         &hirsel_core_driver::code_store::CodeStore::new(code),
         root,
@@ -215,6 +224,12 @@ enum Profile {
         generation: u64,
         binding: hirsel_mod::DevBinding,
     },
+    Wire {
+        generation: u64,
+        binding: hirsel_mod::DevBinding,
+        arm: u64,
+        attempts: bool,
+    },
 }
 
 impl Policy {
@@ -229,26 +244,47 @@ impl Policy {
             return None;
         }
         let kinds = startup.supply.input_kinds();
-        let input = match &self.profile {
-            Profile::Bind {
-                generation,
-                binding,
-            } => {
-                let DevProvider::Bind(closed) = startup.plan.dev_provider()? else {
+        let input = match (&self.profile, startup.plan.dev_provider()?) {
+            (
+                Profile::Wire {
+                    generation,
+                    binding,
+                    arm: admitted,
+                    attempts,
+                },
+                DevProvider::Wire,
+            ) => {
+                if *generation == 0
+                    || startup.binding != *binding
+                    || arm != *admitted
+                    || !kinds.is_empty()
+                    || selected.triggers.is_some() != *attempts
+                    || selected.attempt.is_some() != *attempts
+                {
                     return None;
-                };
+                }
+                Input::Wire(*generation)
+            }
+            (
+                Profile::Bind {
+                    generation,
+                    binding,
+                },
+                DevProvider::Bind(closed),
+            ) => {
                 if startup.binding != *binding {
                     return None;
                 }
                 Input::Bind(Bind::check(*generation, plan, closed, kinds)?)
             }
-            Profile::Hub(grants) => {
+            (Profile::Hub(grants), DevProvider::Standard) => {
                 match (Grants::provider(grants.as_ref(), selected, plan)?, kinds) {
                     (Input::Unit, []) => Input::Unit,
                     (Input::Random, [SupplyInput::Word]) => Input::Random,
                     _ => return None,
                 }
             }
+            _ => return None,
         };
         Some((arm, input))
     }
@@ -267,21 +303,29 @@ pub(in super::super) fn policy(
         .into_iter()
         .map(String::from_utf8)
         .collect::<Result<Vec<_>, _>>()?;
-    let (_, selected) = startup.plan.select(&arguments)?;
+    let (arm, selected) = startup.plan.select(&arguments)?;
     let policy = Policy {
         arguments,
         generation: launch.generation,
-        profile: if matches!(startup.plan.dev_provider(), Some(DevProvider::Bind(_))) {
-            Profile::Bind {
+        profile: match startup.plan.dev_provider() {
+            Some(DevProvider::Wire) => Profile::Wire {
                 generation: *generation,
                 binding: startup.binding,
-            }
-        } else {
-            Profile::Hub(Grants::read(&launch.child(), serve))
+                arm,
+                attempts: selected.attempt.is_some(),
+            },
+            Some(DevProvider::Bind(_)) => Profile::Bind {
+                generation: *generation,
+                binding: startup.binding,
+            },
+            Some(DevProvider::Standard) => Profile::Hub(Grants::read(&launch.child(), serve)),
+            None => return Ok(None),
         },
     };
     if policy.check(startup, plan, n_place).is_some() {
         Ok(Some(policy))
+    } else if matches!(policy.profile, Profile::Wire { .. }) {
+        Err("no authorized development Wire provider".into())
     } else if matches!(policy.profile, Profile::Bind { .. }) {
         Err("no authorized development Bind and HTTP fallback provider".into())
     } else if selected.hub.is_some() && selected.all_non_hub_siblings_absent() {
@@ -395,7 +439,9 @@ impl Source for Local {
         }
         // Fund only this admitted image. No entropy reads on Describe, during
         // policy checks, under the cut lock or on the guest stack.
-        let bind = matches!(provider, Input::Bind(_));
+        let http = matches!(provider, Input::Bind(_));
+        let wire = http || matches!(provider, Input::Wire(_));
+        let attempts = matches!(self.policy.profile, Profile::Wire { attempts: true, .. });
         let funded = provider
             .acquire()
             .map_err(|why| Unstaged::Failed(format!("development provider: {why}")))?;
@@ -404,11 +450,11 @@ impl Source for Local {
         Ok(Admission {
             request: request.clone(),
             owner,
-            wire: bind == selected.wire.is_some(),
-            http: bind == selected.http.is_some(),
-            trigger: selected.triggers.is_none(),
-            attempt: selected.attempt.is_none(),
-            bind: bind == selected.bind.is_some(),
+            wire: wire == selected.wire.is_some(),
+            http: http == selected.http.is_some(),
+            trigger: attempts == selected.triggers.is_some(),
+            attempt: attempts == selected.attempt.is_some(),
+            bind: wire == selected.bind.is_some(),
             claim: selected.claim.is_none(),
             member: selected.members.is_none(),
         })

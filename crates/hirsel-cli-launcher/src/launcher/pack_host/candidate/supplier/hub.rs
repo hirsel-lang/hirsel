@@ -145,3 +145,64 @@ impl Grants {
         Some(Input::Random)
     }
 }
+
+#[test]
+fn hub_seed_requires_the_catalog_schema_and_cannot_supply_wire() {
+    use super::{Profile, Supply, laws::starter, unit_policy};
+    use hirsel_core_driver::native::recipe_build::dev_config::{EntryFact, GroupFact, StartupPlan};
+    let (_, mut startup, launch) = starter();
+    let StartupPlan::Fixed(fixed) = &mut startup.plan else {
+        unreachable!()
+    };
+    fixed.http = None;
+    fixed.wire = None;
+    fixed.call = fixed.bind.take();
+    fixed.call.as_mut().unwrap().slots = vec![4];
+    fixed.needs.truncate(1);
+    let need = &mut fixed.needs[0];
+    need.slot = 4;
+    need.kind = "Random".into();
+    need.purpose = "call".into();
+    need.operations = vec!["random".into()];
+    let schema = br#""long""#.to_vec();
+    let fingerprint = 0xd054e14493f41db7u64.to_le_bytes(); // Avro "long"
+    let key = [b"/consult(".as_slice(), &fingerprint, &fingerprint, &[0]].concat();
+    fixed.hub = Some(GroupFact {
+        mode: "Hub".into(),
+        entries: vec![EntryFact {
+            path: b"consult".to_vec(),
+            granted: true,
+            schema: schema.clone(),
+            host: Some((HostDirection::ToHub, key.clone(), schema.clone())),
+        }],
+        identities: vec![],
+        routes: vec![],
+        limits: vec![],
+        slots: vec![4],
+    });
+    fixed.validate().unwrap();
+    let module = hirsel_core_ir::text::parse(r#"core v1
+type t0 = own "Option[u64]" send | None { } | Some { 0: u64 }
+type t1 = own "DevSupply[u64]" send { handle: u64, arm: u64, bytes_max: u64, steps: u64, inputs: t0 }
+"#).unwrap();
+    startup.supply = Supply::checked(&module, hirsel_core_ir::TypeId(1), &startup.plan).unwrap();
+    let mut policy = unit_policy();
+    assert!(policy.check(&startup, &launch, 4096).is_none());
+    policy.profile = Profile::Hub(Some(Grants {
+        entries: BTreeMap::from([(key, (schema.clone(), schema))]),
+    }));
+    assert!(matches!(
+        policy.check(&startup, &launch, 4096),
+        Some((0, Input::Random))
+    ));
+    let mut wire = super::laws::unit_wire();
+    assert!(policy.check(&wire, &launch, 4096).is_none());
+    wire.supply = startup.supply.clone();
+    assert!(policy.check(&wire, &launch, 4096).is_none());
+    let StartupPlan::Fixed(fixed) = &mut startup.plan else {
+        unreachable!()
+    };
+    fixed.hub.as_mut().unwrap().entries[0].schema.push(0);
+    assert!(policy.check(&startup, &launch, 4096).is_none());
+    super::RANDOM_DRAWS.with_borrow(|draws| assert!(draws.is_empty()));
+}

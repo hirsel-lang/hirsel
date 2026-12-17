@@ -59,7 +59,11 @@ pub(in super::super) fn project(
     let literal = load(&configure)?;
     let (plan, digest) = frozen_plan(&literal, None)?;
     let dev_provider = plan.dev_provider();
-    let bind = matches!(dev_provider, Some(DevProvider::Bind(_)));
+    const BOOTSTRAPS: [&str; 3] = [
+        "checked_dev_bootstrap",
+        "checked_dev_bind_bootstrap",
+        "checked_dev_wire_bootstrap",
+    ];
     let mut provider = None;
     let mut constructor = None;
     let mut supply = None;
@@ -78,7 +82,7 @@ pub(in super::super) fn project(
             if matches!(plan, StartupPlan::NoService) {
                 return Err(invalid("NoService reaches a serving function"));
             }
-        } else if !runner("checked_dev_bootstrap") && !runner("checked_dev_bind_bootstrap") {
+        } else if !BOOTSTRAPS.into_iter().any(runner) {
             continue;
         }
         startup_targets.insert(address);
@@ -163,17 +167,17 @@ pub(in super::super) fn project(
                     ));
                 }
             } else if caller == 0
-                && (callee("checked_dev_bootstrap") || callee("checked_dev_bind_bootstrap"))
+                && BOOTSTRAPS.into_iter().any(callee)
                 && crate::placement::runner_member(
                     &id.definition,
                     "dev_provider",
                     toolchain(&id.definition.0.package),
                 )
             {
-                if bind != callee("checked_dev_bind_bootstrap") {
+                if !dev_provider.is_some_and(|provider| callee(provider.bootstrap())) {
                     return Err(invalid("development bootstrap differs from startup plan"));
                 }
-                let descriptors = if bind {
+                let descriptors = if !matches!(dev_provider, Some(DevProvider::Standard)) {
                     args
                 } else {
                     let [rest @ .., Arg::Value(capture)] = args else {

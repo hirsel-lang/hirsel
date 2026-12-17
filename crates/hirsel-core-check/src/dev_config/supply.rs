@@ -88,6 +88,12 @@ impl Supply {
         if none.name != "None" || !none.fields.is_empty() || some.name != "Some" {
             return None;
         }
+        if matches!(provider, DevProvider::Wire)
+            && !matches!(payload.ty, FieldTy::Inline(id) if module.types[id.index()].name == "()"
+                && matches!(&module.types[id.index()].body, LayoutBody::Record(fields) if fields.is_empty()))
+        {
+            return None;
+        }
         let recipes = hirsel_core_layout::compute(&module.types).ok()?;
         let recipe = &recipes[row.index()];
         let Layout::Fixed(layout) = &recipe.layout else {

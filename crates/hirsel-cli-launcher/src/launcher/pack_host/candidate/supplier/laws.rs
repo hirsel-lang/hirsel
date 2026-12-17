@@ -10,7 +10,7 @@ use hirsel_core_net::{LaunchBinding, LaunchParameter, MaskedGrant};
 use hirsel_rt_kernel::{entry::Grant, process::Config};
 use std::ptr;
 
-fn starter() -> (Policy, Startup, LaunchPlan) {
+pub(super) fn starter() -> (Policy, Startup, LaunchPlan) {
     let group = |mode: &str, slots| GroupFact {
         mode: mode.into(),
         identities: vec![],
@@ -105,6 +105,24 @@ type t2 = own "DevSupply[ServeInputs]" send { handle: u64, arm: u64, bytes_max: 
     (policy, startup, launch)
 }
 
+fn check_binding(policy: &Policy, startup: &mut Startup, launch: &LaunchPlan) {
+    let binding = startup.binding;
+    for hash in 0..5 {
+        startup.binding = binding;
+        let b = &mut startup.binding;
+        [
+            &mut b.config,
+            &mut b.constructor,
+            &mut b.table,
+            &mut b.supply,
+            &mut b.output,
+        ][hash]
+            .0[0] ^= 1;
+        assert!(policy.check(startup, launch, 4096).is_none());
+    }
+    startup.binding = binding;
+}
+
 #[test]
 fn bind_open_requires_the_frozen_identity_and_ordered_read_only_grants() {
     let (policy, mut startup, mut launch) = starter();
@@ -134,21 +152,7 @@ fn bind_open_requires_the_frozen_identity_and_ordered_read_only_grants() {
     launch.parameters.swap(3, 8);
     assert!(!accepts(&launch));
     launch.parameters.swap(3, 8);
-    let binding = startup.binding;
-    for hash in 0..5 {
-        startup.binding = binding;
-        let b = &mut startup.binding;
-        [
-            &mut b.config,
-            &mut b.constructor,
-            &mut b.table,
-            &mut b.supply,
-            &mut b.output,
-        ][hash]
-            .0[0] ^= 1;
-        assert!(policy.check(&startup, &launch, 4096).is_none());
-    }
-    startup.binding = binding;
+    check_binding(&policy, &mut startup, &launch);
     let StartupPlan::Fixed(plan) = &mut startup.plan else {
         unreachable!()
     };
@@ -172,23 +176,67 @@ unsafe extern "C" fn observe(
     0
 }
 
+fn issuer(policy: &Policy, startup: &Startup, plan: &LaunchPlan) -> Issuer {
+    let (arm, provider) = policy.check(startup, plan, 4096).unwrap();
+    Issuer {
+        relay: Arc::default(),
+        handle: AtomicU64::new(0),
+        entry: Some(observe),
+        supply: Some(Prepared {
+            supply: startup.supply.clone(),
+            arm,
+            n_place: 4096,
+            input: Arc::new(OnceLock::from(provider.acquire().unwrap())),
+        }),
+    }
+}
+
+fn config(launch: &Metadata) -> Config {
+    unsafe extern "C" fn silent(_: *mut u8, _: *const u8, _: usize) {}
+    Config {
+        root_limit: 1 << 20,
+        args: ptr::null(),
+        args_len: 0,
+        grants: ptr::null(),
+        grants_len: 0,
+        provider: ptr::null(),
+        state: ptr::null_mut(),
+        diagnostic: silent,
+        describe: None,
+        scheduler: Default::default(),
+        stop_fd: 2,
+        capabilities: ptr::null(),
+        capabilities_len: 0,
+        close_grants: None,
+        launch,
+        describe_output: None,
+    }
+}
+
+fn check_take(issuer: &Issuer, run: &Config, expected: Option<[u64; 8]>) {
+    let mut ctx = hirsel_rt_kernel::context::new(1 << 20);
+    hirsel_rt_kernel::causes::task_start(&mut ctx).unwrap();
+    ctx.run = run;
+    let mut out = [0u64; 8];
+    // SAFETY: the tables and output live through take. The observer never reads the table.
+    let status = unsafe { issuer.take(&mut ctx, (&raw mut out).cast(), ptr::null_mut(), 9) };
+    if let Some(expected) = expected {
+        assert_eq!(status, 0);
+        assert_eq!(out, expected);
+    } else {
+        assert_eq!(status, 1);
+        assert_eq!(out, [0; 8]);
+        let message = ctx.causes.iter().next().unwrap().message().unwrap();
+        // SAFETY: the live cause owns its message through this comparison.
+        let bytes = unsafe { std::slice::from_raw_parts(message.data, message.len as usize) };
+        assert_eq!(bytes, b"NoEntry");
+    }
+}
+
 #[test]
 fn take_only_delivers_the_resident_generations_grants_once() {
     let (policy, startup, plan) = starter();
-    let issue = || {
-        let (arm, provider) = policy.check(&startup, &plan, 4096).unwrap();
-        Issuer {
-            relay: Arc::default(),
-            handle: AtomicU64::new(0),
-            entry: Some(observe),
-            supply: Some(Prepared {
-                supply: startup.supply.clone(),
-                arm,
-                n_place: 4096,
-                input: Arc::new(OnceLock::from(provider.acquire().unwrap())),
-            }),
-        }
-    };
+    let issue = || issuer(&policy, &startup, &plan);
     let grant = |kind: GrantKind, handle| Grant {
         kind: kind as u8,
         provider: ptr::null(),
@@ -205,62 +253,30 @@ fn take_only_delivers_the_resident_generations_grants_once() {
     let web = DIR_READ_ONLY | 4;
     let grants = [2, web, 1, 5, 0, 0, 0, 0, 3];
     let launch = Metadata::source("test", 4096, false).with_serving_generation(7);
-    unsafe extern "C" fn silent(_: *mut u8, _: *const u8, _: usize) {}
-    let mut config = Config {
-        root_limit: 1 << 20,
-        args: ptr::null(),
-        args_len: 0,
-        grants: grants.as_ptr(),
-        grants_len: grants.len(),
-        provider: ptr::null(),
-        state: ptr::null_mut(),
-        diagnostic: silent,
-        describe: None,
-        scheduler: Default::default(),
-        stop_fd: 2,
-        capabilities: caps.as_ptr(),
-        capabilities_len: caps.len(),
-        close_grants: None,
-        launch: &launch,
-        describe_output: None,
-    };
-    let take = |issuer: &Issuer, run: &Config, expected: u8| {
-        let mut ctx = hirsel_rt_kernel::context::new(1 << 20);
-        hirsel_rt_kernel::causes::task_start(&mut ctx).unwrap();
-        ctx.run = run;
-        let mut out = [0u64; 8];
-        // SAFETY: the tables and output live through take. The observer never reads the table.
-        let status = unsafe { issuer.take(&mut ctx, (&raw mut out).cast(), ptr::null_mut(), 9) };
-        assert_eq!(status, expected);
-        if expected == 0 {
-            let steps = hirsel_core_ids::ComptimeEnvelope::default().steps;
-            let expected = startup
-                .supply
-                .initialize(9, 0, 4096, steps, &[web, 5, 3])
-                .unwrap();
-            assert_eq!(out, expected);
-        } else {
-            assert_eq!(out, [0; 8]);
-            let message = ctx.causes.iter().next().unwrap().message().unwrap();
-            // SAFETY: the live cause owns its message through this comparison.
-            let bytes = unsafe { std::slice::from_raw_parts(message.data, message.len as usize) };
-            assert_eq!(bytes, b"NoEntry");
-        }
-    };
+    let mut config = config(&launch);
+    config.grants = grants.as_ptr();
+    config.grants_len = grants.len();
+    config.capabilities = caps.as_ptr();
+    config.capabilities_len = caps.len();
+    let steps = hirsel_core_ids::ComptimeEnvelope::default().steps;
+    let expected = startup
+        .supply
+        .initialize(9, 0, 4096, steps, &[web, 5, 3])
+        .unwrap();
     let valid = issue();
-    take(&valid, &config, 0);
-    take(&valid, &config, 1);
+    check_take(&valid, &config, Some(expected));
+    check_take(&valid, &config, None);
     let stale = Metadata::source("test", 4096, false).with_serving_generation(6);
     config.launch = &stale;
-    take(&issue(), &config, 1);
+    check_take(&issue(), &config, None);
     config.launch = &launch;
     let mut wrong = grants;
     wrong.swap(3, 8);
     config.grants = wrong.as_ptr();
-    take(&issue(), &config, 1);
+    check_take(&issue(), &config, None);
     config.grants = grants.as_ptr();
     config.grants_len = 8;
-    take(&issue(), &config, 1);
+    check_take(&issue(), &config, None);
     config.grants_len = grants.len();
     let mut writable = caps;
     writable[3].handle = 14;
@@ -268,5 +284,133 @@ fn take_only_delivers_the_resident_generations_grants_once() {
     changed[1] = 4;
     config.grants = changed.as_ptr();
     config.capabilities = writable.as_ptr();
-    take(&issue(), &config, 1);
+    check_take(&issue(), &config, None);
+}
+
+pub(super) fn unit_wire() -> Startup {
+    use hirsel_core_driver::native::recipe_build::dev_config::EntryFact;
+    let (_, starter, _) = starter();
+    let StartupPlan::Fixed(mut yes) = starter.plan else {
+        unreachable!()
+    };
+    yes.needs.clear();
+    yes.http = None;
+    yes.bind.as_mut().unwrap().slots.clear();
+    let mut no = yes.clone();
+    no.triggers = Some(GroupFact {
+        mode: "Triggers".into(),
+        entries: vec![EntryFact {
+            path: vec![31],
+            schema: vec![32],
+            granted: true,
+            host: None,
+        }],
+        identities: vec![],
+        routes: vec![],
+        limits: vec![],
+        slots: vec![],
+    });
+    no.attempt = Some(MintFact {
+        identity: vec![33],
+        mint_bytes: 4096,
+        mint_steps: 128,
+        slots: vec![],
+    });
+    yes.validate().unwrap();
+    no.validate().unwrap();
+    let plan = StartupPlan::HasArg {
+        flag: "inspect".into(),
+        yes,
+        no,
+    };
+    let module = hirsel_core_ir::text::parse(
+        r#"core v1
+type t0 = own "()" send { }
+type t1 = own "Option[()]" send | None { } | Some { 0: t0 }
+type t2 = own "DevSupply[()]" send { handle: u64, arm: u64, bytes_max: u64, steps: u64, inputs: t1 }
+"#,
+    )
+    .unwrap();
+    Startup {
+        binding: starter.binding,
+        supply: Supply::checked(&module, hirsel_core_ir::TypeId(2), &plan).unwrap(),
+        plan,
+    }
+}
+
+fn wire_launch(args: Vec<String>) -> crate::launcher::session::Launch {
+    use crate::launcher::session::{Launch, Mode, tests::serve_fixture};
+    Launch {
+        group: crate::launcher::laws::group(),
+        assembly: vec![],
+        args,
+        mode: Mode::Serving(7, serve_fixture(1, None)),
+        recording: None,
+        generation: [42; 32],
+        place: None,
+        seat: None,
+        memory: None,
+        net_allowances: None,
+        core_allowances: None,
+    }
+}
+
+#[test]
+fn wire_delivers_only_the_selected_unit_arm_once_in_its_serving_generation() {
+    let startup = unit_wire();
+    let plan = super::super::laws::plan();
+    let live = Metadata::source("test", 4096, false).with_serving_generation(7);
+    let stale = Metadata::source("test", 4096, false).with_serving_generation(6);
+    for (arm, args) in [(0, vec!["inspect".into()]), (1, vec![])] {
+        let launch = wire_launch(args);
+        let mut policy = policy(&launch, &startup, &plan, 4096).unwrap().unwrap();
+        assert_eq!(policy.generation, launch.generation);
+        let current = issuer(&policy, &startup, &plan);
+        let steps = hirsel_core_ids::ComptimeEnvelope::default().steps;
+        let expected = startup.supply.initialize(9, arm, 4096, steps, &[]).unwrap();
+        check_take(&current, &config(&live), Some(expected));
+        check_take(&current, &config(&live), None);
+        check_take(&issuer(&policy, &startup, &plan), &config(&stale), None);
+        policy.arguments = if arm == 0 {
+            vec![]
+        } else {
+            vec!["inspect".into()]
+        };
+        assert!(policy.check(&startup, &plan, 4096).is_none());
+    }
+    RANDOM_DRAWS.with_borrow(|draws| assert!(draws.is_empty()));
+}
+
+#[test]
+fn wire_refuses_changed_binding_mixed_arms_wrong_supply_and_fixed_edits() {
+    let mut startup = unit_wire();
+    let plan = super::super::laws::plan();
+    let launch = wire_launch(vec![]);
+    let active = policy(&launch, &startup, &plan, 4096).unwrap().unwrap();
+    let denied = |candidate: &Startup| active.check(candidate, &plan, 4096).is_none();
+    assert!(unit_policy().check(&startup, &plan, 4096).is_none());
+    check_binding(&active, &mut startup, &plan);
+    let unit = std::mem::replace(&mut startup.supply, starter().1.supply);
+    assert!(denied(&startup));
+    startup.supply = unit;
+    let StartupPlan::HasArg { yes, no, .. } = startup.plan.clone() else {
+        unreachable!()
+    };
+    for arm in [yes, no] {
+        startup.plan = StartupPlan::Fixed(arm);
+        assert!(denied(&startup));
+        assert!(policy(&launch, &startup, &plan, 4096).unwrap().is_none());
+    }
+    for selected in [true, false] {
+        let mut mixed = unit_wire();
+        let StartupPlan::HasArg { yes, no, .. } = &mut mixed.plan else {
+            unreachable!()
+        };
+        if selected {
+            no.attempt = None;
+        } else {
+            yes.claim = no.attempt.clone();
+        }
+        assert!(denied(&mixed));
+    }
 }

@@ -145,6 +145,11 @@ pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Resu
         return Err(invalid());
     };
     let p = input.ty;
+    if matches!(dev, DevProvider::Wire)
+        && let Some(ty) = [s, a, p].into_iter().find(|&ty| ty != UNIT)
+    {
+        return Err(unsupported(program, ty));
+    }
     let inputs = input_kinds(program, p)?;
     if let DevProvider::Bind(closed) = dev {
         if s != g || a != UNIT {
@@ -212,16 +217,14 @@ pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Resu
             .map_err(io::Error::other)
     };
     let wrapper = closed(&path("dev_provider"), &[g, h, p])?;
-    let (bootstrap, capture) = if matches!(dev, DevProvider::Bind(_)) {
-        (
-            closed(&path("checked_dev_bind_bootstrap"), &[g, h, p])?,
-            None,
-        )
-    } else {
-        (
-            closed(&path("checked_dev_bootstrap"), &[g, h, s, a, p])?,
+    let bootstrap = path(dev.bootstrap());
+    let (bootstrap, capture) = match dev {
+        DevProvider::Bind(_) => (closed(&bootstrap, &[g, h, p])?, None),
+        DevProvider::Wire => (closed(&bootstrap, &[g, h])?, None),
+        DevProvider::Standard => (
+            closed(&bootstrap, &[g, h, s, a, p])?,
             Some(closed(&path("capture_dev_mint"), &[g, h, s])?),
-        )
+        ),
     };
     let mut descriptors = Vec::new();
     for selection in [&place.schema, &place.configure, &provider] {

@@ -89,8 +89,10 @@ pub(super) struct Resident {
     binding: Option<Binding>,
 }
 
+const NO_SUPPLIER: &str = "the candidate has no authorized supplier for this generation";
+
 fn denied() -> Unstaged {
-    Unstaged::Failed("the candidate has no authorized supplier for this generation".into())
+    Unstaged::Failed(NO_SUPPLIER.into())
 }
 
 pub(super) struct Lease {

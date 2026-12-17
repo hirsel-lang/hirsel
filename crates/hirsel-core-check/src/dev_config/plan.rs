@@ -209,8 +209,53 @@ impl ClosedPlan {
         Ok(())
     }
 
+    fn deadline_bind(&self) -> Option<(&GroupFact, &MintFact)> {
+        let wire = self.wire.as_ref()?;
+        let bind = self.bind.as_ref()?;
+        (wire.mode == "DeadlineOnly"
+            && matches!(wire.identities.as_slice(), [id] if !id.is_empty())
+            && wire.slots.is_empty()
+            && wire.routes.is_empty()
+            && wire.entries.is_empty()
+            && matches!(wire.limits.as_slice(), [(bytes, _), (steps, _)] if bytes == "bind_bytes" && steps == "bind_steps")
+            && self.hub.is_none()
+            && self.call.is_none()
+            && self.claim.is_none()
+            && self.members.is_none()).then_some((wire, bind))
+    }
+
+    pub fn is_unit_wire(&self) -> bool {
+        let Some((wire, bind)) = self.deadline_bind() else {
+            return false;
+        };
+        if !self.needs.is_empty()
+            || self.http.is_some()
+            || !bind.slots.is_empty()
+            || wire.limits.iter().any(|(_, value)| *value == 0)
+        {
+            return false;
+        }
+        match (&self.triggers, &self.attempt) {
+            (None, None) => true,
+            (Some(group), Some(attempt)) => {
+                group.mode == "Triggers"
+                    && group.identities.is_empty()
+                    && group.routes.is_empty()
+                    && group.limits.is_empty()
+                    && group.slots.is_empty()
+                    && !group.entries.is_empty()
+                    && group
+                        .entries
+                        .iter()
+                        .all(|entry| entry.granted && entry.host.is_none())
+                    && attempt.slots.is_empty()
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_bind_fallback(&self) -> bool {
-        let (Some(wire), Some(http), Some(bind)) = (&self.wire, &self.http, &self.bind) else {
+        let (Some(http), Some((_, bind))) = (&self.http, self.deadline_bind()) else {
             return false;
         };
         let expected = [
@@ -229,24 +274,14 @@ impl ClosedPlan {
                         && need.purpose == purpose
                         && need.operations == [op]
                 })
-            && wire.mode == "DeadlineOnly"
-            && wire.identities.len() == 1
-            && wire.slots.is_empty()
-            && wire.routes.is_empty()
-            && wire.entries.is_empty()
-            && matches!(wire.limits.as_slice(), [(bytes, _), (steps, _)] if bytes == "bind_bytes" && steps == "bind_steps")
             && http.mode == "HTTP"
             && http.slots == [1, 8]
             && http.identities.is_empty()
             && http.routes.is_empty()
             && http.entries.is_empty()
             && bind.slots == [3]
-            && self.hub.is_none()
-            && self.call.is_none()
             && self.triggers.is_none()
             && self.attempt.is_none()
-            && self.claim.is_none()
-            && self.members.is_none()
     }
 
     pub fn all_non_hub_siblings_absent(&self) -> bool {
@@ -263,18 +298,34 @@ impl ClosedPlan {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DevProvider<'a> {
     Standard,
+    Wire,
     Bind(&'a ClosedPlan),
+}
+
+impl DevProvider<'_> {
+    pub fn bootstrap(self) -> &'static str {
+        match self {
+            Self::Standard => "checked_dev_bootstrap",
+            Self::Wire => "checked_dev_wire_bootstrap",
+            Self::Bind(_) => "checked_dev_bind_bootstrap",
+        }
+    }
 }
 
 impl StartupPlan {
     pub fn dev_provider(&self) -> Option<DevProvider<'_>> {
-        let standard = |p: &ClosedPlan| p.needs.is_empty() || p.all_non_hub_siblings_absent();
         match self {
             Self::NoService => None,
             Self::Fixed(p) if p.is_bind_fallback() => Some(DevProvider::Bind(p)),
-            Self::Fixed(p) => standard(p).then_some(DevProvider::Standard),
+            Self::Fixed(p) => p
+                .all_non_hub_siblings_absent()
+                .then_some(DevProvider::Standard),
+            Self::HasArg { yes, no, .. } if yes.is_unit_wire() && no.is_unit_wire() => {
+                Some(DevProvider::Wire)
+            }
             Self::FirstValue { yes, no, .. } | Self::HasArg { yes, no, .. } => {
-                (standard(yes) || standard(no)).then_some(DevProvider::Standard)
+                (yes.all_non_hub_siblings_absent() && no.all_non_hub_siblings_absent())
+                    .then_some(DevProvider::Standard)
             }
         }
     }
