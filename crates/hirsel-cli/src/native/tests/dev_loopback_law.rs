@@ -102,6 +102,67 @@ fn rows(fixture: &Fixture) -> String {
     String::from_utf8(result.stdout).unwrap()
 }
 
+fn reopen_packed(fixture: &Fixture, label: &str, value: u64) {
+    use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+    use hirsel_core_ir::decode::DecodeBudget;
+    use hirsel_core_ir::release_recipe::{Recipe, Role, Serve};
+
+    let mut dev = fixture.dev(label, &[]);
+    dev.wait_for("installed activation ");
+    // The installer runs main, but installs the packed factory's identity.
+    // Read the admitted module independently of the Store and the ready reply.
+    let state = fixture.state();
+    let locator = &state[2];
+    let candidate = if locator["pending"].is_null() {
+        &locator["active"]
+    } else {
+        &locator["pending"]["new"]
+    };
+    let place = fixture.executable(candidate);
+    let (module, _) = hirsel_mod::named(&fs::File::open(&place).unwrap()).unwrap();
+    let code = CodeStore::new(fixture.law.path("runner/.hirsel-dev/code"));
+    let bytes = fs::read(code.path(ObjectKind::Recipe, module.coreir)).unwrap();
+    assert_eq!(Recipe::hash(&bytes), module.coreir);
+    let recipe = Recipe::decode(&bytes, &DecodeBudget::fixture().debit()).unwrap();
+    let Role::Serve(Serve::Place(placement)) = &recipe.serve().unwrap().role else {
+        panic!("expected a packed Place");
+    };
+    let raw = crate::describe::describe_child_at(
+        &place.with_file_name("install"),
+        super::ALLOWANCE,
+        std::time::Duration::from_secs(10),
+        None,
+        &[],
+    )
+    .unwrap();
+    let (description, binding) = hirsel_sdk::Describe::read_with_identity(&raw).unwrap();
+    assert_eq!(
+        description.revision,
+        hirsel_core_ir::code_revision(placement.factory.address).0,
+        "{}",
+        dev.log()
+    );
+    assert_eq!(description.n_place, super::ALLOWANCE);
+
+    dev.wait_for(PUBLIC);
+    let current = store_head(&fixture.store());
+    assert_eq!(current.binding, binding);
+    assert_eq!(
+        fixture.probe(&dev, current.activation, value),
+        current.store
+    );
+    let log = dev.stop();
+    assert!(
+        log.contains(&format!("installed activation {}\n", current.activation)),
+        "{log}"
+    );
+    assert!(!log.contains("recovery pending"), "{log}");
+    assert_eq!(commits(&log)[0]["linked"], true, "{log}");
+    let state = fixture.state();
+    assert!(state[2]["pending"].is_null());
+    assert_eq!(state[2]["active"]["identity"], serde_json::json!(binding));
+}
+
 #[test]
 fn package_dev_loopback_serves_a_streamed_store() {
     let mut fixture = Fixture::new();
@@ -110,6 +171,7 @@ fn package_dev_loopback_serves_a_streamed_store() {
     let mut dev = fixture.dev("streamed", &[]);
     dev.wait_for(PUBLIC);
     let address = dev_public_address(&dev);
+    dev_call_entry(&fixture, &address, "runner/dev_fixture_seed", &[]);
     dev_call_entry(
         &fixture,
         &address,
@@ -144,6 +206,13 @@ fn package_dev_loopback_serves_a_streamed_store() {
     assert_eq!(work[0]["compiled"], 0, "{log}");
     assert_eq!(work[0]["linked"], false, "{log}");
     assert_eq!(fixture.state()[2]["active"], saved);
+
+    let changed = edit.replace("grace_ms: 1000u64", "grace_ms: 1001u64");
+    assert_ne!(changed, edit);
+    fs::write(&source, changed).unwrap();
+    reopen_packed(&fixture, "packed-changed", 271830);
+    fs::write(&source, &old).unwrap();
+    reopen_packed(&fixture, "packed-rollback", 271828);
 
     let changed_source = edit.replace(
         "DEV_FIXTURE_RELEASE: u64 = 0u64",

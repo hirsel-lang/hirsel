@@ -376,9 +376,6 @@ impl Supervisor<'_> {
         self.attempt(number, UNREPORTED);
         let args = self.options.module_args(self.directory, &path, inputs)?;
         let program_args = self.options.build_args(self.directory, &path, inputs)?;
-        self.executable_args =
-            self.options
-                .build_args(self.directory, &self.directory.executable(number), inputs)?;
         let active = self
             .active
             .as_ref()

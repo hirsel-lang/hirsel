@@ -198,8 +198,6 @@ struct Supervisor<'a> {
     listener: TcpListener,
     /// The session's Catalog and launcher, which serve the member's packed Place.
     catalog: Arc<packed::Catalog>,
-    /// The arguments that build the cycle's image as an executable.
-    executable_args: Vec<String>,
     public: SocketAddr,
     current: session::Current,
     channel: channel::DevChannel,
@@ -381,11 +379,9 @@ impl<'a> Supervisor<'a> {
         Ok(())
     }
 
-    /// Release per-cycle staging buffers and, under `--no-reload`, terminate and reap
+    /// Under `--no-reload`, terminate and reap
     /// the `--dev-build-worker` child so its compiler session does not stay resident.
     pub(super) fn finish_build_cycle(&mut self) {
-        self.executable_args.clear();
-        self.executable_args.shrink_to_fit();
         if self.options.no_reload {
             self.stop_compiler();
             *self.admission.borrow_mut() = Default::default();
@@ -549,10 +545,19 @@ impl<'a> Supervisor<'a> {
             return Ok(());
         }
         self.directory.verify_path()?;
-        let executable = if candidate.packed.is_some() {
+        let executable = if let Some(packed) = &candidate.packed {
             let number = candidate.reference.number;
             let executable = self.directory.executable(number);
-            let args = std::mem::take(&mut self.executable_args);
+            // Install exactly the admitted candidate, even if the workspace
+            // changed again after the module build.
+            let root = packed
+                .host
+                .as_ref()
+                .and_then(|host| host.recipe)
+                .ok_or("the admitted Place has no release recipe")?;
+            let args = self
+                .options
+                .install_args(self.directory, &executable, ContentHash(root))?;
             if let Err(error) = self.compile_executable(&args) {
                 if self.active.is_some() {
                     self.reject_candidate(
@@ -902,7 +907,6 @@ fn serve_place(
         directory: &directory,
         listener,
         catalog,
-        executable_args: Vec::new(),
         public: address,
         current: current.clone(),
         channel,

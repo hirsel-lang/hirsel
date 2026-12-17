@@ -2,6 +2,54 @@
 //! `assemble_over` and launcher cache lookups compute identical identities.
 use super::*;
 
+pub(super) enum Entries<'a> {
+    Serve,
+    PackedInstall,
+    Tests(&'a [TestRoot]),
+}
+
+impl Entries<'_> {
+    pub(super) fn binding(
+        &self,
+        serve: &Export,
+        fingerprint: ContentHash,
+    ) -> Result<(ContentHash, ContentHash), NativeStop> {
+        if !matches!(self, Self::PackedInstall) {
+            return Ok((serve.address, fingerprint));
+        }
+        let Role::Serve(wire::Serve::Place(placement)) = &serve.role else {
+            return Err(NativeStop::Entry("packed install requires a Place".into()));
+        };
+        // Separate both early and final link lookups from a dedicated
+        // executable of the same recipe, which binds Serve's revision.
+        let address = placement.factory.address;
+        let fingerprint = key("hirsel.packed-install.v1", &(fingerprint, address))?;
+        Ok((address, fingerprint))
+    }
+}
+
+impl Publication {
+    /// The standalone installer enters Serve, but the Place that will open
+    /// its activation serves the factory from this very same recipe.
+    pub fn assemble_packed_install(
+        self,
+        mut options: NativeOptions,
+        library: Option<&Path>,
+    ) -> Result<BuildProduct, NativeStop> {
+        options.place_allowance = Some(self.recipe.launch.n_place);
+        options.accepts_place_links = self.recipe.launch.accepts_place_links;
+        crate::working_sets::finish_materialisation();
+        let std = self.std_side(&options, library)?;
+        self.assemble_entries(
+            &options,
+            Default::default(),
+            std,
+            library,
+            Entries::PackedInstall,
+        )
+    }
+}
+
 pub(super) struct DedicatedSetup {
     pub(super) options: NativeOptions,
     pub(super) target: hirsel_core_layout::Target,

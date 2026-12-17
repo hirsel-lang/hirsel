@@ -105,7 +105,7 @@ impl Publication {
         self.recipe.toolchain = toolchain.into_iter().collect();
         self.checked_source = any_cursor && all_authorized;
         let std = self.std_for_entries(options, library, &tests)?;
-        self.assemble_entries(options, counters, std, library, &tests)
+        self.assemble_entries(options, counters, std, library, Entries::Tests(&tests))
     }
 }
 

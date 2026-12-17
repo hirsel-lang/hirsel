@@ -9,6 +9,7 @@ pub(super) struct Options {
     pub(super) workdir: PathBuf,
     pub(super) assets: Option<Arc<launcher::DevAssets>>,
     build: Vec<OsString>,
+    runtime: Option<String>,
     pub(super) build_root: Option<u64>,
     /// The release memory a checked App's `app.limits` admits for this Place.
     pub(super) release_memory: Option<u64>,
@@ -144,6 +145,7 @@ impl Options {
             sdk: Vec::new(),
             assets: None,
             build: Vec::new(),
+            runtime: None,
             build_root: None,
             net: false,
             cli_grants: hirsel_pkg::package_dir::grants::Grants::default(),
@@ -229,7 +231,10 @@ impl Options {
                 Opt::Dir(value) => ("--dir", Some(value)),
                 Opt::Backend(value) => ("--backend", Some(value)),
                 Opt::Libraries(value) => ("--libraries", Some(value)),
-                Opt::Runtime(value) => ("--runtime", Some(value)),
+                Opt::Runtime(value) => {
+                    options.runtime = Some(value.clone());
+                    ("--runtime", Some(value))
+                }
                 Opt::SourceCore => ("--source-core", None),
                 Opt::SourceStd => ("--source-std", None),
             };
@@ -355,6 +360,35 @@ impl Options {
         inputs: &Sources,
     ) -> Result<Vec<String>, Error> {
         self.args(directory, output, inputs, &[])
+    }
+
+    /// The admitted recipe already binds the target, backend, grants and limits.
+    pub(super) fn install_args(
+        &self,
+        directory: &directory::Directory,
+        output: &Path,
+        root: ContentHash,
+    ) -> Result<Vec<String>, Error> {
+        let mut args = vec![
+            "build".into(),
+            "--recipe".into(),
+            root.to_string(),
+            "--code-store".into(),
+            directory
+                .code()
+                .to_str()
+                .ok_or("dev code path must be UTF-8")?
+                .into(),
+            "--output".into(),
+            output
+                .to_str()
+                .ok_or("dev output path must be UTF-8")?
+                .into(),
+        ];
+        if let Some(runtime) = &self.runtime {
+            args.extend(["--runtime".into(), runtime.clone()]);
+        }
+        Ok(args)
     }
 
     pub(super) fn module_args(

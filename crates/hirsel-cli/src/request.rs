@@ -313,19 +313,11 @@ fn run_compiler_request(
     let standalone = (profile.is_some() || recipe_command && !emit_recipe && dev.is_none())
         && output_kind == OutputKind::Executable;
     let stored_recipe = if let Some(root) = recipe_root {
-        if dir.is_some()
-            || manifest.is_some()
-            || entry.is_some()
-            || image_path.is_some()
-            || libraries.is_some()
-            || source_core
-            || source_std
-            || core_product.is_some()
-            || explicit_target
-            || root_limit.is_some()
-            || n_place.is_some()
-            || !grants.is_empty()
-        {
+        let source = dir.is_some() || manifest.is_some() || entry.is_some();
+        let libraries = libraries.is_some() || source_core || source_std;
+        let products = image_path.is_some() || core_product.is_some();
+        let limits = root_limit.is_some() || n_place.is_some();
+        if source || libraries || products || explicit_target || limits || !grants.is_empty() {
             return Err("--recipe supplies source, target, limits and grants".into());
         }
         let path = code_store
@@ -450,6 +442,11 @@ fn run_compiler_request(
         options.require_entry_grants = output_kind == OutputKind::Executable;
         options.logical_charge_report = logical_charge_report;
         let library = installed_std.as_ref().map(|image| image.store_root());
+        // Only a packed predecessor install opens a stored recipe in the dev worker.
+        if dev.is_some() {
+            let built = publication.assemble_packed_install(options, library.as_deref())?;
+            return launch::conclude_dev_build(remote.as_deref(), Some(&built));
+        }
         let manifest = release_manifest.map(|path| (path, place_timeout));
         let build = (backend, release, json);
         release::assemble_stored(publication, options, build, library, manifest)?;
@@ -732,7 +729,7 @@ fn run_compiler_request(
     let (product, mut key) = match checked {
         hirsel_core_driver::checked::Checked::Product(product, key) => (product, key),
         hirsel_core_driver::checked::Checked::DevInputMatch(true) if !historical => {
-            return launch::conclude_unchanged_build(remote.as_deref());
+            return launch::conclude_dev_build(remote.as_deref(), None);
         }
         hirsel_core_driver::checked::Checked::DevInputMatch(_) => {
             return conclude(Outcome::Exit(0));
@@ -770,7 +767,7 @@ fn run_compiler_request(
             );
             match dev_executable::continue_as_executable(build, state, &product, request, rebound)?
             {
-                Next::Unchanged => return launch::conclude_unchanged_build(remote.as_deref()),
+                Next::Unchanged => return launch::conclude_dev_build(remote.as_deref(), None),
                 Next::Hit(hit) => return answer_hit!(hit),
                 Next::Build(record_key) => key = record_key,
             }

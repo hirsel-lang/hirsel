@@ -353,7 +353,7 @@ mod object_keys;
 use object_keys::{emitter, unit_object_key};
 #[path = "release_dedicated_setup.rs"]
 mod dedicated_setup;
-use dedicated_setup::{DedicatedSetup, dedicated_setup};
+use dedicated_setup::{DedicatedSetup, Entries, dedicated_setup};
 #[path = "release_prebuild.rs"]
 pub(crate) mod prebuild;
 
@@ -500,7 +500,7 @@ impl Publication {
         std: Option<StdSide>,
         library: Option<&Path>,
     ) -> Result<BuildProduct, NativeStop> {
-        self.assemble_entries(options, counters, std, library, &[])
+        self.assemble_entries(options, counters, std, library, Entries::Serve)
     }
 
     fn assemble_entries(
@@ -509,7 +509,7 @@ impl Publication {
         counters: crate::reach::ReachCounters,
         std: Option<StdSide>,
         library: Option<&Path>,
-        tests: &[TestRoot],
+        entries: Entries<'_>,
     ) -> Result<BuildProduct, NativeStop> {
         let _phase = crate::meter::trace::span("assemble/admit");
         let memory = crate::assembly_memory::Probe::enabled();
@@ -560,11 +560,12 @@ impl Publication {
             .map_err(NativeStop::Entry)?;
         }
         options.check_workers()?;
-        let address = self
-            .recipe
-            .serve()
-            .expect("a checked recipe has main")
-            .address;
+        let serve = self.recipe.serve().expect("a checked recipe has main");
+        let (address, fingerprint) = entries.binding(serve, fingerprint)?;
+        let tests = match entries {
+            Entries::Tests(tests) => tests,
+            Entries::Serve | Entries::PackedInstall => &[],
+        };
         let store = Store::cas(&options.cas)?;
         if tests.is_empty() && !self.checked_source {
             self.checked_source = cursor_publication::checked(&store, options.compiler, self.root)?;

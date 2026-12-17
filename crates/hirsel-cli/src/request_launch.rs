@@ -147,10 +147,11 @@ pub(super) fn conclude_request(
     }
 }
 
-pub(super) fn conclude_unchanged_build(
+pub(super) fn conclude_dev_build(
     remote: Option<&hirsel_core_driver::remote::Remote>,
+    native: Option<&hirsel_core_driver::native::BuildProduct>,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
-    conclude_observed(Outcome::Exit(0), remote, BuildCommit::start(None))
+    conclude_observed(Outcome::Exit(0), remote, BuildCommit::start(native))
 }
 
 struct BuildCommit {
