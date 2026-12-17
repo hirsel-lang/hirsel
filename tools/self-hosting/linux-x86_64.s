@@ -1202,57 +1202,82 @@
     mov edx, 5
     ret
 
-# A single name below the frame: not empty, ".", "..", NUL or a separator, and under 1024 bytes.
-.macro rename_name offset
-    mov rbx, [rsi]
-    add rsi, 8
-    mov rcx, [rsi]
-    test rcx, rcx
-    jz .Lrename_denied
-    cmp rcx, 1024
-    jae .Lrename_denied
-    lea rdx, [rbp-\offset]
-    xor r10d, r10d
-.Lrename_byte\@:
-    movzx eax, BYTE PTR [rbx]
-    test eax, eax
-    jz .Lrename_denied
+# The parent of the checked path from rbx to its NUL at r8 opens beneath the Dir in r9 as
+# its descriptor at rbp-fd, "." when the path has no separator, and the leaf sits at rbp-leaf,
+# resolving under `resolve`.
+.macro parent_open fd, leaf, fail, resolve=10
+    mov r10, r8
+.Lparent_back\@:
+    cmp r10, rbx
+    je .Lparent_dot\@
+    sub r10, 1
+    movzx eax, BYTE PTR [r10]
     cmp eax, 47
-    je .Lrename_denied
-    mov [rdx], al
-    add rdx, 1
-    add rbx, 1
-    cmp eax, 46
-    je .Lrename_dot\@
-    mov r10d, 3
-    jmp .Lrename_next\@
-.Lrename_dot\@:
-    add r10, 1
-.Lrename_next\@:
-    sub rcx, 1
-    jnz .Lrename_byte\@
-    cmp r10, 3
-    jb .Lrename_denied
+    jne .Lparent_back\@
     xor eax, eax
-    mov [rdx], al
+    mov [r10], al
+    add r10, 1
+    mov [rbp-\leaf], r10
+    mov rsi, rbx
+    jmp .Lparent_open\@
+.Lparent_dot\@:
+    mov [rbp-\leaf], rbx
+    mov eax, 46
+    mov [rbp-240], rax
+    lea rsi, [rbp-240]
+.Lparent_open\@:
+    mov QWORD PTR [rbp-24], 0x290000  # O_PATH | O_DIRECTORY | O_CLOEXEC
+    mov QWORD PTR [rbp-16], 0
+    mov QWORD PTR [rbp-8], \resolve  # RESOLVE_BENEATH | NO_MAGICLINKS (10) or NO_SYMLINKS (12)
+    mov edi, r9d
+    lea rdx, [rbp-24]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    js \fail
+    mov [rbp-\fd], rax
 .endm
 
-# dir_rename(dir, from, to) moves a directory between names of a writable Dir without
-# following or replacing anything: a non-directory source and a symlink target are denied.
+# The descriptor at rbp-fd closes unless it is negative; rax survives.
+.macro parent_close fd
+    mov rdi, [rbp-\fd]
+    test rdi, rdi
+    js .Lparent_kept\@
+    mov [rbp-232], rax
+    mov eax, 3
+    syscall
+    mov rax, [rbp-232]
+.Lparent_kept\@:
+.endm
+
+# dir_rename(dir, from, to) moves a directory to an absent name within a writable Dir. Both
+# parents open beneath the Dir without following any link, and neither leaf is followed: a
+# non-directory source, a destination below the source and a link at the destination are
+# denied, any other destination exists, and an absent source is not found.
 .section .text.dir_rename,"ax"
     push rbp
     mov rbp, rsp
-    sub rsp, 2240
+    sub rsp, 4352
     mov r9, rdi
-    mov r8, rdx
+    mov QWORD PTR [rbp-200], -1
+    mov QWORD PTR [rbp-216], -1
+    mov [rbp-232], rdx
+    mov [rbp-256], rsi
     mov rax, 0x100000000
     and rax, r9
     jnz .Lrename_denied
-    rename_name 2240
-    mov rsi, r8
-    rename_name 1216
-    mov edi, r9d
-    lea rsi, [rbp-2240]
+    beneath_path .Lrename_denied, .Lrename_long
+    mov [rbp-248], rdx
+    sub rsp, 4112
+    mov rsi, [rbp-232]
+    beneath_path .Lrename_denied, .Lrename_long
+    mov [rbp-224], rdx
+    lea rbx, [rbp-4352]
+    mov r8, [rbp-248]
+    parent_open 200, 208, .Lrename_done, 12
+    mov edi, eax
+    mov rsi, [rbp-208]
     lea rdx, [rbp-192]
     mov r10d, 0x100                  # AT_SYMLINK_NOFOLLOW
     mov eax, 262
@@ -1263,8 +1288,34 @@
     and ecx, 0xf000
     cmp ecx, 0x4000
     jne .Lrename_denied
-    mov edi, r9d
-    lea rsi, [rbp-1216]
+    mov rsi, [rbp-256]
+    mov rbx, [rsi]
+    add rsi, 8
+    mov rcx, [rsi]
+    mov rsi, [rbp-232]
+    mov r10, [rsi]
+    add rsi, 8
+    mov rdx, [rsi]
+    cmp rdx, rcx
+    jbe .Lrename_target
+.Lrename_prefix:
+    movzx eax, BYTE PTR [rbx]
+    movzx edx, BYTE PTR [r10]
+    cmp eax, edx
+    jne .Lrename_target
+    add rbx, 1
+    add r10, 1
+    sub rcx, 1
+    jnz .Lrename_prefix
+    movzx eax, BYTE PTR [r10]
+    cmp eax, 47
+    je .Lrename_denied
+.Lrename_target:
+    mov rbx, rsp
+    mov r8, [rbp-224]
+    parent_open 216, 224, .Lrename_done, 12
+    mov edi, eax
+    mov rsi, [rbp-224]
     lea rdx, [rbp-192]
     mov r10d, 0x100
     mov eax, 262
@@ -1280,18 +1331,25 @@
     mov rax, -17
     jmp .Lrename_done
 .Lrename_move:
-    mov edi, r9d
-    lea rsi, [rbp-2240]
-    mov edx, r9d
-    lea r10, [rbp-1216]
+    mov rdi, [rbp-200]
+    mov rsi, [rbp-208]
+    mov rdx, [rbp-216]
+    mov r10, [rbp-224]
     mov r8d, 1                       # RENAME_NOREPLACE
     mov eax, 316
     syscall
     cmp rax, -22
     jne .Lrename_done
+    mov rax, -13
+    jmp .Lrename_done
+.Lrename_long:
+    mov rax, -36
+    jmp .Lrename_done
 .Lrename_denied:
     mov rax, -13
 .Lrename_done:
+    parent_close 200
+    parent_close 216
     leave
     finish
 
@@ -2112,54 +2170,6 @@
     mov eax, 11
     syscall
     finish
-
-# The parent of the checked path from rbx to its NUL at r8 opens beneath the Dir in r9 as
-# its descriptor at rbp-fd, "." when the path has no separator, and the leaf sits at rbp-leaf.
-.macro parent_open fd, leaf, fail
-    mov r10, r8
-.Lparent_back\@:
-    cmp r10, rbx
-    je .Lparent_dot\@
-    sub r10, 1
-    movzx eax, BYTE PTR [r10]
-    cmp eax, 47
-    jne .Lparent_back\@
-    xor eax, eax
-    mov [r10], al
-    add r10, 1
-    mov [rbp-\leaf], r10
-    mov rsi, rbx
-    jmp .Lparent_open\@
-.Lparent_dot\@:
-    mov [rbp-\leaf], rbx
-    mov eax, 46
-    mov [rbp-240], rax
-    lea rsi, [rbp-240]
-.Lparent_open\@:
-    mov QWORD PTR [rbp-24], 0x290000  # O_PATH | O_DIRECTORY | O_CLOEXEC
-    mov QWORD PTR [rbp-16], 0
-    mov QWORD PTR [rbp-8], 10        # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
-    mov edi, r9d
-    lea rdx, [rbp-24]
-    mov r10d, 24
-    mov eax, 437
-    syscall
-    test rax, rax
-    js \fail
-    mov [rbp-\fd], rax
-.endm
-
-# The descriptor at rbp-fd closes unless it is negative; rax survives.
-.macro parent_close fd
-    mov rdi, [rbp-\fd]
-    test rdi, rdi
-    js .Lparent_kept\@
-    mov [rbp-232], rax
-    mov eax, 3
-    syscall
-    mov rax, [rbp-232]
-.Lparent_kept\@:
-.endm
 
 # dir_rename_file(dir, from, to) renames a regular file within a writable Dir, replacing a
 # regular file at the destination. Both parents open beneath the Dir; neither leaf is followed.
