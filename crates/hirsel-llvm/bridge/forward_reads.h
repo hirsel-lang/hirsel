@@ -1,6 +1,8 @@
 // Forward reads through a stack copy whose address a cold call also needs.
 #pragma once
 #include <llvm/ADT/SetVector.h>
+#include <llvm/Analysis/CFG.h>
+#include <llvm/Analysis/CaptureTracking.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -9,6 +11,34 @@
 
 namespace hirsel_llvm {
 using namespace llvm;
+
+// A move may read the bytes just filled. Prove the source cannot be
+// reached through the destination, including via an earlier escape.
+static bool overwrittenFill(MemSetInst &Fill, DominatorTree &DT) {
+  auto *Copy = dyn_cast_or_null<MemTransferInst>(Fill.getNextNode());
+  if (!Copy || Fill.isVolatile() || Copy->isVolatile() ||
+      Fill.hasOperandBundles() || Copy->hasOperandBundles() ||
+      !isa<ConstantInt>(Fill.getLength()) || Fill.getLength() != Copy->getLength() ||
+      Fill.getRawDest() != Copy->getRawDest())
+    return false;
+  auto *Source = dyn_cast<AllocaInst>(Copy->getRawSource());
+  if (!Source || !Source->isStaticAlloca() || Source->isUsedWithInAlloca() ||
+      Source->isSwiftError()) return false;
+  SmallSetVector<Value *, 16> Derived;
+  Derived.insert(Source);
+  for (unsigned Index = 0; Index < Derived.size(); ++Index) {
+    Value *V = Derived[Index];
+    if (V == Copy->getRawDest()) return false;
+    for (Use &U : V->uses()) {
+      auto *I = cast<Instruction>(U.getUser());
+      auto Capture = DetermineUseCaptureKind(U, Source);
+      if (capturesAnything(Capture.UseCC) && isPotentiallyReachable(I, Copy, nullptr, &DT))
+        return false;
+      if (capturesAnything(Capture.ResultCC)) Derived.insert(I);
+    }
+  }
+  return true;
+}
 
 struct SnapshotUses {
   DenseMap<LoadInst *, uint64_t> Loads;

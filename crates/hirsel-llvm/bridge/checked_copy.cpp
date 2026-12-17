@@ -230,7 +230,11 @@ public:
     // Avoid loop/alias analyses unless there is a unit-stride load/store pair.
     bool Candidate = false;
     SmallVector<MemTransferInst *, 4> Copies;
+    SmallVector<MemSetInst *, 4> Fills;
     for (BasicBlock &BB : F) for (Instruction &I : BB) {
+      if (auto *Fill = dyn_cast<MemSetInst>(&I);
+          Fill && isa_and_nonnull<MemTransferInst>(Fill->getNextNode()))
+        Fills.push_back(Fill);
       if (auto *Copy = dyn_cast<MemTransferInst>(&I); Copy && isa<AllocaInst>(Copy->getRawDest()))
         Copies.push_back(Copy);
       auto *S = dyn_cast<StoreInst>(&I);
@@ -238,9 +242,14 @@ public:
       auto *G = D ? dyn_cast<GetElementPtrInst>(D->getPointerOperand()) : nullptr;
       Candidate |= G && G->getNumIndices() == 1 && isa<PHINode>(G->idx_begin()->get());
     }
-    if (!Candidate && Copies.empty()) return PreservedAnalyses::all();
+    if (!Candidate && Copies.empty() && Fills.empty()) return PreservedAnalyses::all();
     auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
     bool Changed = false;
+    for (auto *Fill : Fills)
+      if (hirsel_llvm::overwrittenFill(*Fill, DT)) {
+        Fill->eraseFromParent();
+        Changed = true;
+      }
     for (auto *Copy : Copies) Changed |= hirsel_llvm::forwardPrivateMove(*Copy, DT);
     if (!Candidate) return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
     auto &LI = AM.getResult<LoopAnalysis>(F);

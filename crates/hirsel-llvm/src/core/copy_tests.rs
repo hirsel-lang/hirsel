@@ -14,6 +14,37 @@ pub(super) fn optimized(source: &str) -> (String, Vec<u8>) {
     (module.text(), module.emit_object(&machine).unwrap())
 }
 
+pub(super) fn count_writes(object: Vec<u8>, source: &str) {
+    let counts = r#"
+#include <stddef.h>
+static volatile int fills, copies;
+void *__real_memset(void *, int, size_t);
+void *__real_memcpy(void *, const void *, size_t);
+void *__real_memmove(void *, const void *, size_t);
+void *__wrap_memset(void *d, int c, size_t n) {
+    fills += n == 2048;
+    return __real_memset(d, c, n);
+}
+void *__wrap_memcpy(void *d, const void *s, size_t n) {
+    copies += n == 2048;
+    return __real_memcpy(d, s, n);
+}
+void *__wrap_memmove(void *d, const void *s, size_t n) {
+    copies += n == 2048;
+    return __real_memmove(d, s, n);
+}
+"#;
+    link_and_run(
+        object,
+        &[
+            "-Wl,--wrap=memset",
+            "-Wl,--wrap=memcpy",
+            "-Wl,--wrap=memmove",
+        ],
+        &format!("{counts}{source}"),
+    );
+}
+
 fn run_object(object: Vec<u8>, source: &str) {
     link_and_run(object, &[], source);
 }

@@ -68,6 +68,109 @@ fn shared_inline_variants_do_not_duplicate_counted_cleanup_code() {
 }
 
 #[test]
+fn wide_move_overwrites_only_a_disjoint_complete_destination() {
+    let source = r#"
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
+declare i64 @operand(i64)
+declare ptr @admit()
+declare void @drop_record(ptr)
+declare void @retain(ptr)
+declare void @inspect(ptr)
+define void @publish() {
+  %record = alloca [2048 x i8], align 8
+  call void @llvm.memset.p0.i64(ptr %record, i8 0, i64 2048, i1 false)
+  %a = call i64 @operand(i64 1)
+  store i64 %a, ptr %record
+  %end = getelementptr i8, ptr %record, i64 2040
+  %b = call i64 @operand(i64 2)
+  store i64 %b, ptr %end
+  ; fields
+  ; retain
+  %dest = call ptr @admit()
+  %denied = icmp eq ptr %dest, null
+  br i1 %denied, label %deny, label %ok
+deny:
+  call void @drop_record(ptr %record)
+  ret void
+ok:
+  call void @llvm.memset.p0.i64(ptr %dest, i8 0, i64 2048, i1 false)
+  ; inspect
+  call void @llvm.memmove.p0.p0.i64(ptr %dest, ptr %record, i64 2048, i1 false)
+  call void @drop_record(ptr %dest)
+  ret void
+}"#;
+    let check = r#"
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+extern void publish(void);
+static uint64_t out[256], *saved;
+static int denied, calls, drops, seen;
+void retain(uint64_t *p) { saved = p; }
+uint64_t operand(uint64_t n) { assert(++calls == n); return 40 + n; }
+void *admit(void) { assert(++calls == 3); fills = 0; return denied ? NULL : saved ? saved : out; }
+void inspect(uint64_t *p) {
+    ++seen;
+    for (int i = 0; i < 256; ++i) assert(!p[i]);
+}
+void drop_record(uint64_t *p) {
+    ++drops;
+    assert(calls == 3 && (p == out) == (!denied && !ALIAS));
+    for (int i = 0; i < 256; ++i) {
+        uint64_t word = i < 192 && i % 3 == 0 ? 41 : i == 255 ? 42 : 0;
+        if (!denied && (ALIAS || (PARTIAL && i == 255))) word = 0;
+        assert(p[i] == word);
+    }
+}
+int main(void) {
+    for (denied = 0; denied <= 1; ++denied) {
+        for (int i = 0; i < 256; ++i) out[i] = 77;
+        calls = drops = seen = fills = copies = 0;
+        saved = NULL;
+        publish();
+        assert(calls == 3 && drops == 1 && seen == (OBSERVE && !denied));
+        if (denied) for (int i = 0; i < 256; ++i) assert(out[i] == 77);
+        if (!PARTIAL) assert(fills == (!denied && (ALIAS || OBSERVE)));
+        assert(copies == (!denied && !PARTIAL));
+    }
+}"#;
+    let mut fields = String::new();
+    for index in 1..64 {
+        use std::fmt::Write as _;
+        writeln!(
+            &mut fields,
+            "  %at{index} = getelementptr i8, ptr %record, i64 {}\n  store i64 %a, ptr %at{index}",
+            index * 24
+        )
+        .unwrap();
+    }
+    for (alias, partial, observe) in [(0, 0, 0), (1, 0, 0), (2, 0, 0), (0, 1, 0), (0, 0, 1)] {
+        let mut ir = source.replace("; fields", &fields);
+        if alias == 1 {
+            ir = ir.replace("; retain", "call void @retain(ptr %record)");
+        } else if alias == 2 {
+            ir = ir.replace("%dest = call", "%fresh = call")
+                .replace("eq ptr %dest", "eq ptr %fresh")
+                .replace("ok:", "ok:\n  %same = icmp eq i64 %b, 42\n  %dest = select i1 %same, ptr %record, ptr %fresh");
+        }
+        if partial == 1 {
+            ir = ir.replace("ptr %record, i64 2048", "ptr %record, i64 2040");
+        }
+        if observe == 1 {
+            ir = ir.replace("; inspect", "call void @inspect(ptr %dest)");
+        }
+        let (_, object) = copy_tests::optimized(&ir);
+        copy_tests::count_writes(
+            object,
+            &format!(
+                "#define ALIAS {alias}\n#define PARTIAL {partial}\n#define OBSERVE {observe}\n{check}"
+            ),
+        );
+    }
+}
+
+#[test]
 fn conditional_slot_initialization_preserves_cleanup_bytes_and_early_reads() {
     let (_, object) = copy_tests::optimized(
         r#"
