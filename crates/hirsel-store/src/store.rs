@@ -632,16 +632,18 @@ impl Store {
     pub fn describe(&self, key: ContentHash) -> String {
         format!("{} record {key}", self.root.join(PACKS).display())
     }
+    /// Pending source bytes are shared, not copied, so adopting a whole
+    /// scratch product never holds every body twice before the source drops.
     pub fn adopt(&self, from: &Store, key: ContentHash) -> io::Result<()> {
         if let Some(entry) = from.entry(kind::RECORD, key)? {
-            self.put_entry(kind::RECORD, key, Arc::from(entry.as_ref()))?;
+            self.put_entry(kind::RECORD, key, entry.into_shared())?;
         }
         if let (Some(head), Some(ir)) = (from.entry(kind::HEAD, key)?, from.entry(kind::IR, key)?) {
             self.write_framed(
                 key,
                 Framed::Body {
-                    head: Arc::from(head.as_ref()),
-                    ir: Arc::from(ir.as_ref()),
+                    head: head.into_shared(),
+                    ir: ir.into_shared(),
                 },
             )?;
         }

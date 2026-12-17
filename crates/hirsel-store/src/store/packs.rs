@@ -901,6 +901,15 @@ pub enum Entry {
     Packed(hpack::Bytes),
 }
 
+impl Entry {
+    pub fn into_shared(self) -> Arc<[u8]> {
+        match self {
+            Self::Pending(bytes) => bytes,
+            Self::Packed(bytes) => Arc::from(bytes.as_ref()),
+        }
+    }
+}
+
 impl std::ops::Deref for Entry {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
