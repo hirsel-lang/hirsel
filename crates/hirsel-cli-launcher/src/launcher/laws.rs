@@ -27,6 +27,7 @@ impl<I: Images> Launcher<I> {
 #[derive(Default)]
 pub(super) struct Scripts {
     scripts: Vec<PathBuf>,
+    pub(super) dev_places: Option<hirsel_launch::PlacesService>,
     compiler: Option<u8>,
     handover_n_place: Option<u64>,
     objects: PathBuf,
@@ -34,6 +35,16 @@ pub(super) struct Scripts {
 }
 
 impl Images for Scripts {
+    fn dev_image(&self, member: &str, digest: [u8; 32]) -> Result<Image, String> {
+        let places = self
+            .dev_places
+            .clone()
+            .ok_or_else(|| format!("no local images for dev member {member}"))?;
+        let mut image = self.resolve(digest)?;
+        image.services.places = Some(places);
+        Ok(image)
+    }
+
     fn resolve(&self, assembly: [u8; 32]) -> Result<Image, String> {
         let path = self
             .scripts

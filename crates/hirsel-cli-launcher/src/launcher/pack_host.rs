@@ -293,10 +293,7 @@ impl Host<'_> {
             trace.adopted(live);
         }
         let launch = serving_launch(&recipe, start.digest, &plan.target, start.n_place)
-            .with_caller_birth(
-                matches!(serve.room, super::session::ServingRoom::Required(_))
-                    .then(|| child.group.name.clone()),
-            )
+            .with_caller_birth(start.launch.packed_caller_birth(&plan))
             .with_wake(serve.idle)
             .with_serving_generation(*generation)
             .with_asset_generation(

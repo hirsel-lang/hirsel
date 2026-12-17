@@ -66,6 +66,19 @@ impl AdmittedCache {
     }
 }
 
+impl super::Launch {
+    pub(in crate::launcher) fn packed_caller_birth(&self, plan: &LaunchPlan) -> Option<String> {
+        use hirsel_core_net::LaunchBinding;
+        let class_child_called = plan.parameters.iter().any(|parameter| {
+            matches!(
+                parameter.binding,
+                LaunchBinding::DelegatedPlaces(_) | LaunchBinding::Hub(Some(_))
+            )
+        });
+        self.caller_birth(class_child_called).map(str::to_owned)
+    }
+}
+
 /// The resident Execution retains its entry arguments, streams and OS bindings.
 /// Runner separately resolves the candidate's operation list during HostStage.
 /// The slot accounts for replacement limits and the loader admits the target.

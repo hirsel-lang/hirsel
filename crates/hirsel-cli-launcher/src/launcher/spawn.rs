@@ -503,11 +503,14 @@ pub(super) fn spawn_child(
     )?;
     image.services.designate(&mut command)?;
     super::cores_settings::designate(&mut command, core_settings, image.services.cores);
-    if let Some(service) = &image.services.places
-        && !service.called.is_empty()
-        && matches!(&launch.mode, Mode::Serving(_, serve) if matches!(serve.room, super::session::ServingRoom::Required(_)))
-    {
-        command.arg(format!("--hirsel-caller={}", launch.group.name));
+    let class_child_called = image.services.places.as_ref().is_some_and(|places| {
+        places
+            .called
+            .iter()
+            .any(|slot| matches!(slot.source, hirsel_launch::CallSource::ClassChild))
+    });
+    if let Some(birth) = launch.caller_birth(class_child_called) {
+        command.arg(format!("--hirsel-caller={birth}"));
     }
     move_envelope(&mut command, launch.mode.move_envelope());
     layout::launch_files(

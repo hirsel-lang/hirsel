@@ -39,6 +39,16 @@ pub struct Launch {
     pub net_allowances: Option<crate::operator::NetAllowances>,
 }
 
+impl Launch {
+    pub(super) fn caller_birth(&self, class_child_called: bool) -> Option<&str> {
+        let Mode::Serving(_, serve) = &self.mode else {
+            return None;
+        };
+        (class_child_called && matches!(serve.room, ServingRoom::Required(_)))
+            .then_some(self.group.name.as_str())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassCountKey {
     pub tag: Vec<u8>,
