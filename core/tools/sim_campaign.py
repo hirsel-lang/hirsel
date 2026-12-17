@@ -652,6 +652,9 @@ def campaign(parser, args, work, external):
         laws.extend(prepare(args.compiler.resolve(), work, 'canary', {CANARY: None}, args.jobs,
                             args.seeds, build, runtime, recording_runtime, results, defer_probe_gate=True))
     (work / 'manifest.json').write_text(json.dumps(laws, indent=2) + '\n')
+    if not any(entry['law'] != CANARY for entry in laws):
+        print('sim_campaign: no workload laws prepared for fresh seeds', file=sys.stderr)
+        return 2
     return int(args.prepare_results is not None and len(laws) != planned)
 
 

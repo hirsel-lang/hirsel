@@ -397,12 +397,14 @@ sys.exit(2)
             run.mkdir()
             if focused:
                 (run / "focused").touch()
-            (run / "inventory").write_text(f"{CANARY}\n")
+            (run / "inventory").write_text(f"model\n{CANARY}\n")
             manifest = run / "manifest.json"
             manifest.write_text(json.dumps([
-                {"build": "commit", "law": CANARY, "code_revision": revisions("07" + "00" * 31)}
+                {"build": "commit", "law": law, "code_revision": revisions("07" + "00" * 31)} for law in ("model", CANARY)
             ]))
             with gzip.open(run / "batch.jsonl.gz", "wt") as stream:
+                print(json.dumps({"build": "commit", "law": "model", "seed": 1, "status": 0,
+                                  "stdout": "", "stderr": ""}), file=stream)
                 for seed, status in ((2, 0), (3, 1)):
                     print(json.dumps({
                         "build": "commit", "law": CANARY, "seed": seed, "status": status,
@@ -524,6 +526,17 @@ def shard_night(root, shard, laws, first_seed, **state):
 
 
 class HostedShards(unittest.TestCase):
+    def test_control_seeds_alone_cannot_complete_a_sweep(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shard = shard_night(root, 0, [], 1 << 32)
+            (shard / "focused").touch()
+            night = root / "2026-12-07T011500Z-abcdef"
+            self.assertNotEqual(verdict(night, [shard], 1, "commit", None, True), 0)
+            receipt = json.loads((root / "receipts.ndjson").read_text())
+            self.assertIn("zero fresh seeds outside the canary", receipt["evidence_errors"])
+            self.assertFalse((night / "focused-complete").exists())
+
     def test_slices_cover_the_inventory_once_and_rotate_by_day(self):
         listed = ["a", "b", "c", CANARY, "d", "e"]
         for day in (1, 2):

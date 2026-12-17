@@ -229,6 +229,7 @@ def summarize(run, manifest, commit):
         "laws_unprepared": unprepared,
         "code_revision": revisions,
         "seeds_executed": counts["seeds_executed"],
+        "workload_seeds": counts["seeds_executed"] - runs[CANARY],
         "seeds_failed": counts["seeds_failed"],
         "first_seed_red": first_red,
         "deterministic_reds": sorted(failed_at_zero),
@@ -294,13 +295,15 @@ def finish(run, manifest, commit, phase, status, scratch=None):
     negative_passed = {row["oracle"] for row in evidence["negative_controls"] if row["rejected"] is True}
     negatives_missing = [] if focused else sorted(set(CONTROL_NAMES) - negative_passed)
     evidence["negative_controls_unproven"] = negatives_missing
+    if phase == "finished" and not evidence["workload_seeds"]:
+        evidence["evidence_errors"].append("zero fresh seeds outside the canary")
     if phase in ("finished", "sweep-failed", "sweep-not-run"):
         probe_reds = ({**probe, "kind": "reach_red", "build": commit} for probe in evidence["probes"]
                       if probe.get("severity") is not None)
         try:
             group_status = publish(run, require_canary=True, probe_reds=probe_reds,
                                    not_run=phase == "sweep-not-run", scratch=scratch, manifest=manifest)
-            if phase == "finished" and group_status in (0, 3):
+            if phase == "finished" and evidence["workload_seeds"] and group_status in (0, 3):
                 marker = "focused-complete" if focused else "complete"
                 (run / marker).touch()
             status = group_status or status
@@ -336,7 +339,7 @@ def finish(run, manifest, commit, phase, status, scratch=None):
         "commit": commit,
         "finished_utc": datetime.now(timezone.utc).isoformat(),
         "scope": "focused" if focused else "full",
-        "full_sweep": not focused and (run / "complete").is_file() and evidence["seeds_executed"] > 0,
+        "full_sweep": not focused and (run / "complete").is_file() and evidence["workload_seeds"] > 0,
         "phase": phase,
         "status": status,
         "not_covered": NOT_COVERED,
