@@ -1,7 +1,8 @@
 use super::*;
 use crate::operator::{
-    AppScope, CatalogStore, ClassCeiling, Disposal, InstallPublication, InstallRelease,
-    InstallationReceipt, PermissionMember, PermissionProjection, StackChild, StackSelection,
+    AppScope, CatalogStore, ClassAdmission, ClassCeiling, ClassFront, ClassOrigin, Disposal,
+    InstallPublication, InstallRelease, InstallationReceipt, Pause, PermissionMember,
+    PermissionProjection, Preview, Report, StackChild, StackSelection,
 };
 use std::cell::Cell;
 
@@ -213,13 +214,66 @@ fn manager_must_match_owner_selection_class_and_signed_offer() {
 
 #[test]
 fn lost_save_reply_reconciles_without_resubmitting_and_requires_a_live_child() {
+    reconcile_child(false);
+}
+
+#[test]
+fn upgraded_child_requires_the_reviewed_predecessor_and_committed_selection() {
+    reconcile_child(true);
+}
+
+fn reconcile_child(upgrade: bool) {
     let (target, page, install) = fixture();
-    let decision = prepare(&target, &page, &install).unwrap();
+    let mut decision = prepare(&target, &page, &install).unwrap();
+    let store = CatalogStore { hi: 27, lo: 28 };
+    if upgrade {
+        decision.plan.previous = Some(vec![21; 32]);
+        let binding = decision
+            .plan
+            .installation
+            .as_mut()
+            .unwrap()
+            .attachment
+            .as_mut()
+            .unwrap();
+        binding.expected = Some(Precondition {
+            name: "child".into(),
+            generation: 25,
+            predecessor: Some(23),
+            assembly: vec![4; 32],
+            store_id: Some(store.clone()),
+            policy_digest: vec![6; 32],
+        });
+        binding.fates = Some(Fates::default());
+        // The manager has a reviewed front. No operator observation proves it is bound.
+        binding.target.line.origin = Some(ClassOrigin::Suffix("*.apps.example".into()));
+        binding.target.line.ceiling.front = Some(ClassFront::WireOnly(
+            "feed".into(),
+            "/wire".into(),
+            vec!["https://a.example".into()],
+            false,
+            ClassAdmission::ByHub("check".into()),
+        ));
+    }
     let plan = decision.plan.installation.as_ref().unwrap();
     let revision = vec![22; 32];
-    let saved = Cell::new(false);
+    let saved = Cell::new(upgrade);
     let settled = Cell::new(false);
     let available = Cell::new(false);
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Readback {
+        Current,
+        OtherHub,
+        Reborn,
+        WrongActivation,
+        WrongPhase,
+        WrongPredecessor,
+        WrongAssembly,
+        OtherStore,
+    }
+    use Readback::*;
+    let readback = Cell::new(Current);
+    let probes = Cell::new(0);
     let exchange = |ask| {
         Ok(match ask {
             Ask::Installation(..) => {
@@ -240,7 +294,7 @@ fn lost_save_reply_reconciles_without_resubmitting_and_requires_a_live_child() {
                 if !available.get() {
                     return Ok(Answer::StackChild(None, None, None));
                 }
-                let child = StackChild {
+                let mut child = StackChild {
                     revision: head,
                     hub: target.group.clone(),
                     hub_birth: target.birth,
@@ -257,15 +311,39 @@ fn lost_save_reply_reconciles_without_resubmitting_and_requires_a_live_child() {
                         incarnation: 25,
                     },
                     key: vec![1],
-                    activation: 0,
+                    activation: if upgrade { 23 } else { 26 },
                     request: vec![3; 32],
                     template: vec![4; 32],
                     assets: Some(vec![18; 32]),
-                    fates: None,
+                    fates: plan.attachment.as_ref().unwrap().fates.clone(),
                 };
+                let installed = |activation, byte| {
+                    Phase::Installed(
+                        activation,
+                        vec![byte; 32],
+                        Report {
+                            pause: Pause::NotStarted,
+                            fetch_ns: None,
+                            assemble_ns: None,
+                            work: None,
+                            preview: Preview::default(),
+                        },
+                    )
+                };
+                let mut phase = upgrade.then(|| installed(26, 5));
+                match readback.get() {
+                    Current | OtherStore => {}
+                    OtherHub => child.hub = "other-hub".into(),
+                    Reborn => child.child.incarnation -= 1,
+                    WrongActivation if upgrade => phase = Some(installed(23, 5)),
+                    WrongActivation => child.activation = 23,
+                    WrongPhase => phase = (!upgrade).then(|| installed(26, 5)),
+                    WrongPredecessor => child.activation -= 1,
+                    WrongAssembly => phase = Some(installed(26, 4)),
+                }
                 Answer::StackChild(
                     Some(child),
-                    None,
+                    phase,
                     Some(StackSelection {
                         incarnation: 25,
                         activation: 26,
@@ -274,14 +352,21 @@ fn lost_save_reply_reconciles_without_resubmitting_and_requires_a_live_child() {
                     }),
                 )
             }
-            Ask::ObserveGroup(name) => Answer::Precondition(Precondition {
-                name,
-                generation: 25,
-                predecessor: Some(26),
-                assembly: vec![5; 32],
-                store_id: Some(CatalogStore { hi: 27, lo: 28 }),
-                policy_digest: vec![6; 32],
-            }),
+            Ask::ObserveGroup(name) => {
+                probes.set(probes.get() + 1);
+                Answer::Precondition(Precondition {
+                    name,
+                    generation: 25,
+                    predecessor: Some(26),
+                    assembly: vec![5; 32],
+                    store_id: Some(if readback.get() == OtherStore {
+                        CatalogStore { hi: 1, lo: 2 }
+                    } else {
+                        store.clone()
+                    }),
+                    policy_digest: vec![6; 32],
+                })
+            }
             _ => panic!("unexpected manager action"),
         })
     };
@@ -291,15 +376,49 @@ fn lost_save_reply_reconciles_without_resubmitting_and_requires_a_live_child() {
         decision.reconcile(exchange, json!({}), &mut env)?;
         Ok::<_, Failure>(env)
     };
-    assert!(run().is_err());
+    if !upgrade {
+        assert_eq!(run().err().unwrap().to_string(), "lost reply");
+    }
     let pending = run().unwrap();
     assert_eq!(pending.exit, 75);
     assert_eq!(pending.result_ref()["settled"], false);
+    assert!(pending.result_ref().get("endpoint").is_none());
     assert_eq!(pending.result_ref()["revision"], hex::encode(&revision));
     settled.set(true);
     assert!(run().is_err());
     available.set(true);
+    // Both live reads agree on activation 26. The committed receipt must also match.
+    let refusal = |fault| {
+        readback.set(fault);
+        assert_eq!(
+            run()
+                .err()
+                .unwrap_or_else(|| panic!("accepted {fault:?}"))
+                .to_string(),
+            "the live child differs from the reviewed publication",
+            "{fault:?}",
+        );
+        assert_eq!(probes.get(), 0);
+    };
+    for fault in [OtherHub, Reborn, WrongActivation, WrongPhase] {
+        refusal(fault);
+    }
+    if upgrade {
+        refusal(WrongPredecessor);
+        refusal(WrongAssembly);
+        readback.set(OtherStore);
+        assert_eq!(
+            run().err().unwrap().to_string(),
+            "the attached Store or activation changed"
+        );
+    }
+    readback.set(Current);
     let done = run().unwrap();
     assert_eq!(done.outcome.kind, "Installed");
     assert_eq!(done.result_ref()["child"]["birth"], 25);
+    assert_eq!(
+        done.result_ref()["endpoint"],
+        if upgrade { "Unavailable" } else { "Private" }
+    );
+    assert_eq!(probes.get(), if upgrade { 2 } else { 1 });
 }

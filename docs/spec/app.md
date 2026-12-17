@@ -321,6 +321,38 @@ and expiry in the plan before approval. An issuer change needs a new review.
 No sites are selected by default. A site without a dedicated hostname and
 verified HTTPS remains unavailable.
 
+The manager explicitly exposes a service with `places.expose`. Use
+`places.endpoint(p, birth)` on the owning manager to check the current
+binding. `Private` means there is no open service. `Unavailable` means
+the binding could not be verified. Only
+`Bound(origin, publication, activation, surface)` identifies a usable
+site. Check the activation and surface before use and resolve again after
+a restart or cutover. A WireOnly surface cannot serve browser assets.
+
+For a bound BrowserAssets surface, the installation owner uses a
+key-authenticated operator connection and a live session with consent
+for the exact child selection. `AppHandoffAsk(grant, selection, publication,
+origin)` takes the service publication number from `Bound` and the
+approved initiating Origin. Keep the one-use answer in memory for the
+[browser form submission](../../core/programs/runner/RUNNER-SPEC.md).
+The session must remain live while the browser uses the site.
+
+For private same-pack calls, `places.wire(p, net, reach, SamePack, 65536u64)`
+requires both the scoped Places grant and a Net grant for the issued base.
+Use only a `Linked` result for this route. Stop on `Public` or refusal.
+An owner can separately select a reviewed operation on an installed
+member through the operator connection.
+
+```sh
+hirsel call --tenant test --instance notes --member api --list
+hirsel call --tenant test --instance notes --member api --allow "$SELECTION" -- main/double --arg 7
+hirsel mcp --tenant test --instance notes --member api --allow "$SELECTION"
+```
+
+Choose the exact `selection` returned for the displayed entry. Listing
+does not grant consent. A changed installation, birth, activation or
+offer requires a fresh selection.
+
 ### Publication input
 
 `hirsel inspect ARCHIVE.hpkg --member KEY --offline --json` selects a
@@ -364,8 +396,16 @@ input, the original 16-byte `result.distribution.operation`, the 32-byte
 stages packages and assets, retains the finished handle and calls
 `places.publish(p, tree, operation, Installed(revision))`. It can recover
 with `places.publication(p, operation)`. On creation it uses the installation
-ID as the seed and wakes the child. Reuse the saved decision to check
-settlement. A saved revision alone does not confirm a serving child.
+ID as the seed and wakes the child. If publication remains in doubt,
+keep the same operation, revision, tree and finished asset handle.
+Reuse the saved decision to check settlement. The CLI checks the birth
+receipt or committed upgrade against the current child and Store.
+
+An `Installed` result reports the child's identity separately from
+`result.endpoint`. A class without an approved front and origin is
+`Private`. With a reviewed front, the endpoint is `Unavailable` to the
+CLI. Check the live binding separately with the manager. The CLI cannot
+resolve that binding from a group name, suffix or installation receipt.
 
 For `update --instance notes`, use the same manager and key with
 `site,01,upgrade,empty` for an upgrade with no held entries, or explicitly

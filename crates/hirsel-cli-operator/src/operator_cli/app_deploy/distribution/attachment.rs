@@ -7,7 +7,7 @@ use super::{
 use crate::launcher::session::Wire;
 use crate::operator::{
     AppPermissions, AppSelection, ClassLine, ClassRoom, Code, Fates, HeldFate, HubAttachment,
-    HubTarget, Precondition, StackPlan,
+    HubTarget, Phase, Precondition, StackPlan,
 };
 use crate::operator_cli::{finite::Effect, plan_render, stack};
 use hirsel_core_driver::app::distribution::{
@@ -323,12 +323,26 @@ fn child(
     let [publication] = install.publications.as_slice() else {
         return Err(approval::stale());
     };
-    let Answer::StackChild(Some(receipt), _, Some(actual)) =
+    let Answer::StackChild(Some(receipt), phase, Some(actual)) =
         ask(Ask::StackChild(revision.to_vec(), None))?
     else {
         return Err(bad("missing the attached child or its live selection"));
     };
-    if receipt.revision != revision
+    // At birth the first handoff fills in the receipt. An upgrade records
+    // its predecessor there and its committed selection in the request phase.
+    let committed = match (&binding.expected, &receipt.fates, phase) {
+        (None, None, None) => receipt.activation == actual.activation,
+        (Some(prior), Some(_), Some(Phase::Installed(activation, assembly, _))) => {
+            prior.name == receipt.child.name
+                && prior.generation == receipt.child.incarnation
+                && prior.predecessor == Some(receipt.activation)
+                && activation == actual.activation
+                && assembly == actual.assembly
+        }
+        _ => false,
+    };
+    if !committed
+        || receipt.revision != revision
         || receipt.hub != target.group
         || receipt.hub_birth != target.birth
         || receipt.hub_activation != target.activation
@@ -353,6 +367,10 @@ fn child(
         || p.predecessor != Some(actual.activation)
         || p.assembly != actual.assembly
         || p.store_id.is_none()
+        || binding
+            .expected
+            .as_ref()
+            .is_some_and(|prior| prior.store_id != p.store_id)
     {
         return Err(bad("the attached Store or activation changed"));
     }
@@ -483,6 +501,17 @@ impl Decision {
             env.set_outcome("Retired", Effect::Retired);
         } else {
             output["child"] = subject(&child(&ask, install, &receipt.revision)?);
+            // Only the manager can resolve a live binding. A reviewed front
+            // or an issued address alone cannot establish one for the CLI.
+            let line = &binding.target.line;
+            let endpoint = if line.ceiling.front.is_none() || line.origin.is_none() {
+                "Private"
+            } else {
+                "Unavailable"
+            };
+            output["endpoint"] = endpoint.into();
+            env.text
+                .push(format!("Attached child endpoint: {endpoint}"));
             env.set_outcome("Installed", Effect::Committed);
         }
         env.set_result(output);

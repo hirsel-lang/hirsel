@@ -338,13 +338,28 @@ def attach(hirsel, work, env, data, tag, action, previous=None):
     assert response["outcome"]["kind"] == "AwaitManager"
     pending = response["result"]
     assert pending["settled"] is False and response["outcome"]["effect"] == "partial"
+    assert "child" not in pending and "endpoint" not in pending
     assert pending["distribution"]["attachment"] == binding
     assert pending["distribution"]["operation"] == review["operation"]
-    arg = inbox_message(pending, inspected)
-    assert len(arg) + 4 <= offer["args_max"]
-    reply = run_json(hirsel, env, "call", *scope("site"), "--allow", offer["selection"],
-                     "--", offer["entry"], "--arg", arg.hex())
-    assert reply == {"tag": "Returned", "value": {"tag": "Ok", "value": 1}}, reply
+
+    def submit(intent, tag, value):
+        arg = inbox_message(intent, inspected)
+        assert len(arg) + 4 <= offer["args_max"]
+        reply = run_json(hirsel, env, "call", *scope("site"), "--allow", offer["selection"],
+                         "--", offer["entry"], "--arg", arg.hex())
+        assert reply == {"tag": "Returned", "value": {"tag": tag, "value": value}}, reply
+
+    if alias == "a":
+        # Recover the saved operation before the manager has received any work.
+        replay = run_json(hirsel, env, *decision[1:], expected_code=75)
+        assert replay["outcome"]["kind"] == "AwaitManager" and replay["result"] == pending
+    submit(pending, "Ok", 1)
+    if alias == "a":
+        # A fresh call reaches the recovered inbox with the same installation operation.
+        submit(pending, "Ok", 0)
+        changed = bytearray.fromhex(pending["revision"])
+        changed[0] ^= 1
+        submit(dict(pending, revision=changed.hex()), "Error", 3)
     # The catalog has already acknowledged the exact intent. The CLI will only
     # observe this operation while that head is current.
     deadline = time.monotonic() + 300
@@ -356,6 +371,10 @@ def attach(hirsel, work, env, data, tag, action, previous=None):
         assert result["revision"] == pending["revision"] and result["distribution"] == pending["distribution"]
         if observed.returncode == 0:
             assert result["settled"] and answer["outcome"]["kind"] == ("Retired" if action == "retire" else "Installed")
+            if action == "retire":
+                assert "child" not in result and "endpoint" not in result
+            else:
+                assert result["endpoint"] == "Private"
             print("settled", tag, action, result["revision"], flush=True)
             return result
         assert answer["outcome"]["kind"] == "AwaitManager"
