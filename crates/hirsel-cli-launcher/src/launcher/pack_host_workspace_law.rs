@@ -15,7 +15,10 @@ fn a_workspace_widen_never_passes_the_class_line_memory() {
             hold_ms: 60_000,
         },
     );
-    let workspace = super::super::pack_host::SeatWorkspace::new(pool, &start, root_limit);
+    let workspace = SeatWorkspace::admit(&pool, &start, root_limit, true)
+        .unwrap()
+        .1
+        .unwrap();
     let room = memory - root_limit;
     assert_eq!(workspace.lend(room + 1), Err(room));
     assert_eq!(workspace.lend(room - 4096), Ok(memory));
@@ -42,8 +45,14 @@ fn the_workspace_pool_funds_phases_and_keeps_its_reserve_for_stopping_closes() {
     let mut second = start.clone();
     second.mode = Mode::Serving(2, serve(1, None));
     let (a, b) = (
-        SeatWorkspace::new(pool.clone(), &start, 0),
-        SeatWorkspace::new(pool.clone(), &second, 0),
+        SeatWorkspace::admit(&pool, &start, 0, true)
+            .unwrap()
+            .1
+            .unwrap(),
+        SeatWorkspace::admit(&pool, &second, 0, true)
+            .unwrap()
+            .1
+            .unwrap(),
     );
     assert_eq!(a.lend(12 * mib), Ok(u64::MAX));
     assert_eq!(b.lend(1), Err(0), "a claim on an empty pool takes nothing");
@@ -51,7 +60,10 @@ fn the_workspace_pool_funds_phases_and_keeps_its_reserve_for_stopping_closes() {
     assert_eq!(b.lend(4 * mib + 1), Err(4 * mib));
     assert_eq!(b.lend(4 * mib), Ok(u64::MAX));
     drop(b);
-    let c = SeatWorkspace::new(pool.clone(), &second, 0);
+    let c = SeatWorkspace::admit(&pool, &second, 0, true)
+        .unwrap()
+        .1
+        .unwrap();
     assert_eq!(
         c.lend(1),
         Err(0),
@@ -96,10 +108,16 @@ fn a_phase_need_above_usable_pool_is_refused_before_spending_the_reserve() {
     let Request::Start(start) = launch(0, Mode::Serving(1, serve(1, None))) else {
         unreachable!("launch builds a Start")
     };
-    let a = SeatWorkspace::new(pool.clone(), &start, 0);
+    let a = SeatWorkspace::admit(&pool, &start, 0, true)
+        .unwrap()
+        .1
+        .unwrap();
     let mut second = start.clone();
     second.mode = Mode::Serving(2, serve(1, None));
-    let b = SeatWorkspace::new(pool, &second, 0);
+    let b = SeatWorkspace::admit(&pool, &second, 0, true)
+        .unwrap()
+        .1
+        .unwrap();
     assert_eq!(a.lend(12 * mib + 1), Err(12 * mib));
     a.hold().close();
     assert_eq!(a.lend(12 * mib + 1), Err(12 * mib));
@@ -131,9 +149,7 @@ fn bounded(gen_id: u64) -> Launch {
 }
 
 fn start(pool: &Arc<WorkspacePool>, launch: &Launch) -> Result<SeatWorkspace, u64> {
-    let seat = SeatWorkspace::new(pool.clone(), launch, ROOT);
-    seat.reservation()?;
-    Ok(seat)
+    Ok(SeatWorkspace::admit(pool, launch, ROOT, true)?.1.unwrap())
 }
 
 fn sibling(pool: &Arc<WorkspacePool>) -> SeatWorkspace {
@@ -215,7 +231,8 @@ fn racing_root_and_loan_have_exactly_one_winner() {
 #[test]
 fn live_ceilings_and_generation_debits_cannot_be_replaced() {
     let pool = pool();
-    let old = start(&pool, &bounded(1)).unwrap();
+    let (execution, old) = SeatWorkspace::admit(&pool, &bounded(1), ROOT, true).unwrap();
+    let old = old.unwrap();
     assert_eq!(start(&pool, &bounded(1)).err(), Some(0));
     let mut other = bounded(2);
     for ceiling in [None, Some(CLASS + 1), Some(CLASS - 1)] {
@@ -230,7 +247,6 @@ fn live_ceilings_and_generation_debits_cannot_be_replaced() {
     assert_eq!(old.lend(u64::MAX), Err(0));
     drop(next);
     let watch = old.hold();
-    let execution = old.reservation().unwrap();
     drop(old);
     assert_eq!(
         watch.overdue(
@@ -249,4 +265,31 @@ fn live_ceilings_and_generation_debits_cannot_be_replaced() {
     assert_eq!(pool.reserve(&other, 1).err(), Some(0));
     drop(unbounded);
     assert_eq!(start(&pool, &bounded(1)).unwrap().lend(PHASE), Ok(CLASS));
+}
+
+#[test]
+fn nonjournal_reservations_rollback_before_retry_and_retire_before_notification() {
+    let pool = pool();
+    let old = start(&pool, &bounded(1)).unwrap();
+    let new = bounded(2);
+    let reserve = || SeatWorkspace::admit(&pool, &new, ROOT, false).unwrap();
+    {
+        let (_staging, seat) = reserve();
+        assert!(seat.is_none());
+        assert_eq!(old.lend(1), Err(0));
+        assert_eq!(start(&pool, &new).err(), Some(0));
+    }
+    assert_eq!(old.lend(PHASE), Ok(CLASS));
+    old.repay(PHASE);
+    let (publishing, _) = reserve();
+    assert_eq!(old.lend(1), Err(0));
+    drop(publishing);
+    let (serving, _) = reserve();
+    let rejected = serving.until_retired(|()| panic!("refused serve must not send Ended"));
+    assert_eq!(old.lend(1), Err(0));
+    drop(rejected);
+    let (serving, _) = reserve();
+    let ended = serving.until_retired(|()| old.lend(PHASE));
+    assert_eq!(old.lend(1), Err(0));
+    assert_eq!(ended(()), Ok(CLASS));
 }

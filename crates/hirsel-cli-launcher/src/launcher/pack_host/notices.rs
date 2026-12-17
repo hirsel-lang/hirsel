@@ -1,4 +1,4 @@
-use super::{Child, Notice, Phase, Wire};
+use super::{Child, Notice, PackedError, Phase, Status, Wire};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -54,6 +54,30 @@ impl Board {
 
     pub(super) fn notify_reap(&mut self) {
         let _ = self.reap_tx.write(&[1]);
+    }
+
+    pub(super) fn completed(&mut self, ended: Child, result: Result<u8, PackedError>) {
+        let status = match result {
+            Ok(code) => Status::Code(code.into()),
+            Err(_) => Status::Signal(libc::SIGKILL),
+        };
+        match self.places.get_mut(&ended) {
+            Some(Phase::Starting(early)) => *early = Some(status),
+            _ => {
+                if let Some(removed) = self.places.remove(&ended) {
+                    if let Phase::Serving {
+                        control: Some(control),
+                        ..
+                    } = removed
+                    {
+                        control.revoke();
+                    }
+                    self.ended.push(ended.clone());
+                }
+                self.tell(Notice::Ended(ended, status));
+                self.notify_reap();
+            }
+        }
     }
 
     pub(super) fn tell(&mut self, notice: Notice) {

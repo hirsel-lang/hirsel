@@ -302,6 +302,13 @@ impl Host<'_> {
             &start.module,
             ContentHash(start.digest),
         )?;
+        let (reservation, workspace) = SeatWorkspace::admit(
+            &self.workspace,
+            &start.launch,
+            plan.root_limit,
+            start.journal,
+        )
+        .map_err(|room| format!("serving root refused ({room} bytes available)"))?;
         if let Some(trace) = &mut trace {
             trace.adopted(live);
         }
@@ -373,9 +380,7 @@ impl Host<'_> {
             }),
         };
         let mut seat = seat;
-        let hold = if start.journal {
-            let workspace =
-                SeatWorkspace::new(self.workspace.clone(), &start.launch, plan.root_limit);
+        let hold = if let Some(workspace) = workspace {
             let hold = workspace.hold();
             seat.as_mut()
                 .ok_or("a streamed seat without its rights")?
@@ -479,30 +484,14 @@ impl Host<'_> {
         // its Execution besides the Place's own Units: to stage, publish or
         // abandon a replacement, between two order reads.
         let served = unsafe {
-            place.serve(runtime, &mut loader.worker(), self.pool, move |result| {
-                let status = match result {
-                    Ok(code) => Status::Code(code.into()),
-                    Err(_) => Status::Signal(libc::SIGKILL),
-                };
-                let mut board = board.lock().unwrap();
-                match board.places.get_mut(&ended) {
-                    Some(Phase::Starting(early)) => *early = Some(status),
-                    _ => {
-                        if let Some(removed) = board.places.remove(&ended) {
-                            if let Phase::Serving {
-                                control: Some(control),
-                                ..
-                            } = removed
-                            {
-                                control.revoke();
-                            }
-                            board.ended.push(ended.clone());
-                        }
-                        board.tell(Notice::Ended(ended, status));
-                        board.notify_reap();
-                    }
-                }
-            })
+            place.serve(
+                runtime,
+                &mut loader.worker(),
+                self.pool,
+                reservation.until_retired(move |result| {
+                    board.lock().unwrap().completed(ended, result);
+                }),
+            )
         };
         let mut board = self.board.lock().unwrap();
         let early = match board.places.remove(&child) {
