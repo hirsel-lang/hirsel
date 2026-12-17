@@ -84,6 +84,22 @@ Neither moves the file's position.
   bytes written. Durability is still `host.sync`'s alone
   ([core](../../../docs/spec/core.md#contracts-the-signatures-do-not-state)).
 
+## File locks
+
+```
+pub opaque resource type Lock: send
+pub type LockError = Held(HostFile) | Io(IoError, HostFile) | Capacity(Capacity, HostFile)
+pub fn file.try_lock(take f: HostFile) -> Result[Lock, LockError] waits
+pub fn file.unlock(take l: Lock) -> Result[HostFile, (IoError, HostFile)] waits
+```
+
+`file.try_lock(take f)` acquires an exclusive non-blocking lock (`host.try_lock`) and
+wraps `f` in an opaque `Lock` resource whose finalizer calls `host.unlock`. It reserves
+the 40-byte `Lock` before asking the host, so `Error(Capacity(c, f))` leaves the file
+untouched and returns it open and unlocked. `Error(Held(f))` and `Error(Io(e, f))`
+refund the `Lock` and return `f` unlocked. `file.unlock(take l)` unlocks the handle and
+returns `f` still open (or `Error((e, f))` on an unlock failure), ending `l` once.
+
 ## Replace
 
 ```

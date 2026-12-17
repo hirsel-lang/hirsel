@@ -1621,7 +1621,7 @@ packages between a Git revision and the working tree (section 12).
 | `hirsel vendor import [DIR] --archive FILE --package-store STORE` | verifies a closure archive against `hirsel.lock` and installs it as a new package store (section 7) |
 | `hirsel pack [DIR] --output FILE` | makes the checked offline archive of the member at DIR (section 6) |
 | `hirsel prepare-closure ARCHIVE --output FILE --max-bytes N --max-packages N` | verifies and copies the archive for guest compilation (section 7) |
-| `hirsel publish [DIR] [--workspace]` | see [registry publication](registry.md#5-client-selection-and-transport) |
+| `hirsel publish [DIR\|FILE.hpkg] [-o LOGGED.hpkg] [--workspace] [--source-commit HEX]` | see [registry publication](registry.md#5-client-selection-and-transport) |
 | `hirsel inspect DIR\|ARCHIVE.hpkg\|DEPENDENCY` | prints the selected package's public interface by default |
 | `hirsel inspect DIR --driver [--json]` | prints the driver a program selects: its entry, exports and phases, each client reference with the declaration it resolved to, the producer, the protocol provider and the grants; a refused check prints what resolved as a partial result beside its diagnostics, and a package that selects no driver is refused |
 | `hirsel new DIR\|SCOPED_NAME` | writes the [new package](cli.md#creating-packages) manifest, sources, tests and first lock |

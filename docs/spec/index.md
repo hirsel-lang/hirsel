@@ -96,6 +96,10 @@ These goals decide between designs. A rule that would break one of them is wrong
 | [Compute](compute.md) | COMP-1 to COMP-10 |
 | [Embedding](embed.md) | EMB-1 to EMB-9 |
 | [Core library](core.md) | |
+| [Core cryptography](core-crypto.md) | |
+| [HTTP/1.1 trailers](http1-trailers.md) | |
+| [Provider operations](provider-operations.md) | |
+| [Release statements](release-statements.md) | |
 | [Reserved](reserved.md) | |
 
 See the [library list](../../README.md#whats-included) for separate repositories
@@ -138,7 +142,7 @@ The [RTP and RTCP specification](rtp.md) defines the sans-IO `rtp` package: head
 extensions, RTCP, retransmission, congestion control, pacing and stream rewriting (built; `rtp@1`).
 The [HTTP specification](http.md) defines std `http` and the Runner's HTTP bindings,
 including keyed operations.
-The [WebRTC specification](webrtc.md) defines the `webrtc_sfu` package (built; `webrtc_sfu@1`, RTC-1 to RTC-9; RTC-10 pooled rooms specified, not built):
+The [WebRTC specification](webrtc.md) defines the `webrtc_sfu` package (`webrtc_sfu@1`, RTC-1 to RTC-9 built; RTC-10 `PoolLimits` and `signal.serve_pool` declared in `webrtc_sfu` source, end-to-end rollout separate):
 JSEP SDP, the sans-IO PeerSession, the room router with dynacast, active speakers,
 the revocation fence, `media_record`, and one service serving many rooms from one unit pool.
 The [QUIC specification](quic.md) defines the sans-IO QUIC v1 endpoint written in Hirsel: RFC 9000, 9001, 9002 and 9221, a QUIC-only TLS 1.3 handshake with pinned peers, and NET-16 steered connection IDs (built; `quic@1`).
@@ -146,13 +150,13 @@ The [WebTransport specification](webtransport.md) defines WebTransport over HTTP
 The [MoQ specification](moq.md) defines the Media over QUIC endpoint and relay on draft-ietf-moq-transport-23 (built; `moq@1`).
 The [SFU cascade specification](sfu_cascade.md) defines rooms that span SFU nodes over QUIC links, with a cross-node revocation fence that fails closed under partition (specified, not built; its room directory is a contract with an in-memory fake, and the Store adapter comes later).
 The [Fleet specification](fleet.md) defines single-binary multi-machine orchestration over `objects@1`: the three workload archetypes, `ClaimAuth` + `ORIGIN` move fencing, controller takeover and scoped barriers, dedicated `Directory[K]` Places, proof-ready kernel rules K1–K13, and verification tiers T0–T3.
-The [Certs specification](certs.md) defines `certs@1`, the durable Place that issues and renews the ingress's certificates over ACME: its tables, commit-before-send fencing under the `objects@1` claim, the renewal budget, the three challenges, proof before install and keys at rest under the edge KEK (specified, not built).
+The [Certs specification](certs.md) defines `certs@1`, the durable Place that issues and renews the ingress's certificates over ACME: its tables, commit-before-send fencing under the `objects@1` claim, the renewal budget, the three challenges, proof before install and keys at rest under the edge KEK (`core/hosts/certs/certs_host.hirsel` implements the host in-tree; edge rollout separate).
 The [Tenants specification](tenants.md) defines how a Hub keeps track of its Place-class children. It covers composite keys, class directories, lifecycle, durable `ensure` and `remove` steps, reconciliation, template rollout, and granted child-to-Hub calls identified by the platform-stamped `PlaceKey` (`hirsel.ai/tenants@1`, TEN-1 to TEN-5, TEN-7, TEN-8).
 The [Embedding specification](embed.md) defines static libraries, the embedded C ABI, Swift bindings, Apple target records and iOS target availability.
 The [in-process code loading specification](packing.md) defines how a pack host installs compiled Hirsel code while it runs: the `.hirsel-mod` v2 artifact, the out-of-process capped `Compiler` service, the write-xor-execute code slab, the counted `Code[F]` handle with `activate`, the closed import mask, the PC table, the hot context line and fused scope rows (PACK-1 to PACK-17).
 The [Compute specification](compute.md) defines the `compute@1` worker, credit desk and dispatcher reducers for Archetype C.
 The [TURN specification](turn.md) defines the sans-IO TURN client and relay, long-term credentials and the TCP fallback (built; `turn@1`).
-The [SFrame specification](sframe.md) defines the `sframe` package: RFC 9605 end-to-end media encryption with AES-128-GCM, the sender-key ratchet, a replay window, and a ranged framing that keeps codec headers clear and authenticated (built; `sframe@1`, v4; v5 TLS-8 schedule slice E1 planned).
+The [SFrame specification](sframe.md) defines the `sframe` package: RFC 9605 end-to-end media encryption with AES-128-GCM, the sender-key ratchet, a replay window, and a ranged framing that keeps codec headers clear and authenticated (built; `sframe@1`, v4; core `schedule.import_sframe` and law fixtures exist in-tree for v5/TLS-8 schedules, full rollout separate).
 The [packages specification](packages.md) defines `hirsel.lock`, local workspaces,
 library roots and package archives. The [App specification](app.md) defines single-file
 `app.hirsel` composition, discovery, checked plans, local tools, sites, and hosted releases

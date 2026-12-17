@@ -453,9 +453,10 @@ already been observed by the caller.
 
 ## Application sites
 
-[Site constructors](../http-app.hirsel) borrow a host and a Place.
-`site` describes the fallback and `site_path` describes a path prefix.
-Pass the result to `publish` to claim the route in an [App](app.md).
-Use `private_path` to deny public access under a prefix. A public path
-cannot reopen a private prefix. DNS names are case insensitive. One name
-can serve several disjoint HTTP paths and cannot also serve [TURN](turn.md).
+[Site constructors](../http-app.hirsel) borrow a host (or a named `app.Origin` /
+`app.SuffixSlot` operator binding) and a Place. `site`, `origin_site`, and `suffix_site`
+describe the fallback route, and `site_path`, `origin_site_path`, and `suffix_site_path`
+describe a path prefix. Pass the result to `publish` to claim the route in an
+[App](app.md). Use `private_path` or `origin_private_path` to deny public access under a
+prefix. A public path cannot reopen a private prefix. DNS names are case insensitive. One
+name can serve several disjoint HTTP paths and cannot also serve [TURN](turn.md).

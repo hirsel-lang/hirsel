@@ -12,14 +12,14 @@ cd my-place
 hirsel test
 ```
 
-Open `my-place` in your coding agent and have it read the scaffolded `AGENTS.md`. The file points to the installed reference, the interface inspector, and the edit and verification loop. The signed offline docs bundle ships in `v0.5.0-pre`.
+Open `my-place` in your coding agent and have it read the scaffolded `AGENTS.md`. The file points to the installed reference, the interface inspector, and the edit and verification loop. Current releases ship the signed offline docs bundle (`hirsel docs`).
 
 ```sh
 hirsel docs show guide/primer
 hirsel docs search ownership --json
 ```
 
-Package discovery with `hirsel search` and `hirsel info` landed on compiler main after `v0.5.0-pre`. On a build with those commands, try the query and inspect the package card before adding a dependency. With an older CLI, open the [registry index](https://pkg.hirsel.ai/llms.txt) or the [decimal package card](https://pkg.hirsel.ai/p/hirsel.ai/decimal@1/overview.md) directly.
+Use `hirsel search` and `hirsel info` to query the registry and inspect a package card before adding a dependency. With an older CLI that predates those commands, open the [registry index](https://pkg.hirsel.ai/llms.txt) or the [decimal package card](https://pkg.hirsel.ai/p/hirsel.ai/decimal@1/overview.md) directly.
 
 ```sh
 hirsel search decimal --pure --json

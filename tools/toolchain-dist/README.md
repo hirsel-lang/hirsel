@@ -5,7 +5,7 @@ supported runtime targets and feature variants, and the installed helper
 entries and socket names. Stage each host's `hirsel-install-<target>` worker and
 `hirsel-launcher-<target>` launcher in the release directory, then run `python3 tools/toolchain-dist/product.py installer
 "$RELEASE_TAG" "$RELEASE_DIR" > "$RELEASE_DIR/install.sh"`. The generated script
-pins the bootstrap tag and both worker digests. The worker installs the launcher
+pins the bootstrap tag and each selected host's worker digest. The worker installs the launcher
 the signed record names at `bin/hirsel`. `candidate build` and `candidate stage`
 qualify the same assets before a record is signed. This reads the checkout's config
 projections. For an explicitly local release
@@ -263,7 +263,7 @@ archives and the Darwin archive, including their split checksum inventories.
 Use `cut pre TAG --commit SHA --all-hosts --key KEY` or
 `cut promote TAG --all-hosts --key KEY` when the all-host release is approved.
 
-For `v0.4.5-pre` and later prereleases, staging or publishing requires
+For `v0.5.0-pre` and later prereleases (after `v0.4.4-pre`), staging or publishing requires
 `stranger-cold-start` on the signing host. It runs the shell installer and
 Homebrew in separate Linux containers. The shell installer uses the existing
 candidate authority. Homebrew uses a local copy of the tap formula whose archive
@@ -327,7 +327,7 @@ Release packaging writes `notices/manifest.json`, `notices/crates/`,
 `NOTICES.md` beside the compiler. Copy or archive the **whole output
 directory**, including `notices/`. The GitHub release workflow archives that
 directory and publishes it with `SHA256SUMS` and `install.sh`. The installer
-puts Hirsel in `~/.hirsel` and exposes a single `hirsel` symlink on `PATH`.
+puts Hirsel in `~/.hirsel`, installs the launcher at `~/.hirsel/bin/hirsel`, and adds `~/.hirsel/bin` to `PATH` via the shell environment file.
 The bare Buck `hirsel-toolchain-dist` target is a build artifact; use
 `tools/toolchain-dist/build` for the redistributable output. Packaging recomputes
 the whole inventory, refuses when `NOTICES.md` differs, and refuses a bundle

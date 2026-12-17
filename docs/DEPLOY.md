@@ -11,7 +11,7 @@ hirsel test
 hirsel sdk ts . -o web/dist/sdk/main
 ```
 
-Add an `app.hirsel` file in the `notes` directory. Substitute the HTTPS hostname you configured for `notes.example.com`. The host admits `https://notes.example.com` as the browser Origin and stages `web/dist` under the Place's read-only `web` grant. See [App composition](spec/app.md).
+Edit the generated `app.hirsel` file in the `notes` directory (created by `hirsel new notes --place`). Substitute the HTTPS hostname you configured for `notes.example.com`. The host admits `https://notes.example.com` as the browser Origin and stages `web/dist` under the Place's read-only `web` grant. See [App composition](spec/app.md).
 
 ```text
 pub fn compose() -> app.App {
@@ -20,13 +20,20 @@ pub fn compose() -> app.App {
     app.new("notes", [
         app.host(notes),
         app.limits(notes, 3221225472),
-        app.place_assets(notes, "web/dist", "web/dist"),
+        app.place_assets(notes, "web", "web/dist"),
         http.publish(web),
     ])
 }
 ```
 
 For this exercise, keep `.dev-issuer.jwk` on your workstation. The Place needs the public verifier in `auth.hirsel`, and `web/dist` contains the browser files. Give a production application its own credential binding and issuer.
+
+## Pair a host context
+
+Before deploying, pair an operator context with the target host:
+
+- On the host itself, run `hirsel login /var/lib/hirsel --local` to save a local socket context.
+- For remote workstation access, set `host.operator_listen` in `/etc/hirsel/host.hcfg`, create an invitation on the host with `hirsel host pair /tmp/pair.inv` (or pass `--invitation FILE` to `sudo hirsel up`), transfer the mode-0600 file privately to the workstation, and run `hirsel login HOST:PORT --invitation pair.inv`.
 
 ## Review and apply the plan
 

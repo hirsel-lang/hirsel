@@ -18,10 +18,10 @@ hirsel add hirsel.ai/archive@1.0.2
 
 ## Pack a library offline
 
-Start a library with a scoped package name. This scaffold writes `example.com/bytesize` into `hirsel.hcfg` and creates the `bytesize` directory. Use a scoped name for packaging and publishing. Publishing also requires scope enrollment. Set the minimum toolchain in the package record to the oldest version it supports. For a library that targets Hirsel 0.5.0, use
+Start a library with a scoped package name. This scaffold writes `example.com/bytesize` into `hirsel.hcfg` and creates the `bytesize` directory. Use a scoped name for packaging and publishing. Publishing also requires scope enrollment. Set the minimum toolchain in the package record to the oldest version it supports. Package encoding 7 on `main` (upcoming `v0.6.0`) requires at least `"0.6.0"` for packing and publishing (released `v0.5.2-pre` uses `"0.5.0"`):
 
 ```hcfg
-min_hirsel: "0.5.0",
+min_hirsel: "0.6.0",
 ```
 
 ```sh
@@ -44,7 +44,7 @@ To depend on a packed library offline, copy its `.hpkg` into the consumer worksp
 
 ## Auditing package authority
 
-Each external dependency has an authority ceiling in `hirsel.hcfg`. An omitted ceiling counts as empty, and a pure library passes with `authority: []`. Run [`hirsel audit`](/docs/spec/cli/#auditing-dependencies) to check what each external dependency can reach against the ceiling you declared, or pass `--since REV` in CI to fail with exit `2` if a branch grants any export in your own workspace a new capability kind. A project using only bundled `std` passes with zero rows.
+Each external dependency has an authority ceiling in `hirsel.hcfg`. An omitted ceiling counts as empty, and a pure library passes with `authority: []`. If `hirsel add` reports exit `4` (`needs_allow`) because a package reaches authority, inspect the printed consent card and rerun with `--allow KIND,...`. Run [`hirsel audit`](/docs/spec/cli/#auditing-dependencies) to check what each external dependency can reach against the ceiling you declared, or pass `--since REV` in CI to fail with exit `2` if a branch grants any export in your own workspace a new capability kind. A project using only bundled `std` passes with zero rows.
 
 ```sh
 hirsel audit

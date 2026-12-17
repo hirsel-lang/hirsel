@@ -163,9 +163,9 @@ operation's all-in watcher and bookkeeping cost when an attempt mint is configur
 reserve up to `max_sessions`, and operate's own 256 KiB. The current task's root
 limit (`hirsel build --set build.root_limit=BYTES`) must exceed it plus what `main` keeps; a smaller one is
 refused `Full(capacity)` with the requested and available bytes. With an uncapped default remainder the store takes the
-rest; with an explicit `backing.share` (or capped non-memory Store limits), surplus host budget expands the head's granted-operation space inside the same plan without borrowing from the store or adding a concurrency-count knob. `runner.place_operation_plan(config, root_limit)` checks every registered granted entry individually against the usable operation space and reports which registered operations can overlap (`runner.operation_plan_text`). `operate` derives the Store options and reservation using the sizing rules
-of `store.sized_with` ([store.md](store.md#sizing-a-store)). Use `store.derived_sizes()` for
-default sizing. `PlaceConfig.sizes` can override individual figures.
+rest; with an explicit `backing.share` (or capped non-memory Store limits), surplus host budget expands the head's granted-operation space inside the same plan without borrowing from the store or adding a concurrency-count knob. `runner.place_operation_plan(config, root_limit)` checks every registered granted entry individually against the usable operation space and reports which registered operations can overlap (`runner.operation_plan_text`). `operate` derives the Store reservation using `store.writer_opening` and `store.writer_plan`
+([store.md](store.md#sizing-a-store)). Use `store.default_settings()` for default sizing.
+`PlaceConfig.sizes` can override individual figures.
 
 The wire types are `Kind`, `Refusal`, `Fault`, `Outcome` and `Described`, all
 `codec + send`. `Room` and `Bad` carry Capacity and DecodeError, because those types

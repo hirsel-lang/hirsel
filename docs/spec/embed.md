@@ -363,10 +363,10 @@ The runtime keeps growth faults out of lock-held or native allocator frames so a
 recoverable fault can end the generation without abandoning a lock.
 
 **What runs.** The embedded program is a runner program: it declares
-`runner = { major = 1 }`. It is launched as one place with
-`PlaceConfig.listen = Local(dialing)` (RUNNER-SPEC §14.11), so it binds no socket. The
-runtime keeps the Place's `Dialer` and dials one connection per EMB-4 session. The place's
-reservation counts each session's dial room, as `local`'s does (§14.11 "Transport").
+`runner = { major = 1 }`. It is launched as one place with internal
+`PlaceListen::Embedded(embed_open_dials, start_shared_front)`, so it binds no public
+socket. The runtime keeps the Place's `Dialer` and dials one connection per EMB-4 session.
+The place's reservation counts each session's dial room, as `local`'s does (§14.11 "Transport").
 
 **Launch inputs.** The host supplies the inputs below in `hirsel_embed_config` (EMB-4). The
 target is not among them.

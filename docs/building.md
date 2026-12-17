@@ -9,7 +9,7 @@ for language and capability rules.
 Choose a verified command for your platform and release in the [install selector](https://hirsel.ai/docs/install/).
 Open a new terminal and run `hirsel --version` to verify the version.
 
-Install from the default channel with `curl -fsSL https://hirsel.ai/install.sh | sh`.
+For the legacy hosted bootstrap (pinned to `v0.4.2-pre`, Linux x86-64 and macOS Apple Silicon only), run `curl -fsSL https://hirsel.ai/install.sh | sh`. For Linux ARM64 or the current `v0.5.2-pre` prerelease, use the [install selector](https://hirsel.ai/docs/install/) or the release-tagged installer script.
 Re-run the standalone installer to install a new release. Set `HIRSEL_VERSION`
 on the shell side of the pipe to pin the release.
 
@@ -19,11 +19,13 @@ prefix. Use your package manager for an installation that it owns. The shipped
 macOS binaries carry ad-hoc signatures. macOS may enforce quarantine and
 Gatekeeper policy on files acquired through a browser.
 
-An installation is a relocatable prefix containing `hirsel`, the published `core` and `std`
+An installation is a relocatable prefix containing `hirsel`, `hirsel-worker` (keep it beside `hirsel` on `main`/v0.6+ builds), the published `core` and `std`
 images (including prebuilt release standard-library objects), the toolchain packages, target
 runtime archives, the bundled native link kit (`link/kit/`), `bin/ld.lld`, `libexec/hirsel/`,
 and the LLVM libraries shipped with the compiler. Installed toolchains use the bundled link
-kit and do **not** require host C development packages (`libc6-dev` / `libgcc-N-dev`). Host
+kit and do **not** require host C development packages (`libc6-dev` / `libgcc-N-dev`), while
+relying on standard system runtime libraries (`libc`, `libstdc++`, `libz`) on glibc 2.28+
+Linux (`x86-64-v2` on x86-64; musl is unsupported). Host
 C development packages are only needed when linking with a custom `--cc` driver outside the
 bundled link kit. If any link input is missing, Hirsel names the first missing input before
 invoking the linker.
@@ -35,7 +37,7 @@ and Fleet helpers, Store and Runner, and the inputs for bounded assembly jobs.
 and shared libraries the machine supplies. Host startup needs no downloads after
 the installer verifies and publishes the generation. See the [release contract](spec/release-statements.md#records).
 
-The toolchain packages are package archives in `core-packages/<name>-<major>.hpkg`: `store@1`, `runner@1`, and `platform@1`.
+The toolchain packages are package archives in `core-packages/<name>-<major>.hpkg`, listed in [`core/programs/toolchain-packages.hcfg`](../core/programs/toolchain-packages.hcfg): `store@1`, `runner@1`, `platform@1`, `claim_rule@1`, `reservation@1`, `fleet_kernel@1`, `runner_driver@1`, `jwtbind@1`, `lease_directory@1`, `registry_policy@1`, `replay@1`, and `telemetry@1`.
 
 Bind a bundled library by major version in `hirsel.hcfg`, for example
 `("runner", Toolchain(package: "runner", major: 1, authority: []))` in `dependencies`.
@@ -351,8 +353,11 @@ Use `hirsel build DIR --product compute --emit staticlib -o OUT` to build
 a [native library](spec/sdk.md#native-compute-library) and C header for the
 host. Use `hirsel sdk swift DIR --product compute -o OUT` to generate an Apple
 package. The compiler needs an installed Compute kit. Hosting the library
-requires no Wasm engine. Check the [qualification table](spec/sdk.md#native-compute-qualification)
-before shipping on a particular target.
+requires no Wasm engine. The product matrix also defines embedded runtime targets
+`aarch64-apple-ios` and `aarch64-apple-ios-sim` (`embed-runtime` only; see
+[Embedding](spec/embed.md#emb-8-refusals) for availability and check the
+[qualification table](spec/sdk.md#native-compute-qualification) before shipping on a
+particular target).
 
 ## Record and replay
 
@@ -437,9 +442,10 @@ Reach is reported only: it never changes a verdict or the exit status. `--locked
 package meaning.
 
 Additional CLI commands cover package workflows (`add`, `update`, `audit`, `lock`, `fetch`,
-`pack`, `publish`<!-- doc-ref: planned -->, `--locked`, `--offline`, `--frozen`; [Packages](spec/packages.md)), inspection and
+`pack`, `publish`, `--locked`, `--offline`, `--frozen`; [Packages](spec/packages.md)), inspection and
 profiling (`inspect`, `prof`, `explain primer`; [Profiling](spec/profiling.md)), resident builds
-(`serve`, `HIRSEL_NO_RESIDENT`), SDK generation and RPC calls (`sdk ts`, `sdk json`, `sdk swift`,
+(`serve`, `HIRSEL_NO_RESIDENT`), SDK generation and RPC calls (`sdk ts`, `sdk json`, `sdk hirsel`,
+`sdk swift`, `sdk swift-remote`, `sdk rust-remote`, `sdk ts-protocol`, `sdk rust-protocol`,
 `call`), and platform hosting (`up`, `launcher`, `deploy`, `op decide`,
 `manifest show`; [Launch](spec/launch.md), [CLI](spec/cli.md)).
 

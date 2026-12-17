@@ -165,7 +165,7 @@ pub type Event =
     | Closed(ConnectionHandle, CloseReason)
 pub type CloseReason = Transport(code: u64, frame: u64) | Application(code: u64) | Idle | Reset | Refused(Refusal)
 pub type Refusal = Version | Alpn | Pin | Limit(u32) | Token | Certificate
-pub type QuicError = Config | RetrySetting(RetryError) | AckSetting(AckError) | PathSetting(PathError) | Capacity(Capacity) | CidSetting(CidError) | CidExhausted | ReceiveWindow | Limit | Handshake(handshake.Error) | UnknownConnection | UnknownStream | StreamState | StreamReset(u64) | TooLarge(u64) | Unsupported
+pub type QuicError = Config | RetrySetting(RetryError) | AckSetting(AckError) | PathSetting(PathError) | Capacity(Capacity) | CidSetting(CidError) | CidExhausted | ReceiveWindow | Limit | Handshake(handshake.Error) | UnknownConnection | UnknownStream | StreamState | StreamReset(u64) | TooLarge(u64) | Unsupported | Path(PathRefusal)
 
 pub fn endpoint(r: Random, take c: EndpointConfig, take profiles: List[ListenerProfile]) -> Result[Endpoint, QuicError]
 pub fn connect(mut e: Endpoint, now: u64, to: Addr, take name: String, take pins: List[handshake.Pin], take identity: Option[handshake.Identity], take t: TransportConfig) -> Result[ConnectionHandle, QuicError]

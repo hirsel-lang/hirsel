@@ -342,7 +342,7 @@ primary     = literal | format-string | raw-lines | type-path | move-update
             | "(", expression, ",", list(expression), ")"
             | "[", list(expression), "]" | "[", expression, ";", integer, "]"
             | [ label ], ( block | loop-expr ) | if-expr | match-expr | closure
-            | "region", name, block | "bound", ( "bytes" | "steps" ), expression, block
+            | "region", name, block | "bound", ( "bytes", expression | "steps", [ "<=" ], expression ), block
             | "return", [ expression ] | "break", [ "'", name ], [ expression ]
             | "continue", [ "'", name ] ;
 loop-expr   = "loop", [ loop-bound ], block | "while", while-cond, [ loop-bound ], block

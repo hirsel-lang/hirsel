@@ -18,7 +18,7 @@ Hirsel is a new language—do not guess Rust, Zig, or Go syntax.
 ## Find existing code
 
 - Run `hirsel docs search "<topic>" --json` for installed rules, guides, and symbols. Use `hirsel docs show guide/primer` for the primer and `hirsel help <command> --json` for command options and schemas.
-- Check core and std for text, collections, codecs, HTTP, cryptography, and simulation. Search the [package registry](https://pkg.hirsel.ai/) for other libraries. After `hirsel add <package>@<version>`, review authority with `hirsel audit` and inspect the API with `hirsel inspect <alias> --interface`.
+- Check core and std for text, collections, codecs, HTTP, cryptography, and simulation. Search the [package registry](https://pkg.hirsel.ai/) for other libraries. Run `hirsel add <package>@<version>` (passing `--allow KIND,...` after reviewing the consent card if it reaches authority), review authority with `hirsel audit`, and inspect the API with `hirsel inspect <alias> --interface`.
 
 ## Key language rules
 

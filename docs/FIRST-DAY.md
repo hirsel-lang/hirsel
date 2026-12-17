@@ -2,7 +2,7 @@
 
 ## Install
 
-Install [Hirsel `v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 or ARM64 (glibc 2.28 or later). For macOS (Apple Silicon `v0.4.2-pre` standalone workflow) or Windows 11 WSL2, see [Which release do I install?](FAQ.md#which-release-do-i-install).
+Install [Hirsel `v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 (`x86-64-v2`) or ARM64 with glibc 2.28 or later (musl is unsupported). For macOS (Apple Silicon `v0.4.2-pre` standalone workflow) or Windows 11 WSL2, see [Which release do I install?](FAQ.md#which-release-do-i-install).
 
 ```sh
 curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
@@ -115,7 +115,7 @@ the dev terminal to stop it. To extend the starter, [add a recovered transaction
 
 ## Deploy a Place
 
-Follow [Deploy a Place](DEPLOY.md) to package the web assets and set the HTTPS route. Use a running host and set `HIRSEL_CONTEXT` to the context name or absolute pin file.
+Follow [Deploy a Place](DEPLOY.md) to package the web assets and set the HTTPS route. On `main` (upcoming `v0.6.0`), deployment declarations and Stacks live in `app.hirsel` (`deploy` and `Stack` declarations in `hirsel.hcfg` are refused). Use a running host and set `HIRSEL_CONTEXT` to the context name or absolute pin file.
 
 ```sh
 hirsel data check hirsel.hcfg --json
@@ -134,7 +134,7 @@ or `hirsel explain cookbook`.
 
 To share an archive or prepare a dependency closure for guest compilation, see [Pack a library offline](packages.md#pack-a-library-offline).
 
-Create a library with `hirsel new mylib --lib`, enter `mylib`, and set a scoped package name in `hirsel.hcfg`. For an enrolled scope, make your publisher or owner key available to the CLI.
+Create a library with `hirsel new mylib --lib`, enter `mylib`, and set a scoped package name in `hirsel.hcfg`. On `main` (upcoming `v0.6.0` package encoding 7), set `min_hirsel: "0.6.0"` before packing or publishing (`v0.5.2-pre` accepts `"0.5.0"`). For an enrolled scope, make your publisher or owner key available to the CLI.
 
 ```sh
 hirsel test

@@ -14,7 +14,7 @@ in the toolchain, generate the SDKs under a fresh parent. A minimal
 `package.json` marks the emitted JavaScript as ES modules for Node.
 Use `--browser-only` with native `sdk ts` or `sdk ts-protocol` for a plain ESM
 asset tree. It omits `package.json` and, for native bindings, the sibling client's
-`node.js` and `node.d.ts`. It leaves browser assets and their inventories unchanged.
+`node.js`, `node.d.ts`, `node-kept.js`, and `node-kept.d.ts`. It leaves browser assets and their inventories unchanged.
 Generate into a separate tree from Node-enabled output. This option does not apply
 to freestanding Wasm exports, which use `--package NAME` to add package metadata.
 The output contains `manifest.json` from the same Describe response.
@@ -430,7 +430,8 @@ jitter plus interval, clamped to the application's minimum and 250,000 µs.
 WebRTC NetEq does the same: its buffered span adds the newest packet's duration
 to the arrival-delay quantile it targets. Each observation recomputes the delay
 after the retained states are trimmed. Hirsel's jitter estimator lives in
-`std.playout`. It needs only arrivals and ticks.
+the Runner package's `playout` module (`core/programs/runner/playout.hirsel`,
+used by `runner.room_client`). It needs only arrivals and ticks.
 
 `room.sample(peer, nowUs)` uses the same monotonic microsecond clock as
 arrival. In the browser, pass `Math.floor(performance.now() * 1000)`, or use
@@ -746,10 +747,23 @@ See [Browser sessions and renewal](https://github.com/hirsel-lang/durable/blob/m
 
 ## Schema manifest
 
-`hirsel sdk json <program>` writes the same `manifest.json` bytes to stdout.
-Both commands accept a program directory or a built executable. They share
-the Describe allowance, timeout, and native build options. Only `sdk ts`
-takes `--output`.
+`hirsel sdk json <program>` writes the v2 JSON envelope (`hirsel.cli.v2`) with the
+schema manifest object under `result` to stdout. It accepts a program directory or a
+built executable and shares the Describe allowance, timeout, and native build options
+with `sdk ts`.
+
+### Other SDK subcommands
+
+All directory-writing SDK subcommands require `-o`/`--output DIR` (except `sdk ts`, which
+defaults to `sdk/main/`):
+
+- `hirsel sdk ts <program> [-o DIR] [--browser-only] [--describe-out FILE]` — TypeScript/ESM bindings for a Place or freestanding Wasm exports.
+- `hirsel sdk hirsel <program> -o DIR` — typed native Hirsel client bindings for a Place.
+- `hirsel sdk swift <program> -o DIR [--product compute]` — Swift bindings and Apple XCFramework for an embedded Place or Compute library.
+- `hirsel sdk swift-remote <program> -o DIR` — source-only Swift remote bindings for a Place.
+- `hirsel sdk rust-remote <program> -o DIR` — source-only Rust remote bindings for a Place.
+- `hirsel sdk ts-protocol -o DIR [--browser-only]` — shared TypeScript protocol codecs.
+- `hirsel sdk rust-protocol -o DIR` — Rust kernel protocol module.
 
 A built executable that is a generation of a live `hirsel dev` session, the
 packed Place module at `<package>/.hirsel-dev/gen/<n>/place`, is described by
@@ -861,7 +875,7 @@ the one recovery after the place refused or expired the previous bytes. A durabl
 device can return the same bytes each time. A source can renew on every connection
 over its lifetime. A managed open uses the managed wire's own frame codec and
 refuses an explicit `frame` option with `ManagedFrameGiven`. Its `client.admission`
-([CLIENT-SPEC §6.1](CLIENT-SPEC.md#61-managed-wire-admission-proposed-revision)) is set
+([CLIENT-SPEC §6.1](CLIENT-SPEC.md#61-managed-wire-admission)) is set
 before `Ready` reaches any `observeState` listener, so a `Ready` listener reads the
 admission of the session that just became ready. In every other state it reads
 `undefined`. A call refused with `ClientError('CallDenied')`, submitted before admission

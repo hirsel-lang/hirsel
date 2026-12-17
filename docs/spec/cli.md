@@ -45,18 +45,17 @@ installs and starts the system service. The defaults are `--state /var/lib/hirse
 (for example `--ports 8080`) installs only the HTTP socket unit for deployments
 behind a TLS-terminating load balancer or ingress. Passing `--fleet-listen IP:PORT`
 installs a managed founder controller unit (`hirsel-fleet-control.service`) running
-`hirsel fleet dev start` accepts `--store-share-bytes N`, `--handler-bytes N`
+`hirsel fleet control --state DIR --listen IP:PORT --founder` and starts
+`hirsel host run` with `--external-controller` so `hirsel.service` waits on its
+`fleet.sock`. An external founder with `--fleet-listen` requires the bucket coordinates and
+sealed credentials in [Fleet founding](fleet.md#flt-3-control-place-fleet1-and-controller-takeover).
+For local development, `hirsel fleet dev start` accepts `--store-share-bytes N`, `--handler-bytes N`
 and `--max-connections N` for its loopback bucket. Each takes a positive integer.
 The defaults are 64 MiB for the Store, 16 connections, and the smaller of the
 body limit and 4 MiB plus 1 MiB per handler. The daemon accepts the same values
 as `store_share_bytes`, `handler_bytes` and `max_connections` on its startup pipe.
 Startup fails if the resulting task grants overflow or cannot be funded. A
 running daemon is reused only when its profile matches.
-
-`hirsel fleet control --state DIR --listen IP:PORT --founder` and starts
-`hirsel host run` with `--external-controller` so `hirsel.service` waits on its
-`fleet.sock`. An external founder with `--fleet-listen` requires the bucket coordinates and
-sealed credentials in [Fleet founding](fleet.md#flt-3-control-place-fleet1-and-controller-takeover).
 Passing `--invitation FILE` creates a mode-0600 pairing invitation once
 the service is ready. The invoking user owns the file (root under `sudo`). Use a
 directory that other users cannot write. This requires `host.operator_listen` in
@@ -482,12 +481,12 @@ identifies the first submitter as `{"uid":1001}` or `{"key":"<64 hex digits>"}`.
 An authorized operator reading or replaying the same request on another transport
 sees that same attribution.
 
-Set `host.operator_listen` to `IP:PORT` in the host settings. On the host, `hirsel login STATE --local` checks the
+Set `host.operator_listen` to a UDP/QUIC `IP:PORT` endpoint in the host settings (pairing uses QUIC profile `hirsel-operator-pair/3`, never TCP). On the host, `hirsel login STATE --local` checks the
 owner, permissions and peer UID of the local operator socket and records the
-catalog identity. `hirsel host pair FILE [--context local]` creates a new,
-operator-owned mode-0600 file. Transfer it privately over an authenticated
+catalog identity. `hirsel host pair FILE [--context local]` requires the local host state/socket (not an arbitrary remote context) and creates a new,
+operator-owned mode-0600 file carrying the issuing Catalog StoreId, founder ML-DSA-65 key, host Ed25519 transport pin, and invitation secret. Transfer it privately over an authenticated
 out-of-band channel. On the workstation, `hirsel login HOST:PORT --invitation FILE`
-uses the founder's pinned ML-DSA-65 key and proves possession of the invitation
+verifies the Catalog StoreId and founder's pinned ML-DSA-65 key and proves possession of the invitation
 secret and the workstation's pairing key. After the catalog enrolls the
 workstation's transport key, login saves the host address, transport pin and
 catalog identity. The CLI never prints the secret or takes it as an argument.
@@ -498,7 +497,7 @@ after the hello directs the user to the founder's operator inventory.
 `hirsel host operators [--context local] [--json]` lists each enrolled Ed25519
 operator key by the lowercase hex SHA-256 digest of its 32 public bytes.
 `hirsel host operators revoke FINGERPRINT [--context local] [--json]` revokes
-that key. Both commands require the local operator socket. A revoked key loses
+that key. Both commands require the local host state/operator socket, not an arbitrary remote context. A revoked key loses
 access at its next request, including requests on an open connection.
 
 `hirsel host quota get TENANT` reads a tenant's limits and current usage.
@@ -554,8 +553,8 @@ authority, completion, receipt and output properties. Both work offline.
 
 ### Submitting a release
 
-`hirsel deploy [DIR|FILE] [--package-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]`
-deploys the `app.hirsel` release in `DIR` (the current directory by default) or a direct `app.hirsel` file. A `DIR` without `app.hirsel`, a direct `*.hcfg` manifest file or `--source ROOT` deploys one standalone package.
+`hirsel deploy [DIR|FILE|REF --as NAME [--root sha256:HEX]] [--package-store DIR] [--code-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--set KEY=VALUE]... [--context NAME|/FILE] [--group NAME] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D] [--json]`
+deploys the `app.hirsel` release in `DIR` (the current directory by default), a direct `app.hirsel` file, or an installed App archive/reference (`REF --as NAME [--root sha256:HEX]`). A `DIR` without `app.hirsel`, a direct `*.hcfg` manifest file or `--source ROOT` deploys one standalone package (`--group NAME` selects a group for standalone deploys and is refused for `app.hirsel` compositions). Installed-App (`.hpkg` or registry `REF --as NAME`) deployment always plans and refuses direct `--approve` and `--wait`; review the saved plan and submit it with `hirsel op decide @PLAN.json [--wait]` ([APP-9](app.md#portable-app-archives)).
 
 For an `app.hirsel` composition, `--package-store DIR` selects the operator's verified
 library store for discovery, package-backed assets and revalidation. A missing or
@@ -673,7 +672,8 @@ the job result receipt and catalog persistence.
 ## Output paths
 
 Use `-o` or `--output` with a file path for `build`, `run`, `prof run` and `pack`,
-or a directory for `vendor` and `sdk ts`.
+or a directory for `vendor`, `sdk ts`, `sdk hirsel`, `sdk swift`, `sdk swift-remote`,
+`sdk rust-remote`, `sdk ts-protocol`, and `sdk rust-protocol`.
 
 For native Place bindings, `sdk ts`, `sdk json`, `sdk swift-remote`, and
 `sdk rust-remote` accept a library package directory. The manifest's
@@ -688,11 +688,10 @@ behind the generated bindings to `FILE` from the same build; see
 
 ## Output kinds
 
-A native build emits an executable or a static library, chosen by `--emit exe` <!-- doc-ref: planned -->
-or `--emit staticlib` <!-- doc-ref: planned --> ([EMB-1](embed.md#emb-1-output-kinds)). Each target
-admits the kinds its row in EMB-1's table names. `hirsel build` takes either kind; a
+A native build emits an executable (`--emit exe`), a static library (`--emit staticlib`; [EMB-1](embed.md#emb-1-output-kinds)), a packed guest module (`--emit module`), or an attested release recipe (`--emit recipe`). Each target
+admits the kinds its row in EMB-1's table names. `hirsel build` takes those kinds; a
 native command that runs what it builds (`run`, `prof run`, `test`, `sdk ts`, `sdk json`) takes only `exe`;
-`sdk swift` <!-- doc-ref: planned --> builds static libraries itself and refuses `--emit` <!-- doc-ref: planned -->.
+`sdk swift` builds static libraries itself and refuses `--emit`.
 Any other pair is refused at request validation, before installation lookup or work.
 `--product compute` selects a
 [native compute library](sdk.md#native-compute-library) in place of the Place
@@ -1490,7 +1489,7 @@ includes catalogs. D takes a duration in seconds, minutes, hours or days
 can merge and re-sign small packs belonging to its signing key. It preserves
 other builders' signed catalogs and immutable pack bytes.
 
-`cache verdict get --domain DOMAIN --key HEX [--config HEX] [--tier TIER] [--stdout FILE] [--stderr FILE] [--test-cache DIR] [--offline] [--no-cache-write] [--json]`
+`cache verdict get --domain DOMAIN --key HEX [--config HEX] [--tier TIER] [--signed-only] [--stdout FILE] [--stderr FILE] [--test-cache DIR] [--offline] [--no-cache-write] [--json]`
 looks up a verified positive `VerdictRecord` for `DOMAIN` (`host:<triple>:<compiler>`
 or `tool:<name>-v<N>`), 64-hex-digit `KEY`, and the current configured
 `verdict_epochs` value for `DOMAIN`. It exits 0 on a verified hit (writing
@@ -1498,7 +1497,7 @@ standard output/error evidence to `--stdout`/`--stderr` when given) and 1 on a
 miss (`error.code: verdict_missing` and `result.hit: false` in JSON). On a JSON hit,
 `result.hit` is true and `result.outcome` contains the verdict. When `--tier` is above `local`, only signed remote verdicts from testers
 still listed at that tier or above are eligible; `--no-cache-write` verifies
-remote verdicts in memory without writing to disk.
+remote verdicts in memory without writing to disk. `--signed-only` skips local pass-store hits, requires a signed remote verdict, implies `--no-cache-write`, and reads `HIRSEL_VERDICT_MIRROR` (when set to an absolute directory path) as a local `file://` mirror of signed packs while keeping operator trust policy from user config.
 `cache verdict put --domain DOMAIN --key HEX --outcome JSON [--config HEX] [--wall-ms MS] [--stdout FILE] [--stderr FILE] [--tier TIER] [--test-cache DIR] [--offline] [--json]`
 records a strictly positive verdict (`Passed`, `Exhaustive`, `Proved`,
 `RefutedExpected` with non-empty label, or `Sampled` with `seeds_lo <= seeds_hi`)
@@ -1799,7 +1798,7 @@ sessions. A failed compile leaves the last activated edit serving.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [DIR\|FILE] [--member NAME] [--port PORT] [--store DIR] [--fresh] [--link] [--recipe MEMBER=HASH] [--code-store DIR] [--approve-classes DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--set place.n_place=BYTES] [--json] [-- ARGS...]` | Runs a standalone Place or the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. Supply `--recipe TEMPLATE_KEY=HASH` for each selected pinned template, using the code store where `hirsel build --emit recipe` wrote it. Use `--prepare` to compile the selected Hubs and prepare all their approved pins, or `--prepare-class HUB_KEY/CLASS_PARAMETER` to prepare just one approved pin. Both exit without starting any App member. JSON success emits a `class-prepared` event for each pin with `member`, `class` and the exact `recipe` root. The final outcome is `ClassesPrepared` for the App or `ClassPrepared` for one class. A selected Hub's class lines start only within the developer's approval ([APP-6](app.md#app-6-local-execution-and-tools)). A line outside it is announced before anything starts, as a `class-approval` event with `--json` (its `digest` and each pending `member`, `class` and widened `field`) or as `class-approval` lines on stderr, and is approved at the terminal's verdict prompt or by `--approve-classes` with that digest; any other answer refuses with `APP-APPROVAL`. Each class child's start and end is a `child` event with `--json` (`phase` `started` with the directory its Store is kept in, or `ended` with its status; `key` is its PlaceKey, the label of its `<PlaceKey>.localhost` origin) or a `class child` line on stderr. `--fresh` discards the approval. |
+| `hirsel dev [DIR\|FILE] [--member NAME] [--attach NAME=URL] [--disconnected] [--port PORT] [--store DIR] [--fresh] [--link] [--no-reload] [--recipe MEMBER=HASH] [--code-store DIR] [--approve-classes DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--settings FILE] [--set KEY=VALUE] [--platform-host PATH] [--driver-provider PATH] [--driver-approval DIGEST] [--json] [-- ARGS...]` | Runs a standalone Place or the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. Supply `--recipe TEMPLATE_KEY=HASH` for each selected pinned template, using the code store where `hirsel build --emit recipe` wrote it. Use `--prepare` to compile the selected Hubs and prepare all their approved pins, or `--prepare-class HUB_KEY/CLASS_PARAMETER` to prepare just one approved pin. Both exit without starting any App member. JSON success emits a `class-prepared` event for each pin with `member`, `class` and the exact `recipe` root. The final outcome is `ClassesPrepared` for the App or `ClassPrepared` for one class. A selected Hub's class lines start only within the developer's approval ([APP-6](app.md#app-6-local-execution-and-tools)). A line outside it is announced before anything starts, as a `class-approval` event with `--json` (its `digest` and each pending `member`, `class` and widened `field`) or as `class-approval` lines on stderr, and is approved at the terminal's verdict prompt or by `--approve-classes` with that digest; any other answer refuses with `APP-APPROVAL`. Each class child's start and end is a `child` event with `--json` (`phase` `started` with the directory its Store is kept in, or `ended` with its status; `key` is its PlaceKey, the label of its `<PlaceKey>.localhost` origin) or a `class child` line on stderr. `--fresh` discards the approval. |
 | `hirsel inspect [DIR\|FILE] [--member NAME] --json` | Inspects the checked App plan (`Ship`, `Connect`, `Own`, `Release`), delivered files, inclusion reasons, bindings, effective rights, and unresolved checks without launching any program or running project setup ([APP-3](app.md#app-3-one-checker-four-independent-decisions)). |
 | `hirsel dev [DIR] --record` | Refuses the request before starting a session. Use `hirsel run --record PATH` for a local recording. [Where a tape comes from](../recording.md#where-a-tape-comes-from) |
 | `hirsel dev token [DIR] [--subject ID] [--lifetime SECONDS]` | Prints a signed local Place starter token. |
@@ -2301,10 +2300,11 @@ record, no dispute and no upload, as an untrusted runner should.
 execution, excluding build time, on both native engines and `eval`.
 
 The terminal report ends with one summary of the test run rows. Each row counts
-once as passed, failed, timed out, cached or not run. A stopped run counts as failed,
+once as passed, failed, timed out, incomplete, cached or not run. A stopped run counts as failed,
 and a reused pass counts as cached. The summary then repeats the repro line of each
 unsuccessful run ([test failures](#test-failures)). `--json` includes the same counts
-under `summary`, with keys `passed`, `failed`, `timed_out`, `cached` and `not_run`.
+under `summary`, with keys `passed`, `failed`, `timed_out`, `cached`, `not_run`, and
+`incomplete` (omitted when zero).
 
 ### Test selection and scheduling
 
@@ -2397,7 +2397,8 @@ Every unsuccessful run carries the same two facts on both outputs:
   `run_stop` (the stop's name), `not_started` (the reason), `signal` (the signal
   number and its name when known, such as `signal: 11 (SIGSEGV)`, in `detail`;
   the numeric `signal` is also a field of `failure`),
-  `timed_out`, `stopped` (the runner stopped the run; `site` names a recording refusal
+  `timed_out`, `incomplete` (an inconclusive simulated run such as `SimOutsideWait`, exit `102`,
+  diagnostic code `unproved`, recording no pass), `stopped` (the runner stopped the run; `site` names a recording refusal
   site), `unobserved` (the run ended successfully but the law rows `--laws` asked for
   could not be observed; the cause in `detail`) or `failure` (a failure with no cause
   line; its last stderr line). `site` and
@@ -2610,12 +2611,12 @@ Scopes, grants, proofs and the wire are specified in [the registry protocol](reg
 
 | Command | Does | Signer's role |
 |---|---|---|
-| `hirsel publish [DIR] [--workspace]` | Checks, packs, routes, signs and uploads releases under enrolled scopes, then verifies inclusion and prints the receipt. Every non-toolchain dependency in the checked closure needs a matching release at the receiving registry; local Git pins stay exact ([Packages](packages.md#6-publishing-a-library)) | Owner or publisher |
+| `hirsel publish [DIR\|FILE.hpkg] [-o LOGGED.hpkg] [--workspace] [--source-commit HEX]` | Checks, packs, routes, signs and uploads library releases or a signed App archive (`-o LOGGED.hpkg` writes the archive with log inclusion evidence; `--source-commit HEX` records a 40- or 64-hex Git commit ID) under enrolled scopes, then verifies inclusion and prints the receipt. Every non-toolchain dependency in the checked closure needs a matching release at the receiving registry; local Git pins stay exact ([Packages](packages.md#6-publishing-a-library)) | Owner or publisher |
 | `hirsel registry keygen PATH [--json]` | Creates an ML-DSA-65 seed-only PKCS#8 PEM file at PATH with mode 0600, creating missing parent directories and refusing an existing file. Prints the path, algorithm, fingerprint and public subject. The JSON object also includes the base64 public key in `public_key`. | None |
 | `hirsel registry enroll (SCOPE \| --self-certified)` | Enrolls a scope without a release (below) | Member of the new grant set |
 | `hirsel registry whoami` | Lists the signers the client can use and, for each, the scopes where it holds a grant and its role, each checked against the scope's newest bind or rebind entry | None |
 | `hirsel registry scope SCOPE` | Prints the scope's proof channel and evidence, its grants, its generation history, its packages and the route's preview or witness state | None |
-| `hirsel registry grant SCOPE (KEY \| --agent FINGERPRINT \| --ci WORKFLOW) --role ROLE [--labels a,b] [--advise]` | Adds one grant, or replaces the grant its subject holds, by a rebind | Owner |
+| `hirsel registry grant SCOPE (KEY \| --agent FINGERPRINT \| --ci WORKFLOW [--environment NAME]) --role ROLE [--labels a,b] [--advise]` | Adds one grant, or replaces the grant its subject holds, by a rebind | Owner |
 | `hirsel registry revoke SCOPE (FINGERPRINT \| WORKFLOW)` | Removes one grant by a rebind | Owner |
 | `hirsel registry ci init` | Writes the forge's CI file and grants its workflow a publisher role | Owner |
 | `hirsel registry retire NAME@VERSION --reason REASON` | Logs a retirement; REASON is `security`, `deprecated`, `invalid`, `renamed` or `other` | Owner |
@@ -3195,7 +3196,8 @@ before bounded zstd decompression.
   specifications, diagnostic rules and examples, launch settings, and checked `core@1`,
   `std@1`, `store@1`, `runner@1` symbol interfaces) plus the read-only overlays of the
   current package and its direct locally locked dependencies. `--limit` defaults to `20`
-  (range `1..=100`). `--section local` or `--section dep` restricts results to one overlay.
+  (range `1..=100`). `--section` accepts built-in sections (`guides`, `specs`, `rules`, `symbols`)
+  or overlay sections (`local`, `dep`).
 - **`hirsel docs show ID [--package-store DIR] [--json]`**: prints one verified built-in
   document (`ID`), one heading subsection (`ID#anchor`), one current-package declaration
   (`local/<module>` or `local/<module>/<name>`), or one overlaid dependency declaration

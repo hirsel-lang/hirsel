@@ -9,7 +9,7 @@ Every Place owns one Store writer, one commit history, and explicit resource bou
 | Boundary | Default or hard ceiling | What happens when you hit it |
 | --- | --- | --- |
 | Write concurrency | One fenced writer per Place | Strict serializability within one Place; unrelated write streams contend on the same writer unless split into separate Places |
-| Uncovered journal (`journal_limit`) | 256 MiB default | Writes above the limit return `Refused(Journal(..))` until `store.checkpoint` publishes a new `MANIFEST` cut |
+| Uncovered journal (`journal_limit`) | `checkpoint_bytes` + effective frame limit (default `checkpoint_bytes` = `min(2 MiB, pack_bytes, share / 16)`) | Writes above the limit return `Refused(Journal(..))` until `store.checkpoint` publishes a new `MANIFEST` cut |
 | Single commit payload | 16,777,280 B (`FRAME_LIMIT` minus 16 B head) | Larger commits return `Limit(Transaction)` before publishing |
 | `Memory` collections | Bounded by `resident_limit` | Move large tables, logs, or indexes to `Tiered` residency (`store.set_residency`) so cold 4 KiB pages spill to disk or S3 under an explicit cache budget |
 | Multi-tenant blast radius | Single process / single Store | Packing multiple Places into one process shares side channels; different customers belong in separate OS processes |
@@ -20,9 +20,9 @@ When one table outgrows RAM, switch that collection to `Tiered` residency on `Di
 
 Instead of provisioning databases by hand, a Hub Place creates and manages child Places programmatically through a `Places` capability bound to a **Place Class** (`docs/spec/launch.md`, `core/core/places.hirsel`).
 
-An operator approves the class once in the Hub's deploy decision: its template recipe, its child grants, its memory/step bounds, and its retirement policy. The Hub then creates or removes children through ordinary calls:
+An operator approves the class once in the Hub's deploy decision: its template recipe, its child grants, and its `app.ClassPolicy` (`children`, `memory`, `retire`, `room`, `fork`, `origin`, `asset_bytes`, `net_allowances`, and `delegation`). The Hub then creates or removes children through ordinary calls:
 
-- `places.ensure(p, key, seed)` registers a child Place in one catalog commit and returns `Created` or `Exists`. The child's identity is an HMAC of `key` under a per-class secret; children open no public socket of their own and are reached through the Front at `/place/<PlaceKey>/hirsel*`.
+- `places.ensure(p, key, seed)` registers a child Place in one catalog commit and returns `Created` or `Exists`. The child's identity is an HMAC of `key` under a per-class secret; children open no public socket of their own. Classes with an `origin` are reached at `https://<PlaceKey>.<suffix>/hirsel` (plain HTTP birth routes return empty `403`), while origin-free classes are reached through the Front at `/place/<PlaceKey>/hirsel*`.
 - `places.ensure_only(p)` attenuates a `Places` capability so a helper can ensure children without removing them.
 - `places.remove(p, key, expected)` retires a child permanently (`Gone` afterwards; on Bucket-seated children with `retire: Delete`, Store installs a permanent `PlaceTombstone` before sweeping objects).
 
@@ -46,7 +46,7 @@ A Hub calls child Places with `places.child_call[A, R]`, and a child calls back 
 
 Alongside durable Store tables, `runner.room` provides ephemeral pub/sub presence and messaging channels scoped by a `query_as` admission view (`GrantSet`) and funded out of session memory. Rooms carry live presence, cursors, or signaling without writing transient churn to the Store journal.
 
-Same-owner class children can share a pack host process (`ScopedPool` and pooled class partition bounds via `PoolId`), cutting per-Place overhead to ~777 KiB PSS and ~9.4 FDs (see [Benchmarks](/docs/benchmarks/#memory-per-place-and-wake-latency)). Different customers still run in separate OS processes so memory and timing side channels stay isolated.
+Same-owner class children can share a pack host process (`ScopedPool` and pooled class partition bounds via `PoolId`), cutting per-Place overhead to ~777 KiB PSS and ~9.4 FDs in the `3f5e5e9c` measurement (see [Benchmarks](/docs/benchmarks/#memory-per-place-and-wake-latency)). Different customers still run in separate OS processes so memory and timing side channels stay isolated.
 
 ### Why Hirsel has no cross-Place 2PC
 
@@ -60,7 +60,7 @@ Instead, multi-Place workflows compose atomic single-Place commits with two patt
 ## Exact-version forks
 
 Label a parent commit with `store.mark_version(mut tx, labels, key)`. From a read snapshot, call
-`runner.fork_at(p, parent_key, reader, snap, labels, key)` to resolve that label to a `places.CutId`.
+`runner.fork_at(p, parent_key, expected_source, request_id, reader, snap, labels, key)` to resolve that label to a `places.CutId`.
 Provision the child with `places.ensure_from(p, child_key, seed, parent_key, expected_source, Cut(cut), request_id)`.
 `Cut(cut)` selects `ForkAt::Cut`. See [Place Store](/docs/place-store/#cross-place-exact-version-forks) for the return values and selectors.
 
@@ -75,7 +75,7 @@ Fleet runs Places on ordinary Linux servers or VMs you control, with no Kubernet
 The first start decides where the Fleet's Places live, and nothing converts it later.
 
 - **One host.** `sudo hirsel up` with no Fleet settings starts a loopback bucket under `STATE/bucket` and a controller on `127.0.0.1:7443`, then founds node 1 on them. An invitation minted on this host carries those loopback coordinates, which no other host can reach. This Fleet stays on one host.
-- **Several hosts.** Found on an external S3 bucket that every host can reach. Before the first start, configure the bucket's versioning and lifecycle rule ([`fleet.bucket.recover_days`](/docs/operator-settings/#fleet-bucket-recover-days)). Install the `fleet_bucket` and `fleet_control_write` credentials in the host's sealed vault and set the four `HIRSEL_FLEET_BUCKET_*` variables with `systemctl set-environment`. Then run `sudo hirsel up --fleet-listen IP:PORT` with an address the other hosts can route to. The founding start writes the coordinates to `STATE/store`; later starts read them from there. See [Fleet: external bucket](/docs/spec/fleet/#flt-3-control-place-fleet1-and-controller-takeover).
+- **Several hosts.** Found on an external S3 bucket that every host can reach. Before the first start, configure the bucket's versioning and lifecycle rule ([`fleet.bucket.recover_days`](operator-settings.md#fleet-bucket-recover-days)). Install the `fleet_bucket` and `fleet_control_write` credentials in the host's sealed vault and set the four `HIRSEL_FLEET_BUCKET_*` variables with `systemctl set-environment` (the generated `hirsel-fleet-control.service` unit forwards only those four variables via `PassEnvironment=`; pass any other controller environment overrides via a systemd drop-in). Then run `sudo hirsel up --fleet-listen IP:PORT` with an address the other hosts can route to. The founding start writes the coordinates to `STATE/store`; later starts read them from there. See [Fleet: external bucket](/docs/spec/fleet/#flt-3-control-place-fleet1-and-controller-takeover).
 
 There is no Directory-to-bucket or loopback-to-external conversion command. To grow a one-host install, found a new Fleet on an external bucket and deploy your Apps to it.
 

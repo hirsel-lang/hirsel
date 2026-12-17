@@ -60,7 +60,8 @@ workspace member's full suite with `--laws`, then builds the pinned external lib
 revisions: for each exact Git binding of each cohort member (`core/programs/realtime_cohort`), it
 fetches the cohort with `--locked`, checks out the pinned commit and runs the member's suite under
 `--frozen`. Per-package results under `laws/` retain the `cached` or `executed` source of
-each verdict. The nightly rotates forced repeats and runs fresh-seed exploration
+each verdict; nightly law packages that execute no test body are refused rather
+than passing silently. The nightly rotates forced repeats and runs fresh-seed exploration
 separately.
 
 The board keeps each night's rows, witness counts and reach in its own history database,
@@ -93,12 +94,15 @@ its row.
 **Observed functions.** The observer identifies these by definition identity
 ([PROG-5](spec/programs.md#prog-5-code-identity)):
 
-- `std.prop.search`, `check`, `all`, `check_tasks`, `check_corpus` and
-  `check_tasks_corpus`;
+- `std.prop.search`, `check`, `all`, `check_tasks`, `check_corpus`,
+  `check_tasks_corpus`, and `check_coverage`;
 - `std.prop.sometimes`;
 - `std.model.explore`, `check`, `conforms` and `conforms_check`
   ([model](../core/std/api/model.md));
 - [`std.sim.world.campaign`](../core/std/api/sim/world.md).
+
+Resampled-causality analysis helpers (`std.prop.causality_tasks`,
+`std.prop.shrink_causal_tasks`) are not law-observed engine entry points.
 
 When one engine call invokes another, for example `check` calling `search`, the observer
 records the outermost outcome. Explicit `sometimes` witnesses count even inside an engine call.

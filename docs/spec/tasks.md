@@ -31,7 +31,7 @@ plain types, except those that hold a raw foreign handle; a tuple or array whose
 types are `cross`; `String`;
 `List[T]` when `T` is plain and `cross`; `Client[T]` ([CONC-17](#conc-17-connections));
 `Shared[T]`, `Publisher[T]` and `Reader[T]` ([CONC-15](#conc-15-units));
-`Socket` and `Listener`; the capability types; `Args`, `Child`, `Unique`, `Site` and
+`Socket`, `Listener` and `UdpSocket`; the capability types; `Args`, `Child`, `Unique`, `Site` and
 `StaticFn`; and plain `fn`s. An own or resource record is `cross` when it declares the bound
 and each field type is `cross` (including `posted.Posted[T]`), and so is a nominal variant type when it declares the bound
 and each field type of each case is `cross`. Nothing else is: not owning closures, `Arc`, `Box`, `Map`, `Causes`, `Sender`, `Receiver`,
@@ -180,6 +180,11 @@ child has ended it joins it as `join` does and returns `Ok` with the outcome `jo
 give; if the child is still running it returns `Error(h)`, the same handle, which a later
 `try_join`, `join` or cleaning takes as usual. It is not a cancellation point, and a
 running child makes it a poll (CONC-10).
+
+The standard library extends `task` with two convenience helpers
+([`std.task`](../../core/std/api/task.md)): `task.cancel_join(take h: Task[R]) -> Result[R, JoinError] waits`
+requests cancellation and joins `h` in one call, and `task.causes_text(causes: Causes) -> String`
+formats a `Causes` chain as a single readable line.
 
 ```hirsel
 fn total(tasks: Tasks, take a: List[String]) -> Result[u64, JoinError] waits {

@@ -108,7 +108,7 @@ A declaration fixes its values' representation once, and every use inherits it:
 |---|---|---|---|
 | plain | `type` with only plain fields; scalars, `bool`, `char` | copies | nothing to free |
 | own | `type` with a non-plain field; `String`, `List`, `Map`, `Box` | moves | its one owner leaving scope |
-| region | `@compact(W) type`; `Text`, `FixedSpan` | copies the locator | its region closing |
+| region | `@compact(W) type`; `Text`, `FixedSpan`, `SeqSpan`, `IndexedSpan`, `SeqIndex` | copies the locator | its region closing |
 | resource | `resource type`; `Sender`, `Task`, files | moves | its finalizer |
 | counted | `Rc[T]` (task-local), `Arc[T]` (`send`) | moves | the last holder |
 | scoped | `View[T]`, `Region`, `scoped fn`, `scoped type` | as its parts | never outlives its anchors |
@@ -231,8 +231,8 @@ non-waiting closure as `Ok(Error(causes))` without undoing prior mutations.
 Every charged allocation counts against a logical byte limit (provider host buffers stay
 outside unless specified). `bound bytes n { .. }` runs under sublimit `n` and returns
 `Result[T, Capacity]`: `Error` means `n` was not admitted, while over-budget allocation inside
-raises `Capacity` (caught by `isolate`). `bound steps n { .. }` caps back-edges and calls,
-returning `Result[T, OutOfTime]`. `bytes[T]` gives `T`'s compile-time logical size under
+raises `Capacity` (caught by `isolate`). `bound steps n { .. }` caps back-edges and calls (`bound steps <= n { .. }` clamps to the
+enclosing budget), returning `Result[T, OutOfTime]`. `bytes[T]` gives `T`'s compile-time logical size under
 `charge-v1` for `const` and generic code alongside `charge.*`. `region r { .. }` frees all at
 once on exit; no value naming `r` may escape.
 
@@ -247,8 +247,8 @@ fn width(s: String) -> u64 {
 
 `@compact(W) type` declares region data: one contiguous blob with `W`-wide offsets, built in
 place through `build_in`'s `Dest` or `build_stream_in`'s `Writer`, and immutable once
-published. Its fields are scalars, `Text`, spans, links, and other compact types — never own
-values:
+published. Its fields are scalars, `Text`, spans (`FixedSpan`, `SeqSpan`, `IndexedSpan`, `SeqIndex`,
+read via `span.*`, `seq.*`, `indexed.*`), links, and other compact types — never own values:
 
 ```hirsel
 @compact(u32) type Entry { id: u64, name: Text, scores: FixedSpan[u32] }
@@ -293,18 +293,18 @@ fn stamp() -> u64 { host.mono_ns() }                      // refused: CAP-1, mis
 A function that calls a `waits` function declares `waits`. A function may also declare
 `waits` as a conservative bound on its behavior. Program entry and finalizers have their
 own rules. A waiting operation may observe cancellation. Tasks share nothing:
-`task.spawn(tasks, bytes n, take payload, f)` moves a `send` payload into a new task, and
-channels carry values between tasks. To isolate work into a separate **unit** (no shared
+`task.spawn(tasks, bytes n, take payload, f)` moves a `send` payload into a new task (`task.cancel_join`
+cancels and joins it), and channels carry values between tasks. To isolate work into a separate **unit** (no shared
 mutable memory, charging transferred `List`/`String` bytes to the helper's limit), use
-`task.spawn_unit` with `cross` payload and result types. Use `Shared[T]` to share immutable
+`task.spawn_unit` with `cross` payload and result types. Use `Shared[T]` (`T: shareable + cross`) to share immutable
 values between units:
 
 | Crossing type | Behaviour across units |
 | --- | --- |
-| `Bytes`, `String`, `List[T: cross]` | Copied and charged to the receiving unit |
-| `Shared[Bytes]` / `Shared[T]` | Live zero-copy holder; payload stays charged to its home unit ([replay note](recording.md#replay-of-a-run-with-helpers)) |
-| Whole native plain TCP `Socket` / `Listener` | Movable across units |
-| `ReadHalf` / `WriteHalf`, TLS, or virtual-provider sockets | Refused with `UnitSocket` ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
+| `Bytes`, `String`, `List[T: plain + cross]` | Copied and charged to the receiving unit |
+| `Shared[Bytes]` / `Shared[T]` (`T: shareable + cross`) | Live zero-copy holder; payload stays charged to its home unit ([replay note](recording.md#replay-of-a-run-with-helpers)) |
+| Whole plain TCP `Socket` / `Listener` and whole `UdpSocket` | Movable across units |
+| `ReadHalf` / `WriteHalf`, TLS, or `provide.net` / `Cell::Port` virtual stream sockets | Refused with `UnitSocket` ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
 
 ```hirsel
 fn unit_len(take xs: List[u64]) -> u64 { list.len(xs) }
@@ -378,7 +378,8 @@ Read rule IDs and sites in the v2 envelope's top-level `diagnostics`. See
    HTTP, cryptography, and simulation already have library support.
    [Capability map](../core/std/CAPABILITIES.md).
 3. Look in the [package registry](https://pkg.hirsel.ai/) before writing a new library.
-   Use `hirsel add <package>@<version>` for a selected release and `hirsel audit` to
+   Use `hirsel add <package>@<version>` for a selected release (pass `--allow KIND,...`
+   after reviewing the consent card if it reaches authority) and `hirsel audit` to
    review its authority. Run `hirsel inspect <alias> --interface` for its public API.
 
 Use `hirsel search <query>` to find libraries and `hirsel info <target>` for details.
@@ -386,8 +387,9 @@ Use `hirsel search <query>` to find libraries and `hirsel info <target>` for det
 ### Places
 
 A Place has durable state and named entries. Use `hirsel new notes --place` to create
-one and `hirsel dev` from the package directory to serve it locally. Declare deployment
-policy in `hirsel.hcfg` under `deploy`. A `Places` capability admits calls to
+one and `hirsel dev` from the package directory to serve it locally. Declare multi-member
+composition and deployment policy in `app.hirsel` (with authority ceilings in `hirsel.hcfg`).
+A `Places` capability admits calls to
 configured places. `places.ensure_from(p, key, seed, parent_key, expected_source, at, request_id)`
 accepts `Latest`, `Version(u64)`, `At(u64)`, or `Cut(CutId)` as the `ForkAt`
 selector. Resolve a cut with `places.resolve_cut`.

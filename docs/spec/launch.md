@@ -1430,7 +1430,7 @@ Place or class template.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [SERVER] [--member NAME] [--port PORT] [--link] [--store DIR] [--fresh] [--recipe MEMBER=HASH] [--code-store DIR] [--approve-classes DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--set place.n_place=BYTES] [--json]` | Runs the loop. |
+| `hirsel dev [SERVER] [--member NAME] [--attach NAME=URL] [--disconnected] [--port PORT] [--link] [--no-reload] [--store DIR] [--fresh] [--recipe MEMBER=HASH] [--code-store DIR] [--approve-classes DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--settings FILE] [--set KEY=VALUE] [--platform-host PATH] [--driver-provider PATH] [--driver-approval DIGEST] [--json]` | Runs the loop. |
 | `hirsel dev wait [SERVER] [--json]` | Waits for the selected edit to settle. |
 | `hirsel status [SERVER] --context dev [--json]` | Reads the current session. |
 | `hirsel dev stop [SERVER]` | Stops the loop for the package. |

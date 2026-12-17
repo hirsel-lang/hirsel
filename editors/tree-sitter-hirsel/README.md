@@ -13,13 +13,13 @@ Run these development commands from this directory with Tree-sitter CLI
 tree-sitter generate
 tree-sitter test
 tree-sitter build -o "${TMPDIR:-/tmp}/hirsel.so"
-ts_query_ls check -f queries/ --config "{\"parser_install_directories\":[\"${TMPDIR:-/tmp}\"]}"
+ts_query_ls check -f queries/ data/queries/ --config "{\"parser_install_directories\":[\"${TMPDIR:-/tmp}\"]}"
 cargo test --locked
 npm ci
 ```
 
-The corpus check parses every `.hirsel` file under `core/`, every Hirsel fence
-in the spec, and the primer when present. It also reads the compiler's keyword
+The corpus check parses every `.hirsel` and `.hcfg` file under `core/`, every Hirsel fence
+in the spec, `core/std/api/**/*.md`, and the gated guides (including the primer when present). It also reads the compiler's keyword
 table in `crates/hirsel-core-syntax/src/symbols.rs`: the grammar must reserve
 exactly the compiler's keywords, and every other fixed word must parse as an
 identifier in each binding and identifier position. Existing syntax refusal markers

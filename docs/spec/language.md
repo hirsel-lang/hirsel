@@ -648,10 +648,10 @@ are part of it. A callable type may name a parameter so that a later type can re
 Such a name belongs to that callable's header, even if an enclosing formal has the same name.
 A callable's scoped result must name a region anchor; an unanchored scoped result is refused
 at the written result type (OWN-20).
-A parameter's mode is unmarked, `mut`, `take` or `bytes`, so a function with a `bytes`
-parameter has a callable type such as `fn(bytes u64) -> u64`. Calling a callable never
-consumes it and follows the modes of a direct call, `bytes e` included
-([OWN-7](ownership.md#own-7-parameter-modes)). Any call through a callable may allocate. Cleaning an owning closure
+A parameter's mode is unmarked, `mut`, `take`, `bytes` or `steps`, so a function with a `bytes`
+or `steps` parameter has a callable type such as `fn(bytes u64) -> u64` or `fn(steps u64) -> u64`.
+Calling a callable never consumes it and follows the modes of a direct call, `bytes e` and `steps e`
+included ([OWN-7](ownership.md#own-7-parameter-modes)). Any call through a callable may allocate. Cleaning an owning closure
 cleans its captures, including any communication handles allowed by LANG-14. That cleanup
 is mechanical: it runs no user finalizer and admits nothing
 ([FAIL-13](failure.md#fail-13-mechanical-release)).

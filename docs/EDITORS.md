@@ -18,10 +18,12 @@ section of an `editor-vVERSION` release. In either editor, run **Extensions:
 Install from VSIX...** from the command palette and select the file.
 [GitHub Releases](https://github.com/hirsel-lang/hirsel/releases)
 
-Open a `.hirsel` (including `app.hirsel`) or `.hcfg` file. `hirsel lsp` checks
-`app.hirsel` as a pure composition unit without running project setup or
-launching processes. Use `hirsel inspect app.hirsel --json` for the same checked
-plan on the command line. The Hirsel status bar item shows the language
+Open a `.hirsel` or `.hcfg` file in a workspace. `hirsel lsp` provides semantic
+diagnostics, hover, go-to-definition, references, rename, semantic tokens, inlay
+hints, code actions, and `.hcfg` schema validation for workspace members; for an
+unowned file such as a root `app.hirsel`, it reports syntax diagnostics only. Use
+`hirsel inspect app.hirsel --json` on the command line for the checked App
+composition plan. The Hirsel status bar item shows the language
 server state. Click it to open the Hirsel output channel. The extension searches
 PATH, `~/.local/bin`, `~/.cargo/bin`, then `~/.hirsel/bin` on Linux and macOS.
 To select a specific executable, set

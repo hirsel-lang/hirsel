@@ -23,17 +23,13 @@ fn unknown() -> u64 { missing() }                       // refused: LANG-7, miss
 |---|---|---|
 | `core` (the prelude: every core type, `fail`, `assert`, `drop`, `isolate`, `replace`, `clone`, `clone_in`, `build_in`, `build_stream_in`, `emit`, `finish`, `finish_trim`) | [core.hirsel](../../core/core/core.hirsel) | LANG-7, MEM-4, MEM-17, OWN-13, FAIL-2, FAIL-16 |
 | `option`, `result` | [option](../../core/core/option.hirsel), [result](../../core/core/result.hirsel) | FAIL-2 |
-| `int`, `float`, `char` | [int](../../core/core/int.hirsel), [float](../../core/core/float.hirsel), [char](../../core/core/char.hirsel) | SEM-1 to SEM-3 |
-| `simd` | [simd](../../core/core/simd.hirsel) | SEM-11 |
+| `int`, `float`, `char`, `core_decimal`, `core_ryu` | [int](../../core/core/int.hirsel), [float](../../core/core/float.hirsel), [char](../../core/core/char.hirsel), [core_decimal](../../core/core/core_decimal.hirsel), [core_ryu](../../core/core/core_ryu.hirsel) | SEM-1 to SEM-3 |
+| `simd`, `inline` | [simd](../../core/core/simd.hirsel), [inline](../../core/core/inline.hirsel) | SEM-11, OWN-4 |
 | `order` | [order](../../core/core/order.hirsel) | SEM-7 |
-| `check` | [check](../../core/core/check.hirsel) | SEM-8, SEM-11, MEM-30 |
-| `sha1` | [sha1](../../core/core/sha1.hirsel) | SEM-8, MEM-30 |
-| `sha256` | [sha256](../../core/core/sha256.hirsel) | SEM-8, MEM-30 |
-| `ed25519`, `p256` | [ed25519](../../core/core/ed25519.hirsel), [p256](../../core/core/p256.hirsel) | SEM-8, MEM-30; [Signature verification](core-crypto.md#signature-verification) |
-| `sha512` | [sha512](../../core/core/sha512.hirsel) | SEM-8, MEM-30; [SHA-512 laws](core-crypto.md#sha-512-laws) |
-| `rsa`, `p384` | [rsa](../../core/core/rsa.hirsel), [p384](../../core/core/p384.hirsel) | SEM-8, MEM-30; [Signature verification](core-crypto.md#signature-verification) |
-| `mldsa65` | [mldsa65](../../core/core/mldsa65.hirsel) | SEM-8, MEM-30; [ML-DSA-65](core-crypto.md#ml-dsa-65) |
-| `argon2` | [argon2](../../core/core/argon2.hirsel) | SEM-8, MEM-30; [Argon2id](core-crypto.md#argon2id) |
+| `check`, `crc32`, `crc32c`, `crc64nvme` | [check](../../core/core/check.hirsel), [crc32](../../core/core/crc32.hirsel), [crc32c](../../core/core/crc32c.hirsel), [crc64nvme](../../core/core/crc64nvme.hirsel) | SEM-8, SEM-11, MEM-30 |
+| `sha1`, `sha256`, `sha3`, `sha512` | [sha1](../../core/core/sha1.hirsel), [sha256](../../core/core/sha256.hirsel), [sha3](../../core/core/sha3.hirsel), [sha512](../../core/core/sha512.hirsel) | SEM-8, MEM-30; [SHA-512 laws](core-crypto.md#sha-512-laws) |
+| `ed25519`, `p256`, `rsa`, `p384` | [ed25519](../../core/core/ed25519.hirsel), [p256](../../core/core/p256.hirsel), [rsa](../../core/core/rsa.hirsel), [p384](../../core/core/p384.hirsel) | SEM-8, MEM-30; [Signature verification](core-crypto.md#signature-verification) |
+| `mldsa65`, `mlkem`, `argon2`, `ct` | [mldsa65](../../core/core/mldsa65.hirsel), [mlkem](../../core/core/mlkem.hirsel), [argon2](../../core/core/argon2.hirsel), [ct](../../core/core/ct.hirsel) | SEM-8, MEM-30; [ML-DSA-65](core-crypto.md#ml-dsa-65), [Argon2id](core-crypto.md#argon2id) |
 | `box`, `rc`, `arc`, `unique` | [box](../../core/core/box.hirsel), [rc](../../core/core/rc.hirsel), [arc](../../core/core/arc.hirsel), [unique](../../core/core/unique.hirsel) | MEM-13 to MEM-18 |
 | `list`, `string`, `text`, `map`, `span`, `dest` | [list](../../core/core/list.hirsel), [string](../../core/core/string.hirsel), [text](../../core/core/text.hirsel), [map](../../core/core/map.hirsel), [span](../../core/core/span.hirsel), [dest](../../core/core/dest.hirsel) | SEM-3 to SEM-6, MEM-3, MEM-4, MEM-12 |
 | `charge` | [charge](../../core/core/charge.hirsel) | MEM-24, MEM-33 |
@@ -48,10 +44,11 @@ fn unknown() -> u64 { missing() }                       // refused: LANG-7, miss
 | `latest` | [latest](../../core/core/latest.hirsel) | CONC-13 |
 | `shared` | [shared](../../core/core/shared.hirsel) | CONC-15 |
 | `log`, `cell` | [log](../../core/core/log.hirsel), [cell](../../core/core/cell.hirsel) | MEM-29 |
-| `code` | [code](../../core/core/code.hirsel) | PROG-9 |
+| `code`, `compiler` | [code](../../core/core/code.hirsel), [compiler](../../core/core/compiler.hirsel) | PROG-9, PACK-1 to PACK-17 |
 | `flow` | [flow](../../core/core/flow.hirsel) | CONC-14 |
-| `provide`, `clock`, `process` | [provide](../../core/core/provide.hirsel), [clock](../../core/core/clock.hirsel), [process](../../core/core/process.hirsel) | CAP-2, CAP-5, CONC-7, FAIL-13, FAIL-15, MEM-24, TLS-5; [Provide](provider-operations.md#provide) |
-| `net`, `tls`, `secret` | [net](../../core/core/net.hirsel), [tls](../../core/core/tls.hirsel), [secret](../../core/core/secret.hirsel) | NET-1 to NET-14, TLS-1 to TLS-6 |
+| `provide`, `clock`, `process`, `cores`, `runtime`, `target`, `prof` | [provide](../../core/core/provide.hirsel), [clock](../../core/core/clock.hirsel), [process](../../core/core/process.hirsel), [cores](../../core/core/cores.hirsel), [runtime](../../core/core/runtime.hirsel), [target](../../core/core/target.hirsel), [prof](../../core/core/prof.hirsel) | CAP-2, CAP-5, CONC-7, CONC-15, FAIL-13, FAIL-15, MEM-24, PROG-6, TLS-5; [Provide](provider-operations.md#provide) |
+| `places`, `posted`, `launch_grant`, `telemetry` | [places](../../core/core/places.hirsel), [posted](../../core/core/posted.hirsel), [launch_grant](../../core/core/launch_grant.hirsel), [telemetry](../../core/core/telemetry.hirsel) | CAP-4, CAP-5, CAP-11, CONC-15; [Launch](launch.md) |
+| `net`, `packet`, `handover`, `tls`, `secret`, `schedule` | [net](../../core/core/net.hirsel), [packet](../../core/core/packet.hirsel), [handover](../../core/core/handover.hirsel), [tls](../../core/core/tls.hirsel), [secret](../../core/core/secret.hirsel), [schedule](../../core/core/schedule.hirsel) | NET-1 to NET-21, TLS-1 to TLS-10 |
 | `foreign` | [foreign](../../core/core/foreign.hirsel) (raw handle type `Ptr`) | FFI-4 to FFI-7 |
 | `exec` | [exec](../../core/core/exec.hirsel) | EXEC-2 to EXEC-8 |
 | `cred` | [cred](../../core/core/cred.hirsel) | TLS-7 |
@@ -119,9 +116,12 @@ the format's u32 field. Fixed-width scalar and key writers return unit.
 | `Flow` | resource, mechanical | none | 8 | resource |
 | `Sink[T]`, `Into[T]`, `Port[T]` | plain | `shareable`, `send` | 8 | nothing |
 | `HostFile` | resource, mechanical | `send` | 8 | resource |
-| `Socket`, `ReadHalf`, `WriteHalf`, `Listener` | resource, mechanical | `send` | 8 | resource |
+| `Socket`, `ReadHalf`, `WriteHalf`, `Listener`, `UdpSocket` ([NET-16](net.md#net-16-udp-sockets-and-batches)), `SharedReceive` ([NET-20](net.md#net-20-shared-receives)) | resource, mechanical | `send` | 8 | resource |
 | `UnixListener`, `UnixDatagram` ([NET-13](net.md#net-13-unix-streams), [NET-14](net.md#net-14-unix-datagrams)), `Proc` ([EXEC-3](exec.md#exec-3-spawn)) | resource, mechanical | `send` | 8 | resource |
-| `Dir`, `Net`, `Clock`, `Random`, `Stdout`, `Stderr`, `Stdin`, `Env`, `Process`, `Tasks`, `Telemetry`, `TelemetrySource` ([CAP-11](capabilities.md#cap-11-the-telemetry-sink)) | plain | `shareable`, `send` | 8 | capability |
+| `Dir`, `Net`, `Clock`, `Random`, `Stdout`, `Stderr`, `Stdin`, `Env`, `Process`, `Tasks`, `Telemetry`, `TelemetrySource` ([CAP-11](capabilities.md#cap-11-the-telemetry-sink)), `Compiler` ([PACK-1](packing.md#pack-1-trust)), `Handover` ([NET-21](net.md#net-21-live-tcp-handover)) | plain | `shareable`, `send` | 8 | capability |
+| `Places`, `Seed`, `ServingEntry`, `Hub[A, R]`, `ChildCall[A, R]` ([CAP-4](capabilities.md#cap-4-entry-grants)) | plain | `shareable`, `send` | 8 | capability |
+| `Cores` ([CONC-15](tasks.md#conc-15-units)) | resource, mechanical | `send` | 8 | capability |
+| `Code[F]`, `CodeSlot[F]` ([PACK-14](packing.md#pack-14-loading-and-calling-an-entry)) | resource, mechanical | `send` | 8 | resource |
 | `Secret` ([TLS-5](tls.md#tls-5-secrets)) | resource, mechanical | `send` | 8 | resource |
 | `KeyShare`, `Schedule`, `Sealer`, `Opener`, `HeaderMask` ([TLS-8](tls.md#tls-8-packet-ciphers-and-key-agreement)) | resource, mechanical | `send` | 8 | resource |
 | `Foreign[I]` ([FFI-4](foreign.md#ffi-4-the-foreign-capability)) | plain | `shareable`, `send` | 8 | capability |

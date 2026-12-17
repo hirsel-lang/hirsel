@@ -227,7 +227,7 @@ The test saves a note and waits until it is on disk, cuts power to a simulated d
 
 ## Install
 
-Hirsel is in pre-release. `v0.5.2-pre` ships Linux x86-64 and ARM64 builds for glibc 2.28 or later. Host-built Linux prereleases carry the release signature and no GitHub attestation (the installer uses `--verify signature` by default). The Apple Silicon build of this release is still in qualification.
+Hirsel is in pre-release. `v0.5.2-pre` ships Linux x86-64 (`x86-64-v2` CPU baseline) and ARM64 builds for glibc 2.28 or later (musl is unsupported; the host supplies standard system libraries such as `libc`, `libstdc++`, and `libz`). Host-built Linux prereleases carry the release signature and no GitHub attestation (the installer uses `--verify signature` by default). The Apple Silicon build of this release is still in qualification.
 
 Install `v0.5.2-pre` on Linux.
 
@@ -253,7 +253,7 @@ hirsel dev
 
 Open the loopback sign-in link and save a note.
 
-`hirsel new mylib --lib` creates a library. The [first-day guide](docs/FIRST-DAY.md) walks through adding a library, developing a Place and deploying it. Deploy with `hirsel deploy .` ([CLI spec](docs/spec/cli.md)).
+`hirsel new mylib --lib` creates a library. The [first-day guide](docs/FIRST-DAY.md) walks through adding a library, developing a Place and deploying it. Deploy with `hirsel deploy .` ([CLI spec](docs/spec/cli.md)); on `main` (upcoming `v0.6.0`), multi-member composition and deployment policy live in `app.hirsel` rather than `hirsel.hcfg`.
 
 ### Publish a library
 
@@ -285,7 +285,7 @@ Libraries at [github.com/hirsel-lang](https://github.com/hirsel-lang) include:
 
 Apps written in Hirsel include [Lash](https://github.com/hirsel-lang/lash), [One Million Checkboxes](https://github.com/hirsel-lang/checkboxes) and [Brownout](https://github.com/hirsel-lang/brownout).
 
-The toolchain ships a pinned Global route for the unwitnessed preview registry at [pkg.hirsel.ai](https://pkg.hirsel.ai). Run `hirsel add <scope>/<pkg>@1` to add a package, then `hirsel audit` to inspect its authority.
+The toolchain ships a pinned Global route for the unwitnessed preview registry at [pkg.hirsel.ai](https://pkg.hirsel.ai). Run `hirsel add <scope>/<pkg>@1` to add a package (passing `--allow KIND,...` after reviewing the consent card if the package reaches any capability kind), then `hirsel audit` to inspect its authority.
 
 ## For agents
 

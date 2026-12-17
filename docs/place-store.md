@@ -85,7 +85,7 @@ Declare every collection and index inside one `schema(mut d: store.Declare) -> R
 | Inline value max (`store.INLINE_VALUE_MAX`) | `1,022 B` | `1,024 B` inline threshold minus 2 B u16 schema tag; raw `Bytes` inline to `1,018 B`. Larger values spill to immutable `BLOB` frames |
 | Max value size (`store.VALUE_LIMIT`) | `16,711,680 B` | Refused with `Limit(Value)` on write; configurable lower at genesis (`store.limits`) |
 | Max frame / `COMMIT` payload | `16,777,296 B` / `16,777,280 B` | `FRAME_LIMIT` minus 16 B frame head; journaled stores enforce `Limit(Transaction)` before publish |
-| Default `journal_limit` | `268,435,456 B` (256 MiB) | Uncovered journal cap; writes above it return `Refused(Journal(..))` until a checkpoint runs |
+| Default `journal_limit` | `checkpoint_bytes` + effective frame limit | Default `checkpoint_bytes` is `min(2 MiB, pack_bytes, share / 16)`; uncovered writes above `journal_limit` return `Refused(Journal(..))` until a checkpoint runs |
 | Collection / branch / pin name max | `255 B` | Refused with `Limit(Name)` |
 
 ```hirsel
@@ -217,7 +217,7 @@ To fork a brand-new Place from an exact commit of a parent Place:
 
 1. Declare a label table `Table[K, store.Position]` in the parent Place's schema.
 2. Inside the main-branch transaction that writes the milestone state, call `store.mark_version(mut tx, tables.labels, id)?`. The `Position` commits atomically with your rows and rolls back on abort.
-3. From a read snapshot, call `runner.fork_at(p, parent_key, r, snap, tables.labels, id)?`. It returns `Some(cut)` with a `places.CutId`, or `None` if the label is absent. A label from another Store fails with `Read(Foreign)`.
+3. From a read snapshot, call `runner.fork_at(p, parent_key, expected_source, request_id, r, snap, tables.labels, id)?`. It returns `Some(cut)` with a `places.CutId`, or `None` if the label is absent. A label from another Store fails with `Read(Foreign)`.
 4. Call `places.ensure_from(p, child_key, seed, parent_key, expected_source, Cut(cut), request_id)?`. `Cut(cut)` is the `ForkAt::Cut` selector. The result is a `places.Forked` carrying the child's `Created` or `Exists` outcome and the source cut. You can also select the source main branch with `Latest`, `Version(u64)`, or `At(u64)` (recorded Unix milliseconds).
 
 The fork reseals the selected data under a new Store identity. The child has its own writer, stream authority, and reclamation.
@@ -249,6 +249,10 @@ Store resolves schema changes by comparing each table's append-only stored schem
 | `hirsel store restore --from SRC --target SEL --to DEST --plan` | Plan a point-in-time restore into a fresh child Place; execute with `hirsel op decide` |
 | `hirsel store rehearse DIR --release EXE` | Preview schema evolution plan, refusals (`SE101`–`SE304`) and rollback verdict |
 | `hirsel store snapshot DIR --release EXE -o FILE` | Export a row-free `CatalogSnapshot` for offline rehearsal |
+| `hirsel store horizon SOURCE` | Inspect retained history horizons and retention floors |
+| `hirsel store scrub DIR` | Run a physical verification scrub pass on a Store |
+| `hirsel store custody-init --custody DIR` | Initialize sealed backup custody keys and anchor state |
+| `hirsel store custody-recipient --custody DIR` | Print the backup custody's public ML-KEM recipient |
 
 ---
 

@@ -145,6 +145,7 @@ write ends.
 
 | Status | Meaning |
 |---|---|
+| 204 | Admission probe matched (no nonce reserved), or `DELETE` cancelled and freed the slot |
 | 202 | Accepted, or still running or publishing |
 | 200 | Published in the Depot |
 | 400 | Malformed request, identity header, or incomplete body |
@@ -161,9 +162,10 @@ write ends.
 ## Limits
 
 The [runner profile](spec/launch.md#runner-installation) limits the worker. The
-custody deadline covers upload, validation, compilation and publication.
-Publication has no deadline of its own, and the slot stays busy until the Depot
-write returns. The supervisor is limited to 512 MiB of memory.
+custody deadline covers upload, validation, and compilation, and is rechecked
+before starting publication. Once publication starts, it has no deadline of its
+own, and the slot stays busy until the Depot write returns. The supervisor is
+limited to 512 MiB of memory.
 
 ## Checking an installation
 

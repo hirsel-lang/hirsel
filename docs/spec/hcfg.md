@@ -242,7 +242,7 @@ A validator-local resource stop returns `Limit(validation_steps)`,
 ## Checking documents
 
 `hirsel data check FILE` and the editor read a document through one check.
-A fixed-role file (`hirsel.hcfg`, `config.hcfg`, `product.hcfg`,
+A fixed-role file (`hirsel.hcfg`, `hirsel.lock`, `config.hcfg`, `product.hcfg`,
 `toolchain-packages.hcfg`, `workloads.hcfg`) is read with its built-in roots.
 Any other document is read with the built-in module its `alias.Type` head
 names. A head never shadows a built-in module, and a package cannot register
@@ -322,8 +322,10 @@ First-party libraries outside the toolchain inventory use the `hirsel.ai/` scope
 | `description` | `Option[String]` | The registry release's one-line summary. The loader refuses blank strings and control characters. Omission publishes an empty description. This field is outside canonical library content. |
 | `topics` | `Option[List[String]]` | Up to five discovery topics, each a lowercase ASCII slug matching `[a-z][a-z0-9-]{1,23}`. This field is outside canonical library content. |
 | `stated_loops` | `Option[bool]` | With `Some(true)`, refuses a `loop` or `while` without `limit` or `forever` in this package's sources and `tests.sources` ([LANG-16](language.md#lang-16-loops)). It never applies to a dependency. This field is outside canonical library content. |
+| `comptime` | `Option[Comptime]` | Bounds on evaluating this package's computed constants and assertions (`steps`, `bytes`, `activations`, `package_steps`). |
 | `charge` | `Charge` | `ChargeV1` selects the [charge policy](programs.md#prog-1-packages). `WorkspaceCharge` inherits the workspace's charge. |
 | `sources` | `Map[String, String]` | Package-relative source file to module path. Several files may form one module. At least one source is required. Published content uses the same source inventory. The [path and file rules](packages.md#1-canonical-library-content) apply. |
+| `assets` | `Option[List[String]]` | Literal package-relative companion files covered by the package root; exported explicitly via `hirsel assets export`. |
 | `dependencies` | `Map[String, Dependency]` | Source alias to [dependency binding](#dependency-bindings). Use `[]` when the package declares no bindings. |
 | `program` | `Option[Program]` | [Entry, grants, and exports](#program). |
 | `compute_exports` | `Option[List[String]]` | Dotted module and function names for [Wasm32 builds and SDKs](cli.md#output-kinds) when no `--entry` is supplied. The names select public functions in this package. A selected function is admitted by [the code it reaches](cli.md#compute-admission). Their order has no effect on the artifact. This list is outside canonical library content. |
@@ -331,6 +333,10 @@ First-party libraries outside the toolchain inventory use the `hirsel.ai/` scope
 | `compute` | `Option[Compute]` | [Wasm32 compute profile](#compute). |
 | `guest_archives` | `Option[Map[String, String]]` | Generated module identifier to dependency alias. The dependency must resolve to a scoped package. The generated module must have a free logical source path. See [guest compilation](packages.md#preparing-an-archive-for-guest-compilation). |
 | `schemas` | `Option[Map[String, String]]` | Document root `alias.Type` to the witness function `module.function` that builds its schema. See [checking documents](#checking-documents). |
+| `bounds` | `Option[List[FieldBound]]` | Checked inclusive intervals on unsigned record fields of this package. Declaring any requires package encoding 8. |
+| `provider_inputs` | `Option[Map[String, Input]]` | Opaque provider input types this package owns, by key. Declaring any requires package encoding 8. |
+| `provider` | `Option[Provider]` | Host protocol version, phases, and resource classes provided by this package. Declaring it requires package encoding 8. |
+| `provider_operations` | `Option[Map[String, Operation]]` | Typed provider imports bound to declarations in this package's modules, by key. Declaring any requires package encoding 8 and `provider`. |
 | `build` | `Option[Build]` | [Build settings](#build-and-place). |
 | `place` | `Option[Place]` | [Place settings](#build-and-place). |
 | `tests` | `Option[Tests]` | [Test configuration](#tests). |
@@ -373,6 +379,7 @@ declared. The alias must match `[a-z][a-z0-9_]*` and be at most 64 bytes.
 | `Path` | `package: String` and `major: u32` name the member identity. `path: String` names the member directory relative to the declaring manifest. `authority: List[Capability]` sets the consumer's ceiling. |
 | `Published` | `package: String` must be scoped. `major: u32` is the expected major. `root: String` pins the content as `sha256:` followed by 64 lowercase hexadecimal digits. `locator: Locator` names the source. `authority: List[Capability]` sets the consumer's ceiling. In an in-tree package's manifest (a `core/programs` member or helper package) it is a [toolchain pin](packages.md#5-resolution), read from the toolchain's vendored copy. |
 | `Inherit` | Takes the whole workspace binding for this alias. The workspace must supply a binding with that alias. |
+| `Open` | Declares a driver package's one client slot, bound by the application that selects the driver via `Program.driver`. |
 
 Each `authority` item is a bare capability kind. A duplicate kind is refused.
 See [dependency authority](packages.md#11-dependency-authority) for the ceiling
@@ -406,17 +413,23 @@ The [`Program` and `Export` schemas][pkg-schema] declare the following fields.
 
 | Field | Type | Meaning |
 |---|---|---|
+| `sizing` | `Option[String]` | Package-local `module.function` for the pure Runner sizing check. |
 | `module` | `Option[String]` | Module of the [entry function](programs.md#prog-3-entry). Defaults to `main`. |
 | `function` | `Option[String]` | Entry function identifier. Defaults to `main`. An operation that needs an entry refuses a missing or invalid entry. |
 | `grants` | `Option[List[Grant]]` | [Execution grants](#grants) for the selected package. `Some([])` explicitly supplies an empty list. |
 | `exports` | `Option[Map[String, Export]]` | Additional [recipe exports](launch.md#release-recipe-and-host-assembly). Each key is a nonempty export name other than `main`. |
+| `driver` | `Option[Dependency]` | Driver package supplying this application's outer program (a `Path`, `Toolchain`, or `Published` binding with its authority ceiling; outside canonical library content). |
+| `entry` | `Option[Entry]` | Driver entry choice (`Process`, `Hosted(key, produce)`, or `ExportsOnly`; defaults to `Process`). Only a package with an `Open` dependency declares it. |
+| `protocol` | `Option[Protocol]` | Host protocol served by a driver (`provider`, `version`, and `references` mapping keys to `<open alias>.<function>`). Only a package with an `Open` dependency declares it. |
 
 Each `Export` requires `role: Role` and `function: String`. Its
-`module: Option[String]` defaults to `main`. `Replay` names a public
-zero-parameter function returning `runner.ReplayEntry[G, H]`. `Publish` names
-a public function without `waits` or capability parameters. Its parameter
-and result types need a [PACK-15 adapter](packing.md#pack-15-the-typed-export-adapter).
-The entry supplies the `main` export with role `Serve`. Declaring an export
+`module: Option[String]` defaults to `main`. `Role` has four cases: `Replay`
+names a public zero-parameter function returning `runner.ReplayEntry[G, H]`;
+`Publish` names a public function without `waits` or capability parameters whose
+parameter and result types need a [PACK-15 adapter](packing.md#pack-15-the-typed-export-adapter);
+`Public` names a published callable under the public-call restrictions; and `Host`
+names a driver's private entry invoked only by the selected admitted host.
+The program's own entry supplies the `main` export without an `exports` row. Declaring an export
 grants it no authority. A dependency's program settings are unused. The exports
 contribute to the release recipe identity but are outside canonical library
 content.
@@ -541,14 +554,17 @@ define the two subsets used by test overrides.
 | `ReadOnlyDir(String)` | Read-only directory path. The directory must already exist. |
 | `InstalledDir(String)` | Read-only directory beneath the installation root, the directory that holds the running image. `.` or a relative path without `.` or `..` components. See [installed directories](launch.md#installed-directories). |
 | `ScopedDir` | Writable directory. `kind: DirectoryKind` is `ConfigDir`, `CacheDir`, `DataDir` or `StateDir`. `app: String` names the application. |
-| Bare cases | `Compiler`, `Clock`, `Random`, `Tasks`, `Stdin`, `Stdout`, `Stderr`, `Process`, `Telemetry`. |
+| Bare cases | `Compiler`, `Clock`, `Random`, `Tasks`, `Stdin`, `Stdout`, `Stderr`, `Process`, `Telemetry`, `Handover`. |
 | `Cores(u32)` | Whole dedicated cores. A zero grant gives an empty capability. |
 | `Net(NetRule)` | A [network rule](#network-rules). |
 | `Env(List[String])` | Environment names. |
-| `Secret` | `parameter: String`, `source: Binding` and `policy: String`. `Binding` is `Environment(String)` or `File(String)`. |
+| `Secret` | `parameter: String`, `source: Binding` and `policy: String`. `Binding` is `Environment(String)`, `File(String)` or `Sealed(String)`. |
 | `Cred` | `parameter: String`, `source: String` and `policy: String`. |
 | `Foreign(String)` | Foreign interface approval. |
 | `Loader(String)` | Named pool for a [Loader binding](launch.md#release-recipe-and-host-assembly). |
+| `Places` | `parameter: String` and `class: String` grant one approved Place class to a Hub. |
+| `Hub` | `parameter: String` and `entry: String` grant a serving execution one typed entry of its owning Hub. |
+| `ChildCall` | `parameter: String`, `class: String` and `entry: String` grant a Hub one typed `FromHub` entry on a birth of that class. |
 | `Exec` | `policy: String` and `profiles: List[String]` select [process execution policy](exec.md). |
 | `InstalledExec` | As `Exec`, with `policy` a path beneath the installation root, the directory that holds the running image. See [installed policies](exec.md#installed-policies). |
 
@@ -577,9 +593,12 @@ defines the meaning and validity of each rule.
 
 The [`ForeignModule` and `ArchiveFile` schemas][pkg-schema] define
 `Native(symbols: String, thread: Option[Thread], archives: List[ArchiveFile])` and
-`Contained(symbols: String, file: String, sha256: String, imports: Option[Map[String, String]])`.
+`Contained(symbols: String, file: String, sha256: String, imports: Option[Map[String, String]], export: Option[Map[String, String]], byte_results: Option[Map[String, ByteResult]], imported_memory: Option[PrivateMemory], allocator: Option[Allocator], loans: Option[String], memory: Option[String], initialize: Option[String], instances: Option[Instances])`.
 A contained row's `imports` maps each Wasm import namespace to an ordinary source module
-of the same package, empty when omitted
+of the same package, empty when omitted, and the optional `export`, `byte_results`,
+`imported_memory`, `allocator`, `loans`, `memory`, `initialize`, and `instances` fields
+configure exported names, byte-returning buffers, private imported memory, linear-memory
+allocation, loan policies, initialization, and instance pooling
 ([FFI-11](foreign.md#ffi-11-a-contained-module-is-admitted-by-its-pin-and-its-shape)).
 `Thread` is `Any`, `Own` or `Initial`, and an omitted `thread` is `Any`.
 Each `ArchiveFile` requires `target: String`, `file: String` and `sha256: String`,

@@ -106,6 +106,10 @@ Put `Dir(".")` in the `tests` `grants` list of `hirsel.hcfg`, then run `hirsel t
 
 ### Release a lock on every exit
 
+For routine file locking, use [`std.file.try_lock`](../core/std/api/file.md#file-locks) and
+`std.file.unlock`, which wrap `HostFile` in `std.file.Lock`. The pattern below shows how to
+write your own resource guard with a `drop` finalizer.
+
 A resource guard owns the handle it needs for cleanup. If `host.sync` returns an
 error, `?` exits and the guard's finalizer unlocks the file. The finalizer also
 runs on raised failure and cancellation. On success, `close(take guard)`
@@ -599,10 +603,10 @@ Values sent through `conn.send` or moved into `task.spawn_unit` follow one trans
 
 | Type | Transfer across units | Notes |
 | --- | --- | --- |
-| `Bytes`, `String`, `List[T: cross]` | Copied, charged to the receiving unit's limit | Independent storage in each unit ([CONC-15](spec/tasks.md#conc-15-units)) |
-| `Shared[Bytes]` / `Shared[T]` | Live zero-copy holder; payload stays charged to its home unit | Replays: foreign `Shared[Bytes]` and nested-owner `Shared[T]` payloads unpack from `BLOB_STREAM` into per-unit stand-in nodes ([recording](recording.md#replay-of-a-run-with-helpers)) |
-| Whole native plain TCP `Socket` / `Listener` | Movable across units | Split after transfer inside the receiving unit |
-| `ReadHalf` / `WriteHalf`, TLS sockets, virtual-provider sockets/listeners | Refused with `UnitSocket` | Run stop ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
+| `Bytes`, `String`, `List[T: plain + cross]` | Copied, charged to the receiving unit's limit | Independent storage in each unit ([CONC-15](spec/tasks.md#conc-15-units)) |
+| `Shared[Bytes]` / `Shared[T]` (`T: shareable + cross`) | Live zero-copy holder; payload stays charged to its home unit | Replays: foreign `Shared[Bytes]` and nested-owner `Shared[T]` payloads unpack from `BLOB_STREAM` into per-unit stand-in nodes ([recording](recording.md#replay-of-a-run-with-helpers)) |
+| Whole plain TCP `Socket` / `Listener` and whole `UdpSocket` | Movable across units | Split TCP sockets after transfer inside the receiving unit; world-simulated `UdpSocket` crosses too |
+| `ReadHalf` / `WriteHalf`, TLS sockets, or `provide.net` / `Cell::Port` virtual stream sockets/listeners | Refused with `UnitSocket` | Run stop ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
 
 ### Transport-owner unit handing plain TCP sockets to workers
 
@@ -944,6 +948,10 @@ fn buffer_budget(capacity: u64) -> Option[u64] {
 
 fn bounded_count(buf: Bytes, max_steps: u64) -> Result[u64, OutOfTime] {
   bound steps max_steps { count_commas(buf) }
+}
+
+fn clamped_count(buf: Bytes, cap_steps: u64) -> Result[u64, OutOfTime] {
+  bound steps <= cap_steps { count_commas(buf) }
 }
 
 @test

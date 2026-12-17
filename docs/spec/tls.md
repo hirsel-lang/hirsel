@@ -505,6 +505,7 @@ most once:
 | `redact(<max bytes>)` | `secret.redactor` and `secret.redactor_add` with the secret as the bytes to hide (redaction, below). `<max bytes>` is the secret's **length class**, a decimal `u64` without a sign or leading zeros: a secret that holds the use is at most that many bytes long |
 | `srtp_import(<dir>)` | `schedule.import_srtp`, with the secret as SRTP master key and salt, making a schedule of direction `<dir>`, `send` or `receive` ([TLS-8](#tls-8-packet-ciphers-and-key-agreement)) |
 | `traffic_import(<dir>)` | `schedule.import_traffic`, with the secret as a TLS 1.3 or QUIC traffic secret, making a schedule of direction `<dir>` (TLS-8) |
+| `quic_early_import(<dir>)` | `tls.quic_early_keys`, with the secret as a QUIC 0-RTT client early traffic secret, making a single-direction `Application` schedule of direction `<dir>`, `send` or `receive` (TLS-8) |
 | `sframe_import(<dir>)` | `schedule.import_sframe`, with the secret as an RFC 9605 base key. `<dir>` is `receive`, or `send,<kid>,<bits>`, which names the KIDs the holder may seal (TLS-8, SFrame schedules) |
 | `mtls_client_id(<patterns>)` | `tls.connect_presenting` with the secret as the client's private key, to a server one of the patterns covers ([TLS-1](#tls-1-client-handshake), client certificates) |
 | `store_restore` | `hse1.open` and `hse1.recipient` with the secret as the ML-KEM-1024 key of one recipient of a sealed object ([HSE1](core-crypto.md#hse1-sealed-objects)). This use is exclusive. |
@@ -526,7 +527,7 @@ What a grant withholds, it withholds from the granted bytes only. So a `kdf` gra
 MAC authority over that secret's children: a holder of a SigV4 secret key as `kdf` derives
 `kDate` as `mac`, reads `kRegion` as its tag, and can export a signing key for any day it
 chooses. An import use stands alone: a
-policy holding `srtp_import(<dir>)`, `traffic_import(<dir>)` or `sframe_import(<dir>)` holds no other use (TLS-8).
+policy holding `srtp_import(<dir>)`, `traffic_import(<dir>)`, `quic_early_import(<dir>)` or `sframe_import(<dir>)` holds no other use (TLS-8).
 So does a `seed(<alg>)` use: a seed is a signing key in its shortest form, and bytes that are
 one key are never also a MAC key, a KEK or a second algorithm's seed. `store_restore` stands
 alone in the same way, and a secret that holds it is exactly 64 bytes, the seed `d ‖ z` of
@@ -538,7 +539,7 @@ the host `mac` and permits no MAC. A policy with no use, a word given twice, an 
 word or a malformed pattern list is `Invalid`. The canonical text, which recordings and
 diagnostics print, writes `tls_send` first, then `tls_serve`, then `mac` or `verify`, `kdf`, `digest`, the `sign` uses in the
 order above, the `seed` uses in the order above, the `aead` and `open` uses with their algorithms in the order above, `wrap`, `redact`, `srtp_import(<dir>)`,
-`traffic_import(<dir>)`, `sframe_import(<dir>)` and `mtls_client_id(<patterns>)`, with each pattern as TLS-3 prints it. The canonical
+`traffic_import(<dir>)`, `quic_early_import(<dir>)`, `sframe_import(<dir>)` and `mtls_client_id(<patterns>)`, with each pattern as TLS-3 prints it. The canonical
 text of a policy that holds `store_restore` is that one word.
 
 A length class is part of the policy and public: it is what a redactor's charge, steps and
@@ -2118,8 +2119,8 @@ schedule and one `Spent`. The import results, in this order, which is the import
 takes precedence over the general order above:
 
 - `Denied` before issue: the secret lacks this import's use (`srtp_import(..)` for
-  `import_srtp`, `traffic_import(..)` for `import_traffic`, `sframe_import(..)` for
-  `import_sframe`). A spent SRTP designation given
+  `import_srtp`, `traffic_import(..)` for `import_traffic`, `quic_early_import(..)` for
+  `tls.quic_early_keys`, `sframe_import(..)` for `import_sframe`). A spent SRTP designation given
   to `import_traffic` is therefore `Denied`. Then the import issues.
 - As a delivery, in order: `Spent` if the bytes are spent, `Invalid` if the
   profile does not fit the import kind, then `Capacity(c)` if the schedule

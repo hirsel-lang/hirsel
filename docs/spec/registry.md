@@ -1056,7 +1056,7 @@ a scope. Never fall back from a failing private route to the public one. Key cac
 verified checkpoints by origin, log and trust policy. Changing a URL for a pinned manifest
 source requires an explicit source change; preview state cannot seed witnessed acceptance.
 
-`hirsel publish [DIR] [--workspace]` captures and checks the member
+`hirsel publish [DIR|FILE.hpkg] [-o LOGGED.hpkg] [--workspace] [--source-commit HEX]` captures and checks the member or signed App archive
 ([CLI](cli.md#registry-publication-and-routing)).
 Each released member's description comes from its own manifest, or is empty when the
 manifest declares none; no command-line text replaces it.

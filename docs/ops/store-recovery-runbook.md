@@ -4,7 +4,7 @@ Quiesce new writes through the serving owner before changing production routing.
 
 If the release panicked, preserve its raw panic log, executable and detached debug data with the recovery evidence. Run [`hirsel prof symbolize PANIC-LOG IMAGE`](../building.md#symbolize-a-runtime-panic) offline against that exact executable.
 
-`hirsel tape capture GROUP --for 60s --context CONTEXT --json` checks the group on the pinned catalog. For an existing group, the current Runner returns `capture unsupported`. Recordings must be selected when a serving process starts. Preserve any tape from an explicitly recorded generation alongside its assembly pin.
+`hirsel tape capture GROUP --for 60s --context CONTEXT --json` triggers targeted capture on a ready ordinary serving generation of `GROUP` on the pinned catalog. Capture refuses when another operation is busy, the ordinary generation is not ready or conflicts, the author is untrusted, the target is a Pool room, or the group runs on a Bucket seat (see [launch.md](../spec/launch.md)). Preserve any captured tape alongside its assembly pin.
 
 | Case | Evidence and action |
 | --- | --- |
@@ -62,7 +62,7 @@ Compare the creation plan's child, parent, destination, release binding and atte
 hirsel op decide "@$EVIDENCE/adoption.json" --context "$CONTEXT" --approve "$EVIDENCE/create.hcfg" --wait --json > "$EVIDENCE/admission.json"
 ```
 
-An exit of 75 with `AwaitDecision` can mean the host now holds an admission plan. Read the current stage with `hirsel op get "@$EVIDENCE/adoption.json" --context "$CONTEXT" --json`. Run `hirsel op decide OP --context "$CONTEXT" --wait` with the operation ID shown by inspect. Check the assembly, grants and plan digest at the terminal before entering a verdict. Use `--assembly HEX` to select among retained assemblies with the same image or to bootstrap an unactivated Store. The launcher checks the immutable assembly and the stopped child's recorded provenance. The host records the expected child identity and waits for the Place to open that Store before routing clients.
+An exit of 75 with `AwaitDecision` can mean the host now holds an admission plan. Read the current stage with `hirsel op get "@$EVIDENCE/adoption.json" --context "$CONTEXT" --json`. Run `hirsel op decide OP --context "$CONTEXT" --wait` with the operation ID shown by inspect. Check the assembly, grants and plan digest at the terminal before entering a verdict. When planning adoption with `hirsel host adopt`, pass `--assembly HEX` to select among retained assemblies with the same image or to bootstrap an unactivated Store. The launcher checks the immutable assembly and the stopped child's recorded provenance. The host records the expected child identity and waits for the Place to open that Store before routing clients.
 
 Read `hirsel status --group "$NEW_NAME@$NEW_INCARNATION" --context "$CONTEXT" --json` and compare its StoreId to the receipt. Exercise a service write, take a second backup through the serving Place and reopen a copy to check the written data. Keep the old incarnation and its evidence until these checks pass.
 
@@ -91,7 +91,7 @@ Put the destination profile in an operator-owned file under a trusted directory.
 
 Set `HIRSEL_RESTORE_BUCKET_ACCESS_KEY_ID` and `HIRSEL_RESTORE_BUCKET_SECRET_ACCESS_KEY` for that prefix. Temporary credentials also need `HIRSEL_RESTORE_BUCKET_SESSION_TOKEN` and the RFC 3339 `HIRSEL_RESTORE_BUCKET_SESSION_EXPIRATION` it lapses at. Use `--to @/absolute/path/to/bucket.json` with the same plan and decision commands. If the commit reply is lost, `op get` can identify the published child from the destination with its own credential.
 
-A Platform embedding that supplies Bucket backing can enroll the published child with `add_restored_bucket_group`. Quiesce writes before capturing the source and verify the backup against the last acknowledged boundary. Complete retirement of any parent group in the same Catalog before enrollment. Supply a scoped client for the published prefix and the retained release description. Keep the publication receipt and leave the destination unopened by other writers before enrollment. The process launcher currently admits Directory children. A streamed Bucket also requires host-owned credentials, a slot for the child, conditional ATTACH and acknowledgement of its current claim.
+A Platform embedding that supplies Bucket backing can enroll the published child with `add_restored_bucket_group`. Quiesce writes before capturing the source and verify the backup against the last acknowledged boundary. Complete retirement of any parent group in the same Catalog before enrollment. Supply a scoped client for the published prefix and the retained release description. Keep the publication receipt and leave the destination unopened by other writers before enrollment. The process launcher admits Directory children as well as standalone restored Bucket children via `hirsel host adopt` on a host without a Fleet bucket (or via a signed Fleet seat on a Fleet host). A streamed Bucket also requires host-owned credentials, a slot for the child, conditional ATTACH and acknowledgement of its current claim.
 
 ## Retire the old incarnation
 

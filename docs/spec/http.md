@@ -607,6 +607,10 @@ append prevents emitting an ID that an HTML reader would ignore. An event over t
 bound gives `TooLarge`. Any error leaves the entire buffer byte-identical. Control items
 occur only between events. HTML §9.2.6 governs delivery at a truncated event.
 
+`std.sse` also provides bounded EventSource decoding (`sse.decoder`, `sse.feed`,
+`sse.finish`, `sse.last_event_id`, `sse.retry_ms`) and `sse.head_defaults` for streamed
+response heads ([`std.sse`](../../core/std/api/sse.md)).
+
 ### HTTP-14: Static asset manifest
 
 The [`hirsel.ai/assets`](https://github.com/hirsel-lang/assets) package implements static asset
@@ -710,14 +714,17 @@ grow to `http1.HEAD_MAX`. The connection reserves that ceiling for final-head st
 
 ### HTTP-17: Client request bodies
 
-```hirsel
+```hirsel signatures std/http_client
 pub type Coding: key + send = Raw | Form
 pub type Segment: send = Plain(Bytes) | Sealed(Secret, Coding)
-pub type RequestBody: send = Fixed(u64) | Chunked | Segments(List[Segment])
+pub type RequestBody: send = Fixed(u64) | Chunked | ChunkedTrailers(http.TrailerPlan) | Segments(List[Segment])
 ```
 
 `Fixed(n)` writes `Content-Length: n` and requires exactly n plain bytes. `Chunked` sends
-one chunk per `write` or `write_segments`. `Segments(list)` passes a whole body to `start`,
+one chunk per `write` or `write_segments`, ending with `finish_request`. `ChunkedTrailers(plan)`
+sends a chunked HTTP/1.1 body whose terminal fields are declared by `plan` and written via
+`finish_request_trailers` (or ended with no trailers via `finish_request`; see
+[HTTP/1.1 trailers](http1-trailers.md)). `Segments(list)` passes a whole body to `start`,
 followed by `finish_request` with no write. `write_segments` on `Fixed` gives
 `InvalidRequest` and `write` on `Segments` gives `State`.
 

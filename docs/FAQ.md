@@ -2,13 +2,13 @@
 
 ## Which release do I install?
 
-Install [`v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 or ARM64 (glibc 2.28 or later). Host-built Linux prereleases carry the release signature and no GitHub attestation; the installer verifies the release signature (`--verify signature`). The Place quickstart requires `v0.4.4-pre` or later. The Apple Silicon asset is still in qualification; on macOS 26 or later, install [`v0.4.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.2-pre) for the standalone workflow.
+Install [`v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 (`x86-64-v2` CPU baseline) or ARM64 with glibc 2.28 or later (musl is unsupported; the host supplies standard runtime libraries such as `libc`, `libstdc++`, and `libz`). Host-built Linux prereleases carry the release signature and no GitHub attestation; the installer verifies the release signature (`--verify signature`). The Place quickstart requires `v0.4.4-pre` or later (`main` starter manifests declare `min_hirsel: "0.6.0"`). The Apple Silicon asset is still in qualification; on macOS 26 or later, install [`v0.4.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.2-pre) for the standalone workflow.
 
 ```sh
 curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
 ```
 
-On Linux, `uname -m` reports `x86_64` or `aarch64`. Check glibc with `getconf GNU_LIBC_VERSION`. On macOS, use `sw_vers -productVersion` to check the OS.
+On Linux, `uname -m` reports `x86_64` or `aarch64` (x86-64 requires the `x86-64-v2` instruction baseline; musl distributions are unsupported). Check glibc with `getconf GNU_LIBC_VERSION`. On macOS, use `sw_vers -productVersion` to check the OS.
 
 Open a fresh terminal and confirm your selection with `hirsel version`. For another tag, set `HIRSEL_VERSION` as shown in [Building and running](building.md#the-installation). Use the guides shipped with your version if the online docs describe a newer command: `hirsel docs show guide/first-day` (or `hirsel explain first-day` on earlier releases).
 

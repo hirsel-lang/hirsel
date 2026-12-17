@@ -557,14 +557,17 @@ for byte. It is the only principal that lists or aborts pool uploads. Each
 round, it marks what every pinned Place's head reaches inside that Place's pinned pool, and
 what every `Pinned` cut's staged copy reaches inside its tenant's pool. It deletes an
 unrooted pack, pending upload or rowless cut generation only after two sightings at least
-`fleet.gc.grace_ms` apart, and sends at most `fleet.gc.max_deletes` DELETEs and aborts per
-round. A head it cannot read freezes that Place's pool and no other.
+`900_000` ms apart, and sends at most `32` DELETEs and aborts per
+round (fixed constants in `core/programs/fleet/live_pack_gc.hirsel`, alongside the `60_000` ms
+staging deadline and `1 GiB` cut quota; not currently exposed as operator settings). A head it cannot read freezes that Place's pool and no other.
 The launcher persists a fresh control prefix in `STATE/store` before the first open
 and pins the StoreId before opening operator sockets. Every later controller open uses
 that StoreId and disables creation.
 For `hirsel up --fleet-listen`, set the four public `HIRSEL_FLEET_BUCKET_*` coordinate
 variables in the system manager's environment with `systemctl set-environment` before
-the first start. The generated controller and host units pass those variables through.
+the first start. The generated controller and host units pass only those four variables
+through via `PassEnvironment=` (other controller `HIRSEL_FLEET_*` settings require a
+systemd drop-in or explicit unit environment).
 Only the founding start needs them: it writes the coordinates to `STATE/store` before any
 bucket request, and every later start, including after a reboot that clears the manager
 environment, reads them from there. A start whose variables name other coordinates is
@@ -896,8 +899,10 @@ can request local founder placement, which also verifies its Catalog attestation
   prefix and the pinned control Store ID. The control Store in that bucket holds the roster,
   the control table, the delivery table and the controller incarnation. `DIR/identity` holds
   the link identity `key.der` (PKCS#8 P-256) and `cert.der`, and the Fleet's assignment key
-  `assign.der` (PKCS#8 Ed25519) with its 32-byte public key `assign.pub`, all of which the
-  operator supplies.
+  `assign.der` (PKCS#8 Ed25519) with its 32-byte public key `assign.pub`. On first start,
+  the launcher generates the controller identity and assignment key when absent (an existing
+  incomplete identity refuses startup); a standby controller restores or copies the founder's
+  identity files.
   Only the controller holds the assignment key, and it refuses to start unless the pair
   signs and verifies. The assignment key is not rotated, and a design that rotates it must
   keep each key that a live HORIZON record or an undesignated removal pins able to sign for
@@ -1539,15 +1544,15 @@ Laws `certs_one_sender`, `challenge_any_host` and `key_never_clear_at_rest`
 
 ## FLT-10: A host runs a Bucket-backed Place
 
-Slice 2 (enrollment by seed) is built; the rest is specified, not built. This section is
-the end-state for a production host that holds a
-Fleet Place: how the host learns which Place a group is, how the Place's bucket prefix and
-credentials reach the group's serving child, how a Place's prefix is erased, and how the
-host reaches the controller. Where it differs from FLT-4's "The host's link endpoint" and
-"Deploy and invite commands", from FLT-9's "What enrollment carries" and from RUNNER-SPEC
-§14.12, this section is the target and those describe the build it removes. No reader of
-an earlier order, seed, catalog row or launcher frame is kept: a host or controller that
-meets one refuses it, and the operator enrolls or deploys again.
+Enrollment/join, the link helper, seat/adoption, and removal paths are implemented on `main`
+(multi-host Fleet remains in preview; see [Status](../STATUS.md)). This section specifies
+how a production host holds a Fleet Place: how the host learns which Place a group is, how
+the Place's bucket prefix and credentials reach the group's serving child, how a Place's
+prefix is erased, and how the host reaches the controller. Where it supersedes earlier
+sections (FLT-4's "The host's link endpoint" and "Deploy and invite commands", FLT-9's
+"What enrollment carries", and RUNNER-SPEC §14.12), no reader of an earlier order, seed,
+catalog row or launcher frame is kept: a host or controller that meets one refuses it, and
+the operator enrolls or deploys again.
 
 ### The signed order names the Place
 
@@ -1735,10 +1740,14 @@ The bucket's coordinates are public and have one source, the Fleet.
 - **The host catalog** records the controller-allocated node and the public seed in
   `platform.node` for the life of the catalog. The same node and seed is idempotent.
   A conflicting enrollment is denied.
-- **A host sets no coordinate.** The settings it adds are `host.fleet.listen` (the link
+- **A host sets no coordinate.** The host settings are `host.fleet.listen` (the link
   endpoint's IP:PORT), and the bucket credential `host.bucket.cred`, a BB-6
-  `sealed:NAME` Cred source ([TLS-7](tls.md#tls-7-credential-grants)). Neither has a
-  default. Host startup refuses a configured credential it cannot open.
+  `sealed:NAME` Cred source ([TLS-7](tls.md#tls-7-credential-grants)). For an enrolled or
+  joined host, `host.fleet.listen` is derived from the pinned enrollment (a conflicting
+  explicit value is refused); for an installed Fleet host, an unset `host.bucket.cred`
+  defaults to `sealed:fleet_bucket` (a different sealed name is refused with
+  `CredentialSourceConflict`, while non-installed contexts still have no default). Host
+  startup refuses a configured credential it cannot open.
 
 Rejected: `host.bucket.endpoint`, `.name` and `.prefix` as host settings mirroring
 `fleet.bucket.*`. A host whose prefix differed from the controller's would open a Store

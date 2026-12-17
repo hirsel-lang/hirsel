@@ -279,9 +279,10 @@ The paged store uses packed pages, scoped views, and journaled forks:
 - **Pages.** Trees use packed pages (`Arc[Page]`, 4 KiB target). A cut writes
   the canonical format. A published in-memory image may be unsealed, and readers find entries by slot.
 - **On-disk format.** Directories written by older formats are refused with
-  `Unsupported(format)`, with no migration.
-  The record kinds are PAGE, BLOB, FORK `0x0013` and MANIFEST `0x0031`; retired record
-  kinds (`0x0020` and `0x0030`) are refused unconditionally. The
+  `NewStore(FormatWord(found, expected))`, with no migration.
+  The record kinds include COMMIT, Zstd1 COMMIT `0x0014`, PAGE, BLOB, FORK `0x0013` and
+  MANIFEST `0x0031`; retired record kinds (`0x0020`, `0x0030`, `0x0050`, `0x0060`,
+  `0x0110`, and `0x0111`) are refused unconditionally. The
   MANIFEST's pack and retirement lists are page trees in their own packs, so
   the MANIFEST holds only fixed fields and branch and pin records, and no cut
   is ever refused for MANIFEST size.
@@ -344,8 +345,10 @@ The paged store uses packed pages, scoped views, and journaled forks:
   only after the rename is durable. A pause is
   about 0.1–0.25 s for a 10 GB store with 1% changed.
 - **Journal cap.** Until a cut succeeds the journal keeps growing, up to
-  `journal_limit` (default 268,435,456 bytes; at least `checkpoint_bytes` +
-  `FRAME_LIMIT`, or open is `Full(Journal(c))` before it takes the lock). The
+  `journal_limit` (default `checkpoint_bytes` + the effective frame limit, where default
+  `checkpoint_bytes` is `min(2 MiB, pack_bytes, share / 16)`; any explicit `journal_limit`
+  must be at least `checkpoint_bytes` + the effective frame limit, or open fails with
+  `Full(Journal(c))` before taking the lock). The
   journal counts accepted COMMIT and FORK bytes. A write whose frame would pass
   the limit is refused at once, never waiting, through each operation's own
   result: `run` and `run_on` return `Refused(Journal(c))`. A committing `admit`
@@ -390,8 +393,10 @@ The paged store uses packed pages, scoped views, and journaled forks:
   `pin_bytes` passed to `read_only_reader` (at least `VALUE_LIMIT` + 1 MiB, else `Missing("pin_bytes")`).
   A Cold page that cannot be read is a typed refusal (`Corrupt` with the pack name, `Reclaimed`, `Lost`,
   or `Remote`), never a shorter result.
-- **Constants and options.** `FRAME_LIMIT: u64 = 16777296` joins `VALUE_LIMIT`.
-  `Options` includes `journal_limit: u64` and `authority: StorageKind` (`Directory() | Bucket(s3.Bucket)`).
+- **Constants and settings.** `FRAME_LIMIT: u64 = 16777296` joins `VALUE_LIMIT`.
+  `Settings` carries optional overrides including `journal_limit: Option[u64]` (start from
+  `store.default_settings()`), and `Opening` binds `kind`, `share`, and `settings` via
+  `store.writer_opening(kind, share, settings)`.
 - **Errors.** `Limit` includes `Ids`, `Manifest`, and `Triggers`. `Error` includes
   `Fenced(u64)` and `Remote(s3.Error)`. Every capacity refusal carries
   `StoreCapacity = Journal(Capacity) | Resident(Capacity) | Allocation(Capacity)`,
@@ -403,14 +408,16 @@ The paged store uses packed pages, scoped views, and journaled forks:
 
 ## Sizing a store
 
-`sized(kind, share)` derives every byte figure from `share`, the bytes this store may use,
-and returns `Result[Options, Shortage]`. `kind` is
-`Memory | Directory | Bucket(Transport) | StreamedBucket(Transport)`, where
-`Transport` is `Lanes(s3.LaneConfig)` for a Place's own request lanes or `Relayed(bool)`
-for a link to its host's journal lane pool. The runner computes `share` from the
-executable's root limit (`hirsel build --set build.root_limit=BYTES`), minus `operate_bytes` and main's keep,
-so a place has no store numbers to choose. `Overrides` holds an `Option` per figure,
-and each `Some` replaces the derived value. The result must still fit `share`. A
+`store.writer_opening(kind, share, settings)` constructs an `Opening` for a `kind`
+(`Memory | Directory | Bucket(Transport) | StreamedBucket(Transport)`, where `Transport`
+is `Lanes(s3.LaneConfig)` for a Place's own request lanes or `Relayed(bool)` for a link to
+its host's journal lane pool), the byte `share` this store may use, and optional `Settings`
+overrides (start from `store.default_settings()`). `store.writer_sizes(opening)` returns
+`Result[WriterSizes, Shortage]` with every derived byte figure, and
+`store.writer_plan(kind, opening)` computes the funded `WriterPlan`. The runner computes
+`share` from the executable's root limit (`hirsel build --set build.root_limit=BYTES`),
+minus `operate_bytes` and main's keep, so a place has no store numbers to choose. Each
+`Some` field in `Settings` replaces the derived value and must still fit `share`. A
 `Shortage { need, have, parts }` names every part of the requirement with its bytes,
 so the diagnostic shows which figure to raise. There are no named profiles.
 A store with a Tiered collection carves its cache, writer pins, dirty bytes and pager

@@ -13,10 +13,11 @@ The same applies to modules that track vendors or fast-moving protocols, such as
 cloud, and LLM SDKs, or that are heavy or specific to one domain, such as media, HTML,
 YAML, XML, and domain engines.
 
-Each module is one source file in this directory:
-its types, and each function's signature, contract and body. This document holds what the files
-share: how to read contracts, name modules, and run their contract tests. Every signature and every implementation lives in exactly one place, its `.hirsel`
-file. The [operation index](API-INDEX.md) is generated from those files by
+Each module is declared in [`hirsel.hcfg`](hirsel.hcfg) across one or more `.hirsel` source
+files in this directory, with one contract page in `api/<module>.md`. This document holds what
+the files share: how to read contracts, name modules, and run their contract tests. Every
+signature and every implementation lives in its `.hirsel` source file. The
+[operation index](API-INDEX.md) is generated from those files by
 `python3 core/tools/std_api_index.py --write` (`--check` exits 1 when it is stale).
 
 **Core and std code.** `core/core/*.hirsel` contains the core types, engine-backed
@@ -31,18 +32,19 @@ runs them through the package product on the two native engines; `--filter` sele
 named cases, and `--backend evaluator` runs host-free cases on the test evaluator.
 
 **Naming std from another package.** There are no imports. A module that extends core
-(`arc`, `char`, `check`, `clock`, `cred`, `exec`, `float`, `int`, `list`, `map`, `net`, `order`,
-`result`, `sha1`, `sha256`, `sha512`, `string`, `task`, `telemetry` — see the `Extends` column in [API-INDEX.md](API-INDEX.md))
-merges into core's name, so `list.sort` and
+(`arc`, `argon2`, `char`, `check`, `clock`, `crc32`, `cred`, `exec`, `float`, `int`, `list`, `map`,
+`net`, `order`, `process`, `result`, `sha1`, `sha256`, `sha512`, `string`, `task`, `telemetry` —
+see the `Extends` column in [API-INDEX.md](API-INDEX.md)) merges into core's name, so `list.sort` and
 `string.find` are written bare everywhere. Core collections use bare names: `Deque[T]`, `deque.push_back`, `Heap[T]`,
 `heap.pop`, `list.swap` and `list.sort_stable`. The stable sort's scratch is specified
 in [logical charges](../../docs/spec/budgets.md#mem-24-logical-charges). A comparator failure
 preserves every element in unspecified order, and Capacity leaves the list unchanged.
 The Deque ring is a List of `Option` slots,
 and the Heap sifts by swaps over one List. Their modules are in `core/core`, with no
-std copies or re-exports. `string.make_ascii_upper` and `string.make_ascii_lower` are core too, written over the carrier without a second UTF-8 pass; std no longer defines them, and callers keep the same names. Modules that are std's alone (order, omap, set, bitset, pool, tally, dir,
-file) are reached from another package through the package name: `std.order.compare`,
-`std.set.Set[u64]`, `std.bitset.BitSet`, `std.pool.Pool[T]`, `std.file.read(d, mut out, p)`, `std.file.Error`. Variants are
+std copies or re-exports. `string.make_ascii_upper` and `string.make_ascii_lower` are core too, written over the carrier without a second UTF-8 pass; std no longer defines them, and callers keep the same names. Modules that are std's alone (`omap`, `set`, `bitset`, `pool`, `tally`, `dir`,
+`file`, and the rest with blank `Extends` in [API-INDEX.md](API-INDEX.md)) are reached from another
+package through the package name: `std.omap.Map[K, V]`, `std.set.Set[u64]`, `std.bitset.BitSet`,
+`std.pool.Pool[T]`, `std.file.read(d, mut out, p)`, `std.file.Error`. Variants are
 written bare (`Held(f)`, `NotUtf8`).
 
 **Authority.** The language rules live in `docs/spec/*.md` and `core/core/*.hirsel`. The core

@@ -892,16 +892,22 @@ markers. Missing, open, gapped, reused, ambiguous, inverted, abandoned, refused
 or incomplete-coverage records stay unknown and withhold affected percentiles.
 
 For each sent request, `arrival_ns` starts at the earliest observed pre-Head
-mark. The request row splits that duration into `socket_read_ns`,
+mark. Each row in `requests` carries `status` and `arrival_status` (`observed`,
+`unobserved`, or `unknown`), and splits `arrival_ns` into `socket_read_ns`,
 `front_admit_ns`, `arrival_serve_ns` and `arrival_residual_ns`. A missing
 stage is null. A marked stage with no exclusive time is zero. An incomplete
 arrival leaves all four fields null without discarding a known Head-to-Sent
-duration. Use `observed_socket_read`, `observed_front_admit` and
-`observed_arrival_serve` as the respective request counts for the stage
-sums in `arrival_totals_ns`. These counts cover the full selected population
-even when the request table is truncated. A zero count leaves the stage
-unobserved. Without a socket read, `total_server_ns` covers only the time
-from the first available arrival mark through Sent.
+duration. At the report top level, `unknown_requests` and `unknown_by_reason`
+summarize requests whose post-release window could not be closed;
+`observed_with_arrival`, `arrival_unobserved`, `arrival_unknown`,
+`observed_socket_read`, `observed_front_admit` and `observed_arrival_serve`
+count arrival coverage across the full selected population (even when the
+request table is truncated). `arrival_totals_ns` sums the observed arrival
+stages under keys `socket_read_ns`, `front_admit_ns`, `serve_ns`, `residual_ns`,
+`arrival_ns`, `request_ns`, `post_release_ns`, and `total_server_ns` (note
+that the request row uses `arrival_serve_ns` and `arrival_residual_ns`). A zero
+count leaves the stage unobserved. Without a socket read, `total_server_ns`
+covers only the time from the first available arrival mark through Sent.
 
 The scheduler keeps each Unit's time per state and cause in cycle-counter
 ticks on the Unit and stores the totals as UnitTime records when the Unit
@@ -1025,3 +1031,14 @@ ORDER BY start_ns, root_id;
 Sum `duration_ns` with `u64_sum` by root and by running, ready or unknown
 attribution to account for the interval. The SQL command's row limit and
 timeout apply to this query.
+
+## Offline symbolization and check-removal residue
+
+Two additional `hirsel prof` subcommands work offline without reading a `.hprof`
+file: `hirsel prof symbolize PANIC-LOG IMAGE` symbolizes a runtime panic log
+against its exact executable (and detached debug data), and
+`hirsel prof residue MODULE --inputs MANIFEST --store DIRECTORY -o FILE -- FUNCTION...`
+writes a tab-separated report of CoreIR check-removal outcomes (`implied`/`open`,
+`removed`/`kept`/`versioned`, and refusal causes) for the named call closure.
+See the [CLI profiling reference](cli.md#cpu-profiles) for full option syntax and
+outcome tables.

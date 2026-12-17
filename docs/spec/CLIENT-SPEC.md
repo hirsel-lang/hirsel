@@ -154,11 +154,11 @@ The step deletes every snapshot of the installation before it exposes another pr
 | Q4 `restored_image_is_not_current` | A handle restored from a snapshot reads the stored rows and is not current. Its first `Complete` replaces the image whole, including a row the snapshot held and the `Complete` omits. | Stale data shown as live, and a restored row that survives its deletion. | The scripted `Complete`. | `laws`, beside `L_D1e_invalidate_before_replacement`. |
 | Q5 `preview_survives_reload` | With a preview registered for the entry, the projected rows after a restart equal those before it. With none registered, the committed rows are unprojected and the intent is pending. | A restored intent projected in the wrong order, by the wrong codec or under the wrong Caller. | The projection read before the restart. | `signalLaws` (`core/programs/runner/tests/client_signals.mjs`), beside `L-D3a_queue_order`. |
 
-### 6.1 Managed Wire admission (proposed revision)
+### 6.1 Managed Wire admission
 
 The TypeScript host selects this profile **before** opening storage with `Client.open({managed: true, …})`. An ordinary open still uses `hirsel.17`, including its held images, offline submission and anonymous Caller transition. Never infer the profile from a stored Caller, a credential or the first frame.
 
-The proposed `hirsel.18` keeps the 13 fields of `Welcome` in order. After `QueueLimits` it appends `mode: u8` (index 13) and `recovery: bool` (index 14). There is no fallback to an ordinary Welcome. A managed Welcome requires a named Caller (issuer other than 1, subject of 1–64 bytes) and a 32-byte deployment digest. A missing field, unknown mode or invalid combination fails the open. After placement, `client.admission` reports the decision for this live connection.
+Managed wire opens negotiate `hirsel.18`, which keeps the 13 fields of `Welcome` in order. After `QueueLimits` it appends `mode: u8` (index 13) and `recovery: bool` (index 14). There is no fallback to an ordinary Welcome. A managed Welcome requires a named Caller (issuer other than 1, subject of 1–64 bytes) and a 32-byte deployment digest. A missing field, unknown mode or invalid combination fails the open. After placement, `client.admission` reports the decision for this live connection.
 
 | Mode | Recovery | Permitted work |
 |---|---|---|

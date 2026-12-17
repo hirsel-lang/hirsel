@@ -732,7 +732,9 @@ exit status. The recording builds have no coverage, so tapes record and replay a
 per shard under the night's `coverage/s<SHARD>/`.
 Every law prepares with coverage. The nightly records preparation failures in `prepare.jsonl`
 and sweeps the laws that produced both executables and a coverage map. The dated run keeps the
-compiler reports under `prepared/`.
+compiler reports under `prepared/`. Nightly sweeps fail closed: empty simulation builds and
+nights that exercised only the seed canary are refused, and the canary oracle governs the
+sweep verdict while raw command exits remain preserved in the artifacts.
 For a focused service check, dispatch `vopr.yml` with `laws` set to the definitions to sweep. A focused sweep includes the seed canary and writes its own completion marker.
 Seed 0 runs at preparation under `hirsel test` and is not in the campaign's profiles.
 
