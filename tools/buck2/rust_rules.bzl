@@ -967,7 +967,8 @@ def hirsel_build_script(name, crate_root, srcs, deps, inputs, features, manifest
     )
     run = dict(
         script = ":" + name + "-bin",
-        inputs = inputs + [manifest_dir + "/Cargo.toml"],
+        # Stage the script to create its working directory without reading Cargo.toml.
+        inputs = inputs + [crate_root],
         features = features,
         manifest_dir = manifest_dir,
         package_name = package_name,
