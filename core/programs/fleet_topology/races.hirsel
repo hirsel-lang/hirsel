@@ -1,0 +1,152 @@
+// One ordered work item racing five independent lifecycle edges. These are
+// scheduler points, not messages on a production protocol.
+pub type Point: key + codec + send =
+    Enqueue
+    | Validate
+    | Complete
+    | Promote
+    | SocketWrite
+    | Revoke
+    | Expire
+    | Transfer
+    | Shutdown
+    | Cancel
+
+pub type Pending: key {
+    point: Point,
+    queued: oracle.Generation,
+    facts: oracle.Facts
+}
+
+type World: key {
+    phase: u64,
+    cancelled: bool,
+    initial: oracle.Generation,
+    facts: oracle.Facts,
+    effect: Option[oracle.Generation]
+}
+
+fn enabled(w: World, mut out: List[Point]) {
+    match w.phase {
+        0 => list.push(mut out, Enqueue),
+        1 => list.push(mut out, Validate),
+        2 => list.push(mut out, Complete),
+        3 => list.push(mut out, Promote),
+        4 => list.push(mut out, SocketWrite),
+        _ => (),
+    }
+    if !w.facts.withdrawn {
+        list.push(mut out, Revoke)
+    }
+    if w.facts.boot < oracle.LEASE {
+        list.push(mut out, Expire)
+    }
+    if w.facts.current.transfer == w.initial.transfer {
+        list.push(mut out, Transfer)
+    }
+    if w.facts.stream_live {
+        list.push(mut out, Shutdown)
+    }
+    if !w.cancelled {
+        list.push(mut out, Cancel)
+    }
+}
+
+fn advance(w: World, point: Point, emit: fn(Pending) -> Option[oracle.Generation]) -> World {
+    let mut next = w
+    next.effect = None
+    match point {
+        Revoke => {
+            next.facts.withdrawn = true
+        },
+        Expire => {
+            next.facts.boot = oracle.LEASE
+        },
+        Transfer => {
+            next.facts.current.transfer += 1
+        },
+        Shutdown => {
+            next.facts.stream_live = false
+        },
+        Cancel => {
+            next.cancelled = true
+            next.facts.current.session += 1
+        },
+        _ => {
+            next.phase += 1
+        },
+    }
+    next.effect = emit(Pending(point, queued: w.initial, facts: next.facts))
+    next
+}
+
+fn live(_: World, point: Point, next: World) -> bool {
+    if let Some(g) = next.effect {
+        return (point == Promote || point == SocketWrite)
+            && oracle.authorized(next.facts, g, false)
+            && g == next.initial
+    }
+    true
+}
+
+fn show(p: Point, mut out: String) {
+    string.push(
+        mut out,
+        match p {
+            Enqueue => "enqueue",
+            Validate => "validate",
+            Complete => "complete",
+            Promote => "promote",
+            SocketWrite => "write",
+            Revoke => "revoke",
+            Expire => "expire",
+            Transfer => "transfer",
+            Shutdown => "shutdown",
+            Cancel => "cancel",
+        },
+    )
+}
+
+pub fn explore(
+    f: oracle.Facts,
+    emit: fn(Pending) -> Option[oracle.Generation],
+) -> std.model.Outcome {
+    assert(f.first_send == 0 && oracle.authorized(f, f.current, false))
+    let m = std.model.Model(
+        init: [World(phase: 0, cancelled: false, initial: f.current, facts: f, effect: None)],
+        start: Enqueue,
+        actions: enabled,
+        step: fn(w: World, p: Point) -> World {
+            advance(w, p, emit)
+        },
+        done: fn(w: World) -> bool {
+            w.phase == 5
+                && w.cancelled
+                && !w.facts.stream_live
+                && w.facts.withdrawn
+                && w.facts.boot == oracle.LEASE
+                && w.facts.current.transfer != w.initial.transfer
+        },
+        always: [std.model.Always(label: "LiveGeneration", holds: live)],
+        sometimes: [],
+        sometimes_step: [
+            std.model.SometimesStep(
+                label: "write",
+                holds: fn(a: World, p: Point, b: World) -> bool {
+                    p == SocketWrite && b.effect == Some(a.initial)
+                },
+            ),
+            std.model.SometimesStep(
+                label: "late drain",
+                holds: fn(a: World, p: Point, b: World) -> bool {
+                    p == SocketWrite && a.facts.withdrawn && b.effect == None
+                },
+            ),
+        ],
+        show: show,
+    )
+    std.model.explore(
+        m,
+        std.model.Bounds(depth: 11, states: 512, step_steps: 100000, step_bytes: 131072),
+    )
+}
