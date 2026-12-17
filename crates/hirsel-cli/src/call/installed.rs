@@ -2,7 +2,7 @@ use super::{Error, Schema, random};
 use hirsel_cli_args::{CallOption as Opt, Request};
 use hirsel_cli_launcher::{
     launcher::session::Wire,
-    operator::{Answer, AppConsentEdit, AppGrant, AppPermissions, AppSelection, Ask},
+    operator::{Answer, AppConsentEdit, AppGrant, AppPermissions, AppSelection, Ask, Class},
     operator_cli::context::Target,
 };
 use hirsel_core_driver::app::distribution::{
@@ -148,6 +148,18 @@ fn codecs(offer: &PermissionOffer, args: &[u8], result: &[u8]) -> Result<(Schema
     Ok((args, binding.result().clone()))
 }
 
+fn call_answer(answer: Answer) -> Result<app::Answer, CallError<Error>> {
+    match answer {
+        Answer::AppRequest(id) => Ok(app::Answer::AppRequestAnswer(id)),
+        Answer::AppResult(raw) => Ok(app::Answer::AppResultAnswer(raw)),
+        Answer::Error(Class::Conflict, _) => Err(CallError::ConflictClass),
+        Answer::Error(class, detail) => Err(CallError::Refused(
+            hirsel_cli_output::Failure::authority(class, detail).into(),
+        )),
+        _ => Err(CallError::InvalidAnswer),
+    }
+}
+
 fn invoke(
     host: &Target,
     mut journal: journal::Calls,
@@ -160,6 +172,7 @@ fn invoke(
         return Err("App arguments exceed approved size".into());
     }
     let mut dispatched = None;
+    let authority = host.authority()?;
     let raw = app::call(
         &mut journal,
         |question| {
@@ -172,11 +185,10 @@ fn invoke(
                     Ask::AppDispatch(g.clone(), s.clone(), r.to_vec(), a.to_vec())
                 }
             };
-            match ask(host, request).map_err(CallError::Uncertain)? {
-                Answer::AppRequest(id) => Ok(app::Answer::AppRequestAnswer(id)),
-                Answer::AppResult(raw) => Ok(app::Answer::AppResultAnswer(raw)),
-                _ => Err(CallError::InvalidAnswer),
-            }
+            let reply = host
+                .exchange(authority, &request)
+                .map_err(|why| CallError::Uncertain(why.into()))?;
+            call_answer(reply)
         },
         operation,
         &intent,
@@ -589,9 +601,34 @@ mod tests {
         open().issued(id, request).unwrap();
         assert_eq!(open().begin(id, &intent).unwrap().request, Some(request));
         assert!(open().issued(id, [0; 16]).is_err());
+        let original = intent.clone();
         intent.args.push(2);
-        assert!(open().begin(id, &intent).is_err());
+        let saved = open().begin(id, &intent).unwrap();
+        assert_eq!(saved.intent, original);
+        assert_eq!(saved.request, Some(request));
+        assert!(matches!(
+            app::call(
+                &mut open(),
+                |_| panic!("conflict reached operator"),
+                id,
+                &intent
+            ),
+            Err(CallError::ConflictClass)
+        ));
+        assert!(matches!(
+            call_answer(Answer::Error(Class::Conflict, "changed".into())),
+            Err(CallError::ConflictClass)
+        ));
+        assert!(matches!(
+            call_answer(Answer::Error(Class::Denied, "denied".into())),
+            Err(CallError::Refused(_))
+        ));
         intent.selection.scope.alias = "other".into();
         assert!(open().resume(id, &intent.selection).is_err());
+        let path = dir
+            .path()
+            .join(format!("call-{:032x}-{}.json", 17, hex::encode(&id)));
+        std::fs::write(path, b"damaged").unwrap();
+        assert!(open().begin(id, &original).is_err());
     }
 }

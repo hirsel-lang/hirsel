@@ -65,18 +65,31 @@ impl Calls {
             hex::encode(&id)
         ))
     }
-    pub(super) fn resume(
-        &self,
-        id: Id,
-        selection: &AppSelection,
-    ) -> Result<Option<AppGrant>, Error> {
+    fn saved(&self, id: Id) -> Result<Option<Call>, Error> {
         let Some(record) = read::<String>(&self.path(id))? else {
             return Ok(None);
         };
         let bytes = hex::decode(&record).ok_or("damaged App operation")?;
         match Ask::decode(&bytes)? {
-            Ask::AppIssue(grant, op, s, _) if op == id && &s == selection => Ok(Some(grant)),
-            _ => Err("application operation belongs to a different selection".into()),
+            Ask::AppIssue(grant, op, selection, args) if op == id => Ok(Some(Intent {
+                grant,
+                selection,
+                args,
+            })),
+            _ => Err("damaged App operation".into()),
+        }
+    }
+    pub(super) fn resume(
+        &self,
+        id: Id,
+        selection: &AppSelection,
+    ) -> Result<Option<AppGrant>, Error> {
+        match self.saved(id)? {
+            None => Ok(None),
+            Some(call) if &call.selection == selection => Ok(Some(call.grant)),
+            Some(_) => {
+                Err("ConflictClass: application operation belongs to a different selection".into())
+            }
         }
     }
 }
@@ -95,9 +108,15 @@ impl Journal<AppGrant, AppSelection> for Calls {
             intent.selection.clone(),
             intent.args.clone(),
         );
-        keep(&path, &hex::encode(&ask.encode()))?;
+        let intent = match persist(&path, &hex::encode(&ask.encode())) {
+            Ok(()) => intent.clone(),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => self
+                .saved(operation)?
+                .ok_or("missing persisted App operation")?,
+            Err(e) => return Err(e.into()),
+        };
         Ok(Record {
-            intent: intent.clone(),
+            intent,
             request: read(&path.with_extension("issued"))?,
         })
     }
