@@ -94,7 +94,7 @@ exploration. The models use no symmetry, depth cut or state constraint.
 | Module | Finite world and observation |
 | --- | --- |
 | [FleetTopology](FleetTopology.tla) | One ordered pair with pinned participants and fixed tenure. Reader alone or Reader and Origin share one context. A verified relay can promote a direct path. Two connection generations, two revisions, one helper restart, one launcher transfer, two challenges per boot, one delayed answer and one queued completion. Local ticks 0–6, lease 3, renewal from tick 1 after first send. |
-| [FleetAdmission](FleetAdmission.tla) | Control and worker Catalogs each have two possible request IDs. Digest 1 names the reviewed release, 2 conflicts. One placement, one client crash, one host crash and at most two pending replies. Logical effects are counted across both IDs for the same child. |
+| [FleetAdmission](FleetAdmission.tla) | Control and worker Catalogs each have two possible request IDs. Two reviewed plans per ID pair vary operation, role, predecessor and digest. Admission and commit each probe a single-field change to every discriminator. One placement, one client crash, one host crash and at most two pending replies. Logical effects are counted across both IDs for the same child. |
 | [FleetEvidence](FleetEvidence.tla) | One controller and target, two witnesses, two windows. The second witness can share the first or target domain. Accumulate both legs and path changes over carriers R, S and unknown. An explicit timeout report differs from an absent report. Tenure and the disruption latch are fixed. Majority and thaw remain production obligations. |
 | [FleetIssuer](FleetIssuer.tla) | Two controllers, observation window 2, two PUTs, zero crashes, two epochs and one challenge batch. FleetControl decides the beat and takeover. A separate three-holder Place register checks the old permit, stale source and acknowledged 175 through loss, readback and advance to 176. The control head never grants Place tenure. |
 
@@ -110,7 +110,9 @@ The single outstanding intent slot records a queued switch or a pending
 result. A switch, refusal, wire write or no-effect decision precedes
 `SendResult`, which only frees the slot. Correlate by the original intent
 in the trace. Admission separates the durable `Reviewed` map and receipt
-query from original `ChildResult` deliveries, including refusals. Issuer
+query from original `ChildResult` deliveries. The Catalog revision counts
+immutable decisions, including refusals and conflicts. A pinned answer retains
+its provenance when a delayed reply arrives. Placement requires two commitments. Issuer
 uses a singleton digest list identified by the challenger, epoch and
 snapshot version. The conditional head decision, observed result, durable
 barrier, release attempt and receipt are separate actions. Time runs from

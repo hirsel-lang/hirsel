@@ -70,7 +70,9 @@ def configurations():
         {"Receipt": "RenewalBound", "Retry": "RenewalBound", "Reuse": "NoRevival",
          "Queue": "NoRevival", "Close": "GenerationIsolation"}, extra=["Isolation"])
     yield "FleetAdmission", adaptive(
-        "FleetAdmission", ["NoPartial", "NoReplyLoss", "NoRecovery"], {"Fresh": "OneLogicalChild"})
+        "FleetAdmission", ["NoPartial", "NoReplyLoss", "NoRecovery"],
+        {"Fresh": "OneLogicalChild", "KeyOnly": "NoConflict", "KeyJoin": "ResultJoin",
+         "Late": "ReconciledAnswer", "Forget": "ReconciledAnswer"})
     yield "FleetEvidence", adaptive(
         "FleetEvidence", ["NoIndependentPair", "NoSharedRefusal", "NoCancellation"], {"Shared": "IndependentEvidence"})
     yield "FleetIssuer", adaptive(
@@ -82,7 +84,7 @@ def configurations():
 def traces():
     # Each rejection must exhaust exactly the indicated number of matched rows.
     yield "FleetTopology", "", "switch-refused", {"missing-drain": 8, "wrong-intent": 11}
-    yield "FleetAdmission", "", "reconcile", {"reversed-receipts": 8}
+    yield "FleetAdmission", "", "reconcile", {"reversed-receipts": 9}
     yield "FleetEvidence", "", "independent", {
         "corrupt-decision": 6, "index-order": 2, "unknown-tag": 3,
         "wrong-state": 4, "truncated": 6, "overflow": 7,
