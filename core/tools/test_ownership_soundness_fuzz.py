@@ -3,6 +3,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ownership_soundness_fuzz as fuzz
@@ -10,6 +12,17 @@ import ownership_soundness_gen as gen
 
 
 class OwnershipSoundnessFuzzTests(unittest.TestCase):
+    def test_shrink_can_consume_fewer_draws_after_a_choice_changes(self):
+        # Seed 2 takes a longer generation branch than the minimized data decoder.
+        prog = gen.generate_program(2)
+        args = SimpleNamespace(compiler=None, root=None)
+        with tempfile.TemporaryDirectory() as work, patch.object(
+                fuzz, "check_source", return_value={"status": "ok", "accepted": True}) as checked:
+            result = fuzz.shrink_failure(args, prog, "soundness:unsound-accept:fixture", Path(work))
+            self.assertEqual(result["stmts"], 1)
+            self.assertLessEqual(result["runs"], fuzz.SHRINK_MAX_RUNS)
+            self.assertIn(checked.call_args.args[4], Path(result["path"]).read_text())
+
     def test_deterministic_stream_and_draw_replay(self):
         p1 = gen.generate_program(42)
         p2 = gen.generate_program(42)

@@ -428,15 +428,15 @@ def shrink_failure(args, prog: GeneratedProgram, target_key: str, out_dir: Path)
     draws = list(prog.draws)
     regenerated = regenerate(draws) if draws else None
     if regenerated is not None and regenerated.stmts == best.stmts:
-        for i in range(len(draws)):
-            if runs >= SHRINK_MAX_RUNS:
-                break
-            if draws[i] == 0:
-                continue
-            cand = regenerate(draws[:i] + [0] + draws[i + 1:])
-            if cand is not None and cand.stmts != best.stmts and reproduces(cand):
-                draws = list(cand.draws)
-                best = cand
+        # A changed generator branch can consume a different number of draws.
+        i = 0
+        while i < len(draws) and runs < SHRINK_MAX_RUNS:
+            if draws[i] != 0:
+                cand = regenerate(draws[:i] + [0] + draws[i + 1:])
+                if cand is not None and cand.stmts != best.stmts and reproduces(cand):
+                    draws = list(cand.draws)
+                    best = cand
+            i += 1
     min_path = work / 'minimized.hirsel'
     min_path.write_text(f'// seed {prog.seed}: {target_key}\n' + best.render_standalone())
     shutil.rmtree(store, ignore_errors=True)
