@@ -464,6 +464,8 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         check_permissions(args.hirsel.resolve(), Path(work), None)
         check_publication(args.hirsel.resolve(), Path(work), None)
+        from deploy_app_hub import check_inbox
+        check_inbox(args.hirsel.resolve(), Path(work), None)
 
 
 if __name__ == "__main__":

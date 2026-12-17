@@ -322,6 +322,14 @@ fn registration(p: &Program<'_>, path: &DefPath) -> Result<BTreeMap<DefPath, Exp
     for (i, &stmt) in statements.iter().enumerate() {
         let mut expr = body.single(stmt, N::ExpressionStatement)?;
         if i + 1 != statements.len() {
+            // Installing the typed trigger table selector returns unit. It
+            // declares no callable and cannot satisfy an offer by itself.
+            if let Ok((target, _)) = body.call(expr)
+                && runner(p, target)
+                && target.0.name == "use_trigger_tables"
+            {
+                continue;
+            }
             expr = body.single(expr, N::Try)?
         }
         let (target, args) = body.call(expr)?;
@@ -329,7 +337,8 @@ fn registration(p: &Program<'_>, path: &DefPath) -> Result<BTreeMap<DefPath, Exp
             return Err("expected direct Runner registrations".into());
         }
         let (kind, recovery) = match target.0.name.as_str() {
-            "on_permission" => continue,
+            // Fenced trigger attempts are private to the head, not exports.
+            "on_permission" | "register_attempt" => continue,
             "compute" => (Kind::Compute, None),
             "granted" | "granted_attempt" => (Kind::Granted, None),
             "transact_recovered" => (Kind::Transact, Some(Recovery::Recovered)),
