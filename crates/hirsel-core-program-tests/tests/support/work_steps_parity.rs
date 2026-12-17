@@ -606,6 +606,7 @@ fn init() -> State {
     State(start: 3, out: [0; 256], tail: [0; 64])
 }
 fn annotate() -> Inline[u8, 240] { [0; 240] }
+fn wide() -> Inline[u64, 512] { [0x123456789abcdef0u64; 512] }
 fn transfer(mut out: Inline[u8, 32], raw: Bytes, count: u64) {
     for i in 0u64 .. count { out[i] = raw[i] }
 }
@@ -669,6 +670,25 @@ fn cancelled(tasks: Tasks) -> u64 waits {
     let body = |name| emitted_body(&ir, &symbol(&program, names[name]));
     for (name, count) in [("digest", 1), ("page", 1), ("init", 2), ("annotate", 1)] {
         let ir = body(name);
+        let production = emitted_body(&native, &symbol(&program, names[name]));
+        let single = if name == "page" { 0 } else { count };
+        assert_eq!(
+            production.matches("\nrepeat_paid").count(),
+            single,
+            "{name}: {production}"
+        );
+        for paid in production.split("\nrepeat_paid").skip(1) {
+            let (hit, checked) = paid.split_once("\nrepeat_checked").unwrap();
+            assert_eq!(hit.matches("sub i64").count(), 1, "{hit}");
+            assert!(!hit.contains("call ") && !hit.contains("load ptr"), "{hit}");
+            assert!(checked.contains("@hirsel_core_work_begin("), "{checked}");
+        }
+        assert_eq!(
+            production.matches("\nrepeat_settle").count(),
+            single,
+            "{production}"
+        );
+        assert_eq!(bulk_fills(production).len(), count, "{name}: {production}");
         assert_eq!(bulk_fills(ir).len(), count, "{name}: {ir}");
         assert_eq!(
             ir.matches("@hirsel_core_work_begin(").count(),
@@ -678,6 +698,12 @@ fn cancelled(tasks: Tasks) -> u64 waits {
         assert_eq!(ir.matches("@hirsel_core_work_next(").count(), count, "{ir}");
         assert!(!ir.contains("work_advance"), "{ir}");
     }
+    let wide = emitted_body(&native, &symbol(&program, names["wide"]));
+    assert!(
+        wide.contains("\nrepeat_paid") && wide.contains("\nrepeat_settle"),
+        "{wide}"
+    );
+    assert!(!wide.contains("work_advance"), "{wide}");
     for (name, n) in [("digest", 1), ("short", 2), ("transfer", 1), ("overlap", 0)] {
         let ir = body(name);
         assert_eq!(ir.matches("\ncopy_paid").count(), n, "{name}: {ir}");
@@ -761,6 +787,19 @@ static void check_bytes(HirselCoreContext *ctx) {{
         assert(hirsel_core_step_remaining(ctx) == budget-2);
         hirsel_core_step_leave(ctx);
     }}
+    for (unsigned budget=0; budget<=2; ++budget) {{
+        uint64_t out[512] = {{0}};
+        assert(hirsel_core_step_enter(ctx, slot, budget));
+        if (!budget) {{
+            assert({wide}(ctx, out, 0));
+            assert(hirsel_core_step_catch(ctx).caught);
+        }} else {{
+            assert(!{wide}(ctx, out, 0));
+            assert(hirsel_core_step_remaining(ctx) == budget-1);
+            hirsel_core_step_leave(ctx);
+            for (unsigned i=0; i<512; ++i) assert(out[i] == 0x123456789abcdef0ULL);
+        }}
+    }}
     memset(page, 7, sizeof page);
     b.len=1;
     for (unsigned budget=0; budget<=1; ++budget) {{
@@ -778,6 +817,7 @@ static void check_bytes(HirselCoreContext *ctx) {{
 }}
 #define SETUP_CASE(ctx) check_bytes(ctx)
 "#,
+        wide = symbol(&program, names["wide"]),
         shift = symbol(&program, names["shift"]),
         order = symbol(&program, names["order"]),
         order_id = names["order"].index(),
@@ -798,6 +838,7 @@ static void check_bytes(HirselCoreContext *ctx) {{
         "transfer",
         "shift",
         "order",
+        "wide",
     ]
     .map(|name| names[name]);
     let cranelift = program.cranelift_object("x86_64-unknown-linux-gnu", false, false, false);

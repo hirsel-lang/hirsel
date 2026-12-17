@@ -119,7 +119,27 @@ impl Function<'_, '_, '_> {
 }
 
 impl Function<'_, '_, '_> {
-    pub(in crate::core) fn begin_repeat(&mut self, call: &CallSite, cursor: Value) -> Result<()> {
+    pub(in crate::core) fn begin_repeat(
+        &mut self,
+        call: &CallSite,
+        cursor: Value,
+        single: Option<u64>,
+    ) -> Result<Option<Value>> {
+        let fast = single.map(|cost| {
+            let count = self.b.ins().iconst(types::I64, cost as i64);
+            let mut room = count;
+            self.step_room(count, &mut room);
+            let paid = self.b.create_block();
+            let checked = self.b.create_block();
+            let ready = self.b.create_block();
+            self.b.set_cold_block(checked);
+            self.b.ins().brif(room, paid, &[], checked, &[]);
+            self.b.switch_to_block(paid);
+            self.step_paid(count);
+            self.b.ins().jump(ready, &[]);
+            self.b.switch_to_block(checked);
+            (room, ready)
+        });
         let mut args = vec![cursor];
         for &arg in call.args.get(&self.body.pools.args).unwrap() {
             let Arg::Value(v) = arg else {
@@ -129,7 +149,28 @@ impl Function<'_, '_, '_> {
         }
         args.push(self.site()?);
         let status = self.ctx_call(hirsel_core_work_begin, &[P, P, U, U, U, U], &[K], &args)?[0];
-        self.call_failure(status, call.fail)
+        if let Some((room, ready)) = fast {
+            self.checked_exit(status, call.fail, ready);
+            self.b.switch_to_block(ready);
+            Ok(Some(room))
+        } else {
+            self.call_failure(status, call.fail)?;
+            Ok(None)
+        }
+    }
+
+    pub(in crate::core) fn finish_repeat(
+        &mut self,
+        r: paired_work::Repeat,
+        cursor: Value,
+        paid: Value,
+    ) -> Result<()> {
+        let settle = self.b.create_block();
+        let resume = self.b.create_block();
+        self.b.set_cold_block(settle);
+        self.b.ins().brif(paid, resume, &[], settle, &[]);
+        self.b.switch_to_block(settle);
+        self.settle_repeat(r, cursor, resume)
     }
 
     pub(in crate::core) fn advance_repeat(
@@ -161,6 +202,15 @@ impl Function<'_, '_, '_> {
         let resume = self.b.create_block();
         self.b.ins().brif(more, resume, &[], settle, &[]);
         self.b.switch_to_block(settle);
+        self.settle_repeat(r, cursor, resume)
+    }
+
+    fn settle_repeat(
+        &mut self,
+        r: paired_work::Repeat,
+        cursor: Value,
+        resume: ir::Block,
+    ) -> Result<()> {
         let finish = self.b.ins().iconst(types::I64, 0);
         let status = self.ctx_call(hirsel_core_work_next, &[P, P, U], &[K], &[cursor, finish])?[0];
         self.checked_exit(status, r.fail, resume);

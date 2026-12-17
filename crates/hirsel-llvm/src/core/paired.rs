@@ -12,12 +12,12 @@ impl FunctionEmitter<'_> {
         cursor: Option<&Value>,
     ) -> bool {
         let body = self.body;
-        if repeats.starts.contains(&index)
+        if let Some(repeat) = repeats.starts.get(&index)
             && let Inst::Call { call } = *inst
         {
             self.anchor = body.inst_anchors[index];
             self.row = index;
-            self.begin_repeat(&body.calls[call.index()], cursor.unwrap());
+            self.begin_repeat(&body.calls[call.index()], cursor.unwrap(), repeat.single);
             self.ends_after(index);
             return true;
         }
@@ -159,7 +159,51 @@ impl FunctionEmitter<'_> {
 }
 
 impl FunctionEmitter<'_> {
-    fn begin_repeat(&mut self, call: &CallSite, cursor: &Value) {
+    pub(super) fn paired_terminator(
+        &mut self,
+        block: usize,
+        repeats: &paired_work::Repeats,
+        cursor: Option<&Value>,
+        filled: bool,
+    ) -> Result<()> {
+        if let Some(&row) = repeats.exits.get(&block)
+            && self.inline_repeats()
+        {
+            self.repeat_exit(block, row, cursor.unwrap());
+            return Ok(());
+        }
+        if let Some(&row) = repeats.latches.get(&block)
+            && !(row.single.is_some() && self.inline_repeats())
+        {
+            self.advance_repeat(row, cursor.unwrap(), filled);
+        }
+        self.term(block)
+    }
+
+    fn inline_repeats(&self) -> bool {
+        !self.observe_charge
+            && !self.test_hooks
+            && self.law.is_none()
+            && self.module.law_reach.is_none()
+            && self.coverage.is_none()
+    }
+
+    fn begin_repeat(&mut self, call: &CallSite, cursor: &Value, single: Option<u64>) {
+        let join = single.filter(|_| self.inline_repeats()).map(|cost| {
+            let count = int(cost);
+            let room = self.step_room(&count);
+            self.copy(Local::RepeatPaid(self.row), &Type::I1, &room);
+            let n = self.counter();
+            let paid = Label::new("repeat_paid", n);
+            let checked = Label::new("repeat_checked", n);
+            let ready = Label::new("repeat_ready", n);
+            self.likely(&room, paid, checked);
+            self.block(paid);
+            self.step_paid(&count);
+            self.br(ready);
+            self.block(checked);
+            ready
+        });
         let mut args = vec![ptr(CONTEXT), ptr(cursor.clone())];
         for &arg in call.args.get(&self.body.pools.args).unwrap() {
             let Arg::Value(v) = arg else {
@@ -171,9 +215,38 @@ impl FunctionEmitter<'_> {
         let status = self.runtime_bool(hirsel_core_work_begin, &args, &CallAttrs::default());
         let failed = self.cmp(Predicate::Ne, &Type::I8, &status, &int(0));
         self.branch_failure(&failed, call.fail, None);
+        if let Some(join) = join {
+            self.br(join);
+            self.block(join);
+        }
     }
 
-    pub(super) fn advance_repeat(&mut self, r: paired_work::Repeat, cursor: &Value, filled: bool) {
+    // The verified header only tests the induction variable. On a single
+    // offer, its false edge follows the last store without an intervening
+    // effect. Only the checked path has a cursor to settle.
+    fn repeat_exit(&mut self, header: usize, r: paired_work::Repeat, cursor: &Value) {
+        let Terminator::Branch { condition, yes, no } = self.body.terminators[header] else {
+            unreachable!("verified repeat header")
+        };
+        let more = self.numeric(condition);
+        let more = self.cmp(Predicate::Ne, &Type::I8, &more, &int(0));
+        let n = self.counter();
+        let done = Label::new("repeat_done", n);
+        let settle = Label::new("repeat_settle", n);
+        let ready = Label::new("repeat_exit", n);
+        let body = self.edge_label(yes);
+        self.cond(&more, body, done);
+        self.block(done);
+        self.likely(&Local::RepeatPaid(r.row).into(), ready, settle);
+        self.block(settle);
+        self.settle_repeat(r, cursor);
+        self.br(ready);
+        self.block(ready);
+        let exit = self.edge(no);
+        self.br(exit);
+    }
+
+    fn advance_repeat(&mut self, r: paired_work::Repeat, cursor: &Value, filled: bool) {
         if filled {
             return self.settle_repeat(r, cursor);
         }

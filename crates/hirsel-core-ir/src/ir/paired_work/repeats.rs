@@ -7,6 +7,8 @@ use hirsel_core_ids::work_steps::table;
 #[derive(Clone, Copy)]
 pub struct Repeat {
     pub row: usize,
+    /// Nonempty fixed extent covered by the first offer, even on a miss.
+    pub single: Option<u64>,
     pub initial: ValueId,
     pub next: ValueId,
     pub width: u64,
@@ -26,7 +28,8 @@ impl Repeat {
 
 #[derive(Default)]
 pub struct Repeats {
-    pub starts: std::collections::BTreeSet<usize>,
+    pub starts: std::collections::BTreeMap<usize, Repeat>,
+    pub exits: std::collections::BTreeMap<usize, Repeat>,
     pub latches: std::collections::BTreeMap<usize, Repeat>,
 }
 
@@ -61,7 +64,11 @@ pub(super) fn repeats(module: &Module, body: &Body, constants: &[Option<u64>]) -
             &defs,
             &flow,
         ) {
-            plan.starts.insert(repeat.row);
+            plan.starts.insert(repeat.row, repeat);
+            if repeat.single.is_some() {
+                let header = body.edges[edge.index()].target.index();
+                plan.exits.insert(header, repeat);
+            }
             plan.latches.insert(latch, repeat);
         }
     }
@@ -295,6 +302,9 @@ fn recognize(
         latch,
         Repeat {
             row: body.blocks[pre].insts.start as usize + pos,
+            single: value(*bytes)
+                .filter(|&n| n != 0 && n <= work.quantum())
+                .map(|n| work.steps(n)),
             initial: *initial,
             next: *next,
             width,

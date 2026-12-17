@@ -822,7 +822,17 @@ fn fixed_array_repeat_fill_unrolls_small_zero_loop() {
         "32-byte zero repeat must unroll inline without memset:\n{clif}"
     );
     assert_eq!(
-        clif.matches("store notrap").count(),
+        clif.matches("store notrap aligned region").count(),
+        1,
+        "{clif}"
+    );
+    assert_eq!(clif.matches("store notrap").count(), 5, "{clif}");
+    assert!(
+        !clif.contains("icmp ne"),
+        "no per-item cursor check: {clif}"
+    );
+    assert_eq!(
+        clif.matches("store notrap v").count(),
         4,
         "32-byte zero repeat must emit 4 i64 stores:\n{clif}"
     );

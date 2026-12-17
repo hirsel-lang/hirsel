@@ -594,6 +594,12 @@ impl Function<'_, '_, '_> {
         let combine_steps = !self.calls.component
             && self.object.isa().flags().opt_level() == settings::OptLevel::Speed;
         let mut uses = None;
+        let mut paid = std::collections::BTreeMap::new();
+        let inline = !self.testing
+            && !self.observe_charge
+            && self.law.is_none()
+            && self.input.law_reach.is_none()
+            && self.coverage.is_none();
         for &i in order {
             let block = &body.blocks[i];
             if i != 0 {
@@ -680,10 +686,15 @@ impl Function<'_, '_, '_> {
                 if !self.preserves_hash_state(inst) {
                     self.flush_hash_state();
                 }
-                if repeats.starts.contains(&index)
+                if let Some(repeat) = repeats.starts.get(&index)
                     && let Inst::Call { call } = *inst
                 {
-                    self.begin_repeat(&body.calls[call.index()], cursor.unwrap())?;
+                    let cost = repeat.single.filter(|_| inline);
+                    if let Some(room) =
+                        self.begin_repeat(&body.calls[call.index()], cursor.unwrap(), cost)?
+                    {
+                        paid.insert(index, room);
+                    }
                 } else if let Some(pair) = pairs.get(&index) {
                     self.emit_pair(pair, inst.fail(body), cursor)?;
                 } else if offset == 0
@@ -704,7 +715,9 @@ impl Function<'_, '_, '_> {
                 self.set(fill.index, index);
             }
             self.flush_hash_state();
-            if let Some(&repeat) = repeats.latches.get(&i) {
+            if let Some(&repeat) = repeats.latches.get(&i)
+                && !(inline && repeat.single.is_some())
+            {
                 self.advance_repeat(repeat, cursor.unwrap())?;
             }
             self.at_anchor(block.anchor, body.insts.len() as u32 + i as u32 + 1);
@@ -809,7 +822,15 @@ impl Function<'_, '_, '_> {
                     let mut na = std::mem::take(&mut self.calls.edges[1]);
                     let yes = self.edge(*yes, &mut ya);
                     let no = self.edge(*no, &mut na);
-                    self.b.ins().brif(cond, yes, &ya, no, &na);
+                    if let Some(row) = repeats.exits.get(&i).filter(|_| inline) {
+                        let done = self.b.create_block();
+                        self.b.ins().brif(cond, yes, &ya, done, &[]);
+                        self.b.switch_to_block(done);
+                        self.finish_repeat(*row, cursor.unwrap(), paid[&row.row])?;
+                        self.b.ins().jump(no, &na);
+                    } else {
+                        self.b.ins().brif(cond, yes, &ya, no, &na);
+                    }
                     self.calls.edges = [ya, na];
                 }
                 Terminator::Switch {

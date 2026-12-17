@@ -969,10 +969,7 @@ fn emit_prepared(
                 if !returned {
                     e.anchor = b.anchor;
                     e.debug_location = function_debug.map(|d| d.location(b.anchor));
-                    if let Some(&repeat) = repeat {
-                        e.advance_repeat(repeat, cursor.as_ref().unwrap(), filled);
-                    }
-                    e.term(i)?;
+                    e.paired_terminator(i, &repeats, cursor.as_ref(), filled)?;
                 }
             }
             for (number, plan) in step_regions.iter().enumerate() {
