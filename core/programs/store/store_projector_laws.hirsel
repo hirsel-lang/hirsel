@@ -1,7 +1,7 @@
 // L72/L73 (§1.15): a projection's generations, read as a reader reads them,
-// hold the source's rows at the same head; the oracle is the source table
-// itself. A second projector, "whole", folds the same source into its own
-// image table and never merges, so `tend` serves two projectors (TEND-9).
+// hold the source's rows at the same head; the oracle is the source table or
+// a hand-reduced history. A second projector, "whole", folds the same source
+// into its own image table and never merges, so `tend` serves two (TEND-9).
 type Slot: codec + key = Present(u64) | Masked
 
 // The fixture's own write bound: on a store with a Tiered collection a call
@@ -688,8 +688,104 @@ fn law_projector_disk(
     Ok(())
 }
 
+// The image replayed every change (its tail is empty) and alone reads `want`.
+fn image_replayed(
+    db: Db,
+    fixture: ProjectorFixture,
+    want: List[Option[u64]],
+) -> Result[bool, Error] waits {
+    let Some(image) = read_projection(db, fixture.decl)?.image else {
+        return Ok(false)
+    }
+    if map.len(tail_rows(db, fixture, image.slot)?) != 0 {
+        return Ok(false)
+    }
+    let shown = live_view(db, fixture, fixture.decl)?
+    for key in 0 .. list.len(want) {
+        if projected_row(db, fixture.image_table, shown.generations, key)? != want[key] {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+// A puts 1..5 = 10..50; B overwrites 2, erases 3, puts 6. C erases 2, re-puts
+// 3, overwrites 4, erases 6 and never-put 7, puts 5; D rewrites 5, puts then
+// erases 8. By hand {1: 10, 3: 33, 4: 44, 5: 56}, 0, 2, 6, 7, 8 absent. Before
+// C and D fold the source oracle agrees via the tail but the replay check does
+// not; one-entry changes to `want` fail; a rebuild replays one new generation.
+fn law_projector_hand_reduced_history(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let fixture = projector_fixture(mut db, Migrate, Own, cadence())?
+    let limits = Limits(rows: 2, byte_limit: 1024, postings: 4096)
+    let history: List[
+        List[(u64, Option[u64])],
+    ] = [
+        [(1, Some(10)), (2, Some(20)), (3, Some(30)), (4, Some(40)), (5, Some(50))],
+        [(2, Some(21)), (3, None), (6, Some(60))],
+        [(2, None), (3, Some(33)), (4, Some(44)), (6, None), (7, None), (5, Some(55))],
+        [(5, Some(56)), (8, Some(80)), (8, None)],
+    ]
+    for i in 0 .. list.len(history) {
+        let ran = run(
+            mut db,
+            Some(PROJECTOR_LAW_STEPS),
+            (clone(fixture.source_table), clone(history[i])),
+            fn(mut tx: Tx, env: (Table[u64, u64], List[(u64, Option[u64])])) -> Result[(), Error] {
+                for k in 0 .. list.len(env.1) {
+                    if let Some(value) = env.1[k].1 {
+                        put(mut tx, env.0, env.1[k].0, value)?
+                    } else {
+                        let _ = delete(mut tx, env.0, env.1[k].0)?
+                    }
+                }
+                Ok(())
+            },
+        )?
+        let Committed(_) = ran else {
+            fail("hand-reduced history: a history commit did not commit")
+        }
+        if i < 2 {
+            project_until_idle(mut db, limits)?
+        }
+    }
+    let want: List[
+        Option[u64],
+    ] = [None, Some(10), None, Some(33), Some(44), Some(56), None, None, None]
+    if image_replayed(db, fixture, want)? || !projection_matches_rebuild(mut db, fixture, 32)? {
+        fail("hand-reduced history: before C and D fold only the tail may hold them")
+    }
+    project_until_idle(mut db, limits)?
+    if !image_replayed(db, fixture, want)? {
+        fail("hand-reduced history: the replayed image is not the hand reduction")
+    }
+    // Erase undone, old value kept, young put missed, re-put masked, old write won.
+    let controls: List[
+        (u64, Option[u64]),
+    ] = [(2, Some(21)), (4, Some(40)), (6, Some(60)), (3, None), (5, Some(55))]
+    for k in 0 .. list.len(controls) {
+        let mut wrong = clone(want)
+        wrong[controls[k].0] = controls[k].1
+        if image_replayed(db, fixture, wrong)? {
+            fail("hand-reduced history: a control reduction compared equal")
+        }
+    }
+    let before = read_projection(db, fixture.decl)?
+    let _ = rebuild(mut db, "fixture")?
+    project_until_idle(mut db, limits)?
+    let rebuilt = read_projection(db, fixture.decl)?
+    if list.len(rebuilt.generations) != 1
+        || list.len(rebuilt.retiring) != 0
+        || list.contains(before.generations, rebuilt.generations[0])
+        || !image_replayed(db, fixture, want)? {
+        fail("hand-reduced history: the rebuild did not replay into one new generation")
+    }
+    Ok(())
+}
+
 @test
 fn test_local_projector_laws(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    law_projector_hand_reduced_history(c)?
     law_projector_memory(c)?
     law_projector_disk(d, c, r, tasks, false)?
     law_projector_disk(d, c, r, tasks, true)
