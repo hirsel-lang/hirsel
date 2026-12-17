@@ -1,0 +1,444 @@
+// Local aliases for the current placement page and FleetControl election.
+// Owner records replace these test inputs when preview and batch IDs exist.
+type Event: codec + key + send =
+    Candidates(u64, u64)
+    | Observed(u64, u64)
+    | Drawn
+    | Claimed(bool)
+    | HeadResult(bool)
+    | Delivered(bool)
+
+type Action: codec + key + send =
+    Selected(u64)
+    | Full
+    | Pause(u64)
+    | Look
+    | Draw
+    | Contend(u64, u64)
+    | Serve
+    | Quit
+    | Placement(topology.replay.PlacementDecision)
+    | Stored(u64)
+    | Received(bool)
+
+type Snapshot: codec + key + send {
+    selected: Option[u64],
+    prior: Option[(u64, u64)],
+    due: u64,
+    next_healthy: u64,
+    phase: u64
+}
+
+type Input = topology.replay.Input[Event]
+
+type Decision = topology.replay.Decision[Action, Snapshot]
+
+type Post = topology.replay.Observation[Snapshot, Action]
+
+type Tape = std.sim.trace.Tape[Input, Action, Post]
+
+const MS: u64 = 1000000
+
+const SEED: u64 = 6181
+
+fn input(event: Event, at: u64, id: u64, draw: Option[u64]) -> Input {
+    topology.replay.Input(
+        policy_revision: 1,
+        snapshot_revision: 1,
+        boot_ns: at,
+        draw,
+        correlation: id,
+        role: 2,
+        event,
+    )
+}
+
+fn page(held: u64, node: u64) -> live.ScoreView {
+    live.ScoreView(
+        node,
+        held,
+        wanted_bytes: 0,
+        capacity_bytes: 0,
+        shares_pool: false,
+        preferred_anchor: false,
+    )
+}
+
+fn project(w: fleet_control.Watch, selected: Option[u64]) -> Snapshot {
+    let prior = match w.prior {
+        Some((claim, progress)) => Some((claim.epoch, progress)),
+        None => None,
+    }
+    let phase: u64 = match w.phase {
+        Looking => 0,
+        Drawing(_, _) => 1,
+        Adopting(_, _) => 2
+    }
+    Snapshot(selected, prior, due: w.due, next_healthy: w.next_healthy, phase)
+}
+
+fn decision(take intents: List[Action], state: Snapshot, deadline: Option[u64]) -> Decision {
+    topology.replay.Decision(intents: take intents, reasons: [], next_deadline: deadline, state)
+}
+
+fn step(w: fleet_control.Watch, e: Input) -> (fleet_control.Watch, Decision) {
+    let at = e.boot_ns
+    let event: fleet_control.WatchInput = match e.event {
+        Candidates(a, b) => {
+            let selected = live.lowest_score([page(b, 2), page(a, 1)], 2, 0, live.SCORE_ONE)
+            let pick: Action = match selected {
+                Some(node) => Selected(node),
+                None => Full
+            }
+            return (clone(w), decision([pick], project(w, selected), None))
+        },
+        Observed(epoch, progress) => Observed(store.Claim(epoch, holder: [1u8]), progress, at, at),
+        Drawn => Drawn(option.unwrap(e.draw)),
+        Claimed(true) => Claimed(Adopted),
+        Claimed(false) => Claimed(Outrun),
+        _ => fail("completion was submitted as a decision"),
+    }
+    let cfg = fleet_control.Election(
+        expected: store.StoreId(hi: 1, lo: 1),
+        beat_ms: 1,
+        window_ms: 2,
+        jitter_ms: 0,
+    )
+    let (take next, take returned) = fleet_control.elect(cfg, clone(w), event)
+    let mut actions: List[Action] = list.new()
+    let mut deadline: Option[u64] = None
+    for a in returned {
+        match a {
+            Pause(ns) => {
+                deadline = Some(at + ns)
+                list.push(mut actions, Pause(ns))
+            },
+            Look => list.push(mut actions, Look),
+            Draw => list.push(mut actions, Draw),
+            Contend(claim, progress) => list.push(mut actions, Contend(claim.epoch, progress)),
+            Serve => list.push(mut actions, Serve),
+            Quit => list.push(mut actions, Quit),
+        }
+    }
+    let state = project(next, None)
+    (take next, decision(take actions, state, deadline))
+}
+
+// Expectations for exactly this two-slot page and one unchanged-head window.
+// Deliberately no general ranking, timing or election algorithm.
+fn expected(e: Input) -> Decision {
+    let mut s = Snapshot(selected: None, prior: None, due: 0, next_healthy: 0, phase: 0)
+    if let Candidates(a, b) = e.event {
+        if a == 2 && b == 2 {
+            return decision([Full], s, None)
+        }
+        let winner = if a <= b {
+            1u64
+        } else {
+            2u64
+        }
+        s.selected = Some(winner)
+        return decision([Selected(winner)], s, None)
+    }
+    s.prior = Some((1, 1))
+    s.next_healthy = 2 * MS
+    if e.event == Observed(1, 1) && e.boot_ns == 0 {
+        s.phase = 1
+        return decision([Draw], s, None)
+    }
+    s.due = 2 * MS
+    if e.event == Drawn {
+        return decision([Pause(MS), Look], s, Some(MS))
+    }
+    s.next_healthy = 4 * MS
+    s.phase = 2
+    if e.event == Observed(1, 1) {
+        return decision([Contend(1, 1)], s, None)
+    }
+    if e.event == Claimed(true) {
+        return decision([Serve], s, None)
+    }
+    s.phase = 0
+    s.prior = None
+    decision([Pause(MS), Look], s, Some(e.boot_ns + MS))
+}
+
+fn snapshot(tape: Option[Tape]) -> String {
+    let mut text = string.new()
+    if let Some(t) = tape {
+        result.unwrap(std.sim.trace.ndjson(t, mut text))
+    }
+    take text
+}
+
+fn observe(mut tape: Option[Tape], e: Input, d: Decision, effects: List[Action], commits: u64) {
+    let post = topology.replay.Observation(
+        state: d.state,
+        reasons: clone(d.reasons),
+        next_deadline: d.next_deadline,
+        effects: clone(effects),
+        receipt: if commits == 1 {
+            Some(1u64)
+        } else {
+            None
+        },
+        durable_effects: commits,
+        dependencies: [],
+        charged_by_leg: [],
+    )
+    result.unwrap(std.sim.trace.record(mut tape, e, d.intents, post))
+}
+
+// Within this nine-page fixture 3*a+b is an injective page alias.
+// Both candidate incarnations are 1. Reason alias 1 denotes TargetFull.
+fn placement(
+    e: Input,
+    d: Decision,
+    mode: topology.replay.Mode,
+) -> topology.replay.PlacementDecision {
+    let Candidates(a, b) = e.event else {
+        fail("missing candidate page")
+    }
+    let identity = topology.replay.PlacementIdentity(
+        request: e.correlation,
+        place: 1,
+        policy_revision: e.policy_revision,
+        snapshot_revision: e.snapshot_revision,
+        demand_window_end_boot_ns: None,
+    )
+    let verdict: topology.replay.Verdict = match d.intents[0] {
+        Selected(node) => Selected(node, 1, Load),
+        Full => Refused(1),
+        _ => fail("unexpected placement action"),
+    }
+    topology.replay.PlacementDecision(
+        identity,
+        mode,
+        boot_now: e.boot_ns,
+        candidates_digest: Some(3 * a + b),
+        decision: Chosen(verdict),
+        replayed: false,
+    )
+}
+
+fn check(
+    mut tape: Option[Tape],
+    mut w: fleet_control.Watch,
+    e: Input,
+    commits: u64,
+    reduce: fn(fleet_control.Watch, Input) -> (fleet_control.Watch, Decision),
+) -> Option[topology.replay.Failure] {
+    let (_, take preview) = step(w, e)
+    let (take next, take actual) = reduce(w, e)
+    w = take next
+    let want = expected(e)
+    if let Candidates(_, _) = e.event {
+        let planned = placement(e, preview, Preview)
+        let chosen = placement(e, actual, Live)
+        observe(mut tape, e, decision([Placement(planned)], preview.state, None), [], commits)
+        observe(mut tape, e, decision([Placement(chosen)], actual.state, None), [], commits)
+        if let Some(why) = topology.replay.compare_placement(planned, chosen, 0, 0) {
+            return Some(why)
+        }
+    } else {
+        observe(mut tape, e, actual, [], commits)
+    }
+    if preview.intents != want.intents || actual.intents != want.intents {
+        return Some(Intent)
+    }
+    if preview != want || actual != want {
+        return Some(State)
+    }
+    None
+}
+
+// The disk here witnesses an election attempt, not a control Store fence.
+// A separate channel transports the answer. Only receive records delivery.
+fn run(
+    tasks: Tasks,
+    s: std.sim.world.Script,
+    reduce: fn(fleet_control.Watch, Input) -> (fleet_control.Watch, Decision),
+) -> topology.replay.Run waits {
+    let mut d = topology.replay.start(s, 16)
+    let mut tape: Option[Tape] = Some(result.unwrap(std.sim.trace.start(SEED)))
+    let mut w = fleet_control.watch_idle()
+    let a = topology.replay.draw(mut d, topology.schedule.DEMAND, 1, 3)
+    let b = topology.replay.draw(mut d, topology.schedule.DEMAND, 2, 3)
+    let word = topology.replay.draw(mut d, topology.schedule.SCHEDULING, 3, 10)
+    let events = [
+        input(Candidates(a, b), 0, 1, None),
+        input(Observed(1, 1), 0, 2, None),
+        input(Drawn, 0, 2, Some(word)),
+        input(Observed(1, 1), 2 * MS, 2, None),
+    ]
+    for e in events {
+        if let Some(f) = check(mut tape, mut w, e, 0, reduce) {
+            return topology.replay.finish(take d, snapshot(tape), Some(f))
+        }
+    }
+    topology.replay.freeze(mut d, BeforePersist, 2, 2 * MS, snapshot(tape))
+    let won = topology.replay.draw(mut d, topology.schedule.DISK, 4, 2) == 0
+    let mut commits = 0u64
+    if won {
+        let (clock, take hand) = provide.clock(2 * MS, 0)
+        let (dir, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 8192, bytes 1048576)
+        let mut file = result.unwrap(host.open(dir, "attempt", CreateNew))
+        result.unwrap(host.write(mut file, b"2"))
+        result.unwrap(host.sync(mut file))
+        result.unwrap(host.sync_dir(dir))
+        result.unwrap(host.close(take file))
+        let mut stored: Bytes = list.new()
+        result.unwrap(std.file.read(dir, mut stored, "attempt"))
+        if stored == b"2" {
+            commits += 1
+        }
+        let _ = result.unwrap(task.join(take disk))
+        drop(take hand)
+    }
+    let idle = decision([], project(w, None), None)
+    let writes: List[Action] = if commits == 1 {
+        [Stored(2)]
+    } else {
+        []
+    }
+    observe(mut tape, input(HeadResult(won), 2 * MS, 2, None), idle, writes, commits)
+    if (commits == 1) != won {
+        return topology.replay.finish(take d, snapshot(tape), Some(Effect))
+    }
+    topology.replay.freeze(
+        mut d,
+        if won {
+            AfterPersist
+        } else {
+            RefusedPersist
+        },
+        2,
+        2 * MS,
+        snapshot(tape),
+    )
+    let at = 2 * MS + topology.replay.draw(mut d, topology.schedule.NETWORK, 5, 1000)
+    topology.replay.freeze(mut d, BeforeDelivery, 2, at, snapshot(tape))
+    let (tx, rx): (Sender[bool], Receiver[bool]) = channel.new(1)
+    result.unwrap(channel.send(tx, won))
+    let delivered = result.unwrap(channel.receive(rx))
+    observe(
+        mut tape,
+        input(Delivered(delivered), at, 2, None),
+        idle,
+        [Received(delivered)],
+        commits,
+    )
+    if delivered != won {
+        return topology.replay.finish(take d, snapshot(tape), Some(Effect))
+    }
+    topology.replay.freeze(mut d, AfterDelivery, 2, at, snapshot(tape))
+    let failure = check(mut tape, mut w, input(Claimed(delivered), at, 2, None), commits, reduce)
+    topology.replay.finish(take d, snapshot(tape), failure)
+}
+
+type Receipt: codec {
+    version: u64,
+    source: String,
+    kit: String,
+    providers: List[String],
+    world_seed: u64,
+    policy_revision: u64,
+    snapshot_revision: u64,
+    initial: Snapshot,
+    slots: u64,
+    beat_ms: u64,
+    window_ms: u64,
+    lease_ns: u64,
+    original: String,
+    smallest: Option[String],
+    minimized_trace: Option[String],
+    schedule: topology.schedule.Report,
+    run: topology.replay.Run,
+    tails: List[Option[u64]],
+    replays: u64,
+    rejected: Option[String],
+    rejected_run: Option[topology.replay.Run],
+    rejected_reason: Option[topology.replay.Failure]
+}
+
+fn regression(
+    take c: std.prop.Case[std.sim.world.Script, topology.replay.Failure],
+) -> Result[(), String] waits {
+    if run(c.tasks, c.value, step).failure == Some(c.context) {
+        return Error("same failure")
+    }
+    Ok(())
+}
+
+pub fn receipt(
+    tasks: Tasks,
+    source: String,
+    kit: String,
+    s: std.sim.world.Script,
+) -> (String, bool) waits {
+    let report = topology.schedule.run(tasks, s, SEED)
+    let initial = run(tasks, s, step)
+    let mut record = Receipt(
+        version: 1,
+        source: clone(source),
+        kit: clone(kit),
+        providers: ["demand", "network", "disk", "scheduling", "contact/transit", "clock"],
+        world_seed: SEED,
+        policy_revision: 1,
+        snapshot_revision: 1,
+        initial: project(fleet_control.watch_idle(), None),
+        slots: 2,
+        beat_ms: 1,
+        window_ms: 2,
+        lease_ns: topology.oracle.LEASE,
+        original: topology.replay.script_text(s),
+        smallest: None,
+        minimized_trace: None,
+        schedule: take report,
+        run: clone(initial),
+        tails: topology.replay.tails(),
+        replays: 0,
+        rejected: None,
+        rejected_run: None,
+        rejected_reason: None,
+    )
+    if let Some(f) = initial.failure {
+        let smallest = topology.replay.minimize(tasks, s, 2, f, regression)
+        record.smallest = Some(topology.replay.script_text(smallest))
+        record.minimized_trace = Some(clone(run(tasks, smallest, step).trace))
+    } else {
+        for cut in initial.cuts {
+            for tail in record.tails {
+                let script = std.sim.world.Script(tail, streams: clone(cut.streams))
+                let replayed = run(tasks, script, step)
+                record.replays += 1
+                if let Some(why) = topology.replay.verify(replayed, cut) {
+                    if option.is_none(record.rejected) {
+                        record.rejected = Some(topology.replay.script_text(script))
+                        record.rejected_reason = Some(why)
+                        if let Some(f) = replayed.failure {
+                            let small = topology.replay.minimize(tasks, script, 2, f, regression)
+                            record.smallest = Some(topology.replay.script_text(small))
+                            record.minimized_trace = Some(clone(run(tasks, small, step).trace))
+                        }
+                        record.rejected_run = Some(take replayed)
+                    }
+                }
+            }
+        }
+    }
+    let mut ok = record.rejected == None
+        && record.replays == 12
+        && record.schedule.disk_dropped == 0
+        && record.schedule.timer_fired_at > topology.oracle.LEASE + 1
+        && record.schedule.exercised_links == 2
+    for o in record.schedule.observers {
+        ok = ok && topology.carrier.witnessed(o)
+    }
+    let fmt: std.json.Format[Receipt] = result.unwrap(std.json.interop(RejectUnknown))
+    let mut out = string.new()
+    let mut scratch: Bytes = list.new()
+    result.unwrap(std.json.push_typed(mut out, fmt, record, mut scratch))
+    string.push(mut out, "\n")
+    (take out, ok)
+}
