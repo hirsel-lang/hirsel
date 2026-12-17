@@ -778,3 +778,42 @@ pub(super) fn agent_subject(fingerprint: &str) -> Result<Value, Failure> {
         .map(|key| key.subject)
         .ok_or_else(|| Refusal::usage("ssh-agent has no key with that fingerprint").into())
 }
+impl Signers {
+    pub(super) fn app(
+        &mut self,
+        statement: &hirsel_core_driver::app::distribution::ReleaseStatement,
+        binding: &hirsel_pkg_registry::registry_verify::ScopeBinding,
+        wire: [u8; 32],
+    ) -> Result<Vec<u8>, Failure> {
+        let (scope, name) = statement
+            .scoped_name
+            .rsplit_once('/')
+            .ok_or("missing App scope")?;
+        self.load_scoped(scope)?;
+        let action = Action::Publish(name);
+        let mut candidates = self.ordered(scope);
+        let held: Vec<_> = candidates
+            .iter()
+            .map(|candidate| candidate.grants(&binding.grants, action, &[]))
+            .collect();
+        let (index, grant) =
+            least_privileged(&held, action).ok_or("no signer permitted for App")?;
+        let candidate = &mut *candidates[index];
+        let mut sign = |bytes: &[u8]| -> Result<String, Failure> {
+            let signature = match &mut candidate.signer {
+                Signer::Key(k) => k.sign(ssh::NAMESPACE, bytes)?,
+                Signer::Agent(k) => k.sign(ssh::NAMESPACE, bytes)?,
+                _ => return Err("App file signing requires a publisher key".into()),
+            };
+            Ok(BASE64.encode(signature))
+        };
+        let digest =
+            statement.proof_digest(&serde_json::to_string(&grant.subject)?, binding.generation)?;
+        Ok(serde_json::to_vec(&json!([
+            grant.subject,
+            binding.generation.to_string(),
+            sign(&digest)?,
+            sign(&wire)?
+        ]))?)
+    }
+}

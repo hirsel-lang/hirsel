@@ -909,3 +909,6 @@ impl Drop for GitServer {
 
 include!("laws_git_workspace.rs");
 include!("laws_git_auth.rs");
+mod app {
+    include!("laws_git/app.rs");
+}

@@ -550,3 +550,5 @@ pub(crate) fn summary(plan: &CheckedPlan) -> String {
     let _ = writeln!(out, "desired {}", plan.desired_state_digest);
     out
 }
+
+pub(crate) mod distribution;

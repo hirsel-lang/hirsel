@@ -424,3 +424,4 @@ fn dry_plan(
 fn members(jobs: &[plan::Job]) -> Vec<String> {
     jobs.iter().map(|job| job.id.to_string()).collect()
 }
+pub mod apps;

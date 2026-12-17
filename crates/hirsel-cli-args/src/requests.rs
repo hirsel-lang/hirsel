@@ -160,6 +160,10 @@ pub enum AddOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateOption {
+    Instance(String),
+    AppRoot(String),
+    Context(String),
+    RequestId(String),
     ReviewSource(String),
     DiscardSource(String),
     Customize(String),
@@ -425,6 +429,9 @@ pub enum LauncherOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeployOption {
+    AppAlias(String),
+    AppRoot(String),
+    Instance(String),
     PackageStore(String),
     MemberRecipe(String),
     SourceDir(String),
@@ -710,6 +717,10 @@ pub enum DocsOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompilerOption {
+    AppName(String),
+    AppVersion(String),
+    SignerKey(String),
+    SignerAgentKey(String),
     SettingsFile(String),
     Setting(String),
     ShowSettings,

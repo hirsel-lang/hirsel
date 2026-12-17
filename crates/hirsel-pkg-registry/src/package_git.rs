@@ -180,3 +180,29 @@ fn commit_pack(
     store.session.put(git, pack.clone());
     Ok(pack)
 }
+pub fn visit_app(
+    store: &PackageSources,
+    git: &GitSource,
+    put: impl FnMut(&str, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    if git.reference.is_some() || !crate::package_manifest::git_rev_rule(&git.rev) {
+        return Err("App requires a full lowercase Git commit ID".into());
+    }
+    crate::package_manifest::git_url_rule(&git.url)?;
+    if store.transport.is_offline() && git.local().is_none() {
+        return Err("offline App delivery requires a complete local file".into());
+    }
+    let mut budget = Budget::new(git.commit());
+    let objects = commit_pack(store, &mut budget, git, None, AcquisitionOrigin::Workspace)
+        .map_err(|e| e.explain_after("", &git.commit()))?;
+    snapshot::Snapshot::open(objects.objects, &git.rev)
+        .and_then(|s| s.visit_app(git.dir.as_deref(), put))
+        .map_err(|e| {
+            let message = e.explain_after("", &git.commit());
+            if objects.auth.as_ref().is_some_and(|a| a.echoed_in(&message)) {
+                "authenticated Git snapshot refused".into()
+            } else {
+                message
+            }
+        })
+}

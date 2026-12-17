@@ -106,6 +106,13 @@ fn selector(path: &Path) -> Result<String> {
 fn declarations(plan: &CheckedPlan, manifests: &BTreeMap<String, Hash>) -> DeclarationDigest {
     let mut out = Output::default();
     out.text(&plan.key);
+    out.sorted(plan.release.sites.iter().map(|(key, s)| {
+        let mut row = Output::default();
+        row.text(key);
+        row.number(s.kind as u64);
+        row.sorted(s.consumers.iter().map(|k| Output::string(k)));
+        row.0
+    }));
     out.sorted(plan.provenance.iter().map(|(r, _)| {
         let mut row = Output::default();
         row.number(r.kind as u64);
@@ -269,10 +276,13 @@ fn collect(capture: &mut Capture, plan: &CheckedPlan) -> Result<Portable> {
             Kind::Bundle => {
                 selectors.insert(r.value.clone());
             }
-            Kind::Tool | Kind::Class | Kind::RouteTool | Kind::TemplateSdk => {
+            Kind::Tool | Kind::Class | Kind::RouteTool => {
                 selectors.insert(r.selector.clone());
             }
             Kind::Sdk | Kind::TemplateSdk | Kind::ProtocolSdk => {
+                if !r.selector.is_empty() {
+                    selectors.insert(r.selector.clone());
+                }
                 sdks.insert(r.value.clone());
             }
             Kind::Workdir => {

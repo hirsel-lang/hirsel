@@ -39,6 +39,7 @@ pub(super) enum Decision {
 
 pub(super) struct Projection {
     pub key: String,
+    pub sites: Vec<Option<(String, super::distribution::SiteKind)>>,
     pub rows: Vec<(Fact, usize, Option<ClassFront>)>,
     pub selected: Vec<String>,
     pub choices: Vec<(usize, Decision)>,
@@ -236,6 +237,11 @@ impl<'a> Value<'a> {
     fn projection(self) -> Option<Projection> {
         Some(Projection {
             key: self.text("key")?,
+            sites: self.list("rows", |v| {
+                v.optional("site_slot", |slot| {
+                    Some((slot.text("key")?, slot.variant("kind")?))
+                })
+            })?,
             rows: self.list("rows", Self::row)?,
             selected: self.list("selected", Self::string)?,
             choices: self.list("choices", |v| {

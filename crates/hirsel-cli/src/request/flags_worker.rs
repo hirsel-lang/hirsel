@@ -152,6 +152,12 @@ impl CompilerFlags {
         let mut replay_telemetry = false;
         for option in options {
             match option {
+                Opt::AppName(_)
+                | Opt::AppVersion(_)
+                | Opt::SignerKey(_)
+                | Opt::SignerAgentKey(_) => {
+                    return Err("signing requires an explicit app.hirsel".into());
+                }
                 Opt::Emit(_) => unreachable!("request validates and removes --emit"),
                 Opt::Json => flags.json = true,
                 Opt::Remote(_) => flags.remote_build = true,

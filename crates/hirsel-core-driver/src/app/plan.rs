@@ -110,7 +110,16 @@ impl Evaluator {
         capture: &Capture,
         selection: &Selection,
     ) -> Result<CheckedPlan, Diagnostic> {
-        let result = self.evaluate(&capture.source, selection, capture.helpers()?)?;
+        self.check_at(capture, selection, &Default::default())
+    }
+
+    pub fn check_at(
+        &mut self,
+        capture: &Capture,
+        selection: &Selection,
+        bindings: &super::distribution::SiteBindings,
+    ) -> Result<CheckedPlan, Diagnostic> {
+        let result = self.evaluate(&capture.source, selection, capture.helpers()?, bindings)?;
         let site = &capture.source.sites[0];
         let mut packages = capture
             .packages()
@@ -137,6 +146,16 @@ impl Evaluator {
             unresolved: Vec::new(),
             sources: super::StoredSources(capture.resolution.store.clone()),
         };
+        for (slot, (row, _, _)) in result.sites.into_iter().zip(&result.rows) {
+            if let Some((key, kind)) = slot {
+                bindings
+                    .register(&mut plan.release.sites, key, kind, row)
+                    .map_err(|why| site.error("APP-SITE", why))?;
+            }
+        }
+        bindings
+            .check(&plan.release.sites, &mut plan.unresolved)
+            .map_err(|why| site.error("APP-SITE", why))?;
         plan.selected.sort();
         plan.selected.dedup();
         let workspace_packages = packages.keys().cloned().collect::<BTreeSet<_>>();

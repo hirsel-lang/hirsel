@@ -194,6 +194,15 @@ pub(super) fn run(
                 ),
             ))
         }
+        Invocation::Publish(request)
+            if crate::app_cli::distribution::archive(Path::new(
+                request.positional.as_deref().unwrap_or("."),
+            ))? =>
+        {
+            conclude(Outcome::Exit(crate::app_cli::distribution::publish(
+                compiler, request,
+            )?))
+        }
         Invocation::Publish(request) => {
             let dry_run = request
                 .options
@@ -219,6 +228,17 @@ pub(super) fn run(
         Invocation::Add(request) => conclude(Outcome::Exit(hirsel_cli_package::package_add::run(
             compiler, request,
         )?)),
+        Invocation::Update(request)
+            if request
+                .options
+                .iter()
+                .any(|o| matches!(o, hirsel_cli_args::UpdateOption::Instance(_))) =>
+        {
+            conclude(Outcome::Exit(operator_cli::deploy(
+                compiler,
+                crate::app_cli::distribution::update(request)?,
+            )))
+        }
         Invocation::Update(request) => conclude(Outcome::Exit(
             hirsel_cli_package::package_update::run(compiler, request)?,
         )),
@@ -573,6 +593,11 @@ pub(super) fn run(
         }
         Invocation::Compiler(request) if remote_test::requested(&request) => {
             conclude(Outcome::Exit(remote_test::client(compiler, request)?))
+        }
+        Invocation::Compiler(request) if crate::app_cli::distribution::applies(&request)? => {
+            conclude(Outcome::Exit(crate::app_cli::distribution::run(
+                compiler, request,
+            )?))
         }
         Invocation::Compiler(request) if crate::app_cli::applies(&request) => {
             let mut ordinary = |request| {

@@ -216,11 +216,11 @@ commands! {
             Json;
         exits Finite [Interrupted] forwards;
     #[first_day]
-    "deploy", "deploy [DIR|FILE] [--package-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]", "Submit a release to a pinned group, or propose its creation.";
-        [Deploy] Deploy(DeployOption), One: HELP, MemberRecipe as Repeatable, SourceDir as Once, PackageStore as Once, CodeStore as Once, Setting as Repeatable, Plan as Once, PlanOut as Once, DeployApprove as Once, Offline as Once, Wait as Once, RequestId as Once, Context as Once, GroupName as Once, Json as Once;
+    "deploy", "deploy [DIR|FILE|REF --as NAME [--root sha256:HEX]] [--package-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]", "Submit a release to a pinned group, or propose its creation.";
+        [Deploy] Deploy(DeployOption), One: HELP, AppAlias as Once, AppRoot as Once, MemberRecipe as Repeatable, SourceDir as Once, PackageStore as Once, CodeStore as Once, Setting as Repeatable, Plan as Once, PlanOut as Once, DeployApprove as Once, Offline as Once, Wait as Once, RequestId as Once, Context as Once, GroupName as Once, Json as Once;
         exits Finite [NeedsFlag];
     #[first_day]
-    "publish", "publish [DIR] [--workspace] [--key PATH | --agent-key FINGERPRINT] [--json] [--dry-run]", "Check, sign and publish a library under an enrolled registry scope.";
+    "publish", "publish [DIR|FILE.hpkg] [--workspace] [--key PATH | --agent-key FINGERPRINT] [--json] [--dry-run]", "Check, sign and publish a library under an enrolled registry scope.";
         [RegistrySubmit] Publish(PublishOption), One:
             PublishWorkspace, SignerKey as Once, SignerAgentKey as Once, PublishSourceCommit as Once, PackageStore, Libraries, HELP,
             Json as Once, RegistryDryRun as Once, RegistryYes as Once;
@@ -337,8 +337,8 @@ commands! {
     "vendor import", "vendor import [DIR] --archive FILE --package-store STORE", "Verify a closure archive against the lock and admit it into a new store.";
         Vendor(VendorOption), One: HELP, VendorArchive as Once, PackageStore as Once;
         exits Finite [Rejected, Missing];
-    "update", "update [ALIAS|ID[@VERSION]] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Move existing dependency bindings, in every member that shares them, to the newest compatible release or to ID@VERSION.";
-        [PackageEdit] Update(UpdateOption), One: ReviewSource as Once, DiscardSource as Once, Customize as Once, Checks as Once, Incoming as Once, Trial as Once, Draft as Once, Accept as Once, Retire as Once, ProposalRef as Once, TrialBudget as Once, Repair as Once, Output as Once, Setting as Repeatable, PackagePlan, PackageStore, Locked, Offline, Frozen, Libraries, HELP, Json;
+    "update", "update --instance NAME REF [--plan] [--offline] [--set KEY=VALUE] | update [ALIAS|ID[@VERSION]] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Move existing dependency bindings, in every member that shares them, to the newest compatible release or to ID@VERSION.";
+        [PackageEdit] Update(UpdateOption), One: Instance as Once, AppRoot as Once, Context as Once, RequestId as Once, ReviewSource as Once, DiscardSource as Once, Customize as Once, Checks as Once, Incoming as Once, Trial as Once, Draft as Once, Accept as Once, Retire as Once, ProposalRef as Once, TrialBudget as Once, Repair as Once, Output as Once, Setting as Repeatable, PackagePlan, PackageStore, Locked, Offline, Frozen, Libraries, HELP, Json;
     "remove", "remove ALIAS [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Drop a dependency binding and the lock rows only it reached.";
         [PackageEdit] Remove(RemoveOption), One: Setting as Repeatable, PackagePlan, PackageStore, Offline, Libraries, HELP, Json;
     "audit", "audit [DIR] [--since REV] [--release] [--locked] [--offline] [--frozen] [--package-store DIR] [--libraries ROOT] [--json]", "Report the authority reached by dependencies, or what the workspace's own packages gained since a revision.";
@@ -388,8 +388,8 @@ commands! {
     "registry watch", "registry watch SCOPE... [--expect FINGERPRINT]... [--retire-unexpected] [--dry-run] [--json]", "Watch verified registry history for unexpected signers.";
         [RegistrySubmit] RegistryAdmin(RegistryAdminOption), Many: HELP, RegistryExpect as Repeatable, RegistryRetireUnexpected as Once, RegistryDryRun as Once, Json as Once, SignerKey as Once, SignerAgentKey as Once;
         exits Registry [];
-    "pack", "pack [package-dir] -o FILE [options]", "Publish a library and its dependency closure to an archive.";
-        Compiler(CompilerOption), One: PackageStore, Locked, Offline, Frozen, Libraries, ClosedExample, HELP, Output;
+    "pack", "pack [package-dir|app.hirsel [--version VERSION] [--app-name NAME]] -o FILE [options]", "Archive a library or an explicit App and its dependency closure.";
+        Compiler(CompilerOption), One: PackageStore, Locked, Offline, Frozen, Libraries, ClosedExample, HELP, Output as Once, AppName as Once, AppVersion as Once, SignerKey as Once, SignerAgentKey as Once, Json as Once;
     "prepare-closure", "prepare-closure ARCHIVE --output FILE --max-bytes N --max-packages N", "Verify an archive and prepare its libraries for guest compilation.";
         PrepareClosure(PrepareClosureOption), One: HELP, Output as Once, MaxBytes as Once, ClosureMaxPackages as Once;
     "compute", "compute <parity>", "Check freestanding compute exports.";

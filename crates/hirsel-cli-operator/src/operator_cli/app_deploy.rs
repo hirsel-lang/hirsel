@@ -223,3 +223,5 @@ fn bind(plan: &mut CheckedPlan, bindings: &Bindings) -> Result<(), Failure> {
         )
     })
 }
+
+pub(super) mod distribution;

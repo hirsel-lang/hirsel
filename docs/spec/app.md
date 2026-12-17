@@ -256,3 +256,20 @@ publication resources.
 | Requested authority and operator settings | `Program.grants` in `hirsel.hcfg` for requested authority; operator settings for sealed secret names, tenancy, trusted publisher approval, and target selection. |
 
 **Identity and saved-record recovery.** Standalone Places keep their package-name group identity. Multi-member Apps use the App key as the revision name and exact member keys as host group names. Existing host group names are catalog-wide: accidental adoption is refused and omission never implies deletion. Durable host reconciliation and saved operator records (`StackSave`, `StackStatus`, `StackDecide`, `StackJobResult`) remain inspectable and recoverable independently of the authoring reader.
+
+### Portable App archives
+
+`hirsel pack app.hirsel -o notes.hpkg --offline` captures the checked composition, selected package closure and asset trees. The explicit composition path selects an App. A directory still selects library packing. The output must be new. Packing reopens the bytes before installing the file. `hirsel inspect notes.hpkg --json` shows the portable root, declarations, requirements, provenance, sites and inventory without launching a member.
+
+Use `http.site(app.origin("web"), owner)` for a named host and `app.placement(owner, app.region("home"))` for a named placement. A class can share `app.suffix("children")` between its HTTP publication and `app.Suffix(app.suffix("children"))` origin. Bind with `--set deploy.origin.web=one.example`, `--set deploy.region.home=local` or `--set 'deploy.suffix.children=*.one.example'`. These are operator inputs. Unknown, duplicate and incompatible bindings fail. The checker validates the resulting publications together. Unbound sites remain unresolved.
+
+For an unsigned file, verify the full portable root independently. A pinned Git source also requires a full lowercase commit ID. Neither source establishes a publisher or an update channel.
+
+```sh
+hirsel deploy notes.hpkg --as personal --root "sha256:$APP_ROOT_HEX" --set deploy.origin.web=one.example --plan --offline --json
+hirsel deploy "github:ada/notes@$COMMIT" --as work --root "sha256:$APP_ROOT_HEX" --set deploy.origin.web=two.example --plan
+```
+
+Sign with `pack app.hirsel --version 1.2.0 --app-name pkg.example/ada/notes --agent-key "$FINGERPRINT" -o signed.hpkg`. The owning scoped package can supply the name. `publish signed.hpkg --dry-run` verifies the file against the enrolled publisher and reports the mapping. App publication requires bounded registry admission. A release selector such as `pkg.example/ada/notes@1` selects an eligible stable version from the verified log. An exact selector checks the complete spelling.
+
+`update --instance personal pkg.example/ada/notes@2 --plan --json` selects installation review. Combining it with customization or dependency options fails. Review requires the same publisher lineage and name and greater version precedence. Build metadata alone never advances the floor. A static offline review cannot establish the host predecessor, reserve an alias, authorize work or start a guest.

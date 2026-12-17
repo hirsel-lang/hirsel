@@ -309,3 +309,69 @@ impl Snapshot {
         }
     }
 }
+impl Snapshot {
+    pub(super) fn visit_app(
+        &self,
+        dir: Option<&str>,
+        mut put: impl FnMut(&str, &[u8]) -> Result<(), String>,
+    ) -> Result<(), Failure> {
+        let refuse = |s: &str| Failure::Refusal(s.into());
+        let mut tree = self.top.trees[0];
+        if let Some(path) = dir {
+            crate::package_manifest::git_dir_rule(path).map_err(Failure::Refusal)?;
+            for name in path.split('/') {
+                tree = self
+                    .tree(tree)?
+                    .iter()
+                    .find(|e| e.name == name.as_bytes() && e.mode == Mode::Tree)
+                    .ok_or_else(|| refuse("missing Git App directory"))?
+                    .id;
+            }
+        }
+        let mut pending = vec![(String::new(), tree)];
+        let mut left = crate::package_content::ARCHIVE_LIMIT;
+        let mut count = 0usize;
+        let mut paths = crate::package_content::PathTree::default();
+        while let Some((base, id)) = pending.pop() {
+            for entry in self.tree(id)?.iter() {
+                count += 1;
+                if count > 65536 {
+                    return Err(refuse("Git App snapshot exceeds 65536 entries"));
+                }
+                let name =
+                    std::str::from_utf8(&entry.name).map_err(|_| refuse("non-UTF8 Git path"))?;
+                if matches!(name, "." | "..")
+                    || name.contains('\\')
+                    || name.eq_ignore_ascii_case(".git")
+                    || name.len() > 255
+                    || base.len() + name.len() > 1024
+                {
+                    return Err(refuse("invalid Git App path"));
+                }
+                let path = format!("{base}{name}");
+                match entry.mode {
+                    Mode::Tree => pending.push((format!("{path}/"), entry.id)),
+                    Mode::File => {
+                        paths.insert(&path).map_err(Failure::Refusal)?;
+                        if self
+                            .pack
+                            .header(&entry.id)
+                            .is_none_or(|(kind, n)| kind != Kind::Blob || n > left as u64)
+                        {
+                            return Err(refuse("missing or oversized Git App blob"));
+                        }
+                        let bytes = self.pack.read(&entry.id, Kind::Blob)?;
+                        left = left
+                            .checked_sub(bytes.len())
+                            .ok_or_else(|| refuse("Git App snapshot exceeds 512 MiB"))?;
+                        put(&path, &bytes).map_err(Failure::Refusal)?;
+                    }
+                    Mode::Link | Mode::Submodule => {
+                        return Err(refuse("Git App snapshot contains a link or submodule"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

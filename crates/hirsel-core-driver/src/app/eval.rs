@@ -123,6 +123,36 @@ pub(super) fn composition(
             let head = tree.node(head).origin.span;
             let name = &text
                 [(head.start + item.file_offset) as usize..(head.end + item.file_offset) as usize];
+            if name == "app.region" {
+                edits.push((item.file_offset + head.start + 4, "site_".to_owned()));
+            }
+            let args = tree.children(hirsel_core_syntax::NodeId(n));
+            let arg = match name {
+                "http.site" | "http.site_path" | "app.Suffix" => args.get(1),
+                "app.placement" => args.get(2),
+                _ => None,
+            };
+            if let Some(&arg) = arg
+                && tree.node(arg).kind == NodeKind::Call
+                && let Some(&ctor) = tree.children(arg).first()
+            {
+                let span = tree.node(ctor).origin.span;
+                let spelling = &text[(span.start + item.file_offset) as usize
+                    ..(span.end + item.file_offset) as usize];
+                let prefix = match (name, spelling) {
+                    ("http.site" | "http.site_path", "app.origin") => Some("origin_"),
+                    ("http.site" | "http.site_path", "app.suffix") => Some("suffix_"),
+                    ("app.placement", "app.region") => Some("region_"),
+                    ("app.Suffix", "app.suffix") => Some("Named"),
+                    _ => None,
+                };
+                if let Some(prefix) = prefix {
+                    edits.push((
+                        item.file_offset + head.start + name.find('.').unwrap() as u32 + 1,
+                        prefix.to_owned(),
+                    ));
+                }
+            }
             if !matches!(
                 name,
                 "app.entry"
@@ -227,6 +257,7 @@ impl Evaluator {
         source: &Source,
         selection: &Selection,
         mut helpers: Vec<PackageManifest>,
+        bindings: &super::distribution::SiteBindings,
     ) -> Result<Projection, Diagnostic> {
         let site = &source.sites[0];
         let error = |e: std::io::Error| site.error("APP-CHECK", e.to_string());
@@ -251,8 +282,9 @@ impl Evaluator {
             })
             .collect::<Vec<_>>()
             .join(",");
+        let values = bindings.source();
         let wrapper = format!(
-            "fn receive(_value: std.app.Projection) {{}}\npub fn evaluate() {{\n    let value: std.app.App = composition.compose()\n    receive(std.app.project(value, std.app.Selection(command: std.app.{:?}, members: [{members}], attached: [{attached}], disconnected: {}, offline: {})))\n}}\n",
+            "fn receive(_value: std.app.Projection) {{}}\npub fn evaluate() {{\n    let value: std.app.App = composition.compose()\n    receive(std.app.project_site(value, std.app.Selection(command: std.app.{:?}, members: [{members}], attached: [{attached}], disconnected: {}, offline: {}), [{values}]))\n}}\n",
             selection.command, selection.disconnected, selection.offline
         );
         let mut dependencies = vec![crate::package("core"), crate::package("std")];

@@ -903,3 +903,22 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
         Err(error) => Err(error),
     }
 }
+
+impl Client<'_> {
+    pub fn app_minimum_age(&self) -> u64 {
+        self.routes.policy().age
+    }
+    pub fn app_archive(&self, mapping: Hash, length: u64) -> Result<Vec<u8>> {
+        if length > crate::package_content::ARCHIVE_LIMIT as u64 {
+            return Err("App archive exceeds 512 MiB".into());
+        }
+        let path = format!("apps/{}.hpkg", hex(&mapping));
+        let bytes = self
+            .read(&path, length as usize)?
+            .ok_or("missing App archive")?;
+        if bytes.len() as u64 != length {
+            return Err("wrong App archive length".into());
+        }
+        Ok(bytes)
+    }
+}

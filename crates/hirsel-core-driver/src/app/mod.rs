@@ -253,6 +253,7 @@ pub struct Own {
 
 #[derive(Debug, Default, Serialize)]
 pub struct Release {
+    pub sites: BTreeMap<String, distribution::SiteSlot>,
     pub roots: Vec<String>,
     pub jobs: Vec<String>,
     pub templates: Vec<String>,

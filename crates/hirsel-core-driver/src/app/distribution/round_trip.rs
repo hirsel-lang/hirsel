@@ -51,7 +51,7 @@ fn fixture() -> TempDir {
     let t = app.template("item", "ceiling")
     app.new("notes", [
         app.host(a), app.host(b),
-        http.publish(http.site("notes.home.example", a)),
+        http.publish(http.site(app.origin("web"), a)),
         app.place_assets(a, "static", "assets"),
         app.class(b, "items", app.published(t, 3), app.ClassPolicy(children: 2, memory: 4096, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),
     ])
@@ -110,6 +110,25 @@ fn two_place_offline() {
     );
     assert!(!reopened.plan.workspace.join("unused").exists());
     assert!(reopened.plan.sources.0.transport.is_offline());
+    let capture = evaluator.revalidate(&reopened.plan).unwrap();
+    let mut previous = None;
+    for value in ["one.example", "two.example"] {
+        let bindings = SiteBindings::parse(&[format!("deploy.origin.web={value}")]).unwrap();
+        let bound = evaluator.check_at(&capture, &deploy, &bindings).unwrap();
+        assert!(
+            bound
+                .release
+                .configuration
+                .iter()
+                .any(|r| r.kind == crate::app::Kind::Publish && r.slot == value)
+                || bound.connect.exports.iter().any(|r| r.slot == value)
+        );
+        assert_ne!(
+            previous.replace(bound.desired_state_digest.clone()),
+            Some(bound.desired_state_digest)
+        );
+        assert_eq!(reopened.content.root(), root);
+    }
     fs::write(b.path().join("assets/index"), "two").unwrap();
     let changed = pack(&mut evaluator, b.path());
     assert_ne!(changed.root(), root);

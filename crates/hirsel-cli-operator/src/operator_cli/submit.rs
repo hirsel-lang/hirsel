@@ -292,6 +292,9 @@ fn submit(
     let mut approve: Option<DeployApprove> = None;
     let mut offline = false;
     let mut recipe_args = Vec::new();
+    let mut alias = None;
+    let mut pin = None;
+    let update = req.command.name == "update";
     let mut package_store = None;
     let mut inputs = Inputs {
         package: None,
@@ -309,6 +312,15 @@ fn submit(
         let abs = |v: String| std::path::absolute(v).map_err(Failure::io);
         match o {
             O::Json => (),
+            O::AppAlias(value) if !update => alias = Some(value),
+            O::Instance(value) if update => alias = Some(value),
+            O::Instance(_) | O::AppAlias(_) => {
+                return Err(Failure::input(
+                    "instance",
+                    "choose deploy --as or update --instance",
+                ));
+            }
+            O::AppRoot(value) => pin = Some(value),
             O::Plan => plan = true,
             O::PlanOut(v) => plan_out = Some(abs(v)?),
             O::DeployApprove(v) => approve = Some(DeployApprove::parse(&v)?),
@@ -469,6 +481,48 @@ fn submit(
     } else {
         super::finite::ContractMode::Submit
     };
+    let reference = inputs.package.as_deref().unwrap_or(".");
+    if alias.is_some()
+        || pin.is_some()
+        || reference.starts_with("github:")
+        || reference.ends_with(".hpkg")
+        || reference.contains('@') && !package_dir.exists()
+    {
+        let alias = alias
+            .ok_or_else(|| Failure::input("as", "distributed deployment requires --as NAME"))?;
+        if !plan || approve.is_some() || wait.is_some() {
+            return Err(Failure::input(
+                "plan",
+                "App installation requires static review with --plan",
+            ));
+        }
+        if name.is_some() || inputs.source.is_some() || inputs.rollback.is_some() {
+            return Err(Failure::input(
+                "app",
+                "an App selects its complete hosted set",
+            ));
+        }
+        let reference = inputs
+            .package
+            .take()
+            .ok_or_else(|| Failure::input("app", "expected App reference"))?;
+        super::app_deploy::distribution::Install {
+            alias: &alias,
+            update,
+            reference: &reference,
+            pin: pin.as_deref(),
+            cache: package_store.as_deref(),
+            offline,
+            context: context.as_deref(),
+            request,
+            recipes: &bindings,
+        }
+        .review(compiler, inputs, env)?;
+        if let Some(path) = &plan_out {
+            write_plan_out(path, env)?
+        }
+        return Ok(());
+    }
     if inputs.source.is_none() && rollback.is_none() {
         let directory = std::path::absolute(package_dir).map_err(Failure::io)?;
         let store = hirsel_config_schema::user_config::compiler_store().map_err(Failure::io)?;

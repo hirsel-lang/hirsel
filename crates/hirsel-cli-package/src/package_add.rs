@@ -250,7 +250,7 @@ pub(crate) mod git {
             decode_request(&run(encoding::encode_fixed(&(1u8, text))?)?)
         }
 
-        pub(super) fn parse_github(text: &str) -> Result<Self, Failure> {
+        pub(crate) fn parse_github(text: &str) -> Result<Self, Failure> {
             decode_request(&run(encoding::encode_fixed(&(2u8, text))?)?)
         }
 
