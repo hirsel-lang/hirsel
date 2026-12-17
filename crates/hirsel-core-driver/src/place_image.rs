@@ -19,7 +19,9 @@ mod import_bound;
 #[path = "place_image/runtime.rs"]
 mod runtime;
 use runtime::launch_plan;
-pub use runtime::{read_packed_launch, read_serve_bindings, read_serve_services};
+pub use runtime::{
+    PackedLaunchProof, read_packed_launch, read_serve_bindings, read_serve_services,
+};
 #[path = "place_image/describe.rs"]
 mod describe;
 #[path = "place_image/executor.rs"]

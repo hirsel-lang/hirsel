@@ -364,22 +364,22 @@ impl Startup {
         plan: &hirsel_core_net::LaunchPlan,
         expected: hirsel_mod::DevBinding,
     ) -> Result<Self, String> {
-        let recipe = crate::code_admission::read_listed_recipe(code, listed, decoded_bytes)
-            .map_err(|e| e.to_string())?;
+        runtime::PackedLaunchProof::read(code, listed, decoded_bytes, compiler)?
+            .into_startup(plan, expected)
+    }
+
+    pub(in super::super) fn from_packed(
+        recipe: &wire::Recipe,
+        root: &runtime::StoredMember,
+        decoded_bytes: u64,
+        expected: hirsel_mod::DevBinding,
+        load: impl Fn(ContentHash, &Identity) -> Result<runtime::StoredMember, String>,
+    ) -> Result<Self, String> {
         let main = recipe.serve().ok_or("missing Serve root")?;
         let wire::Role::Serve(wire::Serve::Place(place)) = &main.role else {
             return Err("missing Place activation".into());
         };
         let toolchain = |p: &_| recipe.toolchain.binary_search(p).is_ok();
-        let source = BodySource::store(code.clone(), None, &recipe.packs);
-        let load = |address, id: &Identity| {
-            runtime::read_member(code, &recipe, &source, address, id, decoded_bytes)
-        };
-        let root = load(main.address, &main.identity)?;
-        let annex = root.annex(&source, decoded_bytes)?;
-        if runtime::retained_launch_plan(&recipe, &annex, compiler)? != *plan {
-            return Err("development launch plan changed".into());
-        }
         let budget = limits::listed_budget(decoded_bytes);
         let debit = budget.debit();
         let [_, _, config, _] =

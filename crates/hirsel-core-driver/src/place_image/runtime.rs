@@ -319,38 +319,106 @@ pub fn read_packed_launch(
     decoded_bytes: u64,
     compiler: hirsel_core_ids::CompilerIdentity,
 ) -> Result<(hirsel_mod::ServingRecipe, hirsel_core_net::LaunchPlan), String> {
-    let root = listed.hash;
-    let recipe = crate::code_admission::read_listed_recipe(code, listed, decoded_bytes)
-        .map_err(|error| error.to_string())?;
-    let main = recipe.serve().ok_or("recipe lacks a Serve export")?;
-    let Role::Serve(wire::Serve::Place(placement)) = &main.role else {
-        return Err("the release is no Place".into());
-    };
-    let (body, annex) = read_serve_entry(code, &recipe, decoded_bytes)?;
-    let plan = retained_launch_plan(&recipe, &annex, compiler)?;
-    if serving_executor(true, &plan) != ServingExecutor::Packed {
-        return Err("the release serves in a dedicated process".into());
+    PackedLaunchProof::read(code, listed, decoded_bytes, compiler)?.launch()
+}
+
+/// Verified Serve inputs from a previously admitted recipe, for one install.
+/// Only the derived launch facts belong in the install cache.
+pub struct PackedLaunchProof {
+    code: CodeStore,
+    listed: ObjectRef,
+    decoded_bytes: u64,
+    compiler: hirsel_core_ids::CompilerIdentity,
+    recipe: Recipe,
+    entry: ServeEntry,
+    annex: Annex,
+}
+
+struct ServeEntry {
+    root: StoredMember,
+    source: BodySource,
+}
+
+impl PackedLaunchProof {
+    pub fn read(
+        code: &CodeStore,
+        listed: ObjectRef,
+        decoded_bytes: u64,
+        compiler: hirsel_core_ids::CompilerIdentity,
+    ) -> Result<Self, String> {
+        let recipe = crate::code_admission::read_listed_recipe(code, listed, decoded_bytes)
+            .map_err(|error| error.to_string())?;
+        let (entry, annex) = read_serve_entry(code, &recipe, decoded_bytes)?;
+        Ok(Self {
+            code: code.clone(),
+            listed,
+            decoded_bytes,
+            compiler,
+            recipe,
+            entry,
+            annex,
+        })
     }
-    let serving = serving_recipe_from_root(
-        root,
-        &recipe,
-        placement,
-        &body,
-        &annex,
-        &crate::code_admission::limits::listed_budget(decoded_bytes).debit(),
-    )
-    .map_err(|error| error.to_string())?;
-    Ok((serving, plan))
+
+    pub fn launch(
+        &self,
+    ) -> Result<(hirsel_mod::ServingRecipe, hirsel_core_net::LaunchPlan), String> {
+        let main = self.recipe.serve().ok_or("recipe lacks a Serve export")?;
+        let Role::Serve(wire::Serve::Place(placement)) = &main.role else {
+            return Err("the release is no Place".into());
+        };
+        let plan = retained_launch_plan(&self.recipe, &self.annex, self.compiler)?;
+        if serving_executor(true, &plan) != ServingExecutor::Packed {
+            return Err("the release serves in a dedicated process".into());
+        }
+        let serving = serving_recipe_from_root(
+            self.listed.hash,
+            &self.recipe,
+            placement,
+            &self.entry.root.body.module,
+            &self.annex,
+            &crate::code_admission::limits::listed_budget(self.decoded_bytes).debit(),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok((serving, plan))
+    }
+
+    /// The caller must first verify the installed image's assembly digest and descriptors.
+    pub fn into_startup(
+        self,
+        plan: &hirsel_core_net::LaunchPlan,
+        expected: hirsel_mod::DevBinding,
+    ) -> Result<dev_config::Startup, String> {
+        if retained_launch_plan(&self.recipe, &self.annex, self.compiler)? != *plan {
+            return Err("development launch plan changed".into());
+        }
+        dev_config::Startup::from_packed(
+            &self.recipe,
+            &self.entry.root,
+            self.decoded_bytes,
+            expected,
+            |address, id| {
+                read_member(
+                    &self.code,
+                    &self.recipe,
+                    &self.entry.source,
+                    address,
+                    id,
+                    self.decoded_bytes,
+                )
+            },
+        )
+    }
 }
 
 fn read_serve_entry(
     code: &CodeStore,
     recipe: &Recipe,
     decoded_bytes: u64,
-) -> Result<(Module, Annex), String> {
+) -> Result<(ServeEntry, Annex), String> {
     let main = recipe.serve().ok_or("recipe lacks a Serve export")?;
     let source = BodySource::store(code.clone(), None, &recipe.packs);
-    let entry = read_member(
+    let root = read_member(
         code,
         recipe,
         &source,
@@ -358,8 +426,8 @@ fn read_serve_entry(
         &main.identity,
         decoded_bytes,
     )?;
-    let annex = entry.annex(&source, decoded_bytes)?;
-    Ok((entry.body.module, annex))
+    let annex = root.annex(&source, decoded_bytes)?;
+    Ok((ServeEntry { root, source }, annex))
 }
 
 pub(super) struct StoredMember {
@@ -384,14 +452,14 @@ impl StoredMember {
         }
     }
 
-    pub(super) fn annex(&self, source: &BodySource, decoded_bytes: u64) -> Result<Annex, String> {
+    fn annex(&self, source: &BodySource, decoded_bytes: u64) -> Result<Annex, String> {
         let bytes = source.read_annex(&self.code).map_err(|e| e.to_string())?;
         let budget = crate::code_admission::limits::listed_budget(decoded_bytes);
         Annex::decode(&bytes, &self.body.module, &budget.debit()).map_err(|e| e.to_string())
     }
 }
 
-pub(super) fn read_member(
+fn read_member(
     code: &CodeStore,
     recipe: &Recipe,
     source: &BodySource,
@@ -423,7 +491,7 @@ pub(super) fn read_member(
     })
 }
 
-pub(super) fn retained_launch_plan(
+fn retained_launch_plan(
     recipe: &Recipe,
     annex: &Annex,
     compiler: hirsel_core_ids::CompilerIdentity,
