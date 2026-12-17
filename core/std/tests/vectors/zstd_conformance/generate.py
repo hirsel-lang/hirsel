@@ -10,6 +10,11 @@ HERE = Path(__file__).parent
 FIXTURES = HERE / "reference.json"
 
 
+def base_dictionary():
+    corpus = json.loads((HERE.parent / "zstd" / "reference.json").read_text())
+    return bytes.fromhex(corpus["dictionaries"][0])
+
+
 def reference_frames(ref, rdg):
     ptr, size = c.c_void_p, c.c_size_t
 
@@ -36,7 +41,14 @@ def reference_frames(ref, rdg):
             raise ValueError(error_name(n))
         return n
 
-    def frame(data, dictionary=b"", content_size=True, level=1):
+    def require_dictionary_byte(ctx, wire, dst, dictionary, at):
+        changed = bytearray(dictionary)
+        changed[at] ^= 1
+        got = with_dict(ctx, dst, len(dst), wire, len(wire), bytes(changed), len(changed))
+        if error_name(got) != b"Restored data doesn't match checksum":
+            raise ValueError(f"dictionary byte {at} not exercised")
+
+    def frame(data, dictionary=b"", content_size=True, level=1, required_byte=None):
         ctx = create()
         dctx = create_decoder()
         try:
@@ -59,15 +71,76 @@ def reference_frames(ref, rdg):
             bad[-1] ^= 1
             if error_name(with_dict(dctx, dst, len(dst), bytes(bad), n, dictionary, len(dictionary))) != b"Restored data doesn't match checksum":
                 raise ValueError("missing checksum refusal")
+            if required_byte is not None:
+                require_dictionary_byte(dctx, wire, dst, dictionary, required_byte)
             return wire.hex()
         finally:
             free_decoder(dctx)
             free(ctx)
 
+    class Buffer(c.Structure):
+        _fields_ = [("data", ptr), ("size", size), ("pos", size)]
+
+    stream = bind("compressStream2", size, ptr, c.POINTER(Buffer), c.POINTER(Buffer), c.c_int)
+    create_dict = bind("createCDict", ptr, ptr, size, c.c_int)
+    free_dict = bind("freeCDict", size, ptr)
+    use_dict = bind("CCtx_refCDict", size, ptr, ptr)
+
+    def six_byte_blocks(dictionary):
+        ctx = create()
+        dctx = create_decoder()
+        cd = create_dict(dictionary, len(dictionary), 3)
+        if not cd:
+            raise ValueError("invalid formatted dictionary")
+        try:
+            checked(use_dict(ctx, cd))
+            checked(param(ctx, 201, 1))
+            dst = c.create_string_buffer(1 << 20)
+            out = Buffer(c.addressof(dst), len(dst), 0)
+
+            def push(data, directive):
+                buf = c.create_string_buffer(data)
+                src = Buffer(c.addressof(buf), len(data), 0)
+                remaining = checked(stream(ctx, c.byref(out), c.byref(src), directive))
+                if remaining or src.pos != len(data):
+                    raise ValueError("incomplete stream input")
+
+            block = b"\xaa" * 6
+            count = (262144 + 5) // 6
+            for _ in range(count):
+                push(block, 1)
+            prefix = dst.raw[:out.pos]
+            chunks = [dictionary[i:i+128] for i in range(1024, -1, -128)]
+            for i, chunk in enumerate(chunks):
+                push(chunk, 2 if i == len(chunks) - 1 else 0)
+            wire = dst.raw[:out.pos]
+            data = block * count + b"".join(chunks)
+            plain = c.create_string_buffer(len(data))
+            n = checked(with_dict(dctx, plain, len(data), wire, len(wire), dictionary, len(dictionary)))
+            if n != len(data) or plain.raw != data:
+                raise ValueError("bad dictionary stream")
+            if prefix[10:] != (b"\x30\0\0" + block) * count:
+                raise ValueError("unexpected flushed blocks")
+            require_dictionary_byte(dctx, wire, plain, dictionary, 300)
+            return prefix[:10].hex(), wire[len(prefix):].hex()
+        finally:
+            free_decoder(dctx)
+            free(ctx)
+            free_dict(cd)
+
+    dictionary = base_dictionary() + rdg(4096, 50, 50, 17)
+    raw = rdg(131072, 0, 0, 0)
+    data = raw + rdg(130816, 5, 0, 0) + dictionary[256:384] + dictionary[128:256]
+    two = bytes.fromhex(frame(data, dictionary, level=3, required_byte=250))
+    if two[16:16 + len(raw)] != raw:
+        raise ValueError("first block must be raw")
+    (HERE / "second-block.bin").write_bytes(two[16 + len(raw):])
+    start, tail = six_byte_blocks(dictionary)
     source = rdg(131073, 50, 0, 0)
     negative = rdg(65536, 50, 0, 309)[11333:11333 + 29336]
     (HERE / "negative.zst").write_bytes(bytes.fromhex(frame(negative, level=-6)))
-    return dict(dictionary_frame=frame(source, source[:131072]),
+    return dict(raw_header=two[:16].hex(), small_header=start, small_tail=tail,
+                dictionary_frame=frame(source, source[:131072]),
                 unsized_frame=frame(rdg(1024, 50, 0, 0), content_size=False))
 
 
@@ -100,14 +173,16 @@ def literal(raw):
 def emit():
     fixtures = json.loads(FIXTURES.read_text())
     print((HERE / "datagen.hirsel").read_text())
-    for name in ("dictionary_frame", "unsized_frame"):
+    print(f"fn formatted_base() -> Bytes {{ {literal(base_dictionary())} }}")
+    for name in ("dictionary_frame", "unsized_frame", "raw_header", "small_header", "small_tail"):
         print(f"fn {name}() -> Bytes {{ {literal(bytes.fromhex(fixtures[name]))} }}")
-    print("fn negative_frame() -> Bytes {")
-    print("    let mut wire: Bytes = list.new()")
-    negative = (HERE / "negative.zst").read_bytes()
-    for at in range(0, len(negative), 4096):
-        print(f"    list.append(mut wire, {literal(negative[at:at + 4096])})")
-    print("    take wire\n}")
+    for name, file in (("negative_frame", "negative.zst"), ("second_block", "second-block.bin")):
+        print(f"fn {name}() -> Bytes {{")
+        print("    let mut wire: Bytes = list.new()")
+        data = (HERE / file).read_bytes()
+        for at in range(0, len(data), 4096):
+            print(f"    list.append(mut wire, {literal(data[at:at + 4096])})")
+        print("    take wire\n}")
     print("fn reference_samples() -> List[(u64, u64, u64, u32, Bytes)] {")
     print("    let mut rows: List[(u64, u64, u64, u32, Bytes)] = list.new()")
     for size, match, lit, seed, digest in fixtures["samples"]:
