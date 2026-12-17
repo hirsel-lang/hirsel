@@ -1,0 +1,406 @@
+pub type DecodedBody {
+    module: Module,
+    external: List[u32],
+    builtins: List[String],
+    constants: List[String],
+}
+
+type Plan {
+    types: Numbers,
+    signatures: Numbers,
+    pointees: Numbers,
+    statics: Numbers,
+    instances: Numbers,
+    functions: Numbers,
+    layouts: Numbers,
+    declarations: Numbers,
+    layout_ids: List[u32],
+    live: List[u32],
+    metadata: List[u32],
+    constants: List[String],
+    builtins: List[String],
+    slots: Growth,
+    retained: u64,
+    canonical: bool,
+}
+
+fn plan() -> Plan {
+    Plan(types: numbers(), signatures: numbers(), pointees: numbers(), statics: numbers(),
+        instances: numbers(), functions: numbers(), layouts: numbers(), declarations: numbers(),
+        layout_ids: list.new(), live: list.new(), metadata: list.new(), constants: list.new(),
+        builtins: list.new(), slots: growth(), retained: 0, canonical: true)
+}
+
+type Work {
+    kind: RefKind,
+    id: u32,
+    level: u64,
+    metadata: bool,
+}
+
+fn queue_row(mut pending: List[Work], r: TableRow, level: u64, metadata: bool) {
+    let mut i = list.len(r.refs)
+    while i != 0 {
+        i -= 1
+        let link = view r.refs[i]
+        if link.kind != BlockRef && link.kind != ValueRef {
+            list.push(mut pending, Work(kind: clone(link.kind), id: link.id, level: level, metadata: metadata))
+        }
+    }
+}
+
+fn retain_layout(m: Module, id: u32, mut p: Plan, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut pending: List[u32] = list.new()
+    let mut g = growth()
+    push_successor(mut pending, mut g, id, mut d)?
+    while let Some(ty) = list.pop(mut pending) {
+        g.len -= 1
+        if !visit(mut p.layouts, ty, mut d)? { continue }
+        list.push(mut p.layout_ids, ty)
+        let r = view m.tables.shapes[int.widen(ty)]
+        for cost in r.layout_costs { charge(mut d, cost)? }
+        let mut refs: List[(RefKind, u32)] = list.new()
+        queue_refs(mut refs, r)
+        let mut seen: Map[(RefKind, u32), bool] = map.new()
+        while let Some((kind, target)) = list.pop(mut refs) {
+            if kind == LayoutRef {
+                push_successor(mut pending, mut g, target, mut d)?
+            } else if kind == SignatureRef || kind == PointeeRef {
+                if let None = map.get(seen, (clone(kind), target)) {
+                    map.insert(mut seen, (clone(kind), target), true)
+                    if kind == SignatureRef {
+                        queue_refs(mut refs, m.tables.signatures[int.widen(target)])
+                    } else {
+                        queue_refs(mut refs, m.tables.pointees[int.widen(target)])
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_function(mut p: Plan, id: u32, mut d: Debit) -> Result[(), AdmissionError] {
+    if visit(mut p.functions, id, mut d)? { list.push(mut p.live, id) }
+    Ok(())
+}
+
+fn shape_work(m: Module, id: u32, mut pending: List[Work], level: u64, metadata: bool) {
+    let r = view m.tables.shapes[int.widen(id)]
+    // Metadata declarations are numbered only once the live walk finishes.
+    for phase in 0u64 .. 3 {
+        for k in 0u64 .. 4 {
+            if let Some(h) = view r.hooks[3 - k] {
+                let f = view m.functions[int.widen(h)]
+                let kind = if phase == 0 { FunctionRef } else if phase == 1 { SignatureRef } else { InstanceRef }
+                let target = if phase == 0 { h } else if phase == 1 { f.signature } else { f.instance }
+                list.push(mut pending, Work(kind: take kind, id: target, level: level, metadata: true))
+            }
+        }
+    }
+    queue_row(mut pending, r, level, metadata)
+}
+
+fn global_work(m: Module, mut p: Plan, mut pending: List[Work], mut d: Debit) -> Result[(), AdmissionError] {
+    while let Some(take work) = list.pop(mut pending) {
+        let id = work.id
+        let idx: u64 = int.widen(id)
+        let level = work.level + 1
+        match work.kind {
+            FunctionRef => {
+                if work.metadata {
+                    if visit(mut p.declarations, id, mut d)? { list.push(mut p.metadata, id) }
+                } else {
+                    add_function(mut p, id, mut d)?
+                }
+            },
+            LayoutRef => {
+                if !work.metadata { retain_layout(m, id, mut p, mut d)? }
+                if visit(mut p.types, id, mut d)? {
+                    depth(d, level)?
+                    shape_work(m, id, mut pending, level, work.metadata)
+                }
+            },
+            InstanceRef => {
+                if visit(mut p.instances, id, mut d)? {
+                    depth(d, level)?
+                    queue_row(mut pending, m.tables.instances[idx], level, true)
+                }
+            },
+            SignatureRef => {
+                if visit(mut p.signatures, id, mut d)? {
+                    depth(d, level)?
+                    queue_row(mut pending, m.tables.signatures[idx], level, work.metadata)
+                }
+            },
+            PointeeRef | ResultPtrRef => {
+                if visit(mut p.pointees, id, mut d)? {
+                    depth(d, level)?
+                    queue_row(mut pending, m.tables.pointees[idx], level, work.metadata)
+                }
+            },
+            StaticRef => {
+                if visit(mut p.statics, id, mut d)? {
+                    depth(d, level)?
+                    let data = view m.statics[idx]
+                    queue_row(mut pending, data.row, level, work.metadata)
+                    if let Some(name) = view data.constant {
+                        let mut known = false
+                        for prior in p.constants {
+                            if prior == name {
+                                known = true
+                                break
+                            }
+                        }
+                        if !known {
+                            row(mut d, list.len(p.constants), 8)?
+                            list.push(mut p.constants, string.from(name))
+                        }
+                    }
+                }
+            },
+            _ => return Error(outside()),
+        }
+    }
+    Ok(())
+}
+
+type LocalOrder {
+    slots: Numbers,
+    addresses: Numbers,
+    calls: Numbers,
+    edges: Numbers,
+}
+
+fn plan_row(m: Module, b: LocalBody, r: TableRow, mut p: Plan, mut local: LocalOrder, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut pending: List[Work] = list.new()
+    queue_row(mut pending, r, 0, false)
+    while let Some(take work) = list.pop(mut pending) {
+        let id = work.id
+        let idx: u64 = int.widen(id)
+        let level = work.level + 1
+        match work.kind {
+            SlotRef => {
+                if visit(mut local.slots, id, mut d)? {
+                    depth(d, level)?
+                    queue_row(mut pending, b.slots[idx], level, false)
+                }
+            },
+            AddressRef => {
+                if visit(mut local.addresses, id, mut d)? {
+                    depth(d, level)?
+                    queue_row(mut pending, b.addresses[idx], level, false)
+                }
+            },
+            CallRef => {
+                if visit(mut local.calls, id, mut d)? {
+                    depth(d, level)?
+                    queue_row(mut pending, b.calls[idx].row, level, false)
+                }
+            },
+            EdgeRef => {
+                if visit(mut local.edges, id, mut d)? {
+                    depth(d, level)?
+                    queue_row(mut pending, b.edges[idx], level, false)
+                }
+            },
+            _ => {
+                let mut refs: List[Work] = list.new()
+                list.push(mut refs, take work)
+                global_work(m, mut p, mut refs, mut d)?
+            },
+        }
+    }
+    Ok(())
+}
+
+fn identity_cost(path: String, mut d: Debit) -> Result[(), AdmissionError] {
+    let data = string.as_bytes(path)
+    let mut parts: List[u64] = list.new()
+    let mut i = 0u64
+    let mut n = 0u64
+    while i < list.len(data) {
+        let b = data[i]
+        if b == b'/' || b == b'@' {
+            list.push(mut parts, n)
+            n = 0
+        } else {
+            n += 1
+            if b == b'%' { i += 2 }
+        }
+        i += 1
+    }
+    charge(mut d, (list.len(parts) - 2) * 24)?
+    for len in parts { charge(mut d, len)? }
+    charge(mut d, n)
+}
+
+fn builtin_slot(mut p: Plan, name: String, mut d: Debit) -> Result[(), AdmissionError] {
+    let held = d.decoded
+    identity_cost(name, mut d)?
+    let cost = d.decoded - held
+    for prior in p.builtins {
+        if prior == name {
+            d.decoded = held
+            return Ok(())
+        }
+    }
+    edges(mut d, 1)?
+    identity_cost(name, mut d)?
+    charge(mut d, 384)?
+    charge(mut d, 256)?
+    reserve_rows(mut d, mut p.slots, 1, 16)?
+    p.retained += cost
+    list.push(mut p.builtins, string.from(name))
+    Ok(())
+}
+
+fn plan_function(m: Module, id: u32, mut p: Plan, mut d: Debit) -> Result[(), AdmissionError] {
+    let f = view m.functions[int.widen(id)]
+    if let Some(b) = view f.body {
+        if !block_order(b, mut d)? { p.canonical = false }
+    }
+    let mut pending: List[Work] = list.new()
+    list.push(mut pending, Work(kind: SignatureRef, id: f.signature, level: 0, metadata: false))
+    list.push(mut pending, Work(kind: InstanceRef, id: f.instance, level: 0, metadata: false))
+    global_work(m, mut p, mut pending, mut d)?
+    if let Some(b) = view f.body {
+        let mut local = LocalOrder(slots: numbers(), addresses: numbers(), calls: numbers(), edges: numbers())
+        for block in b.blocks {
+            for i in block.insts.start .. block.insts.end {
+                let inst = view b.instructions[i]
+                if let Some(name) = view inst.builtin { builtin_slot(mut p, name, mut d)? }
+                plan_row(m, b, inst.operands, mut p, mut local, mut d)?
+            }
+            plan_row(m, b, block.term.row, mut p, mut local, mut d)?
+        }
+        if !ordered_all(local.slots, list.len(b.slots)) || !ordered_all(local.addresses, list.len(b.addresses)) ||
+            !ordered_all(local.calls, list.len(b.calls)) || !ordered_all(local.edges, list.len(b.edges)) {
+            p.canonical = false
+        }
+        for val in b.values { plan_row(m, b, val, mut p, mut local, mut d)? }
+    }
+    Ok(())
+}
+
+type Ranked {
+    hash: Inline[u8, 32],
+    id: u32,
+}
+
+fn by_hash(a: Ranked, b: Ranked) -> Order {
+    hash_order(a.hash, b.hash)
+}
+
+fn walk_functions(raw: Bytes, m: Module, mut p: Plan, mut d: Debit) -> Result[(), AdmissionError] {
+    add_function(mut p, 0, mut d)?
+    let mut next = 0u64
+    let mut walked = 0u64
+    loop {
+        while next < list.len(p.live) {
+            let id = p.live[next]
+            plan_function(m, id, mut p, mut d)?
+            next += 1
+        }
+        let mut finalizers: List[Ranked] = list.new()
+        while walked < list.len(p.layout_ids) {
+            let id = p.layout_ids[walked]
+            walked += 1
+            if let Some(f) = view m.tables.shapes[int.widen(id)].hooks[0] {
+                if let None = map.get(p.functions.seen, f) {
+                    row(mut d, list.len(finalizers), 48)?
+                    let h = closure_hash(raw, m, id, 3, mut d)?
+                    list.push(mut finalizers, Ranked(hash: h, id: f))
+                }
+            }
+        }
+        if list.is_empty(finalizers) { break }
+        list.sort_stable(mut finalizers, by_hash)
+        for f in finalizers { add_function(mut p, f.id, mut d)? }
+    }
+    Ok(())
+}
+
+fn plan_roots(raw: Bytes, m: Module, mut p: Plan, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut ids: List[u32] = list.new()
+    for id in p.live {
+        if let Some(b) = view m.functions[int.widen(id)].body {
+            for root in b.roots {
+                let (ty, _) = view root
+                row(mut d, list.len(ids), 4)?
+                list.push(mut ids, ty)
+            }
+        }
+    }
+    list.sort_ordered(mut ids)
+    let mut roots: List[Ranked] = list.new()
+    for i in 0u64 .. list.len(ids) {
+        let id = ids[i]
+        if i > 0 && ids[i - 1] == id { continue }
+        if let None = map.get(p.types.seen, id) {
+            row(mut d, list.len(roots), 36)?
+            let h = closure_hash(raw, m, id, 3, mut d)?
+            list.push(mut roots, Ranked(hash: h, id: id))
+        }
+    }
+    list.sort_stable(mut roots, by_hash)
+    for r in roots { let _ = visit(mut p.types, r.id, mut d)? }
+    for r in roots {
+        depth(d, 1)?
+        let mut work: List[Work] = list.new()
+        shape_work(m, r.id, mut work, 1, false)
+        global_work(m, mut p, mut work, mut d)?
+    }
+    for f in p.metadata { let _ = visit(mut p.functions, f, mut d)? }
+    Ok(())
+}
+
+fn roots_ordered(b: LocalBody) -> bool {
+    for i in 1u64 .. list.len(b.roots) {
+        let (ty, width) = view b.roots[i]
+        let (prev, last) = view b.roots[i - 1]
+        if ty < prev || (ty == prev && width <= last) { return false }
+    }
+    true
+}
+
+pub fn decode_body(raw: Bytes, mut d: Debit) -> Result[DecodedBody, AdmissionError] {
+    let m = body_payload(raw, mut d)?
+    canonical_definitions(m, mut d)?
+    let held = d.decoded
+    let n = list.len(m.functions)
+    charge(mut d, n)?
+    let mut p = plan()
+    walk_functions(raw, m, mut p, mut d)?
+    plan_roots(raw, m, mut p, mut d)?
+    d.decoded = held + n + p.retained + p.slots.capacity * 16
+    edges(mut d, list.len(p.constants))?
+    if !p.canonical || !ordered_all(p.functions, n) ||
+        !ordered_all(p.types, list.len(m.tables.shapes)) ||
+        !ordered_all(p.signatures, list.len(m.tables.signatures)) ||
+        !ordered_all(p.pointees, list.len(m.tables.pointees)) ||
+        !ordered_all(p.statics, list.len(m.statics)) ||
+        !ordered_all(p.instances, list.len(m.tables.instances)) {
+        return Error(noncanonical())
+    }
+    let mut external: List[u32] = list.new()
+    let mut temp = growth()
+    for i in 0u64 .. n {
+        let f = view m.functions[i]
+        let live = i < list.len(p.live)
+        if !live && (f.flags & 1) != 0 { return Error(noncanonical()) }
+        if let Some(b) = view f.body {
+            if !live || !roots_ordered(b) { return Error(noncanonical()) }
+        } else if live {
+            edges(mut d, 1)?
+            reserve_rows(mut d, mut temp, 1, 16)?
+            list.push(mut external, int.truncate(i))
+        }
+    }
+    reserve_rows(mut d, mut p.slots, list.len(external), 16)?
+    check_closures(raw, m, mut d)?
+    d.decoded -= n + temp.capacity * 16
+    let builtins = replace(mut p.builtins, list.new())
+    let constants = replace(mut p.constants, list.new())
+    Ok(DecodedBody(module: take m, external: take external, builtins: take builtins, constants: take constants))
+}

@@ -1,0 +1,174 @@
+type LocalMaps {
+    shapes: Map[u32, u64],
+    signatures: Map[u32, u64],
+    pointees: Map[u32, u64],
+}
+
+fn pool_map(size: u64, ids: List[u32], unique: bool, mut d: Debit) -> Result[Map[u32, u64], AdmissionError] {
+    charge(mut d, if size <= 65536 { size * 4 } else { list.len(ids) * 32 })?
+    let mut out: Map[u32, u64] = map.new()
+    for i in 0u64 .. list.len(ids) {
+        if let Some(_) = map.get(out, ids[i]) {
+            if unique {
+                return Error(Malformed("duplicate packed type pool index in body"))
+            }
+        } else {
+            map.insert(mut out, ids[i], i)
+        }
+    }
+    Ok(take out)
+}
+
+type Output {
+    data: Bytes,
+    expected: ObjectRef,
+}
+
+fn emit(mut out: Output, data: Bytes) -> Result[(), AdmissionError] {
+    if list.len(data) > out.expected.len - list.len(out.data) {
+        return Error(Hash(out.expected.hash))
+    }
+    list.append(mut out.data, data)
+    Ok(())
+}
+
+fn put(mut out: Output, b: u8) -> Result[(), AdmissionError] {
+    if list.len(out.data) == out.expected.len {
+        return Error(Hash(out.expected.hash))
+    }
+    list.push(mut out.data, b)
+    Ok(())
+}
+
+fn uleb(mut out: Output, value: u64) -> Result[(), AdmissionError] {
+    let mut n = value
+    while n >= 128 {
+        let b: u8 = int.truncate(n)
+        put(mut out, b | 128)?
+        n = n >> 7
+    }
+    put(mut out, int.truncate(n))
+}
+
+fn emit_hooks(mut out: Output, hooks: List[Option[u32]]) -> Result[(), AdmissionError] {
+    for i in 0u64 .. 2 {
+        if let Some(v) = view hooks[i] {
+            put(mut out, 1)?
+            uleb(mut out, int.widen(v))?
+        } else {
+            put(mut out, 0)?
+        }
+    }
+    let mut mask = 0u8
+    if let Some(_) = view hooks[2] { mask = 1 }
+    if let Some(_) = view hooks[3] { mask += 2 }
+    put(mut out, mask)?
+    for i in 2u64 .. 4 {
+        if let Some(v) = view hooks[i] {
+            uleb(mut out, int.widen(v))?
+        }
+    }
+    Ok(())
+}
+
+fn emit_row(mut out: Output, raw: Bytes, r: TableRow, maps: LocalMaps, reason: String, hooks: List[Option[u32]]) -> Result[(), AdmissionError] {
+    let mut at = r.start
+    for link in r.refs {
+        let mapped = match link.kind {
+            LayoutRef => map.get(maps.shapes, link.id),
+            SignatureRef => map.get(maps.signatures, link.id),
+            PointeeRef => map.get(maps.pointees, link.id),
+            StaticRef => continue,
+            ResultPtrRef => continue,
+            _ => return Error(Malformed(string.from(reason))),
+        }
+        let Some(id) = mapped else { return Error(Malformed(string.from(reason))) }
+        emit(mut out, list.slice(raw, at, link.start))?
+        uleb(mut out, id)?
+        at = link.end
+    }
+    if r.hook_at != 0 {
+        emit(mut out, list.slice(raw, at, r.hook_at))?
+        emit_hooks(mut out, hooks)?
+        // Both optional hooks and the codec mask were absent in the pool.
+        at = r.hook_at + 3
+        if let Some(flags) = view r.presentation {
+            emit(mut out, list.slice(raw, at, flags))?
+            return put(mut out, raw[flags] & 1)
+        }
+    }
+    emit(mut out, list.slice(raw, at, r.end))
+}
+
+fn emit_rows(mut out: Output, raw: Bytes, rows: List[TableRow], ids: List[u32], maps: LocalMaps, reason: String) -> Result[(), AdmissionError] {
+    uleb(mut out, list.len(ids))?
+    for id in ids {
+        let r = view rows[int.widen(id)]
+        emit_row(mut out, raw, r, maps, reason, r.hooks)?
+    }
+    Ok(())
+}
+
+fn emit_body(mut out: Output, p: Pack, b: PackedBody, maps: LocalMaps) -> Result[(), AdmissionError] {
+    emit(mut out, b"HIRBODY\x00\x0e\x00")?
+    uleb(mut out, list.len(b.shapes))?
+    let mut hook = 0u64
+    for i in 0u64 .. list.len(b.shapes) {
+        let r = view p.tables.shapes[int.widen(b.shapes[i])]
+        if hook < list.len(b.hooks) && int.widen(b.hooks[hook].local) == i {
+            emit_row(mut out, p.raw, r, maps, "packed type references unmapped pool entry", b.hooks[hook].functions)?
+            hook += 1
+        } else {
+            emit_row(mut out, p.raw, r, maps, "packed type references unmapped pool entry", r.hooks)?
+        }
+    }
+    emit_rows(mut out, p.raw, p.tables.signatures, b.signatures, maps, "packed signature references unmapped pool entry")?
+    emit_rows(mut out, p.raw, p.tables.pointees, b.pointees, maps, "packed pointee references unmapped pool entry")?
+    emit(mut out, list.slice(p.raw, b.statics.start, b.statics.end))?
+    emit_rows(mut out, p.raw, p.tables.instances, b.instances, maps, "packed instance references unmapped pool type")?
+    emit(mut out, list.slice(p.raw, b.functions.start, b.functions.end))
+}
+
+pub fn pack_entry(p: Pack, hash: Inline[u8, 32]) -> Result[u64, AdmissionError] {
+    let mut lo = 0u64
+    let mut hi = list.len(p.bodies)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match hash_order(p.bodies[mid].hash, hash) {
+            Less => { lo = mid + 1 },
+            Greater => { hi = mid },
+            Equal => return Ok(mid),
+        }
+    }
+    Error(Missing(hash))
+}
+
+pub fn packed_annex(p: Pack, entry: u64, expected: ObjectRef) -> Result[View[Bytes], AdmissionError] in p {
+    let a = view p.bodies[entry].annex
+    let data = list.slice(p.raw, a.start, a.end)
+    if list.len(data) != expected.len || object_hash(1, data)? != expected.hash {
+        return Error(Hash(expected.hash))
+    }
+    Ok(data)
+}
+
+pub fn unpack_body(p: Pack, entry: u64, expected: ObjectRef, mut d: Debit) -> Result[Bytes, AdmissionError] {
+    let b = view p.bodies[entry]
+    d.object = Some(Key(kind: 0, digest: expected.hash))
+    charge(mut d, expected.len)?
+    let mut out = Output(data: list.new(), expected: clone(expected))
+    list.try_reserve(mut out.data, expected.len) ?=> |_| over(d, DecodeBytes, d.decoded, d.limits.decoded_bytes)
+    let held = d.decoded
+    {
+        let shapes = pool_map(list.len(p.tables.shapes), b.shapes, true, mut d)?
+        let sigs = pool_map(list.len(p.tables.signatures), b.signatures, false, mut d)?
+        let pts = pool_map(list.len(p.tables.pointees), b.pointees, false, mut d)?
+        let maps = LocalMaps(shapes: take shapes, signatures: take sigs, pointees: take pts)
+        emit_body(mut out, p, b, maps)?
+    }
+    d.decoded = held
+    if list.len(out.data) != expected.len || object_hash(0, out.data)? != expected.hash {
+        return Error(Hash(expected.hash))
+    }
+    Ok(replace(mut out.data, list.new()))
+}

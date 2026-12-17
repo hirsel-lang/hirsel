@@ -24,9 +24,16 @@ fn evaluate(source: &str, law: &str) {
         .remove(0);
     app.dependencies = vec![package("core"), package("std")];
     let path = root.join("compiler/hirsel-code-admission");
-    for file in ["wire", "bundle", "recipe", "foreign", law] {
+    let mut files: Vec<_> = fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|file| file.extension().is_some_and(|s| s == "hirsel"))
+        .collect();
+    files.sort();
+    files.push(path.join(format!("{law}.hirsel")));
+    for file in files {
         app.sources.push(hirsel_core_resolve::ModuleSource::disk(
-            path.join(format!("{file}.hirsel")),
+            file,
             vec!["main".into()],
             false,
         ));
@@ -134,6 +141,34 @@ fn limits() -> Limits {{
 }
 
 pub(super) fn exact_inventory() {
+    use hirsel_core_ir as ir;
+    use hirsel_core_layout as layout;
+    // Changes in Rust row layout change the reference receiver's debit.
+    // Keep this check beside the independent Hirsel boundary cases.
+    assert_eq!(size_of::<ir::StaticValue>(), 32);
+    assert_eq!(size_of::<layout::Shape>(), 184);
+    assert_eq!(size_of::<layout::FieldTy>(), 24);
+    assert_eq!(size_of::<ir::Signature>(), 88);
+    assert_eq!(size_of::<ir::Param>(), 12);
+    assert_eq!(size_of::<ir::Result_>(), 8);
+    assert_eq!(size_of::<ir::Pointee>(), 32);
+    assert_eq!(size_of::<ir::Static>(), 40);
+    assert_eq!(size_of::<ir::Function>(), 448);
+    assert_eq!(size_of::<ir::Block>(), 36);
+    assert_eq!(size_of::<ir::Terminator>(), 24);
+    assert_eq!(size_of::<ir::Inst>(), 72);
+    assert_eq!(size_of::<ir::AddressInfo>(), 24);
+    assert_eq!(size_of::<ir::CallSite>(), 52);
+    assert_eq!(size_of::<ir::Edge>(), 16);
+    assert_eq!(size_of::<ir::Step>(), 12);
+    assert_eq!(size_of::<ir::SwitchArm>(), 16);
+    assert_eq!(size_of::<ir::PlaceTy>(), 8);
+    assert_eq!(size_of::<ir::release_recipe::Export>(), 160);
+    assert_eq!(size_of::<ir::release_recipe::GrantBinding>(), 112);
+    assert_eq!(size_of::<ir::release_recipe::ForeignLeaf>(), 376);
+    assert_eq!(size_of::<ir::release_recipe::ContainedImport>(), 168);
+    assert_eq!(size_of::<ir::normal::EntryParameter>(), 96);
+    assert_eq!(size_of::<Option<ir::normal::FunctionAnnex>>(), 144);
     fixture_source(&Fixture::leaf(), "tests/inventory", "");
 }
 
@@ -145,11 +180,98 @@ pub(super) fn repeated_annex() {
     pair.body = fixture.object(ObjectKind::Body, b"second".to_vec());
     fixture.recipe.bodies.push(pair);
     fixture.recipe.bodies.sort_by_key(|row| row.body.hash);
-    fixture_source(&fixture, "tests/references", "");
+    let mut locals = Fixture::new("entry");
+    let pair = locals.body(
+        "entry",
+        "()",
+        "",
+        "v0: u64 = const 12345678\nv1: u64 = const 87654321\nreturn",
+    );
+    let good = &locals.objects[&ObjectKey {
+        kind: ObjectKind::Body,
+        hash: pair.body.hash,
+    }];
+    let mut changed = good.clone();
+    // Both results are defined once and both remain in range. Only the
+    // canonical numbering of the two unused results has changed.
+    for (bits, new_id) in [(12345678u64, 1u8), (87654321, 0)] {
+        let start = changed
+            .windows(8)
+            .position(|w| w == bits.to_le_bytes())
+            .unwrap();
+        assert_eq!(changed[start - 1], 1 - new_id);
+        changed[start - 1] = new_id;
+    }
+    let fresh = ObjectKind::Body.hash(&changed).0;
+    let original = bytes_literal(good);
+    let reordered = bytes_literal(&changed);
+    fixture_source(
+        &fixture,
+        "tests/references",
+        &format!(
+            r#"
+fn canonical() -> Bytes {{ {original} }}
+fn reordered() -> Bytes {{ {reordered} }}
+fn updated_hash() -> Inline[u8, 32] {{ {fresh:?} }}
+"#
+        ),
+    );
 }
 
 pub(super) fn debit_limits() {
-    fixture_source(&Fixture::leaf(), "tests/debits", "");
+    use hirsel_core_ir::{StaticValue, static_data};
+    let value = StaticValue::Fields {
+        case: Some(5),
+        fields: vec![StaticValue::Bits(42), StaticValue::Bytes(b"abc".to_vec())],
+    };
+    let fixture = Fixture::leaf();
+    let bytes = static_data::encode_value_object(ContentHash([7; 32]), &value);
+    let raw = bytes_literal(&bytes);
+    let width = size_of::<StaticValue>();
+    let mut typed = Fixture::new("entry");
+    let module = hirsel_core_ir::text::parse(
+        r#"core v1
+type t0 = own "app@1/main/Inner" { x: u64 }
+type t1 = own "app@1/main/Outer" { inner: t0 }
+sig g0 = () -> ()
+inst n0 = app@1/main/entry [t1] []
+fn f0 = n0 g0 {
+b0:
+  return
+}"#,
+    )
+    .unwrap();
+    let pair = typed.module_body("entry", module, vec![]);
+    let encoded = &typed.objects[&ObjectKey {
+        kind: ObjectKind::Body,
+        hash: pair.body.hash,
+    }];
+    let typed_body = bytes_literal(encoded);
+    let mut altered = encoded.clone();
+    // The last instance carries one closure digest, one type argument,
+    // and is followed by the single function table. Find that digest via
+    // the layout writer, independently of admission.
+    let marker = b"app@1/main/entry";
+    let at = altered
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .unwrap()
+        + marker.len();
+    assert_eq!(&altered[at..at + 2], &[0, 1]);
+    altered[at + 2] ^= 1;
+    let wrong_closure = bytes_literal(&altered);
+    fixture_source(
+        &fixture,
+        "tests/debits",
+        &format!(
+            r#"
+fn value_width() -> u64 {{ {width} }}
+fn raw_value() -> Bytes {{ {raw} }}
+fn typed_body() -> Bytes {{ {typed_body} }}
+fn wrong_closure() -> Bytes {{ {wrong_closure} }}
+"#
+        ),
+    );
 }
 
 pub(super) fn prepared(fixture: &Fixture) {

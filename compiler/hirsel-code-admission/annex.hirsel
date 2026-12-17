@@ -1,0 +1,285 @@
+pub type Site {
+    file: u64,
+    line: u32,
+    column: u32,
+}
+
+pub type Locations {
+    instructions: List[Option[Site]],
+    terminators: List[Option[Site]],
+    decisions: List[bool],
+    cold_calls: List[bool],
+    cold_edges: List[bool],
+    callable: List[u32],
+}
+
+pub type Parameter {
+    ty: String,
+    name: String,
+    hub: Option[(Bytes, Bytes)],
+}
+
+pub type Declaration {
+    visible: bool,
+    waiting: bool,
+    parameters: u32,
+    capability_kinds: u32,
+    adapter: Inline[u8, 32],
+}
+
+pub type Annex {
+    files: List[String],
+    functions: List[Option[Locations]],
+    parameters: Option[List[Parameter]],
+    error: Option[Bytes],
+    export: Option[Declaration],
+}
+
+fn word32(raw: Bytes, mut at: u64) -> Result[u32, AdmissionError] {
+    Ok(list.word_le(raw, span(raw, mut at, 4)?))
+}
+
+fn word64(raw: Bytes, mut at: u64) -> Result[u64, AdmissionError] {
+    Ok(list.word_le(raw, span(raw, mut at, 8)?))
+}
+
+fn file_names(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[String], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut files: List[String] = list.new()
+    for i in 0u64 .. n {
+        let len = count(raw, mut at)?
+        let from = span(raw, mut at, len)?
+        let Some(name) = string.view_utf8(list.slice(raw, from, at)) else {
+            return Error(Malformed("invalid UTF-8"))
+        }
+        // Arc<str> shares consecutive identical file names.
+        if i == 0 || name != files[i - 1] {
+            charge(mut d, len)?
+            charge(mut d, 16)?
+        }
+        row(mut d, i, 16)?
+        list.push(mut files, string.from(name))
+    }
+    Ok(take files)
+}
+
+fn sites(raw: Bytes, mut at: u64, mut d: Debit, files: u64) -> Result[List[Option[Site]], AdmissionError] {
+    let n = vector(raw, mut at, d, 3)?
+    let mut out: List[Option[Site]] = list.new()
+    for i in 0u64 .. n {
+        let item: Option[Site] = if flag(raw, mut at)? {
+            let file = count(raw, mut at)?
+            if file >= files {
+                return Error(Malformed("invalid annex file index"))
+            }
+            let line = word32(raw, mut at)?
+            Some(Site(file: file, line: line, column: word32(raw, mut at)?))
+        } else {
+            None
+        }
+        row(mut d, i, 24)?
+        list.push(mut out, take item)
+    }
+    Ok(take out)
+}
+
+fn bools(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[bool], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out: List[bool] = list.new()
+    for i in 0u64 .. n {
+        let b = flag(raw, mut at)?
+        row(mut d, i, 1)?
+        list.push(mut out, b)
+    }
+    Ok(take out)
+}
+
+fn indices(raw: Bytes, mut at: u64, mut d: Debit, level: u64) -> Result[List[u32], AdmissionError] {
+    let n = vector(raw, mut at, d, level)?
+    let mut out: List[u32] = list.new()
+    for i in 0u64 .. n {
+        let v = index(raw, mut at)?
+        row(mut d, i, 4)?
+        list.push(mut out, v)
+    }
+    Ok(take out)
+}
+
+fn byte_vector(raw: Bytes, mut at: u64, mut d: Debit, level: u64) -> Result[Bytes, AdmissionError] {
+    let n = vector(raw, mut at, d, level)?
+    let from = span(raw, mut at, n)?
+    let mut i = 0u64
+    while i < n {
+        row(mut d, i, 1)?
+        i = if i == 0 { 1 } else { i * 2 }
+    }
+    Ok(clone(list.slice(raw, from, at)))
+}
+
+fn parameters(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[Parameter], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out: List[Parameter] = list.new()
+    for i in 0u64 .. n {
+        let ty = text(raw, mut at, mut d)?
+        let name = text(raw, mut at, mut d)?
+        let has_hub = flag(raw, mut at)?
+        let hub = if has_hub {
+            let arg = byte_vector(raw, mut at, mut d, 3)?
+            let reply = byte_vector(raw, mut at, mut d, 3)?
+            Some((take arg, take reply))
+        } else {
+            None
+        }
+        if (ty == "core@1/places/Hub" || ty == "core@1/places/ChildCall") != has_hub {
+            return Error(Malformed("Hub parameter schema pair"))
+        }
+        row(mut d, i, 96)?
+        list.push(mut out, Parameter(ty: take ty, name: take name, hub: take hub))
+    }
+    Ok(take out)
+}
+
+fn mismatch() -> AdmissionError {
+    Malformed("annex does not match body")
+}
+
+pub fn annex_frame(raw: Bytes, expected: u64, mut d: Debit) -> Result[Annex, AdmissionError] {
+    let mut at = header(raw, b"HIRANNEX\x00\x0d\x00", d)?
+    let files = file_names(raw, mut at, mut d)?
+    let n = count(raw, mut at)?
+    if n != expected {
+        return Error(mismatch())
+    }
+    depth(d, 2)?
+    let mut functions: List[Option[Locations]] = list.new()
+    for i in 0u64 .. n {
+        let item = if flag(raw, mut at)? {
+            let instructions = sites(raw, mut at, mut d, list.len(files))?
+            let terms = sites(raw, mut at, mut d, list.len(files))?
+            Some(Locations(instructions: take instructions, terminators: take terms,
+                decisions: list.new(), cold_calls: list.new(), cold_edges: list.new(), callable: list.new()))
+        } else {
+            None
+        }
+        row(mut d, i, 144)?
+        list.push(mut functions, take item)
+    }
+    for i in 0u64 .. n {
+        if let Some(take f) = list.set(mut functions, i, None) {
+            let mut item = take f
+            item.decisions = bools(raw, mut at, mut d)?
+            item.cold_calls = bools(raw, mut at, mut d)?
+            item.cold_edges = bools(raw, mut at, mut d)?
+            item.callable = indices(raw, mut at, mut d, 2)?
+            functions[i] = Some(take item)
+        }
+    }
+    let params = if flag(raw, mut at)? { Some(parameters(raw, mut at, mut d)?) } else { None }
+    let error = if flag(raw, mut at)? {
+        let len = count(raw, mut at)?
+        charge(mut d, len)?
+        let start = span(raw, mut at, len)?
+        Some(clone(list.slice(raw, start, at)))
+    } else {
+        None
+    }
+    let export = if flag(raw, mut at)? {
+        let visible = flag(raw, mut at)?
+        let waiting = flag(raw, mut at)?
+        let argc = word32(raw, mut at)?
+        let mask = word32(raw, mut at)?
+        Some(Declaration(visible: visible, waiting: waiting, parameters: argc, capability_kinds: mask,
+                         adapter: digest(raw, mut at)?))
+    } else {
+        None
+    }
+    finish(raw, at)?
+    Ok(Annex(files: take files, functions: take functions, parameters: take params, error: take error, export: take export))
+}
+
+// The five fields are projections of a decoded function. A declaration has
+// no body. A decision requires a site and a branch or switch terminator.
+pub type FunctionShape {
+    instructions: u64,
+    can_decide: List[bool],
+    calls: u64,
+    edges: u64,
+    pointer_parameters: List[u32],
+}
+
+fn valid_site(site: Option[Site]) -> bool {
+    match site {
+        None => true,
+        Some(s) => s.line != 0 && s.column != 0,
+    }
+}
+
+fn locations_match(locs: Locations, shape: FunctionShape) -> bool {
+    if list.len(locs.instructions) != shape.instructions ||
+        list.len(locs.terminators) != list.len(shape.can_decide) ||
+        list.len(locs.decisions) != list.len(shape.can_decide) ||
+        list.len(locs.cold_calls) != shape.calls || list.len(locs.cold_edges) != shape.edges {
+        return false
+    }
+    for site in locs.instructions {
+        if !valid_site(site) {
+            return false
+        }
+    }
+    for i in 0u64 .. list.len(locs.terminators) {
+        if !valid_site(locs.terminators[i]) {
+            return false
+        }
+        if locs.decisions[i] {
+            if !shape.can_decide[i] {
+                return false
+            }
+            if let None = view locs.terminators[i] {
+                return false
+            }
+        }
+    }
+    let mut at = 0u64
+    for i in 0u64 .. list.len(locs.callable) {
+        let v = locs.callable[i]
+        if i > 0 && v <= locs.callable[i - 1] {
+            return false
+        }
+        while at < list.len(shape.pointer_parameters) && shape.pointer_parameters[at] < v {
+            at += 1
+        }
+        if at == list.len(shape.pointer_parameters) || shape.pointer_parameters[at] != v {
+            return false
+        }
+    }
+    true
+}
+
+pub fn match_annex(a: Annex, argc: u64, shapes: List[Option[FunctionShape]]) -> Result[(), AdmissionError] {
+    if list.len(a.functions) != list.len(shapes) {
+        return Error(mismatch())
+    }
+    if let Some(params) = view a.parameters {
+        if list.is_empty(shapes) || list.len(params) != argc {
+            return Error(mismatch())
+        }
+    } else if let Some(_) = view a.error {
+        return Error(mismatch())
+    }
+    if let Some(export) = view a.export {
+        if list.is_empty(shapes) || int.widen(export.parameters) < argc {
+            return Error(mismatch())
+        }
+    }
+    for i in 0u64 .. list.len(shapes) {
+        if let Some(f) = view a.functions[i] {
+            let Some(shape) = view shapes[i] else { return Error(mismatch()) }
+            if !locations_match(f, shape) {
+                return Error(mismatch())
+            }
+        } else if let Some(_) = view shapes[i] {
+            return Error(mismatch())
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,357 @@
+// Track each global reference at its wire location. A pack shares table
+// rows across bodies, but a body's hash uses its local numbering.
+pub type RefKind: key = LayoutRef | SignatureRef | PointeeRef | ResultPtrRef | StaticRef | InstanceRef | FunctionRef
+    | BlockRef | ValueRef | SlotRef | AddressRef | CallRef | EdgeRef
+pub type Reference {
+    kind: RefKind,
+    id: u32,
+    start: u64,
+    end: u64,
+}
+
+// Closure hashes widen variant tags to u32 and lengths to u64. Record
+// locations as part of decoding so hashing uses the same parsed fields.
+pub type Encoding = Variant(u64) | Length(u64) | IndexAt(u64)
+
+pub type TableRow {
+    encoding: List[Encoding],
+    name: String,
+    held_at: u64,
+    grant_at: u64,
+    layout_costs: List[u64],
+    start: u64,
+    end: u64,
+    refs: List[Reference],
+    hook_at: u64,
+    hooks: List[Option[u32]],
+    parameter_count: u64,
+    identity: Option[Identity],
+    presentation: Option[u64],
+}
+
+fn table_row(start: u64) -> TableRow {
+    TableRow(encoding: list.new(), name: "", held_at: 0, grant_at: 0, layout_costs: list.new(), start: start, end: start, refs: list.new(), hook_at: 0, hooks: list.new(),
+             parameter_count: 0, identity: None, presentation: None)
+}
+
+fn reference(raw: Bytes, mut at: u64, mut r: TableRow, take kind: RefKind) -> Result[(), AdmissionError] {
+    let start = at
+    let id = index(raw, mut at)?
+    let slot = list.len(r.refs)
+    list.push(mut r.encoding, IndexAt(slot))
+    list.push(mut r.refs, Reference(kind: take kind, id: id, start: start, end: at))
+    Ok(())
+}
+
+fn tag(raw: Bytes, mut at: u64, last: u8, why: String) -> Result[u8, AdmissionError] {
+    let t = byte(raw, mut at)?
+    if t > last {
+        return Error(Malformed(string.from(why)))
+    }
+    Ok(t)
+}
+
+fn scalar(raw: Bytes, mut at: u64) -> Result[u8, AdmissionError] {
+    tag(raw, mut at, 11, "unknown Scalar tag")
+}
+
+fn variant(raw: Bytes, mut at: u64, mut r: TableRow, max: u8, why: String) -> Result[u8, AdmissionError] {
+    list.push(mut r.encoding, Variant(at))
+    tag(raw, mut at, max, why)
+}
+
+fn table_vector(raw: Bytes, mut at: u64, d: Debit, mut r: TableRow, level: u64) -> Result[u64, AdmissionError] {
+    list.push(mut r.encoding, Length(at))
+    vector(raw, mut at, d, level)
+}
+
+fn table_text(raw: Bytes, mut at: u64, mut d: Debit, mut r: TableRow) -> Result[String, AdmissionError] {
+    list.push(mut r.encoding, Length(at))
+    let s = text(raw, mut at, mut d)?
+    list.push(mut r.layout_costs, string.byte_len(s))
+    Ok(take s)
+}
+
+fn lane_type(raw: Bytes, mut at: u64, mut r: TableRow) -> Result[u8, AdmissionError] {
+    match variant(raw, mut at, mut r, 255, "")? {
+        0 => variant(raw, mut at, mut r, 11, "unknown Scalar tag"),
+        1 => {
+            reference(raw, mut at, mut r, PointeeRef)?
+            Ok(12)
+        },
+        2 => Ok(13 + variant(raw, mut at, mut r, 19, "unknown Vector tag")?),
+        _ => Error(Malformed("unknown Ty tag")),
+    }
+}
+
+fn place_type(raw: Bytes, mut at: u64, mut r: TableRow) -> Result[(), AdmissionError] {
+    match variant(raw, mut at, mut r, 255, "")? {
+        0 => { let _ = lane_type(raw, mut at, mut r)? },
+        1 => reference(raw, mut at, mut r, LayoutRef)?,
+        _ => return Error(Malformed("unknown PlaceTy tag")),
+    }
+    Ok(())
+}
+
+fn handle_tag(raw: Bytes, mut at: u64, mut r: TableRow) -> Result[(), AdmissionError] {
+    let h = variant(raw, mut at, mut r, 255, "")?
+    if h == 7 || h == 14 || h == 15 || h > 19 {
+        return Error(Malformed("unknown Handle tag"))
+    }
+    Ok(())
+}
+
+fn field_type(raw: Bytes, mut at: u64, mut d: Debit, level: u64, mut r: TableRow) -> Result[(), AdmissionError] {
+    // Each pending parent owns one box, or two in a map. Array length
+    // follows the element. Charge each box only after its child decodes.
+    let mut pending: Bytes = list.new()
+    loop {
+        let t = variant(raw, mut at, mut r, 255, "")?
+        if t == 3 || t == 7 || t == 11 || t == 13 || t == 15 || t == 16 ||
+            t == 17 || t == 19 || t == 22 || t == 30 || t == 32 {
+            depth(d, level + list.len(pending) + 1)?
+            list.push(mut pending, t)
+            continue
+        }
+        if t == 0 {
+            let _ = variant(raw, mut at, mut r, 11, "unknown Scalar tag")?
+        } else if t == 1 || t == 2 || t == 4 || t == 5 || t == 6 || t == 18 || t == 21 {
+            reference(raw, mut at, mut r, LayoutRef)?
+        } else if t == 8 || t == 9 || t == 10 || t == 26 || t == 28 || t == 29 {
+            reference(raw, mut at, mut r, SignatureRef)?
+        } else if t == 27 || t == 31 {
+            reference(raw, mut at, mut r, PointeeRef)?
+        } else if t == 12 {
+            handle_tag(raw, mut at, mut r)?
+        } else if t == 23 {
+            let _ = variant(raw, mut at, mut r, 19, "unknown Vector tag")?
+        } else if t != 14 && t != 20 && t != 24 && t != 25 {
+            return Error(Malformed("unknown FieldTy tag"))
+        }
+        loop {
+            let Some(parent) = list.pop(mut pending) else { return Ok(()) }
+            charge(mut d, 24)?
+            list.push(mut r.layout_costs, 24u64)
+            if parent == 13 {
+                list.push(mut pending, 0u8)
+                break
+            }
+            if parent == 7 {
+                let _ = word64(raw, mut at)?
+            }
+        }
+    }
+}
+
+fn fields(raw: Bytes, mut at: u64, mut d: Debit, level: u64, mut r: TableRow) -> Result[(), AdmissionError] {
+    let n = table_vector(raw, mut at, d, mut r, level)?
+    list.push(mut r.layout_costs, n * 48)
+    for i in 0u64 .. n {
+        let _ = table_text(raw, mut at, mut d, mut r)?
+        field_type(raw, mut at, mut d, level, mut r)?
+        row(mut d, i, 48)?
+    }
+    Ok(())
+}
+
+fn hint(raw: Bytes, mut at: u64, mut d: Debit, level: u64, mut r: TableRow) -> Result[bool, AdmissionError] {
+    let mut nesting = 0u64
+    let mut t = byte(raw, mut at)?
+    while t == 3 {
+        nesting += 1
+        depth(d, level + nesting)?
+        t = byte(raw, mut at)?
+    }
+    if t == 2 {
+        let fixed = text(raw, mut at, mut d)?
+        list.push(mut r.layout_costs, string.byte_len(fixed))
+    } else if t > 2 {
+        return Error(Malformed("invalid value presentation"))
+    }
+    for _ in 0u64 .. nesting {
+        list.push(mut r.layout_costs, 24u64)
+        charge(mut d, 24)?
+    }
+    Ok(t == 0 && nesting == 0)
+}
+
+fn shape(raw: Bytes, mut at: u64, mut d: Debit, mut r: TableRow) -> Result[(), AdmissionError] {
+    let name = table_text(raw, mut at, mut d, mut r)?
+    r.name = take name
+    if variant(raw, mut at, mut r, 4, "unknown Repr tag")? == 3 {
+        let _ = variant(raw, mut at, mut r, 2, "unknown Width tag")?
+    }
+    if variant(raw, mut at, mut r, 2, "unknown Carried tag")? == 1 {
+        let _ = lane_type(raw, mut at, mut r)?
+    }
+    match variant(raw, mut at, mut r, 255, "")? {
+        0 => fields(raw, mut at, mut d, 3, mut r)?,
+        1 => {
+            let n = table_vector(raw, mut at, d, mut r, 3)?
+            list.push(mut r.layout_costs, n * 48)
+            for i in 0u64 .. n {
+                let _ = table_text(raw, mut at, mut d, mut r)?
+                fields(raw, mut at, mut d, 4, mut r)?
+                row(mut d, i, 48)?
+            }
+        },
+        _ => return Error(Malformed("unknown hirsel_core_layout::Body tag")),
+    }
+    r.held_at = at
+    if flag(raw, mut at)? {
+        field_type(raw, mut at, mut d, 2, mut r)?
+    }
+    r.hook_at = at
+    let mut mask = 0u8
+    for i in 0u64 .. 4 {
+        if i == 2 {
+            mask = tag(raw, mut at, 3, "invalid codec maker flags")?
+        }
+        let present = if i < 2 { flag(raw, mut at)? } else { (mask & 1) != 0 }
+        if i >= 2 {
+            mask = mask >> 1
+        }
+        let hook: Option[u32] = if present { Some(index(raw, mut at)?) } else { None }
+        list.push(mut r.hooks, hook)
+    }
+    r.grant_at = at
+    let _ = word64(raw, mut at)?
+    let flags_at = at
+    if tag(raw, mut at, 3, "invalid shape flags")? >= 2 {
+        let layout = hint(raw, mut at, mut d, 2, mut r)?
+        let n = vector(raw, mut at, d, 3)?
+        list.push(mut r.layout_costs, n * 24)
+        for i in 0u64 .. n {
+            let _ = hint(raw, mut at, mut d, 3, mut r)?
+            row(mut d, i, 24)?
+        }
+        if n == 0 && layout {
+            r.presentation = Some(flags_at)
+        }
+    }
+    Ok(())
+}
+
+fn signature_row(raw: Bytes, mut at: u64, mut d: Debit, mut r: TableRow) -> Result[(), AdmissionError] {
+    let n = table_vector(raw, mut at, d, mut r, 3)?
+    r.parameter_count = n
+    for i in 0u64 .. n {
+        let t = variant(raw, mut at, mut r, 3, "unknown Param tag")?
+        if t == 0 {
+            let _ = lane_type(raw, mut at, mut r)?
+        } else if t == 1 {
+            place_type(raw, mut at, mut r)?
+        } else {
+            reference(raw, mut at, mut r, PointeeRef)?
+        }
+        if t == 1 || t == 3 {
+            let _ = variant(raw, mut at, mut r, 2, "unknown Loan tag")?
+        }
+        row(mut d, i, 12)?
+    }
+    let results = table_vector(raw, mut at, d, mut r, 3)?
+    for i in 0u64 .. results {
+        let t = variant(raw, mut at, mut r, 2, "unknown Result_ tag")?
+        if t == 0 {
+            // A Value(Ptr) still has a global index on the body wire.
+            // Only Own and Borrow participate in result pool remapping
+            // and layout or closure reachability (Result_::pt).
+            if lane_type(raw, mut at, mut r)? == 12 {
+                let last = list.len(r.refs) - 1
+                r.refs[last].kind = ResultPtrRef
+            }
+        } else {
+            reference(raw, mut at, mut r, PointeeRef)?
+        }
+        row(mut d, i, 8)?
+    }
+    if flag(raw, mut at)? {
+        reference(raw, mut at, mut r, LayoutRef)?
+    }
+    let kept = table_vector(raw, mut at, d, mut r, 3)?
+    for i in 0u64 .. kept {
+        if variant(raw, mut at, mut r, 2, "unknown Held tag")? != 0 {
+            let _ = word32(raw, mut at)?
+        }
+        let _ = variant(raw, mut at, mut r, 2, "unknown KeptFrom tag")?
+        let _ = word32(raw, mut at)?
+        let len = table_vector(raw, mut at, d, mut r, 4)?
+        for j in 0u64 .. len {
+            let _ = word32(raw, mut at)?
+            row(mut d, j, 4)?
+        }
+        row(mut d, i, 40)?
+    }
+    let _ = flag(raw, mut at)?
+    Ok(())
+}
+
+fn pointee_row(raw: Bytes, mut at: u64, mut d: Debit, mut r: TableRow) -> Result[(), AdmissionError] {
+    let t = variant(raw, mut at, mut r, 11, "unknown Pointee tag")?
+    if t == 0 {
+        place_type(raw, mut at, mut r)?
+    } else if t == 1 || t == 3 || t == 11 {
+        field_type(raw, mut at, mut d, 2, mut r)?
+    } else if t == 2 {
+        reference(raw, mut at, mut r, LayoutRef)?
+    } else if t == 4 {
+        reference(raw, mut at, mut r, StaticRef)?
+    } else if t == 10 {
+        if variant(raw, mut at, mut r, 7, "unknown TokenKind tag")? == 5 {
+            handle_tag(raw, mut at, mut r)?
+        }
+    } else {
+        reference(raw, mut at, mut r, SignatureRef)?
+    }
+    Ok(())
+}
+
+fn instance_row(raw: Bytes, mut at: u64, mut d: Debit, mut r: TableRow, i: u64) -> Result[(), AdmissionError] {
+    let id = identity(raw, mut at, mut d, 2)?
+    let n = vector(raw, mut at, d, 3)?
+    for j in 0u64 .. n {
+        reference(raw, mut at, mut r, LayoutRef)?
+        row(mut d, j, 4)?
+    }
+    if n != list.len(id.closures) {
+        return Error(Malformed("instance argument and closure counts differ"))
+    }
+    row(mut d, i, 24)?
+    r.identity = Some(take id)
+    Ok(())
+}
+
+fn table_rows(raw: Bytes, mut at: u64, mut d: Debit, kind: RefKind, packed: bool) -> Result[List[TableRow], AdmissionError] {
+    let mut out: List[TableRow] = list.new()
+    let n = vector(raw, mut at, d, 2)?
+    for i in 0u64 .. n {
+        let mut r = table_row(at)
+        match kind {
+            LayoutRef => {
+                shape(raw, mut at, mut d, mut r)?
+                if packed {
+                    row(mut d, i, 184)?
+                } else {
+                    charge(mut d, 184)?
+                    row(mut d, i, 8)?
+                }
+            },
+            SignatureRef => {
+                signature_row(raw, mut at, mut d, mut r)?
+                row(mut d, i, 88)?
+            },
+            PointeeRef => {
+                pointee_row(raw, mut at, mut d, mut r)?
+                row(mut d, i, 32)?
+            },
+            InstanceRef => {
+                instance_row(raw, mut at, mut d, mut r, i)?
+                row(mut d, i, 56)?
+            },
+            _ => return Error(Malformed("reference outside normal form table")),
+        }
+        r.end = at
+        list.push(mut out, take r)
+    }
+    Ok(take out)
+}

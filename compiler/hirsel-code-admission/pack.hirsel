@@ -1,0 +1,230 @@
+fn bad_pack() -> AdmissionError {
+    Malformed("invalid zstd packed closure frame")
+}
+
+// Inspect only the header before charging. A truncated block cannot mask
+// an excessive recorded size. The caller drops this scratch after the pack.
+pub fn inflate_pack(data: Bytes, hash: Inline[u8, 32], mut d: Debit) -> Result[Bytes, AdmissionError] {
+    d.object = Some(Key(kind: 0, digest: hash))
+    let info = std.zstd.inspect_header(data) ?=> |_| bad_pack()
+    let Some(size) = info.content_size else {
+        return Error(Malformed("packed closure frame records no content size"))
+    }
+    if size > d.limits.decoded_bytes {
+        return Error(over(d, DecodeBytes, size, d.limits.decoded_bytes))
+    }
+    charge(mut d, size)?
+    let mut raw: Bytes = list.new()
+    list.try_reserve(mut raw, size) ?=> |_| over(d, DecodeBytes, d.decoded, d.limits.decoded_bytes)
+    std.zstd.decode(mut raw, data, size, 0xffffffffffffffff) ?=> |_| bad_pack()
+    if list.len(raw) != size {
+        return Error(bad_pack())
+    }
+    Ok(take raw)
+}
+
+pub type Tables {
+    shapes: List[TableRow],
+    signatures: List[TableRow],
+    pointees: List[TableRow],
+    instances: List[TableRow],
+}
+
+pub type Span {
+    start: u64,
+    end: u64,
+}
+
+pub type Hook {
+    local: u32,
+    functions: List[Option[u32]],
+}
+
+pub type PackedBody {
+    hash: Inline[u8, 32],
+    shapes: List[u32],
+    hooks: List[Hook],
+    signatures: List[u32],
+    pointees: List[u32],
+    instances: List[u32],
+    statics: Span,
+    functions: Span,
+    annex: Span,
+}
+
+pub type Pack {
+    raw: Bytes,
+    tables: Tables,
+    bodies: List[PackedBody],
+}
+
+// Per-kind indices share a single backing vector across all packed bodies
+// in the reference reader. Charge growth at those same boundaries.
+type Growth {
+    len: u64,
+    capacity: u64,
+}
+
+fn growth() -> Growth {
+    Growth(len: 0, capacity: 0)
+}
+
+fn reserve_rows(mut d: Debit, mut g: Growth, n: u64, width: u64) -> Result[(), AdmissionError] {
+    g.len += n
+    if g.len > g.capacity {
+        let doubled = int.saturating_mul(g.capacity, 2)
+        let next = if doubled > g.len { doubled } else { g.len }
+        charge(mut d, int.saturating_mul(width, next))?
+        d.decoded -= g.capacity * width
+        g.capacity = next
+    }
+    Ok(())
+}
+
+fn in_pool(r: TableRow, tables: Tables) -> bool {
+    for link in r.refs {
+        let n: u64 = int.widen(link.id)
+        let ok = match link.kind {
+            LayoutRef => n < list.len(tables.shapes),
+            SignatureRef => n < list.len(tables.signatures),
+            PointeeRef => n < list.len(tables.pointees),
+            StaticRef => true,
+            ResultPtrRef => true,
+            _ => false,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+fn pack_tables(raw: Bytes, mut at: u64, mut d: Debit) -> Result[Tables, AdmissionError] {
+    let shapes = table_rows(raw, mut at, mut d, LayoutRef, true)?
+    let signatures = table_rows(raw, mut at, mut d, SignatureRef, true)?
+    let pointees = table_rows(raw, mut at, mut d, PointeeRef, true)?
+    let instances = table_rows(raw, mut at, mut d, InstanceRef, true)?
+    let tables = Tables(shapes: take shapes, signatures: take signatures,
+                        pointees: take pointees, instances: take instances)
+    for r in tables.shapes {
+        for hook in r.hooks {
+            if let Some(_) = view hook {
+                return Error(Malformed("packed type pool row carries hooks"))
+            }
+        }
+        if !in_pool(r, tables) {
+            return Error(Malformed("packed type pool reference out of bounds"))
+        }
+    }
+    for r in tables.signatures {
+        if !in_pool(r, tables) {
+            return Error(Malformed("packed signature pool reference out of bounds"))
+        }
+    }
+    for r in tables.pointees {
+        if !in_pool(r, tables) {
+            return Error(Malformed("packed pointee pool reference out of bounds"))
+        }
+    }
+    charge(mut d, list.len(tables.instances) * 80)?
+    for r in tables.instances {
+        if !in_pool(r, tables) {
+            return Error(Malformed("packed instance pool type reference out of bounds"))
+        }
+    }
+    Ok(take tables)
+}
+
+fn pack_indices(raw: Bytes, mut at: u64, mut d: Debit, mut g: Growth, len: u64, reason: String) -> Result[List[u32], AdmissionError] {
+    let n = count(raw, mut at)?
+    reserve_rows(mut d, mut g, n, 4)?
+    let mut out: List[u32] = list.new()
+    for _ in 0u64 .. n {
+        let id = index(raw, mut at)?
+        if int.widen(id) >= len {
+            return Error(Malformed(string.from(reason)))
+        }
+        list.push(mut out, id)
+    }
+    Ok(take out)
+}
+
+fn pack_hooks(raw: Bytes, mut at: u64, mut d: Debit, mut g: Growth, len: u64) -> Result[List[Hook], AdmissionError] {
+    let n = count(raw, mut at)?
+    reserve_rows(mut d, mut g, n, 36)?
+    let mut out: List[Hook] = list.new()
+    for i in 0u64 .. n {
+        let id = index(raw, mut at)?
+        if int.widen(id) >= len || (i > 0 && out[i - 1].local >= id) {
+            return Error(Malformed("invalid packed type hook index"))
+        }
+        let mut mask = byte(raw, mut at)?
+        if mask == 0 || mask > 15 {
+            return Error(Malformed("invalid packed type hook mask"))
+        }
+        let mut fs: List[Option[u32]] = list.new()
+        for _ in 0u64 .. 4 {
+            let item: Option[u32] = if (mask & 1) != 0 { Some(index(raw, mut at)?) } else { None }
+            list.push(mut fs, item)
+            mask = mask >> 1
+        }
+        list.push(mut out, Hook(local: id, functions: take fs))
+    }
+    Ok(take out)
+}
+
+fn pack_span(raw: Bytes, mut at: u64) -> Result[Span, AdmissionError] {
+    let n = count(raw, mut at)?
+    let from = span(raw, mut at, n)?
+    Ok(Span(start: from, end: at))
+}
+
+pub fn decode_pack(take raw: Bytes, mut d: Debit) -> Result[Pack, AdmissionError] {
+    let mut at = header(raw, b"HIRPACK\x00\x03\x00", d)?
+    let tables = pack_tables(raw, mut at, mut d)?
+    let mut bodies: List[PackedBody] = list.new()
+    let mut types = growth()
+    let mut hooks = growth()
+    let mut signatures = growth()
+    let mut pts = growth()
+    let mut insts = growth()
+    let n = vector(raw, mut at, d, 2)?
+    for i in 0u64 .. n {
+        let h = digest(raw, mut at)?
+        if i > 0 && hash_order(bodies[i - 1].hash, h) != Less {
+            return Error(Malformed("unordered packed body hashes"))
+        }
+        let shapes = pack_indices(raw, mut at, mut d, mut types, list.len(tables.shapes), "packed body type index out of bounds")?
+        let fs = pack_hooks(raw, mut at, mut d, mut hooks, list.len(shapes))?
+        let sigs = pack_indices(raw, mut at, mut d, mut signatures, list.len(tables.signatures), "packed body signature index out of bounds")?
+        let pointees = pack_indices(raw, mut at, mut d, mut pts, list.len(tables.pointees), "packed body pointee index out of bounds")?
+        let keys = pack_indices(raw, mut at, mut d, mut insts, list.len(tables.instances), "packed body instance index out of bounds")?
+        let statics = pack_span(raw, mut at)?
+        let functions = pack_span(raw, mut at)?
+        let annex = pack_span(raw, mut at)?
+        row(mut d, i, 160)?
+        list.push(mut bodies, PackedBody(hash: h, shapes: take shapes, hooks: take fs, signatures: take sigs,
+            pointees: take pointees, instances: take keys, statics: take statics, functions: take functions, annex: take annex))
+    }
+    finish(raw, at)?
+    Ok(Pack(raw: take raw, tables: take tables, bodies: take bodies))
+}
+
+// Call after processing the requested members in recipe order. A missing
+// requested body wins over a surplus pack member, even if the latter sorts first.
+pub fn exact_pack(p: Pack, pairs: List[BodyRef], ordinal: u64) -> Result[(), AdmissionError] {
+    let mut at = 0u64
+    let mut spare: Option[Inline[u8, 32]] = None
+    for pair in pairs {
+        if pair.pack != ordinal { continue }
+        while at < list.len(p.bodies) && hash_order(p.bodies[at].hash, pair.body.hash) == Less {
+            if let None = view spare { spare = Some(p.bodies[at].hash) }
+            at += 1
+        }
+        if at == list.len(p.bodies) || p.bodies[at].hash != pair.body.hash {
+            return Error(Missing(pair.body.hash))
+        }
+        at += 1
+    }
+    if let Some(h) = spare { return Error(Extra(h)) }
+    if at < list.len(p.bodies) { return Error(Extra(p.bodies[at].hash)) }
+    Ok(())
+}

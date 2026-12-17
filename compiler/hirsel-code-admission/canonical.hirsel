@@ -1,0 +1,183 @@
+fn noncanonical() -> AdmissionError {
+    Malformed("noncanonical body")
+}
+
+fn vector_lanes(ty: u8) -> u64 {
+    if ty < 13 { return 0 }
+    let v = ty - 13
+    if v < 8 { return 16u64 >> int.widen(v % 4) }
+    if v < 16 { return 32u64 >> int.widen(v % 4) }
+    if v == 16 || v == 19 { return 4 }
+    if v == 17 { return 8 }
+    2
+}
+
+fn result_refs(b: LocalBody, i: u64) -> View[List[Reference]] in b {
+    let inst = view b.instructions[i]
+    if inst.opcode == 17 {
+        let c = view b.calls[int.widen(inst.operands.refs[0].id)]
+        return list.slice(c.row.refs, c.results.start, c.results.end)
+    }
+    let first = if inst.opcode == 45 || inst.opcode == 46 { 1u64 } else { 0u64 }
+    list.slice(inst.operands.refs, first, first + inst.results)
+}
+
+fn definitions(b: LocalBody, mut d: Debit) -> Result[(), AdmissionError] {
+    if list.is_empty(b.blocks) { return Error(noncanonical()) }
+    for block in b.blocks {
+        if block.term.opcode == 2 {
+            let cost = list.len(block.term.arms) * 8
+            charge(mut d, cost)?
+            let mut keys = clone(block.term.arms)
+            list.sort_ordered(mut keys)
+            for i in 1u64 .. list.len(keys) {
+                if keys[i] == keys[i - 1] { return Error(noncanonical()) }
+            }
+            d.decoded -= cost
+        }
+    }
+    let n = list.len(b.values)
+    charge(mut d, n)?
+    let mut defined: Bytes = list.new()
+    list.fill(mut defined, n, 0u8)
+    for block in b.blocks {
+        for p in block.params.refs {
+            let id: u64 = int.widen(p.id)
+            if defined[id] != 0 { return Error(noncanonical()) }
+            defined[id] = 1
+        }
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            let results = result_refs(b, i)
+            if inst.opcode == 52 && vector_lanes(b.lanes[int.widen(results[0].id)]) != inst.shuffle {
+                return Error(noncanonical())
+            }
+            for v in results {
+                let id: u64 = int.widen(v.id)
+                if defined[id] != 0 { return Error(noncanonical()) }
+                defined[id] = 1
+            }
+        }
+    }
+    for v in defined {
+        if v == 0 { return Error(noncanonical()) }
+    }
+    d.decoded -= n
+    Ok(())
+}
+
+type Numbers {
+    by_row: Growth,
+    order: Growth,
+    seen: Map[u32, bool],
+    canonical: bool,
+}
+
+fn numbers() -> Numbers {
+    Numbers(by_row: growth(), order: growth(), seen: map.new(), canonical: true)
+}
+
+fn visit(mut seen: Numbers, id: u32, mut d: Debit) -> Result[bool, AdmissionError] {
+    let idx: u64 = int.widen(id)
+    if idx >= seen.by_row.len {
+        let n = idx + 1 - seen.by_row.len
+        reserve_rows(mut d, mut seen.by_row, n, 8)?
+    }
+    if let Some(_) = map.get(seen.seen, id) { return Ok(false) }
+    if idx != seen.order.len { seen.canonical = false }
+    reserve_rows(mut d, mut seen.order, 1, 8)?
+    map.insert(mut seen.seen, id, true)
+    Ok(true)
+}
+
+fn ordered_all(seen: Numbers, n: u64) -> bool {
+    seen.canonical && seen.order.len == n
+}
+
+fn push_successor(mut pending: List[u32], mut g: Growth, id: u32, mut d: Debit) -> Result[(), AdmissionError] {
+    reserve_rows(mut d, mut g, 1, 4)?
+    list.push(mut pending, id)
+    Ok(())
+}
+
+// Depth-first numbering includes failure successors before the terminator.
+// Push in wire order and reverse just this block's suffix.
+fn block_order(b: LocalBody, mut d: Debit) -> Result[bool, AdmissionError] {
+    let mut pending: List[u32] = list.new()
+    let mut g = growth()
+    let mut blocks = numbers()
+    let mut defs = numbers()
+    push_successor(mut pending, mut g, 0, mut d)?
+    while let Some(id) = list.pop(mut pending) {
+        g.len -= 1
+        if !visit(mut blocks, id, mut d)? { continue }
+        let block = view b.blocks[int.widen(id)]
+        for p in block.params.refs { let _ = visit(mut defs, p.id, mut d)? }
+        let start = g.len
+        for i in block.insts.start .. block.insts.end {
+            for v in result_refs(b, i) { let _ = visit(mut defs, v.id, mut d)? }
+            let inst = view b.instructions[i]
+            let operands = if inst.opcode == 17 {
+                view b.calls[int.widen(inst.operands.refs[0].id)].row.refs
+            } else {
+                view inst.operands.refs
+            }
+            for link in operands {
+                if link.kind == BlockRef {
+                    push_successor(mut pending, mut g, link.id, mut d)?
+                }
+            }
+        }
+        for link in block.term.row.refs {
+            if link.kind == EdgeRef {
+                let edge = view b.edges[int.widen(link.id)]
+                push_successor(mut pending, mut g, edge.refs[0].id, mut d)?
+            } else if link.kind == BlockRef {
+                push_successor(mut pending, mut g, link.id, mut d)?
+            }
+        }
+        for i in 0u64 .. (g.len - start) / 2 {
+            list.swap(mut pending, start + i, g.len - 1 - i)
+        }
+    }
+    charge(mut d, blocks.order.len * 8)?
+    Ok(ordered_all(blocks, list.len(b.blocks)) && ordered_all(defs, list.len(b.values)))
+}
+
+fn canonical_definitions(m: Module, mut d: Debit) -> Result[(), AdmissionError] {
+    if list.is_empty(m.functions) { return Error(noncanonical()) }
+    if let None = view m.functions[0].body { return Error(noncanonical()) }
+    for f in m.functions {
+        if let Some(b) = view f.body { definitions(b, mut d)? }
+    }
+    Ok(())
+}
+
+fn function_shape(b: LocalBody) -> FunctionShape {
+    let mut branches: List[bool] = list.new()
+    for block in b.blocks {
+        list.push(mut branches, block.term.opcode == 1 || block.term.opcode == 2)
+    }
+    let mut ptrs: List[u32] = list.new()
+    for param in b.blocks[0].params.refs {
+        if b.lanes[int.widen(param.id)] == 12 { list.push(mut ptrs, param.id) }
+    }
+    FunctionShape(instructions: list.len(b.instructions), can_decide: take branches,
+        calls: list.len(b.calls), edges: list.len(b.edges), pointer_parameters: take ptrs)
+}
+
+pub fn decode_annex(raw: Bytes, m: Module, mut d: Debit) -> Result[Annex, AdmissionError] {
+    let a = annex_frame(raw, list.len(m.functions), mut d)?
+    if list.is_empty(m.functions) { return Error(mismatch()) }
+    let argc = m.tables.signatures[int.widen(m.functions[0].signature)].parameter_count
+    let mut shapes: List[Option[FunctionShape]] = list.new()
+    for f in m.functions {
+        if let Some(b) = view f.body {
+            list.push(mut shapes, Some(function_shape(b)))
+        } else {
+            list.push(mut shapes, None)
+        }
+    }
+    match_annex(a, argc, shapes)?
+    Ok(take a)
+}
