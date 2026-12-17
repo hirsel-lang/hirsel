@@ -1071,6 +1071,10 @@ crosses to another unit, in an item, an entry or a helper's result. The rules, a
   survives as kind 5. So a helper's result that holds a TCP socket adds no survivor, and the
   helper-end take keeps the survivor list as it is.
 
+An inherited stream such as the private Front session has no recorded TCP origin.
+Sending it across units while recording stops the run with `RecordingUnsupported`
+before the stream leaves its owner. The recording prefix has no root END.
+
 A `UdpSocket` crosses under recording too, and a value holding one is cut (`HANDLE`) rather
 than written. The receiving unit's reads are checked from its own stream
 ([Replay of a run with helpers](#replay-of-a-run-with-helpers)): the arrival's snapshot,

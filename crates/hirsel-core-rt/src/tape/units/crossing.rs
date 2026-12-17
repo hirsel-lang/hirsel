@@ -100,6 +100,15 @@ pub(crate) fn depart(provider: &Provider, key: u64, handle: u64) -> Option<Box<D
     }
     let live = state.live.as_mut()?;
     let ordinal = ordinal_of(handle);
+    let snapshot = live.sockets.get(&ordinal).copied();
+    if snapshot.is_none() && live.grants.contains_key(&ordinal) && live.recording() {
+        // An inherited stream has no TCP snapshot. Preserve the prefix without an END.
+        drop(state);
+        tasks::detach_tape(super::Group::root(cell, generation));
+        let _ = lifetime::finish(cell, generation, lifetime::Seal::Unsealed);
+        writer::flush();
+        stop_static(b"RecordingUnsupported");
+    }
     let inner = live.objects.get_mut(ordinal.checked_sub(1)?)?.inner.take();
     if inner.is_none() && live.side.mode() != Mode::Replay {
         return None;
@@ -110,7 +119,7 @@ pub(crate) fn depart(provider: &Provider, key: u64, handle: u64) -> Option<Box<D
         generation,
         ordinal,
         source: inner.map(|i| i.provider),
-        snapshot: live.sockets.get(&ordinal).copied(),
+        snapshot,
         arrival: None,
     }))
 }
@@ -267,4 +276,87 @@ pub(in crate::tape) fn arrived(
             Some((at, generation, ordinal))
         });
     result
+}
+
+#[test]
+fn inherited_front_stream_refuses_before_unit_transfer() {
+    use crate::tape::tests::{REVISION, Store, expect, header};
+    use hirsel_rt_host::host_file::Files;
+    use hirsel_rt_kernel::{
+        Context, causes, context,
+        recording::group::Group,
+        run_stop::{EndReason, Execution, ExecutionScope},
+    };
+    use std::{io::Read, os::unix::net::UnixStream, sync::Arc};
+
+    unsafe extern "C" fn transfer(c: *mut Context, _: *mut u8, input: *mut u8) -> u8 {
+        // SAFETY: the root owns this socket and its registry until the transfer.
+        unsafe {
+            tasks::attach_tape(input.cast::<Group>().read_unaligned());
+            let key = managed::take_front(c);
+            let _ = unit::files::detach((*c).host_files.open(), &[key]);
+        }
+        1
+    }
+
+    let execution = Execution::contained();
+    // SAFETY: the execution outlives the scheduled root.
+    let _scope = unsafe { ExecutionScope::enter(&execution) };
+    let mut store = Store::default();
+    let dir = store.dir();
+    // SAFETY: the store and provider remain pinned until the tape closes.
+    let (tape, _) = unsafe {
+        Tape::open(
+            REVISION,
+            dir,
+            b"t",
+            Mode::Record,
+            &header(REVISION),
+            &expect(),
+        )
+    }
+    .unwrap();
+    let mut files = Files::default();
+    let (_launcher, front) = UnixStream::pair().unwrap();
+    let mut group = tape.group();
+    let tape = Arc::new(tape);
+    files.managed_front = Some((tape.clone(), Some(front.into())));
+    let mut stderr = Vec::new();
+    let mut config = crate::provider_tests::config(ptr::null(), 0, &mut stderr);
+    config.provider = &dir.0;
+    let mut ctx = context::new(1 << 20);
+    ctx.run = &config;
+    ctx.host_files = files.handle().into();
+    causes::task_start(&mut ctx).unwrap();
+    // SAFETY: the root receives the pinned tape group and writes no result.
+    let stopped = unsafe {
+        tasks::run_root_contained(
+            &mut ctx,
+            transfer,
+            (&raw mut group).cast(),
+            ptr::null_mut(),
+            size_of::<Group>(),
+            0,
+            Default::default(),
+        )
+    };
+    assert!(
+        matches!(stopped, Err(EndReason::RunStop(stop)) if stop.name() == "RecordingUnsupported"),
+        "{stopped:?}"
+    );
+    assert_eq!(files.sockets.len(), 1);
+    let tape = Arc::into_inner(tape).unwrap();
+    assert_eq!(tape.end(&Ending::returned(&[])), Err(Fault::Ended));
+    let mut bytes = store.file();
+    let (mut blocks, _) = Blocks::open(|buf| bytes.read(buf)).unwrap();
+    let (flags, payload) = blocks.next(|buf| bytes.read(buf)).unwrap().unwrap();
+    assert_eq!(flags, 0);
+    assert!(matches!(
+        Decoder::default().block(payload, false).unwrap().as_slice(),
+        [Frame::Grant {
+            body: GrantBody::Bare(BareGrant::Net),
+            ..
+        }]
+    ));
+    assert!(bytes.is_empty());
 }
