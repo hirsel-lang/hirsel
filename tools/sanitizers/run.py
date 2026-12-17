@@ -219,12 +219,12 @@ SUITES: tuple[Suite, ...] = (
     Suite(
         tool="asan",
         crate="hirsel-cli",
-        name="hirsel-cli::cli_dx",
-        package="hirsel-cli",
+        name="hirsel-cli-bin::cli_dx",
+        package="hirsel-cli-bin",
         target_args=("--test", "cli_dx"),
         no_default_features=True,
         needs_llvm_symlink=True,
-        cwd_rel="crates/hirsel-cli",
+        cwd_rel="crates/hirsel-cli-bin",
     ),
     Suite(
         tool="asan",
@@ -402,12 +402,12 @@ SUITES: tuple[Suite, ...] = (
     Suite(
         tool="tsan",
         crate="hirsel-cli",
-        name="hirsel-cli::cli_dx",
-        package="hirsel-cli",
+        name="hirsel-cli-bin::cli_dx",
+        package="hirsel-cli-bin",
         target_args=("--test", "cli_dx"),
         no_default_features=True,
         needs_llvm_symlink=True,
-        cwd_rel="crates/hirsel-cli",
+        cwd_rel="crates/hirsel-cli-bin",
     ),
     Suite(
         tool="tsan",
