@@ -1,5 +1,5 @@
 use super::*;
-use crate::call::{Entry, catalog, session::Cancel};
+use crate::call::{Entry, session::Cancel};
 use hirsel_cli_args::McpOption;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -73,27 +73,16 @@ impl Session {
                 selection,
                 offer,
             )?;
-            let kind = match offer.kind {
-                Kind::Compute => catalog::Kind::Compute,
-                Kind::Query => catalog::Kind::Query,
-                Kind::Transact => catalog::Kind::Transact,
-                _ => return Err("unsupported App tool".into()),
-            };
-            let recovery = match offer.recovery {
-                None => None,
-                Some(Recovery::Recovered) => Some(hirsel_sdk::Recovery::Recovered),
-                Some(Recovery::Unrecovered) => Some(hirsel_sdk::Recovery::Unrecovered),
-                _ => return Err("unsupported App recovery".into()),
-            };
+            let entry = contract(offer)?;
             exposed.push(Entry {
                 key: hirsel_sdk::ExportKey::from_identity(&selection.identity)?,
-                kind,
+                kind: entry.kind,
                 identity: selection.identity.clone(),
                 args,
                 result,
                 args_fp: offer.args_fp.to_string(),
                 result_fp: offer.result_fp.to_string(),
-                recovery,
+                recovery: entry.recovery,
                 slots: Vec::new(),
                 retention: None,
                 room: None,

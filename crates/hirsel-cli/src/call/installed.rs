@@ -57,13 +57,8 @@ fn approved<'a>(
     };
     let offer = app::select_offer(&page.scope.member, &page.projection.offers, wanted, binding)
         .map_err(|e| format!("invalid App selection: {e:?}"))?;
-    match (offer.kind, offer.recovery) {
-        (Kind::Compute | Kind::Query, None)
-        | (Kind::Transact, Some(Recovery::Recovered | Recovery::Unrecovered)) => {
-            Ok((selection, offer))
-        }
-        _ => Err("unsupported App permission kind or recovery".into()),
-    }
+    contract(offer)?;
+    Ok((selection, offer))
 }
 
 fn start(host: &Target, selections: &[AppSelection]) -> Result<AppGrant, Error> {
@@ -116,11 +111,41 @@ fn schemas(
         || schema.offer != *offer
         || schema.member != page.projection.member
         || schema.member.executable.len() != 32
-        || !offer.matches_schemas(&schema.args, &schema.result)
     {
         return Err("schema differs from approved App operation".into());
     }
-    Ok((Schema::read(&schema.args)?, Schema::read(&schema.result)?))
+    codecs(offer, &schema.args, &schema.result)
+}
+
+fn contract(offer: &PermissionOffer) -> Result<hirsel_sdk::ExportContract<'_>, Error> {
+    use hirsel_sdk::{EntryKind, ExportContract};
+    let (kind, recovery) = match (offer.kind, offer.recovery) {
+        (Kind::Compute, None) => (EntryKind::Compute, None),
+        (Kind::Query, None) => (EntryKind::Query, None),
+        (Kind::Transact, Some(Recovery::Recovered)) => {
+            (EntryKind::Transact, Some(hirsel_sdk::Recovery::Recovered))
+        }
+        (Kind::Transact, Some(Recovery::Unrecovered)) => {
+            (EntryKind::Transact, Some(hirsel_sdk::Recovery::Unrecovered))
+        }
+        _ => return Err("unsupported App permission kind or recovery".into()),
+    };
+    Ok(ExportContract {
+        identity: &offer.identity,
+        kind,
+        recovery,
+        args_fp: offer.args_fp,
+        result_fp: offer.result_fp,
+        reply_max: offer.reply_max,
+    })
+}
+
+fn codecs(offer: &PermissionOffer, args: &[u8], result: &[u8]) -> Result<(Schema, Schema), Error> {
+    let (args, binding) = contract(offer)?.read_schema(args, result)?;
+    if !binding.slots().is_empty() {
+        return Err("installed App queries require a slot-free declaration".into());
+    }
+    Ok((args, binding.result().clone()))
 }
 
 fn invoke(
@@ -421,6 +446,23 @@ mod tests {
         current.projection.offers.clear();
         assert!(approved(&current, 17, selected).is_err());
         assert_eq!(describe(17, current).unwrap()["offers"], json!([]));
+    }
+
+    #[test]
+    fn installed_query_checks_the_whole_wrapper_before_decoding_its_value() {
+        let mut offer = page().projection.offers.remove(0);
+        offer.kind = Kind::Query;
+        offer.result_fp = 12732478069573859655;
+        let scalar = [3, 0, 0, 0, 0, 6];
+        let query = [6, 0, 0, 0, 3, 0, 0, 0, 0, 6, 0, 0, 0, 0];
+        let (_, value) = codecs(&offer, &scalar, &query).unwrap();
+        assert_eq!(value.root(), &json!([6]));
+        assert!(codecs(&offer, &scalar, &scalar).is_err());
+        let mut drift = query;
+        drift[10] = 1;
+        assert!(codecs(&offer, &scalar, &drift).is_err());
+        offer.result_fp = offer.args_fp;
+        assert!(codecs(&offer, &scalar, &scalar).is_err());
     }
 
     #[test]
