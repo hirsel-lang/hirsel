@@ -630,10 +630,63 @@ can request local founder placement, which also verifies its Catalog attestation
   no budget scores on its count alone. Scores use parts per million. At or above
   `fleet.place.score_max_ppm`, the node is ineligible. Below `fleet.place.score_prefer_ppm`,
   Fleet prefers a node that already holds the same named pool. A Process has no neighbours.
-  Within each preference, the lowest score wins, then the lowest node id. The catalog stamps
+  Drain, recovery and explicit moves break ties within each preference by the lowest
+  score and then the lowest node id. The catalog stamps
   the effective Room on the Placement or signed want. Fleet persists it on the Place row
   across moves and reconstructs per-node pool membership with the slot counts. A Place
   with no destination stays on the draining node and the drain stays incomplete.
+- **New durable placement.** Intersect mandatory sites and approved targets with the
+  existing admission, hard affinity, slot, dedicated core, network and Store requirements.
+  A volatile observation can exclude an option but cannot grant a right. Keep explicit
+  targets and hard anchors authoritative. Among eligible destinations preserve soft anchor
+  preference, then pool preference. Compare completion cost within the winning tier, then
+  load score, then node id. If any member of that tier lacks comparable evidence, compare
+  the entire tier on load score and node id alone. An incomplete lower tier has no effect.
+  The controller consumes a volatile input for one exact Placement. The durable receipt
+  takes precedence on retry, including when a reply was lost and costs have reversed.
+  Reconciliation never recommends a move. A local preview and a live evaluation on the
+  same input page report the same result, including basis, target incarnation or refusal.
+  The trace records the request alias, Place, policy and snapshot revisions, window end,
+  observation time and sorted eligible candidates. A replay refers to the original verdict
+  without collecting another page. Preview cannot issue a grant or write to the Store.
+  - **Domain capacity.** When required by the reviewed policy, each mandatory site must
+    have eligible residual capacity in its roster failure domain. Check the surviving slot
+    floor after loss of any one domain by subtracting the largest domain from the total.
+    Count free slots after reservations, eligibility, scoring limits and Store checks.
+    Never infer a domain from a host id or grant a location preference from these checks.
+  - **Slot accounting.** The controller charges one slot per node and Place. Several
+    incoming permits for that pair share one reservation. An unseated fork is reserved.
+    Incumbents and seated forks occupy a spent slot until release. Trace each transition
+    with its Place, node, cause and unit count. Rebuild occupied and reserved counts on
+    reopen and reconcile against independently supplied funding. An uncertain slot stays
+    stranded. A witness alone cannot establish funding after restart.
+  - **Completion cost v1.** Compare the same complete 30-second demand window on the
+    controller boot clock, less than one window old. Use the same policy and snapshot
+    revisions, Place and caller class counts, and each target's current incarnation.
+    Sum the estimated nanoseconds for each serial leg and wait for the slowest parallel
+    branch at each barrier. Include setup, RTT per exchange, bytes divided by useful
+    bytes per second rounded up, queue unless already measured, service, Front and Store
+    operations on the actual path. Weight each class by its observed request count.
+    Saturate sums and products. Missing, stale, incomplete and saturated costs are unknown.
+  - **Existing assignments.** Advice requires three consecutive complete 30-second
+    windows with positive net benefit in each. Each window must save more than one third
+    of the transfer, setup, expected interruption and transient duplication cost.
+    Charge that cost once over the 90-second horizon. Prefer permitted, fresh readers
+    and eligible stateless work to moving a writer. Compare the entire closed hard
+    affinity unit, including its resources, Front and Store paths. Advice issues no
+    permit and does not change any route, grant or writer. Explicit move, drain and
+    recovery retain their own admission and fencing.
+  - **Failure requirements.** Bind Store reachability to the current Store, Place,
+    head epoch, holder and verified connection to that holder. A delayed loss for an
+    older connection cannot invalidate its replacement. Check each required removal
+    separately for current sessions, fresh bootstrap, control renewal, reads, writes,
+    placement and publication. Dependency identities distinguish host domain, shared
+    access path, overlay, contact, relay, Front, controller, Store route and storage
+    domain. A bootstrap contact need not carry an active session. Charge simultaneous
+    requirements against each surviving reservation together. Host-loss tolerance
+    requires a second feasible destination independent of the lost domain. Refuse an
+    arrangement with insufficient capacity, unknown dependencies on a required leg or
+    an unmet goal.
 - **Co-location affinity.** A Place may declare a deployment co-location edge (`PlaceAffinity`)
   to an approved anchor Place (`anchor > 0`, `anchor != place`) with one of three strengths:
   `PreferSameHost` (best effort), `RequireSameHost` (hard same-host co-location), or

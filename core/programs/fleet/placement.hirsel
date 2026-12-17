@@ -1,3 +1,20 @@
+pub fn measured_step(
+    role: fleet_kernel.placement.Role,
+    leg: completion_cost.cost.Leg,
+) -> fleet_kernel.placement.Step {
+    fleet_kernel.placement.Step(role, ns: completion_cost.cost.estimate(leg))
+}
+
+// One volatile observation for the next command. Never part of the receipt
+// or a source of placement authority. A mismatched command cannot consume it
+// as evidence, even when it reuses the same request ID.
+pub type PlacementInput {
+    request_alias: u64,
+    plan_digest: u64,
+    command: platform.operator.Placement,
+    plan: fleet_kernel.placement.Plan
+}
+
 pub type PlacementReceipt: codec + send {
     command: platform.operator.Placement,
     verdict: Result[(u64, u64), MoveError]
@@ -22,7 +39,7 @@ fn placement_capacity(
     m: fleet_kernel.roster.Member,
     demand: platform.operator.NetAllowances,
     cores: u32,
-) -> Result[(u64, u64), MoveError] {
+) -> Result[(u64, Option[fleet_kernel.roster.Domain]), MoveError] {
     if m.status != Serving {
         return Error(TargetNotServing)
     }
@@ -48,7 +65,7 @@ fn placement_capacity(
     if used >= slots {
         return Error(TargetFull)
     }
-    Ok((used, slots - used))
+    Ok((slots - used, m.failure_domain))
 }
 
 fn placement_incarnation(c: Control, m: fleet_kernel.roster.Member) -> u64 {
@@ -60,10 +77,39 @@ fn placement_incarnation(c: Control, m: fleet_kernel.roster.Member) -> u64 {
     m.incarnation
 }
 
-fn placement_target(
+fn pinned_target(
     c: Control,
     hub: host_links.HostLinks,
+    member: fleet_kernel.roster.Member,
+    free: u64,
+    plan: Option[fleet_kernel.placement.Plan],
+) -> Result[(u64, u64), MoveError] {
+    let incarnation = placement_incarnation(c, member)
+    if let Some(evidence) = view plan {
+        let target = fleet_kernel.survival.Target(node: member.node, incarnation)
+        let mut eligible: Map[fleet_kernel.survival.Target, bool] = map.new()
+        map.insert(mut eligible, target, true)
+        let v = candidate(
+            score_view_prefer(c, hub, member.node, Process, None),
+            incarnation,
+            free,
+            member.failure_domain,
+        )
+        let now = host_links.boot_now(hub)
+        if !fleet_kernel.placement.domains_fit(evidence, [v], eligible, now)
+            || !fleet_kernel.placement.feasible(evidence, target, eligible, now) {
+            return Error(TargetUnhealthy)
+        }
+    }
+    Ok((member.node, incarnation))
+}
+
+fn placement_target(
+    mut c: Control,
+    hub: host_links.HostLinks,
     command: platform.operator.Placement,
+    plan: Option[fleet_kernel.placement.Plan],
+    identity: Option[DecisionIdentity],
     leaving: Option[u64],
     room: runner.ResolvedRoom,
     preferred: Option[u64],
@@ -91,8 +137,8 @@ fn placement_target(
         let Some(m) = host_links.member(hub, req) else {
             return Error(TargetNotServing)
         }
-        let _ = placement_capacity(c, hub, m, demand, cores)?
-        return Ok((m.node, placement_incarnation(c, m)))
+        let (free, _) = placement_capacity(c, hub, m, demand, cores)?
+        return pinned_target(c, hub, m, free, plan)
     }
     if let Some(nodes) = command.allowed {
         if list.len(nodes) == 1 {
@@ -105,11 +151,11 @@ fn placement_target(
             let Some(m) = host_links.member(hub, nodes[0]) else {
                 return Error(TargetNotServing)
             }
-            let _ = placement_capacity(c, hub, m, demand, cores)?
-            return Ok((m.node, placement_incarnation(c, m)))
+            let (free, _) = placement_capacity(c, hub, m, demand, cores)?
+            return pinned_target(c, hub, m, free, plan)
         }
     }
-    let mut views: List[ScoreView] = list.new()
+    let mut views: List[fleet_kernel.placement.Candidate] = list.new()
     let mut saw_core_allowance = false
     let mut saw_net_allowance = false
     let mut saw_target_full = false
@@ -124,7 +170,10 @@ fn placement_target(
             }
         }
         match placement_capacity(c, hub, m, demand, cores) {
-            Ok(_) => list.push(mut views, score_view_prefer(c, hub, m.node, room, preferred)),
+            Ok((free, domain)) => {
+                let v = score_view_prefer(c, hub, m.node, room, preferred)
+                list.push(mut views, candidate(v, placement_incarnation(c, m), free, domain))
+            },
             Error(CoreAllowance) => {
                 saw_core_allowance = true
             },
@@ -140,27 +189,33 @@ fn placement_target(
             Error(_) => (),
         }
     }
-    let Some(
-        node,
-    ) = lowest_score(views, c.place_host_max, c.score_prefer_ppm, c.score_max_ppm) else {
-        if saw_core_allowance {
-            return Error(CoreAllowance)
-        }
-        if saw_net_allowance {
-            return Error(NetAllowance)
-        }
-        if saw_target_full {
-            return Error(TargetFull)
-        }
-        if saw_net_capability {
-            return Error(NetCapability)
-        }
-        return Error(TargetFull)
+    let reason: MoveError = if saw_core_allowance {
+        CoreAllowance
+    } else if saw_net_allowance {
+        NetAllowance
+    } else if saw_target_full {
+        TargetFull
+    } else if saw_net_capability {
+        NetCapability
+    } else {
+        TargetFull
     }
-    let Some(m) = host_links.member(hub, node) else {
-        return Error(TargetNotServing)
+    let now = host_links.boot_now(hub)
+    let evaluation = fleet_kernel.placement.evaluate(
+        views,
+        score_limits(c),
+        plan,
+        now,
+        option.is_some(identity),
+    )
+    let selected = evaluation.target
+    if let Some(key) = identity {
+        c.placement_decision = Some(projected(key, Live, now, take evaluation, reason))
     }
-    Ok((node, placement_incarnation(c, m)))
+    let Some(target) = selected else {
+        return Error(take reason)
+    }
+    Ok((target.node, target.incarnation))
 }
 
 type PlacementEdit {
@@ -175,6 +230,8 @@ fn plan_placement(
     mut db: store.Db,
     hub: host_links.HostLinks,
     command: platform.operator.Placement,
+    plan: Option[fleet_kernel.placement.Plan],
+    identity: Option[DecisionIdentity],
 ) -> Result[PlacementEdit, MoveError] waits {
     if platform.operator.dedicated(command.core_allowances) > 0 {
         match view command.room {
@@ -225,9 +282,11 @@ fn plan_placement(
         }
         let (preferred, required) = resolve_single_move_affinity(c, db, command.place, current)?
         let target = placement_target(
-            c,
+            mut c,
             hub,
             command,
+            None,
+            None,
             Some(current.kernel.incumbent_node),
             current.room,
             preferred,
@@ -258,7 +317,18 @@ fn plan_placement(
         preferred,
         required,
     ) = resolve_new_placement_affinity(c, db, command.place, command.room, command.affinity)?
-    let target = placement_target(c, hub, command, None, command.room, preferred, required, demand)?
+    let target = placement_target(
+        mut c,
+        hub,
+        command,
+        plan,
+        identity,
+        None,
+        command.room,
+        preferred,
+        required,
+        demand,
+    )?
     let (
         take row,
         take sent,
@@ -329,6 +399,17 @@ fn turn_staged(turn: PlaceTurn) -> bool noalloc {
     list.len(turn.placed) > 0
 }
 
+pub fn replay_placement(
+    earlier: PlacementReceipt,
+    command: platform.operator.Placement,
+) -> Result[(u64, u64), MoveError] {
+    if earlier.command != command {
+        Error(PlacementConflict)
+    } else {
+        clone(earlier.verdict)
+    }
+}
+
 fn placement_commit(
     mut c: Control,
     mut d: Deliveries,
@@ -336,6 +417,8 @@ fn placement_commit(
     hub: host_links.HostLinks,
     command: platform.operator.Placement,
 ) -> Result[Placed, MoveError] waits {
+    c.placement_decision = None
+    let input = replace(mut c.placement_input, None)
     if list.len(command.request) != 16 {
         return Ok(Placed(
             ticket: None,
@@ -349,10 +432,17 @@ fn placement_commit(
     let found = store.get(reader, store.snapshot(db), d.tables.placements, command.request)
         ?=> |_| Storage
     if let Some(take earlier) = take found {
-        let verdict: Result[(u64, u64), MoveError] = if earlier.command != command {
-            Error(PlacementConflict)
-        } else {
-            clone(earlier.verdict)
+        let verdict = replay_placement(earlier, command)
+        if let Some(facts) = view input {
+            if facts.command == command {
+                c
+                    .placement_decision = Some(replay_decision(
+                    earlier,
+                    command,
+                    facts.request_alias,
+                    host_links.boot_now(hub),
+                ))
+            }
         }
         return Ok(Placed(
             ticket: None,
@@ -379,7 +469,24 @@ fn placement_commit(
     if store.get(reader, store.snapshot(db), d.tables.catalog_keys, c.me) ?=> |_| Storage != None {
         let _ = founder_enroll(mut c, d, mut db, hub)
     }
-    let prepared = plan_placement(mut c, mut d, mut db, hub, command)
+    let identity = match view input {
+        Some(
+            facts,
+        ) if facts.command == command && !command.move_existing => Some(decision_identity(facts)),
+        _ => None,
+    }
+    let prepared: Result[PlacementEdit, MoveError] = match take input {
+        Some(PlacementInput(plan: take plan, ..)) => {
+            if identity == None {
+                Error(InvalidRequest)
+            } else if !current_tenures(c, db, plan.policy)? {
+                Error(TargetUnhealthy)
+            } else {
+                plan_placement(mut c, mut d, mut db, hub, command, Some(take plan), identity)
+            }
+        },
+        None => plan_placement(mut c, mut d, mut db, hub, command, None, None),
+    }
     let (
         take edit,
         verdict,
@@ -399,6 +506,31 @@ fn placement_commit(
             want: None,
         )),
         Error(e) => (None, Error(clone(e))),
+    }
+    if let Some(key) = identity {
+        if option.is_none(c.placement_decision) {
+            let (
+                take decision,
+                take candidates,
+            ): (DecisionResult, List[fleet_kernel.survival.Target]) = match view verdict {
+                Error(reason) => (Refused(clone(reason)), list.new()),
+                Ok(
+                    (node, inc),
+                ) => (
+                    Selected(node, inc, Pinned),
+                    [fleet_kernel.survival.Target(node, incarnation: inc)],
+                ),
+            }
+            c
+                .placement_decision = Some(PlacementDecision(
+                identity: key,
+                mode: Live,
+                boot_now: host_links.boot_now(hub),
+                candidates: take candidates,
+                decision: take decision,
+                replayed: false,
+            ))
+        }
     }
     let receipt = PlacementReceipt(command: clone(command), verdict: clone(verdict))
     let write: PlaceWrite = match edit {
@@ -1130,4 +1262,52 @@ pub fn place_pump(
     founder_registration(mut d, mut c, mut db, net, clock, incarnation)
         ?=> |why| "placement pump: \(why)"
     Ok(())
+}
+
+// This read-only entry point neither stages permits nor runs a placement
+// command. Count all live partners, including inbound edges and cold rows.
+pub fn placement_advice(
+    c: Control,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    place: u64,
+    review: fleet_kernel.placement.Review,
+) -> Result[Option[fleet_kernel.placement.Advice], MoveError] waits {
+    let unit = hard_unit_places(c, db, place)?
+    if list.len(unit) == 0 || unit != review.unit || !current_tenures(c, db, review.plan.policy)? {
+        return Ok(None)
+    }
+    for p in unit {
+        let Some(tenure) = map.get(review.plan.policy.tenures, p) else {
+            return Ok(None)
+        }
+        if tenure.holder != review.incumbent {
+            return Ok(None)
+        }
+    }
+    let Some((demand, cores)) = unit_demand_for(c, db, unit)? else {
+        return Ok(None)
+    }
+    let mut capacity: Map[fleet_kernel.survival.Target, bool] = map.new()
+    let mut views: List[fleet_kernel.placement.Candidate] = list.new()
+    for (target, _) in review.plan.sites {
+        let Some(m) = host_links.member(hub, target.node) else {
+            continue
+        }
+        if placement_incarnation(c, m) != target.incarnation {
+            continue
+        }
+        if let Ok((free, domain)) = placement_capacity(c, hub, m, demand, cores) {
+            if free >= list.len(unit) {
+                let v = score_view_prefer(c, hub, m.node, Process, None)
+                list.push(mut views, candidate(v, target.incarnation, free, domain))
+                map.insert(mut capacity, target, true)
+            }
+        }
+    }
+    let now = host_links.boot_now(hub)
+    if !fleet_kernel.placement.domains_fit(review.plan, views, capacity, now) {
+        return Ok(None)
+    }
+    Ok(fleet_kernel.placement.recommend(review, capacity, now))
 }

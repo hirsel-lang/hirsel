@@ -174,6 +174,7 @@ fn await_order(mut cl: MoveCluster, clock: Clock, random: Random, group: String,
 }
 
 fn reopen_controller(mut cl: MoveCluster, random: Random) waits {
+    let trace = replace(mut cl.control.slot_trace, None)
     live.control_detach_heads(mut cl.control)
     cl
         .control = result
@@ -188,6 +189,7 @@ fn reopen_controller(mut cl: MoveCluster, random: Random) waits {
         ),
         live.test_coordinates(),
     ))
+    cl.control.slot_trace = take trace
     law_attach_heads(mut cl.control, cl.network, cl.port, cl.key, cl.tasks, cl.clock, random)
     cl
         .deliveries = result
@@ -198,4 +200,183 @@ fn reopen_controller(mut cl: MoveCluster, random: Random) waits {
         fleet_signer(random),
     ))
     result.unwrap(live.places_open(mut cl.control, mut cl.deliveries, cl.db))
+}
+
+@test
+fn placement_retry_keeps_committed_target(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let command = placement(11, 1, None, "assign", false)
+    let (take targets, take plan, now) = observed_sites(mut cl, clock, random)
+    let load = law_views((1, 0, 0), (0, 0, 0), None)
+    let views: List[
+        fleet_kernel.placement.Candidate,
+    ] = [live.candidate(load[0], 6, 1, None), live.candidate(load[1], 7, 2, None)]
+    let limits = fleet_kernel.placement.Limits(host_max: 10, prefer_ppm: 500000, max_ppm: 1000000)
+    let mut input = live.PlacementInput(
+        plan_digest: 18,
+        request_alias: 41,
+        command: clone(command),
+        plan: take plan,
+    )
+    let preview = live.preview_placement(input, views, limits, now)
+    assert(preview.mode == Preview && preview.candidates == targets)
+    assert(live.delivery(cl.deliveries, cl.db, 1) == None)
+    cl.control.placement_input = Some(clone(input))
+    let _ = live.place_command(mut cl.control, mut cl.deliveries, mut cl.db, cl.root.hub, command)
+    let first = option.unwrap(live.delivery(cl.deliveries, cl.db, 1))
+    assert(first.order.node == 2 && first.order.incarnation == 7)
+    let recorded = option.unwrap(clone(cl.control.placement_decision))
+    assert(recorded.mode == Live && !recorded.replayed && recorded.identity == preview.identity)
+    assert(recorded.candidates == preview.candidates && recorded.decision == preview.decision)
+    let baseline = live.preview_placement(input, views, limits, recorded.boot_now)
+    let preview_record = option.unwrap(live.scheduler_decision(baseline, Some(1), 1, None))
+    let selected_record = option.unwrap(live.scheduler_decision(recorded, Some(1), 1, None))
+    assert(topology.replay.compare_placement(preview_record, selected_record, 0, 1) == None)
+    // A lost connection changes a fresh decision. Reconciliation may not
+    // use that observation, even though the original reply was lost.
+    let mut remote = option.unwrap(map.remove(mut input.plan.sites, targets[1]))
+    remote.routes = map.new()
+    map.insert(mut input.plan.sites, targets[1], take remote)
+    let faulty = live.preview_placement(input, views, limits, now)
+    assert(faulty.candidates == [targets[0]] && faulty.decision != recorded.decision)
+    cl.control.placement_input = Some(take input)
+    let retried = live.place_command(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        cl.root.hub,
+        command,
+    )
+    assert(retried == Ok((2u64, 7u64)))
+    let retry = option.unwrap(clone(cl.control.placement_decision))
+    assert(retry.replayed && retry.mode == Live && retry.identity.request_alias == 41)
+    assert(retry.identity.revision == None && retry.identity.end_boot_ns == None)
+    assert(retry.decision == Reconciled(Ok((2u64, 7u64))) && list.len(retry.candidates) == 0)
+    let reconciled = option
+        .unwrap(live.scheduler_decision(retry, None, 1, Some(clone(selected_record))))
+    assert(topology.replay.compare_placement(preview_record, reconciled, 0, 0) == None)
+    assert(topology.replay.compare_placement(preview_record, reconciled, 0, 1) == Some(Effect))
+    let mut broken = clone(reconciled)
+    broken.decision = Reconciled(selected_record.identity, Selected(1, 6, Load))
+    assert(topology.replay.compare_placement(preview_record, broken, 0, 0) == Some(Intent))
+    let after = option.unwrap(live.delivery(cl.deliveries, cl.db, 1))
+    assert(after.order == first.order && after.signature == first.signature)
+    assert(drain_of(cl, 1).incoming_permits == 0 && drain_of(cl, 2).incoming_permits == 0)
+    move_done(take cl)
+}
+
+@test
+fn placement_slot_deltas_match_reopened_permits(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let mut funded: Map[u64, u64] = map.new()
+    map.insert(mut funded, 1, PLACES)
+    map.insert(mut funded, 2, PLACES)
+    cl.control.slot_trace = Some(live.slot_trace(take funded))
+    begin_open_move(mut cl, clock, random)
+    reopen_controller(mut cl, random)
+    let mut trace = option.unwrap(replace(mut cl.control.slot_trace, None))
+    assert(list.len(trace.deltas) == 2 && list.len(trace.recovered) == 2)
+    assert(trace.deltas[0].to_state == Spent && trace.deltas[1].to_state == Reserved)
+    assert(scale_sim.slots_match(trace))
+    let _ = list.remove(mut trace.deltas, 1)
+    assert(!scale_sim.slots_match(trace))
+    move_done(take cl)
+}
+
+fn observed_sites(
+    mut cl: MoveCluster,
+    clock: Clock,
+    random: Random,
+) -> (List[fleet_kernel.survival.Target], fleet_kernel.placement.Plan, u64) waits {
+    let targets: List[
+        fleet_kernel.survival.Target,
+    ] = [
+        fleet_kernel.survival.Target(node: 1, incarnation: 6),
+        fleet_kernel.survival.Target(node: 2, incarnation: 7),
+    ]
+    let _ = seed_place(mut cl, clock, random, 8, 1)
+    let tenure = option.unwrap(result.unwrap(live.settled_tenure(cl.control, cl.db, 8)))
+    let now = host_links.boot_now(cl.root.hub)
+    let mut plan = scale_sim.triangle(targets, 2, now)
+    plan.policy.tenures = map.new()
+    map.insert(mut plan.policy.tenures, 8, tenure)
+    for target in targets {
+        let mut site = option.unwrap(map.remove(mut plan.sites, target))
+        site.routes = map.new()
+        map.insert(
+            mut site.routes,
+            8,
+            fleet_kernel.survival.StorePath(tenure, peer: tenure.holder, connection: Connected(1)),
+        )
+        map.insert(mut plan.sites, target, take site)
+    }
+    (take targets, take plan, now)
+}
+
+@test
+fn placement_domains_filter_real_control_capacity(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let (take targets, take base, _) = observed_sites(mut cl, clock, random)
+    let west = option.unwrap(fleet_kernel.roster.parse_domain("west"))
+    let east = option.unwrap(fleet_kernel.roster.parse_domain("east"))
+    let absent = option.unwrap(fleet_kernel.roster.parse_domain("north"))
+    host_links.fixture_placement_domain(mut cl.root.hub, 1, west)
+    host_links.fixture_placement_domain(mut cl.root.hub, 2, east)
+    // West has one residual slot because the backing Place is charged.
+    // East has two. The same admitted hosts pass a one-slot requirement.
+    for case in 0u64 .. 4 {
+        let mut plan = clone(base)
+        let mut goal = fleet_kernel.placement.DomainGoal(
+            mandatory: [west, east],
+            surviving_slots: 1,
+        )
+        if case == 0 {
+            let mut denied = option.unwrap(map.remove(mut plan.sites, targets[1]))
+            denied.approved = false
+            map.insert(mut plan.sites, targets[1], take denied)
+        } else if case == 1 {
+            goal.mandatory = [west, absent]
+        } else if case == 2 {
+            goal.surviving_slots = 2
+        }
+        plan.domains = Some(take goal)
+        let command = placement(int.narrow(11 + case), 1, None, "assign", false)
+        cl
+            .control
+            .placement_input = Some(live.PlacementInput(
+            plan_digest: 18,
+            request_alias: case + 1,
+            command: clone(command),
+            plan: take plan,
+        ))
+        let found = live.place_command(
+            mut cl.control,
+            mut cl.deliveries,
+            mut cl.db,
+            cl.root.hub,
+            command,
+        )
+        if case < 3 {
+            assert(found == Error(TargetFull))
+            assert(live.delivery(cl.deliveries, cl.db, 1) == None)
+        } else {
+            assert(found == Ok((2u64, 7u64)))
+        }
+    }
+    move_done(take cl)
 }

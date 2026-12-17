@@ -1,0 +1,383 @@
+pub const VERSION: u64 = 1
+
+pub const WINDOW_NS: u64 = 30000000000
+
+pub const WINDOWS: u64 = 3
+
+pub const HORIZON_NS: u64 = WINDOWS * WINDOW_NS
+
+pub const SCORE_ONE: u64 = 1000000
+
+pub type Demand {
+    requests: u64,
+    needs_store: bool,
+    needs_front: bool
+}
+
+pub type Role = Service | Store | Front
+
+pub type Step {
+    role: Role,
+    ns: u64
+}
+
+// Sequential barriers, each awaiting the slowest of its parallel branches.
+// A branch may itself contain a chain of serial operations.
+pub type Path {
+    stages: List[List[List[Step]]]
+}
+
+pub type Sample {
+    end_ns: u64,
+    complete: bool,
+    paths: Map[(u64, u64), Path]
+}
+
+pub type Window {
+    revision: survival.Revision,
+    start_ns: u64,
+    end_ns: u64,
+    complete: bool,
+    demand: Map[(u64, u64), Demand],
+    samples: Map[survival.Target, Sample]
+}
+
+pub fn path_ns(path: Path, demand: Demand) -> u64 {
+    let mut total = 0u64
+    let mut store = false
+    let mut front = false
+    let mut service = false
+    for stage in path.stages {
+        if list.len(stage) == 0 {
+            return int.U64_MAX
+        }
+        let mut slowest = 0u64
+        for branch in stage {
+            if list.len(branch) == 0 {
+                return int.U64_MAX
+            }
+            let mut serial = 0u64
+            for step in branch {
+                match step.role {
+                    Service => {
+                        service = true
+                    },
+                    Store => {
+                        store = true
+                    },
+                    Front => {
+                        front = true
+                    },
+                }
+                serial = int.saturating_add(serial, step.ns)
+            }
+            slowest = order.max(slowest, serial)
+        }
+        total = int.saturating_add(total, slowest)
+    }
+    if !service || (demand.needs_store && !store) || (demand.needs_front && !front) {
+        return int.U64_MAX
+    }
+    total
+}
+
+fn complete(window: Window, revision: survival.Revision) -> bool {
+    window.complete
+        && window.revision == revision
+        && window.end_ns >= window.start_ns
+        && window.end_ns - window.start_ns == WINDOW_NS
+        && map.len(window.demand) > 0
+}
+
+// Compare totals, not rounded means. The request counts are shared by all
+// candidates. A missing class invalidates the comparison for the entire tier.
+pub fn total_ns(window: Window, target: survival.Target) -> u64 {
+    let Some(sample) = map.get(window.samples, target) else {
+        return int.U64_MAX
+    }
+    if !sample.complete || sample.end_ns != window.end_ns || map.len(window.demand) == 0 {
+        return int.U64_MAX
+    }
+    let mut total = 0u64
+    for (key, demand) in window.demand {
+        let Some(path) = map.get(sample.paths, key) else {
+            return int.U64_MAX
+        }
+        if demand.requests == 0 {
+            return int.U64_MAX
+        }
+        let class_ns = int.saturating_mul(demand.requests, path_ns(path, demand))
+        total = int.saturating_add(total, class_ns)
+    }
+    total
+}
+
+pub type DomainGoal {
+    mandatory: List[roster.Domain],
+    surviving_slots: u64
+}
+
+pub type Plan {
+    policy: survival.Policy,
+    sites: Map[survival.Target, survival.Site],
+    backups: Map[survival.Target, survival.Target],
+    window: Option[Window],
+    domains: Option[DomainGoal]
+}
+
+pub type Candidate {
+    node: u64,
+    incarnation: u64,
+    held: u64,
+    wanted_bytes: u64,
+    capacity_bytes: u64,
+    shares_pool: bool,
+    preferred_anchor: bool,
+    failure_domain: Option[roster.Domain],
+    free_slots: u64
+}
+
+pub type Limits {
+    host_max: u64,
+    prefer_ppm: u64,
+    max_ppm: u64
+}
+
+fn load(v: Candidate, host_max: u64) -> u64 noalloc {
+    let count = int.saturating_mul(v.held, SCORE_ONE) / host_max
+    if v.capacity_bytes == 0 {
+        return count
+    }
+    order.max(count, int.saturating_mul(v.wanted_bytes, SCORE_ONE) / v.capacity_bytes)
+}
+
+pub fn feasible(
+    plan: Plan,
+    target: survival.Target,
+    eligible: Map[survival.Target, bool],
+    now: u64,
+) -> bool {
+    let Some(site) = map.get(plan.sites, target) else {
+        return false
+    }
+    if !map.get_or(eligible, target, false)
+        || survival.assess(plan.policy, site, target, now, None) != Feasible {
+        return false
+    }
+    if let Some(_) = view plan.policy.host_loss {
+        let Some(domain) = site.domain else {
+            return false
+        }
+        let Some(backup) = map.get(plan.backups, target) else {
+            return false
+        }
+        if backup.node == target.node || !map.get_or(eligible, backup, false) {
+            return false
+        }
+        let Some(other) = map.get(plan.sites, backup) else {
+            return false
+        }
+        return survival.assess(plan.policy, other, backup, now, Some(domain)) == Feasible
+    }
+    true
+}
+
+// These are residual slots from admission, never an advertised fleet total.
+// Losing the largest single domain leaves the minimum surviving capacity.
+// Domain keys used by failure witnesses must agree with the roster partition.
+pub fn domains_fit(
+    plan: Plan,
+    views: List[Candidate],
+    eligible: Map[survival.Target, bool],
+    now: u64,
+) -> bool {
+    if option.is_none(plan.domains) && option.is_none(plan.policy.host_loss) {
+        return true
+    }
+    let mut by_domain: Map[roster.Domain, u64] = map.new()
+    let mut names: Map[u64, roster.Domain] = map.new()
+    let mut ids: Map[roster.Domain, u64] = map.new()
+    let mut total = 0u64
+    let mut largest = 0u64
+    for v in views {
+        let target = survival.Target(node: v.node, incarnation: v.incarnation)
+        if !map.get_or(eligible, target, false) {
+            continue
+        }
+        let Some(site) = map.get(plan.sites, target) else {
+            continue
+        }
+        if survival.assess(plan.policy, site, target, now, None) != Feasible {
+            continue
+        }
+        let Some(domain) = v.failure_domain else {
+            return false
+        }
+        if let Some(_) = view plan.policy.host_loss {
+            let Some(id) = site.domain else {
+                return false
+            }
+            if map.get_or(names, id, domain) != domain || map.get_or(ids, domain, id) != id {
+                return false
+            }
+            map.insert(mut names, id, domain)
+            map.insert(mut ids, domain, id)
+        }
+        if v.free_slots == 0 || v.free_slots > int.U64_MAX - total {
+            return false
+        }
+        total += v.free_slots
+        let capacity = map.get_or(by_domain, domain, 0u64) + v.free_slots
+        map.insert(mut by_domain, domain, capacity)
+        largest = order.max(largest, capacity)
+    }
+    if let Some(goal) = view plan.domains {
+        for required in goal.mandatory {
+            if !map.contains(by_domain, required) {
+                return false
+            }
+        }
+        if total - largest < goal.surviving_slots {
+            return false
+        }
+    }
+    true
+}
+
+fn cost_ns(plan: Plan, target: survival.Target, now: u64) -> u64 {
+    let Some(window) = view plan.window else {
+        return int.U64_MAX
+    }
+    if !complete(window, plan.policy.revision) || !survival.fresh(now, window.end_ns, WINDOW_NS) {
+        return int.U64_MAX
+    }
+    total_ns(window, target)
+}
+
+type Rank {
+    tier: u64,
+    cost: u64,
+    score: u64,
+    target: survival.Target
+}
+
+fn lighter(a: Rank, b: Rank) -> bool noalloc {
+    a.score < b.score || (a.score == b.score && a.target.node < b.target.node)
+}
+
+pub type Basis: key = Load | Completion | Pinned
+
+pub type Evaluation: key {
+    target: Option[survival.Target],
+    basis: Basis,
+    candidates: List[survival.Target]
+}
+
+pub fn choose(views: List[Candidate], limits: Limits, plan: Option[Plan], now: u64) -> Option[u64] {
+    let result = evaluate(views, limits, plan, now, false)
+    let target = result.target?
+    Some(target.node)
+}
+
+// Keep both minima. A late missing sample must be able to undo an earlier
+// cost comparison, but missing observations in a lower tier have no effect.
+pub fn evaluate(
+    views: List[Candidate],
+    limits: Limits,
+    plan: Option[Plan],
+    now: u64,
+    project: bool,
+) -> Evaluation {
+    let mut candidates: List[survival.Target] = list.new()
+    if limits.host_max == 0 {
+        return Evaluation(target: None, basis: Load, candidates: take candidates)
+    }
+    let mut eligible: Map[survival.Target, bool] = map.new()
+    if let Some(evidence) = view plan {
+        for v in views {
+            if load(v, limits.host_max) < limits.max_ppm {
+                map.insert(
+                    mut eligible,
+                    survival.Target(node: v.node, incarnation: v.incarnation),
+                    true,
+                )
+            }
+        }
+        if !domains_fit(evidence, views, eligible, now) {
+            return Evaluation(target: None, basis: Load, candidates: take candidates)
+        }
+    }
+    let mut light: Option[Rank] = None
+    let mut fast: Option[Rank] = None
+    let mut comparable = true
+    for v in views {
+        let target = survival.Target(node: v.node, incarnation: v.incarnation)
+        let score = load(v, limits.host_max)
+        if score >= limits.max_ppm {
+            continue
+        }
+        let anchor = if v.preferred_anchor {
+            2u64
+        } else {
+            0u64
+        }
+        let reuse = if v.shares_pool && score < limits.prefer_ppm {
+            1u64
+        } else {
+            0u64
+        }
+        let tier = anchor + reuse
+        let mut cost = int.U64_MAX
+        if let Some(evidence) = view plan {
+            if !feasible(evidence, target, eligible, now) {
+                continue
+            }
+            cost = cost_ns(evidence, target, now)
+        }
+        if project {
+            list.push(mut candidates, target)
+        }
+        if let Some(prior) = light {
+            if tier < prior.tier {
+                continue
+            }
+        }
+        let row = Rank(tier, cost, score, target)
+        match light {
+            Some(prior) if prior.tier == tier => {
+                if lighter(row, prior) {
+                    light = Some(row)
+                }
+                if let Some(best) = fast {
+                    if cost < best.cost || (cost == best.cost && lighter(row, best)) {
+                        fast = Some(row)
+                    }
+                }
+            },
+            _ => {
+                light = Some(row)
+                fast = Some(row)
+                comparable = true
+            },
+        }
+        comparable = comparable && cost != int.U64_MAX
+    }
+    let best = if comparable {
+        fast
+    } else {
+        light
+    }
+    if project {
+        std.list.sort_ordered(mut candidates)
+    }
+    let target = match best {
+        Some(row) => Some(row.target),
+        None => None,
+    }
+    let basis: Basis = if comparable && target != None {
+        Completion
+    } else {
+        Load
+    }
+    Evaluation(target, basis, candidates: take candidates)
+}

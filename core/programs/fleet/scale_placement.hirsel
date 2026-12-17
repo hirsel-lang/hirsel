@@ -1,0 +1,320 @@
+fn network_leg(role: fleet_kernel.placement.Role, ms: u64) -> fleet_kernel.placement.Step {
+    live.measured_step(
+        role,
+        completion_cost.cost.Leg(
+            setup_ns: 0,
+            rtt_ns: ms * NS_PER_MS,
+            exchanges: 1,
+            bytes: 0,
+            bytes_per_second: 0,
+            queue_ns: 0,
+            queue_included: false,
+            service_ns: 0,
+            store_ns: 0,
+        ),
+    )
+}
+
+pub fn triangle(
+    targets: List[fleet_kernel.survival.Target],
+    near_store: u64,
+    now: u64,
+) -> fleet_kernel.placement.Plan {
+    let revision = fleet_kernel.survival.Revision(
+        snapshot: 1,
+        policy: fleet_kernel.placement.VERSION,
+    )
+    let tenure = fleet_kernel.survival.Tenure(
+        store_id: (1, 2),
+        head: fleet_kernel.move_kernel.HeadPair(
+            epoch: 1,
+            holder: fleet_kernel.move_kernel.id16_from_u64(1),
+        ),
+        holder: targets[0],
+    )
+    let mut policy = fleet_kernel.survival.Policy(
+        revision,
+        tenures: map.new(),
+        required: [],
+        host_loss: None,
+    )
+    map.insert(mut policy.tenures, 1, tenure)
+    let mut window = fleet_kernel.placement.Window(
+        revision,
+        start_ns: int.saturating_sub(now, fleet_kernel.placement.WINDOW_NS),
+        end_ns: now,
+        complete: true,
+        demand: map.new(),
+        samples: map.new(),
+    )
+    map.insert(
+        mut window.demand,
+        (1, 1),
+        fleet_kernel.placement.Demand(requests: 1, needs_store: true, needs_front: false),
+    )
+    let mut sites: Map[fleet_kernel.survival.Target, fleet_kernel.survival.Site] = map.new()
+    for target in targets {
+        let mut site = fleet_kernel.survival.Site(
+            revision,
+            target,
+            domain: Some(target.node),
+            approved: true,
+            routes: map.new(),
+            measured_at_ns: now,
+            max_age_ns: fleet_kernel.placement.WINDOW_NS,
+            legs: map.new(),
+            capacity: map.new(),
+        )
+        map.insert(
+            mut site.routes,
+            1,
+            fleet_kernel.survival.StorePath(tenure, peer: tenure.holder, connection: Connected(1)),
+        )
+        map.insert(mut sites, target, take site)
+        let (caller, storage) = if target.node == near_store {
+            (30u64, 3u64)
+        } else {
+            (2u64, 80u64)
+        }
+        let path = fleet_kernel.placement.Path(
+            stages: [[[network_leg(Service, caller)]], [[network_leg(Store, storage)]]],
+        )
+        let mut sample = fleet_kernel.placement.Sample(
+            end_ns: now,
+            complete: true,
+            paths: map.new(),
+        )
+        map.insert(mut sample.paths, (1, 1), take path)
+        map.insert(mut window.samples, target, take sample)
+    }
+    fleet_kernel.placement.Plan(
+        domains: None,
+        policy: take policy,
+        sites: take sites,
+        backups: map.new(),
+        window: if now >= fleet_kernel.placement.WINDOW_NS {
+            Some(take window)
+        } else {
+            None
+        },
+    )
+}
+
+fn compare_placement(hosts: List[SimHost]) -> (u64, u64) {
+    simulate_slots(hosts)
+    let mut views: List[fleet_kernel.placement.Candidate] = list.new()
+    let mut targets: List[fleet_kernel.survival.Target] = list.new()
+    for host in hosts {
+        list.push(
+            mut targets,
+            fleet_kernel.survival.Target(node: host.node_id, incarnation: host.incarnation),
+        )
+        list.push(
+            mut views,
+            fleet_kernel.placement.Candidate(
+                free_slots: 1,
+                failure_domain: fleet_kernel.roster.parse_domain("zone-\(host.zone)"),
+                node: host.node_id,
+                incarnation: host.incarnation,
+                held: 1,
+                wanted_bytes: 0,
+                capacity_bytes: 0,
+                shares_pool: false,
+                preferred_anchor: false,
+            ),
+        )
+    }
+    let now = fleet_kernel.placement.WINDOW_NS
+    let limits = fleet_kernel.placement.Limits(host_max: 10, prefer_ppm: 500000, max_ppm: 1000000)
+    let mut plan = triangle(targets, list.len(hosts), now)
+    let zones = order.min(NUM_ZONES, list.len(hosts) / 2)
+    let mut mandatory: List[fleet_kernel.roster.Domain] = list.new()
+    for zone in 0u64 .. zones {
+        list.push(mut mandatory, option.unwrap(fleet_kernel.roster.parse_domain("zone-\(zone)")))
+    }
+    // Count each surviving node directly for each removal.
+    let mut floor = list.len(hosts)
+    for lost in 0u64 .. zones {
+        let mut alive = 0u64
+        for host in hosts {
+            if host.zone != lost {
+                alive += 1
+            }
+        }
+        floor = order.min(floor, alive)
+    }
+    plan
+        .domains = Some(fleet_kernel.placement.DomainGoal(
+        mandatory: clone(mandatory),
+        surviving_slots: floor + 1,
+    ))
+    if fleet_kernel.placement.choose(views, limits, Some(clone(plan)), now) != None {
+        fail("admitted capacity that cannot survive a zone loss")
+    }
+    let missing = option.unwrap(fleet_kernel.roster.parse_domain("missing"))
+    plan.domains = Some(fleet_kernel.placement.DomainGoal(mandatory: [missing], surviving_slots: 0))
+    if fleet_kernel.placement.choose(views, limits, Some(clone(plan)), now) != None {
+        fail("unrepresented mandatory site admitted")
+    }
+    plan
+        .domains = Some(fleet_kernel.placement.DomainGoal(
+        mandatory: take mandatory,
+        surviving_slots: floor,
+    ))
+    let first = fleet_kernel.placement.choose(views, limits, Some(clone(plan)), now)
+    let excluded = targets[zones - 1]
+    let mut denied = option.unwrap(map.remove(mut plan.sites, excluded))
+    denied.approved = false
+    map.insert(mut plan.sites, excluded, clone(denied))
+    if fleet_kernel.placement.choose(views, limits, Some(clone(plan)), now) != None {
+        fail("ineligible site funded the survival floor")
+    }
+    denied.approved = true
+    map.insert(mut plan.sites, excluded, take denied)
+    if let Some(mut window) = plan.window {
+        let _ = map.remove(mut window.samples, targets[1])
+    }
+    let fallback = fleet_kernel.placement.choose(views, limits, Some(take plan), now)
+    let committed = option.unwrap(first)
+    let command = platform.operator.Placement(
+        request: b"0123456789abcdef",
+        group: "sim",
+        place: 1,
+        allowed: None,
+        move_existing: false,
+        room: Process,
+        affinity: None,
+        scope: platform.operator.encode_horizon_scope(HorizonGroupScope("sim", 1)),
+        net_allowances: None,
+        core_allowances: None,
+    )
+    let receipt = live.PlacementReceipt(command: clone(command), verdict: Ok((committed, 1)))
+    // Lose the answer. A fresh decision now has incomplete coverage, so
+    // substituting a rerank for reconciliation must change the answer.
+    let retried = live.replay_placement(receipt, command)
+    let trace = live.replay_decision(receipt, command, 1, now)
+    let fault = live.PlacementReceipt(
+        command: clone(command),
+        verdict: Ok((option.unwrap(fallback), 1)),
+    )
+    let reranked = live.replay_decision(fault, command, 1, now)
+    let expected: live.DecisionResult = Reconciled(Ok((committed, 1u64)))
+    if retried != Ok((committed, 1u64))
+        || !trace.replayed
+        || trace.decision != expected
+        || list.len(trace.candidates) != 0
+        || reranked.decision == expected {
+        fail("placement retry changed the committed assignment or missed the ranking reversal")
+    }
+    (committed, option.unwrap(fallback))
+}
+
+// Independently replay each identity, then count its last state. This never
+// reads the controller's load index or its charge/uncharge routines.
+pub fn slots_match(trace: live.SlotTrace) -> bool {
+    let mut slots: Map[(u64, u64), compute.pool.State] = map.new()
+    let mut available = clone(trace.funded)
+    for delta in trace.deltas {
+        let key = (delta.pool.node, delta.reservation_id.place)
+        if delta.units != 1
+            || !map.contains(trace.funded, key.0)
+            || map.get_or(slots, key, Available) != delta.from_state {
+            return false
+        }
+        let free = map.get_or(available, key.0, 0u64)
+        if delta.from_state == delta.to_state {
+            return false
+        }
+        if delta.from_state == Available {
+            if free == 0 {
+                return false
+            }
+            map.insert(mut available, key.0, free - 1)
+        } else if delta.to_state == Available {
+            if free >= map.get_or(trace.funded, key.0, 0u64) {
+                return false
+            }
+            map.insert(mut available, key.0, free + 1)
+        }
+        map.insert(mut slots, key, delta.to_state)
+    }
+    let mut nodes: Map[u64, bool] = map.new()
+    for balance in trace.recovered {
+        let node = balance.pool.node
+        if map.contains(nodes, node)
+            || option.copied(map.get(trace.funded, node)) != Some(balance.funded) {
+            return false
+        }
+        map.insert(mut nodes, node, true)
+        let mut reserved = 0u64
+        let mut spent = 0u64
+        let mut stranded = 0u64
+        for (key, state) in slots {
+            if key.0 == node {
+                match state {
+                    Available => (),
+                    Spent => {
+                        spent += 1
+                    },
+                    Reserved => {
+                        reserved += 1
+                    },
+                    Stranded => {
+                        stranded += 1
+                    },
+                }
+            }
+        }
+        if balance.available != map.get_or(available, node, 0u64)
+            || reserved != balance.reserved
+            || spent != balance.spent
+            || stranded != balance.stranded
+            || reserved + spent + stranded > balance.funded
+            || balance.available != balance.funded - reserved - spent - stranded {
+            return false
+        }
+    }
+    map.len(nodes) == map.len(trace.funded)
+}
+
+fn simulate_slots(hosts: List[SimHost]) {
+    let mut funded: Map[u64, u64] = map.new()
+    for host in hosts {
+        map.insert(mut funded, host.node_id, 2)
+    }
+    let mut trace = live.slot_trace(take funded)
+    let empty: Map[u64, compute.pool.State] = map.new()
+    for host in hosts {
+        let node = host.node_id
+        let mut held: Map[u64, compute.pool.State] = map.new()
+        map.insert(mut held, node, Spent)
+        live.slot_transition(mut trace, node, empty, held, PlaceWrite)
+        let mut moving = clone(held)
+        map.insert(mut moving, node % list.len(hosts) + 1, Reserved)
+        live.slot_transition(mut trace, node, held, moving, AffinityWrite)
+    }
+    // Crash with a ring of unsettled permits. Every node has its own
+    // incumbent plus exactly one inbound reservation from its predecessor.
+    for host in hosts {
+        list.push(mut trace.recovered, live.slot_balance(host.node_id, 2, 2, 1, 0))
+    }
+    if !slots_match(trace) {
+        fail("slot replay disagrees with recovery")
+    }
+    // A transient overdraft must fail even when a refund repairs the end state.
+    let mut excess = clone(trace.deltas[0])
+    excess.reservation_id.place = list.len(hosts) + 1
+    list.push(mut trace.deltas, clone(excess))
+    excess.from_state = Spent
+    excess.to_state = Available
+    list.push(mut trace.deltas, take excess)
+    if slots_match(trace) {
+        fail("transient overdraw escaped slot replay")
+    }
+    let _ = list.remove(mut trace.deltas, list.len(hosts) * 2)
+    let _ = list.remove(mut trace.deltas, list.len(hosts) * 2)
+    let _ = list.remove(mut trace.deltas, 1)
+    if slots_match(trace) {
+        fail("lost reservation escaped reconciliation")
+    }
+}

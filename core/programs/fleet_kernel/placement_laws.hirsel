@@ -1,0 +1,399 @@
+fn rev() -> survival.Revision {
+    survival.Revision(snapshot: 42, policy: VERSION)
+}
+
+fn host_id(node: u64) -> survival.Target {
+    survival.Target(node, incarnation: 1)
+}
+
+fn observation(node: u64) -> survival.Site {
+    survival.Site(
+        revision: rev(),
+        target: host_id(node),
+        domain: Some(node),
+        approved: true,
+        routes: survival.test_routes(),
+        measured_at_ns: 0,
+        max_age_ns: int.U64_MAX,
+        legs: map.new(),
+        capacity: map.new(),
+    )
+}
+
+fn route(caller: u64, storage: u64) -> Path {
+    Path(stages: [[[Step(role: Service, ns: caller)]], [[Step(role: Store, ns: storage)]]])
+}
+
+fn sample(end_ns: u64, caller: u64, storage: u64) -> Sample {
+    let mut paths: Map[(u64, u64), Path] = map.new()
+    map.insert(mut paths, (1, 1), route(caller, storage))
+    Sample(end_ns, complete: true, paths: take paths)
+}
+
+fn traffic(start_ns: u64) -> Window {
+    let end_ns = start_ns + WINDOW_NS
+    let mut w = Window(
+        revision: rev(),
+        start_ns,
+        end_ns,
+        complete: true,
+        demand: map.new(),
+        samples: map.new(),
+    )
+    map.insert(mut w.demand, (1, 1), Demand(requests: 1, needs_store: true, needs_front: false))
+    map.insert(mut w.samples, host_id(1), sample(end_ns, 2000000, 80000000))
+    map.insert(mut w.samples, host_id(2), sample(end_ns, 30000000, 3000000))
+    take w
+}
+
+fn review_plan() -> Plan {
+    let mut plan = Plan(
+        domains: None,
+        policy: survival.Policy(
+            revision: rev(),
+            tenures: survival.test_tenures(),
+            required: [],
+            host_loss: None,
+        ),
+        sites: map.new(),
+        backups: map.new(),
+        window: None,
+    )
+    for node in 1u64 .. 4 {
+        map.insert(mut plan.sites, host_id(node), observation(node))
+    }
+    take plan
+}
+
+fn host_view(node: u64, held: u64) -> Candidate {
+    Candidate(
+        node,
+        incarnation: 1,
+        held,
+        wanted_bytes: 0,
+        capacity_bytes: 0,
+        shares_pool: false,
+        preferred_anchor: false,
+        free_slots: 10 - held,
+        failure_domain: if node == 1 {
+            roster.parse_domain("west")
+        } else {
+            roster.parse_domain("east")
+        },
+    )
+}
+
+fn limits() -> Limits {
+    Limits(host_max: 10, prefer_ppm: 500000, max_ppm: 1000000)
+}
+
+@test
+fn storage_triangle_and_whole_tier_fallback() -> Result[(), ()] {
+    let mut plan = review_plan()
+    let mut w = traffic(0)
+    assert(total_ns(w, host_id(1)) == 82000000)
+    assert(total_ns(w, host_id(2)) == 33000000)
+    let mut views: List[Candidate] = [host_view(1, 1), host_view(2, 1)]
+    plan.window = Some(clone(w))
+    assert(choose(views, limits(), Some(clone(plan)), WINDOW_NS) == Some(2u64))
+    // Removing the Store exchange makes the RTT-only mutant pick node 1.
+    map.insert(mut w.samples, host_id(1), sample(WINDOW_NS, 2000000, 0))
+    map.insert(mut w.samples, host_id(2), sample(WINDOW_NS, 30000000, 0))
+    plan.window = Some(take w)
+    assert(choose(views, limits(), Some(clone(plan)), WINDOW_NS) == Some(1u64))
+    plan.window = Some(traffic(0))
+    list.push(mut views, host_view(3, 5))
+    assert(choose(views, limits(), Some(clone(plan)), WINDOW_NS) == Some(1u64))
+    views[0].shares_pool = true
+    views[1].shares_pool = true
+    assert(choose(views, limits(), Some(clone(plan)), WINDOW_NS) == Some(2u64))
+    assert(choose(views, limits(), Some(clone(plan)), 2 * WINDOW_NS) == Some(1u64))
+    views[0].preferred_anchor = true
+    assert(choose(views, limits(), Some(clone(plan)), WINDOW_NS) == Some(1u64))
+    let mut blocked = observation(1)
+    blocked.routes = map.new()
+    map.insert(mut plan.sites, host_id(1), take blocked)
+    assert(choose(views, limits(), Some(take plan), WINDOW_NS) == Some(2u64))
+    Ok(())
+}
+
+@test
+fn critical_path_counts_classes_and_parallel_arms() -> Result[(), ()] {
+    let mut w = traffic(0)
+    let mut second = sample(WINDOW_NS, 5, 6)
+    let mut path = route(2, 4)
+    list.push(mut path.stages[0], [Step(role: Front, ns: 29), Step(role: Service, ns: 3)])
+    map.insert(mut w.demand, (1, 2), Demand(requests: 4, needs_store: true, needs_front: true))
+    map.insert(mut second.paths, (1, 2), take path)
+    map.insert(mut w.samples, host_id(2), take second)
+    // 11 + 4 * (max(2, 29 + 3) + 4)
+    assert(total_ns(w, host_id(2)) == 155)
+    assert(total_ns(w, host_id(1)) == int.U64_MAX)
+    map.insert(
+        mut w.demand,
+        (1, 2),
+        Demand(requests: int.U64_MAX, needs_store: true, needs_front: true),
+    )
+    assert(total_ns(w, host_id(2)) == int.U64_MAX)
+    Ok(())
+}
+
+fn alternative(action: Action) -> Alternative {
+    Alternative(
+        action,
+        target: host_id(2),
+        permitted: true,
+        observed_at_ns: HORIZON_NS - 10,
+        valid_ns: 20,
+        transfer_ns: 20000000,
+        interruption_ns: 30000000,
+        duplication_ns: 10000000,
+    )
+}
+
+fn comparison() -> Review {
+    Review(
+        incumbent: host_id(1),
+        unit: [1],
+        plan: review_plan(),
+        windows: [traffic(0), traffic(WINDOW_NS), traffic(2 * WINDOW_NS)],
+        alternatives: [alternative(Durable)],
+    )
+}
+
+@test
+fn recommendation_requires_three_complete_net_positive_windows() -> Result[(), ()] {
+    let mut eligible: Map[survival.Target, bool] = map.new()
+    map.insert(mut eligible, host_id(2), true)
+    let mut review = comparison()
+    let Some(move) = recommend(review, eligible, HORIZON_NS) else {
+        fail("sustained 147 ms gain should cover the 60 ms switch")
+    }
+    assert(move.action == Durable && move.saving_ns == 87000000)
+    review.alternatives[0].duplication_ns = 97000000
+    assert(recommend(review, eligible, HORIZON_NS) == None)
+    review.alternatives[0].duplication_ns = 0
+    assert(option.is_some(recommend(review, eligible, HORIZON_NS)))
+    review.windows[1].complete = false
+    assert(recommend(review, eligible, HORIZON_NS) == None)
+    review.windows[1].complete = true
+    review.windows[1].start_ns += 1
+    assert(recommend(review, eligible, HORIZON_NS) == None)
+    review.windows[1].start_ns -= 1
+    map.insert(mut review.windows[1].samples, host_id(2), sample(2 * WINDOW_NS, 70000000, 3000000))
+    assert(recommend(review, eligible, HORIZON_NS) == None)
+    // A dwell-free planner projects only the latest window over the horizon.
+    let latest = clone(review.windows[2])
+    let saving = total_ns(latest, host_id(1)) - total_ns(latest, host_id(2))
+    let would_promote = 3 * saving > 50000000
+    assert(would_promote && recommend(review, eligible, HORIZON_NS) == None)
+    let _ = list.remove(mut review.windows, 1)
+    assert(recommend(review, eligible, HORIZON_NS) == None)
+    Ok(())
+}
+
+@test
+fn advice_prefers_permitted_local_work_and_checks_the_unit() -> Result[(), ()] {
+    let mut eligible: Map[survival.Target, bool] = map.new()
+    map.insert(mut eligible, host_id(2), true)
+    let mut review = comparison()
+    list.push(mut review.alternatives, alternative(Reader))
+    list.push(mut review.alternatives, alternative(Stateless))
+    assert(option.unwrap(recommend(review, eligible, HORIZON_NS)).action == Reader)
+    review.alternatives[1].valid_ns = 10
+    assert(option.unwrap(recommend(review, eligible, HORIZON_NS)).action == Stateless)
+    review.alternatives[2].permitted = false
+    assert(option.unwrap(recommend(review, eligible, HORIZON_NS)).action == Durable)
+    list.push(mut review.unit, 2)
+    assert(recommend(review, eligible, HORIZON_NS) == None)
+    Ok(())
+}
+
+@test
+fn host_loss_requires_a_second_funded_independent_target() -> Result[(), ()] {
+    let mut plan = review_plan()
+    let views: List[Candidate] = [host_view(1, 0), host_view(2, 1)]
+    plan
+        .policy
+        .host_loss = Some(survival.Scenario(
+        id: 5,
+        removed: [],
+        needs: [survival.Need(operation: Placement, leg: 9, units: 2)],
+    ))
+    map.insert(mut plan.backups, host_id(1), host_id(2))
+    let mut backup = observation(2)
+    let mut leg = survival.Leg(
+        measured_at_ns: 0,
+        max_age_ns: 10,
+        complete: true,
+        dependencies: [HostDomain(1)],
+        reservation: 8,
+    )
+    map.insert(mut backup.legs, (5, Placement, 9), clone(leg))
+    map.insert(mut backup.capacity, 8, 2)
+    map.insert(mut plan.sites, host_id(2), clone(backup))
+    assert(choose(views, limits(), Some(clone(plan)), 1) == None)
+    leg.dependencies = [Relay(1)]
+    map.insert(mut backup.legs, (5, Placement, 9), take leg)
+    map.insert(mut plan.sites, host_id(2), clone(backup))
+    assert(choose(views, limits(), Some(clone(plan)), 1) == Some(1u64))
+    map.insert(mut backup.capacity, 8, 1)
+    map.insert(mut plan.sites, host_id(2), take backup)
+    assert(choose(views, limits(), Some(take plan), 1) == None)
+    Ok(())
+}
+
+// Enumerate two independently varying hosts. The oracle compares the
+// hand-priced paths directly after excluding disallowed or full hosts.
+fn oracle(a: u64, b: u64) -> Option[u64] {
+    let a_ok = a < 16 && a % 4 != 3
+    let b_ok = b < 16 && b % 4 != 3
+    if !a_ok {
+        return if b_ok {
+            Some(2u64)
+        } else {
+            None
+        }
+    }
+    if !b_ok {
+        return Some(1u64)
+    }
+    let left = a / 4
+    let right = b / 4
+    if left != 3 && right != 3 && left != right {
+        return if left < right {
+            Some(1u64)
+        } else {
+            Some(2u64)
+        }
+    }
+    if a % 4 <= b % 4 {
+        Some(1u64)
+    } else {
+        Some(2u64)
+    }
+}
+
+fn vary(mut plan: Plan, mut w: Window, node: u64, state: u64) -> Candidate {
+    let mut site = observation(node)
+    site.approved = state < 16
+    map.insert(mut plan.sites, host_id(node), take site)
+    let held = if state % 4 == 3 {
+        10u64
+    } else {
+        state % 4
+    }
+    let cost = state / 4
+    if cost == 3 {
+        let _ = map.remove(mut w.samples, host_id(node))
+    } else {
+        map.insert(mut w.samples, host_id(node), sample(WINDOW_NS, 9 - cost, 2 * cost + 1))
+    }
+    host_view(node, held)
+}
+
+@test
+fn exhaustive_placement_matches_two_host_oracle() -> Result[(), ()] {
+    for a in 0u64 .. 20 {
+        for b in 0u64 .. 20 {
+            let mut plan = review_plan()
+            let mut w = traffic(0)
+            let one = vary(mut plan, mut w, 1, a)
+            let two = vary(mut plan, mut w, 2, b)
+            plan.window = Some(take w)
+            let expected = oracle(a, b)
+            assert(choose([one, two], limits(), Some(clone(plan)), WINDOW_NS) == expected)
+            assert(choose([two, one], limits(), Some(take plan), WINDOW_NS) == expected)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn missing_cold_stale_or_saturated_cost_never_wins_on_price() -> Result[(), ()] {
+    let views: List[Candidate] = [host_view(1, 0), host_view(2, 1)]
+    let mut plan = review_plan()
+    let mut w = traffic(0)
+    for mode in 0u64 .. 4 {
+        let mut cold = sample(WINDOW_NS, 0, 0)
+        if mode == 0 {
+            cold.complete = false
+        } else if mode == 1 {
+            cold.end_ns -= 1
+        } else if mode == 2 {
+            cold = sample(WINDOW_NS, int.U64_MAX - 1, 2)
+        } else {
+            cold.paths = map.new()
+        }
+        map.insert(mut w.samples, host_id(2), take cold)
+        plan.window = Some(clone(w))
+        assert(choose(views, limits(), Some(clone(plan)), WINDOW_NS) == Some(1u64))
+    }
+    // A forged zero for the unobserved route defeats the load fallback.
+    map.insert(mut w.samples, host_id(2), sample(WINDOW_NS, 0, 0))
+    plan.window = Some(take w)
+    assert(choose(views, limits(), Some(take plan), WINDOW_NS) == Some(2u64))
+    Ok(())
+}
+
+@test
+fn required_sites_and_residual_capacity_match_each_removal() -> Result[(), ()] {
+    let west = option.unwrap(roster.parse_domain("west"))
+    let east = option.unwrap(roster.parse_domain("east"))
+    let absent = option.unwrap(roster.parse_domain("north"))
+    let mut plan = review_plan()
+    let mut views: List[Candidate] = [host_view(1, 8), host_view(2, 7), host_view(3, 9)]
+    // Two free in west, three plus one in east. Exhaust both removals.
+    for need in 0u64 .. 7 {
+        plan.domains = Some(DomainGoal(mandatory: [west, east], surviving_slots: need))
+        let found = choose(views, limits(), Some(clone(plan)), 1)
+        assert(option.is_some(found) == (need <= 2 && need <= 4))
+    }
+    plan.domains = Some(DomainGoal(mandatory: [west, absent], surviving_slots: 0))
+    assert(choose(views, limits(), Some(clone(plan)), 1) == None)
+    plan.domains = Some(DomainGoal(mandatory: [west], surviving_slots: 0))
+    assert(choose(views, limits(), Some(clone(plan)), 1) == Some(2u64))
+    let mut blocked = observation(1)
+    blocked.approved = false
+    map.insert(mut plan.sites, host_id(1), take blocked)
+    assert(choose(views, limits(), Some(clone(plan)), 1) == None)
+    map.insert(mut plan.sites, host_id(1), observation(1))
+    views[0].failure_domain = None
+    assert(choose(views, limits(), Some(take plan), 1) == None)
+    Ok(())
+}
+
+@test
+fn full_unit_can_reverse_the_single_place_recommendation() -> Result[(), ()] {
+    let mut eligible: Map[survival.Target, bool] = map.new()
+    map.insert(mut eligible, host_id(2), true)
+    let mut review = comparison()
+    assert(option.is_some(recommend(review, eligible, HORIZON_NS)))
+    review.unit = [1, 2, 3]
+    for i in 0u64 .. WINDOWS {
+        let mut window = clone(review.windows[i])
+        for place in 2u64 .. 4 {
+            map.insert(
+                mut window.demand,
+                (place, 1),
+                Demand(requests: 1, needs_store: true, needs_front: true),
+            )
+            for node in 1u64 .. 3 {
+                let mut sample = option.unwrap(map.remove(mut window.samples, host_id(node)))
+                let mut path = route(1000000, 1000000)
+                let front = if node == 1 {
+                    1000000u64
+                } else {
+                    26000000u64
+                }
+                list.push(mut path.stages, [[Step(role: Front, ns: front)]])
+                map.insert(mut sample.paths, (place, 1), take path)
+                map.insert(mut window.samples, host_id(node), take sample)
+            }
+        }
+        review.windows[i] = take window
+    }
+    // Place 1 saves 49 ms. Two partners pay 25 ms each before switching.
+    assert(recommend(review, eligible, HORIZON_NS) == None)
+    Ok(())
+}
