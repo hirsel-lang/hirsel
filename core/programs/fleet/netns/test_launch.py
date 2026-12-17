@@ -49,6 +49,60 @@ class LaunchTest(unittest.TestCase):
             kit=hashlib.sha256((self.kit.parent / 'kit.sha256').read_bytes()).hexdigest(),
             sha256=hashlib.sha256(b'').hexdigest())))
 
+    def stage_receipt(self):
+        self.reader = self.client.with_name('fleet-receipt')
+        self.reader.write_bytes(b'reader')
+        self.reader.chmod(0o700)
+        self.inventory = hashlib.sha256((self.kit.parent / 'kit.sha256').read_bytes()).hexdigest()
+        self.reader.with_suffix('.json').write_text(json.dumps(dict(
+            kit=self.inventory, sha256=hashlib.sha256(b'reader').hexdigest())))
+        self.inputs['origin_receipt'] = dict(catalog='a' * 16 + 'b' * 16, request='c' * 32, digest='d' * 64)
+        self.manifest.write_text(json.dumps(self.inputs))
+        self.ctx._holder_identity = ('e' * 64, 'f' * 32)
+        self.ctx.exec = Mock(return_value=SimpleNamespace(returncode=0, stdout='1' * 64 + '\n'))
+
+    def test_receipt_uses_launch_pin_and_woken_release_only_at_collect(self):
+        self.stage_receipt()
+        observers.hub_argv(self.ctx, 'hub-a')
+        self.manifest.unlink()
+        for phase in two_hub.PHASES[:-1]:
+            self.assertEqual(observers.compiler(self.ctx, phase), [])
+        self.ctx.exec.assert_not_called()
+        with patch.object(observers, 'OBSERVERS', [(observers.COMPILER, observers.compiler)]):
+            two_hub.observe(self.ctx, 'collect')
+        self.ctx.exec.assert_called_once_with('hub-a', [self.reader, 'a' * 16, 'b' * 16, 'c' * 32,
+                                                       'd' * 64, 'withdraw.test', 'e' * 64], 15)
+        self.assertEqual(self.records, [('collect', 'compiler', dict(
+            observation='receipt_identity', kind='identity', outcome=None, attempt=None, grant=None,
+            host='hub-a', detail=dict(receipt='1' * 64, kit=self.inventory)))])
+
+    def test_missing_receipt_is_open_and_refusal_is_an_error(self):
+        observers.hub_argv(self.ctx, 'hub-a')
+        self.assertEqual(observers.compiler(self.ctx, 'collect')[0]['kind'], 'open')
+        self.stage_receipt()
+        del self.ctx._runtime_launch
+        observers.hub_argv(self.ctx, 'hub-a')
+        self.ctx.exec.return_value.stdout = 'absent\n'
+        self.assertEqual(observers.compiler(self.ctx, 'collect')[0]['kind'], 'open')
+        for code, output in [(1, 'absent\n'), (0, ''), (0, 'g' * 64 + '\n'), (0, '1' * 64 + '\nextra')]:
+            self.ctx.exec.return_value = SimpleNamespace(returncode=code, stdout=output)
+            with self.assertRaisesRegex(RuntimeError, 'receipt'):
+                observers.compiler(self.ctx, 'collect')
+
+    def test_receipt_rejects_malformed_pin_and_changed_reader(self):
+        self.stage_receipt()
+        for key in ('catalog', 'request', 'digest', 'receipt'):
+            bad = dict(self.inputs['origin_receipt'], **{key: 'A' * 64})
+            self.manifest.write_text(json.dumps(dict(self.inputs, origin_receipt=bad)))
+            with self.assertRaisesRegex(ValueError, 'receipt'):
+                observers.hub_argv(self.ctx, 'hub-a')
+        self.manifest.write_text(json.dumps(self.inputs))
+        observers.hub_argv(self.ctx, 'hub-a')
+        self.reader.write_bytes(b'swapped')
+        with self.assertRaisesRegex(ValueError, 'receipt'):
+            observers.compiler(self.ctx, 'collect')
+        self.ctx.exec.assert_not_called()
+
     def test_native_client_routes_and_build(self):
         self.assertEqual(observers.client_argv(self.ctx), [
             self.client, '10.77.0.2:8443', 'withdraw.test', '10.77.0.1:8443', 'survive.test'])

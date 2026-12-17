@@ -63,8 +63,7 @@ def _launch_inputs(ctx):
     build = client.with_suffix('.json')
     if not inputs.get('routes') or not roots.is_file() or not build.is_file():
         return None
-    with client.open('rb') as binary:
-        digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+    digest = _binary_digest(client)
     if json.loads(build.read_bytes()) != dict(kit=inventory, sha256=digest):
         raise ValueError('native client does not match the staged kit and executable')
     routes = []
@@ -76,6 +75,7 @@ def _launch_inputs(ctx):
         routes.append((f"{ctx.hosts[hub]['address']}:{HTTPS_PORT}", name))
     if routes[0] == routes[1]:
         raise ValueError('primary and sibling must be distinct routes')
+    ctx._receipt_inputs = _receipt_inputs(inputs, client, inventory)
     ctx.holder_store = dict(kit=kit, state=states['hub-a'], group=inputs['group'], collection=inputs['collection'])
     return kit, [client, *routes[0], *routes[1]], states
 
@@ -146,10 +146,54 @@ def holder(ctx, phase):
     return observe(ctx, phase)
 
 
-@stub(COMPILER, ['receipt_identity'])
+def _binary_digest(path):
+    with path.open('rb') as binary:
+        return hashlib.file_digest(binary, 'sha256').hexdigest()
+
+
+def _receipt_inputs(inputs, client, inventory):
+    if 'origin_receipt' not in inputs:
+        return None
+    pin = inputs['origin_receipt']
+    widths = dict(catalog=32, request=32, digest=64)
+    if (not isinstance(pin, dict) or pin.keys() != widths.keys()
+            or any(not isinstance(pin[k], str) or not re.fullmatch(rf'[0-9a-f]{{{n}}}', pin[k])
+                   for k, n in widths.items())):
+        raise ValueError('invalid origin receipt key')
+    reader = client.with_name('fleet-receipt')
+    build = reader.with_suffix('.json')
+    if not reader.is_file() or not build.is_file():
+        return None
+    digest = _binary_digest(reader)
+    if not os.access(reader, os.X_OK) or json.loads(build.read_bytes()) != dict(kit=inventory, sha256=digest):
+        raise ValueError('receipt reader does not match the staged kit and executable')
+    catalog = pin['catalog']
+    return reader, digest, inventory, (catalog[:16], catalog[16:], pin['request'], pin['digest'])
+
+
 def compiler(ctx, phase):
-    """Receipt identity of the kit the Hubs and client run (phase 'collect')."""
-    return []
+    """Compare the historical primary Wire birth receipt with the woken holder."""
+    from holder import kit_identity, opened
+
+    if phase != 'collect':
+        return []
+    binding = getattr(ctx, '_receipt_inputs', None)
+    if binding is None or not hasattr(ctx, '_holder_identity'):
+        return [opened('receipt_identity', 'missing receipt inputs or holder release')]
+    reader, digest, inventory, key = binding
+    kit, client, _ = ctx._runtime_launch
+    if kit_identity(kit) != inventory or _binary_digest(reader) != digest:
+        raise ValueError('receipt reader or kit changed after launch')
+    release, _ = ctx._holder_identity
+    result = ctx.exec('hub-a', [reader, *key, client[2], release], 15)
+    if result.returncode:
+        raise RuntimeError(f'Catalog receipt lookup failed (exit {result.returncode})')
+    if result.stdout == 'absent\n':
+        return [opened('receipt_identity', 'Catalog has no matching receipt', kit=inventory)]
+    if not re.fullmatch(r'[0-9a-f]{64}\n', result.stdout):
+        raise RuntimeError('invalid receipt reader output')
+    return [dict(observation='receipt_identity', kind='identity', outcome=None, attempt=None,
+                 grant=None, host='hub-a', detail=dict(receipt=result.stdout.rstrip(), kit=inventory))]
 
 
 OBSERVERS = [(NETWORK, network), (RUNTIME, runtime), (SR, holder), (COMPILER, compiler)]
