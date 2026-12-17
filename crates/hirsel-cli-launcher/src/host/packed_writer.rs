@@ -350,7 +350,11 @@ pub fn run_packed_writer(
             dir.path(),
             hirsel_core_driver::code_admission::limits::control_limits().object_bytes,
         )?,
-        passes: Verdicts::new(identity),
+        passes: if session_cache {
+            Verdicts::private_session(identity)
+        } else {
+            Verdicts::new(identity)
+        },
         cas,
     });
     let slots = hirsel_config_schema::host_v1::LAUNCHER_ADMISSION_SLOTS as usize;

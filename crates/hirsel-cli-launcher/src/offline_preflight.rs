@@ -34,7 +34,7 @@ impl OfflinePreflight {
         Self {
             identity,
             exact: Default::default(),
-            passes: Verdicts::new(identity),
+            passes: Verdicts::private_session(identity),
             scratch: None,
             verdicts: Default::default(),
         }
