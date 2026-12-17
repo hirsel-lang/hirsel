@@ -410,12 +410,15 @@ hirsel prof view FILE.hprof.incident.hprof --incident ID -o incident.html
 Timeline JSON is a standalone version-1 object. The viewer embeds exactly
 that selection and works offline. Open the local HTML directly, or
 drag the timeline JSON onto [hirsel.ai/profiler/](https://hirsel.ai/profiler/).
-The page reads the file locally without uploading it. To exercise
-the browser controls on a host with Chrome for Testing, run
-`python3 crates/hirsel-prof/tests/viewer_browser.py`. Add
-`--report FILE.html --timeline FILE.json` to check an embedded incident
-against the corresponding timeline output. Both commands accept the same half-open
-range and optional incident ID. The incident ID is
+The page reads the file locally without uploading it.
+
+On a host with Chrome for Testing, run
+`python3 crates/hirsel-prof/tests/viewer_browser.py` for fixture tests or
+`python3 crates/hirsel-prof/tests/viewer_browser.py --report FILE.html --timeline FILE.json`
+to check an embedded incident against the corresponding timeline output.
+
+Both `prof timeline` and `prof view` accept the same half-open range and
+optional incident ID. The incident ID is
 `session:source:window:sequence`. A stale ID refuses selection after
 replacement. The event ID omits the session prefix. Selection preserves
 the trigger even when the row cap or time range would exclude it.
