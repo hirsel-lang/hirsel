@@ -197,7 +197,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
             },
             revision,
             plan.target,
-            release.checked_startup().unwrap().unwrap(),
+            release.checked_startup(Some(&mut frames)).unwrap().unwrap(),
         )
     };
     let source = include_str!("../../testdata/dev_hub/main.hirsel");

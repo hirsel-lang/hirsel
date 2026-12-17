@@ -2,7 +2,7 @@ use super::super::{
     AdmissionError, NativeStop, VerifiedRelease, activation, bind_module, runtime, wire,
 };
 use super::{DevProvider, StartupPlan, Supply, verify_config_digest};
-use crate::code_admission::{BodySource, ExportClosure, limits};
+use crate::code_admission::{BodySource, DevFrames, ExportClosure, limits};
 use hirsel_core_ids::{CompilerIdentity, ContentHash};
 use hirsel_core_ir::{Arg, Callee, FuncId, Identity, Inst, Module, Param, PlaceTy};
 use std::sync::Arc;
@@ -14,8 +14,11 @@ pub struct Startup {
 }
 
 impl VerifiedRelease {
-    pub fn checked_startup(mut self) -> Result<Option<Startup>, NativeStop> {
-        let export = self.serving(true, None, |_| ());
+    pub fn checked_startup(
+        mut self,
+        frames: Option<&mut DevFrames>,
+    ) -> Result<Option<Startup>, NativeStop> {
+        let export = self.serving(true, frames.map(DevFrames::startup_projection), |_| ());
         project(self.recipe(), &export, &self.source())
     }
 }

@@ -55,7 +55,7 @@ impl DevAdmission {
         identity: CompilerIdentity,
         code: PathBuf,
         hash: ContentHash,
-        frames: Option<&mut DevFrames>,
+        mut frames: Option<&mut DevFrames>,
     ) -> Result<Self, String> {
         if let Some(driver) = driver_release(&code, hash) {
             driver?;
@@ -69,8 +69,9 @@ impl DevAdmission {
             })
             .map_err(|e| format!("recipe: {e}"))?;
         let decoded_bytes = limits::control_limits().decoded_bytes as u64;
-        let (release, plan) = admit_packed(identity, &code, root, decoded_bytes, frames)
-            .map_err(|error| error.to_string())?;
+        let (release, plan) =
+            admit_packed(identity, &code, root, decoded_bytes, frames.as_deref_mut())
+                .map_err(|error| error.to_string())?;
         let services = hirsel_core_driver::native_entry::launch_config::services(&plan);
         if let Some(why) = dev_pack_service_refusal(&services) {
             return Err(why.into());
@@ -82,7 +83,7 @@ impl DevAdmission {
         let n_place = release.recipe().launch.n_place;
         let sealed = sealed::Entry::packed_recipe(&release.recipe().launch.grants)
             .map_err(|e| e.to_string())?;
-        release.checked_startup().map_err(|e| e.to_string())?;
+        release.checked_startup(frames).map_err(|e| e.to_string())?;
         Ok(Self {
             code,
             root,

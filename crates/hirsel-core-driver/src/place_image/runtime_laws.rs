@@ -75,7 +75,7 @@ fn fixed_wire_keeps_the_serving_root_without_a_development_supplier() {
         release.recipe().serve().unwrap().role,
         wire::Role::Serve(wire::Serve::Place(_))
     ));
-    assert!(release.checked_startup().unwrap().is_none());
+    assert!(release.checked_startup(None).unwrap().is_none());
 }
 
 #[test]
@@ -175,6 +175,29 @@ fn startup_projection_checks_the_scoped_installed_provider() {
         dev_config::project(release.recipe(), &export, &source),
         Err(NativeStop::Entry(why)) if why == "missing checked startup provider"
     ));
+    drop(export);
+    let root = release.root();
+    drop(release);
+    let store = CodeStore::new(dir.path().join("code"));
+    let mut frames = crate::code_admission::DevFrames::default();
+    for _ in 0..2 {
+        let admitted = frames
+            .admit_serving(
+                hirsel_compiler_id::IDENTITY,
+                &store,
+                root,
+                &local_admission_limits(),
+            )
+            .unwrap();
+        let checked = admitted
+            .checked_startup(Some(&mut frames))
+            .unwrap()
+            .unwrap();
+        assert_eq!(checked.binding, startup.binding);
+        assert_eq!(checked.plan, startup.plan);
+        assert_eq!(checked.supply.input_kinds(), startup.supply.input_kinds());
+        assert!(!frames.startup_projection().0.is_empty());
+    }
 }
 
 fn wire_edits(original: &dev_config::StartupPlan) -> Vec<(&'static str, dev_config::StartupPlan)> {
@@ -655,11 +678,19 @@ fn retained_projection_rows_project_each_edit_as_a_cold_projection_does() {
     };
     let cold = |root| projected(admit(root).unwrap().serving(true, None, |_| ()));
 
-    let mut order = Vec::new();
-    let mut rows = crate::code_admission::ProjectionRows::default();
+    let compiler = hirsel_compiler_id::IDENTITY;
+    let mut frames = crate::code_admission::DevFrames::default();
+    let mut cycle = None;
     let mut warm = |root| {
-        let mut verified = admit(root).unwrap();
-        projected(verified.serving(true, Some((&mut order, &mut rows)), |_| ()))
+        let mut verified = frames
+            .admit_serving(compiler, &store, root, &limits())
+            .unwrap();
+        let export = verified.serving(true, Some(frames.startup_projection()), |_| ());
+        let dependencies = &export.units[&identity("b")].dependencies;
+        if let Some(previous) = cycle.replace(Arc::clone(dependencies)) {
+            assert!(Arc::ptr_eq(&previous, dependencies));
+        }
+        projected(export)
     };
     let base = recipe("return", true, false);
     let edited = recipe("v0: u64 = const 1\nreturn", true, false);
@@ -688,4 +719,33 @@ fn retained_projection_rows_project_each_edit_as_a_cold_projection_does() {
     assert!(refusal.is_some());
     assert_eq!(warm(base), cold(base));
     assert_eq!(warm(edited), cold(edited));
+    let expected_order: Vec<_> = after_edit.0.iter().map(|unit| unit.1.body.hash).collect();
+    assert_eq!(*frames.startup_projection().0, expected_order);
+    let bad = frames
+        .admit_serving(compiler, &store, refused, &limits())
+        .err()
+        .unwrap();
+    assert_eq!(Some(bad.to_string()), refusal);
+    let mut small = limits();
+    small.recipe_bytes = 1;
+    let reject = frames
+        .admit_serving(compiler, &store, edited, &small)
+        .err()
+        .unwrap();
+    assert_eq!(
+        reject.limit_kind(),
+        Some(crate::code_admission::Limit::RecipeBytes)
+    );
+    assert_eq!(*frames.startup_projection().0, expected_order);
+    let other = hirsel_core_ids::CompilerIdentity::new(ContentHash::of_bytes(b"other compiler"));
+    let mut verified = frames
+        .admit_serving(other, &store, edited, &limits())
+        .unwrap();
+    assert!(frames.startup_projection().0.is_empty());
+    let export = verified.serving(true, Some(frames.startup_projection()), |_| ());
+    assert!(!Arc::ptr_eq(
+        &cycle.unwrap(),
+        &export.units[&identity("b")].dependencies
+    ));
+    assert_eq!(projected(export), after_edit);
 }

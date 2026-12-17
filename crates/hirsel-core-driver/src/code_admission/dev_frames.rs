@@ -1,14 +1,20 @@
 use super::*;
 
-/// The last successful admission's frame facts in this compiler session.
+/// Admission facts and serving projection retained within one compiler session.
 #[derive(Default)]
 pub struct DevFrames {
     compiler: Option<CompilerIdentity>,
     frames: hirsel_code_admission::DevFrames,
     prepared: Option<super::prepared::CachedPrepared>,
+    order: Vec<ContentHash>,
+    projection: ProjectionRows,
 }
 
 impl DevFrames {
+    pub(crate) fn startup_projection(&mut self) -> (&mut Vec<ContentHash>, &mut ProjectionRows) {
+        (&mut self.order, &mut self.projection)
+    }
+
     /// Verify a serving closure using this session's previous facts.
     /// The serving verifier still refuses foreign input before resolving it.
     pub fn admit_serving(
