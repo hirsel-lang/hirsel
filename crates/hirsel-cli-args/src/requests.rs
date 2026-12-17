@@ -165,8 +165,6 @@ pub enum UpdateOption {
     PlanOut(String),
     MemberRecipe(String),
     CodeStore(String),
-    DeployApprove(String),
-    Wait(Option<std::time::Duration>),
     Instance(String),
     AppRoot(String),
     Context(String),
