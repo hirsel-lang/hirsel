@@ -1,3 +1,4 @@
+use crate::registry_publish::apps as registry_apps;
 use hirsel_core_driver::app::{
     Discovery, Evaluator, Selection, discover_with_sources,
     distribution::{AppRoot, Portable, ReleaseStatement, Reopened},
@@ -8,7 +9,9 @@ use hirsel_pkg::{
     package_manifest::{GitSource, git_rev_rule},
     package_store::Transport,
 };
-use hirsel_pkg_registry::{package_git, package_sources::PackageSources};
+use hirsel_pkg_registry::{
+    package_git, package_sources::PackageSources, registry_verify::status::StatusReplay,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -149,19 +152,17 @@ pub fn resolve(
         if offline {
             return Err("offline delivery requires a local App file".into());
         }
-        let (statement, bytes) = crate::registry_publish::apps::resolve(&store, reference)?;
-        registry = Some(statement);
+        let (statement, bytes, status) = registry_apps::resolve(&store, reference)?;
+        registry = Some((statement, status));
         bytes
     };
-    let mut prefix = None;
-    let app = if let Some(expected) = &registry {
-        reopen_logged(e, &bytes, selection, pin, expected)?
+    let (app, prefix) = if let Some((expected, status)) = &registry {
+        (
+            reopen_logged(e, &bytes, selection, pin, expected, status)?,
+            None,
+        )
     } else {
-        e.reopen(&bytes, pin, selection, |statement, wire, proof| {
-            crate::registry_publish::apps::verify(&store, statement, wire, proof)
-                .map(|p| prefix = Some(p))
-                .map_err(|e| e.to_string())
-        })?
+        reopen_file(e, &bytes, selection, pin, &store)?
     };
     if app.release.is_none()
         && pin.is_none()
@@ -190,6 +191,37 @@ pub fn resolve(
     })
 }
 
+pub fn reopen_file(
+    e: &mut Evaluator,
+    bytes: &[u8],
+    selection: &Selection,
+    pin: Option<AppRoot>,
+    store: &PackageSources,
+) -> Result<(Reopened, Option<Value>)> {
+    reopen_file_at(e, bytes, selection, pin, |s, wire, proof| {
+        let client = store
+            .registry()
+            .package(&s.scoped_name, Some(&s.lineage.origin))?;
+        registry_apps::verify(client, store.transport.is_offline(), s, wire, proof)
+    })
+}
+
+pub(crate) fn reopen_file_at(
+    e: &mut Evaluator,
+    bytes: &[u8],
+    selection: &Selection,
+    pin: Option<AppRoot>,
+    verify: impl FnOnce(&ReleaseStatement, [u8; 32], &[u8]) -> Result<registry_apps::FileProof>,
+) -> Result<(Reopened, Option<Value>)> {
+    let mut file = None;
+    let app = e.reopen(bytes, pin, selection, |s, wire, proof| {
+        file = Some(verify(s, wire, proof).map_err(|e| e.to_string())?);
+        Ok(())
+    })?;
+    let prefix = file.map(|f| f.finish(&app.content)).transpose()?;
+    Ok((app, prefix))
+}
+
 /// Only a verified log selection may supply the detached release statement.
 pub(crate) fn reopen_logged(
     e: &mut Evaluator,
@@ -197,6 +229,7 @@ pub(crate) fn reopen_logged(
     selection: &Selection,
     pin: Option<AppRoot>,
     expected: &ReleaseStatement,
+    status: &StatusReplay,
 ) -> Result<Reopened> {
     if pin.is_some_and(|p| p != expected.root) {
         return Err("registry App root differs from trusted pin".into());
@@ -209,6 +242,7 @@ pub(crate) fn reopen_logged(
     {
         return Err("App archive differs from logged release".into());
     }
+    registry_apps::check_libraries(status, &app.content)?;
     app.release = Some(expected.clone());
     Ok(app)
 }

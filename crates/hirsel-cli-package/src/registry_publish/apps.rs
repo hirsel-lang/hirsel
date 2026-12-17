@@ -11,7 +11,7 @@ use hirsel_pkg_registry::{
     registry_verify::{
         Action, ScopeBinding, ScopeHistory, decimal,
         notes::{Checkpoint, Log},
-        status::Disposition,
+        status::{Disposition, StatusReplay},
         valid_subject,
     },
 };
@@ -198,35 +198,62 @@ fn check_proof(s: &ReleaseStatement, binding: &ScopeBinding, proof: &Value) -> R
     verify_signature(subject, &digest, signature)
 }
 
-pub fn verify(
-    store: &PackageSources,
+pub(crate) fn check_libraries(status: &StatusReplay, content: &Portable) -> Result<()> {
+    for (root, _) in content.libraries() {
+        if status
+            .state(root)
+            .is_some_and(|s| s.disposition != Disposition::Active)
+        {
+            return Err(format!("inactive App library {root}").into());
+        }
+    }
+    Ok(())
+}
+
+// The signature covers the inventory before expansion. Only after reopening
+// do we have the exact verified closure, including tested and selected roots.
+#[derive(Debug)]
+pub(crate) struct FileProof {
+    pub(crate) proof: Value,
+    pub(crate) report: Value,
+    status: StatusReplay,
+    current: Option<StatusReplay>,
+}
+
+impl FileProof {
+    pub(crate) fn finish(self, content: &Portable) -> Result<Value> {
+        check_libraries(&self.status, content)?;
+        if let Some(current) = &self.current {
+            check_libraries(current, content)?;
+        }
+        Ok(self.report)
+    }
+}
+
+pub(crate) fn verify(
+    client: Client<'_>,
+    offline: bool,
     s: &ReleaseStatement,
     wire: [u8; 32],
     bytes: &[u8],
-) -> Result<Value> {
-    let client = store
-        .registry()
-        .package(&s.scoped_name, Some(&s.lineage.origin))?;
-    let (proof, report) = verify_file(&client, s, wire, bytes)?;
-    if store.transport.is_offline() {
-        return Ok(report);
+) -> Result<FileProof> {
+    let mut file = verify_file(&client, s, wire, bytes)?;
+    if !offline {
+        let publisher = Publisher::from_client(client, &s.scoped_name, false)?;
+        publisher.check(s, &file.proof, None)?;
+        let status = publisher
+            .client
+            .status_replay(now().map_err(|e| e.to_string())?, None)
+            .map_err(|e| e.to_string())?;
+        if status
+            .state(Root(s.mapping()?))
+            .is_some_and(|state| state.disposition != Disposition::Active)
+        {
+            return Err("inactive App release".into());
+        }
+        file.current = Some(status);
     }
-    let publisher = Publisher::load(store, &s.scoped_name, false)?;
-    publisher
-        .check(s, &proof, None)
-        .map_err(|e| e.to_string())?;
-
-    let status = publisher
-        .client
-        .status_replay(now().map_err(|e| e.to_string())?, None)
-        .map_err(|e| e.to_string())?;
-    if status
-        .state(Root(s.mapping()?))
-        .is_some_and(|state| state.disposition != Disposition::Active)
-    {
-        return Err("inactive App release".into());
-    }
-    Ok(report)
+    Ok(file)
 }
 
 pub(crate) fn verify_file(
@@ -234,7 +261,7 @@ pub(crate) fn verify_file(
     s: &ReleaseStatement,
     wire: [u8; 32],
     bytes: &[u8],
-) -> Result<(Value, Value)> {
+) -> Result<FileProof> {
     let (proof, evidence): (Value, AppEvidence) = serde_json::from_slice(bytes)?;
     if serde_json::to_vec(&(&proof, &evidence))? != bytes {
         return Err("noncanonical App file proof".into());
@@ -310,7 +337,12 @@ pub(crate) fn verify_file(
         "status_prefix":status.size().to_string(),
         "status_head":hex::encode(&status.root()),
     });
-    Ok((proof, report))
+    Ok(FileProof {
+        proof,
+        report,
+        status: prefix.status,
+        current: None,
+    })
 }
 
 pub fn sign(
@@ -398,7 +430,10 @@ pub fn publication_plan(item: &crate::apps::Resolved) -> Result<Value> {
     Ok(report)
 }
 
-pub fn resolve(store: &PackageSources, reference: &str) -> Result<(ReleaseStatement, Vec<u8>)> {
+pub(crate) fn resolve(
+    store: &PackageSources,
+    reference: &str,
+) -> Result<(ReleaseStatement, Vec<u8>, StatusReplay)> {
     let name = reference.rsplit_once('@').ok_or("missing App version")?.0;
     if !name::scoped(name) {
         return Err("expected scoped App name".into());
@@ -409,7 +444,7 @@ pub fn resolve(store: &PackageSources, reference: &str) -> Result<(ReleaseStatem
 pub(crate) fn resolve_at(
     client: Client<'_>,
     reference: &str,
-) -> Result<(ReleaseStatement, Vec<u8>)> {
+) -> Result<(ReleaseStatement, Vec<u8>, StatusReplay)> {
     let (name, selector) = reference
         .rsplit_once('@')
         .ok_or("expected scoped App@MAJOR or App@VERSION")?;
@@ -478,7 +513,7 @@ pub(crate) fn resolve_at(
     if <[u8; 32]>::from(Sha256::digest(&bytes)) != digest {
         return Err("registry App wire hash mismatch".into());
     }
-    Ok((statement, bytes))
+    Ok((statement, bytes, statuses))
 }
 
 mod submit;

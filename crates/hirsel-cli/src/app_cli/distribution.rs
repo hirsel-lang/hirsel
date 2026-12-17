@@ -239,15 +239,12 @@ pub(crate) fn run(compiler: CompilerIdentity, req: Request<Opt>) -> Result<i32, 
         }
         content.archive(None)?
     };
-    let checked = e.reopen(
+    let (checked, _) = apps::reopen_file(
+        &mut e,
         &bytes,
-        Some(content.root()),
         &Selection::default(),
-        |s, d, p| {
-            hirsel_cli_package::registry_publish::apps::verify(&store, s, d, p)
-                .map(drop)
-                .map_err(|e| e.to_string())
-        },
+        Some(content.root()),
+        &store,
     )?;
     let report = serde_json::json!({"root":format!("sha256:{}",hirsel_core_ids::hex::encode(&checked.content.root().0)),"declarations":hirsel_core_ids::hex::encode(&checked.content.declarations().0),"files":checked.content.paths().collect::<Vec<_>>(),"output":output});
     let target = Path::new(&output);

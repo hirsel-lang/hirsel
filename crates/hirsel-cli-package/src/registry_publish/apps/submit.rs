@@ -129,10 +129,11 @@ fn submit(
         return Err("App registry receipt names another release".into());
     }
     let reference = format!("{}@{}", statement.scoped_name, statement.version);
-    let (observed, content) = resolve_at(client.after_submit(), &reference)?;
+    let (observed, content, status) = resolve_at(client.after_submit(), &reference)?;
     if &observed != statement || content != archive {
         return Err("App registry inclusion differs from the reviewed submission".into());
     }
+    check_libraries(&status, &item.app.content)?;
     if let Some((mut temp, target)) = staged.take() {
         let evidence = client
             .after_submit()
@@ -153,7 +154,9 @@ fn submit(
                 )
                 .map_err(|e| e.to_string())?;
             let proof = serde_json::to_vec(&(proof, &evidence)).map_err(|e| e.to_string())?;
-            verify_file(client, statement, wire, &proof).map_err(|e| e.to_string())?;
+            verify_file(client, statement, wire, &proof)
+                .and_then(|file| file.finish(&item.app.content))
+                .map_err(|e| e.to_string())?;
             Ok(proof)
         };
         let export = item.app.content.archive(Some(Signing {
