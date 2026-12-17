@@ -200,7 +200,79 @@ fn startup_projection_checks_the_scoped_installed_provider() {
     }
 }
 
-fn wire_edits(original: &dev_config::StartupPlan) -> Vec<(&'static str, dev_config::StartupPlan)> {
+// The unit Wire subset of runner-startup-plan.hirsel, in codec field order.
+fn frozen_wire_bytes(plan: &dev_config::StartupPlan) -> Vec<u8> {
+    fn bytes(out: &mut Vec<u8>, value: &[u8]) {
+        out.extend((value.len() as u32).to_le_bytes());
+        out.extend(value);
+    }
+    fn mint(out: &mut Vec<u8>, value: &dev_config::MintFact) {
+        bytes(out, &value.identity);
+        out.extend(value.mint_bytes.to_le_bytes());
+        out.extend(value.mint_steps.to_le_bytes());
+        out.extend(0u32.to_le_bytes()); // slots
+    }
+
+    let dev_config::StartupPlan::HasArg { flag, yes, no } = plan else {
+        panic!("expected HasArg")
+    };
+    let mut out = 3u32.to_le_bytes().to_vec();
+    bytes(&mut out, flag.as_bytes());
+    for arm in [yes, no] {
+        out.extend(arm.n_place.to_le_bytes());
+        out.extend(arm.max_sessions.to_le_bytes());
+        out.extend(u32::from(arm.publisher_bytes.is_some()).to_le_bytes());
+        if let Some(value) = arm.publisher_bytes {
+            out.extend(value.to_le_bytes());
+        }
+        out.extend(0u32.to_le_bytes()); // needs
+        let wire = arm.wire.as_ref().unwrap();
+        out.extend(1u32.to_le_bytes());
+        bytes(&mut out, b"DeadlineOnly");
+        out.extend(1u32.to_le_bytes());
+        bytes(&mut out, &wire.identities[0]);
+        out.extend([0; 8]); // routes, entries
+        out.extend(2u32.to_le_bytes());
+        for (key, value) in &wire.limits {
+            bytes(&mut out, key.as_bytes());
+            out.extend(value.to_le_bytes());
+        }
+        out.extend([0; 8]); // slots, HTTP
+        out.extend(u32::from(arm.triggers.is_some()).to_le_bytes());
+        if let Some(group) = &arm.triggers {
+            bytes(&mut out, b"Triggers");
+            out.extend([0; 8]); // identities, routes
+            out.extend((group.entries.len() as u32).to_le_bytes());
+            for entry in &group.entries {
+                bytes(&mut out, &entry.path);
+                bytes(&mut out, &entry.schema);
+                out.push(1); // granted
+                out.extend(0u32.to_le_bytes()); // host
+            }
+            out.extend([0; 8]); // limits, slots
+        }
+        out.extend(u32::from(arm.attempt.is_some()).to_le_bytes());
+        if let Some(attempt) = &arm.attempt {
+            mint(&mut out, attempt);
+        }
+        out.extend(1u32.to_le_bytes());
+        mint(&mut out, arm.bind.as_ref().unwrap());
+        out.extend([0; 16]); // claim, members, hub, call
+    }
+    out
+}
+
+fn expected_wire_digest(ty: ContentHash, bytes: &[u8]) -> ContentHash {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in [b"hirsel.dev-config.v1".as_slice(), &ty.0, bytes] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    ContentHash(hash.finalize().into())
+}
+
+fn wire_edits(original: &dev_config::StartupPlan) -> Vec<(String, dev_config::StartupPlan)> {
     use dev_config::StartupPlan;
     fn rename(identity: &mut [u8]) {
         let name = b"dev_fixture_";
@@ -211,16 +283,28 @@ fn wire_edits(original: &dev_config::StartupPlan) -> Vec<(&'static str, dev_conf
         identity[at] = b'e';
     }
 
-    let mut cases = Vec::new();
+    let mut selector = original.clone();
+    let StartupPlan::HasArg { flag, .. } = &mut selector else {
+        unreachable!()
+    };
+    flag.push_str("-other");
+    let mut cases = vec![("selector".to_owned(), selector)];
     for triggers in [false, true] {
-        let mut case = |field, edit: fn(&mut dev_config::ClosedPlan)| {
+        let arm = if triggers { "no" } else { "yes" };
+        let mut case = |field: &str, edit: fn(&mut dev_config::ClosedPlan)| {
             let mut plan = original.clone();
             let StartupPlan::HasArg { yes, no, .. } = &mut plan else {
                 unreachable!()
             };
             edit(if triggers { no } else { yes });
-            cases.push((field, plan));
+            cases.push((format!("{arm} {field}"), plan));
         };
+        case("place budget", |p| p.n_place += 1);
+        case("sessions", |p| p.max_sessions += 1);
+        case("publisher bytes", |p| {
+            *p.publisher_bytes.as_mut().unwrap() += 1
+        });
+        case("publisher absent", |p| p.publisher_bytes = None);
         case("verifier", |p| {
             rename(&mut p.wire.as_mut().unwrap().identities[0])
         });
@@ -241,6 +325,19 @@ fn wire_edits(original: &dev_config::StartupPlan) -> Vec<(&'static str, dev_conf
             case("Attempt steps", |p| {
                 p.attempt.as_mut().unwrap().mint_steps += 1
             });
+            case("granted trigger path", |p| {
+                rename(&mut p.triggers.as_mut().unwrap().entries[0].path)
+            });
+            case("additional granted trigger", |p| {
+                let entries = &mut p.triggers.as_mut().unwrap().entries;
+                let mut other = entries[0].clone();
+                rename(&mut other.path);
+                entries.push(other);
+            });
+            case("triggers and attempt absent", |p| {
+                p.triggers = None;
+                p.attempt = None;
+            });
             case("granted trigger schema", |p| {
                 let row = &mut p.triggers.as_mut().unwrap().entries[0];
                 assert!(row.granted);
@@ -258,7 +355,7 @@ fn check_frozen_wire_binding(
     export: &mut ExportClosure<()>,
     startup: &dev_config::Startup,
 ) {
-    use dev_config::{DevConfigRefusal, DevProvider, Startup, StartupPlan, verify_config_digest};
+    use dev_config::{DevConfigRefusal, DevProvider, Startup, verify_config_digest};
     let source = release.source();
     let id = Identity::plain(DefPath::from_full("runner@1/runner/dev_fixture_startup").unwrap());
     let original = export.units[&id].code;
@@ -269,6 +366,9 @@ fn check_frozen_wire_binding(
     let hash = literal.closure(ty).hash;
     let bytes = literal.statics[0].literal_bytes().unwrap();
     let pinned = startup.binding;
+    let frozen = frozen_wire_bytes(&startup.plan);
+    assert_eq!(frozen, bytes);
+    assert_eq!(pinned.config, expected_wire_digest(hash, &frozen));
     verify_config_digest(hash, pinned.config, bytes).unwrap();
     let listed = ObjectRef {
         hash: release.root(),
@@ -302,18 +402,9 @@ fn check_frozen_wire_binding(
         "startup configuration bytes do not match pinned digest".into(),
     );
 
-    // Locate each one-byte edit by its decoded meaning, independent of wire offsets.
-    let mut cases = wire_edits(&startup.plan);
-    for at in 0..bytes.len() {
-        let mut changed = bytes.to_vec();
-        changed[at] = changed[at].wrapping_add(1);
-        let Ok(plan) = StartupPlan::decode(&changed) else {
-            continue;
-        };
-        let Some(index) = cases.iter().position(|(_, expected)| *expected == plan) else {
-            continue;
-        };
-        let (field, expected) = cases.swap_remove(index);
+    for (field, expected) in wire_edits(&startup.plan) {
+        let changed = frozen_wire_bytes(&expected);
+        let config = expected_wire_digest(hash, &changed);
         assert!(
             matches!(expected.dev_provider(), Some(DevProvider::Wire)),
             "{field}"
@@ -328,7 +419,6 @@ fn check_frozen_wire_binding(
             .unwrap()
             .unwrap();
         assert_eq!(projected.plan, expected, "{field}");
-        let config = projected.binding.config;
         assert_ne!(config, pinned.config, "{field}");
         assert_eq!(
             projected.binding,
@@ -347,8 +437,12 @@ fn check_frozen_wire_binding(
             "{field}"
         );
     }
-    assert!(cases.is_empty(), "unexercised Wire edits: {cases:?}");
     export.units.get_mut(&id).unwrap().code = original;
+    let restored = dev_config::project(release.recipe(), export, &source)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.plan, startup.plan);
+    assert_eq!(restored.binding, pinned);
 }
 
 #[test]
