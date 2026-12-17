@@ -853,6 +853,18 @@ class LauncherMemory(LauncherFixture):
 
 
 class LauncherCache(LauncherFixture):
+    def test_pool_dev_workspaces_use_private_disk_scratch(self):
+        for seed in ('HIRSEL_DEV_TEST_CACHE', 'HIRSEL_DEV_FAULT_CACHE', None):
+            env = self.env | dict(HIRSEL_TEST_POOL='1', HIRSEL_TEST_CPUS='1')
+            if seed:
+                env[seed] = 'seed'
+            run = self.launch_probe("import os, tempfile; print(tempfile.mkdtemp(), os.environ['XDG_CACHE_HOME'])", env=env)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            workspace, cache = map(Path, run.stdout.split())
+            self.assertEqual(workspace.parent.parent == cache.parent, bool(seed))
+            self.assertFalse(workspace.exists())
+            self.assertFalse(cache.exists())
+
     def launch_probe(self, body, *, env=None, args=()):
         probe = self.root / 'probe'
         probe.write_text('#!/usr/bin/env python3\n' + body)
