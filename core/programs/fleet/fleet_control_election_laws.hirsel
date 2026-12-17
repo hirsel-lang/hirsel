@@ -614,6 +614,34 @@ fn orphan_entry(report: s3.sim.Report, adopt: u64, key: String, epoch: u64) {
     assert(puts == 1)
 }
 
+fn write_beat_999(mut db: store.Db, beat: store.Cell[u64]) -> Option[store.Error] waits {
+    match store.run(
+        mut db,
+        None,
+        store.copy_env(beat),
+        fn(mut tx, cell) -> Result[u64, store.Error] {
+            store.cell_set(mut tx, cell, 999)?
+            Ok(999)
+        },
+    ) {
+        Error(take e) => Some(take e),
+        Ok(Committed(take done)) => match store.durable(mut db, done.ticket) {
+            Error(take e) => Some(take e),
+            Ok(()) => None,
+        },
+        Ok(_) => fail("a controller receipt neither committed nor failed"),
+    }
+}
+
+fn check_deposed_refusal(refused: Option[store.Error]) {
+    match refused {
+        None => fail("a deposed controller committed a receipt"),
+        Some(Superseded(..)) => (),
+        Some(Fenced(_)) => (),
+        Some(_) => fail("a deposed controller's receipt failed other than Superseded or Fenced"),
+    }
+}
+
 @test
 fn control_election_deposed_receipts(c: Clock, tasks: Tasks) -> Result[(), ()] waits {
     let bucket = s3.bucket.start(tasks, c, elect_spec(list.new()))
@@ -625,27 +653,7 @@ fn control_election_deposed_receipts(c: Clock, tasks: Tasks) -> Result[(), ()] w
     check_successor(inc, won)
     check_roster(won.roster)
     for _ in 0 .. 3u64 {
-        let refused = match store.run(
-            mut inc.db,
-            None,
-            store.copy_env(inc.beat),
-            fn(mut tx, cell) -> Result[u64, store.Error] {
-                store.cell_set(mut tx, cell, 999)?
-                Ok(999)
-            },
-        ) {
-            Error(take e) => take e,
-            Ok(Committed(take done)) => match store.durable(mut inc.db, done.ticket) {
-                Error(take e) => take e,
-                Ok(()) => fail("a deposed controller committed a receipt"),
-            },
-            Ok(_) => fail("a deposed controller's receipt neither committed nor failed"),
-        }
-        match refused {
-            Superseded(..) => (),
-            Fenced(_) => (),
-            _ => fail("a deposed controller's receipt failed other than Superseded or Fenced"),
-        }
+        check_deposed_refusal(write_beat_999(mut inc.db, inc.beat))
     }
     let expected = inc.control
     let epoch = inc.claim.epoch
@@ -661,6 +669,119 @@ fn control_election_deposed_receipts(c: Clock, tasks: Tasks) -> Result[(), ()] w
     for key in t.deposed_applied {
         orphan_entry(report, t.adopt, key, epoch)
     }
+    Ok(())
+}
+
+fn is_entry(key: String) -> bool {
+    string.starts_with(key, "\(ELECT_PREFIX)e-")
+}
+
+type Planned {
+    entry: String,
+    adopt: u64
+}
+
+// The same schedule unheld, so the mutation's entry key and the head PUT it
+// would have taken are known before the held run.
+fn plan_mutation(c: Clock, tasks: Tasks) -> Planned waits {
+    let bucket = s3.bucket.start(tasks, c, elect_spec(list.new()))
+    let mut inc = found_incumbent(bucket, tasks)
+    enroll_rows(mut inc.db, inc.roster)
+    let standby = start_standby(bucket, tasks, inc)
+    beat_for(mut inc, ELECT_BEATS)
+    if let Some(_) = write_beat_999(mut inc.db, inc.beat) {
+        fail("an unheld incumbent could not commit its mutation")
+    }
+    let _ = result.unwrap(task.join(take standby))
+    let Incumbent(db: take db, ..) = take inc
+    let _ = store.close(take db)
+    let report = s3.bucket.finish(take bucket)
+    let mut entry_at: Option[u64] = None
+    let mut adopt_at: Option[u64] = None
+    for i in 0 .. list.len(report.requests) {
+        let r = report.requests[i]
+        if r.method != "PUT" {
+            continue
+        }
+        if from_spare(report, r.request) {
+            if r.key == ELECT_HEAD && r.applied {
+                adopt_at = Some(i)
+                break
+            }
+        } else if is_entry(r.key) {
+            entry_at = Some(i)
+        }
+    }
+    let e = option.unwrap(entry_at)
+    let a = option.unwrap(adopt_at)
+    let mut heads = 0u64
+    let mut after = 0u64
+    for i in 0 .. a {
+        let r = report.requests[i]
+        if r.method == "PUT" && r.key == ELECT_HEAD {
+            if i < e {
+                heads += 1
+            } else {
+                assert(r.applied && !from_spare(report, r.request))
+                after += 1
+            }
+        }
+    }
+    assert(after == 1)
+    Planned(entry: clone(report.requests[e].key), adopt: heads + 1)
+}
+
+type EntryWatch: send {
+    endpoint: s3.sim.Endpoint,
+    key: String,
+    time: Clock
+}
+
+fn watch_entry(take w: EntryWatch) -> u64 waits {
+    result.unwrap(s3.sim.requested(w.endpoint, "PUT", w.key, 1))
+    host.mono_ns(w.time)
+}
+
+@test
+fn control_election_entry_lands_after_adopt(c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let plan = plan_mutation(c, tasks)
+    let mut holds: List[s3.sim.Hold] = list.with_capacity(1)
+    list.push(
+        mut holds,
+        s3.sim.Hold(
+            method: "PUT",
+            key: clone(plan.entry),
+            from: 1,
+            count: 1,
+            until: Applied("PUT", ELECT_HEAD, plan.adopt),
+            then: Apply,
+        ),
+    )
+    let bucket = s3.bucket.start(tasks, c, elect_spec(take holds))
+    let mut inc = found_incumbent(bucket, tasks)
+    enroll_rows(mut inc.db, inc.roster)
+    let standby = start_standby(bucket, tasks, inc)
+    beat_for(mut inc, ELECT_BEATS)
+    let watch = EntryWatch(endpoint: bucket.endpoint, key: clone(plan.entry), time: bucket.time)
+    let watcher = task.spawn(tasks, bytes 1048576, take watch, watch_entry)
+    check_deposed_refusal(write_beat_999(mut inc.db, inc.beat))
+    let sent_ns = result.unwrap(task.join(take watcher))
+    let won = result.unwrap(task.join(take standby))
+    check_successor(inc, won)
+    check_roster(won.roster)
+    let expected = inc.control
+    let epoch = inc.claim.epoch
+    let Incumbent(db: take db, ..) = take inc
+    let _ = store.close(take db)
+    let (beat, incarnation, roster) = adopt_and_read(bucket, tasks, expected)
+    assert(beat == Some(ELECT_BEATS) && incarnation == Some(won.incarnation))
+    check_roster(roster)
+    let report = s3.bucket.finish(take bucket)
+    let t = audit(report)
+    assert(sent_ns < report.requests[t.adopt].at_ns)
+    assert(t.after_refusal == 0)
+    assert(list.len(t.deposed_applied) == 1 && t.deposed_applied[0] == plan.entry)
+    orphan_entry(report, t.adopt, plan.entry, epoch)
     Ok(())
 }
 
