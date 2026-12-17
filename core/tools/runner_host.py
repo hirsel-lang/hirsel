@@ -227,16 +227,30 @@ def native_install_variants(work, engine, compiler, platform_inputs, launch_stor
 
 
 def unpinned(tape, copy):
-    recorded = tape.read_bytes()
-    length = int.from_bytes(recorded[16:20], 'little')
-    head, payload = recorded[:20], bytearray(recorded[20:20 + length])
-    tape_id = os.urandom(16)
-    payload[3:19] = tape_id
+    head = struct.Struct('<B3sIQI')
+    check = struct.Struct('<Q')
+    id_at = head.size + struct.calcsize('<HB')
+    recorded = bytearray(tape.read_bytes())
+    original = bytes(recorded[id_at:id_at + 16])
+    assert len(original) == 16
+    tape_id = bytes([original[0] ^ 1]) + original[1:]
     xxh3 = ctypes.CDLL(ctypes.util.find_library('xxhash')).XXH3_64bits
     xxh3.argtypes, xxh3.restype = [ctypes.c_void_p, ctypes.c_size_t], ctypes.c_uint64
-    checked_bytes = tape_id + head + bytes(payload)
-    check = xxh3(checked_bytes, len(checked_bytes))
-    copy.write_bytes(head + bytes(payload) + check.to_bytes(8, 'little'))
+    at = 0
+    while at < len(recorded):
+        flags, magic, stream, seq, length = head.unpack_from(recorded, at)
+        assert magic == b'HTB' and length <= 1 << 20
+        end = at + head.size + length
+        assert end + check.size <= len(recorded)
+        body = original + recorded[at:end]
+        assert check.unpack_from(recorded, end) == (xxh3(body, len(body)),)
+        if at == 0:
+            assert (flags, stream, seq) == (0, 0, 0) and end >= id_at + 16
+            recorded[id_at:id_at + 16] = tape_id
+        body = tape_id + recorded[at:end]
+        check.pack_into(recorded, end, xxh3(body, len(body)))
+        at = end + check.size
+    copy.write_bytes(recorded)
     return copy
 
 

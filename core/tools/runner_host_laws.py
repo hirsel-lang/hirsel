@@ -34,6 +34,21 @@ HOST_LAWS = (
 )
 
 
+def unpinned_replay(name, engine, work, tape, replay):
+    copy = unpinned(tape, work / 'unpinned.tape')
+    checked([replay[0], 'tape', 'verify', str(copy)], engine=engine, case=f'{name}:verify-unpinned')
+    damaged = bytearray(copy.read_bytes())
+    damaged[20 + 3] ^= 2  # Change the root recording ID without updating its check.
+    bad = work / 'damaged.tape'
+    bad.write_bytes(damaged)
+    refused = run_case(f'{name}:damaged', engine, [*replay[:-1], str(bad)], capture_output=True, text=True)
+    assert refused.returncode == 1 and 'tape_unreadable: replay: Damaged at block 0' in refused.stderr, refused
+    gone = [*replay[:-1], str(copy)]
+    refused = run_case(f'{name}:gone-asked', engine, gone, capture_output=True, text=True)
+    assert refused.returncode == 1 and 'hirsel: image_gone:' in refused.stderr, refused
+    return gone
+
+
 def host_law(args, root, work, engine, name):
     manifest_path = manifest(root, work, name, crash=True)
     compiler = str(args.compiler.resolve())
@@ -49,6 +64,10 @@ def host_law(args, root, work, engine, name):
     recovery_law = name == 'cutover_survives_host_loss'
     capture = name == 'targeted_capture'
     capture_env = os.environ.copy()
+    publish_cache = work / 'publish-cache'
+    if name == 'pinned_recording_uses_retained_image':
+        capture_env['HIRSEL_CACHE_DIR'] = str(publish_cache)
+        publish_cache = publish_cache / 'store'
     if capture:
         key_path = work / 'export-key'
         key_path.write_bytes(os.urandom(32))
@@ -64,7 +83,7 @@ def host_law(args, root, work, engine, name):
     def publish(n_place, root_limit=268435456):
         command = [compiler, 'build', '--emit', 'recipe', *package, '--source-core', '--source-std',
                    '--backend', engine,
-                   '--code-store', str(publish_store), '--store', str(work / 'publish-cache'),
+                   '--code-store', str(publish_store), '--store', str(publish_cache),
                    '--set', f'build.root_limit={root_limit}', '--set', f'place.n_place={n_place}', '--dir', '.',
                    '--grant', 'Net=Listen 127.0.0.0/8 0-65535']
         if capture:
@@ -242,12 +261,18 @@ def host_law(args, root, work, engine, name):
         recordings = launch_store / 'recordings'
         replay_only = work / 'replay-only'
         with running_host():
-            outcome(create(recording=True), f'{name}:register')
+            recording = create(recording=True)
+            revision = submit_fixture(recording, single_root=True,
+                                      run=lambda cmd, **opts: run_case(f'{name}:register', engine, cmd, **opts))
             ready()
             tapes = list(recordings.glob('*.tape'))
             assert len(tapes) == 1, 'the first activation did not start a recording'
             tape = tapes[0]
-            outcome(deploy, f'{name}:retire-recording')
+            retirement = [*recording, '--set', f'deploy.stack.previous={revision}']
+            retirement[retirement.index('--recipe') + 1] = new_recipe
+            _, updated = outcome(retirement, f'{name}:retire-recording')
+            retired, = updated['roots']
+            assert retired['result']['phase'] == 'installed', retired
 
             installed = Path(compiler).parent
             replay_only.mkdir()
@@ -259,22 +284,20 @@ def host_law(args, root, work, engine, name):
             replay = [str(replay_only / 'hirsel'), 'tape', 'replay', '--state', str(state), '--tape', str(tape)]
             result = checked(replay, engine=engine, case=f'{name}:replay-asked')
             assert result.stdout.strip() == 'Sealed', 'replay did not seal against the pinned image'
-            gone = [*replay[:-1], str(unpinned(tape, work / 'unpinned.tape'))]
-            refused = run_case(f'{name}:gone-asked', engine, gone, capture_output=True, text=True)
-            assert refused.returncode == 1 and 'ImageGone' in refused.stderr, refused
+            gone = unpinned_replay(name, engine, work, tape, replay)
 
             hidden = state / 'operator.sock.hidden'
             operator.rename(hidden)
             try:
                 busy = run_case(f'{name}:replay-held', engine, replay, capture_output=True, text=True)
-                assert busy.returncode == 75 and 'PinUnavailable' in busy.stderr, busy
+                assert busy.returncode == 75 and 'hirsel: pin_unavailable:' in busy.stderr, busy
             finally:
                 hidden.rename(operator)
 
         result = checked(replay, engine=engine, case=f'{name}:replay-offline')
         assert result.stdout.strip() == 'Sealed', 'offline replay did not seal against the pinned image'
         refused = run_case(f'{name}:gone-offline', engine, gone, capture_output=True, text=True)
-        assert refused.returncode == 1 and 'ImageGone' in refused.stderr, refused
+        assert refused.returncode == 1 and 'hirsel: image_gone:' in refused.stderr, refused
         return
 
     with running_host():

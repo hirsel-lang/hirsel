@@ -108,12 +108,21 @@ def deploy_fixture(directory, name, address, recording=False, front=None, tenant
     return [str(directory), *bindings]
 
 
-def submit_fixture(command, *, run=subprocess.run, placed=True, exit=0, **kwargs):
+def submit_fixture(command, *, run=subprocess.run, placed=True, exit=0, single_root=False, **kwargs):
     context = command[command.index("--context") + 1]
     pin = Path(context)
     kwargs.setdefault("env", dict(os.environ, **scratch_xdg(pin.parent / "operator-cache", pin.parent / "operator-state")))
     result = run(command, capture_output=True, text=True, **kwargs)
     output = json.loads(result.stdout)
+    if single_root:
+        assert result.returncode == 75 and output["outcome"]["kind"] == "StackSaved", output
+        revision = output["result"]["revision"]
+        root, = output["result"]["roots"]
+        assert root["outcome"]["kind"] == "AwaitDecision", root
+        result = run([command[0], "op", "get", root["operation"], "--context", context, "--wait", "--json"],
+                     capture_output=True, text=True, **kwargs)
+        output = json.loads(result.stdout)
+        assert output["operation"]["id"] == root["operation"] and output["result"] == root["result"], output
     seen = set()
     while result.returncode == 75 and output["outcome"]["kind"] == "AwaitDecision":
         plan = output["result"]
@@ -145,7 +154,11 @@ def submit_fixture(command, *, run=subprocess.run, placed=True, exit=0, **kwargs
                 output = json.loads(result.stdout)
     if result.returncode != exit:
         raise AssertionError(f"operator returned {result.returncode}: {output}\n{result.stderr}")
+    if single_root:
+        assert output["result"]["phase"] == "installed", output
+        return revision
     return output
+
 
 def check_deploy_plans(command):
     pin = Path(command[command.index("--context") + 1])
