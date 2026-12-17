@@ -1,0 +1,393 @@
+const ROUTE_RESEND_NS: u64 = 1000000000
+
+const ROUTE_REFRESH_NS: u64 = 30000000000
+
+pub type RouteRow: codec + key + send {
+    grant: platform.operator.RouteGrant,
+    signature: Bytes,
+    revoked: Option[Bytes],
+}
+
+type RouteSent {
+    revoked: bool,
+    at_ns: u64,
+    settled: bool,
+}
+
+type RouteLedger {
+    pumped_ns: u64,
+    sent: Map[(u64, u64, u64, u64), RouteSent],
+    local: List[(platform.operator.RouteOrder, Bytes)],
+}
+
+fn route_ledger() -> RouteLedger {
+    RouteLedger(pumped_ns: 0, sent: map.new(), local: list.new())
+}
+
+fn route_scan(
+    c: Control,
+    db: store.Db,
+    peer: Option[u64],
+) -> Result[List[((u64, u64, u64), RouteRow)], MoveError] waits {
+    let (from, to): (store.Bound[(u64, u64, u64)], store.Bound[(u64, u64, u64)]) = match peer {
+        Some(
+            node,
+        ) => (
+            Included((node, 0u64, 0u64)),
+            Included((node, 18446744073709551615u64, 18446744073709551615u64)),
+        ),
+        None => (Unbounded, Unbounded),
+    }
+    let rd = store.reader(db) ?=> |_| Storage
+    let mut rows = store.scan(rd, store.snapshot(db), c.tables.routes, from, to) ?=> |_| Storage
+    let mut out: List[((u64, u64, u64), RouteRow)] = list.new()
+    while let Some((key, row)) = store.next(rd, mut rows) ?=> |_| Storage {
+        list.push(mut out, ((key.0, key.1, key.2), clone(row)))
+    }
+    Ok(take out)
+}
+
+fn route_target(
+    c: Control,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    peer: u64,
+    peer_incarnation: u64,
+    place: u64,
+    key: Bytes,
+) -> Result[Option[platform.operator.RouteGrant], MoveError] waits {
+    let rd = store.reader(db) ?=> |_| Storage
+    let Some(row) = store.get(rd, store.snapshot(db), c.tables.places, place) ?=> |_| Storage else {
+        return Ok(None)
+    }
+    let serving = row.kernel.incumbent_node
+    let pair = row.kernel.known_head.pair
+    if serving == peer || pair.epoch == 0 || !host_links.place_data_valid_key(key) {
+        return Ok(None)
+    }
+    match host_links.member(hub, serving) {
+        Some(m) if m.incarnation == row.kernel.incumbent_incarnation && m.status != Revoked => (),
+        _ => return Ok(None),
+    }
+    match host_links.member(hub, peer) {
+        Some(m) if m.incarnation == peer_incarnation && m.status == Serving => (),
+        _ => return Ok(None),
+    }
+    Ok(Some(platform.operator.RouteGrant(
+        place,
+        key: clone(key),
+        serving_node: serving,
+        serving_incarnation: row.kernel.incumbent_incarnation,
+        peer_node: peer,
+        peer_incarnation,
+        tenure_epoch: pair.epoch,
+        tenure_holder: clone(head_claim(pair).holder),
+        route_epoch: 0,
+    )))
+}
+
+pub fn sign_route_order(s: Signer, order: platform.operator.RouteOrder) -> Option[Bytes] {
+    sign_bytes(s, platform.operator.route_order_message(order))
+}
+
+fn same_route(held: platform.operator.RouteGrant, wanted: platform.operator.RouteGrant) -> bool {
+    let mut probe = clone(wanted)
+    probe.route_epoch = held.route_epoch
+    probe == held
+}
+
+fn route_revoked(d: Deliveries, row: RouteRow) -> Result[RouteRow, MoveError] {
+    let signature = sign_route_order(d.signer, RevokeRoute(clone(row.grant))) ?=> |_| Storage
+    Ok(RouteRow(
+        grant: clone(row.grant),
+        signature: clone(row.signature),
+        revoked: Some(take signature),
+    ))
+}
+
+fn route_commit(
+    c: Control,
+    mut db: store.Db,
+    puts: List[((u64, u64, u64), Option[RouteRow])],
+) -> Result[(), MoveError] waits {
+    if list.len(puts) == 0 {
+        return Ok(())
+    }
+    let ran = store.run(
+        mut db,
+        None,
+        (store.copy_env(c.tables.routes), store.copy_env(puts)),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            for (key, row) in e.1 {
+                match row {
+                    Some(next) => store.put(mut tx, e.0, (key.0, key.1, key.2), clone(next))?,
+                    None => {
+                        let _ = store.delete(mut tx, e.0, (key.0, key.1, key.2))?
+                    },
+                }
+            }
+            Ok(())
+        },
+    )
+        ?=> |_| Storage
+    let Committed(take done) = take ran else {
+        return Error(Storage)
+    }
+    let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
+    Ok(())
+}
+
+fn route_sync(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    node: u64,
+    incarnation: u64,
+) -> Result[(), MoveError] waits {
+    let mut wanted: Map[u64, platform.operator.RouteGrant] = map.new()
+    match map.get(c.reader_plans, node) {
+        Some(plan) if plan.incarnation == incarnation => {
+            for reader in plan.readers {
+                let key = string.as_bytes(reader.group)
+                if let Some(
+                    take grant,
+                ) = route_target(c, db, hub, node, incarnation, reader.place, key)? {
+                    if grant.serving_node == reader.holder {
+                        map.insert(mut wanted, reader.place, take grant)
+                    }
+                }
+            }
+        },
+        _ => return Ok(()),
+    }
+    let mut latest: Map[u64, RouteRow] = map.new()
+    for (key, row) in route_scan(c, db, Some(node))? {
+        map.insert(mut latest, key.1, clone(row))
+    }
+    let mut puts: List[((u64, u64, u64), Option[RouteRow])] = list.new()
+    for (place, row) in latest {
+        if option.is_some(row.revoked) {
+            continue
+        }
+        let keep = match map.get(wanted, place) {
+            Some(grant) => same_route(row.grant, grant),
+            None => false,
+        }
+        if keep {
+            let _ = map.remove(mut wanted, place)
+        } else {
+            list.push(
+                mut puts,
+                ((node, place, row.grant.route_epoch), Some(route_revoked(d, row)?)),
+            )
+        }
+    }
+    for (place, grant) in wanted {
+        let mut issued = clone(grant)
+        issued.route_epoch = match map.get(latest, place) {
+            Some(row) => row.grant.route_epoch + 1,
+            None => 1,
+        }
+        let signature = sign_route_order(d.signer, GrantRoute(clone(issued))) ?=> |_| Storage
+        list.push(
+            mut puts,
+            (
+                (node, place, issued.route_epoch),
+                Some(RouteRow(grant: take issued, signature: take signature, revoked: None)),
+            ),
+        )
+    }
+    if list.len(puts) != 0 {
+        route_commit(c, mut db, puts)?
+        c.routes.pumped_ns = 0
+    }
+    Ok(())
+}
+
+fn route_member(hub: host_links.HostLinks, node: u64, incarnation: u64) -> bool {
+    match host_links.member(hub, node) {
+        Some(m) => m.incarnation == incarnation,
+        None => false,
+    }
+}
+
+fn route_send(
+    mut c: Control,
+    mut hub: host_links.HostLinks,
+    key: (u64, u64, u64),
+    row: RouteRow,
+    now: u64,
+) {
+    let (
+        order,
+        signature,
+        revoked,
+    ): (platform.operator.RouteOrder, Bytes, bool) = match row.revoked {
+        Some(proof) => (RevokeRoute(clone(row.grant)), clone(proof), true),
+        None => (GrantRoute(clone(row.grant)), clone(row.signature), false),
+    }
+    let ends = [
+        (row.grant.serving_node, row.grant.serving_incarnation),
+        (row.grant.peer_node, row.grant.peer_incarnation),
+    ]
+    for (node, incarnation) in ends {
+        if !route_member(hub, node, incarnation) {
+            continue
+        }
+        let id = (key.0, key.1, key.2, node)
+        let settled = match map.get(c.routes.sent, id) {
+            Some(sent) if sent.revoked == revoked => {
+                if sent.settled && now - sent.at_ns < ROUTE_REFRESH_NS {
+                    continue
+                }
+                sent.settled
+            },
+            _ => false,
+        }
+        map.insert(mut c.routes.sent, id, RouteSent(revoked, at_ns: now, settled))
+        if node == c.me {
+            list.push(mut c.routes.local, (clone(order), clone(signature)))
+        } else {
+            send_stream(mut hub, node, RouteOrderFrame(clone(order), clone(signature)))
+        }
+    }
+}
+
+fn route_forget(mut c: Control, key: (u64, u64, u64), row: RouteRow) {
+    let _ = map.remove(mut c.routes.sent, (key.0, key.1, key.2, row.grant.serving_node))
+    let _ = map.remove(mut c.routes.sent, (key.0, key.1, key.2, row.grant.peer_node))
+}
+
+fn route_pump(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    mut hub: host_links.HostLinks,
+    now: u64,
+) -> Result[(), MoveError] waits {
+    if c.routes.pumped_ns != 0 && now - c.routes.pumped_ns < ROUTE_RESEND_NS {
+        return Ok(())
+    }
+    c.routes.pumped_ns = std.order.max(now, 1u64)
+    c.routes.local = list.new()
+    let rows = route_scan(c, db, None)?
+    let mut newest: Map[(u64, u64), u64] = map.new()
+    for (key, _) in rows {
+        map.insert(mut newest, (key.0, key.1), key.2)
+    }
+    let mut puts: List[((u64, u64, u64), Option[RouteRow])] = list.new()
+    let mut kept: List[((u64, u64, u64), RouteRow)] = list.new()
+    for (key, row) in rows {
+        let grant = view row.grant
+        let top = option.copied(map.get(newest, (key.0, key.1))) == Some(key.2)
+        if option.is_none(row.revoked) {
+            let current = route_target(
+                c,
+                db,
+                hub,
+                grant.peer_node,
+                grant.peer_incarnation,
+                grant.place,
+                grant.key,
+            )?
+            let valid = top
+                && match current {
+                    Some(wanted) => same_route(grant, wanted),
+                    None => false,
+                }
+            if valid {
+                list.push(mut kept, (key, clone(row)))
+            } else {
+                let fenced = route_revoked(d, row)?
+                list.push(mut puts, (key, Some(clone(fenced))))
+                list.push(mut kept, (key, take fenced))
+            }
+            continue
+        }
+        let rd = store.reader(db) ?=> |_| Storage
+        let placed = option.is_some(
+            store.get(rd, store.snapshot(db), c.tables.places, grant.place) ?=> |_| Storage,
+        )
+        let served = match map.get(c.routes.sent, (key.0, key.1, key.2, grant.serving_node)) {
+            Some(sent) => sent.revoked && sent.settled,
+            None => false,
+        }
+        let departed = !route_member(hub, grant.serving_node, grant.serving_incarnation)
+        if !placed || !top && (served || departed) {
+            list.push(mut puts, (key, None))
+            route_forget(mut c, key, row)
+        } else {
+            list.push(mut kept, (key, clone(row)))
+        }
+    }
+    route_commit(c, mut db, puts)?
+    for (key, row) in kept {
+        route_send(mut c, mut hub, key, row, now)
+    }
+    Ok(())
+}
+
+pub fn route_settled(
+    mut c: Control,
+    node: u64,
+    peer: u64,
+    place: u64,
+    route_epoch: u64,
+    revoked: bool,
+) {
+    let id = (peer, place, route_epoch, node)
+    let at_ns = match map.get(c.routes.sent, id) {
+        Some(sent) if sent.revoked == revoked => sent.at_ns,
+        _ => return,
+    }
+    map.insert(mut c.routes.sent, id, RouteSent(revoked, at_ns, settled: true))
+}
+
+pub fn route_rows(c: Control, db: store.Db) -> Result[List[RouteRow], MoveError] waits {
+    let mut out: List[RouteRow] = list.new()
+    for (_, row) in route_scan(c, db, None)? {
+        list.push(mut out, clone(row))
+    }
+    Ok(take out)
+}
+
+pub fn route_local_orders(mut c: Control) -> List[(platform.operator.RouteOrder, Bytes)] {
+    replace(mut c.routes.local, list.new())
+}
+
+pub fn route_local_pump(
+    mut c: Control,
+    d: Deliveries,
+    mut hub: host_links.HostLinks,
+    mut book: place_data_remote.RouteBook,
+    mut client: place_data_remote.RemoteRouteClient,
+    clock: Clock,
+) waits {
+    let orders = route_local_orders(mut c)
+    let Some(net) = d.local_catalog_net else {
+        return
+    }
+    for (order, signature) in orders {
+        let Ok(
+            RouteOrderAnswer,
+        ) = local_catalog(clock, net, RouteOrderAsk(clone(order), clone(signature))) else {
+            continue
+        }
+        let (grant, revoked) = match order {
+            GrantRoute(grant) => (grant, false),
+            RevokeRoute(grant) => (grant, true),
+        }
+        let outcome = place_data_remote.apply_route_order(
+            mut book,
+            mut hub,
+            mut client,
+            c.me,
+            order,
+            signature,
+        )
+        if outcome == RouteApplied || outcome == RouteStale {
+            route_settled(mut c, c.me, grant.peer_node, grant.place, grant.route_epoch, revoked)
+        }
+    }
+}

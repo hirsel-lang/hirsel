@@ -1210,8 +1210,28 @@ RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
   incarnation, and accepts only authorities issued by the Fleet controller, the `HC-8`
   route-authority issuer. Revoking one authority resets the sessions admitted under it and
   refuses its reconnection, while sessions under the peer's other authorities continue.
-  Controller issuance and delivery of these grants and revocations to serving hosts, and their
-  preservation across controller takeover, are unbuilt (Tier 2).
+- **Controller issuance.** The controller issues one route grant per reading peer and Place
+  when it admits that peer's reader plan. A grant names the Place, its directory key, the
+  serving node and the peer with their incarnations, the Place tenure `(epoch, holder)` and a
+  route epoch that only rises for that peer and Place. The controller signs the grant with the
+  Fleet key and that signature is the route authority's token. The grant is durable in the
+  control Store before it is sent. The controller sends it to the serving host and to the
+  peer; each host verifies the Fleet signature and that the order names its own node and
+  incarnation before its link helper applies it.
+- **Selective revocation.** The controller revokes a grant, durably and with a signed
+  revocation, when the peer leaves the reader plan, when either incarnation changes, or when
+  the Place's serving node or tenure changes. It resends unacknowledged orders every second and
+  refreshes acknowledged ones every 30 seconds, which bounds how long a restarted link helper
+  runs without its routes. A host keeps the highest route epoch it has seen revoked for each
+  peer and key and refuses any grant at or below it, so a grant that arrives after its
+  revocation installs nothing.
+- **Takeover.** Grants and revocations are rows of the control Store, so a successor
+  controller resends them with their original signatures. It never reuses a route epoch: the
+  highest row for a peer and Place is kept while the Place exists, revoked or not. It issues
+  only against the Place's current durable serving node and tenure.
+- **Unbuilt.** The link helper applies route orders to its `hirsel-place-data/1` links, but
+  no production socket yet joins the helper to the ingress Front directory, so the directory
+  does not advertise a `RemoteRoute` and no session is carried in a running Fleet.
 - **Per-session loss and refusal.** A stream reset is ordinary per-session loss for that single
   session and never triggers transport replay or disturbs sibling streams. Until a reliable
   `hirsel-place-data/1` data binding exists for a target, the Front directory advertises no

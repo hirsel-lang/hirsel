@@ -1,0 +1,152 @@
+pub type RouteOrderOutcome: key + send = RouteApplied | RouteStale | RouteNotLocal | RouteRefused
+
+pub opaque type RouteBook {
+    floors: Map[(Bytes, u64), u64],
+    tenures: Map[Bytes, host_links.PlaceDataTenure],
+    served: Map[(Bytes, u64), host_links.PlaceDataRouteAuth],
+    dialed: Map[Bytes, u64],
+}
+
+pub fn route_book() -> RouteBook {
+    RouteBook(floors: map.new(), tenures: map.new(), served: map.new(), dialed: map.new())
+}
+
+fn forget_served(mut book: RouteBook, key: Bytes) {
+    let mut gone: List[(Bytes, u64)] = list.new()
+    for (id, _) in book.served {
+        if id.0 == key {
+            list.push(mut gone, clone(id))
+        }
+    }
+    for id in gone {
+        let _ = map.remove(mut book.served, id)
+    }
+}
+
+fn revoke_served(mut book: RouteBook, mut h: host_links.HostLinks, id: (Bytes, u64), upto: u64) {
+    let held = match map.get(book.served, id) {
+        Some(auth) if auth.route_epoch <= upto => Some(clone(auth)),
+        _ => None,
+    }
+    if let Some(auth) = held {
+        let _ = map.remove(mut book.served, id)
+        host_links.place_data_revoke_route(mut h, id.0, id.1, auth)
+    }
+}
+
+fn serve_route(
+    mut book: RouteBook,
+    mut h: host_links.HostLinks,
+    grant: platform.operator.RouteGrant,
+    auth: host_links.PlaceDataRouteAuth,
+    tenure: host_links.PlaceDataTenure,
+) -> RouteOrderOutcome {
+    let id = (clone(grant.key), grant.peer_node)
+    match host_links.member(h, grant.peer_node) {
+        Some(peer) if peer.incarnation == grant.peer_incarnation => (),
+        _ => return RouteRefused,
+    }
+    if let Some(held) = map.get(book.served, id) {
+        if held.route_epoch > grant.route_epoch {
+            return RouteStale
+        }
+    }
+    let moved = match map.get(book.tenures, grant.key) {
+        Some(old) => old != tenure,
+        None => true,
+    }
+    if let Error(
+        _,
+    ) = host_links.place_data_register_target(mut h, clone(grant.key), clone(tenure)) {
+        return RouteStale
+    }
+    if moved {
+        forget_served(mut book, grant.key)
+        map.insert(mut book.tenures, clone(grant.key), clone(tenure))
+    }
+    revoke_served(mut book, mut h, clone(id), grant.route_epoch - 1)
+    match host_links.place_data_authorize_route(mut h, grant.key, grant.peer_node, clone(auth)) {
+        Ok(()) => {
+            map.insert(mut book.served, take id, clone(auth))
+            RouteApplied
+        },
+        Error(_) => RouteRefused,
+    }
+}
+
+pub fn apply_route_order(
+    mut book: RouteBook,
+    mut h: host_links.HostLinks,
+    mut client: RemoteRouteClient,
+    controller: u64,
+    order: platform.operator.RouteOrder,
+    signature: Bytes,
+) -> RouteOrderOutcome {
+    let (grant, revoking) = match order {
+        GrantRoute(grant) => (grant, false),
+        RevokeRoute(grant) => (grant, true),
+    }
+    let local = host_links.local_node(h)
+    let incarnation = host_links.local_incarnation(h)
+    let serves = grant.serving_node == local && grant.serving_incarnation == incarnation
+    let dials = grant.peer_node == local && grant.peer_incarnation == incarnation
+    if grant.serving_node == grant.peer_node || grant.route_epoch == 0 || !(serves || dials) {
+        return RouteNotLocal
+    }
+    let id = (clone(grant.key), grant.peer_node)
+    let floor = map.get_or(book.floors, id, 0u64)
+    if revoking {
+        if grant.route_epoch > floor {
+            map.insert(mut book.floors, clone(id), grant.route_epoch)
+        }
+        if serves {
+            revoke_served(mut book, mut h, clone(id), grant.route_epoch)
+        }
+        if dials {
+            let installed = match map.get(book.dialed, grant.key) {
+                Some(epoch) => epoch <= grant.route_epoch,
+                None => false,
+            }
+            if installed {
+                let _ = map.remove(mut book.dialed, grant.key)
+                clear_remote_route(mut client, grant.key)
+            }
+        }
+        return RouteApplied
+    }
+    if grant.route_epoch <= floor {
+        return RouteStale
+    }
+    let auth = host_links.PlaceDataRouteAuth(
+        route_epoch: grant.route_epoch,
+        issuer_node: controller,
+        token: clone(signature),
+    )
+    let tenure = host_links.PlaceDataTenure(
+        epoch: grant.tenure_epoch,
+        holder: clone(grant.tenure_holder),
+    )
+    let outcome = if serves {
+        serve_route(mut book, mut h, grant, auth, tenure)
+    } else {
+        if map.get_or(book.dialed, grant.key, 0u64) > grant.route_epoch {
+            return RouteStale
+        }
+        map.insert(mut book.dialed, clone(grant.key), grant.route_epoch)
+        set_remote_route(
+            mut client,
+            clone(grant.key),
+            RemoteRouteSpec(
+                node: grant.serving_node,
+                incarnation: grant.serving_incarnation,
+                tenure: take tenure,
+                auth: take auth,
+            ),
+        )
+        RouteApplied
+    }
+    if outcome == RouteApplied && grant.route_epoch - 1 > floor {
+        map.insert(mut book.floors, take id, grant.route_epoch - 1)
+    }
+    outcome
+}
