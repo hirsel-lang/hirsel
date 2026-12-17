@@ -309,3 +309,14 @@ policy and one or more exact allowed HTTPS Origins, for example
 The operator can select `wake` only if the class allows it. The selected
 surface kind, path and admission policy remain fixed. A missing decision
 stays unresolved, and a duplicate decision fails.
+
+A browser site also needs the authenticated installation owner's explicit
+trust decision. After approving the BrowserAssets front, add
+`--set deploy.site.hub.items=jobs.example,hosted,ISSUER,UNTIL_MS` to the
+installation review. Use the suffix without the wildcard, the lowercase
+SHA-256 hex digest of the direct leaf issuer's SPKI and an expiry in Unix
+milliseconds. Choose `hosted` for public browser trust or `dev` for trust
+already present in the unmodified browser profile. Check the site, issuer
+and expiry in the plan before approval. An issuer change needs a new review.
+No sites are selected by default. A site without a dedicated hostname and
+verified HTTPS remains unavailable.

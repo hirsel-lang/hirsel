@@ -25,6 +25,7 @@ fn install_publications(
 }
 
 pub(in crate::operator_cli) mod approval;
+pub(in crate::operator_cli) mod site;
 
 pub(in crate::operator_cli) struct Install<'a> {
     pub approval: Option<&'a serde_json::Value>,
@@ -166,6 +167,8 @@ impl Install<'_> {
             .check_at(&capture, &selection, &bindings)
             .map_err(refusal)?;
         super::bind_fronts(&mut plan, &mut inputs.settings)?;
+        let reviews = site::reviews(&plan, &mut inputs.settings)?;
+        report["site_reviews"] = site::report(&reviews);
         bind(&mut plan, self.recipes)?;
         config::settle(&mut plan).map_err(bad)?;
         inputs.manifest = plan.workspace.clone();
@@ -260,7 +263,7 @@ impl Install<'_> {
                 transfer: None,
                 rollback: None,
                 publications: install_publications(resolved.app.content.publications()),
-                sites: Vec::new(),
+                sites: reviews,
                 attachment: None,
                 decision: Vec::new(),
             };

@@ -233,3 +233,50 @@ fn explicit_front_decisions_bind_before_review() {
     }
     assert!(bind(&[allowed, allowed]).is_err());
 }
+
+#[test]
+fn site_review_binds_approved_browser_front_and_exact_issuer() {
+    use super::app_deploy::distribution::site;
+    let dir = project();
+    let source = COMPOSE.replace("app.host(api),", r#"app.host(api),
+        http.publish(http.site("*.jobs.example", api)),
+        app.browser_class(api, "jobs", app.pinned(app.template("worker","seed")),
+            app.ClassPolicy(children: 2, memory: 4096, retire: app.Keep, room: app.Process, fork: false, origin: Some(app.Suffix("*.jobs.example")), asset_bytes: 4096, net_allowances: None, delegation: None),
+            app.BrowserAssets(surface: "site", path: "/app/", origins: ["https://a.example"], wake: false, admission: app.ByHub("check"))),"#);
+    write(dir.path(), "app.hirsel", &source);
+    let front = "deploy.front.api.jobs=*.jobs.example,no-wake,https://a.example";
+    let plan = open(dir.path(), true, &[], &[front]).unwrap().plan;
+    let issuer = "aa".repeat(32);
+    let site = format!("deploy.site.api.jobs=jobs.example,dev,{issuer},1950000000000");
+    let other = "deploy.trusted.api=true".to_owned();
+    let mut settings = vec![other.clone(), site.clone()];
+    let rows = site::reviews(&plan, &mut settings).unwrap();
+    assert_eq!(settings, [other]);
+    assert!(site::reviews(&plan, &mut settings).unwrap().is_empty());
+    assert_eq!(
+        site::report(&rows),
+        serde_json::json!([{"hub":"api","param":"jobs","suffix":"jobs.example","environment":"dev","issuer_spki_sha256":issuer,"until_ms":"1950000000000"}])
+    );
+    let private = open(
+        dir.path(),
+        true,
+        &[],
+        &["deploy.front.api.jobs=*.jobs.example,private"],
+    )
+    .unwrap();
+    assert!(site::reviews(&private.plan, &mut vec![site.clone()]).is_err());
+    assert!(site::reviews(&plan, &mut vec![site.clone(), site.clone()]).is_err());
+    for bad in [
+        site.replace("jobs.example", "*.jobs.example"),
+        site.replace("jobs.example", "other.example"),
+        site.replace("api.jobs", "api.unknown"),
+        site.replace(",dev,", ",auto,"),
+        site.replace(&issuer, "1234"),
+        site.replace("1950000000000", "0"),
+        format!("{site},extra"),
+    ] {
+        assert!(site::reviews(&plan, &mut vec![bad]).is_err());
+    }
+    let rows = site::reviews(&plan, &mut vec![site.replace(",dev,", ",hosted,")]).unwrap();
+    assert_eq!(site::report(&rows)[0]["environment"], "hosted");
+}
