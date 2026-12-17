@@ -108,7 +108,6 @@ USER_SCOPE_TEST_CASES = {
 # its exact name (tools/check_test_runners.py checks it names the case).
 GATE_TEST_CASES = {
     "hirsel-core-driver-unittest": {
-        # deploy/front and the installed Place toolchain (tools/tests/front_gate.py).
         "front_reload_fixture::front_hup_law::hup_reloads_the_compiled_front_and_coalesces_wakes": "core-deploy-front",
     },
 }

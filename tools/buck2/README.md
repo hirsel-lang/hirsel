@@ -283,7 +283,7 @@ before changing directories.
 
 ```sh
 absolute_cli="$(.buck2/bin/buck2 build //:hirsel-repro --show-full-simple-output)/hirsel"
-(cd deploy/front && "$absolute_cli" test . --frozen --package-store vendor --fixture files=fixtures --rerun --test-timeout 300)
+python3 -c 'import runpy, sys; runpy.run_path("tools/tests/front_gate.py")["laws"](sys.argv[1])' "$absolute_cli"
 .buck2/bin/buck2 build //:hirsel-repro-runner --show-full-output
 ```
 
@@ -293,6 +293,22 @@ Requests check package images on demand in the request store. Use
 `.buck2/bin/buck2 build //:hirsel-toolchain --show-full-output` for packaging,
 acceptance, helpers, additional runtime profiles, prebuilt release std or
 shipped package images and proofs. A repro install cannot qualify a release.
+
+The example above runs the package laws for [Front](https://github.com/hirsel-lang/front).
+Run `.buck2/bin/buck2 test //:core-deploy-front` to also test the native control
+socket and SIGHUP reloads with the installed Place toolchain. Each check uses
+the same offline source archive, including the lockfile and vendored packages.
+The gate verifies the archive digest and its Git commit before extraction.
+
+To refresh the fixture, set `front` to a clone of the service and `revision` to
+a published commit. Run these commands from the Hirsel root and update
+`REVISION` and `SHA256` in `tools/tests/front_gate.py` with the printed values.
+
+```sh
+git -C "$front" rev-parse "$revision^{commit}"
+git -C "$front" archive --format=tar "$revision^{commit}" | gzip -n > tools/tests/fixtures/front.tar.gz
+sha256sum tools/tests/fixtures/front.tar.gz
+```
 
 For the served SDK board, build the matching host and installed libraries
 together. Pass both executable paths to the board producer.

@@ -1,4 +1,4 @@
-//! Reload the unmodified `deploy/front` service with `kill -HUP <MainPID>` only.
+//! Reload the unmodified `hirsel.ai/front@1` service with `kill -HUP <MainPID>` only.
 //!
 //! Every attempt opens `state/reload.json` once. The law makes that path a FIFO,
 //! so the test's blocking writer open returns exactly when one attempt is in
@@ -94,19 +94,6 @@ fn replace(path: &Path, data: &[u8]) {
 
 fn manifest(expected: u64, digest: &str) -> String {
     format!(r#"{{"expected": "{expected}", "digest": "{digest}", "rollback": false}}"#)
-}
-
-fn copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for row in fs::read_dir(from).unwrap() {
-        let row = row.unwrap();
-        let target = to.join(row.file_name());
-        if row.file_type().unwrap().is_dir() {
-            copy_tree(&row.path(), &target);
-        } else {
-            fs::copy(row.path(), target).unwrap();
-        }
-    }
 }
 
 struct Http<S> {
@@ -321,12 +308,9 @@ impl Front {
 fn hup_reloads_the_compiled_front_and_coalesces_wakes() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path();
-    let [package, config, state, tunnel, control, assets] =
-        ["front", "config", "state", "tunnel", "control", "assets"].map(|name| work.join(name));
-    copy_tree(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/front"),
-        &package,
-    );
+    let package = PathBuf::from(std::env::var_os("HIRSEL_FRONT_SOURCE").unwrap());
+    let [config, state, tunnel, control, assets] =
+        ["config", "state", "tunnel", "control", "assets"].map(|name| work.join(name));
     for directory in [&config, &state, &tunnel, &control, &assets] {
         fs::create_dir(directory).unwrap();
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
