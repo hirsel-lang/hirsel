@@ -212,9 +212,18 @@ export class OrderedDispatch {
     return this.demandInto({calls: want.calls, byte_count: want.byte_count, head_bytes: want.head_bytes}, window);
   }
   fillCursors(limit: number, defer: boolean): number {
+    return this.collectCursors(this.frameScratch.cursors, limit, defer);
+  }
+  cursors(limit: number, defer: boolean): SettledCursor[] {
+    // A frame handed to a codec owns its rows. Only the native writer reuses scratch.
+    const out: SettledCursor[] = [];
+    this.collectCursors(out, limit, defer);
+    return out;
+  }
+  private collectCursors(out: SettledCursor[], limit: number, defer: boolean): number {
     const list = this.claimList, len = list.length;
     if (!this.mayHaveCursors || len === 0 || limit <= 0) return 0;
-    const out = this.frameScratch.cursors, maxPos = BigInt(Math.min(64, this.limits!.positions));
+    const maxPos = BigInt(Math.min(64, this.limits!.positions));
     let count = 0, pending = false;
     for (let i = 0; i < len && count < limit; i++) {
       const claim = list[i];
@@ -230,18 +239,6 @@ export class OrderedDispatch {
     }
     this.mayHaveCursors = pending || count === limit;
     return count;
-  }
-  cursors(limit: number, defer: boolean): SettledCursor[] {
-    const out: SettledCursor[] = [], list = this.claimList;
-    for (let i = 0; i < list.length && out.length < limit; i++) {
-      const claim = list[i];
-      if (claim.handle === undefined || claim.cursor === undefined) continue;
-      const span = (claim.record.ordered.allocated ?? -1n) - (claim.reported ?? -1n);
-      if (defer && claim.dispatched?.inFlight !== undefined && span < Math.min(64, this.limits!.positions)) continue;
-      out.push({epoch: claim.record.ordered.epoch, handle: claim.handle, through: claim.cursor});
-      claim.reported = claim.cursor; claim.cursor = undefined;
-    }
-    return out;
   }
   pump(window: SendWindow): void | Promise<void> {
     const owned = this.host.queues.owned();

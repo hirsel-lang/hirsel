@@ -51,6 +51,7 @@ export declare class OrderedDispatch {
     demand(want: WindowWant, window?: SendWindow): WindowWant;
     fillCursors(limit: number, defer: boolean): number;
     cursors(limit: number, defer: boolean): SettledCursor[];
+    private collectCursors;
     pump(window: SendWindow): void | Promise<void>;
     private claimAndPump;
     private pumpOwed;

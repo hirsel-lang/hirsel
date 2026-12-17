@@ -512,10 +512,33 @@ export class OrderedDispatch {
      * @returns {number}
      */
     fillCursors(limit, defer) {
+        return this.collectCursors(this.frameScratch.cursors, limit, defer);
+    }
+    /**
+     * @param {number} limit
+     * @param {boolean} defer
+     * @returns {SettledCursor[]}
+     */
+    cursors(limit, defer) {
+        // A frame handed to a codec owns its rows. Only the native writer reuses scratch.
+        /**
+         * @type {SettledCursor[]}
+         */
+        const out = [];
+        this.collectCursors(out, limit, defer);
+        return out;
+    }
+    /**
+     * @param {SettledCursor[]} out
+     * @param {number} limit
+     * @param {boolean} defer
+     * @returns {number}
+     */
+    collectCursors(out, limit, defer) {
         const list = this.claimList, len = list.length;
         if (!this.mayHaveCursors || len === 0 || limit <= 0)
             return 0;
-        const out = this.frameScratch.cursors, maxPos = BigInt(Math.min(64, (/**
+        const maxPos = BigInt(Math.min(64, (/**
          * @type {QueueLimits}
          */
         (this.limits)).positions));
@@ -547,33 +570,6 @@ export class OrderedDispatch {
         }
         this.mayHaveCursors = pending || count === limit;
         return count;
-    }
-    /**
-     * @param {number} limit
-     * @param {boolean} defer
-     * @returns {SettledCursor[]}
-     */
-    cursors(limit, defer) {
-        /**
-         * @type {SettledCursor[]}
-         */
-        const out = [];
-        const list = this.claimList;
-        for (let i = 0; i < list.length && out.length < limit; i++) {
-            const claim = list[i];
-            if (claim.handle === undefined || claim.cursor === undefined)
-                continue;
-            const span = (claim.record.ordered.allocated ?? -1n) - (claim.reported ?? -1n);
-            if (defer && claim.dispatched?.inFlight !== undefined && span < Math.min(64, (/**
-             * @type {QueueLimits}
-             */
-            (this.limits)).positions))
-                continue;
-            out.push({ epoch: claim.record.ordered.epoch, handle: claim.handle, through: claim.cursor });
-            claim.reported = claim.cursor;
-            claim.cursor = undefined;
-        }
-        return out;
     }
     /**
      * @param {SendWindow} window

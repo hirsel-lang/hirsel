@@ -796,6 +796,27 @@ test('partial retirement preserves exact byte charges through wraparound and reo
   assert.ok(live.every(row => row.item.inFlight === undefined));
 });
 
+test('owned frames and the native writer share pending cursors but never share their rows', async () => {
+  const {OrderedDispatch} = await import(`${sdk.dir}/ordered.js`);
+  const dispatch = new OrderedDispatch({}, true);
+  dispatch.open({hi: 0n, lo: 0n}, 0, {positions: 4});
+  const claim = handle => ({handle, cursor: 0n, record: {ordered: {epoch: 1n, allocated: 1n}}});
+  const busy = {...claim(1n), dispatched: {inFlight: 0n}}, waiting = claim(undefined);
+  dispatch.claimList.push(busy, waiting, claim(3n), claim(4n));
+  dispatch.storedAccess.markCursors();
+  assert.deepEqual(dispatch.cursors(0, false), []);
+  const owned = dispatch.cursors(1, true);
+  assert.deepEqual(owned, [{handle: 3n, epoch: 1n, through: 0n}]);
+  assert.equal(dispatch.fillCursors(4, true), 1);
+  assert.equal(dispatch.cursorBuffer[0].handle, 4n);
+  assert.deepEqual(dispatch.cursors(4, true), []);
+  waiting.handle = 2n;
+  assert.equal(dispatch.fillCursors(4, false), 2);
+  assert.deepEqual(dispatch.cursorBuffer.map(row => row.handle), [1n, 2n]);
+  assert.deepEqual(owned, [{handle: 3n, epoch: 1n, through: 0n}]);
+  assert.deepEqual(dispatch.cursors(4, false), []);
+});
+
 test('ordered issue rows encode the exact Call bytes when batch and cursor counts shrink', async () => {
   const {CallWriter, OrderedFrameScratch, callHeader} = await import(`${sdk.dir}/credit.js`);
   const writer = new CallWriter(), scratch = new OrderedFrameScratch();
