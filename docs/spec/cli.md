@@ -131,6 +131,36 @@ JSONL file is a convenience for calling an entry, not a platform format: it
 carries no reserved tables, schema numbers or index state, and Hirsel has no
 `store import`.
 
+## Selecting installed App permissions
+
+Use `hirsel call --instance NAME --tenant ID --member KEY --list` with
+the owner's operator context. An optional `--context NAME` selects a
+different pinned host. The JSON page shows the current installation,
+revision, birth, activation, generation, offer digest and review text.
+Listing opens no session. Select the complete `selection` string for one
+reviewed offer. A permission key alone can name multiple operations.
+
+```sh
+hirsel call --instance work --tenant test --member api --allow "$SELECTION" -- main/double --arg 7
+hirsel mcp --instance work --tenant test --member api --allow "$SELECTION"
+```
+
+The selection binds the exact authority, scope, key, interface and exported
+identity. A session starts empty. The CLI approves only the supplied set,
+checks the authenticated schemas and uses the same grant for issue and
+dispatch. Without `--allow`, installed MCP exposes no tools or resources.
+Repeat `--allow` for distinct entries. Installed queries return one complete
+image without subscriptions. A new activation or generation needs a fresh
+listing and review. Installed calls do not take a URL or Place credential.
+
+The direct call prints its 16-byte operation ID on stderr and records the
+exact intent privately before issuance. If the reply is lost, use the same
+`--request-id HEX` with the original selection and arguments while the
+session remains authorized. Only Platform issues the request. A changed
+intent or expired grant refuses. The direct call ends its session after a
+reply. MCP ends its session on exit. Both expire after five minutes and do
+not renew approval automatically.
+
 ## Driving a Place from an agent
 
 `hirsel mcp --url URL --credential-env VAR [--allow ENTRY...] [--set cli.call_timeout_ms=MS]`

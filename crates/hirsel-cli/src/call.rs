@@ -12,6 +12,7 @@ type Error = Box<dyn std::error::Error>;
 
 mod catalog;
 mod each;
+mod installed;
 pub mod mcp;
 mod query;
 mod session;
@@ -54,6 +55,12 @@ impl Options {
         let mut each = None;
         for option in invocation.options {
             match option {
+                Opt::AppTenant(_)
+                | Opt::Instance(_)
+                | Opt::DevMember(_)
+                | Opt::AppAllow(_)
+                | Opt::Context(_)
+                | Opt::RequestId(_) => return Err("installed App calls require --instance".into()),
                 Opt::Url(text) => url = Some(text),
                 Opt::CredentialEnv(name) => credential_bytes = Some(credential(&name)?),
                 Opt::Follow => follow = true,
@@ -93,6 +100,17 @@ impl Options {
             call: invocation.arguments,
         })
     }
+}
+
+pub(crate) fn command(request: Request<Opt>) -> Result<i32, Error> {
+    if request
+        .options
+        .iter()
+        .any(|o| matches!(o, Opt::Instance(_)))
+    {
+        return installed::run(request);
+    }
+    run(Options::read(request)?)
 }
 
 pub fn run(options: Options) -> Result<i32, Error> {

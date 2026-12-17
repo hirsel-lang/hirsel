@@ -511,6 +511,12 @@ pub enum DecideOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallOption {
+    Instance(String),
+    AppTenant(String),
+    DevMember(String),
+    Context(String),
+    AppAllow(String),
+    RequestId(String),
     CallList,
     Setting(String),
     CallStream(String),
@@ -522,6 +528,10 @@ pub enum CallOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpOption {
+    Instance(String),
+    AppTenant(String),
+    DevMember(String),
+    Context(String),
     Setting(String),
     Url(String),
     CredentialEnv(String),

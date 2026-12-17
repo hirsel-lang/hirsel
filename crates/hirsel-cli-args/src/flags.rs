@@ -5,7 +5,9 @@ flags! {
     AppVersion ["--version"] "VERSION" => "Sign the App at this exact release version.";
     AppRoot ["--root"] "sha256:HEX" => "Require this portable App root.";
     AppAlias ["--as"] "NAME" => "Create an independent installation under this name.";
-    Instance ["--instance"] "NAME" => "Review a successor to the named installation.";
+    Instance ["--instance"] "NAME" => "Select the named installation.";
+    AppTenant ["--tenant"] "ID" => "Select the installation tenant in the pinned operator context.";
+    AppAllow ["--allow"] "SELECTION" => "Approve only this exact installed permission selection from --list.";
     PinUpdate ["--update"] => "Resolve the pin's saved request again.";
     ExpectCommit ["--expect-commit"] "OID" => "Check the local product's recorded source commit.";
     GcDryRun ["--dry-run"] => "Show generation collection candidates and retention reasons.";

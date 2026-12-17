@@ -312,6 +312,30 @@ def lifecycle(hirsel, work, env, data, phase):
         url = f'ws://{addresses["work"][member]}/hirsel'
         assert ws_call(hirsel, env, module, url, "main/bump", str(value)) == total
 
+    def permission(alias, previous=None):
+        def target(member):
+            return ["--tenant", "test", "--instance", alias, "--member", member]
+
+        assert run_json(hirsel, env, "call", *target("worker"), "--list")["offers"] == []
+        page = run_json(hirsel, env, "call", *target("api"), "--list")
+        [offer] = page["offers"]
+        assert offer["key"] == "double" and offer["entry"] == "main/double"
+        selection = offer["selection"]
+        invoke = ["--", offer["entry"], "--arg", "7"]
+        if previous is not None:
+            assert previous != selection
+            stdout, stderr = run_cli(hirsel, env, "call", *target("api"), "--allow", previous,
+                                     *invoke, expected_code=2)
+            assert not stdout and "stale or foreign application selection" in stderr
+        result = run_json(hirsel, env, "call", *target("api"), "--allow", selection, *invoke)
+        assert result["tag"] == "Returned" and result["value"] == 14, result
+        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
+        for approved in (False, True):
+            allow = ["--allow", selection] if approved else []
+            reply = run_json(hirsel, env, "mcp", *target("api"), *allow, stdin=request)
+            assert [r["name"] for r in reply["result"]["tools"]] == (["main.double"] if approved else [])
+        return selection
+
     def completed(path):
         result = submit(path, 0)
         assert result["outcome"] == {"kind": "StackSaved", "effect": "committed"}, result
@@ -337,6 +361,7 @@ def lifecycle(hirsel, work, env, data, phase):
             for row in first["roots"]:
                 approve_creation(hirsel, env, row)
             verify(phase, 1, [0, 0])
+            data["selection"] = permission(phase, data.get("selection"))
             assert submit(saved, 0)["outcome"] == {"kind": "AlreadyAt", "effect": "none"}
             if phase == "work":
                 assert len(set(stores.values())) == 4
@@ -349,6 +374,7 @@ def lifecycle(hirsel, work, env, data, phase):
             update = plan("work", 2, data["previous"])
             releases[2][0].unlink()
             data["revision"] = completed(update)
+            data["selection"] = permission("work", data["selection"])
         elif phase == "crash":
             verify("work", 2, [7, 3])
             bump("api", 4, 11)
@@ -362,6 +388,7 @@ def lifecycle(hirsel, work, env, data, phase):
             after = run("status", "--group", group)["result"]
             assert int(after["generation"]) > int(before["generation"])
             assert after["activation"] == before["activation"]
+            data["selection"] = permission("work", data["selection"])
             verify("personal", 1, [0, 0])
         elif phase == "rollback":
             rollback = work / "rollback.json"
@@ -370,6 +397,7 @@ def lifecycle(hirsel, work, env, data, phase):
             assert review["result"]["previous"] == data["revision"]
             assert review["result"]["install_id"] == json.loads((work / "work-1.json").read_text())["result"]["install_id"]
             assert completed(rollback) != data["revision"]
+            permission("work", data["selection"])
             verify("work", 1, [11, 3])
             verify("personal", 1, [0, 0])
         assert subprocess.check_output(["ps", "-o", "comm=", "-p", str(proc.pid)]).strip() == b"hirsel"

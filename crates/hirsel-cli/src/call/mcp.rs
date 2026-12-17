@@ -13,12 +13,42 @@ const URI_PREFIX: &str = "hirsel://place/";
 const GUIDANCE: &str = "The Place may or may not have applied this call. Read the Place's state before deciding whether to call again.";
 
 pub(crate) fn run(request: Request<McpOption>) -> Result<i32, Error> {
+    if request
+        .options
+        .iter()
+        .any(|o| matches!(o, McpOption::Instance(_)))
+    {
+        let (session, entries) = installed::Session::open(request.options)?;
+        let mut tools = vec![];
+        let mut resources = vec![];
+        let mut names = BTreeSet::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.kind == Kind::Query {
+                resources.push(index)
+            } else if names.insert(tool_name(entry)) {
+                tools.push(index)
+            } else {
+                return Err("ambiguous installed App tool name".into());
+            }
+        }
+        let drive = Drive {
+            entries,
+            tools,
+            resources,
+            source: Source::Installed(session),
+        };
+        return drive.serve(std::io::stdin().lock());
+    }
     let mut settings = settings::Assignments::default();
     let mut url = None;
     let mut credential_env = None;
     let mut allowed = BTreeSet::new();
     for option in request.options {
         match option {
+            McpOption::Instance(_)
+            | McpOption::AppTenant(_)
+            | McpOption::Context(_)
+            | McpOption::DevMember(_) => return Err("installed App MCP requires --instance".into()),
             McpOption::Setting(value) => settings.insert(&value)?,
             McpOption::Url(value) => url = Some(value),
             McpOption::CredentialEnv(value) => credential_env = Some(value),
@@ -41,12 +71,20 @@ struct Exposed<'a> {
     entry: &'a Entry,
 }
 
+enum Source {
+    Place {
+        launch: Launch,
+        url: Url,
+        frame: Schema,
+        credential: Vec<u8>,
+        timeout: Duration,
+    },
+    Installed(Option<installed::Session>),
+}
+
 struct Drive {
-    catalog: Catalog,
-    url: Url,
-    frame: Schema,
-    credential: Vec<u8>,
-    timeout: Duration,
+    entries: Vec<Entry>,
+    source: Source,
     tools: Vec<usize>,
     resources: Vec<usize>,
 }
@@ -90,31 +128,44 @@ impl Drive {
             );
         }
         Ok(Self {
-            catalog,
-            url,
-            frame: Schema::read(hirsel_bundled::FRAME_SCHEMA)?,
-            credential,
-            timeout,
+            entries: catalog.entries,
+            source: Source::Place {
+                launch: catalog.launch,
+                url,
+                frame: Schema::read(hirsel_bundled::FRAME_SCHEMA)?,
+                credential,
+                timeout,
+            },
             tools,
             resources,
         })
     }
 
-    fn request<'a>(&'a self, entry: &'a Entry, cancel: &Cancel) -> EntryRequest<'a> {
-        EntryRequest {
-            url: &self.url,
-            frame: &self.frame,
-            launch: &self.catalog.launch,
+    fn request<'a>(&'a self, entry: &'a Entry, cancel: &Cancel) -> Result<EntryRequest<'a>, Error> {
+        let Source::Place {
+            launch,
+            url,
+            frame,
+            credential,
+            timeout,
+        } = &self.source
+        else {
+            return Err("live subscriptions are unavailable for installed Apps".into());
+        };
+        Ok(EntryRequest {
+            url,
+            frame,
+            launch,
             entry,
-            timeout: self.timeout,
-            credential: Some(&self.credential),
+            timeout: *timeout,
+            credential: Some(credential),
             cancel: Some(cancel.clone()),
-        }
+        })
     }
 
     fn tools(&self) -> impl Iterator<Item = Exposed<'_>> {
         self.tools.iter().map(|&i| {
-            let entry = &self.catalog.entries[i];
+            let entry = &self.entries[i];
             Exposed {
                 name: tool_name(entry),
                 entry,
@@ -124,7 +175,7 @@ impl Drive {
 
     fn resources(&self) -> impl Iterator<Item = Exposed<'_>> {
         self.resources.iter().map(|&i| {
-            let entry = &self.catalog.entries[i];
+            let entry = &self.entries[i];
             Exposed {
                 name: entry.path(),
                 entry,
@@ -167,7 +218,7 @@ impl Drive {
                         let version = VERSIONS.iter().find(|v| **v == asked).unwrap_or(&VERSIONS[0]);
                         out.result(&id, json!({
                             "protocolVersion": version,
-                            "capabilities": {"tools": {}, "resources": {"subscribe": true}},
+                            "capabilities": {"tools": {}, "resources": {"subscribe": matches!(self.source,Source::Place{..})}},
                             "serverInfo": {"name": "hirsel-drive", "version": env!("CARGO_PKG_VERSION")},
                         }));
                     }
@@ -207,7 +258,7 @@ impl Drive {
                             Err((code, message, data)) => out.error_data(&id, code, &message, data),
                         });
                     }
-                    "resources/subscribe" => {
+                    "resources/subscribe" if matches!(self.source,Source::Place{..}) => {
                         let uri = params["uri"].as_str().unwrap_or_default().to_owned();
                         let cancel = Cancel::default();
                         if let Some(old) = lock(&watches).insert(uri.clone(), cancel.clone()) {
@@ -274,12 +325,23 @@ impl Drive {
                 ));
             }
         };
-        let mut fate = match call(self.request(tool.entry, cancel), &argument, None) {
-            Ok(outcome) => decode_outcome(&tool.entry.result, outcome)?,
-            Err(error) => {
-                return Ok(tool_error(
-                    json!({"tag": "NotSent", "reason": error.to_string()}),
-                ));
+        let mut fate = if let Source::Installed(Some(session)) = &self.source {
+            match session.send(tool.entry, argument, cancel) {
+                Ok(fate) => fate,
+                Err(error) => {
+                    return Ok(tool_error(
+                        json!({"tag":"LocallyUnknown","reason":error.to_string(),"guidance":GUIDANCE}),
+                    ));
+                }
+            }
+        } else {
+            match call(self.request(tool.entry, cancel)?, &argument, None) {
+                Ok(outcome) => decode_outcome(&tool.entry.result, outcome)?,
+                Err(error) => {
+                    return Ok(tool_error(
+                        json!({"tag": "NotSent", "reason": error.to_string()}),
+                    ));
+                }
             }
         };
         if matches!(fate["tag"].as_str(), Some("InDoubt" | "LocallyUnknown")) {
@@ -319,7 +381,14 @@ impl Drive {
     fn read(&self, params: &Value, cancel: &Cancel) -> Result<Value, ReadError> {
         let uri = params["uri"].as_str().unwrap_or_default();
         let (entry, argument) = self.resource(uri)?;
-        let mut query = Query::start(self.request(entry, cancel), &argument).map_err(internal)?;
+        if let Source::Installed(Some(session)) = &self.source {
+            let cut = session.send(entry, argument, cancel).map_err(internal)?;
+            return Ok(
+                json!({"contents":[{"uri":uri,"mimeType":"application/json","text":cut.to_string()}]}),
+            );
+        }
+        let mut query = Query::start(self.request(entry, cancel).map_err(internal)?, &argument)
+            .map_err(internal)?;
         loop {
             let unit = query.next().map_err(internal)?;
             if query.ended() {
@@ -335,7 +404,8 @@ impl Drive {
 
     fn watch(&self, uri: &str, cancel: &Cancel, out: &Output, id: &Value) -> Result<(), ReadError> {
         let (entry, argument) = self.resource(uri)?;
-        let mut query = Query::start(self.request(entry, cancel), &argument).map_err(internal)?;
+        let mut query = Query::start(self.request(entry, cancel).map_err(internal)?, &argument)
+            .map_err(internal)?;
         let mut answered = false;
         loop {
             let unit = match query.next() {

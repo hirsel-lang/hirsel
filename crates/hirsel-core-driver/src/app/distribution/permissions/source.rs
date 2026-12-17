@@ -220,7 +220,7 @@ impl<'a> Body<'a> {
             ));
         }
         let (args, result) = export.schemas(p, &path)?;
-        if offer.args_fp != fingerprint(&args) || offer.result_fp != fingerprint(&result) {
+        if !offer.matches_schemas(&args, &result) {
             return Err(format!(
                 "permission codec mismatch for {path}, expected {} and {}",
                 fingerprint(&args),
@@ -228,6 +228,13 @@ impl<'a> Body<'a> {
             ));
         }
         Ok(offer)
+    }
+}
+
+impl PermissionOffer {
+    /// Compare complete codec declarations, including result wrappers and slots.
+    pub fn matches_schemas(&self, args: &[u8], result: &[u8]) -> bool {
+        self.args_fp == fingerprint(args) && self.result_fp == fingerprint(result)
     }
 }
 

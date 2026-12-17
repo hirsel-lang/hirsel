@@ -318,9 +318,7 @@ pub(super) fn run(
         Invocation::Decide(request) => {
             conclude(Outcome::Exit(operator_cli::decide(compiler, request)))
         }
-        Invocation::Call(request) => conclude(Outcome::Exit(crate::call::run(
-            crate::call::Options::read(request)?,
-        )?)),
+        Invocation::Call(request) => conclude(Outcome::Exit(crate::call::command(request)?)),
         Invocation::Mcp(request) => conclude(Outcome::Exit(crate::call::mcp::run(request)?)),
         Invocation::Dev(request) => conclude(Outcome::Exit(launch::dev::run(compiler, request)?)),
         Invocation::DevControl(request) => {
