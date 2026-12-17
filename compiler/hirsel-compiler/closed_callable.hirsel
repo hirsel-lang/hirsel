@@ -1,0 +1,165 @@
+// Named functions use one environment-taking signature per callable type.
+// A separate code token identifies each reachable (function, type) pair.
+const ENV: u32 = 2
+
+type Indices {
+    direct: u32,
+    functions: List[u32],
+    callables: List[(u32, u32)],
+    signatures: Map[u32, u32],
+    wrappers: Map[(u32, u32), u32],
+}
+
+fn indices(
+    m: source.syntax.Module,
+    c: check.Checked,
+    graph: pack_export.GuestGraph,
+) -> Result[Indices, Issue] {
+    let n: u32 = int.narrow(list.len(graph.members))
+    let mut ids = Indices(
+        direct: n,
+        functions: list.new(),
+        callables: list.new(),
+        signatures: map.new(),
+        wrappers: map.new(),
+    )
+    list.fill(mut ids.functions, list.len(m.functions), check.NONE)
+    for k in 0u64 .. list.len(graph.members) {
+        ids.functions[int.widen(graph.members[k])] = int.narrow(k)
+    }
+    for k in 0u64 .. list.len(graph.adapters) {
+        let (target, ty) = graph.adapters[k]
+        let types.CallableOf(
+            scope: scope,
+            params: p,
+            muts: ms,
+            takes: ts,
+            result: r,
+            ..,
+        ) = c.tys[int.widen(ty)] else {
+            return Error(Layout(ty))
+        }
+        let sig = view c.signatures[int.widen(target)]
+        if scope != source.syntax.PLAIN
+            || ms != 0
+            || ts != 0
+            || sig.result != r
+            || sig.params != types.items(c.tys, p) {
+            return Error(Layout(ty))
+        }
+        let index = n + int.narrow::[u64, u32](k)
+        map.insert(mut ids.wrappers, (target, ty), index)
+        if let Some(_) = map.get(ids.signatures, ty) {
+            continue
+        }
+        let signature = n + int.narrow::[u64, u32](list.len(ids.callables))
+        map.insert(mut ids.signatures, ty, signature)
+        list.push(mut ids.callables, (ty, target))
+    }
+    Ok(take ids)
+}
+
+fn code_row(ids: Indices, ty: u32) -> Option[u32] {
+    let sig = map.get(ids.signatures, ty)?
+    Some(3 + sig - ids.direct)
+}
+
+fn callable_layouts(mut out: Bytes, ids: Indices) {
+    // Opaque environment token, then one code pointee per distinct signature.
+    for i in 0u64 .. 1 + list.len(ids.callables) {
+        let size = 8u64
+        for _ in 0u64 .. 3 {
+            list.put_word_le(mut out, size)
+        }
+        list.put_word_le(mut out, 8u64)
+        list.push(
+            mut out,
+            if i == 0 {
+                24u8
+            } else {
+                12u8
+            },
+        )
+        list.push(mut out, 0u8)
+        list.put_word_le(mut out, 1u32)
+        list.put_word_le(mut out, 1u32)
+        list.put_word_le(mut out, 0u64)
+        if i == 0 {
+            list.append(mut out, [0u8, 9])
+        } else {
+            list.push(mut out, 10u8)
+            list.put_word_le(mut out, ids.direct + int.narrow::[u64, u32](i - 1))
+        }
+        list.push(mut out, 0u8)
+    }
+}
+
+fn named(mut w: Writer, ids: Indices, ty: u32, target: u32) -> Result[u32, Issue] {
+    let Some(wrapper) = map.get(ids.wrappers, (target, ty)) else {
+        return Error(Unbound(target))
+    }
+    let Some(row) = code_row(ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let code = pointer(mut w, row)
+    op(mut w, 2)
+    id(mut w, code)
+    id(mut w, wrapper)
+    Ok(code)
+}
+
+fn adapter(c: check.Checked, ids: Indices, target: u32, ty: u32) -> Result[Bytes, Issue] {
+    let Some(signature) = map.get(ids.signatures, ty) else {
+        return Error(Layout(ty))
+    }
+    let mut w = writer(0)
+    let sig = view c.signatures[int.widen(target)]
+    let mut operands: Bytes = list.new()
+    let mut n = 0u32
+    let dest = octets(c, sig.result)
+    if dest {
+        let _ = pointer(mut w, 0)
+    }
+    let _ = pointer(mut w, ENV)
+    for t in sig.params {
+        if t == types.UNIT {
+            continue
+        }
+        if octets(c, t) {
+            let _ = pointer(mut w, 0)
+        } else if let Some(row) = code_row(ids, t) {
+            let _ = pointer(mut w, row)
+        } else {
+            let _ = register(mut w, t)?
+        }
+    }
+    let first = block(mut w)
+    let params = w.registers
+    start(mut w, first, params)
+    let mut reg = 1u32
+    if dest {
+        let dst = declared_place(mut w, 1, 0, 0)
+        list.push(mut operands, 1u8)
+        list.put_word_le(mut operands, dst)
+        n += 1
+        reg += 1
+    }
+    for t in sig.params {
+        if t == types.UNIT {
+            continue
+        }
+        if octets(c, t) {
+            let addr = declared_place(mut w, 1, reg, 0)
+            list.push(mut operands, 1u8)
+            list.put_word_le(mut operands, addr)
+        } else {
+            list.push(mut operands, 0u8)
+            list.put_word_le(mut operands, reg)
+        }
+        n += 1
+        reg += 1
+    }
+    let direct = ids.functions[int.widen(target)]
+    let result = invoke(mut w, 0, direct, direct, n, operands, sig.result, dest)?
+    finish(mut w, signature, result)
+}
