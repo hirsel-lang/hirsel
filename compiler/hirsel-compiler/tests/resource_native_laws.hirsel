@@ -131,13 +131,22 @@ fn rn_runtime(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[
         let need = len + count
         let mut at = data
         if need > cap {
-            at = rn_alloc(mut vm, need * size)
+            // Capacity grows to max(2 * cap, need, 8): maps mask buckets by it.
+            let mut grown = if need > 2 * cap {
+                need
+            } else {
+                2 * cap
+            }
+            if grown < 8 {
+                grown = 8
+            }
+            at = rn_alloc(mut vm, grown * size)
             rn_copy(mut vm, at, data, len * size)
             if cap > 0 {
                 rn_free(mut vm, data)
             }
             rn_store(mut vm, l, at)
-            rn_store(mut vm, l + 16, need)
+            rn_store(mut vm, l + 16, grown)
         }
         rn_store(mut vm, l + 8, need)
         return Some([at + len * size])
@@ -499,6 +508,46 @@ fn rn_run(text: String) -> RnRan {
         Ok(take b) => b,
         Error(why) => fail("not lowered: \(why)"),
     }
+    rn_start(c, bodies)
+}
+
+// Check `text` through the registered object entry, which admits layouts the static
+// image refuses, then run the same lowered bodies the object members are emitted from.
+fn rn_run_object(text: String) -> RnRan {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let Ok(take parsed) = check.read(take raw, 1048576) else {
+        fail("unread")
+    }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => fail("refused: \(r.message)"),
+    }
+    if let Error(why) = native.entry_object(m, c, []) {
+        fail("object refused: \(why)")
+    }
+    let n = list.len(c.signatures)
+    let mut p = lower.program(m, c)
+    let mut bodies: List[ir.Body] = list.new()
+    for i in 0u64 .. n {
+        match lower.function(m, c, i, mut p) {
+            Ok(take b) => list.push(mut bodies, take b),
+            Error(why) => fail("not lowered: \(why)"),
+        }
+    }
+    let mut k = 0u64
+    while k < list.len(p.helpers) {
+        match lower.native_helper(m, c, k, mut p) {
+            Ok(take b) => list.push(mut bodies, take b),
+            Error(why) => fail("helper not lowered: \(why)"),
+        }
+        k += 1
+    }
+    rn_start(c, bodies)
+}
+
+fn rn_start(c: check.Checked, bodies: List[ir.Body]) -> RnRan {
     let Some(entry) = c.entry else {
         fail("no main")
     }
@@ -1602,5 +1651,94 @@ fn fill_within_freezes_the_list_across_count_and_element() -> Result[(), ()] {
     assert(twins(swap(last, "next(mut b)", "next(mut a)"), last, "`a` is viewed"))
     let Error(reason) = lowered(["main"], [call]) else { return Error(()) }
     assert(string.ends_with(reason, ": library call outside the native subset"))
+    Ok(())
+}
+
+// A registered object keys a map by the bytes a `Bytes` value holds, not by its block:
+// equal contents in separate blocks meet, a prefix or a differing last byte stays
+// apart, probing past occupied buckets finds every key, and every key block the map
+// takes, replaces, removes, clones or drops is freed exactly once. `main` sets one bit
+// per failed check against values worked by hand.
+@test
+fn registered_byte_keyed_maps_compare_hash_and_free_by_content() -> Result[(), ()] {
+    let code =
+        #|fn key(tag: u8, n: u64) -> Bytes {
+        #|    let mut b: Bytes = list.new()
+        #|    for _ in 0u64 .. n {
+        #|        list.push(mut b, 120)
+        #|    }
+        #|    list.push(mut b, tag)
+        #|    b
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut bad = 0i64
+        #|    let mut m: Map[Bytes, u64] = map.new()
+        #|    map.insert(mut m, list.new(), 1)
+        #|    map.insert(mut m, b"ab", 2)
+        #|    map.insert(mut m, b"abc", 3)
+        #|    map.insert(mut m, b"abd", 4)
+        #|    map.insert(mut m, b"ab", 5)
+        #|    for i in 0u64 .. 48 {
+        #|        map.insert(mut m, key(int.narrow(i), i % 3), 100 + i)
+        #|    }
+        #|    if map.len(m) != 52 { bad += 1 }
+        #|    let mut sum = 0u64
+        #|    for i in 0u64 .. 48 {
+        #|        if let Some(v) = option.copied(map.get(m, key(int.narrow(i), i % 3))) { sum += v }
+        #|    }
+        #|    if sum != 5928 { bad += 2 }
+        #|    let mut gone = 0u64
+        #|    for i in 0u64 .. 24 {
+        #|        if let Some(v) = map.remove(mut m, key(int.narrow(2 * i + 1), (2 * i + 1) % 3)) { gone += v }
+        #|    }
+        #|    if gone != 2976 || map.len(m) != 28 { bad += 4 }
+        #|    for i in 0u64 .. 48 {
+        #|        let hit = option.copied(map.get(m, key(int.narrow(i), i % 3))) != None
+        #|        if hit != (i % 2 == 0) { bad += 8 }
+        #|    }
+        #|    if option.copied(map.get(m, b"ab")) != Some(5) { bad += 16 }
+        #|    if option.copied(map.get(m, list.new())) != Some(1) { bad += 32 }
+        #|    if option.copied(map.get(m, b"abd")) != Some(4) { bad += 64 }
+        #|    if option.copied(map.get(m, b"a")) != None || option.copied(map.get(m, b"abe")) != None || option.copied(map.get(m, b"abcd")) != None { bad += 128 }
+        #|    let dup = clone(m)
+        #|    let _ = map.remove(mut m, b"abd")
+        #|    if option.copied(map.get(dup, b"abd")) != Some(4) || map.len(dup) != 28 || map.len(m) != 27 { bad += 256 }
+        #|    let mut names: Map[Bytes, Bytes] = map.new()
+        #|    map.insert(mut names, b"k", b"one")
+        #|    map.insert(mut names, b"k", b"two")
+        #|    map.insert(mut names, b"j", b"three")
+        #|    match map.remove(mut names, b"k") {
+        #|        Some(v) => if v != b"two" { bad += 512 },
+        #|        None => { bad += 512 }
+        #|    }
+        #|    if map.len(names) != 1 { bad += 1024 }
+        #|    bad
+        #|}
+    let ran = rn_run_object(code)
+    assert(ran.result == Some([0]))
+    assert(ran.leaked == 0)
+    // Only byte lists join the registered key layouts; static images refuse every
+    // composite key.
+    let wide =
+        "fn main() -> i64 { let mut m: Map[List[u32], u8] = map.new()\n map.insert(mut m, [1u32], 2)\n 0 }\n"
+    let Ok(take parsed) = check.read(clone(string.as_bytes(wide)), 1048576) else {
+        return Error(())
+    }
+    let mut m = take parsed
+    let Ok(take c) = check.check(mut m) else {
+        return Error(())
+    }
+    assert(native.entry_object(m, c, []) == Error("map key layout is outside the native subset"))
+    let Ok(take parsed) = check.read(clone(string.as_bytes(code)), 1048576) else {
+        return Error(())
+    }
+    let mut m = take parsed
+    let Ok(take c) = check.check(mut m) else {
+        return Error(())
+    }
+    match native.bodies(m, c) {
+        Error(why) => assert(why == "map key layout is outside the native subset"),
+        Ok(_) => return Error(()),
+    }
     Ok(())
 }
