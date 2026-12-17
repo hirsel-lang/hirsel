@@ -226,7 +226,7 @@ fn witness(m: source.syntax.Module, c: check.Checked, function: u32) -> Result[C
     ))
 }
 
-pub type GuestIssue: key = Code(String) | MissingBody(u32) | MissingPath(u32) | Lifted(u32)
+pub type GuestIssue: key = Code(String) | MissingBody(u32) | MissingPath(u32)
 
 // Parsed items and generic copies both append their outer expression last.
 fn item_ends(m: source.syntax.Module) -> List[bool] {
@@ -251,6 +251,8 @@ fn item_ends(m: source.syntax.Module) -> List[bool] {
 type GuestNode {
     function: u32,
     adapter: u32,
+    lifted: u32,
+    ordinal: u32,
     parent: u64
 }
 
@@ -271,6 +273,9 @@ fn closed_cause(
             return MissingPath(f.unit)
         }
         string.push(mut message, "\(paths[int.widen(f.unit)])/\(check.token_text(m, f.name))")
+        if node.lifted != check.NONE {
+            string.push(mut message, "$closure\(node.ordinal)")
+        }
         if node.adapter != check.NONE {
             string.push(mut message, "$callable[\(types.type_text(m, c.tys, node.adapter))]")
         }
@@ -286,7 +291,16 @@ fn closed_cause(
 fn enqueue_body(mut queue: List[GuestNode], mut seen: List[bool], target: u32, parent: u64) {
     if !seen[int.widen(target)] {
         seen[int.widen(target)] = true
-        list.push(mut queue, GuestNode(function: target, adapter: check.NONE, parent: parent))
+        list.push(
+            mut queue,
+            GuestNode(
+                function: target,
+                adapter: check.NONE,
+                lifted: check.NONE,
+                ordinal: 0,
+                parent: parent,
+            ),
+        )
     }
 }
 
@@ -296,6 +310,9 @@ pub type GuestGraph {
     starts: List[u64],
     // Target function and checked callable type, in first-reference order.
     adapters: List[(u32, u32)],
+    // Checked literals and named descriptors retain different reference kinds.
+    lifted: List[u32],
+    descriptors: List[(u32, u32)],
 }
 
 pub fn guest_graph(
@@ -316,6 +333,13 @@ pub fn guest_graph(
     let mut starts: List[u64] = list.new()
     let mut adapters: List[(u32, u32)] = list.new()
     let mut named: Map[(u32, u32), bool] = map.new()
+    let mut literals: List[u32] = list.new()
+    let mut descriptors: List[(u32, u32)] = list.new()
+    let mut described: Map[(u32, u32), bool] = map.new()
+    let mut owner: List[u32] = list.new()
+    list.fill(mut owner, list.len(m.exprs), check.NONE)
+    let mut first: List[u64] = list.new()
+    list.fill(mut first, list.len(c.lifted), 0u64)
     let mut i = 0u64
     while i < list.len(queue) {
         let parent = i
@@ -325,35 +349,102 @@ pub fn guest_graph(
             enqueue_body(mut queue, mut seen, caller, parent)
             continue
         }
-        list.push(mut members, caller)
-        let f = m.functions[int.widen(caller)]
-        if f.generics.len != 0 {
-            return Error(MissingBody(caller))
-        }
-        let end: u64 = int.widen(f.body.index)
-        let mut start = end
-        while start > 0 && !ends[start - 1] {
-            start -= 1
-        }
-        list.push(mut starts, start)
-        for kind in [check.FUNCTION_VALUE, check.FUNCTION] {
+        let lifted = queue[parent].lifted
+        let mut start = 0u64
+        let mut end = 0u64
+        if lifted == check.NONE {
+            list.push(mut members, caller)
+            let f = m.functions[int.widen(caller)]
+            if f.generics.len != 0 {
+                return Error(MissingBody(caller))
+            }
+            end = int.widen(f.body.index)
+            start = end
+            while start > 0 && !ends[start - 1] {
+                start -= 1
+            }
+            list.push(mut starts, start)
+            // Expressions are appended after their children. Peel each literal
+            // from its enclosing item, innermost first, including generic copies.
             for j in start .. end + 1 {
+                if c.kind[j] != check.CLOSURE {
+                    continue
+                }
+                let id = c.target[j]
+                let literal = view c.lifted[int.widen(id)]
+                let mut k: u64 = int.widen(literal.body.index) + 1
+                while k > start {
+                    let x = source.syntax.ExprId(index: int.narrow(k - 1))
+                    if check.token_of(m, x) < literal.token {
+                        break
+                    }
+                    k -= 1
+                    if owner[k] == check.NONE {
+                        owner[k] = id
+                    }
+                }
+                first[int.widen(id)] = k
+            }
+        } else {
+            list.push(mut literals, lifted)
+            start = first[int.widen(lifted)]
+            end = int.widen(c.lifted[int.widen(lifted)].body.index)
+        }
+        let mut ordinal = 0u32
+        for kind in [check.CLOSURE, check.FUNCTION_VALUE, check.FUNCTION] {
+            for j in start .. end + 1 {
+                if owner[j] != lifted {
+                    continue
+                }
                 if c.kind[j] == check.UNIQUE_NEW {
                     return Error(closed_cause(m, c, paths, queue, parent, "unique.new"))
                 }
-                if c.kind[j] == check.CLOSURE {
-                    return Error(Lifted(c.target[j]))
+                if kind == check.CLOSURE && c.kind[j] == check.LIBRARY_CALL {
+                    if let types.StaticFnOf(ft) = c.tys[int.widen(c.types[j])] {
+                        let x = source.syntax.ExprId(index: int.narrow(j))
+                        let source.syntax.Call(args: args, ..) = source.syntax.expr(m, x) else {
+                            return Error(MissingBody(caller))
+                        }
+                        if args.len != 1 {
+                            return Error(MissingBody(caller))
+                        }
+                        let at: u64 = int.widen(m.args[check.low(args)].value.index)
+                        if c.kind[at] != check.FUNCTION_VALUE {
+                            return Error(MissingBody(caller))
+                        }
+                        describe(mut described, mut descriptors, c.target[at], ft)
+                    }
                 }
                 if c.kind[j] != kind {
                     continue
                 }
                 let target = c.target[j]
+                if kind == check.CLOSURE {
+                    list.push(
+                        mut queue,
+                        GuestNode(
+                            function: caller,
+                            adapter: check.NONE,
+                            lifted: target,
+                            ordinal: ordinal,
+                            parent: parent,
+                        ),
+                    )
+                    ordinal += 1
+                    continue
+                }
                 let index: u64 = int.widen(target)
                 if index >= list.len(seen) {
                     return Error(MissingBody(target))
                 }
                 if kind == check.FUNCTION_VALUE {
-                    let key = (target, c.types[j])
+                    let ty = if let types.StaticFnOf(ft) = c.tys[int.widen(c.types[j])] {
+                        describe(mut described, mut descriptors, target, ft)
+                        ft
+                    } else {
+                        c.types[j]
+                    }
+                    let key = (target, ty)
                     if let Some(_) = map.get(named, key) {
                         continue
                     }
@@ -361,7 +452,13 @@ pub fn guest_graph(
                     list.push(mut adapters, key)
                     list.push(
                         mut queue,
-                        GuestNode(function: target, adapter: c.types[j], parent: parent),
+                        GuestNode(
+                            function: target,
+                            adapter: ty,
+                            lifted: check.NONE,
+                            ordinal: 0,
+                            parent: parent,
+                        ),
                     )
                 } else {
                     enqueue_body(mut queue, mut seen, target, parent)
@@ -369,5 +466,19 @@ pub fn guest_graph(
             }
         }
     }
-    Ok(GuestGraph(members: take members, starts: take starts, adapters: take adapters))
+    Ok(GuestGraph(
+        members: take members,
+        starts: take starts,
+        adapters: take adapters,
+        lifted: take literals,
+        descriptors: take descriptors,
+    ))
+}
+
+fn describe(mut seen: Map[(u32, u32), bool], mut items: List[(u32, u32)], target: u32, ty: u32) {
+    let key = (target, ty)
+    if map.get(seen, key) == None {
+        map.insert(mut seen, key, true)
+        list.push(mut items, key)
+    }
 }
