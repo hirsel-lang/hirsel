@@ -1,6 +1,6 @@
 use super::Error;
 use hirsel_core_driver::code_store::CodeStore;
-use hirsel_core_driver::native::recipe_build::read_packed_launch;
+use hirsel_core_driver::native::recipe_build::PackedLaunchProof;
 use hirsel_core_ids::{CompilerIdentity, ContentHash};
 use hirsel_core_ir::release_recipe::ObjectRef;
 use hirsel_core_net::LaunchPlan;
@@ -22,47 +22,81 @@ pub(super) struct AdmittedPacked {
     pub(super) recipe: hirsel_mod::ServingRecipe,
 }
 
+// Only the install that read the listed inputs may reuse them. A cache hit
+// still checks the current store when asked for development authority.
+pub(super) enum StartupSource<'a> {
+    Loaded(Box<PackedLaunchProof>),
+    Cached {
+        compiler: CompilerIdentity,
+        code: &'a Path,
+        root: ObjectRef,
+        decoded_bytes: u64,
+    },
+}
+
+pub(super) struct Installed<'a> {
+    pub plan: LaunchPlan,
+    pub recipe: hirsel_mod::ServingRecipe,
+    pub image: super::PackedImage,
+    pub live: bool,
+    pub source: StartupSource<'a>,
+}
+
 #[derive(Default)]
 pub(super) struct AdmittedCache {
     entries: BTreeMap<AdmittedKey, AdmittedPacked>,
 }
 
 impl AdmittedCache {
-    pub(super) fn get_or_load(
+    pub(super) fn get_or_load<'a>(
         &mut self,
         compiler: CompilerIdentity,
-        code: &Path,
+        code: &'a Path,
         root: ObjectRef,
         decoded_bytes: u64,
-    ) -> Result<&AdmittedPacked, Error> {
-        self.get_or_load_with(code, root, decoded_bytes, || {
-            let (recipe, plan) =
-                read_packed_launch(&CodeStore::new(code), root, decoded_bytes, compiler)?;
-            Ok(AdmittedPacked { plan, recipe })
-        })
+    ) -> Result<(&AdmittedPacked, StartupSource<'a>), Error> {
+        let (admitted, proof) = self.get_or_load_with(code, root, decoded_bytes, || {
+            let proof =
+                PackedLaunchProof::read(&CodeStore::new(code), root, decoded_bytes, compiler)?;
+            let (recipe, plan) = proof.launch()?;
+            Ok((AdmittedPacked { plan, recipe }, Box::new(proof)))
+        })?;
+        let source = match proof {
+            Some(proof) => StartupSource::Loaded(proof),
+            None => StartupSource::Cached {
+                compiler,
+                code,
+                root,
+                decoded_bytes,
+            },
+        };
+        Ok((admitted, source))
     }
 
-    fn get_or_load_with(
+    fn get_or_load_with<P>(
         &mut self,
         code: &Path,
         root: ObjectRef,
         decoded_bytes: u64,
-        load: impl FnOnce() -> Result<AdmittedPacked, Error>,
-    ) -> Result<&AdmittedPacked, Error> {
+        load: impl FnOnce() -> Result<(AdmittedPacked, P), Error>,
+    ) -> Result<(&AdmittedPacked, Option<P>), Error> {
         let key = AdmittedKey {
             code: code.to_owned(),
             root: root.hash,
             root_len: root.len,
             decoded_bytes,
         };
-        if !self.entries.contains_key(&key) {
-            let loaded = load()?;
+        let proof = if self.entries.contains_key(&key) {
+            None
+        } else {
+            let (loaded, proof) = load()?;
             if self.entries.len() >= ADMITTED_CACHE_LIMIT {
                 self.entries.clear();
             }
             self.entries.insert(key.clone(), loaded);
-        }
-        Ok(self.entries.get(&key).expect("admitted above"))
+            Some(proof)
+        };
+        Ok((self.entries.get(&key).expect("admitted above"), proof))
     }
 }
 
@@ -204,14 +238,18 @@ mod tests {
 
         let fetch =
             |cache: &mut AdmittedCache, loads: &mut usize, root: ObjectRef, decoded: u64| {
-                cache
+                let before = *loads;
+                let (admitted, proof) = cache
                     .get_or_load_with(code, root, decoded, || {
                         *loads += 1;
-                        Ok(fake_admitted(root.hash))
+                        Ok((fake_admitted(root.hash), Box::new(*loads)))
                     })
-                    .unwrap()
-                    .recipe
-                    .root
+                    .unwrap();
+                assert_eq!(
+                    proof.as_deref().copied(),
+                    (*loads != before).then_some(*loads)
+                );
+                admitted.recipe.root
             };
 
         assert_eq!(fetch(&mut cache, &mut loads, root_a, 1024), root_a.hash);
@@ -236,7 +274,7 @@ mod tests {
         );
         assert_eq!(loads, 4);
 
-        let err = cache.get_or_load_with(code, root_a, 1, || Err("over decode bound".into()));
+        let err = cache.get_or_load_with::<()>(code, root_a, 1, || Err("over decode bound".into()));
         assert!(err.is_err());
         assert_eq!(fetch(&mut cache, &mut loads, root_a, 1024), root_a.hash);
         assert_eq!(loads, 4);

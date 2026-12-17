@@ -158,13 +158,62 @@ pub(crate) fn pack_bodies_with(
         load_missing(body, annex)
     };
     items.sort_unstable_by_key(|(body, ..)| body.hash);
-    let mut chunks = Vec::new();
-    let mut frames = BTreeMap::new();
-    let mut remaining = PACK_CHUNK_RAW_CAP;
+    // Build the chunk boundaries before taking the store lock. The key
+    // names the ordered body and annex references, never just the endpoints.
+    let mut pending = Vec::new();
+    let mut candidates = Vec::new();
+    let mut refs = Vec::new();
+    let mut finish = |range: std::ops::Range<usize>| {
+        refs.clear();
+        for (body, annex, ..) in &items[range.clone()] {
+            for object in [body, annex] {
+                refs.extend_from_slice(&object.hash.0);
+                refs.extend_from_slice(&object.len.to_le_bytes());
+            }
+        }
+        let key = ContentHash::of_parts("hirsel.recipe-pack-members.v1", [refs.as_slice()]);
+        let prior = crate::working_sets::PUBLISHED_PACKS
+            .get(&key)
+            .map(|object| {
+                candidates.push(object);
+                candidates.len() - 1
+            });
+        pending.push((range, key, prior));
+    };
     let mut start = 0;
     let mut chunk_raw = 0usize;
-    let mut finish = |range: std::ops::Range<usize>| -> io::Result<()> {
-        let (object, encoded) = pack_chunk(store, &items[range.clone()], &mut load_missing)?;
+    for (idx, (body, annex, ..)) in items.iter().enumerate() {
+        let raw = (body.len as usize).saturating_add(annex.len as usize);
+        if start < idx && chunk_raw.saturating_add(raw) > PACK_CHUNK_RAW_CAP {
+            finish(start..idx);
+            start = idx;
+            chunk_raw = 0;
+        }
+        chunk_raw = chunk_raw.saturating_add(raw);
+        if ends_chunk(body.hash, raw) {
+            finish(start..idx + 1);
+            start = idx + 1;
+            chunk_raw = 0;
+        }
+    }
+    if start < items.len() {
+        finish(start..items.len());
+    }
+
+    let present = store.republish_packs(&candidates)?;
+    let mut chunks = Vec::with_capacity(pending.len());
+    let mut frames = BTreeMap::new();
+    let mut remaining = PACK_CHUNK_RAW_CAP;
+    let mut reused = 0;
+    for (range, key, prior) in pending {
+        let (object, encoded) = if let Some(idx) = prior.filter(|&idx| present[idx]) {
+            reused += 1;
+            (candidates[idx], None)
+        } else {
+            let (object, encoded) = pack_chunk(store, &items[range.clone()], &mut load_missing)?;
+            crate::working_sets::PUBLISHED_PACKS.insert(key, object);
+            (object, Some(encoded))
+        };
         if keep_frames && object.len <= remaining as u64 {
             let key = ObjectKey {
                 kind: ObjectKind::Body,
@@ -179,26 +228,8 @@ pub(crate) fn pack_bodies_with(
             }
         }
         chunks.push((object, range));
-        Ok(())
-    };
-    for (idx, (body, annex, ..)) in items.iter().enumerate() {
-        let raw = (body.len as usize).saturating_add(annex.len as usize);
-        if start < idx && chunk_raw.saturating_add(raw) > PACK_CHUNK_RAW_CAP {
-            finish(start..idx)?;
-            start = idx;
-            chunk_raw = 0;
-        }
-        chunk_raw = chunk_raw.saturating_add(raw);
-        if ends_chunk(body.hash, raw) {
-            finish(start..idx + 1)?;
-            start = idx + 1;
-            chunk_raw = 0;
-        }
     }
-    if start < items.len() {
-        finish(start..items.len())?;
-    }
-
+    crate::meter::trace::count("recipe packs republished", reused);
     if let Some(slot) = ranges {
         let (ends, packs) = chunks
             .iter()
@@ -227,21 +258,7 @@ fn pack_chunk(
     store: &CodeStore,
     items: &[PackInput],
     load_missing: &mut impl FnMut(ObjectRef, ObjectRef) -> io::Result<Payload>,
-) -> io::Result<(ObjectRef, Option<Vec<u8>>)> {
-    let mut refs = Vec::with_capacity(items.len() * 80);
-    for (body, annex, ..) in items {
-        for object in [body, annex] {
-            refs.extend_from_slice(&object.hash.0);
-            refs.extend_from_slice(&object.len.to_le_bytes());
-        }
-    }
-    let key = ContentHash::of_parts("hirsel.recipe-pack-members.v1", [refs.as_slice()]);
-    if let Some(object) = crate::working_sets::PUBLISHED_PACKS.get(&key)
-        && store.republish(ObjectKind::Body, object)?
-    {
-        crate::meter::trace::count("recipe packs republished", 1);
-        return Ok((object, None));
-    }
+) -> io::Result<(ObjectRef, Vec<u8>)> {
     let mut builder = PackedClosureBuilder::default();
     let mut raw = 0u64;
     for (body, annex, payload) in items {
@@ -260,10 +277,9 @@ fn pack_chunk(
     }
     let encoded = compress_pack(&builder.encode())?;
     let object = store.put(ObjectKind::Body, &encoded)?;
-    crate::working_sets::PUBLISHED_PACKS.insert(key, object);
     crate::meter::trace::count("recipe packs encoded", 1);
     crate::meter::trace::count("recipe pack raw bytes encoded", raw);
-    Ok((object, Some(encoded)))
+    Ok((object, encoded))
 }
 
 pub(crate) static CHUNK_RANGES: crate::working_sets::WorkingMemo<
@@ -330,4 +346,65 @@ fn prepared_neighbour_matches_cold_pack_and_refuses_stale_or_invalid_bytes() {
         );
     }
     publish(code, sites).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn batch_reuse_refreshes_only_present_packs_and_rebuilds_an_eviction() {
+    use crate::meter::trace;
+    use crate::test_fixtures::admission::Fixture;
+    // DevRequest changes process-wide compiler mode and working-set ownership.
+    const CHILD: &str = "HIRSEL_TEST_PACK_EVICTION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let case = std::thread::current();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", case.name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+        return;
+    }
+    let fixture = Fixture::leaf();
+    let pair = fixture.recipe.bodies[0];
+    let bytes =
+        |kind, hash| Arc::<[u8]>::from(fixture.objects[&ObjectKey { kind, hash }].as_slice());
+    let code = bytes(ObjectKind::Body, pair.body.hash);
+    let sites = bytes(ObjectKind::Annex, pair.annex.hash);
+    let dir = tempfile::tempdir().unwrap();
+    let store = CodeStore::new(dir.path());
+    let publish = |sites: Arc<[u8]>| {
+        let _request = crate::working_sets::DevRequest::begin();
+        trace::begin();
+        let annex = ObjectRef {
+            hash: ObjectKind::Annex.hash(&sites),
+            len: sites.len() as u64,
+        };
+        let (packs, _) =
+            pack_body_bytes(&store, vec![(pair.body, annex, code.clone(), sites)]).unwrap();
+        assert_eq!(packs.len(), 1);
+        (
+            packs[0],
+            trace::work("recipe packs encoded"),
+            trace::work("recipe packs republished"),
+        )
+    };
+    let (a, _, _) = publish(sites.clone());
+    let path = store.path(ObjectKind::Body, a.hash);
+    let original = std::fs::read(&path).unwrap();
+    assert_eq!(publish(sites.clone()), (a, 0, 1));
+    let mut changed = sites.to_vec();
+    changed[0] ^= 1;
+    let (b, encoded, reused) = publish(changed.into());
+    assert_ne!(a, b);
+    assert_eq!((encoded, reused), (1, 0));
+    assert_eq!(publish(sites.clone()).0, a);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(publish(sites), (a, 1, 0));
+    assert_eq!(std::fs::read(path).unwrap(), original);
 }

@@ -491,34 +491,27 @@ impl CodeStore {
         self.put_addressed_with(kind, hash, bytes, || Arc::clone(bytes))
     }
 
-    /// Publish `object` again without its bytes, as `put` of the same bytes
-    /// would: a durable store refreshes the object it finds present, a cache
-    /// store copies the entry it finds forward, and both answer true. Absent,
-    /// it answers false and the caller puts the bytes.
-    pub fn republish(&self, kind: ObjectKind, object: ObjectRef) -> io::Result<bool> {
-        if self.packs.is_some() {
-            return self.contains(kind, object);
-        }
-        let path = self.path(kind, object.hash);
-        let parent = path.parent().expect("objects have a kind directory");
-        // Collection checks age and unlinks under the exclusive side of this lock.
-        let fence = match File::open(parent) {
-            Ok(fence) => fence,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        fence.lock_shared()?;
-        touch_at(fence.as_raw_fd(), object.hash)
+    /// Reuse immutable closure packs under one store lock. Every publication
+    /// must observe eviction and keep all referenced packs live until admission.
+    pub fn republish_packs(&self, objects: &[ObjectRef]) -> io::Result<Vec<bool>> {
+        self.refresh_batch(ObjectKind::Body, objects, false)
     }
 
-    /// Batched [`Self::republish`] for many objects of one kind under a single
-    /// directory lock (or a single cache pack lock). In a resident dev session,
-    /// objects confirmed fresh in this durable store within `DURABLE_FRESH_TTL`
-    /// are answered without re-touching disk.
+    /// Refresh objects of one kind under one lock. During dev, objects
+    /// confirmed fresh within `DURABLE_FRESH_TTL` need no further touch.
     pub fn republish_batch(
         &self,
         kind: ObjectKind,
         objects: &[ObjectRef],
+    ) -> io::Result<Vec<bool>> {
+        self.refresh_batch(kind, objects, crate::working_sets::building_dev())
+    }
+
+    fn refresh_batch(
+        &self,
+        kind: ObjectKind,
+        objects: &[ObjectRef],
+        reuse_fresh: bool,
     ) -> io::Result<Vec<bool>> {
         if objects.is_empty() {
             return Ok(Vec::new());
@@ -535,8 +528,7 @@ impl CodeStore {
             }
             return Ok(out);
         }
-        let dev = crate::working_sets::building_dev();
-        let fresh_slot = if dev {
+        let fresh_slot = if reuse_fresh {
             Some(
                 DURABLE_FRESH.get_or(Some((self.root.clone(), kind.code())), || {
                     Ok::<_, io::Error>(Arc::new(Mutex::new(DurableFresh {

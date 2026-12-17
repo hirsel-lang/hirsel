@@ -238,7 +238,12 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
         let group = fs::File::open(&store).unwrap();
         let stderr = std::io::stderr();
         ContainedWorker::scope(move |runtime| {
-            let (plan, _, image, _) = host
+            let Installed {
+                plan,
+                image,
+                source,
+                ..
+            } = host
                 .install(
                     &a.code,
                     a.root,
@@ -248,15 +253,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
                 )
                 .unwrap();
             let started = std::time::Instant::now();
-            let startup = candidate::supplier::startup(
-                compiler,
-                &a.code,
-                a.root,
-                decoded_bytes,
-                &image,
-                &plan,
-            )
-            .unwrap();
+            let startup = candidate::supplier::startup(source, &image, &plan).unwrap();
             assert!(started.elapsed() < Duration::from_secs(10));
             for field in 0..5 {
                 let mut pin = first.binding;
@@ -396,7 +393,12 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
                 unchanged["deployment"],
                 hirsel_core_ids::hex::encode(&a.digest)
             );
-            let (next, _, candidate, _) = host
+            let Installed {
+                plan: next,
+                image: candidate,
+                source,
+                ..
+            } = host
                 .install(
                     &b.code,
                     b.root,
@@ -407,15 +409,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
                 .unwrap();
             let held = &host.places[&child];
             let issuer = held.dev.as_ref().unwrap();
-            let admitted = candidate::supplier::startup(
-                compiler,
-                &b.code,
-                b.root,
-                decoded_bytes,
-                &candidate,
-                &next,
-            )
-            .unwrap();
+            let admitted = candidate::supplier::startup(source, &candidate, &next).unwrap();
             assert_eq!(admitted.binding, second.binding);
             assert_eq!(admitted.plan, second.plan);
             for bad in 0..11 {

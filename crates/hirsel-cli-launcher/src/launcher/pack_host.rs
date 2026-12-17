@@ -208,6 +208,7 @@ impl Held {
     }
 }
 
+use admitted::Installed;
 pub(super) use admitted::admit_packed;
 
 #[derive(Default)]
@@ -229,15 +230,15 @@ struct Host<'a> {
 }
 
 impl Host<'_> {
-    fn install(
+    fn install<'code>(
         &mut self,
-        code: &std::path::Path,
+        code: &'code std::path::Path,
         root: hirsel_core_ir::release_recipe::ObjectRef,
         decoded_bytes: u64,
         module: &std::path::Path,
         digest: ContentHash,
-    ) -> Result<(LaunchPlan, hirsel_mod::ServingRecipe, PackedImage, bool), Error> {
-        let admitted =
+    ) -> Result<Installed<'code>, Error> {
+        let (admitted, source) =
             self.admitted
                 .releases
                 .get_or_load(self.compiler, code, root, decoded_bytes)?;
@@ -252,7 +253,13 @@ impl Host<'_> {
                     (image, false)
                 }
             };
-        Ok((admitted.plan.clone(), admitted.recipe.clone(), image, live))
+        Ok(Installed {
+            plan: admitted.plan.clone(),
+            recipe: admitted.recipe.clone(),
+            image,
+            live,
+            source,
+        })
     }
 
     #[expect(clippy::too_many_arguments, reason = "packed Place start rights")]
@@ -282,7 +289,13 @@ impl Host<'_> {
             return Err(why.into());
         }
         let mut trace = hirsel_rt_kernel::wake_phases::PackedStart::begin();
-        let (plan, recipe, mut image, live) = self.install(
+        let Installed {
+            plan,
+            recipe,
+            mut image,
+            live,
+            source,
+        } = self.install(
             &start.code,
             start.root,
             start.decoded_bytes,
@@ -340,15 +353,9 @@ impl Host<'_> {
             if start.launch.recording.is_some() {
                 return Err("recording cannot open development control".into());
             }
-            Some(candidate::supplier::startup(
-                self.compiler,
-                &start.code,
-                start.root,
-                start.decoded_bytes,
-                &image,
-                &plan,
-            )?)
+            Some(candidate::supplier::startup(source, &image, &plan)?)
         } else {
+            drop(source);
             None
         };
         let scope = ExecutionScope {
@@ -544,7 +551,12 @@ impl Host<'_> {
         if !self.places.contains_key(&stage.child) {
             return Err(failed("the pack host does not serve this Place".into()));
         }
-        let (plan, _recipe, image, _live) = self
+        let Installed {
+            plan,
+            image,
+            source,
+            ..
+        } = self
             .install(
                 &stage.code,
                 stage.root,
@@ -565,6 +577,7 @@ impl Host<'_> {
         };
         let (place, lease) = match (&held.dev, stage.dev_pause_ms) {
             (None, None) => {
+                drop(source);
                 Self::abandon(runtime, held).map_err(failed)?;
                 let place = held
                     .slot
@@ -579,15 +592,8 @@ impl Host<'_> {
                 let deadline = began
                     .checked_add(std::time::Duration::from_millis(ms))
                     .ok_or(Unstaged::Busy)?;
-                let startup = candidate::supplier::startup(
-                    self.compiler,
-                    &stage.code,
-                    stage.root,
-                    stage.decoded_bytes,
-                    &image,
-                    &plan,
-                )
-                .map_err(failed)?;
+                let startup =
+                    candidate::supplier::startup(source, &image, &plan).map_err(failed)?;
                 if std::time::Instant::now() >= deadline {
                     return Err(Unstaged::Busy);
                 }

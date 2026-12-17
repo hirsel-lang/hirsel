@@ -1,6 +1,6 @@
 mod bind;
 mod hub;
-use super::super::{HeadCheckout, PackedImage};
+use super::super::{HeadCheckout, PackedImage, admitted::StartupSource};
 use super::*;
 use bind::Bind;
 use hirsel_core_driver::native::recipe_build::dev_config::{
@@ -192,22 +192,27 @@ struct Local {
 }
 
 pub(in super::super) fn startup(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    code: &std::path::Path,
-    root: hirsel_core_ir::release_recipe::ObjectRef,
-    decoded_bytes: u64,
+    source: StartupSource<'_>,
     image: &PackedImage,
     plan: &LaunchPlan,
 ) -> Result<Startup, Error> {
     let (expected, _) = image.dev_constructor().ok_or(NO_SUPPLIER)?;
-    Ok(Startup::read_packed(
-        &hirsel_core_driver::code_store::CodeStore::new(code),
-        root,
-        decoded_bytes,
-        compiler,
-        plan,
-        expected,
-    )?)
+    Ok(match source {
+        StartupSource::Loaded(proof) => proof.into_startup(plan, expected)?,
+        StartupSource::Cached {
+            compiler,
+            code,
+            root,
+            decoded_bytes,
+        } => Startup::read_packed(
+            &hirsel_core_driver::code_store::CodeStore::new(code),
+            root,
+            decoded_bytes,
+            compiler,
+            plan,
+            expected,
+        )?,
+    })
 }
 
 #[derive(Clone)]

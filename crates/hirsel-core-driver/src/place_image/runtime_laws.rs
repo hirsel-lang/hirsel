@@ -255,6 +255,24 @@ fn check_frozen_wire_binding(
     let compiler = hirsel_compiler_id::IDENTITY;
     let (_, annex) = read_serve_entry(store, release.recipe(), budget).unwrap();
     let launch = retained_launch_plan(release.recipe(), &annex, compiler).unwrap();
+    let proof = || PackedLaunchProof::read(store, listed, budget, compiler).unwrap();
+    let installed = proof();
+    let (serving, admitted) = installed.launch().unwrap();
+    assert_eq!(serving.root, listed.hash);
+    assert_eq!(admitted, launch);
+    let supplied = installed.into_startup(&admitted, pinned).unwrap();
+    assert_eq!(supplied.binding, pinned);
+    assert_eq!(supplied.plan, startup.plan);
+    let mut stale = admitted.clone();
+    stale.root_limit ^= 1;
+    assert_eq!(
+        proof().into_startup(&stale, pinned).err().as_deref(),
+        Some("development launch plan changed"),
+    );
+    let mut wrong = pinned;
+    wrong.constructor.0[0] ^= 1;
+    assert!(proof().into_startup(&admitted, wrong).is_err());
+    assert!(PackedLaunchProof::read(store, listed, 1, compiler).is_err());
     let read = |binding| Startup::read_packed(store, listed, budget, compiler, &launch, binding);
     assert_eq!(read(pinned).unwrap().plan, startup.plan);
     let mismatch = DevConfigRefusal::InvalidEvaluation(

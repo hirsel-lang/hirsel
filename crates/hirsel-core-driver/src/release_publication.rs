@@ -320,6 +320,64 @@ impl ReleasePublicationProduct for CheckProduct {
     }
 }
 
+// A body can be shared by several packages. Check provenance once per
+// package and require agreement from every owner before using a prepared pair.
+#[derive(Default)]
+struct BodyOwners {
+    packages: rustc_hash::FxHashMap<hirsel_core_ids::PackageId, Vec<ContentHash>>,
+}
+
+impl BodyOwners {
+    fn record(&mut self, body: ContentHash, package: &hirsel_core_ids::PackageId) {
+        if let Some(bodies) = self.packages.get_mut(package) {
+            bodies.push(body);
+        } else {
+            self.packages.insert(package.clone(), vec![body]);
+        }
+    }
+
+    fn matching(
+        &self,
+        supplied: impl Fn(&hirsel_core_ids::PackageId) -> bool,
+    ) -> rustc_hash::FxHashMap<ContentHash, bool> {
+        let mut matched = rustc_hash::FxHashMap::with_capacity_and_hasher(
+            self.packages.values().map(Vec::len).sum(),
+            Default::default(),
+        );
+        for (package, bodies) in &self.packages {
+            let agreed = supplied(package);
+            for &body in bodies {
+                *matched.entry(body).or_insert(true) &= agreed;
+            }
+        }
+        matched
+    }
+}
+
+#[test]
+fn prepared_body_requires_agreement_from_every_package_owner() {
+    use hirsel_core_ids::PackageId;
+    let a = PackageId::v1("a");
+    let b = PackageId::v1("b");
+    let shared = ContentHash([1; 32]);
+    let local = ContentHash([2; 32]);
+    let mut owners = BodyOwners::default();
+    owners.record(shared, &a);
+    owners.record(local, &a);
+    owners.record(shared, &b);
+    owners.record(shared, &a);
+    let calls = std::cell::Cell::new(0);
+    let matched = owners.matching(|package| {
+        calls.set(calls.get() + 1);
+        package == &a
+    });
+    assert_eq!(calls.get(), 2);
+    assert!(matched[&local]);
+    assert!(!matched[&shared]);
+    assert!(!owners.matching(|package| package == &b)[&shared]);
+    assert!(owners.matching(|_| true)[&shared]);
+}
+
 impl ReleasePublicationSteps for CheckProduct {
     fn publish_release_for(
         &self,
@@ -374,19 +432,12 @@ impl ReleasePublicationSteps for CheckProduct {
             check_bounds(&[(PLACE_BYTES, n_place), (BUILD_ROOT, root_limit)])
                 .map_err(NativeStop::Entry)?;
         }
-        let mut owners: rustc_hash::FxHashMap<ContentHash, Vec<hirsel_core_ids::PackageId>> =
-            Default::default();
-        let mut own = |body: ContentHash, package: &hirsel_core_ids::PackageId| {
-            let packages = owners.entry(body).or_default();
-            if !packages.contains(package) {
-                packages.push(package.clone());
-            }
-        };
+        let mut owners = BodyOwners::default();
         for (id, code) in &codes {
-            own(code.body.hash, &id.definition.0.package);
+            owners.record(code.body.hash, &id.definition.0.package);
         }
         for (id, (_, memo)) in &memos {
-            own(memo.code().body.hash, &id.definition.0.package);
+            owners.record(memo.code().body.hash, &id.definition.0.package);
         }
         let mut bodies: BTreeMap<_, _> = codes
             .iter()
@@ -543,7 +594,7 @@ impl ReleasePublicationSteps for CheckProduct {
                         &released.addresses,
                     )?;
                     inline_groups.insert(inline_group.hash, inline_group);
-                    own(adapter.code.body.hash, &declared.path.0.package);
+                    owners.record(adapter.code.body.hash, &declared.path.0.package);
                     bodies.insert(adapter.code.body.hash, adapter.code);
                     raw_bodies.insert(adapter.code.body.hash, (adapter_body.into(), adapter_annex));
                 }
@@ -574,7 +625,7 @@ impl ReleasePublicationSteps for CheckProduct {
                     released.codes.iter().map(|&(id, _)| id),
                 )?;
                 for (id, code) in released.codes {
-                    own(code.body.hash, &id.definition.0.package);
+                    owners.record(code.body.hash, &id.definition.0.package);
                     bodies.entry(code.body.hash).or_insert(code);
                 }
                 for (hash, payload) in released.raw_bodies {
@@ -588,7 +639,7 @@ impl ReleasePublicationSteps for CheckProduct {
                 if let Some((body_bytes, _)) = raw_bodies.get(&export.code.body.hash).cloned() {
                     raw_bodies.insert(export.code.body.hash, (body_bytes, export_annex));
                 }
-                own(export.code.body.hash, &identity.definition.0.package);
+                owners.record(export.code.body.hash, &identity.definition.0.package);
                 bodies.insert(export.code.body.hash, export.code);
                 if units.contains_key(&identity) || memos.remove(&identity).is_some() {
                     units.insert(identity, export);
@@ -649,21 +700,16 @@ impl ReleasePublicationSteps for CheckProduct {
                     candidates.push(digest);
                 }
             }
-            drop(own);
             for digest in candidates {
                 let library =
                     installed.prepared_coverage(options.compiler, &launch.target, digest)?;
                 let [index] = library.libraries.as_slice() else {
                     unreachable!("one prepared digest")
                 };
-                let same_supply = |body: &&BodyRef| {
-                    owners.get(&body.body.hash).is_some_and(|packages| {
-                        packages.iter().all(|package| {
-                            index.supplied(package)
-                                == Some(self.index.supplied_by_toolchain(package))
-                        })
-                    })
-                };
+                let matches = owners.matching(|package| {
+                    index.supplied(package) == Some(self.index.supplied_by_toolchain(package))
+                });
+                let same_supply = |body: &&BodyRef| matches.get(&body.body.hash) == Some(&true);
                 let before = covered_by_prepared.len();
                 covered_by_prepared
                     .extend(index.covered_pairs(bodies.values().filter(same_supply)));
