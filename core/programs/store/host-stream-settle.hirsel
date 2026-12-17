@@ -58,7 +58,7 @@ pub opaque type SettleView {
     slot: Option[(types.HostStreamIdRep, u64)],
     root: String,
     last_acked: u64,
-    known_batches: List[u64],
+    known_batches: List[BatchSpan],
     cursor_seq: u64,
     cursor_frame: u32
 }
@@ -225,6 +225,19 @@ fn stream_settle_publish(
     }
 }
 
+// Read runs lazily so settling never allocates a second index, even for
+// the unacknowledged suffix requested by a stalled service.
+fn next_batch(spans: List[BatchSpan], mut index: u64, position: u64) -> Option[u64] {
+    while index < list.len(spans) limit list.len(spans) {
+        let (first, last) = spans[index]
+        if position <= last {
+            return Some(order.max(first, position))
+        }
+        index += 1
+    }
+    None
+}
+
 // Writes GROUP entries carrying X's live tail from `live.from` through
 // `through_seq` (inclusive), advancing `live.from` past each entry's frames
 // and raising `settles` by 1 (§12.11.6 rule a, §12.11.11). On an unhold settle
@@ -256,31 +269,23 @@ pub fn stream_settle(
     let store = head.store
     let epoch = head.pair.epoch
     let dir = stream_key(lane.root, stream_dir(sid))
-    // Build the exact ascending list of batch seqs to inspect: known acked
-    // commit batches of this Place in `[live_tail.from_seq, through_seq]`, plus
-    // any unacked (stalled) batches in `(last_acked, through_seq]`.
-    let mut seqs: List[u64] = list.new()
-    for bseq in lane.known_batches {
-        if bseq >= live_tail.from_seq && bseq <= through_seq {
-            types.capacity(list.try_reserve(mut seqs, 1))?
-            list.push(mut seqs, bseq)
-        }
-    }
-    if !drop_attach {
-        let tail_start = order.max(live_tail.from_seq, last_acked + 1)
-        let mut s = tail_start
-        while s <= through_seq limit int.saturating_add(through_seq, 1) {
-            types.capacity(list.try_reserve(mut seqs, 1))?
-            list.push(mut seqs, s)
-            s += 1
-        }
-    }
+    let mut position = live_tail.from_seq
+    let mut index = 0u64
     let mut buffers = stream_tail_buffers()?
     let mut entry_frames = 0u64
     let mut entry_bytes = 0u64
     lane.cursor_seq = live_tail.from_seq
     lane.cursor_frame = live_tail.from_frame
-    for seq in seqs {
+    while position <= through_seq limit through_seq {
+        let seq = match next_batch(lane.known_batches, mut index, position) {
+            Some(known) => known,
+            None if !drop_attach && last_acked < through_seq => order.max(position, last_acked + 1),
+            None => break,
+        }
+        if seq > through_seq {
+            break
+        }
+        position = seq + 1
         let due = s3.deadline_after_ms(lane.client, lane.op_ms)
         let mut name = string.with_capacity(48)
         format.stream_batch_key(mut name, inc, seq)
@@ -296,6 +301,9 @@ pub fn stream_settle(
                     mut buffers.index,
                     due,
                 )? {
+                    if seq <= last_acked {
+                        return Error(format.disk_fault(key, 0, Absent))
+                    }
                     return Ok(None)
                 }
                 let mut batch_index = match manifest.stream_batch_head(

@@ -258,7 +258,7 @@ pub opaque type SlotLink: send {
     answer_client: Option[Client[journal.SlotAck]],
     inc: u64,
     last_batch_seq: u64,
-    commit_batches: List[u64],
+    commit_batches: List[BatchSpan],
     root: String,
     max_rows: u64,
     genesis: Option[types.StoreKey],
@@ -823,7 +823,7 @@ pub fn slot_pump[M: send](
 pub fn slot_send(mut link: SlotLink, take group: SlotGroup) -> Result[(), types.Failure] {
     // At most one group is in flight. Fund its settlement witness
     // before submitting the group to the pump.
-    types.capacity(list.try_reserve(mut link.commit_batches, 1))?
+    reserve_batch_span(mut link.commit_batches)?
     let Some(hand) = view link.pump else {
         return Error(format.disk_fault("slot", 0, Malformed))
     }
@@ -1601,7 +1601,7 @@ pub fn slot_max_rows(link: SlotLink) -> u64 {
     link.max_rows
 }
 
-pub fn slot_commit_batches(link: SlotLink) -> View[List[u64]] in link {
+pub fn slot_commit_batches(link: SlotLink) -> View[List[BatchSpan]] in link {
     view link.commit_batches
 }
 
@@ -1613,49 +1613,86 @@ pub fn slot_take_answers(mut link: SlotLink) -> Option[Inbox[journal.SlotAck]] {
     replace(mut link.answers, None)
 }
 
-// Settlement and reclaim both need every acknowledged commit batch.
-// Never publish a later high water mark over a missing index row.
+// Inclusive runs of acknowledged batch numbers. At 16 bytes per run,
+// 128 runs plus their previous allocation cost at most 3 KiB on growth.
+// This bounds the skip index, never the number of commits it covers.
+pub type BatchSpan = (u64, u64)
+
+const BATCH_SPANS: u64 = 128
+
+fn reserve_batch_span(mut spans: List[BatchSpan]) -> Result[(), types.Failure] {
+    if list.len(spans) < BATCH_SPANS {
+        types.capacity(list.try_reserve(mut spans, 1))?
+    }
+    Ok(())
+}
+
+fn record_batch(mut spans: List[BatchSpan], seq: u64) -> Result[(), types.Failure] {
+    let n = list.len(spans)
+    if n > 0 {
+        let (first, last) = spans[n - 1]
+        if seq <= last {
+            return Ok(())
+        }
+        if seq == last + 1 {
+            spans[n - 1] = (first, seq)
+            return Ok(())
+        }
+        if n == BATCH_SPANS {
+            // The first live batch pins every later batch (§12.11.8).
+            // Bridge the smallest gap and check its INDEX rows when read.
+            let mut gap = seq - last
+            let mut at = n
+            for i in 1u64 .. n {
+                let width = spans[i].0 - spans[i - 1].1
+                if width < gap {
+                    gap = width
+                    at = i
+                }
+            }
+            if at == n {
+                spans[n - 1] = (first, seq)
+                return Ok(())
+            }
+            spans[at - 1] = (spans[at - 1].0, spans[at].1)
+            let _ = list.remove(mut spans, at)
+        }
+    }
+    reserve_batch_span(mut spans)?
+    list.push(mut spans, (seq, seq))
+    Ok(())
+}
+
 pub fn slot_advance_batch(
     mut link: SlotLink,
     batch_seq: u64,
     record_commit: bool,
 ) -> Result[(), types.Failure] {
     if record_commit && batch_seq != 0 {
-        let n = list.len(link.commit_batches)
-        if n == 0 || link.commit_batches[n - 1] != batch_seq {
-            types.capacity(list.try_reserve(mut link.commit_batches, 1))?
-            list.push(mut link.commit_batches, batch_seq)
-        }
+        record_batch(mut link.commit_batches, batch_seq)?
     }
     link.last_batch_seq = order.max(link.last_batch_seq, batch_seq)
     Ok(())
 }
 
-// An applied checkpoint has consumed all batches through last_batch_seq.
-// A pass already visiting the old attachment has its own frozen slice.
 pub fn slot_checkpointed(mut link: SlotLink) {
     list.clear(mut link.commit_batches)
 }
 
 pub fn slot_trim_batches(mut link: SlotLink, from_seq: u64) {
-    let mut i = 0u64
-    while i < list.len(link.commit_batches) limit list.len(link.commit_batches) {
-        if link.commit_batches[i] < from_seq {
-            let _ = list.remove(mut link.commit_batches, i)
-        } else {
-            i += 1
+    while list.len(link.commit_batches) > 0 limit list.len(link.commit_batches) {
+        let (first, last) = link.commit_batches[0]
+        if last >= from_seq {
+            link.commit_batches[0] = (order.max(first, from_seq), last)
+            break
         }
+        let _ = list.remove(mut link.commit_batches, 0)
     }
 }
 
-pub fn slot_unsettled_batches(link: SlotLink, from_seq: u64) -> u64 {
-    let mut n = 0u64
-    for seq in link.commit_batches {
-        if seq >= from_seq {
-            n += 1
-        }
-    }
-    n
+pub fn slot_has_commits(link: SlotLink, from_seq: u64) -> bool {
+    let n = list.len(link.commit_batches)
+    n > 0 && link.commit_batches[n - 1].1 >= from_seq
 }
 
 pub fn slot_root_bucket(slot: ServiceSlotHandle) -> s3.Bucket {
