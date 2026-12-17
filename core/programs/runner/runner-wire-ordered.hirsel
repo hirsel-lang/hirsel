@@ -1,5 +1,5 @@
 type WireQueueHandle: send {
-    handle: u64,
+    stream: StreamId,
     owner: store.QueueOwner,
     watch: Latest[bool],
     reported: Option[u64],
@@ -144,23 +144,20 @@ fn wire_accept_ordered[G: send](
     let Some(verified) = digest else {
         return Error(1008u16)
     }
-    for (stream, WireQueueHandle(handle, owner, ..)) in work.state.retained.queue_handles {
-        if handle == item.handle && store.queue_owner_epoch(owner) == item.epoch {
-            list.push(
-                mut s.calls.pending,
-                OrderedCall(stream, clone(owner), once, take item, verified, at),
-            )
-            return Ok(())
-        }
+    let Some(queue) = map.get(work.state.retained.queue_handles, item.handle) else {
+        return Error(1008u16)
     }
-    Error(1008u16)
+    if store.queue_owner_epoch(queue.owner) != item.epoch {
+        return Error(1008u16)
+    }
+    list.push(mut s.calls.pending, OrderedCall(queue.stream, once, take item, verified, at))
+    Ok(())
 }
 
 fn wire_plan_ordered[G: send, H: shareable + inert + send](
     s: WireSession[G],
     r: Registry[G, H],
     stream: StreamId,
-    take owner: store.QueueOwner,
     once: bool,
     take item: QueueCallItem,
     digest: store.RequestDigest,
@@ -169,7 +166,15 @@ fn wire_plan_ordered[G: send, H: shareable + inert + send](
     let Open(caller, entries) = view s.seat.handshake else {
         return Error(1008u16)
     }
-    let QueueCallItem(position, slot, deadline_ms, key: take key, arg: take raw, ..) = take item
+    let QueueCallItem(
+        handle,
+        position,
+        slot,
+        deadline_ms,
+        key: take key,
+        arg: take raw,
+        ..,
+    ) = take item
     let index: u64 = int.widen(slot)
     let ordinal = registered_ordinal(r, key)
     let mut why: Option[Refusal] = None
@@ -233,13 +238,13 @@ fn wire_plan_ordered[G: send, H: shareable + inert + send](
         sent.ordinal = hint
         QueueCall(take sent)
     }
-    Ok(PlannedOrdered(take owner, take op, take why))
+    Ok(PlannedOrdered(handle, take op, take why))
 }
 
 fn wire_post_ordered[G: send](
     s: WireSession[G],
     mut state: WireProgress,
-    take owner: store.QueueOwner,
+    number: u64,
     take op: QueueOperation,
     take refusal: Option[Refusal],
 ) -> Result[(), u16] {
@@ -248,18 +253,11 @@ fn wire_post_ordered[G: send](
     }
     let mut parts = take funded
     let id = parts.owner.sequence
-    let handles = view state.retained.queue_handles
-    let mut handle: Option[View[WireQueueHandle]] in handles = None
-    for (_, bound) in handles {
-        if bound.owner == owner {
-            handle = Some(bound)
-            break
-        }
-    }
-    let Some(queue) = handle else {
+    // Handles are never recycled. A replaced claim invalidates even a plan
+    // prepared before the replacement.
+    let Some(queue) = map.get(state.retained.queue_handles, number) else {
         return Error(1008u16)
     }
-    let number = queue.handle
     if let CrossHead(_) = s.head {
         let Some(queue_id) = option.copied(map.get(state.retained.cross_queue_ids, number)) else {
             return Error(1008u16)
@@ -278,11 +276,19 @@ fn wire_post_ordered[G: send](
             if parts.owner.epoch != wire.port.epoch {
                 return Error(1008u16)
             }
-            queue_port_register_verified(mut wire.port, number, id, owner, local, position, digest)?
+            queue_port_register_verified(
+                mut wire.port,
+                number,
+                id,
+                queue.owner,
+                local,
+                position,
+                digest,
+            )?
             let reply_max = parts.owner.reply_max
             if prof.enabled() {
                 if let QueueCall(Send(stream: store.StreamKey(id: stream, ..), ..)) = op {
-                    parts.owner.request = prof.word((stream.n << 40) | (position & 0xFFFFFFFFFFu64))
+                    parts.owner.request = prof.word(stream_request_id(stream.n, position))
                 }
             }
             map.insert(mut wire.cross_credits, id, take parts)
@@ -346,7 +352,7 @@ fn wire_post_ordered[G: send](
             mut wire.port,
             number,
             lease,
-            owner,
+            queue.owner,
             s.origin.clock,
             take op,
             take parts,
@@ -374,6 +380,15 @@ fn wire_post_ordered[G: send](
             _ => return Error(1011u16),
         }
         wire.retry_at = Some(std.clock.deadline_after_ms(host.mono_ns(s.origin.clock), 10u64))
+        if prof.enabled() {
+            let session = prof.value(state.retained.front_session)
+            if session != 0u64 {
+                if let LocalRequested(mut q) = request {
+                    q.request = prof.word(front_request_id(session, id))
+                }
+                wire_served(request_prof_id(request))
+            }
+        }
         list.push(mut state.requests.posts, take request)
         Ok(())
     } else {
@@ -552,7 +567,7 @@ fn wire_ordered_output[G: send](
 }
 
 fn cross_queue_handle_active(
-    handles: Map[StreamId, WireQueueHandle],
+    handles: Map[u64, WireQueueHandle],
     queue_ids: Map[u64, u64],
     handle: u64,
     queue_id: u64,
@@ -560,12 +575,10 @@ fn cross_queue_handle_active(
     if option.copied(map.get(queue_ids, handle)) != Some(queue_id) {
         return false
     }
-    for (_, qh) in handles {
-        if qh.handle == handle {
-            return latest.read(qh.watch)
-        }
+    match map.get(handles, handle) {
+        Some(qh) => latest.read(qh.watch),
+        None => false,
     }
-    false
 }
 
 fn advance_cross_emitted(mut emitted: Map[u64, Option[u64]], handle: u64, pos: u64) {
@@ -578,7 +591,7 @@ fn advance_cross_emitted(mut emitted: Map[u64, Option[u64]], handle: u64, pos: u
 
 fn wire_cross_queue_reply_into(
     mut wire: WireOrdered,
-    queue_handles: Map[StreamId, WireQueueHandle],
+    queue_handles: Map[u64, WireQueueHandle],
     take reply: CrossQueueReplyPayload,
 ) {
     let CrossQueueReplyPayload(
@@ -610,15 +623,9 @@ fn wire_cross_queue_reply_into(
         InvalidQueueSend
     } else {
         let owner: store.QueueOwner = match queue_port_get(wire.port, send_id) {
-            Some((h, _, _)) => {
-                let mut found = store.queue_owner_placeholder()
-                for (_, qh) in queue_handles {
-                    if qh.handle == h {
-                        found = clone(qh.owner)
-                        break
-                    }
-                }
-                take found
+            Some((h, _, _)) => match map.get(queue_handles, h) {
+                Some(qh) => clone(qh.owner),
+                None => store.queue_owner_placeholder(),
             },
             None => store.queue_owner_placeholder(),
         }
@@ -662,11 +669,8 @@ fn wire_cross_queue_fenced(mut work: WireWork, queue_id: u64) {
     let Some(handle) = fenced_handle else {
         return
     }
-    for (_, qh) in work.state.retained.queue_handles {
-        if qh.handle == handle {
-            latest.publish(qh.watch, arc.new(false))
-            break
-        }
+    if let Some(qh) = map.get(work.state.retained.queue_handles, handle) {
+        latest.publish(qh.watch, arc.new(false))
     }
 }
 
@@ -994,6 +998,29 @@ fn await_queue_claim(take job: WireQueueClaimJob) waits {
     let _ = port_send(port, wire_event(QueueClaimed(stream, epoch, take watch, take claimed)))
 }
 
+fn placed_queue(handles: Map[u64, WireQueueHandle], stream: StreamId) -> Option[u64] {
+    for (handle, q) in handles {
+        if q.stream == stream {
+            return Some(handle)
+        }
+    }
+    None
+}
+
+fn placement_watch(
+    handles: Map[u64, WireQueueHandle],
+    stream: StreamId,
+    epoch: u64,
+) -> Latest[bool] {
+    if let Some(handle) = placed_queue(handles, stream) {
+        let q = option.unwrap(map.get(handles, handle))
+        if store.queue_owner_epoch(q.owner) == epoch {
+            return latest.handle(q.watch)
+        }
+    }
+    latest.new(arc.new(true))
+}
+
 fn wire_resume_queue[G: send](
     s: WireSession[G],
     mut work: WireWork,
@@ -1016,8 +1043,8 @@ fn wire_resume_queue[G: send](
     }
     if work.state.retained.next_handle == int.U64_MAX
         || (
-            !map.contains(work.state.retained.queue_handles, claim.stream)
-                && map.len(work.state.retained.queue_handles) >= WIRE_WANTS_MAX
+            map.len(work.state.retained.queue_handles) >= WIRE_WANTS_MAX
+                && option.is_none(placed_queue(work.state.retained.queue_handles, claim.stream))
         ) {
         work
             .state
@@ -1089,12 +1116,7 @@ fn wire_resume_queue[G: send](
         items: take items,
     )
     let (to, answer): (Sender[store.QueueResume], Receiver[store.QueueResume]) = channel.new(1u64)
-    let watch = match map.get(work.state.retained.queue_handles, claim.stream) {
-        Some(
-            WireQueueHandle(owner, watch, ..),
-        ) if store.queue_owner_epoch(owner) == claim.epoch => latest.handle(watch),
-        _ => latest.new(arc.new(true)),
-    }
+    let watch = placement_watch(work.state.retained.queue_handles, claim.stream, claim.epoch)
     let request = wire_queue_claim(
         s,
         mut work.state,
@@ -1132,31 +1154,27 @@ fn wire_install_queue(
 ) {
     let status: QueuePlacementStatus = match take claim {
         QueueReady(take owner, c, q) => {
-            let (
-                handle,
-                reported,
-            ) = match map.remove(mut work.state.retained.queue_handles, stream) {
-                Some(
-                    WireQueueHandle(handle, owner: prior, reported, ..),
-                ) if prior == owner => (handle, reported),
-                take previous => {
-                    if let Some(prior) = previous {
-                        if let Some(i) = wire_pending_cursor(work, prior.owner) {
-                            let _ = list.remove(mut work.state.requests.queue_cursors, i)
-                            if let Some(valid) = work.state.retained.cursor_valid {
-                                latest.publish(valid, arc.new(false))
-                            }
-                        }
+            let mut handle = work.state.retained.next_handle
+            let mut reported = c
+            if let Some(old) = placed_queue(work.state.retained.queue_handles, stream) {
+                let prior = option.unwrap(map.remove(mut work.state.retained.queue_handles, old))
+                if prior.owner == owner {
+                    handle = old
+                    reported = prior.reported
+                } else if let Some(i) = wire_pending_cursor(work, prior.owner) {
+                    let _ = list.remove(mut work.state.requests.queue_cursors, i)
+                    if let Some(valid) = work.state.retained.cursor_valid {
+                        latest.publish(valid, arc.new(false))
                     }
-                    let id = work.state.retained.next_handle
-                    work.state.retained.next_handle += 1u64
-                    (id, c)
-                },
+                }
+            }
+            if handle == work.state.retained.next_handle {
+                work.state.retained.next_handle += 1u64
             }
             map.insert(
                 mut work.state.retained.queue_handles,
-                stream,
-                WireQueueHandle(handle, owner: take owner, watch: take watch, reported),
+                handle,
+                WireQueueHandle(stream, owner: take owner, watch: take watch, reported),
             )
             Owned(handle, c, q)
         },
@@ -1177,12 +1195,7 @@ fn wire_install_cross_queue(
     queue_id: u64,
     take claim: store.QueueResume,
 ) {
-    let watch = match map.get(work.state.retained.queue_handles, stream) {
-        Some(
-            WireQueueHandle(owner, watch, ..),
-        ) if store.queue_owner_epoch(owner) == epoch => latest.handle(watch),
-        _ => latest.new(arc.new(true)),
-    }
+    let watch = placement_watch(work.state.retained.queue_handles, stream, epoch)
     let settled_c: Option[u64] = match view claim {
         QueueReady(_, c, _) => c,
         _ => None,
@@ -1193,11 +1206,7 @@ fn wire_install_cross_queue(
     }
     wire_install_queue(mut work, stream, epoch, take watch, take claim)
     if was_ready {
-        let handle = match map.get(work.state.retained.queue_handles, stream) {
-            Some(qh) => Some(qh.handle),
-            None => None,
-        }
-        if let Some(h) = handle {
+        if let Some(h) = placed_queue(work.state.retained.queue_handles, stream) {
             let prev_qid = option.copied(map.get(work.state.retained.cross_queue_ids, h))
             map.insert(mut work.state.retained.cross_queue_ids, h, queue_id)
             if prev_qid != Some(queue_id) {
@@ -1243,17 +1252,6 @@ fn wire_report_cursors[G: send](
             return Error(1008u16)
         }
         for cursor in cursors {
-            let mut stream: Option[StreamId] = None
-            for (name, queue) in work.state.retained.queue_handles {
-                if queue.handle == cursor.handle
-                    && store.queue_owner_epoch(queue.owner) == cursor.epoch {
-                    stream = Some(name)
-                    break
-                }
-            }
-            let Some(name) = stream else {
-                return Error(1008u16)
-            }
             let through = cursor.through
             let Some(
                 queue_id,
@@ -1265,12 +1263,17 @@ fn wire_report_cursors[G: send](
                 Some(Some(emitted)) if through <= emitted => (),
                 _ => return Error(1008u16),
             }
-            let prior_reported: Option[
-                u64,
-            ] = option.unwrap(map.get(work.state.retained.queue_handles, name)).reported
-            if let Some(prior) = prior_reported {
-                if through < prior {
+            {
+                let Some(queue) = map.get(work.state.retained.queue_handles, cursor.handle) else {
                     return Error(1008u16)
+                }
+                if store.queue_owner_epoch(queue.owner) != cursor.epoch {
+                    return Error(1008u16)
+                }
+                if let Some(prior) = queue.reported {
+                    if through < prior {
+                        return Error(1008u16)
+                    }
                 }
             }
             let pending = list.position(
@@ -1289,7 +1292,7 @@ fn wire_report_cursors[G: send](
             }
             let _ = map.update(
                 mut work.state.retained.queue_handles,
-                name,
+                cursor.handle,
                 scoped fn(mut queue: WireQueueHandle) {
                     queue.reported = Some(through)
                 },
@@ -1298,20 +1301,14 @@ fn wire_report_cursors[G: send](
         return Ok(())
     }
     for cursor in cursors {
-        let mut stream: Option[StreamId] = None
-        for (name, queue) in work.state.retained.queue_handles {
-            if queue.handle == cursor.handle
-                && store.queue_owner_epoch(queue.owner) == cursor.epoch {
-                stream = Some(name)
-                break
-            }
-        }
-        let Some(name) = stream else {
-            return Error(1008u16)
-        }
         let through = cursor.through
         let (index, take request) = {
-            let queue = option.unwrap(map.get(work.state.retained.queue_handles, name))
+            let Some(queue) = map.get(work.state.retained.queue_handles, cursor.handle) else {
+                return Error(1008u16)
+            }
+            if store.queue_owner_epoch(queue.owner) != cursor.epoch {
+                return Error(1008u16)
+            }
             if let Some(prior) = queue.reported {
                 if through < prior {
                     return Error(1008u16)
@@ -1344,7 +1341,7 @@ fn wire_report_cursors[G: send](
         }
         let _ = map.update(
             mut work.state.retained.queue_handles,
-            name,
+            cursor.handle,
             scoped fn(mut queue: WireQueueHandle) {
                 queue.reported = Some(through)
             },

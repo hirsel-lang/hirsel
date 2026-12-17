@@ -87,7 +87,7 @@ type WirePending: send {
 type BatchCall: send =
     StreamCall(WirePending)
     | LocalCall(LocalItem, u64)
-    | OrderedCall(store.StreamId, store.QueueOwner, bool, QueueCallItem, store.RequestDigest, u64)
+    | OrderedCall(store.StreamId, bool, QueueCallItem, store.RequestDigest, u64)
 
 type WireRequestTurn {
     running: WireTasks,
@@ -940,4 +940,90 @@ fn wire_reply_begin(state: WireProgress, reply: u64, message: FrontOut) -> u64 n
 
 fn reply_end(reply: u64, width: u64, size: u64, reason: u64) noalloc {
     prof.mark(prof.STAGE_OUTPUT, prof.EDGE_END, prof.ENTITY_REPLY, reply, width, size, reason)
+}
+
+fn stream_request_id(n: u64, p: u64) -> u64 noalloc {
+    (n << 40) | (p & 0xFFFFFFFFFFu64)
+}
+
+// Front session and cumulative call credit survive batching and fragmentation.
+// Leave unrepresentable arrivals to Head instead of wrapping a join key.
+fn front_request_id(session: u64, sequence: u64) -> u64 noalloc {
+    if session == 0u64 || session >= 0x3FFFFFFFu64 || sequence > 0xFFFFFFFFu64 {
+        return NO_REQUEST
+    }
+    0xC000000000000000u64 | (session << 32) | sequence
+}
+
+fn wire_admitted_calls(
+    session: u64,
+    handles: Map[u64, WireQueueHandle],
+    frame: Frame,
+    parts: Deque[CreditParts],
+) {
+    let Call(items, _) = view frame else {
+        return
+    }
+    for i in 0 .. list.len(items) {
+        let Some(part) = deque.get(parts, i) else {
+            return
+        }
+        let id = match items[i] {
+            StreamStart(_, item) => stream_request_id(item.stream.n, item.p),
+            NumberedStart(_, item) => match map.get(handles, item.handle) {
+                Some(
+                    q,
+                ) if store.queue_owner_epoch(q.owner)
+                    == item.epoch => stream_request_id(q.stream.n, item.position),
+                _ => NO_REQUEST,
+            },
+            LocalStart(..) | OnceStart(..) => front_request_id(session, part.head.sequence),
+        }
+        if id != NO_REQUEST {
+            prof.mark(
+                prof.STAGE_FRONT_ADMIT,
+                prof.EDGE_END,
+                prof.ENTITY_REQUEST,
+                id,
+                1u64,
+                0u64,
+                prof.REASON_NONE,
+            )
+            prof.mark(
+                prof.STAGE_SERVE,
+                prof.EDGE_BEGIN,
+                prof.ENTITY_REQUEST,
+                id,
+                1u64,
+                0u64,
+                prof.REASON_NONE,
+            )
+        }
+    }
+}
+
+fn wire_served(id: u64) noalloc {
+    if id != NO_REQUEST {
+        prof.mark(
+            prof.STAGE_SERVE,
+            prof.EDGE_END,
+            prof.ENTITY_REQUEST,
+            id,
+            1u64,
+            0u64,
+            prof.REASON_NONE,
+        )
+    }
+}
+
+fn wire_grant_read[C: send](mut st: WireRow[C]) -> () {
+    if st.transport.read_have == 0u64 {
+        st
+            .transport
+            .heard_by = std.clock.deadline_after_ms(
+            host.mono_ns(st.turn.turn_route.clock),
+            st.turn.turn_route.c.idle_ms,
+        )
+    }
+    st.transport.read_have += 1u64
 }
