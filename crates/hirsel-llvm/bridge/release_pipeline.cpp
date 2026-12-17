@@ -1645,9 +1645,70 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release(
     return LLVMErrorSuccess;
 }
 
+// Inlining can put several independently lowered Step diamonds back to back.
+// Only the counter may cross the skipped edges. Equality still needs the
+// original sequence: the last debit can trigger a turn or a bound failure.
+static PHINode *stepJoin(BinaryOperator *after) {
+    using namespace PatternMatch;
+    if (!after || !after->getType()->isIntegerTy(64) ||
+        !match(after, m_Add(m_Value(), m_AllOnes()))) return nullptr;
+    auto *test = dyn_cast<ICmpInst>(after->getNextNode());
+    auto *branch = test ? dyn_cast<CondBrInst>(test->getNextNode()) : nullptr;
+    if (!branch || !test->hasOneUse() || branch->getCondition() != test ||
+        test->getPredicate() != ICmpInst::ICMP_SGT || test->getOperand(0) != after ||
+        !match(test->getOperand(1), m_Zero())) return nullptr;
+    auto *from = branch->getParent(), *ready = branch->getSuccessor(0), *slow = branch->getSuccessor(1);
+    auto *phi = dyn_cast<PHINode>(&ready->front());
+    if (!phi || isa<PHINode>(phi->getNextNode()) || phi->getNumIncomingValues() != 2 ||
+        phi->getIncomingValueForBlock(from) != after || phi->getBasicBlockIndex(slow) < 0 ||
+        slow->getSinglePredecessor() != from || !any_of(*slow, [](Instruction &i) {
+            auto *call = dyn_cast<CallBase>(&i);
+            return call && hirsel_llvm::stepPoll(*call);
+        })) return nullptr;
+    for (User *use : after->users())
+        if (use != test && use != phi && cast<Instruction>(use)->getParent() != slow) return nullptr;
+    return phi;
+}
+
+static void combineStepChecks(Function &f) {
+    SmallPtrSet<BinaryOperator *, 16> seen;
+    for (BasicBlock &block : make_early_inc_range(f)) {
+        auto *branch = dyn_cast<CondBrInst>(block.getTerminator());
+        auto *test = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
+        auto *first = test ? dyn_cast<BinaryOperator>(test->getOperand(0)) : nullptr;
+        if (!first || first->getParent() != &block || seen.contains(first)) continue;
+        auto *join = stepJoin(first);
+        if (!join) continue;
+        seen.insert(first);
+        unsigned count = 1;
+        while (join->hasOneUse()) {
+            auto *next = dyn_cast<BinaryOperator>(join->getNextNode());
+            if (!next || next->getOperand(0) != join || !seen.insert(next).second) break;
+            auto *end = stepJoin(next);
+            if (!end) break;
+            join = end;
+            ++count;
+        }
+        if (count < 3) continue;
+        auto *checked = block.splitBasicBlock(first);
+        auto *old = block.getTerminator();
+        IRBuilder<> b(old);
+        auto *before = b.CreateFreeze(first->getOperand(0));
+        first->setOperand(0, before);
+        auto *enough = b.CreateICmpSGT(before, b.getInt64(count));
+        join->addIncoming(b.CreateSub(before, b.getInt64(count)), &block);
+        b.CreateCondBr(enough, join->getParent(), checked,
+                       MDBuilder(f.getContext()).createBranchWeights(2000, 1));
+        old->eraseFromParent();
+    }
+}
+
 extern "C" void hirsel_llvm_if_convert_guarded_checks(LLVMModuleRef module) {
-    for (Function &function : *unwrap(module))
-        if (!function.isDeclaration()) hirsel_llvm::ifConvertGuardedChecks(function);
+    for (Function &function : *unwrap(module)) {
+        if (function.isDeclaration()) continue;
+        hirsel_llvm::ifConvertGuardedChecks(function);
+        if (!function.hasMinSize()) combineStepChecks(function);
+    }
 }
 
 extern "C" LLVMErrorRef hirsel_llvm_growth_arms_back(LLVMModuleRef module,

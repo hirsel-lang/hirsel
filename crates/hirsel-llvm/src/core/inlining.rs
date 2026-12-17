@@ -139,14 +139,28 @@ pub(super) fn definitions(
         });
         if pending.len() == before {
             for (i, body) in pending {
-                // The speed inliner may price small checked helpers. Keep
-                // larger checked bodies out of line even at a single call
-                // site, where LLVM would discount the whole callee.
-                inline[i] = Some(if expose::price(body) <= expose::EXPOSE_BUDGET {
-                    Inline::NeverForSize
-                } else {
-                    Inline::Never
-                });
+                // A scalar loop call can still spend the bounded post-O3 loop
+                // budget when the cost of the refill edges rules out exposure.
+                let sig = &module.signatures[module.functions[i].signature.index()];
+                let scalar_loop_call = called_in_loop[i]
+                    && body.insts.len() <= 256
+                    && sig.dest.is_none()
+                    && matches!(
+                        sig.results.as_slice(),
+                        [hirsel_core_ir::Result_::Value(Ty::Scalar(_))]
+                    )
+                    && sig
+                        .params
+                        .iter()
+                        .all(|p| matches!(p, Param::Value(Ty::Scalar(_))))
+                    && empty::loop_free(body);
+                inline[i] = Some(
+                    if expose::price(body) <= expose::EXPOSE_BUDGET || scalar_loop_call {
+                        Inline::NeverForSize
+                    } else {
+                        Inline::Never
+                    },
+                );
             }
             return inline;
         }

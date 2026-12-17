@@ -449,14 +449,7 @@ b4:
 
 #[test]
 fn metered_loops_follow_the_release_goal() {
-    use hirsel_core_ids::CodegenProfile::{Size, Speed};
-    use hirsel_llvm_lazy::{Lend, ReleaseSchedule, Unheld, lower_release};
-    use object::{Object, ObjectSection, ObjectSymbol};
-
-    // Four checks keep the leaf outside the forced-inline set. Only the
-    // ordinary speed pipeline may price it into this loop.
-    let mut module = text::parse(
-        r#"core v1
+    let source = r#"core v1
 sig g0 = (u64) -> (u64)
 inst n0 = tests@0/meter/reverse [] []
 inst n1 = tests@0/meter/fold [] []
@@ -487,9 +480,18 @@ b2:
 b3:
   return v4
 }
-"#,
-    )
-    .unwrap();
+"#;
+    check_metered_loop(source);
+    // Refill edges alone can put a scalar leaf above the exposure budget.
+    check_metered_loop(&source.replacen("  step\n", &"  step\n".repeat(16), 1));
+}
+
+fn check_metered_loop(source: &str) {
+    use hirsel_core_ids::CodegenProfile::{Size, Speed};
+    use hirsel_llvm_lazy::{Lend, ReleaseSchedule, Unheld, lower_release};
+    use object::{Object, ObjectSection, ObjectSymbol};
+
+    let mut module = text::parse(source).unwrap();
     wf::module(&module).unwrap();
     let target = Target::X86_64Linux;
     let exports = module.link_symbols();
