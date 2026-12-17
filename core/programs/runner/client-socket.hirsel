@@ -3,7 +3,75 @@ pub type Route: send =
     Tcp(Net, Addr, Bytes, String)
     | Tls(TlsRoute)
     | InProcess(std.wsock.Dialer)
+    | Iroh(core.Client[IrohDial], Bytes, Bytes)
     | Placed(PlaceRoute)
+
+/// Endpoint pin, pairing reference, absolute monotonic deadline and one Wire opening.
+pub type IrohDial = (Bytes, Bytes, u64, std.wsock.Dial)
+
+fn iroh_open(
+    port: core.Client[IrohDial],
+    pin: Bytes,
+    pairing: Bytes,
+    d: Destination,
+    take token: Option[credential.Token],
+    within_ms: u64,
+    mut greeting: Greeting,
+) -> Result[(std.wsock.Connected, Until), ConnectError] waits {
+    let field = match take token {
+        Some(Sealed(_)) => return Error(SealedOffTls),
+        Some(Clear(b)) => bearer_value(b),
+        None => list.new(),
+    }
+    if list.len(pin) != 32u64
+        || list.len(pairing) == 0u64
+        || list.len(pairing) > std.wsock.DIAL_CREDENTIAL_MAX {
+        return Error(Transport(Configuration))
+    }
+    if list.len(field) > std.wsock.DIAL_CREDENTIAL_MAX {
+        return Error(Transport(Http(431u16)))
+    }
+    if list.len(field) != 0u64 && !std.http1.valid_field(b"authorization", field) {
+        return Error(Transport(Http(400u16)))
+    }
+    let due = std.clock.deadline_after_ms(host.mono_ns(d.clock), within_ms)
+    let until = At(d.clock, due)
+    let (back, input) = std.wsock.local_conn(d.socket) ?=> Transport
+    let made: Result[
+        (core.Client[std.wsock.Accepted], Inbox[std.wsock.Accepted]),
+        Capacity,
+    ] = conn.new(1u64, bytes 0u64)
+    let (accept, answers) = made ?=> |c| Transport(Allocation(c))
+    let dial = std.wsock.Dial(back: take back, accept: take accept, credential: take field)
+    match conn.try_send(port, (clone(pin), clone(pairing), due, take dial)) {
+        Ok(()) => (),
+        Error(Full(_)) => return Error(Transport(Busy)),
+        Error(Closed(_)) => return Error(Transport(Eof)),
+    }
+    let accepted = match conn.receive_until(answers, until) {
+        Ok(take a) => take a,
+        Error(Empty) => return Error(Transport(Network(TimedOut))),
+        Error(Closed) => return Error(Transport(Eof)),
+        Error(Capacity(c)) => return Error(Transport(Allocation(c))),
+    }
+    let std.wsock.Accepted(code, to: take to) = take accepted
+    if code == 403u16 {
+        greeting.close_code = Some(4403u16)
+        return Error(Transport(Protocol(4403u16)))
+    }
+    if code != 101u16 {
+        return Error(Transport(Http(code)))
+    }
+    let connected = std.wsock.admitted_client(
+        Local(take input),
+        Local(take to),
+        d.socket,
+        d.clock,
+        d.random,
+    )
+        ?=> Transport
+    Ok((take connected, until))
+}
 
 /// Re-resolved on every open; a same-host link that closes before `Welcome` falls back to the public route.
 pub type WireResolver = fn(
@@ -136,7 +204,7 @@ pub type Destination: send {
 
 pub type Mailbox = (Sender[Incoming], Receiver[Incoming])
 
-// `SealedOffTls` refuses a `Sealed` credential on a `Tcp` or `InProcess` route before
+// `SealedOffTls` refuses a `Sealed` credential on a non-TLS route before
 // any connect, dial or byte.
 pub type OpenError: send =
     Transport(std.wsock.Error)
@@ -162,6 +230,7 @@ pub fn copy_route(r: Route) -> Route {
             target: clone(t.target),
         )),
         InProcess(dialer) => InProcess(std.wsock.copy_dialer(dialer)),
+        Iroh(port, pin, pairing) => Iroh(conn.client(port), clone(pin), clone(pairing)),
         Placed(
             p,
         ) => Placed(PlaceRoute(

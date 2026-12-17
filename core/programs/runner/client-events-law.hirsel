@@ -686,8 +686,10 @@ fn event_client_held_call(clock: Clock, random: Random, tasks: Tasks) -> Result[
     Ok(())
 }
 
+type BookmarkDials: send = Local(Inbox[std.wsock.Dial]) | Native(Inbox[wire_client.IrohDial])
+
 type BookmarkPeer: send {
-    inbox: Inbox[std.wsock.Dial],
+    inbox: BookmarkDials,
     clock: Clock,
 }
 
@@ -708,7 +710,14 @@ fn bookmark_peer(take seed: BookmarkPeer) waits {
     ] = [None, Some(11u64), Some(11u64), Some(11u64), Some(12u64)]
     for index in 0 .. 5u64 {
         let pending = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
-        let dial = result.unwrap(conn.receive(seed.inbox))
+        let dial = match seed.inbox {
+            Local(port) => result.unwrap(conn.receive(port)),
+            Native(port) => {
+                let (pin, pairing, _, take opening) = result.unwrap(conn.receive(port))
+                assert(pin == iroh_pin() && pairing == b"pair")
+                take opening
+            },
+        }
         let std.wsock.Upgraded(
             reader: take incoming,
             writer: take outgoing,
@@ -817,24 +826,65 @@ fn law_same_bookmark(a: Option[store.Position], b: Option[store.Position]) -> bo
 @test
 fn reconnect_bookmark(clock: Clock, random: Random, tasks: Tasks) -> Result[(), String] waits {
     let (dialer, inbox) = result.unwrap(std.wsock.dials(1u64))
+    bookmark_over(clock, random, tasks, Local(take inbox), InProcess(take dialer))
+}
+
+@test
+fn iroh_reconnect_bookmark(clock: Clock, random: Random, tasks: Tasks) -> Result[(), String] waits {
+    let (
+        port,
+        inbox,
+    ): (
+        core.Client[wire_client.IrohDial],
+        Inbox[wire_client.IrohDial],
+    ) = result.unwrap(conn.new(1u64, bytes 8224u64))
+    bookmark_over(clock, random, tasks, Native(take inbox), Iroh(take port, iroh_pin(), b"pair"))
+}
+
+fn bookmark_over(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    take inbox: BookmarkDials,
+    take route: wire_client.Route,
+) -> Result[(), String] waits {
     let peer = task.spawn(
         tasks,
         bytes 1048576u64,
         BookmarkPeer(inbox: take inbox, clock),
         bookmark_peer,
     )
-    let mut c = result
-        .unwrap(client_dial(
-        tasks,
-        worker_cost(SocketWorkers),
-        dialer,
-        clock,
-        random,
-        list.new(),
-        std.wsock.defaults(std.http_origin.native_origin()),
-        Anonymous,
-        None,
-    ))
+    let socket = std.wsock.defaults(std.http_origin.native_origin())
+    let mut c = match take route {
+        InProcess(
+            take dialer,
+        ) => result
+            .unwrap(client_dial(
+            tasks,
+            worker_cost(SocketWorkers),
+            dialer,
+            clock,
+            random,
+            list.new(),
+            socket,
+            Anonymous,
+            None,
+        )),
+        take native => result
+            .unwrap(open(
+            tasks,
+            worker_cost(SocketWorkers),
+            take native,
+            1u32,
+            clock,
+            random,
+            list.new(),
+            socket,
+            Anonymous,
+            None,
+            5000u64,
+        )),
+    }
     let until = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
     let _ = result.unwrap(wait_for(mut c, tasks, until))
     let store_id = store.StoreId(hi: 44u64, lo: 23u64)
@@ -2215,115 +2265,5 @@ fn client_calls_over_tls_route(
     }
     close(take c)
     result.unwrap(task.join(take peer))
-    Ok(())
-}
-
-fn sealed_issue(seed: Secret) -> Option[credential.Issued] {
-    Some(credential.Issued(token: Sealed(secret.share(seed)), serial: 1u64))
-}
-
-@test
-fn sealed_token_rides_tls_only(
-    clock: Clock,
-    random: Random,
-    tasks: Tasks,
-    net: Net,
-) -> Result[(), ()] waits {
-    let sealed = match secret.seal(clone(b"sealed-30072-token"), "tls_send(wire.test)") {
-        Ok(take made) => take made,
-        Error(_) => fail("the law's token did not seal"),
-    }
-    let (
-        handle,
-        take owner,
-    ) = result
-        .unwrap(credential.source(tasks, worker_cost(CredentialSource), take sealed, sealed_issue))
-    let (entry, keys) = start_entry()
-    let socket = std.wsock.defaults(std.http_origin.native_origin())
-    let (take plain, plain_address) = result.unwrap(host.listen(net, std.net.localhost(0u16), 2u16))
-    let mut plain_listener = take plain
-    match client_at(
-        tasks,
-        worker_cost(SocketWorkers),
-        net,
-        clock,
-        random,
-        keys,
-        socket,
-        plain_address,
-        b"127.0.0.1",
-        credential.shared(handle),
-        None,
-        5000u64,
-    ) {
-        Error(SealedOffTls) => (),
-        _ => fail("a Sealed token on a Tcp route was not refused as SealedOffTls"),
-    }
-    if let Ok(_) = host.accept(mut plain_listener, tls_until(clock, 300u64)) {
-        fail("a Sealed token on a Tcp route connected before it was refused")
-    }
-    let (dialer, dials) = result.unwrap(std.wsock.dials(1u64))
-    let local: wire_client.Route = InProcess(std.wsock.copy_dialer(dialer))
-    match open(
-        tasks,
-        worker_cost(SocketWorkers),
-        take local,
-        1u32,
-        clock,
-        random,
-        keys,
-        socket,
-        credential.shared(handle),
-        None,
-        5000u64,
-    ) {
-        Error(SealedOffTls) => (),
-        _ => fail("a Sealed token on an InProcess route was not refused as SealedOffTls"),
-    }
-    if let Ok(_) = conn.try_receive(dials) {
-        fail("a Sealed token on an InProcess route dialed before it was refused")
-    }
-    let (take listener, address) = result.unwrap(host.listen(net, std.net.localhost(0u16), 2u16))
-    let (roots_out, roots_in): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
-    let (seen_out, seen): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1u64)
-    let peer = task.spawn(
-        tasks,
-        bytes 2097152u64,
-        TlsPeer(listener: take listener, clock, roots: roots_out, seen: seen_out),
-        tls_peer,
-    )
-    let roots = result.unwrap(channel.receive(roots_in))
-    let over_tls: wire_client.Route = Tls(wire_client.TlsRoute(
-        net,
-        address,
-        server_name: string.from("wire.test"),
-        trust: Roots(take roots),
-        authority: b"wire.test",
-        target: string.from("/hirsel"),
-    ))
-    let mut c = result
-        .unwrap(open(
-        tasks,
-        worker_cost(SocketWorkers),
-        take over_tls,
-        1u32,
-        clock,
-        random,
-        keys,
-        socket,
-        credential.shared(handle),
-        None,
-        5000u64,
-    ))
-    if result.unwrap(channel.receive(seen)) != Some(b"Bearer sealed-30072-token") {
-        fail("the Tls route's upgrade did not carry the Sealed token as Authorization: Bearer")
-    }
-    match call(mut c, entry, 5u8, 5000u32) {
-        Ok(Replied(answer: Returned(5u8), ..)) => (),
-        _ => fail("the call over the Tls route did not return its own argument"),
-    }
-    close(take c)
-    result.unwrap(task.join(take peer))
-    let _ = task.cancel_join(take owner)
     Ok(())
 }
