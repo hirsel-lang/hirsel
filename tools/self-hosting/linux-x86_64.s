@@ -1138,3 +1138,33 @@
     pipe_timeout
 .Lrecv_error:
     pipe_error
+
+# exec_signal(input, output): the Proc word and the Signal tag in, Result[(), ExecError] out.
+# The retained leader keeps the group's identity, so ESRCH means no member is left.
+.section .text.exec_signal,"ax"
+    mov r8, rsi
+    mov rax, [rdi+8]
+    mov edi, [rdi]
+    neg rdi
+    mov esi, 2
+    test rax, rax
+    jz .Lsignal_send
+    mov esi, 15
+    cmp rax, 1
+    je .Lsignal_send
+    mov esi, 9
+.Lsignal_send:
+    mov eax, 62
+    syscall
+    cmp rax, -3
+    je .Lsignal_sent
+    test rax, rax
+    jns .Lsignal_sent
+    mov QWORD PTR [r8], 1
+    add r8, 8
+    mov QWORD PTR [r8], 3
+    add r8, 8
+    neg rax
+    mov [r8], rax
+.Lsignal_sent:
+    finish
