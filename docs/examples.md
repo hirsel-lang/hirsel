@@ -156,7 +156,8 @@ A push or an insertion whose growth is refused raises `Capacity`. In a 64-byte b
 first push grows an empty `List[u64]` to 4 elements (32 bytes). The fifth push grows it to
 8: the new 64 bytes are admitted before the old 32 are refunded, 32 + 64 > 64, so that
 push raises `Capacity` with `requested` 64. The failure cleans `xs` and leaves the bound,
-and `isolate` returns it as a value.
+and `isolate` returns it as a value. `tally` bumps a word already present with
+`map.update`, which returns `None` for an absent key, so only a new word allocates its key.
 
 ```hirsel run
 type AppError = Io(WriteError)
@@ -181,9 +182,9 @@ fn requested(causes: Causes) -> u64 {
 fn tally(ws: List[String]) -> Map[String, u64] {
   let mut m: Map[String, u64] = map.new()
   for w in ws {
-    let n: u64 = match map.get(m, w) { Some(v) => v, None => 0 }
-    let k = string.from(w)
-    map.insert(mut m, take k, n + 1)
+    if map.update(mut m, w, fn(mut n: u64) { n += 1 }) == None {
+      map.insert(mut m, string.from(w), 1)
+    }
   }
   m
 }

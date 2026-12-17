@@ -54,39 +54,21 @@ hirsel run --grant 'Env=APP_HOST,APP_PORT,APP_VERBOSE' --grant Stdout -- --app-p
 
 Every filesystem operation goes through a `Dir` capability granted with `--dir`. Use
 `std.dir.narrow` to attenuate authority to a subdirectory before handing it to helper code.
-To cap untrusted file sizes before decoding, read into a fixed-capacity buffer with
-`std.file.read_into` plus a one-byte probe (since `std.file.read_string` grows to EOF, and
-`isolate` wraps non-waiting pure work such as `bound bytes` transforms):
+To cap untrusted file sizes before decoding, read with `std.file.read_string_bounded`
+(`std.file.read_string` grows to EOF). It checks the byte limit before decoding, returns
+`TooLarge(limit)` or `ReadError(NotUtf8)`, and on any error leaves the output string as it
+was. `isolate` wraps non-waiting pure work such as `bound bytes` transforms:
 
 ```hirsel
-type ReadLimitError = Io(IoError) | TooLarge(u64) | NotUtf8
+type FilesError = Setup(IoError) | Read(std.file.BoundedReadError)
 
-fn read_string_at_most(d: Dir, path: String, max_bytes: u64) -> Result[String, ReadLimitError] waits {
-  let mut file = std.file.open(d, path, Read) ?=> Io
-  let mut data: Bytes = list.with_capacity(max_bytes)
-  while list.len(data) < max_bytes {
-    let n = std.file.read_into(mut file, mut data) ?=> Io
-    if n == 0 {
-      break
-    }
-  }
-  let mut extra: Bytes = list.with_capacity(1)
-  let more = std.file.read_into(mut file, mut extra) ?=> Io
-  if more != 0 {
-    return Error(TooLarge(max_bytes))
-  }
-  std.file.close(take file) ?=> Io
-  match string.from_utf8(take data) {
-    Ok(take text) => Ok(take text),
-    Error(_) => Error(NotUtf8),
-  }
-}
-
-fn write_and_read(root: Dir, max_bytes: u64) -> Result[String, ReadLimitError] waits {
+fn write_and_read(root: Dir, data: Bytes, max_bytes: u64) -> Result[String, FilesError] waits {
   let _ = std.dir.create_dir(root, "data")
-  let sub = std.dir.narrow(root, "data") ?=> Io
-  std.file.write(sub, "greeting.txt", b"hello from hirsel\n") ?=> Io
-  read_string_at_most(sub, "greeting.txt", max_bytes)
+  let sub = std.dir.narrow(root, "data") ?=> Setup
+  std.file.write(sub, "input.txt", data) ?=> Setup
+  let mut text = string.new()
+  std.file.read_string_bounded(sub, mut text, "input.txt", max_bytes) ?=> Read
+  Ok(take text)
 }
 
 fn bounded_copy(input: String, limit: u64) -> bool {
@@ -100,13 +82,18 @@ fn bounded_copy(input: String, limit: u64) -> bool {
 
 @test
 fn directory_round_trip(files: Dir) -> Result[(), ()] waits {
-  let text = result.unwrap(write_and_read(files, 64))
+  let greeting = b"hello from hirsel\n"
+  let text = result.unwrap(write_and_read(files, greeting, 18))
   if text != "hello from hirsel\n" {
     fail("unexpected file contents")
   }
-  match write_and_read(files, 8) {
-    Error(TooLarge(8)) => {},
-    _ => fail("expected TooLarge(8)"),
+  match write_and_read(files, greeting, 17) {
+    Error(Read(TooLarge(17))) => {},
+    _ => fail("expected TooLarge(17)"),
+  }
+  match write_and_read(files, b"\xff", 1) {
+    Error(Read(ReadError(NotUtf8))) => {},
+    _ => fail("expected NotUtf8"),
   }
   if !bounded_copy(text, 256) || bounded_copy(text, 8) {
     fail("unexpected byte bound verdict")
