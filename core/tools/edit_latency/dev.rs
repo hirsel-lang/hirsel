@@ -3,7 +3,7 @@ use hirsel_host_tools::monotonic_ns;
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::time::Duration;
 
@@ -256,7 +256,10 @@ impl Dev {
     fn check_packed(&self) {
         let generation = self.serving["generation"].as_str().unwrap();
         let project = self.source.parent().unwrap();
-        let direct = project.join(".hirsel-dev/gen").join(generation).join("place");
+        let direct = project
+            .join(".hirsel-dev/gen")
+            .join(generation)
+            .join("place");
         let image = if direct.exists() {
             direct
         } else {
@@ -343,6 +346,75 @@ fn begin_phase(path: &str, resources: &mut Resources, supervisor: Option<u32>) {
     println!("{}", json!({"phase":path, "status":"begin"}));
 }
 
+fn start_dev(
+    run: &Run,
+    workspace: &Path,
+    source: PathBuf,
+    candidate: Option<bool>,
+    serving: bool,
+    resources: Option<Resources>,
+) -> (Dev, Attempt) {
+    let scratch = workspace.parent().unwrap();
+    let project = source.parent().unwrap();
+    let store = workspace.join("store");
+    let log = workspace.join("dev.log");
+    let mut command = run.command(project);
+    command.args(["dev", "--json", "--backend", "cranelift"]);
+    if serving {
+        command.arg("--store").arg(&store);
+        if let Some(host) = std::env::var_os("HIRSEL_EDIT_LATENCY_PLATFORM_HOST") {
+            command.arg("--platform-host").arg(host);
+        }
+    }
+    if candidate.is_none() {
+        command.args(["--set", "place.n_place=8388608"]);
+    }
+    if candidate != Some(false) {
+        let libraries = if candidate.is_some() {
+            run.repository.join("core")
+        } else {
+            workspace.join("libraries")
+        };
+        command
+            .args(["--source-core", "--source-std", "--runtime"])
+            .arg(&run.runtime)
+            .arg("--libraries")
+            .arg(libraries);
+    }
+    if candidate.is_some() {
+        command.args(["--", "--origin", "{origin}"]);
+    }
+    command
+        .env("XDG_CACHE_HOME", scratch.join("cache"))
+        .env("XDG_STATE_HOME", scratch.join("state"))
+        .env("HIRSEL_TRACE_REQUEST_PHASES", "1")
+        .stdout(Stdio::piped())
+        .stderr(File::create(&log).unwrap());
+    if let Some(resources) = &resources {
+        resources.configure(&mut command);
+    }
+
+    let start = monotonic_ns().unwrap();
+    let mut child = command.spawn().unwrap();
+    let output = BufReader::new(child.stdout.take().unwrap());
+    let mut stop = run.command(project);
+    stop.args(["dev", "stop", "--json"]).stdout(Stdio::null());
+    let mut dev = Dev {
+        child,
+        stop,
+        output,
+        log: BufReader::new(File::open(log).unwrap()),
+        source,
+        sequence: 0,
+        active: Value::Null,
+        serving: Value::Null,
+        resources,
+        traced: None,
+    };
+    let initial = dev.attempt(run, start, "Activated");
+    (dev, initial)
+}
+
 pub(super) fn measure(run: &mut Run, two_saves: bool, candidate: Option<bool>, serving: bool) {
     let mut resources = two_saves.then(|| Resources::new(&run.directory));
     if let Some(resources) = &mut resources {
@@ -374,6 +446,7 @@ pub(super) fn measure(run: &mut Run, two_saves: bool, candidate: Option<bool>, s
 
         (project, source)
     };
+    let fresh = scratch.path().join("fresh");
     if serving {
         let text = fs::read_to_string(&source).unwrap();
         let text = replace_once(
@@ -384,7 +457,7 @@ pub(super) fn measure(run: &mut Run, two_saves: bool, candidate: Option<bool>, s
         let text = replace_once(
             &text,
             "    let id = runner.with_rows",
-            "    if edit.id != 0u32 { return Error(Invalid) }\n    let id = runner.with_rows",
+            "    if edit.id > 0u32 { return Error(Invalid) }\n    let id = runner.with_rows",
         );
         let text = replace_once(
             &text,
@@ -392,66 +465,19 @@ pub(super) fn measure(run: &mut Run, two_saves: bool, candidate: Option<bool>, s
             "        let existing = store.fetch(rows, tables.notes, edit.id) ?=> |_| Store\n        if let Some(_) = existing { return Error(Invalid) }\n        put_note(mut rows, tables, caller, edit)",
         );
         fs::write(&source, text).unwrap();
+        fs::create_dir(&fresh).unwrap();
+        run_command(Command::new("cp").arg("-R").arg(&project).arg(&fresh));
     }
-    let store = workspace.join("store");
-    let log = workspace.join("dev.log");
-    let mut command = run.command(&project);
-    command.args(["dev", "--json", "--backend", "cranelift"]);
-    if serving {
-        command.arg("--store").arg(&store);
-        if let Some(host) = std::env::var_os("HIRSEL_EDIT_LATENCY_PLATFORM_HOST") {
-            command.arg("--platform-host").arg(host);
-        }
-    }
-    if candidate.is_none() {
-        command.args(["--set", "place.n_place=8388608"]);
-    }
-    if candidate != Some(false) {
-        let libraries = if candidate.is_some() {
-            run.repository.join("core")
-        } else {
-            workspace.join("libraries")
-        };
-        command
-            .args(["--source-core", "--source-std", "--runtime"])
-            .arg(&run.runtime)
-            .arg("--libraries")
-            .arg(libraries);
-    }
-    if candidate.is_some() {
-        command.args(["--", "--origin", "{origin}"]);
-    }
-    command
-        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
-        .env("XDG_STATE_HOME", scratch.path().join("state"))
-        .env("HIRSEL_TRACE_REQUEST_PHASES", "1")
-        .stdout(Stdio::piped())
-        .stderr(File::create(&log).unwrap());
-    if let Some(resources) = &resources {
-        resources.configure(&mut command);
-    }
-
-    let start = monotonic_ns().unwrap();
-    let mut child = command.spawn().unwrap();
-    let output = BufReader::new(child.stdout.take().unwrap());
-    let mut stop = run.command(&project);
-    stop.args(["dev", "stop", "--json"]).stdout(Stdio::null());
-    let mut dev = Dev {
-        child,
-        stop,
-        output,
-        log: BufReader::new(File::open(log).unwrap()),
-        source,
-        sequence: 0,
-        active: Value::Null,
-        serving: Value::Null,
-        resources,
-        traced: None,
-    };
-    let initial = dev.attempt(run, start, "Activated");
+    let (mut dev, initial) = start_dev(run, &workspace, source, candidate, serving, resources);
     if serving {
         sample(run, "dev_initial", initial);
-        serve_edits(run, dev, candidate.unwrap(), store);
+        serve_edits(
+            run,
+            dev,
+            candidate.unwrap(),
+            workspace.join("store"),
+            &fresh,
+        );
         return;
     }
     if let Some(source_libraries) = candidate {
@@ -595,6 +621,14 @@ struct Probe {
 }
 
 impl Probe {
+    fn new(dev: &Dev) -> Self {
+        Self {
+            address: format!("ws://{}/hirsel", dev.serving["listen"].as_str().unwrap()),
+            credential: String::new(),
+            project: dev.source.parent().unwrap().to_owned(),
+        }
+    }
+
     fn refresh_credential(&mut self, run: &Run) {
         let token = run
             .command(&self.project)
@@ -633,14 +667,14 @@ impl Probe {
         serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())
     }
 
-    fn observe(&self, run: &Run, write: bool, revision: usize) -> u64 {
+    fn observe(&self, run: &Run, write: bool, revision: usize) -> (u64, Value) {
         let id = revision.to_string();
         let args = if write {
             vec!["main/write_note", "--id", &id, "--text", &id]
         } else {
             vec!["main/notes"]
         };
-        let value = self
+        let mut value = self
             .call(run, &args)
             .unwrap_or_else(|error| panic!("no public reply for edit {revision}: {error}"));
         let replied = monotonic_ns().unwrap();
@@ -650,23 +684,66 @@ impl Probe {
         } else {
             assert_eq!(value["tag"], "Cut", "{value}");
             assert_eq!(value["value"], revision, "{value}");
+            assert_eq!(value["complete"], true, "{value}");
+            assert!(value["rows"].is_array(), "{value}");
         }
-        replied
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove(if write { "deliveryVersion" } else { "version" });
+        (replied, value)
+    }
+
+    fn check_write(&self, run: &Run, revision: usize) -> Value {
+        let (_, query) = self.observe(run, false, revision);
+        let id = revision.to_string();
+        let rows = query["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), revision, "{query}");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["value"]["value"]["text"] == id)
+                .count(),
+            1
+        );
+        query
+    }
+
+    fn deny_duplicate(&self, run: &Run, revision: usize, after: &Value) -> Value {
+        let denied = self
+            .call(
+                run,
+                &[
+                    "main/write_note",
+                    "--id",
+                    &revision.to_string(),
+                    "--text",
+                    "overwrite",
+                ],
+            )
+            .unwrap();
+        assert_eq!(denied["tag"], "Returned", "{denied}");
+        assert_eq!(
+            denied["value"],
+            json!({"tag":"Error","value":{"tag":"Invalid"}}),
+            "{denied}"
+        );
+        assert_eq!(
+            &self.observe(run, false, revision).1,
+            after,
+            "duplicate changed notes"
+        );
+        denied["value"].clone()
     }
 }
 
-fn serve_edits(run: &mut Run, mut dev: Dev, source_libraries: bool, store: PathBuf) {
+fn serve_edits(run: &mut Run, mut dev: Dev, source_libraries: bool, store: PathBuf, fresh: &Path) {
     use std::os::unix::fs::MetadataExt;
     let initial = dev.serving.clone();
     let listener = initial["listen"].as_str().unwrap();
     let supervisor = dev.child.id();
     assert!(initial["pid"].as_u64().unwrap() > 0);
     dev.check_packed();
-    let mut probe = Probe {
-        address: format!("ws://{listener}/hirsel"),
-        credential: String::new(),
-        project: dev.source.parent().unwrap().to_owned(),
-    };
+    let mut probe = Probe::new(&dev);
     let lock = {
         let direct = store.join("fleet/catalog/LOCK");
         if direct.exists() {
@@ -695,7 +772,11 @@ fn serve_edits(run: &mut Run, mut dev: Dev, source_libraries: bool, store: PathB
     probe.refresh_credential(run);
     probe.observe(run, false, 0);
     assert!(run.samples < 128, "the starter has 128 unique write keys");
-    for revision in 1..=run.samples + 1 {
+    let last = run.samples + 1;
+    let mut writes = Vec::new();
+    let mut before = Value::Null;
+    let mut after = Value::Null;
+    for revision in 1..=last {
         let unchanged = dev.save(run, &text, "Unchanged");
         if revision > 1 {
             sample(run, "dev_unchanged", unchanged);
@@ -708,13 +789,13 @@ fn serve_edits(run: &mut Run, mut dev: Dev, source_libraries: bool, store: PathB
             ),
             (
                 true,
-                format!("if edit.id != {}u32 {{", revision - 1),
-                format!("if edit.id != {revision}u32 {{"),
+                format!("if edit.id > {}u32 {{", revision - 1),
+                format!("if edit.id > {revision}u32 {{"),
             ),
         ] {
             text = replace_once(&text, &previous, &next);
             probe.refresh_credential(run);
-            let (attempt, probe_started, replied) = std::thread::scope(|scope| {
+            let (attempt, probe_started, (replied, reply)) = std::thread::scope(|scope| {
                 let (ready, wait) = std::sync::mpsc::channel();
                 let (probe, run) = (&probe, &*run);
                 let live = scope.spawn(move || {
@@ -755,15 +836,10 @@ fn serve_edits(run: &mut Run, mut dev: Dev, source_libraries: bool, store: PathB
                 );
             }
             if write {
-                let query = probe.call(run, &["main/notes"]).unwrap();
-                let id = revision.to_string();
-                let rows = query["rows"].as_array().unwrap();
-                assert_eq!(
-                    rows.iter()
-                        .filter(|row| row["value"]["value"]["text"] == id)
-                        .count(),
-                    1
-                );
+                writes.push(reply);
+                after = probe.check_write(run, revision);
+            } else {
+                before = reply;
             }
             let launcher = attempt.traced.then(|| {
                 let launcher = attempt
@@ -810,7 +886,32 @@ fn serve_edits(run: &mut Run, mut dev: Dev, source_libraries: bool, store: PathB
             run.sample(total, Duration::from_nanos(done - saved), details);
         }
     }
+    let denied = probe.deny_duplicate(run, last, &after);
     dev.finish();
+
+    let source = fresh.join("app/main.hirsel");
+    fs::write(&source, text).unwrap();
+    let (mut oracle, _) = start_dev(run, fresh, source, Some(source_libraries), true, None);
+    oracle.check_packed();
+    let mut fresh_probe = Probe::new(&oracle);
+    fresh_probe.refresh_credential(run);
+    // B accepts the earlier keys so an independent Store can replay the same inputs.
+    for (index, warm) in writes.iter().enumerate() {
+        let revision = index + 1;
+        if revision == last {
+            assert_eq!(before, fresh_probe.observe(run, false, last).1);
+        }
+        assert_eq!(warm, &fresh_probe.observe(run, true, revision).1);
+    }
+    let fresh_after = fresh_probe.check_write(run, last);
+    assert_eq!(after, fresh_after);
+    let fresh_denied = fresh_probe.deny_duplicate(run, last, &fresh_after);
+    assert_eq!(denied, fresh_denied);
+    oracle.finish();
+    println!(
+        "{}",
+        json!({"path":"fresh_b","revision":last,"allowed":writes.last().unwrap(),"denied":fresh_denied,"rows":last})
+    );
 }
 
 fn phase_ns(trace: &Value, phase: &str, boundary: &str) -> u64 {
