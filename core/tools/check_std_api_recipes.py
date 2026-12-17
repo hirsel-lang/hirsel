@@ -73,6 +73,16 @@ FRAGMENTS = {
 }
 
 
+def recipe_fragment(document, source):
+    if first_line(source).split(None, 1)[0] in {"type", "fn", "@test"}:
+        return None
+    calls = re.findall(r'//[^\n]*|"(?:\\.|[^"\\])*"|\b(std\.\w+\.\w+)\s*\(', source)
+    contexts = set(calls).intersection(FRAGMENTS)
+    if len(contexts) != 1:
+        raise ValueError(f"std API recipe {document} needs one consumer context, found {sorted(contexts)}")
+    return FRAGMENTS[contexts.pop()]
+
+
 def config_main_body(source):
     opening = source.index("{")
     closing = source.rfind("}")
@@ -95,13 +105,10 @@ def consumer_module(document, source):
             + config_main_body(source)
             + "\n}\n"
         )
-    if first.split(None, 1)[0] in {"type", "fn", "@test"}:
+    fragment = recipe_fragment(document, source)
+    if fragment is None:
         return source + "\n"
-    calls = re.findall(r'//[^\n]*|"(?:\\.|[^"\\])*"|\b(std\.\w+\.\w+)\s*\(', source)
-    contexts = set(calls).intersection(FRAGMENTS)
-    if len(contexts) != 1:
-        raise ValueError(f"std API recipe {document} needs one consumer context, found {sorted(contexts)}")
-    prefix, suffix = FRAGMENTS[contexts.pop()]
+    prefix, suffix = fragment
     return prefix + source + suffix
 
 
