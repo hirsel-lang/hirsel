@@ -2409,3 +2409,54 @@
     mov rax, r9
 .Ldsync_done:
     finish
+
+# The Direct status is a site pointer shifted left eight bits and a cause
+# code. Only the entry continuation consumes it, after unwinding has ended.
+.section .text.uncaught,"ax"
+    mov r8, rdx
+    shr r8, 8
+    and edx, 255
+    sub rsp, 16
+    .macro cause last, word, size
+    cmp edx, \last
+    ja .Lnext\@
+    movabs rax, \word
+    mov [rsp], rax
+    .if \size > 8
+    mov QWORD PTR [rsp+8], 101
+    .endif
+    mov edx, \size
+    jmp .Lcause_name
+.Lnext\@:
+    .endm
+    cause 1, 0x776f6c667265764f, 8    # Overflow
+    cause 2, 0x6d6954664f74754f, 9    # OutOfTime
+    cause 3, 0x73646e756f42, 6        # Bounds
+    cause 4, 0x706172776e55, 6        # Unwrap
+    cause 6, 0x6c696146, 4            # Fail and assert
+    cause 7, 0x7974696361706143, 8    # Capacity
+    cause 8, 0x6e6f697369766944, 8    # Division
+    ud2
+.Lcause_name:
+    mov rsi, rsp
+    mov edi, 2
+.Lcause_write:
+    mov eax, 1
+    syscall
+    cmp rax, -4
+    je .Lcause_write
+    test rax, rax
+    jle .Lcause_exit
+    add rsi, rax
+    sub rdx, rax
+    jne .Lcause_write
+    test r8, r8
+    je .Lcause_exit
+    mov edx, [r8]
+    lea rsi, [r8+4]
+    xor r8d, r8d
+    jmp .Lcause_write
+.Lcause_exit:
+    mov edi, 101
+    mov eax, 231
+    syscall

@@ -314,6 +314,8 @@ def distribution_gates(out, call, Raw, reads, slots):
                                      '"core/std/base64-decode.hirsel", "core/std/sha256.hirsel", "core/std/cursor.hirsel", '
                                      '"core/std/sha1.hirsel", "core/std/sha384.hirsel", "core/std/sha512.hirsel", "core/std/hmac.hirsel", '
                                      '"core/std/data.hirsel", "core/std/net.hirsel", "core/std/int.hirsel", "core/std/lock-schema.hirsel", '
+                                     '"core/std/path_pattern.hirsel", "core/std/path.hirsel", "core/std/file.hirsel", '
+                                     '"core/std/dir.hirsel", "core/std/tests/dir.hirsel", '
                                      '"core/core/sha3.hirsel", "compiler/hirsel-pin-source/hirsel.lock", '
                                      '"tools/self-hosting/worker-shell/package.hcfg", "tools/self-hosting/worker-shell/main.hirsel", '
                                      '"tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py", "//tools/target-shell:child.hirsel", '

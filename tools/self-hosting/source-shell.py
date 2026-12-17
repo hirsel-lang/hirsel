@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path("tools/self-hosting").resolve()))
 import bootstrap
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
-    check_source_reader, publish_workers, registered_shell,
+    check_source_reader, check_uncaught, publish_workers, registered_shell,
 )
 
 
@@ -795,6 +795,7 @@ def run():
         kit = registered_shell(work)
         check_source_map(compiler, kit, work)
         check_capabilities(compiler, kit, work)
+        check_uncaught(driver, compiler, kit, work)
         check_process(compiler, kit, work)
         c2 = check_self_compiled(compiler, kit, work)
         check_source_pin(c2, kit, work, check_source_reader(c2, kit, work))

@@ -207,6 +207,77 @@ def task_program(driver, work, name, source, grants="", policy=None):
     return program
 
 
+def check_uncaught(driver, compiler, kit, work):
+    differences = []
+
+    def compare(name, source, prefix, authority="", units=(), grants=(), plain=None):
+        reference = task_program(driver, work, name, source, authority)
+        oracle = subprocess.run([reference], cwd=work, capture_output=True)
+        if oracle.returncode != 101 or oracle.stdout or not oracle.stderr.startswith(prefix):
+            raise SystemExit(f"unexpected Cranelift failure for {name}: {oracle}")
+        logical = f"local/{name}@1/main.hirsel"
+        direct = standalone(compiler, kit, [*units, (logical, source)], grants, work / (name + "-shell"))
+        images = [direct]
+        if not grants:
+            raw_source = source if plain is None else plain
+            result = subprocess.run([compiler, "native", f"{logical}:{len(raw_source)}"],
+                                    input=raw_source, capture_output=True)
+            expect(result, 0, result.stdout)
+            raw = work / (name + "-raw")
+            raw.write_bytes(result.stdout)
+            raw.chmod(0o700)
+            images.append(raw)
+        for image in images:
+            actual = subprocess.run([image], cwd=work, capture_output=True)
+            if (actual.returncode, actual.stdout, actual.stderr) != (
+                    oracle.returncode, oracle.stdout, oracle.stderr):
+                differences.append(f"{image.name}: expected {oracle.returncode} {oracle.stdout!r} "
+                                   f"{oracle.stderr!r}, got {actual}")
+
+    compare("index_cleanup", b"""resource type Note { err: Stderr } drop(n) {
+    let _ = stderr.write(n.err, "cleanup\\n")
+}
+fn read(xs: Bytes, i: u64) -> u8 { xs[i] }
+pub fn main(err: Stderr) -> Result[(), Exit] waits {
+    let Ok(note) = Note(err: err) else { fail("note") }
+    let _ = read([1u8], 1)
+    Ok(())
+}
+""", b"cleanup\nBounds at ", "Stderr")
+    quotient = b"fn quotient(x: i64) -> i64 { 42 / x }\n"
+    compare("divide", quotient + b"""
+pub fn main() -> Result[(), Exit] {
+    let _ = quotient(0)
+    Ok(())
+}
+""", b"Division at ", plain=quotient + b"fn main() -> i64 { quotient(0) }\n")
+    compare("handled", quotient + b"""fn add(x: u8) -> u8 { x + 1 }
+pub fn main() -> Result[(), Exit] {
+    let Ok(Error(_)) = isolate(fn() -> i64 { quotient(0) }) else { fail("not caught") }
+    let _ = add(255)
+    Ok(())
+}
+""", b"Overflow at ")
+    contract = Path("core/std/tests/dir.hirsel").read_bytes()
+    start = contract.index(b"fn create_temp_small_name(")
+    end = contract.index(b"\n}", start) + 2
+    source = contract[start:end].replace(b"dir.create_temp(", b"std.dir.create_temp(") + b"""
+pub fn main(d: Dir) -> Result[(), Exit] waits {
+    assert(create_temp_small_name(d))
+    Ok(())
+}
+"""
+    units = [(f"std.{name}", Path(f"core/std/{name}.hirsel").read_bytes())
+             for name in ("path_pattern", "path", "file", "dir")]
+    grant = work / "grant"
+    grant.mkdir()
+    compare("temp_bounds", source, b"Bounds at @toolchain/std@1/dir.hirsel:", 'Dir("grant")', units, ["--dir", "grant"])
+    if any(grant.iterdir()):
+        raise SystemExit("Bounds failure changed the granted directory")
+    if differences:
+        raise SystemExit("\n".join(differences))
+
+
 def check_task_graphs(driver, compiler, work):
     """Check all bodies on both paths. Only Cranelift can mount the task root."""
     manifest = json.loads((driver.parent / "hirsel-core-toolchain.json").read_text())
