@@ -22,7 +22,7 @@ fn hot_admit(
     plan: SchemaPlan,
     indexes: List[transfer.DeferredIndexBuild],
 ) -> Result[u64, Error] {
-    let descriptors = list.len(indexes)
+    let descriptors = list.len(indexes) + list.len(plan.pending_rows)
     let base = int.saturating_add(plan.schema.live, int.saturating_mul(126u64, descriptors))
     failure_result_from_rep(catalog.over_ceiling(
         base,
@@ -73,6 +73,9 @@ fn run_hot_builds(mut db: Db, mut plan: SchemaPlan) -> Result[Option[u64], Error
         built: list.new(),
         base: base,
     )
+    for take job in replace(mut plan.pending_rows, list.new()) {
+        hot_build_rows(mut db, mut work, plan, job)?
+    }
     for take job in take tiered_indexes {
         hot_build_index(mut db, mut work, mut plan, take job)?
     }
@@ -622,6 +625,70 @@ fn hot_finish(mut db: Db, mut work: HotBuild, take target0: HotTarget) -> Result
     Ok(())
 }
 
+fn hot_build_rows(
+    mut db: Db,
+    mut work: HotBuild,
+    plan: SchemaPlan,
+    job: PreparedRows,
+) -> Result[(), Error] waits {
+    let HopRows(convert) = view job.program else {
+        return Error(MigrationFault)
+    }
+    let mut builder = transfer.new_stream_builder(
+        job.target,
+        1,
+        work.map.inline,
+        disk_state(db).options.dirty_bytes,
+        1,
+        0,
+        string.from(BUILD_PIN),
+    )
+    let mut stamp = pages.holder_next_node(db.holders)
+    let target = failure_result_from_rep(catalog.prefix(job.target))?
+    failure_result_from_rep(transfer.define_empty_tiered_collection(
+        mut work.map,
+        job.target,
+        1,
+        pages.kept_compress(plan.schema.roots.collections, target),
+        mut stamp,
+    ))?
+    pages.set_next_node(mut db.holders, stamp)
+    let mut pass = row_pass(plan.staged_map, plan.schema.roots.collections, plan.first_table, false)
+    let mut cursor: Option[Bytes] = None
+    loop forever {
+        let (
+            take rows,
+            done,
+        ) = tiered_rows_after_mode(db, job.source, cursor, maintenance.INDEX_CHUNK, true)?
+        for (key, raw) in rows {
+            let suffix = list.slice(key, 4, list.len(key))
+            let Some(
+                (take primary, take value),
+            ) = failure_result_from_rep(convert(mut pass, suffix, raw))? else {
+                return Error(MigrationFault)
+            }
+            if primary != suffix {
+                return Error(MigrationFault)
+            }
+            cursor = Some(clone(suffix))
+            let charge = txn.entry(key, value)
+            hot_run_admit(db, work.base, charge)?
+            hot_push(
+                mut db,
+                mut builder,
+                mut work.map,
+                page_layout.Row(key: take primary, value: take value, charge),
+            )?
+        }
+        if done {
+            break
+        }
+    }
+    hot_put(mut db, mut builder, mut work.map, job.target)?
+    list.push(mut work.built, job.target)
+    Ok(())
+}
+
 // One Tiered index build, in catalog-key order. The owner's rows are read
 // from main's head as the last cut published it, one chunk at a time. Each row's entries go into runs of at
 // most `dirty_bytes` of charge, built into the working map at the record's
@@ -653,10 +720,18 @@ fn hot_build_index(
             ) => Some(failure_result_from_rep(types.copied(list.slice(seen, 4, list.len(seen))))?),
             None => None,
         }
-        let (
-            take rows,
-            done,
-        ) = tiered_rows_after(db, record.owner, cursor, maintenance.INDEX_CHUNK)?
+        let (take rows, done) = if list.contains(work.built, record.owner) {
+            work_rows(
+                db,
+                work.map,
+                failure_result_from_rep(catalog.prefix(record.owner))?,
+                failure_result_from_rep(catalog.prefix(record.owner + 1))?,
+                clone(previous),
+                maintenance.INDEX_CHUNK,
+            )?
+        } else {
+            tiered_rows_after(db, record.owner, cursor, maintenance.INDEX_CHUNK)?
+        }
         for (logical, raw) in rows {
             let primary = list.slice(logical, 4, list.len(logical))
             let indexes.IndexValue(

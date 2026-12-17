@@ -497,8 +497,6 @@ type Rewrite {
     cause: Option[String]
 }
 
-// Stage one rewrite as a new table id with a single stored number (§6.6),
-// built here, bottom up (AP13). A Tiered source is `Tiered(Memory)`.
 fn stage_incarnation(
     mut plan: SchemaPlan,
     take rewrite: Rewrite,
@@ -517,12 +515,15 @@ fn stage_incarnation(
     if number == 65535 {
         return Error(Limit(Value))
     }
-    // A Tiered source has no build here (§6.6): its rows are not resident.
-    if failure_result_from_rep(transfer.table_is_tiered(plan.schema.roots.collections, from_id))? {
-        return Error(Tiered(Memory))
-    }
+    let tiered = failure_result_from_rep(transfer.table_is_tiered(
+        plan.schema.roots.collections,
+        from_id,
+    ))?
     let olds = index_catalog_in(plan.schema.roots.catalog, from_id)?
     let id = plan.schema.next_table
+    if id == 4294967295u32 {
+        return Error(Limit(Ids))
+    }
     plan.step_drift = true
     // 3150 F2: the source and its retired indexes supersede their ids.
     failure_result_from_rep(types
@@ -542,8 +543,32 @@ fn stage_incarnation(
         Some(ancestor) => ancestor,
         None => from_id,
     }
+    let kind: indexes.CatalogRecord = match view source_record.record {
+        CatalogTable => {
+            if tiered {
+                return Error(Tiered(Memory))
+            }
+            CatalogTable
+        },
+        CatalogSeqTable(counter) => {
+            if !transfer.sequence_successor(
+                from_id,
+                origin,
+                counter,
+                id,
+                origin,
+                counter,
+                plan.first_table,
+                true,
+            ) {
+                return Error(seq_malformed())
+            }
+            CatalogSeqTable(counter)
+        },
+        _ => return Error(MigrationFault),
+    }
     let table_raw = encode_catalog(indexes.Catalog(
-        record: CatalogTable,
+        record: kind,
         id: id,
         owner: 0,
         epoch: 1,
@@ -584,17 +609,19 @@ fn stage_incarnation(
     let catalog.Built(roots: take roots, live: live_bytes, read, written) = built?
     keep_schema(mut plan, take roots, live_bytes, id + 1)?
     record_migrate_source(mut plan, from_id, id)?
-    if let Some(mut builds) = plan.row_builds {
-        list.push(
-            mut builds,
-            PreparedRows(
-                name: clone(shown),
-                source: from_id,
-                target: id,
-                program: HopRows(take convert),
-                reads: empty_links(),
-            ),
+    if tiered || option.is_some(plan.row_builds) {
+        let job = PreparedRows(
+            name: clone(shown),
+            source: from_id,
+            target: id,
+            program: HopRows(take convert),
+            reads: empty_links(),
         )
+        if let Some(mut builds) = plan.row_builds {
+            list.push(mut builds, take job)
+        } else {
+            list.push(mut plan.pending_rows, take job)
+        }
     }
     if plan.evolution.planning {
         list.push(
@@ -603,9 +630,17 @@ fn stage_incarnation(
                 table: shown,
                 index: None,
                 cause: take cause,
-                read: read,
+                read: if tiered {
+                    0
+                } else {
+                    read
+                },
                 written: written,
-                deferred: None,
+                deferred: if tiered {
+                    Some(read)
+                } else {
+                    None
+                },
             ),
         )
     }

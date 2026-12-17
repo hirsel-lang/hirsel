@@ -307,10 +307,13 @@ pub fn catch_up_rows(
     ))?
     let next_node = order.max(staged.plan.schema.next_node, replayed.next_node)
     staged.plan.schema.next_node = next_node
+    let mut cut_ctx = child_cut_context(source)
     let mut touched: List[transfer.Touch] = list.new()
     if let Some(mut registered) = staged.plan.row_builds {
         for slot in 0 .. list.len(registered) {
             deploy_result(replay_built_rows(
+                mut cut_ctx,
+                stamp.opened,
                 mut registered[slot],
                 mut staged.plan.schema,
                 staged.plan.first_table,
@@ -321,7 +324,6 @@ pub fn catch_up_rows(
             ))?
         }
     }
-    let mut cut_ctx = child_cut_context(source)
     deploy_result(failure_result_from_rep(transfer.patch_index_ranges(
         mut cut_ctx,
         stamp.opened,
@@ -443,6 +445,8 @@ fn collect_dirty(
 }
 
 fn replay_built_rows(
+    mut ctx: transfer.ChildCutContext,
+    opened: u64,
     mut build: PreparedRows,
     mut plan: catalog.SchemaPlan,
     first_table: u32,
@@ -450,7 +454,7 @@ fn replay_built_rows(
     keys: List[Bytes],
     mut changes_in: List[transfer.CatchUpChange],
     mut touched: List[transfer.Touch],
-) -> Result[(), Error] {
+) -> Result[(), Error] waits {
     let mut pass = row_pass(base, plan.roots.collections, first_table, true)
     let first = failure_result_from_rep(catalog.stamp_after(plan.next_node))?
     let mut issued = first
@@ -478,13 +482,25 @@ fn replay_built_rows(
         pages.share_page_tree(pass.staged)
     }
     let total = maintenance.collection_rows(source_tree, build.source)
+    let tiered = failure_result_from_rep(transfer.table_is_tiered(
+        plan.roots.collections,
+        build.target,
+    ))?
     let HopRows(convert) = view build.program else {
         fail("missing hop")
     }
     for key in keys {
         let source_key = failure_result_from_rep(catalog.logical_key(build.source, key))?
         let target_key = failure_result_from_rep(catalog.logical_key(build.target, key))?
-        let stored_after: Option[Bytes] = match pages.get_page_row(source_tree, source_key) {
+        let current = failure_result_from_rep(transfer.child_get_row(
+            ctx.dir,
+            ctx.store,
+            ctx.writer_pin_bytes,
+            opened,
+            source_tree,
+            source_key,
+        ))?
+        let stored_after: Option[Bytes] = match current {
             Some(raw) => {
                 let Some(
                     (_, take value),
@@ -503,15 +519,28 @@ fn replay_built_rows(
             None => None,
         }
         plan.ceiling -= build.reads.charged
-        apply_built_row(
-            mut plan,
-            target_key,
-            take stored_after,
-            first,
-            mut issued,
-            mut changes_in,
-            mut touched,
-        )?
+        if tiered {
+            apply_tiered_built_row(
+                mut ctx,
+                opened,
+                mut plan,
+                target_key,
+                take stored_after,
+                mut changes_in,
+                mut touched,
+            )?
+            issued = failure_result_from_rep(catalog.stamp_after(plan.next_node))?
+        } else {
+            apply_built_row(
+                mut plan,
+                target_key,
+                take stored_after,
+                first,
+                mut issued,
+                mut changes_in,
+                mut touched,
+            )?
+        }
         plan.ceiling += build.reads.charged
     }
     plan.ceiling -= build.reads.charged

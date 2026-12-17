@@ -234,6 +234,115 @@ fn sequence_renames(
     Ok(take retained)
 }
 
+pub fn sequence_successor(
+    source: u32,
+    origin: u32,
+    counter: u32,
+    target: u32,
+    first: u32,
+    retained: u32,
+    initial: u32,
+    single: bool,
+) -> bool {
+    source > 0
+        && source < initial
+        && origin > 0
+        && origin <= source
+        && counter > 0
+        && counter < initial
+        && counter != source
+        && counter != origin
+        && target >= initial
+        && target < 4294967295u32
+        && first == origin
+        && retained == counter
+        && single
+}
+
+pub type SequenceCut: send {
+    source: u32,
+    target: u32,
+    counter: u32,
+    number: u16
+}
+
+pub fn sequence_cuts(
+    edits: List[CatalogChange],
+    initial: u32,
+) -> Result[List[SequenceCut], types.Failure] {
+    sequence_rewrites(edits, initial, sequence_renames(edits, initial)?)
+}
+
+fn sequence_rewrites(
+    edits: List[CatalogChange],
+    initial: u32,
+    renamed: Map[u32, ()],
+) -> Result[List[SequenceCut], types.Failure] {
+    let mut retired: Map[u32, (u32, u32, u16)] = map.new()
+    for change in edits {
+        let Some(raw) = view change.before else {
+            continue
+        }
+        let old = indexes.decode_catalog_row(change.key, raw)?
+        let CatalogSeqTable(counter) = view old.record else {
+            continue
+        }
+        if map.contains(renamed, old.id) {
+            continue
+        }
+        if let Some(after) = view change.after {
+            if indexes.decode_catalog(after)?.id == old.id {
+                continue
+            }
+        }
+        let origin = match indexes.table_origin(old) {
+            Some(id) => id,
+            None => old.id,
+        }
+        if map.contains(retired, origin) {
+            return Error(pages.malformed(0))
+        }
+        map.insert(mut retired, origin, (old.id, counter, old.next))
+    }
+    let mut cuts: List[SequenceCut] = list.new()
+    for change in edits {
+        let Some(raw) = view change.after else {
+            continue
+        }
+        let new = indexes.decode_catalog_row(change.key, raw)?
+        let CatalogSeqTable(retained) = view new.record else {
+            continue
+        }
+        if new.id < initial {
+            continue
+        }
+        let Some(first) = indexes.table_origin(new) else {
+            if retained < initial {
+                return Error(pages.malformed(0))
+            }
+            continue
+        }
+        let Some((source, counter, number)) = map.remove(mut retired, first) else {
+            return Error(pages.malformed(0))
+        }
+        if !sequence_successor(
+            source,
+            first,
+            counter,
+            new.id,
+            first,
+            retained,
+            initial,
+            list.len(new.schemas) == 1,
+        )
+            || new.schemas[0].number != number {
+            return Error(pages.malformed(0))
+        }
+        list.push(mut cuts, SequenceCut(source, target: new.id, counter, number))
+    }
+    Ok(take cuts)
+}
+
 // A new table may continue a line only if the cut retires its previous
 // table. Each retired line can supply one successor, including across a rename.
 pub fn validate_table_lines(edits: List[CatalogChange], initial: u32) -> Result[(), types.Failure] {
@@ -263,6 +372,9 @@ pub fn validate_table_lines(edits: List[CatalogChange], initial: u32) -> Result[
         }
         if let Some(raw) = view change.after {
             let current = indexes.decode_catalog(raw)?
+            let CatalogTable = view current.record else {
+                continue
+            }
             if let Some(first) = indexes.table_origin(current) {
                 if first != current.id {
                     if first >= initial || map.contains(successors, first) {
@@ -288,6 +400,13 @@ pub fn changed_ranges(
 ) -> Result[List[RangeChange], types.Failure] {
     validate_table_lines(edits, initial)?
     let renamed = sequence_renames(edits, initial)?
+    let mut kept: Map[u32, ()] = map.new()
+    for cut in sequence_rewrites(edits, initial, renamed)? {
+        if map.contains(kept, cut.counter) {
+            return Error(pages.malformed(0))
+        }
+        map.insert(mut kept, cut.counter, ())
+    }
     let mut changes_by_id: List[RangeChange] = list.new()
     for change in edits {
         let old = match change.before {
@@ -317,7 +436,9 @@ pub fn changed_ranges(
                 fail("removed record has a value")
             }
             if let CatalogSeqTable(counter) = indexes.decode_catalog(before)?.record {
-                list.push(mut changes_by_id, RangeChange(id: counter, catalog: None))
+                if !map.contains(kept, counter) {
+                    list.push(mut changes_by_id, RangeChange(id: counter, catalog: None))
+                }
             }
             list.push(mut changes_by_id, RangeChange(id: old, catalog: None))
         }
@@ -326,13 +447,12 @@ pub fn changed_ranges(
                 continue
             }
             if let CatalogSeqTable(counter) = indexes.decode_catalog(raw)?.record {
-                if counter < initial {
-                    return Error(pages.malformed(0))
+                if !map.contains(kept, counter) {
+                    list.push(
+                        mut changes_by_id,
+                        RangeChange(id: counter, catalog: Some(types.copied(raw)?)),
+                    )
                 }
-                list.push(
-                    mut changes_by_id,
-                    RangeChange(id: counter, catalog: Some(types.copied(raw)?)),
-                )
             }
             list.push(mut changes_by_id, RangeChange(id: new, catalog: Some(types.copied(raw)?)))
         }
@@ -405,10 +525,25 @@ fn range_inventory(
     Ok(take inventory)
 }
 
+pub fn checked_ranges(
+    edits: List[CatalogChange],
+    initial: u32,
+    advanced: u32,
+) -> Result[List[RangeChange], DeployFailure] {
+    Ok(changed_ranges(edits, initial, advanced) ?=> import_failure)
+}
+
+fn import_failure(take problem: types.Failure) -> DeployFailure {
+    match take problem {
+        Corrupt(_) => ImportMalformed,
+        take other => Store(take other),
+    }
+}
+
 pub fn validate_delta(change: CatalogChange, initial: u32) -> Result[(), DeployFailure] {
     let old = match change.before {
         Some(raw) => {
-            let c = deploy_result(indexes.decode_catalog_row(change.key, raw))?
+            let c = indexes.decode_catalog_row(change.key, raw) ?=> import_failure
             if !prepared_schema_valid(change.key, c) || c.id >= initial {
                 return Error(ImportMalformed)
             }
@@ -417,7 +552,7 @@ pub fn validate_delta(change: CatalogChange, initial: u32) -> Result[(), DeployF
         None => None,
     }
     if let Some(raw) = change.after {
-        let c = deploy_result(indexes.decode_catalog_row(change.key, raw))?
+        let c = indexes.decode_catalog_row(change.key, raw) ?=> import_failure
         if !prepared_schema_valid(change.key, c) {
             return Error(ImportMalformed)
         }
@@ -495,7 +630,7 @@ pub fn read_valid_range(
     }
     let meta = deploy_result(indexes.decode_catalog(raw_catalog))?
     if let CatalogSeqTable(_) = view meta.record {
-        if desc.count != 0 {
+        if desc.count != 0 && indexes.table_origin(meta) == None {
             return Error(ImportMalformed)
         }
     }
@@ -530,6 +665,11 @@ pub fn read_valid_range(
             match view prev_suffix {
                 Some(prev) => prev < suffix,
                 None => true,
+            }
+        }
+        if let CatalogSeqTable(_) = meta.record {
+            if list.len(suffix) != 8 {
+                return Error(ImportMalformed)
             }
         }
         if seen != desc.id || !in_order {
@@ -619,25 +759,26 @@ pub type PreparedTargetRep: codec + send {
     limits: Option[types.LimitsRep]
 }
 
+pub fn matches_base(tree: pages.PageTree, changed: CatalogChange) -> bool {
+    let current = pages.get_page_row(tree, changed.key)
+    match changed.before {
+        Some(expected) => match current {
+            Some(raw) => catalog_bytes_equal(raw, expected),
+            None => false
+        },
+        None => match current {
+            None => true,
+            Some(_) => false
+        },
+    }
+}
+
 pub fn planned_catalog(
     mut plan: catalog.SchemaPlan,
     delta: List[CatalogChange],
 ) -> Result[(), DeployFailure] {
     for changed in delta {
-        let agrees = {
-            let current = pages.get_page_row(plan.roots.catalog, changed.key)
-            match changed.before {
-                Some(expected) => match current {
-                    Some(raw) => catalog_bytes_equal(raw, expected),
-                    None => false
-                },
-                None => match current {
-                    None => true,
-                    Some(_) => false
-                },
-            }
-        }
-        if !agrees {
+        if !matches_base(plan.roots.catalog, changed) {
             return Error(ImportMalformed)
         }
         if let Some(raw) = changed.after {

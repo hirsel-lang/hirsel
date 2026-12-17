@@ -142,7 +142,14 @@ pub fn keep_import(mut db: Db, take completed: Imported) -> Result[(), DeployErr
             },
         }
     }
+    let sequences = transfer.sequence_cuts(delta, meta.base.next_table) ?=> |_| ImportMalformed
     let tree = hold_import(mut db, take collections)?
+    if list.len(sequences) != 0 {
+        if let Error(take why) = check_sequence_base(db, sequences, tree) {
+            forget_import(mut db)
+            return Error(take why)
+        }
+    }
     let kept = transfer.KeptImportRep(
         meta: take meta,
         delta: take delta,
@@ -151,6 +158,9 @@ pub fn keep_import(mut db: Db, take completed: Imported) -> Result[(), DeployErr
         tree: take tree,
         digest: digest,
         round: 0,
+        sequences: take sequences,
+        membership: map.new(),
+        advanced: None,
     )
     write_disk(
         mut db.disk,
@@ -263,11 +273,23 @@ pub fn apply_round(mut db: Db, take checked: ValidatedRound) -> Result[u64, Depl
         tree: take kept_tree,
         digest: digest,
         round: kept_round,
+        sequences: take sequences,
+        membership: take membership,
+        advanced: take advanced,
     ) = take kept
     if meta.round != kept_round + 1
         || !transfer.same_stamp(meta.from, kept_meta.base)
         || list.len(meta.totals) != transfer.shipped_count(ranges) {
         return Error(ExportMismatch)
+    }
+    if list.len(sequences) != 0 {
+        let Some(expected) = view advanced else {
+            return Error(ExportMismatch)
+        }
+        if !transfer.same_stamp(expected, meta.to) {
+            return Error(ExportMismatch)
+        }
+        check_sequence_ops(sequences, take membership, ops, db.limits.value)?
     }
     let mut tree = take kept_tree
     let dirty_bytes = disk_state(db).options.dirty_bytes
@@ -369,6 +391,9 @@ pub fn apply_round(mut db: Db, take checked: ValidatedRound) -> Result[u64, Depl
         tree: take packed,
         digest: digest,
         round: round,
+        sequences: take sequences,
+        membership: map.new(),
+        advanced: None,
     )
     write_disk(
         mut db.disk,
@@ -432,4 +457,216 @@ fn install_account(db: Db, roots: pages.Roots, dropped: Option[u64]) -> Result[u
         let _ = list.remove(mut s.pins, slot)
     }
     deploy_result(failure_result_from_rep(types.capacity(pages.state_account(s))))
+}
+
+fn sequence_side(id: u32) -> Result[pager.TieredDiffSide, Error] {
+    Ok(pager.TieredDiffSide(
+        rows: list.new(),
+        at: 0,
+        from: failure_result_from_rep(catalog.prefix(id))?,
+        done: false,
+        visited: 0,
+    ))
+}
+
+fn check_sequence_base(
+    db: Db,
+    cuts: List[transfer.SequenceCut],
+    tree: pages.PageTree,
+) -> Result[(), DeployError] waits {
+    let Some(lease) = transfer.active_lease(disk_state(db).transfer) else {
+        return Error(ExportMismatch)
+    }
+    let rd = deploy_result(reader(db))?
+    let mut before = snapshot(db)
+    before.roots.collections = pages.share_page_tree(lease.collections)
+    if option.is_some(before.roots.collections.checkpoint) {
+        before.roots.collections = deploy_result(hydrate_reader_tree(rd, before))?
+    }
+    let mut after = snapshot(db)
+    let paging = clone(after.roots.collections.paging)
+    after.roots.collections = pages.share_page_tree(tree)
+    if option.is_none(after.roots.collections.paging) {
+        after.roots.collections.paging = take paging
+    }
+    for cut in cuts {
+        let counter_key = deploy_result(failure_result_from_rep(catalog.prefix(cut.counter)))?
+        let issued = match seq_counter_value(before.roots, counter_key) ?=> |_| ImportMalformed {
+            Some(raw) => decode_seq_counter(raw) ?=> |_| ImportMalformed,
+            None => 0u64,
+        }
+        let mut old = deploy_result(sequence_side(cut.source))?
+        let mut new = deploy_result(sequence_side(cut.target))?
+        let old_end = deploy_result(failure_result_from_rep(catalog.prefix(cut.source + 1)))?
+        let new_end = deploy_result(failure_result_from_rep(catalog.prefix(cut.target + 1)))?
+        loop forever {
+            deploy_result(tiered_diff_fill(
+                ReaderPages(view rd),
+                before,
+                cut.source,
+                mut old,
+                old_end,
+            ))?
+            deploy_result(tiered_diff_fill(
+                ReaderPages(view rd),
+                after,
+                cut.target,
+                mut new,
+                new_end,
+            ))?
+            if old.at == list.len(old.rows) || new.at == list.len(new.rows) {
+                if old.at != list.len(old.rows) || new.at != list.len(new.rows) {
+                    return Error(ImportMalformed)
+                }
+                break
+            }
+            let left = view old.rows[old.at].0
+            let (right, value) = view new.rows[new.at]
+            if list.len(left) != 12
+                || list.len(right) != 12
+                || list.slice(left, 4, 12) != list.slice(right, 4, 12)
+                || list.word_be(left, 4) >= issued
+                || !sequence_value(value, cut.number, db.limits.value) {
+                return Error(ImportMalformed)
+            }
+            old.at += 1
+            new.at += 1
+        }
+    }
+    Ok(())
+}
+
+fn sequence_value(value: Bytes, number: u16, limit_bytes: u64) -> bool {
+    list.len(value) >= 2 && list.len(value) <= limit_bytes && list.word_le(value, 0) == number
+}
+
+const SEQUENCE_CHANGE_BYTES: u64 = 128
+
+// Each advance compares OLD's two leased roots before replacing the lease.
+// Opposite membership changes cancel across advances without a child round.
+fn sequence_membership(
+    db: Db,
+    lease: manifest.ExportLease,
+) -> Result[Map[(u32, u64), bool], DeployError] waits {
+    let Some(kept) = transfer.kept_import(disk_state(db).transfer) else {
+        return Ok(map.new())
+    }
+    if list.len(kept.sequences) == 0 {
+        return Ok(map.new())
+    }
+    let after = snapshot(db)
+    let mut before = clone(after)
+    before.roots.collections = pages.share_page_tree(lease.collections)
+    let rd = deploy_result(reader(db))?
+    let available = int.saturating_sub(
+        txn.available_resident(db.accounting, db.call_streams.keyed_credit),
+        db.accounting.resident,
+    )
+    let budget = order.min(available, db.limits.frame)
+    let mut spent = int.saturating_mul(map.len(kept.membership), SEQUENCE_CHANGE_BYTES)
+    if spent > budget {
+        return Error(Store(Full(Resident(Capacity(requested: spent, available: budget)))))
+    }
+    let mut expected = clone(kept.membership)
+    for cut in kept.sequences {
+        if deploy_result(failure_result_from_rep(transfer.table_is_tiered(
+            before.roots.collections,
+            cut.source,
+        )))?
+            != deploy_result(failure_result_from_rep(transfer.table_is_tiered(
+                after.roots.collections,
+                cut.source,
+            )))? {
+            return Error(Drift)
+        }
+        let lo = deploy_result(failure_result_from_rep(catalog.prefix(cut.source)))?
+        let hi = deploy_result(failure_result_from_rep(catalog.prefix(cut.source + 1)))?
+        let room = int.saturating_sub(budget, spent)
+        if room < SEQUENCE_CHANGE_BYTES {
+            return Error(Store(Full(Resident(Capacity(
+                requested: spent + SEQUENCE_CHANGE_BYTES,
+                available: budget,
+            )))))
+        }
+        let limits = Limits(rows: room / SEQUENCE_CHANGE_BYTES, byte_limit: room, postings: 0)
+        let diff = deploy_result(tiered_changes(
+            rd,
+            before,
+            after,
+            Some(take lo),
+            Some(take hi),
+            Some(limits),
+            map.new(),
+        ))?
+        if option.is_some(diff.next) {
+            return Error(Drift)
+        }
+        for change in diff.rows {
+            if list.len(change.tree_key) != 12 {
+                return Error(ImportMalformed)
+            }
+            let present = option.is_some(change.value)
+            if let Some(value) = view change.value {
+                if list.len(value) + 12 > room {
+                    return Error(Drift)
+                }
+            }
+            if present
+                && deploy_result(snapshot_point(
+                    rd,
+                    before,
+                    change.tree_key,
+                    scoped fn(row: Option[View[Bytes]]) -> Result[bool, Error] {
+                        Ok(option.is_some(row))
+                    },
+                ))? {
+                continue
+            }
+            let id: u64 = list.word_be(change.tree_key, 4)
+            let key = (cut.target, id)
+            if let None = map.remove(mut expected, key) {
+                map.insert(mut expected, key, present)
+            }
+            spent += SEQUENCE_CHANGE_BYTES
+        }
+    }
+    Ok(take expected)
+}
+
+fn check_sequence_ops(
+    cuts: List[transfer.SequenceCut],
+    take expected: Map[(u32, u64), bool],
+    ops: List[transfer.RoundOp],
+    limit_bytes: u64,
+) -> Result[(), DeployError] {
+    let mut remaining = take expected
+    let mut numbers: Map[u32, u16] = map.new()
+    for cut in cuts {
+        map.insert(mut numbers, cut.target, cut.number)
+    }
+    for op in ops {
+        let target: u32 = list.word_be(op.key, 0)
+        let Some(number) = map.get(numbers, target) else {
+            continue
+        }
+        if list.len(op.key) != 12 {
+            return Error(ImportMalformed)
+        }
+        if let Some(value) = view op.value {
+            if !sequence_value(value, number, limit_bytes) {
+                return Error(ImportMalformed)
+            }
+        }
+        let present = option.is_some(op.value)
+        if present != op.prior {
+            let id: u64 = list.word_be(op.key, 4)
+            if map.remove(mut remaining, (target, id)) != Some(present) {
+                return Error(ImportMalformed)
+            }
+        }
+    }
+    if map.len(remaining) != 0 {
+        return Error(ImportMalformed)
+    }
+    Ok(())
 }

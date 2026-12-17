@@ -564,3 +564,977 @@ fn test_seq_transactions(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[()
     seq_journal_boundary(tasks, d, c, r)?
     seq_bucket_case(tasks, c, r)
 }
+
+fn seq_upgrade(mut _look: Lookup, _env: (), take row: EvKeptTwo) -> Result[EvWide, ()] {
+    Ok(EvWide(a: row.a, b: row.b, c: row.a + 100))
+}
+
+fn seq_old(mut d: Declare) -> Result[SeqTable[EvTwo], Error] {
+    let v: std.codec.Codec[EvTwo] = std.codec.of()
+    let t = declare_seq_table(mut d, "rows", v)?
+    finish_seq(mut d, take t)
+}
+
+fn seq_wide(mut d: Declare) -> Result[SeqTable[EvWide], Error] {
+    let v: std.codec.Codec[EvWide] = std.codec.of()
+    let t = declare_seq_table(mut d, "rows", v)?
+    finish_seq(mut d, take t)
+}
+
+fn seq_evolved(mut d: Declare) -> Result[SeqTable[EvWide], Error] {
+    evolve(mut d, "rows", read_list(0, list.new()), (), seq_upgrade)?
+    seq_wide(mut d)
+}
+
+fn seq_compacted(mut d: Declare) -> Result[SeqTable[EvWide], Error] {
+    compact(mut d, "rows")?
+    seq_wide(mut d)
+}
+
+fn seq_initial(mut db: Db, t: SeqTable[EvTwo]) -> Result[(), Error] waits {
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx: Tx, rows: SeqTable[EvTwo]) -> Result[(), Error] {
+            for i in 0 .. 17u64 {
+                assert(put_next(mut tx, rows, EvTwo(a: i, b: i + 1))? == i)
+                if i != 0 && i != 2 && i != 4 {
+                    assert(seq_delete(mut tx, rows, i)?)
+                }
+            }
+            Ok(())
+        },
+    )? else {
+        fail("initial sequence rows")
+    }
+    Ok(())
+}
+
+fn seq_old_write(mut tx: Tx, rows: SeqTable[EvTwo]) -> Result[u64, Error] {
+    put_next(mut tx, rows, EvTwo(a: 17, b: 18))
+}
+
+fn seq_plain_upgrade(mut d: Declare) -> Result[Table[u64, EvWide], Error] {
+    evolve(mut d, "rows", read_list(0, list.new()), (), seq_upgrade)?
+    ev_write_wide(mut d)
+}
+
+@test
+fn test_seq_value_conversion(c: Clock) -> Result[(), Error] waits {
+    let mut plain = test_db(c, 1073741824)
+    let p = bind_declaration(mut plain, Migrate, ev_write_two)?
+    ev_put(mut plain, p, 0, EvTwo(a: 0, b: 1))?
+    let q = bind_declaration(mut plain, Migrate, seq_plain_upgrade)?
+    let Some(value) = ev_get(plain, q, 0)? else {
+        fail("missing ordinary row")
+    }
+    assert(value.c == 100 && ev_plans_nothing(plan_evolution(plain, seq_plain_upgrade)?))
+    let mut db = test_db(c, 1073741824)
+    let original = bind_declaration(mut db, Migrate, seq_old)?
+    seq_initial(mut db, original)?
+    let before = snapshot(db)
+    let preview = plan_evolution(db, seq_evolved)?
+    let rehearsal = rehearse_evolution(db, seq_evolved)?
+    assert(ev_one_build(rehearsal, "evolve", 3) && list.len(rehearsal.observers) == 1)
+    let mut scratch = test_db(c, 1073741824)
+    let captured = catalog_snapshot(db, EV_DESCRIBE)?
+    let described = plan_snapshot(mut scratch, captured, EV_DESCRIBE, seq_evolved)?
+    assert(ev_one_build(described, "evolve", 0) && list.len(described.observers) == 1)
+    assert(version(snapshot(db)) == version(before))
+    let next_table = bind_declaration(mut db, Migrate, seq_evolved)?
+    let rd = reader(db)?
+    let after = snapshot(db)
+    let Some(row) = seq_get(rd, after, next_table, 0)? else {
+        fail("missing sequence row")
+    }
+    if row.c != 100 {
+        fail("sequence conversion produced \(row.c), expected 100")
+    }
+    assert(ev_one_build(preview, "evolve", 3))
+    assert(list.len(preview.observers) == 1)
+    assert(preview.observers[0].before == Some(original.rows.id))
+    assert(preview.observers[0].after == next_table.rows.id)
+    assert(next_table.counter.id == original.counter.id && next_table.rows.id != original.rows.id)
+    assert(ev_numbers(db, next_table.rows)? == 1)
+    assert(ev_plans_nothing(plan_evolution(db, seq_evolved)?))
+    let same = bind_declaration(mut db, Migrate, seq_evolved)?
+    assert(same.rows.id == next_table.rows.id)
+    let Some(old) = seq_get(rd, before, original, 2)? else {
+        fail("old pin")
+    }
+    assert(old.a == 2 && old.b == 3)
+    check_rewrite_observers(rd, before, after, original.rows.id, next_table.rows.id)?
+    let Aborted(
+        Undone(value: Stale(id), ..),
+    ) = run(mut db, None, copy_env(original), seq_old_write)? else {
+        fail("old sequence write survived the cut")
+    }
+    assert(id == original.rows.id)
+    seq_check_counter(rd, snapshot(db), next_table, 17)?
+    let mut fresh = test_db(c, 1073741824)
+    let created = bind_declaration(mut fresh, Migrate, seq_evolved)?
+    assert(created.rows.id == 1 && ev_plans_nothing(plan_evolution(fresh, seq_compacted)?))
+    let mut wide = test_db(c, 1073741824)
+    let first = bind_declaration(mut wide, Migrate, seq_old)?
+    seq_initial(mut wide, first)?
+    let appended = bind_declaration(mut wide, Migrate, seq_wide)?
+    assert(ev_numbers(wide, appended.rows)? == 2 && appended.rows.id == first.rows.id)
+    let compacted = bind_declaration(mut wide, Migrate, seq_compacted)?
+    assert(ev_numbers(wide, compacted.rows)? == 1 && compacted.rows.id != first.rows.id)
+    assert(compacted.counter.id == first.counter.id)
+    let Some(resolved) = seq_get(reader(wide)?, snapshot(wide), compacted, 0)? else {
+        fail("missing compacted row")
+    }
+    assert(resolved.c == 9)
+    assert(ev_plans_nothing(plan_evolution(wide, seq_compacted)?))
+    let mut drop = declare(wide, Migrate)?
+    former(mut drop, "rows")?
+    let _ = seal(mut wide, take drop)?
+    let recreated = bind_declaration(mut wide, Migrate, seq_evolved)?
+    assert(recreated.rows.id > compacted.rows.id && recreated.counter.id != first.counter.id)
+    seq_check_counter(reader(wide)?, snapshot(wide), recreated, 0)?
+    Ok(())
+}
+
+fn seq_lookup_upgrade(
+    mut reading: Lookup,
+    prices: Table[u64, u64],
+    take row: EvKeptTwo,
+) -> Result[EvWide, Error] {
+    let Some(price) = look_table(mut reading, prices, row.a)? else {
+        return Error(MigrationFault)
+    }
+    Ok(EvWide(a: row.a, b: row.b, c: price))
+}
+
+fn seq_price_key(_id: u64, row: EvWide) -> Result[List[u64], Capacity] {
+    seq_value_index(_id, row.c)
+}
+
+type SeqPrices {
+    rows: SeqTable[EvWide],
+    by_price: Index[u64, u64, EvWide, ()]
+}
+
+fn seq_converted(mut d: Declare) -> Result[SeqPrices, Error] {
+    let prices = ev4_named(mut d, "prices")?
+    renamed(mut d, "rows", "events")?
+    evolve(mut d, "events", read_list(1, rd_one(reads_table(prices))), prices, seq_lookup_upgrade)?
+    let v: std.codec.Codec[EvWide] = std.codec.of()
+    let mut t = declare_seq_table(mut d, "events", v)?
+    let ix = index(mut d, mut t, "by_price", Unique, seq_price_key, std.codec.key_u64())?
+    let rows = finish_seq(mut d, take t)?
+    Ok(SeqPrices(rows: take rows, by_price: take ix))
+}
+
+fn seq_price_seed(mut db: Db) -> Result[(SeqTable[EvTwo], Table[u64, u64]), Error] waits {
+    let mut dec = declare(db, Migrate)?
+    let rows = seq_old(mut dec)?
+    let prices = ev4_named(mut dec, "prices")?
+    let mut initial = finish_migration(db, take dec)?
+    let description = install_fixture_bytes(32, 65)
+    stage_activation(mut initial, 1, None, description, std.codec.of_bytes(), description)?
+    install_activation(mut db, take initial)?
+    seq_initial(mut db, rows)?
+    let Committed(_) = run(
+        mut db,
+        None,
+        copy_env(prices),
+        fn(mut tx, t) -> Result[(), Error] {
+            for k in 0 .. LCU_ROWS {
+                put(mut tx, t, k, 100 + k)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("sequence lookup rows")
+    }
+    Ok((take rows, take prices))
+}
+
+fn seq_late(mut db: Db, t: SeqTable[EvTwo], prices: Table[u64, u64]) -> Result[(), Error] waits {
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(CSIM_TX_STEPS),
+        (copy_env(t), copy_env(prices)),
+        fn(mut tx, e) -> Result[(), Error] {
+            assert(put_next(mut tx, e.0, EvTwo(a: 17, b: 18))? == 17)
+            assert(seq_delete(mut tx, e.0, 4)?)
+            put(mut tx, e.1, 0, 102)?
+            put(mut tx, e.1, 2, 100)
+        },
+    )? else {
+        fail("sequence late allocation")
+    }
+    Ok(())
+}
+
+fn seq_erase_last(mut db: Db, t: SeqTable[EvTwo]) -> Result[(), Error] waits {
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(CSIM_TX_STEPS),
+        copy_env(t),
+        fn(mut tx, rows) -> Result[(), Error] {
+            assert(seq_delete(mut tx, rows, 17)?)
+            Ok(())
+        },
+    )? else {
+        fail("sequence late deletion")
+    }
+    Ok(())
+}
+
+fn seq_price_check(
+    mut db: Db,
+    t: SeqPrices,
+    original: SeqTable[EvTwo],
+    tiered: bool,
+) -> Result[(), Error] waits {
+    let rd = reader(db)?
+    let at = snapshot(db)
+    assert(fence_level(db) == 3)
+    assert(t.rows.counter.id == original.counter.id && t.rows.rows.id != original.rows.id)
+    assert(
+        indexes.table_origin(catalog_entry(db, t.rows.rows.catalog_key)?) == Some(original.rows.id),
+    )
+    assert(ev_numbers(db, t.rows.rows)? == 1)
+    if tiered {
+        assert(residency_mode(db, t.rows.rows.id)? == (TableCollection, ResidentTiered))
+        assert(residency_mode(db, t.by_price.id)? == (IndexCollection, ResidentTiered))
+        assert(residency_mode(db, t.rows.counter.id)? == (CellCollection, ResidentMemory))
+    }
+    let mut scan = seq_scan(rd, at, t.rows, Unbounded, Unbounded)?
+    let mut ix = find(rd, at, t.by_price, Unbounded, Unbounded)?
+    for id in [0u64, 2u64] {
+        let Some((key, v)) = next(rd, mut scan)? else {
+            fail("sequence conversion lost key")
+        }
+        let Some((owner, value)) = next(rd, mut ix)? else {
+            fail("sequence conversion lost index")
+        }
+        assert(key == id && v.a == id && v.b == id + 1 && v.c == 102 - id)
+        assert(owner == 2 - id && value.a == owner && value.c == 100 + id)
+    }
+    assert(option.is_none(next(rd, mut scan)?) && option.is_none(next(rd, mut ix)?))
+    seq_check_counter(rd, at, t.rows, 18)?
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(CSIM_TX_STEPS),
+        copy_env(t.rows),
+        fn(mut tx, rows) -> Result[(), Error] {
+            assert(put_next(mut tx, rows, EvWide(a: 18, b: 19, c: 118))? == 18)
+            Ok(())
+        },
+    )? else {
+        fail("allocation after conversion")
+    }
+    Ok(())
+}
+
+fn seq_price_case(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    prepared: bool,
+    tiered: bool,
+) -> Result[(), DeployError] waits {
+    let options = if tiered {
+        deploy_result(l70_open_options(l70_default_floor() + 2097152))?
+    } else {
+        disk_crash_options("install")
+    }
+    let dir = disk_test_directory(d)
+    let mut db = deploy_result(open_funded(tasks, dir, c, r, options))?
+    let (old, prices) = deploy_result(seq_price_seed(mut db))?
+    if tiered {
+        deploy_result(set_residency(mut db, old.rows.id, Tiered(compress: true)))?
+    }
+    if prepared {
+        let scratch = disk_test_directory(d)
+        let attempt = install_fixture_bytes(16, 29)
+        let (exported, _) = crash_install_prepared(mut db, scratch, c, tasks, attempt)?
+        let mut source = open_export_funded(exported, c, attempt, options)?
+        let mut dec = deploy_result(declare_export(source))?
+        let _ = deploy_result(seq_converted(mut dec))?
+        let mut staged = deploy_result(finish_export_declaration(
+            source,
+            take dec,
+            install_fixture_bytes(32, 4),
+        ))?
+        let mut target = lcu_target()
+        target.resident_limit = options.resident_limit
+        write_prepared(mut source, staged, exported, take target, install_fixture_bytes(32, 24))?
+        let validated = validate_prepared(exported)?
+        let imported = import_trees(reserve_import(mut db, take validated)?)?
+        let digest = imported_digest(imported)
+        keep_import(mut db, take imported)?
+        deploy_result(seq_late(mut db, old, prices))?
+        ev6_round(mut db, scratch, exported, attempt, mut source, mut staged, 4)?
+        deploy_result(seq_erase_last(mut db, old))?
+        ev6_round(mut db, scratch, exported, attempt, mut source, mut staged, 1)?
+        let _ = crash_apply(mut db, attempt, digest)?
+    } else {
+        deploy_result(seq_late(mut db, old, prices))?
+        deploy_result(seq_erase_last(mut db, old))?
+        let _ = deploy_result(bind_declaration(mut db, Migrate, seq_converted))?
+    }
+    deploy_result(close(take db))?
+    let mut reopened = deploy_result(open_funded(tasks, dir, c, r, options))?
+    let final_rows = deploy_result(bind_declaration(mut reopened, Open, seq_converted))?
+    deploy_result(seq_price_check(mut reopened, final_rows, old, tiered))?
+    deploy_result(close(take reopened))
+}
+
+@test
+fn test_seq_prepared_conversion(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), DeployError] waits {
+    seq_price_case(d, c, r, tasks, false, false)?
+    seq_price_case(d, c, r, tasks, true, false)
+}
+
+@test
+fn test_seq_tiered_conversion(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), DeployError] waits {
+    deploy_result(seq_pending_cut(d, c, r, tasks))?
+    seq_tiered_spill(d, c, r, tasks, false)?
+    seq_tiered_spill(d, c, r, tasks, true)?
+    seq_price_case(d, c, r, tasks, false, true)?
+    seq_price_case(d, c, r, tasks, true, true)
+}
+
+fn seq_candidate(
+    name: String,
+    raw: Bytes,
+    target: u32,
+    first: u32,
+    cell: u32,
+    single: bool,
+) -> transfer.CatalogChange {
+    let mut meta = result.unwrap(decode_catalog(raw))
+    meta.id = target
+    meta.record = CatalogSeqTable(cell)
+    meta.by = result.unwrap(catalog.prefix(first))
+    let mut schema = clone(meta.schemas[0])
+    schema.number = 1
+    meta.next = 2
+    if single {
+        meta.schemas = list.new()
+    }
+    list.push(mut meta.schemas, take schema)
+    transfer.CatalogChange(
+        key: result.unwrap(catalog.named_key(SequencePrefix, name)),
+        before: None,
+        after: Some(result.unwrap(encode_catalog(meta))),
+    )
+}
+
+@test
+fn test_seq_catalog_transition(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let mut dec = declare(db, Migrate)?
+    let a = law_bind_seq(mut dec, "a")?
+    let b = law_bind_seq(mut dec, "b")?
+    let _ = seal(mut db, take dec)?
+    let raw = encode_catalog(catalog_entry(db, a.rows.catalog_key)?)?
+    let second = encode_catalog(catalog_entry(db, b.rows.catalog_key)?)?
+    assert(a.rows.id == 1 && a.counter.id == 2 && b.rows.id == 3 && b.counter.id == 4)
+    let mut wrong = decode_catalog(raw)?
+    wrong.record = CatalogTable
+    let wrong_kind = transfer.CatalogChange(
+        key: clone(a.rows.catalog_key),
+        before: Some(clone(raw)),
+        after: Some(encode_catalog(wrong)?),
+    )
+    if let Error(ImportMalformed) = transfer.validate_delta(wrong_kind, 5) {} else {
+        fail("ordinary record accepted under a sequence key")
+    }
+    for retire_b in [false, true] {
+        for first in [1u32, 2u32, 3u32, 4u32] {
+            for cell in [2u32, 4u32, 7u32] {
+                for single in [false, true] {
+                    for extra in [false, true] {
+                        let mut edits: List[transfer.CatalogChange] = list.new()
+                        list.push(
+                            mut edits,
+                            transfer.CatalogChange(
+                                key: clone(a.rows.catalog_key),
+                                before: Some(clone(raw)),
+                                after: None,
+                            ),
+                        )
+                        if retire_b {
+                            list.push(
+                                mut edits,
+                                transfer.CatalogChange(
+                                    key: clone(b.rows.catalog_key),
+                                    before: Some(clone(second)),
+                                    after: None,
+                                ),
+                            )
+                        }
+                        list.push(mut edits, seq_candidate("x", raw, 5, first, cell, single))
+                        if extra {
+                            list.push(mut edits, seq_candidate("y", raw, 6, 1, 2, true))
+                        }
+                        // A literal matching table, independent of the catalog join.
+                        let allowed = single
+                            && match (first, cell) {
+                                (1, 2) => !extra,
+                                (3, 4) => retire_b,
+                                _ => false,
+                            }
+                        if !allowed {
+                            if let Error(
+                                ImportMalformed,
+                            ) = transfer.checked_ranges(
+                                edits,
+                                5,
+                                if extra {
+                                    7
+                                } else {
+                                    6
+                                },
+                            ) {} else {
+                                fail("invalid sequence line reached range planning")
+                            }
+                        }
+                        match transfer.sequence_cuts(edits, 5) {
+                            Ok(cuts) => {
+                                assert(
+                                    allowed
+                                        && list.len(cuts)
+                                            == (
+                                                if extra {
+                                                    2u64
+                                                } else {
+                                                    1u64
+                                                }
+                                            ),
+                                )
+                                assert(
+                                    cuts[0].target == 5
+                                        && cuts[0].source == first
+                                        && cuts[0].counter == cell,
+                                )
+                                if extra {
+                                    assert(
+                                        cuts[1].target == 6
+                                            && cuts[1].source == 1
+                                            && cuts[1].counter == 2,
+                                    )
+                                }
+                                let mut sources: List[transfer.MigrateSource] = list.new()
+                                list.push(
+                                    mut sources,
+                                    transfer.MigrateSource(target: 5, source: 4 - first),
+                                )
+                                if extra {
+                                    list.push(
+                                        mut sources,
+                                        transfer.MigrateSource(target: 6, source: 1),
+                                    )
+                                }
+                                if let Error(
+                                    ImportMalformed,
+                                ) = transfer.validate_source_map(sources, edits, 5) {} else {
+                                    fail("accepted the wrong sequence predecessor")
+                                }
+                                sources[0].source = first
+                                result.unwrap(transfer.validate_source_map(sources, edits, 5))
+                            },
+                            Error(Corrupt(types.FaultRep(why: Malformed, ..))) => assert(!allowed),
+                            _ => fail("unexpected catalog failure"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn seq_exchange_key(mut plan: catalog.SchemaPlan, id: u32) -> Result[(), Error] {
+    let old = failure_result_from_rep(catalog.logical_key(id, types.key_word(2)))?
+    let new = failure_result_from_rep(catalog.logical_key(id, types.key_word(1)))?
+    let raw = {
+        let Some(value) = pages.get_page_row(plan.roots.collections, old) else {
+            fail("missing prepared sequence key 2")
+        }
+        failure_result_from_rep(types.copied(value))?
+    }
+    let start = failure_result_from_rep(catalog.stamp_after(plan.next_node))?
+    let mut draw = start
+    assert(
+        failure_result_from_rep(pages.remove_page_row(
+            mut plan.roots.collections,
+            old,
+            start,
+            mut draw,
+        ))?,
+    )
+    failure_result_from_rep(pages.put_page_row(
+        mut plan.roots.collections,
+        new,
+        raw,
+        start,
+        mut draw,
+    ))?
+    failure_result_from_rep(pages.canonical_tree(mut plan.roots.collections))?
+    plan.next_node = draw - 1
+    Ok(())
+}
+
+fn seq_omit_membership(d: Dir, db: Db, target: u32) -> Result[(), DeployError] waits {
+    let (take header, take ops) = transfer.round_changes(transfer_result(transfer.read_round(d))?)
+    let mut meta = take header
+    let mut forged: List[transfer.RoundOp] = list.new()
+    for take op in take ops {
+        let collection: u32 = list.word_be(op.key, 0)
+        if collection == target && op.prior != option.is_some(op.value) {
+            let id: u64 = list.word_be(op.key, 4)
+            assert((op.prior && id == 4) || (!op.prior && id == 17))
+            continue
+        }
+        list.push(mut forged, take op)
+    }
+    assert(list.len(forged) + 2 == meta.ops)
+    meta.ops = list.len(forged)
+    transfer_result(transfer.write_round(d, 1, store_key_to_rep(identity(db)), take meta, forged))
+}
+
+@test
+fn test_seq_import_membership(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), DeployError] waits {
+    for base in [true, false] {
+        let options = disk_crash_options("install")
+        let dir = disk_test_directory(d)
+        let mut db = deploy_result(open_funded(tasks, dir, c, r, options))?
+        let (old, prices) = deploy_result(seq_price_seed(mut db))?
+        let scratch = disk_test_directory(d)
+        let attempt = install_fixture_bytes(16, 29)
+        let (exported, _) = crash_install_prepared(mut db, scratch, c, tasks, attempt)?
+        let mut source = open_export_funded(exported, c, attempt, options)?
+        let mut dec = deploy_result(declare_export(source))?
+        let converted = deploy_result(seq_converted(mut dec))?
+        let target = converted.rows.rows.id
+        let mut staged = deploy_result(finish_export_declaration(
+            source,
+            take dec,
+            install_fixture_bytes(32, 4),
+        ))?
+        if base {
+            deploy_result(seq_exchange_key(mut staged.plan.schema, target))?
+        }
+        write_prepared(mut source, staged, exported, lcu_target(), install_fixture_bytes(32, 24))?
+        let imported = import_trees(reserve_import(mut db, validate_prepared(exported)?)?)?
+        let digest = imported_digest(imported)
+        if base {
+            if let Error(ImportMalformed) = keep_import(mut db, take imported) {} else {
+                fail("accepted keys 0,1,4 in place of 0,2,4")
+            }
+        } else {
+            keep_import(mut db, take imported)?
+            deploy_result(seq_late(mut db, old, prices))?
+            let Tail(take tail) = advance_export(mut db, scratch, attempt)? else {
+                fail("unexpected full sequence copy")
+            }
+            let _ = copy_export_tail(take tail, exported)?
+            let measured = catch_up_rows(exported, mut source, mut staged, Some(4))?
+            assert(measured.applied && measured.dirty == 4)
+            seq_omit_membership(exported, db, target)?
+            let checked = validate_round(exported)?
+            if let Error(ImportMalformed) = apply_round(mut db, take checked) {} else {
+                fail("accepted a lost delete and insert in a count-preserving round")
+            }
+        }
+        if let Error(ExportMismatch) = crash_apply(mut db, attempt, digest) {} else {
+            fail("refused sequence import remained installable")
+        }
+        let _ = deploy_result(checkpoint(mut db))?
+        assert(lcu_no_import_pin(db) && fence_level(db) == 2)
+        let snap = snapshot(db)
+        let rd = deploy_result(reader(db))?
+        deploy_result(seq_check_counter(
+            rd,
+            snap,
+            old,
+            if base {
+                17
+            } else {
+                18
+            },
+        ))?
+        assert(option.is_none(deploy_result(seq_get(rd, snap, old, 1))?))
+        assert(option.is_some(deploy_result(seq_get(rd, snap, old, 2))?))
+        assert(option.is_some(deploy_result(seq_get(rd, snap, old, 4))?) == base)
+        assert(option.is_some(deploy_result(seq_get(rd, snap, old, 17))?) != base)
+        deploy_result(close(take db))?
+    }
+    Ok(())
+}
+
+fn seq_by_a(_id: u64, row: EvWide) -> Result[List[u64], Capacity] {
+    seq_value_index(_id, row.a)
+}
+
+fn seq_indexed_wide(
+    mut dec: Declare,
+) -> Result[(SeqTable[EvWide], Index[u64, u64, EvWide, ()]), Error] {
+    let v: std.codec.Codec[EvWide] = std.codec.of()
+    let mut t = declare_seq_table(mut dec, "rows", v)?
+    let ix = index(mut dec, mut t, "by_a", Unique, seq_by_a, std.codec.key_u64())?
+    Ok((finish_seq(mut dec, take t)?, take ix))
+}
+
+fn seq_indexed_compact(
+    mut dec: Declare,
+) -> Result[(SeqTable[EvWide], Index[u64, u64, EvWide, ()]), Error] {
+    compact(mut dec, "rows")?
+    seq_indexed_wide(mut dec)
+}
+
+fn seq_compact_power(tasks: Tasks, publish: bool) -> Result[(), DeployError] waits {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(711)
+    let mut options = csim_publication_options()
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(712), 16777216)
+    let dir = deploy_result(csim_publication_set_up(root, "store"))?
+    let scratch = deploy_result(csim_publication_set_up(root, "scratch"))?
+    let mut db = deploy_result(open_funded(tasks, dir, c, r, options))?
+    let mut dec = deploy_result(declare(db, Migrate))?
+    let first = deploy_result(seq_old(mut dec))?
+    let mut staged = deploy_result(finish_migration(db, take dec))?
+    let description = install_fixture_bytes(32, 65)
+    deploy_result(stage_activation(
+        mut staged,
+        1,
+        None,
+        description,
+        std.codec.of_bytes(),
+        description,
+    ))?
+    deploy_result(install_activation(mut db, take staged))?
+    deploy_result(seq_initial(mut db, first))?
+    let (old, old_ix) = deploy_result(bind_declaration(mut db, Migrate, seq_indexed_wide))?
+    assert(old.rows.id == first.rows.id && deploy_result(ev_numbers(db, old.rows))? == 2)
+    let before = snapshot(db)
+    let attempt = install_fixture_bytes(16, 29)
+    let (exported, _) = crash_install_prepared(mut db, scratch, c, tasks, attempt)?
+    let mut source = open_export_funded(exported, c, attempt, options)?
+    let mut plan = deploy_result(declare_export(source))?
+    let (rows, ix) = deploy_result(seq_indexed_compact(mut plan))?
+    assert(
+        rows.rows.id != first.rows.id && ix.id != old_ix.id && rows.counter.id == first.counter.id,
+    )
+    let migration = deploy_result(finish_export_declaration(
+        source,
+        take plan,
+        install_fixture_bytes(32, 4),
+    ))?
+    let mut target = lcu_target()
+    target.resident_limit = options.resident_limit
+    write_prepared(mut source, migration, exported, take target, install_fixture_bytes(32, 24))?
+    let imported = import_trees(reserve_import(mut db, validate_prepared(exported)?)?)?
+    let digest = imported_digest(imported)
+    keep_import(mut db, take imported)?
+    if publish {
+        let _ = crash_apply(mut db, attempt, digest)?
+        let rd = deploy_result(reader(db))?
+        deploy_result(check_rewrite_observers(rd, before, snapshot(db), old.rows.id, rows.rows.id))?
+        if let Error(ExportMismatch) = crash_apply(mut db, attempt, digest) {} else {
+            fail("repeated sequence publication")
+        }
+    }
+    drop(take source)
+    drop(take db)
+    let mut crashed = sim_disk_unmount(take root, take server)
+    let mut fault = std.sim.world.plan(713)
+    std.sim.fs.crash(mut crashed, mut fault)
+    let (
+        again,
+        restarted,
+    ) = sim_disk_mount(tasks, c, take crashed, std.sim.world.plan(714), 16777216)
+    let restored = host.open_dir(again, "store") ?=> |take why| Store(Io(take why))
+    options.create = false
+    let mut reopened = deploy_result(open_funded(tasks, restored, c, r, options))?
+    let (bound, bound_ix) = deploy_result(bind_declaration(mut reopened, Open, seq_indexed_wide))?
+    if publish {
+        assert(bound.rows.id == rows.rows.id && bound_ix.id == ix.id && fence_level(reopened) == 3)
+        assert(deploy_result(ev_numbers(reopened, bound.rows))? == 1)
+        assert(ev_plans_nothing(deploy_result(plan_evolution(reopened, seq_indexed_compact))?))
+    } else {
+        assert(
+            bound.rows.id == old.rows.id && bound_ix.id == old_ix.id && fence_level(reopened) == 2,
+        )
+        assert(deploy_result(ev_numbers(reopened, bound.rows))? == 2)
+        let pending = deploy_result(plan_evolution(reopened, seq_indexed_compact))?
+        assert(list.len(pending.observers) == 1 && pending.observers[0].before == Some(old.rows.id))
+    }
+    assert(bound.counter.id == first.counter.id)
+    let rd = deploy_result(reader(reopened))?
+    let after = snapshot(reopened)
+    let mut scan = deploy_result(seq_scan(rd, after, bound, Unbounded, Unbounded))?
+    let mut found = deploy_result(find(rd, after, bound_ix, Unbounded, Unbounded))?
+    for id in [0u64, 2u64, 4u64] {
+        let Some((key, row)) = deploy_result(next(rd, mut scan))? else {
+            fail("missing compacted key")
+        }
+        let Some((owner, value)) = deploy_result(next(rd, mut found))? else {
+            fail("missing rebuilt posting")
+        }
+        assert(
+            key == id && owner == id && row.a == id && value.a == id && row.c == 9 && value.c == 9,
+        )
+    }
+    assert(
+        option.is_none(deploy_result(next(rd, mut scan))?)
+            && option.is_none(deploy_result(next(rd, mut found))?),
+    )
+    deploy_result(seq_check_counter(rd, after, bound, 17))?
+    let _ = deploy_result(checkpoint(mut reopened))?
+    assert(lcu_no_import_pin(reopened))
+    deploy_result(close(take reopened))?
+    let _ = sim_disk_unmount(take again, take restarted)
+    Ok(())
+}
+
+@test
+fn test_seq_compaction_power_loss(tasks: Tasks) -> Result[(), DeployError] waits {
+    seq_compact_power(tasks, false)?
+    seq_compact_power(tasks, true)
+}
+
+fn seq_park_write(mut tx: Tx, rows: SeqTable[EvTwo]) -> Result[u64, Error] {
+    let _ = seq_fetch(tx, rows, 0)?
+    seq_old_write(mut tx, rows)
+}
+
+fn seq_pending_cut(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let options = l70_open_options(l70_default_floor() + 2097152)?
+    let dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let initial = bind_declaration(mut db, Migrate, seq_old)?
+    seq_initial(mut db, initial)?
+    set_residency(mut db, initial.rows.id, Tiered(compress: false))?
+    close(take db)?
+    let mut serving = open_funded(tasks, dir, c, r, options)?
+    let old = bind_declaration(mut serving, Open, seq_old)?
+    let rd = reader(serving)?
+    let prior = snapshot(serving)
+    let RunParked(
+        take pending,
+    ) = run_parkable(mut serving, Some(CSIM_TX_STEPS), copy_env(old), seq_park_write)? else {
+        fail("Cold sequence read did not park")
+    }
+    let next_rows = bind_declaration(mut serving, Migrate, seq_evolved)?
+    let decided = h1_settle_run(mut serving, RunParked(take pending), old, seq_park_write)?
+    let Aborted(Undone(value: Stale(id), ..)) = decided else {
+        fail("pending sequence write crossed the cut")
+    }
+    assert(id == old.rows.id)
+    let snap = snapshot(serving)
+    assert(
+        !pages.kept_compress(
+            snap.roots.collections,
+            result.unwrap(catalog.prefix(next_rows.rows.id)),
+        ),
+    )
+    seq_check_counter(rd, snap, next_rows, 17)?
+    assert(option.is_some(seq_get(rd, prior, old, 0)?))
+    close(take serving)
+}
+
+fn seq_text(mut _look: Lookup, _env: (), take row: EvWide) -> Result[String, ()] {
+    Ok("row \(row.c)")
+}
+
+fn seq_rename_hop(mut dec: Declare) -> Result[SeqTable[String], Error] {
+    renamed(mut dec, "rows", "history")?
+    evolve(mut dec, "history", read_list(0, list.new()), (), seq_text)?
+    let t = declare_seq_table(mut dec, "history", std.codec.of_string())?
+    finish_seq(mut dec, take t)
+}
+
+@test
+fn test_seq_repeated_conversion(c: Clock) -> Result[(), Error] waits {
+    for empty in [true, false] {
+        let mut db = test_db(c, 1073741824)
+        let first = bind_declaration(mut db, Migrate, seq_old)?
+        seq_initial(mut db, first)?
+        let begin = snapshot(db)
+        if empty {
+            let Committed(
+                _,
+            ) = run(
+                mut db,
+                None,
+                copy_env(first),
+                fn(mut tx, t) -> Result[(), Error] {
+                    for key in [0u64, 2u64, 4u64] {
+                        assert(seq_delete(mut tx, t, key)?)
+                    }
+                    Ok(())
+                },
+            )? else {
+                fail("erasing sequence failed")
+            }
+        }
+        let middle = bind_declaration(mut db, Migrate, seq_evolved)?
+        let previous = snapshot(db)
+        let end = bind_declaration(mut db, Migrate, seq_rename_hop)?
+        assert(first.rows.id < middle.rows.id && middle.rows.id < end.rows.id)
+        assert(first.counter.id == middle.counter.id && first.counter.id == end.counter.id)
+        assert(
+            indexes.table_origin(catalog_entry(db, end.rows.catalog_key)?) == Some(first.rows.id),
+        )
+        let rd = reader(db)?
+        let after = snapshot(db)
+        check_rewrite_observers(rd, begin, after, first.rows.id, end.rows.id)?
+        check_rewrite_observers(rd, previous, after, middle.rows.id, end.rows.id)?
+        seq_check_counter(rd, after, end, 17)?
+        if empty {
+            let mut rows = seq_scan(rd, after, end, Unbounded, Unbounded)?
+            assert(option.is_none(next(rd, mut rows)?))
+        } else {
+            assert(seq_get(rd, after, end, 4)? == Some(string.from("row 104")))
+        }
+        let Committed(_) = run(
+            mut db,
+            None,
+            copy_env(end),
+            fn(mut tx, t) -> Result[(), Error] {
+                assert(put_next(mut tx, t, "next")? == 17)
+                set_seq_counter(mut tx, t.counter, SEQ_EXHAUSTED)
+            },
+        )? else {
+            fail("sequence did not retain past allocations")
+        }
+        let Aborted(
+            Undone(value: Limit(Ids), ..),
+        ) = run(
+            mut db,
+            None,
+            copy_env(end),
+            fn(mut tx, t) -> Result[u64, Error] {
+                put_next(mut tx, t, "overflow")
+            },
+        )? else {
+            fail("exhausted sequence advanced")
+        }
+        seq_check_counter(rd, snapshot(db), end, SEQ_EXHAUSTED)?
+    }
+    Ok(())
+}
+
+fn seq_expand(mut _look: Lookup, _env: (), take row: EvKeptTwo) -> Result[Bytes, ()] {
+    Ok(install_fixture_bytes(4096, int.truncate(row.a)))
+}
+
+fn seq_expanded(mut d: Declare) -> Result[SeqTable[Bytes], Error] {
+    let _ = ev4_named(mut d, "prices")?
+    evolve(mut d, "rows", read_list(0, list.new()), (), seq_expand)?
+    let t = declare_seq_table(mut d, "rows", std.codec.of_bytes())?
+    finish_seq(mut d, take t)
+}
+
+fn seq_tiered_spill(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    prepared: bool,
+) -> Result[(), DeployError] waits {
+    let options = deploy_result(hot_options(65536))?
+    let dir = disk_test_directory(d)
+    let mut db = deploy_result(open_funded(tasks, dir, c, r, options))?
+    let (old, _) = deploy_result(seq_price_seed(mut db))?
+    let Committed(
+        _,
+    ) = deploy_result(run(
+        mut db,
+        None,
+        copy_env(old),
+        fn(mut tx, t) -> Result[(), Error] {
+            for k in 17u64 .. 81 {
+                assert(put_next(mut tx, t, EvTwo(a: k, b: k + 1))? == k)
+            }
+            Ok(())
+        },
+    ))? else {
+        fail("could not seed sequence spill")
+    }
+    deploy_result(set_residency(mut db, old.rows.id, Tiered(compress: false)))?
+    assert(67 * 4096u64 > 4 * options.dirty_bytes)
+    if prepared {
+        let scratch = disk_test_directory(d)
+        let attempt = install_fixture_bytes(16, 29)
+        let (exported, _) = crash_install_prepared(mut db, scratch, c, tasks, attempt)?
+        let mut source = open_export_funded(exported, c, attempt, options)?
+        let mut dec = deploy_result(declare_export(source))?
+        let _ = deploy_result(seq_expanded(mut dec))?
+        let start = child_cut_context(source).next_pack
+        let mut staged = deploy_result(finish_export_declaration(
+            source,
+            take dec,
+            install_fixture_bytes(32, 4),
+        ))?
+        assert(child_cut_context(source).next_pack > start)
+        let mut target = lcu_target()
+        target.resident_limit = options.resident_limit
+        write_prepared(mut source, staged, exported, take target, install_fixture_bytes(32, 24))?
+        let imported = import_trees(reserve_import(mut db, validate_prepared(exported)?)?)?
+        let digest = imported_digest(imported)
+        keep_import(mut db, take imported)?
+        deploy_result(seq_erase_last(mut db, old))?
+        ev6_round(mut db, scratch, exported, attempt, mut source, mut staged, 1)?
+        let _ = crash_apply(mut db, attempt, digest)?
+    } else {
+        deploy_result(seq_erase_last(mut db, old))?
+        let marker = pages.holder_next_pin(db.holders)
+        let _ = deploy_result(bind_declaration(mut db, Migrate, seq_expanded))?
+        assert(pages.holder_next_pin(db.holders) > marker && build_pin_slot(db) == None)
+    }
+    deploy_result(close(take db))?
+    let mut reopened = deploy_result(open_funded(tasks, dir, c, r, options))?
+    let t = deploy_result(bind_declaration(mut reopened, Open, seq_expanded))?
+    let rd = deploy_result(reader(reopened))?
+    let at = snapshot(reopened)
+    let mut scan = deploy_result(seq_scan(rd, at, t, Unbounded, Unbounded))?
+    for k in 0u64 .. 81 {
+        if k != 0 && k != 2 && k != 4 && k < 18 {
+            continue
+        }
+        let Some((id, raw)) = deploy_result(next(rd, mut scan))? else {
+            fail("missing Tiered key")
+        }
+        assert(id == k && raw == install_fixture_bytes(4096, int.truncate(k)))
+    }
+    assert(option.is_none(deploy_result(next(rd, mut scan))?))
+    deploy_result(seq_check_counter(rd, at, t, 81))?
+    deploy_result(close(take reopened))
+}

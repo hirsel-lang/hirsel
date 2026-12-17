@@ -371,6 +371,9 @@ fn finish_row_indexes(
         }
         for slot in 0 .. targets {
             let id = build.target + int.truncate(slot)
+            if failure_result_from_rep(transfer.table_is_tiered(plan.roots.collections, id))? {
+                continue
+            }
             let Some(
                 take records,
             ) = failure_result_from_rep(indexes.index_rows_in(plan.roots.catalog, id))? else {
@@ -403,5 +406,138 @@ fn finish_row_indexes(
             }
         }
     }
+    Ok(())
+}
+
+fn child_write_row(
+    mut ctx: transfer.ChildCutContext,
+    opened: u64,
+    mut plan: catalog.SchemaPlan,
+    logical: Bytes,
+    take edit: pages.ReplayValue,
+) -> Result[(), Error] waits {
+    let first = failure_result_from_rep(catalog.stamp_after(plan.next_node))?
+    let mut draw = first
+    failure_result_from_rep(transfer.child_apply_tiered_op(
+        ctx.dir,
+        ctx.store,
+        ctx.writer_pin_bytes,
+        opened,
+        mut plan.roots.collections,
+        logical,
+        edit,
+        first,
+        mut draw,
+    ))?
+    failure_result_from_rep(pages.canonical_tree(mut plan.roots.collections))?
+    plan.next_node = draw - 1
+    if failure_result_from_rep(transfer.tiered_tree_hot_bytes(plan.roots.collections))?
+        >= ctx.dirty_bytes {
+        failure_result_from_rep(transfer.child_cut_tiered(
+            mut plan.roots.collections,
+            ctx.dir,
+            ctx.store,
+            mut ctx.next_pack,
+            ctx.pack_bytes,
+            plan.next_node,
+        ))?
+    }
+    Ok(())
+}
+
+fn prepare_tiered_rows(
+    source: Preparation,
+    mut build: PreparedRows,
+    first_table: u32,
+    base: pages.PageTree,
+    mut plan: catalog.SchemaPlan,
+) -> Result[(), Error] waits {
+    let mut ctx = child_cut_context(source)
+    let snap = snapshot(source.db)
+    let mut pass = row_pass(base, plan.roots.collections, first_table, true)
+    let mut side = sequence_side(build.source)?
+    let high = failure_result_from_rep(catalog.prefix(build.source + 1))?
+    let total = maintenance.collection_rows(base, build.source)
+    let room = int.saturating_sub(plan.ceiling, plan.live)
+    let HopRows(convert) = view build.program else {
+        return Error(MigrationFault)
+    }
+    loop forever {
+        tiered_diff_fill(
+            DirectPages(ctx.dir, source.db.store, ctx.writer_pin_bytes),
+            snap,
+            build.source,
+            mut side,
+            high,
+        )?
+        if side.at == list.len(side.rows) {
+            break
+        }
+        let (key, raw) = view side.rows[side.at]
+        let suffix = list.slice(key, 4, list.len(key))
+        let Some(
+            (take primary, take value),
+        ) = failure_result_from_rep(convert(mut pass, suffix, raw))
+            ?=> |take why| prepared_read_error(build.name, total, take why) else {
+            return Error(MigrationFault)
+        }
+        if primary != suffix {
+            return Error(MigrationFault)
+        }
+        remember_points(mut build.reads, suffix, replace(mut pass.points, list.new()), room)?
+        let logical = failure_result_from_rep(catalog.logical_key(build.target, primary))?
+        child_write_row(
+            mut ctx,
+            source.stamp.opened,
+            mut plan,
+            logical,
+            ReplayPut(arc.new(take value)),
+        )?
+        side.at += 1
+    }
+    plan.ceiling -= build.reads.charged
+    save_child_cut_pack(source, ctx.next_pack)
+    Ok(())
+}
+
+fn apply_tiered_built_row(
+    mut ctx: transfer.ChildCutContext,
+    opened: u64,
+    mut plan: catalog.SchemaPlan,
+    key: Bytes,
+    take value: Option[Bytes],
+    mut changed: List[transfer.CatchUpChange],
+    mut touched: List[transfer.Touch],
+) -> Result[(), Error] waits {
+    let old = failure_result_from_rep(transfer.child_get_row(
+        ctx.dir,
+        ctx.store,
+        ctx.writer_pin_bytes,
+        opened,
+        plan.roots.collections,
+        key,
+    ))?
+    if old == value {
+        return Ok(())
+    }
+    let seq = list.len(touched)
+    list.push(mut touched, transfer.Touch(key: clone(key), seq, prior: clone(old)))
+    let before = match take old {
+        Some(take raw) => Some(arc.new(take raw)),
+        None => None,
+    }
+    let after: Option[Arc[Bytes]] = match take value {
+        Some(take raw) => Some(arc.new(take raw)),
+        None => None,
+    }
+    let edit: pages.ReplayValue = match after {
+        Some(raw) => ReplayPut(arc.share(raw)),
+        None => ReplayAbsent,
+    }
+    child_write_row(mut ctx, opened, mut plan, key, take edit)?
+    list.push(
+        mut changed,
+        transfer.CatchUpChange(tree_key: clone(key), before: take before, after: take after),
+    )
     Ok(())
 }
