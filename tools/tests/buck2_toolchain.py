@@ -244,10 +244,36 @@ class ToolchainActions(unittest.TestCase):
                 with self.subTest(name=name, profile=profile):
                     assert_inputs(self, profile, name, prefix, helpers)
 
+    def test_place_images_separate_objects_from_proofs_and_registration(self):
+        actions = self.actions('checked', 'deps("//:place-test-images", 1)')
+        command, = [v['cmd'] for v in actions.values() if v.get('category') == 'place_images']
+        shell, flag, script, arg0, _, _, _, _, _, *outputs = command.strip('[]').split(', ')
+        families = [Path(path).name for path in outputs]
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            products = root / 'products'
+            prepared = products / 'core-packages/prepared'
+            for family in families:
+                directory = prepared / 'objects' / family
+                directory.mkdir(parents=True)
+                (directory / 'object').write_text(family)
+            (prepared / 'proof').write_bytes(b'proof')
+            (products / 'hirsel-core-toolchain.json').write_bytes(b'registration')
+            (root / 'runner-1.hpkg').write_bytes(b'package')
+            prefix = root / 'prefix'
+            subprocess.run([shell, flag, script, arg0, root, prefix, '/bin/true', products, root, *families],
+                           cwd=root, env={'BUCK_SCRATCH_PATH': work}, check=True)
+            self.assertEqual((prefix / 'hirsel-core-toolchain.json').read_bytes(), b'registration')
+            self.assertEqual((prefix / 'core-packages/prepared/proof').read_bytes(), b'proof')
+            self.assertEqual((prefix / 'core-packages/runner-1.hpkg').read_bytes(), b'package')
+            self.assertEqual(list((prefix / 'core-packages/prepared/objects').iterdir()), [])
+            for family in ('annexes', 'bodies', 'groups'):
+                self.assertEqual((root / family / 'object').read_text(), family)
+
     def test_served_assembly_rejects_missing_executables(self):
         from _support.place_install import assembly_cases
 
-        actions = self.actions('checked', '"//:board-served-install"')
+        actions = self.actions('checked', 'deps("//:board-served-install", 1)')
         command, = [v['cmd'] for v in actions.values() if v.get('category') == 'place_assemble']
         with tempfile.TemporaryDirectory() as work:
             for missing, result, dest, helpers in assembly_cases(command, work):
@@ -259,6 +285,7 @@ class ToolchainActions(unittest.TestCase):
                     self.assertEqual((dest / 'proof').read_text(), 'registered')
                     self.assertEqual({p.name: p.read_text() for p in (dest / 'libexec/hirsel').iterdir()},
                                      {name: name for name in helpers})
+                    self.assertTrue(all((dest / 'libexec/hirsel' / name).stat().st_mode & 0o111 for name in helpers))
 
     def test_images_depend_on_the_matching_base_and_packages_only(self):
         from _support.place_install import assert_image_requests

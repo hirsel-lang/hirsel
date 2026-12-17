@@ -38,16 +38,20 @@ def target_hashes(root, targets, *modified):
 
 
 def assert_inputs(case, profile, name, prefix, helpers):
-    actions = case.actions(profile, f'deps("//:{name}", 1)')
+    root = f'deps("//:{name}", 1)'
+    actions = case.actions(profile, f'{root} + deps(attrfilter(category, place_assemble, {root}), 1)')
     case.assertCountEqual([row['category'] for row in actions.values() if 'category' in row],
-                          ['place_assemble', 'place_images', 'rustc'] + ['toolchain_helper'] * (len(helpers) - 1))
+                          ['symlinked_dir', 'place_assemble', 'place_images', 'rustc'] +
+                          ['toolchain_helper'] * (len(helpers) - 1))
     assembly, = [v['cmd'] for v in actions.values() if v.get('category') == 'place_assemble']
     case.assertIn(f'__{prefix}-images__', assembly)
+    case.assertEqual([Path(arg).name for arg in assembly.strip('[]').split(', ')[4:6]], ['prefix', 'prefix'])
     case.assertIn('__hirsel-cli-bin-hirsel-pack-host__', assembly)
     case.assertCountEqual(assembly.strip('[]').split(', ')[6::2], helpers)
     case.assertTrue(all(f'//tools/buck2:{profile}#' in key for key in actions))
     for stage in ('products', 'images'):
-        deps = case.actions(profile, f'deps("//:{prefix}-{stage}", 1)')
+        depth = 1 if stage == 'products' else 2
+        deps = case.actions(profile, f'deps("//:{prefix}-{stage}", {depth})')
         compiler = 'checked-fault-laws' if prefix == 'place-fault' else profile
         case.assertTrue(any(f'hirsel-cli-bin-hirsel (root//tools/buck2:{compiler}#' in k for k in deps))
         case.assertFalse(any('toolchain-helpers' in k or 'pack-host' in k for k in deps))
@@ -57,6 +61,9 @@ def assert_inputs(case, profile, name, prefix, helpers):
             case.assertTrue(any('native-toolchain:kit ' in k for k in deps))
         else:
             case.assertTrue(any('place-starter-packages ' in k for k in deps))
+            image, = [v['cmd'] for v in deps.values() if v.get('category') == 'place_images']
+            case.assertEqual([Path(arg).name for arg in image.strip('[]').split(', ')[9:]],
+                             ['annexes', 'bodies', 'groups'])
 
 
 def assembly_cases(command, work):

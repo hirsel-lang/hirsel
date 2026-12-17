@@ -416,22 +416,35 @@ _place_products = rule(
     },
 )
 
+PlaceImagesInfo = provider(fields = ["prefix", "objects"])
+
+def _place_prefix(ctx, name, prefix, objects):
+    # One RE Tree for all prepared objects exceeds the cache's 10 MiB decode
+    # limit. Buck merges the individual trees without another upload.
+    return ctx.actions.copied_dir(name, {"": prefix} | {
+        "core-packages/prepared/objects/" + family: directory
+        for family, directory in objects.items()
+    })
+
 def _place_images_impl(ctx):
-    # Image production updates registrations and proofs throughout the prefix.
-    images = ctx.actions.declare_output("imaged", dir = True)
+    prefix = ctx.actions.declare_output("prefix", dir = True)
+    objects = {family: ctx.actions.declare_output(family, dir = True) for family in ["annexes", "bodies", "groups"]}
     ctx.actions.run(
         cmd_args("/bin/sh", "-c", _PLACE_ENV_SH +
                  'cp -RPp "$2/." "$root/"; chmod -R u+w "$root"; ' +
-                 'cp "$3"/*.hpkg "$root/core-packages/"; exec "$1" toolchain-images "$root"', "sh",
-                 ctx.attrs._llvm[DefaultInfo].default_outputs[0], images.as_output(),
+                 'cp "$3"/*.hpkg "$root/core-packages/"; "$1" toolchain-images "$root"; shift 3; ' +
+                 'for dest do mv "$root/core-packages/prepared/objects/${dest##*/}" "$dest"; done', "sh",
+                 ctx.attrs._llvm[DefaultInfo].default_outputs[0], prefix.as_output(),
                  ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
                  ctx.attrs.products[DefaultInfo].default_outputs[0],
                  ctx.attrs.packages[DefaultInfo].default_outputs[0],
+                 [directory.as_output() for directory in objects.values()],
                  hidden = ctx.attrs._llvm_libraries[DefaultInfo].default_outputs),
         env = _product_env(ctx),
         category = "place_images",
     )
-    return [DefaultInfo(default_output = images)]
+    return [DefaultInfo(default_output = _place_prefix(ctx, "imaged", prefix, objects)),
+            PlaceImagesInfo(prefix = prefix, objects = objects)]
 
 _place_images = rule(
     impl = _place_images_impl,
@@ -439,7 +452,8 @@ _place_images = rule(
 )
 
 def _place_test_install_impl(ctx):
-    install = ctx.actions.declare_output("install", dir = True)
+    images = ctx.attrs.images[PlaceImagesInfo]
+    prefix = ctx.actions.declare_output("prefix", dir = True)
     helpers = ["pack_host", ctx.attrs.pack_host[DefaultInfo].default_outputs[0]]
     for name, dep in ctx.attrs.helpers.items():
         helpers.extend([name, cmd_args(dep[DefaultInfo].default_outputs[0], format = "{}/" + name)])
@@ -450,9 +464,10 @@ def _place_test_install_impl(ctx):
                  'while [ "$#" -gt 0 ]; do ' +
                  'if ! [ -f "$2" ] || ! [ -x "$2" ]; then echo "missing executable: $1" >&2; exit 1; fi; ' +
                  'cp "$2" "$bin/$1"; shift 2; done', "sh",
-                 ctx.attrs.images[DefaultInfo].default_outputs[0], install.as_output(), helpers),
+                 images.prefix, prefix.as_output(), helpers),
         category = "place_assemble",
     )
+    install = _place_prefix(ctx, "install", prefix, images.objects)
     views = {}
     if "platform_main" in ctx.attrs.helpers:
         views["platform-host"] = [DefaultInfo(default_output = install.project("libexec/hirsel"))]
@@ -462,7 +477,7 @@ def _place_test_install_impl(ctx):
 _place_test_install = rule(
     impl = _place_test_install_impl,
     attrs = {
-        "images": attrs.dep(),
+        "images": attrs.dep(providers = [PlaceImagesInfo]),
         "pack_host": attrs.dep(),
         "helpers": attrs.dict(attrs.string(), attrs.dep()),
     },
