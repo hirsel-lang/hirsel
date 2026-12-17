@@ -195,7 +195,7 @@ flags! {
     InfoSource ["--source"] "PATH" => "Read a package-relative source file.";
     InfoModule ["--module"] "MODULE" => "Restrict the card to MODULE (for example json or sim/fs).";
     DocsLimit ["--limit"] "N" => "Return at most N search matches (default 20, max 100).";
-    DocsSection ["--section"] "SECTION" => "Restrict search to one section (guides, specs, rules, symbols, or dep).";
+    DocsSection ["--section"] "SECTION" => "Restrict search to one section (guides, specs, rules, symbols, local, or dep).";
     Install ["--install"] "ROOT" => "Register new products and an optional runtime in an installation root.";
     LinkKit ["--link-kit"] "DIRECTORY" => "Install the pinned link kit alongside the host runtime.";
     ConsumerCompiler ["--consumer-compiler"] "FILE" => "Install this compiler executable into the installation root instead of the running binary.";
