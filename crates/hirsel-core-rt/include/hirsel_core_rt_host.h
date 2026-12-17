@@ -70,6 +70,13 @@ HirselCoreHostOutcome hirsel_core_host(HirselCoreContext *, const HirselCoreProv
    No row admits or grows/frees carrier storage. Null operand for no operand.
    Call hirsel_core_host_stat for Stat and StatFile. */
 HirselCoreHostOutcome hirsel_core_host_op(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
+/* Live only. 81 OpenRegular, 82 ClassifyExecutable, 83 ReadLink,
+   84 CreateExecutable, 85 CreateLink. Name is one component, NULL for 82.
+   Data is an append destination for 83, a borrowed target for 85, NULL otherwise.
+   83 returns NoSpace (tag 6) without appending a prefix. A mode failure after
+   exclusive creation sets written to 1. Restrict creates a local designation. */
+HirselCoreHostOutcome hirsel_core_host_dir_entry(HirselCoreContext *, uint8_t op, uint64_t handle, const HirselCoreBuffer *name, HirselCoreBuffer *data, uint64_t site);
+HirselCoreHostOutcome hirsel_core_host_dir_restrict(HirselCoreContext *, uint64_t dir, uint8_t subset, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_io(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_clock(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
 typedef struct { HirselCoreHostOutcome outcome; uint64_t inode; } HirselCoreStatOutcome;
