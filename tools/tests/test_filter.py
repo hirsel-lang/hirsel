@@ -162,6 +162,41 @@ class FilterOwners(unittest.TestCase):
                     self.assertEqual(self.tool['main'](argv), 0)
                 self.assertIn(f'HIRSEL_TEST_FILTER_CASES=root//:{target} {name}', launcher.calls[0][0])
 
+    def test_batches_continue_only_after_plain_test_failures(self):
+        events = self.globals['event_logs']
+        targets = {f'root//:{name}': ['case'] for name in 'abcde'}
+        passed = dict(status=events.PASS, provenance=dict(execution='fresh', command_succeeded=True))
+        failed = dict(status=events.FAIL, provenance=dict(signed_exit_code=101))
+        interrupted = dict(status=events.FAIL, provenance=dict(signed_exit_code=125))
+
+        for status, results, expected, batches in (
+            (0, [('c', passed), ('d', passed)], 32, 3),
+            (3, [], 3, 2),
+            (137, [], 137, 2),
+            (32, [('c', failed), ('d', interrupted)], 32, 2),
+            (32, [('c', failed), ('d', dict(status=events.INFRA_FAILURE))], 32, 2),
+            (32, [('c', failed)], 32, 2),
+            (32, [('c', passed), ('d', passed)], 32, 2),
+        ):
+            reports = [[('a', failed), ('b', passed)], results, [('e', passed)]]
+            launches = []
+
+            @contextmanager
+            def recorded(_):
+                yield len(launches)
+
+            def run(command, *, event_log):
+                launches.append(command)
+                return SimpleNamespace(returncode=(32, status, 0)[event_log])
+
+            with self.subTest(status=status, results=results), patch.dict(
+                self.globals, plan=lambda *_: (targets, {}), print_execution_route=lambda _: None, _run_buck=run,
+            ), patch.object(events, 'recorded', recorded), patch.object(
+                events, 'test_results', side_effect=lambda log, *, all_results: reports[log],
+            ), patch('sys.stdout', new_callable=StringIO):
+                self.assertEqual(self.tool['main'](['suite', '--', 'case']), expected)
+                self.assertEqual(len(launches), batches)
+
     def test_selector_matching_no_body_fails_the_run_and_its_listing(self):
         # Docstring contract: "The run ... requires a body." libtest filters are
         # substrings, so 'a|b' matches nothing; neither form may report success.
