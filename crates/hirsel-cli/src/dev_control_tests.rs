@@ -207,7 +207,7 @@ fn failed_receipt_names_attempted_and_serving_images() {
     assert!(refusal.is_some());
 }
 
-fn read_test_frame(stream: &mut UnixStream) -> Vec<u8> {
+pub(super) fn read_test_frame(stream: &mut UnixStream) -> Vec<u8> {
     let mut header = [0u8; 4];
     stream.read_exact(&mut header).unwrap();
     let size = u32::from_le_bytes(header) as usize;

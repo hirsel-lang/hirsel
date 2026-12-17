@@ -280,7 +280,7 @@ fn replay_child(
         .current_dir(cwd)
         .env("XDG_RUNTIME_DIR", run)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
     let reader = BufReader::new(child.stdout.take().unwrap());
@@ -531,7 +531,7 @@ fn dev_replay_runs_an_emitting_writer_on_its_pre_call_head_across_edits() {
             .args(["replay", &seq, "--watch"])
             .args(extra)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());

@@ -527,6 +527,19 @@ pub(crate) struct CallLease {
 }
 
 impl CallLease {
+    /// Two independently admitted readers can evaluate together only when
+    /// both the captured state and the exact call context are identical.
+    pub(super) fn same_read(&self, other: &Self) -> bool {
+        self.epoch == other.epoch
+            && Arc::ptr_eq(&self.history, &other.history)
+            && Arc::ptr_eq(&self.image, &other.image)
+            && match (&self.receipt, &other.receipt) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     pub(crate) fn token(&self) -> u64 {
         self.token
     }

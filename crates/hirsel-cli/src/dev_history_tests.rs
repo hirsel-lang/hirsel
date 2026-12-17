@@ -562,6 +562,14 @@ fn history_calls_lease_exactly_their_own_receipt_or_are_refused() {
     assert_eq!(lease_head(&s, &exact(&calls[0])), Ok(5));
     assert_eq!(lease_head(&s, &exact(&calls[1])), Ok(9));
     assert_eq!(lease_head(&s, &exact(&calls[2])), Ok(9));
+    {
+        let lease = |c| s.ledger.lease_call(&exact(c), Instant::now()).unwrap();
+        let first = lease(&calls[1]);
+        assert!(first.same_read(&lease(&calls[1])));
+        // Same image, different execution receipt or an unbound latest read.
+        assert!(!first.same_read(&lease(&calls[2])));
+        assert!(!first.same_read(&s.ledger.lease_latest(Instant::now()).unwrap()));
+    }
     for _ in 0..20 {
         assert_eq!(lease_head(&s, &exact(&calls[0])), Ok(5));
     }

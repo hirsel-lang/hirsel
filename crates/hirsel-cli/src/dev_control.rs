@@ -72,6 +72,7 @@ pub(super) struct State {
     libraries: Option<String>,
     timing: crate::launch_settings::DevTiming,
     pub(super) calls: Option<super::calls::SharedCallRing>,
+    replays: Arc<calls_control::Replays>,
     history: Option<Arc<super::history::DevHistory>>,
 }
 
@@ -215,6 +216,7 @@ impl State {
             timing: crate::launch_settings::DevTiming::resolve(&mut Default::default(), None)
                 .expect("default dev timing"),
             calls: None,
+            replays: Arc::default(),
             history: None,
         }
     }

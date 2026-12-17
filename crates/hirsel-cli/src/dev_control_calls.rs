@@ -1,5 +1,7 @@
 use super::super::{fallback_sources, sources};
 use super::{IO_WAIT, State, at_socket, edit, eval_control, socket_path};
+#[path = "dev_replays.rs"]
+mod pending;
 use crate::eval::{
     EvalDiagnostic, EvalHistory, EvalReceipt, EvalReplaySpec, EvalWireRequest, OverlayDiffEntry,
     ReplayEventEntry,
@@ -9,6 +11,7 @@ use crate::request::launch::dev::calls::{CallRecord, format_call_line, read_pers
 use hirsel_cli_launcher::operator_cli::wait::Wait;
 use hirsel_cli_output::Failure;
 use hirsel_core_ids::hex;
+pub(super) use pending::Replays;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -157,16 +160,18 @@ fn serve_replay(mut peer: UnixStream, state: &State, body: &[u8]) -> io::Result<
             return Ok(());
         }
     };
-    let reply = execute_replay(state, &req);
+    let reply = execute_replay(state, &req, |input| {
+        eval_control::eval_on_worker(state, input)
+    });
     serde_json::to_writer(&mut peer, &reply)?;
     Ok(())
 }
 
-fn project_edit_stamp(project: &Path) -> String {
-    let files = sources(project)
-        .map(|s| s.files)
-        .unwrap_or_else(|_| fallback_sources(project));
-    edit(&files)
+fn project_edit_stamp(project: &Path) -> (String, bool) {
+    match sources(project) {
+        Ok(s) => (edit(&s.files), true),
+        Err(_) => (edit(&fallback_sources(project)), false),
+    }
 }
 
 pub(crate) fn validate_event_meta_reply(raw: &[u8]) -> Result<u64, String> {
@@ -267,7 +272,11 @@ fn fetch_event_meta(state: &State, want: u64) -> Result<(u64, Vec<u8>), String> 
     Ok((activation, raw))
 }
 
-fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
+fn execute_replay(
+    state: &State,
+    req: &ReplayWireRequest,
+    evaluate: impl FnOnce(EvalWireRequest) -> crate::eval::EvalWireReply,
+) -> ReplayWireReply {
     let mode = if req.latest {
         ReplayMode::Latest
     } else {
@@ -313,7 +322,7 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
                 ReplayMode::Latest => history.lease_latest(Instant::now()),
             };
             match leased {
-                Ok(lease) => Some(lease),
+                Ok(lease) => Some(std::sync::Arc::new(lease)),
                 Err(why) => {
                     let why = match mode {
                         ReplayMode::Exact => format!(
@@ -386,6 +395,20 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
         Some(Err(why)) => (None, Some(why), None),
         None => (None, None, None),
     };
+    // Both output formats ask for the same evaluation. Queue it only once
+    // on the serial compiler, after each reader has proved its own inputs.
+    let pending = lease
+        .as_ref()
+        .filter(|_| before_edit.1 && event_meta_error.is_none())
+        .map(|lease| {
+            state.replays.join(
+                lease,
+                &record,
+                &req.project,
+                &before_edit.0,
+                event_meta_hex.as_deref(),
+            )
+        });
     eval_req.replay = Some(EvalReplaySpec {
         entry_path: record.entry_path.clone(),
         entry_kind: record.entry_kind.clone(),
@@ -396,7 +419,10 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
         event_meta_hex,
         event_meta_error,
     });
-    let eval_reply = eval_control::eval_on_worker(state, eval_req);
+    let eval_reply = match pending {
+        Some(work) => work.evaluate(|| evaluate(eval_req)),
+        None => evaluate(eval_req),
+    };
     if let Some(lease) = &lease
         && !state
             .history()
@@ -554,7 +580,10 @@ fn send_replay(project: &Path, selector: &str, latest: bool) -> Result<ReplayWir
 }
 
 fn render_replay(reply: &ReplayWireReply, machine: bool) -> io::Result<()> {
-    let mut out = hirsel_guard::output::stdout().lock();
+    write_replay(reply, machine, hirsel_guard::output::stdout().lock())
+}
+
+fn write_replay(reply: &ReplayWireReply, machine: bool, mut out: impl Write) -> io::Result<()> {
     if machine {
         serde_json::to_writer(&mut out, reply)?;
         out.write_all(b"\n")?;
