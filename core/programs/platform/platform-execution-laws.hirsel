@@ -289,3 +289,439 @@ fn relay_law_exchange(c: Clock, rnd: Random, scenario: u64) waits {
     assert(option.is_none(relay_law_need(mut r)))
     unplug(mut r)
 }
+
+fn origin_rule() -> runner.EdgePolicy {
+    runner.EdgePolicy(
+        prefix: None,
+        exposure: Public,
+        methods: ["GET"],
+        allow_query: false,
+        trusted_peer: None,
+        rate: None,
+        concurrent_max: None,
+        body_max: None,
+        body_timeout_ms: None,
+        headers: list.new(),
+        strip_cookie: true,
+    )
+}
+
+fn origin_fixture(catalog: store.StoreId, incarnation: u64) -> operator.FleetOrigin {
+    let owner = runner.EdgeNameGroup(
+        group: "edge",
+        incarnation,
+        names: [runner.EdgeFeedName(name: "a.example", challenge: TlsAlpn01)],
+    )
+    operator.FleetOrigin(
+        front: (catalog, take owner),
+        hostname: "a.example",
+        protocol: Http,
+        birth: (store.StoreId(hi: 4, lo: 5), group_of("app", 6), None),
+        release: (bytes_of(32, 17), bytes_of(32, 34)),
+        caller: ([origin_rule()], true, None, None, None),
+    )
+}
+
+fn origin_wire(http: operator.FleetOrigin) -> operator.FleetOrigin {
+    let mut wire = clone(http)
+    wire.protocol = DirectWire
+    wire.caller = ([origin_rule()], true, Some(Granted), None, None)
+    take wire
+}
+
+fn origin_vectors() {
+    let http = origin_fixture(store.StoreId(hi: 1, lo: 2), 3)
+    let wire = origin_wire(http)
+    expect(
+        list.len(plan_bytes(http)) == 239
+            && hex_of(plan_bytes(operator.origin_digest(http)))
+                == "47b494786003b30645119e5172dbafcf99b86be9073a6304e26596b442d0a226",
+        "HTTP origin framing",
+    )
+    expect(
+        list.len(plan_bytes(wire)) == 243
+            && hex_of(plan_bytes(operator.origin_digest(wire)))
+                == "0ec5676759476bdd08f546836e1e6082aaa8b3645311e1771800dab2cea60d89",
+        "Wire origin framing",
+    )
+}
+
+fn origin_set(http: operator.FleetOrigin) -> List[(operator.FleetOrigin, Bytes, u64)] {
+    let scope = operator.encode_horizon_scope(HorizonGroupScope("app", 6))
+    let wire = origin_wire(http)
+    if order.compare(
+        plan_bytes(operator.origin_digest(http)),
+        plan_bytes(operator.origin_digest(wire)),
+    )
+        == Less {
+        return [(clone(http), clone(scope), 1), (take wire, take scope, 1)]
+    }
+    [(take wire, clone(scope), 1), (clone(http), take scope, 1)]
+}
+
+fn origin_control(mut r: Rig) -> operator.Ask waits {
+    let edge = group_with_front(
+        "edge",
+        "127.0.0.1:5600",
+        front_with("a.example", Http([origin_rule()])),
+    )
+    let reqs = must(add_group(mut r.h, edge), "add edge")
+    pump(mut r, take reqs)
+    let target = must(subject_of(r.h, "edge"), "edge predecessor")
+    let origin = origin_fixture(store.identity(r.h.db), target.generation)
+    OriginBeginAsk(
+        request_id(611),
+        take target,
+        AttestedBegin(image_two()),
+        list.new(),
+        list.new(),
+        fixture_policy(r, "edge"),
+        false,
+        OriginFront,
+        origin_set(origin),
+    )
+}
+
+fn origin_pin(r: Rig, ask: operator.Ask) -> operator.Ask {
+    let catalog = store.identity(r.h.db)
+    PinnedAsk(catalog.hi, catalog.lo, operator.ask_bytes(ask))
+}
+
+fn origin_send(mut r: Rig, conn: u64, ask: operator.Ask) waits {
+    let pinned = origin_pin(r, ask)
+    send(mut r, conn, pinned)
+}
+
+fn origin_query(
+    mut r: Rig,
+    request: Bytes,
+    origin: operator.FleetOrigin,
+) -> Option[operator.OriginReceipt] waits {
+    let lookup = origin_pin(r, OriginReceiptAsk(clone(request), operator.origin_digest(origin)))
+    let OriginReceiptAnswer(take row) = observe_answer(mut r, lookup) else {
+        fail("missing receipt answer")
+    }
+    take row
+}
+
+fn origin_absent(mut r: Rig, request: Bytes, origin: operator.FleetOrigin) waits {
+    expect(option.is_none(origin_query(mut r, request, origin)), "uncommitted origin has a receipt")
+}
+
+@test
+fn origin_review_is_pinned_and_exact(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    origin_vectors()
+    let mut r = rig(c, rnd, 4)
+    let ask = origin_control(mut r)
+    let OriginBeginAsk(
+        id,
+        target,
+        input,
+        foreign,
+        exec,
+        spec,
+        plan,
+        role,
+        origins,
+    ) = view ask else {
+        fail("missing origin control")
+    }
+    let catalog = store.identity(r.h.db)
+    send(mut r, 11, ask)
+    let inner = origin_pin(r, ask)
+    origin_send(mut r, 12, inner)
+    send(mut r, 13, PinnedAsk(catalog.hi, catalog.lo ^ 1u64, operator.ask_bytes(ask)))
+    let denied = observe_as(mut r, Key(image()), inner)
+    let ErrorAnswer(DeniedClass, _) = denied else {
+        fail("an unenrolled operator reached the origin")
+    }
+    expect(
+        errored(r, 11, DeniedClass)
+            && errored(r, 12, ProtocolClass)
+            && errored(r, 13, ConflictClass)
+            && option.is_none(must(request_row(r.h, id), "check refused intent"))
+            && admits(r) == 0,
+        "an unpinned, nested or mismatched request reached admission",
+    )
+    let mut malformed = origin_fixture(catalog, target.generation)
+    malformed.protocol = DirectWire
+    let bad: List[
+        List[(operator.FleetOrigin, Bytes, u64)],
+    ] = [
+        list.new(),
+        [clone(origins[1]), clone(origins[0])],
+        [clone(origins[0]), clone(origins[0])],
+        [(take malformed, clone(origins[0].1), 1)],
+    ]
+    for i in 0 .. list.len(bad) {
+        origin_send(
+            mut r,
+            20 + i,
+            OriginBeginAsk(
+                clone(id),
+                clone(target),
+                clone(input),
+                clone(foreign),
+                clone(exec),
+                clone(spec),
+                plan,
+                role,
+                clone(bad[i]),
+            ),
+        )
+        expect(
+            errored(r, 20 + i, InvalidClass)
+                && option.is_none(must(request_row(r.h, id), "invalid intent")),
+            "invalid origin set reserved a request",
+        )
+    }
+    origin_send(mut r, 31, ask)
+    let Some(AdmittingPhase(_)) = phase_on(r, 31) else {
+        fail("pinned publication did not enter admission")
+    }
+    let mut changed = clone(origins[0].0)
+    changed.release = (image(), image_two())
+    let variants: List[
+        (operator.OriginRole, List[(operator.FleetOrigin, Bytes, u64)]),
+    ] = [
+        (role, [clone(origins[0])]),
+        (OriginBirth, clone(origins)),
+        (role, [(take changed, clone(origins[0].1), 1)]),
+        (role, [(clone(origins[0].0), clone(origins[0].1), 2), clone(origins[1])]),
+        (role, [(clone(origins[0].0), b"other", 1), clone(origins[1])]),
+    ]
+    for i in 0 .. list.len(variants) {
+        origin_send(
+            mut r,
+            40 + i,
+            OriginBeginAsk(
+                clone(id),
+                clone(target),
+                clone(input),
+                clone(foreign),
+                clone(exec),
+                clone(spec),
+                plan,
+                variants[i].0,
+                clone(variants[i].1),
+            ),
+        )
+        expect(errored(r, 40 + i, ConflictClass), "changed origin intent reattached")
+    }
+    let row = option.unwrap(must(request_row(r.h, id), "origin request"))
+    expect(row.begin == operator.ask_bytes(ask) && admits(r) == 1, "retry changed admission")
+    unplug(mut r)
+    Ok(())
+}
+
+fn origin_registration(r: Rig, id: Bytes) -> operator.Ask waits {
+    let target = must(subject_of(r.h, "edge"), "read absent edge")
+    let mut spec = registration("edge")
+    spec.listen = "127.0.0.1:5600"
+    spec.fronts = [front_with("a.example", Http([origin_rule()]))]
+    let origin = origin_fixture(store.identity(r.h.db), 1)
+    OriginRegisterAsk(
+        clone(id),
+        take spec,
+        AttestedInput(image_two()),
+        list.new(),
+        list.new(),
+        take target,
+        false,
+        OriginFront,
+        origin_set(origin),
+    )
+}
+
+fn origin_plan(mut r: Rig, id: Bytes, raw: Bytes) -> Bytes waits {
+    let query = origin_pin(r, PlanAsk(clone(id)))
+    let PlanAnswer(plan, hash) = observe_answer(mut r, query) else {
+        fail("pinned child was not held for review")
+    }
+    expect(plan.intent_digest == digest_of(raw), "approval lost the exact origin intent")
+    clone(hash)
+}
+
+@test
+fn origin_receipts_follow_only_installed(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut accepted = rig(c, rnd, 4)
+    origin_birth_cut(mut accepted, true)
+    unplug(mut accepted)
+    let mut refused = rig(c, rnd, 4)
+    origin_birth_cut(mut refused, false)
+    unplug(mut refused)
+    let mut r = rig(c, rnd, 4)
+    let id = request_id(611)
+    let ask = origin_registration(r, id)
+    let origin = origin_fixture(store.identity(r.h.db), 1)
+    let lookup: operator.Ask = OriginReceiptAsk(clone(id), operator.origin_digest(origin))
+    send(mut r, 11, lookup)
+    expect(errored(r, 11, DeniedClass), "unpinned receipt query returned evidence")
+    origin_absent(mut r, id, origin)
+    origin_send(mut r, 12, ask)
+    let hash = origin_plan(mut r, id, operator.ask_bytes(ask))
+    origin_absent(mut r, id, origin)
+    send(mut r, 13, DecideAsk(clone(id), clone(hash), Approve(runner.fate.none())))
+    expect(errored(r, 13, DeniedClass) && admits(r) == 0, "unpinned approval dispatched work")
+    origin_send(mut r, 14, DecideAsk(clone(id), take hash, Refuse))
+    expect(is_failed(phase_on(r, 14), DeniedClass), "operator refusal was not recorded")
+    origin_absent(mut r, id, origin)
+    let second = request_id(612)
+    let create = origin_registration(r, second)
+    origin_send(mut r, 15, create)
+    let review = origin_plan(mut r, second, operator.ask_bytes(create))
+    origin_send(mut r, 16, DecideAsk(clone(second), take review, Approve(runner.fate.none())))
+    let Some(AdmittingPhase(a)) = phase_on(r, 16) else {
+        fail("approved registration did not reach admission")
+    }
+    r.req = clone(second)
+    r.a = a
+    feed(mut r, [Admitted(a, image_two(), summary_of(1, 0, launcher.no_grants()), "")])
+    assembled_new(mut r)
+    let Some(AwaitStorePhase(_)) = phase_on(r, 16) else {
+        fail("genesis skipped its Store wait")
+    }
+    origin_absent(mut r, second, origin)
+    answer_opened(mut r, "edge", 0)
+    let Some(row) = origin_query(mut r, second, origin) else {
+        fail("Store open did not commit the registration receipt")
+    }
+    let OriginRegister = row.operation else {
+        fail("wrong registration operation")
+    }
+    let InstalledPhase(0, assembly, _) = view row.outcome else {
+        fail("wrong registration outcome")
+    }
+    expect(
+        assembly == image_two()
+            && row.request == second
+            && row.intent_digest == digest_of(operator.ask_bytes(create))
+            && row.group == group_of("edge", 1),
+        "registration evidence changed",
+    )
+    origin_absent(mut r, id, origin)
+    unplug(mut r)
+    Ok(())
+}
+
+@test
+fn origin_conflict_aborts_install(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4)
+    let ask = origin_control(mut r)
+    let OriginBeginAsk(id, target, _, _, _, _, _, role, origins) = view ask else {
+        fail("begin")
+    }
+    origin_send(mut r, 11, ask)
+    let Some(AdmittingPhase(a)) = phase_on(r, 11) else {
+        fail("no pending origin admission to fence")
+    }
+    stack_law_admit(mut r, a, "")
+    let old = stack_law_prepare(mut r, "edge", a)
+    let catalog = store.identity(r.h.db)
+    let digest = operator.origin_digest(origins[1].0)
+    let key = plan_bytes((catalog, clone(id), digest))
+    let prior = operator.OriginReceipt(
+        catalog,
+        request: clone(id),
+        digest,
+        origin: clone(origins[1].0),
+        scope: clone(origins[1].1),
+        place: 2,
+        operation: OriginBegin,
+        role,
+        predecessor: clone(target),
+        intent_digest: image(),
+        group: group_of("edge", 1),
+        outcome: InstalledPhase(1, image(), operator.no_report()),
+    )
+    let made = {
+        let t = view r.h.t
+        store.run(
+            mut r.h.db,
+            None,
+            (store.copy_env(t), store.copy_env(key), store.copy_env(prior)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                st(store.put(mut tx, e.0.origin_receipts, e.1, e.2))
+            },
+        )
+    }
+    must(decided(mut r.h, take made), "create competing receipt")
+    must(synced(mut r.h), "commit competing receipt")
+    answer(mut r, old, CutInstalled(2, true))
+    expect(
+        activation_of(r, "edge") == 1 && !is_installed(phase_on(r, 11)),
+        "conflict committed the new activation",
+    )
+    origin_absent(mut r, id, origins[0].0)
+    let preserved = option.unwrap(origin_query(mut r, id, origins[1].0))
+    expect(plan_bytes(preserved) == plan_bytes(prior), "conflict overwrote a receipt")
+    unplug(mut r)
+    Ok(())
+}
+
+fn origin_birth_cut(mut r: Rig, matches: bool) waits {
+    add(mut r, "app", "t")
+    let target = must(subject_of(r.h, "app"), "app predecessor")
+    let mut origin = origin_fixture(store.StoreId(hi: 1, lo: 2), 3)
+    origin.birth = (store.identity(r.h.db), group_of("app", target.generation), None)
+    let scope = operator.encode_horizon_scope(HorizonGroupScope("app", target.generation))
+    let identity = result.unwrap(runner.identity_digest(describe_of(image_two())))
+    origin.release = (
+        take identity,
+        if matches {
+            image_two()
+        } else {
+            image()
+        },
+    )
+    let id = request_id(613)
+    let ask: operator.Ask = OriginBeginAsk(
+        clone(id),
+        take target,
+        AttestedBegin(image_two()),
+        list.new(),
+        list.new(),
+        fixture_policy(r, "app"),
+        false,
+        OriginBirth,
+        [(clone(origin), take scope, 1)],
+    )
+    origin_send(mut r, 11, ask)
+    let Some(AdmittingPhase(a)) = phase_on(r, 11) else {
+        fail("birth did not enter admission")
+    }
+    stack_law_admit(mut r, a, "")
+    let old = stack_law_prepare_described(
+        mut r,
+        "app",
+        a,
+        image_two(),
+        1,
+        describe_answer(),
+        preview_answer(image_two(), image_two()),
+    )
+    origin_absent(mut r, id, origin)
+    if matches {
+        expect(asked_of(r, 2) == 1, "reviewed birth failed to reach cutover")
+        answer(mut r, old, CutInstalled(2, true))
+        let Some(row) = origin_query(mut r, id, origin) else {
+            fail("birth lost its receipt")
+        }
+        expect(
+            row.role == OriginBirth
+                && row.group == origin.birth.1
+                && plan_bytes(row.origin) == plan_bytes(origin)
+                && activation_of(r, "app") == 2,
+            "receipt does not bind the admitted birth",
+        )
+    } else {
+        expect(
+            asked_of(r, 2) == 0 && activation_of(r, "app") == 1,
+            "a release outside the reviewed origin reached cutover",
+        )
+        expect(asked_of(r, 3) == 1, "mismatched release did not abort the held Place")
+        old_says(mut r, old, PlaceAborted)
+        origin_absent(mut r, id, origin)
+        expect(is_failed(phase_on(r, 11), DeniedClass), "release mismatch did not refuse admission")
+    }
+}

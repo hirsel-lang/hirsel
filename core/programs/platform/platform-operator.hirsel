@@ -315,6 +315,100 @@ pub fn set_operator_bounds(mut h: Host, take bounds: operator.Bounds) {
     h.policy.operator_bounds = Some(take bounds)
 }
 
+fn deploy_fields(take ask: operator.Ask) -> operator.Ask {
+    match take ask {
+        OriginBeginAsk(
+            take id,
+            take target,
+            take input,
+            take foreign,
+            take exec,
+            take spec,
+            plan,
+            _,
+            _,
+        ) => BeginAsk(take id, take target, take input, take foreign, take exec, take spec, plan),
+        OriginRegisterAsk(
+            take id,
+            take spec,
+            take input,
+            take foreign,
+            take exec,
+            take target,
+            plan,
+            _,
+            _,
+        ) => RegisterAsk(
+            take id,
+            take spec,
+            take input,
+            take foreign,
+            take exec,
+            take target,
+            plan,
+        ),
+        take other => take other,
+    }
+}
+
+fn decode_deploy(begin: Bytes) -> Option[operator.Ask] {
+    let Some(take ask) = operator.decode_ask(begin) else {
+        return None
+    }
+    let fields = deploy_fields(take ask)
+    match fields {
+        BeginAsk(..) | RegisterAsk(..) => Some(take fields),
+        _ => None,
+    }
+}
+
+fn origin_submission(ask: operator.Ask) -> bool {
+    match ask {
+        OriginBeginAsk(..) | OriginRegisterAsk(..) => true,
+        _ => false,
+    }
+}
+
+fn origin_intent(begin: Bytes) -> bool {
+    match operator.decode_ask(begin) {
+        Some(ask) => origin_submission(ask),
+        None => false,
+    }
+}
+
+fn origin_pin_required(h: Host, ask: operator.Ask) -> Result[bool, StackError] waits {
+    match ask {
+        OriginBeginAsk(..) | OriginRegisterAsk(..) | OriginReceiptAsk(..) => Ok(true),
+        StackSaveAsk(plan) | HubInstallAsk(plan) => Ok(stack_origins(plan)),
+        StackStatusAsk(d)
+            | StackDecideAsk(d, _)
+            | StackRollbackAsk(d)
+            | StackJobResultAsk(d, ..)
+            | InstallationIntentAsk(d)
+            | StackChildAsk(d, _) => {
+            match stack_get(h, h.t.stack_revisions, d)? {
+                Some(revision) => Ok(revision.origins),
+                None => Ok(false),
+            }
+        },
+        DataAsk(d, ..)
+            | EndAsk(d, _)
+            | ConfirmAsk(d, ..)
+            | DecideAsk(d, ..)
+            | StatusAsk(d)
+            | PlanAsk(d) => {
+            match stack_request(h, d)? {
+                Some(row) => Ok(origin_intent(row.begin)),
+                None => match stack_get(h, h.t.stack_members, d)? {
+                    Some(member) => Ok(origin_intent(member.begin)),
+                    None => Ok(false),
+                },
+            }
+        },
+        _ => Ok(false),
+    }
+}
+
 pub fn asked(
     mut h: Host,
     conn: u64,
@@ -368,6 +462,19 @@ pub fn asked(
             take decoded
         },
         _ => take frame,
+    }
+    if !pinned {
+        match origin_pin_required(h, ask) {
+            Ok(false) => (),
+            Ok(true) => {
+                refuse(mut h, conn, DeniedClass, "origin operations require a pinned Catalog")
+                return out
+            },
+            Error(e) => {
+                stack_refuse(mut h, conn, e)
+                return out
+            },
+        }
     }
     match ask {
         SetReadersAsk(group, policy) => {
@@ -425,22 +532,29 @@ pub fn asked(
         RestorePlanAsk(_, _, _, _) => forward_restore(mut h, conn, ask, pinned, mut out),
         RestoreGetAsk(_) => forward_restore(mut h, conn, ask, pinned, mut out),
         RestoreDecideAsk(_, _, _) => forward_restore(mut h, conn, ask, pinned, mut out),
-        BeginAsk(
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-        ) if !h
+        BeginAsk(..)
+            | OriginBeginAsk(
+                ..,
+            ) if !h
             .binds_sent => refuse(
             mut h,
             conn,
             BusyClass,
             "the host is reconciling with the launcher",
         ),
-        BeginAsk(d, target, input, foreign, exec, spec, _) => {
+        OriginReceiptAsk(d, digest) => {
+            if list.len(d) != 16 {
+                refuse(mut h, conn, ProtocolClass, "a request ID is 16 bytes")
+            } else {
+                let key = plan_bytes((catalog, clone(d), digest))
+                match stack_get(h, h.t.origin_receipts, key) {
+                    Ok(take receipt) => say(mut h, conn, OriginReceiptAnswer(take receipt), true),
+                    Error(e) => stack_refuse(mut h, conn, e),
+                }
+            }
+        },
+        BeginAsk(d, target, input, foreign, exec, spec, _)
+            | OriginBeginAsk(d, target, input, foreign, exec, spec, ..) => {
             let allowed = stack_allow(h, d, Some(operator.ask_bytes(ask)), false)
             let since = list.len(h.outbox)
             match take allowed {
@@ -573,22 +687,18 @@ pub fn asked(
             Ok(None) => refuse(mut h, conn, UnknownGroupClass, "no group has this name"),
             Error(_) => refuse(mut h, conn, StoreClass, "the catalog could not be read"),
         },
-        RegisterAsk(
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-        ) if !h
+        RegisterAsk(..)
+            | OriginRegisterAsk(
+                ..,
+            ) if !h
             .binds_sent => refuse(
             mut h,
             conn,
             BusyClass,
             "the host is reconciling with the launcher",
         ),
-        RegisterAsk(d, spec, input, foreign, exec, target, _) => {
+        RegisterAsk(d, spec, input, foreign, exec, target, _)
+            | OriginRegisterAsk(d, spec, input, foreign, exec, target, ..) => {
             let allowed = stack_allow(h, d, Some(operator.ask_bytes(ask)), false)
             let since = list.len(h.outbox)
             match take allowed {
@@ -819,18 +929,33 @@ pub fn asked(
             }
         },
         AppHandoffAsk(grant, selection, publication, origin) => {
-            if let Error(e) = browser_begin(
-                mut h, conn, principal, grant, selection, publication, origin, mut out,
+            if let Error(
+                e,
+            ) = browser_begin(
+                mut h,
+                conn,
+                principal,
+                grant,
+                selection,
+                publication,
+                origin,
+                mut out,
             ) {
                 stack_refuse(mut h, conn, e)
             }
         },
         AppSiteAsk(grant, selection) => {
-            let reply: Result[operator.Answer, StackError] = match browser_gate(h, principal, grant, selection) {
+            let reply: Result[
+                operator.Answer,
+                StackError,
+            ] = match browser_gate(h, principal, grant, selection) {
                 Ok(PrivateClass) => Ok(AppSiteAnswer(Private)),
                 Ok(NoSite) => Ok(AppSiteAnswer(Unavailable)),
-                Ok(LiveSite(access, origins)) => Ok(AppSiteAnswer(Bound(
-                    publication: access.site.publication, origins: clone(origins),
+                Ok(
+                    LiveSite(access, origins),
+                ) => Ok(AppSiteAnswer(Bound(
+                    publication: access.site.publication,
+                    origins: clone(origins),
                 ))),
                 Error(take e) => Error(take e),
             }
@@ -1676,6 +1801,10 @@ fn begin(
         reattach(mut h, conn, d, r, now, mut out)
         return
     }
+    if let Error(e) = check_origins(store.identity(h.db), ask, Some(expected.generation)) {
+        refuse(mut h, conn, class_of(e), refused_text(e))
+        return
+    }
     if !matches_subject(h, expected) {
         refuse(mut h, conn, ConflictClass, "group precondition changed")
         return
@@ -1721,6 +1850,7 @@ fn begin(
         (recipe, desired_digest),
     ) = group_already_at(h, g.name, row, input, foreign, exec, spec) {
         match stack_get(h, h.t.stack_members, d) {
+            Ok(_) if origin_submission(ask) => (),
             Ok(Some(member)) if !member.already_at => (),
             Ok(_) => {
                 say(mut h, conn, AlreadyAtAnswer(take recipe, take desired_digest), true)

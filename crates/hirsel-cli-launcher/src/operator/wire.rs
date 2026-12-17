@@ -194,6 +194,11 @@ bounded_list!(super::AppConsentSet, 256);
 bounded_list!(super::AppHostedOffer, 256);
 bounded_list!(super::RouteParticipant, (super::MAX_FRAME / 57) as u32);
 bounded_list!(super::RouteMark, (super::MAX_FRAME / 61) as u32);
+bounded_list!(super::EdgeFeedName, 1);
+bounded_list!(
+    (super::FleetOrigin, Vec<u8>, u64),
+    (super::MAX_FRAME / 109) as u32
+);
 bounded_list!(StackReceipt, 64);
 bounded_list!(StackRollbackRoot, 64);
 bounded_list!(StackApproval, 64);
@@ -266,6 +271,20 @@ impl<A: Wire, B: Wire, C: Wire> Wire for (A, B, C) {
 
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         Ok((A::get(r)?, B::get(r)?, C::get(r)?))
+    }
+}
+
+impl<A: Wire, B: Wire, C: Wire, D: Wire, E: Wire> Wire for (A, B, C, D, E) {
+    fn put(&self, w: &mut Writer) {
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+        self.4.put(w);
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok((A::get(r)?, B::get(r)?, C::get(r)?, D::get(r)?, E::get(r)?))
     }
 }
 
@@ -436,6 +455,80 @@ mod tests {
         assert_eq!(reply.encode(), bytes);
         bytes.pop();
         assert!(ExecutionReply::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn fleet_origin_wire_matches_review_digests() {
+        use super::super::{
+            CatalogStore, EdgeChallenge, EdgeFeedName, EdgeNameGroup, FleetOrigin,
+            OriginPolicyParts, WirePath,
+        };
+        use crate::launcher::session::Group;
+        use sha2::{Digest, Sha256};
+
+        for (protocol, policy, size, expected) in [
+            (
+                WirePath::Http,
+                None,
+                239,
+                "47b494786003b30645119e5172dbafcf99b86be9073a6304e26596b442d0a226",
+            ),
+            (
+                WirePath::DirectWire,
+                Some(OriginPolicyParts::Granted),
+                243,
+                "0ec5676759476bdd08f546836e1e6082aaa8b3645311e1771800dab2cea60d89",
+            ),
+        ] {
+            let rule = EdgePolicy {
+                prefix: None,
+                exposure: Exposure::Public,
+                methods: vec!["GET".into()],
+                allow_query: false,
+                trusted_peer: None,
+                rate: None,
+                concurrent_max: None,
+                body_max: None,
+                body_timeout_ms: None,
+                headers: Vec::new(),
+                strip_cookie: true,
+            };
+            let origin = FleetOrigin {
+                front: (
+                    CatalogStore { hi: 1, lo: 2 },
+                    EdgeNameGroup {
+                        group: "edge".into(),
+                        incarnation: 3,
+                        names: vec![EdgeFeedName {
+                            name: "a.example".into(),
+                            challenge: EdgeChallenge::TlsAlpn01,
+                        }],
+                    },
+                ),
+                hostname: "a.example".into(),
+                protocol,
+                birth: (
+                    CatalogStore { hi: 4, lo: 5 },
+                    Group {
+                        name: "app".into(),
+                        incarnation: 6,
+                    },
+                    None,
+                ),
+                release: (vec![0x11; 32], vec![0x22; 32]),
+                caller: (vec![rule], true, policy, None, None),
+            };
+            let bytes = origin.encode();
+            assert_eq!(bytes.len(), size);
+            let framed = ("hirsel fleet origin".to_string(), bytes.clone()).encode();
+            assert_eq!(
+                hirsel_core_ids::hex::encode(&Sha256::digest(framed)),
+                expected
+            );
+            assert_eq!(FleetOrigin::decode(&bytes).unwrap(), origin);
+            assert!(FleetOrigin::decode(&bytes[..size - 1]).is_err());
+        }
+        assert!(Vec::<(FleetOrigin, Vec<u8>, u64)>::decode(&u32::MAX.to_le_bytes()).is_err());
     }
 
     #[test]

@@ -20,7 +20,12 @@ const OPERATOR_TYPES: &[(&str, ParseMode, &[&str])] = &[
     (
         "core/core/places.hirsel",
         ParseMode::Signatures,
-        &["places.CutBoundary", "places.CutId"],
+        &[
+            "places.CutBoundary",
+            "places.CutId",
+            "places.Surface",
+            "places.Admission",
+        ],
     ),
     (
         "core/programs/store/restore-plan.hirsel",
@@ -74,6 +79,26 @@ const OPERATOR_TYPES: &[(&str, ParseMode, &[&str])] = &[
             "runner.ExecutionAdmission",
             "runner.ExecutionHistory",
         ],
+    ),
+    (
+        "core/programs/runner/runner-front-edge.hirsel",
+        ParseMode::Source,
+        &["runner.EdgeNameGroup", "runner.EdgeChallenge"],
+    ),
+    (
+        "core/programs/runner/runner-front-supervised.hirsel",
+        ParseMode::Source,
+        &["runner.EdgeFeedName"],
+    ),
+    (
+        "core/programs/runner/runner-wire-opening.hirsel",
+        ParseMode::Source,
+        &["runner.WirePath"],
+    ),
+    (
+        "core/std/http_origin.hirsel",
+        ParseMode::Source,
+        &["std.http_origin.OriginPolicyParts"],
     ),
 ];
 
@@ -443,7 +468,11 @@ impl<'a> Schema<'a> {
                         match (name, written, ty.as_str()) {
                             ("Code", "Pinned", "Vec<u8>") => "[u8; 32]".into(),
                             ("Code", "Published", "Vec<Vec<u8>>") => "Vec<[u8; 32]>".into(),
-                            ("Ask", "BeginAsk" | "RegisterAsk", "Registration")
+                            (
+                                "Ask",
+                                "BeginAsk" | "RegisterAsk" | "OriginBeginAsk" | "OriginRegisterAsk",
+                                "Registration",
+                            )
                             | ("Ask", "DecideAsk", "Decision")
                             | ("Phase", "AwaitDecision", "Decision")
                             | ("StackRollbackAction", "RollbackRelease", "Registration") => {

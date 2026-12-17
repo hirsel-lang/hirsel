@@ -7,12 +7,14 @@ type StackRevision: codec + send {
     previous: Option[Bytes],
     parallel: u64,
     requests: List[Bytes],
+    origins: bool,
     installation: Option[InstallState] = None,
 }
 
 type StackMember: codec + send {
     stack: String,
     name: String,
+    begin: Bytes,
     intent_digest: Bytes,
     dependencies: List[operator.StackDependency],
     job: bool,
@@ -103,7 +105,7 @@ fn stack_intent(
     if operator.ask_bytes(ask) != root.begin {
         return Error(StackInvalid("the root intent is not canonical"))
     }
-    match ask {
+    match deploy_fields(take ask) {
         BeginAsk(
             id,
             target,
@@ -341,6 +343,13 @@ fn stack_new_member(
     spec: operator.Registration,
     create: bool,
 ) -> Result[StackMember, StackError] waits {
+    let saved = operator.decode_ask(root.begin) ?=> |_| StackInvalid("invalid root intent")
+    let incarnation = if create {
+        None
+    } else {
+        Some(subject.generation)
+    }
+    check_origins(store.identity(h.db), saved, incarnation) ?=> |e| StackStore(take e)
     if spec.name != subject.name || !matches_subject(h, subject) {
         return Error(StackConflict("root \(subject.name) has a stale group precondition"))
     }
@@ -376,7 +385,7 @@ fn stack_new_member(
             (Some(stack_selection(h, subject.name, g)?), take rec, clone(g.asset_manifest))
         },
         None => {
-            let Some(RegisterAsk(..)) = operator.decode_ask(root.begin) else {
+            if !create {
                 return Error(StackConflict("unknown stack root \(subject.name)"))
             }
             if let Some((kind, why)) = registration_policy_refusal(h, spec) {
@@ -385,17 +394,19 @@ fn stack_new_member(
             (None, list.new(), None)
         },
     }
-    let candidate_recipe: Bytes = match operator.decode_ask(root.begin) {
-        Some(BeginAsk(_, _, AttestedBegin(r), _, _, _, _)) => clone(r),
-        Some(BeginAsk(_, _, PublicationBegin(r), _, _, _, _)) => clone(r),
-        Some(RegisterAsk(_, _, AttestedInput(r), _, _, _, _)) => clone(r),
-        Some(RegisterAsk(_, _, PublicationInput(r), _, _, _, _)) => clone(r),
+    let publication = origin_submission(saved)
+    let fields = deploy_fields(take saved)
+    let candidate_recipe: Bytes = match fields {
+        BeginAsk(_, _, AttestedBegin(r), _, _, _, _) => clone(r),
+        BeginAsk(_, _, PublicationBegin(r), _, _, _, _) => clone(r),
+        RegisterAsk(_, _, AttestedInput(r), _, _, _, _) => clone(r),
+        RegisterAsk(_, _, PublicationInput(r), _, _, _, _) => clone(r),
         _ => list.new(),
     }
     let mut already_at = false
     let mut candidate: Option[operator.StackSelection] = None
-    if !root.job {
-        if let Some(BeginAsk(_, _, input, foreign, exec, _, _)) = operator.decode_ask(root.begin) {
+    if !root.job && !publication {
+        if let BeginAsk(_, _, input, foreign, exec, _, _) = fields {
             if let Ok(Some(g)) = group_row(h, subject.name) {
                 if option
                     .is_some(group_already_at(h, subject.name, g, input, foreign, exec, spec)) {
@@ -408,6 +419,7 @@ fn stack_new_member(
     Ok(StackMember(
         stack: string.from(name),
         name: string.from(subject.name),
+        begin: clone(root.begin),
         intent_digest: clone(root.intent_digest),
         dependencies: clone(root.dependencies),
         job: root.job,
@@ -449,6 +461,15 @@ fn stack_root_already_at(
         || spec.name != subject.name {
         return Error(StackInvalid("invalid root name or request ID"))
     }
+    if let Some(member) = stack_get(h, h.t.stack_members, id)? {
+        if member.begin != root.begin {
+            return Error(StackConflict("the stack request ID names a different saved intent"))
+        }
+    } else if let Some(row) = stack_request(h, id)? {
+        if row.begin != root.begin {
+            return Error(StackConflict("this request ID names another deploy"))
+        }
+    }
     if !matches_subject(h, subject) {
         return Ok(None)
     }
@@ -470,6 +491,15 @@ fn stack_root_already_at(
         return Error(StackRegistration(kind, take why))
     }
     Ok(group_already_at(h, subject.name, g, input, foreign, exec, spec))
+}
+
+fn stack_origins(plan: operator.StackPlan) -> bool {
+    for root in plan.roots {
+        if origin_intent(root.begin) {
+            return true
+        }
+    }
+    false
 }
 
 fn stack_save(
@@ -620,6 +650,7 @@ fn stack_save(
         let member = match stack_get(h, h.t.stack_members, id)? {
             Some(m) => {
                 if m.stack != plan.name
+                    || m.begin != root.begin
                     || m.intent_digest != root.intent_digest
                     || plan_bytes(m.dependencies) != plan_bytes(root.dependencies)
                     || m.job != root.job {
@@ -639,6 +670,7 @@ fn stack_save(
         previous: clone(plan.previous),
         parallel: plan.parallel,
         requests: take requests,
+        origins: stack_origins(plan),
         installation: take installation,
     )
     let made = {
@@ -784,8 +816,10 @@ fn stack_allow(
     if let Some(raw) = canonical {
         let name = match operator.decode_ask(raw) {
             Some(BeginAsk(_, target, ..))
+                | Some(OriginBeginAsk(_, target, ..))
                 | Some(RetireAsk(_, target, _)) => string.from(target.name),
-            Some(RegisterAsk(_, spec, ..)) => string.from(spec.name),
+            Some(RegisterAsk(_, spec, ..))
+                | Some(OriginRegisterAsk(_, spec, ..)) => string.from(spec.name),
             _ => return Error(StackInvalid("invalid stack request")),
         }
         if let Some(owner) = stack_get(h, h.t.install_members, name)? {
@@ -800,7 +834,7 @@ fn stack_allow(
         return Ok(None)
     }
     if let Some(raw) = canonical {
-        if digest_of(raw) != member.intent_digest {
+        if raw != member.begin || digest_of(raw) != member.intent_digest {
             return Error(StackConflict("the stack request ID names a different saved intent"))
         }
     }
@@ -1090,7 +1124,7 @@ fn stack_installed_receipt(
     }
     let mut member = found
     if option.is_none(member.candidate) {
-        if let Some(RegisterAsk(_, _, _, _, _, _, _)) = operator.decode_ask(row.begin) {
+        if let Some(RegisterAsk(_, _, _, _, _, _, _)) = decode_deploy(row.begin) {
             st(store.put(mut tx, t.stack_genesis, row.group.incarnation, clone(id)))?
         }
         let generation = match st(store.fetch(tx, t.wake, name))? {

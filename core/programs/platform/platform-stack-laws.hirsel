@@ -1755,3 +1755,175 @@ fn stack_restart_keeps_unanswered_job_cutover_unresolved(
     unplug(mut r2)
     Ok(())
 }
+
+fn origin_stack(raw: Bytes) -> operator.Ask {
+    StackSaveAsk(operator.StackPlan(
+        name: "site",
+        previous: None,
+        installation: None,
+        parallel: 1,
+        roots: [
+            operator.StackRoot(
+                begin: clone(raw),
+                intent_digest: digest_of(raw),
+                dependencies: list.new(),
+                job: false,
+            ),
+        ],
+    ))
+}
+
+fn stack_plain_bytes(mut r: Rig) waits {
+    let root = stack_law_create(
+        r,
+        "plain",
+        621,
+        "127.0.0.1:5666",
+        front_with("plain.example", Http(runner.edge_default_routes())),
+    )
+    let intent = clone(root.intent_digest)
+    send(
+        mut r,
+        61,
+        StackSaveAsk(operator.StackPlan(
+            name: "ordinary",
+            previous: None,
+            installation: None,
+            parallel: 1,
+            roots: [take root],
+        )),
+    )
+    let digest = stack_law_saved(r, 61)
+    let response = observe_answer(mut r, StackStatusAsk(clone(digest)))
+    let mut expected = plan_bytes((
+        20u32,
+        take digest,
+        true,
+        1u32,
+        "plain",
+        request_id(621),
+        take intent,
+    ))
+    list.append(mut expected, bytes_of(40, 0))
+    expect(plan_bytes(response) == expected, "ordinary stack status or receipt bytes changed")
+}
+
+@test
+fn origin_stack_reply_loss(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4)
+    stack_plain_bytes(mut r)
+    let ask = origin_control(mut r)
+    let raw = operator.ask_bytes(ask)
+    let stack = origin_stack(raw)
+    send(mut r, 11, stack)
+    expect(errored(r, 11, DeniedClass), "unpinned origin stack was saved")
+    origin_send(mut r, 12, stack)
+    let digest = stack_law_saved(r, 12)
+    let id = request_id(611)
+    send(mut r, 19, StatusAsk(clone(id)))
+    expect(errored(r, 19, DeniedClass), "unpinned lookup of a saved child")
+    let OriginBeginAsk(_, target, input, foreign, exec, spec, plan, _, _) = view ask else {
+        fail("missing stack intent")
+    }
+    let ordinary: operator.Ask = BeginAsk(
+        clone(id),
+        clone(target),
+        clone(input),
+        clone(foreign),
+        clone(exec),
+        clone(spec),
+        plan,
+    )
+    origin_send(mut r, 20, ordinary)
+    expect(errored(r, 20, ConflictClass) && admits(r) == 0, "saved origin lost to a plain request")
+    let origin = origin_fixture(store.identity(r.h.db), 1)
+    origin_send(mut r, 13, ask)
+    let Some(AdmittingPhase(a)) = phase_on(r, 13) else {
+        fail("stack child was not admitted")
+    }
+    stack_law_admit(mut r, a, "Clock")
+    let review = origin_plan(mut r, id, raw)
+    let approvals: operator.Ask = StackDecideAsk(
+        clone(digest),
+        [
+            operator.StackApproval(
+                request: clone(id),
+                digest: take review,
+                fates: runner.fate.none(),
+            ),
+        ],
+    )
+    send(mut r, 14, approvals)
+    expect(errored(r, 14, DeniedClass), "unpinned stack approval was accepted")
+    origin_send(mut r, 15, approvals)
+    hang_up(mut r, 13)
+    origin_send(mut r, 16, ask)
+    let Some(AdmittingPhase(b)) = phase_on(r, 16) else {
+        fail("approved origin did not resume")
+    }
+    stack_law_admit(mut r, b, "Clock")
+    let old = stack_law_prepare(mut r, "edge", b)
+    origin_absent(mut r, id, origin)
+    answer(mut r, old, CutInstalled(2, true))
+    let serving = last(r, "edge")
+    let mut recovered = restart(take r, 4)
+    send(mut recovered, 17, StackStatusAsk(clone(digest)))
+    expect(errored(recovered, 17, DeniedClass), "unpinned status exposed origin evidence")
+    let saved = origin_pin(recovered, StackStatusAsk(clone(digest)))
+    let StackStatusAnswer(_, true, receipts) = observe_answer(mut recovered, saved) else {
+        fail("lost the saved stack")
+    }
+    expect(
+        receipts[0].intent_digest == digest_of(raw) && receipts[0].request == id,
+        "stack dropped the child identity",
+    )
+    let Some(row) = origin_query(mut recovered, receipts[0].request, origin) else {
+        fail("lost installed origin after reply loss")
+    }
+    let Some(wire) = origin_query(mut recovered, id, origin_wire(origin)) else {
+        fail("lost the sibling origin")
+    }
+    let InstalledPhase(2, assembly, _) = view row.outcome else {
+        fail("wrong installed outcome")
+    }
+    let OriginBegin = row.operation else {
+        fail("wrong operation")
+    }
+    let OriginFront = row.role else {
+        fail("wrong role")
+    }
+    expect(
+        assembly == image_two()
+            && row.catalog == store.identity(recovered.h.db)
+            && row.request == id
+            && row.digest == operator.origin_digest(origin)
+            && plan_bytes(row.origin) == plan_bytes(origin)
+            && row.place == 1
+            && row.scope == operator.encode_horizon_scope(HorizonGroupScope("app", 6))
+            && row.predecessor.predecessor == Some(1)
+            && row.intent_digest == digest_of(raw)
+            && wire.digest == operator.origin_digest(origin_wire(origin))
+            && wire.intent_digest == row.intent_digest,
+        "receipt did not bind the reviewed installation",
+    )
+    let withdrawal = must(remove(mut recovered.h, "edge", Keep), "withdraw installed Front")
+    pump(mut recovered, take withdrawal)
+    finish(mut recovered, old, Code(0i32), None)
+    if !gone_row(recovered.h, "edge") {
+        finish(mut recovered, serving, Code(0i32), None)
+    }
+    expect(gone_row(recovered.h, "edge"), "retired Front still present")
+    add(mut recovered, "edge", "t")
+    let replacement = must(subject_of(recovered.h, "edge"), "replacement")
+    expect(replacement.generation != row.group.incarnation, "Front was not replaced")
+    let replay = origin_pin(recovered, ask)
+    send(mut recovered, 18, replay)
+    expect(
+        is_installed(phase_on(recovered, 18)) && admits(recovered) == 0,
+        "retry reactivated the publication",
+    )
+    let again = option.unwrap(origin_query(mut recovered, id, origin))
+    expect(plan_bytes(again) == plan_bytes(row), "retry changed historical evidence")
+    unplug(mut recovered)
+    Ok(())
+}
