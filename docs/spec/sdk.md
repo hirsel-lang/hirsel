@@ -777,10 +777,11 @@ Each entry has `module` (an array of decoded module path components) and
 `name` (the decoded function name). Together they give the export key from section 4. `identity` retains the full PROG-9 entry identity,
 including the instance and signature. `kind` is `compute`, `transact`,
 `query`, `granted`, `room`, or `event`. Every entry has `recovery`. For a transaction it is
-`recovered`, `unrecovered`, or `participating`. Other entries carry JSON null. `args_fp`, `result_fp`, and `revision` come from
-Describe. The launch's `n_place` and both fingerprints are decimal strings
-to preserve all 64 bits. `digest`, `identity`, and `revision` are arrays of
-byte integers.
+`recovered`, `unrecovered`, or `participating`. Other entries carry JSON null.
+Every entry carries its reply limit in bytes as `reply_max`. Like `args_fp`,
+`result_fp`, and `revision`, it comes from Describe. The launch's `n_place`,
+both fingerprints, and `reply_max` are decimal strings to preserve all 64 bits.
+`digest`, `identity`, and `revision` are arrays of byte integers.
 
 An entry's `args` and `result` are codec ASTs. For a query, `result` is the
 query's value codec, and its `slots` array supplies the rest of the query
