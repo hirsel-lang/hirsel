@@ -155,6 +155,7 @@ fn retained_serve_entry_releases_its_wire_debit() {
 
 #[test]
 fn streaming_verify_bounds_live_decoded_bytes_and_formats_rich_limit_context() {
+    publication::debit_limits();
     let mut type_defs = String::from("type t0 = own \"app@1/main/T0\" { v: u64 }\n");
     for i in 1..48 {
         writeln!(
@@ -719,6 +720,7 @@ fn resident_admission_rereads_each_cached_loose_object() {
 
 #[test]
 fn packed_closure_and_inline_groups_collapse_objects_and_bytes_with_exact_refusals() {
+    publication::packed_inline();
     use hirsel_core_ir::address::{Group, Member};
     use hirsel_core_ir::normal::PackedClosureBuilder;
     use hirsel_core_ir::release_recipe::InlineGroup;

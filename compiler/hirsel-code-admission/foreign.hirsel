@@ -1,0 +1,310 @@
+pub type ForeignLeaf {
+    module: String,
+    symbols: String,
+    code: ForeignCode,
+    functions: List[(Identity, String)],
+}
+
+pub type ForeignCode =
+    Native(thread: u8, targets: List[ForeignTarget])
+    | Wasm(module: ObjectRef, imports: Imports)
+
+pub type ForeignTarget {
+    target: String,
+    archive: ObjectRef,
+    system: List[String],
+}
+
+pub type Import {
+    namespace: String,
+    field: String,
+    params: Bytes,
+    result: u8,
+    requesting: bool,
+    target: MemberBinding,
+}
+
+pub type Allocator {
+    slot: u32,
+    heap_base: String,
+    start: u32,
+    end: u64,
+    alignment: u32,
+    place_inputs: bool,
+    grow: bool,
+}
+
+pub type Imports {
+    state: Option[String],
+    rows: List[Import],
+    instances: u8,
+    memory: String,
+    initialize: String,
+    loans: String,
+    exports: List[(String, String)],
+    results: List[(String, u8, u32)],
+    imported: Option[(String, String, u32, u32)],
+    allocator: Option[Allocator],
+}
+
+fn bit(raw: Bytes, mut at: u64, why: String) -> Result[bool, AdmissionError] {
+    match byte(raw, mut at)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Error(Malformed(string.from(why))),
+    }
+}
+
+fn wasm_flag(raw: Bytes, mut at: u64) -> Result[bool, AdmissionError] {
+    bit(raw, mut at, "invalid Wasm binding flag")
+}
+
+fn import_rows(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[Import], AdmissionError] {
+    let n = vector(raw, mut at, d, 3)?
+    let mut out: List[Import] = list.new()
+    for i in 0u64 .. n {
+        let namespace = text(raw, mut at, mut d)?
+        let field = text(raw, mut at, mut d)?
+        let len = count(raw, mut at)?
+        let from = span(raw, mut at, len)?
+        let params = list.slice(raw, from, at)
+        for tag in params {
+            if tag == 0 || tag > 6 {
+                return Error(Malformed("invalid contained lane"))
+            }
+        }
+        let result_tag = byte(raw, mut at)?
+        if result_tag > 6 {
+            return Error(Malformed("invalid contained lane"))
+        }
+        let requesting = bit(raw, mut at, "invalid contained request authority")?
+        let target = member_binding(raw, mut at, mut d, 3)?
+        row(mut d, i, 168)?
+        list.push(mut out, Import(
+            namespace: take namespace, field: take field, params: clone(params), result: result_tag,
+            requesting: requesting, target: take target,
+        ))
+    }
+    Ok(take out)
+}
+
+fn wasm_exports(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[(String, String)], AdmissionError] {
+    let n = vector(raw, mut at, d, 3)?
+    let mut out: List[(String, String)] = list.new()
+    let mut sorted = true
+    for i in 0u64 .. n {
+        let name = text(raw, mut at, mut d)?
+        let symbol = text(raw, mut at, mut d)?
+        if name == "" || symbol == "" {
+            return Error(Malformed("empty Wasm export binding"))
+        }
+        if i > 0 {
+            let (last, _) = view out[i - 1]
+            sorted = sorted && last < name
+        }
+        row(mut d, i, 48)?
+        list.push(mut out, (take name, take symbol))
+    }
+    if !sorted {
+        return Error(Malformed("unordered Wasm export map"))
+    }
+    Ok(take out)
+}
+
+fn wasm_results(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[(String, u8, u32)], AdmissionError] {
+    let n = vector(raw, mut at, d, 3)?
+    let mut out: List[(String, u8, u32)] = list.new()
+    let mut sorted = true
+    for i in 0u64 .. n {
+        let name = text(raw, mut at, mut d)?
+        if name == "" {
+            return Error(Malformed("empty Wasm byte result name"))
+        }
+        let layout = byte(raw, mut at)?
+        if layout > 1 {
+            return Error(Malformed("invalid Wasm byte result layout"))
+        }
+        let cap: u32 = list.word_le(raw, span(raw, mut at, 4)?)
+        if i > 0 {
+            let (last, _, _) = view out[i - 1]
+            sorted = sorted && last < name
+        }
+        row(mut d, i, 32)?
+        list.push(mut out, (take name, layout, cap))
+    }
+    if !sorted {
+        return Error(Malformed("unordered Wasm byte results"))
+    }
+    Ok(take out)
+}
+
+fn imports(raw: Bytes, mut at: u64, mut d: Debit) -> Result[Imports, AdmissionError] {
+    let revision = count(raw, mut at)?
+    let abi = count(raw, mut at)?
+    let meter = count(raw, mut at)?
+    if revision != 4 || abi != 4 || meter != 1 {
+        return Error(Malformed("unsupported contained import table revision"))
+    }
+    let has_state = bit(raw, mut at, "unsupported contained host state")?
+    let state = if has_state { Some(text(raw, mut at, mut d)?) } else { None }
+    let rows = import_rows(raw, mut at, mut d)?
+    if has_state && list.is_empty(rows) {
+        return Error(Malformed("an import-free contained module has host state"))
+    }
+    let instances = byte(raw, mut at)?
+    if instances > 2 {
+        return Error(Malformed("invalid contained instance mode"))
+    }
+    let memory = text(raw, mut at, mut d)?
+    let initialize = text(raw, mut at, mut d)?
+    let loans = text(raw, mut at, mut d)?
+    let names = wasm_exports(raw, mut at, mut d)?
+    let results = wasm_results(raw, mut at, mut d)?
+    let imported = if wasm_flag(raw, mut at)? {
+        let namespace = text(raw, mut at, mut d)?
+        let field = text(raw, mut at, mut d)?
+        let initial = index(raw, mut at)?
+        let maximum = index(raw, mut at)?
+        Some((take namespace, take field, initial, maximum))
+    } else {
+        None
+    }
+    let allocator = if wasm_flag(raw, mut at)? {
+        let slot = index(raw, mut at)?
+        let heap = text(raw, mut at, mut d)?
+        let start = index(raw, mut at)?
+        let end = number(raw, mut at)?
+        let align = index(raw, mut at)?
+        let place = wasm_flag(raw, mut at)?
+        let grow = wasm_flag(raw, mut at)?
+        if place && loans != "" {
+            return Error(Malformed("conflicting loan allocators"))
+        }
+        Some(Allocator(slot: slot, heap_base: take heap, start: start, end: end, alignment: align, place_inputs: place, grow: grow))
+    } else {
+        None
+    }
+    Ok(Imports(
+        state: take state, rows: take rows, instances: instances, memory: take memory,
+        initialize: take initialize, loans: take loans, exports: take names, results: take results,
+        imported: take imported, allocator: take allocator,
+    ))
+}
+
+fn targets(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[ForeignTarget], AdmissionError] {
+    let n = vector(raw, mut at, d, 3)?
+    let mut out: List[ForeignTarget] = list.new()
+    for i in 0u64 .. n {
+        let target = text(raw, mut at, mut d)?
+        if target == "" || string.byte_len(target) > 64 {
+            return Error(Malformed("invalid foreign target"))
+        }
+        for b in string.as_bytes(target) {
+            if !((b >= b'a' && b <= b'z') || digit(b) || b == b'_' || b == b'.' || b == b'-') {
+                return Error(Malformed("invalid foreign target"))
+            }
+        }
+        if i > 0 && out[i - 1].target >= target {
+            return Error(Malformed("unordered foreign targets"))
+        }
+        let archive = object_ref(raw, mut at)?
+        let libs = vector(raw, mut at, d, 4)?
+        let mut system: List[String] = list.new()
+        for j in 0u64 .. libs {
+            let library = text(raw, mut at, mut d)?
+            if library == "" {
+                return Error(Malformed("empty foreign system library"))
+            }
+            if j > 0 && system[j - 1] >= library {
+                return Error(Malformed("unordered foreign system libraries"))
+            }
+            row(mut d, j, 24)?
+            list.push(mut system, take library)
+        }
+        row(mut d, i, 88)?
+        list.push(mut out, ForeignTarget(target: take target, archive: take archive, system: take system))
+    }
+    Ok(take out)
+}
+
+fn in_module(path: String, parent: String) -> bool {
+    let name = string.as_bytes(path)
+    let n = string.byte_len(parent)
+    if list.len(name) <= n || name[n] != b'/' || list.slice(name, 0, n) != string.as_bytes(parent) {
+        return false
+    }
+    for i in n + 1 .. list.len(name) {
+        if name[i] == b'/' {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_prefix(name: String) -> bool {
+    let s = string.as_bytes(name)
+    if list.is_empty(s) || list.len(s) > 32 || !alpha(s[0]) {
+        return false
+    }
+    for b in s {
+        if !alpha(b) && !digit(b) && b != b'_' {
+            return false
+        }
+    }
+    true
+}
+
+fn foreign_modules(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[ForeignLeaf], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out: List[ForeignLeaf] = list.new()
+    let mut prior = (at, at)
+    for i in 0u64 .. n {
+        let start = at
+        let path = definition(raw, mut at, mut d)?
+        let (lo, hi) = prior
+        if i > 0 && list.compare_bytes(list.slice(raw, lo, hi), list.slice(raw, start, at)) != Less {
+            return Error(Malformed("unordered foreign modules"))
+        }
+        prior = (start, at)
+        let symbols = text(raw, mut at, mut d)?
+        let tag = byte(raw, mut at)?
+        if !(tag == 1 && symbols == "") && !valid_prefix(symbols) {
+            return Error(Malformed("invalid foreign symbol prefix"))
+        }
+        let code = match tag {
+            0 => {
+                let thread = byte(raw, mut at)?
+                if thread > 2 {
+                    return Error(Malformed("invalid foreign thread"))
+                }
+                Native(thread: thread, targets: targets(raw, mut at, mut d)?)
+            },
+            1 => {
+                let obj = object_ref(raw, mut at)?
+                Wasm(module: take obj, imports: imports(raw, mut at, mut d)?)
+            },
+            _ => return Error(Malformed("invalid foreign containment")),
+        }
+        let len = vector(raw, mut at, d, 3)?
+        let mut functions: List[(Identity, String)] = list.new()
+        let mut previous = (at, at)
+        for j in 0u64 .. len {
+            let from = at
+            let id = identity(raw, mut at, mut d, 3)?
+            let (a, b) = previous
+            if j > 0 && list.compare_bytes(list.slice(raw, a, b), list.slice(raw, from, at)) != Less {
+                return Error(Malformed("unordered foreign functions"))
+            }
+            previous = (from, at)
+            if !in_module(id.definition, path) {
+                return Error(Malformed("foreign function outside its module"))
+            }
+            let signature = text(raw, mut at, mut d)?
+            row(mut d, j, 80)?
+            list.push(mut functions, (take id, take signature))
+        }
+        row(mut d, i, 376)?
+        list.push(mut out, ForeignLeaf(module: take path, symbols: take symbols, code: take code, functions: take functions))
+    }
+    Ok(take out)
+}

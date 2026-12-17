@@ -1,0 +1,575 @@
+pub type ObjectRef {
+    hash: Inline[u8, 32],
+    len: u64,
+}
+
+pub type BodyRef {
+    body: ObjectRef,
+    annex: ObjectRef,
+    pack: u64,
+}
+
+pub type Identity {
+    definition: String,
+    dictionaries: List[String],
+    closures: List[Inline[u8, 32]],
+}
+
+pub type MemberBinding {
+    identity: Identity,
+    address: Inline[u8, 32],
+}
+
+pub type Role = Program | Place(List[MemberBinding]) | Replay | Publish
+
+pub type Export {
+    name: String,
+    role: Role,
+    target: MemberBinding,
+    signature: Inline[u8, 32],
+}
+
+pub type Binding = Internal(u32) | External(Inline[u8, 32]) | Builtin(u32) | Value(Inline[u8, 32])
+
+pub type GroupMember {
+    body: Inline[u8, 32],
+    slots: List[Binding],
+}
+
+pub type Grant {
+    ordinal: u32,
+    kind: u8,
+    values: List[String],
+    archive: Option[ObjectRef],
+    policy: Option[Inline[u8, 32]],
+}
+
+pub type Launch {
+    backend: u8,
+    target: String,
+    root_limit: u64,
+    n_place: u64,
+    unit: bool,
+    exit_status: bool,
+    accepts_place_links: bool,
+    grants: List[Grant],
+    sizing: Option[Bytes],
+}
+
+pub type Recipe {
+    exports: List[Export],
+    groups: List[ObjectRef],
+    inline_groups: List[(Inline[u8, 32], GroupMember)],
+    packs: List[ObjectRef],
+    bodies: List[BodyRef],
+    sources: List[(String, Inline[u8, 32])],
+    values: List[ObjectRef],
+    foreign_modules: List[ForeignLeaf],
+    archives: List[ObjectRef],
+    root_reaches_native: bool,
+    opaque_spawns: List[Identity],
+    toolchain: List[(String, String)],
+    prepared: List[Inline[u8, 32]],
+    launch: Launch,
+}
+
+fn object_ref(raw: Bytes, mut at: u64) -> Result[ObjectRef, AdmissionError] {
+    let h = digest(raw, mut at)?
+    Ok(ObjectRef(hash: h, len: number(raw, mut at)?))
+}
+
+fn alpha(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+}
+
+fn digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn version_ok(data: Bytes) -> bool {
+    if list.is_empty(data) || (list.len(data) > 1 && data[0] == b'0') {
+        return false
+    }
+    for b in data {
+        if !digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+fn hex_nibble(b: u8) -> Result[u8, AdmissionError] {
+    if digit(b) {
+        return Ok(b - b'0')
+    }
+    let lower = b | 32
+    if lower >= b'a' && lower <= b'f' {
+        return Ok(lower - b'a' + 10)
+    }
+    Error(Malformed("bad path escape"))
+}
+
+fn path_part(data: Bytes, mut d: Debit) -> Result[bool, AdmissionError] {
+    charge(mut d, list.len(data))?
+    let mut decoded: Bytes = list.new()
+    let mut canonical = true
+    let mut at = 0u64
+    while at < list.len(data) {
+        let b = data[at]
+        at += 1
+        if b == b'%' {
+            if list.len(data) - at < 2 {
+                return Error(Malformed("bad path escape"))
+            }
+            let v = (hex_nibble(data[at])? << 4) | hex_nibble(data[at + 1])?
+            if data[at] >= b'a' || data[at + 1] >= b'a' || alpha(v) || digit(v) || v == b'_' {
+                canonical = false
+            }
+            list.push(mut decoded, v)
+            at += 2
+        } else {
+            if !(alpha(b) || digit(b) || b == b'_') {
+                canonical = false
+            }
+            list.push(mut decoded, b)
+        }
+    }
+    if !string.is_utf8(decoded) {
+        return Error(Malformed("invalid path UTF-8"))
+    }
+    Ok(canonical)
+}
+
+fn definition(raw: Bytes, mut at: u64, mut d: Debit) -> Result[String, AdmissionError] {
+    let name = text(raw, mut at, mut d)?
+    check_definition(string.as_bytes(name), mut d)?
+    Ok(take name)
+}
+
+fn check_definition(data: Bytes, mut d: Debit) -> Result[(), AdmissionError] {
+    let n = list.len(data)
+    let mut sep = 0u64
+    while sep < n && data[sep] != b'@' {
+        sep += 1
+    }
+    if sep == n {
+        return Error(Malformed("missing package version"))
+    }
+    let mut slash = sep + 1
+    while slash < n && data[slash] != b'/' {
+        slash += 1
+    }
+    if slash == n {
+        return Error(Malformed("missing item name"))
+    }
+    let mut canonical = true
+    let mut start = slash + 1
+    let mut parts = 0u64
+    for end in slash + 1 .. n + 1 {
+        if end == n || data[end] == b'/' {
+            row(mut d, parts, 24)?
+            parts += 1
+            if !path_part(list.slice(data, start, end), mut d)? {
+                canonical = false
+            }
+            start = end + 1
+        }
+    }
+    charge(mut d, slash - sep - 1)?
+    let package_ok = path_part(list.slice(data, 0, sep), mut d)?
+    let scratch = int.saturating_add(int.saturating_mul(n, 4), 8)
+    charge(mut d, scratch)?
+    d.decoded -= scratch
+    if !canonical || !package_ok || !version_ok(list.slice(data, sep + 1, slash)) {
+        return Error(Malformed("noncanonical definition identity"))
+    }
+    Ok(())
+}
+
+fn strings(raw: Bytes, mut at: u64, mut d: Debit, level: u64) -> Result[List[String], AdmissionError] {
+    let mut out: List[String] = list.new()
+    let n = vector(raw, mut at, d, level)?
+    for i in 0u64 .. n {
+        let s = text(raw, mut at, mut d)?
+        row(mut d, i, 24)?
+        list.push(mut out, take s)
+    }
+    Ok(take out)
+}
+
+fn identity(raw: Bytes, mut at: u64, mut d: Debit, level: u64) -> Result[Identity, AdmissionError] {
+    let path = definition(raw, mut at, mut d)?
+    let dicts = strings(raw, mut at, mut d, level + 1)?
+    let n = vector(raw, mut at, d, level + 1)?
+    let mut closures: List[Inline[u8, 32]] = list.new()
+    for i in 0u64 .. n {
+        let h = digest(raw, mut at)?
+        row(mut d, i, 32)?
+        list.push(mut closures, h)
+    }
+    Ok(Identity(definition: take path, dictionaries: take dicts, closures: take closures))
+}
+
+fn member_binding(raw: Bytes, mut at: u64, mut d: Debit, level: u64) -> Result[MemberBinding, AdmissionError] {
+    let id = identity(raw, mut at, mut d, level)?
+    Ok(MemberBinding(identity: take id, address: digest(raw, mut at)?))
+}
+
+fn role(raw: Bytes, mut at: u64, mut d: Debit) -> Result[Role, AdmissionError] {
+    match byte(raw, mut at)? {
+        0 => match byte(raw, mut at)? {
+            0 => Ok(Program),
+            1 => {
+                charge(mut d, 352)?
+                let mut links: List[MemberBinding] = list.new()
+                for _ in 0u64 .. 4 {
+                    list.push(mut links, member_binding(raw, mut at, mut d, 2)?)
+                }
+                Ok(Place(take links))
+            },
+            _ => Error(Unsupported("Serve variant")),
+        },
+        1 => Ok(Replay),
+        2 => Ok(Publish),
+        _ => Error(Unsupported("export role")),
+    }
+}
+
+fn exports(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[Export], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out: List[Export] = list.new()
+    for i in 0u64 .. n {
+        let name = text(raw, mut at, mut d)?
+        if name == "" {
+            return Error(Malformed("empty export name"))
+        }
+        if i > 0 && out[i - 1].name > name {
+            return Error(Malformed("unordered exports"))
+        }
+        let r = role(raw, mut at, mut d)?
+        let target = member_binding(raw, mut at, mut d, 2)?
+        let signature = digest(raw, mut at)?
+        row(mut d, i, 160)?
+        list.push(mut out, Export(name: take name, role: take r, target: take target, signature: signature))
+    }
+    Ok(take out)
+}
+
+fn hash_order(a: Inline[u8, 32], b: Inline[u8, 32]) -> Order {
+    for i in 0u64 .. 32 {
+        if a[i] != b[i] {
+            return order.compare(a[i], b[i])
+        }
+    }
+    Equal
+}
+
+fn refs(raw: Bytes, mut at: u64, mut d: Debit, why: String) -> Result[List[ObjectRef], AdmissionError] {
+    let mut out: List[ObjectRef] = list.new()
+    let n = vector(raw, mut at, d, 2)?
+    for i in 0u64 .. n {
+        let obj = object_ref(raw, mut at)?
+        if i > 0 && hash_order(out[i - 1].hash, obj.hash) != Less {
+            return Error(Malformed(string.from(why)))
+        }
+        row(mut d, i, 40)?
+        list.push(mut out, take obj)
+    }
+    Ok(take out)
+}
+
+fn group_member(raw: Bytes, mut at: u64, mut d: Debit, single: bool) -> Result[GroupMember, AdmissionError] {
+    let body = digest(raw, mut at)?
+    let n = count(raw, mut at)?
+    edges(mut d, n)?
+    depth(d, 3)?
+    let mut slots: List[Binding] = list.new()
+    for i in 0u64 .. n {
+        let slot = match byte(raw, mut at)? {
+            0 => {
+                let idx = index(raw, mut at)?
+                if single {
+                    return Error(Malformed("inline group may not carry internal binding"))
+                }
+                Internal(idx)
+            },
+            1 => External(digest(raw, mut at)?),
+            2 => {
+                let v: u32 = list.word_le(raw, span(raw, mut at, 4)?)
+                Builtin(v)
+            },
+            3 => Value(digest(raw, mut at)?),
+            _ => return Error(Malformed("unknown group binding tag")),
+        }
+        row(mut d, i, 36)?
+        list.push(mut slots, take slot)
+    }
+    Ok(GroupMember(body: body, slots: take slots))
+}
+
+fn inline_groups(raw: Bytes, mut at: u64, mut d: Debit, loose: List[ObjectRef]) -> Result[List[(Inline[u8, 32], GroupMember)], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out: List[(Inline[u8, 32], GroupMember)] = list.new()
+    let mut j = 0u64
+    for i in 0u64 .. n {
+        let h = digest(raw, mut at)?
+        if i > 0 {
+            let (last, _) = view out[i - 1]
+            if hash_order(last, h) != Less {
+                return Error(Malformed("unordered inline group references"))
+            }
+        }
+        while j < list.len(loose) && hash_order(loose[j].hash, h) == Less {
+            j += 1
+        }
+        if j < list.len(loose) && loose[j].hash == h {
+            return Error(Malformed("duplicate group hash across loose and inline"))
+        }
+        members(mut d, 1)?
+        let start = at
+        let member = group_member(raw, mut at, mut d, true)?
+        if hash_parts("hirsel.code-group.v2", b"HIRGROUP\x00\x02\x00\x01", list.slice(raw, start, at)) != h {
+            return Error(Malformed("inline group hash mismatch"))
+        }
+        row(mut d, i, 88)?
+        list.push(mut out, (h, take member))
+    }
+    Ok(take out)
+}
+
+fn bodies(raw: Bytes, mut at: u64, mut d: Debit, packs: u64) -> Result[List[BodyRef], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out: List[BodyRef] = list.new()
+    for i in 0u64 .. n {
+        let body = object_ref(raw, mut at)?
+        if i > 0 && hash_order(out[i - 1].body.hash, body.hash) != Less {
+            return Error(Malformed("unordered body references"))
+        }
+        let annex = object_ref(raw, mut at)?
+        let pack = number(raw, mut at)?
+        if pack > 0x100000000 {
+            return Error(Malformed("body pack index exceeds u32"))
+        }
+        if pack > packs {
+            return Error(Malformed("body pack index out of range"))
+        }
+        row(mut d, i, 88)?
+        list.push(mut out, BodyRef(body: take body, annex: take annex, pack: pack))
+    }
+    Ok(take out)
+}
+
+fn source_rows(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[(String, Inline[u8, 32])], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out: List[(String, Inline[u8, 32])] = list.new()
+    for i in 0u64 .. n {
+        let path = text(raw, mut at, mut d)?
+        if path == "" {
+            return Error(Malformed("unordered source rows"))
+        }
+        if i > 0 {
+            let (prior, _) = view out[i - 1]
+            if prior >= path {
+                return Error(Malformed("unordered source rows"))
+            }
+        }
+        let h = digest(raw, mut at)?
+        row(mut d, i, 48)?
+        list.push(mut out, (take path, h))
+    }
+    Ok(take out)
+}
+
+fn ascending(raw: Bytes, previous: u64, start: u64, end: u64) -> bool {
+    previous == start || list.compare_bytes(list.slice(raw, previous, start), list.slice(raw, start, end)) == Less
+}
+
+fn spawns(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[Identity], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut prev = at
+    let mut out: List[Identity] = list.new()
+    for i in 0u64 .. n {
+        let start = at
+        let id = identity(raw, mut at, mut d, 2)?
+        if !ascending(raw, prev, start, at) {
+            return Error(Malformed("unordered opaque spawns"))
+        }
+        prev = start
+        row(mut d, i, 56)?
+        list.push(mut out, take id)
+    }
+    Ok(take out)
+}
+
+fn packages(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[(String, String)], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out: List[(String, String)] = list.new()
+    for i in 0u64 .. n {
+        let name = text(raw, mut at, mut d)?
+        let version = text(raw, mut at, mut d)?
+        if name == "" || !version_ok(string.as_bytes(version)) {
+            return Error(Malformed("invalid toolchain package"))
+        }
+        if i > 0 {
+            let (prior, major) = view out[i - 1]
+            if prior > name || (prior == name && major >= version) {
+                return Error(Malformed("unordered toolchain packages"))
+            }
+        }
+        row(mut d, i, 48)?
+        list.push(mut out, (take name, take version))
+    }
+    Ok(take out)
+}
+
+fn prepared_inputs(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[Inline[u8, 32]], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out: List[Inline[u8, 32]] = list.new()
+    for i in 0u64 .. n {
+        let h = digest(raw, mut at)?
+        if i > 0 && hash_order(out[i - 1], h) != Less {
+            return Error(Malformed("unordered prepared library inputs"))
+        }
+        row(mut d, i, 32)?
+        list.push(mut out, h)
+    }
+    Ok(take out)
+}
+
+fn grant_name(name: String, pool: bool) -> bool {
+    let s = string.as_bytes(name)
+    if list.is_empty(s) || (!pool && (list.len(s) > 64 || s[0] < b'a' || s[0] > b'z')) {
+        return false
+    }
+    for b in s {
+        if !(digit(b) || (b >= b'a' && b <= b'z') || b == b'_' || (pool && (alpha(b) || b == b'.' || b == b'-'))) {
+            return false
+        }
+    }
+    true
+}
+
+fn exec_values(values: List[String]) -> bool {
+    if list.len(values) < 2 {
+        return false
+    }
+    for i in 0u64 .. list.len(values) {
+        if values[i] == "" {
+            return false
+        }
+        for b in string.as_bytes(values[i]) {
+            if b == 0 || (i > 0 && (b == b' ' || b == b',')) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn grants(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[Grant], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out: List[Grant] = list.new()
+    for i in 0u64 .. n {
+        let ordinal = index(raw, mut at)?
+        if i > 0 && out[i - 1].ordinal >= ordinal {
+            return Error(Malformed("unordered grant ordinals"))
+        }
+        let kind = byte(raw, mut at)?
+        if kind > 24 {
+            return Error(Malformed("unknown grant kind tag"))
+        }
+        let args = strings(raw, mut at, mut d, 3)?
+        let argc = list.len(args)
+        if kind == 16 && (argc != 1 || !grant_name(args[0], true)) {
+            return Error(Malformed("a Loader grant takes one pool name"))
+        }
+        if kind == 22 && (argc != 2 || args[0] == "" || !grant_name(args[1], false)) {
+            return Error(Malformed("a ChildCall grant takes a class and entry name"))
+        }
+        if kind == 21 && argc > 0 && (argc != 1 || !grant_name(args[0], false)) {
+            return Error(Malformed("a Hub grant takes one entry name"))
+        }
+        if kind == 12 && (argc != 1 || args[0] == "") {
+            return Error(Malformed("a Foreign grant takes one interface"))
+        }
+        let archive = if kind == 12 && flag(raw, mut at)? {
+            Some(object_ref(raw, mut at)?)
+        } else {
+            None
+        }
+        let policy = if kind == 13 && argc > 0 {
+            if !exec_values(args) {
+                return Error(Malformed("invalid Exec launch request"))
+            }
+            Some(digest(raw, mut at)?)
+        } else {
+            None
+        }
+        row(mut d, i, 112)?
+        list.push(mut out, Grant(ordinal: ordinal, kind: kind, values: take args, archive: take archive, policy: policy))
+    }
+    Ok(take out)
+}
+
+fn launch(raw: Bytes, mut at: u64, mut d: Debit) -> Result[Launch, AdmissionError] {
+    let backend = byte(raw, mut at)?
+    if backend > 1 {
+        return Error(Malformed("unknown recipe backend tag"))
+    }
+    let target = text(raw, mut at, mut d)?
+    let root_limit: u64 = list.word_le(raw, span(raw, mut at, 8)?)
+    let n_place: u64 = list.word_le(raw, span(raw, mut at, 8)?)
+    let unit = flag(raw, mut at)?
+    let status = flag(raw, mut at)?
+    if unit && status {
+        return Error(Malformed("a unit entry cannot carry Exit status"))
+    }
+    let links = flag(raw, mut at)?
+    let assigned = grants(raw, mut at, mut d)?
+    let sizing: Option[Bytes] = match byte(raw, mut at)? {
+        0 => None,
+        1 => {
+            let len = number(raw, mut at)?
+            if len > 2097152 {
+                return Error(Malformed("sizing evidence exceeds its byte bound"))
+            }
+            charge(mut d, len)?
+            let start = span(raw, mut at, len)?
+            Some(clone(list.slice(raw, start, at)))
+        },
+        _ => return Error(Malformed("invalid sizing evidence option")),
+    }
+    Ok(Launch(
+        backend: backend, target: take target, root_limit: root_limit, n_place: n_place,
+        unit: unit, exit_status: status, accepts_place_links: links, grants: take assigned, sizing: take sizing,
+    ))
+}
+
+fn decode_recipe(raw: Bytes, mut d: Debit) -> Result[Recipe, AdmissionError] {
+    let mut at = header(raw, b"HIRRECIP\x00\x11\x00", d)?
+    let form: u16 = list.word_le(raw, span(raw, mut at, 2)?)
+    if form != 14 {
+        return Error(Unsupported("recipe normal-form version. Republish from source"))
+    }
+    let published = exports(raw, mut at, mut d)?
+    let groups = refs(raw, mut at, mut d, "unordered group references")?
+    let singles = inline_groups(raw, mut at, mut d, groups)?
+    let packs = refs(raw, mut at, mut d, "unordered pack references")?
+    let pairs = bodies(raw, mut at, mut d, list.len(packs))?
+    let sources = source_rows(raw, mut at, mut d)?
+    let values = refs(raw, mut at, mut d, "unordered value references")?
+    let foreign_rows = foreign_modules(raw, mut at, mut d)?
+    let archives = refs(raw, mut at, mut d, "unordered foreign archives")?
+    let native = flag(raw, mut at)?
+    let opaque_rows = spawns(raw, mut at, mut d)?
+    let tools = packages(raw, mut at, mut d)?
+    let prepared = prepared_inputs(raw, mut at, mut d)?
+    let spec = launch(raw, mut at, mut d)?
+    finish(raw, at)?
+    Ok(Recipe(
+        exports: take published, groups: take groups, inline_groups: take singles, packs: take packs,
+        bodies: take pairs, sources: take sources, values: take values, foreign_modules: take foreign_rows,
+        archives: take archives, root_reaches_native: native, opaque_spawns: take opaque_rows,
+        toolchain: take tools, prepared: take prepared, launch: take spec,
+    ))
+}

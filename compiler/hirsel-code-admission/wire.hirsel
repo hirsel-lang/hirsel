@@ -1,0 +1,210 @@
+pub type Limits {
+    recipe_bytes: u64,
+    closure_objects: u64,
+    object_bytes: u64,
+    decoded_bytes: u64,
+    members: u64,
+    edges: u64,
+    nesting: u64,
+}
+
+pub type Key: key {
+    kind: u8,
+    digest: Inline[u8, 32],
+}
+
+pub type Ceiling = RecipeBytes | ClosureObjects | ObjectBytes | DecodeBytes | Members | Edges | Nesting
+
+pub type AdmissionError =
+    Malformed(String)
+    | Unsupported(String)
+    | Hash(Inline[u8, 32])
+    | Missing(Inline[u8, 32])
+    | Extra(Inline[u8, 32])
+    | Io(stdin.StdinError)
+    | Limit(
+        which: Ceiling,
+        recipe: Option[Inline[u8, 32]],
+        kind: Option[u8],
+        hash: Option[Inline[u8, 32]],
+        used: Option[u64],
+        cap: Option[u64],
+    )
+
+pub type Debit {
+    limits: Limits,
+    root: Inline[u8, 32],
+    object: Option[Key],
+    decoded: u64,
+    members: u64,
+    slots: u64,
+}
+
+pub fn debit(limits: Limits, root: Inline[u8, 32]) -> Debit {
+    Debit(limits: clone(limits), root: root, object: None, decoded: 0, members: 0, slots: 0)
+}
+
+fn over(d: Debit, take which: Ceiling, used: u64, cap: u64) -> AdmissionError {
+    let (kind, hash): (Option[u8], Option[Inline[u8, 32]]) = match d.object {
+        None => (None, None),
+        Some(k) => (Some(k.kind), Some(k.digest)),
+    }
+    Limit(which: take which, recipe: Some(d.root), kind: kind, hash: hash, used: Some(used), cap: Some(cap))
+}
+
+fn charge(mut d: Debit, n: u64) -> Result[(), AdmissionError] {
+    if n > d.limits.decoded_bytes - d.decoded {
+        return Error(over(d, DecodeBytes, int.saturating_add(d.decoded, n), d.limits.decoded_bytes))
+    }
+    d.decoded += n
+    Ok(())
+}
+
+fn members(mut d: Debit, n: u64) -> Result[(), AdmissionError] {
+    if n > d.limits.members - d.members {
+        return Error(over(d, Members, int.saturating_add(d.members, n), d.limits.members))
+    }
+    d.members += n
+    Ok(())
+}
+
+fn edges(mut d: Debit, n: u64) -> Result[(), AdmissionError] {
+    if n > d.limits.edges - d.slots {
+        return Error(over(d, Edges, int.saturating_add(d.slots, n), d.limits.edges))
+    }
+    d.slots += n
+    Ok(())
+}
+
+fn depth(d: Debit, n: u64) -> Result[(), AdmissionError] {
+    if n > d.limits.nesting {
+        return Error(over(d, Nesting, n, d.limits.nesting))
+    }
+    Ok(())
+}
+
+// The decoder charges both buffers during growth, then refunds the old one.
+fn row(mut d: Debit, i: u64, width: u64) -> Result[(), AdmissionError] {
+    if i == 0 {
+        charge(mut d, width)?
+    } else if (i & (i - 1)) == 0 {
+        let old = int.saturating_mul(i, width)
+        charge(mut d, int.saturating_mul(old, 2))?
+        d.decoded -= old
+    }
+    Ok(())
+}
+
+fn span(raw: Bytes, mut at: u64, n: u64) -> Result[u64, AdmissionError] {
+    if n > list.len(raw) - at {
+        return Error(Malformed("truncated normal form"))
+    }
+    let from = at
+    at += n
+    Ok(from)
+}
+
+fn byte(raw: Bytes, mut at: u64) -> Result[u8, AdmissionError] {
+    Ok(raw[span(raw, mut at, 1)?])
+}
+
+fn flag(raw: Bytes, mut at: u64) -> Result[bool, AdmissionError] {
+    match byte(raw, mut at)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Error(Malformed("invalid boolean")),
+    }
+}
+
+fn number(raw: Bytes, mut at: u64) -> Result[u64, AdmissionError] {
+    let mut value = 0u64
+    let mut shift = 0u64
+    while shift <= 63 {
+        let b = byte(raw, mut at)?
+        if shift == 63 && b > 1 {
+            break
+        }
+        let low: u64 = int.widen(b & 127)
+        value = value | (low << shift)
+        if b < 128 {
+            if shift != 0 && b == 0 {
+                break
+            }
+            return Ok(value)
+        }
+        shift += 7
+    }
+    Error(Malformed("invalid unsigned LEB128"))
+}
+
+fn index(raw: Bytes, mut at: u64) -> Result[u32, AdmissionError] {
+    let n = number(raw, mut at)?
+    if n > 0xffffffff {
+        return Error(Malformed("index exceeds u32"))
+    }
+    Ok(int.truncate(n))
+}
+
+fn count(raw: Bytes, mut at: u64) -> Result[u64, AdmissionError] {
+    let n = number(raw, mut at)?
+    if n > list.len(raw) - at {
+        return Error(Malformed("count exceeds remaining bytes"))
+    }
+    Ok(n)
+}
+
+fn vector(raw: Bytes, mut at: u64, d: Debit, level: u64) -> Result[u64, AdmissionError] {
+    let n = count(raw, mut at)?
+    depth(d, level)?
+    Ok(n)
+}
+
+fn text(raw: Bytes, mut at: u64, mut d: Debit) -> Result[String, AdmissionError] {
+    let n = count(raw, mut at)?
+    let start = span(raw, mut at, n)?
+    let Some(s) = string.view_utf8(list.slice(raw, start, at)) else {
+        return Error(Malformed("invalid UTF-8"))
+    }
+    charge(mut d, n)?
+    Ok(string.from(s))
+}
+
+fn digest(raw: Bytes, mut at: u64) -> Result[Inline[u8, 32], AdmissionError] {
+    let start = span(raw, mut at, 32)?
+    let mut out: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        out[i] = raw[start + i]
+    }
+    Ok(out)
+}
+
+fn hash_parts(domain: String, prefix: Bytes, data: Bytes) -> Inline[u8, 32] {
+    let mut frame: Bytes = list.new()
+    list.put_word_le(mut frame, string.byte_len(domain))
+    list.append(mut frame, string.as_bytes(domain))
+    list.put_word_le(mut frame, list.len(prefix) + list.len(data))
+    list.append(mut frame, prefix)
+    let mut state = std.sha256.start()
+    std.sha256.add(mut state, frame, 0, list.len(frame))
+    std.sha256.add(mut state, data, 0, list.len(data))
+    std.sha256.finish(state)
+}
+
+fn header(raw: Bytes, magic: Bytes, d: Debit) -> Result[u64, AdmissionError] {
+    depth(d, 1)?
+    let n = list.len(magic)
+    if list.len(raw) < n || list.slice(raw, 0, n - 2) != list.slice(magic, 0, n - 2) {
+        return Error(Malformed("normal form header"))
+    }
+    if list.slice(raw, n - 2, n) != list.slice(magic, n - 2, n) {
+        return Error(Unsupported("code frame version"))
+    }
+    Ok(n)
+}
+
+fn finish(raw: Bytes, at: u64) -> Result[(), AdmissionError] {
+    if at != list.len(raw) {
+        return Error(Malformed("trailing normal form bytes"))
+    }
+    Ok(())
+}

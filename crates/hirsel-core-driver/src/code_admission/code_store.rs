@@ -17,6 +17,7 @@ use tempfile::TempDir;
 mod built;
 mod fixture_body;
 mod foreign;
+mod publication;
 mod streaming_laws;
 
 use crate::test_fixtures::admission::{
@@ -157,6 +158,7 @@ fn m1_hashes_every_frame() {
 
 #[test]
 fn m2_requires_exact_closure() {
+    publication::exact_inventory();
     let harness = Harness::new(LARGE);
     let fixture = Fixture::leaf();
     for kind in [ObjectKind::Body, ObjectKind::Group] {
@@ -487,6 +489,7 @@ return",
 
 #[test]
 fn admit_refuses() {
+    publication::repeated_annex();
     fixture_body::assert_admission_refusals(&Harness::new(LARGE));
 }
 

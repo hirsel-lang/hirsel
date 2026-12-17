@@ -1,0 +1,240 @@
+pub type MemberRange {
+    key: Key,
+    start: u64,
+    end: u64,
+}
+
+pub type Candidate {
+    frame: Bytes,
+    rows: List[MemberRange],
+    recipe: Recipe,
+}
+
+fn frame_limit(d: Debit) -> Result[u64, AdmissionError] {
+    let n = d.limits.closure_objects
+    if n <= (0xffffffffffffffffu64 - 95) / 43 {
+        if let Some(base) = int.checked_add(95 + 43 * n, d.limits.recipe_bytes) {
+            if let Some(cap) = int.checked_add(base, d.limits.object_bytes) {
+                return Ok(cap)
+            }
+        }
+    }
+    Error(Limit(which: ObjectBytes, recipe: None, kind: None, hash: None, used: None, cap: Some(d.limits.object_bytes)))
+}
+
+pub fn read_recipe(input: Stdin, mut d: Debit) -> Result[Candidate, AdmissionError] waits {
+    let cap = frame_limit(d)?
+    let mut frame: Bytes = list.new()
+    let mut chunk: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut chunk)
+        let n = stdin.read(input, mut chunk, Never) ?=> |e| Io(e)
+        if n == 0 {
+            break
+        }
+        if n > cap - list.len(frame) {
+            return Error(over(d, ObjectBytes, int.saturating_add(list.len(frame), n), cap))
+        }
+        let needed = list.len(frame) + n
+        if needed > list.capacity(frame) {
+            let doubled = int.saturating_mul(list.capacity(frame), 2)
+            let growth = if doubled > needed { doubled } else { needed }
+            let capacity = if growth > cap { cap } else { growth }
+            let mut next: Bytes = list.new()
+            list.try_reserve(mut next, capacity) ?=> |_| over(d, ObjectBytes, capacity, cap)
+            list.append(mut next, frame)
+            frame = take next
+        }
+        list.append(mut frame, list.slice(chunk, 0, n))
+    }
+    decode_recipe_bundle(take frame, mut d)
+}
+
+fn framing() -> AdmissionError {
+    Malformed("closure bundle framing")
+}
+
+fn key_in(raw: Bytes, mut at: u64, head: bool) -> Result[Key, AdmissionError] {
+    let kind = byte(raw, mut at) ?=> |_| framing()
+    if kind > 5 || (head && kind != 3) {
+        return Error(Unsupported("closure bundle framing"))
+    }
+    let hash = digest(raw, mut at) ?=> |_| framing()
+    Ok(Key(kind: kind, digest: hash))
+}
+
+fn compare_key(a: Key, b: Key) -> Order {
+    if a.kind != b.kind {
+        return order.compare(a.kind, b.kind)
+    }
+    hash_order(a.digest, b.digest)
+}
+
+fn read_rows(raw: Bytes, cap: u64, mut d: Debit) -> Result[(List[MemberRange], u64), AdmissionError] {
+    if list.len(raw) < 8 {
+        return Error(framing())
+    }
+    let mut at = 8u64
+    if list.slice(raw, 0, 8) != b"HIRSCLOS" || (byte(raw, mut at) ?=> |_| framing()) != 1 {
+        return Error(Unsupported("closure bundle framing"))
+    }
+    let root = key_in(raw, mut at, true)?
+    if root.digest != d.root {
+        return Error(Hash(d.root))
+    }
+    let n = number(raw, mut at) ?=> |_| framing()
+    if n == 0 || n - 1 > d.limits.closure_objects {
+        return Error(over(d, ClosureObjects, int.saturating_sub(n, 1), d.limits.closure_objects))
+    }
+    // The initial map is charged before the recipe is authenticated.
+    // Four 56-byte (key, slice) rows per entry on all receiver targets.
+    if n > (d.limits.decoded_bytes - d.decoded) / 224 {
+        let used = int.saturating_add(d.decoded, int.saturating_mul(n, 224))
+        return Error(Limit(which: DecodeBytes, recipe: None, kind: None, hash: None,
+                           used: Some(used), cap: Some(d.limits.decoded_bytes)))
+    }
+    d.decoded += n * 224
+    let mut rows: List[MemberRange] = list.new()
+    let mut head = n
+    for i in 0u64 .. n {
+        let k = key_in(raw, mut at, false)?
+        if i > 0 && compare_key(rows[i - 1].key, k) != Less {
+            return Error(framing())
+        }
+        let len = number(raw, mut at) ?=> |_| framing()
+        if len > cap - at {
+            return Error(Limit(which: ObjectBytes, recipe: None, kind: None, hash: None, used: None, cap: None))
+        }
+        if len > list.len(raw) - at {
+            return Error(Malformed("short closure member"))
+        }
+        if k == root {
+            head = i
+        }
+        list.push(mut rows, MemberRange(key: take k, start: at, end: at + len))
+        at += len
+    }
+    if at != list.len(raw) {
+        return Error(framing())
+    }
+    if head == n {
+        return Error(Missing(d.root))
+    }
+    Ok((take rows, head))
+}
+
+fn check_root(raw: Bytes, d: Debit) -> Result[(), AdmissionError] {
+    if list.len(raw) > d.limits.recipe_bytes {
+        return Error(over(d, RecipeBytes, list.len(raw), d.limits.recipe_bytes))
+    }
+    if list.len(raw) >= 11 && list.slice(raw, 0, 9) == b"HIRRECIP\x00" && raw[10] == 0
+        && raw[9] >= 4 && raw[9] < 17
+        && hash_parts("hirsel.release-recipe.v\(raw[9])", b"", raw) == d.root {
+        return Error(Unsupported("code frame version"))
+    }
+    if hash_parts("hirsel.release-recipe.v17", b"", raw) != d.root {
+        return Error(Hash(d.root))
+    }
+    Ok(())
+}
+
+pub fn decode_recipe_bundle(take frame: Bytes, mut d: Debit) -> Result[Candidate, AdmissionError] {
+    let cap = frame_limit(d)?
+    if list.len(frame) > cap {
+        return Error(over(d, ObjectBytes, list.len(frame), cap))
+    }
+    let (take rows, head) = read_rows(frame, cap, mut d)?
+    d.object = Some(clone(rows[head].key))
+    let recipe = {
+        let raw = list.slice(frame, rows[head].start, rows[head].end)
+        check_root(raw, d)?
+        decode_recipe(raw, mut d)?
+    }
+    d.object = None
+    Ok(Candidate(frame: take frame, rows: take rows, recipe: take recipe))
+}
+
+pub type Listing {
+    lengths: Map[Key, u64],
+    keys: List[Key],
+    total: u64,
+}
+
+fn listed(mut inventory: Listing, kind: u8, obj: ObjectRef, mut d: Debit) -> Result[(), AdmissionError] {
+    let k = Key(kind: kind, digest: obj.hash)
+    if let Some(prior) = map.get(inventory.lengths, k) {
+        if prior != obj.len {
+            return Error(Malformed("inconsistent lengths for an annex"))
+        }
+        return Ok(())
+    }
+    if obj.len > d.limits.object_bytes - inventory.total {
+        d.object = Some(take k)
+        return Error(over(d, ObjectBytes, int.saturating_add(inventory.total, obj.len), d.limits.object_bytes))
+    }
+    inventory.total += obj.len
+    map.insert(mut inventory.lengths, clone(k), obj.len)
+    list.push(mut inventory.keys, take k)
+    Ok(())
+}
+
+/// Check after resolving prepared evidence. The inventory includes every
+/// listed member even when its installed ABI can be reused.
+pub fn exact_listing(candidate: Candidate, mut d: Debit) -> Result[Listing, AdmissionError] {
+    let r = view candidate.recipe
+    let mut n = list.len(r.groups) + list.len(r.packs) + list.len(r.values) + list.len(r.archives)
+    for pair in r.bodies {
+        if pair.pack == 0 {
+            n += 2
+        }
+    }
+    d.object = Some(Key(kind: 3, digest: d.root))
+    if n > d.limits.closure_objects {
+        return Error(over(d, ClosureObjects, n, d.limits.closure_objects))
+    }
+    let groups = list.len(r.groups) + list.len(r.inline_groups)
+    if groups > d.limits.members {
+        return Error(over(d, Members, groups, d.limits.members))
+    }
+    // Four 56-byte (key, listed object) rows per reference before deduplication.
+    charge(mut d, int.saturating_mul(n, 224))?
+    d.object = None
+    let mut inventory = Listing(lengths: map.new(), keys: list.new(), total: 0)
+    for obj in r.groups {
+        listed(mut inventory, 2, obj, mut d)?
+    }
+    for obj in r.packs {
+        listed(mut inventory, 0, obj, mut d)?
+    }
+    for pair in r.bodies {
+        if pair.pack == 0 {
+            listed(mut inventory, 0, pair.body, mut d)?
+            listed(mut inventory, 1, pair.annex, mut d)?
+        }
+    }
+    for obj in r.values {
+        listed(mut inventory, 5, obj, mut d)?
+    }
+    for obj in r.archives {
+        listed(mut inventory, 4, obj, mut d)?
+    }
+    for part in candidate.rows {
+        if part.key.kind != 3 || part.key.digest != d.root {
+            if let None = map.get(inventory.lengths, part.key) {
+                return Error(Extra(part.key.digest))
+            }
+        }
+    }
+    list.sort_stable(mut inventory.keys, compare_key)
+    let mut at = 0u64
+    for k in inventory.keys {
+        if at < list.len(candidate.rows) && candidate.rows[at].key.kind == 3 {
+            at += 1
+        }
+        if at == list.len(candidate.rows) || candidate.rows[at].key != k {
+            return Error(Missing(k.digest))
+        }
+        at += 1
+    }
+    Ok(take inventory)
+}

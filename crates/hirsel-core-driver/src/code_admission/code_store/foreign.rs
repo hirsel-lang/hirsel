@@ -146,6 +146,7 @@ fn foreign_archive_objects_follow_grant_inventory_and_raw_pins() {
 
     fixture.recipe.launch.grants = vec![grant.clone()];
     fixture.recipe.foreign_modules.push(leaf.clone());
+    publication::foreign_rows(&fixture.recipe);
     assert!(matches!(admit(&fixture, b"abc"), Err(AdmissionError::Extra(hash)) if hash == address));
 
     let mut fixture = Fixture::new("entry");

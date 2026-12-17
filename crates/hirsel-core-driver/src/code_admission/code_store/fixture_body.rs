@@ -496,6 +496,7 @@ fn admission_refuses_a_substituted_prepared_library_digest() {
     let harness = Harness::new(LARGE);
     let mut fixture = Fixture::leaf();
     fixture.recipe.prepared = vec![ContentHash::of_bytes(b"unregistered checked library")];
+    publication::prepared(&fixture);
     let error = failure(harness.admit(&fixture));
     assert!(
         matches!(error, AdmissionError::Binding("prepared library digest")),
