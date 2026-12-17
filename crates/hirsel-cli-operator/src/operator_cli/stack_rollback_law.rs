@@ -462,9 +462,15 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         };
         let install = plan.installation.as_ref().unwrap();
         assert_eq!(install.operation, [0x55; 16]);
+        let host = plan.installation_decision(hi, lo).unwrap();
+        assert_ne!(install.decision, host);
         assert_eq!(
             install.decision,
-            plan.installation_decision(hi, lo).unwrap()
+            hirsel_core_driver::app::distribution::review_digest(
+                host.try_into().unwrap(),
+                hirsel_compiler_id::IDENTITY,
+                hirsel_core_driver::host::HOST_TARGET.triple(),
+            )
         );
         write_ans(
             &mut socket,
@@ -473,6 +479,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
                 desired_digest: vec![0x22; 32],
             },
         );
+        hex::encode(&install.decision)
     });
 
     let rev_hex = hex::encode(&target_rev);
@@ -617,5 +624,5 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
     narrowed["result"]["host_bounds"]["reply_bytes"] = serde_json::json!(1);
     assert_eq!(decide(&narrowed), 2);
     assert_eq!(decide(&original), 0);
-    server.join().unwrap();
+    assert_eq!(server.join().unwrap(), original["result"]["stage_digest"]);
 }

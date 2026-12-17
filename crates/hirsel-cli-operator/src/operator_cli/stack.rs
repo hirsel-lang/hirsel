@@ -226,7 +226,14 @@ pub(super) fn submit(
             env.set_result(json!({"installation_decision":hex::encode(&decision), "install_id":hex::encode(&install.install_id), "previous":revision.previous.as_deref().map(hex::encode), "members":install.members,"stack":revision.name,"desired_digest":desired}));
             return Ok(());
         }
-        if install.decision != decision {
+        let stage = hirsel_core_driver::app::distribution::review_digest(
+            decision
+                .try_into()
+                .map_err(|_| Failure::damaged("invalid installation digest"))?,
+            compiler,
+            &bounds.target,
+        );
+        if install.decision != stage {
             return Err(Failure::input(
                 "installation",
                 "the installation differs from its reviewed plan",
@@ -610,7 +617,7 @@ pub(super) fn rollback(
                     "installation rollback plan changed",
                 ));
             }
-            install.decision = decision;
+            install.decision = stage.to_vec();
         }
         fits_frame(&revision)?;
         env.outcome.effect = super::finite::Effect::Possible;

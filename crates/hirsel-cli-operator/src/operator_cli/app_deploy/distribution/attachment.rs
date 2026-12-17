@@ -402,14 +402,13 @@ impl Decision {
             .installation
             .as_mut()
             .ok_or_else(approval::stale)?;
-        install.decision = digest.to_vec();
         let request = hex::encode(&install.operation);
         env.set_operation(json!({"kind":"stack","request_id":request}));
         let bounds = host.bounds(authority, None)?;
         report["target"] = json!(bounds.target);
         report["host_bounds"] = approval::limits(&bounds);
-        report["stage_digest"] =
-            hex::encode(&review_digest(digest, compiler, &bounds.target)).into();
+        install.decision = review_digest(digest, compiler, &bounds.target).to_vec();
+        report["stage_digest"] = hex::encode(&install.decision).into();
         report["reviewable"] = true.into();
         let result = json!({"installation_decision":hex::encode(&digest),"install_id":hex::encode(&install.install_id),
             "previous":self.plan.previous.as_deref().map(hex::encode),"members":[],"stack":self.plan.name,"distribution":report});

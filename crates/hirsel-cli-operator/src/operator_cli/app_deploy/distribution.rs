@@ -382,13 +382,12 @@ impl Install<'_> {
                         .as_str()
                         .and_then(hex::decode_lower_32)
                         .ok_or_else(approval::stale)?;
-                    report["stage_digest"] =
-                        hex::encode(&hirsel_core_driver::app::distribution::review_digest(
-                            digest,
-                            compiler,
-                            &bounds.target,
-                        ))
-                        .into();
+                    let stage = hirsel_core_driver::app::distribution::review_digest(
+                        digest,
+                        compiler,
+                        &bounds.target,
+                    );
+                    report["stage_digest"] = hex::encode(&stage).into();
                     report["reviewable"] = true.into();
                     if saved["result"]["distribution"] != report {
                         return Err(approval::stale());
@@ -397,7 +396,7 @@ impl Install<'_> {
                         .installation
                         .as_mut()
                         .ok_or_else(approval::stale)?
-                        .decision = digest.to_vec();
+                        .decision = stage.to_vec();
                     self.wait.map(super::Wait::restart).transpose()?;
                 }
                 super::super::stack::submit(
