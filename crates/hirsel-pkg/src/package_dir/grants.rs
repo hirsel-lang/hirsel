@@ -287,6 +287,41 @@ impl Grants {
             && self.loader_pools.is_empty()
             && self.cores.is_none()
     }
+
+    pub fn dev_dedicated_reason(&self) -> Option<&'static str> {
+        if self.plain.contains(&Kind::Handover) {
+            return Some("Handover requires a dedicated process");
+        }
+        if self.cores.is_some_and(|n| Kind::Cores.process_parameter(n)) {
+            return Some("positive Cores requires a dedicated process");
+        }
+        let process_grant = self.plain.iter().any(|kind| kind.process_parameter(0))
+            || (self.env.is_some() && Kind::Env.process_parameter(0))
+            || (!self.foreign.is_empty() && Kind::Foreign.process_parameter(0))
+            || (!self.exec.is_empty() && Kind::Exec.process_parameter(0))
+            || (!self.loader_pools.is_empty() && Kind::Loader.process_parameter(0));
+        let process_socket = (!self.unix_roots.is_empty() && Kind::Net.process_socket("UnixRoot"))
+            || self.net_rules.iter().any(|rule| {
+                let word = match rule {
+                    GrantRule::Address(rule) => rule.direction().word(),
+                    GrantRule::Unix(rule) => rule.direction.word(),
+                    GrantRule::Tls(_) | GrantRule::TlsClient(_) | GrantRule::Resolve(_) => {
+                        return false;
+                    }
+                };
+                Kind::Net.process_socket(word)
+            });
+        if process_grant || process_socket {
+            return Some("the release serves in a dedicated process");
+        }
+        if !self.delegated_places.is_empty()
+            || !self.hub_entries.is_empty()
+            || !self.child_calls.is_empty()
+        {
+            return Some("the Place has places grants");
+        }
+        None
+    }
 }
 
 impl serde::Serialize for Grants {
@@ -479,6 +514,11 @@ pub fn exec_arguments(program: Option<&cfg::Program>) -> Result<Vec<String>, Str
         }
     }
     Ok(out)
+}
+
+pub fn program_dev_dedicated_reason(program: Option<&cfg::Program>) -> Option<&'static str> {
+    let grants = program.and_then(|program| program.grants.as_ref())?;
+    decode(grants.iter().cloned()).ok()?.dev_dedicated_reason()
 }
 
 pub fn decode(values: impl IntoIterator<Item = G>) -> Result<Grants, String> {
@@ -690,5 +730,56 @@ mod tests {
         let row = serde_json::to_value(&g).unwrap();
         assert_eq!(row["cores"], 4);
         assert_eq!(row["mask"], Kind::Cores.bit());
+    }
+
+    #[test]
+    fn dev_dedicated_reason_matches_isolation_and_places_rules() {
+        let mut shareable = Grants::default();
+        for flag in [
+            "Clock",
+            "Random",
+            "Stdout",
+            "Stderr",
+            "Process",
+            "Tasks",
+            "Telemetry",
+            "Cores=0",
+            "Net=Listen 127.0.0.1/32 0-65535",
+        ] {
+            shareable.grant(flag).unwrap();
+        }
+        assert_eq!(shareable.dev_dedicated_reason(), None);
+
+        for (flag, expected) in [
+            ("Handover", "Handover requires a dedicated process"),
+            ("Cores=2", "positive Cores requires a dedicated process"),
+            ("Stdin", "the release serves in a dedicated process"),
+            ("Compiler", "the release serves in a dedicated process"),
+            ("Env=HOME", "the release serves in a dedicated process"),
+            (
+                "Exec=profiles.hcfg probe",
+                "the release serves in a dedicated process",
+            ),
+            ("Loader=pool", "the release serves in a dedicated process"),
+            (
+                "Foreign=local/demo@1/mod/api",
+                "the release serves in a dedicated process",
+            ),
+            (
+                "Net=UdpBind 127.0.0.1/32 0-65535",
+                "the release serves in a dedicated process",
+            ),
+            (
+                "Net=UnixRoot ctl /tmp;UnixListen ctl s.sock",
+                "the release serves in a dedicated process",
+            ),
+            ("Places:items=workers", "the Place has places grants"),
+            ("Hub:api=serve", "the Place has places grants"),
+            ("ChildCall:child=workers/run", "the Place has places grants"),
+        ] {
+            let mut grants = Grants::default();
+            grants.grant(flag).unwrap();
+            assert_eq!(grants.dev_dedicated_reason(), Some(expected), "{flag}");
+        }
     }
 }

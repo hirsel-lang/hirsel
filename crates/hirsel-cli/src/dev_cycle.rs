@@ -35,6 +35,28 @@ pub(super) fn activated(attempt: Option<Attempt>, serving: Option<ImageRef>) -> 
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InitialRequest {
+    Module,
+    Program,
+    Probe(hirsel_core_ids::ContentHash),
+}
+
+pub(super) fn plan_request(
+    active_key: Option<hirsel_core_ids::ContentHash>,
+    active_packed: Option<bool>,
+    dedicated: Option<&'static str>,
+) -> (InitialRequest, Option<&'static str>) {
+    match (active_key, active_packed, dedicated) {
+        (Some(key), Some(false), None) => (InitialRequest::Probe(key), None),
+        (_, active_packed, Some(why)) => {
+            let announce = (active_packed != Some(false)).then_some(why);
+            (InitialRequest::Program, announce)
+        }
+        _ => (InitialRequest::Module, None),
+    }
+}
+
 pub(super) fn watch(
     dev: &mut Supervisor<'_>,
     discovery: Result<Sources, Error>,
@@ -361,17 +383,17 @@ impl Supervisor<'_> {
             .active
             .as_ref()
             .and_then(|active| active.image.reference.build);
+        let active_packed = self.active.as_ref().map(|s| s.image.packed.is_some());
+        let (initial, announce) =
+            plan_request(active, active_packed, self.options.dedicated_reason(inputs));
+        if let Some(why) = announce {
+            eprintln!("hirsel dev: the Place serves in its own process: {why}");
+        }
         let pins = self.check_pins()?;
-        let mut answer = match active {
-            Some(key)
-                if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|s| s.image.packed.is_none()) =>
-            {
-                self.compile(&program_args, RequestKind::Probe(key))
-            }
-            _ => self.compile(&args, RequestKind::Build(active)),
+        let mut answer = match initial {
+            InitialRequest::Probe(key) => self.compile(&program_args, RequestKind::Probe(key)),
+            InitialRequest::Program => self.compile(&program_args, RequestKind::Build(active)),
+            InitialRequest::Module => self.compile(&args, RequestKind::Build(active)),
         };
         if stopped() {
             return Ok(Cycle::Settled);
@@ -387,13 +409,11 @@ impl Supervisor<'_> {
             }
             // An executable probe miss reselects the serving mode. An image
             // that exited during capture can no longer answer Unchanged.
-            answer = self.compile(&args, RequestKind::Build(None));
-            if stopped() {
-                return Ok(Cycle::Settled);
-            }
-        }
-        if matches!(answer, Ok((ResultKind::Executable, _))) {
-            answer = self.compile(&program_args, RequestKind::Build(None));
+            let retry = match self.options.dedicated_reason(inputs) {
+                Some(_) => &program_args,
+                None => &args,
+            };
+            answer = self.compile(retry, RequestKind::Build(None));
             if stopped() {
                 return Ok(Cycle::Settled);
             }
@@ -443,7 +463,7 @@ impl Supervisor<'_> {
                     }
                 }
             }
-            Ok((ResultKind::Executable | ResultKind::Changed | ResultKind::Evaluated(_), _)) => {
+            Ok((ResultKind::Changed | ResultKind::Evaluated(_), _)) => {
                 self.broken(
                     "build failed",
                     "the program built as neither module nor executable",

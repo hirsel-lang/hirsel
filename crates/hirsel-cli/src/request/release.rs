@@ -18,22 +18,29 @@ use hirsel_sdk::{Describe, Reader};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+/// The core or std product image a product command reports: an explicit image,
+/// the installation's published product, or the bundled one. An explicit target
+/// outside an installation also prebuilds the std release.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_product(
     compiler: hirsel_core_ids::CompilerIdentity,
-    store: &Path,
-    install_root: Option<&Path>,
-    std: bool,
-    target: &str,
+    image_path: Option<PathBuf>,
+    (store, install_root): (&Path, Option<&Path>),
+    (std, target, explicit_target): (bool, &str, bool),
     runtime: Option<PathBuf>,
     additional_runtimes: BTreeMap<hirsel_core_driver::installation::Flavour, PathBuf>,
-    link_kit: Option<&Path>,
-    exec_helper: Option<&Path>,
-    consumer_compiler: Option<&Path>,
-    consumer_llvm: Option<&Path>,
+    (link_kit, exec_helper): (Option<&Path>, Option<&Path>),
+    (consumer_compiler, consumer_llvm): (Option<&Path>, Option<&Path>),
     meter: &mut Meter,
-) -> std::io::Result<hirsel_core_driver::PackageProduct> {
-    if let Some(root) = install_root {
+) -> std::io::Result<(std::sync::Arc<hirsel_core_driver::CoreImage>, bool)> {
+    use hirsel_core_driver::PackageProduct;
+    let package = if let Some(path) = image_path {
+        let image = super::packages::explicit_image(compiler, &path)?;
+        PackageProduct {
+            image,
+            rebuilt: false,
+        }
+    } else if let Some(root) = install_root {
         publish_product(
             compiler,
             root,
@@ -46,12 +53,22 @@ pub(super) fn resolve_product(
             consumer_compiler,
             consumer_llvm,
             meter,
-        )
+        )?
     } else if std {
-        hirsel_core_driver::PackageProduct::bundled_std(compiler, store, meter)
+        PackageProduct::bundled_std(compiler, store, meter)?
     } else {
-        hirsel_core_driver::PackageProduct::bundled(compiler, store, meter)
+        PackageProduct::bundled(compiler, store, meter)?
+    };
+    if std && explicit_target && install_root.is_none() {
+        hirsel_core_driver::installation::prebuild_release(
+            compiler,
+            &package.image,
+            target,
+            consumer_llvm,
+            meter,
+        )?;
     }
+    Ok((package.image, package.rebuilt))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -91,18 +108,35 @@ pub(super) fn publish_product(
     )
 }
 
-pub(super) fn dev_dedicated_reason(
+/// Whether a dev module request builds the program's executable instead: a
+/// program without a Place, or a Place that serves in its own process, which
+/// dev announces.
+pub(super) fn dev_dedicated(
     product: &CheckProduct,
-    entry: &hirsel_core_ids::DefPath,
-    options: &NativeOptions,
-) -> Option<&'static str> {
+    place_module: bool,
+    entry: Option<&hirsel_core_ids::DefPath>,
+    prepared: &Option<Result<NativeOptions, Box<dyn std::error::Error>>>,
+) -> bool {
     use hirsel_core_driver::native::recipe_build::ServingExecutor;
-    let (plan, executor) = product.dev_serving_plan(entry, options).ok()?;
-    if executor != ServingExecutor::Packed {
-        return Some("the release serves in a dedicated process");
+    if !place_module {
+        return true;
     }
-    let services = hirsel_core_driver::native_entry::launch_config::services(&plan);
-    crate::launcher::pack_host::dev_pack_service_refusal(&services)
+    let (Some(entry), Some(Ok(options))) = (entry, prepared) else {
+        return false;
+    };
+    let Ok((plan, executor)) = product.dev_serving_plan(entry, options) else {
+        return false;
+    };
+    let why = if executor != ServingExecutor::Packed {
+        Some("the release serves in a dedicated process")
+    } else {
+        let services = hirsel_core_driver::native_entry::launch_config::services(&plan);
+        crate::launcher::pack_host::dev_pack_service_refusal(&services)
+    };
+    if let Some(why) = why {
+        eprintln!("hirsel dev: the Place serves in its own process: {why}");
+    }
+    why.is_some()
 }
 
 pub(super) enum Published {

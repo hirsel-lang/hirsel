@@ -35,7 +35,6 @@ pub(super) enum RequestKind {
 #[derive(Serialize, Deserialize)]
 pub(super) enum ResultKind {
     Built(Option<ContentHash>),
-    Executable,
     Unchanged,
     Changed,
     Failed(Option<Diagnostic>),
@@ -494,7 +493,6 @@ fn work(compiler: hirsel_core_ids::CompilerIdentity) -> Result<(), Error> {
         let answer = match result {
             Ok(Outcome::Exit(0)) if build.unchanged() => ResultKind::Unchanged,
             Ok(Outcome::Exit(0)) if build.probing() => ResultKind::Changed,
-            Ok(Outcome::Exit(0)) if build.executable_required() => ResultKind::Executable,
             Ok(Outcome::Exit(0)) => ResultKind::Built(build.candidate()),
             Ok(_) => ResultKind::Failed(diagnostic),
             Err(error) => {

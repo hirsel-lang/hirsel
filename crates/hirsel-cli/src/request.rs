@@ -13,6 +13,7 @@ use {hirsel_pkg::package_lock::Mode, hirsel_pkg_registry::package_lock::Lock};
 mod builtin_rules;
 mod check_against;
 mod debug_bundle;
+mod dev_executable;
 pub(crate) mod dispatch;
 mod environment_worker;
 #[path = "request/flags_worker.rs"]
@@ -38,7 +39,7 @@ fn run_compiler_request(
     compiler: hirsel_core_ids::CompilerIdentity,
     mut invocation: Request<Opt>,
     command: &str,
-    output_kind: OutputKind,
+    mut output_kind: OutputKind,
     emit_recipe: bool,
     profile: Option<crate::prof_command::Run>,
     streams: Option<[std::fs::File; 2]>,
@@ -351,6 +352,7 @@ fn run_compiler_request(
     )?;
     let (source_tree, checkout) = (libraries.is_some(), source_core || source_std);
     let source_libraries = checkout || source_tree || inspect_library.is_some();
+    let executable_toolchain = (runtime.clone(), cc.clone());
     environment_worker::apply_installed(
         installed.as_ref(),
         (source_tree, observe && charge_observation, &target, flavour),
@@ -455,28 +457,17 @@ fn run_compiler_request(
     }
     if command == "core-product" || command == "std-product" {
         meter.finish("startup/discovery");
-        let (image, rebuilt) = if let Some(path) = image_path {
-            (packages::explicit_image(compiler, &path)?, false)
-        } else {
-            let package = release::resolve_product(
-                compiler,
-                &store,
-                install_root.as_deref(),
-                command == "std-product",
-                &target,
-                runtime,
-                additional_runtimes,
-                link_kit.as_deref(),
-                exec_helper.as_deref(),
-                consumer_compiler.as_deref(),
-                llvm.as_deref(),
-                &mut meter,
-            )?;
-            (package.image, package.rebuilt)
-        };
-        if command == "std-product" && explicit_target && install_root.is_none() {
-            installation::prebuild_release(compiler, &image, &target, llvm.as_deref(), &mut meter)?;
-        }
+        let (image, rebuilt) = release::resolve_product(
+            compiler,
+            image_path,
+            (&store, install_root.as_deref()),
+            (command == "std-product", &target, explicit_target),
+            runtime,
+            additional_runtimes,
+            (link_kit.as_deref(), exec_helper.as_deref()),
+            (consumer_compiler.as_deref(), llvm.as_deref()),
+            &mut meter,
+        )?;
         let product = (image, rebuilt, product_name);
         return conclude(release::product_report(
             command, product, json, &mut meter, metrics,
@@ -626,23 +617,28 @@ fn run_compiler_request(
         None
     };
     let variant = (source_core, source_std, core_product.is_some());
-    let recordable = output::is_recordable(
-        dir_rebind.is_empty() && assets.is_empty() && ceiling.is_none(),
-        sizing_check.is_none(),
-        command,
-        archive.is_some() || pack_check || output_kind == OutputKind::Module,
-        test_command,
-        !recipe_command || dev.is_some(),
-        grants.foreign.is_empty(),
-        inspection.is_none(),
-        foreign_replay,
-        charge_observation || fix.is_some(),
+    let recordable_as = |module: bool, dev: bool, fix: bool| {
+        output::is_recordable(
+            dir_rebind.is_empty() && assets.is_empty() && ceiling.is_none(),
+            sizing_check.is_none(),
+            command,
+            archive.is_some() || pack_check || module,
+            test_command,
+            !recipe_command || dev,
+            grants.foreign.is_empty(),
+            inspection.is_none(),
+            foreign_replay,
+            charge_observation || fix,
+        )
+    };
+    let mut recordable = recordable_as(
+        output_kind == OutputKind::Module,
+        dev.is_some(),
+        fix.is_some(),
     );
-    let request_key =
+    let mut request_key =
         output::build_request_key(command, variant, recordable, dev.is_some(), &mut prepared)?;
-    let record = request_key
-        .as_ref()
-        .filter(|_| recordable && !launch::repairing_damaged_body());
+    let record = output::active_record(&request_key, recordable);
     if let Some(sealed) = publication {
         let options = prepared.ok_or("a recipe build prepares native options")??;
         drop((request, sources, installed_std));
@@ -721,7 +717,19 @@ fn run_compiler_request(
     };
     drop(check_time);
     let request_setup = hirsel_meter::law_report::span("request_setup");
-    let (product, key) = match checked {
+    macro_rules! answer_hit {
+        ($hit:expr) => {
+            output::answer_hit(
+                &$hit,
+                (command, json, &sources),
+                prepared.as_ref().and_then(|p| p.as_ref().ok()),
+                (&runner, run_args, record_path.as_deref(), &replay_view),
+                (profile.as_ref(), streams.as_ref(), temporary_output),
+                (&mut meter, metrics, remote.as_deref()),
+            )
+        };
+    }
+    let (product, mut key) = match checked {
         hirsel_core_driver::checked::Checked::Product(product, key) => (product, key),
         hirsel_core_driver::checked::Checked::DevInputMatch(true) if !historical => {
             return launch::conclude_unchanged_build(remote.as_deref());
@@ -729,26 +737,7 @@ fn run_compiler_request(
         hirsel_core_driver::checked::Checked::DevInputMatch(_) => {
             return conclude(Outcome::Exit(0));
         }
-        hirsel_core_driver::checked::Checked::Hit(hit) => {
-            let native = prepared.as_ref().and_then(|p| p.as_ref().ok());
-            return output::answer_hit(
-                &hit,
-                command,
-                json,
-                &sources,
-                native,
-                &runner,
-                run_args,
-                record_path.as_deref(),
-                &replay_view,
-                profile.as_ref(),
-                streams.as_ref(),
-                temporary_output,
-                &mut meter,
-                metrics,
-                remote.as_deref(),
-            );
-        }
+        hirsel_core_driver::checked::Checked::Hit(hit) => return answer_hit!(hit),
     };
     if pack_check {
         return packages::answer_check(&product, &sources);
@@ -761,24 +750,34 @@ fn run_compiler_request(
         prepared.as_mut(),
     )?;
     let grant_lines = command == "run" && !grants.foreign.is_empty();
-    let place_module = output_kind == OutputKind::Module && product.has_placement();
+    let mut place_module = output_kind == OutputKind::Module && product.has_placement();
     if output_kind == OutputKind::Module
         && let Some(build) = dev.as_deref_mut()
     {
-        if !place_module {
-            build.require_executable();
-            return conclude(Outcome::Exit(0));
-        }
-        if let (Some(entry), Some(Ok(options))) = (&selected_entry, &prepared)
-            && let Some(why) = release::dev_dedicated_reason(&product, entry, options)
-        {
-            eprintln!("hirsel dev: the Place serves in its own process: {why}");
-            build.require_executable();
-            return conclude(Outcome::Exit(0));
+        use dev_executable::Next;
+        if release::dev_dedicated(&product, place_module, selected_entry.as_ref(), &prepared) {
+            (place_module, output_kind) = (false, OutputKind::Executable);
+            recordable = recordable_as(false, true, fix.is_some());
+            let rebound = (
+                recipe_command && !emit_recipe,
+                (installed.as_ref(), executable_toolchain, target.as_str()),
+                (explicit_runtime, sim_runtime_override, source_tree),
+                (observe, charge_observation, test_sweep, needs_recording),
+            );
+            let (state, request) = (
+                (&mut prepared, &mut request_key),
+                (command, variant, recordable, historical),
+            );
+            match dev_executable::continue_as_executable(build, state, &product, request, rebound)?
+            {
+                Next::Unchanged => return launch::conclude_unchanged_build(remote.as_deref()),
+                Next::Hit(hit) => return answer_hit!(hit),
+                Next::Build(record_key) => key = record_key,
+            }
         }
     }
-    // A dev executable is a working build: it links its objects directly and
-    // publishes no release recipe.
+    let record = output::active_record(&request_key, recordable);
+    // A dev executable links its objects directly and publishes no recipe.
     let dev_executable =
         dev.is_some() && output_kind == OutputKind::Executable && release_manifest.is_none();
     let use_recipe = place_module

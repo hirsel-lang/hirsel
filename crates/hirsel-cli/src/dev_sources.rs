@@ -5,6 +5,8 @@ pub(super) struct Sources {
     pub(super) files: Vec<PathBuf>,
     pub(super) protected: Vec<PathBuf>,
     pub(super) has_grants: bool,
+    pub(super) has_driver: bool,
+    pub(super) manifest_dedicated: Option<&'static str>,
     pub(super) root_limit: Option<u64>,
     pub(super) exec: Vec<String>,
 }
@@ -73,6 +75,13 @@ pub(super) fn sources(server: &Path) -> Result<Sources, Error> {
         files,
         protected,
         has_grants: selected.is_some_and(|m| m.package.program.is_some()),
+        has_driver: selected
+            .is_some_and(|m| m.package.driver.is_some() || m.package.driver_entry.is_some()),
+        manifest_dedicated: selected.and_then(|m| {
+            hirsel_pkg::package_dir::grants::program_dev_dedicated_reason(
+                m.package.program.as_ref(),
+            )
+        }),
         root_limit: selected.and_then(|m| m.package.launch.root_limit),
         exec,
     })

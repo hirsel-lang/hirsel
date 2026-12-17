@@ -500,23 +500,38 @@ pub(super) fn validate_target_and_flags(
     call((8u8, kind_tag(output), mask))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The request record a build reads and writes, when its result is recordable
+/// and the build is not repairing a damaged body.
+pub(super) fn active_record(
+    request_key: &Option<hirsel_core_driver::request_record::Request>,
+    recordable: bool,
+) -> Option<&hirsel_core_driver::request_record::Request> {
+    request_key
+        .as_ref()
+        .filter(|_| recordable && !super::launch::repairing_damaged_body())
+}
+
+#[allow(clippy::type_complexity)]
 pub(super) fn answer_hit(
     hit: &hirsel_core_driver::request_record::Hit,
-    command: &str,
-    json: bool,
-    sources: &hirsel_core_driver::SourceFiles,
+    (command, json, sources): (&str, bool, &hirsel_core_driver::SourceFiles),
     options: Option<&hirsel_core_driver::native::NativeOptions>,
-    runner: &hirsel_test_runner::test_run::Runner,
-    run_args: Vec<String>,
-    record_path: Option<&str>,
-    replay_view: &super::launch::ReplayView,
-    profile: Option<&crate::prof_command::Run>,
-    streams: Option<&[std::fs::File; 2]>,
-    run_output: Option<hirsel_store::Scratch>,
-    meter: &mut Meter,
-    metrics: Option<PathBuf>,
-    remote: Option<&hirsel_core_driver::remote::Remote>,
+    (runner, run_args, record_path, replay_view): (
+        &hirsel_test_runner::test_run::Runner,
+        Vec<String>,
+        Option<&str>,
+        &super::launch::ReplayView,
+    ),
+    (profile, streams, run_output): (
+        Option<&crate::prof_command::Run>,
+        Option<&[std::fs::File; 2]>,
+        Option<hirsel_store::Scratch>,
+    ),
+    (meter, metrics, remote): (
+        &mut Meter,
+        Option<PathBuf>,
+        Option<&hirsel_core_driver::remote::Remote>,
+    ),
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
     let rendered = hit.render();
     let mut stopped = None;

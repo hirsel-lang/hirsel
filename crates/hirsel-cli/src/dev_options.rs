@@ -14,6 +14,7 @@ pub(super) struct Options {
     pub(super) release_memory: Option<u64>,
     pub(super) policy: launcher::DevPolicy,
     net: bool,
+    cli_grants: hirsel_pkg::package_dir::grants::Grants,
     pub(super) exec: Vec<String>,
     pub(super) arguments: Vec<String>,
     pub(super) store: Option<PathBuf>,
@@ -145,6 +146,7 @@ impl Options {
             build: Vec::new(),
             build_root: None,
             net: false,
+            cli_grants: hirsel_pkg::package_dir::grants::Grants::default(),
             exec: Vec::new(),
             arguments: invocation.arguments.clone(),
             store: None,
@@ -210,6 +212,7 @@ impl Options {
                 }
                 Opt::Grant(value) => {
                     options.net |= value.starts_with("Net");
+                    let _ = options.cli_grants.grant(&value);
                     if let Some(request) = value
                         .strip_prefix("Exec=")
                         .or_else(|| value.strip_prefix("InstalledExec="))
@@ -334,6 +337,15 @@ impl Options {
 
     pub(super) fn exec_args(&self, inputs: &Sources) -> Vec<String> {
         inputs.exec.iter().chain(&self.exec).cloned().collect()
+    }
+
+    pub(super) fn dedicated_reason(&self, inputs: &Sources) -> Option<&'static str> {
+        if inputs.has_driver {
+            return None;
+        }
+        inputs
+            .manifest_dedicated
+            .or_else(|| self.cli_grants.dev_dedicated_reason())
     }
 
     pub(super) fn build_args(
@@ -713,5 +725,70 @@ mod tests {
                     .contains(key)
             );
         }
+    }
+
+    #[test]
+    fn dedicated_reason_follows_manifest_and_command_line_grants_unless_a_driver_serves() {
+        let server = PathBuf::from("/server");
+        let command = hirsel_cli_args::COMMANDS
+            .iter()
+            .find(|spec| spec.name == "dev")
+            .unwrap();
+        let read_options = |opts: Vec<Opt>| {
+            Options::read(
+                hirsel_core_ids::CompilerIdentity::new(hirsel_core_ids::ContentHash([1; 32])),
+                &Request {
+                    command,
+                    options: opts,
+                    positional: None,
+                    arguments: Vec::new(),
+                    typed: Vec::new(),
+                },
+                server.clone(),
+                "server".into(),
+                false,
+                &hirsel_pkg::package_manifest::ManifestLaunch::default(),
+            )
+            .unwrap()
+        };
+        let base_inputs = Sources {
+            files: Vec::new(),
+            protected: Vec::new(),
+            has_grants: false,
+            has_driver: false,
+            manifest_dedicated: None,
+            root_limit: None,
+            exec: Vec::new(),
+        };
+        let plain = read_options(Vec::new());
+        assert_eq!(plain.dedicated_reason(&base_inputs), None);
+
+        let manifest_exec = Sources {
+            manifest_dedicated: Some("the release serves in a dedicated process"),
+            ..base_inputs.clone()
+        };
+        assert_eq!(
+            plain.dedicated_reason(&manifest_exec),
+            Some("the release serves in a dedicated process")
+        );
+
+        let driver_with_exec = Sources {
+            has_driver: true,
+            ..manifest_exec.clone()
+        };
+        assert_eq!(plain.dedicated_reason(&driver_with_exec), None);
+
+        let cli_exec = read_options(vec![Opt::Grant("Exec=profiles.hcfg probe".into())]);
+        assert_eq!(
+            cli_exec.dedicated_reason(&base_inputs),
+            Some("the release serves in a dedicated process")
+        );
+        assert_eq!(cli_exec.dedicated_reason(&driver_with_exec), None);
+
+        let cli_handover = read_options(vec![Opt::Grant("Handover".into())]);
+        assert_eq!(
+            cli_handover.dedicated_reason(&base_inputs),
+            Some("Handover requires a dedicated process")
+        );
     }
 }

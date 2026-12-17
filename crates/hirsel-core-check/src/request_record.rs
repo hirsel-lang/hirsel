@@ -108,8 +108,26 @@ impl Request {
     pub fn remote(&self) -> Option<&dyn RecordRemote> {
         self.remote.as_deref()
     }
-    pub(crate) fn key(&self, snapshot: ContentHash) -> ContentHash {
+    pub fn key(&self, snapshot: ContentHash) -> ContentHash {
         ContentHash::of_parts("hirsel.request-record.v11", [&snapshot.0[..], &self.tuple])
+    }
+
+    pub fn lookup_for_product(&self, product: &CheckProduct) -> io::Result<Option<Hit>> {
+        if !product.accepted() || product.authority_refusal.is_some() {
+            return Ok(None);
+        }
+        let key = self.key(product.snapshot);
+        let names = || {
+            product
+                .files
+                .iter()
+                .map(|file| file.logical.clone())
+                .collect()
+        };
+        match lookup(key, self, names)? {
+            Ok(hit) if hit.value.authority == product.authority => Ok(Some(hit)),
+            _ => Ok(None),
+        }
     }
 }
 /// A source file a site is in: a request file by its position in the

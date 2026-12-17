@@ -42,10 +42,10 @@ impl Default for Session {
 pub struct Build<'a> {
     pub session: &'a mut Session,
     active: Option<ContentHash>,
+    dev_snapshot: Option<ContentHash>,
     candidate: Option<ContentHash>,
     unchanged: bool,
     probe: bool,
-    executable: bool,
 }
 
 impl<'a> Build<'a> {
@@ -53,10 +53,10 @@ impl<'a> Build<'a> {
         Self {
             session,
             active,
+            dev_snapshot: None,
             candidate: None,
             unchanged: false,
             probe: false,
-            executable: false,
         }
     }
 
@@ -89,13 +89,13 @@ impl<'a> Build<'a> {
         self.unchanged
     }
 
-    /// The requested program runs in its own process.
-    pub fn require_executable(&mut self) {
-        self.executable = true;
-    }
-
-    pub fn executable_required(&self) -> bool {
-        self.executable
+    pub fn rekey_candidate(&mut self, request: Option<&request_record::Request>) -> bool {
+        let Some(snapshot) = self.dev_snapshot else {
+            return false;
+        };
+        self.candidate = request.map(|request| request.key(snapshot));
+        self.unchanged = self.active.is_some() && self.active == self.candidate;
+        self.unchanged
     }
 
     pub(crate) fn compare_inputs(
@@ -129,6 +129,7 @@ impl<'a> Build<'a> {
             })
             .collect();
         let snapshot = hirsel_core_ids::encoding::key("hirsel.dev-build.v1", &(snapshot, policy))?;
+        self.dev_snapshot = Some(snapshot);
         let key = request.key(snapshot);
         self.candidate = Some(key);
         self.unchanged = self.active == Some(key);

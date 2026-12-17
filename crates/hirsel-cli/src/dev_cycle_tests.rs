@@ -1,4 +1,4 @@
-use super::{Attempt, ImageRef, activated};
+use super::{Attempt, ImageRef, InitialRequest, activated, plan_request};
 
 const OLD: [u8; 32] = [0x0a; 32];
 const NEW: [u8; 32] = [0x0b; 32];
@@ -85,4 +85,35 @@ fn edit_activates_only_on_the_exact_attempted_generation_and_release() {
     for (case, attempt, serving, expected) in cases {
         assert_eq!(activated(attempt, serving), expected, "{case}");
     }
+}
+
+#[test]
+fn plan_request_routes_dedicated_packed_and_grant_transitions() {
+    let key = hirsel_core_ids::ContentHash([0x11; 32]);
+    let why = "the release serves in a dedicated process";
+
+    assert_eq!(
+        plan_request(None, None, None),
+        (InitialRequest::Module, None)
+    );
+    assert_eq!(
+        plan_request(None, None, Some(why)),
+        (InitialRequest::Program, Some(why))
+    );
+    assert_eq!(
+        plan_request(Some(key), Some(false), Some(why)),
+        (InitialRequest::Program, None)
+    );
+    assert_eq!(
+        plan_request(Some(key), Some(true), Some(why)),
+        (InitialRequest::Program, Some(why))
+    );
+    assert_eq!(
+        plan_request(Some(key), Some(false), None),
+        (InitialRequest::Probe(key), None)
+    );
+    assert_eq!(
+        plan_request(Some(key), Some(true), None),
+        (InitialRequest::Module, None)
+    );
 }
