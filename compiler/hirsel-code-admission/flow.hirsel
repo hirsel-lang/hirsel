@@ -5,6 +5,7 @@ type Flow {
     missing: Bytes,
     slots: Bytes,
     dropped: Bytes,
+    consumed: Bytes,
     origins: Bytes,
     anchors: Bytes,
 }
@@ -43,7 +44,8 @@ fn send_flow(mut work: Worklist, target: u64, state: Flow) {
         let c = union_bits(mut acc.origins, state.origins)
         let d = union_bits(mut acc.anchors, state.anchors)
         let e = union_bits(mut acc.dropped, state.dropped)
-        changed = a || b || c || d || e
+        let used = union_bits(mut acc.consumed, state.consumed)
+        changed = a || b || c || d || e || used
         work.incoming[target] = Some(take acc)
     } else {
         changed = true
@@ -179,7 +181,7 @@ fn call_effect(p: Places, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, c:
     Ok(())
 }
 
-fn step_flow(p: Places, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, mut work: Worklist, f: u64, bi: u64, i: u64) -> Result[(), AdmissionError] {
+fn step_flow(modes: List[PointerMode], p: Places, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, mut work: Worklist, f: u64, bi: u64, i: u64) -> Result[(), AdmissionError] {
     let inst = view b.instructions[i]
     let t = inst.opcode
     let refs = view inst.operands.refs
@@ -187,6 +189,7 @@ fn step_flow(p: Places, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, mut 
     let first = if t == 17 { b.calls[int.widen(refs[0].id)].results.start }
         else if t == 45 || t == 46 { 1u64 } else { 0u64 }
     let results = result_refs(b, i)
+    owner_step(p, modes, raw, m, b, inst, mut now, f, bi)?
     for j in 0u64 .. list.len(operands) {
         let link = view operands[j]
         if link.kind == BlockRef && t != 31 { send_flow(mut work, int.widen(link.id), now) }
@@ -200,6 +203,7 @@ fn step_flow(p: Places, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, mut 
     for v in results {
         let id: u64 = int.widen(v.id)
         now.missing[id] = 0
+        now.consumed[id] = 0
         list.fill_slice(mut now.origins, id*n, n, 0u8)
     }
     if t == 11 {
@@ -221,13 +225,14 @@ fn step_flow(p: Places, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, mut 
         for k in 0u64 .. n { now.origins[target+k] = now.origins[from+k] }
     } else if t == 13 || t == 22 || t == 25 || t == 42 || t == 44 || t == 54 || t == 55 {
         write_place(p, b, mut now, refs[0])
-    } else if t == 31 {
-        let place = view p.addresses[int.widen(refs[0].id)]
+    } else if t == 31 || (t == 12 && raw[refs[1].end] == 1) {
+        let address = if t == 31 { view refs[0] } else { view refs[1] }
+        let place = view p.addresses[int.widen(address.id)]
         if let Some(node) = place.node {
             if node >= list.len(b.slots) { now.dropped[node] = 1 }
             else { end_place(mut now, node, 1) }
         } else {
-            let from = local_id(b, refs[0])*n
+            let from = local_id(b, address)*n
             for k in 0u64 .. n {
                 if now.origins[from+k] != 0 { end_place(mut now, k, 1) }
             }
@@ -238,7 +243,7 @@ fn step_flow(p: Places, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, mut 
     Ok(())
 }
 
-fn terminate_flow(p: Places, b: LocalBody, now: Flow, mut work: Worklist, f: u64, bi: u64) -> Result[(), AdmissionError] {
+fn terminate_flow(modes: List[PointerMode], sig: TableRow, p: Places, b: LocalBody, mut now: Flow, mut work: Worklist, f: u64, bi: u64) -> Result[(), AdmissionError] {
     let n = list.len(now.slots)
     let term = view b.blocks[bi].term
     for r in term.row.refs {
@@ -258,6 +263,7 @@ fn terminate_flow(p: Places, b: LocalBody, now: Flow, mut work: Worklist, f: u64
                 let dst = local_id(b, params[i])*n
                 list.copy_from_slice(mut next.origins, dst, list.slice(now.origins, src, src+n))
             }
+            owner_edge(modes, mut next, e, params, f, bi)?
             send_flow(mut work, target, next)
         } else if term.opcode == 3 {
             let pos = local_id(b, r)*n
@@ -269,6 +275,9 @@ fn terminate_flow(p: Places, b: LocalBody, now: Flow, mut work: Worklist, f: u64
         }
     }
     if term.opcode == 3 {
+        for i in 0u64 .. list.len(sig.returns) {
+            if sig.returns[i].mode == 1 { owner_use(modes, mut now, term.row.refs[i].id, true, f, bi)? }
+        }
         for k in 0u64 .. n-1 {
             if now.anchors[(n-1)*n+k] != 0 { return Error(invalid_block(f, bi, "returns a view anchored on a local slot")) }
         }
@@ -279,13 +288,14 @@ fn terminate_flow(p: Places, b: LocalBody, now: Flow, mut work: Worklist, f: u64
 
 fn flow(p: Places, raw: Bytes, m: Module, b: LocalBody, sig: TableRow, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let held = d.decoded
+    let modes = owner_modes(p, raw, m, b, sig, f, mut d)?
     let count = list.len(b.blocks)
     let width = list.len(b.values)+list.len(b.addresses)
     let n = list.len(b.slots)+1
     // At most one incoming state per block, plus the active and edge copies.
     let state_bytes = int.saturating_mul(width+n, n+1)
-    charge(mut d, int.saturating_mul(count+2, int.saturating_add(state_bytes, 136+list.len(p.paths))))?
-    let mut initial = Flow(missing: filled(width, 1), slots: filled(n, 0), dropped: filled(list.len(p.paths), 0), origins: filled(width*n, 0), anchors: filled(n*n, 0))
+    charge(mut d, int.saturating_mul(count+2, int.saturating_add(state_bytes, 160+list.len(p.paths)+list.len(b.values))))?
+    let mut initial = Flow(consumed: filled(list.len(b.values), 0), missing: filled(width, 1), slots: filled(n, 0), dropped: filled(list.len(p.paths), 0), origins: filled(width*n, 0), anchors: filled(n*n, 0))
     if option.is_some(sig.dest) {
         let v = local_id(b, b.blocks[0].params.refs[0])
         initial.origins[v*n+n-1] = 1
@@ -301,9 +311,9 @@ fn flow(p: Places, raw: Bytes, m: Module, b: LocalBody, sig: TableRow, f: u64, m
         let block = view b.blocks[bi]
         for p in block.params.refs { now.missing[int.widen(p.id)] = 0 }
         for i in block.insts.start .. block.insts.end {
-            step_flow(p, raw, m, b, mut now, mut work, f, bi, i)?
+            step_flow(modes, p, raw, m, b, mut now, mut work, f, bi, i)?
         }
-        terminate_flow(p, b, now, mut work, f, bi)?
+        terminate_flow(modes, sig, p, b, mut now, mut work, f, bi)?
     }
     d.decoded = held
     Ok(())
