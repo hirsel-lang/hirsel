@@ -502,8 +502,19 @@ Two worked tokens:
 | 7 | [3, 0, 300] | `AQcDAwCsAg==` |
 
 When `replay` is set, the engine runs that tape once at that case index. It neither
-searches nor shrinks. If the run fails, the engine reports it. If the run passes,
-the test fails with `prop: replay token no longer fails`.
+searches nor shrinks. If the generator overruns the tape or rejects the case,
+or if the law passes, the test fails with `prop: replay token no longer fails`.
+
+If the law fails, both plain and task replay report the token for the choices
+actually consumed. When a draw repaired an out-of-range value to zero or the
+generator left a suffix unused, the report appends both counts. For example,
+replaying `AQABCQ==` (9) through `below(mut s, 5)` produces `AQABAA==` (0)
+and appends `; replay choices: 1 repaired, 0 unused`. Consuming only the first
+word of `AQACAQI=` (1, 2) produces `AQABAQ==` (1) and appends
+`; replay choices: 0 repaired, 1 unused`.
+
+Matching choice values and count leave the report unchanged. They do not
+establish that the bounds, generator meaning or failure are the same.
 
 A malformed token fails the test with `prop: config: bad replay token`.
 In a package that depends on std, write `std.prop.replay(cfg, token)`.
