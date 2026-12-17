@@ -382,6 +382,41 @@ fn wire_delivers_only_the_selected_unit_arm_once_in_its_serving_generation() {
 }
 
 #[test]
+fn wire_opening_rejects_arm_substitution_with_the_same_provider_requirements() {
+    let startup = || {
+        let mut startup = unit_wire();
+        let StartupPlan::HasArg { yes, no, .. } = &mut startup.plan else {
+            panic!("expected two Wire arms")
+        };
+        yes.clone_from(no);
+        yes.wire.as_mut().unwrap().limits[0].1 += 1;
+        yes.validate().unwrap();
+        startup
+    };
+    let plan = super::super::laws::plan();
+    let launch = wire_launch(vec![]);
+    let open = |policy| {
+        opening(
+            launch.child(),
+            ContentHash([7; 32]),
+            plan.clone(),
+            4096,
+            policy,
+            startup(),
+            9,
+        )
+    };
+    let admitted = |launch| policy(launch, &startup(), &plan, 4096).unwrap().unwrap();
+    let mut normal = admitted(&launch);
+    let mut inspect = admitted(&wire_launch(vec!["inspect".into()]));
+    assert!(open(normal.clone()).is_some());
+    assert!(open(inspect.clone()).is_some());
+    std::mem::swap(&mut normal.arguments, &mut inspect.arguments);
+    assert!(open(normal).is_none());
+    assert!(open(inspect).is_none());
+}
+
+#[test]
 fn wire_refuses_changed_binding_mixed_arms_wrong_supply_and_fixed_edits() {
     let mut startup = unit_wire();
     let plan = super::super::laws::plan();

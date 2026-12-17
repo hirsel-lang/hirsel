@@ -294,7 +294,7 @@ fn unsettled_effect_is_busy_and_returns_only_candidate_funds() {
 
 #[test]
 fn failed_cut_never_reopens_a_or_publishes_stale_b() {
-    for changed in 0..8 {
+    for changed in 0..9 {
         let fixture = Factory::new(100, 0);
         let mut dev = fixture.resident();
         let lease = stage(&dev).unwrap();
@@ -311,6 +311,9 @@ fn failed_cut_never_reopens_a_or_publishes_stale_b() {
         if changed == 7 {
             fixture.revision.fetch_add(1, SeqCst);
         }
+        if changed == 8 {
+            identity.role = Role::Serving(2);
+        }
         let mut writes = 0;
         let result: Result<u64, Error> = dev.publish(
             lease,
@@ -323,7 +326,14 @@ fn failed_cut_never_reopens_a_or_publishes_stale_b() {
                 Err("publication failed".into())
             },
         );
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            if changed == 6 {
+                "publication failed"
+            } else {
+                "candidate authority changed during install"
+            }
+        );
         assert_eq!(writes, usize::from(changed == 6));
         assert!(!fixture.a.valid.load(SeqCst));
         assert!(!fixture.b.valid.load(SeqCst));
