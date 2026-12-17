@@ -671,6 +671,7 @@ fn installation_review_binds_authority_and_complete_member_identity() {
             permissions: vec![],
         }],
         sites: Vec::new(),
+        attachment: None,
         decision: vec![],
     };
     let mut other = install.clone();
@@ -701,7 +702,7 @@ fn installation_review_binds_authority_and_complete_member_identity() {
     let decision = plan.installation_decision(10, 20).unwrap();
     assert_eq!(
         decision,
-        hex("8e0182bf4f20be793d6f07c9a1cd9395cde3d89d9da1b89b329ce5893ce06e98")
+        hex("8cdabc2eb0c4ba5edc518b9e3a9e9b0b298e37177b376d20767483bed37b6d82")
     );
     plan.installation.as_mut().unwrap().decision = decision.clone();
     assert_eq!(plan.installation_decision(10, 20).unwrap(), decision);

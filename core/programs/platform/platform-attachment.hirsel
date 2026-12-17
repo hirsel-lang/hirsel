@@ -1,0 +1,453 @@
+fn hub_target(
+    h: Host,
+    owner: Bytes,
+    tenant: String,
+    alias: String,
+    member: String,
+    param: String,
+) -> Result[operator.Answer, StackError] waits {
+    let head = stack_get(h, h.t.installations, install_key(tenant, alias))? ?=> |_| StackUnknown
+    let stack = stack_current(h, head)?
+    let Some(state) = view stack.installation else {
+        return Error(StackUnknown)
+    }
+    if state.owner != owner
+        || state.plan.tenant != tenant
+        || state.plan.alias != alias
+        || !list.contains(state.plan.members, member) {
+        return Error(app_denied())
+    }
+    let class = ClassId(hub: "\(stack.name)-\(member)", param: clone(param))
+    let hub = stack_get(h, h.t.groups, class.hub)? ?=> |_| StackUnknown
+    let line = stack_get(h, h.t.classes, class)? ?=> |_| StackUnknown
+    if !app_active(h, stack, class.hub)?
+        || !is_published(line.code)
+        || option.is_some(line.ending)
+        || option.is_some(line.pending) {
+        return Error(StackWait("the Hub class is not active"))
+    }
+    let (hi, lo) = hub.store_id ?=> |_| StackUnknown
+    Ok(HubTargetAnswer(operator.HubTarget(
+        manager_alias: clone(alias),
+        revision: take head,
+        group: clone(class.hub),
+        birth: hub.incarnation,
+        activation: hub.activation,
+        store_id: operator.CatalogStore(hi, lo),
+        class_birth: line.incarnation,
+        retirement_revision: line.retirement_revision,
+        ceiling: digest_of(plan_bytes(line.ceiling)),
+        line: row_line(param, line),
+    )))
+}
+
+type HubBinding: codec + send {
+    revision: Bytes,
+    child: Option[launcher.Group],
+    retired: bool,
+}
+
+fn attachment_key(class: ClassId, key: Bytes) -> Bytes {
+    let mut index = digest_of(plan_bytes(class))
+    list.append(mut index, clone(key))
+    take index
+}
+
+fn attachment_class(binding: operator.HubAttachment) -> ClassId {
+    ClassId(hub: clone(binding.target.group), param: clone(binding.target.line.param))
+}
+
+fn attachment_scope(
+    tx: store.Tx,
+    t: Tables,
+    state: InstallState,
+    target: operator.HubTarget,
+    class: ClassId,
+    hub: GroupRow,
+    row: ClassRow,
+) -> Result[(), Refused] {
+    let Some((head, _)) = install_hub(tx, t, class, hub)? else {
+        return Error(Denied("the manager is not installed"))
+    }
+    let manager = st(store.fetch(tx, t.stack_revisions, head))? ?=> |_| Unknown
+    let Some(saved) = view manager.installation else {
+        return Error(Unknown)
+    }
+    if head != target.revision
+        || state.owner != saved.owner
+        || saved.plan.tenant != state.plan.tenant
+        || saved.plan.alias != target.manager_alias
+        || class.hub != target.group
+        || hub.tenant != state.plan.tenant
+        || hub.incarnation != target.birth
+        || hub.activation != target.activation
+        || hub.store_id != Some((target.store_id.hi, target.store_id.lo))
+        || option.is_some(hub.retiring)
+        || option.is_some(hub.recovery)
+        || option.is_some(st(store.fetch(tx, t.active, class.hub))?)
+        || row.incarnation != target.class_birth
+        || row.retirement_revision != target.retirement_revision
+        || option.is_some(row.ending)
+        || option.is_some(row.pending)
+        || !is_published(row.code)
+        || digest_of(plan_bytes(row.ceiling)) != target.ceiling
+        || plan_bytes(row_line(class.param, row)) != plan_bytes(target.line) {
+        return Error(Denied("the reviewed manager or class changed"))
+    }
+    Ok(())
+}
+
+fn attached_state(tx: store.Tx, t: Tables, revision: Bytes) -> Result[InstallState, Refused] {
+    let stack = st(store.fetch(tx, t.stack_revisions, revision))? ?=> |_| Unknown
+    if st(store.fetch(tx, t.stack_heads, stack.name))? != Some(clone(revision)) {
+        return Error(Denied("the attachment predecessor changed"))
+    }
+    let state = clone(stack.installation) ?=> |_| Unknown
+    Ok(take state)
+}
+
+fn attached_head(
+    tx: store.Tx,
+    t: Tables,
+    class: ClassId,
+    key: Bytes,
+    manager: Bytes,
+) -> Result[Bytes, Refused] {
+    let Some(binding) = st(store.fetch(tx, t.attachments, attachment_key(class, key)))? else {
+        return Ok(clone(manager))
+    }
+    if binding.retired {
+        return Error(Denied("the attached key is retired"))
+    }
+    Ok(clone(binding.revision))
+}
+
+fn attachment_matches(expected: operator.Precondition, name: String, g: GroupRow) -> bool {
+    let Some(id) = view expected.store_id else {
+        return false
+    }
+    expected.name == name
+        && expected.generation == g.incarnation
+        && expected.predecessor == Some(g.activation)
+        && expected.assembly == g.assembly
+        && g.store_id == Some((id.hi, id.lo))
+        && expected.policy_digest == digest_of(plan_bytes(installed_policy(name, g)))
+        && option.is_none(g.retiring)
+        && option.is_none(g.recovery)
+}
+
+fn record_attachment(
+    mut tx: store.Tx,
+    t: Tables,
+    state: InstallState,
+    binding: operator.HubAttachment,
+    previous: Option[Bytes],
+    digest: Bytes,
+) -> Result[(), Refused] {
+    let class = attachment_class(binding)
+    let hub = st(store.fetch(tx, t.groups, class.hub))? ?=> |_| Unknown
+    let row = st(store.fetch(tx, t.classes, class))? ?=> |_| Unknown
+    attachment_scope(tx, t, state, binding.target, class, hub, row)?
+    let key = attachment_key(class, binding.key)
+    let old = st(store.fetch(tx, t.attachments, key))?
+    let mut child: Option[launcher.Group] = None
+    match (view old, view previous, view binding.expected) {
+        (None, None, None) => {
+            let mut used = 0u64
+            let mut groups = store.range(tx, t.groups, Unbounded, Unbounded) ?=> |e| Store(take e)
+            while let Some((_, g)) = st(store.next_in(tx, mut groups))? {
+                if let Some(owner) = view g.class {
+                    if same_class(owner, class) {
+                        if g.class_key == binding.key {
+                            return Error(Denied("the child key is already in use"))
+                        }
+                        used += 1
+                    }
+                }
+            }
+            let prefix = digest_of(plan_bytes(class))
+            let mut rows = store.range(tx, t.attachments, Included(clone(prefix)), Unbounded)
+                ?=> |e| Store(take e)
+            while let Some((index, prior)) = st(store.next_in(tx, mut rows))? {
+                if !list.starts_with(index, prefix) {
+                    break
+                }
+                if option.is_none(prior.child) {
+                    used += 1
+                }
+            }
+            if used >= int.widen(row.children) {
+                return Error(Denied("the reviewed class has no free child slot"))
+            }
+        },
+        (Some(prior), Some(head), Some(expected)) => {
+            let Some(group) = view prior.child else {
+                return Error(Busy(0))
+            }
+            let g = st(store.fetch(tx, t.groups, group.name))? ?=> |_| Unknown
+            let owner = clone(g.class) ?=> |_| Unknown
+            if !same_class(owner, class)
+                || g.class_key != binding.key
+                || g.incarnation != group.incarnation
+                || prior.retired
+                || prior.revision != head
+                || !attachment_matches(expected, group.name, g)
+                || option.is_some(st(store.fetch(tx, t.active, group.name))?) {
+                return Error(Denied("the attachment subject changed"))
+            }
+            child = Some(clone(group))
+        },
+        _ => return Error(Denied("the child key belongs to another installation")),
+    }
+    st(store.put(
+        mut tx,
+        t.attachments,
+        key,
+        HubBinding(revision: clone(digest), child: take child, retired: false),
+    ))
+}
+
+fn install_manager(h: Host, stack: StackRevision) -> Result[StackRevision, StackError] waits {
+    if let Some(state) = view stack.installation {
+        if let Some(binding) = view state.plan.attachment {
+            return stack_current(h, binding.target.revision)
+        }
+    }
+    Ok(clone(stack))
+}
+
+fn attachment_done(
+    h: Host,
+    state: InstallState,
+    binding: operator.HubAttachment,
+) -> Result[bool, StackError] waits {
+    let key = attachment_key(attachment_class(binding), binding.key)
+    let held = stack_get(h, h.t.attachments, key)? ?=> |_| StackUnknown
+    if stack_get(h, h.t.install_operations, state.plan.operation)? != Some(clone(held.revision)) {
+        return Ok(false)
+    }
+    if binding.retire {
+        return Ok(held.retired)
+    }
+    if stack_get(
+        h,
+        h.t.installations,
+        install_key(state.plan.tenant, binding.target.manager_alias),
+    )?
+        != Some(clone(binding.target.revision)) {
+        return Ok(false)
+    }
+    let Some(child) = install_children(h, held.revision, None)? else {
+        return Ok(false)
+    }
+    if held.child != Some(clone(child.child)) || held.retired {
+        return Ok(false)
+    }
+    let Some(g) = stack_get(h, h.t.groups, child.child.name)? else {
+        return Ok(false)
+    }
+    Ok(
+        g.incarnation == child.child.incarnation
+            && g.activation != 0
+            && g.class_key == binding.key
+            && g.class_template == Some(clone(child.template))
+            && option.is_none(g.retiring)
+            && option.is_none(g.recovery)
+            && install_children_done(h, held.revision, true)?,
+    )
+}
+
+fn guard_attachments(h: Host, head: Bytes) -> Result[(), StackError] waits {
+    let rd = st(store.reader(h.db)) ?=> |e| StackStore(take e)
+    let mut rows = st(store.scan(rd, store.snapshot(h.db), h.t.attachments, Unbounded, Unbounded))
+        ?=> |e| StackStore(take e)
+    while let Some((_, held)) = st(store.next(rd, mut rows)) ?=> |e| StackStore(take e) {
+        if held.retired {
+            continue
+        }
+        let stack = stack_current(h, held.revision)?
+        let Some(state) = view stack.installation else {
+            return Error(StackUnknown)
+        }
+        let Some(binding) = view state.plan.attachment else {
+            return Error(StackUnknown)
+        }
+        if binding.target.revision == head && !attachment_done(h, state, binding)? {
+            return Error(StackWait("an attached child decision is open"))
+        }
+    }
+    Ok(())
+}
+
+fn attachment_guard(
+    h: Host,
+    principal: OperatorIdentity,
+    install: operator.InstallPlan,
+    binding: operator.HubAttachment,
+    previous: Option[Bytes],
+) -> Result[(), StackError] waits {
+    if list.len(install.publications) != 1
+        || option.is_none(install.release)
+        || option.is_some(install.transfer)
+        || option.is_some(install.rollback)
+        || list.len(install.sites) != 0
+        || list.len(binding.key) == 0
+        || option.is_some(previous) != option.is_some(binding.expected)
+        || option.is_some(binding.fates) != (option.is_some(previous) && !binding.retire)
+        || (binding.retire && option.is_none(previous)) {
+        return Error(StackInvalid("expected a signed publication and an explicit child decision"))
+    }
+    if let Some(fates) = view binding.fates {
+        if !runner.fate.well_formed(fates) {
+            return Error(StackInvalid("invalid trigger fates"))
+        }
+    }
+    if list.len(binding.key) > h.policy.place_key_bytes
+        || list.len(install.install_id) > h.policy.place_seed_bytes {
+        return Error(StackInvalid("the child key or seed exceeds the host limit"))
+    }
+    if let Some(ScopedPool(..)) = view binding.target.line.room {
+        return Error(StackInvalid("the class requires a reviewed partition"))
+    }
+    let offer = view install.publications[0]
+    let HubTargetAnswer(
+        current,
+    ) = hub_target(
+        h,
+        plan_bytes(principal),
+        install.tenant,
+        binding.target.manager_alias,
+        offer.hub,
+        offer.param,
+    )? else {
+        return Error(StackUnknown)
+    }
+    if plan_bytes(current) != plan_bytes(binding.target) {
+        return Error(StackConflict("the reviewed manager changed"))
+    }
+    if option.is_some(stack_get(h, h.t.publications, install.operation)?) {
+        return Error(StackConflict("publication ID already used"))
+    }
+    if let Some(head) = previous {
+        let prior = stack_current(h, head)?
+        let Some(saved) = view prior.installation else {
+            return Error(StackUnknown)
+        }
+        let Some(old) = view saved.plan.attachment else {
+            return Error(StackConflict("cannot adopt a manager installation"))
+        }
+        if saved.owner != plan_bytes(principal) {
+            return Error(app_denied())
+        }
+        if old.retire
+            || plan_bytes(old.target) != plan_bytes(binding.target)
+            || old.key != binding.key
+            || saved.plan.publications[0].member_key != offer.member_key {
+            return Error(StackConflict("the attached child changed"))
+        }
+        if !attachment_done(h, saved, old)? {
+            return Error(StackWait("the attachment is unresolved"))
+        }
+        if binding.retire
+            && (
+                plan_bytes(saved.plan.release) != plan_bytes(install.release)
+                    || saved.plan.bindings != install.bindings
+                    || saved.plan.evidence != install.evidence
+                    || plan_bytes(saved.plan.publications) != plan_bytes(install.publications)
+            ) {
+            return Error(StackConflict("retirement changed the selected release"))
+        }
+    }
+    Ok(())
+}
+
+fn attachment_retirement(
+    tx: store.Tx,
+    t: Tables,
+    class: ClassId,
+    key: Bytes,
+    name: String,
+    delegated: bool,
+) -> Result[Option[HubBinding], Refused] {
+    let Some(held) = st(store.fetch(tx, t.attachments, attachment_key(class, key)))? else {
+        return Ok(None)
+    }
+    let state = attached_state(tx, t, held.revision)?
+    let Some(review) = view state.plan.attachment else {
+        return Error(Unknown)
+    }
+    let Some(expected) = view review.expected else {
+        return Error(Denied("no reviewed retirement"))
+    }
+    let Some(group) = clone(held.child) else {
+        return Error(Unknown)
+    }
+    let line = st(store.fetch(tx, t.classes, class))? ?=> |_| Unknown
+    let hub = st(store.fetch(tx, t.groups, class.hub))? ?=> |_| Unknown
+    attachment_scope(tx, t, state, review.target, class, hub, line)?
+    if !review.retire
+        || delegated
+        || name != group.name
+        || review.key != key
+        || expected.generation != group.incarnation {
+        return Error(Denied("the reviewed retirement changed"))
+    }
+    if !held.retired {
+        let g = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
+        let owner = clone(g.class) ?=> |_| Unknown
+        if !same_class(class, owner)
+            || g.class_key != key
+            || !attachment_matches(expected, name, g)
+            || option.is_some(st(store.fetch(tx, t.active, name))?) {
+            return Error(Denied("the child retirement changed"))
+        }
+        for service in line.services {
+            if service.birth == name && !service_settled(service) {
+                return Error(Busy(0))
+            }
+        }
+    }
+    Ok(Some(take held))
+}
+
+fn remove_admission(
+    h: Host,
+    child: launcher.Child,
+    class: ClassId,
+    f: PlaceFrame,
+    key: PlaceField,
+    expected: PlaceField,
+) -> Bytes waits {
+    let raw = field_bytes(f.raw, key)
+    let Some(name) = string.view_utf8(field_bytes(f.raw, expected)) else {
+        return place_tag(PLACE_DENIED)
+    }
+    if !in_scope(raw, f) {
+        return place_tag(PLACE_DENIED)
+    }
+    let Ok(reader) = store.reader(h.db) else {
+        return place_unavailable()
+    }
+    let t = view h.t
+    let Ok(
+        Seen(result),
+    ) = store.look_scoped(
+        reader,
+        store.snapshot(h.db),
+        None,
+        scoped fn(tx: store.Tx) -> Result[Option[HubBinding], Refused] {
+            attachment_retirement(tx, t, class, raw, name, option.is_some(f.issuer))
+        },
+    ) else {
+        return place_unavailable()
+    }
+    match result.value {
+        Ok(None) => place_tag(PLACE_OK),
+        Ok(Some(_)) => match manager_link_grant(h, child, class.param, f.param) {
+            Ok(_) => place_tag(PLACE_OK),
+            Error(tag) => place_tag(tag),
+        },
+        Error(Denied(_)) => place_tag(PLACE_DENIED),
+        Error(_) => place_unavailable(),
+    }
+}
