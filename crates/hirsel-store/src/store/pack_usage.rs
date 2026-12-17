@@ -31,6 +31,7 @@ impl Packs {
                     10 => "recipe",
                     11 => "foreign_archive",
                     12 => "value",
+                    kind::FRAME => "frame",
                     _ => "unknown",
                 };
                 let origin = pack.origin(at);

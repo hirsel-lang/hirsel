@@ -2,7 +2,7 @@ use super::*;
 
 impl Store {
     pub fn get_body_head(&self, key: ContentHash) -> io::Result<Option<Head>> {
-        let image = crate::meter::ImageRead::start(self.image);
+        let image = crate::meter::ImageRead::start(self.image.is_some());
         let mut entry = None;
         if let Some(records) = &self.records {
             entry = records.read((kind::HEAD, key.0))?.map(Entry::Pending);

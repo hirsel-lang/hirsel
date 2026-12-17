@@ -27,6 +27,7 @@ mod check_records;
 pub mod collect;
 mod commit_work;
 pub use commit_work::{CommitWork, enabled as commit_work_enabled, observe_commit};
+mod frames;
 pub mod hpack;
 pub use packs::repro::compare_pack_stores;
 #[path = "store/store_keyed.rs"]
@@ -65,6 +66,7 @@ pub mod kind {
     pub const BLOB: u8 = 5;
     pub const DEPOT: u8 = 6;
     pub const CODE: u8 = 7;
+    pub(crate) const FRAME: u8 = 13;
 }
 const TMP: &str = "tmp";
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -202,13 +204,19 @@ impl ArchiveWriter {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Image {
+    Toolchain,
+    Package,
+}
+
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
     records: Option<Arc<check_records::Records>>,
     overlay: bool,
     own: Option<Arc<Shared>>,
-    image: bool,
+    image: Option<Image>,
     shipped: Option<layer::Shipped>,
     origin: [u8; 32],
     /// Last field so it releases after `own`, whose last drop commits packs into the root.
@@ -396,7 +404,7 @@ impl Store {
                 .then(|| Arc::new(check_records::Records::new())),
             own,
             overlay: false,
-            image: false,
+            image: None,
             shipped: None,
             origin: hpack::LOCAL,
             lock: None,
@@ -419,7 +427,7 @@ impl Store {
     }
     pub fn image(root: &Path) -> io::Result<Self> {
         let mut store = Self::pinned(root)?;
-        store.image = true;
+        store.image = Some(Image::Toolchain);
         Ok(store)
     }
     pub fn pinned(root: &Path) -> io::Result<Self> {
@@ -721,7 +729,7 @@ impl Store {
     pub fn get_body(&self, key: ContentHash) -> io::Result<Option<Body>> {
         crate::meter::count(crate::meter::Count::BodyRecordsRead, 1);
         crate::meter::law_report::store_read(|| {
-            let image = crate::meter::ImageRead::start(self.image);
+            let image = crate::meter::ImageRead::start(self.image.is_some());
             let Some(head) = self.get_body_head(key)? else {
                 return Ok(None);
             };
@@ -732,7 +740,7 @@ impl Store {
                 image.opened();
                 image.bytes(ir.as_ref().len());
             }
-            if self.image {
+            if self.image.is_some() {
                 crate::meter::count(
                     crate::meter::Count::ImageBodyBytes,
                     ir.as_ref().len() as u64,
@@ -813,7 +821,7 @@ impl Store {
     }
     pub fn get_shared(&self, key: ContentHash) -> io::Result<Option<Entry>> {
         crate::meter::law_report::store_read(|| {
-            let image = crate::meter::ImageRead::start(self.image);
+            let image = crate::meter::ImageRead::start(self.image.is_some());
             let entry = self.entry(kind::RECORD, key)?;
             if let (Some(image), Some(entry)) = (&image, &entry) {
                 image.opened();

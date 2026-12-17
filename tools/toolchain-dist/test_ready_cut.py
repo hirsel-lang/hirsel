@@ -701,6 +701,13 @@ class EvidenceTest(unittest.TestCase):
             # Hash order separates each pair by more than DEFLATE's 32 KiB window.
             expected = {"./hirsel": b"compiler"}
             (prefix / "hirsel").write_bytes(expected["./hirsel"])
+            for pack in (f"images/{'a' * 64}/packs/g0/{'b' * 64}.hpack",
+                         f"platform/{'c' * 64}-{'d' * 64}.hpack"):
+                path = prefix / "core-packages" / pack
+                path.parent.mkdir(parents=True)
+                data = hashlib.shake_256(pack.encode()).digest(8192)
+                expected["./" + str(path.relative_to(prefix))] = data
+                path.write_bytes(data)
             for index in range(32):
                 data = hashlib.shake_256(bytes([index])).digest(8192)
                 for variant in range(2):

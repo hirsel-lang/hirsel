@@ -30,7 +30,7 @@ fn scope(
     engine: &[u8],
 ) -> ContentHash {
     ContentHash::of_parts(
-        "hirsel.fixed-library.v1",
+        "hirsel.fixed-library.v2",
         [&compiler.0.0[..], target.as_bytes(), &image.0, engine],
     )
 }
@@ -124,27 +124,14 @@ impl PlatformPack {
         }
         let image = image.content()?;
         let origin = scope(options.compiler, &options.target, image, b"dev").0;
-        let mut entries = vec![hpack::Put {
+        let mut entries = dev.platform_entries(origin)?;
+        entries.push(hpack::Put {
             kind: kind::SELECTION,
             name: origin,
             origin,
             revision: None,
             bytes: hirsel_store::Entry::Pending(origin.as_slice().into()),
-        }];
-        for kind in [kind::RECORD, kind::BLOB] {
-            for key in dev.keys(kind)? {
-                let bytes = dev
-                    .entry(kind, key)?
-                    .ok_or_else(|| io::Error::other("missing compiled package entry"))?;
-                entries.push(hpack::Put {
-                    kind,
-                    name: key.0,
-                    origin,
-                    revision: None,
-                    bytes,
-                });
-            }
-        }
+        });
         let mut staged = tempfile::NamedTempFile::new_in(directory)?;
         let detached = OnceCell::new();
         let signature = |message: &[u8]| {

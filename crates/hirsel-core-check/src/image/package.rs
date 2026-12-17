@@ -15,7 +15,7 @@ use producing::Producing;
 
 const KINDS: usize = Kind::ALL.len();
 type Counts = [u32; KINDS];
-pub(super) const FORMAT: u32 = 4;
+pub(super) const FORMAT: u32 = 5;
 
 #[derive(Clone)]
 pub(crate) struct Layer {
@@ -160,7 +160,7 @@ impl PackageImage {
         if !path.exists() {
             return Ok(None);
         }
-        let store = Store::image(path)?;
+        let store = Store::package_image(path)?;
         let Some(identity) = store.selection("image-root")? else {
             return Ok(None);
         };
@@ -803,15 +803,14 @@ impl Driver {
                         offsets.insert((file.file, i as u32), item.file_offset);
                     }
                 }
-                let checked = (!ephemeral)
-                    .then(|| Store::cas_artifact(scratch.path()))
-                    .transpose()?;
-                let mut definitions = Map::default();
-                for (path, body) in &product.definitions {
-                    if let Some(checked) = &checked {
-                        store.adopt(checked, body.record)?;
-                    }
-                    definitions.insert(path.clone(), body.record);
+                let definitions: Map<_, _> = product
+                    .definitions
+                    .iter()
+                    .map(|(path, body)| (path.clone(), body.record))
+                    .collect();
+                if !ephemeral {
+                    let checked = Store::cas_artifact(scratch.path())?;
+                    store.adopt_package(&checked, definitions.values().copied())?;
                 }
                 let mut anchors = Map::default();
                 let first = product.index.definitions.base_len();

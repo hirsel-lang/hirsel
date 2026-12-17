@@ -72,6 +72,16 @@ impl Store {
                 }
             })?;
         }
+        if matches!(self.image, Some(Image::Package))
+            && kind == kind::IR
+            && let Some(range) = entry.take()
+        {
+            entry = frames::expand(range, |hash| {
+                Ok(self
+                    .entry(kind::FRAME, hash)?
+                    .filter(|frame| ContentHash::of_bytes(frame) == hash))
+            })?;
+        }
         if let Some(found) = &entry {
             crate::meter::count(crate::meter::Count::FilesOpened, 1);
             crate::meter::cache::record(crate::meter::cache::CacheCount::StoreLocalHit, 1);

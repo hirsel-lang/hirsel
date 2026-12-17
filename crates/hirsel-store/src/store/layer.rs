@@ -1,4 +1,4 @@
-use super::{Entry, PACKS, Shared, Store, Trust, hpack};
+use super::{Entry, PACKS, Shared, Store, Trust, frames, hpack, kind};
 use hirsel_core_ids::ContentHash;
 use std::io;
 use std::path::Path;
@@ -36,9 +36,29 @@ impl Store {
             Some(Shipped::Product(store)) => {
                 store.with(|packs| packs.get_forwarding((kind, key.0), hpack::LOCAL, !self.overlay))
             }
-            Some(Shipped::Signed(pack, scope)) => Ok(pack
-                .get(kind, &key.0, &scope.0)?
-                .map(|bytes| Entry::Pending(bytes.into()))),
+            Some(Shipped::Signed(pack, scope)) => {
+                let read = |kind, key: ContentHash| -> io::Result<Option<Entry>> {
+                    Ok(pack
+                        .get(kind, &key.0, &scope.0)?
+                        .map(|bytes| Entry::Pending(bytes.into())))
+                };
+                let Some(entry) = read(kind, key)? else {
+                    return Ok(None);
+                };
+                match kind {
+                    kind::RECORD | kind::BLOB => {
+                        frames::expand(entry, |name| read(kind::FRAME, name))?
+                            .map(Some)
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "invalid signed library frame",
+                                )
+                            })
+                    }
+                    _ => Ok(Some(entry)),
+                }
+            }
         }
     }
 
