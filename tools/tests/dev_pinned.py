@@ -138,7 +138,7 @@ def stage(root, hirsel):
 
 
 def probe(port, host="127.0.0.1", kind="", *, refused=False):
-    connection = http.client.HTTPConnection(host, port, timeout=300 if kind == "open" else 60)
+    connection = http.client.HTTPConnection("127.0.0.1" if refused else host, port, timeout=300 if kind == "open" else 60)
     try:
         connection.request("GET", "/probe", headers={"Host": f"{host}:{port}", "x-class": kind, "Connection": "close"})
         reply = connection.getresponse()
@@ -193,6 +193,50 @@ def native(base, delta=None, expected=None):
             assert result == struct.pack("<IIIQ", 0, 12, 0, expected).hex(), (base, result, expected)
     finally:
         connection.close()
+
+
+def private_classes(port, work, phase):
+    # Only the Hub has a published site. Its children share a separate
+    # loopback listener and carry their birth in the private route.
+    path = work / "reaches.json"
+    original = {} if phase == "private-cold" else json.loads(path.read_text())
+    listener = None
+
+    def reach(kind):
+        nonlocal listener
+        base = probe(port, kind=kind)
+        match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/place/c[a-z2-7]{40}/hirsel", base)
+        assert match, (kind, base)
+        number = int(match[1])
+        assert number <= 65535 and number != port, base
+        if listener is None:
+            listener = number
+        assert number == listener, (kind, base, listener)
+        return base
+
+    current = {name: reach(name) for name in ("manager", "checks")}
+    assert current["manager"] != current["checks"]
+    if phase == "restart":
+        current["open"] = reach("listed")
+    if phase != "private-cold":
+        assert current == original, (current, original)
+    native(f"http://127.0.0.1:{port}/hirsel", 1, {"private-cold": 1, "private-warm": 2, "restart": 3}[phase])
+    if phase == "private-warm":
+        print("publishing", flush=True)
+        published = reach("open")
+        assert published == reach("listed")
+        assert published not in current.values()
+        current["open"] = published
+    if phase == "restart":
+        old = urlsplit(current["checks"]).path.split("/")[2]
+        probe(listener, "c" + "a" * 40 + ".localhost", refused=True)
+        assert probe(port, kind="retire") == "retired"
+        replacement = reach("checks")
+        assert replacement not in current.values()
+        probe(listener, old + ".localhost", refused=True)
+    else:
+        path.write_text(json.dumps(current))
+    print(phase, "passed", current, flush=True)
 
 
 def setup(prefix, work):
@@ -401,7 +445,7 @@ def exercise(prefix, work, phase):
                     service.write_text(spec)
 
         return
-    assert phase in ("launch", "publish", "restart", "private-cold", "private-warm")
+    assert phase in ("private-cold", "private-warm", "restart")
     with subprocess.Popen(approved,
                           cwd=root, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as dev:
         try:
@@ -417,48 +461,7 @@ def exercise(prefix, work, phase):
             else:
                 raise AssertionError(dev.wait())
             assert port == fixed
-            if phase in ("private-cold", "private-warm"):
-                warm = phase == "private-warm"
-                manager = probe(port, kind="manager")
-                checks = probe(port, kind="checks")
-                assert manager != checks
-                native(f"http://127.0.0.1:{port}/hirsel", 1, 2 if warm else 1)
-                if warm:
-                    print("publishing", flush=True)
-                    published = probe(port, kind="open")
-                    assert published == probe(port, kind="listed")
-                    assert published not in (manager, checks)
-                print(phase, "passed", flush=True)
-                return
-            path = work / "reaches.json"
-            original = json.loads(path.read_text()) if phase != "launch" else {}
-            manager = probe(port, kind="manager")
-            piece = child(manager)
-            checks = probe(port, kind="checks")
-            current = {"manager": manager, "pieces": piece, "checks": checks}
-            if phase != "launch":
-                current["open"] = probe(port, kind="open" if phase == "publish" else "listed")
-            assert len(set(current.values())) == len(current)
-            for name, old in original.items():
-                assert current[name] == old, (current, original)
-            for index, (name, base) in enumerate(current.items(), 1):
-                address = original.get(name, base)
-                if phase == "launch":
-                    native(address)
-                else:
-                    native(address, index, index if phase == "publish" else 2 * index)
-                assert child(address) == {"manager": piece, "checks": "compiler"}.get(name, "piece")
-            if phase == "restart":
-                old = urlsplit(original["checks"])
-                probe(old.port, "c" + "a" * 40 + ".localhost", refused=True)
-                assert probe(port, kind="retire") == "retired"
-                replacement = probe(port, kind="checks")
-                assert urlsplit(replacement).hostname != old.hostname
-                assert child(replacement) == "compiler"
-                probe(old.port, old.hostname, refused=True)
-            else:
-                path.write_text(json.dumps(current))
-            print(phase, "passed", current, flush=True)
+            private_classes(port, work, phase)
         finally:
             if dev.poll() is None:
                 subprocess.run([hirsel, "dev", "stop", root / "hub"], check=True, cwd=root)
@@ -477,5 +480,5 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory() as directory:
             setup(prefix, Path(directory))
-            for phase in ("review", "prepare", "reuse", "launch", "publish", "collision", "restart", "refusals"):
+            for phase in ("review", "prepare", "reuse", "private-cold", "private-warm", "collision", "restart", "refusals"):
                 exercise(prefix, Path(directory), phase)
