@@ -29,7 +29,7 @@ definitions in scratch space under `~/.cache/hirsel/lean` by default. Use `--scr
 to choose another directory outside the checkout. The suite requires Lean, Lake,
 and evaluator output for all three comparisons.
 
-The proofs apply to the extracted definitions. The evaluator comparisons test the
+The extraction proofs apply to the generated definitions. The comparisons test the
 extractor and its prelude against Hirsel:
 
 - **Triggers.** Five theorems cover stale attempts, the next issued attempt, and
@@ -58,3 +58,10 @@ extractor and its prelude against Hirsel:
   position with and without the frame for base lengths 112, 120 and 257. The proof
   rejects both omitting the frame length and skipping its first byte. Object
   transport and retries stay outside the proof.
+- **Sequence rewrites.** The independent model in `SequenceProofs.lean` checks a
+  proposed rewrite of one sequence line. The input supplies a matched predecessor
+  with a normalized origin, the first fresh ID, and the target schema count.
+  Every accepted nonempty chain advances the row ID while retaining the original
+  line and its one distinct allocator ID. A refused step prevents publication of
+  the whole chain, including any later suffix. Catalog matching, exclusive
+  ownership across lines, Cell contents and installation are outside this model.

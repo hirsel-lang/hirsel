@@ -2,6 +2,7 @@ import Lean.Elab.Command
 import TriggersProofs
 import OMapProofs
 import RegisterProofs
+import SequenceProofs
 
 /-!
 The statements of the headline theorems `README.md` presents. Each `example` restates a
@@ -90,6 +91,32 @@ example (candidate observed : Bytes) (saved : Vector UInt8 48) (before after : B
     changed
 
 end Register
+
+section Sequence
+open SequenceProofs
+
+example (source : Line) (r : Rewrite) :
+    publish source [r] = some r.target ↔
+      0 < source.origin ∧ source.origin ≤ source.row ∧ source.row < r.initial ∧
+      0 < source.counter ∧ source.counter < r.initial ∧
+      source.counter ≠ source.row ∧ source.counter ≠ source.origin ∧
+      r.initial ≤ r.target.row ∧ r.target.row < 2^32 - 1 ∧
+      r.target.origin = source.origin ∧ r.target.counter = source.counter ∧ r.schemas = 1 :=
+  publish_one source r
+
+example (source result : Line) (r : Rewrite) (rs : List Rewrite)
+    (accepted : publish source (r :: rs) = some result) :
+    result.counter = source.counter ∧ result.origin = source.origin ∧
+    source.row < result.row ∧ 0 < result.counter ∧ result.counter ≠ result.origin ∧
+    result.counter ≠ result.row :=
+  custody source result r rs accepted
+
+example (source current : Line) (prior : List Rewrite) (r : Rewrite) (rest : List Rewrite)
+    (reached : publish source prior = some current) (invalid : ¬ permitted current r) :
+    publish source (prior ++ r :: rest) = none :=
+  refused source current prior r rest reached invalid
+
+end Sequence
 
 /-! Axiom audit: every theorem this project declares, in any of its modules, may rest only on
 propext, Classical.choice and Quot.sound. `check.py` records the audited set. -/
