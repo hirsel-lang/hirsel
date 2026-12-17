@@ -42,13 +42,7 @@ impl OsProvider {
                         libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_RDONLY,
                         host::path::Refuse::Symlinks,
                     )
-                    .map_err(|e| {
-                        if e.raw_os_error() == Some(libc::ENOTDIR) {
-                            io::Error::from_raw_os_error(libc::EACCES)
-                        } else {
-                            e
-                        }
-                    })?
+                    .map_err(not_directory_denied)?
                 } else {
                     open_directory(root, path)?
                 };

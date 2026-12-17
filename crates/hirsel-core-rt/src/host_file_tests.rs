@@ -487,6 +487,11 @@ fn slot_ring_rename_mkdir_and_remove_need_no_helper() {
             f.simple(MKDIR, f.dir, b"m", 0),
             f.simple(REMOVE, f.dir, b"m", 0),
             f.simple(REMOVE, f.dir, b"l", 0),
+            // A regular file as a parent component is Denied, not ENOTDIR.
+            f.simple(RENAME, f.dir, b"b/x\0c", 0),
+            f.simple(RENAME, f.dir, b"b\0b/x", 0),
+            f.simple(MKDIR, f.dir, b"b/x", 0),
+            f.simple(REMOVE, f.dir, b"b/x", 0),
         ]
         .map(|outcome| outcome.error)
     });
@@ -503,6 +508,10 @@ fn slot_ring_rename_mkdir_and_remove_need_no_helper() {
             IoError::from_errno(libc::EEXIST),
             IoError::OK,
             IoError::OK,
+            denied,
+            denied,
+            denied,
+            denied,
         ]
     );
     assert_eq!(std::fs::read(r.join("b")).unwrap(), b"1");
@@ -900,6 +909,9 @@ fn rename_dir_enforces_all_invariants() {
     assert_eq!(call(b"src", b""), denied);
     assert_eq!(call(b"src", b"bad\0dst"), denied);
     assert_eq!(call(b"missing", b"dst"), not_found);
+    // A regular file as a parent component of either path.
+    assert_eq!(call(b"existing_file/x", b"dst"), denied);
+    assert_eq!(call(b"src", b"existing_file/x"), denied);
 
     // Nothing was damaged by any refused call.
     assert_eq!(
@@ -953,6 +965,8 @@ fn slot_ring_rename_dir_needs_no_helper() {
             f.simple(RENAME_DIR, f.dir, b"sym\0out", 0),
             f.simple(RENAME_DIR, f.dir, b"stage\0stage/sub", 0),
             f.simple(RENAME_DIR, f.dir, b"gone\0out", 0),
+            f.simple(RENAME_DIR, f.dir, b"file/x\0out", 0),
+            f.simple(RENAME_DIR, f.dir, b"stage\0file/x", 0),
             f.simple(RENAME_DIR, f.dir, b"stage\0published", 0),
             f.simple(RENAME_DIR, f.dir, b"published\0published", 0),
         ]
@@ -969,6 +983,8 @@ fn slot_ring_rename_dir_needs_no_helper() {
             denied,
             denied,
             IoError::from_errno(libc::ENOENT),
+            denied,
+            denied,
             IoError::OK,
             exists,
         ]

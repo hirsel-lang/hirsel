@@ -20,7 +20,8 @@ use listing::Listing;
 use output::output_on_stack;
 pub(crate) use path::open_beneath;
 use path::{
-    beneath, close_file, open_directory, parent, remove, remove_tree, rename_entry, valid_path,
+    beneath, close_file, not_directory_denied, open_directory, parent, remove, remove_tree,
+    rename_entry, valid_path,
 };
 use std::{
     io,

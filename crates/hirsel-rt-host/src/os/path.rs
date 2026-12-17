@@ -15,12 +15,18 @@ pub(crate) fn valid_path(path: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
-pub(crate) fn open_directory(fd: i32, path: &[u8]) -> io::Result<OwnedFd> {
-    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_RDONLY;
-    beneath(fd, path, flags).map_err(|error| match error.raw_os_error() {
+/// A non-directory where a walk needs a directory, a parent component or the
+/// directory itself, is `Denied` (core.md `host.rename_dir`, `host.open_dir`).
+pub(super) fn not_directory_denied(error: io::Error) -> io::Error {
+    match error.raw_os_error() {
         Some(libc::ENOTDIR) => io::Error::from_raw_os_error(libc::EACCES),
         _ => error,
-    })
+    }
+}
+
+pub(crate) fn open_directory(fd: i32, path: &[u8]) -> io::Result<OwnedFd> {
+    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_RDONLY;
+    beneath(fd, path, flags).map_err(not_directory_denied)
 }
 
 pub(super) fn beneath(fd: i32, path: &[u8], flags: i32) -> io::Result<OwnedFd> {
@@ -55,7 +61,7 @@ pub(super) fn parent_with(fd: i32, path: &[u8], refuse: Refuse) -> io::Result<(O
         None => (b".".as_slice(), path),
     };
     Ok((
-        open_beneath(fd, prefix, host::DIRECTORY_HANDLE, refuse)?,
+        open_beneath(fd, prefix, host::DIRECTORY_HANDLE, refuse).map_err(not_directory_denied)?,
         CString::new(name)?,
     ))
 }
