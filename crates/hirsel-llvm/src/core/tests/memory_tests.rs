@@ -68,6 +68,128 @@ fn shared_inline_variants_do_not_duplicate_counted_cleanup_code() {
 }
 
 #[test]
+fn conditional_slot_initialization_preserves_cleanup_bytes_and_early_reads() {
+    let (_, object) = copy_tests::optimized(
+        r#"
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+declare void @llvm.lifetime.start.p0(ptr)
+declare void @llvm.lifetime.end.p0(ptr)
+declare i32 @check_limit()
+declare i32 @refill()
+declare void @observe(ptr)
+declare void @consume(ptr)
+declare i32 @advance(ptr)
+define i32 @construct(ptr %other) {
+entry:
+  %slot = alloca [2048 x i8], align 8
+  call void @llvm.lifetime.start.p0(ptr %slot)
+  call void @llvm.memset.p0.i64(ptr %slot, i8 0, i64 2048, i1 false)
+  %tag = getelementptr i8, ptr %slot, i64 120
+  store i64 43, ptr %tag, align 8
+  %result = call i32 @check_limit()
+  switch i32 %result, label %slow [i32 0, label %done
+                                   i32 2, label %later]
+slow:
+  %refused = call i32 @refill()
+  %failed = icmp ne i32 %refused, 0
+  br i1 %failed, label %cleanup, label %done
+later:
+  call void @observe(ptr %other)
+  br label %cleanup
+cleanup:
+  %selected = phi ptr [ %slot, %slow ], [ %other, %later ]
+  call void @consume(ptr %selected)
+  br label %done
+done:
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  ret i32 %result
+}
+define void @repeat() {
+  %slot = alloca [2048 x i8], align 8
+  call void @llvm.memset.p0.i64(ptr %slot, i8 0, i64 2048, i1 false)
+  br label %loop
+loop:
+  %more = call i32 @advance(ptr %slot)
+  %again = icmp ne i32 %more, 0
+  br i1 %again, label %loop, label %done
+done:
+  ret void
+}
+define void @partial() {
+  %slot = alloca [2048 x i8], align 8
+  call void @llvm.memset.p0.i64(ptr %slot, i8 0, i64 2048, i1 false)
+  call void @observe(ptr %slot)
+  %tag = getelementptr i8, ptr %slot, i64 120
+  store i64 43, ptr %tag, align 8
+  %result = call i32 @check_limit()
+  %failed = icmp ne i32 %result, 0
+  br i1 %failed, label %fail, label %done
+fail:
+  call void @consume(ptr %slot)
+  br label %done
+done:
+  ret void
+}"#,
+    );
+    copy_tests::link_and_run(
+        object,
+        &["-Wl,--wrap=memset"],
+        r#"
+#include <assert.h>
+#include <stddef.h>
+extern int construct(void *);
+extern void partial(void);
+extern void repeat(void);
+static int status, clears, checks, refills, reads, drops;
+static unsigned char other[2048];
+void *__wrap_memset(void *p, int c, size_t n) {
+    if (n == sizeof other) ++clears;
+    for (size_t i = 0; i < n; ++i) ((volatile unsigned char *)p)[i] = c;
+    return p;
+}
+int refill(void) {
+    assert(checks == 1 && !clears);
+    ++refills;
+    return status == 1;
+}
+int check_limit(void) { ++checks; return status; }
+int advance(unsigned char *p) {
+    assert(p[111] == reads);
+    p[111] = ++reads;
+    return reads < 3;
+}
+void observe(unsigned char *p) {
+    ++reads;
+    for (size_t i = 0; i < sizeof other; ++i) assert(!p[i]);
+    p[73] = 9;
+}
+void consume(unsigned char *p) {
+    ++drops;
+    assert(checks == 1 && (p == other) == (status == 2));
+    for (size_t i = 0; i < sizeof other; ++i)
+        assert(p[i] == (i == 120 && p != other ? 43 : i == 73 && reads ? 9 : 0));
+}
+int main(void) {
+    for (status = 0; status <= 3; ++status) {
+        clears = checks = refills = reads = drops = 0;
+        assert(construct(other) == status);
+        assert(checks == 1 && refills == (status == 1 || status == 3));
+        assert(reads == (status == 2) && drops == (status == 1 || status == 2));
+        assert(clears == (status == 1));
+    }
+    clears = reads = 0;
+    repeat();
+    assert(clears == 1 && reads == 3);
+    for (status = 0; status <= 1; ++status) {
+        clears = checks = reads = drops = 0;
+        partial();
+        assert(checks == 1 && reads == 1 && drops == status && clears == 1);
+    }
+}"#,
+    );
+}
+
+#[test]
 fn branch_slots_share_a_machine_frame_unless_a_backedge_can_keep_both() {
     let bytes = hirsel_core_layout::stack::FRAME_CEILING / 2 + 1;
     for repeat in [false, true] {

@@ -3,7 +3,7 @@ use std::{fmt::Write as _, path::PathBuf, process::Command};
 
 const COPY: &str = include_str!("../../tests/core_runtime/checked-copy.ll");
 
-fn optimized(source: &str) -> (String, Vec<u8>) {
+pub(super) fn optimized(source: &str) -> (String, Vec<u8>) {
     let context = Context::new();
     let module = Module::parse(&context, "hirsel-core", source).unwrap();
     let machine = TargetMachine::core(hirsel_core_layout::Target::X86_64Linux, true).unwrap();
@@ -15,6 +15,10 @@ fn optimized(source: &str) -> (String, Vec<u8>) {
 }
 
 fn run_object(object: Vec<u8>, source: &str) {
+    link_and_run(object, &[], source);
+}
+
+pub(super) fn link_and_run(object: Vec<u8>, flags: &[&str], source: &str) {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     std::fs::write(dir.join("copy.o"), object).unwrap();
@@ -23,6 +27,7 @@ fn run_object(object: Vec<u8>, source: &str) {
     let result = Command::new(prefix.join("bin/clang"))
         .arg(format!("--ld-path={}", prefix.join("bin/ld.lld").display()))
         .args(["-std=c11", "-O2", "-no-pie"])
+        .args(flags)
         .arg(dir.join("test.c"))
         .arg(dir.join("copy.o"))
         .arg("-o")

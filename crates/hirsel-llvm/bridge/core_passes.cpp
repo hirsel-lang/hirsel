@@ -14,6 +14,7 @@
 #include <llvm-c/Support.h>
 #include <llvm-c/Target.h>
 #include <llvm/ADT/SCCIterator.h>
+#include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
@@ -22,6 +23,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/Endian.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
 
 extern "C" {
 void hirsel_llvm_inline_snapshot_calls(void *module);
@@ -327,6 +329,73 @@ extern "C" LLVMErrorRef hirsel_llvm_run_standalone_release(
         nullptr, 0, nullptr, nullptr);
 }
 
+// A private slot can be initialized at its sole exposure. A phi exposes the
+// address on the incoming edge, before another arm's storage is selected.
+static void sink_slot_initializer(llvm::AllocaInst *slot, llvm::DominatorTree &dom,
+                                  const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &cyclic) {
+    using namespace llvm;
+    MemSetInst *fill = nullptr;
+    Instruction *exposure = nullptr;
+    PHINode *join = nullptr;
+    SmallVector<StoreInst *, 4> fields;
+    SmallVector<LifetimeIntrinsic *, 4> markers;
+    SmallVector<Value *, 4> pending{slot};
+    while (!pending.empty()) {
+        Value *ptr = pending.pop_back_val();
+        for (Use &u : ptr->uses()) {
+            auto *i = cast<Instruction>(u.getUser());
+            if (auto *gep = dyn_cast<GetElementPtrInst>(i)) {
+                if (!gep->hasAllConstantIndices()) return;
+                pending.push_back(gep);
+            } else if (auto *store = dyn_cast<StoreInst>(i)) {
+                if (!store->isSimple() || !isa<Constant>(store->getValueOperand())) return;
+                fields.push_back(store);
+            } else if (ptr != slot) {
+                return;
+            } else if (auto *life = dyn_cast<LifetimeIntrinsic>(i)) {
+                if (life->hasOperandBundles()) return;
+                markers.push_back(life);
+            } else if (auto *set = dyn_cast<MemSetInst>(i)) {
+                if (fill || set->isVolatile() || set->hasOperandBundles() ||
+                    !isa<ConstantInt>(set->getValue())) return;
+                fill = set;
+            } else if (exposure) {
+                return;
+            } else if (auto *phi = dyn_cast<PHINode>(i)) {
+                join = phi;
+                exposure = join->getIncomingBlock(u)->getTerminator();
+                if (!isa<CondBrInst, UncondBrInst, SwitchInst>(exposure)) return;
+            } else {
+                auto *call = dyn_cast<CallInst>(i);
+                if (!call || isa<IntrinsicInst>(call) || !call->isArgOperand(&u)) return;
+                exposure = call;
+            }
+        }
+    }
+    if (!fill || !exposure) return;
+    auto *length = dyn_cast<ConstantInt>(fill->getLength());
+    auto size = slot->getAllocationSize(slot->getModule()->getDataLayout());
+    if (!length || !size || size->isScalable() || !length->equalsInt(size->getFixedValue())) return;
+    auto *from = fill->getParent(), *to = exposure->getParent();
+    if (from == to || to->isEHPad() || cyclic.contains(from) || cyclic.contains(to) ||
+        !dom.isReachableFromEntry(to) || !dom.dominates(from, to)) return;
+    for (auto *store : fields)
+        if (store->getParent() != from || !fill->comesBefore(store)) return;
+    for (auto *life : markers) {
+        if (life->getIntrinsicID() == Intrinsic::lifetime_start) {
+            if (!dom.dominates(life, fill)) return;
+        } else if (isPotentiallyReachable(life, exposure, nullptr, &dom)) return;
+    }
+    if (join && exposure->getNumSuccessors() > 1) {
+        auto *edge = SplitCriticalEdge(to, join->getParent(), CriticalEdgeSplittingOptions(&dom));
+        if (!edge) return;
+        exposure = edge->getTerminator();
+    }
+    llvm::sort(fields, [](auto *a, auto *b) { return a->comesBefore(b); });
+    fill->moveBefore(exposure->getIterator());
+    for (auto *store : fields) store->moveBefore(exposure->getIterator());
+}
+
 // A pointer phi at a join uses each incoming address on its own edge. A
 // destination constructed in just one arm can therefore begin in that arm,
 // even if a call through the joined pointer can retain a view until return.
@@ -339,8 +408,7 @@ static void begin_conditional_slots(llvm::Function &f) {
         auto *slot = dyn_cast<AllocaInst>(&i);
         if (!slot || !slot->isStaticAlloca() || !slot->getAllocatedType()->isArrayTy() ||
             slot->isUsedWithInAlloca() || slot->isSwiftError()) continue;
-        if (any_of(slot->users(), [](User *u) { return isa<PHINode>(u); }) &&
-            none_of(slot->users(), [](User *u) { return isa<LifetimeIntrinsic>(u); }))
+        if (any_of(slot->users(), [](User *u) { return isa<PHINode, MemSetInst>(u); }))
             slots.push_back(slot);
     }
     if (slots.empty()) return;
@@ -350,6 +418,9 @@ static void begin_conditional_slots(llvm::Function &f) {
         if (it.hasCycle()) cyclic.insert(it->begin(), it->end());
     BasicBlock *entry = &f.getEntryBlock();
     for (AllocaInst *slot : slots) {
+        sink_slot_initializer(slot, dom, cyclic);
+        if (none_of(slot->users(), [](User *u) { return isa<PHINode>(u); }) ||
+            any_of(slot->users(), [](User *u) { return isa<LifetimeIntrinsic>(u); })) continue;
         BasicBlock *start = nullptr;
         for (Use &u : slot->uses()) {
             auto *inst = dyn_cast<Instruction>(u.getUser());
