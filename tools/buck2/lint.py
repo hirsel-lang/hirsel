@@ -100,6 +100,10 @@ def checks(changes):
         ('doc references', full or refs, lambda: check_docs(check_doc_refs.check(ROOT))),
         ('doc gate', full or docs, lambda: check_docs(doc_gate.check(ROOT))),
         ('workflows', full or touches('.github'), lambda: check_workflows.check(ROOT)),
+        # The standalone checker reads core and std declarations projected from their sources.
+        ('checker projections', full or touches('core/core', 'core/std', 'compiler/hirsel-compiler/project_format.py',
+                                                'compiler/hirsel-compiler/check_format_core.hirsel'),
+         lambda: script('compiler/hirsel-compiler/project_format.py', '--check')),
         ('notices', full or any(map(notices_input, paths)), lambda: script('tools/toolchain-dist/notices.py', '--check')),
         # The rolling and release tags read this floor; it must stay derivable from its terms.
         ('distribution floor', full or touches(*FLOOR_INPUTS),
