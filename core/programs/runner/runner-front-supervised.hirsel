@@ -58,6 +58,74 @@ pub fn fleet_link_socket() -> Option[UdpSocket] {
     launcher_udp(1u64)
 }
 
+pub fn fleet_route_socket() -> Option[Socket] noalloc {
+    None
+}
+
+fn ingress_route_socket() -> Option[Socket] noalloc {
+    None
+}
+
+const FLEET_ORDER: u8 = 11u8
+
+const FLEET_NOTICE: u8 = 13u8
+
+pub type FleetIngressOrder: codec + send =
+    RegisterRoute(Bytes, RemoteHolderBinding)
+    | WithdrawRoute(Bytes)
+    | LegAccepted(u64)
+    | LegRefused(u64, RemoteRouteRefusal)
+    | DialHolder(u64, Bytes, Bytes)
+    | LegFrame(u64, Bytes)
+    | LegClose(u64, Option[u64])
+    | PlaceHint(Bytes, store.Position)
+
+pub type FleetIngressNotice: codec + send =
+    LegOpen(u64, Bytes, RemoteHolderBinding, Bytes)
+    | HolderDialed(u64)
+    | HolderRefused(u64, RemoteRouteRefusal)
+    | LegData(u64, Bytes)
+    | LegClosed(u64, Option[u64])
+
+fn fleet_packet[T: codec](tag: u8, value: T) -> Bytes {
+    let codec: std.codec.Codec[T] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    std.codec.put_u8(mut raw, tag)
+    if let Error(_) = std.codec.encode(codec, mut raw, value) {
+        return list.new()
+    }
+    take raw
+}
+
+fn fleet_payload[T: codec](tag: u8, raw: Bytes) -> Option[T] {
+    if list.len(raw) < 2u64 || list.len(raw) > INGRESS_MAX_FRAME || raw[0u64] != tag {
+        return None
+    }
+    let codec: std.codec.Codec[T] = std.codec.of()
+    match std.codec.decode(codec, list.slice(raw, 1u64, list.len(raw))) {
+        Ok(take value) => Some(take value),
+        Error(_) => None,
+    }
+}
+
+pub fn encode_fleet_ingress_order(order: FleetIngressOrder) -> Bytes {
+    fleet_packet(FLEET_ORDER, order)
+}
+
+pub fn decode_fleet_ingress_order(raw: Bytes) -> Option[FleetIngressOrder] {
+    fleet_payload(FLEET_ORDER, raw)
+}
+
+pub fn encode_fleet_ingress_notice(notice: FleetIngressNotice) -> Bytes {
+    fleet_packet(FLEET_NOTICE, notice)
+}
+
+pub fn decode_fleet_ingress_notice(raw: Bytes) -> Option[FleetIngressNotice] {
+    fleet_payload(FLEET_NOTICE, raw)
+}
+
+const FLEET_BRIDGE_BYTES: u64 = 16777216u64
+
 const INGRESS_FRAME: u64 = 256u64
 
 const EDGE_STOP_GRACE_NS: u64 = 10000000000u64
@@ -818,7 +886,16 @@ fn supervise_ingress(
         Some(selected) => selected.limits,
         None => edge_limits(),
     }
-    supervise_ingress_loop(
+    let bridge = if let Some(take socket) = ingress_route_socket() {
+        let job = (take socket, share_directory(directory), tasks, clock)
+        Some(
+            task.try_spawn(tasks, bytes FLEET_BRIDGE_BYTES, take job, serve_fleet_bridge)
+                ?=> |(cap, _)| hosting_shortage(cap),
+        )
+    } else {
+        None
+    }
+    let outcome = supervise_ingress_loop(
         take session,
         take directory,
         take to,
@@ -837,6 +914,10 @@ fn supervise_ingress(
         planned,
         report,
     )
+    if let Some(take running) = take bridge {
+        let _ = task.cancel_join(take running)
+    }
+    take outcome
 }
 
 // Cap HTTP/3's upfront task reservation inside `platform_main`'s 1 GiB root limit so HTTP,
@@ -1293,6 +1374,12 @@ fn supervise_ingress_loop(
                 let mut at = 0u64
                 let Ok(wanted) = std.codec.take_u8(order, mut at) else {
                     break
+                }
+                if wanted == FLEET_ORDER {
+                    if !ingress_notice(mut output, INGRESS_REFUSED, 0u64) {
+                        break
+                    }
+                    continue
                 }
                 let Ok(named) = std.codec.take_u64(order, mut at) else {
                     break

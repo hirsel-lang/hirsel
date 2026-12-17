@@ -197,7 +197,8 @@ pub fn withdraw_remote_route(take producer: RemoteRouteProducer) waits {
         running: take running,
     ) = take producer
     let _ = channel.send(directory.orders, StopPlace(take key, origin, RemoteRoute(node)))
-    let _ = task.join(take running)
+    // A dial awaiting refusal can still own the old port. Joining on port closure would wait on the dial itself.
+    let _ = task.cancel_join(take running)
 }
 
 pub fn remote_leg_accept(
@@ -353,5 +354,381 @@ pub fn dial_front_place(
         Ok(std.wsock.Accepted(code: 101u16, to: take to)) => Ok((take to, take replies)),
         Ok(std.wsock.Accepted(code: 403u16, ..)) => Error(Denied),
         _ => Error(Unavailable),
+    }
+}
+
+type FleetEvent: send =
+    FleetOrder(FleetIngressOrder)
+    | FleetLost
+    | FleetOpening(u64, RemoteWriteLeg)
+    | FleetUnregistered(Bytes, u64)
+    | FleetOutput(u64, Option[Bytes])
+
+type FleetRoute {
+    revision: u64,
+    binding: RemoteHolderBinding,
+    producer: RemoteRouteProducer,
+    forwarding: Task[()],
+}
+
+type FleetLeg {
+    revision: Option[u64],
+    output: std.wsock.Out,
+    reading: Task[()],
+}
+
+type FleetBridge {
+    directory: FrontDirectory,
+    tasks: Tasks,
+    clock: Clock,
+    notices: WriteHalf,
+    events: Sender[FleetEvent],
+    routes: Map[Bytes, FleetRoute],
+    pending: Map[u64, (u64, RemoteWriteLeg, u64)],
+    live: Map[u64, FleetLeg],
+    next: u64,
+    inbound: u64,
+}
+
+fn fleet_until(clock: Clock) -> Until waits {
+    At(clock, int.saturating_add(host.mono_ns(clock), EDGE_HANDSHAKE_NS))
+}
+
+fn read_fleet_orders(take job: (ReadHalf, Sender[FleetEvent])) waits {
+    let (take source, take events) = take job
+    let mut input = take source
+    while let Some(take raw) = read_frame(mut input, INGRESS_MAX_FRAME, Never) {
+        let Some(take order) = decode_fleet_ingress_order(raw) else {
+            break
+        }
+        if let Error(_) = channel.send(events, FleetOrder(take order)) {
+            return
+        }
+    }
+    let _ = channel.send(events, FleetLost)
+}
+
+fn forward_remote_legs(take job: (Bytes, u64, Receiver[RemoteWriteLeg], Sender[FleetEvent])) waits {
+    let (take key, revision, take from, take events) = take job
+    while let Ok(take leg) = channel.receive(from) {
+        if let Error(_) = channel.send(events, FleetOpening(revision, take leg)) {
+            return
+        }
+    }
+    let _ = channel.send(events, FleetUnregistered(take key, revision))
+}
+
+fn read_fleet_leg(take job: (u64, Inbox[Bytes], Sender[FleetEvent])) waits {
+    let (id, take from, take events) = take job
+    while let Ok(take payload) = conn.receive(from) {
+        if let Error(_) = channel.send(events, FleetOutput(id, Some(take payload))) {
+            return
+        }
+    }
+    let _ = channel.send(events, FleetOutput(id, None))
+}
+
+fn fleet_notify(mut b: FleetBridge, take notice: FleetIngressNotice) -> bool waits {
+    let raw = encode_fleet_ingress_notice(notice)
+    let until = fleet_until(b.clock)
+    list.len(raw) > 0u64 && send_frame(mut b.notices, raw, INGRESS_MAX_FRAME, until)
+}
+
+fn end_fleet_leg(mut b: FleetBridge, id: u64, why: RemoteRouteRefusal) waits {
+    if let Some((_, take leg, _)) = map.remove(mut b.pending, id) {
+        remote_leg_refuse(take leg, why)
+    }
+    if let Some(FleetLeg(reading: take reading, ..)) = map.remove(mut b.live, id) {
+        let _ = task.cancel_join(take reading)
+    }
+}
+
+fn stop_fleet_route(mut b: FleetBridge, key: Bytes) -> bool waits {
+    let Some(
+        FleetRoute(revision, producer: take producer, forwarding: take forwarding, ..),
+    ) = map.remove(mut b.routes, key) else {
+        return true
+    }
+    let _ = task.cancel_join(take forwarding)
+    withdraw_remote_route(take producer)
+    let mut closing: List[u64] = list.new()
+    for (id, pending) in b.pending {
+        if pending.0 == revision {
+            list.push(mut closing, id)
+        }
+    }
+    for (id, leg) in b.live {
+        if leg.revision == Some(revision) {
+            list.push(mut closing, id)
+        }
+    }
+    for id in closing {
+        end_fleet_leg(mut b, id, StaleTenure)
+        if !fleet_notify(mut b, LegClosed(id, Some(1u64))) {
+            return false
+        }
+    }
+    true
+}
+
+fn register_fleet_route(
+    mut b: FleetBridge,
+    take key: Bytes,
+    take binding: RemoteHolderBinding,
+) -> bool waits {
+    if let Some(route) = map.get(b.routes, key) {
+        if route.binding == binding {
+            return true
+        }
+    }
+    if !stop_fleet_route(mut b, key) {
+        return false
+    }
+    let revision = b.next
+    b.next += 2u64
+    let Ok(
+        (take producer, take from),
+    ) = start_remote_route_producer(
+        b.directory,
+        b.tasks,
+        revision,
+        clone(key),
+        clone(binding),
+    ) else {
+        return false
+    }
+    let Ok(
+        take forwarding,
+    ) = task.try_spawn(
+        b.tasks,
+        bytes 131072u64,
+        (clone(key), revision, take from, channel.sender(b.events)),
+        forward_remote_legs,
+    ) else {
+        withdraw_remote_route(take producer)
+        return false
+    }
+    map.insert(
+        mut b.routes,
+        take key,
+        FleetRoute(
+            revision,
+            binding: take binding,
+            producer: take producer,
+            forwarding: take forwarding,
+        ),
+    )
+    true
+}
+
+fn start_fleet_leg(
+    mut b: FleetBridge,
+    id: u64,
+    revision: Option[u64],
+    take ends: (core.Client[Bytes], Inbox[Bytes]),
+) -> bool {
+    let (take to, take from) = take ends
+    let Ok(
+        take reading,
+    ) = task.try_spawn(
+        b.tasks,
+        bytes 131072u64,
+        (id, take from, channel.sender(b.events)),
+        read_fleet_leg,
+    ) else {
+        return false
+    }
+    map.insert(mut b.live, id, FleetLeg(revision, output: Local(take to), reading: take reading))
+    true
+}
+
+fn fleet_binding(b: FleetBridge, key: Bytes, revision: u64) -> Option[RemoteHolderBinding] {
+    match map.get(b.routes, key) {
+        Some(route) if route.revision == revision => Some(clone(route.binding)),
+        _ => None,
+    }
+}
+
+fn fleet_accept(mut b: FleetBridge, id: u64) -> bool waits {
+    let Some((revision, take leg, end)) = map.remove(mut b.pending, id) else {
+        return true
+    }
+    let key = clone(leg.key)
+    let current = if front_directory_remote_holder(b.directory, clone(key), At(b.clock, end))
+        == Some(leg.binding.node)
+        && host.mono_ns(b.clock) < end {
+        fleet_binding(b, key, revision)
+    } else {
+        None
+    }
+    if let Ok(take ends) = remote_leg_accept(take leg, key, current) {
+        if start_fleet_leg(mut b, id, Some(revision), take ends) {
+            return true
+        }
+    }
+    fleet_notify(mut b, LegClosed(id, Some(1u64)))
+}
+
+fn deliver_fleet_frame(mut b: FleetBridge, id: u64, payload: Bytes) -> bool waits {
+    let Some(take held) = map.remove(mut b.live, id) else {
+        return true
+    }
+    let mut leg = take held
+    let until = fleet_until(b.clock)
+    let mut at = 0u64
+    while at < list.len(payload) {
+        match std.wsock.put(mut leg.output, list.slice(payload, at, list.len(payload)), until) {
+            Ok(n) if n > 0u64 => {
+                at += n
+            },
+            _ => {
+                let FleetLeg(reading: take reading, ..) = take leg
+                let _ = task.cancel_join(take reading)
+                return fleet_notify(mut b, LegClosed(id, Some(1u64)))
+            },
+        }
+    }
+    map.insert(mut b.live, id, take leg)
+    true
+}
+
+fn apply_fleet_order(mut b: FleetBridge, take order: FleetIngressOrder) -> bool waits {
+    match take order {
+        RegisterRoute(
+            take key,
+            take binding,
+        ) => register_fleet_route(mut b, take key, take binding),
+        WithdrawRoute(take key) => stop_fleet_route(mut b, key),
+        LegAccepted(id) => fleet_accept(mut b, id),
+        LegRefused(id, why) => {
+            if let Some((_, take leg, _)) = map.remove(mut b.pending, id) {
+                remote_leg_refuse(take leg, why)
+            }
+            true
+        },
+        DialHolder(id, take key, take credential) => {
+            if id <= b.inbound || id % 2u64 != 0u64 {
+                return fleet_notify(mut b, HolderRefused(id, Denied))
+            }
+            b.inbound = id
+            let until = fleet_until(b.clock)
+            match dial_local_place_holder(b.directory, take key, take credential, b.clock, until) {
+                Ok(take ends) => if start_fleet_leg(mut b, id, None, take ends) {
+                    fleet_notify(mut b, HolderDialed(id))
+                } else {
+                    fleet_notify(mut b, HolderRefused(id, Busy))
+                },
+                Error(why) => fleet_notify(mut b, HolderRefused(id, why)),
+            }
+        },
+        LegFrame(id, take data) => deliver_fleet_frame(mut b, id, data),
+        LegClose(id, code) => {
+            end_fleet_leg(mut b, id, SessionReset(option.unwrap_or(code, 0u64)))
+            true
+        },
+        PlaceHint(take key, at) => {
+            hint_front_place(b.directory, take key, at)
+            true
+        },
+    }
+}
+
+fn step_fleet_bridge(mut b: FleetBridge, take event: FleetEvent) -> bool waits {
+    match take event {
+        FleetLost => false,
+        FleetOrder(take order) => apply_fleet_order(mut b, take order),
+        FleetOpening(revision, take leg) => {
+            let current = fleet_binding(b, leg.key, revision)
+            if let Error(why) = check_remote_leg(leg, leg.key, current) {
+                remote_leg_refuse(take leg, why)
+                return true
+            }
+            let id = b.next
+            b.next += 2u64
+            let notice = LegOpen(id, clone(leg.key), clone(leg.binding), clone(leg.credential))
+            let end = int.saturating_add(host.mono_ns(b.clock), EDGE_DIAL_NS)
+            map.insert(mut b.pending, id, (revision, take leg, end))
+            fleet_notify(mut b, take notice)
+        },
+        FleetUnregistered(take key, revision) => {
+            option.is_none(fleet_binding(b, key, revision)) || stop_fleet_route(mut b, key)
+        },
+        FleetOutput(id, take data) => {
+            if !map.contains(b.live, id) {
+                return true
+            }
+            if let Some(take payload) = take data {
+                return fleet_notify(mut b, LegData(id, take payload))
+            }
+            end_fleet_leg(mut b, id, Unavailable)
+            fleet_notify(mut b, LegClosed(id, None))
+        },
+    }
+}
+
+fn serve_fleet_bridge(take job: (Socket, FrontDirectory, Tasks, Clock)) waits {
+    let (take socket, take directory, tasks, clock) = take job
+    let (take input, take output) = net.split(take socket)
+    let (events, incoming): (Sender[FleetEvent], Receiver[FleetEvent]) = channel.new(8u64)
+    let reading = task.spawn(
+        tasks,
+        bytes 2097152u64,
+        (take input, channel.sender(events)),
+        read_fleet_orders,
+    )
+    let mut b = FleetBridge(
+        directory: take directory,
+        tasks,
+        clock,
+        notices: take output,
+        events: take events,
+        routes: map.new(),
+        pending: map.new(),
+        live: map.new(),
+        next: 1u64,
+        inbound: 0u64,
+    )
+    loop {
+        let mut next = 18446744073709551615u64
+        let mut first = 0u64
+        for (id, pending) in b.pending {
+            if pending.2 < next {
+                next = pending.2
+                first = id
+            }
+        }
+        let until = if first == 0u64 {
+            Never
+        } else if next <= host.mono_ns(clock) {
+            end_fleet_leg(mut b, first, Unavailable)
+            if !fleet_notify(mut b, LegClosed(first, Some(1u64))) {
+                break
+            }
+            continue
+        } else {
+            At(clock, next)
+        }
+        match channel.receive_until(incoming, until) {
+            Ok(take event) => if !step_fleet_bridge(mut b, take event) {
+                break
+            },
+            Error(Empty) => continue,
+            Error(_) => break,
+        }
+    }
+    let _ = task.cancel_join(take reading)
+    let FleetBridge(routes: take routes, pending: take pending, live: take live, ..) = take b
+    for take (_, (_, take leg, _)) in take pending {
+        remote_leg_refuse(take leg, Unavailable)
+    }
+    for take (_, FleetLeg(reading: take reader, ..)) in take live {
+        let _ = task.cancel_join(take reader)
+    }
+    for take (
+        _,
+        FleetRoute(producer: take producer, forwarding: take forwarding, ..),
+    ) in take routes {
+        let _ = task.cancel_join(take forwarding)
+        withdraw_remote_route(take producer)
     }
 }
