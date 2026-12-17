@@ -55,6 +55,7 @@ fn standard_sources(
             mut files,
             closed.GuestSource(
                 logical: "@toolchain/std@1/\(f.path)",
+                owner: source.syntax.Owner(package: check.STD_PACKAGE, module: [clone(f.module)]),
                 module: "std.\(f.module)",
                 path: "std@1/\(f.module)",
                 text: clone(f.text),
@@ -88,10 +89,48 @@ fn toolchain(
     }
 }
 
+fn short_name(name: String) -> String {
+    let n = string.byte_len(name)
+    let mut start = 0u64
+    for i in 0u64 .. n {
+        if string.as_bytes(name)[i] == b'/' {
+            start = i + 1
+        }
+    }
+    clone(string.slice(name, start, n))
+}
+
+// Rows are nominal package identities. Aliases belong to the importing
+// package only. Each installed archive is opened once, even in a diamond.
+type Graph {
+    rows: Map[String, u32],
+    packages: List[source.syntax.Package],
+    pins: Map[String, Bytes],
+    needed: List[String],
+}
+
+fn package_row(g: Graph, id: String) -> Option[u32] {
+    let Some(row) = map.get(g.rows, id) else {
+        return None
+    }
+    Some(row)
+}
+
+fn reserve(mut g: Graph, id: String, name: String) -> u32 {
+    let row: u32 = int.narrow(list.len(g.packages))
+    map.insert(mut g.rows, clone(id), row)
+    list.push(
+        mut g.packages,
+        source.syntax.Package(id: clone(id), root: short_name(name), aliases: list.new()),
+    )
+    row
+}
+
 fn add_units(
     mut files: List[closed.GuestSource],
     lib: package_archive.Library,
-    alias: String,
+    row: u32,
+    head: bool,
     supplied: bool,
 ) -> Result[(), ResolveIssue] {
     let id = package_archive.identity(lib)
@@ -104,23 +143,30 @@ fn add_units(
         ""
     }
     for member in lib.content.members {
-        // A dot in a head module would be interpreted as a package alias
-        // by the flat checker. Never let a submission create a std unit.
-        if list.len(member.module) != 1 || !content.component(member.module[0u64]) {
-            return Error(Scope(clone(id)))
+        // New overlay paths did not pass through the archive decoder.
+        // Keep components distinct, including in the displayed name.
+        let mut name = string.new()
+        for part in member.module {
+            if !content.component(part) {
+                return Error(Scope(clone(id)))
+            }
+            if !string.is_empty(name) {
+                string.push(mut name, "/")
+            }
+            string.push(mut name, part)
         }
-        let name = view member.module[0u64]
-        let unit = if string.is_empty(alias) {
-            clone(name)
-        } else {
-            "\(alias).\(name)"
-        }
+        let path = "\(id)/\(name)"
         list.push(
             mut files,
             closed.GuestSource(
                 logical: "\(prefix)\(id)/\(member.path)",
-                module: take unit,
-                path: "\(id)/\(name)",
+                module: if head {
+                    take name
+                } else {
+                    clone(path)
+                },
+                owner: source.syntax.Owner(package: row, module: clone(member.module)),
+                path: take path,
                 text: clone(list.slice(lib.encoded, member.start, member.start + member.len)),
             ),
         )
@@ -128,23 +174,57 @@ fn add_units(
     Ok(())
 }
 
-fn dependency(
+fn add_archive(
+    mut g: Graph,
     mut files: List[closed.GuestSource],
-    lib: package_archive.Library,
-    alias: String,
+    archive: package_archive.Archive,
     supplied: bool,
 ) -> Result[(), ResolveIssue] {
-    // Flat lookup makes std visible to every unit. An unbound dependency
-    // must not gain the head's std binding through this representation.
-    if list.len(lib.content.bindings) != 1 || !content.component(alias) {
-        return Error(Scope(package_archive.identity(lib)))
-    }
-    for bound in lib.content.bindings {
-        if bound.tag != 0 || bound.alias != "std" || bound.name != "std" || bound.major != 1 {
-            return Error(Scope(package_archive.identity(lib)))
+    // The verified closure has already checked each edge's pin and target
+    // identity. PackageDir additionally rejects two roots for one identity.
+    let mut fresh: List[u64] = list.new()
+    for i in 0u64 .. list.len(archive.entries) {
+        let lib = view archive.entries[i]
+        let id = package_archive.identity(lib)
+        if let Some(previous) = map.get(g.pins, id) {
+            if previous != lib.root {
+                return Error(Service(
+                    "\(id) is bound to both sha256:\(previous:x) and sha256:\(lib.root:x)",
+                ))
+            }
+            continue
         }
+        if option.is_none(package_row(g, id)) {
+            let _ = reserve(mut g, id, lib.content.name)
+        }
+        map.insert(mut g.pins, take id, clone(lib.root))
+        list.push(mut fresh, i)
     }
-    add_units(mut files, lib, alias, supplied)
+    for i in fresh {
+        let lib = view archive.entries[i]
+        let id = package_archive.identity(lib)
+        let Some(row) = package_row(g, id) else {
+            fail("verified package has no row")
+        }
+        let index: u64 = int.widen(row)
+        let mut aliases: List[source.syntax.Binding] = list.new()
+        for b in lib.content.bindings {
+            let target = "\(b.name)@\(b.major)"
+            let child = if let Some(found) = package_row(g, target) {
+                found
+            } else {
+                if b.tag != 0 {
+                    fail("verified package has no dependency")
+                }
+                list.push(mut g.needed, clone(target))
+                reserve(mut g, target, b.name)
+            }
+            list.push(mut aliases, source.syntax.Binding(alias: clone(b.alias), package: child))
+        }
+        g.packages[index].aliases = take aliases
+        add_units(mut files, lib, row, !supplied && lib.root == archive.head, supplied)?
+    }
+    Ok(())
 }
 
 pub fn prepare(s: Submission, installation: Installation, limit: u64) -> Result[Job, ResolveIssue] {
@@ -166,34 +246,29 @@ pub fn prepare(s: Submission, installation: Installation, limit: u64) -> Result[
     stamp(mut roots, a.head)
     let v = installation.running
     stamp(mut roots, string.as_bytes("\(v.major).\(v.minor).\(v.patch)"))
-    // Sibling aliases require per-package scopes in the checker.
-    if list.len(head.content.bindings) > 2 {
-        return Error(Scope(clone(id)))
+    let mut graph = Graph(
+        rows: map.new(),
+        packages: check.toolchain(),
+        pins: map.new(),
+        needed: list.new(),
+    )
+    map.insert(mut graph.rows, "std@1", check.STD_PACKAGE)
+    add_archive(mut graph, mut files, a, false)?
+    let mut next = 0u64
+    while next < list.len(graph.needed) {
+        let pkg = toolchain(graph.needed[next], installation, mut roots)?
+        add_archive(mut graph, mut files, pkg, true)?
+        next += 1
     }
-    for b in head.content.bindings {
-        let target = "\(b.name)@\(b.major)"
-        if b.alias != "std" && target == "std@1" {
-            return Error(Scope(clone(target)))
-        }
-        if b.tag != 0 {
-            let hash = list.slice(head.encoded, b.pin, b.pin + 32)
-            let Some(k) = package_archive.lookup(a.entries, hash) else {
-                fail("verified archive has no dependency")
-            }
-            dependency(mut files, a.entries[k], b.alias, false)?
-        } else if b.alias != "std" {
-            let pkg = toolchain(target, installation, mut roots)?
-            let Some(k) = package_archive.lookup(pkg.entries, pkg.head) else {
-                fail("verified installation has no head")
-            }
-            dependency(mut files, pkg.entries[k], b.alias, true)?
-        }
+    let Some(head_row) = package_row(graph, id) else {
+        fail("missing head package")
     }
-    let first = list.len(files)
-    add_units(mut files, head, "", false)?
     let mut unit = check.NONE
     let mut adapter = check.NONE
-    for j in first .. list.len(files) {
+    for j in 0u64 .. list.len(files) {
+        if files[j].owner.package != head_row {
+            continue
+        }
         // source.syntax.read_units assigns every declaration in a module
         // to its first file, retaining the original token's global span.
         if unit == check.NONE && files[j].path == "\(id)/\(s.module)" {
@@ -206,7 +281,8 @@ pub fn prepare(s: Submission, installation: Installation, limit: u64) -> Result[
     let mut env = clone(installation.environment)
     env.manifests = std.sha256.finish(roots)
     env.published_sources = published(head)
-    match capture(s, env, take files, id, unit, adapter, limit) {
+    let Graph(packages: take packages, ..) = take graph
+    match capture(s, env, take files, take packages, id, unit, adapter, limit) {
         Ok(take job) => Ok(take job),
         Error(e) => Error(Capture(take e)),
     }
