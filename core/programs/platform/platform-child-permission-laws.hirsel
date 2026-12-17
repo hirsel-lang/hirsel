@@ -297,7 +297,9 @@ fn child_complete(
         },
         HostedReply(hub, n) => {
             assert(!revoked)
-            hosted_body(r, hub, n)
+            let reply = option.unwrap(open_place_answer(r, hub, n))
+            assert(list.len(reply) > 0 && reply[0] == 0u8)
+            clone(list.slice(reply, 1, list.len(reply)))
         },
     }
     assert(reply == raw && reply[0] == 0u8)
@@ -344,46 +346,127 @@ fn child_hosted_approval(
     clone(grant)
 }
 
-fn child_hosted_queue(
+fn child_exchange(
+    mut r: Rig,
+    source: launcher.Child,
+    n: u64,
+    take frame: Bytes,
+) -> Option[Bytes] waits {
+    feed(mut r, [PlacesAsked(clone(source), n, "", take frame)])
+    open_place_answer(r, source, n)
+}
+
+fn child_hosted_call(
     mut r: Rig,
     mut child: PermissionChild,
     hub: launcher.Child,
     grant: operator.AppGrant,
     n: u64,
-) -> PermissionCall waits {
-    hosted_ask(mut r, hub, n, HostedObserve)
-    let seen: operator.AppHostedView = result
-        .unwrap(std.codec.decode(std.codec.of(), hosted_body(r, hub, n)))
+    lose: bool,
+) -> (PermissionCall, Bytes, hosted.Issued) waits {
+    let seen = result.unwrap(hosted.observe(
+        scoped fn(take frame: Bytes) -> Option[Bytes] waits {
+            child_exchange(mut r, hub, n, take frame)
+        },
+    ))
     assert(
         plan_bytes(seen.grant) == plan_bytes(grant)
             && seen.revision == 1
             && list.len(seen.offers) == 1,
     )
-    let selected = view seen.offers[0].selection
+    let selected = view seen.offers[0]
+    let schema = result
+        .unwrap(hosted.schema(
+        selected,
+        scoped fn(take frame: Bytes) -> Option[Bytes] waits {
+            child_exchange(mut r, hub, n + 1, take frame)
+        },
+    ))
+    assert(schema_matches(schema, selected.selection, child_description()))
     let args = plan_bytes(6u64)
-    hosted_ask(mut r, hub, n + 1, HostedIssue(request_id(6), clone(selected), clone(args)))
-    let request = hosted_body(r, hub, n + 1)
-    let begin = list.len(r.asked)
-    hosted_ask(mut r, hub, n + 2, HostedDispatch(clone(selected), clone(request), clone(args)))
-    assert(option.is_none(open_place_answer(r, hub, n + 2)))
-    child_hold(r, mut child, begin, HostedReply(clone(hub), n + 2), grant, selected, request, args)
+    let operation = request_id(6)
+    let issued = result
+        .unwrap(hosted.issue(
+        operation,
+        selected,
+        args,
+        scoped fn(take frame: Bytes) -> Option[Bytes] waits {
+            child_exchange(mut r, hub, n + 2, take frame)
+        },
+    ))
+    let request = hosted.request_id(issued)
+    let changed = hosted.issue(
+        operation,
+        selected,
+        plan_bytes(7u64),
+        scoped fn(take frame: Bytes) -> Option[Bytes] waits {
+            child_exchange(mut r, hub, n + 3, take frame)
+        },
+    )
+    let Error(Conflict) = changed else {
+        fail("changed operation reused a request")
+    }
+    let mut delivered: Option[PermissionCall] = None
+    let mut receipt: Bytes = list.new()
+    let reply = hosted.dispatch(
+        issued,
+        scoped fn(take frame: Bytes) -> Option[Bytes] waits {
+            assert(option.is_none(delivered))
+            let begin = list.len(r.asked)
+            let answer = child_exchange(mut r, hub, n + 4, take frame)
+            assert(option.is_none(answer))
+            let call = child_hold(
+                r,
+                mut child,
+                begin,
+                HostedReply(clone(hub), n + 4),
+                grant,
+                selected.selection,
+                request,
+                args,
+            )
+            receipt = child_complete(mut r, mut child, call, false)
+            delivered = Some(take call)
+            if lose {
+                return None
+            }
+            open_place_answer(r, hub, n + 4)
+        },
+    )
+    match reply {
+        Error(Uncertain) => assert(lose),
+        Ok(Batch(_, Holder, _, _, done, _, _, _, _)) => {
+            assert(!lose && list.len(done) == 1 && plan_bytes(done[0].stream) == request)
+            let Returned(body) = view done[0].outcome else {
+                fail("missing hosted receipt")
+            }
+            assert(body == receipt)
+        },
+        _ => fail("unexpected hosted result"),
+    }
+    (option.unwrap(take delivered), take receipt, take issued)
 }
 
 fn child_hosted_denied(
     mut r: Rig,
     source: launcher.Child,
-    selection: operator.AppSelection,
-    request: store.StreamId,
+    issued: hosted.Issued,
     n: u64,
+    conflict: bool,
 ) waits {
     let start = list.len(r.asked)
-    hosted_ask(
-        mut r,
-        source,
-        n,
-        HostedDispatch(clone(selection), plan_bytes(request), plan_bytes(6u64)),
+    let refused = hosted.dispatch(
+        issued,
+        scoped fn(take frame: Bytes) -> Option[Bytes] waits {
+            child_exchange(mut r, source, n, take frame)
+        },
     )
-    assert(hosted_refused(r, source, n, 4u8))
+    match refused {
+        Error(Denied) => assert(!conflict),
+        Error(Conflict) => assert(conflict),
+        _ => fail("hosted dispatch was not refused"),
+    }
+    assert(list.len(r.asked) == start + 1)
     for i in start .. list.len(r.asked) {
         if let Command(_, HostFrontDelivery(..)) = view r.asked[i] {
             fail("unauthorized hosted call reached a child")
@@ -517,26 +600,70 @@ fn child_whole_grant_withdrawal(
     let _ = child_complete(mut r, mut child, after, false)
     consent_attempt(mut r, victim, selection, false)
     let hub = last(r, published.hub)
-    let hosted = child_hosted_approval(mut r, hub, selection)
-    let original = child_hosted_queue(mut r, mut child, hub, hosted, 201)
-    let recovered = child_complete(mut r, mut child, original, false)
-    child_hosted_denied(mut r, child.target, selection, original.stream.id, 204)
+    let session = child_hosted_approval(mut r, hub, selection)
+    let (original, recovered, issued) = child_hosted_call(mut r, mut child, hub, session, 201, true)
+    child_hosted_denied(mut r, child.target, issued, 206, false)
     let mut recycled = clone(hub)
     recycled.group.incarnation += 1
-    child_hosted_denied(mut r, recycled, selection, original.stream.id, 205)
+    child_hosted_denied(mut r, recycled, issued, 207, false)
     let mut r = stack_law_restart(take r)
     r.h.calls.origin = runner.lifecycle_origin(c)
-    let retried = child_hosted_queue(mut r, mut child, hub, hosted, 206)
+    let (retried, returned, again) = child_hosted_call(mut r, mut child, hub, session, 208, false)
     assert(retried.stream.id == original.stream.id && retried.intent == original.intent)
-    assert(child_complete(mut r, mut child, retried, false) == recovered)
+    assert(returned == recovered && hosted.request_id(again) == hosted.request_id(issued))
+    let selected = operator.AppHostedOffer(selection: clone(selection), offer: clone(offer))
+    let lost = hosted.issue(
+        request_id(7),
+        selected,
+        plan_bytes(7u64),
+        scoped fn(take frame: Bytes) -> Option[Bytes] waits {
+            let _ = child_exchange(mut r, hub, 213, take frame)
+            None
+        },
+    )
+    let Error(Uncertain) = lost else {
+        fail("lost issue reply must be uncertain")
+    }
+    let saved = option.unwrap(open_place_answer(r, hub, 213))
+    let committed = catalog_version(r)
+    let pending_issue = hosted.issue(
+        request_id(7),
+        selected,
+        plan_bytes(7u64),
+        scoped fn(take frame: Bytes) -> Option[Bytes] waits {
+            child_exchange(mut r, hub, 214, take frame)
+        },
+    )
+    let unsent = result.unwrap(take pending_issue)
+    assert(catalog_version(r) == committed)
+    assert(saved[0] == 0u8 && list.slice(saved, 1, list.len(saved)) == hosted.request_id(unsent))
+    // Neither a valid receipt for the preceding call nor a transport failure
+    // can complete a different request.
+    for wrong in [option.unwrap(open_place_answer(r, hub, 212)), b"\x05", b"\x00\x00"] {
+        let answer = hosted.dispatch(
+            unsent,
+            scoped fn(take _frame: Bytes) -> Option[Bytes] waits {
+                Some(clone(wrong))
+            },
+        )
+        let Error(Uncertain) = answer else {
+            fail("accepted an unrelated or missing receipt")
+        }
+    }
+    let withdrawn = consent_edit_on(mut r, session, 2, 1, 1, list.new())
+    assert(consent_revised(r, withdrawn) == Some(2))
+    child_hosted_denied(mut r, hub, unsent, 215, true)
+    let restored = consent_edit_on(mut r, session, 3, 2, 1, [clone(selection)])
+    assert(consent_revised(r, restored) == Some(3))
+    child_hosted_denied(mut r, hub, unsent, 216, true)
     let current = option.unwrap(consent_observe(mut r, "child"))
     assert(plan_bytes(current.scope) == plan_bytes(selection.scope))
     let replay = child_queue(mut r, mut child, sibling, selection, 1)
     assert(replay.stream.id == before.stream.id && replay.intent == before.intent)
     assert(child_complete(mut r, mut child, replay, false) == receipt)
     consent_attempt(mut r, victim, selection, false)
-    r.now.wall_ms = hosted.until_ms
-    child_hosted_denied(mut r, hub, selection, original.stream.id, 209)
+    r.now.wall_ms = session.until_ms
+    child_hosted_denied(mut r, hub, issued, 217, false)
     child_stop(take child)
     unplug(mut r)
     let mut db = store.open(tasks, dir, c, rnd, child_opening(false))?
@@ -546,10 +673,10 @@ fn child_whole_grant_withdrawal(
     let reader = store.reader(db)?
     let snap = store.snapshot(db)
     assert(store.version(snap) == live.activation + 4)
-    for i in 1 .. 7u64 {
+    for i in 1 .. 8u64 {
         assert(
             store.get(reader, snap, rows, i)?
-                == if i == 2 || i == 4 {
+                == if i == 2 || i == 4 || i == 7 {
                     None
                 } else {
                     Some(1u64)

@@ -185,6 +185,8 @@ The trusted host checks the exact selected binding and current grant on every at
 
 A recovered permission call uses position zero on that caller's stream, with the supplied intent as the Store request digest. It returns one `Done` in the holder Batch. While retained, the same request and intent return the stored outcome, and a different intent returns `RequestMismatch`. Normal stream expiry applies. After an uncertain delivery the host must reconcile using the same request and intent. Withdrawal observed before queued execution prevents the write. Withdrawal after execution cannot undo it.
 
+The `platform@1/hosted` client takes a scoped exchange for one Place frame and its matching answer. The host identifies the caller from the sending Place and its birth. The exchange carries no operator credential or caller override. `observe` returns the approved selections and `schema` checks the selected operation's argument and result schemas. Before `issue`, the caller durably records its own 16-byte operation ID, the selected offer and the encoded arguments. Repeating `issue` with that record recovers the host-issued request while authorized. `dispatch` takes the resulting opaque `Issued` value and sends once. A missing reply or a recovered receipt for another stream yields `Uncertain`. The client never switches to another caller, selection or transport.
+
 ### 1.3 Outcomes
 
 The recording column describes recovered transact calls. H5 governs unrecovered calls.
