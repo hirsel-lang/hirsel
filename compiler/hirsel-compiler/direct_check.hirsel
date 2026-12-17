@@ -397,15 +397,6 @@ fn status_ok(c: Ctx, s: List[u64]) -> bool {
     s[REGS + c.status / 8] == STATUS
 }
 
-fn has(xs: List[u64], x: u64) -> bool {
-    for i in 0u64 .. list.len(xs) {
-        if xs[i] == x {
-            return true
-        }
-    }
-    false
-}
-
 fn has_term_edge(b: ir.Body, f: u64, e: u64) -> bool {
     match b.blocks[f].term {
         ir.Jump(x) => int.widen(x.id) == e,
@@ -1292,38 +1283,141 @@ fn find(insns: List[Insn], at: u64) -> Option[u64] {
     None
 }
 
-fn code_insns(m: member.Member) -> Result[List[Insn], RefFault] {
+type Definition: key = Unique(peer: u64, def: u64) | Multiple
+
+// A forward call needs the target's decoded offsets now, but faults in the target's
+// own sites belong to its turn. Retain only the valid prefix and definition boundaries.
+type CodeFacts {
+    decoded: bool,
+    boundaries: List[bool],
+    prefix: u64,
+    fault: Option[RefFault]
+}
+
+type Index {
+    symbols: Map[member.Symbol, Definition],
+    code: List[CodeFacts],
+    start: u64,
+    end: u64
+}
+
+fn peer_index(peers: List[member.Member], start: u64, end: u64) -> Index {
+    let mut symbols: Map[member.Symbol, Definition] = map.new()
+    let mut code: List[CodeFacts] = list.new()
+    for p in 0u64 .. list.len(peers) {
+        for d in 0u64 .. list.len(peers[p].defs) {
+            let symbol = peers[p].defs[d].symbol
+            let site = if let Some(_) = map.get(symbols, symbol) {
+                Multiple
+            } else {
+                Unique(peer: p, def: d)
+            }
+            map.insert(mut symbols, symbol, site)
+        }
+        list.push(
+            mut code,
+            CodeFacts(decoded: false, boundaries: list.new(), prefix: 0, fault: None),
+        )
+    }
+    Index(symbols: symbols, code: code, start: start, end: end)
+}
+
+fn resolve(
+    idx: Index,
+    peers: List[member.Member],
+    m: member.Member,
+    r: u64,
+) -> Result[(u64, u64), RefFault] {
+    let Some(site) = option.copied(map.get(idx.symbols, m.refs[r].target)) else {
+        return Error(Unresolved(reference: r))
+    }
+    let Unique(peer: p, def: d) = site else {
+        return Error(Ambiguous(reference: r))
+    }
+    if peers[p].header.target != m.header.target {
+        return Error(Target(reference: r))
+    }
+    if peers[p].defs[d].section >= list.len(peers[p].sections) {
+        return Error(Member(member.DefRange(def: d)))
+    }
+    Ok((p, d))
+}
+
+fn decode_peer(mut idx: Index, peers: List[member.Member], p: u64) -> Result[(), RefFault] {
+    if idx.code[p].decoded {
+        return Ok(())
+    }
+    let m = view peers[p]
     let Some(c) = member.code_section(m) else {
         return Error(Member(member.SectionCount))
     }
-    decode(member.section_bytes(m, c))
-}
-
-// Check member `m` against the members it links with (itself included): its recorded
-// boundaries and sites are the decoded ones, every local branch lands on an instruction
-// in the code section, every call carries a reference, and every reference has the
-// pattern, field, addend and target its kind requires.
-pub fn references(m: member.Member, peers: List[member.Member]) -> Result[(), RefFault] {
-    member.validate(m) ?=> Member
-    if m.header.target == member.Aarch64Linux {
-        return arm_references(m, peers)
+    let s = m.sections[c]
+    if s.start > list.len(m.bytes) || s.len > list.len(m.bytes) - s.start {
+        return Error(Member(member.SectionRange(section: c)))
     }
-    x86_references(m, peers, list.new())
+    let insns = decode(list.slice(m.bytes, s.start, s.start + s.len))?
+    for d in 0u64 .. list.len(m.defs) {
+        list.push(mut idx.code[p].boundaries, find(insns, m.defs[d].offset) != None)
+    }
+    if p >= idx.start && p < idx.end {
+        if let Error(f) = x86_sites(m, insns, mut idx.code[p]) {
+            idx.code[p].fault = Some(f)
+        }
+    }
+    idx.code[p].decoded = true
+    Ok(())
 }
 
-// Each open relocation must be the call at that position in the input
-// graph, with the declared symbol, argument count, results and failure edge.
+// Check the suffix in member order against the entire definition set.
+pub fn references(peers: List[member.Member], start: u64) -> Result[(), (u64, RefFault)] {
+    let mut idx = peer_index(peers, start, list.len(peers))
+    for i in start .. list.len(peers) {
+        if let Error(f) = member.validate(peers[i]) {
+            return Error((i, Member(f)))
+        }
+        if peers[i].header.target == member.Aarch64Linux {
+            if let Error(f) = arm_references(peers[i], peers, idx) {
+                return Error((i, f))
+            }
+        } else if let Error(f) = x86_references(mut idx, peers, i, []) {
+            return Error((i, f))
+        }
+    }
+    Ok(())
+}
+
+// Object bodies occupy the prefix. Only an unresolved, declared decimal call may stay open.
 pub fn object_references(
-    b: ir.Body,
-    m: member.Member,
+    bodies: List[ir.Body],
     peers: List[member.Member],
-) -> Result[u64, RefFault] {
+) -> Result[u64, (u64, RefFault)] {
+    let mut idx = peer_index(peers, 0, list.len(bodies))
+    let mut count = 0u64
+    for i in 0u64 .. list.len(bodies) {
+        if i >= list.len(peers) {
+            return Error((i, Boundaries))
+        }
+        match object_calls(bodies[i], peers[i]) {
+            Error(f) => return Error((i, f)),
+            Ok(take imports) => {
+                match x86_references(mut idx, peers, i, imports) {
+                    Error(f) => return Error((i, f)),
+                    Ok(n) => {
+                        count += n
+                    }
+                }
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn object_calls(b: ir.Body, m: member.Member) -> Result[List[bool], RefFault] {
     member.validate(m) ?=> Member
     if m.header.target != member.X86_64Linux {
         return Error(Boundaries)
     }
     let mut imports: List[bool] = list.new()
-    let mut count = 0u64
     for i in 0u64 .. list.len(b.insts) {
         let r = list.len(imports)
         let mut imported = false
@@ -1334,16 +1428,17 @@ pub fn object_references(
                     if r >= list.len(m.refs) || m.refs[r].target != member.Runtime(id) {
                         return Error(Target(reference: r))
                     }
-                    if let Error(Unresolved(..)) = defined(m, peers, r) {
-                        imported = true
-                        count += 1
-                    }
+                    imported = true
                 }
             }
-            _ => { continue }
+            _ => {
+                continue
+            }
         }
-        if r >= list.len(m.refs) || r >= list.len(m.exec.calls)
-            || m.refs[r].insn != m.exec.calls[r] || m.refs[r].kind != member.CallRel32 {
+        if r >= list.len(m.refs)
+            || r >= list.len(m.exec.calls)
+            || m.refs[r].insn != m.exec.calls[r]
+            || m.refs[r].kind != member.CallRel32 {
             return Error(Pattern(reference: r))
         }
         list.push(mut imports, imported)
@@ -1351,16 +1446,47 @@ pub fn object_references(
     if list.len(imports) != list.len(m.refs) || list.len(imports) != list.len(m.exec.calls) {
         return Error(Boundaries)
     }
-    x86_references(m, peers, imports)?
-    Ok(count)
+    Ok(imports)
 }
 
 fn x86_references(
-    m: member.Member,
+    mut idx: Index,
     peers: List[member.Member],
+    i: u64,
     imports: List[bool],
-) -> Result[(), RefFault] {
-    let insns = code_insns(m)?
+) -> Result[u64, RefFault] {
+    decode_peer(mut idx, peers, i)?
+    let m = view peers[i]
+    let mut count = 0u64
+    for r in 0u64 .. idx.code[i].prefix {
+        let (p, def) = match resolve(idx, peers, m, r) {
+            Ok(site) => site,
+            Error(Unresolved(..)) => {
+                if list.len(imports) == 0 || !imports[r] {
+                    return Error(Unresolved(reference: r))
+                }
+                count += 1
+                continue
+            }
+            Error(f) => return Error(f),
+        }
+        let target = view peers[p]
+        let d = target.defs[def]
+        if d.role != member.Code || target.sections[d.section].role != member.Code {
+            return Error(NotCode(reference: r))
+        }
+        decode_peer(mut idx, peers, p)?
+        if !idx.code[p].boundaries[def] {
+            return Error(TargetBoundary(reference: r))
+        }
+    }
+    if let Some(f) = idx.code[i].fault {
+        return Error(f)
+    }
+    Ok(count)
+}
+
+fn x86_sites(m: member.Member, insns: List[Insn], mut facts: CodeFacts) -> Result[(), RefFault] {
     let e = view m.exec
     if list.len(insns) != list.len(e.insns) {
         return Error(Boundaries)
@@ -1383,17 +1509,17 @@ fn x86_references(
             None => return Error(Metadata(at: at)),
         }
     }
+    let mut referenced: Map[u64, bool] = map.new()
+    for r in 0u64 .. list.len(m.refs) {
+        map.insert(mut referenced, m.refs[r].insn, true)
+    }
     for i in 0u64 .. list.len(insns) {
         let x = insns[i]
         let Some(d) = x.rel else {
             continue
         }
         if x.opcode == 0xE8 {
-            let mut referenced = false
-            for r in 0u64 .. list.len(m.refs) {
-                referenced = referenced || m.refs[r].insn == x.at
-            }
-            if !referenced {
+            if option.copied(map.get(referenced, x.at)) == None {
                 return Error(Unreferenced(insn: x.at))
             }
             continue
@@ -1413,7 +1539,8 @@ fn x86_references(
         }
     }
     for r in 0u64 .. list.len(m.refs) {
-        reference(m, insns, peers, r, list.len(imports) != 0 && imports[r])?
+        x86_field(m, insns, r)?
+        facts.prefix += 1
     }
     Ok(())
 }
@@ -1432,19 +1559,13 @@ fn sites(insns: List[Insn], at: List[u64], opcode: u64) -> Result[(), RefFault] 
     Ok(())
 }
 
-fn reference(
-    m: member.Member,
-    insns: List[Insn],
-    peers: List[member.Member],
-    r: u64,
-    imported: bool,
-) -> Result[(), RefFault] {
+fn x86_field(m: member.Member, insns: List[Insn], r: u64) -> Result[(), RefFault] {
     let x = m.refs[r]
     let Some(k) = find(insns, x.insn) else {
         return Error(Boundary(reference: r))
     }
     let insn = insns[k]
-    if x.field + x.width != insn.at + insn.len || x.field <= insn.at {
+    if int.checked_add(x.field, x.width) != Some(insn.at + insn.len) || x.field <= insn.at {
         return Error(Field(reference: r))
     }
     let want: u64 = match x.kind {
@@ -1455,50 +1576,10 @@ fn reference(
     if insn.opcode != want || x.field != insn.at + 1 {
         return Error(Pattern(reference: r))
     }
-    let back: i64 = int.narrow(x.width)
-    if x.pc != member.FieldStart || x.addend != -back {
+    if x.pc != member.FieldStart || x.addend != -4 {
         return Error(Addend(reference: r))
     }
-    if imported {
-        if let Error(Unresolved(..)) = defined(m, peers, r) {
-            return Ok(())
-        }
-        return Error(Ambiguous(reference: r))
-    }
-    let (p, def) = defined(m, peers, r)?
-    let target = view peers[p]
-    let d = target.defs[def]
-    if d.role != member.Code || target.sections[d.section].role != member.Code {
-        return Error(NotCode(reference: r))
-    }
-    let their = code_insns(target)?
-    if find(their, d.offset) == None {
-        return Error(TargetBoundary(reference: r))
-    }
     Ok(())
-}
-
-// The one peer and definition of reference `r`'s target, in a member of `m`'s target.
-fn defined(m: member.Member, peers: List[member.Member], r: u64) -> Result[(u64, u64), RefFault] {
-    let x = m.refs[r]
-    let mut found: Option[(u64, u64)] = None
-    for p in 0u64 .. list.len(peers) {
-        for d in 0u64 .. list.len(peers[p].defs) {
-            if peers[p].defs[d].symbol == x.target {
-                if found != None {
-                    return Error(Ambiguous(reference: r))
-                }
-                found = Some((p, d))
-            }
-        }
-    }
-    let Some((p, d)) = found else {
-        return Error(Unresolved(reference: r))
-    }
-    if peers[p].header.target != m.header.target {
-        return Error(Target(reference: r))
-    }
-    Ok((p, d))
 }
 
 // AArch64 instruction classes, read from the manual's encoding tables apart from the
@@ -1590,16 +1671,11 @@ fn arm_words(m: member.Member) -> Result[List[u32], RefFault] {
     Ok(out)
 }
 
-fn referenced(m: member.Member, at: u64, kind: member.RefKind) -> bool {
-    for r in 0u64 .. list.len(m.refs) {
-        if m.refs[r].insn == at && m.refs[r].kind == kind {
-            return true
-        }
-    }
-    false
-}
-
-fn arm_references(m: member.Member, peers: List[member.Member]) -> Result[(), RefFault] {
+fn arm_references(
+    m: member.Member,
+    peers: List[member.Member],
+    idx: Index,
+) -> Result[(), RefFault] {
     let words = arm_words(m)?
     let n = list.len(words)
     let e = view m.exec
@@ -1611,8 +1687,10 @@ fn arm_references(m: member.Member, peers: List[member.Member]) -> Result[(), Re
             return Error(Boundaries)
         }
     }
+    let mut calls: Map[u64, bool] = map.new()
     for i in 0u64 .. list.len(e.calls) {
         let at = e.calls[i]
+        map.insert(mut calls, at, true)
         if at % 4 != 0 || !(is_bl(words[at / 4]) || is_blr(words[at / 4])) {
             return Error(Metadata(at: at))
         }
@@ -1629,19 +1707,24 @@ fn arm_references(m: member.Member, peers: List[member.Member]) -> Result[(), Re
             return Error(Metadata(at: at))
         }
     }
+    let mut refs: Map[(u64, member.RefKind), bool] = map.new()
+    for r in 0u64 .. list.len(m.refs) {
+        let x = m.refs[r]
+        map.insert(mut refs, (x.insn, x.kind), true)
+    }
     for i in 0u64 .. n {
         let w = words[i]
         let at = i * 4
-        if is_bl(w) && !referenced(m, at, member.Call26) {
+        if is_bl(w) && option.copied(map.get(refs, (at, member.Call26))) == None {
             return Error(Unreferenced(insn: at))
         }
-        if is_blr(w) && !has(e.calls, at) {
+        if is_blr(w) && option.copied(map.get(calls, at)) == None {
             return Error(Metadata(at: at))
         }
-        if is_adrp(w) && !referenced(m, at, member.Page21) {
+        if is_adrp(w) && option.copied(map.get(refs, (at, member.Page21))) == None {
             return Error(Unreferenced(insn: at))
         }
-        if is_bl(w) || is_b(w) && referenced(m, at, member.Jump26) {
+        if is_bl(w) || is_b(w) && option.copied(map.get(refs, (at, member.Jump26))) != None {
             continue
         }
         let Some(d) = arm_branch(w) else {
@@ -1655,11 +1738,21 @@ fn arm_references(m: member.Member, peers: List[member.Member]) -> Result[(), Re
         }
     }
     for r in 0u64 .. list.len(m.refs) {
-        arm_reference(m, words, peers, r)?
+        arm_reference(m, words, peers, idx, r)?
+    }
+    let mut lows: Map[(u64, member.Symbol), u64] = map.new()
+    for r in 0u64 .. list.len(m.refs) {
+        let x = m.refs[r]
+        if x.kind == member.Low12Add || x.kind == member.Low12Load {
+            let key = (x.insn, x.target)
+            if option.copied(map.get(lows, key)) == None {
+                map.insert(mut lows, key, r)
+            }
+        }
     }
     for r in 0u64 .. list.len(m.refs) {
         if m.refs[r].kind == member.Page21 {
-            arm_pair(m, words, r)?
+            arm_pair(m, words, lows, r)?
         }
     }
     Ok(())
@@ -1667,29 +1760,31 @@ fn arm_references(m: member.Member, peers: List[member.Member]) -> Result[(), Re
 
 // Page reference `r`'s low half: the next instruction adds or loads the low 12 bits of
 // the same target and addend, from the register the `adrp` wrote.
-fn arm_pair(m: member.Member, words: List[u32], r: u64) -> Result[(), RefFault] {
+fn arm_pair(
+    m: member.Member,
+    words: List[u32],
+    lows: Map[(u64, member.Symbol), u64],
+    r: u64,
+) -> Result[(), RefFault] {
     let x = m.refs[r]
-    for q in 0u64 .. list.len(m.refs) {
-        let y = m.refs[q]
-        let low = y.kind == member.Low12Add || y.kind == member.Low12Load
-        if !low || y.insn != x.insn + 4 || y.target != x.target {
-            continue
-        }
-        if y.addend != x.addend {
-            return Error(Addend(reference: q))
-        }
-        if (words[y.insn / 4] >> 5) & 31 != words[x.insn / 4] & 31 {
-            return Error(Pattern(reference: q))
-        }
-        return Ok(())
+    let Some(q) = option.copied(map.get(lows, (x.insn + 4, x.target))) else {
+        return Error(Pattern(reference: r))
     }
-    Error(Pattern(reference: r))
+    let y = m.refs[q]
+    if y.addend != x.addend {
+        return Error(Addend(reference: q))
+    }
+    if (words[y.insn / 4] >> 5) & 31 != words[x.insn / 4] & 31 {
+        return Error(Pattern(reference: q))
+    }
+    Ok(())
 }
 
 fn arm_reference(
     m: member.Member,
     words: List[u32],
     peers: List[member.Member],
+    idx: Index,
     r: u64,
 ) -> Result[(), RefFault] {
     let x = m.refs[r]
@@ -1714,7 +1809,7 @@ fn arm_reference(
     if branch && x.addend != 0 {
         return Error(Addend(reference: r))
     }
-    let (p, def) = defined(m, peers, r)?
+    let (p, def) = resolve(idx, peers, m, r)?
     let target = view peers[p]
     let d = target.defs[def]
     let sec = target.sections[d.section]
