@@ -3742,8 +3742,13 @@ child receives its own approved bindings.
 
 #### Cold children
 
-A cold class child has a group row, a wake row and a class index entry, and nothing in
-memory: no process, no Unit, no socket and no timer. It is in no pack host. The number of
+Before its first handoff, a class child created by `ensure` is registered in the Hub
+and has no group row. For both Pinned and Published classes, `places.inspect` uses
+the registration vouched for by the Hub and returns the same birth as `ensure` with
+activation zero. Inspection neither creates a group row nor wakes the child.
+
+After handoff, a cold class child has a group row, a wake row and a class index entry.
+A cold child has no process, Unit, socket or timer and is in no pack host. The number of
 registered children is bounded by the class bound, the tenant quota and catalog storage,
 and not by `max_places`, which bounds live groups (RUNNER-SPEC §14.2). A live child is an
 ordinary group of its executor.
