@@ -35,7 +35,9 @@ fn include_type(
     mut ids: Indices,
     t: u32,
 ) -> Result[(), Issue] {
-    if types.is_product(c.tys, t) || types.tags(m, c.tys, t) != 0 {
+    if let types.StaticFnOf(ft) = c.tys[int.widen(t)] {
+        let _ = descriptor_layout(c, mut ids, t, ft)?
+    } else if t == types.STRING || types.is_product(c.tys, t) || types.tags(m, c.tys, t) != 0 {
         let _ = measure(m, c, mut ids, t, 0)?
     }
     Ok(())
@@ -106,6 +108,29 @@ fn measure(
     }
     if depth > 64 {
         return Error(Layout(t))
+    }
+    if let types.StaticFnOf(ft) = c.tys[int.widen(t)] {
+        return descriptor_layout(c, mut ids, t, ft)
+    }
+    if t == types.STRING {
+        return Ok(text_layout(mut ids))
+    }
+    if let types.ListOf(item) = c.tys[int.widen(t)] {
+        if octets(c, t) {
+            return Ok(sequence_fixed(0))
+        }
+        let child = measure(m, c, mut ids, item, depth + 1)?
+        let row = if child.row != check.NONE {
+            child.row
+        } else {
+            scalar_pointer(m, c, mut ids, item)?
+            pointee(c, ids, item)?
+        }
+        let result = sequence_fixed(ids.rows)
+        ids.rows += 1
+        sequence_layout(mut ids.tables, 0, row)
+        map.insert(mut ids.fixed, t, result)
+        return Ok(result)
     }
     if let Ok(_) = pack_export.scalar(t) {
         let Some(n) = types.logical_size(m, c.tys, c.field_ty, t) else {
@@ -276,7 +301,14 @@ fn measure(
         for j in 0u64 .. list.len(row.types) {
             list.put_word_le(mut ids.tables, row.offsets[j])
             let child = row.measures[j].row
-            if child == check.NONE {
+            if let types.StaticFnOf(ft) = c.tys[int.widen(row.types[j])] {
+                let Some(number) = map.get(ids.signatures, ft) else {
+                    return Error(Layout(t))
+                }
+                let sig = clone(number)
+                list.push(mut ids.tables, 28u8)
+                list.put_word_le(mut ids.tables, sig)
+            } else if child == check.NONE {
                 list.append(mut ids.tables, [0u8, tag(row.types[j])?])
             } else {
                 list.push(mut ids.tables, 2u8)
@@ -308,6 +340,9 @@ fn field_place(
     if let Some(layout) = declared(c, ids, t) {
         list.push(mut w.addresses, 1u8)
         list.put_word_le(mut w.addresses, layout.row)
+    } else if let Some(desc) = map.get(ids.descriptor_rows, t) {
+        list.append(mut w.addresses, [0u8, 1])
+        list.put_word_le(mut w.addresses, clone(desc))
     } else {
         list.append(mut w.addresses, [0u8, 0, tag(t)?])
     }
@@ -332,6 +367,14 @@ fn get_field(
     let at = field_place(c, ids, mut w, base, arm, index, t)?
     if option.is_some(declared(c, ids, t)) {
         return Ok(at)
+    }
+    if let Some(desc) = map.get(ids.descriptor_rows, t) {
+        let reg = pointer(mut w, desc)
+        op(mut w, 12)
+        id(mut w, reg)
+        id(mut w, at)
+        byte(mut w, 0)
+        return Ok(reg)
     }
     read(mut w, at, t)
 }
@@ -425,18 +468,7 @@ fn scalar_pointer(
 // The checked literal pool supplies UTF-8 bytes. Only literals in the
 // admitted graph become statics, with no native addresses or relocations.
 fn static_text(c: check.Checked, mut ids: Indices, x: source.syntax.ExprId) {
-    if ids.text == check.NONE {
-        ids.text = ids.rows
-        ids.rows += 1
-        for size in [24u64, 24u64, 24u64, 8u64] {
-            list.put_word_le(mut ids.tables, size)
-        }
-        list.append(mut ids.tables, [0u8, 0])
-        list.put_word_le(mut ids.tables, 1u32)
-        list.put_word_le(mut ids.tables, 1u32)
-        list.put_word_le(mut ids.tables, 0u64)
-        list.append(mut ids.tables, [16u8, 0])
-    }
+    let _ = text_layout(mut ids)
     let at = c.bits[int.widen(x.index)] & 0xFFFFFFFF
     let size: u64 = int.widen(list.word_le::[u32](c.statics, at))
     map.insert(mut ids.strings, x.index, int.narrow::[u64, u32](list.len(ids.lengths)))
@@ -444,4 +476,44 @@ fn static_text(c: check.Checked, mut ids: Indices, x: source.syntax.ExprId) {
     list.put_word_le(mut ids.statics, 1u64)
     blob(mut ids.statics, list.slice(c.statics, at + 8, at + 8 + size))
     list.put_word_le(mut ids.statics, 0u32)
+}
+
+fn sequence_fixed(row: u32) -> Fixed {
+    Fixed(
+        row: row,
+        size: 24,
+        logical: 24,
+        align: 8,
+        spare: Niche(offset: 16, width: 8, start: 1u64 << 63, count: (1u64 << 63) - 1),
+    )
+}
+
+fn text_layout(mut ids: Indices) -> Fixed {
+    if ids.text == check.NONE {
+        ids.text = ids.rows
+        ids.rows += 1
+        sequence_layout(mut ids.tables, 0, 1)
+        map.insert(mut ids.fixed, types.STRING, sequence_fixed(ids.text))
+    }
+    sequence_fixed(ids.text)
+}
+
+fn mutable_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[u32, Issue] {
+    let i: u64 = int.widen(x.index)
+    if c.kind[i] == check.LOCAL && c.local_mut[int.widen(c.target[i])] {
+        return local(w, c.target[i])
+    }
+    if c.kind[i] == check.FIELD {
+        if let source.syntax.Field(base: b, ..) = source.syntax.expr(m, x) {
+            let from = mutable_place(m, c, ids, mut w, b)?
+            return field_place(c, ids, mut w, from, 0, c.target[i], c.types[i])
+        }
+    }
+    Error(Expression(x.index))
 }

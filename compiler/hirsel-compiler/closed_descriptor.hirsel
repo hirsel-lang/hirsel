@@ -1,0 +1,247 @@
+// A StaticFn is a descriptor pointer, distinct from the code pointer read
+// from it by code.callable. Both name the same environment-taking signature.
+fn descriptor_layout(c: check.Checked, mut ids: Indices, t: u32, ft: u32) -> Result[Fixed, Issue] {
+    if option.is_none(map.get(ids.descriptor_rows, t)) {
+        let sig = if let Some(number) = map.get(ids.signatures, ft) {
+            clone(number)
+        } else {
+            // A descriptor type in an unpopulated field still needs its ABI.
+            let Some((params, result)) = types.callable_parts(c.tys, ft) else {
+                return Error(Layout(ft))
+            }
+            let number = ids.direct
+                + int.narrow::[u64, u32](list.len(ids.callables) + list.len(ids.extra))
+            map.insert(mut ids.signatures, ft, number)
+            list.push(
+                mut ids.extra,
+                check.Signature(
+                    params: take params,
+                    modes: types.callable_modes(c.tys, ft),
+                    result: result,
+                ),
+            )
+            number
+        }
+        map.insert(mut ids.descriptor_rows, t, ids.rows)
+        ids.rows += 1
+        for _ in 0u64 .. 4 {
+            list.put_word_le(mut ids.tables, 8u64)
+        }
+        list.append(mut ids.tables, [13u8, 0])
+        list.put_word_le(mut ids.tables, 1u32)
+        list.put_word_le(mut ids.tables, 1u32)
+        list.put_word_le(mut ids.tables, 0u64)
+        list.push(mut ids.tables, 28u8)
+        list.put_word_le(mut ids.tables, sig)
+        list.push(mut ids.tables, 0u8)
+    }
+    Ok(Fixed(row: check.NONE, size: 8, logical: 8, align: 8, spare: empty_niche()))
+}
+
+fn describe(mut w: Writer, ids: Indices, t: u32, ft: u32, target: u32) -> Result[u32, Issue] {
+    let Some(row) = map.get(ids.descriptor_rows, t) else {
+        return Error(Layout(t))
+    }
+    let Some(index) = map.get(ids.descriptor_ids, (target, ft)) else {
+        return Error(Unbound(target))
+    }
+    let dst = pointer(mut w, row)
+    op(mut w, 3)
+    id(mut w, dst)
+    id(mut w, index)
+    Ok(dst)
+}
+
+fn callable(mut w: Writer, ids: Indices, t: u32, descriptor: u32) -> Result[u32, Issue] {
+    let Some(row) = code_row(ids, t) else {
+        return Error(Layout(t))
+    }
+    let at = path(mut w, 1, descriptor, None)
+    list.append(mut w.addresses, [0u8, 1])
+    list.put_word_le(mut w.addresses, row)
+    let dst = pointer(mut w, row)
+    op(mut w, 12)
+    id(mut w, dst)
+    id(mut w, at)
+    byte(mut w, 1)
+    Ok(dst)
+}
+
+fn static_value(ids: Indices, mut w: Writer, x: source.syntax.ExprId) -> Result[u32, Issue] {
+    let Some(number) = map.get(ids.strings, x.index) else {
+        return Error(Expression(x.index))
+    }
+    let at = declared_slot(mut w, ids.text, 24)
+    op(mut w, 52)
+    id(mut w, at)
+    byte(mut w, 4)
+    id(mut w, number)
+    list.put_word_le(mut w.blocks[w.here], ids.lengths[int.widen(number)])
+    Ok(at)
+}
+
+// PROG-9 spells the definition with its package version and escaped path
+// components. The checker adds standard units after the submitted program.
+fn definition(
+    m: source.syntax.Module,
+    paths: List[String],
+    unit: u32,
+    name: u32,
+) -> Result[String, Issue] {
+    let i: u64 = int.widen(unit)
+    let mut raw: Bytes = list.new()
+    if i < list.len(paths) {
+        list.append(mut raw, string.as_bytes(paths[i]))
+    } else {
+        let s = string.as_bytes(m.units[i].name)
+        if unit < check.program_units(m) || list.len(s) <= 4 || list.slice(s, 0, 4) != b"std." {
+            return Error(Admission(MissingPath(unit)))
+        }
+        list.append(mut raw, b"std@1")
+        for j in 3u64 .. list.len(s) {
+            list.push(
+                mut raw,
+                if s[j] == b'.' {
+                    b'/'
+                } else {
+                    s[j]
+                },
+            )
+        }
+    }
+    let hex = b"0123456789ABCDEF"
+    let mut out: Bytes = list.new()
+    let mut version = false
+    for b in raw {
+        if b == b'@' {
+            version = true
+        }
+        if b == b'/' {
+            version = false
+        }
+        if version
+            || b == b'/'
+            || b == b'_'
+            || b >= b'a' && b <= b'z'
+            || b >= b'A' && b <= b'Z'
+            || b >= b'0' && b <= b'9' {
+            list.push(mut out, b)
+        } else {
+            list.push(mut out, b'%')
+            list.push(mut out, hex[int.widen(b >> 4)])
+            list.push(mut out, hex[int.widen(b & 15)])
+        }
+    }
+    let Ok(prefix) = string.from_utf8(take out) else {
+        return Error(Admission(MissingPath(unit)))
+    }
+    Ok("\(prefix)/\(check.token_text(m,name))")
+}
+
+fn type_name(
+    m: source.syntax.Module,
+    c: check.Checked,
+    paths: List[String],
+    t: u32,
+    depth: u64,
+) -> Result[String, Issue] {
+    if depth > 64 {
+        return Error(Layout(t))
+    }
+    if t == types.UNIT {
+        return Ok("()")
+    }
+    if t == types.STRING {
+        return Ok("core@1/core/String")
+    }
+    if let Ok(_) = pack_export.scalar(t) {
+        return Ok(types.type_text(m, c.tys, t))
+    }
+    let (base, args) = match c.tys[int.widen(t)] {
+        types.RecordOf(r) => {
+            let item = m.records[int.widen(r)]
+            let args: List[u32] = if let Some(a) = map.get(c.record_args, r) {
+                clone(a)
+            } else {
+                list.new()
+            }
+            (definition(m, paths, item.unit, item.name)?, take args)
+        },
+        types.SumOf(r) => {
+            let item = m.sums[int.widen(r)]
+            let args: List[u32] = if let Some(a) = map.get(c.sum_args, r) {
+                clone(a)
+            } else {
+                list.new()
+            }
+            (definition(m, paths, item.unit, item.name)?, take args)
+        },
+        types.ListOf(item) => ("core@1/core/List", [item]),
+        types.OptionOf(item) => ("core@1/core/Option", [item]),
+        types.ResultOf(ok: o, err: e) => ("core@1/core/Result", [o, e]),
+        _ => return Error(Layout(t)),
+    }
+    let mut text = take base
+    if !list.is_empty(args) {
+        string.push(mut text, "[")
+        for k in 0u64 .. list.len(args) {
+            if k != 0 {
+                string.push(mut text, ",")
+            }
+            string.push(mut text, type_name(m, c, paths, args[k], depth + 1)?)
+        }
+        string.push(mut text, "]")
+    }
+    Ok(take text)
+}
+
+fn identity(
+    m: source.syntax.Module,
+    c: check.Checked,
+    paths: List[String],
+    target: u32,
+) -> Result[Bytes, Issue] {
+    let i: u64 = int.widen(target)
+    let f = m.functions[i]
+    let sig = view c.signatures[i]
+    let mut text = definition(m, paths, f.unit, f.name)?
+    string.push(mut text, "(")
+    for k in 0u64 .. list.len(sig.params) {
+        if k != 0 {
+            string.push(mut text, ",")
+        }
+        let t = sig.params[k]
+        if sig.modes[k] == source.syntax.MUT {
+            string.push(
+                mut text,
+                if t == types.UNIT {
+                    "mut"
+                } else {
+                    "mut "
+                },
+            )
+        } else if sig.modes[k] != source.syntax.PLAIN {
+            return Error(Mode(sig.modes[k]))
+        }
+        string.push(mut text, type_name(m, c, paths, t, 0)?)
+    }
+    string.push(mut text, ")")
+    if f.waits {
+        string.push(mut text, "waits")
+    }
+    if f.noalloc {
+        string.push(
+            mut text,
+            if f.waits {
+                " noalloc"
+            } else {
+                "noalloc"
+            },
+        )
+    }
+    string.push(mut text, "->")
+    string.push(mut text, type_name(m, c, paths, sig.result, 0)?)
+    let mut data: Bytes = [3u8]
+    list.append(mut data, string.as_bytes(text))
+    Ok(take data)
+}
