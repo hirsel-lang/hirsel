@@ -345,3 +345,36 @@ b0:
         ),
     ]);
 }
+
+pub(super) fn scratch_boundaries(source: &str) {
+    use hirsel_core_ir::decode::{DecodeBudget, DecodeLimit, DecodeLimits};
+    use hirsel_core_ir::{text, wf};
+    let module = text::parse(source).unwrap();
+    let positions = hirsel_core_ir::source::SourceMap::default();
+    let (body, _) = normal::encode_with_annex(&module, FuncId(0), &positions.positions());
+    let decode = DecodeBudget::fixture();
+    let decoded = normal::decode(&body.bytes, &decode.debit()).unwrap();
+    // Name table, layout base, recipe, offsets and drop rows, layout
+    // facts, pointees, runtime-only marks, signatures, colors and stack.
+    let recipe = size_of::<hirsel_core_layout::Recipe>();
+    let mut total = 0;
+    for charge in [32, 41, recipe, 56, 24, 32, 3, 96, 4, 16, 32] {
+        total += charge;
+        let budget = DecodeBudget::new(DecodeLimits {
+            bytes: total - 1,
+            members: 64,
+            slots: 64,
+            depth: 32,
+            deadline: None,
+        });
+        let result = wf::metering_with_budget(&decoded.module, &budget.debit());
+        let Err(wf::Error::Limit(DecodeLimit::Bytes { used, limit })) = result else {
+            panic!("expected scratch limit at {total}, got {result:?}");
+        };
+        assert_eq!((used, limit), (total as u64, total as u64 - 1));
+        assert_eq!(budget.used_bytes(), 0);
+    }
+    assert_eq!(recipe, 328);
+    assert_eq!(size_of::<hirsel_core_layout::FieldDrop>(), 40);
+    body_laws(&[(source, "")], true);
+}
