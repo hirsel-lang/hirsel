@@ -418,7 +418,10 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
 ([LANG-16](language.md#lang-16-loops)) is separate: it fails, and a step bound returns.
 
 - **Steps.** A call expression takes one step when its call is entered, after its arguments
-  are evaluated: a call of a function, of a callable value or of a core function. A loop
+  are evaluated: a call of a function, of a callable value or of a core function.
+  A direct call to `std.task.cancel_join(take h)` counts as `task.cancel(mut h)` followed
+  by `task.join(take h)`. Each takes its own step in that order, with the same turn points
+  and no additional step on entry to the helper. A loop
   takes one step each time control returns to its head: at the end of a `loop`, `while` or
   `for` body, the last time included, and at `continue`. Entering a loop, and leaving it by
   `break`, `return` or failure, takes none, so `while i < n { i += 1 }` from 0 takes n steps.

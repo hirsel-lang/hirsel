@@ -604,7 +604,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return (result, None);
         }
         let builtin = flags & crate::FN_CORE_BUILTIN_INTRINSIC != 0;
-        if flags & crate::FN_CORE_NO_STEP == 0 {
+        if flags & crate::FN_NO_ENTRY_STEP == 0 {
             self.source_step(n);
         }
         if !undetermined && let Some(done) = self.data_call(f, tys, args, vals, result, n) {
