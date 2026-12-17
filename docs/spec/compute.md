@@ -263,6 +263,19 @@ pub type PlacementReply: codec + key + send =
 `SlotStarting(generation, principal, inert)` records whether the create is `effectful`; every
 other non-free state is `(generation, principal)`.
 
+### Completion cost
+
+The [completion cost package](../../core/programs/completion_cost/cost.hirsel)
+evaluates one serial leg from the requesting endpoint in unsigned 64-bit
+nanoseconds. Add setup, RTT times exchange count, transfer time, additional
+queue time, service and serial Store work. Omit queue time already included
+in the measurement. Round bytes divided by useful bytes per second up to
+whole nanoseconds, using a wide intermediate. No transfer requires no rate,
+and no exchanges require no RTT. A required unknown, a nonempty transfer
+without positive goodput or arithmetic saturation yields `u64::MAX`.
+That value cannot establish a saving. Sum consecutive legs with saturation
+and take the maximum across concurrent legs on the critical path.
+
 ### Worker slot machine and retirement
 
 Worker transitions are serialized per worker and clock-free for safety; timers enter only as
