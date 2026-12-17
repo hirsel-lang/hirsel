@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "core/tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import law_board
+import law_report
 import producer
 import sdk_package
 
@@ -233,7 +234,8 @@ class LawBoardS4CliTest(unittest.TestCase):
 class LawBoardLabelsTest(unittest.TestCase):
     def test_each_red_row_is_its_own_label_and_a_failed_member_without_one_is_infra(self):
         def row(definition, passed=True, source="executed"):
-            return {"definition": definition, "passed": passed, "source": source}
+            row = {"definition": definition, "passed": passed, "source": source}
+            return row | {"wall_ms": 1} if source == "executed" else row
         runner = {"tests": [
             row("runner@1/runner/http_stream_route_round_trip", passed=False),
             row("runner@1/runner_calls/lifecycle_close_causes", passed=False),
@@ -256,7 +258,8 @@ class LawBoardLabelsTest(unittest.TestCase):
         }
         for name, (package, status, report, expected) in cases.items():
             with self.subTest(name):
-                self.assertEqual(law_board.law_labels(package, status, report), expected)
+                tests = law_report.verdicts(report) if "tests" in report else None
+                self.assertEqual(law_board.law_labels(package, status, tests), expected)
 
 
 class LawBoardEnvironmentTest(unittest.TestCase):
