@@ -12,7 +12,7 @@ import tempfile
 from deploy_e2e_processes import descendants, fence_store_owner, store_holders
 from deploy_e2e_golden_manifest import _package_manifest
 from deploy_e2e_golden_path import (
-    FIXTURE_ROOT, approve_creation, free_address, product_env, run_cli,
+    FIXTURE_ROOT, approve_creation, decide, free_address, product_env, run_cli,
     run_json, running_launcher, wait_ready, ws_call, ws_query,
 )
 
@@ -488,6 +488,22 @@ def lifecycle(hirsel, work, env, data, phase):
             saved = work / f"{phase}-1.json"
             first = submit(saved)["result"]
             assert len(first["roots"]) == 2
+            # A member resumes from the saved review. Keep the archive and its digest and
+            # change one saved offer: the member refuses, and the same decision then succeeds.
+            operation = json.loads(saved.read_text())["operation"]["id"]
+            frozen = Path(env["XDG_STATE_HOME"]) / "hirsel/operations" / (operation.replace("/", "-") + ".json")
+            reviewed = frozen.read_bytes()
+            archive = frozen.with_suffix(".hpkg").read_bytes()
+            changed = json.loads(reviewed)
+            [offer] = changed["result"]["distribution"]["permissions"]["worker"]
+            assert offer["review"] == "Double a number"
+            offer["review"] = "Double one number"
+            frozen.write_text(json.dumps(changed))
+            held = first["roots"][0]
+            refusal = decide(hirsel, env, held["operation"], held, "Approve", expected_code=2)
+            assert "APP-STALE" in str(refusal) and refusal["outcome"]["effect"] == "none", refusal
+            assert frozen.with_suffix(".hpkg").read_bytes() == archive
+            frozen.write_bytes(reviewed)
             for row in first["roots"]:
                 approve_creation(hirsel, env, row)
             verify(phase, 1, [0, 0])
