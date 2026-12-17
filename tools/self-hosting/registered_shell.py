@@ -112,6 +112,13 @@ def check_capabilities(compiler, kit, work):
     (child / "from/marker").write_bytes(b"")
     (child / "file").write_bytes(b"")
     os.symlink("taken", child / "aim")
+    deep = child.joinpath("tree", *(f"d{i}" for i in range(20)))
+    deep.mkdir(parents=True)
+    (deep / "leaf").write_bytes(b"")
+    for i in range(200):
+        (child / f"tree/d0/n{i:03}").write_bytes(b"")
+    os.symlink("../file", child / "tree/flink")
+    os.symlink("../taken", child / "tree/dlink")
     env = {b"PRIVATE": b"excluded", b"INVALID": b"\xff", b"BUILD_OTHER": b"other",
            b"BUILD_INPUT": b"from snapshot\n"}
 
@@ -132,6 +139,8 @@ def check_capabilities(compiler, kit, work):
     made = child / "made"
     if (made.lstat().st_mode & 0o7777, (made / "inner").is_dir(), (child / "other").exists()) != (0o700, True, False):
         raise SystemExit("directory creation made the wrong entries")
+    if (child / "tree").exists() or (child / "made/inner").exists() or not (child / "made").is_dir():
+        raise SystemExit("tree removal removed the wrong entries")
     root.rename(cwd / "moved")
     refused = run("never")
     if refused.returncode != 103 or refused.stdout or (cwd / "moved/child/never").exists():

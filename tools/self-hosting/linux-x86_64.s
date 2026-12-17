@@ -1405,3 +1405,265 @@
 .Lmkdir_done:
     leave
     finish
+
+# dir_remove_tree(dir, path) removes a tree in a writable Dir depth first by descriptor and
+# never follows a link. Open levels live in a growing mapping of 264-byte records, each the
+# directory descriptor and its name. A level is read again from its start after each removal.
+.section .text.dir_remove_tree,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 8320
+    mov r9, rdi
+    mov rax, 0x100000000
+    and rax, r9
+    jnz .Ltree_denied
+    beneath_path .Ltree_denied, .Ltree_long
+    mov r8, rdx
+    mov eax, r9d
+    mov [rbp-32], rax
+    xor eax, eax
+    mov [rbp-40], rax
+    mov [rbp-24], rax
+    mov [rbp-8], rax
+    mov QWORD PTR [rbp-96], 0x290000  # O_PATH | O_DIRECTORY | O_CLOEXEC
+    mov QWORD PTR [rbp-88], 0
+    mov QWORD PTR [rbp-80], 10        # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
+.Ltree_back:
+    cmp r8, rsp
+    je .Ltree_root
+    sub r8, 1
+    movzx eax, BYTE PTR [r8]
+    cmp eax, 47
+    jne .Ltree_back
+    xor eax, eax
+    mov [r8], al
+    add r8, 1
+    mov edi, r9d
+    mov rsi, rsp
+    lea rdx, [rbp-96]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    js .Ltree_return
+    mov [rbp-32], rax
+    mov QWORD PTR [rbp-40], 1
+.Ltree_root:
+    mov [rbp-56], r8
+    mov QWORD PTR [rbp-96], 0xb0000   # O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    xor edi, edi
+    mov esi, 4096
+    mov edx, 3
+    mov r10d, 0x22
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    test rax, rax
+    js .Ltree_finish
+    mov [rbp-8], rax
+    mov QWORD PTR [rbp-16], 4096
+    mov rax, [rbp-32]
+.Ltree_open:
+    mov [rbp-72], rax
+    mov edi, eax
+    mov rsi, [rbp-56]
+    lea rdx, [rbp-96]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    jns .Ltree_push
+    mov rcx, [rbp-24]
+    test rcx, rcx
+    jz .Ltree_finish
+    cmp rax, -20
+    je .Ltree_unlink
+    cmp rax, -40
+    jne .Ltree_finish
+.Ltree_unlink:
+    mov edi, [rbp-72]
+    mov rsi, [rbp-56]
+    xor edx, edx
+    mov eax, 263
+    syscall
+    test rax, rax
+    jns .Ltree_scan
+    cmp rax, -21
+    je .Ltree_rmdir
+    cmp rax, -1
+    jne .Ltree_finish
+.Ltree_rmdir:
+    mov [rbp-64], rax
+    mov edi, [rbp-72]
+    mov rsi, [rbp-56]
+    mov edx, 0x200                   # AT_REMOVEDIR
+    mov eax, 263
+    syscall
+    cmp rax, -20
+    jne .Ltree_removed
+    mov rax, [rbp-64]
+.Ltree_removed:
+    test rax, rax
+    js .Ltree_finish
+    jmp .Ltree_scan
+.Ltree_push:
+    mov [rbp-64], rax
+    mov rax, [rbp-24]
+    add rax, 1
+    mov edx, 264
+    imul rax, rdx
+    cmp [rbp-16], rax
+    jae .Ltree_room
+    mov rdi, [rbp-8]
+    mov rsi, [rbp-16]
+    mov rdx, rsi
+    add rdx, rsi
+    mov r10d, 1                      # MREMAP_MAYMOVE
+    mov eax, 25
+    syscall
+    test rax, rax
+    jns .Ltree_grown
+    mov [rbp-48], rax
+    mov edi, [rbp-64]
+    mov eax, 3
+    syscall
+    mov rax, [rbp-48]
+    jmp .Ltree_finish
+.Ltree_grown:
+    mov [rbp-8], rax
+    mov rax, [rbp-16]
+    add [rbp-16], rax
+.Ltree_room:
+    mov rax, [rbp-24]
+    mov edx, 264
+    imul rax, rdx
+    mov rdx, [rbp-8]
+    add rax, rdx
+    mov rcx, [rbp-64]
+    mov [rax], rcx
+    mov rsi, [rbp-56]
+    add rax, 8
+.Ltree_copy:
+    movzx ecx, BYTE PTR [rsi]
+    mov [rax], cl
+    add rax, 1
+    add rsi, 1
+    test ecx, ecx
+    jnz .Ltree_copy
+    mov rax, [rbp-24]
+    add rax, 1
+    mov [rbp-24], rax
+.Ltree_scan:
+    mov rax, [rbp-24]
+    sub rax, 1
+    mov edx, 264
+    imul rax, rdx
+    mov rdx, [rbp-8]
+    add rax, rdx
+    mov r15, rax
+    mov r12, [r15]
+    mov edi, r12d
+    xor esi, esi
+    xor edx, edx
+    mov eax, 8
+    syscall
+    test rax, rax
+    js .Ltree_finish
+.Ltree_read:
+    mov edi, r12d
+    lea rsi, [rbp-4224]
+    mov edx, 4096
+    mov eax, 217
+    syscall
+    test rax, rax
+    js .Ltree_finish
+    jz .Ltree_empty
+    mov r14, rax
+    xor r13d, r13d
+.Ltree_entry:
+    cmp r13, r14
+    jae .Ltree_read
+    lea rsi, [rbp-4224]
+    add rsi, r13
+    mov ecx, [rsi+16]
+    and ecx, 0xffff
+    add r13, rcx
+    add rsi, 19
+    movzx eax, BYTE PTR [rsi]
+    cmp eax, 46
+    jne .Ltree_found
+    movzx eax, BYTE PTR [rsi+1]
+    test eax, eax
+    jz .Ltree_entry
+    cmp eax, 46
+    jne .Ltree_found
+    movzx eax, BYTE PTR [rsi+2]
+    test eax, eax
+    jz .Ltree_entry
+.Ltree_found:
+    mov [rbp-56], rsi
+    mov rax, r12
+    jmp .Ltree_open
+.Ltree_empty:
+    mov edi, r12d
+    mov eax, 3
+    syscall
+    mov rax, [rbp-24]
+    sub rax, 1
+    mov [rbp-24], rax
+    lea rsi, [r15+8]
+    mov rdi, [rbp-32]
+    test rax, rax
+    jz .Ltree_level
+    mov rdi, [r15-264]
+.Ltree_level:
+    mov edx, 0x200
+    mov eax, 263
+    syscall
+    test rax, rax
+    js .Ltree_finish
+    mov rcx, [rbp-24]
+    test rcx, rcx
+    jnz .Ltree_scan
+.Ltree_finish:
+    mov [rbp-48], rax
+    mov r15, [rbp-24]
+.Ltree_close:
+    test r15, r15
+    jz .Ltree_unmap
+    sub r15, 1
+    mov rax, r15
+    mov edx, 264
+    imul rax, rdx
+    mov rdx, [rbp-8]
+    add rax, rdx
+    mov edi, [rax]
+    mov eax, 3
+    syscall
+    jmp .Ltree_close
+.Ltree_unmap:
+    mov rdi, [rbp-8]
+    test rdi, rdi
+    jz .Ltree_parent
+    mov rsi, [rbp-16]
+    mov eax, 11
+    syscall
+.Ltree_parent:
+    mov rax, [rbp-40]
+    test rax, rax
+    jz .Ltree_result
+    mov edi, [rbp-32]
+    mov eax, 3
+    syscall
+.Ltree_result:
+    mov rax, [rbp-48]
+    jmp .Ltree_return
+.Ltree_long:
+    mov rax, -36
+    jmp .Ltree_return
+.Ltree_denied:
+    mov rax, -13
+.Ltree_return:
+    leave
+    finish
