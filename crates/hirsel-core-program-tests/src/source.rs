@@ -164,7 +164,10 @@ impl SourceProgram {
             .collect::<Vec<_>>();
         Self::checked(checked, roots)
     }
-    fn checked(checked: Checked, roots: Vec<Identity>) -> (Self, HashMap<String, FuncId>) {
+    pub(super) fn checked(
+        checked: Checked,
+        roots: Vec<Identity>,
+    ) -> (Self, HashMap<String, FuncId>) {
         let units = checked
             .product
             .units(

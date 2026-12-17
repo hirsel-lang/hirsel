@@ -896,33 +896,54 @@ fn directory_views() {
     }
     run("alias", &[(1, &slot(1)), (1, &seed)], &[], 0, 8);
 
-    // A served root starts empty. Only the regular open reaches the
-    // provider, even after restriction, descent and a write through a sibling.
-    let entry = "served";
-    let (module, functions) = crate::SourceProgram::lower(
-        r#"// library: std
-fn served(tasks: Tasks) -> u64 waits {
-    let (clock, _hand) = provide.clock(0, 0)
-    let (root, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 8192, bytes 262144)
-    result.unwrap(host.mkdir(root, "sub"))
-    let f = result.unwrap(host.open(root, "sub/f", CreateNew))
-    result.unwrap(host.close(take f))
-    let parent = result.unwrap(std.dir.restrict(root, []))
-    let child = result.unwrap(std.dir.narrow(parent, "sub"))
-    let leaf = result.unwrap(std.dir.component(b"f"))
-    let mut regular = result.unwrap(std.dir.open_regular(child, leaf))
-    let Error(Denied) = std.dir.classify_executable(mut regular) else { return 1 }
-    let Error(Denied) = std.dir.restrict(child, [host.CreateLink]) else { return 2 }
-    let Error(Denied) = std.dir.create_link(child, leaf, b"/missing") else { return 3 }
-    result.unwrap(host.close(take regular))
-    drop(take root)
-    let _ = result.unwrap(task.join(take server))
-    0
-}"#,
+    // Exercise the same std.dir laws as the native backends. In particular,
+    // a read-only alias must refuse mkdtemp before inspecting spare capacity,
+    // including when the original writable root has both creation rights.
+    use crate::{Checked, core_dir, package, repo, std_manifest};
+    use hirsel_core_ids::DefPath;
+    use hirsel_core_ir::Identity;
+    use hirsel_core_resolve::{CorpusManifest, ModuleSource, PackageManifest};
+    let mut std = std_manifest();
+    let cases = [
+        ("dir", "read_only_dir_denies_writes"),
+        ("served_dir", "sim_served_dir_every_op"),
+    ];
+    let roots = cases
+        .map(|(file, entry)| {
+            std.sources.push(ModuleSource::disk(
+                repo().join(format!("core/std/tests/{file}.hirsel")),
+                vec!["tests".into(), file.into()],
+                false,
+            ));
+            Identity::plain(DefPath::from_full(&format!("std@1/tests/{file}/{entry}")).unwrap())
+        })
+        .to_vec();
+    let checked = Checked::check(
+        CorpusManifest {
+            core: package("core"),
+            packages: vec![
+                PackageManifest::directory(&core_dir(), package("core"), true).unwrap(),
+                std,
+            ],
+        },
+        tempfile::tempdir().unwrap(),
         None,
     );
+    if let Some(d) = checked.product.diagnostics.first() {
+        panic!("{}", checked.product.render_refusal(d).unwrap());
+    }
+    let (module, functions) = crate::SourceProgram::checked(checked, roots);
+    for mask in 0..16 {
+        let view = slot(mask);
+        let (report, issued) =
+            eval::run_directories(&module, functions[cases[0].1], &[(1, &view)], &[], 1 << 20)
+                .unwrap();
+        assert_eq!(report.outcome, eval::Outcome::Returned(vec![1]), "{mask}");
+        assert_eq!(issued, 0, "{mask}");
+    }
+    // A served root starts empty. Only the regular open reaches the provider.
     let (report, issued) =
-        eval::run_directories(&module, functions[entry], &[], &[1], 1 << 20).unwrap();
+        eval::run_directories(&module, functions[cases[1].1], &[], &[1], 1 << 20).unwrap();
     assert_eq!(report.outcome, eval::Outcome::Returned(vec![0]));
     assert_eq!(issued, 1);
 }
