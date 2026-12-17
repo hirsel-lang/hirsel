@@ -126,6 +126,29 @@ stable demand reaches a usable result repeatedly. Omitting only delivery
 fairness must produce a loop violating `Usable`. This gives no WAN time
 bound and proves no refinement from the safety worlds or production code.
 
+## Adaptive Fleet inductive safety
+
+These are abstract proofs over arbitrary identities and finite histories of
+unbounded length. Logical epochs use natural numbers or fresh uninterpreted
+identities. They establish no production correspondence. In particular,
+the writer projection leaves the `reg_step_refines` gap above open.
+
+| Cell | Result and boundary | Negative controls |
+| --- | --- | --- |
+| [FleetAuthority](FleetAuthority.lean) | `AuthorizedUse`, `RenewalBound` and `NoRevival` check a single recipient's authenticated snapshots, first-send deadline, withdrawal history and final use. The effect includes registration, send, frame acceptance or switch. Policy, pins and current tenure come from the owner. | Receipt-time anchor, retry reset, superseded reply, unchecked queued switch after withdrawal, old close of a replacement. |
+| [FleetProjection](FleetProjection.lean) | `TransportPreservesWriter` projects arbitrary topology changes to ownership stutters and checks each winning conditional head transition. Only an authorized matching Permit can change writer. Transport receipts leave durable operations and acknowledgments unchanged. | An in-flight permit overtaken by a competing winner bypasses the predecessor check. |
+| [FleetReceipts](FleetReceipts.lean) | `ReceiptUnique` proves distinct Catalog and child keys and distinct logical slots in the commit history, with exact immutable reviewed intents. Assumes atomic effect and receipt persistence. | Regenerate a child ID after reply loss and crash, then commit the same logical child twice. |
+| [FleetCapacity](FleetCapacity.lean) | `ConservedCapacity` partitions a fixed fund and equates the ordered transfer fold with independently computed balances. An arbitrary reservation may settle. Crash strands open units. Only proven unused units return. Worker ordinals are single-use keys. | Replay a reconciled return after a crash. |
+| [FleetEvidenceVeil](FleetEvidenceVeil.lean) | `FreshVotes` and `IndependentEvidence` check authenticated reports, current target and window, distinct domains and disjoint known dependencies. The owner supplies physical facts and the union of both legs across path changes. | Hosts-only assessment counts two reports sharing a dependency. |
+
+For a single cell, pass its name to `check_proofs.py --module`. The pinned
+Lean runner appends [FleetAudit](FleetAudit.lean) and requires each registered
+theorem. The audit checks all local theorem dependencies against
+`propext`, `Classical.choice` and `Quot.sound`. The plain Lean negatives
+prove reachable counterexamples in the mutated relations. Veil reconstructs
+the positive obligations and checks the mutated assessment separately.
+Only the named counterexample with successful elaboration passes.
+
 ## Running
 
 External tools live outside the repository (`~/.local/opt/fleet-formal` for TLC and CommunityModules

@@ -192,9 +192,11 @@ Path(os.environ['HIRSEL_LAWS']).write_text(%r)
     def test_planner_selects_dependencies_not_areas(self):
         plan = {cell['cell']: cell for cell in cells.cells()}
         select = lambda name, path: cells.selected(plan[name], {path}, set())
+        inductions = {'fleet-FleetAuthority', 'fleet-FleetCapacity', 'fleet-FleetEvidenceVeil',
+                      'fleet-FleetProjection', 'fleet-FleetReceipts'}
         self.assertEqual({name for name in plan if name.startswith('fleet-')},
                          {'fleet-FleetControl', 'fleet-Veil', 'fleet-FleetTopology', 'fleet-FleetEvidence',
-                          'fleet-FleetAdmission', 'fleet-FleetIssuer'})
+                          'fleet-FleetAdmission', 'fleet-FleetIssuer'} | inductions)
 
         def affected(path):
             return {name for name in plan if select(name, f'proofs/fleet/{path}')}
@@ -209,6 +211,18 @@ Path(os.environ['HIRSEL_LAWS']).write_text(%r)
                       for _, config in cells.fleet_checks(cell)]
         self.assertCountEqual(registered, [path.name for path in (ROOT / 'proofs/fleet').glob('*.cfg')])
         self.assertTrue(select('fleet-FleetControl', 'proofs/fleet/FleetControlWitness.cfg'))
+        traces = subprocess.check_output([sys.executable, cells.checker('fleet'), '--trace-only', '--list'],
+                                         text=True).splitlines()
+        self.assertTrue(traces)
+        self.assertTrue(all('/traces/' in line for line in traces))
+        self.assertEqual(affected('FleetAudit.lean'), inductions)
+        for name in inductions | {'fleet-Veil'}:
+            self.assertEqual(plan[name]['tools'], 'veil')
+            self.assertTrue(select(name, 'proofs/lean_check.py'))
+            self.assertEqual(affected(cells.fleet_lean(plan[name]['module'])[0]), {name})
+        self.assertCountEqual([file for name in inductions | {'fleet-Veil'}
+                               for file in cells.fleet_lean(plan[name]['module'])] + ['FleetAudit.lean'],
+                              [p.name for p in (ROOT / 'proofs/fleet').glob('*.lean')])
         self.assertTrue(select('fleet-Veil', 'proofs/fleet/FleetMoveVeil.lean'))
         self.assertFalse(select('fleet-Veil', 'proofs/fleet/FleetControl.tla'))
         self.assertFalse(select('fleet-FleetControl', 'proofs/fleet/FleetMoveVeil.lean'))

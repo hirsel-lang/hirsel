@@ -36,7 +36,7 @@ ROOT = HERE.parent
 AREAS = ("store", "runner", "fleet")
 SHARED = {"proofs/formal_tools.py", "proofs/cells.py", "tools/lib/verdict.py", ".github/workflows/formal-proofs.yml"}
 # The tools a cell installs besides Java and the TLC jars.
-TOOLS = {"Veil": "veil", "python": "none"}
+TOOLS = {"python": "none"}
 # Cells only tier N runs, and their job timeout in minutes (others take TIMEOUT).
 # The timeout grows rather than shrinking model bounds.
 NIGHTLY = {"store-StoreRetention-deep": 360, "store-StoreStreamPark-deep": 240}
@@ -56,6 +56,11 @@ def listed(area):
     return [tuple(line.split("\t")[1:3]) for line in out.splitlines() if line.startswith("check\t")]
 
 
+def fleet_lean(module):
+    return [check.removeprefix("veil/") for name, check in listed("fleet")
+            if name == module and check.startswith("veil/")]
+
+
 def cells():
     """Every cell, in a stable order: {cell, area, module, tools}."""
     out = []
@@ -63,7 +68,8 @@ def cells():
         modules = list(dict.fromkeys(module for module, _ in listed(area)))
         if not modules:
             raise SystemExit(f"proofs/{area}/check_proofs.py --list names no check")
-        out += [{"cell": f"{area}-{module}", "area": area, "module": module, "tools": TOOLS.get(module, "tlc"),
+        out += [{"cell": f"{area}-{module}", "area": area, "module": module, "tools":
+                 "veil" if area == "fleet" and fleet_lean(module) else TOOLS.get(module, "tlc"),
                  "timeout": NIGHTLY.get(f"{area}-{module}", TIMEOUT)} for module in modules]
     return out
 
@@ -119,8 +125,9 @@ def selected(cell, changed, mutants):
     inputs = [path.removeprefix(prefix) for path in changed if path.startswith(prefix)]
     if name == "python":
         return any(path.startswith("python/") for path in inputs)
-    if name == "Veil":
-        return "FleetMoveVeil.lean" in inputs or "proofs/lean_check.py" in changed
+    if area == "fleet" and (files := fleet_lean(name)):
+        return ("proofs/lean_check.py" in changed or any(path in inputs for path in files)
+                or (name != "Veil" and "FleetAudit.lean" in inputs))
     if "proofs/tlc.py" in changed:
         return True
     models, roots = model_files(cell, {HERE / area / path for path in inputs if path.endswith(".tla")})

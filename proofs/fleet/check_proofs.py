@@ -7,6 +7,7 @@ Checks, by module (--module, a proofs/cells.py cell; --list prints them):
   2. Closed topology, admission, evidence and issuer worlds with witnesses and progress controls.
   3. Complete observed fixture traces (--trace-only) against the four adaptive worlds.
   4. Veil (Lean 4) all-N inductive fencing proof in proofs/fleet/FleetMoveVeil.lean.
+  5. Abstract authority, writer projection, receipt, capacity and evidence inductions.
 
 External toolchains live under ~/.local/opt/fleet-formal and /tmp/ref-veil (never in the repo),
 pinned in proofs/formal_tools.py.
@@ -27,6 +28,20 @@ from lean_check import fleet_veil  # noqa: E402
 from tlc import Expect, run_tlc  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
+
+
+INDUCTIONS = {
+    "FleetAuthority": ["AuthorizedUse", "RenewalBound", "NoRevival", "WordBoundary", "emptyUntilConfirmed",
+                       "GenerationIsolation", "SiblingIsolation", "CloseNegative", "QueueNegative",
+                       "ReceiptNegative", "RetryNegative", "ReuseNegative"],
+    "FleetProjection": ["TransportPreservesWriter", "ReplayNegative"],
+    "FleetReceipts": ["ReceiptUnique", "FreshNegative"],
+    "FleetCapacity": ["ConservedCapacity", "ReplayReturnNegative"],
+    "FleetEvidenceVeil": [f"{action}_{prop}"
+                          for action in ("initializer", "laterOrRestart", "receiveTimeout", "receiveSuccess",
+                                         "assess", "refuse", "deliverResult")
+                          for prop in ("doesNotThrow", "FreshVotes", "IndependentEvidence")],
+}
 
 
 def adaptive(module, witnesses, negatives, extra=()):
@@ -144,8 +159,13 @@ def main():
             for module, name, expect in configs:
                 if checks.want(cell, f"tlc/{module}/{name}.cfg"):
                     check_model(module, name, expect)
-    if not args.trace_only and checks.want("Veil", "veil/FleetMoveVeil.lean"):
-        fleet_veil()
+        if checks.want("Veil", "veil/FleetMoveVeil.lean"):
+            fleet_veil()
+        for module, obligations in INDUCTIONS.items():
+            if checks.want(module, f"veil/{module}.lean"):
+                fleet_veil(module, obligations)
+                negatives = 1 if module == "FleetEvidenceVeil" else sum(n.endswith("Negative") for n in obligations)
+                print(f"{negatives}/{negatives} mutants caught")
     return checks.finish([], started)
 
 

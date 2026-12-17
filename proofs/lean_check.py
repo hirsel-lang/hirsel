@@ -77,9 +77,30 @@ def pinned_checkout(source, dest, rev, env, url=None):
         subprocess.run(['git', 'remote', 'set-url', 'origin', url], cwd=dest, env=env, check=True)
 
 
-def fleet_veil():
+def shared_negative(proof, dest, lake, build, env):
+    guard = '  require ∀ d, ¬ (uses a d ∧ uses b d)'
+    source = proof.read_text()
+    if source.count(guard) != 1:
+        raise SystemExit('SharedNegative: missing or ambiguous disjointness guard')
+    mutant = source.split('#check_invariants')[0].replace(guard, '')
+    dest.write_text(mutant + 'set_option veil.violationIsError false\n#check_action assess\nend FleetEvidenceVeil\n')
+    output = subprocess.run([*lake, 'lean', str(dest)], cwd=build, env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    print(output.stdout, end='', flush=True)
+    expected = ('  assess\n    doesNotThrow ... ✅\n    FreshVotes ... ✅\n'
+                '    IndependentEvidence ... ❌\n      Counterexample')
+    if output.returncode or expected not in output.stdout or output.stdout.count('❌') != 1:
+        raise SystemExit('SharedNegative: expected only assess/IndependentEvidence counterexample')
+    print('PASS SharedNegative: assess/IndependentEvidence')
+
+
+def fleet_veil(name='FleetMoveVeil', obligations=()):
     project = veil().resolve()
-    proof = ROOT / 'fleet' / 'FleetMoveVeil.lean'
+    proof = ROOT / 'fleet' / f'{name}.lean'
+    audit = proof.with_name('FleetAudit.lean')
+    inputs = [file_hash(proof)]
+    if obligations:
+        inputs.extend([file_hash(audit), obligations])
     require_clean(project)
     manifest = json.loads((project / 'lake-manifest.json').read_text())
     packages_dir = Path(manifest['packagesDir'])
@@ -91,6 +112,11 @@ def fleet_veil():
         with tempfile.TemporaryDirectory(prefix='hirsel-veil-') as work:
             dest = Path(work) / proof.name
             shutil.copyfile(proof, dest)
+            if obligations:
+                with dest.open('a') as f:
+                    names = ', '.join(f'`{proof.stem}.{n}' for n in obligations)
+                    print(f'meta def requiredTheorems : Array Lean.Name := #[{names}]', file=f)
+                    print(audit.read_text(), file=f)
             build = project
             if publishing:
                 # Lake's freshness checks alone do not attest existing .oleans.
@@ -103,6 +129,8 @@ def fleet_veil():
                         pinned_checkout(project / relative, build / relative, package['rev'], env, package['url'])
             # Lake fetches any missing pinned packages before elaborating the proof.
             subprocess.run([*lake, 'lean', str(dest)], cwd=build, env=env, check=True)
+            if proof.stem == 'FleetEvidenceVeil':
+                shared_negative(proof, dest, lake, build, env)
             for name, package in packages.items():
                 checkout = build / packages_dir / name
                 head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
@@ -110,7 +138,7 @@ def fleet_veil():
                     raise SystemExit(f'Veil dependency does not match the Lake pin: {checkout}')
                 require_clean(checkout)
 
-    check('FleetMoveVeil', project, file_hash(proof), verify,
+    check(name, project, inputs, verify,
           dependencies=[VEIL, *(file_hash(project / name) for name in (*PROJECT, 'lakefile.lean'))])
 
 
