@@ -139,6 +139,21 @@ impl ChildSupervisor {
         self.fronts.ingress = Some(ingress);
     }
 
+    pub(in crate::launcher) fn has_ingress(&self) -> bool {
+        self.fronts.ingress.is_some()
+    }
+
+    /// Hand a waiting Fleet route stream to the ingress once it is ready. The stream
+    /// stays with the caller until the transfer is sent.
+    pub(in crate::launcher) fn offer_route_stream(&mut self, route: &mut Option<UnixStream>) {
+        if let Some(stream) = route
+            && let Some(ingress) = self.fronts.ingress.as_mut().filter(|i| i.ready())
+            && ingress.fleet_stream(stream).is_ok()
+        {
+            *route = None;
+        }
+    }
+
     pub(in crate::launcher) fn ingress_timeout(&self) -> Option<Duration> {
         self.fronts.ingress.as_ref().and_then(Ingress::timeout)
     }

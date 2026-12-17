@@ -1,8 +1,18 @@
-"""The installed Fleet link can bind only the launcher-configured UDP endpoint."""
+"""The installed Fleet link can bind only the launcher-configured UDP endpoint, and holds the
+launcher's route stream to the host's ingress.
+
+Same-host synthetic: the controlling host and the enrolled host are two launchers on one machine.
+
+bug: the link helper never receives its end of the route stream, so it serves no Place data
+route and does not notice the ingress it would bridge to is gone.
+oracle: fleet.md HC-8: a helper whose route stream ends stops, and the host starts it again with
+a new stream.
+"""
 
 import errno
 import json
 import os
+import signal
 from pathlib import Path
 import socket
 import subprocess
@@ -83,6 +93,15 @@ def check(hirsel, work):
             result = subprocess.run(argv[:6], cwd=state, env=env, capture_output=True, timeout=5)
             assert result.returncode == 71 and b"missing launcher UDP socket" in result.stderr, result
             assert bound(local)
+
+            def link():
+                return next((pid for pid, args in descendants(host.pid) if args[0].endswith("/fleet_link")), None)
+            held = link()
+            (ingress,) = [pid for pid, args in descendants(host.pid) if args[1:2] == ["ingress"]]
+            os.kill(ingress, signal.SIGKILL)
+            until("the link helper outlived the ingress that held its route stream",
+                  lambda: (pid := link()) and pid != held)
+            assert host.poll() is None
     print("fleet link served on the launcher socket and refused a start without it")
 
 

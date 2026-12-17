@@ -12,7 +12,7 @@ fn first_boot_publishes_and_preserves_a_matching_fleet_identity() {
     let poll = Readiness::new().unwrap();
     let _occupied = UnixListener::bind(state.path().join("fleet.sock")).unwrap();
     let start = || {
-        let Err(error) = Controller::start(&poll, state.path(), "127.0.0.1:7443", true, None)
+        let Err(error) = Controller::start(&poll, state.path(), "127.0.0.1:7443", true, None, false)
         else {
             panic!("a second controller started");
         };
@@ -144,7 +144,7 @@ fn dev_restart_refuses_another_owner_and_bounds_stale_socket_readiness() {
     let state = dir.path();
     let _owner = super::controller_lock(state).unwrap();
     let poll = Readiness::new().unwrap();
-    let Err(locked) = Controller::start(&poll, state, "127.0.0.1:7443", true, None) else {
+    let Err(locked) = Controller::start(&poll, state, "127.0.0.1:7443", true, None, false) else {
         panic!("a second controller started");
     };
     assert!(locked.to_string().contains("another controller owns"));

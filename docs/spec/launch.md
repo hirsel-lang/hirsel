@@ -4615,6 +4615,15 @@ descriptor when the datagram is truncated, carries any other control message, na
 another receiver or transfer, or holds any other socket kinds. A replayed or older
 transfer consumes nothing.
 
+A transfer of the Fleet route stream ([HC-8](fleet.md)) carries one right, a connected Unix
+stream, and the launcher orders `FleetStream(12, transfer)` after it. The ingress answers
+`Attached(1, transfer)` and serves the stream, ending the one it served before, or
+`Refused(2, transfer)` for a transfer that is not newer than its last route stream or that
+delivered no stream. The process at the other end inherits its end as descriptor 6 with
+`HIRSEL_FLEET_STREAM` naming the launcher's process ID, as the link helper inherits its UDP
+socket; the runtime refuses to start when the name is not its parent or the descriptor is
+not a connected Unix stream, and gives the stream out once.
+
 The stream (4) carries length-prefixed control records, a kind byte followed by
 little-endian 64-bit words. The launcher orders `Attach(1, transfer, generation,
 sockets_max, role, key)` after it has sent the datagram and `Withdraw(2, transfer)` at a cutover or

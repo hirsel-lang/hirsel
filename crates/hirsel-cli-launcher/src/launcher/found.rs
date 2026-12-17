@@ -132,6 +132,9 @@ pub(super) struct Controller {
     clock: crate::host::fleet_clock::ClockBound,
     bucket: Option<Bootstrap>,
     dev: Option<DevRestart>,
+    routed: bool,
+    /// The ingress end of the controller's route stream until the ingress receives it.
+    pub(super) route: Option<UnixStream>,
 }
 
 struct DevRestart {
@@ -264,6 +267,7 @@ impl Controller {
         listen: &str,
         serves_founder: bool,
         local: Option<&super::loopback::Bucket>,
+        routed: bool,
     ) -> Result<Self, Error> {
         let bootstrap = controller_lock(state)?;
         identity(state)?;
@@ -273,12 +277,13 @@ impl Controller {
         } else {
             None
         };
-        let running = Self::launch(
+        let (running, route) = Self::launch(
             poll,
             state,
             listen,
             shared.as_ref().map(|b| (b, serves_founder)),
             local,
+            routed,
         )?;
         Ok(Self {
             state: state.to_owned(),
@@ -288,6 +293,8 @@ impl Controller {
             clock: crate::host::fleet_clock::ClockBound::new(),
             bucket: shared,
             dev: None,
+            routed,
+            route,
         })
     }
 
@@ -311,7 +318,8 @@ impl Controller {
         listen: &str,
         shared: Option<(&Bootstrap, bool)>,
         local: Option<&super::loopback::Bucket>,
-    ) -> Result<Running, Error> {
+        routed: bool,
+    ) -> Result<(Running, Option<UnixStream>), Error> {
         let helper = installed("fleet_control")?;
         let mut services = hirsel_launch::services(&helper)?;
         let (mut cmd, rights) = command(
@@ -344,6 +352,20 @@ impl Controller {
                 ControllerSlot::Resolver,
             ));
         }
+        let route = if routed {
+            let (helper, ingress) = UnixStream::pair()?;
+            cmd.env(
+                hirsel_core_net::ingress::FLEET_STREAM_ENV,
+                std::process::id().to_string(),
+            );
+            slots.push((
+                above_launch_slots(helper.as_raw_fd())?,
+                ControllerSlot::Route,
+            ));
+            Some(ingress)
+        } else {
+            None
+        };
         let dns_right = if rights.is_empty() {
             None
         } else {
@@ -366,13 +388,14 @@ impl Controller {
             let _ = process.signal(libc::SIGKILL);
             let _ = wait_pid(process.pid());
         })?;
-        Ok(Running {
+        let running = Running {
             watch,
             process: Some(process),
             dns_right,
             seal,
             since: Instant::now(),
-        })
+        };
+        Ok((running, route))
     }
 
     pub(super) fn available(&self) -> io::Result<()> {
@@ -399,6 +422,7 @@ impl Controller {
                 ));
             };
             let running = self.running.take().unwrap();
+            self.route = None;
             let ran = running.since.elapsed();
             let status = running.reap()?;
             dev.phase = if permanent(status.code()) {
@@ -421,9 +445,12 @@ impl Controller {
                 ControllerPhase::Due(due) if Instant::now() >= due => {
                     let start = prepare_sockets(&self.state)
                         .map_err(Error::from)
-                        .and_then(|()| Self::launch(poll, &self.state, &dev.listen, None, local));
+                        .and_then(|()| {
+                            Self::launch(poll, &self.state, &dev.listen, None, local, self.routed)
+                        });
                     match start {
-                        Ok(running) => {
+                        Ok((running, route)) => {
+                            self.route = route;
                             dev.phase = ControllerPhase::Opening(running.since + dev.timing.ready);
                             self.running = Some(running);
                         }
@@ -448,6 +475,7 @@ impl Controller {
                         Err(error) => {
                             eprintln!("hirsel dev: {error}");
                             self.running.take();
+                            self.route = None;
                             dev.phase = if error.kind() == io::ErrorKind::TimedOut {
                                 ControllerPhase::Due(
                                     Instant::now() + dev.backoff.delay(Duration::ZERO),
@@ -543,7 +571,7 @@ pub fn serve_founder(state: &Path, listen: &str) -> Result<i32, Error> {
 
 fn serve_with(state: &Path, listen: &str, serves_founder: bool) -> Result<i32, Error> {
     let poll = Readiness::new()?;
-    let mut controller = Controller::start(&poll, state, listen, serves_founder, None)?;
+    let mut controller = Controller::start(&poll, state, listen, serves_founder, None, false)?;
     let mut events = [super::ready::ReadyEvent::EMPTY; 8];
     loop {
         let count = poll.wait(None, &mut events)?;

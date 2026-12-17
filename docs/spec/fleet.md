@@ -1247,9 +1247,14 @@ RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
   directions and ends the leg when any of them no longer holds. A helper without the stream
   resets every session and registers nothing. When the stream ends the helper exits, and its
   successor starts with no routes.
-- **Unbuilt.** The launcher does not yet create that stream or hand its ends to the helper
-  and the ingress, so in a running Fleet the directory advertises no `RemoteRoute` and no
-  session is carried.
+- **Stream delivery.** A launcher that runs an ingress creates the stream when it starts the
+  process that hosts the node's routes: the founder controller where one runs, otherwise the
+  link helper. That process inherits its end at start and can take it once. The launcher gives
+  the other end to the ingress once the ingress is ready, as a transfer of its own
+  (launch.md, "Ingress rights"), and the ingress keeps only the stream of the newest transfer.
+  A launcher without an ingress creates no stream. When the ingress ends, the stream ends with
+  it: the link helper exits and the host starts it again with a new stream, and a founder
+  controller exits, which ends its launcher.
 - **Per-session loss and refusal.** A stream reset is ordinary per-session loss for that single
   session and never triggers transport replay or disturbs sibling streams. Until a reliable
   `hirsel-place-data/1` data binding exists for a target, the Front directory advertises no

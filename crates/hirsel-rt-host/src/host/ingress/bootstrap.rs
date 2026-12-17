@@ -28,6 +28,8 @@ pub struct Receiver {
 
 static FLEET_UDP: Mutex<Option<OwnedFd>> = Mutex::new(None);
 
+static FLEET_STREAM: Mutex<Option<OwnedFd>> = Mutex::new(None);
+
 static RECEIVER: Mutex<Option<Receiver>> = Mutex::new(None);
 
 impl Receiver {
@@ -53,7 +55,8 @@ impl Receiver {
     /// stream that arrived with that transfer, and role 4 the shared UDP
     /// socket for 443 (`transfer` 0). On a journal receiver role 5 is the place link of a
     /// fork transfer newer than every earlier transfer, and role 6 the code link that
-    /// arrived with it. Each is taken once. A datagram for any other receiver or
+    /// arrived with it. Role 7 is the Fleet route stream of a nonzero transfer newer than
+    /// every earlier one. Each is taken once. A datagram for any other receiver or
     /// transfer is consumed and closed.
     pub fn take(&mut self, transfer: u64, role: u64) -> Option<OwnedFd> {
         if self.journal {
@@ -123,6 +126,14 @@ impl Receiver {
                 .then(|| self.edge[transfer as usize].take())
                 .flatten(),
             4 => (transfer == 0).then(|| self.edge[2].take()).flatten(),
+            7 => {
+                if transfer == 0 || self.latest.is_some_and(|last| transfer <= last) {
+                    return None;
+                }
+                let stream = receive_route_stream(&self.socket, self.nonce, transfer).ok()?;
+                self.latest = Some(transfer);
+                Some(stream.into())
+            }
             _ => None,
         }
     }
@@ -185,27 +196,39 @@ impl Receiver {
 /// # Safety
 /// No other thread exists, and the launcher transferred the designated descriptors.
 pub unsafe fn bootstrap() -> io::Result<()> {
-    use hirsel_core_net::ingress::{FLEET_UDP_ENV, FLEET_UDP_FD};
+    use hirsel_core_net::ingress::{FLEET_STREAM_ENV, FLEET_STREAM_FD, FLEET_UDP_ENV, FLEET_UDP_FD};
     let names = [INGRESS_ENV, TELEMETRY_ENV, FLEET_UDP_ENV, JOURNAL_ENV];
     let designated = names.map(std::env::var_os);
-    for name in names {
+    let stream = std::env::var_os(FLEET_STREAM_ENV);
+    for name in names.into_iter().chain([FLEET_STREAM_ENV]) {
         // SAFETY: the environment is read before any other thread starts.
         unsafe { std::env::remove_var(name) };
     }
     let (value, unit) = match designated {
-        [None, None, None, None] => return Ok(()),
-        [None, None, Some(pid), None] => {
+        [None, None, udp, None] => {
             // SAFETY: getppid has no preconditions.
-            if pid.to_str().and_then(|s| s.parse::<i32>().ok()) != Some(unsafe { libc::getppid() })
-            {
+            let parent = unsafe { libc::getppid() };
+            if [&udp, &stream].into_iter().flatten().any(|pid| {
+                pid.to_str().and_then(|s| s.parse::<i32>().ok()) != Some(parent)
+            }) {
                 return Err(refusal());
             }
-            *FLEET_UDP
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(shared_udp(crate::entry::take_inherited(FLEET_UDP_FD)?)?);
+            if udp.is_some() {
+                *FLEET_UDP
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(shared_udp(crate::entry::take_inherited(FLEET_UDP_FD)?)?);
+            }
+            if stream.is_some() {
+                *FLEET_STREAM
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+                    checked_stream(crate::entry::take_inherited(FLEET_STREAM_FD)?)?.into(),
+                );
+            }
             return Ok(());
         }
+        _ if stream.is_some() => return Err(refusal()),
         [None, None, None, Some(value)] => {
             // SAFETY: getppid has no failure.
             let parent = unsafe { libc::getppid() };
@@ -321,9 +344,17 @@ pub fn shared_udp(fd: OwnedFd) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// The launcher right of `role` and `transfer`, taken once: the ingress roles of
+/// [`Receiver::take`], the link helper's UDP socket (role 4, transfer 1) and the inherited
+/// end of the Fleet route stream (role 7, transfer 0).
 pub fn take_right(transfer: u64, role: u64) -> Option<OwnedFd> {
-    if role == 4 && transfer == 1 {
-        return FLEET_UDP
+    let inherited = match (role, transfer) {
+        (4, 1) => Some(&FLEET_UDP),
+        (7, 0) => Some(&FLEET_STREAM),
+        _ => None,
+    };
+    if let Some(slot) = inherited {
+        return slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
@@ -390,6 +421,20 @@ fn receive_journal_slot(
         checked_stream(control)?,
         checked_stream(object)?,
     ))
+}
+
+// The one stream of Fleet route transfer `transfer`. Any other datagram refuses the take.
+fn receive_route_stream(
+    socket: &UnixDatagram,
+    receiver: [u8; 16],
+    transfer: u64,
+) -> io::Result<UnixStream> {
+    let record = hirsel_core_net::ingress::attach_record(receiver, transfer);
+    let mut rights = rights::expect(socket, &record)?;
+    match (rights.pop(), rights.is_empty()) {
+        (Some(stream), true) => checked_stream(stream),
+        _ => Err(refusal()),
+    }
 }
 
 // A transferred stream is a connected, unnamed, non-listening Unix stream.

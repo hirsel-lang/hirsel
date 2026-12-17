@@ -270,6 +270,8 @@ fn stock_ingress_funds_a_thousand_class_fronts() {
 include!("front_route_law.rs");
 #[path = "front_stream_law.rs"]
 mod front_stream;
+#[path = "fleet_stream_law.rs"]
+mod fleet_stream;
 
 const UNIT: &str = r#"#!/usr/bin/env python3
 import mmap, os, socket, struct

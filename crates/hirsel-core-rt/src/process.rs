@@ -92,7 +92,8 @@ pub unsafe extern "C" fn hirsel_core_front_session(context: *mut Context, entry:
 
 /// Take one right the launcher gave this process: a role of the supervised ingress Execution
 /// (docs/spec/launch.md "Ingress rights"), with role 5 or 6 the `Secret` or label of
-/// secret right `transfer`.
+/// secret right `transfer`, and role 7 the Fleet route stream: transfer 0 in the helper that
+/// inherited its end, a nonzero transfer in the ingress.
 /// # Safety
 /// The guest entry pins the context and its host files on this worker.
 #[unsafe(no_mangle)]
@@ -114,6 +115,7 @@ pub unsafe extern "C" fn hirsel_core_ingress_right(
         0..=3 => unsafe { adopt_startup_stream(context, take()) },
         4 => unsafe { adopt_startup_udp(context, take()) },
         5..=6 => unsafe { hirsel_rt_host::secret::rights::right(context, transfer, role - 5) },
+        7 => unsafe { adopt_startup_stream(context, take()) },
         _ => 0,
     }
 }

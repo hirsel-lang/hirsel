@@ -175,6 +175,15 @@ impl Cx<'_, '_, '_> {
             )?;
             return self.optional_handle(handle, result, n);
         }
+        if binding == binding::LAUNCHER_STREAM {
+            let role = self.konst(Ty::Scalar(Scalar::U64), 7, n)?;
+            let [handle, ..] = self.runtime_row(
+                RtOp::IngressRight,
+                &[Arg::Value(vals[0]?), Arg::Value(role)],
+                n,
+            )?;
+            return self.optional_handle(handle, result, n);
+        }
         if let Some(what @ 0..=1) = binding::SECRET_RIGHT.checked_sub(binding) {
             let what = self.konst(Ty::Scalar(Scalar::U64), 5 + u64::from(what), n)?;
             let [word, ..] = self.runtime_row(

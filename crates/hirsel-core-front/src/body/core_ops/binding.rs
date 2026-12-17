@@ -692,6 +692,7 @@ pub(super) const LIFECYCLE_CLOCK_EPOCH: u16 =
     SEAT_RIGHT - hirsel_core_ids::launch::LIFECYCLE_CLOCK_EPOCH as u16;
 pub(super) const ADOPT_BINDINGS: u16 = u16::MAX - 19;
 pub(super) const RELEASE_BINDINGS: u16 = u16::MAX - 20;
+pub(in crate::body) const LAUNCHER_STREAM: u16 = u16::MAX - 26;
 
 pub(super) fn runner_call(binding: u16) -> Option<hirsel_core_ids::binding::BindingOperation> {
     hirsel_core_ids::binding::BindingOperation::from_word(u32::from(
@@ -727,6 +728,7 @@ pub(crate) fn binding(f: &FnDecl, toolchain: bool) -> Option<u16> {
             "ingress_edge" => INGRESS_SESSION - 3,
             "journal_object" => INGRESS_SESSION - 3,
             "launcher_udp" => INGRESS_SESSION - 4,
+            "launcher_stream" => LAUNCHER_STREAM,
             "secret_right" => SECRET_RIGHT,
             "secret_right_label" => SECRET_RIGHT - 1,
             "seat_net" => SEAT_RIGHT,

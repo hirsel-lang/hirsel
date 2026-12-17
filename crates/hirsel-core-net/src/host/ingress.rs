@@ -53,6 +53,10 @@ pub const TELEMETRY_ENV: &str = "HIRSEL_TELEMETRY";
 /// The link helper inherits its already-bound UDP socket at this slot.
 pub const FLEET_UDP_ENV: &str = "HIRSEL_FLEET_UDP";
 pub const FLEET_UDP_FD: i32 = 3;
+/// The process that applies this node's Fleet route orders inherits its end of the route
+/// stream at this slot. The launcher transfers the other end to the ingress.
+pub const FLEET_STREAM_ENV: &str = "HIRSEL_FLEET_STREAM";
+pub const FLEET_STREAM_FD: i32 = 6;
 /// `PPID:RIGHTS_FD:JOURNAL_CONTROL_FD`, set only for the Fleet journal helper the launcher spawned.
 pub const JOURNAL_ENV: &str = "HIRSEL_JOURNAL";
 pub const JOURNAL_CONTROL_FD: i32 = 6;

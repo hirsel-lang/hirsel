@@ -1,9 +1,10 @@
 use crate::launcher::spawn::layout::Link as LinkSlot;
-use hirsel_core_net::ingress::FLEET_UDP_ENV;
+use hirsel_core_net::ingress::{FLEET_STREAM_ENV, FLEET_UDP_ENV};
 use std::fs::File;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -21,6 +22,8 @@ pub(super) struct Link {
     program: Option<(PathBuf, SocketAddr, u32)>,
     cwd: PathBuf,
     running: Option<Running>,
+    /// The ingress end of the running helper's route stream until the ingress receives it.
+    pub(super) route: Option<UnixStream>,
 }
 
 fn args(listen: &str, node: u64, incarnation: u64, roster: &[u8], place_batch: u32) -> [String; 5] {
@@ -46,6 +49,7 @@ impl Link {
             program,
             cwd,
             running: None,
+            route: None,
         }
     }
 
@@ -56,6 +60,7 @@ impl Link {
         node: u64,
         incarnation: u64,
         roster: &[u8],
+        routed: bool,
     ) -> Option<Event> {
         if self
             .running
@@ -65,9 +70,10 @@ impl Link {
             return None;
         }
         self.end();
-        match self.spawn(poll, listen, node, incarnation, roster) {
-            Ok(running) => {
+        match self.spawn(poll, listen, node, incarnation, roster, routed) {
+            Ok((running, route)) => {
                 self.running = Some(running);
+                self.route = route;
                 None
             }
             Err(error) => {
@@ -93,7 +99,8 @@ impl Link {
         node: u64,
         incarnation: u64,
         roster: &[u8],
-    ) -> io::Result<Running> {
+        routed: bool,
+    ) -> io::Result<(Running, Option<UnixStream>)> {
         let (program, configured, place_batch) = self
             .program
             .as_ref()
@@ -108,19 +115,30 @@ impl Link {
         let mut command = command(program)?;
         command.args(args(listen, node, incarnation, roster, *place_batch));
         let null = File::options().read(true).open("/dev/null")?;
-        let slots = vec![
+        let mut slots = vec![
             (above_launch_slots(udp.as_raw_fd())?, LinkSlot::Udp),
             (above_launch_slots(null.as_raw_fd())?, LinkSlot::Stdin),
             (above_launch_slots(libc::STDOUT_FILENO)?, LinkSlot::Stdout),
             (above_launch_slots(libc::STDERR_FILENO)?, LinkSlot::Stderr),
         ];
+        let route = if routed {
+            let (helper, ingress) = UnixStream::pair()?;
+            command.env(FLEET_STREAM_ENV, std::process::id().to_string());
+            slots.push((above_launch_slots(helper.as_raw_fd())?, LinkSlot::Route));
+            Some(ingress)
+        } else {
+            None
+        };
         let process = spawn::start(&command, &self.cwd, slots, None, false)?;
         match poll.watch_exit(&process) {
-            Ok(exit) => Ok(Running {
-                incarnation,
-                process,
-                exit,
-            }),
+            Ok(exit) => Ok((
+                Running {
+                    incarnation,
+                    process,
+                    exit,
+                },
+                route,
+            )),
             Err(error) => {
                 let _ = process.signal(libc::SIGKILL);
                 let _ = wait_pid(process.pid());
@@ -138,6 +156,7 @@ impl Link {
             process,
             exit,
         } = self.running.take()?;
+        self.route = None;
         drop(exit);
         let status = match wait_pid(process.pid()) {
             Ok(status) => match (
@@ -163,6 +182,7 @@ impl Link {
     }
 
     fn end(&mut self) {
+        self.route = None;
         if let Some(running) = self.running.take() {
             drop(running.exit);
             let _ = running.process.signal(libc::SIGKILL);

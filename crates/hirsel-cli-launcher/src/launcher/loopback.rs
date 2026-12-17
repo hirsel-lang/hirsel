@@ -115,6 +115,7 @@ impl<I: Images> Launcher<I> {
             listen,
             true,
             self.local_bucket.as_ref(),
+            self.supervisor.has_ingress(),
         )?);
         Ok(())
     }

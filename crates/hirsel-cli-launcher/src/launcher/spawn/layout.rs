@@ -54,8 +54,8 @@ layout!(Dev { Listener = 3, Control = resolver::SLOT, Store = 5, Front = FRONT_S
 layout!(Catalog { Operator = crate::launcher::bootstrap::OPERATOR_FD, Telemetry = TELEMETRY_SINK_FD });
 layout!(Pack { Orders = crate::launcher::pack_host::ORDER_FD, Telemetry = TELEMETRY_SINK_FD });
 layout!(PackedPrepare { Control = resolver::SLOT, Places = FIRST_INHERITED_FD, Entries = FIRST_INHERITED_FD + 1 });
-layout!(Link { Udp = ingress::FLEET_UDP_FD });
-layout!(Controller { Resolver = resolver::SLOT, Secrets = FIRST_INHERITED_FD });
+layout!(Link { Udp = ingress::FLEET_UDP_FD, Route = ingress::FLEET_STREAM_FD });
+layout!(Controller { Resolver = resolver::SLOT, Route = ingress::FLEET_STREAM_FD, Secrets = FIRST_INHERITED_FD });
 layout!(Journal { Rights = ingress::RIGHTS_FD, Resolver = resolver::SLOT, Secrets = 5, Control = ingress::JOURNAL_CONTROL_FD });
 layout!(DirectoryFounder { Capture = FIRST_INHERITED_FD, Target = FIRST_INHERITED_FD + 1, Lease = FIRST_INHERITED_FD + 2 });
 layout!(ForkReader {

@@ -704,9 +704,10 @@ impl<I: Images> Launcher<I> {
             }
             Request::PlaceFound(key, finding) => self.supervisor.found_place(&key, finding.word()),
             Request::StartLink(listen, node, incarnation, roster) => {
+                let routed = self.controller.is_none() && self.supervisor.has_ingress();
                 let failed = self
                     .link
-                    .start(&self.poll, &listen, node, incarnation, &roster);
+                    .start(&self.poll, &listen, node, incarnation, &roster, routed);
                 self.session.extend(failed);
             }
             Request::EdgeRoutes(table) => self.supervisor.set_edge_routes(table),
@@ -973,6 +974,9 @@ impl<I: Images> Launcher<I> {
             self.emit(restored);
         }
         self.serve_session();
+        let held = &mut self.link.route;
+        let route = self.controller.as_mut().map_or(held, |c| &mut c.route);
+        self.supervisor.offer_route_stream(route);
         Ok(())
     }
 }
