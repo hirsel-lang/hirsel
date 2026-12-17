@@ -305,3 +305,46 @@ fn approve(inventory: &DriverInventory, record: &ProviderRecord) -> Approval {
 fn release_of(inventory: &DriverInventory, evidence: ContentHash) -> [u8; 32] {
     hirsel_cli_launcher::driver_release::release_of(inventory, evidence).unwrap()
 }
+
+/// Bug: a packed image carries no release identity until its Place reports
+/// one, so dev took a Describe naming another module as the staged release.
+/// Oracle: the staged module digest; the Describe must name it.
+#[test]
+fn packed_image_takes_only_a_describe_naming_its_staged_module() {
+    fn describe(digest: [u8; 32]) -> Vec<u8> {
+        let blob = |wire: &mut Vec<u8>, value: &[u8]| {
+            wire.extend((value.len() as u32).to_le_bytes());
+            wire.extend(value);
+        };
+        let mut wire = u32::MAX.to_le_bytes().to_vec();
+        wire.extend(hirsel_core_ids::launch::DESCRIBE_VERSION.to_le_bytes());
+        blob(&mut wire, &digest);
+        blob(&mut wire, b"x86_64-unknown-linux-gnu");
+        wire.extend(1u64.to_le_bytes());
+        blob(&mut wire, &[7; 32]);
+        // exports, tables, bindings, hooks, host entries, sizing
+        wire.extend([0u8; 24]);
+        wire
+    }
+    let image = || super::Image {
+        reference: super::ImageRef {
+            root_limit: 0,
+            number: 2,
+            identity: super::packed::UNREPORTED,
+            build: None,
+        },
+        describe: None,
+        packed: Some(stage(exports_only())),
+        exec: Vec::new(),
+    };
+
+    let mut staged = image();
+    staged.reported(&describe([5; 32])).unwrap();
+    assert_ne!(staged.reference.identity, super::packed::UNREPORTED);
+    assert_eq!(staged.describe.unwrap().digest, [5; 32]);
+
+    let mut foreign = image();
+    assert!(foreign.reported(&describe([6; 32])).is_err());
+    assert_eq!(foreign.reference.identity, super::packed::UNREPORTED);
+    assert!(foreign.describe.is_none());
+}

@@ -407,6 +407,15 @@ impl Image {
         if self.reference.identity != UNREPORTED && self.reference.identity != identity {
             return Err("the Place reported another release identity".into());
         }
+        // A packed image has no identity until its Place reports one, so its Describe
+        // must name the module dev staged or opened.
+        if self
+            .packed
+            .as_ref()
+            .is_some_and(|packed| describe.digest != packed.digest)
+        {
+            return Err("the Place reported another release".into());
+        }
         self.reference.identity = identity;
         self.describe = Some(Arc::new(describe));
         Ok(())
