@@ -65,6 +65,11 @@ impl Work {
         static CHECK: AtomicU8 = AtomicU8::new(0);
         #[cold]
         fn read() -> bool {
+            // Keep the first charge copy-free, including the environment key.
+            // SAFETY: the key is NUL-terminated. Only nullness is observed.
+            #[cfg(unix)]
+            let on = unsafe { !libc::getenv(c"HIRSEL_TEST_WORK_CEILING".as_ptr()).is_null() };
+            #[cfg(not(unix))]
             let on = std::env::var_os("HIRSEL_TEST_WORK_CEILING").is_some();
             CHECK.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
