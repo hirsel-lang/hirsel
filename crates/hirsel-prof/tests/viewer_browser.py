@@ -170,6 +170,15 @@ def truncated_profile():
     return doc
 
 
+def partial_cpu_profile():
+    doc = incident_profile()
+    doc["coverage"].update(
+        warnings=["producer_evicted", "samples_lost", "stacks_truncated", "cpu_samples_evicted", "cpu_samples_dropped"],
+        cpu_status="partial", samples_lost="5", cpu_samples_dropped="5", cpu_samples_evicted="40", cpu_evicted_through_ns=ns(0),
+        stacks_truncated="1", unwind_failed="0", producer_evicted="3", runtime_events_evicted=None)
+    return doc
+
+
 def malformed_cases():
     def mutate(fn):
         doc = incident_profile()
@@ -183,6 +192,7 @@ def malformed_cases():
         (mutate(lambda d: d["events"][0].update(start_ns="-5")), "$.events[0].start_ns: expected nanoseconds as a decimal string"),
         (mutate(lambda d: d["events"][0].update(end_ns=ns(-50))), "$.events[0].end_ns: precedes start_ns"),
         (mutate(lambda d: d["events"][0].update(submitted_ns=ns(4.5))), "$.events[0].submitted_ns: follows end_ns"),
+        (mutate(lambda d: d["coverage"].update(cpu_status="complete")), "$.coverage.cpu_status: unknown CPU sampling status \"complete\""),
         (mutate(lambda d: d["events"][0].update(presentation="displayed")), "$.events[0].presentation: unknown presentation state \"displayed\""),
         (mutate(lambda d: d["events"][0].update(clipped=["everything"])), "$.events[0].clipped[0]: unknown clipped field"),
         (mutate(lambda d: d["tasks"].append(dict(d["tasks"][0]))), "$.tasks[3].id: duplicate task id \"1\""),
@@ -257,6 +267,27 @@ class Driver:
     def logs(self):
         return self.call("POST", "/se/log", {"type": "browser"})
 
+    def outbound(self):
+        """Every request the page made or attempted since the last call, except loading its own file:// document."""
+        out = []
+        for entry in self.call("POST", "/se/log", {"type": "performance"}):
+            msg = json.loads(entry["message"])["message"]
+            params = msg.get("params", {})
+            if msg["method"] == "Network.requestWillBeSent":
+                req = params["request"]
+                if not (params.get("type") == "Document" and req["url"].startswith("file:")):
+                    out.append(req["url"])
+            elif msg["method"] in ("Network.webSocketCreated", "Network.webTransportCreated"):
+                out.append(params.get("url", msg["method"]))
+        return out
+
+    def stored(self):
+        return self.call("POST", "/execute/async", {"script": """
+            const done = arguments[0];
+            const dbs = indexedDB.databases ? indexedDB.databases() : Promise.resolve([]);
+            dbs.then((list) => done([localStorage.length, sessionStorage.length, document.cookie, list.length]));
+        """, "args": []})
+
 
 def check(cond, message):
     if not cond:
@@ -279,21 +310,114 @@ def select_hash(d, key):
     d.settle()
 
 
+def case_network_control(d, pages, _):
+    d.go(pages["raw"])
+    d.wait("return !document.getElementById('landing').hidden;", what="landing")
+    probes = {"fetch": "http://127.0.0.1:9/fetch", "image": "http://127.0.0.1:9/image", "beacon": "http://127.0.0.1:9/beacon"}
+    d.js("""
+        fetch(arguments[0].fetch).catch(() => {});
+        new Image().src = arguments[0].image;
+        try { navigator.sendBeacon(arguments[0].beacon, 'x'); } catch (e) {}
+    """, probes)
+    d.settle()
+    d.settle()
+    seen = " ".join(d.outbound() + [e["message"] for e in d.logs()])
+    missed = [k for k, url in probes.items() if url not in seen]
+    check(not missed, f"the request detector missed attempted {missed}")
+
+
 def case_landing_and_file_picker(d, pages, tmp):
     d.go(pages["raw"])
     d.wait("return !document.getElementById('landing').hidden && document.getElementById('main').hidden;", what="landing")
-    check(d.text("#landing h2") == "Open a timeline", "raw asset did not open on the landing state")
-    picked = tmp / "picked.json"
+    path = d.js("return location.pathname + location.search;")
+    check(d.text("#landing h2") == "Open a profile timeline", "raw asset did not open on the landing state")
+    check(d.text("#cmd") == "hirsel prof timeline capture.hprof --json > timeline.json", f"command {d.text('#cmd')!r}")
+    check("never uploaded" in d.text("#landing .local"), "local processing statement")
+    check(d.js("return [...document.querySelectorAll('header .actions')].every(e => e.offsetParent === null);"),
+          "timeline controls shown on the landing")
+    picked = tmp / "secret-name.json"
     picked.write_text(json.dumps(incident_profile()))
     d.send_file(d.find("#file"), picked)
     d.wait("return !document.getElementById('main').hidden;", what="picked file to render")
     d.settle()
     check(details_title(d) == "Frame 7", f"picked file did not open on the trigger: {details_title(d)!r}")
+    check(d.text("#source") == "secret-name.json" and "example" not in d.js("return document.getElementById('source').className;"),
+          f"file mode chip {d.text('#source')!r}")
+    check("Example." not in d.text("#notices"), "file mode labelled as the example")
+    href = d.js("return location.href;")
+    check(d.js("return location.pathname + location.search;") == path and "secret-name" not in href, f"file name or data in the URL: {href}")
+    check(d.stored() == [0, 0, "", 0], f"the viewer stored something: {d.stored()}")
     bad = tmp / "bad.json"
     bad.write_text("{\"version\": 1")
     d.send_file(d.find("#file"), bad)
     d.wait("return document.querySelector('#landing-error [role=alert]');", what="picked malformed file to refuse")
     check("bad.json: not valid JSON" in d.text("#landing-error"), d.text("#landing-error"))
+
+
+def case_raw_capture(d, pages, tmp):
+    for name, body, word in (("capture.hprof", b"\0" * 64, "capture.hprof"),
+                             ("it's a capture", b"HIRSOBS5" + bytes(range(256)), "'it'\\''s a capture'")):
+        d.go(pages["raw"])
+        d.wait("return !document.getElementById('landing').hidden;", what="landing")
+        raw = tmp / name
+        raw.write_bytes(body)
+        d.send_file(d.find("#file"), raw)
+        d.wait("return document.querySelector('#landing-error .guide');", what=f"{name} guidance")
+        check(f"{name} is a raw capture." in d.text("#landing-error"), d.text("#landing-error"))
+        check(d.text("#landing-error .guide code") == f"hirsel prof timeline {word} --json > timeline.json",
+              f"{name}: command {d.text('#landing-error .guide code')!r}")
+        check(d.js("return document.getElementById('main').hidden;"), f"{name} rendered as a timeline")
+
+
+def case_example(d, pages, tmp):
+    d.go(pages["raw"])
+    d.wait("return !document.getElementById('landing').hidden;", what="landing")
+    d.js("document.getElementById('landing-example').focus();")
+    d.press("\ue007")
+    d.wait("return document.querySelector('#details h2')?.textContent === 'Frame 10';", what="example opens on its hitch")
+    d.settle()
+    check(d.js("return location.hash;") == "#example&sel=event%3Aapp%3Amain%3A10", d.js("return location.hash;"))
+    check(d.text("#source") == "Example · synthetic data", f"example chip {d.text('#source')!r}")
+    check(d.text("#notices").startswith("Example. A synthetic timeline"), d.text("#notices"))
+    check("trigger" in d.text("#details .kicker"), "example trigger badge")
+    check("Presented 33.33 ms after the expected time." in d.text("#details"), "example hitch is two frames late")
+    check("Partial CPU samples. 5 CPU samples dropped by the sampler." in d.text("#notices"), d.text("#notices"))
+    labels = d.js("return [...document.querySelectorAll('#rows .label .name')].map(e => e.textContent);")
+    check({"app", "gpu", "Worker 1", "Worker 2", "Task 1", "Task 2"} <= set(labels), f"example tracks {labels}")
+    d.click(d.find('#rows [data-key="wait:1"]'))
+    d.wait("return document.querySelector('#details h2')?.textContent === 'Wait 1';", what="example wait")
+    check(d.js("return location.hash;") == "#example&sel=wait%3A1", "selection left example mode")
+    check(d.text("#details .subtitle") == "await decoded thumbnail", d.text("#details .subtitle"))
+    d.click(d.js("return [...document.querySelectorAll('#details a')].find(a => a.textContent === 'Task 2');"))
+    d.wait("return document.querySelector('#details h2')?.textContent === 'Task 2';", what="wait links to the decode task")
+    body = d.text("#details")
+    check("+161.40 ms ready4.10 ms" in body, "decode queued for a worker")
+    leaves = d.js("""
+        const h = [...document.querySelectorAll('#details h3')].find(e => e.textContent === 'Hottest leaf frames');
+        return [...h.nextElementSibling.querySelectorAll('li')].map(li => li.textContent);
+    """)
+    check(leaves and leaves[0].startswith("inflate_fast"), f"decode stacks {leaves}")
+    shared = d.js("return location.href;")
+    d.go(shared)
+    d.wait("return document.querySelector('#details h2')?.textContent === 'Task 2';", what="example link reopens")
+    check(d.text("#source") == "Example · synthetic data", "reopened link lost the example label")
+    d.click(d.find("#home-btn"))
+    d.wait("return !document.getElementById('landing').hidden;", what="close example")
+    check(d.js("return document.activeElement.id;") == "landing-open", "focus after closing the example")
+    check(d.js("return location.hash;") == "", d.js("return location.hash;"))
+    d.call("POST", "/back", {})
+    d.wait("return document.querySelector('#details h2')?.textContent === 'Task 2';", what="back reopens the example")
+    picked = tmp / "after-example.json"
+    picked.write_text(json.dumps(incident_profile()))
+    d.send_file(d.find("#file"), picked)
+    d.wait("return document.querySelector('#details h2')?.textContent === 'Frame 7';", what="file replaces the example")
+    check(d.text("#source") == "after-example.json" and "Example." not in d.text("#notices"), "file mode kept the example label")
+    check(not d.js("return location.hash;").startswith("#example"), d.js("return location.hash;"))
+    check(d.stored() == [0, 0, "", 0], f"the viewer stored something: {d.stored()}")
+    d.go(pages["incident"] + "#example")
+    d.wait("return document.querySelector('#details h2')?.textContent === 'Frame 7';", what="embedded report ignores #example")
+    check(d.text("#source") == "Report" and d.js("return document.getElementById('home-btn').hidden;"), "embedded report chrome")
+    check("Example." not in d.text("#notices"), "embedded report labelled as the example")
 
 
 def case_opens_on_trigger(d, pages, _):
@@ -398,6 +522,28 @@ def case_cpu_samples(d, pages, _):
     d.wait("return document.querySelector('#details h2')?.textContent === 'Sample 4';", what="sample drilldown")
     frames = d.js("return [...document.querySelectorAll('#details .stack li')].map(li => li.textContent);")
     check(frames == ["memcpy", "render_frame", "main"], f"stack order {frames}")
+    d.press("\ue00c")
+    d.wait("return document.querySelector('#details h2')?.textContent === 'Session S1';", what="window details")
+    check("CPU samplesrecorded" in d.text("#details") and "dropped" not in d.text("#details"), "unreported CPU counts shown")
+    d.go(pages["partial"])
+    d.wait("return document.querySelector('#details h2')?.textContent === 'Frame 7';", what="partial trigger")
+    notices = d.text("#notices")
+    check(notices.count("5 CPU samples dropped") == 1 and "10" not in notices and "samples_lost" not in notices,
+          f"CPU loss counted twice: {notices!r}")
+    check("40 CPU samples evicted from the rolling buffer." in notices and "3 application events evicted" in notices
+          and "1 CPU stack truncated" in notices, notices)
+    d.press("\ue00c")
+    d.wait("return document.querySelector('#details h2')?.textContent === 'Session S1';", what="partial window details")
+    evidence = d.js("""
+        const sec = [...document.querySelectorAll('#details h3')].find(e => e.textContent === 'Evidence').parentElement;
+        return Object.fromEntries([...sec.querySelectorAll('dt')].map(dt => [dt.textContent, dt.nextElementSibling.textContent]));
+    """)
+    check(evidence.get("CPU samples") == "partial: samples were dropped or the sampler degraded", f"CPU status {evidence}")
+    check(evidence.get("CPU samples dropped") == "5" and evidence.get("Application events evicted") == "3", f"counts {evidence}")
+    check("Runtime events evicted" not in evidence and "Runtime events lost" not in evidence, f"absent counts shown {evidence}")
+    check(evidence.get("CPU evicted through", "").startswith("+0.000000 ms"), f"eviction horizon {evidence}")
+    d.go(pages["incident"])
+    d.wait("return document.querySelector('#details h2')?.textContent === 'Frame 7';", what="trigger")
     select_hash(d, "task:2")
     check("No CPU samples fall in this task. Sampling was on, but a missing sample does not prove a wait." in d.text("#details"),
           "absent samples under sampling")
@@ -563,6 +709,16 @@ def case_hostile_text(d, pages, tmp):
 def case_responsive(d, pages, _):
     for width, height in ((390, 844), (768, 1024), (1440, 900)):
         d.call("POST", "/window/rect", {"width": width, "height": height})
+        d.go(pages["raw"])
+        d.wait("return !document.getElementById('landing').hidden;", what=f"{width}px landing")
+        m = d.js("""
+            const r = (s) => document.querySelector(s).getBoundingClientRect();
+            return {scroll: document.documentElement.scrollWidth, inner: innerWidth, open: r('#landing-open'), ex: r('#landing-example'), cmd: r('.cmd')};
+        """)
+        check(m["scroll"] <= m["inner"] and m["cmd"]["right"] <= m["inner"], f"{width}px: landing overflows {m}")
+        side = m["ex"]["top"] < m["open"]["bottom"]
+        check(side == (width > 640), f"{width}px: entry cards {'not ' if width > 640 else ''}side by side")
+        check(min(m["open"]["height"], m["ex"]["height"]) >= 32, f"{width}px: entry buttons too small")
         d.go(pages["incident"])
         d.wait("return document.querySelector('#details h2')?.textContent === 'Frame 7';", what=f"{width}px")
         d.settle()
@@ -580,7 +736,7 @@ def case_responsive(d, pages, _):
     d.call("POST", "/window/rect", {"width": 1280, "height": 900})
 
 
-CASES = [case_landing_and_file_picker, case_opens_on_trigger, case_presentation_states, case_linked_drilldown,
+CASES = [case_network_control, case_landing_and_file_picker, case_raw_capture, case_example, case_opens_on_trigger, case_presentation_states, case_linked_drilldown,
          case_cpu_samples, case_zoom_pan_range, case_keyboard_tracks, case_overview_keeps_outlier, case_empty,
          case_truncated_and_missing, case_deep_link, case_malformed, case_hostile_text, case_responsive]
 
@@ -588,7 +744,7 @@ CASES = [case_landing_and_file_picker, case_opens_on_trigger, case_presentation_
 def pages_in(tmp, asset):
     docs = {"incident": json.dumps(incident_profile()), "dense": json.dumps(dense_profile()),
             "empty": json.dumps(empty_profile()), "hostile": json.dumps(hostile_profile(), ensure_ascii=False),
-            "truncated": json.dumps(truncated_profile())}
+            "truncated": json.dumps(truncated_profile()), "partial": json.dumps(partial_cpu_profile())}
     for i, (text, _) in enumerate(malformed_cases()):
         docs[f"malformed-{i}"] = text
     pages = {}
@@ -697,7 +853,7 @@ def run_cases(cases):
             sys.exit(f"viewer_browser: scope limits differ from the host profile: {mismatch}")
         base = f"http://127.0.0.1:{port}"
         req = Request(base + "/session", method="POST", headers={"Content-Type": "application/json"}, data=json.dumps(
-            {"capabilities": {"alwaysMatch": {"browserName": "chrome", "goog:loggingPrefs": {"browser": "ALL"},
+            {"capabilities": {"alwaysMatch": {"browserName": "chrome", "goog:loggingPrefs": {"browser": "ALL", "performance": "ALL"},
                                               "goog:chromeOptions": {"binary": str(BROWSER / "chrome"),
                                                                      "args": ["--headless=new", "--no-proxy-server", "--window-size=1280,900"]}}}}).encode())
         with urlopen(req, timeout=60) as r:
@@ -710,10 +866,14 @@ def run_cases(cases):
                     errors = [e for e in d.logs() if e.get("level") == "SEVERE"]
                     if errors:
                         raise AssertionError(f"browser errors: {errors}")
+                    sent = d.outbound()
+                    if sent:
+                        raise AssertionError(f"outbound requests: {sent}")
                     results.append(name)
                 except Exception as e:  # noqa: BLE001
                     failures.append(f"{name}: {e}")
                     d.logs()
+                    d.outbound()
         finally:
             d.call("DELETE", "")
         peaks = scope_show(f"{unit}.scope")
