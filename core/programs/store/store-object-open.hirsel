@@ -259,26 +259,11 @@ fn refused_genesis[T](
     Error(Lost)
 }
 
-fn history_open_genesis[T](
-    mut client: s3.Client,
-    home: pager.PackHome,
-    r: Random,
-    holder: StoreId,
+fn check_genesis_authority(
+    client: s3.Client,
     options: BucketChoice,
-    authority_kind: u8,
-    take authority: Bytes,
-    mut workspace: history.HistoryBuffers,
-    deadline: u64,
-    mut link: Option[host_stream.SlotLink],
-    fund: scoped fn(types.LimitsRep) -> Result[OpenPlan, Error],
-    prepare_writer: scoped fn(
-        StoreId,
-        u64,
-        bool,
-        pager.PackOpeners,
-        pager.JournalReplay,
-    ) -> Result[T, Error],
-) -> Result[(history.HistoryRegister, pager.JournalReplay, T, Bytes), Error] waits {
+    link: Option[host_stream.SlotLink],
+) -> Result[(), Error] {
     if !options.create || (options.activation != None && options.activation != Some(0u64)) {
         return Error(NotFound)
     }
@@ -302,7 +287,37 @@ fn history_open_genesis[T](
         }
         failure_result_from_rep(host_stream.slot_admit(attaching, prefix, designated, None, true))?
     }
+    Ok(())
+}
+
+fn history_open_genesis[T](
+    mut client: s3.Client,
+    home: pager.PackHome,
+    r: Random,
+    holder: StoreId,
+    options: BucketChoice,
+    authority_kind: u8,
+    take authority: Bytes,
+    mut workspace: history.HistoryBuffers,
+    deadline: u64,
+    mut link: Option[host_stream.SlotLink],
+    fund: scoped fn(types.LimitsRep) -> Result[OpenPlan, Error],
+    prepare_writer: scoped fn(
+        StoreId,
+        u64,
+        bool,
+        pager.PackOpeners,
+        pager.JournalReplay,
+    ) -> Result[T, Error],
+) -> Result[(history.HistoryRegister, pager.JournalReplay, T, Bytes), Error] waits {
+    check_genesis_authority(client, options, link)?
     let limits = types.named_limits(optional_limits_to_rep(options.limits))
+    if let Some(selected) = view options.selection {
+        if option.is_some(selected.head)
+            || !types.same_limits(limits, limits_to_rep(selected.limits)) {
+            return Error(Changed("head"))
+        }
+    }
     let plan = fund(limits)?
     check_open_journal_floor(plan, limits.frame)?
     failure_result_from_rep(object_writer.history_check_empty(mut client, deadline))?
@@ -328,6 +343,19 @@ fn history_open_genesis[T](
     let openers = pager.pack_openers(mut client, clone(home))
     let admitted = prepare_writer(store_key_from_rep(id), 1, false, take openers, initial)?
     let created = if let Some(mut attaching) = link {
+        if option.is_some(options.selection) {
+            // Nothing may have occupied the prefix while the writer was prepared.
+            failure_result_from_rep(object_writer.history_check_empty(mut client, deadline))?
+            match failure_result_from_rep(history.history_fetch_serving_head(
+                mut client,
+                mut workspace.compare,
+                deadline,
+            )) {
+                Error(Remote(NotFound)) => (),
+                Error(take why) => return Error(take why),
+                Ok(_) => return Error(Changed("head")),
+            }
+        }
         object_writer.history_stream_genesis(
             mut client,
             mut attaching,
@@ -671,6 +699,15 @@ fn history_open_select(
         mut workspace.witness,
         read_source.deadline,
     ))
+    if let Some(selected) = view options.selection {
+        match observed {
+            Ok(_) => check_selected_head(selected, workspace.witness)?,
+            Error(
+                Remote(NotFound),
+            ) if option.is_some(selected.head) => return Error(Changed("head")),
+            _ => (),
+        }
+    }
     let selected = match take observed {
         // Only a streamed opener reads an attached head (§12.11.2).
         Ok(meta) => {
@@ -853,8 +890,14 @@ fn history_open_body[T](
     // §12.11.16 step 1: a park wake's lease precedes the open's one head GET.
     let mut leased: Option[s3.ETag] = None
     if let Some(mut attaching) = link {
-        if let Some(read_source) = opening {
-            leased = park_wake_lease(read_source.client, mut attaching, options)?
+        if let Some(mut read_source) = opening {
+            leased = park_wake_lease(
+                mut read_source.client,
+                mut workspace.compare,
+                op_ms,
+                mut attaching,
+                options,
+            )?
         }
     }
     let claim_ms = if options.claim_ms == 0 {
@@ -960,4 +1003,214 @@ fn history_open_body[T](
         ),
         None => fail("object open requires a reader"),
     }
+}
+
+// A selection owns the same single-use slot, transport and signing authority
+// that supplied the evidence. Only the transport workers stay with the caller.
+// The complete head pins the Store and the content references through the
+// checkpoint to the MANIFEST. A retry may refresh its working copy only.
+type StreamWitness: send {
+    head: Option[Bytes],
+    limits: StoreLimits,
+    streams_max: Option[u64],
+}
+
+pub opaque type SelectedStream: send {
+    requests: s3.Requests,
+    slot: JournalSlot,
+    level_name: String,
+    op_ms: u64,
+    cache: Option[pager.ObjectsCache],
+    checkpoint_sign: Option[manifest.CheckpointSign],
+    pack_home: pager.PackHome,
+    authority_kind: u8,
+    witness: StreamWitness,
+}
+
+pub fn selected_stream_limits(selected: SelectedStream) -> StoreLimits {
+    selected.witness.limits
+}
+
+fn check_selected_head(selected: StreamWitness, raw: Bytes) -> Result[(), Error] {
+    let Some(original) = view selected.head else {
+        return Error(Changed("head"))
+    }
+    if original != raw {
+        return Error(Changed("head"))
+    }
+    Ok(())
+}
+
+fn read_stream_selection(
+    mut client: s3.Client,
+    slot: JournalSlot,
+    home: pager.PackHome,
+    level_name: String,
+    authority_kind: u8,
+    options: BucketChoice,
+    deadline: u64,
+) -> Result[StreamWitness, Error] waits {
+    let mut raw = failure_result_from_rep(manifest.disk_read_buffer(history.HISTORY_HEAD_ROOM))?
+    let link = failure_result_from_rep(host_stream.slot_link(slot.inner))?
+    match failure_result_from_rep(history.history_fetch_serving_head(
+        mut client,
+        mut raw,
+        deadline,
+    )) {
+        Error(Remote(NotFound)) => {
+            check_genesis_authority(client, options, Some(take link))?
+            failure_result_from_rep(object_writer.history_check_empty(mut client, deadline))?
+            let limits = optional_limits_to_rep(options.limits)
+            failure_result_from_rep(types.check_named_limits(limits))?
+            return Ok(StreamWitness(
+                head: None,
+                limits: limits_from_rep(types.named_limits(limits)),
+                streams_max: options.streams_max,
+            ))
+        },
+        Error(take why) => return Error(take why),
+        Ok(_) => (),
+    }
+    let (
+        take captured,
+        take attached,
+    ) = failure_result_from_rep(history.history_decode_head_attach(raw))?
+    let mut admitted_home = clone(home)
+    // A version mismatch still has authoritative limits. Leave its
+    // NotCurrent decision to the funded open, which returns the same
+    // authority for Runner's follower capture. Never relax ClaimAuth.
+    match history_check_open(
+        client,
+        mut admitted_home,
+        captured,
+        [string.from(level_name)],
+        authority_kind,
+        options,
+    ) {
+        Ok(_) | Error(NotCurrent(_)) => (),
+        Error(take why) => return Error(take why),
+    }
+    if let Some(auth) = view options.claim_auth {
+        if auth.expect_progress != None {
+            return Error(Conflict("claim_progress"))
+        }
+    }
+    let head = captured.head
+    failure_result_from_rep(host_stream.slot_admit(
+        link,
+        open_place_prefix(client)?,
+        head.store,
+        format.attach_live_sid(attached),
+        false,
+    ))?
+    let (
+        take mark,
+        _,
+    ) = failure_result_from_rep(history.history_checkpoint(mut client, head, deadline))?
+    let record = failure_result_from_rep(history.history_read_manifest(
+        mut client,
+        head.store,
+        mark,
+        head.checkpoint.seq,
+        deadline,
+    ))?
+    check_genesis_choice(options.limits, options.streams_max, record.limits, record.streams_max)?
+    Ok(StreamWitness(
+        head: Some(failure_result_from_rep(types.copied(raw))?),
+        limits: limits_from_rep(record.limits),
+        streams_max: Some(record.streams_max),
+    ))
+}
+
+/// Read only. The caller retains the workers until the selected writer ends.
+pub fn select_stream(
+    take authority: Authority,
+    input: Opening,
+) -> Result[(SelectedStream, Option[s3.Workers]), Error] waits {
+    let (take source, kind) = match take authority {
+        ObjectAuthority(take config) => (take config, 1u8),
+        SimAuthority(take config) => (take config, 2u8),
+        _ => return Error(Unsupported(1)),
+    }
+    let ObjectAuthorityConfig(
+        client: take transport,
+        level_name: take level_name,
+        op_ms,
+        sim: take sim,
+        stream: take stream,
+        stream_root: take root,
+        cache,
+        checkpoint_sign: take checkpoint_sign,
+        pack_home: take home,
+    ) = take source
+    let Some(take slot) = take stream else {
+        return Error(Unsupported(1))
+    }
+    let StreamedBucket(lanes) = input.kind else {
+        return Error(Unsupported(1))
+    }
+    if option.is_some(sim) || option.is_some(root) || !transport_matches(lanes, transport) {
+        return Error(Unsupported(1))
+    }
+    let mut client = take transport
+    let choice = disk_allocation(
+        scoped fn() -> Result[BucketChoice, Error] {
+            Ok(bucket_choice(input))
+        },
+    )?
+    let deadline = s3.deadline_after_ms(client, op_ms)
+    let witness = read_stream_selection(mut client, slot, home, level_name, kind, choice, deadline)?
+    let (take requests, take workers) = s3.split(take client)
+    Ok((
+        SelectedStream(
+            requests: take requests,
+            slot: take slot,
+            level_name: take level_name,
+            op_ms,
+            cache,
+            checkpoint_sign: take checkpoint_sign,
+            pack_home: take home,
+            authority_kind: kind,
+            witness: take witness,
+        ),
+        take workers,
+    ))
+}
+
+pub fn open_selected_stream(
+    tasks: Tasks,
+    take selected: SelectedStream,
+    c: Clock,
+    r: Random,
+    input: Opening,
+) -> Result[Db, Refusal] waits {
+    let SelectedStream(
+        requests: take requests,
+        slot: take slot,
+        level_name: take level_name,
+        op_ms,
+        cache,
+        checkpoint_sign: take checkpoint_sign,
+        pack_home: take home,
+        authority_kind,
+        witness: take witness,
+    ) = take selected
+    let config = ObjectAuthorityConfig(
+        client: s3.attach(take requests, None),
+        level_name: take level_name,
+        op_ms,
+        sim: None,
+        stream: Some(take slot),
+        stream_root: None,
+        cache,
+        checkpoint_sign: take checkpoint_sign,
+        pack_home: take home,
+    )
+    if let StreamedBucket(_) = input.kind {} else {
+        return Error(Refusal(
+            error: Unsupported(1),
+            authority: wrap_object_authority(take config, authority_kind),
+        ))
+    }
+    open_bucket_request(tasks, take config, c, r, input, authority_kind, Some(take witness))
 }

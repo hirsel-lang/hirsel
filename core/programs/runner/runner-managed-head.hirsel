@@ -42,6 +42,26 @@ type OpenStore = Result[store.Db, BackingOpenError]
 
 type OpenWith[B] = fn(take B, store.Opening, Tasks, Clock, Random, bool) -> OpenStore waits
 
+type StreamLifetime {
+    workers: Option[s3.Workers],
+    relay: Option[JournalSlotRelay],
+}
+
+type PreparedStream: send {
+    selected: store.SelectedStream,
+    auth: Option[store.ClaimAuth],
+    op_ms: u64,
+}
+
+type StreamPreparation = Result[
+    (Box[PreparedStream], OpenWith[Box[PreparedStream]], StreamLifetime),
+    BackingOpenError,
+]
+
+type SelectWith[
+    B,
+] = fn(take B, store.Opening, Tasks, Clock, Random, bool) -> StreamPreparation waits
+
 type OpenSeat = fn(
     take SeatTuning,
     take SeatJournal,
@@ -72,6 +92,7 @@ type SeatOpener: send =
     Inherited(
         OpenSeat,
         SeatJournal,
+        SelectWith[(SeatTuning, SeatJournal)],
         Option[
             fn(Tasks, Clock, Random, s3.LaneConfig, u64) -> Result[s3.Client, store.Error] waits,
         ],
@@ -126,7 +147,8 @@ type BackingSource: send =
     | Disk(Dir, DiskOpen, fn(Dir, Clock, store.Settings) -> Result[u64, store.Error] waits)
     | Temp(Dir, fn(Dir, mut String, store.Opening, Tasks, Clock, Random) -> OpenStore waits)
     | Bucket(BucketBacking, OpenWith[BucketBacking])
-    | StreamedBucket(StreamedBacking, OpenWith[StreamedBacking])
+    | StreamedBucket(StreamedBacking, OpenWith[StreamedBacking], SelectWith[StreamedBacking])
+    | SelectedStream(bool, Box[PreparedStream], OpenWith[Box[PreparedStream]])
     | Seat(SeatTuning, SeatOpener)
     | Sim(SimBacking, OpenWith[SimBacking], store.Kind, u64, Option[u64])
 
@@ -178,7 +200,7 @@ pub fn bucket_backing(take bucket: BucketBacking) -> Backing {
 
 pub fn streamed_bucket_backing(take streamed: StreamedBacking) -> Backing {
     Backing(
-        source: StreamedBucket(take streamed, open_streamed_bucket),
+        source: StreamedBucket(take streamed, open_streamed_bucket, select_streamed_bucket),
         share: None,
         settle_for_fork: Some(store.settle_for_fork),
     )
@@ -186,7 +208,10 @@ pub fn streamed_bucket_backing(take streamed: StreamedBacking) -> Backing {
 
 pub fn seat(take tuning: SeatTuning) -> Backing {
     Backing(
-        source: Seat(take tuning, Inherited(open_seat, seat_journal(), Some(helper_seat_client))),
+        source: Seat(
+            take tuning,
+            Inherited(open_seat, seat_journal(), select_streamed_seat, Some(helper_seat_client)),
+        ),
         share: None,
         settle_for_fork: Some(store.settle_for_fork),
     )
@@ -212,7 +237,7 @@ pkg fn persistent_backing(backing: Backing) -> bool {
         Disk(..) => true,
         Temp(..) => false,
         Bucket(..) => true,
-        StreamedBucket(..) => true,
+        StreamedBucket(..) | SelectedStream(..) => true,
         Seat(..) => true,
         Sim(..) => true,
     }
@@ -224,7 +249,7 @@ pkg fn fixture_backing(backing: Backing) -> bool {
         Disk(..) => true,
         Temp(..) => true,
         Bucket(..) => false,
-        StreamedBucket(..) => false,
+        StreamedBucket(..) | SelectedStream(..) => false,
         Seat(..) => false,
         Sim(..) => false,
     }
@@ -237,9 +262,10 @@ pub fn backing_kind(backing: Backing) -> store.Kind {
         Temp(..) => Directory,
         Bucket(b, _) => Bucket(Lanes(b.lanes)),
         StreamedBucket(..) => StreamedBucket(Relayed(false)),
+        SelectedStream(seated, ..) => StreamedBucket(Relayed(seated)),
         Seat(
             tuning,
-            Inherited(_, journal, _),
+            Inherited(_, journal, _, _),
         ) if option.is_some(journal.frames)
             && option.is_some(journal.control)
             && option.is_some(journal.object) => StreamedBucket(Relayed(true)),
@@ -551,6 +577,7 @@ fn open_selected_for(
                     open,
                     take journal,
                     _,
+                    _,
                 ) => open(take tuning, take journal, options, tasks, clock, random, managed_auth)?,
                 SimulatedSeat(
                     take simulated,
@@ -579,7 +606,13 @@ fn open_selected_for(
         StreamedBucket(
             take streamed,
             open,
+            _,
         ) => open(take streamed, options, tasks, clock, random, managed_auth)?,
+        SelectedStream(
+            _,
+            take supplied,
+            open,
+        ) => open(take supplied, options, tasks, clock, random, managed_auth)?,
     }
     Ok((take db, None))
 }
@@ -631,18 +664,16 @@ fn plan_managed_store(
     activate: scoped fn() -> Result[(Bytes, ReleaseRecord), RegisterError],
 ) -> Result[ManagedOpening, StartError] {
     match backing.source {
-        Seat(..) if !fields.seated => return Error(NoSeat),
-        Seat(..) => (),
+        Seat(..) | SelectedStream(true, ..) if !fields.seated => return Error(NoSeat),
+        Seat(..) | SelectedStream(true, ..) => (),
         _ if fields.seated => return Error(Seated),
         _ => (),
     }
     let mut tel = place_telemetry(telemetry, random, sample_ppm)
     let wake = open_wake(mut tel, fields.wake)
-    let expected_store = fields.store_id
-    let seated = if let Seat(..) = backing.source {
-        true
-    } else {
-        false
+    let seated = match backing.source {
+        Seat(..) | SelectedStream(true, ..) => true,
+        _ => false,
     }
     let at_genesis = if let Current(0u64) = requested {
         true
@@ -660,26 +691,8 @@ fn plan_managed_store(
         Some(sink) => Some(store.open_diagnostics(sink)),
         None => None,
     }
-    if fields.wake {
-        if seated {
-            opening.settings.create = Some(list.len(fields.move_envelope) == 0u64)
-        }
-        opening
-            .claim_auth = decode_claim_auth(fields.move_envelope)
-            ?=> |problem| Open(Store(take problem))
-    }
-    if !fields.wake {
-        if let Some((hi, lo)) = expected_store {
-            opening.expect = Some(store.StoreId(hi, lo))
-        }
-    }
+    managed_open_authority(mut opening, seated, fields, selection)?
     let registration = if option.is_some(store.bucket_transport(opening.kind)) {
-        if let Some((hi, lo)) = expected_store {
-            opening.expect = Some(store.StoreId(hi, lo))
-        }
-        if let Current(expected) = selection {
-            opening.activation = Some(expected)
-        }
         if list.len(fields.revision) == 0u64 {
             return Error(Open(IdentityUnknown))
         }
@@ -1715,4 +1728,80 @@ fn next_trigger_due(
             None => None
         },
     )
+}
+
+// Both reads use the launch envelope. Current(0) on a seat requests a
+// reopen, and never by itself authorizes defaults.
+fn managed_open_authority(
+    mut opening: store.Opening,
+    seated: bool,
+    fields: ServingFields,
+    requested: Selection,
+) -> Result[(), StartError] {
+    let objects = option.is_some(store.bucket_transport(opening.kind))
+    if fields.wake {
+        if seated {
+            opening.settings.create = Some(list.len(fields.move_envelope) == 0u64)
+        }
+        opening
+            .claim_auth = decode_claim_auth(fields.move_envelope)
+            ?=> |problem| Open(Store(take problem))
+    }
+    if objects || !fields.wake {
+        if let Some((hi, lo)) = fields.store_id {
+            opening.expect = Some(store.StoreId(hi, lo))
+        }
+    }
+    if objects {
+        if let Current(expected) = requested {
+            if !seated || expected != 0u64 {
+                opening.activation = Some(expected)
+            }
+        }
+    }
+    Ok(())
+}
+
+// The caller owns the relay tasks across both reservation and serving. All
+// imports and read-only evidence are charged to the current base grant before
+// reserve_place_store measures live free room, with no phase widen.
+fn select_place_stream[G: send, H: shareable + inert + send, S: send, A: send](
+    mut p: PlaceRun[G, H, S, A],
+    fields: ServingFields,
+) -> Result[Option[StreamLifetime], StartError] waits {
+    let kind = backing_kind(p.backing)
+    let StreamedBucket(Relayed(seated)) = kind else {
+        return Ok(None)
+    }
+    if reader_assignment(fields) && installed_reader_startup(p.startup) {
+        return Ok(None)
+    }
+    if fields.seated != seated {
+        return Error(
+            if seated {
+                NoSeat
+            } else {
+                Seated
+            },
+        )
+    }
+    let (_, limit) = current_byte_grant()
+    let mut input = store.writer_opening(kind, limit, p.sizes)
+    managed_open_authority(mut input, seated, fields, p.selection)?
+    let source = replace(mut p.backing.source, Memory(store.memory))
+    let (take prepared, open, take lifetime) = match take source {
+        Seat(
+            take tuning,
+            Inherited(_, take journal, select, _),
+        ) => select((take tuning, take journal), input, p.tasks, p.clock, p.random, fields.wake),
+        StreamedBucket(
+            take streamed,
+            _,
+            select,
+        ) => select(take streamed, input, p.tasks, p.clock, p.random, fields.wake),
+        _ => return Error(NoSeat),
+    }
+        ?=> backing_start_error
+    p.backing.source = SelectedStream(seated, take prepared, open)
+    Ok(Some(take lifetime))
 }
