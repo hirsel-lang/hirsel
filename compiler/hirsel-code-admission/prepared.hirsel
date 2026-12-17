@@ -1,0 +1,172 @@
+// Resolution is private to this receiver. Only the installed Compiler
+// selects records. No bytes from the envelope are treated as evidence.
+fn hex_pin(pin: Inline[u8, 32]) -> String {
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. 32 {
+        let (hi, lo) = std.hex.encode_byte(pin[i], false)
+        list.push(mut out, hi)
+        list.push(mut out, lo)
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn prepared_failure(take error: compiler.PreparedIndexError, d: Debit) -> AdmissionError {
+    match error {
+        PreparedDigest => Binding("prepared library digest"),
+        PreparedLayout => bad_layout(),
+        PreparedVersion => Unsupported("prepared library version"),
+        PreparedBytes(used: n, limit: cap) => over(d, DecodeBytes, n, cap),
+        PreparedIo(take message) => IndexIo(take message),
+        PreparedProvider(take reason) => Provider(take reason),
+    }
+}
+
+fn lookup_digest(rows: List[Inline[u8, 32]], h: Inline[u8, 32]) -> Option[u64] {
+    let mut lo = 0u64
+    let mut hi = list.len(rows)
+    while lo < hi {
+        let i = lo + (hi - lo) / 2
+        match hash_order(rows[i], h) {
+            Less => { lo = i + 1 },
+            Greater => { hi = i },
+            Equal => return Some(i),
+        }
+    }
+    None
+}
+
+fn covered_pair(lib: PreparedIndex, pair: BodyRef) -> Option[u64] {
+    let Some(i) = lookup_digest(lib.bodies, pair.body.hash) else { return None }
+    let row = view lib.locations[i]
+    if row.body_len != pair.body.len || row.annex_len != pair.annex.len ||
+        lib.annexes[int.widen(row.annex)] != pair.annex.hash {
+        return None
+    }
+    Some(i)
+}
+
+// Both lists are sorted by (package name, major version). Absence does
+// not assert anything about a package supplied by another library.
+fn check_suppliers(lib: PreparedIndex, tools: List[(String, String)]) -> Result[(), AdmissionError] {
+    let mut i = 0u64
+    for package in tools {
+        while i < list.len(lib.suppliers) && package_before(lib.suppliers[i].package, package) {
+            i += 1
+        }
+        if i == list.len(lib.suppliers) { break }
+        let s = view lib.suppliers[i]
+        if !s.toolchain && !package_before(package, s.package) {
+            return Error(Binding("prepared library supplier"))
+        }
+    }
+    Ok(())
+}
+
+fn checked_record(raw: Bytes, pin: Inline[u8, 32], mut d: Debit) -> Result[PreparedIndex, AdmissionError] {
+    charge(mut d, list.len(raw))?
+    match prepared_rows(raw, pin, mut d) {
+        Ok(take lib) => Ok(take lib),
+        Error(Malformed(_)) => Error(bad_layout()),
+        Error(take problem) => Error(take problem),
+    }
+}
+
+fn resolve_prepared(c: Compiler, compiler_id: String, recipe: Recipe, mut d: Debit) -> Result[List[PreparedIndex], AdmissionError] waits {
+    let mut libraries: List[PreparedIndex] = list.new()
+    if list.is_empty(recipe.prepared) { return Ok(take libraries) }
+    d.object = None
+    charge(mut d, int.saturating_mul(list.len(recipe.prepared), 344))?
+    for pin in recipe.prepared {
+        let raw = match compiler.prepared_index(c, compiler_id, recipe.launch.target,
+                                                hex_pin(pin), d.decoded, d.limits.decoded_bytes) {
+            Ok(take data) => take data,
+            Error(take e) => return Error(prepared_failure(take e, d)),
+        }
+        let lib = checked_record(raw, pin, mut d)?
+        check_suppliers(lib, recipe.toolchain)?
+        list.push(mut libraries, take lib)
+    }
+    // Finish resolution before checking use. A bad later registration
+    // must not be hidden by an earlier library that covers no pair.
+    for lib in libraries {
+        let mut used = false
+        for pair in recipe.bodies {
+            if let Some(_) = covered_pair(lib, pair) {
+                used = true
+                break
+            }
+        }
+        if !used { return Error(Binding("unused prepared library")) }
+    }
+    Ok(take libraries)
+}
+
+type PreparedSlot {
+    identity: Identity,
+    signature: Option[Inline[u8, 32]],
+    function: Option[u32],
+}
+
+type MemberAbi {
+    identity: Identity,
+    signature: Inline[u8, 32],
+    pack_export: bool,
+    has_pack_exports: bool,
+    has_error_desc: bool,
+    export: Option[Declaration],
+    function_count: u64,
+    slots: List[PreparedSlot],
+}
+
+fn member_abi(raw: Bytes, mut d: Debit) -> Result[MemberAbi, AdmissionError] {
+    let mut at = 0u64
+    let id = identity(raw, mut at, mut d, 1)?
+    let signature = digest(raw, mut at)?
+    let pack = flag(raw, mut at)?
+    let packs = flag(raw, mut at)?
+    let error = flag(raw, mut at)?
+    let export = declaration(raw, mut at)?
+    let functions = number(raw, mut at)?
+    let n = vector(raw, mut at, d, 2)?
+    let mut slots: List[PreparedSlot] = list.new()
+    for i in 0u64 .. n {
+        let target = identity(raw, mut at, mut d, 2)?
+        let sig = optional_digest(raw, mut at)?
+        let f = if flag(raw, mut at)? { Some(word32(raw, mut at)?) } else { None }
+        row(mut d, i, 104)?
+        list.push(mut slots, PreparedSlot(identity: take target, signature: sig, function: f))
+    }
+    finish(raw, at)?
+    Ok(MemberAbi(identity: take id, signature: signature, pack_export: pack, has_pack_exports: packs,
+        has_error_desc: error, export: take export, function_count: functions, slots: take slots))
+}
+
+type InstalledMember {
+    library: u64,
+    ordinal: u64,
+    abi: MemberAbi,
+}
+
+// Use the first exact pair. An uncovered pair still requires the ordinary
+// body path. Never try another index to bypass the first member's policy.
+fn installed_member(libraries: List[PreparedIndex], pair: BodyRef, mut d: Debit) -> Result[Option[InstalledMember], AdmissionError] {
+    for k in 0u64 .. list.len(libraries) {
+        let lib = view libraries[k]
+        let Some(i) = covered_pair(lib, pair) else { continue }
+        let record = view lib.records[i]
+        let cost = view record.cost
+        if record.has_entry_params || cost.depth > d.limits.nesting { return Ok(None) }
+        d.object = Some(Key(kind: 0, digest: pair.body.hash))
+        members(mut d, cost.members)?
+        edges(mut d, cost.slots)?
+        charge(mut d, cost.bytes)?
+        // The ABI is already included in the replay charge. Validate its
+        // own allocations against the recorded envelope, without charging twice.
+        let mut local = debit(d.limits, d.root)
+        local.limits.decoded_bytes = cost.bytes
+        local.limits.nesting = cost.depth
+        let abi = member_abi(record.abi, mut local) ?=> |_| bad_layout()
+        return Ok(Some(InstalledMember(library: k, ordinal: i, abi: take abi)))
+    }
+    Ok(None)
+}

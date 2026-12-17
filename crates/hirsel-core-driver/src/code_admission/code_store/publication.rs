@@ -13,7 +13,7 @@ fn bytes_literal(bytes: &[u8]) -> String {
     out
 }
 
-fn evaluate(source: &str, law: &str) {
+fn evaluate(source: &str, law: &str, grant: Option<hirsel_core_eval::CompilerGrant>) {
     use crate::{CheckRequest, Driver, Meter, package};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().unwrap();
@@ -53,7 +53,30 @@ fn evaluate(source: &str, law: &str) {
         .units([entry.clone()], crate::InstanceLimit::fixed(65536))
         .unwrap();
     let (module, function) = units.joined(&entry).unwrap();
-    let report = hirsel_core_eval::run(&module, function, &[], 32 << 20);
+    let report = if let Some(grant) = grant {
+        hirsel_core_eval::run_entry_with_grants(
+            std::borrow::Cow::Borrowed(&module),
+            function,
+            &[0],
+            32 << 20,
+            hirsel_core_eval::Nans::Canonical,
+            None,
+            10_000_000,
+            &Default::default(),
+            false,
+            &[],
+            None,
+            None,
+            None,
+            hirsel_core_eval::EntryGrants {
+                compiler: Some(grant),
+                ..Default::default()
+            },
+        )
+        .0
+    } else {
+        hirsel_core_eval::run(&module, function, &[], 32 << 20)
+    };
     assert!(
         matches!(&report.outcome, hirsel_core_eval::Outcome::Returned(v) if v.as_slice() == [0]),
         "{law}: {:?}",
@@ -72,6 +95,15 @@ fn bundle(root: Key, rows: &[(Key, &[u8])]) -> String {
 }
 
 fn fixture_source(fixture: &Fixture, law: &str, extra: &str) {
+    fixture_with_grant(fixture, law, extra, None);
+}
+
+fn fixture_with_grant(
+    fixture: &Fixture,
+    law: &str,
+    extra: &str,
+    grant: Option<hirsel_core_eval::CompilerGrant>,
+) {
     let recipe = fixture.recipe.encode();
     let root = Key {
         kind: 3,
@@ -137,6 +169,7 @@ fn limits() -> Limits {{
 "#
         ),
         law,
+        grant,
     );
 }
 
@@ -275,11 +308,167 @@ fn wrong_closure() -> Bytes {{ {wrong_closure} }}
 }
 
 pub(super) fn prepared(fixture: &Fixture) {
+    use hirsel_code_admission::prepared as index;
+    use hirsel_core_ir::normal::{MemberAbi, SlotContract};
+    use hirsel_pkg::installed::registration::{PreparedSelection, Registration};
+
+    // Write an installation directly from a known row. Neither the Rust
+    // verifier nor a candidate-supplied record determines the expected result.
+    let prefix = tempfile::tempdir().unwrap();
+    let worker = prefix.path().join("bin/hirsel");
+    fs::create_dir(worker.parent().unwrap()).unwrap();
+    fs::write(&worker, []).unwrap();
+    let grant = hirsel_compiler::grant::Designation::new(
+        worker,
+        hirsel_compiler::GrantSettings::read(None, &[], 2 << 30).unwrap(),
+    );
+    let provider: hirsel_core_eval::CompilerGrant = std::sync::Arc::new(move |op, input, _, _| {
+        assert_eq!(op, hirsel_core_ir::HostOp::CheckLibrary);
+        grant.check(input)
+    });
+    let compiler = COMPILER.0;
+    let pair = &fixture.recipe.bodies[0];
+    let group = fixture.recipe.groups[0];
+    let package = hirsel_core_ids::PackageId::v1("app");
+    let signature = ContentHash([53; 32]);
+    let abi = MemberAbi {
+        identity: identity("entry"),
+        signature,
+        slots: vec![SlotContract {
+            identity: identity("call"),
+            signature: Some(signature),
+            func: Some(hirsel_core_ir::FuncId(1)),
+        }],
+        pack_export: false,
+        has_pack_exports: false,
+        function_count: 2,
+        has_error_desc: false,
+        export_decl: None,
+    };
+    let member = index::Member {
+        has_entry_params: false,
+        descriptors: vec![index::Edge::Slot(0)],
+        layout: signature,
+        drops: vec![index::Edge::Local(pair.body.hash)],
+        sources: vec!["main.hirsel".into()],
+        sites: signature,
+        requirements: vec![7],
+        metering: signature,
+        debits: index::Debits {
+            members: 3,
+            slots: 4,
+            bytes: 1024,
+            depth: 6,
+        },
+        convention: signature,
+        summary: hirsel_core_ir::step_contexts::Summary { launches: true },
+        constants: vec![index::Constant {
+            path: identity("data").definition,
+            closure: Some(signature),
+            value: signature,
+            object: signature,
+            object_len: 7,
+        }],
+        bindings: Some(vec![index::Bound::Value(0)]),
+        abi: abi.encode(),
+    };
+    let mut registration = Registration::default();
+    let mut install = |key, record, body, edit: fn(&mut Vec<u8>)| {
+        let image = ContentHash([key; 32]);
+        let mut raw = index::encode(
+            image,
+            compiler,
+            TARGET,
+            &[index::Supplier {
+                package: package.clone(),
+                toolchain: false,
+            }],
+            vec![index::MemberRow {
+                body,
+                body_len: pair.body.len,
+                annex: pair.annex.hash,
+                annex_len: pair.annex.len,
+                supplier: Some(&package),
+                record,
+            }],
+            vec![index::GroupRow {
+                hash: group.hash,
+                len: group.len,
+                members: vec![body],
+                projection: vec![group.hash],
+            }],
+        )
+        .unwrap();
+        edit(&mut raw);
+        let digest = index::digest(compiler, TARGET, &raw);
+        let path = index::path(prefix.path(), digest);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, &raw).unwrap();
+        registration.select(
+            TARGET,
+            PreparedSelection {
+                directory: PathBuf::from(format!("checked-{key}")),
+                image,
+                record: digest,
+            },
+        );
+        (digest.0, raw.len())
+    };
+    let (good, len) = install(1, member.clone(), pair.body.hash, |_| {});
+    let (unused, _) = install(2, member.clone(), ContentHash([83; 32]), |_| {});
+    let mut bad = member.clone();
+    bad.bindings = Some(vec![index::Bound::Value(1)]);
+    let (bad_bound, _) = install(3, bad, pair.body.hash, |_| {});
+    let mut malformed = member.clone();
+    malformed.abi.push(0);
+    let (bad_abi, _) = install(4, malformed, pair.body.hash, |_| {});
+    // Authenticate each mutation with its own registration, so the
+    // grant's provenance check cannot mask a bad directory or ordinal.
+    let (offset, _) = install(6, member.clone(), pair.body.hash, |raw| {
+        let start = 70 + TARGET.len() + 16 + 3 * 32 + 8 + 24;
+        assert_eq!(&raw[start..start + 8], &[0; 8]);
+        raw[start] = 1;
+    });
+    let (ordinal, _) = install(7, member.clone(), pair.body.hash, |raw| {
+        let last = raw.len() - 4;
+        assert_eq!(&raw[last..], &[0; 4]);
+        raw[last] = 1;
+    });
+    let (trailing, _) = install(8, member.clone(), pair.body.hash, |raw| raw.push(0));
+    let (obsolete, _) = install(9, member.clone(), pair.body.hash, |raw| raw[0] = 8);
+    let mut entry = member;
+    entry.has_entry_params = true;
+    let (params, _) = install(5, entry, pair.body.hash, |_| {});
+    registration.write(prefix.path()).unwrap();
     let pin = fixture.recipe.prepared[0].0;
-    fixture_source(
+    let index_size = size_of::<index::PreparedIndex>();
+    let member_size = size_of::<index::Member>();
+    let supplier_size = size_of::<index::Supplier>();
+    let slot_size = size_of::<SlotContract>();
+    fixture_with_grant(
         fixture,
         "tests/prepared",
-        &format!("fn pin() -> Inline[u8, 32] {{ {pin:?} }}"),
+        &format!(
+            r#"
+fn pin() -> Inline[u8, 32] {{ {pin:?} }}
+fn compiler_pin() -> String {{ "{compiler}" }}
+fn good() -> Inline[u8, 32] {{ {good:?} }}
+fn unused() -> Inline[u8, 32] {{ {unused:?} }}
+fn bad_bound() -> Inline[u8, 32] {{ {bad_bound:?} }}
+fn bad_abi() -> Inline[u8, 32] {{ {bad_abi:?} }}
+fn params() -> Inline[u8, 32] {{ {params:?} }}
+fn offset_pin() -> Inline[u8, 32] {{ {offset:?} }}
+fn ordinal_pin() -> Inline[u8, 32] {{ {ordinal:?} }}
+fn trailing_pin() -> Inline[u8, 32] {{ {trailing:?} }}
+fn obsolete_pin() -> Inline[u8, 32] {{ {obsolete:?} }}
+fn index_cost() -> u64 {{ {index_size} }}
+fn record_cost() -> u64 {{ {len} }}
+fn supplier_cost() -> u64 {{ {supplier_size} }}
+fn member_cost() -> u64 {{ {member_size} }}
+fn slot_cost() -> u64 {{ {slot_size} }}
+"#
+        ),
+        Some(provider),
     );
 }
 
