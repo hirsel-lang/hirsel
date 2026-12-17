@@ -6,6 +6,7 @@
 //! Ending that limit withdraws its cells.
 mod calls;
 mod cells;
+mod dir;
 mod fields;
 mod handles;
 use fields::field_bytes;
@@ -43,7 +44,10 @@ pub(crate) use clock::{
     first_channel_arm, hirsel_core_clock_advance_to, hirsel_core_clock_idle,
     hirsel_core_provide_clock,
 };
-use hirsel_core_ids::dir_port::DirOp;
+use hirsel_core_ids::{
+    dir_port::{DirOp, LiveDirOp},
+    dir_rights::DirRights,
+};
 use hirsel_core_layout::charge::PROVIDE_CELL;
 use hirsel_core_net::{
     exec::{ExecRules, served as exec},
@@ -153,6 +157,7 @@ enum State {
 
 #[derive(Clone, Copy)]
 struct Handle {
+    dir_rights: DirRights,
     kind: Kind,
     /// The object's state, or a split socket's read half.
     state: State,
@@ -166,6 +171,7 @@ impl Handle {
     fn new(kind: Kind) -> Self {
         Self {
             kind,
+            dir_rights: DirRights::default(),
             state: State::Live,
             write: None,
             stamp_flags: 0,
@@ -374,41 +380,7 @@ impl Port {
             Vocab::Exec => return self.exec_words(request),
             _ => {}
         }
-        let h = if request.handle == self.root {
-            0
-        } else {
-            *self.keys.get(&request.handle)?
-        };
-        let b = request.buffer;
-        let spare = (b.capacity.saturating_sub(b.len)) as u64;
-        let path = request.path_len as u64;
-        let op = DirOp::from_host(request.operation)?;
-        use DirOp::*;
-        let (kind, fields) = match op {
-            Open => (Kind::Dir, [h, path, request.mode as u64]),
-            OpenDir | Stat | Mkdir | Remove | RemoveTree | Entries => (Kind::Dir, [h, path, 0]),
-            Mkdtemp | Mkstemp => (Kind::Dir, [h, b.len as u64, spare]),
-            Rename | RenameDir => {
-                let split = rename_split(request) as u64;
-                (Kind::Dir, [h, split, path.saturating_sub(split + 1)])
-            }
-            SyncDir | ZeroExtension | DirWindowsBacked => (Kind::Dir, [h, 0, 0]),
-            Read => (Kind::File, [h, spare, 0]),
-            ReadAt => (Kind::File, [h, unsafe { request.offset() }, spare]),
-            Write => (Kind::File, [h, b.len as u64, 0]),
-            WriteAt => (Kind::File, [h, unsafe { request.offset() }, b.len as u64]),
-            // SAFETY: ZERO_AT pins both words for the lifetime of the call.
-            ZeroAt => (Kind::File, unsafe {
-                [h, request.offset(), request.zero_len()]
-            }),
-            StatFile | Sync | TryLock | TryLockShared | Unlock | Close => (Kind::File, [h, 0, 0]),
-            NextEntries => (Kind::Entries, [h, spare, 0]),
-            // A notice is queued at a drop, never issued by a caller.
-            Released => return None,
-        };
-        let [f1, f2, f3] = fields;
-        self.live(h, kind)
-            .then_some([op.word(), f1, f2, f3, 0, 0, 0, 0, 0, 0, 0])
+        self.dir_words(request)
     }
 }
 
@@ -449,6 +421,9 @@ fn call_room(vocab: Vocab, words: &[u64; 11]) -> u64 {
 }
 
 pub(crate) fn dir_room(words: &[u64]) -> u64 {
+    if words[0] == LiveDirOp::ReadLink.word() {
+        return words[3];
+    }
     match DirOp::from_word(words[0]) {
         Some(DirOp::Read | DirOp::NextEntries) => words[2],
         Some(DirOp::Mkdtemp | DirOp::ReadAt | DirOp::Mkstemp) => words[3],
@@ -980,3 +955,6 @@ pub(crate) fn dummy_cell_provider() -> Provider {
 #[cfg(test)]
 #[path = "provide_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod dir_view_tests;

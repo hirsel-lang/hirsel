@@ -4,6 +4,7 @@ use crate::{host, provider::*};
 use hirsel_rt_kernel::provider::*;
 
 pub mod directory_grant;
+mod entries;
 pub mod launcher_paths;
 mod listing;
 pub(crate) mod metadata;
@@ -233,6 +234,9 @@ impl OsProvider {
             valid_path(path)?;
         }
         match request.operation {
+            OPEN_REGULAR | CLASSIFY_EXECUTABLE | READ_LINK | CREATE_EXECUTABLE | CREATE_LINK => {
+                return self.entry(request, path);
+            }
             OPEN => {
                 let flags = match request.mode {
                     0 | MODE_READ_DEVICE => libc::O_RDONLY,
@@ -255,10 +259,7 @@ impl OsProvider {
                 }
                 out.value = self.derived(request.handle, self.insert_file(fd));
             }
-            OPEN_DIR => {
-                let dir = open_directory(self.directory(request.handle), path)?;
-                out.value = self.derived(request.handle, self.insert_directory(dir));
-            }
+            OPEN_DIR | MKDTEMP | MKSTEMP => return self.derive_entry(request, path),
             ENTRIES => {
                 let root = self.directory(request.handle);
                 // Open a fresh description so independently opened listings have distinct cursors.
@@ -416,17 +417,6 @@ impl OsProvider {
                     #[expect(clippy::unreachable, reason = "the outer arm matched three")]
                     _ => unreachable!(),
                 }
-            }
-            MKDTEMP | MKSTEMP => {
-                let fd = self.directory(request.handle);
-                let sim = self.is_sim(request.handle);
-                let opened = temp::create(fd, request, &self.temporary, sim)?;
-                let id = if request.operation == MKSTEMP {
-                    self.insert_file(opened)
-                } else {
-                    self.insert_directory(opened)
-                };
-                out.value = self.derived(request.handle, id);
             }
             SYNC => {
                 // The host's data sync makes file contents and the metadata

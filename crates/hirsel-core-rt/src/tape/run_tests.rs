@@ -303,3 +303,129 @@ fn compiler_library_input_refuses_record_and_replay_before_entry() {
         "tape: Compiler grant recording and replay are unavailable\nreplay: Compiler grant recording and replay are unavailable\n"
     );
 }
+
+#[test]
+fn directory_view_prefix_refuses_before_record_or_replay_io() {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" fn empty(_: *mut Context, _: *const Config, _: *mut MainResult) -> u8 {
+        0
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let stderr_path = dir.path().join("stderr");
+    let stderr = std::fs::File::create(&stderr_path).unwrap();
+    let tape = dir.path().join("absent");
+    let mut input = config(&[], b"directory-view", -1, stderr.as_raw_fd());
+    for slot in [b"\0view:rw:read_link_data:root".as_slice(), b"\0view:\xff"] {
+        let directories = [b"ordinary".as_slice(), slot].map(|s| View {
+            data: s.as_ptr(),
+            len: s.len(),
+        });
+        input.directories = directories.as_ptr();
+        input.directories_len = directories.len();
+        for mode in [1, 0] {
+            // SAFETY: the fixture pins both slots, identity and launch operands for this call.
+            let status = unsafe {
+                run_taped(
+                    &input,
+                    ptr::null(),
+                    ptr::null(),
+                    empty,
+                    tape.as_os_str().as_bytes().to_vec(),
+                    mode,
+                    c"directory-view".as_ptr(),
+                    &[7; 32],
+                    &[9; 32],
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+            };
+            assert_eq!(status, NOT_STARTED);
+            assert!(!tape.exists());
+            assert_eq!(std::fs::read(&stderr_path).unwrap(), b"");
+        }
+    }
+}
+
+#[test]
+fn live_directory_operations_refuse_in_recording_and_replay() {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static VISITS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn entry(ctx: *mut Context, _: *const Config, _: *mut MainResult) -> u8 {
+        use hirsel_core_ids::host_op::*;
+        use hirsel_rt_host::abi_host::{hirsel_core_host_dir_entry, hirsel_core_host_dir_restrict};
+        use hirsel_rt_kernel::provider::Buffer;
+        // SAFETY: this task owns the served root and pins its carriers until return.
+        unsafe {
+            let port = crate::provide::hirsel_core_provide_dir(ctx, 1024, 0);
+            let name = Buffer {
+                data: b"x".as_ptr().cast_mut(),
+                len: 1,
+                capacity: 0,
+            };
+            let mut buf = [42u8; 4];
+            let mut data = Buffer {
+                data: buf.as_mut_ptr(),
+                len: 1,
+                capacity: 4,
+            };
+            let denied = IoError::from_errno(libc::EACCES);
+            if port.error != IoError::OK
+                || hirsel_core_host_dir_restrict(ctx, port.value, 0, 0).error != denied
+            {
+                return 1;
+            }
+            for op in [OPEN_REGULAR, READ_LINK, CREATE_EXECUTABLE, CREATE_LINK] {
+                let carrier = if matches!(op, READ_LINK | CREATE_LINK) {
+                    &raw mut data
+                } else {
+                    ptr::null_mut()
+                };
+                let out = hirsel_core_host_dir_entry(ctx, op, port.value, &name, carrier, 0);
+                if (out.status, out.error, out.written, data.len, buf) != (0, denied, 0, 1, [42; 4])
+                {
+                    return 1;
+                }
+            }
+        }
+        VISITS.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let stderr = std::fs::File::create(dir.path().join("stderr")).unwrap();
+    let tape = dir.path().join("legacy");
+    let input = config(&[], b"legacy", -1, stderr.as_raw_fd());
+    for mode in [0, 1] {
+        // SAFETY: the fixture pins the identity and launch operands until completion.
+        let status = unsafe {
+            run_taped(
+                &input,
+                ptr::null(),
+                ptr::null(),
+                entry,
+                tape.as_os_str().as_bytes().to_vec(),
+                mode,
+                c"legacy".as_ptr(),
+                &[7; 32],
+                &[9; 32],
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+        };
+        assert_eq!(
+            status,
+            0,
+            "{}",
+            std::fs::read_to_string(dir.path().join("stderr")).unwrap()
+        );
+        assert_eq!(VISITS.load(Ordering::SeqCst), mode as usize + 1);
+    }
+}

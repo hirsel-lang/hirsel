@@ -6,7 +6,10 @@ pub(super) fn answers(vocab: Vocab, op: u64, reply: u64) -> bool {
     match vocab {
         Vocab::Exec => unreachable!("Exec replies use their own matrix"),
         Vocab::Stream => matches!(reply, R_DONE | R_WRITE_FAILED),
-        Vocab::Dir => hirsel_core_ids::dir_port::answers(op, reply),
+        Vocab::Dir => {
+            hirsel_core_ids::dir_port::answers(op, reply)
+                || LiveDirOp::from_word(op).is_some_and(|op| op.answers(reply))
+        }
         Vocab::Net => {
             (reply == R_FAILED && op != NET_RELEASED)
                 || match op {
@@ -72,6 +75,37 @@ pub(super) fn answer(
     }
     let io = |tag, code| net::reply_error(p.vocab, call, tag, code);
     let mut out = Outcome::default();
+    if p.vocab == Vocab::Dir
+        && let Some(live) = LiveDirOp::from_word(op)
+    {
+        use hirsel_core_ids::dir_port::reply;
+        if tag == R_COUNT {
+            if w[0] > dir_room(&call.words)
+                || !hirsel_core_ids::dir_rights::valid_link_target(&call.staged)
+            {
+                return None;
+            }
+        } else if !call.staged.is_empty() {
+            return None;
+        }
+        if matches!(tag, R_FAILED | reply::CREATED_FAILED)
+            && (w[1] > u32::MAX as u64 || (w[0] != 5 && w[1] != 0))
+        {
+            return None;
+        }
+        if live == LiveDirOp::ClassifyExecutable && tag == reply::EXECUTABLE {
+            if w[0] > 1 {
+                return None;
+            }
+            out.value = w[0];
+            return Some(out);
+        }
+        if tag == reply::CREATED_FAILED {
+            out.error = io(w[0], w[1])?;
+            out.written = 1;
+            return Some(out);
+        }
+    }
     match tag {
         R_DONE => {
             out.written = match (p.vocab, op) {

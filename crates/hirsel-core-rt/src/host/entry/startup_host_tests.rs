@@ -808,3 +808,5 @@ fn sink_refuses_an_ordinary_file_even_at_the_right_size() {
     file.set_len(size).unwrap();
     assert!(Mapping::open(file.as_fd(), Some(shape)).is_err());
 }
+
+mod dir_views;

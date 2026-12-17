@@ -1,6 +1,7 @@
 //! Provider-aware ownership of mechanical files and listings. The carrier is a u64
 //! run-local key; provider metadata is private and never read inline by emitters.
 use crate::provider::*;
+use hirsel_core_ids::dir_rights::DirRights;
 use hirsel_rt_kernel::{Context, installed::Installed, provider::*};
 use std::{
     collections::BTreeMap,
@@ -8,6 +9,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
 };
 
+mod designations;
 mod served;
 mod slots;
 pub use slots::LazyMap;
@@ -19,6 +21,7 @@ struct File {
     handle: u64,
     mode: u8,
     read_only_dir: bool,
+    classify: bool,
     close_op: u8,
 }
 // SAFETY: transferring the opaque callback descriptor does not access its
@@ -68,6 +71,7 @@ struct DynamicGrant {
     provider: Provider,
     handle: u64,
     terminal: Terminal,
+    dir_subset: Option<DirRights>,
 }
 
 #[derive(Clone, Copy)]
@@ -75,12 +79,14 @@ pub struct ResolvedGrant {
     pub provider: *const Provider,
     pub handle: u64,
     pub(crate) terminal: Option<Terminal>,
+    pub(crate) dir_subset: Option<DirRights>,
 }
 
 const RETIRED_GRANT: ResolvedGrant = ResolvedGrant {
     provider: &RETIRED.0,
     handle: crate::provider::PORT_ROOT,
     terminal: None,
+    dir_subset: None,
 };
 
 type GrantLookup = unsafe fn(*const Context, u64) -> ResolvedGrant;
@@ -228,6 +234,7 @@ const RETIRED_FILE: File = File {
     handle: 0,
     mode: 0,
     read_only_dir: false,
+    classify: false,
     close_op: CLOSE,
 };
 
@@ -475,79 +482,6 @@ impl Registry {
             .and_then(|live| live.files.take(key))
             .unwrap_or(RETIRED_FILE)
     }
-    pub fn cell_words(&self, grant: u64, held: u64) -> CellWords {
-        CellWords {
-            grants: self.run.designations.weak(),
-            owned: self.owned.weak(),
-            grant,
-            held,
-        }
-    }
-    pub fn grant(&self, provider: Provider, handle: u64) -> u64 {
-        let word = self.grant_with_terminal(provider, handle, Terminal::No);
-        crate::port::track_derived_word(&provider, handle, &mut || self.cell_words(word, 0));
-        word
-    }
-    /// Grant an `Env` or `Cred` word whose handle is the run's own grant,
-    /// noting its kind so a value that carries it can snapshot it.
-    pub fn host_grant(&self, provider: Provider, handle: u64, _kind: u8) -> u64 {
-        let word = self.grant(provider, handle);
-        #[cfg(feature = "record")]
-        self.run
-            .host_grants
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(word, _kind);
-        word
-    }
-    pub fn grant_with_terminal(&self, provider: Provider, handle: u64, terminal: Terminal) -> u64 {
-        if let Err(stop) =
-            hirsel_rt_kernel::worker_fault::room(hirsel_rt_kernel::worker_fault::RUNTIME_ROOM)
-        {
-            hirsel_rt_kernel::run_stop::raise(stop);
-        }
-        install_grant_lookup();
-        let mut registry = self.run.designations.publish();
-        let id = match next_id(&mut registry.next) {
-            Ok(id) => DYNAMIC_GRANT | id,
-            Err(stop) => {
-                drop(registry);
-                hirsel_rt_kernel::run_stop::raise(stop);
-            }
-        };
-        registry.grants.insert(
-            id,
-            Arc::new(DynamicGrant {
-                provider,
-                handle,
-                terminal,
-            }),
-        );
-        id
-    }
-    pub fn resolve_grant(&self, handle: u64) -> ResolvedGrant {
-        let designations = self.run.designations.existing();
-        let grant = designations.as_ref().and_then(|d| d.grants.get(&handle));
-        #[cfg(feature = "record")]
-        if let Some(&(provider, handle)) = self.unit_grants.get(&handle) {
-            return ResolvedGrant {
-                provider: provider as *const Provider,
-                handle,
-                terminal: grant.map(|grant| grant.terminal),
-            };
-        }
-        let Some(grant) = grant else {
-            return RETIRED_GRANT;
-        };
-        // A cell's grant resolves to its slot's provider, so a withdrawal can
-        // forget the grant while a wait still holds the provider. Other
-        // grants stay pinned until teardown.
-        ResolvedGrant {
-            provider: crate::port::pinned(&grant.provider).unwrap_or(&raw const grant.provider),
-            handle: grant.handle,
-            terminal: Some(grant.terminal),
-        }
-    }
     /// A virtual provider's live resource: a ClockHand or StopTrigger
     /// (CLOSE_CELL, which closes nothing but itself), a `Served` end
     /// (CLOSE_SERVED) or a `Call` (CLOSE_CALL, `handle` its call id).
@@ -557,6 +491,7 @@ impl Registry {
             handle,
             mode: 0,
             read_only_dir: false,
+            classify: false,
             close_op,
         })
     }
@@ -854,7 +789,12 @@ pub(crate) unsafe fn open_file(
     // SAFETY: exclusive operation borrows; no registry borrow spans a callback.
     unsafe {
         let mut issued = None;
-        let mode = (*request).mode;
+        let classify = (*request).operation == OPEN_REGULAR && (*request).mode & 2 != 0;
+        let mode = match (*request).operation {
+            OPEN_REGULAR => 0,
+            CREATE_EXECUTABLE => 3,
+            _ => (*request).mode,
+        };
         let close_op = served::close_op(&*provider, &*request);
         let mut result = drive(context, provider, request, Some(&mut issued));
         let Some(issued) = issued else {
@@ -867,6 +807,7 @@ pub(crate) unsafe fn open_file(
                 handle: result.value,
                 mode,
                 read_only_dir,
+                classify,
                 close_op,
             });
         } else if issued.status == 0 && issued.error == IoError::OK {
@@ -878,6 +819,7 @@ pub(crate) unsafe fn open_file(
                     handle: issued.value,
                     mode,
                     read_only_dir,
+                    classify,
                     close_op,
                 },
             );
@@ -910,6 +852,12 @@ pub unsafe extern "C" fn hirsel_core_host_file(
         } else {
             (*registry).registry.file(file)
         };
+        if (*request).operation == CLASSIFY_EXECUTABLE {
+            if !owned.classify || crate::provider::retired(&owned.provider) {
+                return crate::host_ops::refused(context, (*request).site, libc::EACCES);
+            }
+            (*request).mode = 2;
+        }
         if (*request).operation != CLOSE && !crate::port::socket_live(&owned.provider, owned.handle)
         {
             return crate::provider::withdrawn(context, (*request).site);

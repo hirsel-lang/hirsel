@@ -5,6 +5,12 @@ use crate::{host_file::CellWords, net::Counts, net::Refusal, udp_net::served::Re
 use hirsel_rt_kernel::provider::Provider;
 
 unsafe extern "Rust" {
+    #[link_name = "hirsel_rt_port_dir_rights"]
+    pub safe fn dir_rights(
+        provider: &Provider,
+        handle: u64,
+    ) -> Option<hirsel_core_ids::dir_rights::DirRights>;
+
     /// Whether a port socket's key is still live (a non-port socket always is).
     #[link_name = "hirsel_rt_port_socket_live"]
     pub safe fn socket_live(provider: &Provider, key: u64) -> bool;

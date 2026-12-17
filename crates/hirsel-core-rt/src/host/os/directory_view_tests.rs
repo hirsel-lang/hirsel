@@ -5,12 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 fn selection(mask: u8) -> DirRights {
-    DirRights {
-        read_link_data: mask & 1 != 0,
-        classify_executable: mask & 2 != 0,
-        create_executable: mask & 4 != 0,
-        create_link: mask & 8 != 0,
-    }
+    DirRights::from_bits(mask).unwrap()
 }
 
 fn root(path: &std::path::Path, mask: u8) -> DirView {

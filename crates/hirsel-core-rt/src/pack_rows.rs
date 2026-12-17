@@ -205,3 +205,16 @@ macro_rules! addresses {
     };
 }
 hirsel_core_ids::native_imports!(addresses);
+
+#[test]
+fn directory_entry_addresses_resolve_to_the_host_abi() {
+    use hirsel_rt_host::abi_host;
+    assert_eq!(
+        address!(hirsel_core_host_dir_entry),
+        Some(abi_host::hirsel_core_host_dir_entry as *const ())
+    );
+    assert_eq!(
+        address!(hirsel_core_host_dir_restrict),
+        Some(abi_host::hirsel_core_host_dir_restrict as *const ())
+    );
+}

@@ -88,6 +88,23 @@ pub(super) fn live(state: *mut u8, handle: u64) -> bool {
     unsafe { slot(state) }.generation.load(Ordering::Relaxed) == handle
 }
 
+#[unsafe(export_name = "hirsel_rt_port_dir_rights")]
+fn dir_rights(provider: &Provider, handle: u64) -> Option<DirRights> {
+    let port = lock(net_port(provider)?);
+    if port.vocab != Vocab::Dir || port.withdrawn.is_some() || !live(provider.state, port.root) {
+        return None;
+    }
+    let id = if handle == port.root {
+        0
+    } else {
+        *port.keys.get(&handle)?
+    };
+    if !port.live(id, Kind::Dir) {
+        return None;
+    }
+    Some(port.handles.get(&id)?.dir_rights)
+}
+
 /// Validate the exact cell generation before a Clock crosses Units.
 #[cfg(feature = "record")]
 pub(crate) fn live_clock(provider: &Provider, generation: u64) -> bool {
@@ -692,16 +709,40 @@ mod port_slot_tests;
 /// `Served` key; a refusal answers as `Cells::add`.
 /// # Safety
 /// Context is running.
-#[cfg_attr(
-    feature = "record",
-    expect(clippy::unreachable, reason = "provide_port allocated a port")
-)]
 pub(super) unsafe fn provide_port(
     context: *mut Context,
     n: u64,
     vocab: Vocab,
     terminal: hirsel_rt_host::host_file::Terminal,
 ) -> Outcome {
+    // SAFETY: the caller owns this task's live context.
+    unsafe { provide_with_rights(context, n, vocab, terminal, DirRights::default()) }
+}
+
+#[cfg(test)]
+pub(super) unsafe fn provide_dir_view(context: *mut Context, n: u64, rights: DirRights) -> Outcome {
+    // SAFETY: the fixture supplies the root selection before publication.
+    unsafe { provide_with_rights(context, n, Vocab::Dir, host_file::Terminal::No, rights) }
+}
+
+#[cfg_attr(
+    feature = "record",
+    expect(clippy::unreachable, reason = "provide_port allocated a port")
+)]
+unsafe fn provide_with_rights(
+    context: *mut Context,
+    n: u64,
+    vocab: Vocab,
+    terminal: host_file::Terminal,
+    rights: DirRights,
+) -> Outcome {
+    #[cfg(feature = "record")]
+    if rights.bits() != 0 && tasks::running::current_group().is_some() {
+        return Outcome {
+            error: IoError::from_errno(libc::EACCES),
+            ..Outcome::default()
+        };
+    }
     // SAFETY: forwarded.
     let files = unsafe { files(context) };
     // A sealed port answers Closed (IoError tag 4), or for a Net Reset
@@ -724,7 +765,9 @@ pub(super) unsafe fn provide_port(
         ..Port::default()
     };
     if vocab == Vocab::Dir {
-        port.handles.insert(0, Handle::new(Kind::Dir));
+        let mut root = Handle::new(Kind::Dir);
+        root.dir_rights = rights;
+        port.handles.insert(0, root);
     }
     let charge = PROVIDE_CELL.saturating_add(n);
     // SAFETY: forwarded.

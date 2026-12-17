@@ -10,6 +10,16 @@ pub(super) unsafe fn dir_fields(call: &PortCall) -> [&[u8]; 2] {
     let empty: &[u8] = &[];
     // SAFETY: only operations with an input field access the caller.
     unsafe {
+        if let Some(op) = LiveDirOp::from_word(call.words[0]) {
+            let r = &*call.request;
+            let name = request_bytes(r.path, r.path_len);
+            let target = if op == LiveDirOp::CreateLink {
+                request_bytes(r.buffer.data, r.buffer.len)
+            } else {
+                empty
+            };
+            return [name, target];
+        }
         match DirOp::from_word(call.words[0]).expect("Dir call has a typed operation") {
             DirOp::Open
             | DirOp::OpenDir

@@ -845,8 +845,11 @@ unsafe fn run_taped(
 ) -> u8 {
     // SAFETY: every pointer is a borrowed generated startup operand.
     unsafe {
-        super::replay_delivery::outputs::start(mode);
         let input = &*input;
+        if input.has_directory_view() {
+            return NOT_STARTED;
+        }
+        super::replay_delivery::outputs::start(mode);
         let sink = match (
             entry::duplicate_stream(input.stderr_fd, libc::STDERR_FILENO),
             entry::duplicate_stream(input.stderr_fd, libc::STDERR_FILENO),

@@ -8,44 +8,22 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct DirRights {
-    pub read_link_data: bool,
-    pub classify_executable: bool,
-    pub create_executable: bool,
-    pub create_link: bool,
-}
-
-impl DirRights {
-    pub fn read_only(self) -> Self {
-        Self {
-            create_executable: false,
-            create_link: false,
-            ..self
-        }
-    }
-
-    pub fn restrict(self, requested: Self) -> io::Result<Self> {
-        if (requested.read_link_data && !self.read_link_data)
-            || (requested.classify_executable && !self.classify_executable)
-            || (requested.create_executable && !self.create_executable)
-            || (requested.create_link && !self.create_link)
-        {
-            return Err(denied());
-        }
-        Ok(requested)
-    }
-}
+pub use hirsel_core_ids::dir_rights::DirRights;
 
 fn denied() -> io::Error {
     io::Error::from_raw_os_error(libc::EACCES)
 }
 
+pub fn valid_component(name: &[u8]) -> bool {
+    name.len() <= hirsel_core_ids::dir_port::ENTRY_NAME_MAX
+        && !name.contains(&b'/')
+        && hirsel_core_net::valid_relative_path(name)
+}
+
 fn component(name: &[u8]) -> io::Result<CString> {
-    if name.len() > hirsel_core_ids::dir_port::ENTRY_NAME_MAX || name.contains(&b'/') {
+    if !valid_component(name) {
         return Err(denied());
     }
-    path::valid_path(name)?;
     CString::new(name).map_err(|_| denied())
 }
 
@@ -88,7 +66,7 @@ impl DirView {
     }
 
     pub fn child(&self, name: &[u8], requested: DirRights) -> io::Result<Self> {
-        let rights = self.rights.restrict(requested)?;
+        let rights = self.rights.restrict(requested).ok_or_else(denied)?;
         let name = component(name)?;
         let fd = path::open_directory(self.directory.as_raw_fd(), name.as_bytes())?;
         Ok(Self {
@@ -98,7 +76,7 @@ impl DirView {
     }
 
     pub fn read_link(&self, name: &[u8], out: &mut [u8]) -> Result<usize, LinkError> {
-        if !self.rights.read_link_data {
+        if !self.rights.read_link_data() {
             return Err(LinkError::Io(denied()));
         }
         let name = component(name).map_err(LinkError::Io)?;
@@ -127,15 +105,12 @@ impl DirView {
     }
 
     pub fn create_link(&self, name: &[u8], target: &[u8]) -> io::Result<()> {
-        if !self.rights.create_link {
+        if !self.rights.create_link() {
             return Err(denied());
         }
         let name = component(name)?;
-        if target.len() >= libc::PATH_MAX as usize {
-            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
-        }
-        if target.is_empty() || target.contains(&0) {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        if !hirsel_core_ids::dir_rights::valid_link_target(target) {
+            return Err(denied());
         }
         let target = CString::new(target)?;
         // SAFETY: only the validated basename is resolved. Both C strings live through the call.
@@ -166,7 +141,7 @@ impl DirView {
         name: &[u8],
         set: impl FnOnce(BorrowedFd<'_>) -> io::Result<()>,
     ) -> Result<OwnedFd, CreateError> {
-        if !self.rights.create_executable {
+        if !self.rights.create_executable() {
             return Err(CreateError::Before(denied()));
         }
         let name = component(name).map_err(CreateError::Before)?;
@@ -211,7 +186,7 @@ impl DirView {
         Ok(RegularPin {
             fd,
             identity: (stat.st_dev, stat.st_ino),
-            classify: self.rights.classify_executable,
+            classify: self.rights.classify_executable(),
         })
     }
 }

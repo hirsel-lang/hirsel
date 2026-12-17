@@ -171,6 +171,13 @@ fn fill_live(
         return (Outcome::default(), true);
     }
     let offered = call_room(vocab, &c.words).saturating_sub(c.staged.len() as u64);
+    if (vocab, c.words[0]) == (Vocab::Dir, LiveDirOp::ReadLink.word())
+        && (bytes.len() as u64 > offered
+            || c.staged.len().saturating_add(bytes.len())
+                > hirsel_core_ids::dir_rights::LINK_TARGET_MAX)
+    {
+        return (Outcome::default(), false);
+    }
     let take = offered.min(bytes.len() as u64);
     let available = p.room - p.used;
     if take > available {
@@ -389,6 +396,16 @@ unsafe fn reply_live(
     }
     if let Some(kind) = kind {
         let mut handle = Handle::new(kind);
+        if p.vocab == Vocab::Dir {
+            let call = &p.calls[&id];
+            if kind == Kind::Dir || call.words[0] == LiveDirOp::OpenRegular.word() {
+                // SAFETY: the caller pins its validated mode through settlement.
+                let mask = unsafe { (*call.request).mode };
+                handle.dir_rights =
+                    DirRights::from_bits(if kind == Kind::Dir { mask } else { mask & 2 })
+                        .unwrap_or_default();
+            }
+        }
         if p.vocab == Vocab::Net {
             let call_words = p.calls[&id].words;
             if matches!(call_words[0], NET_CONNECT_WITH | NET_LISTEN_WITH) {

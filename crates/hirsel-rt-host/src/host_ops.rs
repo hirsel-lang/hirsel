@@ -7,6 +7,8 @@ use crate::{
 use hirsel_core_ids::host_op::{DIR_READ_ONLY, needs_writable_dir};
 use hirsel_rt_kernel::{Context, provider::*};
 use std::ptr;
+mod dir_entry;
+pub use dir_entry::{hirsel_core_host_dir_entry, hirsel_core_host_dir_restrict};
 
 fn request(operation: u8, mode: u8, site: u64, buffer: Buffer) -> Request {
     Request {
@@ -295,6 +297,11 @@ unsafe fn host_op(
                 ) {
                     request.path = buffer.data;
                     request.path_len = buffer.len;
+                }
+                if matches!(op, OPEN_DIR | MKDTEMP)
+                    && let Some((_, _, extra)) = dir_entry::resolve(context, handle | rights)
+                {
+                    request.mode = extra.bits();
                 }
                 if matches!(op, OPEN | ENTRIES | MKSTEMP) {
                     open_file(context, provider, &mut request, rights != 0)

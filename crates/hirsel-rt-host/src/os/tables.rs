@@ -11,6 +11,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Tables {
+    pub(super) rights: BTreeMap<u64, hirsel_core_ids::dir_rights::DirRights>,
     pub(super) directories: BTreeMap<u64, OwnedFd>,
     pub(super) files: BTreeMap<u64, OpenFile>,
     pub(super) listings: BTreeMap<u64, Listing>,
@@ -173,6 +174,7 @@ impl OsProvider {
     pub(super) fn remove_file(&self, handle: u64) -> Option<OpenFile> {
         let mut tables = self.tables();
         tables.sim.remove(&handle);
+        tables.rights.remove(&handle);
         tables.files.remove(&handle)
     }
     pub(super) fn insert_directory(&self, fd: OwnedFd) -> u64 {

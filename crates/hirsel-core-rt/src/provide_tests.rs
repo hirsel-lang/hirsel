@@ -2,10 +2,8 @@ use super::*;
 
 fn handle(kind: Kind, state: State) -> Handle {
     Handle {
-        kind,
         state,
-        write: None,
-        stamp_flags: 0,
+        ..Handle::new(kind)
     }
 }
 

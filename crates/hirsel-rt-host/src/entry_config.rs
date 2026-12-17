@@ -142,7 +142,49 @@ fn parse_cores(text: &str) -> Option<(u32, units::CorePlan)> {
     ))
 }
 
+pub(super) fn directory_slot(
+    slot: &[u8],
+    rebound: bool,
+) -> Result<(&[u8], u64, Option<hirsel_core_ids::dir_rights::DirRights>), StartupError> {
+    use hirsel_core_ids::{
+        host_op::DIR_READ_ONLY,
+        launch::{DIR_VIEW_PREFIX, READ_ONLY_DIR_PREFIX, dir_view_slot_parts},
+    };
+    if !slot.starts_with(DIR_VIEW_PREFIX.as_bytes()) {
+        return Ok(match slot.strip_prefix(READ_ONLY_DIR_PREFIX.as_bytes()) {
+            Some(path) => (path, DIR_READ_ONLY, None),
+            None => (slot, 0, None),
+        });
+    }
+    let invalid = || StartupError::Xdg("invalid directory view".into());
+    if rebound {
+        return Err(invalid());
+    }
+    let (path, ro, extra) = dir_view_slot_parts(std::str::from_utf8(slot).map_err(|_| invalid())?)
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)?;
+    Ok((
+        path.as_bytes(),
+        if ro { DIR_READ_ONLY } else { 0 },
+        Some(extra),
+    ))
+}
+
 impl OsConfig {
+    /// # Safety
+    /// The launcher pins all directory slots for this call.
+    pub unsafe fn has_directory_view(&self) -> bool {
+        let prefix = hirsel_core_ids::launch::DIR_VIEW_PREFIX.as_bytes();
+        (0..self.directories_len).any(|i| {
+            // SAFETY: this index names a pinned slot. Inspect only the discriminator.
+            unsafe {
+                let slot = *self.directories.add(i);
+                slot.len >= prefix.len()
+                    && std::slice::from_raw_parts(slot.data, prefix.len()) == prefix
+            }
+        })
+    }
+
     pub fn cores_grant(&self) -> Option<u32> {
         u32::try_from(self.cores.checked_sub(1)?).ok()
     }

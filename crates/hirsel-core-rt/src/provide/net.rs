@@ -264,7 +264,11 @@ pub(super) fn reply_error(vocab: Vocab, call: &PortCall, tag: u64, code: u64) ->
                 || (tag == 13 && code == 0 && delivers_exhausted(NetCall::Served(op)))
                 || (tag == 14 && code == 0 && matches!(op, NET_RECV | NET_RECV_STAMPED))
         }
-        Vocab::Dir if tag == 6 => op == DirOp::Read.word() || op == DirOp::ReadAt.word(),
+        Vocab::Dir if tag == 6 => {
+            op == DirOp::Read.word()
+                || op == DirOp::ReadAt.word()
+                || (op == LiveDirOp::ReadLink.word() && code == 0)
+        }
         _ => (1..=5).contains(&tag),
     };
     ok.then_some(IoError {
@@ -413,7 +417,7 @@ fn track_derived_word(
 ) {
     if let Some(port) = net_port(provider) {
         let mut p = lock(port);
-        if p.withdrawn.is_none() && (p.keys.contains_key(&handle) || p.grants.contains(&handle)) {
+        if p.withdrawn.is_none() && (p.keys.contains_key(&handle) || p.admits_grant(handle)) {
             p.derived_words.push(words());
         } else {
             drop(p);

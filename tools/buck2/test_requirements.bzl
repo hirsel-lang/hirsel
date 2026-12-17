@@ -391,6 +391,7 @@ OPENAT2_TEST_CASES = {
     "hirsel-core-program-tests-test-cranelift_source_aarch64": ["wasm_laws"],
     "hirsel-core-rt-unittest": [
         "entry_tests::c_entry_constructor_fills_main_order_with_u64_handles_and_copies_argv",
+        "host::entry::startup_host_tests::dir_views::live_grants_preserve_dir_authority_and_deny_before_delivery",
         "host::os::directory_view_tests::independent_directory_rights_survive_only_authorized_descent",
         "host::os::directory_view_tests::linux::regular_capture_never_opens_a_terminal_for_data",
         "host::os::directory_view_tests::mode_failure_preserves_created_phase_and_never_unlinks_a_replacement",

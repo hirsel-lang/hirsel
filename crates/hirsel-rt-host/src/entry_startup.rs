@@ -1,12 +1,9 @@
 //! Startup refusals: what stops a run before main, and their `not started: ` lines.
 use super::{Grant, OsConfig, OsProvider, Provider, Requirement, View, bytes, io};
 use crate::os::directory_grant::{self, Directory};
-use hirsel_core_ids::{
-    host_op::DIR_READ_ONLY,
-    launch::{
-        FIRST_INHERITED_FD, GRANT_NAMES, GrantKind, INHERITED_SLOT, INSTALLED_DIR_MARKER,
-        READ_ONLY_DIR_PREFIX, SIM_DIR_SLOT, XDG_FORMS, path_grant_refusal, xdg_slot,
-    },
+use hirsel_core_ids::launch::{
+    FIRST_INHERITED_FD, GRANT_NAMES, GrantKind, INHERITED_SLOT, INSTALLED_DIR_MARKER, SIM_DIR_SLOT,
+    XDG_FORMS, path_grant_refusal, xdg_slot,
 };
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -659,10 +656,10 @@ pub(crate) unsafe fn open_slots(
     for index in 0..input.directories_len {
         // SAFETY: this index names one pinned directory view.
         let slot = unsafe { bytes(*input.directories.add(index)) };
-        let (slot, rights) = match slot.strip_prefix(READ_ONLY_DIR_PREFIX.as_bytes()) {
-            Some(path) => (path, DIR_READ_ONLY),
-            None => (slot, 0),
-        };
+        let (slot, rights, extra) = super::config::directory_slot(
+            slot,
+            isolated_handle.is_some() || (index == 0 && inherited_store.is_some()),
+        )?;
         let handle = if let Some(handle) = isolated_handle {
             handle
         } else if index == 0
@@ -758,6 +755,9 @@ pub(crate) unsafe fn open_slots(
                 }
             }
         };
+        if let Some(extra) = extra {
+            os.set_dir_rights(handle, extra);
+        }
         slots.handles.push(handle | rights);
     }
     if !pending.is_empty() {
