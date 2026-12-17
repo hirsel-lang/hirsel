@@ -235,96 +235,189 @@ fn report(mut f: Facts) -> Bytes {
     take out
 }
 
-// The request is untrusted. Record offsets into the original buffer so the
-// worker can borrow source text and archive bytes without copying them into
-// the plan. Check the remaining space before every addition.
-fn select_field(data: Bytes, mut at: u64, mut out: Bytes) -> bool {
-    if list.len(data) - at < 8 {
-        return false
+// Keep binary arguments, overlays and the archive in the caller's original
+// buffer. The sealed planner can also project the ranges without a second
+// allocation proportional to the source count.
+pub type Header {
+    steps: u64,
+    bytes: u64,
+    argument: (u64, u64),
+    signature: u64,
+    spelling: (u64, u64),
+    module: (u64, u64),
+    export: (u64, u64),
+    count: u64,
+    sources: u64,
+}
+
+fn field(data: Bytes, mut at: u64) -> Result[(u64, u64), ()] {
+    if at > list.len(data) || list.len(data) - at < 8 {
+        return Error(())
     }
     let n: u64 = list.word_le(data, at)
     at += 8
     if n > list.len(data) - at {
-        return false
+        return Error(())
     }
-    list.put_word_le(mut out, at)
+    let start = at
     at += n
-    list.put_word_le(mut out, at)
-    true
+    Ok((start, at))
 }
 
-// Both modes use the same submission. Only evaluate carries limits and a
-// binary argument. An empty plan means malformed input, never a partial row.
-fn submission_frame(data: Bytes, evaluate: bool) -> Bytes {
+pub fn header(data: Bytes, evaluate: bool) -> Result[Header, ()] {
     let mut at = 0u64
-    let mut out: Bytes = list.new()
+    let mut steps = 0u64
+    let mut cap = 0u64
+    let mut argument = (0u64, 0u64)
     if evaluate {
         if list.len(data) < 16 {
-            return b""
+            return Error(())
         }
-        list.append(mut out, list.slice(data, 0, 16))
+        steps = list.word_le(data, 0)
+        cap = list.word_le(data, 8)
         at = 16
-        if !select_field(data, mut at, mut out) {
-            return b""
-        }
-    } else {
-        for _ in 0u64 .. 4 {
-            list.put_word_le(mut out, 0u64)
-        }
+        argument = field(data, mut at)?
     }
     if list.len(data) - at < 32 {
-        return b""
+        return Error(())
     }
-    list.append(mut out, list.slice(data, at, at + 32))
+    let signature = at
     at += 32
-    for _ in 0u64 .. 3 {
-        if !select_field(data, mut at, mut out) {
-            return b""
-        }
-    }
+    let spelling = field(data, mut at)?
+    let module = field(data, mut at)?
+    let export = field(data, mut at)?
     if list.len(data) - at < 8 {
-        return b""
+        return Error(())
     }
     let count: u64 = list.word_le(data, at)
     at += 8
-    // Each remaining source needs at least two length words.
     if count > (list.len(data) - at) / 16 {
+        return Error(())
+    }
+    Ok(Header(
+        steps: steps,
+        bytes: cap,
+        argument: argument,
+        signature: signature,
+        spelling: spelling,
+        module: module,
+        export: export,
+        count: count,
+        sources: at,
+    ))
+}
+
+pub fn source_fields(data: Bytes, mut at: u64) -> Result[((u64, u64), (u64, u64)), ()] {
+    let path = field(data, mut at)?
+    let body = field(data, mut at)?
+    Ok((path, body))
+}
+
+fn put_range(mut out: Bytes, span: (u64, u64)) {
+    list.put_word_le(mut out, span.0)
+    list.put_word_le(mut out, span.1)
+}
+
+fn submission_frame(data: Bytes, evaluate: bool) -> Bytes {
+    let Ok(h) = header(data, evaluate) else {
         return b""
     }
-    list.put_word_le(mut out, count)
-    for _ in 0u64 .. count {
-        if !select_field(data, mut at, mut out) || !select_field(data, mut at, mut out) {
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, h.steps)
+    list.put_word_le(mut out, h.bytes)
+    put_range(mut out, h.argument)
+    list.append(mut out, list.slice(data, h.signature, h.signature + 32))
+    put_range(mut out, h.spelling)
+    put_range(mut out, h.module)
+    put_range(mut out, h.export)
+    list.put_word_le(mut out, h.count)
+    let mut at = h.sources
+    for _ in 0u64 .. h.count {
+        let Ok((path, body)) = source_fields(data, mut at) else {
             return b""
         }
+        put_range(mut out, path)
+        put_range(mut out, body)
     }
     list.put_word_le(mut out, at)
     take out
 }
 
-// Returned bytes follow this header directly from the evaluator. Failure
-// counts and lengths must fit the caller's u32 fields without clipping.
-fn outcome(data: Bytes) -> Bytes {
-    let kind = data[16u64]
-    let tags = b"\x00\x0c\x0d\x0e"
-    let mut out: Bytes = list.new()
-    list.push(mut out, tags[int.widen::[u8, u64](kind)])
-    list.append(mut out, list.slice(data, 8, 16))
-    if kind == 3 {
-        let count: u64 = list.word_le(data, 17)
+pub type End: plain + key = Returned | OutOfTime | Capacity | Failed
+
+fn start_reply(spent: u64, end: End, count: u64) -> Bytes {
+    let tag = match end {
+        Returned => 0u8,
+        OutOfTime => 12u8,
+        Capacity => 13u8,
+        Failed => 14u8,
+    }
+    let mut out: Bytes = [tag]
+    list.put_word_le(mut out, spent)
+    if tag == 14 {
         if count > 0xffffffff {
             return b""
         }
         list.put_word_le(mut out, int.truncate::[u64, u32](count))
-        let mut at = 25u64
-        for _ in 0u64 .. count {
-            let n: u64 = list.word_le(data, at)
-            if n > 0xffffffff {
-                return b""
+    }
+    take out
+}
+
+fn put_cause(mut out: Bytes, cause: Bytes) -> bool {
+    if list.len(cause) > 0xffffffff {
+        return false
+    }
+    list.put_word_le(mut out, int.truncate::[u64, u32](list.len(cause)))
+    list.append(mut out, cause)
+    true
+}
+
+/// A returned byte sequence follows the charge directly. An empty reply
+/// means a failure count or text length did not fit the caller's fields.
+pub fn reply(spent: u64, end: End, output: Bytes, causes: List[String]) -> Bytes {
+    let mut out = start_reply(spent, end, list.len(causes))
+    if list.is_empty(out) {
+        return b""
+    }
+    match end {
+        Returned => list.append(mut out, output),
+        Failed => {
+            for cause in causes {
+                if !put_cause(mut out, string.as_bytes(cause)) {
+                    return b""
+                }
             }
-            at += 8
-            list.put_word_le(mut out, int.truncate::[u64, u32](n))
-            list.append(mut out, list.slice(data, at, at + n))
-            at += n
+        },
+        _ => {}
+    }
+    take out
+}
+
+// The driver retains returned bytes and only needs the header for them.
+fn outcome(data: Bytes) -> Bytes {
+    let spent: u64 = list.word_le(data, 8)
+    let end: End = match data[16u64] {
+        0 => Returned,
+        1 => OutOfTime,
+        2 => Capacity,
+        3 => Failed,
+        _ => return b"",
+    }
+    if end != Failed {
+        return start_reply(spent, end, 0)
+    }
+    let count: u64 = list.word_le(data, 17)
+    let mut out = start_reply(spent, end, count)
+    if list.is_empty(out) {
+        return b""
+    }
+    let mut at = 25u64
+    for _ in 0u64 .. count {
+        let Ok((lo, hi)) = field(data, mut at) else {
+            return b""
+        }
+        if !put_cause(mut out, list.slice(data, lo, hi)) {
+            return b""
         }
     }
     take out

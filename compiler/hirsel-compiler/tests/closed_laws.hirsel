@@ -595,14 +595,18 @@ fn closed_guest_keys_bind_all_inputs_and_the_selected_export() -> Result[(), ()]
 
 // The supplied entry is built by the worker's existing submission planner.
 // Keep adapt in sync with core/std/guest.hirsel, including both failure sites.
-fn worker_guest(bot: String, pin: Bytes, export: String) -> closed.GuestRequest {
+fn worker_guest(s: guest_worker.Submission) -> guest_worker.Job {
+    let source = view s.sources[0u64]
+    let Some(bot) = string.view_utf8(list.slice(s.data, source.body.0, source.body.1)) else {
+        fail("source")
+    }
     let mut seen: Map[String, bool] = map.new()
-    let Ok(()) = evaluator.submission.add_source(mut seen, "bot.hirsel", false, "") else {
+    let Ok(()) = evaluator.submission.add_source(mut seen, clone(source.path), false, "") else {
         fail("source")
     }
     let Ok(
         adapter,
-    ) = evaluator.submission.evaluate_adapter(seen, "bot", "tick", false, "std@1", true) else {
+    ) = evaluator.submission.evaluate_adapter(seen, s.module, "tick", false, "std@1", true) else {
         fail("adapter")
     }
     let lib =
@@ -632,18 +636,38 @@ fn worker_guest(bot: String, pin: Bytes, export: String) -> closed.GuestRequest 
             adapter,
         ),
     ]
-    let selection = closed.GuestSelection(
-        unit: 1,
-        export: clone(export),
-        pin: clone(pin),
-        adapter: 2,
-    )
     let Ok(
         take captured,
-    ) = closed.capture_guest(worker_environment(), take files, take selection, 1048576) else {
+    ) = guest_worker.capture(s, worker_environment(), take files, "app@1", 1, 2, 1048576) else {
         fail("capture")
     }
     take captured
+}
+
+fn worker_frame(
+    bot: String,
+    pin: Bytes,
+    export: String,
+    input: Bytes,
+    steps: u64,
+    cap: u64,
+) -> Bytes {
+    let mut frame: Bytes = list.new()
+    list.put_word_le(mut frame, steps)
+    list.put_word_le(mut frame, cap)
+    list.put_word_le(mut frame, list.len(input))
+    list.append(mut frame, input)
+    list.append(mut frame, pin)
+    for value in ["signature", "bot", clone(export)] {
+        list.put_word_le(mut frame, string.byte_len(value))
+        list.append(mut frame, string.as_bytes(value))
+    }
+    list.put_word_le(mut frame, 1u64)
+    for value in ["bot.hirsel", clone(bot)] {
+        list.put_word_le(mut frame, string.byte_len(value))
+        list.append(mut frame, string.as_bytes(value))
+    }
+    take frame
 }
 
 fn worker_call(
@@ -654,17 +678,12 @@ fn worker_call(
     input: Bytes,
     steps: u64,
     cap: u64,
-) -> Result[evaluator.hook_ops.GuestCall, evaluator.hook_ops.GuestIssue[closed.PrepareIssue]] {
-    evaluator.hook_ops.evaluate_code(
-        worker_guest(bot, pin, export),
-        closed.guest_key,
-        closed.compile_guest,
-        accepted,
-        1048576,
-        clone(input),
-        steps,
-        cap,
-    )
+) -> Result[guest_worker.GuestCall, guest_worker.GuestIssue] {
+    let frame = worker_frame(bot, pin, export, input, steps, cap)
+    let Ok(take s) = guest_worker.read(take frame, 1048576) else {
+        fail("submission")
+    }
+    guest_worker.evaluate_code(worker_guest(s), accepted, 1048576)
 }
 
 fn warm_guest(
@@ -676,7 +695,7 @@ fn warm_guest(
     cap: u64,
 ) -> evaluator.hook_ops.GuestRun {
     let Ok(
-        evaluator.hook_ops.GuestCall(run: take run, hit: hit, staged: staged),
+        guest_worker.GuestCall(run: take run, hit: hit, staged: staged),
     ) = worker_call(bot, pin, "tick", record, input, steps, cap) else {
         fail("warm call")
     }
@@ -686,6 +705,53 @@ fn warm_guest(
 
 fn word_guest_pin() -> Bytes {
     b"\x80\x92\x93\x68\xfc\xe1\x92\xb8\xe2\x8f\x7c\xc6\x90\xd0\xcc\x30\xc8\x91\xd0\xe2\xbd\xfc\x36\xcc\x31\x37\x1b\xda\x2f\x6b\xf3\x94"
+}
+
+@test
+fn closed_worker_frame_distinguishes_binary_and_text_before_archive() -> Result[(), ()] {
+    let mut raw = worker_frame("z", word_guest_pin(), "tick", b"\xff\x00", 31, 99)
+    let end = list.len(raw)
+    for n in 0u64 .. end {
+        let Error(Unsupported(why)) = guest_worker.read(clone(list.slice(raw, 0, n)), end) else {
+            fail("truncated")
+        }
+        assert(why == "malformed evaluate request")
+    }
+    let Error(Input) = guest_worker.read(clone(raw), end - 1) else {
+        fail("limit")
+    }
+    for i in [66u64, 83u64, 94u64, 114u64, end - 1] {
+        let mut bad = clone(raw)
+        bad[i] = 0xff
+        let Error(Unsupported(why)) = guest_worker.read(take bad, end) else {
+            fail("UTF-8")
+        }
+        assert(why == "malformed evaluate request")
+    }
+    list.append(mut raw, b"\xfe\x00")
+    let Ok(take s) = guest_worker.read(take raw, end + 4) else {
+        fail("binary")
+    }
+    assert(s.archive == end && s.archive_limit == 4 && s.steps == 31 && s.cap == 99)
+    assert(
+        s.pin == word_guest_pin()
+            && s.spelling == "signature"
+            && s.module == "bot"
+            && s.export == "tick",
+    )
+    assert(list.slice(s.data, s.archive, list.len(s.data)) == b"\xfe\x00")
+    assert(list.slice(s.data, s.argument.0, s.argument.1) == b"\xff\x00")
+    Ok(())
+}
+
+fn check_reply(run: evaluator.hook_ops.GuestRun, tag: u8, payload: Bytes) {
+    let Ok(data) = guest_worker.reply(run) else {
+        fail("reply")
+    }
+    assert(list.len(data) == 9 + list.len(payload) && data[0u64] == tag)
+    assert(
+        list.word_le::[u64](data, 1) == run.spent && list.slice(data, 9, list.len(data)) == payload,
+    )
 }
 
 @test
@@ -733,16 +799,18 @@ fn closed_worker_adapter_checks_real_codec_bodies_and_denials() -> Result[(), ()
         ),
     ] {
         let Ok(
-            evaluator.hook_ops.GuestCall(run: take r, hit: hit, staged: Some(take record)),
+            guest_worker.GuestCall(run: take r, hit: hit, staged: Some(take record)),
         ) = worker_call(bot, pin, "tick", b"", input, steps, peak) else {
             fail("cold call")
         }
         assert(!hit)
         assert(r.outcome == Ok(clone(output)))
+        check_reply(r, 0, output)
         if r.spent != steps || r.peak != peak {
             fail("worker used \(r.spent) steps and \(r.peak) bytes, expected \(steps) and \(peak)")
         }
         let above = warm_guest(bot, pin, record, input, steps + 1, peak + 1)
+        check_reply(above, 0, output)
         assert(above.outcome == r.outcome && above.spent == steps && above.peak == peak)
         let exact = warm_guest(bot, pin, record, input, r.spent, r.peak)
         assert(exact.outcome == r.outcome && exact.spent == r.spent && exact.peak == r.peak)
@@ -750,6 +818,8 @@ fn closed_worker_adapter_checks_real_codec_bodies_and_denials() -> Result[(), ()
         assert(short.outcome == Error(Steps) && short.spent == r.spent - 1)
         let small = warm_guest(bot, pin, record, input, r.spent, r.peak - 1)
         assert(small.outcome == Error(Capacity))
+        check_reply(short, 12, b"")
+        check_reply(small, 13, b"")
         for (limit, space, expected) in [(steps - 1, peak, short), (steps, peak - 1, small)] {
             let Ok(take cold) = worker_call(bot, pin, "tick", b"", input, limit, space) else {
                 fail("cold limit")
@@ -777,6 +847,11 @@ fn closed_worker_adapter_checks_real_codec_bodies_and_denials() -> Result[(), ()
             }
         }
         let malformed = warm_guest(bot, pin, record, b"a", 10000, 10000)
+        check_reply(
+            malformed,
+            14,
+            b"\x01\x00\x00\x00\x22\x00\x00\x00the evaluate input does not decode",
+        )
         assert(
             malformed.outcome == Error(Failed)
                 && malformed.causes == ["the evaluate input does not decode"],
@@ -793,7 +868,7 @@ fn closed_worker_cache_rechecks_damage_edits_and_selection() -> Result[(), ()] {
     let mut input: Bytes = list.new()
     list.put_word_le(mut input, 41u64)
     let Ok(
-        evaluator.hook_ops.GuestCall(run: take run, hit: false, staged: Some(take accepted)),
+        guest_worker.GuestCall(run: take run, hit: false, staged: Some(take accepted)),
     ) = worker_call(source, pin, "tick", b"", input, 10000, 10000) else {
         fail("first")
     }
@@ -810,7 +885,7 @@ fn closed_worker_cache_rechecks_damage_edits_and_selection() -> Result[(), ()] {
     }
     assert(actual == "fn(u64)->u64")
     let Ok(
-        evaluator.hook_ops.GuestCall(run: take changed, hit: false, staged: Some(take newer)),
+        guest_worker.GuestCall(run: take changed, hit: false, staged: Some(take newer)),
     ) = worker_call(edit, pin, "tick", accepted, input, 10000, 10000) else {
         fail("edit")
     }

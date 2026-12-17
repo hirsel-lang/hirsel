@@ -1,0 +1,166 @@
+pub type Overlay {
+    path: String,
+    body: (u64, u64),
+}
+
+pub type Submission {
+    data: Bytes,
+    steps: u64,
+    cap: u64,
+    argument: (u64, u64),
+    pin: Bytes,
+    spelling: String,
+    module: String,
+    export: String,
+    sources: List[Overlay],
+    archive: u64,
+    archive_limit: u64,
+}
+
+pub type ReadIssue: key = Input | Unsupported(String)
+
+fn malformed() -> ReadIssue {
+    Unsupported("malformed evaluate request")
+}
+
+fn text(data: Bytes, span: (u64, u64)) -> Result[String, ReadIssue] {
+    let Some(s) = string.view_utf8(list.slice(data, span.0, span.1)) else {
+        return Error(malformed())
+    }
+    Ok(clone(s))
+}
+
+/// The archive and source bodies remain ranges of this one owned request.
+/// Validate all overlay text before considering any archive refusal.
+pub fn read(take data: Bytes, limit: u64) -> Result[Submission, ReadIssue] {
+    if list.len(data) > limit {
+        return Error(Input)
+    }
+    let Ok(h) = evaluator.submission.header(data, true) else {
+        return Error(malformed())
+    }
+    let pin = clone(list.slice(data, h.signature, h.signature + 32))
+    let spelling = text(data, h.spelling)?
+    let module = text(data, h.module)?
+    let export = text(data, h.export)?
+    let mut at = h.sources
+    let mut sources: List[Overlay] = list.new()
+    for _ in 0u64 .. h.count {
+        let Ok((path, body)) = evaluator.submission.source_fields(data, mut at) else {
+            return Error(malformed())
+        }
+        let name = text(data, path)?
+        let Some(_) = string.view_utf8(list.slice(data, body.0, body.1)) else {
+            return Error(malformed())
+        }
+        list.push(mut sources, Overlay(path: take name, body: body))
+    }
+    Ok(Submission(
+        data: take data,
+        steps: h.steps,
+        cap: h.bytes,
+        argument: h.argument,
+        pin: take pin,
+        spelling: take spelling,
+        module: take module,
+        export: take export,
+        sources: take sources,
+        archive: at,
+        archive_limit: limit - at,
+    ))
+}
+
+pub opaque type Job {
+    request: closed.GuestRequest,
+    argument: Bytes,
+    steps: u64,
+    cap: u64,
+}
+
+/// Bind the call and selection from the same submission before a cache lookup.
+/// The resolver supplies the overlaid units, including the generated adapter.
+pub fn capture(
+    s: Submission,
+    env: closed.GuestEnvironment,
+    take files: List[closed.GuestSource],
+    head: String,
+    unit: u32,
+    adapter: u32,
+    limit: u64,
+) -> Result[Job, closed.CaptureIssue] {
+    if int.widen(unit) >= list.len(files) || files[int.widen(unit)].path != "\(head)/\(s.module)" {
+        return Error(MissingUnit)
+    }
+    let selection = closed.GuestSelection(
+        unit: unit,
+        export: clone(s.export),
+        pin: clone(s.pin),
+        adapter: adapter,
+    )
+    let request = closed.capture_guest(env, take files, take selection, limit)?
+    let (lo, hi) = s.argument
+    Ok(Job(
+        request: take request,
+        argument: clone(list.slice(s.data, lo, hi)),
+        steps: s.steps,
+        cap: s.cap,
+    ))
+}
+
+pub fn key(job: Job) -> Inline[u8, 32] {
+    closed.guest_key(job.request)
+}
+
+pub type GuestCall {
+    run: evaluator.hook_ops.GuestRun,
+    hit: bool,
+    staged: Option[Bytes],
+}
+
+pub type GuestIssue = Prepare(closed.PrepareIssue) | Image(evaluator.hook_ops.Refusal)
+
+/// A hit skips checking only. Execution and its debit are fresh.
+pub fn evaluate_code(
+    take job: Job,
+    accepted: Bytes,
+    image_limit: u64,
+) -> Result[GuestCall, GuestIssue] {
+    let Job(request: request, argument: argument, steps: steps, cap: cap) = take job
+    let key = closed.guest_key(request)
+    let mut hit = false
+    let g = if let Some(take cached) = evaluator.hook_ops.reopen_guest(accepted, key, image_limit) {
+        hit = true
+        take cached
+    } else {
+        let code = match closed.compile_guest(request) {
+            Error(e) => return Error(Prepare(take e)),
+            Ok(take section) => take section,
+        }
+        match evaluator.hook_ops.checked_guest(take code, key) {
+            Error(e) => return Error(Image(e)),
+            Ok(take opened) => take opened,
+        }
+    }
+    let run = evaluator.hook_ops.evaluate(g, take argument, steps, cap)
+    if let Error(e) = view run.outcome {
+        if e != Steps && e != Capacity && e != Failed {
+            return Error(Image(clone(e)))
+        }
+    }
+    let staged = if hit {
+        None
+    } else {
+        evaluator.hook_ops.guest_record(g, key, image_limit)
+    }
+    Ok(GuestCall(run: take run, hit: hit, staged: take staged))
+}
+
+pub fn reply(run: evaluator.hook_ops.GuestRun) -> Result[Bytes, evaluator.hook_ops.Refusal] {
+    match view run.outcome {
+        Ok(data) => Ok(evaluator.submission.reply(run.spent, Returned, data, run.causes)),
+        Error(Steps) => Ok(evaluator.submission.reply(run.spent, OutOfTime, b"", run.causes)),
+        Error(Capacity) => Ok(evaluator.submission.reply(run.spent, Capacity, b"", run.causes)),
+        Error(Failed) => Ok(evaluator.submission.reply(run.spent, Failed, b"", run.causes)),
+        Error(e) => Error(clone(e)),
+    }
+}
