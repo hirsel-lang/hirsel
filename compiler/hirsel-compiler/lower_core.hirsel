@@ -327,14 +327,21 @@ fn order_value(mut l: Lower, which: u32, t: u32, v: List[ir.ValueId]) -> ir.Valu
     }
 }
 
-// `sha256.block(mut h, b)`, or with `many` `sha256.blocks(mut h, b, at, count)`: the
-// 64-byte blocks compressed into the eight-word state `h` by the shared runtime routine.
-fn sha256_blocks(
+// The helper that compresses whole blocks into a SHA-1 or SHA-512 state. Its type is the
+// state's word type: `u32` for SHA-1's five words, `u64` for SHA-512's eight.
+const COMPRESS: u8 = 4
+
+// `sha256.block(mut h, b)`, `sha1.block` or `sha512.block`, or with `many`
+// `sha256.blocks(mut h, b, at, count)`, `sha1.compress` or `sha512.blocks`: the whole blocks of `digest`
+// compressed in order into the state `h`, SHA-256's by the shared runtime routine and the
+// others' by the `COMPRESS` helper.
+fn digest_blocks(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     args: source.syntax.Range,
     many: bool,
+    digest: u32,
 ) -> Result[Values, String] {
     let Some(p) = place(m, c, mut l, m.args[int.widen(args.start)].value)? else {
         return Ok(None)
@@ -346,23 +353,25 @@ fn sha256_blocks(
     if l.cur == None {
         return Ok(None)
     }
+    let wide = digest == check.DIGEST_SHA512
+    let size: u64 = if wide { 128 } else { 64 }
     let (data, count) = if many {
         let n = read_word(mut l, rest[0], 1)
         let starts = compare(mut l, ir.Le, types.U64, rest[1], n)
         bounds_unless(mut l, starts, rest[0])
         let room = binary_op(mut l, ir.Sub, types.U64, n, rest[1])
-        let six = constant(mut l, 6)
-        let whole = binary_op(mut l, ir.Shr, types.U64, room, six)
+        let log = constant(mut l, if wide { 7 } else { 6 })
+        let whole = binary_op(mut l, ir.Shr, types.U64, room, log)
         let fits = compare(mut l, ir.Le, types.U64, rest[2], whole)
         bounds_unless(mut l, fits, rest[0])
         let start = read_word(mut l, rest[0], 0)
         (binary_op(mut l, ir.Add, types.U64, start, rest[1]), rest[2])
     } else {
         let buffer = value(mut l)
-        let slot = slots_for(mut l, 8)
+        let slot = slots_for(mut l, size / 8)
         let first = slot_address(mut l, slot)
         emit(mut l, ir.Locate(result: buffer, address: first))
-        for k in 0u64 .. 64 {
+        for k in 0u64 .. size {
             let index = constant(mut l, k)
             let a = address(mut l, ir.ValueBase(buffer), [ir.Byte(index)])
             emit(mut l, ir.Store(address: a, value: rest[k]))
@@ -372,8 +381,232 @@ fn sha256_blocks(
     let state = value(mut l)
     let held = spot(mut l, p, 0)
     emit(mut l, ir.Locate(result: state, address: held))
-    let _ = runtime(mut l, "sha256_blocks", [state, data, count], 0, false)
+    if digest == check.DIGEST_SHA256 {
+        let _ = runtime(mut l, "sha256_blocks", [state, data, count], 0, false)
+    } else {
+        let word = if wide { types.U64 } else { types.U32 }
+        let target = helper(mut l, COMPRESS, word)
+        let mut args: List[ir.Arg] = list.new()
+        for v in [state, data, count] {
+            list.push(mut args, ir.ByValue(v))
+        }
+        let _ = call(mut l, target, take args, 0, false)
+    }
     Ok(Some(list.new()))
+}
+
+// The `COMPRESS` helper for word type `t`. Its arguments are the address of the state's
+// words, the address of the first block and the count of blocks, each compressed in turn by
+// FIPS 180-4 SHA-512 for `u64` words or RFC 3174 SHA-1 for `u32` words.
+fn compress_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let mut l = fresh(c, types.UNIT, replace(mut p, blank()))
+    let entry = block(mut l, 3)
+    l.cur = Some(entry)
+    let ps = params_of(l, entry)
+    let wide = t == types.U64
+    let zero = constant(mut l, 0)
+    let head = block(mut l, 2)
+    let body = block(mut l, 0)
+    let done = block(mut l, 0)
+    jump(mut l, head, [zero, ps[1]])
+    l.cur = Some(head)
+    let q = params_of(l, head)
+    let more = compare(mut l, ir.Lt, types.U64, q[0], ps[2])
+    branch(mut l, more, body, done)
+    l.cur = Some(body)
+    if wide {
+        sha512_block(mut l, ps[0], q[1])
+    } else {
+        sha1_block(mut l, ps[0], q[1])
+    }
+    let unit = constant(mut l, 1)
+    let next = wrap(mut l, ir.Add, q[0], unit)
+    let stride = constant(mut l, if wide { 128 } else { 64 })
+    let after = wrap(mut l, ir.Add, q[1], stride)
+    jump(mut l, head, [next, after])
+    l.cur = Some(done)
+    ret(m, c, mut l, list.new())
+    assemble(take l, mut p)
+}
+
+// Word `k` of the block at `data`, its `n` bytes read most significant first.
+fn big_endian(mut l: Lower, data: ir.ValueId, k: u64, n: u64) -> ir.ValueId {
+    let mut word = constant(mut l, 0)
+    for j in 0u64 .. n {
+        let index = constant(mut l, k * n + j)
+        let a = address(mut l, ir.ValueBase(data), [ir.Byte(index)])
+        let byte = load(mut l, a)
+        let shift = constant(mut l, 8 * (n - 1 - j))
+        let part = binary_op(mut l, ir.Shl, types.U64, byte, shift)
+        word = wrap(mut l, ir.BitOr, word, part)
+    }
+    word
+}
+
+// `x` of unsigned type `t` rotated right by `n` bits, below the type's width.
+fn rotate_right(mut l: Lower, t: u32, x: ir.ValueId, n: u64) -> ir.ValueId {
+    let down = constant(mut l, n)
+    let up = constant(mut l, types.width(t) - n)
+    let right = binary_op(mut l, ir.Shr, t, x, down)
+    let left = binary_op(mut l, ir.Shl, t, x, up)
+    wrap(mut l, ir.BitOr, right, left)
+}
+
+// RFC 3174 section 6.1: one 64-byte block at `data` compressed into the five words at
+// `state`, each holding a u32.
+fn sha1_block(mut l: Lower, state: ir.ValueId, data: ir.ValueId) {
+    let mask = constant(mut l, 0xFFFFFFFF)
+    let mut w: List[ir.ValueId] = list.new()
+    for k in 0u64 .. 16 {
+        list.push(mut w, big_endian(mut l, data, k, 4))
+    }
+    for k in 16u64 .. 80 {
+        let x = wrap(mut l, ir.BitXor, w[k - 3], w[k - 8])
+        let y = wrap(mut l, ir.BitXor, x, w[k - 14])
+        let z = wrap(mut l, ir.BitXor, y, w[k - 16])
+        list.push(mut w, rotate_right(mut l, types.U32, z, 31))
+    }
+    let mut h: List[ir.ValueId] = list.new()
+    for k in 0u32 .. 5 {
+        list.push(mut h, read_word(mut l, state, k))
+    }
+    let mut v = clone(h)
+    for k in 0u64 .. 80 {
+        let (a, b, c, d, e) = (v[0], v[1], v[2], v[3], v[4])
+        let f = if k < 20 || k >= 40 && k < 60 {
+            let cd = wrap(mut l, ir.BitXor, c, d)
+            let picked = wrap(mut l, ir.BitAnd, b, cd)
+            if k < 20 {
+                wrap(mut l, ir.BitXor, d, picked)
+            } else {
+                let both = wrap(mut l, ir.BitAnd, c, d)
+                wrap(mut l, ir.BitOr, both, picked)
+            }
+        } else {
+            let bc = wrap(mut l, ir.BitXor, b, c)
+            wrap(mut l, ir.BitXor, bc, d)
+        }
+        let key = constant(mut l, if k < 20 {
+            0x5A827999
+        } else if k < 40 {
+            0x6ED9EBA1
+        } else if k < 60 {
+            0x8F1BBCDC
+        } else {
+            0xCA62C1D6
+        })
+        let turned = rotate_right(mut l, types.U32, a, 27)
+        let s1 = wrap(mut l, ir.Add, turned, f)
+        let s2 = wrap(mut l, ir.Add, s1, e)
+        let s3 = wrap(mut l, ir.Add, s2, w[k])
+        let s4 = wrap(mut l, ir.Add, s3, key)
+        let next = wrap(mut l, ir.BitAnd, s4, mask)
+        let moved = rotate_right(mut l, types.U32, b, 2)
+        v = list.new()
+        for x in [next, a, moved, c, d] {
+            list.push(mut v, x)
+        }
+    }
+    for k in 0u64 .. 5 {
+        let sum = wrap(mut l, ir.Add, h[k], v[k])
+        let word = wrap(mut l, ir.BitAnd, sum, mask)
+        store_word(mut l, state, int.narrow(k), word)
+    }
+}
+
+// `rotate_right(x, a) ^ rotate_right(x, b) ^ third`, over u64.
+fn sigma(mut l: Lower, x: ir.ValueId, a: u64, b: u64, third: ir.ValueId) -> ir.ValueId {
+    let first = rotate_right(mut l, types.U64, x, a)
+    let second = rotate_right(mut l, types.U64, x, b)
+    let both = wrap(mut l, ir.BitXor, first, second)
+    wrap(mut l, ir.BitXor, both, third)
+}
+
+// FIPS 180-4 section 6.4.2: one 128-byte block at `data` compressed into the eight words
+// at `state`.
+fn sha512_block(mut l: Lower, state: ir.ValueId, data: ir.ValueId) {
+    let mut w: List[ir.ValueId] = list.new()
+    for k in 0u64 .. 16 {
+        list.push(mut w, big_endian(mut l, data, k, 8))
+    }
+    let six = constant(mut l, 6)
+    let seven = constant(mut l, 7)
+    for k in 16u64 .. 80 {
+        let low = binary_op(mut l, ir.Shr, types.U64, w[k - 15], seven)
+        let s0 = sigma(mut l, w[k - 15], 1, 8, low)
+        let high = binary_op(mut l, ir.Shr, types.U64, w[k - 2], six)
+        let s1 = sigma(mut l, w[k - 2], 19, 61, high)
+        let x = wrap(mut l, ir.Add, w[k - 16], s0)
+        let y = wrap(mut l, ir.Add, x, w[k - 7])
+        list.push(mut w, wrap(mut l, ir.Add, y, s1))
+    }
+    let mut h: List[ir.ValueId] = list.new()
+    for k in 0u32 .. 8 {
+        list.push(mut h, read_word(mut l, state, k))
+    }
+    let ks = sha512_constants()
+    let mut v = clone(h)
+    for k in 0u64 .. 80 {
+        let (a, b, c, e, f, g) = (v[0], v[1], v[2], v[4], v[5], v[6])
+        let e41 = rotate_right(mut l, types.U64, e, 41)
+        let big1 = sigma(mut l, e, 14, 18, e41)
+        let fg = wrap(mut l, ir.BitXor, f, g)
+        let picked = wrap(mut l, ir.BitAnd, e, fg)
+        let choose = wrap(mut l, ir.BitXor, g, picked)
+        let key = constant(mut l, ks[k])
+        let t1 = wrap(mut l, ir.Add, v[7], big1)
+        let t2 = wrap(mut l, ir.Add, t1, choose)
+        let t3 = wrap(mut l, ir.Add, t2, key)
+        let first = wrap(mut l, ir.Add, t3, w[k])
+        let a39 = rotate_right(mut l, types.U64, a, 39)
+        let big0 = sigma(mut l, a, 28, 34, a39)
+        let ab = wrap(mut l, ir.BitAnd, a, b)
+        let either = wrap(mut l, ir.BitOr, a, b)
+        let rest = wrap(mut l, ir.BitAnd, c, either)
+        let major = wrap(mut l, ir.BitOr, ab, rest)
+        let second = wrap(mut l, ir.Add, big0, major)
+        let top = wrap(mut l, ir.Add, first, second)
+        let mid = wrap(mut l, ir.Add, v[3], first)
+        v = list.new()
+        for x in [top, a, b, c, mid, e, f, g] {
+            list.push(mut v, x)
+        }
+    }
+    for k in 0u64 .. 8 {
+        let sum = wrap(mut l, ir.Add, h[k], v[k])
+        store_word(mut l, state, int.narrow(k), sum)
+    }
+}
+
+// FIPS 180-4 section 4.2.3: the SHA-512 round constants.
+fn sha512_constants() -> List[u64] {
+    [
+        0x428A2F98D728AE22, 0x7137449123EF65CD, 0xB5C0FBCFEC4D3B2F, 0xE9B5DBA58189DBBC,
+        0x3956C25BF348B538, 0x59F111F1B605D019, 0x923F82A4AF194F9B, 0xAB1C5ED5DA6D8118,
+        0xD807AA98A3030242, 0x12835B0145706FBE, 0x243185BE4EE4B28C, 0x550C7DC3D5FFB4E2,
+        0x72BE5D74F27B896F, 0x80DEB1FE3B1696B1, 0x9BDC06A725C71235, 0xC19BF174CF692694,
+        0xE49B69C19EF14AD2, 0xEFBE4786384F25E3, 0x0FC19DC68B8CD5B5, 0x240CA1CC77AC9C65,
+        0x2DE92C6F592B0275, 0x4A7484AA6EA6E483, 0x5CB0A9DCBD41FBD4, 0x76F988DA831153B5,
+        0x983E5152EE66DFAB, 0xA831C66D2DB43210, 0xB00327C898FB213F, 0xBF597FC7BEEF0EE4,
+        0xC6E00BF33DA88FC2, 0xD5A79147930AA725, 0x06CA6351E003826F, 0x142929670A0E6E70,
+        0x27B70A8546D22FFC, 0x2E1B21385C26C926, 0x4D2C6DFC5AC42AED, 0x53380D139D95B3DF,
+        0x650A73548BAF63DE, 0x766A0ABB3C77B2A8, 0x81C2C92E47EDAEE6, 0x92722C851482353B,
+        0xA2BFE8A14CF10364, 0xA81A664BBC423001, 0xC24B8B70D0F89791, 0xC76C51A30654BE30,
+        0xD192E819D6EF5218, 0xD69906245565A910, 0xF40E35855771202A, 0x106AA07032BBD1B8,
+        0x19A4C116B8D2D0C8, 0x1E376C085141AB53, 0x2748774CDF8EEB99, 0x34B0BCB5E19B48A8,
+        0x391C0CB3C5C95A63, 0x4ED8AA4AE3418ACB, 0x5B9CCA4F7763E373, 0x682E6FF3D6B2B8A3,
+        0x748F82EE5DEFB2FC, 0x78A5636F43172F60, 0x84C87814A1F0AB72, 0x8CC702081A6439EC,
+        0x90BEFFFA23631E28, 0xA4506CEBDE82BDE9, 0xBEF9A3F7B2C67915, 0xC67178F2E372532B,
+        0xCA273ECEEA26619C, 0xD186B8C721C0C207, 0xEADA7DD6CDE0EB1E, 0xF57D4F7FEE6ED178,
+        0x06F067AA72176FBA, 0x0A637DC5A2C898A6, 0x113F9804BEF90DAE, 0x1B710B35131C471B,
+        0x28DB77F523047D84, 0x32CAAB7B40C72493, 0x3C9EBE0A15C9BEBC, 0x431D67C49C100D4C,
+        0x4CC5D4BECB3E42B6, 0x597F299CFC657E2A, 0x5FCB6FAB3AD6FAEC, 0x6C44198C4A475817,
+    ]
 }
 
 // The last element of the list at `ptr`, removed, as an `Option` of `words` words.
