@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 pub mod app;
 pub mod module;
+mod prepared;
 pub mod workspace;
 
 struct Bound {
@@ -122,6 +123,9 @@ impl Designation {
             }
             return Ok(());
         }
+        if let Some(frame) = input.strip_prefix(prepared::MAGIC) {
+            return prepared::parse(frame).map(|_| ()).map_err(refusal);
+        }
         if let Some(archive) = input.strip_prefix(app::MAGIC) {
             return app::admit(archive, self.bounds).map_err(refusal);
         }
@@ -205,6 +209,9 @@ impl Designation {
     }
 
     pub fn run_admitted(&self, input: &[u8], cancelled: &AtomicBool) -> (u64, Vec<u8>) {
+        if let Some(frame) = input.strip_prefix(prepared::MAGIC) {
+            return prepared::run(self, frame, cancelled);
+        }
         if let Some(archive) = input.strip_prefix(app::MAGIC) {
             return app::run(self, archive, cancelled);
         }

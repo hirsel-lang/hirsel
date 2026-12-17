@@ -135,6 +135,7 @@ pub mod module_build;
 #[allow(non_upper_case_globals)]
 pub mod native_import;
 pub mod path_error;
+pub mod prepared;
 pub mod prof_job;
 pub mod prof_settings;
 pub mod published;

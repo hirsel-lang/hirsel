@@ -1,6 +1,7 @@
 use std::io;
 use std::path::Path;
 
+pub mod registration;
 mod release;
 pub use release::compiler_installation;
 
@@ -44,4 +45,8 @@ pub fn installed_toolchain_root(executable: &Path) -> io::Result<Option<&Path>> 
         }
     }
     Ok(None)
+}
+
+pub fn prepared_directory(root: &Path) -> std::path::PathBuf {
+    root.join(PACKAGES).join("prepared")
 }

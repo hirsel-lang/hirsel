@@ -6,22 +6,12 @@ use hirsel_core_ir::{
     release_recipe::{BodyRef, Recipe},
 };
 use hirsel_pkg::installed::registration::Registration;
-use std::{
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 mod record;
 pub use record::{Bound, Constant, Debits, Edge, GroupRow, Member, MemberRow, Supplier, encode};
 
-pub const VERSION: u32 = 9;
-
-pub fn digest(compiler: ContentHash, target: &str, bytes: &[u8]) -> ContentHash {
-    ContentHash::of_parts(
-        "hirsel.prepared-library.v9",
-        [compiler.0.as_slice(), target.as_bytes(), bytes],
-    )
-}
+pub use hirsel_core_ids::prepared::{VERSION, digest};
 
 pub struct PreparedIndex {
     pub(crate) digest: ContentHash,
@@ -207,26 +197,31 @@ impl PreparedIndex {
         image: ContentHash,
         budget: &Debit<'_>,
     ) -> Result<Self, AdmissionError> {
-        let mut file = std::fs::File::open(path)?;
-        let raw_len = file.metadata()?.len();
-        let len = usize::try_from(raw_len).map_err(|_| {
-            AdmissionError::limit_with(
-                Limit::DecodeBytes,
-                LimitContext {
-                    hash: Some(expected),
-                    used: Some(raw_len),
-                    limit: Some(budget.limit_bytes() as u64),
-                    ..Default::default()
-                },
-            )
-        })?;
-        let mut bytes = Vec::new();
-        budget.reserve(&mut bytes, len)?;
-        bytes.resize(len, 0);
-        file.read_exact(&mut bytes)?;
-        if file.read(&mut [0])? != 0 || digest(compiler, target, &bytes) != expected {
-            return Err(AdmissionError::Binding("prepared library digest"));
-        }
+        let bytes = hirsel_pkg::installed::registration::read_prepared(
+            path,
+            compiler,
+            target,
+            expected,
+            |raw_len| {
+                let len = usize::try_from(raw_len).map_err(|_| {
+                    AdmissionError::limit_with(
+                        Limit::DecodeBytes,
+                        LimitContext {
+                            hash: Some(expected),
+                            used: Some(raw_len),
+                            limit: Some(budget.limit_bytes() as u64),
+                            ..Default::default()
+                        },
+                    )
+                })?;
+                let mut bytes = Vec::new();
+                budget.reserve(&mut bytes, len)?;
+                bytes.resize(len, 0);
+                Ok::<_, AdmissionError>(bytes)
+            },
+        )?
+        .ok_or(AdmissionError::Binding("prepared library digest"))?;
+        let len = bytes.len();
         let layout = record::decode(&bytes, budget)?;
         if layout.image != image || layout.compiler != compiler || layout.target != target {
             return Err(AdmissionError::Binding("prepared library layout"));

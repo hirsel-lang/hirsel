@@ -246,10 +246,6 @@ impl<'a> Cursor<'a> {
         Ok(out)
     }
 
-    fn u16(&mut self) -> Result<u16, AdmissionError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-    }
-
     fn u32(&mut self) -> Result<u32, AdmissionError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -334,16 +330,18 @@ impl<'a> Cursor<'a> {
 /// produce: unsorted or repeated directories, out-of-range ordinals,
 /// non-monotone offsets and trailing bytes.
 pub fn decode(bytes: &[u8], budget: &Debit<'_>) -> Result<Layout, AdmissionError> {
-    let mut c = Cursor { bytes, at: 0 };
-    if c.u32()? != super::VERSION {
-        return Err(AdmissionError::Unsupported("prepared library version"));
-    }
-    let image = c.hash()?;
-    let compiler = c.hash()?;
-    let target_len = usize::from(c.u16()?);
-    let target = std::str::from_utf8(c.take(target_len)?)
-        .map_err(|_| malformed())?
-        .to_owned();
+    use hirsel_core_ids::prepared::{HeaderError, header};
+    let identity = header(bytes).map_err(|error| match error {
+        HeaderError::Version => AdmissionError::Unsupported("prepared library version"),
+        HeaderError::Layout => malformed(),
+    })?;
+    let image = identity.image;
+    let compiler = identity.compiler;
+    let target = identity.target.to_owned();
+    let mut c = Cursor {
+        bytes,
+        at: bytes.len() - identity.rows.len(),
+    };
     let mut counts = [0usize; 4];
     for count in &mut counts {
         *count = c.u32()? as usize;

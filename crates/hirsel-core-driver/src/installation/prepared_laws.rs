@@ -42,6 +42,104 @@ pub(super) fn verify(
         .unwrap();
 }
 
+fn prepared_reader(
+    root: &Path,
+    digest: ContentHash,
+    image: ContentHash,
+    published: &[u8],
+) -> impl Fn() -> u64 {
+    use hirsel_core_eval as eval;
+    let worker = root.join("bin/hirsel");
+    std::fs::create_dir(worker.parent().unwrap()).unwrap();
+    std::fs::write(&worker, []).unwrap();
+    let grant = hirsel_compiler::grant::Designation::new(
+        worker,
+        hirsel_compiler::GrantSettings::read(None, &[], 2 << 30).unwrap(),
+    );
+    let provider: eval::CompilerGrant = std::sync::Arc::new(move |op, input, _, _| {
+        assert_eq!(op, hirsel_core_ir::HostOp::CheckLibrary);
+        grant.check(input)
+    });
+    let compiler = COMPILER.0;
+    let exact = published.len() + 7;
+    let short = exact - 1;
+    let missing = io::Error::from_raw_os_error(libc::ENOENT).to_string();
+    let bytes = published
+        .iter()
+        .map(|b| format!("\\x{b:02x}"))
+        .collect::<String>();
+    let source = format!(
+        r#"
+fn read(c: Compiler) -> u64 waits {{
+    let data = match compiler.prepared_index(c, "{compiler}", "{TARGET}", "{digest}", 7, {exact}) {{
+        Ok(take data) => take data,
+        Error(PreparedDigest) => return 1,
+        Error(PreparedLayout) => return 2,
+        Error(PreparedIo(message)) => return if message == {missing:?} {{ 3 }} else {{ 99 }},
+        Error(_) => return 4,
+    }}
+    if data != b"{bytes}" {{ return 5 }}
+    let Error(PreparedBytes(used: {exact}, limit: {short})) =
+        compiler.prepared_index(c, "{compiler}", "{TARGET}", "{digest}", 7, {short}) else {{ return 6 }}
+    let Error(PreparedDigest) =
+        compiler.prepared_index(c, "{image}", "{TARGET}", "{digest}", 7, {exact}) else {{ return 7 }}
+    let Error(PreparedDigest) =
+        compiler.prepared_index(c, "{compiler}", "other", "{digest}", 7, {exact}) else {{ return 8 }}
+    let Error(PreparedDigest) =
+        compiler.prepared_index(c, "{compiler}", "{TARGET}", "{image}", 7, {exact}) else {{ return 9 }}
+    0
+}}
+"#
+    );
+    let mut request = crate::tests::request(&source, root);
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/core");
+    request.inputs.packages[0]
+        .dependencies
+        .push(crate::package("core"));
+    request
+        .inputs
+        .packages
+        .push(crate::PackageManifest::directory(&core, crate::package("core"), true).unwrap());
+    let product = crate::Driver::new(COMPILER)
+        .check(request, &mut Meter::new(false))
+        .unwrap();
+    assert!(
+        product.accepted(),
+        "{:?} {:?}",
+        product.diagnostics,
+        product.incomplete
+    );
+    let entry = hirsel_core_ir::Identity::plain(
+        hirsel_core_ids::DefPath::from_full("app@1/main/read").unwrap(),
+    );
+    let units = product
+        .units([entry.clone()], crate::InstanceLimit::fixed(65536))
+        .unwrap();
+    let (module, function) = units.joined(&entry).unwrap();
+    move || {
+        let (report, _) = eval::run_entry_with_grants(
+            std::borrow::Cow::Borrowed(&module),
+            function,
+            &[0],
+            16 << 20,
+            eval::Nans::Canonical,
+            None,
+            10_000_000,
+            &Default::default(),
+            false,
+            &[],
+            None,
+            None,
+            None,
+            Some(provider.clone()),
+        );
+        let eval::Outcome::Returned(values) = report.outcome else {
+            panic!("{:?}", report.outcome)
+        };
+        values[0]
+    }
+}
+
 #[test]
 fn installed_record_checks_the_selected_digest_and_body() {
     let prefix = tempfile::tempdir().unwrap();
@@ -73,6 +171,21 @@ fn installed_record_checks_the_selected_digest_and_body() {
         },
     );
     registration.write(prefix.path()).unwrap();
+    let path = prefix
+        .path()
+        .join("core-packages/prepared")
+        .join(digest.to_string());
+    let published = std::fs::read(&path).unwrap();
+    let read = prepared_reader(prefix.path(), digest, image, &published);
+    assert_eq!(read(), 0);
+    let mut wrong_image = Registration::read(prefix.path()).unwrap().unwrap();
+    wrong_image.prepared.get_mut(TARGET).unwrap()[0].image = digest;
+    wrong_image.write(prefix.path()).unwrap();
+    assert_eq!(read(), 2);
+    let mut restored = Registration::read(prefix.path()).unwrap().unwrap();
+    restored.prepared.get_mut(TARGET).unwrap()[0].image = image;
+    restored.write(prefix.path()).unwrap();
+    assert_eq!(read(), 0);
     let installed = Installed::at(prefix.path()).unwrap().unwrap();
     assert_eq!(installed.prepared_digest(TARGET, image), Some(digest));
     assert_eq!(
@@ -148,11 +261,8 @@ fn installed_record_checks_the_selected_digest_and_body() {
         Err(AdmissionError::Binding("unused prepared library"))
     ));
     fixture.recipe.bodies[0].body = body;
-    let path = prefix
-        .path()
-        .join("core-packages/prepared")
-        .join(digest.to_string());
     std::fs::remove_file(&path).unwrap();
+    assert_eq!(read(), 3);
     fixture.recipe.prepared[0].0[0] ^= 1;
     assert!(matches!(
         admit(&fixture.recipe),
@@ -161,7 +271,8 @@ fn installed_record_checks_the_selected_digest_and_body() {
     fixture.recipe.prepared[0] = digest;
     let mut damaged = digest.0.to_vec();
     damaged.resize(132, 0);
-    std::fs::write(path, damaged).unwrap();
+    std::fs::write(&path, damaged).unwrap();
+    assert_eq!(read(), 1);
     assert!(matches!(
         admit(&fixture.recipe),
         Err(AdmissionError::Binding("prepared library digest"))

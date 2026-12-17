@@ -13,9 +13,7 @@ use std::{
 
 pub mod registration;
 
-pub fn prepared_directory(root: &Path) -> PathBuf {
-    root.join(install_layout::PACKAGES).join("prepared")
-}
+pub use install_layout::prepared_directory;
 
 pub fn running_version() -> io::Result<&'static HirselVersion> {
     static RUNNING: LazyLock<Result<HirselVersion, String>> =
