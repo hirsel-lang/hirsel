@@ -56,6 +56,10 @@ PATH_ATTR = re.compile(r'#\[path\s*=\s*"([^"]+)"\s*\]')
 # the global allocator, so each sets its HIRSEL_MEMORY_LIMIT before any work.
 GUARD = re.compile(r'^(?:hirsel_guard::)?install!\(', re.MULTILINE)
 DOC_BLOCK = re.compile(r'^\s*//[/!]\s*```', re.MULTILINE)
+# A file module declared under `#[cfg(test)]`, with the attributes around it:
+# only a test build compiles it, so a library target leaves it out.
+ATTRIBUTED_MOD = re.compile(r'((?:#\[[^\]]*\]\s*)+)(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*;')
+CFG_TEST = re.compile(r'#\[\s*cfg\s*\(\s*test\s*\)\s*\]')
 
 
 class Source(NamedTuple):
@@ -65,6 +69,8 @@ class Source(NamedTuple):
     literals: tuple[str, ...]
     guard: bool
     doctests: bool
+    # `(name, #[path] or "")` of each `#[cfg(test)] mod name;`.
+    test_modules: tuple[tuple[str, str], ...]
 
     def signature(self) -> str:
         return json.dumps(self, separators=(',', ':'))
@@ -75,7 +81,9 @@ def scan(text: str) -> Source:
     prefixes = tuple(sorted(set(INCLUDE_CONCAT.findall(text))))
     return Source(tuple(INCLUDE.findall(text)), tuple(PATH_ATTR.findall(text)), prefixes,
                   tuple(LITERAL.findall(text)) if prefixes else (),
-                  bool(GUARD.search(text)), bool(DOC_BLOCK.search(text)))
+                  bool(GUARD.search(text)), bool(DOC_BLOCK.search(text)),
+                  tuple((name, next(iter(PATH_ATTR.findall(attrs)), ''))
+                        for attrs, name in ATTRIBUTED_MOD.findall(text) if CFG_TEST.search(attrs)))
 
 
 def decode(data: bytes, errors: str = 'strict') -> str:

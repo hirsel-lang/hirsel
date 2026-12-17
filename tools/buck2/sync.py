@@ -257,19 +257,52 @@ def guarded(crate_root: pathlib.Path) -> bool:
                if READS.is_file(target))
 
 
-def sources(root_dir: pathlib.Path, crate_root: pathlib.Path) -> Raw:
-    """A target's own directory, and the files it reaches outside it."""
+def test_only(root_dir: pathlib.Path, crate_root: pathlib.Path) -> tuple[set[pathlib.Path], set[pathlib.Path]]:
+    """What under `root_dir` only a test build compiles: each `#[cfg(test)]` file
+    module, and its module directory."""
+    files: set[pathlib.Path] = set()
+    dirs: set[pathlib.Path] = set()
+    for source in [crate_root, *READS.glob(root_dir, "**/*.rs")]:
+        source = source.resolve()
+        if source in files or any(source.is_relative_to(d) for d in dirs):
+            continue
+        own = source == crate_root or source.name == "mod.rs"
+        for name, path in READS.source(source, errors="replace").test_modules:
+            if path:
+                candidates = [(source.parent / path).resolve()]
+            else:
+                base = source.parent if own else source.with_suffix("")
+                candidates = [base / f"{name}.rs", base / name / "mod.rs"]
+            for module in candidates:
+                if READS.is_file(module) and module.resolve().is_relative_to(root_dir.resolve()):
+                    module = module.resolve()
+                    if module.name == "mod.rs":
+                        dirs.add(module.parent)
+                    else:
+                        files.add(module)
+                        dirs.add(module.with_suffix(""))
+                    break
+    return files, dirs
+
+
+def sources(root_dir: pathlib.Path, crate_root: pathlib.Path, test: bool = True) -> Raw:
+    """A target's own directory, and the files it reaches outside it. A library
+    (`test=False`) leaves out its test-only modules and what they include."""
     own = relative(root_dir)
-    seen: set[pathlib.Path] = set()
+    files, test_dirs = (set(), set()) if test else test_only(root_dir, crate_root)
+    seen = files | {p.resolve() for d in test_dirs for p in READS.glob(d, "**/*.rs")}
     found: set[str] = set()
     for path in READS.glob(root_dir, "**/*.rs"):
         found |= references(path, seen)
     found |= references(crate_root, seen)
     found.add(relative(crate_root))
+    # A file a production module still reaches stays in.
+    files = {p for p in files if relative(p) not in found}
     dirs = [own] + sorted({p.removeprefix("dir:") for p in found if p.startswith("dir:")})
     dirs = [d for d in dirs if not any(d.startswith(o + "/") for o in dirs if o != d)]
     extra = sorted(p for p in found if not p.startswith("dir:") and not any(p.startswith(d + "/") for d in dirs))
     exclude = [compiler_source.LISTS] if own == "crates/hirsel-build-inputs/src" else []
+    exclude += sorted([relative(p) for p in files] + [relative(d) + "/**" for d in test_dirs if READS.glob(d, "**/*")])
     if exclude:
         expression = f"glob({starlark([d + '/**' for d in dirs], 4)}, exclude = {starlark(exclude, 4)})"
     else:
@@ -438,7 +471,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
             attrs = dict(
                 crate=lib["name"],
                 crate_root=relative(src),
-                srcs=sources(target_dir(package_dir, src), src),
+                srcs=sources(target_dir(package_dir, src), src, test=False),
                 features=features,
                 build_script=build_script and ":" + build_script,
                 **common,
@@ -449,7 +482,9 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                 out.append("\n" + static_archive_rule(name, attrs, resolution.runtime_deps, fixture_deps, slots))
             if lib.get("test", True):
                 binary = "hirsel-intern-id-salt" if name == "hirsel-intern" else f"{name}-unittest"
-                test_attrs_for_lib = attrs | {"features": sorted(set(features) | {"id-salt"})} if name == "hirsel-intern" else attrs
+                test_attrs_for_lib = attrs | {"srcs": sources(target_dir(package_dir, src), src)}
+                if name == "hirsel-intern":
+                    test_attrs_for_lib["features"] = sorted(set(features) | {"id-salt"})
                 out.append("\n" + call("hirsel_test", name=binary, deps=test_deps,
                                         **test_attrs(binary, src), **test_attrs_for_lib))
         own = [f"//:{name}"] if lib else []
