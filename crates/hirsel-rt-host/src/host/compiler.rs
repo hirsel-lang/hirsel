@@ -108,6 +108,8 @@ struct Lane {
     queue: Mutex<Queue>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     service: hirsel_compiler::grant::Designation,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    guest_bound: bool,
 }
 
 pub(crate) struct Binding(Arc<Lane>);
@@ -128,8 +130,8 @@ core::arch::global_asm!(".hidden __hirsel_compiler_methods");
 
 #[unsafe(export_name = "__hirsel_compiler_methods")]
 static METHODS: CompilerMethods = CompilerMethods {
-    bind: |worker, file, assignments, source_pin| {
-        let binding = Binding::new(worker, file, assignments, source_pin)?;
+    bind: |worker, file, assignments, operations| {
+        let binding = Binding::new(worker, file, assignments, operations)?;
         Ok(CompilerBinding {
             handle: binding.handle(),
             _owner: binding,
@@ -150,22 +152,50 @@ static METHODS: CompilerMethods = CompilerMethods {
     abort,
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl CompilerOperations {
+    fn guest(&self) -> std::io::Result<Option<[[u8; 32]; 3]>> {
+        let pins = [
+            self.guest_executable,
+            self.guest_manifest,
+            self.guest_providers,
+        ];
+        if self.guest_role == [0; 8] && pins == [[0; 32]; 3] {
+            return Ok(None);
+        }
+        if self.guest_role != *b"guest-v1" || pins.contains(&[0; 32]) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid guest worker designation",
+            ));
+        }
+        Ok(Some(pins))
+    }
+}
+
 impl Binding {
     pub(crate) fn new(
         worker: PathBuf,
         file: Option<&std::path::Path>,
         assignments: &[&str],
-        source_pin: [u8; 32],
+        operations: &CompilerOperations,
     ) -> std::io::Result<Box<Self>> {
         #[cfg(target_os = "ios")]
         {
-            let _ = (worker, file, assignments, source_pin);
+            let _ = (worker, file, assignments, operations);
             Err(std::io::Error::other(
                 "compiler workers are unavailable on iOS",
             ))
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            let guest = operations.guest()?;
+            if guest.is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "no verified guest worker installed",
+                ));
+            }
             let memory = hirsel_rt_kernel::host::envelope::HostEnvelope::observe()?
                 .memory_limit
                 .unwrap_or(isize::MAX as u64);
@@ -182,8 +212,11 @@ impl Binding {
                     .output_bytes
                     .max(settings.check.diagnostics_bytes as u64)
                     .max(settings.evaluate.bytes.saturating_add(9)),
+                guest_bound: guest.is_some(),
                 service: hirsel_compiler::grant::Designation::with_source_pin(
-                    worker, settings, source_pin,
+                    worker,
+                    settings,
+                    operations.source_pin,
                 ),
             }))))
         }
@@ -217,6 +250,9 @@ impl Lane {
             } else if operation == crate::provider::COMPILE_MODULE {
                 self.service.admit_module_input(input.len())?;
             } else if operation == crate::provider::COMPILER_EVALUATE {
+                if !self.guest_bound {
+                    return Err((9, Vec::new()));
+                }
                 self.service.admit_evaluate_input(input)?;
             } else if source.is_none() && input.is_empty() {
                 return Err(self.service.input_limits());

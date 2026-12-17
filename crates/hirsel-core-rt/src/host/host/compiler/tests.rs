@@ -88,3 +88,69 @@ fn compiler_settings_runs_registry_validation_hook() {
     assert_ne!(binding.handle, 0);
     assert!(hirsel_rt_kernel::tasks::current_task().is_null());
 }
+
+#[test]
+fn an_unbound_compiler_refuses_guest_before_queueing() {
+    let operations = operations();
+    let binding = operations
+        .bind("/absent-hirsel-worker".into(), None, &[])
+        .unwrap();
+    let mut os = hirsel_rt_host::os::OsProvider::from_streams(None, None);
+    let provider = os.provider_with(None, Some(operations), None);
+    let mut call = Call::default();
+    let mut input = [1u64.to_le_bytes(), 32768u64.to_le_bytes()].concat();
+    let mut row = Request {
+        operation: hirsel_rt_host::provider::COMPILER_EVALUATE,
+        mode: 0,
+        handle: binding.handle,
+        site: 0,
+        path: (&raw mut call).cast(),
+        path_len: 0,
+        buffer: Buffer {
+            data: input.as_mut_ptr(),
+            len: input.len(),
+            capacity: input.capacity(),
+        },
+    };
+    // SAFETY: the designation, request and call remain live through issue.
+    let refusal = unsafe { (provider.issue)(provider.state, &mut row, 7) };
+    assert_eq!(refusal.kind, hirsel_rt_kernel::provider::STEP_DONE);
+    assert_eq!(refusal.outcome.value, 9);
+    assert!(call.reply.is_empty());
+    assert!(call.pending.is_none());
+}
+
+#[test]
+fn compiler_refuses_wrong_role_and_partial_guest_designations() {
+    use hirsel_rt_host::entry::CompilerOperations;
+    #[repr(C)]
+    struct Grant {
+        table: *const (),
+        source: [u8; 32],
+        role: [u8; 8],
+        pins: [[u8; 32]; 3],
+    }
+    // SAFETY: the C initializer starts with the linked static table address.
+    let table = unsafe { std::ptr::from_ref(operations()).cast::<*const ()>().read() };
+    let mut row = Grant {
+        table,
+        source: [1; 32],
+        role: *b"guest-v1",
+        pins: [[2; 32], [3; 32], [4; 32]],
+    };
+    let bind = |row: &Grant| {
+        // SAFETY: this is the aligned entry emitted by the launcher, live through bind.
+        let ops = unsafe { &*std::ptr::from_ref(row).cast::<CompilerOperations>() };
+        ops.bind("/absent-hirsel-worker".into(), None, &[])
+    };
+    for bad in [*b"read-src", [0; 8]] {
+        row.role = bad;
+        assert!(matches!(bind(&row), Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
+    }
+    row.role = *b"guest-v1";
+    for i in 0..3 {
+        let pin = std::mem::take(&mut row.pins[i]);
+        assert!(matches!(bind(&row), Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
+        row.pins[i] = pin;
+    }
+}
