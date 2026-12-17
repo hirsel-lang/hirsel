@@ -173,6 +173,12 @@ Each run selects a fixed span. Direction controls membership and navigation. Row
 
 **Waiting for a change.** The native client's `changed(c, sub, after, within_ms)` returns once a Batch at a version greater than `after` carries a non-empty change for `sub`: a `Complete`, a new value, or slot rows. A Batch that changes only other subscriptions does not end the wait, and the client compares no values. It returns the subscription's image as of the last Batch the client applied, so a loop passes the returned version as the next `after`. That version is the Batch's, the Place's published version, not a count per subscription: it orders with `Replied.version` from a call, so a client that wrote at version v waits for its own write with `after = v - 1`. A change the client applied before the call returns at once. The resubscribe after a reconnect delivers a `Complete`, which counts as a change. `Ended` gives `SubscriptionEnded` with the place's outcome, so a view over the session's read-set ledger (the wire `budget`, 1 MiB by default) is `Refused(Budget(Room))` naming its size and the room left, and `within_ms` passing gives `Deadline(within_ms)`.
 
+#### Application permission delivery
+
+An approved application can register one `on_permission` check with its Place. A private lifecycle delivery carries the selected `PermissionOffer`, the encoded argument and a `PermissionContext` containing the issuer, authenticated caller, session and grant identities, installation ID, installation revision, member birth, activation and generation. The holder checks the deployment and generation, the exact registered operation and codecs, the argument bound and the application's decision. A missing check or a failed check denies delivery. The check runs without grants, isolated within 65536 bytes and `DEFAULT_STEPS`.
+
+The application policy sees the original caller bytes. For Store calls the caller subject is the SHA-256 of `hirsel.app-caller.v1`, the little-endian u64 length of the issuer, the issuer and the caller bytes. The private command supports Compute, initial Query and unrecovered Transact through their registered adapters. It cannot open an ingress-only operation, acquire a grant, create a public route or substitute a different entry. A command exceeding the 65536-byte lifecycle frame limit is refused.
+
 ### 1.3 Outcomes
 
 The recording column describes recovered transact calls. H5 governs unrecovered calls.

@@ -11,6 +11,7 @@ pub type FrontRequest: codec + send =
     PlaceSlots(List[Want], WindowWant)
     | InvokeSlot(FrontExport, LocalItem)
     | ReadSlot(FrontExport, u32, Bytes)
+    | InvokePermission(PermissionContext, PermissionOffer, Bytes)
 
 pub type FrontResult: codec + send = Slots(Frame, List[Entry]) | Answer(Frame)
 
@@ -24,6 +25,7 @@ type FrontPreparation: send {
 type FrontPlan: send =
     PlacedSlots(Frame, List[Entry])
     | InvokeLocal(u64, LocalSend)
+    | Computed(u64, Outcome)
     | ReadView(PublisherPost, u32, Caller, Bytes, Bytes)
 
 fn front_registered[G: send, H: shareable + inert + send](
@@ -131,30 +133,74 @@ fn front_prepare[G: send, H: shareable + inert + send](
             )
             Ok(PlacedSlots(take welcome, take placed))
         },
+        InvokePermission(context, offer, arg) => {
+            let check = r.permission ?=> |_| Denied
+            if context.generation != d.generation
+                || d.caller != permission_caller(context)
+                || list.len(arg) > offer.args_max {
+                return Error(Denied)
+            }
+            permission_entry(r.t.exported, offer, 0) ?=> |_| Denied
+            let key = entry_key(view offer.identity, offer.args_fp, offer.result_fp, offer.recovery)
+            if !wire_origin_allows(r, key, false)
+                || option.is_none(registered_ordinal(r, key))
+                || !permission_allowed(check, context, offer, arg) {
+                return Error(Denied)
+            }
+            match offer.kind {
+                Compute => Ok(Computed(store.version(store.snapshot(db)), call(r, key, arg))),
+                Query => Ok(ReadView(
+                    share_post(publisher),
+                    1,
+                    clone(d.caller),
+                    take key,
+                    clone(arg),
+                )),
+                Transact if offer.recovery == Some(Unrecovered) => {
+                    front_local(r, d.caller, take key, arg, 1, 10000, now, op.end)
+                },
+                _ => Error(Denied),
+            }
+        },
         InvokeSlot(selected, item) => {
             let key = front_registered(r, selected, Transact)?
             if selected.recovery != Some(Unrecovered) {
                 return Error(Denied)
             }
-            let a = admitted(clone(d.caller), None, [clone(key)], now, now, 65536u64, 65536u64)
-            let deadline = validate_call(r, a, key, item.arg, int.widen(item.deadline_ms))
-                ?=> |_| Denied
-            let maximum = entry_reply_max(r, key)
-            let mut send = prepare_local_send(
-                a,
-                maximum,
+            front_local(
+                r,
+                d.caller,
                 take key,
-                clone(item.arg),
-                order.min(deadline, op.end),
+                item.arg,
+                item.id,
+                int.widen(item.deadline_ms),
+                now,
+                op.end,
             )
-            send.activation = Some(r.activation)
-            Ok(InvokeLocal(item.id, take send))
         },
         ReadSlot(selected, sub, arg) => {
             let key = front_registered(r, selected, Query)?
             Ok(ReadView(share_post(publisher), sub, clone(d.caller), take key, clone(arg)))
         },
     }
+}
+
+fn front_local[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    caller: Caller,
+    take key: Bytes,
+    arg: Bytes,
+    id: u64,
+    deadline_ms: u64,
+    now: u64,
+    end: u64,
+) -> Result[FrontPlan, places.HubError] {
+    let a = admitted(clone(caller), None, [clone(key)], now, now, 65536u64, 65536u64)
+    let deadline = validate_call(r, a, key, arg, deadline_ms) ?=> |_| Denied
+    let maximum = entry_reply_max(r, key)
+    let mut send = prepare_local_send(a, maximum, take key, clone(arg), order.min(deadline, end))
+    send.activation = Some(r.activation)
+    Ok(InvokeLocal(id, take send))
 }
 
 type FrontJob: send {
@@ -198,6 +244,20 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.HubError] waits {
     }
     match take plan {
         PlacedSlots(take welcome, take answers) => Ok(Slots(take welcome, take answers)),
+        Computed(
+            version,
+            take result,
+        ) => Ok(Answer(Batch(
+            version,
+            Holder,
+            0,
+            list.new(),
+            list.new(),
+            [LocalDone(id: 1, outcome: take result)],
+            list.new(),
+            None,
+            None,
+        ))),
         InvokeLocal(id, take send) => {
             let lease = head_lease(LifecycleHead(channel.sender(job.head))) ?=> |_| Busy
             let seed = owner_seed(lease) ?=> |_| Busy
