@@ -4,13 +4,59 @@ use super::{operations_dir, persist, private_file};
 use crate::{
     launcher::session::{Wire, Writer},
     operator::{Ask, Bounds, StackPlan},
-    operator_cli::{decision::DeployApprove, finite::Failure, request_id},
+    operator_cli::{
+        decision::DeployApprove,
+        finite::{Effect, Failure, RefusalCode},
+        request_id,
+        topology::Reason,
+    },
 };
 use hirsel_core_ids::hex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{io, path::PathBuf};
+
+pub fn with_reason(mut failure: Failure, reason: Reason) -> Failure {
+    let refusal = &mut failure.refusal;
+    if Reason::of(&refusal.message).is_none() {
+        let message = format!("{}: {}", reason.code(), refusal.message);
+        for diagnostic in &mut failure.diagnostics {
+            if diagnostic.code == refusal.code && diagnostic.message == refusal.message {
+                diagnostic.message.clone_from(&message);
+            }
+        }
+        refusal.message = message;
+    }
+    failure
+}
+
+pub fn catalog(failure: Failure, effect: Effect) -> Failure {
+    let reason = match failure.refusal.code {
+        RefusalCode::Conflict | RefusalCode::InvalidInput
+            if failure.refusal.message == "catalog identity changed" =>
+        {
+            Reason::CatalogChanged
+        }
+        RefusalCode::Conflict | RefusalCode::RegistrationMismatch => Reason::StalePlan,
+        RefusalCode::Denied if failure.refusal.message == "operator key is not enrolled" => {
+            Reason::OperatorRequired
+        }
+        RefusalCode::Unavailable | RefusalCode::Deadline | RefusalCode::Network => {
+            if effect == Effect::None {
+                Reason::NoPermittedPath
+            } else {
+                Reason::OutcomeUnknown
+            }
+        }
+        RefusalCode::InvalidReply | RefusalCode::Interrupted if effect != Effect::None => {
+            Reason::OutcomeUnknown
+        }
+        RefusalCode::ObjectStoreUnavailable => Reason::StoreUnreachable,
+        _ => return failure,
+    };
+    with_reason(failure, reason)
+}
 
 fn stale() -> Failure {
     Failure::input(
@@ -21,7 +67,7 @@ fn stale() -> Failure {
 
 fn unresolved() -> Failure {
     Failure::blocked(
-        crate::operator_cli::finite::RefusalCode::Unavailable,
+        RefusalCode::Unavailable,
         "OutcomeUnknown: restore the original parent operation and child receipts",
     )
 }
@@ -85,7 +131,13 @@ impl Parent {
 
     pub fn child_id(&self, authority: u128, index: usize, name: &str) -> Result<Vec<u8>, Failure> {
         let child = self.children.get(index).ok_or_else(stale)?;
-        if child.catalog != format!("{authority:032x}") || child.group != name {
+        if child.catalog != format!("{authority:032x}") {
+            return Err(Failure::input(
+                "approve",
+                "CatalogChanged: child belongs to a different Catalog",
+            ));
+        }
+        if child.group != name {
             return Err(stale());
         }
         request_id(Some(child.request.clone())).map_err(|_| unresolved())
@@ -133,6 +185,12 @@ impl Parent {
         stack: &str,
         desired: Option<&str>,
     ) -> Result<(), Failure> {
+        if reply["target"]["authority"] != self.children[0].catalog {
+            return Err(Failure::input(
+                "approve",
+                "CatalogChanged: review belongs to a different Catalog",
+            ));
+        }
         if reply["v"] != hirsel_envelope::SCHEMA_VERSION
             || reply["command"] != "deploy"
             || reply["result"]["stack"] != stack
@@ -147,7 +205,6 @@ impl Parent {
             || reply["operation"]["children"]
                 != serde_json::to_value(self.children()).map_err(Failure::damaged)?
             || reply["result"]["review_digest"] != self.review_digest
-            || reply["target"]["authority"] != self.children[0].catalog
         {
             return Err(stale());
         }
@@ -159,7 +216,8 @@ pub fn approval(approve: Option<&DeployApprove>) -> Result<Option<Value>, Failur
     let Some(DeployApprove::File(path)) = approve else {
         return Ok(None);
     };
-    let file = std::fs::File::open(path).map_err(Failure::io)?;
+    let file =
+        std::fs::File::open(path).map_err(|e| with_reason(Failure::io(e), Reason::StalePlan))?;
     let value: Value = serde_json::from_reader(file).map_err(|_| stale())?;
     Ok(Some(value))
 }
@@ -168,19 +226,16 @@ pub fn approved_request(
     approve: Option<&DeployApprove>,
     explicit: Option<String>,
 ) -> Result<Vec<u8>, Failure> {
-    let request = match approval(approve)? {
-        None => explicit,
-        Some(reply) => {
-            let id = reply["operation"]["request_id"]
-                .as_str()
-                .ok_or_else(stale)?;
-            if explicit.as_deref().is_some_and(|s| s != id) {
-                return Err(stale());
-            }
-            Some(id.to_owned())
-        }
+    let Some(reply) = approval(approve)? else {
+        return request_id(explicit).map_err(|e| Failure::input("request-id", e));
     };
-    request_id(request).map_err(|e| Failure::input("request-id", e))
+    let id = reply["operation"]["request_id"]
+        .as_str()
+        .ok_or_else(stale)?;
+    if explicit.as_deref().is_some_and(|s| s != id) {
+        return Err(stale());
+    }
+    request_id(Some(id.to_owned())).map_err(|_| stale())
 }
 
 pub struct Review {
@@ -216,7 +271,8 @@ impl Review {
             install.decision.clear();
         }
         for root in &mut normalized.roots {
-            let mut ask = Ask::decode(&root.begin).map_err(Failure::io)?;
+            let mut ask = Ask::decode(&root.begin)
+                .map_err(|e| with_reason(Failure::io(e), Reason::StalePlan))?;
             let (id, subject, operation, input) = match &mut ask {
                 Ask::Begin(id, p, input, ..) => (id, p, "begin", input.encode()),
                 Ask::Register(id, _, input, _, _, p, _) => (id, p, "register", input.encode()),

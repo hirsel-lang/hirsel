@@ -4,12 +4,13 @@ use super::{
     context::Target,
     conversation::{Exchange, locate},
     decision::{self, DeployApprove},
-    finite::{Envelope, Failure},
+    finite::{Effect, Envelope, Failure},
     receipt::{
         Inputs, Location, Receipt, digest,
         fleet::{self, Parent, Review},
     },
     submit::save_intent,
+    topology::Reason,
     wait::Wait,
 };
 use crate::{
@@ -42,6 +43,22 @@ pub(super) fn stack_root(begin: &Ask, dependencies: Vec<StackDependency>, job: b
     }
 }
 
+fn query(
+    target: &Target,
+    authority: u128,
+    ask: &Ask,
+    wait: Option<&Wait>,
+    effect: Effect,
+) -> Result<Answer, Failure> {
+    target
+        .query(authority, ask, wait)
+        .map_err(|e| fleet::catalog(e, effect))
+}
+
+fn refused(class: crate::operator::Class, detail: String) -> Failure {
+    fleet::catalog(Failure::authority(class, detail), Effect::None)
+}
+
 fn retained_members(
     declaration: &Declaration,
     target: &Target,
@@ -52,14 +69,24 @@ fn retained_members(
     let (Some(next), Some(previous)) = (&declaration.installation, &declaration.previous) else {
         return Ok(retained);
     };
-    let saved = match target.query(authority, &Ask::InstallationIntent(previous.clone()), wait)? {
+    let saved = match query(
+        target,
+        authority,
+        &Ask::InstallationIntent(previous.clone()),
+        wait,
+        Effect::None,
+    )? {
         Answer::InstallationIntent(saved) => saved,
-        Answer::Error(c, v) => return Err(Failure::authority(c, v)),
-        _ => return Err(Failure::damaged("expected saved installation intents")),
+        Answer::Error(c, v) => return Err(refused(c, v)),
+        _ => {
+            return Err(Failure::damaged(
+                "OutcomeUnknown: expected saved installation intents",
+            ));
+        }
     };
     let prior = saved
         .installation
-        .ok_or_else(|| Failure::damaged("missing installation"))?;
+        .ok_or_else(|| Failure::damaged("OutcomeUnknown: missing installation"))?;
     if prior.rollback.is_some()
         || next.release != prior.release
         || next.install_id != prior.install_id
@@ -69,21 +96,31 @@ fn retained_members(
     {
         return Ok(retained);
     }
-    let status = match target.query(authority, &Ask::StackStatus(previous.clone()), wait)? {
+    let status = match query(
+        target,
+        authority,
+        &Ask::StackStatus(previous.clone()),
+        wait,
+        Effect::None,
+    )? {
         Answer::StackStatus(hash, _, rows)
             if hash == *previous && rows.len() == saved.roots.len() =>
         {
             rows
         }
-        Answer::Error(c, v) => return Err(Failure::authority(c, v)),
-        _ => return Err(Failure::damaged("expected saved installation receipts")),
+        Answer::Error(c, v) => return Err(refused(c, v)),
+        _ => {
+            return Err(Failure::damaged(
+                "OutcomeUnknown: expected saved installation receipts",
+            ));
+        }
     };
     for (row, root) in status.into_iter().zip(saved.roots) {
         if row.intent_digest != root.intent_digest
             || row.intent_digest != Sha256::digest(&root.begin).as_slice()
         {
             return Err(Failure::damaged(
-                "installation receipt differs from the saved intent",
+                "OutcomeUnknown: installation receipt differs from the saved intent",
             ));
         }
         if matches!(row.phase, Some(crate::operator::Phase::Installed(..))) {
@@ -108,7 +145,9 @@ pub(super) fn submit(
     before_effects: &dyn Fn() -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let authority = target.authority()?;
-    let bounds = target.bounds(authority, wait.map(Wait::observer))?;
+    let bounds = target
+        .bounds(authority, wait.map(Wait::observer))
+        .map_err(|e| fleet::catalog(e, Effect::None))?;
     let distributed = declaration.installation.is_some();
     let mut stack_name = stack_name;
     if let Some(install) = &declaration.installation {
@@ -118,7 +157,7 @@ pub(super) fn submit(
         {
             return Err(Failure::input(
                 "installation",
-                "expected the reviewed operation and complete member set without automatic approvals",
+                "StalePlan: expected the reviewed operation and complete member set without automatic approvals",
             ));
         }
         stack_name = install.stack_name();
@@ -187,10 +226,20 @@ pub(super) fn submit(
     for (name, prior, inputs, prepared, loc, id, dependencies, job) in prepared_roots {
         let subject = match prior {
             Some(r) if issued || distributed => r.precondition()?,
-            _ => match target.query(authority, &Ask::ObserveGroup(name.clone()), wait)? {
+            _ => match query(
+                target,
+                authority,
+                &Ask::ObserveGroup(name.clone()),
+                wait,
+                Effect::None,
+            )? {
                 Answer::Precondition(p) if p.name == name => p,
-                Answer::Error(c, v) => return Err(Failure::authority(c, v)),
-                _ => return Err(Failure::damaged("expected matching group precondition")),
+                Answer::Error(c, v) => return Err(refused(c, v)),
+                _ => {
+                    return Err(Failure::damaged(
+                        "StalePlan: expected matching group precondition",
+                    ));
+                }
             },
         };
         if subject.predecessor.is_none()
@@ -261,7 +310,13 @@ pub(super) fn submit(
     }
     env.operation_mut()["children"] = json!(parent.children());
     env.operation_mut()["review_digest"] = json!(parent.review_digest);
-    before_effects()?;
+    before_effects().map_err(|e| {
+        if e.field() == Some("app") {
+            fleet::with_reason(e, Reason::StalePlan)
+        } else {
+            e
+        }
+    })?;
     for (index, receipt) in receipts {
         children[index].2.save(&receipt)?;
     }
@@ -285,14 +340,14 @@ pub(super) fn submit(
         let stage = hirsel_core_driver::app::distribution::review_digest(
             decision
                 .try_into()
-                .map_err(|_| Failure::damaged("invalid installation digest"))?,
+                .map_err(|_| Failure::damaged("StalePlan: invalid installation digest"))?,
             compiler,
             &bounds.target,
         );
         if install.decision != stage {
             return Err(Failure::input(
                 "installation",
-                "the installation differs from its reviewed plan",
+                "StalePlan: the installation differs from its reviewed plan",
             ));
         }
     }
@@ -300,22 +355,30 @@ pub(super) fn submit(
     let resume = parent.record(false)?;
     // The deploy idle window starts after the local durability barrier.
     wait.map(Wait::restart).transpose()?;
-    env.outcome.effect = super::finite::Effect::Possible;
+    if resume {
+        env.outcome.effect = Effect::Possible;
+    }
     eprintln!("stack request {}", hex::encode(request));
     env.operation_mut()["revision"] = json!(hex::encode(&expected));
     env.operation_mut()["reconciling"] = json!(resume);
     let reconciled = if resume {
-        match target.query(authority, &Ask::StackStatus(expected.clone()), wait)? {
+        match query(
+            target,
+            authority,
+            &Ask::StackStatus(expected.clone()),
+            wait,
+            Effect::Possible,
+        )? {
             Answer::StackStatus(hash, true, rows)
                 if hash == expected && rows.len() == children.len() =>
             {
                 Some(rows)
             }
             Answer::Error(crate::operator::Class::UnknownRequest, _) => None,
-            Answer::Error(c, v) => return Err(Failure::authority(c, v)),
+            Answer::Error(c, v) => return Err(refused(c, v)),
             _ => {
                 return Err(Failure::damaged(
-                    "expected the original current stack revision",
+                    "OutcomeUnknown: expected the original current stack revision",
                 ));
             }
         }
@@ -325,7 +388,24 @@ pub(super) fn submit(
     let (digest, status) = if let Some(rows) = reconciled {
         (expected, rows)
     } else {
-        let digest = match target.query(authority, &Ask::StackSave(revision), wait)? {
+        let answer = {
+            if let Some(wait) = wait {
+                wait.remaining()?;
+            }
+            let mut connection = target
+                .open(authority, wait.map(Wait::observer))
+                .map_err(|e| fleet::catalog(e, env.outcome.effect))?;
+            env.outcome.effect = Effect::Possible;
+            target
+                .send(&mut connection, authority, &Ask::StackSave(revision))
+                .map_err(|e| fleet::catalog(e, Effect::Possible))?;
+            connection
+                .recv()
+                .map_err(Failure::io)
+                .and_then(|a| a.ok_or_else(Failure::disconnected))
+                .map_err(|e| fleet::catalog(e, Effect::Possible))?
+        };
+        let digest = match answer {
             Answer::AlreadyAt {
                 recipe,
                 desired_digest,
@@ -368,19 +448,33 @@ pub(super) fn submit(
             Answer::StackSaved(hash) if hash == expected => hash,
             Answer::Error(c, v) => {
                 env.outcome.effect = super::finite::Effect::None;
-                return Err(Failure::authority(c, v));
+                return Err(refused(c, v));
             }
-            _ => return Err(Failure::damaged("expected stack revision digest")),
+            _ => {
+                return Err(Failure::damaged(
+                    "OutcomeUnknown: expected stack revision digest",
+                ));
+            }
         };
 
-        let status = match target.query(authority, &Ask::StackStatus(digest.clone()), wait)? {
+        let status = match query(
+            target,
+            authority,
+            &Ask::StackStatus(digest.clone()),
+            wait,
+            Effect::Possible,
+        )? {
             Answer::StackStatus(hash, true, rows)
                 if hash == digest && rows.len() == children.len() =>
             {
                 rows
             }
-            Answer::Error(c, v) => return Err(Failure::authority(c, v)),
-            _ => return Err(Failure::damaged("expected the current stack revision")),
+            Answer::Error(c, v) => return Err(refused(c, v)),
+            _ => {
+                return Err(Failure::damaged(
+                    "OutcomeUnknown: expected the current stack revision",
+                ));
+            }
         };
         (digest, status)
     };
@@ -391,7 +485,7 @@ pub(super) fn submit(
             || hex::encode(&row.intent_digest) != intent.intent_digest
         {
             return Err(Failure::damaged(
-                "stack receipt differs from the saved intent",
+                "OutcomeUnknown: stack receipt differs from the saved intent",
             ));
         }
     }
@@ -430,7 +524,8 @@ pub(super) fn submit(
             wait,
             plan,
         }
-        .run(&ask, &mut child)?;
+        .run(&ask, &mut child)
+        .map_err(|e| fleet::catalog(e, child.outcome.effect))?;
         if let Some(approve) = approve.filter(|_| approved.is_none()) {
             decision::auto_approve(
                 target,

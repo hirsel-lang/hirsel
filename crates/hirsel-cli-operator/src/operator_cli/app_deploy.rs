@@ -159,14 +159,17 @@ impl Review {
         let authority = live.target.authority()?;
         let bounds = live
             .target
-            .bounds(authority, live.wait.map(Wait::observer))?;
+            .bounds(authority, live.wait.map(Wait::observer))
+            .map_err(|e| super::receipt::fleet::catalog(e, super::finite::Effect::None))?;
         let mut verified = Vec::new();
         for (key, recipe) in &inputs.recipes {
             let (_, upload, _, _) = inputs.attested_submission(recipe, &[], &bounds)?;
             if upload.is_some_and(|u| u.recipe.launch.target != bounds.target) {
                 return Err(Failure::input(
                     "target",
-                    format!("recipe {key}: attested recipe cannot run on the selected host"),
+                    format!(
+                        "NoEligibleTarget: recipe {key}: attested recipe cannot run on the selected host"
+                    ),
                 ));
             }
             verified.push(key.clone());

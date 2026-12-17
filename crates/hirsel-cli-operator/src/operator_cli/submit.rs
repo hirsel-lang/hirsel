@@ -66,11 +66,11 @@ impl Inputs {
                 &Bindings::Keyed(self.recipes.clone()),
                 &self.settings,
             )?
-            .ok_or_else(|| Failure::input("front", "missing reviewed App"))?;
+            .ok_or_else(|| Failure::input("front", "StalePlan: missing reviewed App"))?;
             let member = self
                 .member
                 .as_deref()
-                .ok_or_else(|| Failure::input("front", "missing reviewed member"))?;
+                .ok_or_else(|| Failure::input("front", "StalePlan: missing reviewed member"))?;
             review
                 .declaration(&self.settings)?
                 .group(member)
@@ -95,7 +95,9 @@ impl Inputs {
             .map(|text| {
                 hex::decode(text)
                     .and_then(|bytes| AssetManifest::decode(&bytes).ok())
-                    .ok_or_else(|| Failure::input("receipt", "invalid saved rollback assets"))
+                    .ok_or_else(|| {
+                        Failure::input("receipt", "OutcomeUnknown: invalid saved rollback assets")
+                    })
             })
             .transpose()
     }
@@ -110,7 +112,7 @@ impl Inputs {
         {
             return Err(Failure::input(
                 "recipe",
-                "recipe differs from the declared member",
+                "StalePlan: recipe differs from the declared member",
             ));
         }
         let recipe = self.recipe.as_deref().or(declaration.recipe.as_deref());
@@ -219,7 +221,7 @@ impl Inputs {
             if source.manifest_digest != Some(declaration.manifest_digest) {
                 return Err(Failure::input(
                     "manifest",
-                    "package declaration changed during capture",
+                    "StalePlan: package declaration changed during capture",
                 ));
             }
             registration.packages.extend(
@@ -236,7 +238,7 @@ impl Inputs {
             if u.recipe.launch.target != bounds.target {
                 return Err(Failure::input(
                     "target",
-                    "attested recipe cannot run on the selected host",
+                    "NoEligibleTarget: attested recipe cannot run on the selected host",
                 ));
             }
             let attested = u
@@ -255,7 +257,7 @@ impl Inputs {
             if attested != declaration.sealed {
                 return Err(Failure::input(
                     "grants",
-                    "sealed Secret bindings differ from the attested recipe",
+                    "StalePlan: sealed Secret bindings differ from the attested recipe",
                 ));
             }
             if let Some(missing) = approvals.check(&u.recipe) {
@@ -305,14 +307,15 @@ pub fn deploy(compiler: hirsel_core_ids::CompilerIdentity, req: Request<O>) -> i
     env.contract = super::finite::ContractMode::Submit;
     env.rerun = Some(req.rerun());
     if let Err(error) = submit(compiler, req, &mut env) {
-        let usage = error.field() == Some("manifest");
+        let usage = error.field() == Some("manifest")
+            && super::topology::Reason::of(&error.refusal.message).is_none();
         env.fail(error);
-        super::topology::explain(&mut env);
         if usage {
             return env.render_usage_error(json);
         }
     }
     super::topology::children_text(&mut env);
+    super::topology::explain(&mut env);
     env.render(json)
 }
 #[cfg(test)]
@@ -715,7 +718,7 @@ fn submit(
     {
         return Err(Failure::input(
             "request-id",
-            "request ID already names another intent",
+            "StalePlan: request ID already names another intent",
         ));
     }
     let mut historical_subject = None;
@@ -810,7 +813,10 @@ fn submit(
         }
     };
     if incarnation.is_some_and(|id| id != subject.generation) {
-        return Err(Failure::input("group", "group incarnation changed"));
+        return Err(Failure::input(
+            "group",
+            "StalePlan: group incarnation changed",
+        ));
     }
     if subject.name != name || rollback.is_some() && subject.predecessor.is_none() {
         return Err(Failure::input(

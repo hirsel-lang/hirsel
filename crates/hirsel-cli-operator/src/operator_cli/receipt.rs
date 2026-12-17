@@ -58,11 +58,12 @@ impl Location {
         let Some(file) = private_file(&self.path)? else {
             return Ok(None);
         };
-        let r: Receipt = serde_json::from_reader(file).map_err(|e| Failure::input("receipt", e))?;
+        let r: Receipt = serde_json::from_reader(file)
+            .map_err(|e| Failure::input("receipt", format!("OutcomeUnknown: {e}")))?;
         if self.id != r.id {
             return Err(Failure::input(
                 "receipt",
-                "receipt names a different operation",
+                "OutcomeUnknown: receipt names a different operation",
             ));
         }
         Ok(Some(r))
@@ -79,7 +80,7 @@ impl Location {
                 } else {
                     Err(Failure::input(
                         "request-id",
-                        "request ID already names another intent",
+                        "StalePlan: request ID already names another intent",
                     ))
                 }
             }
@@ -139,7 +140,7 @@ impl Receipt {
     pub fn precondition(&self) -> Result<Precondition, Failure> {
         hex::decode(&self.subject)
             .and_then(|b| Precondition::decode(&b).ok())
-            .ok_or_else(|| Failure::input("receipt", "invalid stored precondition"))
+            .ok_or_else(|| Failure::input("receipt", "OutcomeUnknown: invalid stored precondition"))
     }
 }
 
@@ -157,7 +158,10 @@ fn private_file(path: &std::path::Path) -> Result<Option<fs::File>, Failure> {
     let meta = file.metadata().map_err(Failure::io)?;
     if !meta.is_file() || meta.uid() != crate::operator::operator_uid() || meta.mode() & 0o077 != 0
     {
-        return Err(Failure::input("receipt", "untrusted intent receipt"));
+        return Err(Failure::input(
+            "receipt",
+            "OutcomeUnknown: untrusted intent receipt",
+        ));
     }
     Ok(Some(file))
 }

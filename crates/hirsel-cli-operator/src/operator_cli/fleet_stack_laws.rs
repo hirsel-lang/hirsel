@@ -1,4 +1,80 @@
 use super::MockHost;
+use crate::operator_cli::{
+    finite::{Envelope, Failure},
+    topology,
+};
+
+fn blocker(mut env: Envelope, failure: Failure, reason: &str, action: &str) {
+    let message = failure.to_string();
+    assert!(message.starts_with(&format!("{reason}: ")), "{message}");
+    assert_eq!(failure.diagnostics[0].message, message);
+    let exit = failure.exit_code();
+    env.fail(failure);
+    topology::children_text(&mut env);
+    topology::explain(&mut env);
+    assert_eq!(env.exit, exit);
+    assert_eq!(
+        serde_json::to_value(&env).unwrap()["error"]["message"],
+        message
+    );
+    assert!(env.human().contains(&format!("blocker {reason}: {action}")));
+}
+
+#[test]
+fn fleet_refusal_distinguishes_contact_and_operator_from_recovery() {
+    use crate::operator::{Answer, Ask, Class};
+    let host = MockHost::new();
+    let app = host.stack(&[("seat".into(), host.recipe("seat", 0).to_string())]);
+    for (before_save, answer, reason, action) in [
+        (
+            false,
+            None,
+            "NoPermittedPath",
+            "approve a network or transit profile",
+        ),
+        (
+            true,
+            None,
+            "NoPermittedPath",
+            "approve a network or transit profile",
+        ),
+        (
+            false,
+            Some(Answer::Catalog(host.hi, host.lo ^ 1)),
+            "CatalogChanged",
+            "plan again",
+        ),
+        (
+            false,
+            Some(Answer::Error(
+                Class::Denied,
+                "operator key is not enrolled".into(),
+            )),
+            "OperatorRequired",
+            "authenticate as an enrolled operator",
+        ),
+    ] {
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| host.deploy_and_wake(&app, &[]));
+            if before_save {
+                host.existing("seat");
+            }
+            let (mut socket, _) = host.listener.accept().unwrap();
+            assert_eq!(MockHost::read_ask(&mut socket).0, Ask::Identify);
+            if let Some(reply) = answer {
+                MockHost::write_ans(&mut socket, reply);
+            }
+            drop(socket);
+            let (env, result) = client.join().unwrap();
+            assert!(host.try_accept().is_none());
+            assert_eq!(
+                env.outcome.effect,
+                crate::operator_cli::finite::Effect::None
+            );
+            blocker(env, result.unwrap_err(), reason, action);
+        });
+    }
+}
 
 #[test]
 fn fleet_preview_never_submits_and_changed_review_cannot_apply() {
@@ -48,8 +124,8 @@ fn fleet_preview_never_submits_and_changed_review_cannot_apply() {
                 }),
             );
         }
-        let failure = client.join().unwrap().1.unwrap_err();
-        assert!(failure.to_string().contains("StalePlan"), "{failure}");
+        let (env, result) = client.join().unwrap();
+        blocker(env, result.unwrap_err(), "StalePlan", "plan again");
     });
     app.bound[0].1 = original;
     std::thread::scope(|scope| {
@@ -66,12 +142,9 @@ fn fleet_preview_never_submits_and_changed_review_cannot_apply() {
         );
         let (env, result) = client.join().unwrap();
         assert!(host.try_accept().is_none());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("independent refusal")
-        );
+        let failure = result.unwrap_err();
+        assert_eq!(failure.to_string(), "StalePlan: independent refusal");
+        blocker(env.clone(), failure, "StalePlan", "plan again");
         assert_eq!(
             env.outcome.effect,
             crate::operator_cli::finite::Effect::None
@@ -120,7 +193,8 @@ fn fleet_lost_child_reconciles_before_another_submission() {
             review.finish()
         };
         let approved = review(42, &bounds, &b);
-        assert!(approved.child_id(41, 1, "beta").is_err());
+        let wrong_catalog = approved.child_id(41, 1, "beta").unwrap_err();
+        assert!(wrong_catalog.to_string().starts_with("CatalogChanged: "));
         assert_eq!(approved.child_id(42, 1, "beta").unwrap().len(), 16);
         assert_ne!(
             approved.review_digest,
@@ -201,7 +275,12 @@ fn fleet_lost_child_reconciles_before_another_submission() {
         ));
         drop(socket); // The commit survived, the reply did not.
         let (env, result) = client.join().unwrap();
-        assert!(result.is_err());
+        blocker(
+            env.clone(),
+            result.unwrap_err(),
+            "OutcomeUnknown",
+            "resume with the original --request-id",
+        );
         assert!(host.try_accept().is_none());
         let children = &env.operation.as_ref().unwrap()["children"];
         assert_eq!(children[0]["request"], hex::encode(&rows[0].request));
