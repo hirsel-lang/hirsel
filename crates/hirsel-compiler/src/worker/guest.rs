@@ -317,19 +317,46 @@ impl Capture for Transfer<'_> {
 // An adversarial transport peer. Only the argument changes between calls,
 // so a successful but torn replacement competes with the same accepted file.
 pub(crate) fn check_custody(mut caps: Caps) {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::ExitStatusExt;
     const PEER: &[u8] = br#"#!/usr/bin/python3 -S
-import os, struct, sys
+import errno, os, stat, struct, sys
 assert sys.argv[1:] == ["__evaluate-guest"]
 assert not any(k.startswith("HIRSEL_GUEST_") for k in os.environ)
+streams = [os.fstat(fd) for fd in (0, 1, 2)]
+assert all(stat.S_ISFIFO(s.st_mode) for s in streams)
+def closed(fd):
+    try:
+        os.fstat(fd)
+    except OSError as e:
+        assert e.errno == errno.EBADF
+    else:
+        raise AssertionError(f"inherited supervisor descriptor {fd}")
+if sys.platform == "linux":
+    assert len({(s.st_dev, s.st_ino) for s in streams}) == 3
+    closed(3)
+    try:
+        os.listdir(os.path.dirname(sys.argv[0]))
+    except OSError as e:
+        assert e.errno == errno.EACCES
+    else:
+        raise AssertionError("supervisor store is visible")
 b = sys.stdin.buffer.read()
-n, = struct.unpack_from("<Q", b, 16)
+raw, diagnostics, n = struct.unpack_from("<QQQ", b)
 m, = struct.unpack_from("<Q", b, 40)
 limit, accepted = struct.unpack_from("<QQ", b, 24 + n)
+assert n == 56 + m and n <= raw
 assert limit == 64 and len(b) == 40 + n + accepted
 assert accepted in (0, 64)
-sys.stdout.buffer.write(b[48:48+m])
+if n == raw:
+    assert accepted == limit and b[-32:] == bytes([1]) * 32
+    if sys.platform == "linux":
+        closed(struct.unpack_from("<i", b, 48)[0])
+    assert b[52:48+m] == b"x" * (m-4)
+    sys.stdout.buffer.write(struct.pack("<QBQQ", 9, 12, 10, 0))
+else:
+    sys.stdout.buffer.write(b[48:48+m])
 "#;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("worker");
@@ -410,6 +437,17 @@ sys.stdout.buffer.write(b[48:48+m])
         assert_eq!(fs::metadata(&target).unwrap().ino(), inode);
         assert_eq!(fs::read(&target).unwrap(), initial);
     };
+    let (mut reader, _) = owner.accepted(key, 64).unwrap();
+    let mut exact = vec![b'x'; caps.input_bytes as usize - empty.len()];
+    exact[..4].copy_from_slice(&reader.as_raw_fd().to_le_bytes());
+    let received = send(&exact).unwrap();
+    assert!(received.status.success(), "{:?}", received.diagnostics);
+    assert_eq!(received.bytes, b"\x0c\x0a\0\0\0\0\0\0\0");
+    preserved();
+    exact.push(0);
+    assert_eq!(send(&exact).err(), Some(Refusal::Limit(Limit::Input)));
+    preserved();
+    assert!(owner.accepted(key, 63).is_none());
     let mut damaged = next.clone();
     damaged[63] ^= 1;
     for record in [damaged, image(ContentHash([9; 32]), &[2; 32])] {
@@ -460,7 +498,6 @@ sys.stdout.buffer.write(b[48:48+m])
         }
         preserved();
     }
-    let (mut reader, _) = owner.accepted(key, 64).unwrap();
     let failed = b"\x0e\x03\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0x";
     assert_eq!(send(&frame(failed, &next)).unwrap().bytes, failed);
     assert_eq!(fs::read(&target).unwrap(), next);
