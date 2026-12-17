@@ -55,7 +55,7 @@ impl Registry {
         hirsel_compiler::check_library::seal_worker()
             .map_err(|e| Failure::Unavailable(e.to_string()))?;
         let run = hirsel_core_eval::validate::prepare_program(
-            "hirsel.registry-check.v2",
+            "hirsel.registry-check.v3",
             self.program,
             self.digest,
         )
@@ -151,14 +151,10 @@ impl Registry {
         }
         encoding::write_fixed_vec(&mut input, &history.len()).map_err(input_failure)?;
         for row in history {
-            let canonical = hirsel_pkg::origin::Origin::parse(&row.origin)
-                .map(|origin| origin.to_string())
-                .unwrap_or_default();
             encoding::write_fixed_vec(
                 &mut input,
                 &(
                     history_text(&row.origin),
-                    canonical,
                     history_text(&row.identity),
                     history_text(&row.version),
                     row.root.to_string(),

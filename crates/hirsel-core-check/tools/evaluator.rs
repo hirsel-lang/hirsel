@@ -90,6 +90,7 @@ fn main() -> io::Result<()> {
     ];
     let (worker, entry);
     let (domain, roots): (Option<&str>, &[&str]) = if program == "registry" {
+        packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
         packages.insert(
             0,
             modules(
@@ -100,11 +101,11 @@ fn main() -> io::Result<()> {
                     ("closure", "manifest"),
                     ("reply", "manifest"),
                 ],
-                &["core", "hirsel.ai/source"],
+                &["core", "std", "hirsel.ai/source"],
             ),
         );
         (
-            Some("hirsel.registry-check.v2"),
+            Some("hirsel.registry-check.v3"),
             &["hirsel.ai/registry_check@1/manifest/worker"],
         )
     } else if program == "evaluator" {

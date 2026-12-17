@@ -299,5 +299,9 @@ def publish_workers(compiler, kit, work):
                 ("registry.manifest", "registry-check/reply")]
     for group in (work / "worker-groups").read_text().splitlines():
         names = [line.split(" ", 1) for line in (work / f"{group}.units").read_text().splitlines()]
-        with_source(compiler, kit, [*registry, *names], (work / f"{group}.hirsel").read_bytes(),
+        if group != "graph":
+            if ["std.net", "net"] not in names:
+                names.append(["std.net", "net"])
+            names = [*registry, *names]
+        with_source(compiler, kit, names, (work / f"{group}.hirsel").read_bytes(),
                     work / f"published-{group}")
