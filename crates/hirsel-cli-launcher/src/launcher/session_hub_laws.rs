@@ -24,6 +24,10 @@ fn hub_lifecycle_literal_frames() {
     });
     for (command, literal) in [
         (
+            HostCommand::AppDelivery(ticket, 8, b"ab".to_vec()),
+            "24000000000102030405060708090a0b0c0d0e0f11000000000000000800000000000000020000006162",
+        ),
+        (
             HostCommand::FrontCall(FrontCall {
                 ticket,
                 slot: "ask".into(),

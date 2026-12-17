@@ -656,3 +656,106 @@ fn policy_receipt_requires_the_selected_hub_and_the_exact_physical_cut() {
             )))
     );
 }
+
+#[test]
+fn app_sequence_cannot_release_an_unrelated_front_connection() {
+    use crate::launcher::session::{HostCommand, HostReply, HubTicket};
+    let mut rig = laws::rig(&[]);
+    let mut route = route();
+    route.birth = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+    assert!(matches!(
+        rig.ask(Request::Bind(
+            route.group(),
+            "127.0.0.1:0".into(),
+            String::new()
+        ))
+        .as_slice(),
+        [Event::Bound(..)]
+    ));
+    let host = &mut rig.launcher;
+    host.register_front(route.clone(), 4).unwrap();
+    select(host, &route, 7);
+    let mut received = Vec::new();
+    host.supervisor.fronts.protected_notice(
+        9,
+        300,
+        2,
+        route.birth.as_bytes().to_vec(),
+        &mut received,
+    );
+    let [ChildNotice::Event(Event::Front(FrontEvent::FrontOpening(id, _, _)))] = &received[..]
+    else {
+        panic!("missing opening");
+    };
+    let id = *id;
+    host.reserve_ingress(id, route.clone(), 17, 7);
+    assert_eq!(
+        host.take_events(),
+        [Event::Front(FrontEvent::FrontReserved(id))]
+    );
+    let ticket = HubTicket {
+        session: [9; 16],
+        sequence: id,
+    };
+    let target = Child {
+        group: laws::group(),
+        role: Role::Serving(1),
+    };
+    let events = host.ask_request(Request::Command(
+        target.clone(),
+        HostCommand::AppDelivery(ticket, u64::MAX, vec![1]),
+    ));
+    host.classify_ingress(id, 17, selection(7));
+    assert_eq!(
+        host.take_events(),
+        [Event::Front(FrontEvent::FrontClassified(id))]
+    );
+    assert_eq!(
+        events,
+        [Event::Placed(
+            target,
+            HostReply::CallAnswer(ticket, vec![5])
+        )]
+    );
+    let front = HubTicket {
+        sequence: id + 1,
+        ..ticket
+    };
+    let holder = Child {
+        group: route.group(),
+        role: Role::Serving(7),
+    };
+    let events = host.ask_request(Request::Command(
+        holder.clone(),
+        HostCommand::FrontDelivery(id, front, u64::MAX, vec![2]),
+    ));
+    assert_eq!(
+        events,
+        [Event::Placed(holder, HostReply::CallAnswer(front, vec![4]))]
+    );
+}
+
+#[test]
+fn unknown_front_delivery_refuses_the_ticket() {
+    use crate::launcher::session::{HostCommand, HostReply, HubTicket};
+    let mut rig = laws::rig(&[]);
+    let ticket = HubTicket {
+        session: [9; 16],
+        sequence: 1,
+    };
+    let target = Child {
+        group: laws::group(),
+        role: Role::Serving(1),
+    };
+    let events = rig.ask(Request::Command(
+        target.clone(),
+        HostCommand::FrontDelivery(1, ticket, u64::MAX, vec![1]),
+    ));
+    assert_eq!(
+        events,
+        [Event::Placed(
+            target,
+            HostReply::CallAnswer(ticket, vec![4])
+        )]
+    );
+}

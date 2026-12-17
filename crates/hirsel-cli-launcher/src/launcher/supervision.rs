@@ -640,7 +640,10 @@ impl ChildSupervisor {
         if conn.closed {
             return matches!(
                 command,
-                HostCommand::HubCall(_) | HostCommand::FrontCall(..)
+                HostCommand::HubCall(_)
+                    | HostCommand::FrontCall(..)
+                    | HostCommand::AppDelivery(..)
+                    | HostCommand::FrontDelivery(..)
             );
         }
         let front_delivered = front_pending && !conn.offering_front();

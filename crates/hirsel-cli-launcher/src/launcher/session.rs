@@ -137,6 +137,7 @@ pub enum HostCommand {
     ExecutionPin(Vec<u8>),
     FrontCall(FrontCall),
     FrontDelivery(u64, HubTicket, u64, Vec<u8>),
+    AppDelivery(HubTicket, u64, Vec<u8>),
     FrontPolicy(HubTicket, u64, FrontPolicyCut),
 }
 

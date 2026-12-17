@@ -247,3 +247,63 @@ fn unavailable_fork_holder_preserves_each_attempt() {
         );
     }
 }
+
+#[test]
+fn app_delivery_without_front_returns_the_exact_hub_answer() {
+    let target = serving(1);
+    let ticket = HubTicket {
+        session: [8; 16],
+        sequence: 17,
+    };
+    let lost = HubTicket {
+        sequence: 18,
+        ..ticket
+    };
+    let command = |t: HubTicket| HostCommand::AppDelivery(t, u64::MAX, b"app".to_vec());
+    let mut frame = Vec::new();
+    for t in [ticket, lost] {
+        session::write_frame(&mut frame, &command(t)).unwrap();
+    }
+    let answer = HostReply::CallAnswer(ticket, vec![0, 14, 0, 0]);
+    let mut reply = Vec::new();
+    session::write_frame(&mut reply, &answer).unwrap();
+    let octal: String = reply.iter().map(|b| format!("\\{b:03o}")).collect();
+    let script = format!(
+        "head -c {} <&4 > received\nprintf '{octal}' >&4",
+        frame.len()
+    );
+    let mut rig = rig(&[&script]);
+    rig.bind();
+    rig.ask(launch(0, Mode::Serving(1, serve(1, None))));
+    let invalid = HubTicket {
+        sequence: 16,
+        ..ticket
+    };
+    assert_eq!(
+        rig.ask(Request::Command(
+            target.clone(),
+            HostCommand::FrontDelivery(ticket.sequence, invalid, u64::MAX, b"front".to_vec())
+        )),
+        [Event::Placed(
+            target.clone(),
+            HostReply::CallAnswer(invalid, vec![4])
+        )]
+    );
+    let mut events = rig.ask(Request::Command(target.clone(), command(ticket)));
+    events.extend(rig.ask(Request::Command(target.clone(), command(lost))));
+    if !ended(&events, &target) {
+        events.extend(rig.until(|events| ended(events, &target)));
+    }
+    assert_eq!(fs::read(rig.work().join("received")).unwrap(), frame);
+    assert!(
+        events.contains(&Event::Placed(target.clone(), answer)),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&Event::Placed(
+            target,
+            HostReply::CallAnswer(lost, vec![24])
+        )),
+        "{events:?}"
+    );
+}

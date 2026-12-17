@@ -705,9 +705,9 @@ impl<I: Images> Launcher<I> {
             Request::PlaceFound(key, finding) => self.supervisor.found_place(&key, finding.word()),
             Request::StartLink(listen, node, incarnation, roster) => {
                 let routed = self.controller.is_none() && self.supervisor.has_ingress();
-                let failed = self
-                    .link
-                    .start(&self.poll, &listen, node, incarnation, &roster, routed);
+                let failed =
+                    self.link
+                        .start(&self.poll, &listen, node, incarnation, &roster, routed);
                 self.session.extend(failed);
             }
             Request::EdgeRoutes(table) => self.supervisor.set_edge_routes(table),
@@ -772,12 +772,6 @@ impl<I: Images> Launcher<I> {
         }
         if let Some(reply) = self.capture_request(&child, command) {
             self.emit(Event::Placed(child, reply));
-            return;
-        }
-        if let HostCommand::FrontDelivery(id, _, _, arg) = command
-            && !self.dispatch_ingress(*id, &child, arg)
-        {
-            self.release_ingress(*id);
             return;
         }
         if let Some(ask) = hub_calls::Ask::of(command) {

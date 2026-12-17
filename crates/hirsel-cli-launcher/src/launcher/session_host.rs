@@ -372,6 +372,12 @@ impl Wire for HostCommand {
                 w.u32(21);
                 w.bytes(ask);
             }
+            Self::AppDelivery(ticket, end, arg) => {
+                w.u32(36);
+                ticket.put(w);
+                w.u64(*end);
+                w.bytes(arg);
+            }
             Self::FrontPolicy(ticket, end, cut) => {
                 w.u32(35);
                 ticket.put(w);
@@ -514,6 +520,7 @@ impl Wire for HostCommand {
             }
             21 => Self::RegistryCountsRelease(r.bytes()?),
             33 => Self::FrontCall(FrontCall::get(r)?),
+            36 => Self::AppDelivery(HubTicket::get(r)?, r.u64()?, r.bytes()?),
             35 => Self::FrontPolicy(HubTicket::get(r)?, r.u64()?, FrontPolicyCut::get(r)?),
             34 => Self::FrontDelivery(r.u64()?, HubTicket::get(r)?, r.u64()?, r.bytes()?),
             22 => Self::HubCall(HubCall::get(r)?),

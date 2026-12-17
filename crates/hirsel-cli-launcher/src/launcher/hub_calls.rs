@@ -30,7 +30,8 @@ impl Ask {
                 end_ns: *end_ns,
                 frame: 36,
             }),
-            HostCommand::FrontDelivery(_, ticket, end_ns, arg) => Some(Self {
+            HostCommand::AppDelivery(ticket, end_ns, arg)
+            | HostCommand::FrontDelivery(_, ticket, end_ns, arg) => Some(Self {
                 ticket: *ticket,
                 arg: arg.len(),
                 end_ns: *end_ns,
@@ -166,6 +167,12 @@ impl<I: Images> Launcher<I> {
             Admission::Ignore => return,
             Admission::Refuse(tag) => tag,
             Admission::Forward => {
+                if let HostCommand::FrontDelivery(id, _, _, arg) = command
+                    && !self.dispatch_ingress(*id, &child, arg)
+                {
+                    self.release_ingress(*id);
+                    return self.hub_answer(child, call.ticket, vec![4]);
+                }
                 let allowed = if let HostCommand::FrontPolicy(_, _, cut) = command {
                     if self.front_policy_ready(&child, cut) {
                         self.hub_calls.flights.get_mut(&call.ticket).unwrap().policy =
