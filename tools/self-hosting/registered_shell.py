@@ -129,6 +129,9 @@ def check_capabilities(compiler, kit, work):
         raise SystemExit("directory rename moved the wrong entry")
     if not ((child / "aim").is_symlink() and (child / "taken").is_dir() and (child / "file").is_file()):
         raise SystemExit("a refused directory rename changed its operands")
+    made = child / "made"
+    if (made.lstat().st_mode & 0o7777, (made / "inner").is_dir(), (child / "other").exists()) != (0o700, True, False):
+        raise SystemExit("directory creation made the wrong entries")
     root.rename(cwd / "moved")
     refused = run("never")
     if refused.returncode != 103 or refused.stdout or (cwd / "moved/child/never").exists():

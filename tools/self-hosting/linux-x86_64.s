@@ -31,6 +31,47 @@
     mov eax, 231
     syscall
 
+# A relative path below the frame at rsp: no NUL, and no empty, "." or ".." component.
+.macro beneath_path denied, long
+    mov rbx, [rsi]
+    add rsi, 8
+    mov rcx, [rsi]
+    cmp rcx, 4096
+    jae \long
+    mov rsi, rsp
+    mov rdx, rsi
+    xor r10d, r10d
+.Lpath_copy\@:
+    test rcx, rcx
+    jz .Lpath_last\@
+    movzx eax, BYTE PTR [rbx]
+    test eax, eax
+    jz \denied
+    mov [rdx], al
+    add rdx, 1
+    add rbx, 1
+    sub rcx, 1
+    cmp eax, 47
+    je .Lpath_separator\@
+    cmp eax, 46
+    jne .Lpath_ordinary\@
+    add r10, 1
+    jmp .Lpath_copy\@
+.Lpath_ordinary\@:
+    mov r10d, 3
+    jmp .Lpath_copy\@
+.Lpath_separator\@:
+    cmp r10, 3
+    jb \denied
+    xor r10d, r10d
+    jmp .Lpath_copy\@
+.Lpath_last\@:
+    cmp r10, 3
+    jb \denied
+    xor eax, eax
+    mov [rdx], al
+.endm
+
 # dir_open(dir, path, mode). Modes 8 and 9 are directory and metadata opens.
 .section .text.dir_open,"ax"
     push rbp
@@ -82,43 +123,7 @@
     or r11d, 0x220000                # O_PATH | O_NOFOLLOW
 .Lpath:
     mov [rbp-24], r11
-    mov rbx, [rsi]
-    add rsi, 8
-    mov rcx, [rsi]
-    cmp rcx, 4096
-    jae .Llong
-    mov rsi, rsp
-    mov rdx, rsi
-    xor r10d, r10d
-.Lcopy:
-    test rcx, rcx
-    jz .Llast
-    movzx eax, BYTE PTR [rbx]
-    test eax, eax
-    jz .Ldenied
-    mov [rdx], al
-    add rdx, 1
-    add rbx, 1
-    sub rcx, 1
-    cmp eax, 47
-    je .Lseparator
-    cmp eax, 46
-    jne .Lordinary
-    add r10, 1
-    jmp .Lcopy
-.Lordinary:
-    mov r10d, 3
-    jmp .Lcopy
-.Lseparator:
-    cmp r10, 3
-    jb .Ldenied
-    xor r10d, r10d
-    jmp .Lcopy
-.Llast:
-    cmp r10, 3
-    jb .Ldenied
-    xor eax, eax
-    mov [rdx], al
+    beneath_path .Ldenied, .Llong
     mov rdx, rbp
     sub rdx, 24
     mov r10d, 24
@@ -1338,4 +1343,65 @@
     sub rsi, 8
 .Lname_done:
     mov [rsi], r8
+    finish
+
+# dir_mkdir(dir, path) makes a 0700 directory in a writable Dir. The parent prefix opens
+# beneath the Dir, and the leaf is created there without following anything.
+.section .text.dir_mkdir,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4128
+    mov r9, rdi
+    mov rax, 0x100000000
+    and rax, r9
+    jnz .Lmkdir_denied
+    beneath_path .Lmkdir_denied, .Lmkdir_long
+    mov r8, rdx
+.Lmkdir_back:
+    cmp r8, rsp
+    je .Lmkdir_leaf
+    sub r8, 1
+    movzx eax, BYTE PTR [r8]
+    cmp eax, 47
+    jne .Lmkdir_back
+    xor eax, eax
+    mov [r8], al
+    add r8, 1
+    mov QWORD PTR [rbp-24], 0x290000  # O_PATH | O_DIRECTORY | O_CLOEXEC
+    mov QWORD PTR [rbp-16], 0
+    mov QWORD PTR [rbp-8], 10        # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
+    mov edi, r9d
+    mov rsi, rsp
+    lea rdx, [rbp-24]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    js .Lmkdir_done
+    mov r9, rax
+    mov edi, eax
+    mov rsi, r8
+    mov edx, 448
+    mov eax, 258
+    syscall
+    mov r8, rax
+    mov edi, r9d
+    mov eax, 3
+    syscall
+    mov rax, r8
+    jmp .Lmkdir_done
+.Lmkdir_leaf:
+    mov edi, r9d
+    mov rsi, rsp
+    mov edx, 448
+    mov eax, 258
+    syscall
+    jmp .Lmkdir_done
+.Lmkdir_long:
+    mov rax, -36
+    jmp .Lmkdir_done
+.Lmkdir_denied:
+    mov rax, -13
+.Lmkdir_done:
+    leave
     finish
