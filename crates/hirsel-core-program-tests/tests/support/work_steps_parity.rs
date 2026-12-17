@@ -682,13 +682,23 @@ fn cancelled(tasks: Tasks) -> u64 waits {
     let ir =
         emit_ir_for_test_with_facts(&program, Target::X86_64Linux, false, false, true).unwrap();
     verify_ir(&ir);
-    let native = emit_ir(&program).unwrap();
+    let target = Target::X86_64Linux;
+    let native = emit_ir_for_target(&program, target, false, &program.sites).unwrap();
+    let observed = emit_ir_for_target(&program, target, true, &program.sites).unwrap();
     verify_ir(&native);
     for (name, op, helper) in [
         ("shift", "@llvm.memmove", "@hirsel_core_copy_work"),
         ("order", "@core_compare_bytes", "@hirsel_core_compare_work"),
     ] {
-        let code = emitted_body(&native, &symbol(&program, names[name]));
+        let entry = symbol(&program, names[name]);
+        for instrumented in [&ir, &observed] {
+            let code = emitted_body(instrumented, &entry);
+            assert!(
+                code.contains(helper) && !code.contains("pair_paid"),
+                "{code}"
+            );
+        }
+        let code = emitted_body(&native, &entry);
         let (before, hit) = code
             .split_once("\npair_paid")
             .unwrap_or_else(|| panic!("{code}"));
@@ -756,6 +766,20 @@ fn cancelled(tasks: Tasks) -> u64 waits {
             assert!(slow.contains("@hirsel_core_step_out("), "{slow}");
         }
     }
+    let source_site = |name: &str| {
+        let body = program.functions[names[name].index()]
+            .body
+            .as_ref()
+            .unwrap();
+        let step = body
+            .insts
+            .iter()
+            .position(|i| matches!(i, Inst::Step { .. }))
+            .unwrap();
+        let site = anchor_word(&program.sites, body.inst_anchors[step]);
+        assert_ne!(site, 0);
+        site
+    };
     let bindings = format!(
         r#"
 typedef struct {{ uint8_t *p; uint64_t len, cap; }} Buffer;
@@ -797,7 +821,8 @@ static void check_bytes(HirselCoreContext *ctx) {{
             assert(hirsel_core_step_enter(ctx, slot, budget));
             if (budget < cost) {{
                 assert({shift}(ctx, &b, 0, 1, len, 0));
-                assert(hirsel_core_step_catch(ctx).caught);
+                HirselStepCatch stop = hirsel_core_step_catch(ctx);
+                assert(stop.caught && stop.site == {shift_site});
             }} else {{
                 assert(!{shift}(ctx, &b, 0, 1, len, 0));
                 assert(hirsel_core_step_remaining(ctx) == budget-cost);
@@ -812,7 +837,9 @@ static void check_bytes(HirselCoreContext *ctx) {{
         assert(hirsel_core_step_enter(ctx, slot, budget));
         R{order_id} result = {order}(ctx, &one, &long_span, 0);
         if (budget == 2) {{
-            assert(result.r1 && hirsel_core_step_catch(ctx).caught);
+            assert(result.r1);
+            HirselStepCatch stop = hirsel_core_step_catch(ctx);
+            assert(stop.caught && stop.site == {order_site});
         }} else {{
             assert(!result.r1 && result.r0 == 3);
             assert(hirsel_core_step_remaining(ctx) == budget-3);
@@ -858,6 +885,8 @@ static void check_bytes(HirselCoreContext *ctx) {{
 #define SETUP_CASE(ctx) check_bytes(ctx)
 "#,
         wide = symbol(&program, names["wide"]),
+        shift_site = source_site("shift"),
+        order_site = source_site("order"),
         shift = symbol(&program, names["shift"]),
         order = symbol(&program, names["order"]),
         order_id = names["order"].index(),
@@ -885,13 +914,49 @@ static void check_bytes(HirselCoreContext *ctx) {{
     let llvm = program.llvm_program(Target::X86_64Linux, false, false, &exports);
     let direct = program.verified_cranelift_object(Target::X86_64Linux, None);
     let optimized = hirsel_llvm_lazy::compile_ir(&native, true).unwrap();
-    for (mode, object) in [
-        (Optimization::None, cranelift),
-        (Optimization::Speed, llvm),
-        (Optimization::Speed, direct),
-        (Optimization::Speed, optimized),
+    let llvm_observed = hirsel_llvm_lazy::compile_ir(&observed, true).unwrap();
+    let clif_observed = hirsel_cranelift::core::emit_object_with_charge_observation(
+        &program,
+        &program.link_symbols(),
+        &hirsel_core_layout::compute(&program.types).unwrap(),
+        &hirsel_cranelift::core::Options {
+            target: target.triple(),
+            codegen: hirsel_core_ids::CodegenProfile::Speed,
+            debug_lines: false,
+        },
+        hirsel_core_ids::ContentHash([0; 32]),
+        true,
+    )
+    .unwrap()
+    .bytes;
+    // The runtime caches the ceiling on first use. Configure each child before
+    // context creation, independently of the test runner's environment.
+    let checked = format!(
+        r#"
+extern int setenv(const char *, const char *, int);
+__attribute__((constructor)) static void checked_work(void) {{
+    assert(setenv("HIRSEL_TEST_WORK_CEILING", "1", 1) == 0);
+}}
+{bindings}"#
+    );
+    let release = format!(
+        r#"
+extern int unsetenv(const char *);
+__attribute__((constructor)) static void release_work(void) {{
+    assert(unsetenv("HIRSEL_TEST_WORK_CEILING") == 0);
+}}
+{bindings}"#
+    );
+    for (mode, object, setup) in [
+        (Optimization::None, cranelift, &checked),
+        (Optimization::Speed, llvm, &checked),
+        (Optimization::Speed, clif_observed, &checked),
+        (Optimization::Speed, llvm_observed, &checked),
+        (Optimization::Speed, direct, &release),
+        (Optimization::Speed, optimized, &release),
     ] {
-        let reports = execute_object(&program, &cases, &bindings, "", mode, Some(object));
+        let reports = execute_object(&program, &cases, setup, "", mode, Some(object));
+        assert_eq!(reports.len(), expected.len());
         for (report, outcome) in reports.into_iter().zip(&expected) {
             assert_eq!(&report.outcome, outcome, "{mode:?}");
         }
