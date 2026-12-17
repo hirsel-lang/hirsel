@@ -41,6 +41,20 @@ class NightlyProbeTest(unittest.TestCase):
             night.window(index, {row: sample(C1, base)}, {row: sample(C1, base | head)})
         return night, night.record()
 
+    def test_preflight_rows_omitted_from_both_arms_still_count_before_admission(self):
+        night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03)})
+        for index in range(5):
+            samples = {ROW: sample(C1, RATIO)}
+            night.window(index, samples, samples)
+        record = nightly.summarize(night.state, NIGHT, BASE, HEAD, "complete", night.files,
+                                   expected_rows=[ROW, RECOVERED])
+        self.assertEqual((record["outcome"], record["missing"]), ("producer-failed", [RECOVERED]))
+        self.assertEqual(record["coverage"]["cross-place"]["failed"], 1)
+        self.assertEqual((record["admitted"], record["measured"]), (1, 1))
+        page = render.nightly(night.state)
+        self.assertIn("Measured this run", page)
+        self.assertNotIn("the tables below reuse", page)
+
     def test_identical_controls_of_every_family_are_clean(self):
         rows = {ROW: RATIO, COUNTED: {"over": 0, "missed_arrivals": 0},
                 "cross-place/read-only": {f"{arm}_{name}": 2000 for arm in nightly.CROSS_PLACE_ARMS
@@ -535,7 +549,8 @@ class FlowIntakeTest(unittest.TestCase):
                                     command=command)
         self.assertEqual(receipt["outcome"], "busy")
         receipt = flows.refresh(state, state / "absent", clock, night="n", head=HEAD, seconds=600, command=command)
-        self.assertEqual(receipt["outcome"], "skipped")
+        self.assertEqual(receipt["outcome"], "failed")
+        self.assertIn("no installed kit", receipt["reason"])
         self.assertFalse(Path(str(pid) + ".args").exists())
 
     def test_a_night_without_work_measures_flows_once_on_heads_installed_toolchain(self):

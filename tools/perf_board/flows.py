@@ -74,7 +74,7 @@ def refresh(state, kit, clock, *, night, head, seconds, command=None):
             receipt.update(outcome="busy", reason="another flow run holds the flow lock")
             return _record(root, receipt, clock)
         if not (kit / "hirsel").is_file():
-            receipt.update(outcome="skipped", reason=f"no installed kit for HEAD {head[:12]}")
+            receipt.update(outcome="failed", reason=f"no installed kit for HEAD {head[:12]}")
             return _record(root, receipt, clock)
         if seconds < MIN_SECONDS:
             receipt.update(outcome="skipped", reason=f"{int(seconds)} s left before the prep deadline")

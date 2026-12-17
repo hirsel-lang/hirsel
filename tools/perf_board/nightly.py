@@ -344,7 +344,7 @@ def _coverage(eligible, measurement=None):
     return coverage
 
 
-def _measure(pairs, eligible, failed):
+def _measure(pairs, eligible, failed, expected_rows=()):
     """Classify every eligible row of a complete night; updates `failed` in place.
 
     A suspect is over its bound in all five pairs. A metric over its bound in four of them is partial agreement:
@@ -357,7 +357,8 @@ def _measure(pairs, eligible, failed):
                 samples.setdefault(row, []).append(sample)
     readings, compared, suspects, partial = {}, {}, [], []
     evicted, stale, struck = [], [], []
-    missing = {row for row in eligible.keys() | samples.keys() if len(samples.get(row, ())) != 2 * len(pairs)}
+    inventory = eligible.keys() | samples.keys() | set(expected_rows)
+    missing = {row for row in inventory if len(samples.get(row, ())) != 2 * len(pairs)}
     for row, rules in eligible.items():
         # Missing inputs are a producer error. Only complete trials can change a workload's strike history.
         if row in missing:
@@ -462,7 +463,7 @@ def _core_std(pairs, readings):
             for row in sorted(readings) if row.startswith(CORE_STD)}
 
 
-def summarize(state, night, base, head, outcome, files, *, reason=None, waits=(), kits=None):
+def summarize(state, night, base, head, outcome, files, *, reason=None, waits=(), kits=None, expected_rows=()):
     """Record one night. `base` is the head of the last complete or rebased night, None before the first."""
     day = date.fromisoformat(night)
     wire.require(night == day.isoformat(), "night must be a UTC calendar date")
@@ -500,7 +501,7 @@ def summarize(state, night, base, head, outcome, files, *, reason=None, waits=()
         wire.require(base == (expected["head"] if expected else None),
                      "a night's base is the head of the last complete or rebased night")
         eligible, failed = eligibility(root, previous)
-        measurement = _measure(pairs, eligible, failed) if outcome == "complete" else None
+        measurement = _measure(pairs, eligible, failed, expected_rows) if outcome == "complete" else None
         found = measurement or {"readings": {}, "compared": {}, "suspects": [], "partial": [], "evicted": [],
                                 "stale": [], "retired": []}
         readings = found["readings"]

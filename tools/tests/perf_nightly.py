@@ -359,12 +359,14 @@ class LedgerRulesTest(unittest.TestCase):
     def test_empty_control_proof_cannot_report_success(self):
         bad = {ROW: sample(C1, outcome="invalid-oracle")}
         with self.assertRaisesRegex(planner.Ended, "zero qualified"):
-            planner.control_rows([receipt(0, bad, bad)], 1)
+            planner.control_rows([receipt(0, bad, bad)], [ROW])
         good = {ROW: sample(C1, RATIO)}
-        self.assertEqual(planner.control_rows([receipt(0, good, good)], 1), [ROW])
+        self.assertEqual(planner.control_rows([receipt(0, good, good)], [ROW]), [ROW])
         mixed = good | {RECOVERED: sample(C1, outcome="invalid-oracle")}
         with self.assertRaisesRegex(planner.Ended, "cross-place/: zero qualified"):
-            planner.control_rows([receipt(0, mixed, mixed)], 2, "cross-place/")
+            planner.control_rows([receipt(0, mixed, mixed)], [ROW, RECOVERED], "cross-place/")
+        with self.assertRaisesRegex(planner.Ended, RECOVERED):
+            planner.control_rows([receipt(0, good, good)], [ROW, RECOVERED])
 
     def test_a_missing_comparator_names_the_row_and_metric(self):
         with mock.patch.dict(nightly.COMPARATORS, {nightly.COUNT: nightly.compare_count}, clear=True):

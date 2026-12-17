@@ -134,7 +134,7 @@ def nightly(state, now=None):
     if now - recorded > RECORDS_FOR:
         sections.append(f"Nightly stale · no night recorded since {report['night']}, {_age(now - recorded)} ago")
     shown = report
-    if outcome != "complete":
+    if outcome != "complete" and not measured:
         valid, measured_at = last_valid(state)
         if valid is None:
             sections.append("Last valid · none: no night has completed a comparison")
@@ -303,7 +303,9 @@ def flows(shown, tonight, admitted):
     """One row per flow: admitted rows, rows measured at the shown night, and tonight's failed or stale rows of
     its nightly families. A night that ended before measuring records no coverage: that count is unknown."""
     families = tonight or {}
-    lines = ["| Flow | Families | Admitted | Measured at last valid | Failed or stale tonight | Producer |",
+    measured_label = ("Measured this run" if shown and shown.get("outcome") != "complete" and shown.get("measured")
+                      else "Measured at last valid")
+    lines = [f"| Flow | Families | Admitted | {measured_label} | Failed or stale tonight | Producer |",
              "| --- | --- | ---: | ---: | ---: | --- |"]
     measured = {}
     for row in (shown or {}).get("readings", {}):

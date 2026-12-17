@@ -159,6 +159,7 @@ def acquire(plan, destination, *, preflight=False, started_at=None, expected_pla
         wire.require(staged["base"][0] == staged["head"][0], "A/A uses different release kit outputs")
     if preflight:
         return {"base": base, "head": head, "workloads": len(staged["head"][1]),
+                "rows": sorted(staged["head"][1]),
                 **({"missing_base": sorted(missing)} if missing else {}),
                 "kits": {name: staged[name][0] for name in staged}, "reservation": digest(reservation)}
     wire.utc(started_at)

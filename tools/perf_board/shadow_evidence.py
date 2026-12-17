@@ -102,6 +102,7 @@ def plans(root, night, base, head, reservation, expected=None):
         contracts[arm] = {row: value[0] for row, value in cases.items()}
     wire.require(list(contracts["head"].items()) == list(contracts["base"].items()), "inventory or contract changed")
     result = {"kits": bundles, "base": base, "head": head, "workloads": len(contracts["head"]),
+              "rows": sorted(contracts["head"]),
               "reservation": producer_digest(reservation)}
     wire.require(expected is None or expected == [result] * nightly.PAIR_COUNT, "preflight mismatch")
     return {"plans": hashes, "pins": pins, "preflight": result, "contracts": [[r, c] for r, c in contracts["head"].items()]}

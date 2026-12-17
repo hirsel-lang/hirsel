@@ -288,12 +288,15 @@ def write_plans(directory, store, reservation, base, head, orders):
     return plans
 
 
-def control_rows(pairs, workloads, prefix=""):
+def control_rows(pairs, expected_rows, prefix=""):
     """Count actual paired controls independently of which admissions the operator requested."""
     rows = pairs[0]["arms"]["base"]["samples"]
-    if len(rows) != workloads or any(arm["samples"].keys() != rows.keys()
-                                    for pair in pairs for arm in pair["arms"].values()):
-        raise Ended("producer-failed", f"incomplete control inventory, expected {workloads} paired rows")
+    expected = set(expected_rows)
+    for pair in pairs:
+        for name, arm in pair["arms"].items():
+            changed = expected ^ arm["samples"].keys()
+            if changed:
+                raise Ended("producer-failed", f"{name} control inventory differs: {sorted(changed)}")
     measured = [row for row, sample in rows.items() if paired_samples(pairs, row, sample["contract"])]
     if not measured:
         raise Ended("producer-failed", "zero qualified control pairs")
@@ -308,7 +311,7 @@ def same_inputs(base_pins, head_pins):
     return all(base_pins.get(name, {}).get("tree") == head_pins[name]["tree"] for name in KITS)
 
 
-def record_night(state, night, base, head, fetched, *, kits=None, reason=None):
+def record_night(state, night, base, head, fetched, *, kits=None, reason=None, expected_rows=()):
     """Records a night from the box's evidence: its acquired.json outcome and every fetched pair.
 
     A refusal of that record becomes an `infrastructure` record of the pairs that are this night's, and failing
@@ -326,7 +329,8 @@ def record_night(state, night, base, head, fetched, *, kits=None, reason=None):
         except (KeyError, OSError, ValueError) as error:
             reason = f"box record refused: {_one_line(error)}"
     try:
-        return summarize(state, night, base, head, outcome, files, reason=reason, waits=waits, kits=kits)
+        return summarize(state, night, base, head, outcome, files, reason=reason, waits=waits, kits=kits,
+                         expected_rows=expected_rows)
     except (KeyError, OSError, ValueError) as error:
         refusal = _one_line(error)
     ours = []
@@ -530,7 +534,8 @@ class Planner:
                 dispatched = controller.dispatch(lock, name=night, plans=plans, expected=results, staged=staged,
                                                  last_start=f"{night}T{LAST_START:%H:%M}:00Z",
                                                  environments=environments, log=evidence / "session.log")
-                return record_night(self.state, night, base, head, self.finish(night, evidence), kits=kits)
+                return record_night(self.state, night, base, head, self.finish(night, evidence), kits=kits,
+                                    expected_rows=results[0]["rows"])
             except Ended as end:
                 return summarize(self.state, night, base, head, end.outcome, [], reason=end.reason, kits=kits)
             except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
@@ -590,7 +595,7 @@ class Planner:
                     files = sorted(fetched.glob("*/pair.json"))
                     pairs = windows(files, count, "aa")
                     wire.require(pairs[0]["head"] == head, "foreign control revision")
-                    report["measured"] = control_rows(pairs, local[0]["workloads"], prefix)
+                    report["measured"] = control_rows(pairs, local[0]["rows"], prefix)
                     if count == QUALIFY_COUNT:
                         report["results"] = self.admit_rows(prefix, files, pairs)
             except Ended as end:

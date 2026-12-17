@@ -450,7 +450,7 @@ class ShadowNights(Admitted):
 
 
 class PlannerShadow(unittest.TestCase):
-    def run_planner(self, enabled, crash=None):
+    def run_planner(self, enabled, crash=None, omit=None):
         night = fixture.Night(self, {fixture.ROW: (fixture.C1, fixture.E1, dict.fromkeys(fixture.RATIO, 0), 0.03)})
         night.test = self
         atomic_write_json(night.root / "latest.json", fixture.anchor_night(BASE))
@@ -460,6 +460,7 @@ class PlannerShadow(unittest.TestCase):
         builds = run.kiln.build
         calls = []
         frozen = []
+        expected = []
         def build(commit, directory):
             calls.append("build")
             (directory / "outputs.json").touch()
@@ -467,6 +468,7 @@ class PlannerShadow(unittest.TestCase):
 
         def dispatch(lock, **request):
             calls.append("dispatch")
+            expected.extend(request["expected"][0]["rows"])
             if enabled and crash != "freeze":
                 before = evidence.read(artifact)
                 self.assertEqual(before["phase"], "frozen")
@@ -480,7 +482,9 @@ class PlannerShadow(unittest.TestCase):
             calls.append("fetch")
             box = directory / "box"
             for index in range(5):
-                row = {fixture.ROW: SAMPLES[fixture.ROW]}
+                row = {name: fixture.sample(fixture.C1, outcome="invalid-oracle")
+                       for name in expected if name != omit}
+                row[fixture.ROW] = SAMPLES[fixture.ROW]
                 atomic_write_json(box / str(index + 1) / "pair.json", fixture.receipt(index, row, row))
             atomic_write_json(box / "acquired.json", {"outcome": "complete", "reason": None,
                                                       "sealed": [1, 2, 3, 4, 5], "waits": []})
@@ -503,6 +507,11 @@ class PlannerShadow(unittest.TestCase):
             actual = run.run()
         self.assertEqual(calls, ["build", "dispatch", "fetch"])
         self.assertEqual((flows.call_count, scorer.call_count, len(scorer.call_args.args[5])), (1, 1, 5))
+        if omit:
+            self.assertEqual((actual["outcome"], actual["missing"]), ("producer-failed", [omit]))
+            self.assertEqual(actual["measured"], 1)
+            self.assertEqual(nightly.anchor(night.root)["head"], BASE)
+            return
         self.assertEqual((actual["outcome"], actual["measured"], actual["failures"]), ("complete", 1, {}))
         self.assertEqual(evidence.read(night.root / "latest.json"), actual)
         self.assertEqual(nightly.anchor(night.root)["head"], HEAD)
@@ -522,6 +531,9 @@ class PlannerShadow(unittest.TestCase):
                                                      "measured_rows": 1, "outcome": "complete"})
             self.assertEqual(report["projected_savings"]["rows"], 0)
             self.assertEqual((report["reference_diffs"], report["field_diffs"]), ([], []))
+
+    def test_both_arms_omitting_an_unadmitted_preflight_row_fails_the_night(self):
+        self.run_planner(False, omit=CROSS)
 
     def test_planner_default_and_opt_in_both_score_one_full_night(self):
         for enabled in (False, True):
