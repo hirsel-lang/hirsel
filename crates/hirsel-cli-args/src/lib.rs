@@ -723,7 +723,7 @@ commands! {
         [EnvRead] Compiler(CompilerOption), None: HELP, Json, Store, TestCache, CoreProduct, PackageStore, Runtime, Target;
     "fmt", "fmt [--check] [--signatures|--data] <FILE|DIR>... | --stdin", "Format source files, source directories, or standard input.";
         Fmt(FmtOption), Many: FmtCheck, FmtStdin, FmtData, Signatures, HELP;
-    "explain", "explain RULE|MODULE|debug-lines|primer|first-day|cookbook [--shape SHAPE] | explain --list [--json]", "Explain specification rules, find library declarations, and read guides offline.";
+    "explain", "explain RULE|MODULE|debug-lines|index|primer|first-day|cookbook [--shape SHAPE] | explain --list [--json]", "Explain specification rules, find library declarations, and read guides offline.";
         [ExplainRead] Explain(ExplainOption), One: ListRules, ExplainShape as Once, HELP, Json;
     "search", "search QUERY [--local|--offline|--registry] [--symbol|--code] [--pure] [--authority KIND] [--allow KIND,...] [--scope PREFIX] [--limit N] [--registry-origin URL] [--json]", "Find libraries and public symbols in the toolchain, locked deps, and the package registry.";
         [Discovery] Search(SearchOption), One:
@@ -741,7 +741,7 @@ commands! {
     "docs search", "docs search QUERY [--section SECTION] [--limit N] [--package-store DIR] [--json]", "Search verified offline documentation, the current package's saved declarations, and locally locked direct dependency declarations.";
         [DocsRead] Docs(DocsOption), One: DocsSection as Once, DocsLimit as Once, PackageStore as Once, Json as Once, HELP;
         exits Finite [Trust, Missing];
-    "docs show", "docs show ID [--package-store DIR] [--json]", "Show one verified offline document, #anchor subsection, current-package declaration, or locked dependency declaration.";
+    "docs show", "docs show ID[#ANCHOR] [--package-store DIR] [--json]", "Show one verified offline document, #anchor subsection, current-package declaration, or locked dependency declaration.";
         [DocsRead] Docs(DocsOption), One: PackageStore as Once, Json as Once, HELP;
         exits Finite [Trust, Missing];
     "docs dump", "docs dump DIR [--json]", "Export the verified built-in offline documentation corpus into a fresh directory.";
@@ -816,6 +816,8 @@ pub use values::{catalog_id, operation_id, store_request_id, wait_duration};
 hirsel_guard::install!();
 #[cfg(test)]
 mod exits_tests;
+#[cfg(test)]
+mod help_tests;
 #[cfg(test)]
 mod tape_prune_tests;
 #[cfg(test)]

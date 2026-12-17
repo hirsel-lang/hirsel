@@ -135,6 +135,7 @@ fn print_format_refusal(
 }
 
 const GUIDES: &[(&str, &str)] = &[
+    ("index", include_str!("../../../docs/index.md")),
     ("primer", include_str!("../../../docs/PRIMER.md")),
     ("first-day", include_str!("../../../docs/FIRST-DAY.md")),
     ("cookbook", include_str!("../../../docs/COOKBOOK.md")),

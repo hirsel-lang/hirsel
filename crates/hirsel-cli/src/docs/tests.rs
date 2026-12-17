@@ -944,3 +944,4 @@ fn docs_release_prefix_and_homebrew_libexec_symlink_lookup_parity() {
 mod discovery;
 mod local;
 mod offline;
+mod task_map;

@@ -2,23 +2,21 @@
 
 Hirsel is a new language—do not guess Rust, Zig, or Go syntax.
 
-## Syntax and interfaces
+## Where to find things
 
+- Start with `hirsel explain index`: the task map names the guide, library and command for each common job (Store, Places, durable work, HTTP, testing, hot reload, profiling, deploy).
 - For unfamiliar syntax, run `hirsel explain primer` for your installed version.
+- Search installed guides, rules, and symbols with `hirsel docs search "<topic>" --json`; open a hit with `hirsel docs show <ID>`. Use `hirsel help <command> --json` for command options and schemas.
 - If you do not know a library name or signature, look it up with `hirsel inspect`.
   - `hirsel inspect --std --module <name> --interface` (or `--filter <text>`)
   - `hirsel inspect --core --interface`
+- Search the registry with `hirsel search <query> --registry` and read a card with `hirsel info <package>`. Run `hirsel add <package>@<version>` (passing `--allow KIND,...` after reviewing the consent card if it reaches authority), review authority with `hirsel audit`, and inspect the API with `hirsel inspect <alias> --interface`.
 
 ## Edit and verify loop
 
 1. Run `hirsel check --json`. Read rule IDs, spans, and `fixes` in top-level `diagnostics`. Run `hirsel fix` to apply `safe` fixes and recheck.
 2. Read the exact rule with `hirsel explain <RULE>` (or `hirsel explain --list`); fix to the rule, not the message wording.
 3. Format with `hirsel fmt .`, test with `hirsel test`, and run with `hirsel run` (pass `--grant KIND` / `--dir PATH` for capabilities).
-
-## Find existing code
-
-- Run `hirsel docs search "<topic>" --json` for installed rules, guides, and symbols. Use `hirsel docs show guide/primer` for the primer and `hirsel help <command> --json` for command options and schemas.
-- Check core and std for text, collections, codecs, HTTP, cryptography, and simulation. Search the [package registry](https://pkg.hirsel.ai/) for other libraries. Run `hirsel add <package>@<version>` (passing `--allow KIND,...` after reviewing the consent card if it reaches authority), review authority with `hirsel audit`, and inspect the API with `hirsel inspect <alias> --interface`.
 
 ## Key language rules
 

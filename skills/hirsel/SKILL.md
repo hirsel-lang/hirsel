@@ -5,21 +5,24 @@ description: Write, check, test and fix Hirsel programs with the installed hirse
 
 # Hirsel
 
-Read the primer for your installed version with `hirsel docs show guide/primer`.
-If the docs bundle is unavailable, run `hirsel explain primer`. Use
-`hirsel help <command> --json` for the installed command's options and contract.
+Start with `hirsel explain index`: the task map names the guide, library and
+command for each common job. Read the primer for your installed version with
+`hirsel explain primer`. Use `hirsel help <command> --json` for the installed
+command's options and contract.
 
 ## Find existing code
 
 1. Run `hirsel docs search "<topic>" --json` to find guides, rules, and symbols.
-   Open a result with `hirsel docs show <ID>`.
+   Open a result with `hirsel docs show <ID>` or `<ID>#<anchor>`. Without the
+   installed docs bundle, use `hirsel explain` and `hirsel inspect`.
 2. Run `hirsel inspect --core --interface` or
    `hirsel inspect --std --interface --filter <text>` for actual signatures.
    Check the libraries for text, collections, codecs, HTTP, cryptography, and
    simulation before writing helpers.
-3. Search the [package registry](https://pkg.hirsel.ai/) for capabilities outside
-   the toolchain. Select a release with `hirsel add <package>@<version>`, review
-   authority with `hirsel audit`, and inspect with `hirsel inspect <alias> --interface`.
+3. Find registry packages with `hirsel search <query> --registry` and read one
+   with `hirsel info <package>`. Select a release with
+   `hirsel add <package>@<version>`, review authority with `hirsel audit`, and
+   inspect with `hirsel inspect <alias> --interface`.
 
 ## Edit and verify
 

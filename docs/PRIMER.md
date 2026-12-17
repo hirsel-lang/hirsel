@@ -3,7 +3,8 @@
 Hirsel is a systems language with value semantics, local mutation, and explicit
 capabilities. CI checks the `hirsel` blocks below. A `// refused: RULE, why`
 comment marks a line the compiler rejects. For the rule, run `hirsel explain OWN-7`
-or discover all rule IDs with `hirsel explain --list`.
+or discover all rule IDs with `hirsel explain --list`. For everything else, run
+`hirsel explain index`.
 
 ## 1. A first program
 
@@ -370,19 +371,12 @@ Read rule IDs and sites in the v2 envelope's top-level `diagnostics`. See
 
 ### Find an existing operation
 
-1. Run `hirsel docs search "<topic>" --json` to search the installed guides, rules,
-   and symbol index; open a result with `hirsel docs show <ID>`. Read this primer
-   with `hirsel docs show guide/primer`, or `hirsel explain primer` without the bundle.
-2. Check signatures with `hirsel inspect --core --interface` or
-   `hirsel inspect --std --interface --filter <text>`. Text, collections, codecs,
-   HTTP, cryptography, and simulation already have library support.
-   [Capability map](../core/std/CAPABILITIES.md).
-3. Look in the [package registry](https://pkg.hirsel.ai/) before writing a new library.
-   Use `hirsel add <package>@<version>` for a selected release (pass `--allow KIND,...`
-   after reviewing the consent card if it reaches authority) and `hirsel audit` to
-   review its authority. Run `hirsel inspect <alias> --interface` for its public API.
-
-Use `hirsel search <query>` to find libraries and `hirsel info <target>` for details.
+Run `hirsel explain index` for the task map: the guide, library and command for
+each common job. Search installed guides, rules and symbols with
+`hirsel docs search "<topic>"` and open a hit with `hirsel docs show <ID>`. Read
+signatures with `hirsel inspect --std --filter <text>` (or `--core`), and find
+registry packages with `hirsel search <query> --registry` and `hirsel info <target>`
+before writing a library. [Capability map](../core/std/CAPABILITIES.md).
 
 ### Places
 

@@ -147,6 +147,16 @@ pub(crate) fn execute(
 
     let sidecar = match sidecar() {
         Ok(sidecar) => sidecar,
+        Err(DocsError::Missing(message)) => {
+            return refuse(
+                DocsError::Missing(format!(
+                    "{message}; without it, `hirsel explain index` prints the task map, \
+                     `hirsel explain primer` the primer, and `hirsel inspect --std --filter TEXT` \
+                     library signatures"
+                )),
+                None,
+            );
+        }
         Err(err) => return refuse(err, None),
     };
 

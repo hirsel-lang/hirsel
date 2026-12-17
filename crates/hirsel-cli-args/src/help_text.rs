@@ -65,6 +65,23 @@ pub(super) fn is_help(name: &str) -> bool {
     HELP.names.contains(&name)
 }
 
+/// The first screen of `hirsel help`: one runnable discovery command per line.
+pub(super) const START_HERE: &str = "
+Start here:
+  hirsel explain index                 Task map: the guide, library and command for each job.
+
+Find what you need:
+  hirsel explain primer                Learn the language.
+  hirsel docs search \"hot reload\"      Search installed guides, rules and symbols.
+  hirsel docs show spec/cli#dev-loop   Read one result by ID or ID#anchor.
+  hirsel help run --json               A command's flags and schema.
+  hirsel inspect --std --filter json   Exact library signatures (--core for core).
+  hirsel explain OWN-7                 The rule behind an error (all rules: --list).
+  hirsel search decimal --registry     Packages to add from the registry.
+  hirsel info hirsel.ai/decimal@1      A registry package's card, before hirsel add.
+  Without the installed docs bundle, explain and inspect still work offline.
+";
+
 pub fn help(command: Option<&CommandSpec>) -> String {
     if let Some(command) = command {
         let mut result = format!(
@@ -85,6 +102,7 @@ pub fn help(command: Option<&CommandSpec>) -> String {
         result
     } else {
         let mut result = "Usage: hirsel <command> [options]\n       hirsel --version\n".to_owned();
+        result.push_str(START_HERE);
         let top_level = COMMANDS
             .iter()
             .filter(|command| !command.name.contains(' '));
