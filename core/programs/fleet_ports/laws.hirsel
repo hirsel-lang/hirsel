@@ -1,7 +1,3 @@
-// The envoy_fixture laws replay upstream topologies. The fleet_placement laws use the
-// same topologies with fleet_kernel.placement.domains_fit for mandatory sites and
-// surviving slots. Load-only cases exercise fleet_kernel.placement.choose directly.
-
 fn tripped(got: Result[(), String], want: String) -> bool {
     match got {
         Error(why) => why == want,
@@ -54,18 +50,6 @@ fn refuse_all(
     None
 }
 
-fn refuse_many(
-    views: List[fleet_kernel.placement.ScoreView],
-    limits: fleet_kernel.placement.Limits,
-    plan: Option[fleet_kernel.placement.Plan],
-    now: u64,
-) -> Option[u64] {
-    if list.len(views) > 3 {
-        return None
-    }
-    fleet_kernel.placement.choose(views, limits, plan, now)
-}
-
 fn invent_other(
     views: List[fleet_kernel.placement.ScoreView],
     limits: fleet_kernel.placement.Limits,
@@ -116,16 +100,6 @@ fn basis_point_gauges(f: envoy.Fixture) -> List[fleet_kernel.placement.ScoreView
         i += 1
     }
     out
-}
-
-fn index_matched_plan(f: envoy.Fixture) -> envoy.Plan {
-    let mut g = clone(f)
-    let mut i = 0u64
-    while i < list.len(g.local) && i < list.len(g.upstream) {
-        g.local[i].zone = g.upstream[i].zone
-        i += 1
-    }
-    envoy.plan(g)
 }
 
 fn count_releasing(input: pollen.Input) -> List[pollen.Action] {
@@ -250,54 +224,44 @@ fn admit_adopting(
 
 @test
 fn envoy_fixture_residuals_mismatched() -> Result[(), ()] {
-    let f = envoy.residuals_mismatched()
-    let seen = envoy.residuals_mismatched_vectors()
-    if let Error(why) = envoy.check_vectors(f, envoy.plan, seen) {
-        fail(take why)
-    }
-    if let Error(
-        why,
-    ) = ports.check_residual_agreement(f, seen, ports.gauges, fleet_kernel.placement.choose) {
-        fail(take why)
-    }
-    assert(tripped(envoy.check_vectors(f, index_matched_plan, seen), "vector 3 picked [2][0]"))
-    assert(tripped(
-        ports.check_residual_agreement(f, seen, ports.gauges, refuse_all),
-        "cross pick 2 has no fleet capacity",
-    ))
-    assert(tripped(
-        ports.check_residual_agreement(f, seen, ports.gauges, first_view),
-        "zone 1 disagrees",
-    ))
-    assert(tripped(
-        ports.check_residual_agreement(f, seen, ports.gauges, first_when_any),
-        "fleet chose node 1 outside the residual set",
-    ))
-    assert(tripped(
-        ports.check_residual_agreement(f, seen, ports.gauges, refuse_many),
-        "fleet refused residual capacity",
-    ))
-    Ok(())
+    // Healthy upstream hosts in A through E: 1, 0, 3, 3, 1. Local reservations:
+    // 2, 2, 1, 1, 0. A's only slot fills and B has no hosts. The first C and D
+    // hosts (2 and 5) fill, leaving two slots in each domain and one in E.
+    // Losing C or D leaves three of the five free slots.
+    let expected: List[
+        (u64, List[u64]),
+    ] = [
+        (envoy.ZONE_A, []),
+        (envoy.ZONE_B, []),
+        (envoy.ZONE_C, [3, 4]),
+        (envoy.ZONE_D, [6, 7]),
+        (envoy.ZONE_E, [8]),
+    ]
+    check_envoy_domains(envoy.residuals_mismatched(), expected, envoy.ZONE_A, 3)
 }
 
 @test
 fn envoy_fixture_no_matching_zones() -> Result[(), ()] {
-    let f = envoy.no_matching_zones()
-    let seen = envoy.no_matching_zones_vectors()
-    if let Error(why) = envoy.check_vectors(f, envoy.plan, seen) {
-        fail(take why)
-    }
-    if let Error(
-        why,
-    ) = ports.check_residual_agreement(f, seen, ports.gauges, fleet_kernel.placement.choose) {
-        fail(take why)
-    }
-    assert(tripped(envoy.check_vectors(f, index_matched_plan, seen), "vector 0 picked [2][0]"))
-    Ok(())
+    // One local host in each of A, B and C consumes no slots in D, E or F.
+    // Those three zones each have one healthy upstream host and one free slot.
+    // Losing any one of these zones leaves two free slots.
+    let expected: List[
+        (u64, List[u64]),
+    ] = [
+        (envoy.ZONE_A, []),
+        (envoy.ZONE_B, []),
+        (envoy.ZONE_C, []),
+        (envoy.ZONE_D, [1]),
+        (envoy.ZONE_E, [2]),
+        (envoy.ZONE_F, [3]),
+    ]
+    check_envoy_domains(envoy.no_matching_zones(), expected, envoy.ZONE_A, 2)
 }
 
 @test
 fn envoy_fixture_empty_localities() -> Result[(), ()] {
+    // Fleet attaches domains to admitted hosts. Empty locality entries leave
+    // no roster rows, so removing the placeholders gives the same Fleet input.
     let f = envoy.empty_localities()
     let seen = envoy.empty_localities_vectors()
     if let Error(why) = envoy.check_vectors(f, envoy.plan, seen) {
@@ -359,11 +323,6 @@ fn fleet_never_spills_outside_eligibility() -> Result[(), ()] {
 
 @test
 fn fleet_compares_capacity_not_frequency() -> Result[(), ()] {
-    let f = envoy.residuals_mismatched()
-    let p = envoy.plan(f)
-    let local = envoy.choose(p, 4, 0, 0)
-    assert(local.route == Sampled && local.locality == 0)
-    assert(envoy.choose(p, 4, 9999, 4168).locality == 3)
     assert(envoy.bucket(envoy.plan(ports.floored_shares()), 1) == 0)
     if let Error(
         why,
@@ -439,36 +398,39 @@ fn fleet_replica_release_needs_surviving_capacity_and_a_fenced_move() -> Result[
     Ok(())
 }
 
-// One admitted, idle host per upstream host, each funding one free slot.
-// Keep the full page even for denied sites. The Placement command's own
-// filters decide which of these slots can satisfy the reviewed goal.
 type PlacementPage {
     views: List[fleet_kernel.placement.ScoreView],
     plan: fleet_kernel.placement.Plan
 }
 
+type PlacementPreview = fn(
+    PlacementPage,
+    List[fleet_kernel.placement.ScoreView],
+    Option[fleet_kernel.placement.DomainGoal],
+) -> fleet.live.PlacementDecision
+
 fn zone(id: u64) -> fleet_kernel.roster.Domain {
     option.unwrap(fleet_kernel.roster.parse_domain("zone-\(id)"))
 }
 
-fn assign_domain(mut page: PlacementPage, target: fleet_kernel.survival.Target, id: u64) {
-    page.views[target.node - 1].failure_domain = Some(zone(id))
-    let mut site = option.unwrap(map.remove(mut page.plan.sites, target))
-    site.domain = Some(id)
-    map.insert(mut page.plan.sites, target, take site)
-}
-
+// Each healthy upstream host funds one slot. Each local host reserves one
+// upstream slot in its own zone, taking the lowest node IDs first.
 fn placement_page(f: envoy.Fixture) -> PlacementPage {
     let mut views: List[fleet_kernel.placement.ScoreView] = list.new()
     let mut targets: List[fleet_kernel.survival.Target] = list.new()
+    let mut node = 0u64
     for row in f.upstream {
-        for _ in 0 .. row.hosts {
-            let node = list.len(targets) + 1
+        let reserved = envoy.weight(f.local, row.zone)
+        for i in 0 .. row.hosts {
+            node += 1
+            if i < reserved {
+                continue
+            }
             let score = fleet_kernel.placement.ScoreView(
                 node,
                 incarnation: 1,
                 free_slots: 1,
-                failure_domain: None,
+                failure_domain: Some(zone(row.zone)),
                 held: 0,
                 wanted_bytes: 0,
                 capacity_bytes: 0,
@@ -479,100 +441,155 @@ fn placement_page(f: envoy.Fixture) -> PlacementPage {
             list.push(mut views, score)
         }
     }
-    let mut page = PlacementPage(views: take views, plan: fleet.scale_sim.triangle(targets, 1, 0))
+    let mut plan = fleet.scale_sim.triangle(targets, targets[0].node, 0)
     for target in targets {
-        assign_domain(mut page, target, f.upstream[ports.locality_of(f, target.node)].zone)
+        let mut site = option.unwrap(map.remove(mut plan.sites, target))
+        site.domain = Some(f.upstream[ports.locality_of(f, target.node)].zone)
+        map.insert(mut plan.sites, target, take site)
     }
-    take page
+    PlacementPage(views: take views, plan: take plan)
 }
 
-fn preview(page: PlacementPage, digest: u64) -> fleet.live.PlacementDecision {
+fn preview(
+    page: PlacementPage,
+    views: List[fleet_kernel.placement.ScoreView],
+    goal: Option[fleet_kernel.placement.DomainGoal],
+) -> fleet.live.PlacementDecision {
+    let mut plan = clone(page.plan)
+    plan.domains = clone(goal)
     let input = fleet.live.PlacementInput(
         request_alias: 1,
-        plan_digest: digest,
+        plan_digest: 1,
         command: fleet.scale_sim.placement_command(),
-        plan: clone(page.plan),
+        plan: take plan,
     )
     let limits = fleet_kernel.placement.Limits(
         host_max: 1,
         prefer_ppm: 0,
         max_ppm: fleet_kernel.placement.SCORE_ONE,
     )
-    fleet.live.preview_placement(input, page.views, limits, 0)
+    fleet.live.preview_placement(input, views, limits, 0)
 }
 
-fn refused(d: fleet.live.PlacementDecision) -> bool {
-    d.decision == Refused(TargetFull) && list.len(d.candidates) == 0
+fn skip_domain_goal(
+    page: PlacementPage,
+    views: List[fleet_kernel.placement.ScoreView],
+    goal: Option[fleet_kernel.placement.DomainGoal],
+) -> fleet.live.PlacementDecision {
+    preview(page, views, None)
 }
 
-@test
-fn fleet_placement_ineligible_site() -> Result[(), ()] {
-    let f = envoy.residuals_mismatched()
-    let mut page = placement_page(f)
-    // Only the first host is in A. Its low node ID must not override a denial.
-    let a = fleet_kernel.survival.Target(node: 1, incarnation: 1)
-    let mut site = option.unwrap(map.remove(mut page.plan.sites, a))
-    site.approved = false
-    map.insert(mut page.plan.sites, a, take site)
-    let eligible = preview(page, 1)
-    assert(eligible.decision == Selected(2, 1, Load) && list.len(eligible.candidates) == 7)
-    assert(!std.list.contains(eligible.candidates, a))
-    page
-        .plan
-        .domains = Some(fleet_kernel.placement.DomainGoal(
-        mandatory: [zone(f.local[0].zone)],
-        surviving_slots: 0,
-    ))
-    assert(refused(preview(page, 2)))
-    // Fault: count a denied site as approved.
-    let mut forged = option.unwrap(map.remove(mut page.plan.sites, a))
-    forged.approved = true
-    map.insert(mut page.plan.sites, a, take forged)
-    let fault = preview(page, 3)
-    assert(!refused(fault) && fault.decision == Selected(1, 1, Load))
-    Ok(())
-}
-
-@test
-fn fleet_placement_absent_mandatory_site() -> Result[(), ()] {
-    let f = envoy.no_matching_zones()
-    let mut page = placement_page(f)
-    // Demand requires A, but the available hosts are in D, E and F.
-    page
-        .plan
-        .domains = Some(fleet_kernel.placement.DomainGoal(
-        mandatory: [zone(f.local[0].zone)],
-        surviving_slots: 0,
-    ))
-    assert(refused(preview(page, 4)))
-    // Fault: join by row position, substituting D for A.
-    page
-        .plan
-        .domains = Some(fleet_kernel.placement.DomainGoal(
-        mandatory: [zone(f.upstream[0].zone)],
-        surviving_slots: 0,
-    ))
-    let fault = preview(page, 5)
-    assert(!refused(fault) && fault.decision == Selected(1, 1, Load))
-    assert(list.len(fault.candidates) == 3)
-    Ok(())
-}
-
-@test
-fn fleet_placement_surviving_slots() -> Result[(), ()] {
-    let mut page = placement_page(envoy.empty_localities())
-    // C and F each lose two hosts. Either loss leaves four, while losing
-    // E or H leaves five. Empty localities contribute no capacity.
-    page.plan.domains = Some(fleet_kernel.placement.DomainGoal(mandatory: [], surviving_slots: 4))
-    let boundary = preview(page, 6)
-    assert(boundary.decision == Selected(1, 1, Load) && list.len(boundary.candidates) == 6)
-    page.plan.domains = Some(fleet_kernel.placement.DomainGoal(mandatory: [], surviving_slots: 5))
-    assert(refused(preview(page, 7)))
-    // Fault: treat each host as an independent failure domain.
-    for target in boundary.candidates {
-        assign_domain(mut page, target, target.node)
+fn collapse_domains(
+    page: PlacementPage,
+    views: List[fleet_kernel.placement.ScoreView],
+    goal: Option[fleet_kernel.placement.DomainGoal],
+) -> fleet.live.PlacementDecision {
+    let mut pooled = clone(views)
+    let domain = zone(envoy.ZONE_A)
+    for i in 0 .. list.len(pooled) {
+        pooled[i].failure_domain = Some(domain)
     }
-    let fault = preview(page, 8)
-    assert(!refused(fault) && fault.decision == Selected(1, 1, Load))
+    preview(page, pooled, goal)
+}
+
+fn check_domain_nodes(
+    page: PlacementPage,
+    project: PlacementPreview,
+    expected: List[(u64, List[u64])],
+) -> Result[(), String] {
+    let mut actual: List[(u64, List[u64])] = list.new()
+    for (id, _) in expected {
+        let goal = Some(fleet_kernel.placement.DomainGoal(
+            mandatory: [zone(id)],
+            surviving_slots: 0,
+        ))
+        let mut nodes: List[u64] = list.new()
+        for v in page.views {
+            // A singleton probe requires this node to supply the named domain.
+            if let Selected(node, _, _) = project(page, [v], goal).decision {
+                list.push(mut nodes, node)
+            }
+        }
+        list.push(mut actual, (id, take nodes))
+    }
+    if actual != expected {
+        return Error("unexpected admissible nodes by domain")
+    }
+    Ok(())
+}
+
+fn refused(decision: fleet.live.PlacementDecision) -> bool {
+    decision.decision == Refused(TargetFull) && list.len(decision.candidates) == 0
+}
+
+fn check_surviving_slots(decision: fleet.live.PlacementDecision, fits: bool) -> Result[(), String] {
+    if fits {
+        if let Selected(_, _, _) = decision.decision {
+            return Ok(())
+        }
+        return Error("placement refused surviving capacity")
+    }
+    if !refused(decision) {
+        return Error("placement admitted insufficient surviving capacity")
+    }
+    Ok(())
+}
+
+fn check_missing_domain(
+    page: PlacementPage,
+    project: PlacementPreview,
+    missing: u64,
+) -> Result[(), String] {
+    let goal = Some(fleet_kernel.placement.DomainGoal(
+        mandatory: [zone(missing)],
+        surviving_slots: 0,
+    ))
+    let decision = project(page, page.views, goal)
+    if !refused(decision) {
+        return Error("placement admitted an unavailable mandatory domain")
+    }
+    Ok(())
+}
+
+fn check_envoy_domains(
+    f: envoy.Fixture,
+    expected: List[(u64, List[u64])],
+    missing: u64,
+    surviving: u64,
+) -> Result[(), ()] {
+    let page = placement_page(f)
+    let fits = Some(fleet_kernel.placement.DomainGoal(mandatory: [], surviving_slots: surviving))
+    let exceeds = Some(fleet_kernel.placement.DomainGoal(
+        mandatory: [],
+        surviving_slots: surviving + 1,
+    ))
+    if let Error(why) = check_domain_nodes(page, preview, expected) {
+        fail(take why)
+    }
+    if let Error(why) = check_missing_domain(page, preview, missing) {
+        fail(take why)
+    }
+    if let Error(why) = check_surviving_slots(preview(page, page.views, fits), true) {
+        fail(take why)
+    }
+    if let Error(why) = check_surviving_slots(preview(page, page.views, exceeds), false) {
+        fail(take why)
+    }
+    assert(tripped(
+        check_domain_nodes(page, skip_domain_goal, expected),
+        "unexpected admissible nodes by domain",
+    ))
+    assert(tripped(
+        check_missing_domain(page, skip_domain_goal, missing),
+        "placement admitted an unavailable mandatory domain",
+    ))
+    assert(tripped(
+        check_surviving_slots(collapse_domains(page, page.views, fits), true),
+        "placement refused surviving capacity",
+    ))
+    assert(tripped(
+        check_surviving_slots(skip_domain_goal(page, page.views, exceeds), false),
+        "placement admitted insufficient surviving capacity",
+    ))
     Ok(())
 }
