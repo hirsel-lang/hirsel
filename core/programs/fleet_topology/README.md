@@ -75,6 +75,11 @@ free of invitation bytes, secrets and application data.
 * [Authority and admission](oracle.hirsel) check complete observations at use.
   Capture the generation from the actual effect. A late send result cannot
   supply a missing synchronous admission or prove how many bytes crossed a leg.
+  For Catalog admission, pass the reviewed parent independently of the ordered
+  rows. `Persisted` publishes that parent and its child map before `Submitted`.
+  After `Restarted`, supply `Reconciled` with the Catalog revision and the full
+  result under the original key, including absence or refusal. Keep `Delivered`
+  separate even for matching late replies. Receipt aliases are scoped by Catalog.
 * The [worker credit checks](pool_laws.hirsel) and
   [placement recovery checks](../fleet/topology_placement_laws.hirsel) consume
   the shared Compute pool codec. The controller fixture checks both the exact
