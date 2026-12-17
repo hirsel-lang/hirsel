@@ -18,7 +18,8 @@ def worker_sources(compiler=bootstrap.PACKAGE):
     if selected != modules:
         raise bootstrap.Refused("guest archive input differs from the reader inventory")
     paths = [(reader / name, unit) for name, unit in selected]
-    paths.extend((compiler / name, "guest_worker") for name in ("guest_worker.hirsel", "guest_overlay.hirsel"))
+    for name in ("guest_worker.hirsel", "guest_overlay.hirsel", "guest_installed.hirsel"):
+        paths.append((compiler / name, "guest_worker"))
     return tuple((path.relative_to(compiler.parent), unit, path.read_bytes()) for path, unit in paths)
 
 
