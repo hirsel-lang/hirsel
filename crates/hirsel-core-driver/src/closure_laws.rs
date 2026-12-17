@@ -748,7 +748,9 @@ fn incremental_recipe_walk_and_place_publication_match_fresh_across_edits() {
         let place = product
             .publish_place_release(&entry, &reached, &options, &store, 0)
             .unwrap();
-        (instances, place.root())
+        let bytes =
+            std::fs::read(store.path(crate::code_store::ObjectKind::Recipe, place.root())).unwrap();
+        (instances, place.root(), bytes)
     };
 
     let helper_base = r#"
@@ -757,7 +759,8 @@ pub fn bump(x: u64) -> u64 { x + 1u64 }
 pub fn scale(x: u64) -> u64 { x + main.LIMIT }
 "#;
     let main_base = r#"
-pub const LIMIT: u64 = 10u64
+fn limit() -> u64 { 10u64 }
+pub const LIMIT: u64 = limit()
 fn unchanged(x: u64) -> u64 { x + 1u64 }
 fn main() -> Result[(), ()] {
     let v = unchanged(helper.bump(helper.scale(helper.tag::[u8]())))
@@ -767,7 +770,7 @@ fn main() -> Result[(), ()] {
 "#;
     let main_body_edit = main_base.replace("assert(v > 0u64)", "assert(v > 1u64)");
     let main_generic_edit = main_body_edit.replace("helper.tag::[u8]()", "helper.tag::[u16]()");
-    let main_const_edit = main_generic_edit.replace("LIMIT: u64 = 10u64", "LIMIT: u64 = 42u64");
+    let main_const_edit = main_generic_edit.replace("{ 10u64 }", "{ 42u64 }");
     let main_line_shift = format!("\n\n\n{main_const_edit}");
     let main_refused = "fn main() -> Result[(), ()] { let x: u64 = true; Ok(()) }\n";
 
@@ -779,6 +782,7 @@ fn main() -> Result[(), ()] {
     let steps = [
         ("initial", main_base, helper_base, false),
         ("body edit", &main_body_edit, helper_base, true),
+        ("revert", main_base, helper_base, true),
         ("remove call", &without_bump, helper_base, true),
         ("restore call", &main_body_edit, helper_base, true),
         ("generic edit", &main_generic_edit, helper_base, true),
@@ -789,7 +793,7 @@ fn main() -> Result[(), ()] {
     ];
 
     for (label, main_src, helper_src, expect_reuse) in steps {
-        let (cold_instances, cold_root) = cold_publish(main_src, helper_src);
+        let (cold_instances, cold_root, cold_bytes) = cold_publish(main_src, helper_src);
         let dev = crate::working_sets::DevRequest::begin();
         crate::meter::trace::begin();
         let (product, entry) =
@@ -813,6 +817,11 @@ fn main() -> Result[(), ()] {
 
         assert_eq!(warm_instances, cold_instances, "{label}: instances");
         assert_eq!(warm_root, cold_root, "{label}: place root");
+        assert_eq!(
+            std::fs::read(durable_store.path(crate::code_store::ObjectKind::Recipe, cold_root))
+                .unwrap(),
+            cold_bytes
+        );
         assert!(!warm_leaves.is_empty(), "{label}: retained test leaves");
         assert_eq!(warm_outside, None, "{label}: outside reason");
         assert!(warm_law_sites.is_empty(), "{label}: law sites");
@@ -823,12 +832,15 @@ fn main() -> Result[(), ()] {
         if matches!(label, "line shift" | "shift helper" | "restore helper") {
             assert_eq!(crate::meter::trace::work("release roots rebound"), 1);
         }
-        if label == "restore helper" {
+        if matches!(
+            label,
+            "body edit" | "revert" | "shift helper" | "restore helper"
+        ) {
             assert!(crate::meter::trace::work("release units rebound") > 0);
         }
     }
 
-    let (cold_instances, cold_root) = cold_publish(&main_line_shift, helper_base);
+    let (cold_instances, cold_root, cold_bytes) = cold_publish(&main_line_shift, helper_base);
     let fresh_store = crate::code_store::CodeStore::new(warm_dir.path().join("fresh-code"));
     {
         let dev = crate::working_sets::DevRequest::begin();
@@ -844,6 +856,11 @@ fn main() -> Result[(), ()] {
             .unwrap();
         assert_eq!(reached.require().unwrap(), cold_instances.as_slice());
         assert_eq!(place.root(), cold_root, "pack-miss root");
+        assert_eq!(
+            std::fs::read(fresh_store.path(crate::code_store::ObjectKind::Recipe, cold_root))
+                .unwrap(),
+            cold_bytes
+        );
         let admitted = crate::code_admission::admit_local(
             warm_options.compiler,
             &fresh_store,
@@ -867,7 +884,7 @@ fn main() -> Result[(), ()] {
         drop(dev);
     }
     {
-        let (cold_instances, cold_root) = cold_publish(main_base, helper_base);
+        let (cold_instances, cold_root, cold_bytes) = cold_publish(main_base, helper_base);
         let dev = crate::working_sets::DevRequest::begin();
         let (product, entry) =
             check_two_file_app(main_base, helper_base, warm_dir.path(), &mut driver);
@@ -878,6 +895,11 @@ fn main() -> Result[(), ()] {
             .unwrap();
         assert_eq!(reached.require().unwrap(), cold_instances.as_slice());
         assert_eq!(place.root(), cold_root, "recovery root");
+        assert_eq!(
+            std::fs::read(durable_store.path(crate::code_store::ObjectKind::Recipe, cold_root))
+                .unwrap(),
+            cold_bytes
+        );
         crate::working_sets::finish_materialisation();
         drop(dev);
     }

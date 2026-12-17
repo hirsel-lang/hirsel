@@ -635,6 +635,7 @@ impl ReleasePublicationSteps for CheckProduct {
         let installed =
             crate::installation::Installed::discover(&hirsel_host_tools::compiler_executable()?)?;
         let mut prepared = Vec::new();
+        let mut prepared_source = None;
         let mut covered_by_prepared: rustc_hash::FxHashSet<ContentHash> = Default::default();
         if let Some(installed) = installed {
             let mut candidates = Vec::new();
@@ -667,6 +668,9 @@ impl ReleasePublicationSteps for CheckProduct {
                 covered_by_prepared
                     .extend(index.covered_pairs(bodies.values().filter(same_supply)));
                 if covered_by_prepared.len() != before {
+                    prepared_source.get_or_insert_with(|| {
+                        crate::code_admission::BodySource::store(library.objects.clone(), None, &[])
+                    });
                     prepared.push(digest);
                 }
             }
@@ -710,7 +714,14 @@ impl ReleasePublicationSteps for CheckProduct {
             .map(|pair| (pair.body, pair.annex, raw_bodies.remove(&pair.body.hash)))
             .collect();
         drop(pack_phase);
-        let (packs, body_to_pack) = packed::pack_bodies_with(store, to_pack, load_missing)?;
+        let (packs, body_to_pack) = packed::pack_bodies_with(
+            store,
+            to_pack,
+            prepared_source
+                .as_ref()
+                .map(|source| (source, &covered_by_prepared)),
+            load_missing,
+        )?;
         for (hash, pair) in &mut bodies {
             pair.pack = Some(body_to_pack[hash]);
         }

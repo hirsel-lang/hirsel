@@ -54,8 +54,8 @@ pub(super) struct UnitRow {
 }
 
 /// Unchanged packs are republished by hash. Keep compact code and unbound
-/// sites only for units that needed rematerialisation on a file edit.
-/// A subsequent edit can relocate them without repeating specialisation.
+/// sites for units anchored in requested files so even the first edit
+/// can relocate them without repeating specialisation.
 pub(super) struct Made {
     pub(super) code: BodyRef,
     pub(super) rebind: Option<(

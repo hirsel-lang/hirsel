@@ -113,7 +113,6 @@ impl ReleaseUnitsProduct for CheckProduct {
         let mut kept = Vec::with_capacity(instances.len());
         let mut used_prev_files = vec![false; previous_files.len()];
         let mut rebind = FxHashMap::default();
-        let mut moved = rustc_hash::FxHashSet::default();
         for (idx, identity) in instances.iter().enumerate() {
             let keep_unit = preparation != UnitPreparation::EntryOnly || identity == entry;
             let can_defer = !keep_unit
@@ -130,12 +129,10 @@ impl ReleaseUnitsProduct for CheckProduct {
                             if row.files.iter().all(|&file| valid_files[file as usize]) {
                                 return Some(row);
                             }
-                            if can_defer {
-                                if row.made.as_ref().is_some_and(|made| made.rebind.is_some()) {
-                                    rebind.insert(idx, row);
-                                } else {
-                                    moved.insert(idx);
-                                }
+                            if can_defer
+                                && row.made.as_ref().is_some_and(|made| made.rebind.is_some())
+                            {
+                                rebind.insert(idx, row);
                             }
                             None
                         })
@@ -218,6 +215,7 @@ impl ReleaseUnitsProduct for CheckProduct {
             }
             anchored.push(body.anchored_items()?);
         }
+        crate::meter::trace::count("release units rematerialized", deferred.len() as u64);
         let items = anchored.iter().flatten().cloned().collect::<Vec<_>>();
         let map = self.native_sources(&items)?;
         drop(items);
@@ -285,8 +283,7 @@ impl ReleaseUnitsProduct for CheckProduct {
         let unit_row = |identity: &Identity,
                         instance: &crate::instances::InstanceBody,
                         anchored: &[DefPath],
-                        memo: ContentHash,
-                        made: Option<Made>| UnitRow {
+                        memo: ContentHash| UnitRow {
             identity: identity.clone(),
             record: instance.product.as_ref().map(|product| product.record),
             body: instance.body,
@@ -295,7 +292,7 @@ impl ReleaseUnitsProduct for CheckProduct {
             value_hashes: instance.signatures.values.clone(),
             files: unit_files(anchored),
             memo,
-            made,
+            made: None,
         };
         drop(phase);
         let phase = crate::meter::trace::span("release unit preparation");
@@ -391,13 +388,7 @@ impl ReleaseUnitsProduct for CheckProduct {
                     {
                         memos.insert(identity.clone(), (key, memo));
                         if reusable {
-                            next.push(Box::new(unit_row(
-                                identity,
-                                instance(),
-                                anchored,
-                                key,
-                                None,
-                            )));
+                            next.push(Box::new(unit_row(identity, instance(), anchored, key)));
                         }
                         continue;
                     }
@@ -469,16 +460,11 @@ impl ReleaseUnitsProduct for CheckProduct {
                 )
             };
             if let Some(key) = memo.filter(|_| reusable) {
-                let rebind = moved
-                    .contains(&idx)
+                let mut row = unit_row(identity, instance(), anchored, key);
+                let rebind = (retain_roots && row.files.iter().any(|&i| next_files[i as usize].2))
                     .then(|| (body.clone(), Arc::clone(&instance().pass.sites)));
-                next.push(Box::new(unit_row(
-                    identity,
-                    instance(),
-                    anchored,
-                    key,
-                    Some(Made { code, rebind }),
-                )));
+                row.made = Some(Made { code, rebind });
+                next.push(Box::new(row));
             }
             raw_bodies.insert(code.body.hash, (body.clone(), annex_bytes));
             codes.push((identity, code));
@@ -505,6 +491,21 @@ impl ReleaseUnitsProduct for CheckProduct {
         let addresses = if let Some(table) = table.as_deref_mut() {
             if reusable {
                 crate::meter::trace::count("release table rows", next.len() as u64);
+                // Charge retained source units against one chunk of uncompressed
+                // input per table, including rows carried over from prior edits.
+                let mut remaining = crate::code_admission::packed::PACK_CHUNK_RAW_CAP as u64;
+                for row in &mut next {
+                    if let Some(made) = &mut row.made
+                        && made.rebind.is_some()
+                    {
+                        let size = made.code.body.len.saturating_add(made.code.annex.len);
+                        if size <= remaining {
+                            remaining -= size;
+                        } else {
+                            made.rebind = None;
+                        }
+                    }
+                }
                 table.files = next_files;
                 table.rows = next;
                 table.roots = next_roots;

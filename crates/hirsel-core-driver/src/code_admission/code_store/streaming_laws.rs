@@ -346,7 +346,7 @@ fn an_edited_member_reencodes_only_its_pack_chunk() {
             .collect();
         let mut rebuilt = Vec::new();
         let (warm, warm_assignment) =
-            crate::code_admission::packed::pack_bodies_with(&resident, deferred, |body, annex| {
+            packed::pack_bodies_with(&resident, deferred, None, |body, annex| {
                 let (expected, sites, code, bytes) = &current[edited];
                 assert_eq!((body, annex), (*expected, *sites));
                 rebuilt.push(body);

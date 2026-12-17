@@ -234,6 +234,7 @@ pub struct InstanceSet {
     pub fields: std::collections::BTreeMap<Identity, Fields>,
     teardown_constructor: Option<DefPath>,
     summarize_foreign: bool,
+    initializer: bool,
     /// Whether a record hit is materialised too. A prebuild takes the hit's
     /// object and still needs the instance's module for its recipe object.
     materialize_hits: bool,
@@ -470,6 +471,12 @@ impl InstanceSet {
         Self {
             summarize_foreign: true,
             ..Self::default()
+        }
+    }
+    pub(crate) fn for_initializer(target: hirsel_core_layout::BuildTarget) -> Self {
+        Self {
+            initializer: true,
+            ..Self::for_reach().for_target(Some(target))
         }
     }
     pub fn drop_products(&mut self) {

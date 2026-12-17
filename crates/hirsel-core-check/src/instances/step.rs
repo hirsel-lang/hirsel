@@ -3,6 +3,11 @@
 use super::*;
 use crate::instance_walk::Reads;
 
+static INITIALIZERS: crate::working_sets::Memo<shared::ShareKey, Materialised> =
+    crate::working_sets::Memo::for_dev()
+        .capped(128)
+        .shed(crate::working_sets::Shed::FRONTEND_AND_RECIPES);
+
 pub(crate) struct Walk<'s> {
     pub resolver: Resolver,
     pub instances: &'s mut InstanceSet,
@@ -316,7 +321,17 @@ impl CheckProduct {
                     .collect::<Result<_, _>>()?;
                 let arguments: Vec<&hirsel_core_ir::Closure> =
                     owned_args.iter().map(|c| &**c).collect();
-                crate::working_sets::MATERIALISED.get_or(memo_key.clone(), || {
+                // Checking a recipe's computed inputs walks the initializers
+                // again to establish their current code addresses. Keep small
+                // compact specializations under the same key as the walk.
+                let initializer = memo_key
+                    .as_ref()
+                    .filter(|_| instances.initializer && crate::working_sets::building_dev());
+                if let Some(made) = initializer.and_then(|key| INITIALIZERS.get(key)) {
+                    crate::meter::trace::count("initializer bodies reused", 1);
+                    return Ok(made.unshared());
+                }
+                let made = crate::working_sets::MATERIALISED.get_or(memo_key.clone(), || {
                     materialise(
                         key,
                         product.as_deref(),
@@ -327,7 +342,20 @@ impl CheckProduct {
                         target,
                         &values,
                     )
-                })
+                })?;
+                if let Some(key) = initializer
+                    && made.code.len() <= 64 * 1024
+                    && made.values.is_none()
+                    && made
+                        .closures
+                        .iter()
+                        .map(|c| c.rows.len() + c.signatures.len() + c.pointees.len())
+                        .sum::<usize>()
+                        <= 256
+                {
+                    INITIALIZERS.insert(key.clone(), made.unshared());
+                }
+                Ok(made)
             };
             // Unrelated record hits need no specialization. Only an imported
             // scoped result can make this object's ABI depend on another body.

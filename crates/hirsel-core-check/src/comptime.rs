@@ -152,7 +152,7 @@ impl CheckProduct {
 
     fn evaluate(&self, path: &DefPath, target: Target) -> Evaluation {
         let root = Identity::plain(path.clone());
-        let mut set = InstanceSet::for_reach().for_target(Some(target));
+        let mut set = InstanceSet::for_initializer(target);
         // An initializer's walk has a fixed limit: no build setting changes it.
         let reached = match self.instances_into(
             [root.clone()],
