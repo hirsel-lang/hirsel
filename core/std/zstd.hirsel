@@ -1066,6 +1066,7 @@ type Phase: send =
     | Skip(u64)
     | Header
     | BlockHeader
+    | Raw(u64)
     | Payload(u64, u64, u64)
     | Flush
     | Check
@@ -1380,26 +1381,34 @@ fn block(
         }
     } else {
         check_room(d.frame, 0, size, room)?
-        if kind == 0 {
-            list.copy_from_slice(mut d.scratch.pending, 0, d.payload)
-        } else if size != 0 {
+        if size != 0 {
             list.fill_slice(mut d.scratch.pending, 0, size, d.payload[0])
         }
         d.scratch.filled = size
         d.frame.size += size
     }
+    list.clear(mut d.payload)
+    finish_block(mut d)
+    Ok(())
+}
+
+fn finish_block(mut d: DecodeState) noalloc {
     // Only a later block of this frame reads the history.
     if !d.frame.last {
         remember(d.frame, mut d.scratch)
     }
-    list.clear(mut d.payload)
     let n = d.scratch.filled
     d.total += n
     if d.frame.checksum {
         xxh_add(mut d.frame.hash, list.slice(d.scratch.pending, 0, n))
     }
     d.phase = Flush()
-    Ok(())
+}
+
+fn flush_pending(mut d: DecodeState, mut out: Bytes) noalloc {
+    let n = smaller(d.scratch.filled - d.flushed, list.capacity(out) - list.len(out))
+    put_all(mut out, list.slice(d.scratch.pending, d.flushed, d.flushed + n))
+    d.flushed += n
 }
 
 fn fill_buffer(mut into: Bytes, input: Bytes, mut at: u64, n: u64) -> bool noalloc {
@@ -1471,7 +1480,7 @@ fn advance(
     mut d: DecodeState,
     input: Bytes,
     mut at: u64,
-    limit: u64,
+    whole: bool,
     mut out: Bytes,
     dict: Option[View[DictionaryState]],
 ) -> Result[Option[Halt], ZstdError] noalloc {
@@ -1479,6 +1488,9 @@ fn advance(
     match phase {
         Magic() => {
             if !fill_buffer(mut d.header, input, mut at, 4) {
+                if !frame_prefix(d.header, 0) {
+                    return Error(BadMagic())
+                }
                 return Ok(Some(Stopped(NeedInput())))
             }
             let magic: u32 = list.word_le(d.header, 0)
@@ -1560,7 +1572,33 @@ fn advance(
             }
             d.frame.last = header & 1 != 0
             list.clear(mut d.header)
-            d.phase = Payload(kind, size, chunk)
+            if kind == 0 {
+                if whole && size > list.len(input) - at {
+                    return Error(Truncated())
+                }
+                check_room(d.frame, 0, size, d.max_output - d.total)?
+                d.phase = Raw(size)
+            } else {
+                d.phase = Payload(kind, size, chunk)
+            }
+        },
+        Raw(size) => {
+            // Keep the entire block for history and checksum, but flush each prefix.
+            let start = d.scratch.filled
+            let available = smaller(size - start, list.len(input) - at)
+            let n = smaller(available, list.capacity(out) - list.len(out))
+            list.copy_from_slice(mut d.scratch.pending, start, list.slice(input, at, at + n))
+            at += n
+            d.scratch.filled += n
+            if d.scratch.filled != size {
+                flush_pending(mut d, mut out)
+                if at == list.len(input) {
+                    return Ok(Some(Stopped(NeedInput())))
+                }
+                return Ok(Some(Stopped(NeedOutput())))
+            }
+            d.frame.size += size
+            finish_block(mut d)
         },
         Payload(kind, size, chunk) => {
             if !fill_buffer(mut d.payload, input, mut at, chunk) {
@@ -1569,11 +1607,8 @@ fn advance(
             block(mut d, kind, size, dict)?
         },
         Flush() => {
-            let end = d.scratch.filled
-            let n = smaller(end - d.flushed, limit - list.len(out))
-            put_all(mut out, list.slice(d.scratch.pending, d.flushed, d.flushed + n))
-            d.flushed += n
-            if d.flushed != end {
+            flush_pending(mut d, mut out)
+            if d.flushed != d.scratch.filled {
                 return Ok(Some(Stopped(NeedOutput())))
             }
             d.scratch.filled = 0
@@ -1614,12 +1649,12 @@ fn run(
     mut d: DecodeState,
     input: Bytes,
     mut at: u64,
-    limit: u64,
+    whole: bool,
     mut out: Bytes,
     dict: Option[View[DictionaryState]],
 ) -> Result[Halt, ZstdError] noalloc {
     while true {
-        match advance(mut d, input, mut at, limit, mut out, dict) {
+        match advance(mut d, input, mut at, whole, mut out, dict) {
             Ok(None()) => (),
             Ok(Some(halt)) => return Ok(halt),
             Error(error) => {
@@ -1646,14 +1681,13 @@ pub fn decode_step(
     }
     let chunk = list.slice(input, lo, hi)
     let start = list.len(out)
-    let limit = list.capacity(out)
     let mut at: u64 = 0
     let stepped = {
         let dict: Option[View[DictionaryState]] = match d.dict {
             Some(saved) => Some(view saved),
             None() => None(),
         }
-        run(mut d.state, chunk, mut at, limit, mut out, dict)
+        run(mut d.state, chunk, mut at, false, mut out, dict)
     }
     let stop = match stepped? {
         Stopped(stop) => stop,
@@ -1681,7 +1715,7 @@ fn frame_into(mut d: Decoder, mut out: Bytes, data: Bytes) -> Result[(), ZstdErr
             Some(saved) => Some(view saved),
             None() => None(),
         }
-        run(mut d.state, data, mut at, list.capacity(out), mut out, dict)
+        run(mut d.state, data, mut at, true, mut out, dict)
     }
     d.state.max_output = bound
     match ran? {
