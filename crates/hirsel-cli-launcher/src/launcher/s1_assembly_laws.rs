@@ -634,13 +634,18 @@ fn launcher_assembly(fault_runtime: Option<&Path>) {
             .unwrap();
         assert!(locked.status.success(), "{locked:?}");
         if let Some(runtime) = fault_runtime {
-            let override_path = app
-                .join("runtime")
-                .join(hirsel_core_driver::host::HOST_TARGET.triple())
-                .join(ContentHash::default().to_string())
-                .join("libhirsel_core_rt.a");
+            use hirsel_pkg::installed::registration::runtime_path;
+            use sha2::{Digest, Sha256};
+            let target = hirsel_core_driver::host::HOST_TARGET.triple();
+            let override_path = app.join(runtime_path(target, ContentHash::default()));
             fs::create_dir_all(override_path.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(runtime, &override_path).unwrap();
+            let component = "libhirsel_data_decode_component.a";
+            let bytes = fs::read(runtime.with_file_name(component)).unwrap();
+            let digest = hirsel_core_ids::hex::encode(&Sha256::digest(&bytes));
+            let shared = app.join("runtime").join(target).join(digest);
+            fs::create_dir_all(&shared).unwrap();
+            fs::write(shared.join(component), bytes).unwrap();
             let built = command()
                 .args(["build", ".", "--backend", "cranelift", "--runtime"])
                 .arg(override_path)
