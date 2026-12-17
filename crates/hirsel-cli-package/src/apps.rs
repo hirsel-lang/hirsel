@@ -66,6 +66,7 @@ impl Resolved {
             "provenance":self.provenance,
             "release":self.app.release.as_ref().map(|s|json!({"name":s.scoped_name,"version":s.version,"lineage":hex::encode(&s.lineage.digest())})),
             "sites":self.app.plan.release.sites,
+            "permissions":p.permissions(),
             "unresolved":self.app.plan.unresolved,
             "effects":"none",
         })

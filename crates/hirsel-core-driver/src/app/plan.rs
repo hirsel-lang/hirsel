@@ -505,6 +505,9 @@ impl Evaluator {
             plan.unresolved
                 .push(format!("missing required recipe {key}"));
         }
+        plan.release.permissions = self
+            .permissions(capture, &plan)
+            .map_err(|why| site.error("APP-PERMISSION", why))?;
         plan.unresolved.sort();
         plan.desired_state_digest = plan.desired_digest();
         Ok(plan)

@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod archive;
 mod capture;
 mod manifest;
+mod permissions;
+pub use permissions::{PermissionKind, PermissionOffer, PermissionRecovery};
 mod wire;
 pub use archive::{Reopened, Signing, is_archive};
 pub use capture::Portable;

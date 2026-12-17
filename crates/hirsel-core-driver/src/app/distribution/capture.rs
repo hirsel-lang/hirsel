@@ -66,6 +66,7 @@ impl Files {
 }
 
 pub struct Portable {
+    permissions: BTreeMap<String, Vec<super::PermissionOffer>>,
     pub(super) record: Vec<u8>,
     pub(super) files: Files,
     pub(super) libraries: BTreeMap<Root, Vec<u8>>,
@@ -83,6 +84,9 @@ impl Portable {
     }
     pub fn requirements(&self) -> &Requirements {
         &self.requirements
+    }
+    pub fn permissions(&self) -> &BTreeMap<String, Vec<super::PermissionOffer>> {
+        &self.permissions
     }
     pub fn members(&self) -> &BTreeMap<String, Option<Root>> {
         &self.members
@@ -208,6 +212,7 @@ fn declarations(plan: &CheckedPlan, manifests: &BTreeMap<String, Hash>) -> Decla
         row.fixed(digest);
         row.0
     }));
+    super::permissions::encode(&plan.release.permissions, &mut out);
     DeclarationDigest(hash("hirsel.app-declaration.v1", &out.0))
 }
 
@@ -529,6 +534,7 @@ fn collect(capture: &mut Capture, plan: &CheckedPlan) -> Result<Portable> {
     files.encode(&mut out);
     out.fixed(&declarations.0);
     Ok(Portable {
+        permissions: plan.release.permissions.clone(),
         record: out.0,
         files,
         libraries,

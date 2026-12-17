@@ -11,9 +11,9 @@ use hirsel_data::quote;
 use std::path::Path;
 
 pub struct Evaluator {
-    driver: Driver,
-    image: std::sync::Arc<crate::CoreImage>,
-    store: std::path::PathBuf,
+    pub(super) driver: Driver,
+    pub(super) image: std::sync::Arc<crate::CoreImage>,
+    pub(super) store: std::path::PathBuf,
     pub(super) compiler: CompilerIdentity,
 }
 
