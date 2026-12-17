@@ -128,6 +128,53 @@ fn elf_member(weak: bool, stack: bool, extra: bool) -> Vec<u8> {
     elf.write().unwrap()
 }
 
+fn apple_member(platform: u32, minos: u32, text: bool) -> Vec<u8> {
+    use object::write::{
+        MachOBuildVersion, Mangling, Object, StandardSection, Symbol, SymbolSection,
+    };
+    use object::{
+        Architecture, BinaryFormat, Endianness, SectionKind, SymbolFlags, SymbolKind, SymbolScope,
+    };
+    let mut file = Object::new(
+        BinaryFormat::MachO,
+        Architecture::Aarch64,
+        Endianness::Little,
+    );
+    file.set_mangling(Mangling::None);
+    let mut version = MachOBuildVersion::default();
+    version.platform = object::macho::Platform(platform);
+    version.minos = object::macho::Version(minos);
+    version.sdk = version.minos;
+    file.set_macho_build_version(version);
+    let section = file.section_id(if text {
+        StandardSection::Text
+    } else {
+        StandardSection::Data
+    });
+    file.append_section_data(section, &[0xc0, 0x03, 0x5f, 0xd6], 4);
+    file.add_symbol(Symbol {
+        name: b"_hfl_f".to_vec(),
+        value: 0,
+        size: 4,
+        kind: if text {
+            SymbolKind::Text
+        } else {
+            SymbolKind::Data
+        },
+        scope: SymbolScope::Dynamic,
+        weak: false,
+        section: SymbolSection::Section(section),
+        flags: SymbolFlags::None,
+    });
+    let abi = file.add_section(
+        b"__TEXT".to_vec(),
+        b"__hirsel_abi".to_vec(),
+        SectionKind::ReadOnlyData,
+    );
+    file.append_section_data(abi, b"hfl_f stack () -> ()\n", 1);
+    file.write().unwrap()
+}
+
 fn object_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut String) {
     let valid = elf_member(false, true, false);
     let mut wrong_machine = valid.clone();
@@ -135,7 +182,7 @@ fn object_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut St
     let missing = " does not define hfl_f, declared at app@1/native/f";
     let malformed = ": member a.o is not a relocatable object for x86_64-unknown-linux-gnu";
     writeln!(law, "fn object_laws(leaf: ForeignLeaf) -> u64 {{").unwrap();
-    let cases = [
+    let linux = [
         (valid.clone(), ""),
         (wrong_machine, malformed),
         (valid[..63].to_vec(), malformed),
@@ -149,8 +196,24 @@ fn object_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut St
             ": member a.o defines alien, which does not start with the prefix hfl_",
         ),
     ];
-    for (i, (data, suffix)) in cases.into_iter().enumerate() {
-        let mut raw = indexed("/", b"\0\0\0\x01\0\0\0\x52hfl_f\0");
+    let mac = "aarch64-apple-darwin";
+    let wrong = ": member a.o is not a relocatable object for aarch64-apple-darwin";
+    let apple = [
+        (apple_member(1, 26 << 16, true), ""),
+        (apple_member(2, 26 << 16, true), wrong),
+        (apple_member(1, (26 << 16) + 1, true), wrong),
+        (apple_member(1, 26 << 16, false), missing),
+    ];
+    let cases = linux
+        .into_iter()
+        .map(|(data, suffix)| (TARGET, data, suffix))
+        .chain(apple.into_iter().map(|(data, suffix)| (mac, data, suffix)));
+    for (i, (target, data, suffix)) in cases.enumerate() {
+        let mut raw = if target == mac {
+            indexed("/", b"\0\0\0\x01\0\0\0\x54_hfl_f\0")
+        } else {
+            indexed("/", b"\0\0\0\x01\0\0\0\x52hfl_f\0")
+        };
         member(&mut raw, "a.o/", &data);
         let object = ObjectRef {
             hash: ObjectKind::ForeignArchive.hash(&raw),
@@ -160,7 +223,7 @@ fn object_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut St
             String::new()
         } else {
             format!(
-                "FFI-3: archive object {} of app@1/native for {TARGET}{suffix}",
+                "FFI-3: archive object {} of app@1/native for {target}{suffix}",
                 object.hash
             )
         };
@@ -168,12 +231,12 @@ fn object_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut St
             raw.clone(),
             object,
             &leaf.module,
-            TARGET,
+            target,
             None,
             &DecodeBudget::fixture().debit(),
         );
         let observed =
-            match opened.and_then(|archive| archive.check_headers(object, leaf, TARGET, None)) {
+            match opened.and_then(|archive| archive.check_headers(object, leaf, target, None)) {
                 Ok(()) => String::new(),
                 Err(hirsel_code_admission::AdmissionError::Refused(why)) => why,
                 Err(error) => panic!("unexpected case {i}: {error:?}"),
@@ -181,7 +244,7 @@ fn object_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut St
         assert_eq!(observed, expected, "member case {i}");
         writeln!(
             law,
-            "    if !object_case(leaf, {}, {:?}, {expected:?}) {{ return {} }}",
+            "    if !object_case(leaf, {target:?}, {}, {:?}, {expected:?}) {{ return {} }}",
             bytes_literal(&raw),
             object.hash.0,
             i + 1
