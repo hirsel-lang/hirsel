@@ -68,11 +68,17 @@ free of invitation bytes, secrets and application data.
   Record no-effect and refusal rows. Result delivery gets its own row.
 * `PlacementDecision` compares the request and Place identity, revisions,
   demand window, boot time, exact candidate page and verdict. Preview has
-  zero effects. Reconciliation refers to the original verdict without a new page.
+  zero effects. Pass the original chosen record to
+  [live.scheduler_decision](../fleet/placement_evidence.hirsel) for reconciliation.
+  Intern full candidate pages separately from refusal reasons and plan digests.
+  A replay has no new page.
 * [Authority and admission](oracle.hirsel) check complete observations at use.
   Capture the generation from the actual effect. A late send result cannot
   supply a missing synchronous admission or prove how many bytes crossed a leg.
-* [Reservation checks](pool_laws.hirsel) consume the shared Compute pool codec.
+* The [worker credit checks](pool_laws.hirsel) and
+  [placement recovery checks](../fleet/topology_placement_laws.hirsel) consume
+  the shared Compute pool codec. The controller fixture checks both the exact
+  per-Place slot deltas and the balances after reopening the controller.
   Supply initial funding independently and retain the observer across crashes.
   [Offline cost](efficiency.hirsel) sees future inputs only to compute a lower
   bound. It counts refusals and deadline misses.
