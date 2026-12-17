@@ -30,14 +30,16 @@ fn scope(
     engine: &[u8],
 ) -> ContentHash {
     ContentHash::of_parts(
-        "hirsel.fixed-library.v2",
+        "hirsel.fixed-library.v3",
         [&compiler.0.0[..], target.as_bytes(), &image.0, engine],
     )
 }
 
 impl PlatformPack {
     pub(crate) fn dev_store(&self, cache: Store) -> Store {
-        cache.over_signed(self.file.clone(), self.dev)
+        cache.over_signed(self.file.clone(), self.dev, |bytes, max| {
+            hirsel_zstd::decode_bounded(bytes, max).ok()
+        })
     }
 
     pub fn open(
@@ -124,7 +126,7 @@ impl PlatformPack {
         }
         let image = image.content()?;
         let origin = scope(options.compiler, &options.target, image, b"dev").0;
-        let mut entries = dev.platform_entries(origin)?;
+        let mut entries = dev.platform_entries(origin, hirsel_zstd::encode)?;
         entries.push(hpack::Put {
             kind: kind::SELECTION,
             name: origin,

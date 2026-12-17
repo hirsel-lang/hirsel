@@ -7,7 +7,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(super) enum Shipped {
     Product(Arc<Shared>),
-    Signed(Arc<hpack::SignedFile>, ContentHash),
+    Signed(Arc<hpack::SignedFile>, ContentHash, frames::Reader),
 }
 
 impl Shipped {
@@ -16,14 +16,14 @@ impl Shipped {
             Self::Product(store) => {
                 store.with(|packs| packs.has_entry((kind, key.0), hpack::LOCAL))
             }
-            Self::Signed(pack, scope) => Ok(pack.contains(kind, &key.0, &scope.0)),
+            Self::Signed(pack, scope, _) => Ok(pack.contains(kind, &key.0, &scope.0)),
         }
     }
 
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Product(a), Self::Product(b)) => Arc::ptr_eq(a, b),
-            (Self::Signed(a, x), Self::Signed(b, y)) => x == y && Arc::ptr_eq(a, b),
+            (Self::Signed(a, x, _), Self::Signed(b, y, _)) => x == y && Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -36,7 +36,7 @@ impl Store {
             Some(Shipped::Product(store)) => {
                 store.with(|packs| packs.get_forwarding((kind, key.0), hpack::LOCAL, !self.overlay))
             }
-            Some(Shipped::Signed(pack, scope)) => {
+            Some(Shipped::Signed(pack, scope, reader)) => {
                 let read = |kind, key: ContentHash| -> io::Result<Option<Entry>> {
                     Ok(pack
                         .get(kind, &key.0, &scope.0)?
@@ -46,24 +46,28 @@ impl Store {
                     return Ok(None);
                 };
                 match kind {
-                    kind::RECORD | kind::BLOB => {
-                        frames::expand(entry, |name| read(kind::FRAME, name))?
-                            .map(Some)
-                            .ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "invalid signed library frame",
-                                )
-                            })
-                    }
+                    kind::RECORD | kind::BLOB => reader
+                        .expand(entry, |name| read(kind::FRAME, name))?
+                        .map(Some)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid signed library frame",
+                            )
+                        }),
                     _ => Ok(Some(entry)),
                 }
             }
         }
     }
 
-    pub fn over_signed(mut self, pack: Arc<hpack::SignedFile>, scope: ContentHash) -> Self {
-        self.shipped = Some(Shipped::Signed(pack, scope));
+    pub fn over_signed(
+        mut self,
+        pack: Arc<hpack::SignedFile>,
+        scope: ContentHash,
+        decode: frames::Decode,
+    ) -> Self {
+        self.shipped = Some(Shipped::Signed(pack, scope, frames::Reader::new(decode)));
         self
     }
 

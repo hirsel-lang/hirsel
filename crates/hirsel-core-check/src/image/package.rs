@@ -15,7 +15,7 @@ use producing::Producing;
 
 const KINDS: usize = Kind::ALL.len();
 type Counts = [u32; KINDS];
-pub(super) const FORMAT: u32 = 5;
+pub(super) const FORMAT: u32 = 6;
 
 #[derive(Clone)]
 pub(crate) struct Layer {
@@ -160,7 +160,9 @@ impl PackageImage {
         if !path.exists() {
             return Ok(None);
         }
-        let store = Store::package_image(path)?;
+        let store = Store::package_image(path, |bytes, max| {
+            hirsel_zstd::decode_bounded(bytes, max).ok()
+        })?;
         let Some(identity) = store.selection("image-root")? else {
             return Ok(None);
         };
@@ -810,7 +812,11 @@ impl Driver {
                     .collect();
                 if !ephemeral {
                     let checked = Store::cas_artifact(scratch.path())?;
-                    store.adopt_package(&checked, definitions.values().copied())?;
+                    store.adopt_package(
+                        &checked,
+                        definitions.values().copied(),
+                        hirsel_zstd::encode,
+                    )?;
                 }
                 let mut anchors = Map::default();
                 let first = product.index.definitions.base_len();

@@ -204,10 +204,10 @@ impl ArchiveWriter {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Image {
     Toolchain,
-    Package,
+    Package(frames::Reader),
 }
 
 #[derive(Clone)]

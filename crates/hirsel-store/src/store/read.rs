@@ -72,11 +72,11 @@ impl Store {
                 }
             })?;
         }
-        if matches!(self.image, Some(Image::Package))
+        if let Some(Image::Package(reader)) = &self.image
             && kind == kind::IR
             && let Some(range) = entry.take()
         {
-            entry = frames::expand(range, |hash| {
+            entry = reader.expand(range, |hash| {
                 Ok(self
                     .entry(kind::FRAME, hash)?
                     .filter(|frame| ContentHash::of_bytes(frame) == hash))
