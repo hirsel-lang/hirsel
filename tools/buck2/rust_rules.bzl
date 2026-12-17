@@ -400,7 +400,7 @@ def _eval_producer(deps):
         srcs = [source],
         edition = "2024",
         deps = [":hirsel-core-check"] + [dep for dep in deps if dep.startswith((
-            "//:hirsel-core-ids-", "//:hirsel-core-ir-", "//:hirsel-core-layout-", "//:hirsel-core-resolve-",
+            "//:hirsel-core-ids-", "//:hirsel-core-ir-", "//:hirsel-core-layout-", "//:hirsel-core-resolve-", "//:hirsel-core-eval-",
         ))],
         rustc_flags = _flags("crates/hirsel-core-check", EXECUTABLE_LINK_FLAGS),
         exec_compatible_with = _compile_constraints("eval-package-producer"),

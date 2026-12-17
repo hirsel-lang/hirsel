@@ -150,6 +150,12 @@ def evaluator_packages(scratch_sh):
         sources = native.glob(common + std + ["compiler/hirsel-guest-eval/*.hirsel"], exclude = tests + ["compiler/**/*_laws.hirsel"] + workers.values()),
     )
     _eval_package(
+        name = "operator-wire-package",
+        program = "operator_wire",
+        scratch_sh = scratch_sh,
+        sources = native.glob(common + std + ["compiler/hirsel-operator-wire/wire.hirsel"], exclude = tests),
+    )
+    _eval_package(
         name = "edge-policy-package",
         program = "edge_policy",
         scratch_sh = scratch_sh,

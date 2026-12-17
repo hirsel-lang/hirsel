@@ -53,6 +53,8 @@ fn seal_evaluator(bytes: &[u8]) -> io::Result<ContentHash> {
     ))
 }
 
+const OPERATOR_WIRE: &str = "hirsel.operator-wire.v1";
+
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [flag, output] = args.as_slice()
@@ -65,6 +67,32 @@ fn main() -> io::Result<()> {
     {
         let seal = seal_evaluator(&std::fs::read(package)?)?;
         return std::fs::write(output, seal.0);
+    }
+    if let [flag, program, digest, output, files @ ..] = args.as_slice()
+        && flag == "--operator-wire"
+        && !files.is_empty()
+    {
+        let bytes = std::fs::read(program)?;
+        let pin: [u8; 32] = std::fs::read(digest)?
+            .try_into()
+            .map_err(|_| io::Error::other("invalid operator wire pin"))?;
+        let run = hirsel_core_eval::validate::prepare_program(OPERATOR_WIRE, &bytes, &pin)
+            .map_err(io::Error::other)?;
+        let mut result = Vec::new();
+        for file in files {
+            let path = Path::new(file);
+            let name = path
+                .file_stem()
+                .ok_or_else(|| io::Error::other("missing schema name"))?;
+            let mut input = name.as_encoded_bytes().to_vec();
+            input.push(b'\n');
+            input.extend(std::fs::read(path)?);
+            result.extend(
+                run(input).map_err(|why| io::Error::other(format!("{}: {why}", path.display())))?,
+            );
+        }
+        std::fs::create_dir_all(output)?;
+        return std::fs::write(Path::new(output).join("operator_wire.rs"), result);
     }
     let [sources, output, program, digest @ .., scratch] = args.as_slice() else {
         return Err(io::Error::other(
@@ -107,6 +135,21 @@ fn main() -> io::Result<()> {
         (
             Some("hirsel.registry-check.v3"),
             &["hirsel.ai/registry_check@1/manifest/worker"],
+        )
+    } else if program == "operator_wire" {
+        packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
+        packages.insert(
+            0,
+            modules(
+                &sources.join("compiler/hirsel-operator-wire"),
+                "hirsel.ai/operator_wire",
+                &[("wire", "wire")],
+                &["core", "std", "hirsel.ai/source"],
+            ),
+        );
+        (
+            Some(OPERATOR_WIRE),
+            &["hirsel.ai/operator_wire@1/wire/worker"],
         )
     } else if program == "edge_policy" {
         packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
