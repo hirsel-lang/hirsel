@@ -44,6 +44,18 @@ const DATA: &str = ".hirsel_atom_data";
 const TABLE: &[u8] = b"__hirsel_atom_host_imports";
 const NAMES: &str = ".hirsel_host_names";
 
+const TASK_ABI: &str = ".hirsel_task_abi";
+const BASE_NAMES: &[u8] =
+    b"hirsel_core_main_error\0hirsel_core_os_run_output_streams\0hirsel_core_os_run_without_digest";
+/// SHA-256 of .hirsel_host_names, a NUL and .hirsel_task_abi, in that order.
+/// Both Linux psABIs share the v1 declarations in tools/target-shell/shell.bzl.
+/// The existing ABI digest distinguishes the two surfaces and targets. The
+/// image digest also pins every signature, layout, offset and relocation.
+const LIVE_TASKS_V1: Digest = [
+    0x2f, 0x40, 0x6c, 0x69, 0x3b, 0x79, 0x4a, 0x64, 0x50, 0x10, 0x2c, 0x4d, 0x5a, 0xd7, 0x7b, 0x90,
+    0x31, 0xd2, 0xa2, 0xb9, 0x95, 0xf2, 0xfd, 0xe9, 0x02, 0x88, 0xe4, 0x80, 0x2c, 0x75, 0xf8, 0x13,
+];
+
 const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 const PT_PHDR: u32 = 6;
@@ -555,6 +567,23 @@ pub fn read_shell_image(
     }
     if let Some(slot) = relocated.iter().position(|count| *count != 1) {
         return Err(ShellImageRefusal::Relocation { slot });
+    }
+
+    // A standalone base shell cannot satisfy task imports. Every other
+    // surface needs the complete live inventory, even on first admission
+    // before a kit digest exists. Do not infer a grant from its presence.
+    let surface = r.bytes(names.offset, names.size, NAMES)?;
+    if surface != BASE_NAMES || sections.iter().any(|s| s.name == TASK_ABI.as_bytes()) {
+        let abi = named(TASK_ABI)?;
+        if abi.kind != SHT_PROGBITS || abi.flags & SHF_ALLOC != 0 {
+            return Err(ShellImageRefusal::Section(TASK_ABI));
+        }
+        let mut inventory = surface.to_vec();
+        inventory.push(0);
+        inventory.extend(r.bytes(abi.offset, abi.size, TASK_ABI)?);
+        if digest(&inventory) != LIVE_TASKS_V1 {
+            return Err(ShellImageRefusal::Section(TASK_ABI));
+        }
     }
 
     // The load-time relocation table the dynamic section names, whose two

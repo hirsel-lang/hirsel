@@ -7,12 +7,108 @@ kit binds its `TargetShellDescriptor` digest, which
 `hirsel_rt_host::native_kit::shell::image::read_shell_image` derives from these bytes.
 """
 
+# C signatures and aggregate fields in declaration order, using each target's
+# normal LP64 psABI. ctx is Context*, ptr is a pointer, and the callback types
+# are function pointers. The live variant has no recording or data imports.
+# Pin the names and this inventory together in native_kit/shell/image.rs.
+_TASK_LAYOUT = [
+    "hirsel-direct-tasks-v1 linux-lp64 live",
+    "Context(current_limit@0,events@8,steps@16,site_owner@128,allocation_custody@136)",
+    "Limit(available@0,outstanding@8) Bound(48,8) WorkCursor(48,8)",
+    "Entry=u8(ctx,ptr,ptr) Body=u8(ctx,ptr,ptr) Clean=bool(ctx,ptr,ptr,ptr)",
+    "Value=(u64,u64,u64,Clean) Layout=(Value,Value) Spawn=(ptr,u64,u8)",
+    "Join=(u8,ptr,u8) TryJoin=(u8,ptr) Allocation=(ptr,u64,u64) Catch=(bool,u64)",
+    "Cause=(ptr,u64,u64,u64) Cell(value@0,next@32,owner@40)",
+    "Buffer=(ptr,u64,u64) IoError=(u8,u32) Outcome=(u64,IoError,u64,u8,u8)",
+    "Process=(Outcome,u64,u64,u64)",
+]
+
+_TASK_FUNCTIONS = {
+    "alloc": "Allocation(ctx,ptr,u64,u64,u64,bool,u8)",
+    "cancel": "void(ctx,ptr)",
+    "cause_next": "ptr(ptr)",
+    "cause_value": "ptr(ptr)",
+    "causes_drop": "void(ptr)",
+    "causes_take": "ptr(ctx)",
+    "check_cancel": "u8(ctx,u64)",
+    "exec_signal": "Outcome(ctx,u64,u8,u64)",
+    "exec_spawn": "Process(ctx,u64,ptr,ptr,ptr,ptr,ptr,u8,u16,u16,u64)",
+    "exec_wait": "Outcome(ctx,u64,u8,u64,u64,u64)",
+    "fail_causes": "u8(ctx,ptr)",
+    "frame_admit": "Allocation(ctx,u64,bool)",
+    "frame_refund": "void(ctx,u64)",
+    "free": "void(ptr,u64)",
+    "free_box": "void(ctx,ptr,u64)",
+    "free_value": "void(ctx,ptr,u64)",
+    "host_clock": "Outcome(ctx,u8,u64,ptr,u8,u64)",
+    "host_recv_bounded": "Outcome(ctx,u64,ptr,u64,u8,u64,u64,u64)",
+    "join": "Join(ctx,ptr,ptr,u64)",
+    "limit_enter": "Allocation(ctx,u64)",
+    "limit_exit": "void(ctx)",
+    "main_error": "void(ctx,ptr,ptr,u64,ptr)",
+    "os_run_output_streams": "u8(ptr,ptr,ptr,Entry)",
+    "os_run_with_sources": "u8(ptr,ptr,ptr,Entry)",
+    "os_run_without_digest": "u8(ptr,ptr,ptr,Entry)",
+    "raise": "void(ctx,Cause)",
+    "raise_builtin": "void(ctx,u8,u64)",
+    "raise_capacity": "void(ctx,u64,u64,u64)",
+    "raise_string": "void(ctx,u64,ptr,u64,u64)",
+    "refund": "void(ptr,u64)",
+    "refunds_drain": "void(ctx)",
+    "release": "bool(ctx,ptr,ptr,u64)",
+    "release_buffer": "bool(ctx,ptr,u64,ptr,Clean,u64)",
+    "release_buffer_enqueue": "void(ptr,ptr,u64,ptr,Clean,u64)",
+    "resource_release": "bool(ctx,ptr,Clean,u64,u64)",
+    "resource_stage": "void(ptr,Clean,u64,ptr,u64)",
+    "socket_drop": "void(ctx,u64)",
+    "spawn": "Spawn(ctx,u64,u64,ptr,Body,Layout,u64)",
+    "stack_out": "u8(ctx,u64)",
+    "step_catch": "Catch(ctx)",
+    "step_enter": "bool(ctx,ptr,u64)",
+    "step_enter_at": "bool(ctx,ptr,u64,u64)",
+    "step_enter_clamped": "u64(ctx,ptr,u64)",
+    "step_leave": "void(ctx)",
+    "step_out": "u8(ctx,u64)",
+    "step_remaining": "u64(ctx)",
+    "task_drop": "u8(ctx,ptr)",
+    "task_release": "bool(ctx,ptr,ptr,u64)",
+    "try_join": "TryJoin(ctx,ptr,ptr)",
+    "work_begin": "u8(ctx,ptr,u64,u64,u64,u64)",
+    "work_next": "u8(ctx,ptr,u64)",
+    "work_open": "u8(ctx,ptr,u64,u64,u64,u64)",
+    "work_progress": "u8(ctx,ptr,u64,u64)",
+    "work_steps": "u8(ctx,u64,u64,u64,u64)",
+}
+
+def _task_startup(ctx, triple, source):
+    functions = sorted(_TASK_FUNCTIONS)
+    names = ["hirsel_core_" + name for name in functions]
+    abi = _TASK_LAYOUT + [name + " " + _TASK_FUNCTIONS[name] for name in functions]
+    # Generate both tables from the same ordering. The signature section
+    # stays outside the load image but inside the kit's image digest.
+    return ctx.actions.write(triple + "/tasks.s", [
+        ".set HIRSEL_TASKS, 1",
+        cmd_args(source, format = '.include "{}"'),
+        '.section .data.rel.ro.hirsel_host_imports,"awR",%progbits',
+        ".p2align 3",
+        "__hirsel_atom_host_imports:",
+        "\n".join([".quad " + name for name in names]),
+        ".size __hirsel_atom_host_imports, . - __hirsel_atom_host_imports",
+        '.section .hirsel_host_names,"R",%progbits',
+        '.ascii "' + "\\0".join(names) + '"',
+        '.section .hirsel_task_abi,"R",%progbits',
+        "\n".join(['.ascii "' + line + '\\n"' for line in abi]),
+        "",
+    ], with_inputs = True)
+
 def _target_shells_impl(ctx):
     kit = ctx.attrs._kit[DefaultInfo].default_outputs[0]
     llvm = ctx.attrs._llvm[DefaultInfo].default_outputs[0]
     outputs = {}
     views = {}
     for triple, source in ctx.attrs.startup.items():
+        if ctx.attrs.tasks:
+            source = _task_startup(ctx, triple, source)
         startup = ctx.actions.declare_output(triple + "/startup.o")
         ctx.actions.run(
             cmd_args(cmd_args(llvm, "/bin/clang", delimiter = ""), "--target=" + triple,
@@ -38,6 +134,7 @@ def _target_shells_impl(ctx):
 hirsel_target_shells = rule(
     impl = _target_shells_impl,
     attrs = {
+        "tasks": attrs.bool(),
         "startup": attrs.dict(attrs.string(), attrs.source()),
         "runtimes": attrs.dict(attrs.string(), attrs.dep()),
         "layout": attrs.source(),

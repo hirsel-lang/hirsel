@@ -27,6 +27,9 @@ main:
 	.p2align 16
 	.zero 65536
 
+# The base shell keeps its original surface when assembled on its own.
+# The live task build supplies both tables from shell.bzl instead.
+	.ifndef HIRSEL_TASKS
 # The runtime surface the shell exports: one pointer per name in
 # .hirsel_host_names, in the same sorted order.
 	.section .data.rel.ro.hirsel_host_imports,"awR",%progbits
@@ -39,5 +42,6 @@ __hirsel_atom_host_imports:
 
 	.section .hirsel_host_names,"R",%progbits
 	.ascii "hirsel_core_main_error\0hirsel_core_os_run_output_streams\0hirsel_core_os_run_without_digest"
+	.endif
 
 	.section .note.GNU-stack,"",%progbits

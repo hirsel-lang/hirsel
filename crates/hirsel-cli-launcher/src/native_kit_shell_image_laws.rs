@@ -28,10 +28,61 @@ const X86: Target = Target::X86_64Linux;
 const ARM: Target = Target::Aarch64Linux;
 const STANDALONE: Role = Role::DirectLayout { standalone: true };
 /// The shared runtime surface exported by both Linux startup objects.
-const EXPORTS: [&str; 3] = [
+const EXPORTS: [&str; 54] = [
+    "hirsel_core_alloc",
+    "hirsel_core_cancel",
+    "hirsel_core_cause_next",
+    "hirsel_core_cause_value",
+    "hirsel_core_causes_drop",
+    "hirsel_core_causes_take",
+    "hirsel_core_check_cancel",
+    "hirsel_core_exec_signal",
+    "hirsel_core_exec_spawn",
+    "hirsel_core_exec_wait",
+    "hirsel_core_fail_causes",
+    "hirsel_core_frame_admit",
+    "hirsel_core_frame_refund",
+    "hirsel_core_free",
+    "hirsel_core_free_box",
+    "hirsel_core_free_value",
+    "hirsel_core_host_clock",
+    "hirsel_core_host_recv_bounded",
+    "hirsel_core_join",
+    "hirsel_core_limit_enter",
+    "hirsel_core_limit_exit",
     "hirsel_core_main_error",
     "hirsel_core_os_run_output_streams",
+    "hirsel_core_os_run_with_sources",
     "hirsel_core_os_run_without_digest",
+    "hirsel_core_raise",
+    "hirsel_core_raise_builtin",
+    "hirsel_core_raise_capacity",
+    "hirsel_core_raise_string",
+    "hirsel_core_refund",
+    "hirsel_core_refunds_drain",
+    "hirsel_core_release",
+    "hirsel_core_release_buffer",
+    "hirsel_core_release_buffer_enqueue",
+    "hirsel_core_resource_release",
+    "hirsel_core_resource_stage",
+    "hirsel_core_socket_drop",
+    "hirsel_core_spawn",
+    "hirsel_core_stack_out",
+    "hirsel_core_step_catch",
+    "hirsel_core_step_enter",
+    "hirsel_core_step_enter_at",
+    "hirsel_core_step_enter_clamped",
+    "hirsel_core_step_leave",
+    "hirsel_core_step_out",
+    "hirsel_core_step_remaining",
+    "hirsel_core_task_drop",
+    "hirsel_core_task_release",
+    "hirsel_core_try_join",
+    "hirsel_core_work_begin",
+    "hirsel_core_work_next",
+    "hirsel_core_work_open",
+    "hirsel_core_work_progress",
+    "hirsel_core_work_steps",
 ];
 
 pub(crate) fn shell_bytes(target: Target) -> Vec<u8> {
@@ -296,12 +347,9 @@ fn native_kit_shell_image_filled_or_altered_shells_are_refused() {
         Err(ShellImageRefusal::DataNotZero)
     );
     // A renamed export no longer names the function its slot holds.
-    let name = find(
-        &bytes,
-        b"hirsel_core_main_error\0hirsel_core_os_run_output_streams\0hirsel_core_os_run_without_digest",
-    );
+    let name = find(&bytes, EXPORTS.join("\0").as_bytes());
     assert_eq!(
-        edited(&|b| b[name + 21] = b'x'),
+        edited(&|b| b[name + EXPORTS[0].len() - 1] = b'x'),
         Err(ShellImageRefusal::Relocation { slot: 0 })
     );
     // Export names out of order.
@@ -617,4 +665,107 @@ fn arm_shell_checks_branch_window_entry_alignment_and_loader_pages() {
     let relro = header(0x6474_e552) + 40;
     bad[relro..relro + 8].copy_from_slice(&(word(relro) - 4096).to_le_bytes());
     assert_eq!(read_shell_image(ARM, &bad), Err(ShellImageRefusal::Relro));
+}
+
+#[test]
+#[ignore = "reads the built shell; run //tools/target-shell:image-laws"]
+fn task_shell_requires_the_live_abi_before_placement() {
+    use hirsel_rt_host::native_kit::{Grant, GrantSet};
+    let bases = Path::new("../..").join(std::env::var_os("HIRSEL_BASE_SHELLS").unwrap());
+    for (target, triple) in [
+        (X86, "x86_64-unknown-linux-gnu"),
+        (ARM, "aarch64-unknown-linux-gnu"),
+    ] {
+        let bytes = shell_bytes(target);
+        let shell = read_shell_image(target, &bytes).unwrap();
+        let kit = admitted(&shell);
+        let layout = plan(&shell);
+        let base = std::fs::read(bases.join(triple).join("hirsel-target-shell")).unwrap();
+        let base = read_shell_image(target, &base).unwrap();
+        assert_ne!(base.abi, shell.abi);
+        assert_ne!(base.digest(), shell.digest());
+        let mut task = plan(&base);
+        task.imports = ["hirsel_core_spawn".to_owned()].into();
+        let producer = inventory(STANDALONE, Side::Producer, X86);
+        let mut base_target = inventory(STANDALONE, Side::Target, target);
+        bind_target_shell(&mut base_target, &base).unwrap();
+        let pins = edge(STANDALONE, &producer, &base_target);
+        let base_kit = admit_edge(
+            STANDALONE,
+            X86,
+            target,
+            &pins,
+            &producer,
+            Some(&base_target),
+        )
+        .unwrap()
+        .target
+        .unwrap();
+        assert_eq!(
+            validate_target_shell(&base, &base_kit, &task),
+            Err(ShellRefusal::UnauthorizedImport("hirsel_core_spawn".into()))
+        );
+        validate_target_shell(&shell, &kit, &layout).unwrap();
+        assert_eq!(shell.exports, layout.imports);
+        // Neither the opaque Exec object nor a recording or channel entry
+        // is an authorized callable import.
+        for name in [
+            "hirsel_core_os_exec_ops",
+            "hirsel_core_os_run_recording",
+            "hirsel_core_channel_new",
+        ] {
+            let mut missing = layout.clone();
+            missing.imports.insert(name.into());
+            assert_eq!(
+                validate_target_shell(&shell, &kit, &missing),
+                Err(ShellRefusal::UnauthorizedImport(name.into()))
+            );
+        }
+        let mut stale = layout.clone();
+        stale.abi = base.abi;
+        assert_eq!(
+            validate_target_shell(&shell, &kit, &stale),
+            Err(ShellRefusal::Abi)
+        );
+        let mut ungranted = kit.clone();
+        ungranted.pin.grants = GrantSet::of(&[Grant::ExecutableOutput]);
+        assert_eq!(
+            validate_target_shell(&shell, &ungranted, &layout),
+            Err(ShellRefusal::ProviderBindings)
+        );
+        let wrong = if target == X86 { ARM } else { X86 };
+        let other = read_shell_image(wrong, &shell_bytes(wrong)).unwrap();
+        assert_eq!(
+            validate_target_shell(&shell, &admitted(&other), &layout),
+            Err(ShellRefusal::Tampered)
+        );
+        verify_shell_image(&shell, &bytes).unwrap();
+        let reused = read_shell_image(target, &bytes).unwrap();
+        assert_eq!(
+            validate_target_shell(&reused, &kit, &layout),
+            validate_target_shell(&shell, &kit, &layout)
+        );
+    }
+}
+
+#[test]
+#[ignore = "reads the built shell; run //tools/target-shell:image-laws"]
+fn task_shell_rejects_stale_signatures_and_context_offsets_at_inventory() {
+    for target in [X86, ARM] {
+        let bytes = shell_bytes(target);
+        let mut absent = bytes.clone();
+        absent[find(&bytes, b".hirsel_task_abi\0") + 1] = b'x';
+        assert_eq!(
+            read_shell_image(target, &absent),
+            Err(ShellImageRefusal::Missing(".hirsel_task_abi"))
+        );
+        for field in ["hirsel-direct-tasks-v1", "steps@16", "Body,Layout,u64)"] {
+            let mut stale = bytes.clone();
+            stale[find(&bytes, field.as_bytes()) + field.len() - 1] ^= 1;
+            assert_eq!(
+                read_shell_image(target, &stale),
+                Err(ShellImageRefusal::Section(".hirsel_task_abi"))
+            );
+        }
+    }
 }
