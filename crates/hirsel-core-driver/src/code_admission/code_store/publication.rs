@@ -1,6 +1,7 @@
 // Exercise the Hirsel readers with real writer output. No receipt or expected
 // result is obtained from the Rust admission path.
 mod archive_laws;
+pub(super) mod callback_laws;
 
 use super::*;
 use hirsel_pkg::publication_closure::{Key, write_bundle_prefix, write_member_prefix};

@@ -48,6 +48,7 @@ fn launch_grants_match_entry_capability_types() {
 
 #[test]
 fn foreign_archive_objects_follow_grant_inventory_and_raw_pins() {
+    publication::callback_laws::check();
     use hirsel_core_ir::release_recipe::{
         ForeignCode, ForeignFunction, ForeignLeaf, ForeignTarget,
     };
