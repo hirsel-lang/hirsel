@@ -9,7 +9,7 @@ fn compute_body_key(
     let name = clone(idx.fn_names[i])
     let mut env_buf: Bytes = list.new()
     put_u8(mut env_buf, 0x01)
-    put_str(mut env_buf, m.units[int.widen(f.unit)].name)
+    put_str(mut env_buf, idx.owners[int.widen(f.unit)])
     put_bool(mut env_buf, entry == Some(int.narrow(i)))
     put_bool(mut env_buf, prelude(m) != None)
     put_bool(mut env_buf, c.standard_codec)
@@ -28,13 +28,13 @@ fn compute_body_key(
         put_tok(mut sig_buf, m, p.name)
         put_u8(mut sig_buf, sig.modes[k])
         put_tok(mut sig_buf, m, p.ty.anchor)
-        put_str(mut sig_buf, canonical_type_key(m, c, sig.params[k], 0))
+        put_str(mut sig_buf, canonical_type_key(m, c, idx.owners, sig.params[k], 0))
     }
     match f.result {
         Some(rt) => put_tok(mut sig_buf, m, rt.anchor),
         None => put_u8(mut sig_buf, 0),
     }
-    put_str(mut sig_buf, canonical_type_key(m, c, sig.result, 0))
+    put_str(mut sig_buf, canonical_type_key(m, c, idx.owners, sig.result, 0))
     let self_sig_hash = digest_bytes(sig_buf)
 
     let mut body_buf: Bytes = list.new()
@@ -136,7 +136,41 @@ fn first_pair_diff(a: List[(String, Digest)], b: List[(String, Digest)]) -> Opti
     None
 }
 
-fn diagnose_body(s: Session, key: BodyKey) -> (Option[u64], BodyCause) {
+// Resolve the first changed dependency through the same reverse index as
+// replay, rendering even nested generic arguments with this read's labels.
+fn dependency_cause(
+    m: source.syntax.Module,
+    c: Ctx,
+    idx: RevIndex,
+    labels: List[String],
+    dep: String,
+) -> BodyCause {
+    let label = if let Some(f) = option.copied(map.get(idx.fn_by_name, dep)) {
+        fn_canonical_name(m, c, labels, f)
+    } else if let Some(k) = option.copied(map.get(idx.const_by_name, dep)) {
+        let row = m.constants[int.widen(k)]
+        qualified_name(m, labels, row.unit, row.name)
+    } else if let Some(r) = option.copied(map.get(idx.rec_by_name, dep)) {
+        record_canonical_name(m, c, labels, r, 0)
+    } else if let Some(x) = option.copied(map.get(idx.sum_by_name, dep)) {
+        sum_canonical_name(m, c, labels, x, 0)
+    } else if let Some(alias) = map.get(idx.alias_labels, dep) {
+        clone(alias)
+    } else {
+        // A dependency removed from the previous revision has no current label.
+        return EnvironmentChanged
+    }
+    DependencyChanged(dep: label)
+}
+
+fn diagnose_body(
+    s: Session,
+    key: BodyKey,
+    m: source.syntax.Module,
+    c: Ctx,
+    idx: RevIndex,
+    labels: List[String],
+) -> (Option[u64], BodyCause) {
     let Some(slot) = option.copied(map.get(s.index, key.name)) else {
         return (None, NewBody)
     }
@@ -154,7 +188,7 @@ fn diagnose_body(s: Session, key: BodyKey) -> (Option[u64], BodyCause) {
         return (Some(slot), LookupChanged(name: name))
     }
     if let Some(dep) = first_pair_diff(prev.deps, key.deps) {
-        return (Some(slot), DependencyChanged(dep: dep))
+        return (Some(slot), dependency_cause(m, c, idx, labels, dep))
     }
     (Some(slot), Unchanged)
 }
@@ -975,7 +1009,8 @@ fn round_with_session(
     mut bodies: List[Option[BodyNodes]],
 ) -> Result[(Option[u32], List[u32], RevisionDiagnosis), Refusal] {
     let (entry, constant_end) = round_headers(m, mut c, schemas)?
-    let mut rev_idx = build_rev_index(m, c)
+    let labels = display_prefixes(m)
+    let mut rev_idx = build_rev_index(m, c, labels)
     let mut local_base: List[u32] = list.new()
     let mut reused_flags: List[bool] = list.new()
     let mut body_diags: List[BodyDiagnosis] = list.new()
@@ -994,7 +1029,7 @@ fn round_with_session(
         }
         let (key, nodes) = compute_body_key(m, c, mut rev_idx, i, entry)
         list.push(mut live_names, clone(key.name))
-        let (slot_opt, cause) = diagnose_body(s, key)
+        let (slot_opt, cause) = diagnose_body(s, key, m, c, rev_idx, labels)
         let mut did_reuse = false
         if cause == Unchanged {
             if let Some(slot) = slot_opt {
@@ -1003,22 +1038,15 @@ fn round_with_session(
                 }
             }
         }
+        let label = fn_canonical_name(m, c, labels, int.narrow(i))
+        list.push(mut body_diags, BodyDiagnosis(name: label, checked: !did_reuse, cause: cause))
+        list.push(mut reused_flags, did_reuse)
         if did_reuse {
             bodies[i] = Some(take nodes)
             reused_count += 1
-            list.push(mut reused_flags, true)
-            list.push(
-                mut body_diags,
-                BodyDiagnosis(name: clone(key.name), checked: false, cause: Unchanged),
-            )
             continue
         }
         checked_count += 1
-        list.push(mut reused_flags, false)
-        list.push(
-            mut body_diags,
-            BodyDiagnosis(name: clone(key.name), checked: true, cause: cause),
-        )
         let lifted_start = list.len(c.lifted)
         let called_start = list.len(c.called)
         let statics_start = static_cursor(c)
@@ -1234,16 +1262,17 @@ pub fn resolved_headers(m: source.syntax.Module, c: Checked, mut seen: TypeMarks
     seen.key += 1
     put_u64(mut buf, list.len(c.tys))
     put_u64(mut buf, list.len(m.units))
-    for u in m.units { put_str(mut buf, u.name) }
+    let owners = owner_prefixes(m)
+    for owner in owners { put_str(mut buf, owner) }
     put_u64(mut buf, list.len(m.aliases))
     for a in m.aliases {
-        put_str(mut buf, qualified_name(m, a.unit, a.name))
+        put_str(mut buf, qualified_name(m, owners, a.unit, a.name))
         put_u8(mut buf, a.visibility)
         hash_type_expr(mut buf, m, a.ty)
     }
     put_u64(mut buf, list.len(m.functions))
     for f in m.functions {
-        put_str(mut buf, qualified_name(m, f.unit, f.name))
+        put_str(mut buf, qualified_name(m, owners, f.unit, f.name))
         put_u32(mut buf, f.generics.len)
         match f.result {
             Some(t) => {
@@ -1262,7 +1291,7 @@ pub fn resolved_headers(m: source.syntax.Module, c: Checked, mut seen: TypeMarks
     }
     put_u64(mut buf, list.len(m.records))
     for r in m.records {
-        put_str(mut buf, qualified_name(m, r.unit, r.name))
+        put_str(mut buf, qualified_name(m, owners, r.unit, r.name))
         put_u32(mut buf, r.fields.start)
         put_u32(mut buf, r.fields.len)
         put_bool(mut buf, r.is_resource)
@@ -1274,7 +1303,7 @@ pub fn resolved_headers(m: source.syntax.Module, c: Checked, mut seen: TypeMarks
     }
     put_u64(mut buf, list.len(m.sums))
     for x in m.sums {
-        put_str(mut buf, qualified_name(m, x.unit, x.name))
+        put_str(mut buf, qualified_name(m, owners, x.unit, x.name))
         put_bool(mut buf, x.is_scoped)
         put_u32(mut buf, x.variants.start)
         put_u32(mut buf, x.variants.len)
@@ -1295,7 +1324,7 @@ pub fn resolved_headers(m: source.syntax.Module, c: Checked, mut seen: TypeMarks
     put_u64(mut buf, list.len(m.constants))
     for k in 0u64 .. list.len(m.constants) {
         let d = m.constants[k]
-        put_str(mut buf, qualified_name(m, d.unit, d.name))
+        put_str(mut buf, qualified_name(m, owners, d.unit, d.name))
         let at: u64 = int.widen(d.value.index)
         physical_type(mut buf, c, mut seen, c.types[at])
         put_u8(mut buf, c.kind[at])

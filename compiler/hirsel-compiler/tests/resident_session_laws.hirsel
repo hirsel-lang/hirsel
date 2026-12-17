@@ -1081,3 +1081,132 @@ fn native_reuse_relocates_frozen_literals_after_a_static_header_is_added() -> Re
     assert(next.body != cold.body)
     Ok(())
 }
+
+// Check the restored numeric targets as well as running the lowered program.
+// Equal results alone can hide a wrong owner when two definitions agree.
+fn graph_revision(
+    mut s: check.Session,
+    packages: List[source.syntax.Package],
+    names: List[String],
+    units: List[(u32, List[String], String)],
+    expected: u64,
+    checked: u64,
+    reused: u64,
+) -> check.RevisionDiagnosis {
+    let Ok(take parsed) = scope_read(packages, names, units) else { fail("read graph") }
+    let mut m = take parsed
+    let (c, diag) = match check.check_session(mut s, mut m) {
+        Ok(take x) => x,
+        Error(r) => fail("resident refused: \(r.message)"),
+    }
+    let Ok(take fresh) = scope_read(packages, names, units) else { fail("read fresh graph") }
+    let mut cold = take fresh
+    let Ok(cc) = check.check(mut cold) else { fail("fresh check refused") }
+    let Ok(bodies) = native.bodies(m, c) else { fail("lower graph") }
+    let Ok(clean) = native.bodies(cold, cc) else { fail("lower fresh graph") }
+    assert(rn_start(cc, clean).result == Some([expected]))
+    assert(rn_start(c, bodies).result == Some([expected]))
+    assert(c.target == cc.target && c.kind == cc.kind && c.types == cc.types)
+    let (_, _, Some(warm)) = inc_lower_and_link(m, c, inc_plan()) else { fail("link graph") }
+    let (_, _, Some(fresh_link)) = inc_lower_and_link(cold, cc, inc_plan()) else { fail("link fresh graph") }
+    inc_assert_parity(warm, fresh_link)
+    assert(diag.checked == checked && diag.reused == reused)
+    assert(diag.retained.bodies == checked + reused && map.len(s.index) == checked + reused)
+    diag
+}
+
+@test
+fn graph_replay_keeps_a_root_submodule_distinct_from_a_dependency() -> Result[(), ()] {
+    let packages: List[source.syntax.Package] = [
+        scope_package("", "", [("twig", 3u32)]), scope_package("x/branch", "branch", []),
+    ]
+    let names: List[String] = ["branch.lib", "branch.lib", "main"]
+    let units: List[(u32, List[String], String)] = [
+        (3u32, ["lib"], "pub fn value() -> u64 { 42 }\n"),
+        (2u32, ["branch", "lib"], "pub fn value() -> u64 { 7 }\n"),
+        (2u32, ["main"], "fn main() -> u64 { branch.lib.value() + twig.lib.value() }\n"),
+    ]
+    let mut s = check.session()
+    let _ = graph_revision(mut s, packages, names, units, 49, 3, 0)
+    let _ = graph_revision(mut s, packages, names, units, 49, 0, 3)
+    let mut edit = clone(units)
+    edit[0] = (3u32, ["lib"], "pub fn value() -> u64 { 43 }\n")
+    let d = graph_revision(mut s, packages, names, edit, 50, 1, 2)
+    assert(d.bodies[0].name == "branch.lib.value" && d.bodies[0].cause == check.BodyChanged)
+    assert(d.bodies[1].name == "branch.lib.value" && !d.bodies[1].checked)
+
+    let before = s.revision
+    let mut bad = clone(edit)
+    bad[0] = (3u32, ["lib"], "fn value() -> u64 { 43 }\n")
+    let Ok(take parsed) = scope_read(packages, names, bad) else { fail("read private value") }
+    let mut m = take parsed
+    let Error(r) = check.check_session(mut s, mut m) else { fail("reused private value") }
+    let Ok(take fresh) = scope_read(packages, names, bad) else { fail("read fresh private value") }
+    let mut cold = take fresh
+    let Error(cr) = check.check(mut cold) else { fail("accepted private value") }
+    assert(r.message == "function is not public" && r.message == cr.message && r.span == cr.span)
+    assert(s.revision == before && check.retained(s) == d.retained)
+    let _ = graph_revision(mut s, packages, names, edit, 50, 0, 3)
+    let _ = graph_revision(mut s, packages, names, units, 49, 1, 2)
+    Ok(())
+}
+
+@test
+fn graph_replay_tracks_alias_targets_across_package_rows_and_split_files() -> Result[(), ()] {
+    let one = scope_package("x/lib#one", "lib", [])
+    let two = scope_package("x/lib#two", "lib", [])
+    let head = scope_package("", "", [("util", 3u32)])
+    let packages: List[source.syntax.Package] = [clone(head), clone(one), clone(two)]
+    let names: List[String] = ["util.lib", "util.lib", "part", "main"]
+    let units: List[(u32, List[String], String)] = [
+        (3u32, ["lib"], "const N: u64 = 7\n"),
+        (4u32, ["lib"], "pub fn value() -> u64 { 42 }\n"),
+        (3u32, ["lib"], "pub fn value() -> u64 { N }\n"),
+        (2u32, ["main"], "fn main() -> u64 { util.value() }\n"),
+    ]
+    let mut s = check.session()
+    let _ = graph_revision(mut s, packages, names, units, 7, 3, 0)
+    let mut moved = clone(units)
+    moved[0] = (4u32, ["lib"], clone(units[0].2))
+    moved[1] = (3u32, ["lib"], clone(units[1].2))
+    moved[2] = (4u32, ["lib"], clone(units[2].2))
+    let swapped: List[source.syntax.Package] = [scope_package("", "", [("util", 4u32)]), clone(two), clone(one)]
+    let labels: List[String] = ["renamed", "util.lib", "part", "main"]
+    let d = graph_revision(mut s, swapped, labels, moved, 7, 0, 3)
+    assert(inc_find_body_cause(d, "renamed.value") == (false, check.Unchanged))
+    let changed: List[source.syntax.Package] = [head, two, one]
+    let next = graph_revision(mut s, changed, names, moved, 42, 1, 2)
+    assert(inc_find_body_cause(next, "main.main") == (true, check.LookupChanged(name: "util.value")))
+    let _ = graph_revision(mut s, packages, names, units, 7, 1, 2)
+    Ok(())
+}
+
+@test
+fn graph_replay_restores_each_owners_constants_records_and_sums() -> Result[(), ()] {
+    let packages: List[source.syntax.Package] = [
+        scope_package("", "", [("a", 3u32), ("b", 4u32)]),
+        scope_package("x/lib#one", "lib", []), scope_package("x/lib#two", "lib", []),
+    ]
+    let names: List[String] = ["lib.lib", "lib.lib", "main"]
+    let lib =
+        #|pub type Item { n: u64 }
+        #|pub type Choice = Yes(u64) | No
+        #|pub const N: u64 = 7
+        #|pub fn pick() -> Choice { Yes(Item(n: N).n) }
+        #|pub fn read() -> u64 { match pick() { Yes(n) => n, No => 0 } }
+        #|
+    let units: List[(u32, List[String], String)] = [
+        (3u32, ["lib"], clone(lib)),
+        (4u32, ["lib"], swap(lib, "= 7", "= 42")),
+        (2u32, ["main"], "fn main() -> u64 { a.read() + b.read() + a.N + b.N }\n"),
+    ]
+    let mut s = check.session()
+    let _ = graph_revision(mut s, packages, names, units, 98, 5, 0)
+    let _ = graph_revision(mut s, packages, names, units, 98, 0, 5)
+    let mut edit = clone(units)
+    edit[1] = (4u32, ["lib"], swap(lib, "= 7", "= 43"))
+    let d = graph_revision(mut s, packages, names, edit, 100, 2, 3)
+    assert(inc_find_body_cause(d, "main.main") == (true, check.DependencyChanged(dep: "lib.lib.N")))
+    let _ = graph_revision(mut s, packages, names, units, 98, 2, 3)
+    Ok(())
+}
