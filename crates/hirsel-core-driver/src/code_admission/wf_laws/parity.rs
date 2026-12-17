@@ -296,3 +296,52 @@ b2:
         ),
     ]);
 }
+
+pub(super) fn allocations() {
+    let source = r#"core v1
+type t0 = own "app@1/main/Leaf" { a: u8, b: u64, c: u8 }
+pointee p0 = node box t0
+sig g0 = () -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+b0:
+  v0: u64 = const 16
+  v1: ptr p0, v2: u64 = alloc for box t0 v0 align 8 charge v0
+  free v1 charge v0
+  return
+}
+"#;
+    let size = source.replace("const 16", "held_size t0");
+    let constant = source
+        .replace("const 16", "const 8")
+        .replace(
+            "  v1: ptr p0, v2: u64 = alloc for box t0 v0",
+            "  v1: u64 = wrapping_add v0, v0\n  v2: ptr p0, v3: u64 = alloc for box t0 v1",
+        )
+        .replace("free v1", "free v2");
+    parity_laws(&[
+        (source, ""),
+        (&size, ""),
+        (&constant, ""),
+        (
+            &source.replace("align 8", "align 3"),
+            "f0: b0: alignment is not a power of two",
+        ),
+        (
+            &source.replace("align 8", "align 4"),
+            "f0: alloc Own { edge: Box(TypeRef(0)) }: size 16 align 4 does not cover its 16 bytes aligned to 8",
+        ),
+        (
+            &source.replace("const 16", "const 15"),
+            "f0: alloc Own { edge: Box(TypeRef(0)) }: size 15 align 8 does not cover its 16 bytes aligned to 8",
+        ),
+        (
+            &constant.replace("const 8", "const 7"),
+            "f0: alloc Own { edge: Box(TypeRef(0)) }: size 14 align 8 does not cover its 16 bytes aligned to 8",
+        ),
+        (
+            &source.replace("box t0 v0", "box t0 capacity v0"),
+            "f0: alloc Own { edge: Box(TypeRef(0)) }: only a carrier's storage states a capacity",
+        ),
+    ]);
+}
