@@ -333,3 +333,94 @@ fn pqc_simd_value_laws() {
         check_native_reports(&program, &program.sites, &cases, reports, true);
     }
 }
+
+#[test]
+fn scalar_and_packet_debits_preserve_each_refusal_site() {
+    let source = r#"
+fn reduce(n: u64) -> f64 noalloc {
+    let mut x = 2.0f64
+    for _ in 0 .. n {
+        let root = float.sqrt(x)
+        let v: Simd[f64, 4] = simd.from([x, x + 2.0, x + 4.0, x + 6.0])
+        let p = simd.add(v, simd.mul(v, simd.sqrt(v)))
+        let mut lanes: Inline[f64, 4] = [0.0, 0.0, 0.0, 0.0]
+        inline.set_lanes(mut lanes, 0, p)
+        x = root + lanes[1] + lanes[3]
+    }
+    x
+}
+"#;
+    let (program, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);
+    let function = names["reduce"];
+    let name = symbol(&program, function);
+    let target = Target::X86_64Linux;
+    let ir = emit_optimized_ir_for_test(&program, target).unwrap();
+    let code = emitted_body(&ir, &name);
+    let body = program.functions[function.index()].body.as_ref().unwrap();
+    let sites: Vec<_> = body
+        .insts
+        .iter()
+        .zip(&body.inst_anchors)
+        .filter(|(inst, _)| matches!(inst, Inst::Step { .. }))
+        .map(|(_, anchor)| format!("UINT64_C({})", anchor_word(&program.sites, *anchor)))
+        .collect();
+    assert_eq!(sites.len(), 7);
+    for op in ["icmp sgt i64", "sub i64"] {
+        assert_eq!(
+            code.lines()
+                .filter(|l| l.contains(op) && l.ends_with(", 7"))
+                .count(),
+            1,
+            "{code}"
+        );
+    }
+
+    // Two iterations exercise both a prepaid prefix and every possible
+    // short window, including equality and a refill between packet steps.
+    let bindings = format!(
+        r#"
+static void check_windows(void) {{
+    const uint64_t sites[] = {{{sites}}};
+    for (unsigned left=1; left<=15; ++left) for (unsigned credit=0; credit<=15; ++credit) {{
+        HirselCoreContext *ctx = hirsel_core_test_context_new(4096);
+        _Alignas(HIRSEL_CORE_BOUND_SLOT_ALIGN) uint8_t slot[HIRSEL_CORE_BOUND_SLOT_BYTES];
+        unsigned prefix = 65536-left;
+        assert(hirsel_core_step_enter(ctx, slot, prefix+credit));
+        assert(!hirsel_core_work_steps(ctx, prefix, 0, 0, 0));
+        R{id} r = {name}(ctx, 2, 0);
+        if (credit < 14) {{
+            assert(r.r1);
+            HirselStepCatch stop = hirsel_core_step_catch(ctx);
+            assert(stop.caught && stop.site == sites[credit % 7]);
+        }} else {{
+            assert(!r.r1 && hirsel_core_step_remaining(ctx) == credit-14);
+            hirsel_core_step_leave(ctx);
+        }}
+        hirsel_core_context_free(ctx);
+    }}
+}}
+#define SETUP_CASE(ctx) check_windows()
+"#,
+        sites = sites.join(", "),
+        id = function.index()
+    );
+    let case = Case {
+        function,
+        args: vec![2],
+        limit: 4096,
+        injection: None,
+    };
+    let object = program.llvm_program(target, false, false, &[function]);
+    let reports = execute_object(
+        &program,
+        &[case],
+        &bindings,
+        "",
+        Optimization::Speed,
+        Some(object),
+    );
+    assert_eq!(
+        reports[0].outcome,
+        eval::run(&program, function, &[2], 4096).outcome
+    );
+}

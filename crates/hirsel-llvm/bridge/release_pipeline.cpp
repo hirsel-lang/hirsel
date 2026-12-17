@@ -1679,7 +1679,7 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release(
 static PHINode *stepJoin(BinaryOperator *after) {
     using namespace PatternMatch;
     if (!after || !after->getType()->isIntegerTy(64) ||
-        !match(after, m_Add(m_Value(), m_AllOnes()))) return nullptr;
+        !match(after, m_Add(m_Value(), m_AllOnes())) || after->hasNoUnsignedWrap()) return nullptr;
     auto *test = dyn_cast<ICmpInst>(after->getNextNode());
     auto *branch = test ? dyn_cast<CondBrInst>(test->getNextNode()) : nullptr;
     if (!branch || !test->hasOneUse() || branch->getCondition() != test ||
@@ -1698,9 +1698,78 @@ static PHINode *stepJoin(BinaryOperator *after) {
     return phi;
 }
 
+// A previously grouped debit has two paths. The hit must contain exactly
+// the subtraction and the jump. The third use of the old window is private
+// to the checked path, which we leave intact, including every refill site.
+static PHINode *groupedStepJoin(PHINode *window, ICmpInst *test, unsigned &cost) {
+    auto *branch = dyn_cast<CondBrInst>(test->getNextNode());
+    auto *limit = dyn_cast<ConstantInt>(test->getOperand(1));
+    if (!branch || !test->hasOneUse() || branch->getCondition() != test ||
+        test->getPredicate() != ICmpInst::ICMP_SGT || test->getOperand(0) != window ||
+        !limit || limit->getValue().ugt(65535) || limit->isZero() || !window->hasNUses(3))
+        return nullptr;
+    auto *fast = branch->getSuccessor(0), *checked = branch->getSuccessor(1);
+    auto *from = window->getParent();
+    if (fast == checked || fast->getSinglePredecessor() != from ||
+        checked->getSinglePredecessor() != from || fast->size() != 2) return nullptr;
+    auto *after = dyn_cast<BinaryOperator>(&fast->front());
+    auto *jump = dyn_cast<UncondBrInst>(fast->getTerminator());
+    auto *first = dyn_cast<BinaryOperator>(&checked->front());
+    if (!jump || !after || !after->hasOneUse() || after->getOpcode() != Instruction::Add ||
+        after->hasNoUnsignedWrap() || after->getOperand(0) != window ||
+        after->getOperand(1) != ConstantInt::get(window->getType(), -limit->getZExtValue()) ||
+        !first || first->getOperand(0) != window || !stepJoin(first)) return nullptr;
+    auto *join = dyn_cast<PHINode>(&jump->getSuccessor(0)->front());
+    if (!join || isa<PHINode>(join->getNextNode()) || join->getIncomingValueForBlock(fast) != after)
+        return nullptr;
+    cost = limit->getZExtValue();
+    return join;
+}
+
+// After SROA, packet construction and extraction can be entirely register
+// arithmetic. Sink it once, after the last check, only if no checked edge
+// (including a failure exit) consumes the result or supplies an operand.
+static bool stepArithmetic(Instruction &i) {
+    auto *intrinsic = dyn_cast<IntrinsicInst>(&i);
+    if (intrinsic)
+        return intrinsic->getIntrinsicID() == Intrinsic::sqrt && !intrinsic->isConvergent() &&
+               !intrinsic->hasOperandBundles();
+    return isa<BinaryOperator, UnaryOperator, InsertElementInst, ExtractElementInst,
+               ShuffleVectorInst, CastInst, SelectInst, CmpInst>(i) &&
+           isSafeToSpeculativelyExecute(&i);
+}
+
+static bool sinkStepArithmetic(ArrayRef<Instruction *> work, Instruction *first,
+                               PHINode *end, DominatorTree &tree) {
+    auto *ready = end->getParent();
+    SmallPtrSet<Instruction *, 32> moving;
+    for (auto *i : work) {
+        for (auto *operand : i->operand_values())
+            if (auto *def = dyn_cast<Instruction>(operand))
+                if (!moving.contains(def) && !tree.dominates(def, first)) return false;
+        moving.insert(i);
+    }
+    // The insertion point follows the sole PHI. Its value also dominates
+    // uses in the join itself, where a vector can feed backedge extracts.
+    for (auto *i : work)
+        for (Use &u : i->uses())
+            if (!moving.contains(cast<Instruction>(u.getUser())) && !tree.dominates(end, u))
+                return false;
+    auto insertion = ready->getFirstInsertionPt();
+    for (auto *i : work) i->moveBefore(insertion);
+    return true;
+}
+
 static void combineStepChecks(Function &f) {
     SmallPtrSet<BinaryOperator *, 16> seen;
-    for (BasicBlock &block : make_early_inc_range(f)) {
+    struct Chain { BinaryOperator *first; PHINode *join; unsigned count; };
+    SmallVector<Chain, 4> chains;
+    std::unique_ptr<DominatorTree> tree;
+    auto dominance = [&]() -> DominatorTree & {
+        if (!tree) tree = std::make_unique<DominatorTree>(f);
+        return *tree;
+    };
+    for (BasicBlock &block : f) {
         auto *branch = dyn_cast<CondBrInst>(block.getTerminator());
         auto *test = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
         auto *first = test ? dyn_cast<BinaryOperator>(test->getOperand(0)) : nullptr;
@@ -1709,15 +1778,47 @@ static void combineStepChecks(Function &f) {
         if (!join) continue;
         seen.insert(first);
         unsigned count = 1;
-        while (join->hasOneUse()) {
-            auto *next = dyn_cast<BinaryOperator>(join->getNextNode());
-            if (!next || next->getOperand(0) != join || !seen.insert(next).second) break;
-            auto *end = stepJoin(next);
-            if (!end) break;
+        SmallVector<Instruction *, 16> work;
+        while (count < 65535) {
+            auto *test = dyn_cast<CondBrInst>(join->getParent()->getTerminator());
+            auto *cmp = test ? dyn_cast<ICmpInst>(test->getCondition()) : nullptr;
+            if (!cmp || cmp->getParent() != join->getParent()) break;
+            auto *next = dyn_cast<BinaryOperator>(cmp->getOperand(0));
+            PHINode *end = nullptr;
+            unsigned cost = 1;
+            Instruction *stop = cmp;
+            if (join->hasOneUse() && next && next->getParent() == join->getParent() &&
+                next->getOperand(0) == join && !seen.contains(next)) {
+                end = stepJoin(next);
+                stop = next;
+            } else if (cmp->getOperand(0) == join) {
+                end = groupedStepJoin(join, cmp, cost);
+                if (end && !dominance().properlyDominates(join->getParent(), end->getParent()))
+                    break;
+            }
+            if (!end || cost > 65535 - count) break;
+            auto start = work.size();
+            auto *i = join->getNextNode();
+            while (i != stop && stepArithmetic(*i)) {
+                work.push_back(i);
+                i = i->getNextNode();
+            }
+            if (i != stop) {
+                work.resize(start);
+                break;
+            }
+            if (stop == next) seen.insert(next);
             join = end;
-            ++count;
+            count += cost;
         }
-        if (count < 3) continue;
+        if (count < 3 || (!work.empty() && !sinkStepArithmetic(work, first, join, dominance())))
+            continue;
+        chains.push_back({first, join, count});
+    }
+
+    // Defer CFG edits so every chain can use the same dominator tree.
+    for (auto [first, join, count] : chains) {
+        auto &block = *first->getParent();
         auto *checked = block.splitBasicBlock(first);
         auto *old = block.getTerminator();
         IRBuilder<> b(old);
