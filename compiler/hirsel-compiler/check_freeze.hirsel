@@ -308,28 +308,63 @@ fn preserves_reader_anchor(
 
 // Slot `holder` reads `place`, rooted at slot `local` (OWN-10). A view kept by assignment
 // freezes the place for the holder's extent; the rest record what each view slot reads.
+// The view reaches the back edge of the enclosing loops numbered below `turns`.
 type Held {
     holder: u64,
     local: u64,
     place: source.syntax.ExprId,
-    kept: bool
+    kept: bool,
+    turns: u64
 }
 
 fn slots(w: Flow) -> u64 {
     if w.seen > w.next { w.seen } else { w.next }
 }
 
-// Slot `k` reads every place frozen since `mark` and every place its value `v` names.
+// A slot that names storage it does not hold.
+fn viewing(m: source.syntax.Module, c: Ctx, w: Flow, k: u64) -> bool {
+    let t = c.local_ty[w.base + k]
+    w.views[k] || w.indexed[k] || c.local_view[w.base + k] || keeps_view(c, t) || scoped_reader(m, c, t)
+}
+
+// Slot `k` reads every place frozen since `mark` and every place its value `v` names. A kept
+// view must name what it reads.
 fn reads(
     m: source.syntax.Module, c: Ctx, mut w: Flow, k: u64, mark: u64, v: source.syntax.ExprId, kept: bool,
 ) -> Result[(), Refusal] {
+    let before = list.len(w.held)
+    let turns = list.len(w.heads)
     for i in mark .. list.len(c.frozen) {
         let f = c.frozen[i]
         let local = int.widen(f.local) - w.base
-        keep(m, mut w, Held(holder: k, local: local, place: f.place, kept: kept))?
+        keep(m, c, mut w, Held(holder: k, local: local, place: f.place, kept: kept, turns: turns))?
     }
     if k + 1 > w.seen { w.seen = k + 1 }
-    named(m, c, mut w, k, v, kept)
+    named(m, c, mut w, k, v, kept)?
+    if kept && list.len(w.held) == before && !viewless(m, c, v) {
+        return Error(refuse(m, token_of(m, v), "cannot name what `\(token_text(m, token_of(m, v)))` views"))
+    }
+    Ok(())
+}
+
+// A value built here from parts that carry no view.
+fn viewless(m: source.syntax.Module, c: Ctx, v: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(v.index)
+    if !keeps_view(c, c.types[at]) { return true }
+    match source.syntax.expr(m, v) {
+        Name(..) => c.kind[at] == VARIANT,
+        Call(args: r, ..) | Tuple(items: r, ..) => {
+            if let Call(..) = source.syntax.expr(m, v) {
+                if c.kind[at] != VARIANT { return false }
+            }
+            for i in low(r) .. high(r) {
+                if !viewless(m, c, m.args[i].value) { return false }
+            }
+            true
+        }
+        Ascribe(value: x, ..) => viewless(m, c, x),
+        _ => false,
+    }
 }
 
 fn named(
@@ -341,7 +376,8 @@ fn named(
             if let Some(local) = root_local(m, c, v) {
                 if int.widen(local) >= w.base {
                     let slot = int.widen(local) - w.base
-                    keep(m, mut w, Held(holder: k, local: slot, place: v, kept: kept))?
+                    let turns = list.len(w.heads)
+                    keep(m, c, mut w, Held(holder: k, local: slot, place: v, kept: kept, turns: turns))?
                 }
             }
         },
@@ -384,49 +420,67 @@ fn bound_reads(
     Ok(())
 }
 
-// A place reached through a view slot stands for the places that slot reads.
-fn keep(m: source.syntax.Module, mut w: Flow, h: Held) -> Result[(), Refusal] {
+// A place reached through a view slot stands for the places that slot reads. A kept view
+// of a slot bound in the body to a view of nothing the walk recorded is refused.
+fn keep(m: source.syntax.Module, c: Ctx, mut w: Flow, h: Held) -> Result[(), Refusal] {
     if h.local == h.holder { return Ok(()) }
     let mut through = false
     for i in 0u64 .. list.len(w.held) {
         let s = w.held[i]
         if s.holder == h.local && s.local != h.holder {
             through = true
-            hold(m, mut w, Held(holder: h.holder, local: s.local, place: s.place, kept: h.kept))?
+            list.push(mut w.held, Held(holder: h.holder, local: s.local, place: s.place, kept: h.kept, turns: h.turns))
         }
     }
-    if through && !w.owning[h.local] { Ok(()) } else { hold(m, mut w, h) }
-}
-
-// A view kept by a slot bound before a loop is live when the loop repeats, so nothing the
-// loop has done before keeping it may write or move what it reads.
-fn hold(m: source.syntax.Module, mut w: Flow, h: Held) -> Result[(), Refusal] {
-    if h.kept {
-        for i in 0u64 .. list.len(w.heads) {
-            if h.holder >= w.heads[i].floor { continue }
-            for j in w.heads[i].touched .. list.len(w.touched) {
-                let t = w.touched[j]
-                if int.widen(t.local) == w.base + h.local && overlapping(m, h.place, t.place) {
-                    return Error(refuse(m, token_of(m, t.place), "`\(shown(m, h.place))` is viewed"))
-                }
-            }
-            break
+    if !viewing(m, c, w, h.local) {
+        list.push(mut w.held, h)
+    } else if !through {
+        if h.kept && h.local >= w.first + int.widen(w.params.len) {
+            return Error(refuse(m, token_of(m, h.place), "cannot name what `\(shown(m, h.place))` views"))
         }
+        list.push(mut w.held, h)
     }
-    list.push(mut w.held, h)
     Ok(())
 }
 
+fn covers(m: source.syntax.Module, a: source.syntax.ExprId, b: source.syntax.ExprId) -> bool {
+    let mut outer: List[u32] = list.new()
+    steps(m, a, mut outer)
+    let mut inner: List[u32] = list.new()
+    steps(m, b, mut inner)
+    list.len(outer) <= list.len(inner) && overlaps(m, outer, inner)
+}
+
 fn overlapping(m: source.syntax.Module, a: source.syntax.ExprId, b: source.syntax.ExprId) -> bool {
-    let mut from: List[u32] = list.new()
-    steps(m, a, mut from)
-    let mut to: List[u32] = list.new()
-    steps(m, b, mut to)
-    overlaps(m, from, to)
+    covers(m, a, b) || covers(m, b, a)
+}
+
+// OWN-17: refuse the edge at token `t` back to the innermost loop's head when a slot bound
+// before the loop keeps a view there of a place it did not already view at the head.
+fn turned(m: source.syntax.Module, w: Flow, t: u32) -> Result[(), Refusal] {
+    let top = list.len(w.heads) - 1
+    let head = w.heads[top].held
+    for i in head .. list.len(w.held) {
+        let h = w.held[i]
+        if !h.kept || h.holder >= w.heads[top].floor || h.turns <= top { continue }
+        let mut same = false
+        for j in 0u64 .. head {
+            let s = w.held[j]
+            same = same || s.holder == h.holder && s.local == h.local && covers(m, s.place, h.place)
+        }
+        if !same {
+            let name = token_text(m, w.names[h.holder])
+            return Error(refuse(
+                m, t,
+                "`\(name)` changes its anchor set when the loop repeats; write its anchors on the binding, for example `let mut last: Option[View[String]] in xs = None`",
+            ))
+        }
+    }
+    Ok(())
 }
 
 // Refuse writing or moving place `x` while a kept view reads an overlapping place.
-fn touch(m: source.syntax.Module, c: Ctx, mut w: Flow, x: source.syntax.ExprId) -> Result[(), Refusal] {
+fn touch(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId) -> Result[(), Refusal] {
     let Some(n) = assigned(m, x) else { return Ok(()) }
     let Some(local) = root_local(m, c, x) else { return Ok(()) }
     for i in 0u64 .. list.len(w.held) {
@@ -435,20 +489,24 @@ fn touch(m: source.syntax.Module, c: Ctx, mut w: Flow, x: source.syntax.ExprId) 
             return Error(refuse(m, n, "`\(shown(m, h.place))` is viewed"))
         }
     }
-    list.push(mut w.touched, Frozen(local: local, place: x))
     Ok(())
 }
 
 // Block `e` ends the extent of every slot from `floor` on. A kept view may not outlive the
-// slot whose storage it reads.
-fn released(m: source.syntax.Module, mut w: Flow, floor: u64, e: source.syntax.ExprId) -> Result[(), Refusal] {
+// slot whose storage it reads. What a block that does not fall `through` kept since `from`
+// leaves its innermost loop without reaching that loop's back edge.
+fn released(
+    m: source.syntax.Module, c: Ctx, mut w: Flow, floor: u64, from: u64, through: bool, e: source.syntax.ExprId,
+) -> Result[(), Refusal] {
+    let loops = list.len(w.heads)
     let mut rest: List[Held] = list.new()
     for i in 0u64 .. list.len(w.held) {
-        let h = w.held[i]
+        let mut h = w.held[i]
         if h.holder >= floor { continue }
         if h.local < floor {
+            if i >= from && !through && h.turns >= loops && loops > 0 { h.turns = loops - 1 }
             list.push(mut rest, h)
-        } else if h.kept && w.owning[h.local] {
+        } else if h.kept && !viewing(m, c, w, h.local) {
             return Error(refuse(m, closing(m, e), "`\(shown(m, h.place))` is viewed"))
         }
     }
