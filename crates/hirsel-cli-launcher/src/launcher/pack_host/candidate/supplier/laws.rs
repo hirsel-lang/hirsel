@@ -381,6 +381,23 @@ fn wire_delivers_only_the_selected_unit_arm_once_in_its_serving_generation() {
     RANDOM_DRAWS.with_borrow(|draws| assert!(draws.is_empty()));
 }
 
+fn wire_opening(
+    launch: &crate::launcher::session::Launch,
+    plan: &LaunchPlan,
+    policy: Policy,
+    startup: Startup,
+) -> Option<Box<Open>> {
+    opening(
+        launch.child(),
+        ContentHash([7; 32]),
+        plan.clone(),
+        4096,
+        policy,
+        startup,
+        9,
+    )
+}
+
 #[test]
 fn wire_opening_rejects_arm_substitution_with_the_same_provider_requirements() {
     let startup = || {
@@ -395,17 +412,7 @@ fn wire_opening_rejects_arm_substitution_with_the_same_provider_requirements() {
     };
     let plan = super::super::laws::plan();
     let launch = wire_launch(vec![]);
-    let open = |policy| {
-        opening(
-            launch.child(),
-            ContentHash([7; 32]),
-            plan.clone(),
-            4096,
-            policy,
-            startup(),
-            9,
-        )
-    };
+    let open = |policy| wire_opening(&launch, &plan, policy, startup());
     let admitted = |launch| policy(launch, &startup(), &plan, 4096).unwrap().unwrap();
     let mut normal = admitted(&launch);
     let mut inspect = admitted(&wire_launch(vec!["inspect".into()]));
@@ -414,6 +421,23 @@ fn wire_opening_rejects_arm_substitution_with_the_same_provider_requirements() {
     std::mem::swap(&mut normal.arguments, &mut inspect.arguments);
     assert!(open(normal).is_none());
     assert!(open(inspect).is_none());
+}
+
+#[test]
+fn wire_opening_binds_attempt_permission_even_when_the_arm_is_unchanged() {
+    let plan = super::super::laws::plan();
+    for (args, paired) in [(vec!["inspect".into()], false), (vec![], true)] {
+        let launch = wire_launch(args);
+        let open = |policy| wire_opening(&launch, &plan, policy, unit_wire());
+        let mut admitted = policy(&launch, &unit_wire(), &plan, 4096).unwrap().unwrap();
+        assert!(open(admitted.clone()).is_some());
+        let Profile::Wire { attempts, .. } = &mut admitted.profile else {
+            panic!("expected a Wire policy")
+        };
+        assert_eq!(*attempts, paired);
+        *attempts = !paired;
+        assert!(open(admitted).is_none());
+    }
 }
 
 #[test]
