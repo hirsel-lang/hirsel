@@ -191,8 +191,10 @@ fn child_stop(take child: PermissionChild) waits {
     }
 }
 
+type ChildRecipient = OperatorReply(u64) | HostedReply(launcher.Child, u64)
+
 type PermissionCall {
-    conn: u64,
+    recipient: ChildRecipient,
     ticket: runner.HubTicket,
     stream: store.StreamKey,
     intent: Bytes,
@@ -211,6 +213,19 @@ fn child_queue(
     let conn = r.conns
     let begin = list.len(r.asked)
     send(mut r, conn, AppDispatchAsk(clone(grant), clone(selection), clone(request), clone(args)))
+    child_hold(r, mut child, begin, OperatorReply(conn), grant, selection, request, args)
+}
+
+fn child_hold(
+    r: Rig,
+    mut child: PermissionChild,
+    begin: u64,
+    take recipient: ChildRecipient,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+    request: Bytes,
+    args: Bytes,
+) -> PermissionCall waits {
     for i in begin .. list.len(r.asked) {
         let Command(to, cmd) = view r.asked[i] else {
             continue
@@ -243,7 +258,12 @@ fn child_queue(
             caller: clone(delivery.caller),
             id: result.unwrap(std.codec.decode(std.codec.of(), request)),
         )
-        return PermissionCall(conn, ticket, stream: take stream, intent: take intent)
+        return PermissionCall(
+            recipient: take recipient,
+            ticket,
+            stream: take stream,
+            intent: take intent,
+        )
     }
     fail("no delivery to the selected child")
 }
@@ -262,14 +282,23 @@ fn child_complete(
     }
     assert(ticket == call.ticket)
     feed(mut r, [Placed(clone(child.target), PlaceCallAnswer(ticket, clone(raw)))])
-    let answers = got_on(r, call.conn)
-    assert(list.len(answers) == 1)
-    if revoked {
-        assert(raw == b"\x04" && errored(r, call.conn, BusyClass))
-        return take raw
-    }
-    let AppResultAnswer(reply) = view answers[0] else {
-        fail("sibling lost its result")
+    let reply = match view call.recipient {
+        OperatorReply(conn) => {
+            let answers = got_on(r, conn)
+            assert(list.len(answers) == 1)
+            if revoked {
+                assert(raw == b"\x04" && errored(r, conn, BusyClass))
+                return take raw
+            }
+            let AppResultAnswer(body) = view answers[0] else {
+                fail("sibling lost its result")
+            }
+            clone(body)
+        },
+        HostedReply(hub, n) => {
+            assert(!revoked)
+            hosted_body(r, hub, n)
+        },
     }
     assert(reply == raw && reply[0] == 0u8)
     let result_codec: std.codec.Codec[runner.FrontResult] = std.codec.of()
@@ -287,6 +316,79 @@ fn child_complete(
     let value: Result[u64, ()] = result.unwrap(std.codec.decode(std.codec.of(), body))
     assert(result.unwrap(value) == 1)
     clone(body)
+}
+
+fn child_hosted_approval(
+    mut r: Rig,
+    hub: launcher.Child,
+    selection: operator.AppSelection,
+) -> operator.AppGrant waits {
+    let caller = operator.AppHostedCaller(
+        install_id: clone(selection.scope.install_id),
+        place: clone(hub.group.name),
+        birth: hub.group.incarnation,
+    )
+    r.conns += 1
+    let conn = r.conns
+    let until = r.now.wall_ms + 10000
+    send(mut r, conn, AppHostedSessionAsk(clone(caller), until))
+    let answers = got_on(r, conn)
+    let AppGrantAnswer(grant) = view answers[0] else {
+        fail("hosted session refused")
+    }
+    assert(grant.caller == plan_bytes(("hirsel.app-hosted.v1", clone(caller))))
+    let approved = consent_edit_on(mut r, grant, 1, 0, 1, [clone(selection)])
+    assert(consent_revised(r, approved) == Some(1))
+    hang_up(mut r, conn)
+    hang_up(mut r, approved)
+    clone(grant)
+}
+
+fn child_hosted_queue(
+    mut r: Rig,
+    mut child: PermissionChild,
+    hub: launcher.Child,
+    grant: operator.AppGrant,
+    n: u64,
+) -> PermissionCall waits {
+    hosted_ask(mut r, hub, n, HostedObserve)
+    let seen: operator.AppHostedView = result
+        .unwrap(std.codec.decode(std.codec.of(), hosted_body(r, hub, n)))
+    assert(
+        plan_bytes(seen.grant) == plan_bytes(grant)
+            && seen.revision == 1
+            && list.len(seen.offers) == 1,
+    )
+    let selected = view seen.offers[0].selection
+    let args = plan_bytes(6u64)
+    hosted_ask(mut r, hub, n + 1, HostedIssue(request_id(6), clone(selected), clone(args)))
+    let request = hosted_body(r, hub, n + 1)
+    let begin = list.len(r.asked)
+    hosted_ask(mut r, hub, n + 2, HostedDispatch(clone(selected), clone(request), clone(args)))
+    assert(option.is_none(open_place_answer(r, hub, n + 2)))
+    child_hold(r, mut child, begin, HostedReply(clone(hub), n + 2), grant, selected, request, args)
+}
+
+fn child_hosted_denied(
+    mut r: Rig,
+    source: launcher.Child,
+    selection: operator.AppSelection,
+    request: store.StreamId,
+    n: u64,
+) waits {
+    let start = list.len(r.asked)
+    hosted_ask(
+        mut r,
+        source,
+        n,
+        HostedDispatch(clone(selection), plan_bytes(request), plan_bytes(6u64)),
+    )
+    assert(hosted_refused(r, source, n, 4u8))
+    for i in start .. list.len(r.asked) {
+        if let Command(_, HostFrontDelivery(..)) = view r.asked[i] {
+            fail("unauthorized hosted call reached a child")
+        }
+    }
 }
 
 fn child_approve(mut r: Rig, selection: operator.AppSelection) -> operator.AppGrant waits {
@@ -414,14 +516,27 @@ fn child_whole_grant_withdrawal(
     let _ = child_complete(mut r, mut child, second, true)
     let _ = child_complete(mut r, mut child, after, false)
     consent_attempt(mut r, victim, selection, false)
+    let hub = last(r, published.hub)
+    let hosted = child_hosted_approval(mut r, hub, selection)
+    let original = child_hosted_queue(mut r, mut child, hub, hosted, 201)
+    let recovered = child_complete(mut r, mut child, original, false)
+    child_hosted_denied(mut r, child.target, selection, original.stream.id, 204)
+    let mut recycled = clone(hub)
+    recycled.group.incarnation += 1
+    child_hosted_denied(mut r, recycled, selection, original.stream.id, 205)
     let mut r = stack_law_restart(take r)
     r.h.calls.origin = runner.lifecycle_origin(c)
+    let retried = child_hosted_queue(mut r, mut child, hub, hosted, 206)
+    assert(retried.stream.id == original.stream.id && retried.intent == original.intent)
+    assert(child_complete(mut r, mut child, retried, false) == recovered)
     let current = option.unwrap(consent_observe(mut r, "child"))
     assert(plan_bytes(current.scope) == plan_bytes(selection.scope))
     let replay = child_queue(mut r, mut child, sibling, selection, 1)
     assert(replay.stream.id == before.stream.id && replay.intent == before.intent)
     assert(child_complete(mut r, mut child, replay, false) == receipt)
     consent_attempt(mut r, victim, selection, false)
+    r.now.wall_ms = hosted.until_ms
+    child_hosted_denied(mut r, hub, selection, original.stream.id, 209)
     child_stop(take child)
     unplug(mut r)
     let mut db = store.open(tasks, dir, c, rnd, child_opening(false))?
@@ -430,8 +545,8 @@ fn child_whole_grant_withdrawal(
     let _ = store.seal(mut db, take declaration)?
     let reader = store.reader(db)?
     let snap = store.snapshot(db)
-    assert(store.version(snap) == live.activation + 3)
-    for i in 1 .. 6u64 {
+    assert(store.version(snap) == live.activation + 4)
+    for i in 1 .. 7u64 {
         assert(
             store.get(reader, snap, rows, i)?
                 == if i == 2 || i == 4 {
@@ -446,5 +561,6 @@ fn child_whole_grant_withdrawal(
     child_receipt(db, before, true)?
     child_receipt(db, pending, true)?
     child_receipt(db, after, true)?
+    child_receipt(db, original, true)?
     store.close(take db)
 }
