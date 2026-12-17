@@ -4,7 +4,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     ffi::OsStr,
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     sync::OnceLock,
 };
@@ -12,6 +12,12 @@ use ureq::{Agent, http::Uri};
 
 const TAGGED_ASSETS: &str = "https://github.com/hirsel-lang/hirsel/releases/download";
 const ROLLING_ASSETS: &str = "https://dl.hirsel.ai/assets";
+
+struct Body {
+    reader: Box<dyn Read>,
+    length: Option<u64>,
+    offset: u64,
+}
 
 enum Assets {
     Published,
@@ -110,13 +116,54 @@ impl ReleaseSource {
     pub(crate) fn download_to(
         &self,
         plan: &Plan,
-        limits: ArchiveLimits,
-        file: &mut impl std::io::Write,
+        size: u64,
+        file: &mut File,
+        interrupted: &mut bool,
     ) -> Result<()> {
         supported_host(&plan.target)?;
+        if size == 0 || size > ArchiveLimits::default().compressed {
+            return Err(Failure::integrity("invalid signed archive size"));
+        }
         let asset = plan.selected.asset(&plan.target);
-        let (body, length) = self.asset(&plan.selected, &asset)?;
-        let digest = stream(body, length, limits.compressed, &asset, file)?;
+        let prefix = file
+            .metadata()
+            .map_err(fsx::io_failure("inspect partial archive"))?
+            .len();
+        let range = (0 < prefix && prefix < size).then_some((prefix, size));
+        let body = self.fetch_asset(&plan.selected, &asset, range)?;
+        let remaining = size - body.offset;
+        if body.length.is_some_and(|length| length != remaining) {
+            return Err(Failure::integrity(format!(
+                "{asset} length differs from signed size"
+            )));
+        }
+        file.rewind()
+            .map_err(fsx::io_failure("rewind partial archive"))?;
+        let mut hash = Sha256::new();
+        if body.offset == 0 {
+            file.set_len(0)
+                .map_err(fsx::io_failure("restart archive download"))?;
+        } else {
+            let hashed = io::copy(
+                &mut Read::by_ref(file).take(body.offset),
+                &mut crate::tree::HashWriter(&mut hash),
+            )
+            .map_err(fsx::io_failure("rehash partial archive"))?;
+            if hashed != body.offset {
+                return Err(Failure::integrity(
+                    "partial archive changed during download",
+                ));
+            }
+        }
+        let digest = stream_hashed(
+            body.reader,
+            Some(remaining),
+            remaining,
+            &asset,
+            file,
+            hash,
+            interrupted,
+        )?;
         if digest != plan.sha256 {
             return Err(Failure::integrity(format!("{asset} checksum mismatch")));
         }
@@ -124,6 +171,11 @@ impl ReleaseSource {
     }
 
     pub(crate) fn asset(&self, tag: &Tag, name: &str) -> Result<(Box<dyn Read>, Option<u64>)> {
+        let body = self.fetch_asset(tag, name, None)?;
+        Ok((body.reader, body.length))
+    }
+
+    fn fetch_asset(&self, tag: &Tag, name: &str, range: Option<(u64, u64)>) -> Result<Body> {
         let base = match &self.assets {
             Assets::Published if Class::of_tag(tag).is_rolling() => ROLLING_ASSETS,
             Assets::Published => TAGGED_ASSETS,
@@ -161,12 +213,18 @@ impl ReleaseSource {
                 if !meta.is_file() {
                     return Err(Failure::integrity(format!("{name} must be a regular file")));
                 }
-                return Ok((Box::new(file), Some(meta.len())));
+                return Ok(Body {
+                    reader: Box::new(file),
+                    length: Some(meta.len()),
+                    offset: 0,
+                });
             }
         };
-        self.get(
+        self.fetch(
             &format!("{base}/{}/{}", segment(&tag.canonical()), segment(name)),
             name,
+            None,
+            range,
         )
     }
 
@@ -181,12 +239,26 @@ impl ReleaseSource {
         name: &str,
         bearer: Option<&str>,
     ) -> Result<(Box<dyn Read>, Option<u64>)> {
+        let body = self.fetch(url, name, bearer, None)?;
+        Ok((body.reader, body.length))
+    }
+
+    fn fetch(
+        &self,
+        url: &str,
+        name: &str,
+        bearer: Option<&str>,
+        range: Option<(u64, u64)>,
+    ) -> Result<Body> {
         let agent = self
             .agent
             .get_or_init(hirsel_http::release_agent)
             .as_ref()
             .map_err(|error| Failure::new(Code::InvalidInput, format!("{name}: {error}")))?;
         let mut request = agent.get(url).header("accept-encoding", "identity");
+        if let Some((start, _)) = range {
+            request = request.header("range", format!("bytes={start}-"));
+        }
         if let Some(token) = bearer {
             request = request.header("authorization", format!("Bearer {token}"));
         }
@@ -198,8 +270,40 @@ impl ReleaseSource {
         let response = request
             .call()
             .map_err(|error| request_failure(name, error))?;
-        match response.status().as_u16() {
-            200 => {}
+        let headers = response.headers();
+        let offset = match response.status().as_u16() {
+            200 if !headers.contains_key("content-range") => 0,
+            200 => {
+                return Err(Failure::integrity(format!(
+                    "{name} unexpected Content-Range"
+                )));
+            }
+            206 => {
+                let invalid = || Failure::integrity(format!("{name} invalid partial response"));
+                let (start, total) = range.ok_or_else(invalid)?;
+                let expected = format!("bytes {start}-{}/{total}", total - 1);
+                let mut ranges = headers.get_all("content-range").iter();
+                let mut lengths = headers.get_all("content-length").iter();
+                if ranges.next().map(|value| value.as_bytes()) != Some(expected.as_bytes())
+                    || ranges.next().is_some()
+                    || lengths.next().map(|value| value.as_bytes())
+                        != Some((total - start).to_string().as_bytes())
+                    || lengths.next().is_some()
+                    || headers.contains_key("transfer-encoding")
+                    || headers.get_all("content-type").iter().any(|value| {
+                        value.to_str().map_or(true, |s| {
+                            s.split(';')
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .eq_ignore_ascii_case("multipart/byteranges")
+                        })
+                    })
+                {
+                    return Err(invalid());
+                }
+                start
+            }
             status @ 300..=399 if mirror => {
                 return Err(Failure::new(
                     Code::Unavailable,
@@ -222,18 +326,22 @@ impl ReleaseSource {
                     format!("{name} returned HTTP {status}"),
                 ));
             }
-        }
-        if response
-            .headers()
-            .get("content-encoding")
-            .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+        };
+        if headers
+            .get_all("content-encoding")
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
         {
             return Err(Failure::integrity(format!(
                 "{name} used an unexpected content encoding"
             )));
         }
         let length = response.body().content_length();
-        Ok((Box::new(response.into_body().into_reader()), length))
+        Ok(Body {
+            reader: Box::new(response.into_body().into_reader()),
+            length,
+            offset,
+        })
     }
 }
 
@@ -331,28 +439,42 @@ pub(crate) fn metadata(
 }
 
 pub(crate) fn stream(
+    body: impl Read,
+    length: Option<u64>,
+    limit: u64,
+    name: &str,
+    output: impl Write,
+) -> Result<Digest> {
+    stream_hashed(body, length, limit, name, output, Sha256::new(), &mut false)
+}
+
+fn stream_hashed(
     mut body: impl Read,
     length: Option<u64>,
     limit: u64,
     name: &str,
     mut output: impl Write,
+    mut hash: Sha256,
+    interrupted: &mut bool,
 ) -> Result<Digest> {
     let over_limit = || Failure::integrity(format!("{name} exceeds {limit} bytes"));
     if length.is_some_and(|length| length > limit) {
         return Err(over_limit());
     }
-    let mut hash = Sha256::new();
     let mut count = 0;
     let mut buffer = [0; 64 * 1024];
     loop {
-        let n = body.read(&mut buffer).map_err(|error| match error.kind() {
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData => {
-                Failure::integrity(format!("{name} has a truncated or invalid body"))
+        let n = body.read(&mut buffer).map_err(|error| {
+            *interrupted = error.kind() != io::ErrorKind::InvalidData;
+            match error.kind() {
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData => {
+                    Failure::integrity(format!("{name} has a truncated or invalid body"))
+                }
+                io::ErrorKind::Interrupted => {
+                    Failure::new(Code::Interrupted, format!("{name} transfer interrupted"))
+                }
+                _ => Failure::new(Code::Unavailable, format!("{name} transfer failed")),
             }
-            io::ErrorKind::Interrupted => {
-                Failure::new(Code::Interrupted, format!("{name} transfer interrupted"))
-            }
-            _ => Failure::new(Code::Unavailable, format!("{name} transfer failed")),
         })?;
         if n == 0 {
             break;
@@ -367,6 +489,7 @@ pub(crate) fn stream(
             .map_err(|error| Failure::filesystem("write archive download", error))?;
     }
     if length.is_some_and(|length| count != length) {
+        *interrupted = true;
         return Err(Failure::integrity(format!("{name} has a truncated body")));
     }
     Ok(Digest::finish(hash))
@@ -374,4 +497,4 @@ pub(crate) fn stream(
 
 #[cfg(test)]
 #[path = "transport_tests.rs"]
-mod tests;
+pub(crate) mod tests;

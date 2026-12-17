@@ -290,6 +290,15 @@ is an input error. A missing or corrupt mirror asset fails the operation without
 a public download. Retained verified generations remain usable, and offline
 commands only use admitted local state or the explicit offline archive import.
 
+After an interrupted HTTPS archive download, repeat the install or upgrade to
+resume it. The installer keeps at most one private partial per prefix, keyed by
+the signed archive digest and length. It requests the remaining bytes from the
+selected source. An exact identity-encoded HTTP 206 continues the file after
+rehashing the prefix. A full HTTP 200 replaces it from byte zero. An inconsistent
+range or digest fails the operation. Only a complete, verified archive can enter
+the cache or supply an offline install. A competing writer can report busy during
+transfer. Already installed generations remain available to readers.
+
 | Manager command | Effect |
 |---|---|
 | `hirsel toolchain install SPEC` | Verify and publish a generation alongside the default. |
@@ -345,14 +354,14 @@ and marks the generation kept. Each requested check refuses before any generatio
 |---|---|
 | `--targets` | Every named compilation target is in the selected host row. Exit 2, field `targets`. |
 | `--checksum` | The signed host archive digest equals the value, also for an installed generation. Exit 1, field `checksum`. |
-| `--archive FILE` | The supplied compressed archive has the signed size and SHA-256. It then passes the same extraction, smoke run and publication as a download. Exit 1, field `archive`, and nothing from the file is kept. |
+| `--archive FILE` | The supplied compressed archive must match the signed size and SHA-256 even when the generation is installed. A fresh generation passes the same extraction, smoke run and publication as a download. Exit 1, field `archive`, and nothing from the file is kept. |
 | `--verify signature+attestation` | GitHub lists a build attestation for the archive digest, and `gh attestation verify` accepts its repository, workflow, ref and source commit. Stable Linux uses Release, tagged macOS uses Release macOS, and Nightly uses its workflow on `refs/heads/main`. Host-built Linux prereleases and canaries carry the release signature and have no GitHub attestation. Install with `--verify signature` for those builds. Attestation refusal exits 1 with field `verify`. |
 
 The default `--verify signature` is the signed record alone and reads no input. With
 `signature+attestation` the command reads standard input to its end: empty input asks GitHub
 anonymously, and anything else is a bearer credential sent with that one request and to no
 redirect. The mode needs the network and the GitHub CLI on `PATH`, and exits 2 without either.
-`--export-archive FILE` writes the verified compressed archive to a new file after the install.
+`--export-archive FILE` publishes the exact compressed bytes in a new file after installation and verification of the exported size and SHA-256. It never replaces an existing destination.
 
 The result has `version`, `tag`, `commit`, `host`, `root`, `bin`, `record_sha256`,
 `archive_sha256`, `archive_size`, `targets`, `installed`, `source` (`argument` or `project`),

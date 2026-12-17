@@ -585,7 +585,14 @@ fn archive_promotion_across_interruption() {
     let scratch = tempfile::tempdir().unwrap();
     let home = scratch.path().canonicalize().unwrap().join("home");
     let state = home.join(".install");
-    let staged = state.join(generations::STAGED_ARCHIVE);
+    let partial = |r: &TestRelease| {
+        state.join(format!(
+            "partial-{}-{}",
+            Digest::of(&r.archive),
+            r.archive.len()
+        ))
+    };
+    let staged = partial(&next);
     let cached = |release: &TestRelease| {
         state
             .join("archives")
@@ -597,7 +604,7 @@ fn archive_promotion_across_interruption() {
         &old,
         &Authority {
             hooks: &During(|| {
-                let file = fs::metadata(&staged).unwrap();
+                let file = fs::metadata(partial(&old)).unwrap();
                 assert_eq!(file.len(), old.archive.len() as u64);
                 observe.set(file.ino());
                 assert!(!cached(&old).exists());
@@ -712,5 +719,150 @@ fn asset_mirror_refuses_ambiguous_bases() {
         };
         assert_eq!(error.code, Code::InvalidInput, "{base}");
         assert_eq!(error.field, Some(DOWNLOAD_BASE), "{base}");
+    }
+}
+
+#[test]
+fn interrupted_host_download() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Reply {
+        Cut(usize),
+        Resume,
+        Ignore,
+        WrongRange,
+        WrongLength,
+        Encoded,
+        WrongTarget,
+        ChangedPrefix,
+    }
+    let published = Published::new();
+    let release = published.release("9.0.0");
+    let other = published.release("9.1.0");
+    let data = [&release, &other]
+        .into_iter()
+        .flat_map(|r| {
+            r.assets()
+                .map(|(name, bytes)| (format!("/{}/{name}", r.tag.canonical()), bytes.to_vec()))
+        })
+        .collect::<Files>();
+    let replies = Arc::new(Mutex::new((Reply::Resume, Vec::new())));
+    let script = replies.clone();
+    let mirror = crate::transport::tests::mirror(move |path, range| {
+        let bytes = &data[path];
+        let size = bytes.len();
+        let full = |n| {
+            [
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+                &bytes[..n],
+            ]
+            .concat()
+        };
+        if path.ends_with(&format!("hirsel-launcher-{HOST}")) {
+            assert!(range.is_none());
+            return full(size);
+        }
+        let mut state = script.lock().unwrap();
+        state.1.push(range.map(str::to_owned));
+        let reply = state.0;
+        match reply {
+            Reply::Cut(n) => full(n),
+            Reply::Ignore | Reply::WrongTarget => full(size),
+            _ => {
+                let start: usize = range
+                    .unwrap()
+                    .strip_prefix("bytes=")
+                    .unwrap()
+                    .strip_suffix('-')
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let first = start + usize::from(reply == Reply::WrongRange);
+                let length = size - start + usize::from(reply == Reply::WrongLength);
+                let encoding = if reply == Reply::Encoded {
+                    "Content-Encoding: gzip\r\n"
+                } else {
+                    ""
+                };
+                [format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{}/{size}\r\nContent-Length: {length}\r\n{encoding}Connection: close\r\n\r\n",size-1).as_bytes(), &bytes[start..]].concat()
+            }
+        }
+    });
+    let authority = published.authority().with_assets(&mirror);
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    for percent in [10, 50, 90] {
+        let n = release.archive.len() * percent / 100;
+        for reply in [
+            Reply::Resume,
+            Reply::Ignore,
+            Reply::WrongTarget,
+            Reply::WrongRange,
+            Reply::WrongLength,
+            Reply::Encoded,
+            Reply::ChangedPrefix,
+        ] {
+            let home = root.join(format!("{percent}-{reply:?}"));
+            let run = |r: &TestRelease| {
+                bootstrap(
+                    &Bootstrap {
+                        prefix: &home,
+                        channel: &crate::Channel::Exact(r.tag.clone()),
+                        path: PathPolicy::NoModify,
+                        mode: Extent::Apply,
+                        check_path: false,
+                    },
+                    &authority,
+                )
+            };
+            *replies.lock().unwrap() = (Reply::Cut(n), Vec::new());
+            let failure = run(&release).err().unwrap();
+            assert!(
+                matches!(failure.code, Code::IntegrityFailure | Code::Unavailable),
+                "{failure:?}"
+            );
+            let state = home.join(".install");
+            let partial = state.join(format!(
+                "partial-{}-{}",
+                Digest::of(&release.archive),
+                release.archive.len()
+            ));
+            assert_eq!(fs::read(&partial).unwrap(), &release.archive[..n]);
+            assert!(!state.join("archives").exists() && !state.join("default.json").exists());
+            if reply == Reply::ChangedPrefix || reply == Reply::Ignore {
+                fs::write(&partial, vec![0; n]).unwrap();
+            }
+            replies.lock().unwrap().0 = reply;
+            let target = if reply == Reply::WrongTarget {
+                &other
+            } else {
+                &release
+            };
+            let result = run(target);
+            assert_eq!(
+                replies.lock().unwrap().1,
+                [
+                    None,
+                    (reply != Reply::WrongTarget).then(|| format!("bytes={n}-"))
+                ]
+            );
+            assert!(!partial.exists());
+            let cache = state
+                .join("archives")
+                .join(Digest::of(&target.archive).to_string());
+            if matches!(reply, Reply::Resume | Reply::Ignore | Reply::WrongTarget) {
+                result.unwrap();
+                assert_eq!(fs::read(cache).unwrap(), target.archive);
+                assert_eq!(fs::read(home.join("bin/hirsel")).unwrap(), target.image);
+            } else {
+                let failure = result.err().unwrap();
+                assert_eq!(
+                    failure.code,
+                    Code::IntegrityFailure,
+                    "{reply:?}: {failure:?}"
+                );
+                assert!(!cache.exists() && !state.join("default.json").exists());
+            }
+        }
     }
 }

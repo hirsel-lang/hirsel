@@ -125,10 +125,8 @@ fn clean_records(state: &rustix::fd::OwnedFd, home: &Path, kept: &mut Vec<PathBu
         if matches!(text, "collecting-generation" | "staging-generation") {
             fsx::remove_tree(state, &name)?;
         } else if hashed
-            || matches!(
-                text,
-                "default.json" | "release-keys.json" | super::generations::STAGED_ARCHIVE
-            )
+            || super::generations::scratch_name(text)
+            || matches!(text, "default.json" | "release-keys.json")
         {
             fsx::remove(state, &name)?;
         } else if !matches!(text, "owner.json" | "lock") {

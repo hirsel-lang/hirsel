@@ -40,7 +40,23 @@ struct RequestRecord {
     authorization: Option<String>,
 }
 
+type Reply = dyn Fn(&str, Option<&str>) -> Vec<u8> + Send + Sync;
+
+pub(crate) fn mirror(
+    reply: impl Fn(&str, Option<&str>) -> Vec<u8> + Send + Sync + 'static,
+) -> ReleaseSource {
+    let mut state = ServerState::new(String::new());
+    state.reply = Some(Box::new(reply));
+    let port = serve_tls("trusted", TRUSTED_CERT, TRUSTED_KEY, Arc::new(state));
+    ReleaseSource::pinned_https_with_roots(
+        &format!("https://localhost:{port}"),
+        trust_only(TRUSTED_CA),
+    )
+    .unwrap()
+}
+
 struct ServerState {
+    reply: Option<Box<Reply>>,
     asset_path: String,
     plain_port: Mutex<u16>,
     trusted_port: Mutex<u16>,
@@ -52,6 +68,7 @@ struct ServerState {
 impl ServerState {
     fn new(asset_path: String) -> Self {
         Self {
+            reply: None,
             asset_path,
             plain_port: Mutex::new(0),
             trusted_port: Mutex::new(0),
@@ -151,16 +168,20 @@ fn handle_connection<S: Read + Write>(label: &'static str, stream: S, state: &Se
         .unwrap_or("")
         .to_owned();
     let mut authorization = None;
+    let mut range = None;
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => return,
             Ok(_) if line == "\r\n" => break,
             Ok(_) => {
-                if let Some((name, value)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("authorization")
-                {
-                    authorization = Some(value.trim().to_owned());
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("authorization") {
+                        authorization = Some(value.trim().to_owned());
+                    }
+                    if name.eq_ignore_ascii_case("range") {
+                        range = Some(value.trim().to_owned());
+                    }
                 }
             }
         }
@@ -176,6 +197,11 @@ fn handle_connection<S: Read + Write>(label: &'static str, stream: S, state: &Se
     };
     let mut stream = reader.into_inner();
 
+    if let Some(reply) = &state.reply {
+        let _ = stream.write_all(&reply(&path, range.as_deref()));
+        let _ = stream.flush();
+        return;
+    }
     if label != "trusted" {
         send_bytes(&mut stream, "200 OK", "application/octet-stream", ARTIFACT);
         return;
@@ -305,8 +331,16 @@ fn download_staged(
     limits: ArchiveLimits,
     dir: &Path,
 ) -> Result<Vec<u8>> {
+    let mut file = tempfile::tempfile().unwrap();
+    source.download_to(
+        plan,
+        limits.compressed.min(ARTIFACT.len() as u64),
+        &mut file,
+        &mut false,
+    )?;
+    file.rewind().unwrap();
     let mut scratch = Vec::new();
-    source.download_to(plan, limits, &mut scratch)?;
+    file.read_to_end(&mut scratch).unwrap();
     fs::write(dir.join(&plan.asset), &scratch).unwrap();
     Ok(scratch)
 }
@@ -502,9 +536,9 @@ fn release_transport() {
             trust_only(TRUSTED_CA),
         )
         .unwrap();
-        let mut partial = Vec::new();
+        let mut partial = tempfile::tempfile().unwrap();
         let failure = source
-            .download_to(&plan, ArchiveLimits::default(), &mut partial)
+            .download_to(&plan, ARTIFACT.len() as u64, &mut partial, &mut false)
             .unwrap_err();
         assert_eq!(failure.code, Code::Unavailable, "{label}: {failure}");
         assert!(
@@ -514,7 +548,10 @@ fn release_transport() {
             "{label}: unexpected detail: {}",
             failure.detail
         );
-        assert!(partial.is_empty(), "{label}: wrote partial bytes");
+        assert!(
+            partial.metadata().unwrap().len() == 0,
+            "{label}: wrote partial bytes"
+        );
         assert!(
             state.take_requests().is_empty(),
             "{label}: server received an HTTP request despite invalid TLS cert"
@@ -522,9 +559,9 @@ fn release_transport() {
     }
 
     state.set_scenario(Scenario::TooManyRedirects);
-    let mut partial = Vec::new();
+    let mut partial = tempfile::tempfile().unwrap();
     let failure = trusted
-        .download_to(&plan, ArchiveLimits::default(), &mut partial)
+        .download_to(&plan, ARTIFACT.len() as u64, &mut partial, &mut false)
         .unwrap_err();
     assert_eq!(failure.code, Code::Unavailable);
     assert!(
@@ -532,7 +569,7 @@ fn release_transport() {
         "unexpected detail: {}",
         failure.detail
     );
-    assert!(partial.is_empty());
+    assert!(partial.metadata().unwrap().len() == 0);
     let seen = state.take_requests();
     assert_eq!(
         seen.iter()
@@ -549,9 +586,9 @@ fn release_transport() {
     );
 
     state.set_scenario(Scenario::Downgrade);
-    let mut partial = Vec::new();
+    let mut partial = tempfile::tempfile().unwrap();
     let failure = trusted
-        .download_to(&plan, ArchiveLimits::default(), &mut partial)
+        .download_to(&plan, ARTIFACT.len() as u64, &mut partial, &mut false)
         .unwrap_err();
     assert_eq!(failure.code, Code::Unavailable);
     assert!(
@@ -559,7 +596,7 @@ fn release_transport() {
         "unexpected detail: {}",
         failure.detail
     );
-    assert!(partial.is_empty());
+    assert!(partial.metadata().unwrap().len() == 0);
     let seen = state.take_requests();
     assert_eq!(
         seen.iter()
@@ -569,9 +606,9 @@ fn release_transport() {
     );
 
     state.set_scenario(Scenario::Http404);
-    let mut partial = Vec::new();
+    let mut partial = tempfile::tempfile().unwrap();
     let failure = trusted
-        .download_to(&plan, ArchiveLimits::default(), &mut partial)
+        .download_to(&plan, ARTIFACT.len() as u64, &mut partial, &mut false)
         .unwrap_err();
     assert_eq!(failure.code, Code::ReleaseMissing);
     assert!(
@@ -584,7 +621,7 @@ fn release_transport() {
         "unexpected detail: {}",
         failure.detail
     );
-    assert!(partial.is_empty());
+    assert!(partial.metadata().unwrap().len() == 0);
     let seen = state.take_requests();
     assert_eq!(
         seen.iter()

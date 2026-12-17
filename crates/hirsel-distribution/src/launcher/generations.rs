@@ -374,6 +374,11 @@ pub(super) fn admit(
         return Ok((dir, Reuse::Installed));
     }
     let name = release.archive.to_string();
+    let stage = if admission.archive.is_some() {
+        "staging-archive".to_owned()
+    } else {
+        format!("partial-{name}-{}", release.size)
+    };
     let cached = if admission.archive.is_none()
         && let Some(cache) = fsx::owned_dir(state, "archives", None)?
     {
@@ -387,7 +392,7 @@ pub(super) fn admit(
         if admission.archive.is_none() && admission.offline {
             return Err(missing(release));
         }
-        let file = stage_archive(&locked, release, admission, authority)?;
+        let file = stage_archive(&locked, release, admission, authority, &stage)?;
         (
             file,
             if admission.archive.is_some() {
@@ -415,7 +420,7 @@ pub(super) fn admit(
             let archive = if source == Reuse::Store {
                 path.join("archives").join(&name)
             } else {
-                path.join(STAGED_ARCHIVE)
+                path.join(&stage)
             };
             authority.provenance.verify(&archive, release, token)?;
         }
@@ -437,7 +442,7 @@ pub(super) fn admit(
                 return Err(Failure::integrity("archive changed during admission"));
             }
             if source != Reuse::Store {
-                retain(&locked, &name, file, &after, authority.hooks)?;
+                retain(&locked, &stage, &name, file, &after, authority.hooks)?;
             } else if cold {
                 // A writer could have exited between archive rename and directory sync.
                 let cache =
@@ -468,44 +473,101 @@ pub(super) fn admit(
     if result.is_err() {
         fsx::remove_tree(state, OsStr::new("staging-generation"))?;
         if source != Reuse::Store {
-            fsx::remove(state, STAGED_ARCHIVE)?;
+            fsx::remove(state, &stage)?;
         }
     }
     result
 }
 
-pub(super) const STAGED_ARCHIVE: &str = "staging-archive";
+pub(super) fn scratch_name(name: &str) -> bool {
+    name == "staging-archive"
+        || name
+            .strip_prefix("partial-")
+            .and_then(|s| s.split_once('-'))
+            .is_some_and(|(digest, size)| {
+                valid_hex(digest, 64) && size.parse::<u64>().is_ok_and(|n| n.to_string() == size)
+            })
+}
+
+fn discard_scratch(state: &OwnedFd, keep: Option<&str>) -> Result<()> {
+    for (name, _) in fsx::entries(state)? {
+        if let Some(name) = name.to_str()
+            && scratch_name(name)
+            && Some(name) != keep
+        {
+            fsx::remove(state, name)?;
+        }
+    }
+    Ok(())
+}
 
 fn stage_archive(
     locked: &Locked,
     release: &Release,
     admission: &Admission<'_>,
     authority: &super::Authority<'_>,
+    stage: &str,
 ) -> Result<File> {
     let state = locked.state();
-    fsx::remove(state, STAGED_ARCHIVE)?;
+    discard_scratch(state, admission.archive.is_none().then_some(stage))?;
+    let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    if let Some(file) = fsx::open_owned_file(state, stage)? {
+        let meta = file
+            .metadata()
+            .map_err(fsx::io_failure("inspect partial archive"))?;
+        if meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+            return Err(Failure::integrity("partial archive is not private"));
+        }
+        if meta.len() >= release.size
+            || meta
+                .modified()
+                .map_err(fsx::io_failure("inspect partial archive age"))?
+                .elapsed()
+                .unwrap_or_default()
+                .as_secs()
+                > 7 * 86400
+        {
+            fsx::remove(state, stage)?;
+            flags |= OFlags::CREATE | OFlags::EXCL;
+        }
+    } else {
+        flags |= OFlags::CREATE | OFlags::EXCL;
+    }
     let mut file = File::from(
-        openat(
-            state,
-            STAGED_ARCHIVE,
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(fsx::fs("create archive scratch"))?,
+        openat(state, stage, flags, Mode::from_raw_mode(0o600))
+            .map_err(fsx::fs("open archive scratch"))?,
     );
+    let meta = file
+        .metadata()
+        .map_err(fsx::io_failure("inspect archive scratch"))?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+        || meta.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(Failure::integrity("partial archive is not private"));
+    }
+    let mut interrupted = false;
     let transfer = match admission.archive {
         Some(path) => supplied(path, release, &mut file),
-        None => authority.assets.download_to(
-            &plan(release),
-            ArchiveLimits {
-                compressed: release.size,
-                ..ArchiveLimits::default()
-            },
-            &mut file,
-        ),
+        None => {
+            authority
+                .assets
+                .download_to(&plan(release), release.size, &mut file, &mut interrupted)
+        }
     };
     if let Err(error) = transfer {
-        fsx::remove(state, STAGED_ARCHIVE)?;
+        let len = file
+            .metadata()
+            .map_err(fsx::io_failure("inspect interrupted archive"))?
+            .len();
+        if interrupted && len > 0 && len < release.size {
+            fsx::sync(&file)
+                .and_then(|_| fsx::sync(state))
+                .map_err(fsx::fs("sync partial archive"))?;
+        } else {
+            fsx::remove(state, stage)?;
+        }
         return Err(error);
     }
     Ok(file)
@@ -513,6 +575,7 @@ fn stage_archive(
 
 fn retain(
     locked: &Locked,
+    stage: &str,
     name: &str,
     file: &File,
     verified: &std::fs::Metadata,
@@ -532,14 +595,14 @@ fn retain(
             |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
         Ok(meta.nlink() == 1 && identity(&meta) == identity(verified))
     };
-    if !same_file(state, STAGED_ARCHIVE)? {
+    if !same_file(state, stage)? {
         return Err(Failure::integrity("verified archive was replaced"));
     }
     #[expect(
         clippy::disallowed_methods,
         reason = "rename between pinned directories, file synced above and both parents below"
     )]
-    renameat_with(state, STAGED_ARCHIVE, &cache, name, RenameFlags::empty())
+    renameat_with(state, stage, &cache, name, RenameFlags::empty())
         .map_err(fsx::fs("retain verified archive"))?;
     hooks.after_archive_rename();
     if !same_file(&cache, name)? {
@@ -783,7 +846,7 @@ pub(super) fn collect(locked: &Locked, dry: bool, quiesced: bool) -> Result<()> 
         collect_archives(&cache)?;
     }
     if !dry {
-        fsx::remove(state, STAGED_ARCHIVE)?;
+        discard_scratch(state, None)?;
         fsx::remove_tree(state, OsStr::new("collecting-generation"))?;
         fsx::remove_tree(state, OsStr::new("staging-generation"))?;
     }
