@@ -1,0 +1,250 @@
+// The checker selects the helpers. Unlike authored calls, the calls and
+// induction edges of the reservation itself have no source step.
+fn render_call(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    target: u32,
+    args: List[u32],
+) -> Result[u32, Issue] {
+    let k: u64 = int.widen(target)
+    let id = ids.functions[k]
+    emit_call(c, ids, mut w, 0, id, id, c.signatures[k], args, check.NONE, check.NONE)
+}
+
+type Prepared: plain {
+    value: u32,
+    size: u32,
+    writer: u32,
+    raw: bool,
+}
+
+fn string_length(mut w: Writer, ids: Indices, value: u32) -> Result[u32, Issue] {
+    let base = declared_place(mut w, 1, value, ids.text)
+    header_word(mut w, base, 1)
+}
+
+fn prepare_piece(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    part: check.FormatPiece,
+    input: u32,
+) -> Result[Prepared, Issue] {
+    let mut value = input
+    let mut writer = check.NONE
+    let mut raw = false
+    let size = match view part {
+        check.FormatLiteral(data) => {
+            raw = true
+            literal(mut w, types.U64, list.len(data))?
+        },
+        check.FormatField(value: x, render: render) => match view render {
+            check.FormatText => string_length(mut w, ids, value)?,
+            check.FormatBool(f) => {
+                value = render_call(c, ids, mut w, f, [input])?
+                list.push(mut w.owned_text, value)
+                string_length(mut w, ids, value)?
+            },
+            check.FormatChar(size: s, byte: b) => {
+                writer = b
+                render_call(c, ids, mut w, s, [input])?
+            },
+            check.FormatInteger(
+                field: f,
+                size: s,
+                byte: b,
+                width: width,
+                base: base,
+                upper: upper,
+            ) => {
+                let digits = literal(mut w, types.U64, width)?
+                let radix = literal(mut w, types.U32, int.widen(base))?
+                let cap = literal(
+                    mut w,
+                    types.BOOL,
+                    if upper {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                )?
+                value = render_call(c, ids, mut w, f, [input, digits, radix, cap])?
+                writer = b
+                render_call(c, ids, mut w, s, [value])?
+            },
+            check.FormatHex(_) => return Error(Expression(x.index)),
+        },
+    }
+    Ok(Prepared(value: value, size: size, writer: writer, raw: raw))
+}
+
+fn invariant(mut w: Writer, fits: u32) {
+    let yes = block(mut w)
+    let no = block(mut w)
+    split(mut w, fits, yes, no)
+    start(mut w, no, 0)
+    end(mut w, 68)
+    start(mut w, yes, 0)
+}
+
+fn raw_byte(mut w: Writer, ptr: u32, offset: u32, ty: u32) -> Result[u32, Issue] {
+    let dst = w.paths
+    w.paths += 1
+    list.push(mut w.addresses, 1u8)
+    list.put_word_le(mut w.addresses, ptr)
+    list.put_word_le(mut w.addresses, 1u32)
+    list.push(mut w.addresses, 5u8)
+    list.put_word_le(mut w.addresses, offset)
+    list.append(mut w.addresses, [0u8, 0, tag(ty)?])
+    op(mut w, 11)
+    id(mut w, dst)
+    byte(mut w, 0)
+    Ok(dst)
+}
+
+fn copy_piece(
+    ids: Indices,
+    mut w: Writer,
+    header: u32,
+    at: u32,
+    p: Prepared,
+    zero: u32,
+) -> Result[(), Issue] {
+    let payload = block(mut w)
+    let done = block(mut w)
+    let any = binary(mut w, source.syntax.NE, types.U64, p.size, zero)?
+    split(mut w, any, payload, done)
+    start(mut w, payload, 0)
+    let cap = byte_capacity(mut w, ids, header)?
+    let _ = range_end(mut w, at, p.size, cap, false)?
+    let from = if p.raw {
+        raw_byte(mut w, p.value, zero, types.U8)?
+    } else {
+        let n = string_length(mut w, ids, p.value)?
+        let valid = binary(mut w, source.syntax.LE, types.U64, p.size, n)?
+        invariant(mut w, valid)
+        let src = declared_place(mut w, 1, p.value, ids.text)
+        word_at(mut w, src, zero, types.U8)?
+    }
+    let dst = declared_place(mut w, 1, header, ids.text)
+    let to = word_at(mut w, dst, at, types.U8)?
+    copy_steps(mut w, ids, p.size)?
+    op(mut w, 24)
+    id(mut w, to)
+    id(mut w, from)
+    byte(mut w, 1)
+    id(mut w, p.size)
+    byte(mut w, 1)
+    jump_to(mut w, done)
+    Ok(())
+}
+
+fn write_piece(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    header: u32,
+    at: u32,
+    p: Prepared,
+    zero: u32,
+) -> Result[(), Issue] {
+    if p.writer == check.NONE {
+        return copy_piece(ids, mut w, header, at, p, zero)
+    }
+    let done = block(mut w)
+    let mut j = range_head(mut w, zero, p.size, done)?
+    let v = render_call(c, ids, mut w, p.writer, [p.value, j.result])?
+    let (offset, _) = arithmetic(mut w, 0, at, j.result, false)?
+    let cap = byte_capacity(mut w, ids, header)?
+    let fits = binary(mut w, source.syntax.LT, types.U64, offset, cap)?
+    invariant(mut w, fits)
+    let base = declared_place(mut w, 1, header, ids.text)
+    let dst = word_at(mut w, base, offset, types.U8)?
+    write(mut w, dst, v)
+    let one = literal(mut w, types.U64, 1)?
+    advance(mut w, mut j, one)?
+    start(mut w, done, 0)
+    Ok(())
+}
+
+fn formatted(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[u32, Issue] {
+    let Some(plan) = map.get(c.formats, x.index) else {
+        return Error(Expression(x.index))
+    }
+    // Evaluate every operand before the first rendering call.
+    let mark = list.len(w.owned_text)
+    let mut values: List[u32] = list.new()
+    for i in 0u64 .. list.len(plan.pieces) {
+        let input = match view plan.pieces[i] {
+            check.FormatLiteral(_) => {
+                let Some(number) = map.get(ids.literals, (x.index, i)) else {
+                    return Error(Expression(x.index))
+                }
+                let data = pointer(mut w, ids.raw_text[int.widen(number)])
+                op(mut w, 1)
+                id(mut w, data)
+                id(mut w, number)
+                data
+            },
+            check.FormatField(value: v, render: render) => {
+                let value = expression(m, c, ids, mut w, v)?
+                if let check.FormatText = view render {
+                    let k: u64 = int.widen(v.index)
+                    if c.kind[k] != check.LOCAL && c.kind[k] != check.FIELD && !w.terminated {
+                        list.push(mut w.owned_text, value)
+                    }
+                }
+                value
+            },
+        }
+        if w.terminated {
+            list.truncate(mut w.owned_text, mark)
+            return Ok(check.NONE)
+        }
+        list.push(mut values, input)
+    }
+    let mut total = literal(mut w, types.U64, 0)?
+    let mut parts: List[Prepared] = list.new()
+    for i in 0u64 .. list.len(plan.pieces) {
+        let p = prepare_piece(c, ids, mut w, plan.pieces[i], values[i])?
+        total = binary(mut w, source.syntax.ADD, types.U64, total, p.size)?
+        list.push(mut parts, p)
+    }
+    let zero = literal(mut w, types.U64, 0)?
+    let header = render_call(c, ids, mut w, plan.init, [total])?
+    list.push(mut w.owned_text, header)
+    let _ = string_length(mut w, ids, header)?
+    let body = block(mut w)
+    let done = block(mut w)
+    let any = binary(mut w, source.syntax.NE, types.U64, total, zero)?
+    split(mut w, any, body, done)
+    start(mut w, body, 0)
+    let mut at = string_length(mut w, ids, header)?
+    for p in parts {
+        write_piece(c, ids, mut w, header, at, p, zero)?
+        let (next, _) = arithmetic(mut w, 0, at, p.size, false)?
+        at = next
+    }
+    let cap = byte_capacity(mut w, ids, header)?
+    let fits = binary(mut w, source.syntax.LE, types.U64, at, cap)?
+    invariant(mut w, fits)
+    let base = declared_place(mut w, 1, header, ids.text)
+    let len = place(mut w, 2, base, Some(1), types.U64)?
+    write(mut w, len, at)
+    jump_to(mut w, done)
+    let _ = list.pop(mut w.owned_text)
+    while list.len(w.owned_text) > mark {
+        let Some(v) = list.pop(mut w.owned_text) else {
+            fail("missing temporary")
+        }
+        drop_text(mut w, v)
+    }
+    Ok(header)
+}

@@ -21,6 +21,11 @@ type Writer {
     borrowed: u32,
     output: u32,
     returned_local: u32,
+    source_steps: bool,
+    move_flags: Map[u32, u32],
+    owned_text: List[u32],
+    unwind_text: List[(u32, List[u32], bool)],
+    text_row: u32,
     output_live: bool,
     output_cleanup: u32,
     terminated: bool,
@@ -67,6 +72,9 @@ fn op(mut w: Writer, code: u8) {
 // Source calls pay after evaluating the arguments. A loop pays only
 // after a completed iteration, including when the next test is false.
 fn step(mut w: Writer) {
+    if !w.source_steps {
+        return
+    }
     op(mut w, 37)
     failure_edge(mut w)
 }
@@ -237,6 +245,11 @@ fn writer(base: u32) -> Writer {
         borrowed: 0,
         output: check.NONE,
         returned_local: check.NONE,
+        source_steps: true,
+        move_flags: map.new(),
+        owned_text: list.new(),
+        unwind_text: list.new(),
+        text_row: check.NONE,
         output_live: false,
         output_cleanup: check.NONE,
         terminated: false,
@@ -336,8 +349,14 @@ fn body_at(
     }
     w.borrowed = w.registers
     w.result = sig.result
-    op(mut w, 50) // stack check on source entry
-    byte(mut w, 0)
+    w.text_row = ids.text
+    if lifted == None {
+        w.source_steps = source_body(m, number, ids)
+    }
+    if w.source_steps {
+        op(mut w, 50)
+        byte(mut w, 0)
+    }
     if let Some(layout) = destination {
         let dst = declared_place(mut w, 1, 0, layout.row)
         w.output = dst
@@ -387,34 +406,6 @@ fn returned(mut w: Writer, v: u32) {
     }
 }
 
-fn finish(w: Writer, signature: u32) -> Result[Bytes, Issue] {
-    let mut out: Bytes = list.new()
-    list.put_word_le(mut out, signature)
-    let frame = 64u64 + int.widen(w.registers) * 8 + int.widen(w.paths) * 16 + w.held
-    list.put_word_le(mut out, frame)
-    list.put_word_le(mut out, w.registers)
-    list.append(mut out, w.values)
-    list.put_word_le(mut out, w.places)
-    list.append(mut out, w.slots)
-    list.put_word_le(mut out, w.paths)
-    list.append(mut out, w.addresses)
-    list.put_word_le(mut out, int.narrow::[u64, u32](list.len(w.blocks)))
-    for b in w.blocks {
-        blob(mut out, b)
-    }
-    Ok(take out)
-}
-
-fn local(w: Writer, key: u32) -> Result[u32, Issue] {
-    if let Some(captured) = map.get(w.outer, key) {
-        return Ok(clone(captured))
-    }
-    if key < w.base || int.widen::[u32, u64](key - w.base) >= list.len(w.locals) {
-        return Error(Unbound(key))
-    }
-    Ok(w.locals[int.widen(key - w.base)])
-}
-
 fn statement(
     m: source.syntax.Module,
     c: check.Checked,
@@ -445,6 +436,12 @@ fn statement(
                 declared_place(mut w, 1, v, layout.row)
             } else {
                 v
+            }
+            if !w.source_steps
+                && !mutable
+                && octets(c, t)
+                && c.kind[int.widen(x.index)] == check.LIST_NEW {
+                own_bytes(mut w, key, v)?
             }
             bind(mut w, key, home)
         },
@@ -823,6 +820,14 @@ fn expression_to(
             ..,
         ) if grows(c.kind[i])
             && c.kind[i] != check.PUT_WORD_LE => extend(m, c, ids, mut w, c.kind[i], args),
+        Format(..) => formatted(m, c, ids, mut w, x),
+        Call(args: args, ..) if c.kind[i] == check.OF_BYTES => {
+            let arg = m.args[check.low(args)].value
+            let v = expression(m, c, ids, mut w, arg)?
+            take_bytes(c, mut w, arg)?
+            step(mut w)
+            Ok(v)
+        },
         Literal(..) if t == types.STRING => static_value(ids, mut w, x),
         Call(args: args, ..) if c.kind[i] == check.CODE_CALLABLE => {
             let input = m.args[check.low(args)].value
@@ -848,7 +853,7 @@ fn expression_to(
             yes: yes,
             no: no,
             ..,
-        ) => conditional(m, c, ids, mut w, x, cond, yes, no),
+        ) => conditional(m, c, ids, mut w, x, cond, yes, no, output),
         Try(value: v, ..) => propagate(m, c, ids, mut w, x, v),
         Return(value: v, ..) => {
             let r = if let Some(value) = v {
