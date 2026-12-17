@@ -15,6 +15,10 @@ import zlib
 
 sys.path.insert(0, str(Path("tools/self-hosting").resolve()))
 import bootstrap
+from registered_shell import (
+    check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
+    check_source_reader, publish_workers, registered_shell,
+)
 
 
 WORKER_GROUPS = {
@@ -314,7 +318,7 @@ def exercise_workers(observe, compare):
         observe(b"\2" + fields(bad), b"\1the CI ID token is not a compact JWS with a JSON claims object", "ci_oidc")
     observe(b"\4" + fields(document({"value": gh.decode()})), b"\0" + gh, "ci_oidc")
     compare("fleet_settings", b"\x04")
-    compare("internal_route", fields(b"build", b"dev", b"compile", b"publish") + words(1, 1) + fields(b"dev"))
+    compare("internal_route", fields(b"build", b"dev", b"compile", b"publish", b"app") + words(1, 1) + fields(b"dev"))
     compare("release_manifest", b"\x03" + fields(b"reason"))
     compare("release_manifest", b"\x01" + fields(b"0" * 32, b"a" * 32, b"", b"host")
             + words(12, 15, 0, 1) + fields(b"compute", b"app@1/a/f()") + words(0, 2**64 - 1) + fields(b"") + words(0))
@@ -665,13 +669,13 @@ def check_workers(work, workers):
     # A same-size edit must not acquire the core unit's reserved names.
     sponge = Path("core/core/sha3.hirsel").read_bytes()
     altered = sponge.replace(b"FIPS 202", b"FIPS 203", 1)
-    refused = subprocess.run([work / "published/item-0", "check", f"core.sha3:{len(sponge)}"],
+    refused = subprocess.run([work / "compiler-c2", "check", f"core.sha3:{len(sponge)}"],
                              input=altered, capture_output=True)
     if (refused.returncode, refused.stdout, refused.stderr) != (
             65, b"", b"core.sha3:34:8: extension redeclares a core member\n"):
         raise SystemExit(f"unexpected SHA3 extension result: {refused}")
 
-    for program in (work / "reference-workers", work / "published-workers/item-0"):
+    for program in (work / "reference-workers", work / "published-workers"):
         unknown = subprocess.run([program, "__unknown_worker__"], input=b"", capture_output=True)
         if unknown.returncode == 0 or unknown.stdout != b"":
             raise SystemExit(f"{program.name} accepted unknown worker: {unknown}")
@@ -688,7 +692,7 @@ def check_workers(work, workers):
             group = "documents"
         if args == ("graph",):
             group = "graph"
-        for program in (work / "reference-workers", work / f"published-{group}/item-0"):
+        for program in (work / "reference-workers", work / f"published-{group}"):
             result = subprocess.run([program, *args], input=frame, capture_output=True)
             if expected is None:
                 if not result.stdout:
@@ -785,24 +789,15 @@ def run():
                        env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
         worker_reference(driver, work)
         workers = worker_units(work)
-        inputs = bootstrap.freeze_input(Path("compiler/hirsel-compiler"), work)
-        with open(inputs["stream"], "rb") as source, (work / "compiler.o").open("wb") as output:
-            subprocess.run([compiler, "native-object", *inputs["units"]],
-                           stdin=source, stdout=output, check=True)
-        harness = Path(os.environ["HIRSEL_SHELL_HARNESS"]).resolve()
-        result = subprocess.run(
-            [harness, "--ignored", "--exact",
-             "native_kit::installed::laws::source_map_program_runs_through_registered_shell",
-             "native_kit::installed::laws::source_capabilities_run_through_registered_shell",
-             "native_kit::installed::laws::source_process_runs_through_registered_shell",
-             "native_kit::installed::laws::self_compiled_compiler_runs_through_registered_shell"],
-            cwd="crates/hirsel-cli-launcher", text=True, stdout=subprocess.PIPE,
-            env=dict(os.environ, HIRSEL_DIRECT_COMPILER=str(compiler), HIRSEL_SELF_COMPILE=str(work)))
-        print(result.stdout)
-        result.check_returncode()
-        if "test result: ok. 4 passed;" not in result.stdout:
-            raise SystemExit("registered Direct program coverage incomplete")
+        kit = registered_shell(work)
+        check_source_map(compiler, kit, work)
+        check_capabilities(compiler, kit, work)
+        check_process(compiler, kit, work)
+        c2 = check_self_compiled(compiler, kit, work)
+        check_source_pin(c2, kit, work, check_source_reader(c2, kit, work))
+        publish_workers(c2, kit, work)
         check_workers(work, workers)
+        print("registered Direct: C2 reproduces itself through the registered shell")
 
 
 if __name__ == "__main__":

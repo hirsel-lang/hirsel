@@ -135,16 +135,10 @@ fn native_kit_direct_roles_run_as_operations_10_and_11_without_engine_or_linker(
         },
         &native,
         Some(&native),
-        Some(b"invalid shell"),
         &mut provider,
         out.path(),
     );
-    assert!(matches!(
-        refused,
-        Err(NativeRunRefusal::Layout(
-            hirsel_core_driver::native::target_shell::ShellLayoutStop::Shell(_)
-        ))
-    ));
+    assert!(matches!(refused, Err(NativeRunRefusal::Standalone)));
     assert!(provider.calls.is_empty());
     assert!(listing(out.path()).is_empty());
     // A coincident pin widened on the target side alone is refused on that

@@ -1,0 +1,1518 @@
+fn check_shell_pin(shell: Shell, pin: Pin) -> Result[(), Fault] {
+    if shell.target != pin.target {
+        return Error(PinTarget)
+    }
+    if let Some(want) = pin.shell_digest {
+        if want != shell.descriptor_digest {
+            return Error(PinShellDigest)
+        }
+    }
+    if let Some(want) = pin.image_digest {
+        if want != shell.image_digest {
+            return Error(PinImageDigest)
+        }
+    }
+    if let Some(want) = pin.abi_digest {
+        if want != shell.abi_digest {
+            return Error(PinAbiDigest)
+        }
+    }
+    Ok(())
+}
+
+fn check_member_origin(pin: Pin, members: List[member.Member]) -> Result[(), Fault] {
+    if let Some(origin) = pin.entry_origin {
+        if list.len(members) == 0 || members[0].header.origin != origin {
+            return Error(PinOrigin)
+        }
+    }
+    Ok(())
+}
+
+fn find_export_addr(shell: Shell, name: String) -> Option[u64] {
+    for i in 0u64 .. list.len(shell.exports) {
+        if shell.exports[i].name == name {
+            return Some(shell.exports[i].address)
+        }
+    }
+    None
+}
+
+fn resolve_entry(
+    members: List[member.Member],
+    starts: List[u64],
+    entry: member.Symbol,
+) -> Result[u64, Fault] {
+    let mut found: Option[u64] = None
+    for i in 0u64 .. list.len(members) {
+        let m = view members[i]
+        for d in 0u64 .. list.len(m.defs) {
+            let def = m.defs[d]
+            if def.symbol == entry {
+                if found != None {
+                    return Error(EntryAmbiguous)
+                }
+                let sec = m.sections[def.section]
+                if def.role != member.Code || sec.role != member.Code {
+                    return Error(EntryNotCode)
+                }
+                found = Some(starts[i] + sec.start + def.offset)
+            }
+        }
+    }
+    match found {
+        Some(off) => Ok(off),
+        None => Error(EntryUnresolved),
+    }
+}
+
+fn encode_entry_jump(target: member.Target, delta: i64) -> Result[Bytes, Fault] {
+    match target {
+        member.X86_64Linux => {
+            let rel = delta - 5
+            let Some(narrow): Option[i32] = int.try_narrow(rel) else {
+                return Error(EntryRange)
+            }
+            let bits: u32 = int.truncate(narrow)
+            let mut out: Bytes = [0xE9u8]
+            list.put_word_le(mut out, bits)
+            Ok(take out)
+        }
+        member.Aarch64Linux => {
+            if delta % 4 != 0 || delta < -134217728i64 || delta >= 134217728i64 {
+                return Error(EntryRange)
+            }
+            let words: i64 = delta / 4
+            let imm: u32 = int.truncate(words) & 0x03FFFFFFu32
+            let insn: u32 = 0x14000000u32 | imm
+            let mut out: Bytes = list.new()
+            list.put_word_le(mut out, insn)
+            Ok(take out)
+        }
+    }
+}
+
+fn put_i32_delta(mut out: Bytes, target: u64, base: u64) -> Result[(), Fault] {
+    let Some(diff) = signed_diff(target, base) else {
+        return Error(UnwindInvalid)
+    }
+    let Some(narrow): Option[i32] = int.try_narrow(diff) else {
+        return Error(UnwindInvalid)
+    }
+    let bits: u32 = int.truncate(narrow)
+    list.put_word_le(mut out, bits)
+    Ok(())
+}
+
+fn read_eh_header(
+    raw: Bytes,
+    offset: u64,
+    address: u64,
+    size: u64,
+    fault: Fault,
+) -> Result[(u64, List[(u64, u64)]), Fault] {
+    let _ = check_range(list.len(raw), offset, size, fault)?
+    if size < 12
+        || raw[offset] != 1
+        || raw[offset + 1] != 0x1B
+        || raw[offset + 2] != 3
+        || raw[offset + 3] != 0x3B {
+        return Error(clone(fault))
+    }
+    let Some(frames) = member.offset_by(address + 4, i32_le(raw, offset + 4)) else {
+        return Error(clone(fault))
+    }
+    let count: u64 = int.widen(u32_le(raw, offset + 8))
+    if size != 12 + 8 * count {
+        return Error(clone(fault))
+    }
+    let mut entries: List[(u64, u64)] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let Some(pc) = member.offset_by(address, i32_le(raw, offset + 12 + 8 * i)) else {
+            return Error(clone(fault))
+        }
+        let Some(fr) = member.offset_by(address, i32_le(raw, offset + 16 + 8 * i)) else {
+            return Error(clone(fault))
+        }
+        if i > 0 && entries[i - 1].0 >= pc {
+            return Error(clone(fault))
+        }
+        list.push(mut entries, (pc, fr))
+    }
+    Ok((frames, take entries))
+}
+
+fn sort_unwind_pairs(mut xs: List[(u64, u64)]) -> Result[(), Fault] {
+    let n = list.len(xs)
+    for i in 1u64 .. n {
+        let cur = xs[i]
+        let mut j = i
+        while j > 0 && xs[j - 1].0 > cur.0 {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = cur
+    }
+    for i in 1u64 .. n {
+        if xs[i - 1].0 >= xs[i].0 {
+            return Error(UnwindInvalid)
+        }
+    }
+    Ok(())
+}
+
+fn standard_cie(target: member.Target) -> Bytes {
+    match target {
+        member.X86_64Linux => [
+            20u8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0x7A,
+            0x52,
+            0,
+            1,
+            0x78,
+            16,
+            1,
+            0x1B,
+            0x0C,
+            7,
+            8,
+            0x90,
+            1,
+            0,
+            0,
+        ],
+        member.Aarch64Linux => [
+            20u8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0x7A,
+            0x52,
+            0,
+            4,
+            0x78,
+            30,
+            1,
+            0x1B,
+            0x0C,
+            31,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    }
+}
+
+fn write_unwind(
+    shell: Shell,
+    shell_bytes: Bytes,
+    mut out: Bytes,
+    text_vaddr: u64,
+    text_len: u64,
+    fdes: List[UnwindFde],
+) -> Result[(ByteRange, ByteRange), Fault] {
+    let old = shell.eh_frame
+    let (
+        host_frames,
+        old_entries,
+    ) = read_eh_header(shell_bytes, old.offset, old.address, old.file_size, UnwindInvalid)?
+    pad_zero(mut out, 8)
+    let data_start = list.len(out)
+    let cie = standard_cie(shell.target)
+    let cie_at = data_start
+    list.append(mut out, cie)
+    let mut merged = clone(old_entries)
+    for i in 0u64 .. list.len(fdes) {
+        let fde = fdes[i]
+        let Some(end) = int.checked_add(fde.pc_offset, fde.code_len) else {
+            return Error(UnwindInvalid)
+        }
+        if fde.code_len == 0 || end > text_len {
+            return Error(UnwindInvalid)
+        }
+        let pc = text_vaddr + fde.pc_offset
+        let frame_at = list.len(out)
+        let cie_ptr = (frame_at + 4) - cie_at
+        let Some(cie_ptr32): Option[u32] = int.try_narrow(cie_ptr) else {
+            return Error(UnwindInvalid)
+        }
+        let Some(range32): Option[u32] = int.try_narrow(fde.code_len) else {
+            return Error(UnwindInvalid)
+        }
+        list.put_word_le(mut out, 20u32)
+        list.put_word_le(mut out, cie_ptr32)
+        put_i32_delta(mut out, pc, frame_at + 8)?
+        list.put_word_le(mut out, range32)
+        list.push(mut out, 0u8)
+        for _ in 0u64 .. 7 {
+            list.push(mut out, 0u8)
+        }
+        list.push(mut merged, (pc, frame_at))
+    }
+    list.put_word_le(mut out, 0u32)
+    let data_range = ByteRange(start: data_start, len: list.len(out) - data_start)
+    sort_unwind_pairs(mut merged)?
+    pad_zero(mut out, 4)
+    let hdr_start = list.len(out)
+    list.push(mut out, 1u8)
+    list.push(mut out, 0x1Bu8)
+    list.push(mut out, 3u8)
+    list.push(mut out, 0x3Bu8)
+    put_i32_delta(mut out, host_frames, hdr_start + 4)?
+    let Some(cnt32): Option[u32] = int.try_narrow(list.len(merged)) else {
+        return Error(UnwindInvalid)
+    }
+    list.put_word_le(mut out, cnt32)
+    for i in 0u64 .. list.len(merged) {
+        put_i32_delta(mut out, merged[i].0, hdr_start)?
+        put_i32_delta(mut out, merged[i].1, hdr_start)?
+    }
+    let hdr_range = ByteRange(start: hdr_start, len: list.len(out) - hdr_start)
+    Ok((data_range, hdr_range))
+}
+
+fn add_string(mut table: Bytes, s: String) -> Result[u32, Fault] {
+    let Some(off): Option[u32] = int.try_narrow(list.len(table)) else {
+        return Error(GeometryOverflow)
+    }
+    list.append(mut table, string.as_bytes(s))
+    list.push(mut table, 0u8)
+    Ok(off)
+}
+
+fn sort_named_data(mut items: List[NamedData]) {
+    let n = list.len(items)
+    for i in 1u64 .. n {
+        let cur = clone(items[i])
+        let mut j = i
+        while j > 0 && items[j - 1].offset > cur.offset {
+            let prev = clone(items[j - 1])
+            items[j] = take prev
+            j -= 1
+        }
+        items[j] = take cur
+    }
+}
+
+pub fn lay_out(shell_bytes: Bytes, pin: Pin, prog: Program) -> Result[Bytes, Fault] {
+    let shell = read_shell(pin.target, shell_bytes)?
+    check_shell_pin(shell, pin)?
+    check_member_origin(pin, prog.members)?
+    if list.len(prog.members) == 0 {
+        return Error(EmptyMembers)
+    }
+    if !member.is_power_of_two(prog.text_align) || !member.is_power_of_two(prog.data_align) {
+        return Error(InvalidAlignment)
+    }
+    let link = match layout.link(prog.plan, prog.members) {
+        Ok(take l) => take l,
+        Error(f) => return Error(LinkFailed(fault: f)),
+    }
+    if prog.members[0].header.target != shell.target {
+        return Error(PinTarget)
+    }
+    let entry_in_code = resolve_entry(prog.members, link.starts, prog.entry)?
+    let prefix_len = list.len(prog.prefix)
+    if prog.enter_prefix && (prefix_len == 0 || entry_in_code != 0) {
+        return Error(EntryRange)
+    }
+    let entry_offset = if prog.enter_prefix {
+        0u64
+    } else {
+        prefix_len + entry_in_code
+    }
+    let mut text: Bytes = list.with_capacity(prefix_len + list.len(link.image))
+    list.append(mut text, prog.prefix)
+    list.append(mut text, link.image)
+    let text_len = list.len(text)
+    if text_len == 0 || entry_offset >= text_len {
+        return Error(EntryRange)
+    }
+
+    let import_count = list.len(prog.imports)
+    let Some(import_bytes) = int.checked_mul(import_count, 8) else {
+        return Error(GeometryOverflow)
+    }
+    let Some(data_len) = int.checked_add(import_bytes, list.len(prog.data)) else {
+        return Error(GeometryOverflow)
+    }
+    let data_sec = shell.sections[shell.data_index]
+    let d = data_sec.address
+    if d % prog.data_align != 0 {
+        return Error(InvalidAlignment)
+    }
+    let page = shell.page
+    if prog.relro_growth > shell.relro_growth || prog.relro_growth % page != 0 {
+        return Error(RelroGrowth(growth: prog.relro_growth))
+    }
+
+    let mut import_addrs: List[u64] = list.with_capacity(import_count)
+    for i in 0u64 .. import_count {
+        let Some(addr) = find_export_addr(shell, prog.imports[i]) else {
+            return Error(UnauthorizedImport(name: clone(prog.imports[i])))
+        }
+        list.push(mut import_addrs, addr)
+    }
+
+    let need_rela = import_count > 0 || list.len(prog.data_relocs) > 0
+    let need_unwind = list.len(prog.unwind) > 0
+    let need_ro = need_rela || need_unwind
+    let appended_loads: u64 = if need_ro {
+        2
+    } else {
+        1
+    }
+    let new_phnum = list.len(shell.programs) + appended_loads
+    let table_len = new_phnum * PHENT
+    if table_len > MAX_PHDR_BYTES {
+        return Error(GeometryOverflow)
+    }
+
+    let reach = shell.window.start + shell.window.len
+    let mut data_file = data_sec.offset
+    let mut capacity = data_sec.size
+    let mut data_grown = false
+    let mut start = shell.window.start
+    if data_len > capacity {
+        if shell.data_load == None {
+            return Error(DataNotGrowable)
+        }
+        if data_len > shell.window.len {
+            return Error(GeometryOverflow)
+        }
+        data_file = shell.window.start
+        capacity = data_len
+        data_grown = true
+        let Some(after_d) = int.checked_add(data_file, data_len) else {
+            return Error(GeometryOverflow)
+        }
+        let Some(next_start) = page_ceil(after_d, page) else {
+            return Error(GeometryOverflow)
+        }
+        start = next_start
+    }
+    if prog.relro_growth > capacity {
+        return Error(RelroGrowth(growth: prog.relro_growth))
+    }
+
+    let text_page_align = if prog.text_align > page {
+        prog.text_align
+    } else {
+        page
+    }
+    let Some(after_ph) = int.checked_add(start, table_len) else {
+        return Error(GeometryOverflow)
+    }
+    let Some(t) = page_ceil(after_ph, text_page_align) else {
+        return Error(GeometryOverflow)
+    }
+    let Some(text_end) = int.checked_add(t, text_len) else {
+        return Error(GeometryOverflow)
+    }
+    if text_end >= reach {
+        return Error(GeometryOverflow)
+    }
+    if data_grown {
+        let Some(d_end) = int.checked_add(data_file, data_len) else {
+            return Error(GeometryOverflow)
+        }
+        if d_end > start {
+            return Error(GeometryOverflow)
+        }
+    }
+
+    let entry_sec = shell.sections[shell.entry_index]
+    let Some(jump_delta) = signed_diff(t + entry_offset, entry_sec.address) else {
+        return Error(EntryRange)
+    }
+    let jump = encode_entry_jump(shell.target, jump_delta)?
+
+    for i in 0u64 .. list.len(prog.code_fixups) {
+        match prog.code_fixups[i] {
+            Pc32Data(site: site, data_offset: off, addend: addend) => {
+                if shell.target != member.X86_64Linux || site + 4 > text_len || off > capacity {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                let Some(target_addr) = member.offset_by(d + off, addend) else {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                let Some(diff) = signed_diff(target_addr, t + site) else {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                let Some(narrow): Option[i32] = int.try_narrow(diff) else {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                set_u32_le(mut text, site, int.truncate(narrow))
+            }
+            Pc32Code(site: site, code_offset: off, addend: addend) => {
+                if shell.target != member.X86_64Linux || site + 4 > text_len || off > text_len {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                let Some(target_addr) = member.offset_by(t + off, addend) else {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                let Some(diff) = signed_diff(target_addr, t + site) else {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                let Some(narrow): Option[i32] = int.try_narrow(diff) else {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                set_u32_le(mut text, site, int.truncate(narrow))
+            }
+            Aarch64AdrpData(site: site, data_offset: off) => {
+                if shell.target != member.Aarch64Linux
+                    || site % 4 != 0
+                    || site + 4 > text_len
+                    || off > capacity {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                let Ok(
+                    patched,
+                ) = aarch64.patch(aarch64.Page21, u32_le(text, site), t + site, d + off) else {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                set_u32_le(mut text, site, patched)
+            }
+            Aarch64Low12Data(site: site, data_offset: off) => {
+                if shell.target != member.Aarch64Linux
+                    || site % 4 != 0
+                    || site + 4 > text_len
+                    || off > capacity {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                let Ok(
+                    patched,
+                ) = aarch64.patch(aarch64.Low12, u32_le(text, site), t + site, d + off) else {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                set_u32_le(mut text, site, patched)
+            }
+        }
+    }
+
+    let mut data_buf: Bytes = list.new()
+    list.fill(mut data_buf, import_bytes, 0)
+    list.append(mut data_buf, prog.data)
+
+    let mut added_sites: List[u64] = list.new()
+    let mut added_addends: List[u64] = list.new()
+    for i in 0u64 .. import_count {
+        let site = 8 * i
+        list.push(mut added_sites, d + site)
+        list.push(mut added_addends, import_addrs[i])
+        set_u64_le(mut data_buf, site, import_addrs[i])
+    }
+    for i in 0u64 .. list.len(prog.data_relocs) {
+        let (site_off, target_addr) = match prog.data_relocs[i] {
+            RelCode(site: site, code_offset: off) => {
+                if off >= text_len {
+                    return Error(RelocInvalid(index: i))
+                }
+                (site, t + off)
+            }
+            RelData(site: site, target_offset: off) => {
+                if off >= capacity {
+                    return Error(RelocInvalid(index: i))
+                }
+                (site, d + off)
+            }
+            RelExport(site: site, name: nm, addend: addend) => {
+                let Some(base) = find_export_addr(shell, nm) else {
+                    return Error(UnauthorizedImport(name: clone(nm)))
+                }
+                let Some(val) = member.offset_by(base, addend) else {
+                    return Error(RelocInvalid(index: i))
+                }
+                (site, val)
+            }
+        }
+        let Some(site_end) = int.checked_add(site_off, 8) else {
+            return Error(RelocInvalid(index: i))
+        }
+        if site_end > data_len {
+            return Error(RelocInvalid(index: i))
+        }
+        let vaddr = d + site_off
+        for prev in 0u64 .. list.len(added_sites) {
+            if added_sites[prev] == vaddr {
+                return Error(RelocInvalid(index: i))
+            }
+        }
+        list.push(mut added_sites, vaddr)
+        list.push(mut added_addends, target_addr)
+        set_u64_le(mut data_buf, site_off, target_addr)
+    }
+
+    let mut out = clone(shell_bytes)
+    while list.len(out) < t {
+        list.push(mut out, 0u8)
+    }
+    for i in 0u64 .. list.len(jump) {
+        out[entry_sec.offset + i] = jump[i]
+    }
+    for i in 0u64 .. data_len {
+        out[data_file + i] = data_buf[i]
+    }
+    list.append(mut out, text)
+
+    let mut rela_moved: Option[ByteRange] = None
+    let mut unwind_data: Option[ByteRange] = None
+    let mut unwind_hdr: Option[ByteRange] = None
+    let mut ro_start = 0u64
+    let mut meta_end = 0u64
+    if need_ro {
+        pad_zero(mut out, page)
+        ro_start = list.len(out)
+        if need_rela {
+            pad_zero(mut out, 8)
+            let rela_sec = shell.sections[shell.rela_index]
+            let rela_start = list.len(out)
+            let relative = target_relative(shell.target)
+            let old_count = rela_sec.size / RELA_SIZE
+            let mut lead = 0u64
+            while lead < old_count
+                && u64_le(shell_bytes, rela_sec.offset + lead * RELA_SIZE + 8) == relative {
+                lead += 1
+            }
+            list.append(
+                mut out,
+                list.slice(shell_bytes, rela_sec.offset, rela_sec.offset + lead * RELA_SIZE),
+            )
+            for i in 0u64 .. list.len(added_sites) {
+                list.put_word_le(mut out, added_sites[i])
+                list.put_word_le(mut out, relative)
+                list.put_word_le(mut out, added_addends[i])
+            }
+            list.append(
+                mut out,
+                list.slice(
+                    shell_bytes,
+                    rela_sec.offset + lead * RELA_SIZE,
+                    rela_sec.offset + rela_sec.size,
+                ),
+            )
+            let rela_len = list.len(out) - rela_start
+            set_u64_le(mut out, shell.rela_at, rela_start)
+            set_u64_le(mut out, shell.rela_size_at, rela_len)
+            rela_moved = Some(ByteRange(start: rela_start, len: rela_len))
+        }
+        if need_unwind {
+            let (ud, uh) = write_unwind(shell, shell_bytes, mut out, t, text_len, prog.unwind)?
+            unwind_data = Some(ud)
+            unwind_hdr = Some(uh)
+        }
+        meta_end = list.len(out)
+        if meta_end > reach {
+            return Error(GeometryOverflow)
+        }
+    }
+
+    let mut programs = clone(shell.programs)
+    if data_grown {
+        let Some(dl) = shell.data_load else {
+            return Error(DataNotGrowable)
+        }
+        let mut l = programs[dl]
+        l.offset = data_file
+        l.file_size = capacity
+        l.memory_size = capacity
+        programs[dl] = l
+    }
+    for i in 0u64 .. list.len(programs) {
+        let mut p = programs[i]
+        if p.kind == PT_PHDR {
+            p.offset = start
+            p.address = start
+            p.physical = start
+            p.file_size = table_len
+            p.memory_size = table_len
+            programs[i] = p
+        } else if p.kind == PT_GNU_RELRO {
+            let Some(new_memsz) = int.checked_add(p.memory_size, prog.relro_growth) else {
+                return Error(GeometryOverflow)
+            }
+            p.memory_size = new_memsz
+            programs[i] = p
+        } else if p.kind == PT_GNU_EH_FRAME {
+            if let Some(uh) = unwind_hdr {
+                p.offset = uh.start
+                p.address = uh.start
+                p.physical = uh.start
+                p.file_size = uh.len
+                p.memory_size = uh.len
+                programs[i] = p
+            }
+        }
+    }
+    list.push(
+        mut programs,
+        ProgramHeader(
+            kind: PT_LOAD,
+            flags: PF_R | PF_X,
+            offset: start,
+            address: start,
+            physical: start,
+            file_size: text_end - start,
+            memory_size: text_end - start,
+            align: page,
+        ),
+    )
+    if need_ro {
+        list.push(
+            mut programs,
+            ProgramHeader(
+                kind: PT_LOAD,
+                flags: PF_R,
+                offset: ro_start,
+                address: ro_start,
+                physical: ro_start,
+                file_size: meta_end - ro_start,
+                memory_size: meta_end - ro_start,
+                align: page,
+            ),
+        )
+    }
+    for i in 0u64 .. list.len(programs) {
+        ph_write(mut out, start + i * PHENT, programs[i])
+    }
+
+    let mut sections = clone(shell.sections)
+    let shstr_old = sections[shell.shstrndx]
+    let mut shstr = clone(list.slice(
+        shell_bytes,
+        shstr_old.offset,
+        shstr_old.offset + shstr_old.size,
+    ))
+    let str_old = sections[shell.strtab_index]
+    let strtab = clone(list.slice(shell_bytes, str_old.offset, str_old.offset + str_old.size))
+    let sym_old = sections[shell.symtab_index]
+    let symtab = clone(list.slice(shell_bytes, sym_old.offset, sym_old.offset + sym_old.size))
+
+    if let Some(rm) = rela_moved {
+        let mut s = sections[shell.rela_index]
+        s.offset = rm.start
+        s.address = rm.start
+        s.size = rm.len
+        sections[shell.rela_index] = s
+    }
+    if let Some(uh) = unwind_hdr {
+        if let Some(ehi) = shell.eh_frame_hdr_index {
+            let mut s = sections[ehi]
+            s.offset = uh.start
+            s.address = uh.start
+            s.size = uh.len
+            sections[ehi] = s
+        }
+    }
+
+    let mut named = clone(prog.named_data)
+    sort_named_data(mut named)
+    let prefix_data = if list.len(named) == 0 {
+        capacity
+    } else {
+        named[0].offset
+    }
+    if prefix_data > capacity {
+        return Error(NamedDataInvalid)
+    }
+    let mut dsec = sections[shell.data_index]
+    dsec.offset = data_file
+    dsec.address = d
+    dsec.size = prefix_data
+    sections[shell.data_index] = dsec
+
+    if let Some(ud) = unwind_data {
+        let nm = add_string(mut shstr, ".eh_frame.hirsel")?
+        list.push(
+            mut sections,
+            SectionHeader(
+                name: nm,
+                kind: SHT_PROGBITS,
+                flags: SHF_ALLOC,
+                address: ud.start,
+                offset: ud.start,
+                size: ud.len,
+                link: 0,
+                info: 0,
+                align: 8,
+                entry_size: 0,
+            ),
+        )
+    }
+    let rx_name = add_string(mut shstr, ".text.hirsel")?
+    list.push(
+        mut sections,
+        SectionHeader(
+            name: rx_name,
+            kind: SHT_PROGBITS,
+            flags: SHF_ALLOC | SHF_EXECINSTR,
+            address: t,
+            offset: t,
+            size: text_len,
+            link: 0,
+            info: 0,
+            align: 16,
+            entry_size: 0,
+        ),
+    )
+
+    for i in 0u64 .. list.len(named) {
+        let item = named[i]
+        let Some(end) = int.checked_add(item.offset, item.size) else {
+            return Error(NamedDataInvalid)
+        }
+        let next = if i + 1 < list.len(named) {
+            named[i + 1].offset
+        } else {
+            capacity
+        }
+        if end > next || !member.is_power_of_two(item.align) {
+            return Error(NamedDataInvalid)
+        }
+        let nm = add_string(mut shstr, item.name)?
+        list.push(
+            mut sections,
+            SectionHeader(
+                name: nm,
+                kind: SHT_PROGBITS,
+                flags: SHF_ALLOC,
+                address: d + item.offset,
+                offset: data_file + item.offset,
+                size: item.size,
+                link: 0,
+                info: 0,
+                align: item.align,
+                entry_size: 0,
+            ),
+        )
+        if next > end {
+            let tail_nm = add_string(mut shstr, ".data.hirsel")?
+            list.push(
+                mut sections,
+                SectionHeader(
+                    name: tail_nm,
+                    kind: SHT_PROGBITS,
+                    flags: SHF_WRITE | SHF_ALLOC,
+                    address: d + end,
+                    offset: data_file + end,
+                    size: next - end,
+                    link: 0,
+                    info: 0,
+                    align: 1,
+                    entry_size: 0,
+                ),
+            )
+        }
+    }
+
+    for i in 0u64 .. list.len(prog.notes) {
+        pad_zero(mut out, 4)
+        let note_at = list.len(out)
+        let nb = view prog.notes[i].bytes
+        list.append(mut out, nb)
+        let nm = add_string(mut shstr, prog.notes[i].name)?
+        list.push(
+            mut sections,
+            SectionHeader(
+                name: nm,
+                kind: SHT_NOTE,
+                flags: 0,
+                address: 0,
+                offset: note_at,
+                size: list.len(nb),
+                link: 0,
+                info: 0,
+                align: 4,
+                entry_size: 0,
+            ),
+        )
+    }
+
+    let str_at = list.len(out)
+    list.append(mut out, strtab)
+    let mut s_str = sections[shell.strtab_index]
+    s_str.offset = str_at
+    s_str.size = list.len(strtab)
+    sections[shell.strtab_index] = s_str
+
+    let shstr_at = list.len(out)
+    list.append(mut out, shstr)
+    let mut s_shstr = sections[shell.shstrndx]
+    s_shstr.offset = shstr_at
+    s_shstr.size = list.len(shstr)
+    sections[shell.shstrndx] = s_shstr
+
+    pad_zero(mut out, 8)
+    let sym_at = list.len(out)
+    list.append(mut out, symtab)
+    let mut s_sym = sections[shell.symtab_index]
+    s_sym.offset = sym_at
+    s_sym.size = list.len(symtab)
+    sections[shell.symtab_index] = s_sym
+
+    pad_zero(mut out, 8)
+    let shoff_new = list.len(out)
+    for i in 0u64 .. list.len(sections) {
+        sh_push(mut out, sections[i])
+    }
+
+    let Some(phnum16): Option[u16] = int.try_narrow(list.len(programs)) else {
+        return Error(GeometryOverflow)
+    }
+    let Some(shnum16): Option[u16] = int.try_narrow(list.len(sections)) else {
+        return Error(GeometryOverflow)
+    }
+    set_u64_le(mut out, 32, start)
+    set_u64_le(mut out, 40, shoff_new)
+    set_u16_le(mut out, 56, phnum16)
+    set_u16_le(mut out, 60, shnum16)
+
+    if list.len(out) > pin.output_limit {
+        return Error(OutputLimit)
+    }
+    verify_filled(shell_bytes, pin, out)?
+    Ok(take out)
+}
+
+fn in_ranges(rs: List[ByteRange], at: u64) -> bool {
+    for i in 0u64 .. list.len(rs) {
+        if at >= rs[i].start && at - rs[i].start < rs[i].len {
+            return true
+        }
+    }
+    false
+}
+
+fn find_load_offset(
+    loads: List[ProgramHeader],
+    kind_mode: u32,
+    address: u64,
+    len: u64,
+) -> Option[u64] {
+    for i in 0u64 .. list.len(loads) {
+        let l = loads[i]
+        let ok = if kind_mode == 0 {
+            true
+        } else if kind_mode == 1 {
+            (l.flags & PF_X) != 0
+        } else {
+            l.flags == PF_R
+        }
+        if ok {
+            if let Some(off) = ph_file_offset(l, address, len) {
+                return Some(off)
+            }
+        }
+    }
+    None
+}
+
+fn is_shell_export_addr(shell: Shell, addr: u64) -> bool {
+    for i in 0u64 .. list.len(shell.exports) {
+        if shell.exports[i].address == addr {
+            return true
+        }
+    }
+    false
+}
+
+fn symtab_subsequence(
+    old_b: Bytes,
+    old_off: u64,
+    old_len: u64,
+    new_b: Bytes,
+    new_off: u64,
+    new_len: u64,
+) -> bool {
+    let old_n = old_len / SYM_SIZE
+    let new_n = new_len / SYM_SIZE
+    let mut j = 0u64
+    for i in 0u64 .. old_n {
+        let mut matched = false
+        while j < new_n {
+            if bytes_eq_at(old_b, old_off + i * SYM_SIZE, new_b, new_off + j * SYM_SIZE, SYM_SIZE) {
+                j += 1
+                matched = true
+                break
+            }
+            j += 1
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+pub fn verify_filled(shell_bytes: Bytes, pin: Pin, filled: Bytes) -> Result[(), Fault] {
+    let shell = read_shell(pin.target, shell_bytes)?
+    check_shell_pin(shell, pin)?
+    let total = list.len(filled)
+    if total > pin.output_limit {
+        return Error(OutputLimit)
+    }
+    if total < list.len(shell_bytes) {
+        return Error(VerifyTruncated)
+    }
+
+    let mut allowed: List[ByteRange] = clone(shell.patchable)
+    list.append(mut allowed, shell.link_fields)
+    for i in 0u64 .. list.len(shell_bytes) {
+        if shell_bytes[i] != filled[i] && !in_ranges(allowed, i) {
+            return Error(VerifyUnauthorized(at: i))
+        }
+    }
+
+    let phoff = u64_le(filled, 32)
+    let shoff = u64_le(filled, 40)
+    let phnum: u64 = int.widen(u16_le(filled, 56))
+    let shnum: u64 = int.widen(u16_le(filled, 60))
+    let kept = list.len(shell.programs)
+    if phnum < kept {
+        return Error(VerifyProgramHeader(index: phnum))
+    }
+    let added_ph = phnum - kept
+    if added_ph > int.widen(APPENDED_LOADS) {
+        return Error(VerifyProgramHeader(index: phnum))
+    }
+    let mut programs: List[ProgramHeader] = list.with_capacity(phnum)
+    for i in 0u64 .. phnum {
+        let Some(at) = int.checked_add(phoff, i * PHENT) else {
+            return Error(VerifyTruncated)
+        }
+        list.push(mut programs, ph_read(filled, at, VerifyTruncated)?)
+    }
+    let mut appended: List[ProgramHeader] = list.with_capacity(added_ph)
+    let mut loads_end = list.len(shell_bytes)
+    let mut placed_v: List[ByteRange] = list.new()
+    let mut placed_f: List[ByteRange] = list.new()
+    for i in 0u64 .. added_ph {
+        let l = programs[kept + i]
+        if l.kind != PT_LOAD
+            || l.physical != l.address
+            || l.align != shell.page
+            || (l.flags & (PF_W | PF_X)) == (PF_W | PF_X)
+            || l.memory_size == 0
+            || l.memory_size < l.file_size
+            || l.address % shell.page != 0
+            || l.offset % shell.page != 0 {
+            return Error(VerifyProgramHeader(index: kept + i))
+        }
+        let _ = check_range(total, l.offset, l.file_size, VerifyTruncated)?
+        let vrange = ByteRange(start: l.address, len: l.memory_size)
+        if !range_contains(shell.window, vrange) {
+            return Error(VerifyProgramHeader(index: kept + i))
+        }
+        for k in 0u64 .. list.len(shell.occupied) {
+            if range_overlaps(vrange, shell.occupied[k]) {
+                return Error(VerifyProgramHeader(index: kept + i))
+            }
+        }
+        for k in 0u64 .. list.len(placed_v) {
+            if range_overlaps(vrange, placed_v[k]) {
+                return Error(VerifyProgramHeader(index: kept + i))
+            }
+        }
+        let frange = ByteRange(start: l.offset, len: l.file_size)
+        if frange.start < shell.file_extent {
+            return Error(VerifyProgramHeader(index: kept + i))
+        }
+        for k in 0u64 .. list.len(placed_f) {
+            if frange.len != 0 && range_overlaps(frange, placed_f[k]) {
+                return Error(VerifyProgramHeader(index: kept + i))
+            }
+        }
+        list.push(mut placed_v, vrange)
+        if frange.len != 0 {
+            list.push(mut placed_f, frange)
+            if l.offset + l.file_size > loads_end {
+                loads_end = l.offset + l.file_size
+            }
+        }
+        list.push(mut appended, l)
+    }
+
+    let mut data_offset = shell.sections[shell.data_index].offset
+    let mut data_size = shell.sections[shell.data_index].size
+    let data_addr = shell.sections[shell.data_index].address
+    let mut data_backing: Option[ByteRange] = None
+    let mut relro_growth = 0u64
+    let mut eh_hdr: Option[ProgramHeader] = None
+
+    for i in 0u64 .. kept {
+        let old = shell.programs[i]
+        let cur = programs[i]
+        let same_shape = old.kind == cur.kind && old.flags == cur.flags && old.align == cur.align
+        let ok = if old.kind == PT_PHDR {
+            if phoff == shell.phoff {
+                added_ph == 0 && cur == old
+            } else {
+                same_shape
+                    && cur.offset == phoff
+                    && cur.file_size == phnum * PHENT
+                    && cur.memory_size == cur.file_size
+                    && cur.physical == cur.address
+                    && find_load_offset(appended, 0, cur.address, cur.file_size) == Some(phoff)
+            }
+        } else if old.kind == PT_LOAD && cur != old && shell.data_load == Some(i) {
+            let Some(end) = int.checked_add(cur.offset, cur.file_size) else {
+                return Error(VerifyProgramHeader(index: i))
+            }
+            let mut before_appended = true
+            for k in 0u64 .. list.len(appended) {
+                if appended[k].offset < end || appended[k].address < end {
+                    before_appended = false
+                }
+            }
+            let valid = same_shape
+                && cur.address == old.address
+                && cur.physical == old.physical
+                && cur.offset == shell.window.start
+                && cur.file_size > old.file_size
+                && cur.file_size <= shell.window.len
+                && cur.file_size == cur.memory_size
+                && before_appended
+            if !valid {
+                return Error(VerifyProgramHeader(index: i))
+            }
+            let _ = check_range(total, cur.offset, cur.file_size, VerifyTruncated)?
+            for b in 0u64 .. old.file_size {
+                if filled[old.offset + b] != 0 {
+                    return Error(VerifyStray(at: old.offset + b))
+                }
+            }
+            data_offset = cur.offset
+            data_size = cur.file_size
+            data_backing = Some(ByteRange(start: cur.offset, len: cur.file_size))
+            true
+        } else if old.kind == PT_GNU_RELRO {
+            if !same_shape
+                || cur.offset != old.offset
+                || cur.address != old.address
+                || cur.physical != old.physical
+                || cur.file_size != old.file_size
+                || cur.memory_size < old.memory_size {
+                false
+            } else {
+                relro_growth = cur.memory_size - old.memory_size
+                true
+            }
+        } else if old.kind == PT_GNU_EH_FRAME && cur != old {
+            eh_hdr = Some(cur)
+            same_shape
+                && cur.file_size == cur.memory_size
+                && cur.physical == cur.address
+                && find_load_offset(appended, 2, cur.address, cur.file_size) == Some(cur.offset)
+        } else {
+            cur == old
+        }
+        if !ok {
+            return Error(VerifyProgramHeader(index: i))
+        }
+    }
+    if relro_growth > data_size
+        || relro_growth > shell.relro_growth
+        || relro_growth % shell.page != 0 {
+        return Error(RelroGrowth(growth: relro_growth))
+    }
+
+    let entry_sec = shell.sections[shell.entry_index]
+    let stub = target_stub(shell.target)
+    match shell.target {
+        member.X86_64Linux => {
+            if filled[entry_sec.offset] != 0xE9
+                || !bytes_eq_at(filled, entry_sec.offset + 5, stub, 5, 11) {
+                return Error(VerifyEntry)
+            }
+            let rel = i32_le(filled, entry_sec.offset + 1)
+            let Some(target) = member.offset_by(entry_sec.address, 5 + rel) else {
+                return Error(VerifyEntry)
+            }
+            if find_load_offset(appended, 1, target, 1) == None {
+                return Error(VerifyEntry)
+            }
+        }
+        member.Aarch64Linux => {
+            let insn = u32_le(filled, entry_sec.offset)
+            if (insn >> 26) != 5u32 || !bytes_eq_at(filled, entry_sec.offset + 4, stub, 4, 12) {
+                return Error(VerifyEntry)
+            }
+            let raw26 = insn & 0x03FFFFFFu32
+            let signed_words: i64 = if raw26 < 33554432u32 {
+                int.widen(raw26)
+            } else {
+                let neg: u64 = 67108864u64 - int.widen(raw26)
+                let p: i64 = int.narrow(neg)
+                -p
+            }
+            let Some(target) = member.offset_by(entry_sec.address, signed_words * 4) else {
+                return Error(VerifyEntry)
+            }
+            if find_load_offset(appended, 1, target, 4) == None {
+                return Error(VerifyEntry)
+            }
+        }
+    }
+
+    let rela_sec = shell.sections[shell.rela_index]
+    let rela_addr = u64_le(filled, shell.rela_at)
+    let rela_size = u64_le(filled, shell.rela_size_at)
+    let mut rela_moved: Option[(u64, u64, u64)] = None
+    if rela_addr != rela_sec.address || rela_size != rela_sec.size {
+        if rela_size % RELA_SIZE != 0 || rela_size < rela_sec.size {
+            return Error(VerifyRelocation(row: 0))
+        }
+        let Some(ro_off) = find_load_offset(appended, 2, rela_addr, rela_size) else {
+            return Error(VerifyRelocation(row: 0))
+        }
+        let _ = check_range(total, ro_off, rela_size, VerifyTruncated)?
+        let relative = target_relative(shell.target)
+        let old_count = rela_sec.size / RELA_SIZE
+        let mut lead = 0u64
+        while lead < old_count
+            && u64_le(shell_bytes, rela_sec.offset + lead * RELA_SIZE + 8) == relative {
+            lead += 1
+        }
+        let added = (rela_size - rela_sec.size) / RELA_SIZE
+        for r in 0u64 .. lead {
+            if !bytes_eq_at(
+                shell_bytes,
+                rela_sec.offset + r * RELA_SIZE,
+                filled,
+                ro_off + r * RELA_SIZE,
+                RELA_SIZE,
+            ) {
+                return Error(VerifyRelocation(row: r))
+            }
+        }
+        let mut seen_sites: List[u64] = list.new()
+        for r in 0u64 .. added {
+            let at = ro_off + (lead + r) * RELA_SIZE
+            let site = u64_le(filled, at)
+            let info = u64_le(filled, at + 8)
+            let addend = u64_le(filled, at + 16)
+            let inside = site >= data_addr && site + 8 <= data_addr + data_size
+            if info != relative || !inside {
+                return Error(VerifyRelocation(row: lead + r))
+            }
+            for s in 0u64 .. list.len(seen_sites) {
+                if seen_sites[s] == site {
+                    return Error(VerifyRelocation(row: lead + r))
+                }
+            }
+            list.push(mut seen_sites, site)
+            let target_ok = is_shell_export_addr(shell, addend)
+                || find_load_offset(appended, 1, addend, 1) != None
+                || (addend >= data_addr && addend < data_addr + data_size)
+            if !target_ok {
+                return Error(VerifyRelocation(row: lead + r))
+            }
+        }
+        let tail_count = old_count - lead
+        for r in 0u64 .. tail_count {
+            if !bytes_eq_at(
+                shell_bytes,
+                rela_sec.offset + (lead + r) * RELA_SIZE,
+                filled,
+                ro_off + (lead + added + r) * RELA_SIZE,
+                RELA_SIZE,
+            ) {
+                return Error(VerifyRelocation(row: lead + added + r))
+            }
+        }
+        rela_moved = Some((ro_off, rela_addr, rela_size))
+    }
+
+    if let Some(hdr) = eh_hdr {
+        let old = shell.eh_frame
+        let (
+            old_frames,
+            old_entries,
+        ) = read_eh_header(shell_bytes, old.offset, old.address, old.file_size, VerifyUnwind)?
+        let (
+            new_frames,
+            new_entries,
+        ) = read_eh_header(filled, hdr.offset, hdr.address, hdr.file_size, VerifyUnwind)?
+        if new_frames != old_frames {
+            return Error(VerifyUnwind)
+        }
+        let mut k = 0u64
+        for i in 0u64 .. list.len(new_entries) {
+            let (pc, frame) = new_entries[i]
+            if k < list.len(old_entries) && old_entries[k] == (pc, frame) {
+                k += 1
+                continue
+            }
+            if k < list.len(old_entries) && old_entries[k].0 <= pc {
+                return Error(VerifyUnwind)
+            }
+            if find_load_offset(appended, 1, pc, 1) == None {
+                return Error(VerifyUnwind)
+            }
+            let Some(fat) = find_load_offset(appended, 2, frame, 12) else {
+                return Error(VerifyUnwind)
+            }
+            let flen: u64 = int.widen(u32_le(filled, fat))
+            if flen < 8 || flen == 0xFFFFFFFFu64 {
+                return Error(VerifyUnwind)
+            }
+            if find_load_offset(appended, 2, frame, 4 + flen) == None {
+                return Error(VerifyUnwind)
+            }
+            let parent: u64 = int.widen(u32_le(filled, fat + 4))
+            if parent == 0 || frame + 4 < parent {
+                return Error(VerifyUnwind)
+            }
+            let Some(cie_at) = find_load_offset(appended, 2, (frame + 4) - parent, 8) else {
+                return Error(VerifyUnwind)
+            }
+            if u32_le(filled, cie_at + 4) != 0 {
+                return Error(VerifyUnwind)
+            }
+            if member.offset_by(frame + 8, i32_le(filled, fat + 8)) != Some(pc) {
+                return Error(VerifyUnwind)
+            }
+        }
+        if k != list.len(old_entries) {
+            return Error(VerifyUnwind)
+        }
+    }
+
+    let kept_sec = list.len(shell.sections)
+    if shnum < kept_sec {
+        return Error(VerifySection(index: shnum))
+    }
+    let mut metadata: List[ByteRange] = list.new()
+    if shoff == shell.shoff {
+        if shnum != kept_sec || data_backing != None {
+            return Error(VerifySection(index: kept_sec))
+        }
+    } else {
+        if shoff < loads_end {
+            return Error(VerifySection(index: 0))
+        }
+        let mut new_secs: List[SectionHeader] = list.with_capacity(shnum)
+        for i in 0u64 .. shnum {
+            let Some(at) = int.checked_add(shoff, i * SHENT) else {
+                return Error(VerifyTruncated)
+            }
+            list.push(mut new_secs, sh_read(filled, at, VerifyTruncated)?)
+        }
+        list.push(mut metadata, ByteRange(start: shoff, len: shnum * SHENT))
+        let mut described = 0u64
+        for i in 0u64 .. kept_sec {
+            let old = shell.sections[i]
+            let cur = new_secs[i]
+            let mut expect = old
+            if i == shell.rela_index {
+                if let Some((ro, ra, rs)) = rela_moved {
+                    expect.offset = ro
+                    expect.address = ra
+                    expect.size = rs
+                }
+            } else if shell.eh_frame_hdr_index == Some(i) {
+                if let Some(hdr) = eh_hdr {
+                    expect.offset = hdr.offset
+                    expect.address = hdr.address
+                    expect.size = hdr.file_size
+                }
+            } else if i == shell.data_index {
+                if cur.size > data_size {
+                    return Error(VerifySection(index: i))
+                }
+                described = cur.size
+                expect.offset = data_offset
+                expect.address = data_addr
+                expect.size = cur.size
+            } else if i == shell.symtab_index || i == shell.strtab_index || i == shell.shstrndx {
+                if cur.offset < loads_end || cur.size < old.size {
+                    return Error(VerifySection(index: i))
+                }
+                let _ = check_range(total, cur.offset, cur.size, VerifyTruncated)?
+                let keeps = if i == shell.symtab_index {
+                    cur.size % SYM_SIZE == 0
+                        && symtab_subsequence(
+                            shell_bytes,
+                            old.offset,
+                            old.size,
+                            filled,
+                            cur.offset,
+                            cur.size,
+                        )
+                } else {
+                    bytes_eq_at(shell_bytes, old.offset, filled, cur.offset, old.size)
+                }
+                if !keeps {
+                    return Error(VerifySection(index: i))
+                }
+                list.push(mut metadata, ByteRange(start: cur.offset, len: cur.size))
+                expect.offset = cur.offset
+                expect.size = cur.size
+                if i == shell.symtab_index {
+                    expect.info = cur.info
+                }
+            }
+            if cur != expect {
+                return Error(VerifySection(index: i))
+            }
+        }
+        let shstr_size = new_secs[shell.shstrndx].size
+        for i in kept_sec .. shnum {
+            let h = new_secs[i]
+            let placed = if (h.flags & SHF_ALLOC) == 0 {
+                h.address == 0 && h.offset >= loads_end && h.kind != SHT_NOBITS
+            } else if (h.flags & SHF_EXECINSTR) != 0 {
+                (h.flags & SHF_WRITE) == 0
+                    && find_load_offset(appended, 1, h.address, h.size) == Some(h.offset)
+            } else if h.address >= data_addr && h.address < data_addr + data_size {
+                let next = h.address - data_addr
+                if next != described || h.size > (data_addr + data_size) - h.address {
+                    false
+                } else {
+                    described += h.size
+                    h.offset == data_offset + next
+                }
+            } else {
+                (h.flags & SHF_WRITE) == 0
+                    && find_load_offset(appended, 2, h.address, h.size) == Some(h.offset)
+            }
+            let nm: u64 = int.widen(h.name)
+            if (h.kind != SHT_PROGBITS && h.kind != SHT_NOTE) || !placed || nm >= shstr_size {
+                return Error(VerifySection(index: i))
+            }
+            if (h.flags & SHF_ALLOC) == 0 && h.size != 0 {
+                let _ = check_range(total, h.offset, h.size, VerifyTruncated)?
+                list.push(mut metadata, ByteRange(start: h.offset, len: h.size))
+            }
+        }
+        if described != data_size {
+            return Error(VerifySection(index: kept_sec))
+        }
+    }
+
+    let mut covered: List[ByteRange] = list.new()
+    for i in 0u64 .. list.len(appended) {
+        list.push(mut covered, ByteRange(start: appended[i].offset, len: appended[i].file_size))
+    }
+    if let Some(db) = data_backing {
+        list.push(mut covered, db)
+    }
+    list.append(mut covered, metadata)
+    sort_ranges(mut covered)
+    list.push(mut covered, ByteRange(start: total, len: 0))
+
+    let mut at = list.len(shell_bytes)
+    for i in 0u64 .. list.len(covered) {
+        let r = covered[i]
+        if r.start > at {
+            for pos in at .. r.start {
+                if filled[pos] != 0 {
+                    return Error(VerifyStray(at: pos))
+                }
+            }
+        }
+        let Some(re) = range_end(r) else {
+            return Error(VerifyTruncated)
+        }
+        if re > at {
+            at = re
+        }
+    }
+    Ok(())
+}
+
+pub fn compile_standalone(
+    m: source.syntax.Module,
+    c: check.Checked,
+    grants: List[native.Grant],
+    shell_bytes: Bytes,
+    pin: Pin,
+) -> Result[Bytes, Fault] {
+    let (members, data) = match native.standalone_members(m, c, grants) {
+        Ok(take parts) => take parts,
+        Error(why) => return Error(CompileFailed(reason: why)),
+    }
+    let prog = Program(
+        plan: layout.Plan(cell: 64, fill: 0xCC),
+        members: take members,
+        entry: member.Runtime(native.START),
+        prefix: native.entry_prefix(),
+        enter_prefix: true,
+        text_align: 16,
+        code_fixups: [Pc32Data(site: 3, data_offset: 0, addend: -4)],
+        imports: [],
+        data: take data,
+        data_align: 8,
+        data_relocs: [],
+        relro_growth: 0,
+        unwind: [],
+        named_data: [],
+        notes: [],
+    )
+    lay_out(shell_bytes, pin, prog)
+}
+
+/// A deterministic one-line diagnostic for a refused standalone layout.
+pub fn fault_text(f: Fault) -> String {
+    match f {
+        ShellTruncated => "shell truncated",
+        ShellHeader => "shell header",
+        ShellHeaderReservation => "shell program header reservation",
+        ShellLoad(index: i) => "shell load segment \(i)",
+        ShellMissing(what: w) => "shell missing \(w)",
+        ShellExecutableStack => "shell executable stack",
+        ShellBuildId => "shell build id",
+        ShellSection(what: w) => "shell section \(w)",
+        ShellEntryNotInitial => "shell entry already patched",
+        ShellDataNotZero => "shell data not zero",
+        ShellRelro => "shell relro",
+        ShellNames => "shell names",
+        ShellRelocation(slot: s) => "shell relocation \(s)",
+        ShellWindow => "shell window",
+        PinTarget => "target differs from pin",
+        PinShellDigest => "shell descriptor differs from pin",
+        PinImageDigest => "shell image differs from pin",
+        PinAbiDigest => "shell ABI differs from pin",
+        PinOrigin => "entry origin differs from pin",
+        OutputLimit => "output limit",
+        EmptyMembers => "no members",
+        LinkFailed(..) => "member link refused",
+        EntryUnresolved => "entry unresolved",
+        EntryAmbiguous => "entry ambiguous",
+        EntryNotCode => "entry not code",
+        UnauthorizedImport(name: n) => "unauthorized import \(n)",
+        InvalidAlignment => "invalid alignment",
+        RelroGrowth(growth: g) => "relro growth \(g)",
+        DataNotGrowable => "data not growable",
+        GeometryOverflow => "geometry overflow",
+        EntryRange => "entry range",
+        FixupOutOfRange(index: i) => "fixup \(i) out of range",
+        RelocInvalid(index: i) => "relocation \(i) invalid",
+        UnwindInvalid => "unwind invalid",
+        NamedDataInvalid => "named data invalid",
+        VerifyUnauthorized(at: a) => "verify: unauthorized byte at \(a)",
+        VerifyEntry => "verify: entry",
+        VerifyProgramHeader(index: i) => "verify: program header \(i)",
+        VerifyRelocation(row: r) => "verify: relocation \(r)",
+        VerifyUnwind => "verify: unwind",
+        VerifySection(index: i) => "verify: section \(i)",
+        VerifyStray(at: a) => "verify: stray byte at \(a)",
+        VerifyTruncated => "verify: truncated",
+        CompileFailed(reason: r) => clone(r),
+    }
+}

@@ -283,12 +283,12 @@ def distribution_gates(out, call, Raw, reads, slots):
                             script="tools/tests/direct_dev_kit.py", data=[], needs_llvm=False,
                             files_env=dict(shell_files, HIRSEL_DIRECT_KIT="//:hirsel-cli-launcher-example-direct-kit")))
     shell_files.update(HIRSEL_PREPARED_INSTALL="//:hirsel-repro",
-                       HIRSEL_SHELL_HARNESS="//:hirsel-cli-launcher-unittest-harness")
+                       HIRSEL_DIRECT_KIT="//:hirsel-cli-launcher-example-direct-kit")
     out.append("\n" + call("hirsel_script_test", name="direct-source-shell",
                             script="tools/self-hosting/source-shell.py", needs_llvm=False, files_env=shell_files,
                             data=Raw('glob(["compiler/hirsel*.hcfg", "compiler/*.lock", "compiler/*/hirsel.hcfg", '
                                      '"compiler/**/*.hirsel"]) + '
-                                     '["crates/hirsel-cli-launcher/Cargo.toml", "//tools/target-shell:identifiers.hirsel", '
+                                     '["//tools/target-shell:identifiers.hirsel", '
                                      '"crates/hirsel-rt-kernel/src/size_class/small_classes.bin", '
                                      '"core/std/float.hirsel", "core/std/float-ieee.hirsel", "core/std/float-math.hirsel", '
                                      '"core/std/base64-decode.hirsel", "core/std/sha256.hirsel", '
@@ -296,7 +296,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                      '"core/std/data.hirsel", "core/std/net.hirsel", "core/std/lock-schema.hirsel", '
                                      '"core/core/sha3.hirsel", "compiler/hirsel-pin-source/hirsel.lock", '
                                      '"tools/self-hosting/worker-shell/package.hcfg", "tools/self-hosting/worker-shell/main.hirsel", '
-                                     '"tools/self-hosting/bootstrap.py", "//tools/target-shell:child.hirsel", '
+                                     '"tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py", "//tools/target-shell:child.hirsel", '
                                      '"//tools/target-shell:process.hirsel", "//tools/target-shell:capabilities.hirsel"]')))
     out.append("\n" + call("hirsel_core_driver_native_test", name="installed-native-kits",
                             owner="hirsel-cli-launcher", case_filter="native_kit::installed::laws::real_",

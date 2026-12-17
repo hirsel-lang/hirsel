@@ -21,7 +21,12 @@ pub type ResidentSession {
 }
 
 pub fn resident_session() -> ResidentSession {
-    ResidentSession(sem: check.session(), bun: bundle.session(), code: native.session(), requests: 0)
+    ResidentSession(
+        sem: check.session(),
+        bun: bundle.session(),
+        code: native.session(),
+        requests: 0,
+    )
 }
 
 pub type Reply {
@@ -436,7 +441,14 @@ fn source_ok_meta(
         let w = code.work
         let count = list.len(code.inputs.rows)
         let reused = code.inputs.reused
-        json_quoted(mut out, if w.full { "full" } else { "repaired" })
+        json_quoted(
+            mut out,
+            if w.full {
+                "full"
+            } else {
+                "repaired"
+            },
+        )
         string.push(mut out, ",")
         json_key(mut out, "compile")
         string.push(mut out, "{")
@@ -607,7 +619,11 @@ fn handle_source(
             )
         }
     }
-    let previous: Option[check.Session] = if mode == "check" { None } else { Some(clone(rs.sem)) }
+    let previous: Option[check.Session] = if mode == "check" {
+        None
+    } else {
+        Some(clone(rs.sem))
+    }
     let (c, diag) = match check.check_session(mut rs.sem, mut m) {
         Ok(take x) => x,
         Error(r) => {
@@ -872,6 +888,9 @@ fn serve_session(
 
 fn source_mode(take raw: Bytes, argv: Args, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
     let mode = clone(option.unwrap(args.get(argv, 0)))
+    if mode == "standalone" {
+        return standalone_mode(take raw, argv, out, err)
+    }
     let mut extra: List[String] = list.new()
     for i in 1u64 .. args.len(argv) {
         list.push(mut extra, clone(option.unwrap(args.get(argv, i))))
@@ -981,5 +1000,147 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Ex
         return Error(Exit(status: 70))
     }
     stdout.write(out, text) ?=> |_| Exit(status: 74)
+    Ok(())
+}
+
+// The private standalone request:
+//
+//     standalone --shell N --descriptor HEX [--grant G | --dir D]... [name:bytes...]
+//
+// The input holds the N bytes of the verified target shell, then the source units.
+// HEX is the shell descriptor digest the target kit registered. The reader recomputes
+// it from the shell bytes and refuses a mismatch before any member is placed. The
+// output is the complete laid-out executable, verified against the shell.
+
+const STANDALONE_OUTPUT_LIMIT: u64 = 67108864
+
+const MAX_SHELL_BYTES: u64 = 16777216
+
+fn hex_digest(text: String) -> Option[Bytes] {
+    let b = string.as_bytes(text)
+    if list.len(b) != 64 {
+        return None
+    }
+    let mut out: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        let hi = int.ascii_digit(b[2 * i], 16)?
+        let lo = int.ascii_digit(b[2 * i + 1], 16)?
+        let byte: u8 = int.narrow(hi * 16 + lo)
+        list.push(mut out, byte)
+    }
+    Some(take out)
+}
+
+fn standalone_args(extra: List[String]) -> Result[(u64, Bytes, List[native.Grant], u64), String] {
+    let mut shell: Option[u64] = None
+    let mut descriptor: Option[Bytes] = None
+    let mut grants: List[native.Grant] = list.new()
+    let mut first = 0u64
+    while first + 1 < list.len(extra) {
+        let flag = view extra[first]
+        let value = view extra[first + 1]
+        if flag == "--shell" {
+            if shell != None {
+                return Error("repeated --shell")
+            }
+            let Some(n) = parse_u64(value, MAX_SHELL_BYTES) else {
+                return Error("invalid shell length")
+            }
+            shell = Some(n)
+        } else if flag == "--descriptor" {
+            if descriptor != None {
+                return Error("repeated --descriptor")
+            }
+            let Some(take d) = hex_digest(value) else {
+                return Error("descriptor must be 64 hex digits")
+            }
+            descriptor = Some(take d)
+        } else if flag == "--grant" || flag == "--dir" {
+            let spec = if flag == "--dir" {
+                "Dir=\(value)"
+            } else {
+                clone(value)
+            }
+            let Some(take g) = native.grant(spec) else {
+                return Error("invalid entry grant")
+            }
+            list.push(mut grants, take g)
+        } else {
+            break
+        }
+        first += 2
+    }
+    let Some(n) = shell else {
+        return Error("missing --shell")
+    }
+    let Some(take d) = descriptor else {
+        return Error("missing --descriptor")
+    }
+    Ok((n, take d, take grants, first))
+}
+
+fn standalone_mode(
+    take raw: Bytes,
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let mut extra: List[String] = list.new()
+    for i in 1u64 .. args.len(argv) {
+        list.push(mut extra, clone(option.unwrap(args.get(argv, i))))
+    }
+    let (shell_len, descriptor, grants, first) = match standalone_args(extra) {
+        Ok(take x) => x,
+        Error(why) => {
+            let _ = stderr.write(err, "\(why)\n")
+            return Error(Exit(status: 64))
+        }
+    }
+    if shell_len > list.len(raw) {
+        let _ = stderr.write(err, "input shorter than the shell\n")
+        return Error(Exit(status: 64))
+    }
+    let shell = clone(list.slice(raw, 0, shell_len))
+    let source = clone(list.slice(raw, shell_len, list.len(raw)))
+    let Some((names, ends, units)) = split_units(extra, list.len(source), first) else {
+        let _ = stderr.write(err, "units must be `name:bytes` covering the input\n")
+        return Error(Exit(status: 64))
+    }
+    let text = clone(source)
+    let mut m = match read_source(take source, text, names, ends, units) {
+        Ok(take m) => m,
+        Error(why) => {
+            let _ = stderr.write(err, "\(why)\n")
+            return Error(Exit(status: 65))
+        }
+    }
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => {
+            let at = position(m.source, m.units, int.widen(r.span.start))
+            let _ = stderr.write(err, "\(at): \(r.message)\n")
+            return Error(Exit(status: 65))
+        }
+    }
+    let pin = standalone.Pin(
+        target: member.X86_64Linux,
+        shell_digest: Some(take descriptor),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: STANDALONE_OUTPUT_LIMIT,
+    )
+    let image = match standalone.compile_standalone(m, c, grants, shell, pin) {
+        Ok(take image) => image,
+        Error(standalone.CompileFailed(reason: why)) => {
+            let _ = stderr.write(err, "\(placed(text, units, why))\n")
+            return Error(Exit(status: 70))
+        }
+        Error(f) => {
+            let _ = stderr.write(err, "standalone layout refused: \(standalone.fault_text(f))\n")
+            return Error(Exit(status: 70))
+        }
+    }
+    stdout.write_bytes(out, image) ?=> |_| Exit(status: 74)
     Ok(())
 }

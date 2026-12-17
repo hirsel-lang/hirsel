@@ -217,7 +217,6 @@ pub(crate) fn run(
         },
         producer,
         target,
-        None,
         provider,
         out,
     )
@@ -619,7 +618,6 @@ fn native_kit_pin_shape_and_target_refusals() {
         },
         &native,
         Some(&native),
-        None,
         &mut provider,
         out.path(),
     )
