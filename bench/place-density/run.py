@@ -70,27 +70,26 @@ def checked(command, **kwargs):
         raise RuntimeError(f"{command[0]} {command[1]} exited {error.returncode}: {error.stderr.strip()}") from error
 
 
-def publish(compiler, scratch, *, assembly_cache=None):
+def publish(compiler, scratch, *, prepared=None):
     source = scratch / "source"
     source.mkdir()
+    inputs = prepared / "source" if prepared else HERE
     for name in ("hirsel.hcfg", "main.hirsel"):
-        shutil.copyfile(HERE / name, source / name)
-    env = None
-    if assembly_cache:
-        env = os.environ | scratch_xdg(assembly_cache, scratch / "state")
-        env.pop("HIRSEL_CACHE_DIR", None)
+        shutil.copyfile(inputs / name, source / name)
     recipe = checked([
         compiler, "build", source, "--emit", "recipe", "--backend", "llvm", '--set', f"build.root_limit={ROOT_LIMIT}",
         '--set', f"place.n_place={1 << 20}", "--code-store", scratch / "code",
         "--dir", "live", "--grant", "Clock", "--grant", "Random", "--grant", "Telemetry", "--grant", "Tasks",
         "--grant", "Process", "--grant", "Stderr", "--grant", "Net=Listen 127.0.0.1/32 0-65535",
-    ], env=env)
+    ])
+    if prepared and recipe != (prepared / "recipe").read_text().strip():
+        raise RuntimeError("checked Place sources differ from the prepared recipe")
     # Prepare the native objects before the first operator wait. Admission
     # still verifies the recipe and links its image from those objects.
     checked([
         compiler, "build", "--recipe", recipe, "--code-store", scratch / "code",
         "--release", "-o", scratch / "prepared",
-    ], env=env)
+    ])
     return recipe
 
 
@@ -687,47 +686,12 @@ def main():
     parser.add_argument("--sample", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--source-commit", help="commit of the dispatcher-staged source tree")
     parser.add_argument("--churn", action="store_true", help="run 1,000 unshielded wake/refuse cycles")
-    parser.add_argument("--prepare", action="store_true", help="publish a recipe and its code store")
+    parser.add_argument("--prepare", action="store_true", help="pin the Place sources and recipe")
     parser.add_argument("--canary", choices=["density", "churn"])
-    parser.add_argument("--prepared", type=Path, help="recipe and code store produced by --prepare")
+    parser.add_argument("--prepared", type=Path, help="sources and recipe produced by --prepare")
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     compiler = args.hirsel.resolve()
-    if args.prepare:
-        args.output.mkdir()
-        with tempfile.TemporaryDirectory(prefix="place-inputs-", dir=args.output.parent) as directory:
-            work = Path(directory).resolve()
-            recipe = publish(compiler, work, assembly_cache=work / "assembly-cache")
-            (work / "assembly-cache/hirsel/store").rename(args.output / "cas")
-            (args.output / "recipe").write_text(recipe + "\n")
-            (work / "code").rename(args.output / "code")
-        return 0
-    if args.canary:
-        if args.prepared is None:
-            parser.error("--canary requires --prepared")
-        with tempfile.TemporaryDirectory(prefix="hirsel-place-canary-") as directory:
-            scratch = Path(directory).resolve()
-            recipe = (args.prepared / "recipe").read_text().strip()
-            (scratch / "code").symlink_to(args.prepared.resolve() / "code", target_is_directory=True)
-            # Admission writes new CAS records. Give it a private disk-backed copy.
-            cache = Path(os.environ["XDG_CACHE_HOME"]) / "hirsel/store"
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["cp", "-aL", "--reflink=auto", args.prepared / "cas", cache], check=True)
-            if args.canary == "density":
-                addresses, digest = setup(compiler, scratch, places=8, recipe=recipe)
-                result = sample(compiler, scratch / "host", addresses, digest, scratch, idle=False)
-            else:
-                result = churn(compiler, scratch, cycles=32, sample_cycles=(8, 16, 24, 32),
-                               recipe=recipe, process_samples=True)
-        args.output.write_text(json.dumps(result, indent=2) + "\n")
-        return 0
-    if args.churn:
-        # Genesis writes the compiler's objects and native image under this
-        # root. Disk-backed pages can be reclaimed within the board's cap.
-        with tempfile.TemporaryDirectory(prefix="hirsel-churn-", dir="/tmp") as directory:
-            result = churn(compiler, Path(directory))
-        args.output.write_text(json.dumps(result, indent=2) + "\n")
-        return 0
     if args.sample:
         source_commit = args.source_commit
         if (ROOT / ".git").exists() or source_commit is None:
@@ -743,6 +707,46 @@ def main():
         args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
         return 0
 
+    if args.canary and args.prepared is None:
+        parser.error("--canary requires --prepared")
+    # The launcher must read the local receipt authenticated when the sources were checked.
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="place-compiler-", dir=cache) as directory:
+        root = Path(directory)
+        os.environ.pop("HIRSEL_CACHE_DIR", None)
+        os.environ.update(scratch_xdg(root / "cache", root / "state"))
+        return run(args, compiler, parser)
+
+
+def run(args, compiler, parser):
+    if args.prepare:
+        args.output.mkdir()
+        with tempfile.TemporaryDirectory(prefix="place-inputs-", dir=args.output.parent) as directory:
+            work = Path(directory).resolve()
+            recipe = publish(compiler, work)
+            (work / "source").rename(args.output / "source")
+            (args.output / "recipe").write_text(recipe + "\n")
+        return 0
+    if args.canary:
+        with tempfile.TemporaryDirectory(prefix="hirsel-place-canary-", dir="/tmp") as directory:
+            scratch = Path(directory).resolve()
+            recipe = publish(compiler, scratch, prepared=args.prepared)
+            if args.canary == "density":
+                addresses, digest = setup(compiler, scratch, places=8, recipe=recipe)
+                result = sample(compiler, scratch / "host", addresses, digest, scratch, idle=False)
+            else:
+                result = churn(compiler, scratch, cycles=32, sample_cycles=(8, 16, 24, 32),
+                               recipe=recipe, process_samples=True)
+        args.output.write_text(json.dumps(result, indent=2) + "\n")
+        return 0
+    if args.churn:
+        # Genesis writes the compiler's objects and native image under this
+        # root. Disk-backed pages can be reclaimed within the board's cap.
+        with tempfile.TemporaryDirectory(prefix="hirsel-churn-", dir="/tmp") as directory:
+            result = churn(compiler, Path(directory))
+        args.output.write_text(json.dumps(result, indent=2) + "\n")
+        return 0
     available = os.sched_getaffinity(0) | (RESERVED if local_host() else set())
     if not set(args.cpus) <= available:
         parser.error(f"CPUs {args.cpus} are unavailable to the timing shield")
