@@ -185,7 +185,26 @@ impl Fronts {
     }
 }
 
+// Keep the installed profile closed until the independent policy
+// commit and transport receipts have been qualified together.
+fn protected_sites_enabled() -> bool {
+    cfg!(test)
+}
+
 impl<I: Images> Launcher<I> {
+    pub(in crate::launcher) fn check_site(&mut self, ticket: u64, authority: &str) {
+        if !protected_sites_enabled()
+            || !self
+                .supervisor
+                .fronts
+                .ingress
+                .as_mut()
+                .is_some_and(|ingress| ingress.check_site(ticket, authority))
+        {
+            self.emit(Event::Front(FrontEvent::SiteChecked(ticket, false)));
+        }
+    }
+
     pub(in crate::launcher) fn reserve_ingress(
         &mut self,
         id: u64,
@@ -196,9 +215,7 @@ impl<I: Images> Launcher<I> {
         let Some(flight) = self.supervisor.fronts.relay.flight(id) else {
             return;
         };
-        // The installed profile stays closed until the independent policy
-        // commit and transport receipts have been qualified together.
-        if !cfg!(test) || flight.exchange.is_some() || flight.birth != route.birth {
+        if !protected_sites_enabled() || flight.exchange.is_some() || flight.birth != route.birth {
             self.release_ingress(id);
             return;
         }

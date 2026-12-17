@@ -1,6 +1,6 @@
 use super::super::ingress::{Ingress, Notice, Route};
 use super::super::ready::{Readiness, ReadyEvent};
-use super::super::session::{Child, EdgeRefused, Event, Group, Role};
+use super::super::session::{Child, EdgeRefused, Event, FrontEvent, Group, Role};
 use super::{ChildNotice, ChildSupervisor};
 use rustc_hash::FxHashMap;
 use std::io;
@@ -451,6 +451,12 @@ impl ChildSupervisor {
                     {
                         child.wake_mark("ingress_attach_confirmed");
                     }
+                    continue;
+                }
+                Notice::SiteChecked(ticket, live) => {
+                    out.push(ChildNotice::Event(Event::Front(FrontEvent::SiteChecked(
+                        ticket, live,
+                    ))));
                     continue;
                 }
                 Notice::Protected(kind, id, serial, data) => {

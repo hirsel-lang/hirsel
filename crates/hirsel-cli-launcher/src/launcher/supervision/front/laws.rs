@@ -511,6 +511,14 @@ fn ingress_stop_waits_for_the_reserved_socket_and_serial() {
     let mut route = route();
     route.birth = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
     host.handle(Request::RegisterFront(route.group(), route.publication, 4));
+    host.handle(Request::CheckSite(
+        7,
+        format!("{}.example.test", route.birth),
+    ));
+    assert!(
+        host.take_events()
+            .contains(&Event::Front(FrontEvent::SiteChecked(7, false)))
+    );
     let mut received = Vec::new();
     let mut opening = route.birth.as_bytes().to_vec();
     opening.extend_from_slice(b"head");

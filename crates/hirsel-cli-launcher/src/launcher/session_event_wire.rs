@@ -380,6 +380,10 @@ session_wire!(FrontEvent, "front event tag", w, r;
     6 => FrontAdmitted(id) {
         w.u64(*id);
     } => Self::FrontAdmitted(r.u64()?),
+    9 => SiteChecked(ticket, live) {
+        w.u64(*ticket);
+        w.bool(*live);
+    } => Self::SiteChecked(r.u64()?, r.bool()?),
     8 => FrontInput(id, frame) {
         w.u64(*id);
         w.bytes(frame);

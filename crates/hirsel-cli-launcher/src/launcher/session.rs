@@ -350,6 +350,7 @@ pub enum Request {
     AdmitFront(u64, Selection),
     ReleaseFront(u64),
     OutputFront(u64, u64, Vec<u8>),
+    CheckSite(u64, String),
     Stop(Child),
     Kill(Child),
     Acknowledge(Child),
@@ -458,6 +459,7 @@ pub enum FrontEvent {
     FrontAdmitted(u64),
     FrontReleased(u64),
     FrontInput(u64, Vec<u8>),
+    SiteChecked(u64, bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -672,6 +674,10 @@ session_wire!(Request, "request tag", w, r;
         w.u64(*id);
         selected.put(w);
     } => Self::AdmitFront(r.u64()?, Selection::get(r)?),
+    64 => CheckSite(ticket, authority) {
+        w.u64(*ticket);
+        w.bytes(authority.as_bytes());
+    } => Self::CheckSite(r.u64()?, r.string()?),
     63 => OutputFront(id, expires, body) {
         w.u64(*id);
         w.u64(*expires);

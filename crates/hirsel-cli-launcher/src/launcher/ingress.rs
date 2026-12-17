@@ -43,6 +43,7 @@ pub(super) enum Notice {
     Sought(u64, String),
     RowsRefused(Vec<EdgeRefused>),
     Linked(u64, Vec<u8>),
+    SiteChecked(u64, bool),
     Protected(u8, u64, u64, Vec<u8>),
 }
 
@@ -501,6 +502,17 @@ impl Ingress {
         }
     }
 
+    pub(super) fn check_site(&mut self, ticket: u64, authority: &str) -> bool {
+        let Some(running) = self.running.as_mut().filter(|r| r.confirmed) else {
+            return false;
+        };
+        let mut order = vec![10];
+        order.extend_from_slice(&ticket.to_le_bytes());
+        order.extend_from_slice(authority.as_bytes());
+        running.order(&order);
+        !running.control.closed
+    }
+
     pub(super) fn protected_output(
         &mut self,
         (id, serial): (u64, u64),
@@ -611,6 +623,9 @@ impl Ingress {
                         Ok(key) => notices.push(Notice::Sought(ticket, key.to_owned())),
                         Err(_) => set_lost("invalid UTF-8 in Sought frame from ingress".into()),
                     },
+                    (Some(12), Some(ticket), false) if matches!(rest, [0 | 1]) => {
+                        notices.push(Notice::SiteChecked(ticket, rest[0] == 1))
+                    }
                     (Some(&kind @ (9..=11)), Some(id), false) if rest.len() >= 8 => {
                         let serial = u64::from_le_bytes(rest[..8].try_into().unwrap());
                         notices.push(Notice::Protected(kind, id, serial, rest[8..].to_vec()))

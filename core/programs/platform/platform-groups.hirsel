@@ -837,27 +837,29 @@ fn service_allowed(
     let Some(suffix) = view row.origin else {
         return false
     }
-    let Some(
-        WireOnly(surface: name, path, origins, admission: approved, ..),
-    ) = view row.ceiling.front else {
-        return false
+    match (view row.ceiling.front, view surface) {
+        (Some(WireOnly(surface: name, path, origins, admission: approved, ..)),
+            WireOnly(authority, requested, target, allowed))
+        | (Some(BrowserAssets(surface: name, path, origins, admission: approved, ..)),
+            BrowserAssets(authority, requested, target, allowed)) => {
+            if authority != "\(birth).\(suffix)"
+                || requested != name
+                || target != path
+                || list.len(allowed) == 0u64
+                || plan_bytes(admission) != plan_bytes(approved) {
+                return false
+            }
+            let mut seen: Map[String, ()] = map.new()
+            for origin in allowed {
+                if !list.contains(origins, origin) || map.contains(seen, origin) {
+                    return false
+                }
+                map.insert(mut seen, string.from(origin), ())
+            }
+            true
+        },
+        _ => false,
     }
-    let WireOnly(authority, requested, target, allowed) = view surface
-    if authority != "\(birth).\(suffix)"
-        || requested != name
-        || target != path
-        || list.len(allowed) == 0u64
-        || plan_bytes(admission) != plan_bytes(approved) {
-        return false
-    }
-    let mut seen: Map[String, ()] = map.new()
-    for origin in allowed {
-        if !list.contains(origins, origin) || map.contains(seen, origin) {
-            return false
-        }
-        map.insert(mut seen, string.from(origin), ())
-    }
-    true
 }
 
 fn service_scope(group: GroupRow, frame: PlaceFrame) -> bool {
@@ -985,7 +987,7 @@ fn service_change(
     let prior = service_index(row, request.birth)
     if let Expose(surface, admission) = view request.change {
         if request.publication != 0u64 || !service_allowed(row, request.birth, surface, admission) {
-            return Error(Denied("outside the approved Wire surface"))
+            return Error(Denied("outside the approved class surface"))
         }
         if let Some(at) = prior {
             if !service_settled(row.services[at]) {
@@ -1040,7 +1042,7 @@ fn service_change(
             }
             Error(Unknown)
         },
-        Expose(..) => Error(Denied("invalid publication")),
+        Expose(..) | Resolve => Error(Denied("invalid publication")),
     }
 }
 
@@ -1061,35 +1063,55 @@ fn front_end_order(service: BirthService, operation: u64) -> Option[launcher.Req
 fn service_asked(
     mut h: Host,
     source: launcher.Child,
+    n: u64,
     class: ClassId,
     frame: PlaceFrame,
     body: PlaceField,
     mut out: List[launcher.Request],
-) -> Bytes waits {
+) -> Option[Bytes] waits {
     let codec: std.codec.Codec[places.ServiceRequest] = std.codec.of()
     let Ok(request) = std.codec.decode(codec, field_bytes(frame.raw, body)) else {
-        return place_tag(PLACE_DENIED)
+        return Some(place_tag(PLACE_DENIED))
     }
     let expected: u8 = match request.change {
         Expose(..) => 16u8,
         Grant(_) => 17u8,
         End(..) => 18u8,
         Status(_) => 19u8,
-        Control => 20u8,
+        Control | Resolve => 20u8,
     }
     let Serving(gen) = source.role else {
-        return place_tag(PLACE_DENIED)
+        return Some(place_tag(PLACE_DENIED))
     }
     if frame.raw[0u64] != expected
         || source.group.name != class.hub
         || serving_ready(h, class.hub) != Some(gen)
         || runner.place_key_tag(request.birth)
             != Some(runner.place_class_tag(class.hub, class.param)) {
-        return place_tag(PLACE_DENIED)
+        return Some(place_tag(PLACE_DENIED))
     }
     if let Error(tag) = manager_link_grant(h, source, class.param, frame.param) {
-        return place_tag(tag)
+        return Some(place_tag(tag))
     }
+    if let Resolve = request.change {
+        if request.publication != 0u64 || frame.scope_count != 0u64
+            || option.is_some(frame.template) || option.is_some(frame.partition)
+            || option.is_some(frame.issuer) || option.is_some(frame.ticket) {
+            return Some(place_tag(PLACE_DENIED))
+        }
+        return endpoint_asked(mut h, source, n, class, request.birth, mut out)
+    }
+    Some(apply_service(mut h, source, class, frame, take request, mut out))
+}
+
+fn apply_service(
+    mut h: Host,
+    source: launcher.Child,
+    class: ClassId,
+    frame: PlaceFrame,
+    take request: places.ServiceRequest,
+    mut out: List[launcher.Request],
+) -> Bytes waits {
     if let Expose(surface, admission) = view request.change {
         match group_row(h, request.birth) {
             Error(_) => return place_unavailable(),
@@ -1154,7 +1176,7 @@ fn service_asked(
                 _ => None,
             }
             match e.4.change {
-                Status(_) | Control => {},
+                Status(_) | Control | Resolve => {},
                 _ => st(store.put(mut tx, e.0.classes, e.1, take row))?,
             }
             Ok((take result, take order))
@@ -1189,5 +1211,168 @@ fn service_asked(
         Error(Denied(_)) => place_tag(PLACE_DENIED),
         Error(Busy(_)) => place_tag(10u8),
         Error(_) => place_unavailable(),
+    }
+}
+
+fn site_transport_allowed(surface: places.Surface) -> bool {
+    match surface {
+        WireOnly(..) => true,
+        // A serving certificate cannot prove browser trust in the issuer for this suffix.
+        BrowserAssets(..) => false,
+    }
+}
+
+type EndpointCheck {
+    caller: launcher.Child,
+    n: u64,
+    class: ClassId,
+    birth: String,
+    proof: places.Endpoint,
+    deadline: u64,
+}
+
+fn endpoint_status(
+    h: Host,
+    caller: launcher.Child,
+    class: ClassId,
+    birth: String,
+) -> Result[places.Endpoint, Refused] waits {
+    let (hub, _) = owning_source(h, caller) ?=> |_| Denied("manager changed")
+    if caller.group.name != class.hub {
+        return Error(Denied("manager changed"))
+    }
+    let row = class_catalog_row(h, class)? ?=> |_| Unknown
+    let Some(at) = service_index(row, birth) else {
+        return Ok(Private)
+    }
+    let service = view row.services[at]
+    if service.closed {
+        return Ok(Private)
+    }
+    let group = group_row(h, birth)? ?=> |_| Unknown
+    let Some(owner) = view group.class else {
+        return Error(Unknown)
+    }
+    if !same_class(owner, class) || group.tenant != hub.tenant
+        || service.incarnation != group.incarnation || service.issuer != caller.group {
+        return Error(Denied("outside the managed birth"))
+    }
+    if h.failed || !h.binds_sent || h.loopback_origins || h.routes_dirty
+        || !site_transport_allowed(service.surface)
+        || option.is_some(h.unsynced) || service.activation != group.activation
+        || option.is_some(row.pending) || option.is_some(row.ending)
+        || option.is_some(group.retiring) || option.is_some(group.readers)
+        || option.is_some(cut_of(h, birth)) || option.is_some(group.recovery)
+        || !service_allowed(row, birth, service.surface, service.admission) {
+        return Ok(Unavailable)
+    }
+    let live = vol_read(h, birth)
+    if live.failing || option.is_some(live.deposed) || option.is_some(live.control)
+        || option.is_some(live.claim) || live.reprobe || list.len(group.moved) != 0u64 {
+        return Ok(Unavailable)
+    }
+    match view live.run {
+        Some(Run(phase: Ready(_), selected, ..)) if selected.assembly == group.assembly
+            && selected.activation == group.activation
+            && selected.generation == launch_generation(group.assets) => {},
+        None => {
+            let Some(WireOnly(wake: true, ..)) = view row.ceiling.front else {
+                return Ok(Unavailable)
+            }
+        },
+        _ => return Ok(Unavailable),
+    }
+    let Some(suffix) = view row.origin else {
+        return Ok(Unavailable)
+    }
+    let address = "https://\(birth).\(suffix)"
+    Ok(Bound(take address, service.publication, group.activation, clone(service.surface)))
+}
+
+fn endpoint_answer(answer: Result[places.Endpoint, Refused]) -> Bytes {
+    match answer {
+        Ok(endpoint) => {
+            let mut out = place_tag(PLACE_OK)
+            list.append(mut out, plan_bytes(endpoint))
+            take out
+        },
+        Error(Unknown) => place_tag(PLACE_GONE),
+        Error(Denied(_)) => place_tag(PLACE_DENIED),
+        Error(_) => place_unavailable(),
+    }
+}
+
+fn endpoint_done(
+    mut h: Host,
+    id: u64,
+    live: bool,
+    mut out: List[launcher.Request],
+) waits {
+    let Some(check) = map.remove(mut h.endpoint_checks, id) else {
+        return
+    }
+    let current = endpoint_status(h, check.caller, check.class, check.birth)
+    let reply = match view current {
+        Ok(Private) => endpoint_answer(Ok(Private)),
+        Ok(ep) if !live || check.deadline <= h.observed_mono_ns
+            || plan_bytes(ep) != plan_bytes(check.proof) => endpoint_answer(Ok(Unavailable)),
+        _ => endpoint_answer(current),
+    }
+    list.push(mut out, PlacesAnswered(clone(check.caller), check.n, take reply))
+}
+
+fn endpoint_asked(
+    mut h: Host,
+    caller: launcher.Child,
+    n: u64,
+    class: ClassId,
+    birth: String,
+    mut out: List[launcher.Request],
+) -> Option[Bytes] waits {
+    let checked = endpoint_status(h, caller, class, birth)
+    let Ok(Bound(_, _, _, surface)) = view checked else {
+        return Some(endpoint_answer(checked))
+    }
+    let authority = match view surface {
+        WireOnly(host, ..) | BrowserAssets(host, ..) => clone(host),
+    }
+    let Some(ticket) = int.checked_add(h.next_site, 1u64) else {
+        return Some(place_unavailable())
+    }
+    if map.len(h.endpoint_checks) >= runner.WAKE_WAITERS {
+        return Some(place_tag(10u8))
+    }
+    h.next_site = ticket
+    let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, h.policy.admission_ms)
+    let Ok(proof) = view checked else {
+        return Some(place_unavailable())
+    }
+    map.insert(
+        mut h.endpoint_checks,
+        ticket,
+        EndpointCheck(
+            caller: clone(caller),
+            n,
+            class: clone(class),
+            birth: clone(birth),
+            proof: clone(proof),
+            deadline,
+        ),
+    )
+    list.push(mut out, CheckSite(ticket, take authority))
+    None
+}
+
+fn expire_endpoint_checks(mut h: Host, mut out: List[launcher.Request]) {
+    let mut due: List[u64] = list.new()
+    for (id, check) in h.endpoint_checks {
+        if check.deadline <= h.observed_mono_ns {
+            list.push(mut due, id)
+        }
+    }
+    for id in due {
+        if let Some(check) = map.remove(mut h.endpoint_checks, id) {
+            list.push(mut out, PlacesAnswered(clone(check.caller), check.n, endpoint_answer(Ok(Unavailable))))
+        }
     }
 }
