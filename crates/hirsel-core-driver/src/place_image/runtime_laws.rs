@@ -6,6 +6,87 @@ use hirsel_core_ir::normal::PackedClosureBuilder;
 use hirsel_core_ir::release_recipe::BodyRef;
 
 #[test]
+fn startup_projection_checks_the_scoped_installed_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
+    let entry = DefPath::from_full("runner@1/runner/dev_fixture").unwrap();
+    let mut request =
+        CheckRequest::program(&core.join("programs/runner"), &core, dir.path()).unwrap();
+    request.entry = Some(entry.clone());
+    let runner = request
+        .inputs
+        .packages
+        .iter_mut()
+        .find(|p| p.package == entry.0.package)
+        .unwrap();
+    runner.sources.push(hirsel_core_resolve::ModuleSource::disk(
+        core.join("../crates/hirsel-cli/src/testdata/dev_place.hirsel"),
+        vec!["runner".into()],
+        false,
+    ));
+    let compiler = hirsel_compiler_id::IDENTITY;
+    let product = Driver::new(compiler)
+        .check(request, &mut Meter::new(false))
+        .unwrap();
+    assert!(
+        product.accepted(),
+        "{:?} {:?}",
+        product.diagnostics,
+        product.incomplete
+    );
+    let options = NativeOptions::development(
+        compiler,
+        crate::host::HOST_TARGET.triple().into(),
+        PathBuf::new(),
+        crate::native::Link::Driver(PathBuf::new()),
+        PathBuf::new(),
+        dir.path().join("cas"),
+    );
+    let store = CodeStore::new(dir.path().join("code"));
+    let reached = product.reachable_recipe(&entry, &options).unwrap();
+    let (root, _) = product
+        .publish_recipe(&entry, &reached, &options, &store, 16 << 20)
+        .unwrap();
+    drop(reached);
+    drop(product);
+    let mut release = admit_local(
+        compiler,
+        &store,
+        root,
+        &local_admission_limits(),
+        &NativeSemantics,
+    )
+    .unwrap();
+    let mut export = release.serving(true, None, |_| ());
+    let source = release.source();
+    let startup = dev_config::project(release.recipe(), &export, &source)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(startup.plan, dev_config::StartupPlan::HasArg { flag, .. } if flag == "inspect-held")
+    );
+
+    let wrapper = export
+        .units
+        .keys()
+        .find(|id| id.definition.0.name == "dev_provider")
+        .unwrap()
+        .clone();
+    let specialized = export.units.remove(&wrapper).unwrap();
+    assert!(matches!(
+        dev_config::project(release.recipe(), &export, &source),
+        Err(NativeStop::Entry(why)) if why == "unproved development provider specialization"
+    ));
+    export.units.insert(wrapper, specialized);
+    let factory = Identity::plain(DefPath::from_full("runner@1/runner/dev_fixture_serve").unwrap());
+    assert!(!export.units.remove(&factory).unwrap().has_pack_exports);
+    assert!(matches!(
+        dev_config::project(release.recipe(), &export, &source),
+        Err(NativeStop::Entry(why)) if why == "missing checked startup provider"
+    ));
+}
+
+#[test]
 fn runtime_place_projection_reads_each_selected_pack_once() {
     let dir = tempfile::tempdir().unwrap();
     let store = CodeStore::new(dir.path());

@@ -302,3 +302,6 @@ TEST_DATA = {
     "hirsel-cranelift-test-core_aarch64": ["core/front/**", "core/core/**"],
 }
 TEST_DATA["hirsel-core-check-unittest"] = TEST_DATA["hirsel-core-driver-unittest"]
+TEST_DATA["hirsel-core-driver-unittest"] = [
+    *TEST_DATA["hirsel-core-driver-unittest"], "crates/hirsel-cli/src/testdata/dev_place.hirsel",
+]

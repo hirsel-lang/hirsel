@@ -63,27 +63,37 @@ pub(in super::super) fn project(
     let mut supply = None;
     let mut bindings = hirsel_native_link::module_link::Binding::default();
     let mut specialized = None;
-    // Keep each verified pack resident while inspecting its members.
-    let mut ordered: Vec<_> = export.units.iter().collect();
-    ordered.sort_by_key(|(_, unit)| unit.code.pack);
-    for (id, unit) in ordered {
+    const SERVING: [&str; 3] = [
+        "serve_checked",
+        "serve_installed",
+        "serve_installed_reattaching_front",
+    ];
+    let mut startup_targets = rustc_hash::FxHashSet::default();
+    for (id, &address) in export.addresses.iter() {
         let path = &id.definition;
         let runner = |name| crate::placement::runner_member(path, name, toolchain(&path.0.package));
-        if matches!(plan, StartupPlan::NoService)
-            && [
-                "serve_checked",
-                "serve_installed",
-                "serve_installed_reattaching_front",
-                "store_hosted",
-            ]
-            .into_iter()
-            .any(runner)
-        {
-            return Err(invalid("NoService reaches a serving function"));
-        }
-        if !unit.has_pack_exports && !runner("dev_provider") && toolchain(&path.0.package) {
+        if SERVING.into_iter().any(runner) || runner("store_hosted") {
+            if matches!(plan, StartupPlan::NoService) {
+                return Err(invalid("NoService reaches a serving function"));
+            }
+        } else if !runner("checked_dev_bootstrap") {
             continue;
         }
+        startup_targets.insert(address);
+    }
+    let mut ordered: Vec<_> = export
+        .units
+        .iter()
+        .filter(|(_, unit)| {
+            unit.has_pack_exports
+                || unit
+                    .dependencies
+                    .iter()
+                    .any(|dep| startup_targets.contains(dep))
+        })
+        .collect();
+    ordered.sort_by_key(|(_, unit)| unit.code.pack);
+    for (id, unit) in ordered {
         let module = load(id)?;
         if unit.has_pack_exports {
             activation::collect_bindings(&module, toolchain, &mut bindings)?;
@@ -96,10 +106,13 @@ pub(in super::super) fn project(
                 supply = Some(checked_supply(&module, dev)?);
             }
         }
-        let Some(body) = module.functions.first().and_then(|f| f.body.as_ref()) else {
-            continue;
-        };
-        for call in &body.calls {
+        for (caller, body, call) in module
+            .functions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| Some((i, f.body.as_ref()?)))
+            .flat_map(|(i, body)| body.calls.iter().map(move |call| (i, body, call)))
+        {
             let Callee::Direct(target) = call.callee else {
                 continue;
             };
@@ -130,14 +143,7 @@ pub(in super::super) fn project(
                 if selected != configure || name != config.name {
                     return Err(invalid("Store configuration differs from startup"));
                 }
-            } else if [
-                "serve_checked",
-                "serve_installed",
-                "serve_installed_reattaching_front",
-            ]
-            .into_iter()
-            .any(callee)
-            {
+            } else if SERVING.into_iter().any(callee) {
                 let [_, _, _, cfg, provide, ..] =
                     &args[usize::from(module.signatures[call.signature.index()].dest.is_some())..]
                 else {
@@ -154,7 +160,14 @@ pub(in super::super) fn project(
                         "serving requires one provider and the root startup configuration",
                     ));
                 }
-            } else if runner("dev_provider") && callee("checked_dev_bootstrap") {
+            } else if caller == 0
+                && callee("checked_dev_bootstrap")
+                && crate::placement::runner_member(
+                    &id.definition,
+                    "dev_provider",
+                    toolchain(&id.definition.0.package),
+                )
+            {
                 let [.., declare, cfg, provide, Arg::Value(capture)] = args else {
                     return Err(invalid("invalid development bootstrap"));
                 };
