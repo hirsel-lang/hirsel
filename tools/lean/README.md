@@ -50,8 +50,11 @@ extractor and its prelude against Hirsel:
   across any number of snapshots. The model retains the tree contents and root
   metadata. Holder counts, allocation charges, capacity and ownership-sensitive
   update operations are outside this projection.
-- **History register.** The extracted `store@1/history/history_claim_same` predicate
-  requires the candidate length when there is no saved origin. A saved origin adds
-  the 65-byte frame to that length. The no-origin proof also checks the prefix.
-  The evaluator compares the saved spans, slices, tail, and a single-byte edit
-  to the saved origin. Object transport and retries stay outside the proof.
+- **History register.** For a candidate of at least 112 bytes, with representable
+  readback length and representable base length plus optional frame, the extracted
+  `store@1/history/history_claim_same` accepts exactly the candidate with the saved
+  bytes spliced into [8,16), [48,56) and [80,112), followed by the optional 65-byte
+  origin. The evaluator checks exact, truncated and single-byte edits at every
+  position with and without the frame for base lengths 112, 120 and 257. The proof
+  rejects both omitting the frame length and skipping its first byte. Object
+  transport and retries stay outside the proof.

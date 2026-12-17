@@ -29,21 +29,23 @@ TARGETS = {
          'fence', 'start', 'hold', 'release', 'mark_cancel', 'is_obligation',
          'consume_key', 'consume_row', 'finish_row', 'finish',
          'finish_cancel', 'alarm_owner', 'finish_transact'),
-        'int.checked_add(row.attempt, 1u64)', 'int.checked_add(row.attempt, 2u64)',
         'TriggersProofs',
+        (('int.checked_add(row.attempt, 1u64)', 'int.checked_add(row.attempt, 2u64)'),),
     ),
     'OMap': (
         'std@1/omap', 'core/std/omap.hirsel',
         ('new', 'snapshot', 'len', 'root', 'from_root', 'node_id', 'node_level',
          'node_count', 'node_len'),
-        'OMap(head: root(m))', 'OMap(head: None)', 'OMapProofs',
+        'OMapProofs',
+        (('OMap(head: root(m))', 'OMap(head: None)'),),
     ),
     'Register': (
         'store@1/history', 'core/programs/store/history-register.hirsel',
         ('history_claim_same',),
-        'Some(_) => base_len + ORIGIN_FRAME_BYTES,',
-        'Some(_) => base_len,',
         'RegisterProofs',
+        (('Some(_) => base_len + ORIGIN_FRAME_BYTES,', 'Some(_) => base_len,'),
+         ('for i in 0u64 .. 65 {\n            if old_origin[i]',
+          'for i in 1u64 .. 65 {\n            if old_origin[i]')),
     ),
 }
 REGISTER_MODULE = 'fleet_kernel@1/register_model'
@@ -198,37 +200,50 @@ def lean_project(work, sources):
 
 
 def sensitivity(hirsel, inputs, work, project, lake):
-    for target, (_, source, _, before, after, theorem_file) in TARGETS.items():
-        original = ROOT / source
-        contents = original.read_text()
-        if contents.count(before) != 1:
-            raise RuntimeError(f'{source}: expected one location for the sensitivity edit')
-        scratch = work / f'{target}.hirsel'
-        scratch.write_text(contents.replace(before, after))
-        seeded = copy.deepcopy(inputs)
-        matches = [s for p in seeded['packages'] for s in p['sources']
-                   if Path(s['file']) == original]
-        if len(matches) != 1:
-            raise RuntimeError(f'{source}: expected one entry in the manifest')
-        matches[0]['file'] = str(scratch)
-        seeded_path = manifest(work / f'{target}.json', seeded)
-        generated = project / 'Generated' / f'{target}.lean'
-        faithful = generated.read_bytes()
-        try:
-            extract(hirsel, seeded_path, target, generated, work / 'store-a', work)
-            status = extract(hirsel, manifest(work / 'plain.json', inputs), target, generated,
-                             work / 'store-b', work, action='status')
-            if not status.endswith('stale\n'):
-                raise RuntimeError(f'{target} did not report advisory stale status')
-            red = run(lake, 'build', theorem_file, directory=project, timeout=600, check=False)
-            if red.returncode != 1 or not re.search(rf'^error: .*{theorem_file}\.lean:', red.stdout, re.M):
-                raise RuntimeError(f'{target}: expected Lean proof rejection\n{red.stdout}')
-            reason = next(line for line in red.stdout.splitlines()
-                          if line.startswith('error: ') and f'{theorem_file}.lean:' in line)
-            print(f'{target} scratch break rejected. {reason}', flush=True)
-        finally:
-            generated.write_bytes(faithful)
+    for target, (_, source, _, theorem_file, edits) in TARGETS.items():
+        for before, after in edits:
+            check_break(hirsel, inputs, work, project, lake, target, source, theorem_file, before, after)
     print('KC3 PASS', flush=True)
+
+
+def check_break(hirsel, inputs, work, project, lake, target, source, theorem_file, before, after):
+    original = ROOT / source
+    contents = original.read_text()
+    if contents.count(before) != 1:
+        raise RuntimeError(f'{source}: expected one location for the sensitivity edit')
+    scratch = work / f'{target}.hirsel'
+    scratch.write_text(contents.replace(before, after))
+    seeded = copy.deepcopy(inputs)
+    matches = [s for p in seeded['packages'] for s in p['sources']
+               if Path(s['file']) == original]
+    if len(matches) != 1:
+        raise RuntimeError(f'{source}: expected one entry in the manifest')
+    matches[0]['file'] = str(scratch)
+    seeded_path = manifest(work / f'{target}.json', seeded)
+    generated = project / 'Generated' / f'{target}.lean'
+    faithful = generated.read_bytes()
+    try:
+        extract(hirsel, seeded_path, target, generated, work / 'store-a', work)
+        status = extract(hirsel, manifest(work / 'plain.json', inputs), target, generated,
+                         work / 'store-b', work, action='status')
+        if not status.endswith('stale\n'):
+            raise RuntimeError(f'{target} did not report advisory stale status')
+        red = run(lake, 'build', theorem_file, directory=project, timeout=600, check=False)
+        if red.returncode != 1 or not re.search(rf'^error: .*{theorem_file}\.lean:', red.stdout, re.M):
+            raise RuntimeError(f'{target}: expected Lean proof rejection\n{red.stdout}')
+        reason = next(line for line in red.stdout.splitlines()
+                      if line.startswith('error: ') and f'{theorem_file}.lean:' in line)
+        print(f'{target} scratch break {after.splitlines()[0]!r} rejected. {reason}', flush=True)
+    finally:
+        generated.write_bytes(faithful)
+
+
+def register_expected():
+    register = []
+    for size in (112, 120, 257):
+        register.extend(['true'] + ['false'] * size + ['false'])
+        register.extend(['false', 'true'] + ['false'] * (size + 65) + ['false'])
+    return register
 
 
 def differential(evaluator, inputs, work, project):
@@ -268,17 +283,16 @@ def differential(evaluator, inputs, work, project):
                 errors.append(result.stdout.strip())
             else:
                 print(result.stdout.strip(), flush=True)
-    for which, observation, size in zip(('omap', 'register'), observations[1:], (65, 125)):
+    register = register_expected()
+    for which, observation, size in zip(('omap', 'register'), observations[1:], (65, len(register))):
         if not observation.get('stdout'):
             continue
         report = bytes(observation['stdout']).decode()
         generated = run(bins / 'diffprojections', which, directory=work).stdout
         if len(report.splitlines()) != size or report != generated:
             errors.append(f'{which}: generated observations disagree with the evaluator')
-        elif which == 'register' and report.splitlines() != (
-            ['false'] * 120 + ['true', 'false', 'true', 'false', 'false']
-        ):
-            errors.append('register: expected only the two unedited observations to match')
+        elif which == 'register' and report.splitlines() != register:
+            errors.append('register: expected only the exact observations at each length to match')
         else:
             print(f'{which} {size} observations agree', flush=True)
     for error in errors:

@@ -59,6 +59,16 @@ section Register
 open store.history
 
 example (candidate observed : Bytes) (saved : Vector UInt8 48)
+    (origin : Option (Vector UInt8 65)) (base : 112 ≤ candidate.length)
+    (fits : candidate.length + (if origin.isSome then 65 else 0) < 2^64)
+    (readable : observed.length < 2^64) :
+    history_claim_same candidate saved origin observed = .ok true ↔
+      observed = candidate.take 8 ++ saved.toList.take 8 ++ (candidate.drop 16).take 32 ++
+        (saved.toList.drop 8).take 8 ++ (candidate.drop 56).take 24 ++ saved.toList.drop 16 ++
+        candidate.drop 112 ++ (origin.map Vector.toList).getD [] :=
+  RegisterProofs.claim_iff candidate observed saved origin base fits readable
+
+example (candidate observed : Bytes) (saved : Vector UInt8 48)
     (h : list.len observed ≠ list.len candidate) :
     history_claim_same candidate saved none observed = .ok false :=
   RegisterProofs.claim_rejects_different_length candidate observed saved h
