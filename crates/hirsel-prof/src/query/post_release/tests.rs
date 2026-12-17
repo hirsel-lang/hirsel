@@ -267,6 +267,76 @@ fn one_to_one_request_through_final_sent_preserves_request_definition_and_disjoi
 }
 
 #[test]
+fn arrival_costs_distinguish_missing_marks_from_zero_and_exclude_open_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::new(64 * 1024);
+    for id in 1..=4 {
+        let req = (Entity::Request, id);
+        let base = id * 100;
+        match id {
+            1 => {
+                f.span(1, base, base + 5, Stage::SocketRead, req);
+                f.span(1, base + 8, base + 10, Stage::SocketRead, req);
+            }
+            2 => f.mark(1, base, Stage::SocketRead, Edge::Point, req),
+            3 => {}
+            _ => f.mark(1, base, Stage::SocketRead, Edge::Begin, req),
+        }
+        f.span(1, base + 10, base + 20, Stage::FrontAdmit, req);
+        f.span(1, base + 20, base + 25, Stage::Serve, req);
+        f.req(id, base + 30, base + 50);
+        f.link(base + 55, req, (Entity::Reply, id));
+        f.out(id, base + 60, base + 70, 32, MarkReason::Commit);
+    }
+    let path = f.write_hprof(&dir, "arrival");
+    let result = query(&path, Query::Stages, 4).unwrap().result;
+    let post = &result["post_release"];
+    assert_eq!(post["observed_sent"], 4);
+    assert_eq!(post["arrival_unknown"], 1);
+    let table = &post["requests"];
+    let column = |name: &str| {
+        let i = table["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|v| v == name)
+            .unwrap();
+        table["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[i].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        column("socket_read_ns"),
+        [json!(7), json!(0), json!(null), json!(null)]
+    );
+    assert_eq!(
+        column("front_admit_ns"),
+        [json!(10), json!(10), json!(10), json!(null)]
+    );
+    assert_eq!(
+        column("arrival_serve_ns"),
+        [json!(5), json!(5), json!(5), json!(null)]
+    );
+    assert_eq!(
+        column("arrival_residual_ns"),
+        [json!(8), json!(15), json!(5), json!(null)]
+    );
+    assert_eq!(
+        column("total_server_ns"),
+        [json!(70), json!(70), json!(60), json!(null)]
+    );
+    let limited = query(&path, Query::Stages, 1).unwrap().result;
+    let post = &limited["post_release"];
+    assert_eq!(post["observed_socket_read"], 2);
+    assert_eq!(post["observed_front_admit"], 3);
+    assert_eq!(post["observed_arrival_serve"], 3);
+    assert_eq!(post["arrival_totals_ns"]["socket_read_ns"], 7);
+}
+
+#[test]
 fn batched_replies_and_front_coalesced_partial_writes_keep_exact_accounting() {
     let dir = tempfile::tempdir().unwrap();
     let mut f = Fixture::new(64 * 1024);

@@ -52,10 +52,11 @@ struct PostReleaseSplit {
     chunk_ids: Vec<i64>,
 }
 
+#[derive(Default)]
 struct ArrivalSplit {
-    socket_read_ns: u64,
-    front_admit_ns: u64,
-    serve_ns: u64,
+    socket_read_ns: Option<u64>,
+    front_admit_ns: Option<u64>,
+    serve_ns: Option<u64>,
     residual_ns: u64,
     total_ns: u64,
 }
@@ -326,6 +327,7 @@ fn evaluate_arrival(
     pre_rows: &[&StageRow],
     mark_gaps: &[(u64, u64)],
 ) -> Result<(&'static str, Option<ArrivalSplit>)> {
+    let mut split = ArrivalSplit::default();
     let mut relevant = Vec::new();
     for &row in pre_rows {
         if row.boundary.is_some() {
@@ -338,6 +340,12 @@ fn evaluate_arrival(
             return Ok(("unknown", None));
         };
         if start < req_start {
+            match row.stage.as_str() {
+                "socket_read" => split.socket_read_ns = Some(0),
+                "front_admit" => split.front_admit_ns = Some(0),
+                "serve" => split.serve_ns = Some(0),
+                _ => continue,
+            }
             relevant.push((row.stage.as_str(), start, end));
         }
     }
@@ -365,13 +373,7 @@ fn evaluate_arrival(
     }
     points.sort_unstable();
     points.dedup();
-    let mut split = ArrivalSplit {
-        socket_read_ns: 0,
-        front_admit_ns: 0,
-        serve_ns: 0,
-        residual_ns: 0,
-        total_ns: hi - lo,
-    };
+    split.total_ns = hi - lo;
     for pair in points.windows(2) {
         let (start, end) = (pair[0], pair[1]);
         let len = end - start;
@@ -381,16 +383,16 @@ fn evaluate_arrival(
             .max_by_key(|&&(stage, s, e)| (s, std::cmp::Reverse(e), stage))
             .map(|&(stage, _, _)| stage);
         match owner {
-            Some("socket_read") => checked_add(&mut split.socket_read_ns, len)?,
-            Some("front_admit") => checked_add(&mut split.front_admit_ns, len)?,
-            Some("serve") => checked_add(&mut split.serve_ns, len)?,
+            Some("socket_read") => checked_add(split.socket_read_ns.get_or_insert(0), len)?,
+            Some("front_admit") => checked_add(split.front_admit_ns.get_or_insert(0), len)?,
+            Some("serve") => checked_add(split.serve_ns.get_or_insert(0), len)?,
             _ => checked_add(&mut split.residual_ns, len)?,
         }
     }
     let sum = checked_sum(&[
-        split.socket_read_ns,
-        split.front_admit_ns,
-        split.serve_ns,
+        split.socket_read_ns.unwrap_or_default(),
+        split.front_admit_ns.unwrap_or_default(),
+        split.serve_ns.unwrap_or_default(),
         split.residual_ns,
     ])?;
     if sum != split.total_ns {
@@ -474,6 +476,10 @@ fn unknown_row(
         socket_write_chunks: None,
         arrival_status: "unknown",
         arrival_ns: None,
+        socket_read_ns: None,
+        front_admit_ns: None,
+        arrival_serve_ns: None,
+        arrival_residual_ns: None,
         queue_ns: in_req.map(|s| s.queue_ns),
         service_ns: in_req.map(|s| s.service_ns),
         durable_release_ns: in_req.map(|s| s.durable_release_ns),
@@ -568,6 +574,9 @@ pub(crate) fn analyze(
     let mut unknown_requests = 0u64;
     let mut unknown_by_reason: BTreeMap<String, u64> = BTreeMap::new();
     let mut observed_with_arrival = 0u64;
+    let mut observed_socket_read = 0;
+    let mut observed_front_admit = 0;
+    let mut observed_arrival_serve = 0;
     let mut arrival_unobserved = 0u64;
     let mut arrival_unknown = 0u64;
     let mut totals_ns = DisjointTotalsNs::default();
@@ -831,15 +840,18 @@ pub(crate) fn analyze(
         let total_server_ns = match &arrival_split {
             Some(arrival) => {
                 observed_with_arrival += 1;
-                checked_add(
-                    &mut arrival_totals_ns.socket_read_ns,
-                    arrival.socket_read_ns,
-                )?;
-                checked_add(
-                    &mut arrival_totals_ns.front_admit_ns,
-                    arrival.front_admit_ns,
-                )?;
-                checked_add(&mut arrival_totals_ns.serve_ns, arrival.serve_ns)?;
+                if let Some(ns) = arrival.socket_read_ns {
+                    observed_socket_read += 1;
+                    checked_add(&mut arrival_totals_ns.socket_read_ns, ns)?;
+                }
+                if let Some(ns) = arrival.front_admit_ns {
+                    observed_front_admit += 1;
+                    checked_add(&mut arrival_totals_ns.front_admit_ns, ns)?;
+                }
+                if let Some(ns) = arrival.serve_ns {
+                    observed_arrival_serve += 1;
+                    checked_add(&mut arrival_totals_ns.serve_ns, ns)?;
+                }
                 checked_add(&mut arrival_totals_ns.residual_ns, arrival.residual_ns)?;
                 checked_add(&mut arrival_totals_ns.arrival_ns, arrival.total_ns)?;
                 checked_add(&mut arrival_totals_ns.request_ns, request_ns)?;
@@ -912,6 +924,10 @@ pub(crate) fn analyze(
             socket_write_chunks: Some(chunk_count),
             arrival_status,
             arrival_ns: arrival_split.as_ref().map(|a| a.total_ns),
+            socket_read_ns: arrival_split.as_ref().and_then(|a| a.socket_read_ns),
+            front_admit_ns: arrival_split.as_ref().and_then(|a| a.front_admit_ns),
+            arrival_serve_ns: arrival_split.as_ref().and_then(|a| a.serve_ns),
+            arrival_residual_ns: arrival_split.as_ref().map(|a| a.residual_ns),
             queue_ns: Some(spans.queue_ns),
             service_ns: Some(spans.service_ns),
             durable_release_ns: Some(spans.durable_release_ns),
@@ -958,6 +974,9 @@ pub(crate) fn analyze(
         unknown_requests,
         unknown_by_reason,
         observed_with_arrival,
+        observed_socket_read,
+        observed_front_admit,
+        observed_arrival_serve,
         arrival_unobserved,
         arrival_unknown,
         totals_ns,

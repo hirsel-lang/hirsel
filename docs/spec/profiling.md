@@ -891,6 +891,18 @@ inter-chunk write wait and residual time, alongside optional pre-Head arrival
 markers. Missing, open, gapped, reused, ambiguous, inverted, abandoned, refused
 or incomplete-coverage records stay unknown and withhold affected percentiles.
 
+For each sent request, `arrival_ns` starts at the earliest observed pre-Head
+mark. The request row splits that duration into `socket_read_ns`,
+`front_admit_ns`, `arrival_serve_ns` and `arrival_residual_ns`. A missing
+stage is null. A marked stage with no exclusive time is zero. An incomplete
+arrival leaves all four fields null without discarding a known Head-to-Sent
+duration. Use `observed_socket_read`, `observed_front_admit` and
+`observed_arrival_serve` as the respective request counts for the stage
+sums in `arrival_totals_ns`. These counts cover the full selected population
+even when the request table is truncated. A zero count leaves the stage
+unobserved. Without a socket read, `total_server_ns` covers only the time
+from the first available arrival mark through Sent.
+
 The scheduler keeps each Unit's time per state and cause in cycle-counter
 ticks on the Unit and stores the totals as UnitTime records when the Unit
 ends and at most once a millisecond before, so a capture writes no record

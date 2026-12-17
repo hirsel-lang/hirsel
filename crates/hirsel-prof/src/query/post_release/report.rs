@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::unsigned;
 
-const REQUEST_COLUMNS: [&str; 20] = [
+const REQUEST_COLUMNS: [&str; 24] = [
     "request_id",
     "status",
     "reply_id",
@@ -12,6 +12,10 @@ const REQUEST_COLUMNS: [&str; 20] = [
     "socket_write_chunks",
     "arrival_status",
     "arrival_ns",
+    "socket_read_ns",
+    "front_admit_ns",
+    "arrival_serve_ns",
+    "arrival_residual_ns",
     "queue_ns",
     "service_ns",
     "durable_release_ns",
@@ -86,6 +90,10 @@ pub struct RequestPostReleaseRow {
     pub socket_write_chunks: Option<u64>,
     pub arrival_status: &'static str,
     pub arrival_ns: Option<u64>,
+    pub socket_read_ns: Option<u64>,
+    pub front_admit_ns: Option<u64>,
+    pub arrival_serve_ns: Option<u64>,
+    pub arrival_residual_ns: Option<u64>,
     pub queue_ns: Option<u64>,
     pub service_ns: Option<u64>,
     pub durable_release_ns: Option<u64>,
@@ -109,6 +117,9 @@ pub struct PostReleaseReport {
     pub unknown_requests: u64,
     pub unknown_by_reason: BTreeMap<String, u64>,
     pub observed_with_arrival: u64,
+    pub observed_socket_read: u64,
+    pub observed_front_admit: u64,
+    pub observed_arrival_serve: u64,
     pub arrival_unobserved: u64,
     pub arrival_unknown: u64,
     pub totals_ns: DisjointTotalsNs,
@@ -139,6 +150,10 @@ impl PostReleaseReport {
                     row.socket_write_chunks.map(unsigned),
                     row.arrival_status,
                     row.arrival_ns.map(unsigned),
+                    row.socket_read_ns.map(unsigned),
+                    row.front_admit_ns.map(unsigned),
+                    row.arrival_serve_ns.map(unsigned),
+                    row.arrival_residual_ns.map(unsigned),
                     row.queue_ns.map(unsigned),
                     row.service_ns.map(unsigned),
                     row.durable_release_ns.map(unsigned),
@@ -162,6 +177,9 @@ impl PostReleaseReport {
             "unknown_requests": unsigned(self.unknown_requests),
             "unknown_by_reason": unknown_map,
             "observed_with_arrival": unsigned(self.observed_with_arrival),
+            "observed_socket_read": unsigned(self.observed_socket_read),
+            "observed_front_admit": unsigned(self.observed_front_admit),
+            "observed_arrival_serve": unsigned(self.observed_arrival_serve),
             "arrival_unobserved": unsigned(self.arrival_unobserved),
             "arrival_unknown": unsigned(self.arrival_unknown),
             "totals_ns": {
