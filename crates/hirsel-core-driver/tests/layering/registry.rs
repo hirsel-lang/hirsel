@@ -114,5 +114,4 @@ pub(super) const CRATES: &[(&str, Class)] = &[
     ("hirsel-core-contract-eval", Class::Tool),
     ("hirsel-core-program-tests", Class::Tool),
     ("hirsel-store-retain", Class::Tool),
-    ("hirsel-tcp-repair", Class::Tool),
 ];
