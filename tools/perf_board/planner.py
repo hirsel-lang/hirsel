@@ -18,11 +18,11 @@ from uuid import uuid4
 
 from lib.atomic import atomic_write_json
 from perf_board import controller, wire
-from perf_board.nightly import (COUNT, PAIR_COUNT, PREFLIGHT_SECONDS, QUALIFY_COUNT, admit, anchor, control_spreads,
-                                eligibility, i9_host, pair_receipt, read_json, row_metrics, summarize, windows)
+from perf_board.nightly import (COUNT, KITS, PAIR_COUNT, PREFLIGHT_SECONDS, QUALIFY_COUNT, admit, anchor, control_spreads,
+                                eligibility, i9_host, kit_inventory, pair_receipt, paired_samples, read_json, row_metrics,
+                                summarize, windows)
 
 ROOT = Path(__file__).resolve().parents[2]
-KITS = ("awfy", "langarena", "frames", "cross-place", "core-std")
 TARGET = "root//bench/perf-canary:board-"
 # A run that fast-forwarded the controller returns this; the entry point re-executes the refreshed tools.
 RESTART = "restart"
@@ -270,14 +270,14 @@ def write_plans(directory, store, reservation, base, head, orders):
     arms = {}
     for arm, commit in (("base", base), ("head", head)):
         pins = wire.decode((store / commit / "pins.json").read_bytes())
-        wire.object_fields(pins, set(KITS))
+        names = kit_inventory(pins, parent=arm == "base" and base != head)
         if places[arm] == arm:
-            for name in KITS:
+            for name in names:
                 (directory / arm / name).mkdir(parents=True)
                 subprocess.run(["cp", "-al", store / commit / name / "kit", directory / arm / name / "kit"],
                                check=True)
         arms[arm] = {"commit": commit,
-                     "kits": {name: pins[name] | {"path": f"{places[arm]}/{name}/kit"} for name in KITS}}
+                     "kits": {name: pins[name] | {"path": f"{places[arm]}/{name}/kit"} for name in names}}
     plans = []
     for index, order in enumerate(orders, 1):
         plan = directory / f"plan-{index}.json"
@@ -286,6 +286,21 @@ def write_plans(directory, store, reservation, base, head, orders):
         plan.chmod(0o444)
         plans.append(plan)
     return plans
+
+
+def control_rows(pairs, workloads, prefix=""):
+    """Count actual paired controls independently of which admissions the operator requested."""
+    rows = pairs[0]["arms"]["base"]["samples"]
+    if len(rows) != workloads or any(arm["samples"].keys() != rows.keys()
+                                    for pair in pairs for arm in pair["arms"].values()):
+        raise Ended("producer-failed", f"incomplete control inventory, expected {workloads} paired rows")
+    measured = [row for row, sample in rows.items() if paired_samples(pairs, row, sample["contract"])]
+    if not measured:
+        raise Ended("producer-failed", "zero qualified control pairs")
+    selected = [row for row in rows if row.startswith(prefix)]
+    if selected and not set(selected).intersection(measured):
+        raise Ended("producer-failed", f"{prefix}: zero qualified control pairs across {len(selected)} rows")
+    return sorted(measured)
 
 
 def same_inputs(base_pins, head_pins):
@@ -491,7 +506,7 @@ class Planner:
                 if base is None:
                     raise Ended("rebased", "no base")
                 if not (self.store / base / "pins.json").exists():
-                    raise Ended("rebased", "base kits missing")
+                    raise Ended("invalid-input", "base kits missing")
                 first = ["base", "head"] if now.date().toordinal() % 2 == 0 else ["head", "base"]
                 orders = [first if index % 2 == 0 else first[::-1] for index in range(PAIR_COUNT)]
                 try:
@@ -501,8 +516,7 @@ class Planner:
                                  and (results[0]["base"], results[0]["head"]) == (base, head),
                                  "the night's plans preflight to different inputs")
                 except ValueError as error:
-                    # HEAD is sound against itself, so BASE cannot be compared under today's rules.
-                    raise Ended("rebased", error) from None
+                    raise Ended("invalid-input", f"pair preflight: {error}") from None
                 staged = self.stage(night, plans, results)
                 deadline = datetime.combine(now.date(), PREP_DEADLINE, timezone.utc)
                 if self.clock.now() > deadline:
@@ -572,8 +586,13 @@ class Planner:
                                                                   "reason": "box session lost"})
                 wire.require(acquired.get("outcome") in BOX_OUTCOMES, "invalid box outcome")
                 report |= {"outcome": acquired["outcome"], "reason": acquired.get("reason")}
-                if acquired["outcome"] == "complete" and count == QUALIFY_COUNT:
-                    report["results"] = self.admit_rows(prefix, sorted(fetched.glob("*/pair.json")))
+                if acquired["outcome"] == "complete":
+                    files = sorted(fetched.glob("*/pair.json"))
+                    pairs = windows(files, count, "aa")
+                    wire.require(pairs[0]["head"] == head, "foreign control revision")
+                    report["measured"] = control_rows(pairs, local[0]["workloads"], prefix)
+                    if count == QUALIFY_COUNT:
+                        report["results"] = self.admit_rows(prefix, files, pairs)
             except Ended as end:
                 report |= {"outcome": end.outcome, "reason": end.reason}
             except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
@@ -587,8 +606,7 @@ class Planner:
                     print(f"perf-nightly: prune failed: {error}", file=sys.stderr, flush=True)
             return report
 
-    def admit_rows(self, prefix, files):
-        pairs = windows(files, QUALIFY_COUNT, "aa")
+    def admit_rows(self, prefix, files, pairs):
         environment = pairs[0]["environment"]
         history = sorted((self.root / "nights").glob("*.json"))
         eligible, _ = eligibility(self.root, read_json(history[-1], {}) if history else {})

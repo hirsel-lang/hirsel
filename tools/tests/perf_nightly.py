@@ -356,6 +356,21 @@ class CoreStdTest(unittest.TestCase):
 
 
 class LedgerRulesTest(unittest.TestCase):
+    def test_empty_control_proof_cannot_report_success(self):
+        bad = {ROW: sample(C1, outcome="invalid-oracle")}
+        with self.assertRaisesRegex(planner.Ended, "zero qualified"):
+            planner.control_rows([receipt(0, bad, bad)], 1)
+        good = {ROW: sample(C1, RATIO)}
+        self.assertEqual(planner.control_rows([receipt(0, good, good)], 1), [ROW])
+        mixed = good | {RECOVERED: sample(C1, outcome="invalid-oracle")}
+        with self.assertRaisesRegex(planner.Ended, "cross-place/: zero qualified"):
+            planner.control_rows([receipt(0, mixed, mixed)], 2, "cross-place/")
+
+    def test_a_missing_comparator_names_the_row_and_metric(self):
+        with mock.patch.dict(nightly.COMPARATORS, {nightly.COUNT: nightly.compare_count}, clear=True):
+            with self.assertRaisesRegex(ValueError, "core-std/crc32: metrics without comparators.*sota_ns"):
+                nightly.verify_metric_contract("core-std/crc32", {"wall": 1.0, "sota_ns": 10, "hirsel_ns": 10})
+
     def test_instructions_use_a_strict_signed_two_percent_bound(self):
         for instructions in (970, 1020, 1021):
             with self.subTest(instructions=instructions):
@@ -399,7 +414,7 @@ class LedgerRulesTest(unittest.TestCase):
                 self.assertEqual(suspected(record), {f"{COUNTED}/over": reading} if suspect else {})
                 self.assertEqual(record["frames_over"], {"base": 0, "head": sum(heads)})
 
-    def test_r11_a_row_absent_from_every_receipt_is_retired_without_a_strike(self):
+    def test_an_absent_row_keeps_its_admission_and_the_other_comparison(self):
         night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03),
                              OTHER: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03)})
         for index in range(5):
@@ -407,8 +422,21 @@ class LedgerRulesTest(unittest.TestCase):
             night.window(index, samples, samples)
         record = night.record()
         self.assertEqual((record["retired"], record["failures"], record["admitted"], record["measured"]),
-                         ([ROW], {}, 1, 1))
-        self.assertEqual(list(night.admitted()), [OTHER])
+                         ([], {}, 2, 1))
+        self.assertEqual(record["outcome"], "producer-failed")
+        self.assertEqual(record["missing"], [ROW])
+        self.assertEqual(record["coverage"]["awfy"]["failed"], 1)
+        self.assertEqual(set(night.admitted()), {ROW, OTHER})
+        self.assertEqual(record["readings"][OTHER], dict.fromkeys(RATIO, 0.0))
+
+    def test_controlled_pairs_without_a_single_comparison_fail(self):
+        night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03)})
+        for index in range(5):
+            night.window(index, {ROW: sample(C1, RATIO)}, {ROW: sample(C1, outcome="invalid-oracle")})
+        record = night.record()
+        self.assertEqual(record["outcome"], "producer-failed")
+        self.assertIn("zero", record["reason"])
+        self.assertEqual(nightly.anchor(night.root)["head"], BASE)
 
 
 RECOVERED = "cross-place/recovered-write"
@@ -794,24 +822,31 @@ class PlannerTest(unittest.TestCase):
         record = planned(night, E5, failure="build 1: root//bench/perf-canary:board-frames").run()
         self.assertEqual((record["outcome"], record["base"], record["head"]), ("producer-failed", C3, E5))
 
-    def test_base_without_cross_place_kit_rebases_without_retiring_existing_rows(self):
+    def test_older_base_keeps_paired_families_and_names_both_new_kit_gaps(self):
         night = self.night()
         plan = planned(night, BASE)
         pins = plan.produce(BASE, night.root / "evidence/base-build")
-        del pins["cross-place"]
+        for family in ("cross-place", "core-std"):
+            del pins[family]
         (plan.store / BASE / "pins.json").write_bytes(wire.canonical(pins))
-        record = planned(night, HEAD).run()
-        self.assertEqual((record["outcome"], record["retired"], record["admitted"]), ("rebased", [], 1))
+        plan.produce(HEAD, night.root / "evidence/head-build")
+        path, = planner.write_plans(night.state / "plans", plan.store, RESERVATION, BASE, HEAD, [["base", "head"]])
+        preflight = perf_pair.acquire(path, None, preflight=True)
+        self.assertEqual(set(preflight["missing_base"]), set(cross_place_bench.ROWS) | set(core_std_bench.ROWS))
+        self.assertGreater(preflight["workloads"], len(preflight["missing_base"]))
+        arms = json.loads(path.read_text())["arms"]
+        self.assertEqual(set(arms["base"]["kits"]), set(pins))
+        self.assertEqual(set(arms["head"]["kits"]), set(KITS))
         self.assertEqual(list(night.admitted()), [ROW])
 
-    def test_r10_an_incomparable_base_rebases_and_a_broken_head_does_not(self):
+    def test_corrupt_inputs_on_either_arm_do_not_replace_the_anchor(self):
         night = self.night()
         planned(night, BASE).produce(BASE, night.root / "evidence/base-build")
         stored = night.root / f"kits/{BASE}/frames/kit/frames"
         stored.chmod(0o755)
         (stored / "leftover").write_text("staged over a leftover directory\n")
         record = planned(night, HEAD).run()
-        self.assertEqual((record["outcome"], nightly.anchor(night.root)["head"]), ("rebased", HEAD))
+        self.assertEqual((record["outcome"], nightly.anchor(night.root)["head"]), ("invalid-input", BASE))
 
         night = self.night()
         planned(night, BASE).produce(BASE, night.root / "evidence/base-build")

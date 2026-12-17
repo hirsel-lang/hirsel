@@ -20,12 +20,11 @@ import cross_place_bench
 sys.path.insert(0, str(build.ROOT / "bench/core-std"))
 import core_std_bench
 from perf_board import wire
-from perf_board.nightly import PAIR_SCHEMA, i9_host, verify_metric_contract
+from perf_board.nightly import KITS, PAIR_SCHEMA, i9_host, kit_inventory, verify_metric_contract
 from perf_board_guest import calibrate
 from perf_producer import digest
 import pair_frames
 
-KITS = ("awfy", "langarena", "frames", "cross-place", "core-std")
 
 
 def tree_digest(kit):
@@ -45,12 +44,12 @@ def tree_digest(kit):
     return sha256(wire.canonical(sorted(entries))).hexdigest()
 
 
-def inputs(root, arm):
+def inputs(root, arm, *, parent=False):
     wire.object_fields(arm, {"commit", "kits"})
     wire.digest(arm["commit"], "kit source", (40,))
-    wire.object_fields(arm["kits"], set(KITS))
+    names = kit_inventory(arm["kits"], parent=parent)
     plans, manifests = {}, {}
-    for name in KITS:
+    for name in names:
         asset = arm["kits"][name]
         wire.object_fields(asset, {"path", "tree", "manifest", "action", "producer", "source_commit"})
         wire.require(asset["source_commit"] == arm["commit"], "kit was produced for a different source commit")
@@ -109,8 +108,10 @@ def inputs(root, arm):
     inventory = ("awfy/", "pool/", "arena/", "frames/")
     wire.require(all(any(name.startswith(prefix) for name in plans) for prefix in inventory)
                  and tuple(name for name in plans if name.startswith("frames/")) == pair_frames.ROWS
-                 and tuple(name for name in plans if name.startswith("cross-place/")) == tuple(cross_place_bench.ROWS)
-                 and tuple(name for name in plans if name.startswith("core-std/")) == core_std_bench.ROWS,
+                 and tuple(name for name in plans if name.startswith("cross-place/")) ==
+                 (tuple(cross_place_bench.ROWS) if "cross-place" in names else ())
+                 and tuple(name for name in plans if name.startswith("core-std/")) ==
+                 (core_std_bench.ROWS if "core-std" in names else ()),
                  "nightly kit omitted an expected workload family")
     return digest(manifests), plans
 
@@ -147,13 +148,18 @@ def acquire(plan, destination, *, preflight=False, started_at=None, expected_pla
                  and reservation.get("slice") == "hirsel_perf.slice" and reservation.get("physical") is True,
                  "timed pair requires the configured i9 host's physical CPU 4 reservation")
     wire.object_fields(request["arms"], {"base", "head"})
-    staged = {name: inputs(plan.resolve().parent, arm) for name, arm in request["arms"].items()}
-    wire.require(staged["base"][1].keys() == staged["head"][1].keys(), "arms have different workload inventories")
     base, head = (request["arms"][name]["commit"] for name in ("base", "head"))
+    staged = {name: inputs(plan.resolve().parent, arm, parent=name == "base" and base != head)
+              for name, arm in request["arms"].items()}
+    missing = staged["head"][1].keys() - staged["base"][1].keys()
+    absent = request["arms"]["head"]["kits"].keys() - request["arms"]["base"]["kits"].keys()
+    wire.require(staged["base"][1].keys() <= staged["head"][1].keys()
+                 and all(row.split("/", 1)[0] in absent for row in missing), "arms have different workload inventories")
     if base == head:
         wire.require(staged["base"][0] == staged["head"][0], "A/A uses different release kit outputs")
     if preflight:
-        return {"base": base, "head": head, "workloads": len(staged["base"][1]),
+        return {"base": base, "head": head, "workloads": len(staged["head"][1]),
+                **({"missing_base": sorted(missing)} if missing else {}),
                 "kits": {name: staged[name][0] for name in staged}, "reservation": digest(reservation)}
     wire.utc(started_at)
     wire.require(socket.gethostname() == host, "physical pairs require the configured i9 host")
@@ -188,6 +194,10 @@ def acquire(plan, destination, *, preflight=False, started_at=None, expected_pla
         cross_place = {}
         core_std = {}
         for index, (case, (contract, identity)) in enumerate(cases.items()):
+            if case in missing:
+                samples[case] = {"contract": contract, "outcome": "invalid-oracle",
+                                 "reason": f"missing base kit for {case}"}
+                continue
             if case.startswith("frames/"):
                 frames[case] = contract
                 continue
@@ -201,15 +211,17 @@ def acquire(plan, destination, *, preflight=False, started_at=None, expected_pla
         frames_kit = request_kit(plan, request["arms"][name], "frames")
         observed = pair_frames.observe(frames_kit, output / "frames", env, cpu, min(place_cpus), siblings)
         samples |= {row: {"contract": contract} | observed[row] for row, contract in frames.items()}
-        cross_kit = request_kit(plan, request["arms"][name], "cross-place")
-        place_cpu = min(place_cpus)
-        cross_siblings = sibling_cpus((cpu, place_cpu))
-        observed = cross_place_bench.observe(
-            cross_kit, output / "cross-place", env, place_cpu=place_cpu,
-            activity=lambda arm: smt_activity(cross_siblings, f"cross-place/{arm}"))
-        samples |= {row: {"contract": contract} | observed[row] for row, contract in cross_place.items()}
-        observed = core_std_bench.observe(request_kit(plan, request["arms"][name], "core-std"), output / "core-std")
-        samples |= {row: {"contract": contract} | observed[row] for row, contract in core_std.items()}
+        if cross_place:
+            cross_kit = request_kit(plan, request["arms"][name], "cross-place")
+            place_cpu = min(place_cpus)
+            cross_siblings = sibling_cpus((cpu, place_cpu))
+            observed = cross_place_bench.observe(
+                cross_kit, output / "cross-place", env, place_cpu=place_cpu,
+                activity=lambda arm: smt_activity(cross_siblings, f"cross-place/{arm}"))
+            samples |= {row: {"contract": contract} | observed[row] for row, contract in cross_place.items()}
+        if core_std:
+            observed = core_std_bench.observe(request_kit(plan, request["arms"][name], "core-std"), output / "core-std")
+            samples |= {row: {"contract": contract} | observed[row] for row, contract in core_std.items()}
         arms[name] = {"kit_sha256": kit_id, "release_platform": "//tools/buck2:release", "samples": samples}
     result = {"schema": PAIR_SCHEMA, "lease": request["lease"], "base": base, "head": head,
               "mode": "aa" if base == head else "ab", "host": host, "boot": boot,

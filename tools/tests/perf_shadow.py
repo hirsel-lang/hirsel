@@ -147,12 +147,22 @@ class Masks(Admitted):
         self.assertEqual(result["recommendation"], "FULL")
         self.assertEqual(result["selected_diffs"], [])
 
-    def test_timeout_strike_and_retirement_never_enter_skipped_history(self):
+    def test_missing_workload_blocks_projection_and_preserves_policy(self):
+        def omit(index, pair):
+            for arm in pair["arms"].values():
+                del arm["samples"][fixture.ROW]
+
+        actual, pairs = self.record(omit)
+        result = self.compare(self.freeze(["core-std"]), actual, pairs)
+        self.assertEqual(actual["outcome"], "producer-failed")
+        self.assertEqual(actual["missing"], [fixture.ROW])
+        self.assertEqual(nightly.read_json(self.root / "admission.json", {}), self.origin["policy"])
+        self.assertIn("no complete comparison or pre-night snapshot", result["inconclusive_cases"])
+
+    def test_timeout_strike_never_enters_skipped_history(self):
         frozen = self.freeze(["core-std"])
 
         def fail(index, pair):
-            for arm in pair["arms"].values():
-                del arm["samples"][fixture.ROW]
             if index == 0:
                 pair["arms"]["head"]["samples"][ARENA] = fixture.sample(fixture.C1, outcome="timeout")
 
@@ -162,8 +172,6 @@ class Masks(Admitted):
             {"lease": pairs[0]["lease"], "arm": "head", "row": ARENA, "skipped": True}])
         diff = {tuple(d["path"]): d for d in result["field_diffs"]}
         self.assertNotIn("candidate", diff["record", "failures", ARENA])
-        self.assertEqual(diff["record", "retired", 0]["full"], fixture.ROW)
-        self.assertEqual(diff["policy", fixture.ROW]["candidate"], self.origin["policy"][fixture.ROW])
         self.assertEqual(result["historical"]["head"], BASE)
         self.assertEqual(result["reference_diffs"], [])
         timeout = self.compare(frozen, {"outcome": "timeout"}, [])
@@ -219,7 +227,8 @@ class Masks(Admitted):
         base = BASE
         for day in range(8, 11):
             night, head = f"2026-12-{day:02}", str(day - 7) * 40
-            files = windows(self.state, night, base, head, lambda i, p: p["arms"]["head"]["samples"].pop(ARENA))
+            files = windows(self.state, night, base, head, lambda i, p: p["arms"]["head"]["samples"].update(
+                {ARENA: fixture.sample(fixture.C1, outcome="invalid-oracle")}))
             record = nightly.summarize(self.state, night, base, head, "complete", files)
             base = head
         self.assertEqual(record["evicted"], [ARENA])

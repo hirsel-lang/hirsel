@@ -43,6 +43,14 @@ CROSS_PLACE_ROWS = {
 CROSS_PLACE_ARMS = ("tier0", "tier1", "public")
 # Core & stdlib rows time a Hirsel arm and a SOTA Rust arm in one sample: `wall` is their ratio.
 CORE_STD = "core-std/"
+KITS = ("awfy", "langarena", "frames", "cross-place", "core-std")
+
+
+def kit_inventory(pins, *, parent=False):
+    """Only an older AB parent can predate the two added families. HEAD always supplies the full inventory."""
+    added = {"cross-place", "core-std"} if parent else set()
+    wire.object_fields(pins, set(KITS) - added, added)
+    return [name for name in KITS if name in pins]
 
 
 def i9_host():
@@ -336,8 +344,8 @@ def _coverage(eligible, measurement=None):
     return coverage
 
 
-def _measure(pairs, eligible, failed, policy):
-    """Classify every eligible row of a complete night; updates `failed` and `policy` in place.
+def _measure(pairs, eligible, failed):
+    """Classify every eligible row of a complete night; updates `failed` in place.
 
     A suspect is over its bound in all five pairs. A metric over its bound in four of them is partial agreement:
     diagnostic evidence beside the suspects, never one of them."""
@@ -348,13 +356,11 @@ def _measure(pairs, eligible, failed, policy):
             for row, sample in pair["arms"][arm]["samples"].items():
                 samples.setdefault(row, []).append(sample)
     readings, compared, suspects, partial = {}, {}, [], []
-    evicted, stale, retired, struck = [], [], [], []
+    evicted, stale, struck = [], [], []
+    missing = {row for row in eligible.keys() | samples.keys() if len(samples.get(row, ())) != 2 * len(pairs)}
     for row, rules in eligible.items():
-        if row not in samples:
-            # The workload left the kit inventory: no arm of any window ran it.
-            retired.append(row)
-            policy.pop(row, None)
-            failed.pop(row, None)
+        # Missing inputs are a producer error. Only complete trials can change a workload's strike history.
+        if row in missing:
             continue
         if rules["environment"] != environment or any(s["contract"] != rules["contract"] for s in samples[row]):
             # A changed method is not a failing workload: it waits for qualify, without a strike.
@@ -383,9 +389,9 @@ def _measure(pairs, eligible, failed, policy):
     # A frame over budget in every window outranks a ratio drift of any size. Every suspect is kept.
     rank = lambda item: (item["kind"] != COUNT, -item["reading"], item["metric"])  # noqa: E731
     return {"readings": readings, "compared": compared, "suspects": sorted(suspects, key=rank),
-            "partial": sorted(partial, key=rank), "evicted": evicted, "stale": stale, "retired": retired,
-            "failed": struck, "measured": list(readings),
-            "uncovered": sorted(row for row in samples if row not in eligible)}
+            "partial": sorted(partial, key=rank), "evicted": evicted, "stale": stale, "retired": [], "missing": sorted(missing),
+            "failed": struck + sorted(missing), "measured": list(readings),
+            "uncovered": sorted(samples.keys() - eligible.keys() - missing)}
 
 
 def _comparable_run(history, tonight):
@@ -482,7 +488,8 @@ def summarize(state, night, base, head, outcome, files, *, reason=None, waits=()
         evidence = [pair["receipt_sha256"] for pair in pairs]
         if destination.exists():
             prior = read_json(destination, {})
-            wire.require((prior["base"], prior["head"], prior["outcome"], prior["pairs"]) ==
+            recorded = prior.get("acquisition_outcome", prior["outcome"])
+            wire.require((prior["base"], prior["head"], recorded, prior["pairs"]) ==
                          (base, head, outcome, evidence), "night already has a different result")
             if destination == history[-1]:
                 atomic_write_json(root / "latest.json", prior)
@@ -493,21 +500,28 @@ def summarize(state, night, base, head, outcome, files, *, reason=None, waits=()
         wire.require(base == (expected["head"] if expected else None),
                      "a night's base is the head of the last complete or rebased night")
         eligible, failed = eligibility(root, previous)
-        policy = read_json(root / "admission.json", {})
-        measurement = _measure(pairs, eligible, failed, policy) if outcome == "complete" else None
+        measurement = _measure(pairs, eligible, failed) if outcome == "complete" else None
         found = measurement or {"readings": {}, "compared": {}, "suspects": [], "partial": [], "evicted": [],
                                 "stale": [], "retired": []}
         readings = found["readings"]
+        acquisition = outcome
+        missing = found.get("missing", [])
+        if measurement and (missing or not readings):
+            outcome = "producer-failed"
+            reason = ("missing paired inputs: " + ", ".join(missing) if missing
+                      else "zero admitted comparisons across all windows")
         week = archive / f"{(day - timedelta(days=7)).isoformat()}.json"
         old = read_json(week, {})
         result = {"night": night, "base": base, "head": head, "outcome": outcome, "reason": reason, "pairs": evidence,
-                  "admitted": len(eligible) - len(found["evicted"]) - len(found["stale"]) - len(found["retired"]),
+                  "admitted": len(eligible), "missing": missing,
                   "measured": len(readings), "admitted_week_ago": old.get("admitted"), "failures": failed,
                   "evicted": found["evicted"], "stale": found["stale"], "retired": found["retired"],
                   "readings": readings, "compared": found["compared"], "suspects": found["suspects"],
                   "partial": found["partial"], "drift": [], "coverage": _coverage(eligible, measurement),
                   "waits": list(waits), "kits": kits}
-        if outcome == "complete":
+        if acquisition != outcome:
+            result["acquisition_outcome"] = acquisition
+        if measurement:
             result |= {"host": pairs[0]["host"], "environment": pairs[0]["environment"]}
             flagged = {item["metric"] for item in found["suspects"] + found["partial"]}
             result["drift"] = _drift(history, result, eligible, flagged)
@@ -515,8 +529,6 @@ def summarize(state, night, base, head, outcome, files, *, reason=None, waits=()
             result["cross_place"] = _cross_place(pairs, readings)
             result["core_std"] = _core_std(pairs, readings)
         retain_pairs(root, pairs)
-        if found["retired"]:
-            atomic_write_json(root / "admission.json", policy)
         atomic_write_json(destination, result)
         atomic_write_json(root / "latest.json", result)
         return result
