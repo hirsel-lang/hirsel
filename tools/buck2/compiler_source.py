@@ -94,19 +94,18 @@ def bundle_inputs(reads, root: pathlib.Path):
     directories = set(toolchain_packages(reads, root))
     helpers = hcfg.product(root / PRODUCT)["helpers"]
     directories.update(helper["package"] for helper in helpers.values() if "package" in helper)
+    std_manifest = "core/std/hirsel.hcfg"
+    reads.bytes(root / std_manifest)
+    sources = hcfg.read(root / std_manifest, "pkg_v1.Package")["sources"]
     paths = [
         "core/core/**/*.hirsel",
-        "core/std/hirsel.hcfg",
+        std_manifest,
         TOOLCHAIN_MANIFEST,
         "core/programs/runner/frame-schema.bin",
         "core/vendor/**",
     ]
     paths.extend(f"core/programs/{name}/hirsel.hcfg" for name in sorted(directories))
-    for directory in ("core/std", "core/programs/store", "core/programs/runner"):
-        manifest = f"{directory}/hirsel.hcfg"
-        reads.bytes(root / manifest)
-        sources = hcfg.read(root / manifest, "pkg_v1.Package")["sources"]
-        paths.extend(f"{directory}/{file}" for file, _ in sources)
+    paths.extend(f"core/std/{file}" for file, _ in sources)
     return paths, ["core/core/tests/**", "core/std/tests/**"], {PRODUCT: "//tools/toolchain-dist:product.hcfg"}
 
 

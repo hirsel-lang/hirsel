@@ -231,20 +231,6 @@ fn main() {
         *module = module.replace('.', "/");
     }
     let std = package(&std_root, "STD_SOURCES", &std_sources, &mut generated);
-    for (name, symbol) in [("store", "STORE_SOURCES"), ("runner", "RUNNER_SOURCES")] {
-        let directory = root.join("programs").join(name);
-        let manifest: pkg_v1::Package = manifest(&directory.join("hirsel.hcfg"));
-        generated.push_str(&format!("pub const {symbol}: &[(&str, &str, &str)] = &[\n"));
-        let mut sources = manifest.sources;
-        sources.sort_unstable();
-        for (file, module) in sources {
-            let path = directory.join(&file);
-            println!("cargo:rerun-if-changed={}", path.display());
-            let source = fs::read_to_string(path).unwrap();
-            generated.push_str(&format!("({file:?}, {module:?}, {source:?}),\n"));
-        }
-        generated.push_str("];\n");
-    }
     let frame_schema = root.join("programs/runner/frame-schema.bin");
     println!("cargo:rerun-if-changed={}", frame_schema.display());
     let schema = fs::read(frame_schema).unwrap();
