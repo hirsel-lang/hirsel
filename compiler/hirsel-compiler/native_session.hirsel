@@ -4,15 +4,35 @@ pub type Definition: key =
     | Helper(action: u8, ty: u32)
     | EntryWrapper
 
-pub type Input: key {
+type Digest = Inline[u32, 8]
+
+type Discovery {
+    environment: Digest,
+    body: Digest,
+    additions: List[(u8, u32)]
+}
+
+// Keep the proof inseparable from the exact IR it produced. A supplied
+// graph has no proof and must pass the full ordered IR comparison.
+pub opaque type Input {
     definition: Definition,
-    body: ir.Body
+    body: ir.Body,
+    discovery: Option[Discovery]
+}
+
+pub fn input(take name: Definition, take body: ir.Body) -> Input {
+    Input(definition: take name, body: take body, discovery: None)
+}
+
+pub fn input_body(row: Input) -> View[ir.Body] in row {
+    view row.body
 }
 
 pub type Inputs {
     object: bool,
     rows: List[Input],
     index: Map[u32, u64],
+    lowered: u64,
     reused: u64
 }
 
@@ -34,7 +54,7 @@ pub type Session {
 }
 
 fn inputs(object: bool) -> Inputs {
-    Inputs(object: object, rows: list.new(), index: map.new(), reused: 0)
+    Inputs(object: object, rows: list.new(), index: map.new(), lowered: 0, reused: 0)
 }
 
 pub fn session() -> Session {
@@ -57,54 +77,140 @@ fn definition(m: source.syntax.Module, n: u64, p: lower.Program, i: u64) -> Defi
     Named(unit: clone(m.units[int.widen(f.unit)].name), name: check.token_text(m, f.name))
 }
 
-// The Direct ABI is fixed for this process. Lower again to discover helpers and
-// capture the actual call, constant, literal-address and layout operands.
-fn previous(s: Session, object: bool, id: u32, input: Input) -> Option[(u64, member.Member)] {
-    if s.inputs.object != object {
-        return None
-    }
+// The Direct ABI is fixed for this process. Check the physical mode and
+// member identity on both kinds of hit, before following any references.
+fn previous(s: Session, object: bool, id: u32, name: Definition) -> Option[u64] {
+    if s.inputs.object != object { return None }
     let slot = option.copied(map.get(s.inputs.index, id))?
-    if s.inputs.rows[slot] != input {
-        return None
+    if s.inputs.rows[slot].definition != name { return None }
+    let Some(link) = view s.link else { return None }
+    let item = view link.members[slot + 1]
+    if item.header.origin == member.Function(id)
+        && item.header.target == member.X86_64Linux
+        && item.header.backend == member.DIRECT
+        && item.header.schema == member.SCHEMA {
+        return Some(slot)
     }
-    match view s.link {
-        Some(link) => {
-            // The start member precedes the compiled rows. Runtime members follow them.
-            let item = view link.members[slot + 1]
-            if item.header.origin == member.Function(id)
-                && item.header.target == member.X86_64Linux
-                && item.header.backend == member.DIRECT
-                && item.header.schema == member.SCHEMA {
-                return Some((slot, clone(item)))
-            }
-            None
-        }
-        None => None,
-    }
+    None
+}
+
+fn share(s: Session, mut batch: Batch, id: u32, old: u64, take row: Input) -> member.Member {
+    let slot = list.len(batch.next.rows)
+    let Input(definition: take name, discovery: take proof, ..) = take row
+    list.push(mut batch.shared, (slot, old))
+    list.push(mut batch.next.rows, Input(definition: take name, body: ir.empty(), discovery: take proof))
+    map.insert(mut batch.next.index, id, slot)
+    let Some(link) = view s.link else { fail("missing native member") }
+    clone(link.members[old + 1])
 }
 
 fn emit_member(
     s: Session,
     mut batch: Batch,
     id: u32,
-    take input: Input,
+    take row: Input,
 ) -> Result[member.Member, String] {
-    let slot = list.len(batch.next.rows)
-    let item = match previous(s, batch.next.object, id, input) {
-        Some((old, take hit)) => {
-            list.push(mut batch.shared, (slot, old))
-            let Input(definition: take name, ..) = take input
-            list.push(mut batch.next.rows, Input(definition: take name, body: ir.empty()))
-            take hit
-        }
-        None => {
-            let built = compile(input.body, id)?
-            list.push(mut batch.next.rows, clone(input))
-            take built
+    if let Some(old) = previous(s, batch.next.object, id, row.definition) {
+        if s.inputs.rows[old].body == row.body {
+            return Ok(share(s, mut batch, id, old, take row))
         }
     }
-    map.insert(mut batch.next.index, id, slot)
-    Ok(take item)
+    let built = compile(row.body, id)?
+    map.insert(mut batch.next.index, id, list.len(batch.next.rows))
+    // Compact the lowering scratch capacities before retaining this graph.
+    list.push(mut batch.next.rows, clone(row))
+    Ok(take built)
+}
+
+fn append_digest(mut buf: Bytes, d: Digest) {
+    for k in 0u64 .. 8 { list.put_word_le(mut buf, d[k]) }
+}
+
+// Planning can change a caller's ABI even when the checker reused its
+// body. Include every planned return word, borrowed header and cleanup mode.
+fn environment(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut marks: check.TypeMarks,
+) -> Digest {
+    let mut buf: Bytes = [0x53]
+    append_digest(mut buf, check.resolved_headers(m, c, mut marks))
+    list.push(mut buf, if p.unwind { 1u8 } else { 0u8 })
+    list.push(mut buf, if p.connections { 1u8 } else { 0u8 })
+    for i in 0u64 .. list.len(p.known) {
+        list.put_word_le(mut buf, p.header_counts[i])
+        list.put_word_le(mut buf, list.len(p.known[i]))
+        for word in p.known[i] {
+            list.put_word_le(mut buf, word.0)
+            list.put_word_le(mut buf, word.1)
+        }
+    }
+    check.digest_bytes(buf)
+}
+
+// Helper IDs follow the complete signature table, in first-discovery
+// order. Advance identically for new lowerings and replayed discoveries.
+fn extend(prefix: Digest, pair: (u8, u32)) -> Digest {
+    let mut buf: Bytes = [0x54]
+    append_digest(mut buf, prefix)
+    list.push(mut buf, pair.0)
+    list.put_word_le(mut buf, pair.1)
+    check.digest_bytes(buf)
+}
+
+fn reachable_member(
+    s: Session,
+    mut batch: Batch,
+    m: source.syntax.Module,
+    c: check.Checked,
+    id: u32,
+    mut p: lower.Program,
+    prefix: Digest,
+    mut marks: check.TypeMarks,
+) -> Result[member.Member, String] {
+    let i: u64 = int.widen(id)
+    let n = list.len(c.signatures)
+    let name = definition(m, n, p, i)
+    let key = if i < n {
+        check.resolved_body(m, c, i, mut marks)
+    } else if !p.unwind {
+        // Helpers are determined by action, type and the program tables.
+        // A finalizer can contain arbitrary code and always needs lowering.
+        Some(check.resolved_helper(c, p.helpers[i - n].1, mut marks))
+    } else {
+        None
+    }
+    if let Some(d) = key {
+        if let Some(old) = previous(s, batch.next.object, id, name) {
+            if let Some(proof) = view s.inputs.rows[old].discovery {
+                if proof.environment == prefix && proof.body == d {
+                    list.append(mut p.helpers, proof.additions)
+                    let row = Input(definition: take name, body: ir.empty(), discovery: Some(clone(proof)))
+                    return Ok(share(s, mut batch, id, old, take row))
+                }
+            }
+        }
+    }
+    let start = list.len(p.helpers)
+    batch.next.lowered += 1
+    let body = if i < n {
+        lower.function(m, c, i, mut p)?
+    } else {
+        lower.native_helper(m, c, i - n, mut p)?
+    }
+    let mut row = input(take name, take body)
+    if let Some(d) = key {
+        row.discovery = Some(Discovery(
+            environment: prefix,
+            body: d,
+            additions: clone(list.slice(p.helpers, start, list.len(p.helpers))),
+        ))
+    }
+    match emit_member(s, mut batch, id, take row) {
+        Ok(take item) => Ok(take item),
+        Error(why) => Error("@\(position_of(m, c, i)): \(why)"),
+    }
 }
 
 fn publish(

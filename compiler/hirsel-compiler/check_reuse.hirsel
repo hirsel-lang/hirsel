@@ -62,6 +62,7 @@ fn compute_body_key(
     collect_type_deps(m, c, mut idx, mut dc, sig.result, mut seen_rec, mut seen_sum)
 
     let mut nodes = BodyNodes(
+        structure: body_hash,
         first_token: token_of(m, f.body),
         exprs: list.new(),
         stmts: list.new(),
@@ -911,12 +912,12 @@ fn commit_session(
     c: Ctx,
     idx: RevIndex,
     live_names: List[String],
-    take captures: List[PendingCapture],
+    captures: List[PendingCapture],
 ) {
     let mut captured_map: Map[String, u64] = map.new()
     let mut built: List[CachedBody] = list.new()
     for i in 0u64 .. list.len(captures) {
-        if let Some(take entry) = capture_body(m, c, idx, clone(captures[i])) {
+        if let Some(take entry) = capture_body(m, c, idx, captures[i]) {
             map.insert(mut captured_map, clone(entry.key.name), list.len(built))
             list.push(mut built, take entry)
         }
@@ -968,6 +969,7 @@ fn round_with_session(
     mut c: Ctx,
     schemas: List[source.syntax.Range],
     mut s: Session,
+    mut bodies: List[Option[BodyNodes]],
 ) -> Result[(Option[u32], List[u32], RevisionDiagnosis), Refusal] {
     let (entry, constant_end) = round_headers(m, mut c, schemas)?
     let mut rev_idx = build_rev_index(m, c)
@@ -980,6 +982,7 @@ fn round_with_session(
     let mut reused_count = 0u64
     for i in 0u64 .. list.len(m.functions) {
         let f = m.functions[i]
+        list.push(mut bodies, None)
         let base = list.len(c.local_ty)
         list.push(mut local_base, int.narrow(base))
         if f.generics.len > 0 && !f.codec_value {
@@ -998,6 +1001,7 @@ fn round_with_session(
             }
         }
         if did_reuse {
+            bodies[i] = Some(take nodes)
             reused_count += 1
             list.push(mut reused_flags, true)
             list.push(
@@ -1066,7 +1070,11 @@ fn round_with_session(
         }
         round_tail(m, mut c, local_base, constant_end)?
         if !requested(c) {
-            commit_session(mut s, m, c, rev_idx, live_names, take captures)
+            commit_session(mut s, m, c, rev_idx, live_names, captures)
+            while let Some(take cap) = list.pop(mut captures) {
+                let PendingCapture(fn_index: i, nodes: take nodes, ..) = take cap
+                bodies[i] = Some(take nodes)
+            }
         }
     }
     let diag = RevisionDiagnosis(
@@ -1099,13 +1107,246 @@ pub fn check_session(
             replace(mut generic, no_instances()),
             own,
         )
-        let outcome = round_with_session(m, mut c, schemas, mut s)
+        let mut bodies: List[Option[BodyNodes]] = list.new()
+        let outcome = round_with_session(m, mut c, schemas, mut s, mut bodies)
         if !requested(c) {
             let (entry, local_base, diag) = outcome?
-            return Ok((finish(take c, entry, take local_base), diag))
+            let mut checked = finish(take c, entry, take local_base)
+            checked.body_nodes = take bodies
+            return Ok((take checked, diag))
         }
         instantiate(mut m, mut c.generic.instances)?
         tys = replace(mut c.tys, list.new())
         generic = replace(mut c.generic.instances, no_instances())
     }
+}
+
+// A fresh mark per key avoids clearing the entire type table per member.
+pub opaque type TypeMarks {
+    key: u64,
+    marks: List[u64]
+}
+
+pub fn type_marks(c: Checked) -> TypeMarks {
+    let mut marks: List[u64] = list.new()
+    list.fill(mut marks, list.len(c.tys), 0u64)
+    TypeMarks(key: 0, marks: take marks)
+}
+
+// The semantic key is relocatable. A lowered body also depends on the actual
+// IDs and literal addresses after replay. Keep the node walk request-local and
+// bind those resolved columns in the same structural order on hits and misses.
+pub fn resolved_body(
+    m: source.syntax.Module,
+    c: Checked,
+    i: u64,
+    mut seen: TypeMarks,
+) -> Option[Inline[u32, 8]] {
+    if i >= list.len(c.body_nodes) { return None }
+    let Some(nodes) = view c.body_nodes[i] else { return None }
+    let mut buf: Bytes = list.new()
+    seen.key += 1
+    put_u8(mut buf, 0x51)
+    put_digest(mut buf, nodes.structure)
+    put_u32(mut buf, c.local_base[i])
+    put_u64(mut buf, list.len(nodes.exprs))
+    for e in nodes.exprs {
+        let j: u64 = int.widen(e)
+        physical_type(mut buf, c, mut seen, c.types[j])
+        if c.kind[j] == CONSTANT && !c.constant[j] {
+            // Inline initializers can read checked nodes outside this body.
+            let k: u64 = int.widen(c.target[j])
+            if list.is_empty(c.const_words[k]) {
+                let x = m.constants[k].value
+                let source.syntax.Literal(..) = source.syntax.expr(m, x) else { return None }
+            }
+        }
+        put_u8(mut buf, c.kind[j])
+        if c.kind[j] == CALL_VALUE {
+            physical_type(mut buf, c, mut seen, c.target[j])
+        } else {
+            put_u32(mut buf, c.target[j])
+        }
+        put_bool(mut buf, c.constant[j])
+        put_u64(mut buf, c.bits[j])
+    }
+    put_u64(mut buf, list.len(nodes.stmts))
+    for s in nodes.stmts { put_u32(mut buf, c.binds[int.widen(s)]) }
+    put_u64(mut buf, list.len(nodes.pats))
+    for p in nodes.pats {
+        let j: u64 = int.widen(p)
+        physical_type(mut buf, c, mut seen, c.pat_ty[j])
+        put_u8(mut buf, c.pat_kind[j])
+        put_u32(mut buf, c.pat_target[j])
+        put_u64(mut buf, c.pat_bits[j])
+    }
+    put_u64(mut buf, list.len(nodes.pat_fields))
+    for k in nodes.pat_fields { put_u32(mut buf, c.pat_field[int.widen(k)]) }
+    put_u64(mut buf, list.len(nodes.args))
+    for a in nodes.args { put_u32(mut buf, c.arg_field[int.widen(a)]) }
+
+    // Lowering also reads literal pieces between format fields and the token
+    // before a pattern binding. Bind the complete block including those bytes.
+    let first = source.syntax.token(m, nodes.first_token)
+    if first.kind != source.lex.LBRACE { return None }
+    let mut depth = 1u64
+    for k in int.widen::[u32, u64](nodes.first_token) + 1 .. list.len(m.tokens) {
+        let t = m.tokens[k]
+        if t.kind == source.lex.LBRACE { depth += 1 }
+        if t.kind == source.lex.RBRACE {
+            depth -= 1
+            if depth == 0 {
+                list.append(mut buf, list.slice(m.source, int.widen(first.span.start), source.lex.end(t.span)))
+                return Some(digest_bytes(buf))
+            }
+        }
+    }
+    None
+}
+
+fn put_ids(mut buf: Bytes, ids: List[u32]) {
+    put_u64(mut buf, list.len(ids))
+    for id in ids { put_u32(mut buf, id) }
+}
+
+// Numeric type and symbol space shared by all native bodies. Bind declaration
+// order, physical layouts, borrowing and dispatch even for names no body calls
+// directly. These tables are built afresh by the checker for every request.
+pub fn resolved_headers(m: source.syntax.Module, c: Checked, mut seen: TypeMarks) -> Inline[u32, 8] {
+    let mut buf: Bytes = list.new()
+    put_u8(mut buf, 0x52)
+    seen.key += 1
+    put_u64(mut buf, list.len(c.tys))
+    put_u64(mut buf, list.len(m.units))
+    for u in m.units { put_str(mut buf, u.name) }
+    put_u64(mut buf, list.len(m.aliases))
+    for a in m.aliases {
+        put_str(mut buf, qualified_name(m, a.unit, a.name))
+        put_u8(mut buf, a.visibility)
+        hash_type_expr(mut buf, m, a.ty)
+    }
+    put_u64(mut buf, list.len(m.functions))
+    for f in m.functions {
+        put_str(mut buf, qualified_name(m, f.unit, f.name))
+        put_u32(mut buf, f.generics.len)
+        match f.result {
+            Some(t) => {
+                put_u8(mut buf, 1)
+                hash_type_expr(mut buf, m, t)
+            }
+            None => put_u8(mut buf, 0),
+        }
+    }
+    put_u64(mut buf, list.len(c.signatures))
+    for sig in c.signatures {
+        put_u64(mut buf, list.len(sig.params))
+        for t in sig.params { physical_type(mut buf, c, mut seen, t) }
+        list.append(mut buf, sig.modes)
+        physical_type(mut buf, c, mut seen, sig.result)
+    }
+    put_u64(mut buf, list.len(m.records))
+    for r in m.records {
+        put_str(mut buf, qualified_name(m, r.unit, r.name))
+        put_u32(mut buf, r.fields.start)
+        put_u32(mut buf, r.fields.len)
+        put_bool(mut buf, r.is_resource)
+        put_bool(mut buf, r.is_scoped)
+        match r.finalizer {
+            Some(_) => put_u8(mut buf, 1),
+            None => put_u8(mut buf, 0),
+        }
+    }
+    put_u64(mut buf, list.len(m.sums))
+    for x in m.sums {
+        put_str(mut buf, qualified_name(m, x.unit, x.name))
+        put_bool(mut buf, x.is_scoped)
+        put_u32(mut buf, x.variants.start)
+        put_u32(mut buf, x.variants.len)
+    }
+    put_u64(mut buf, list.len(m.variants))
+    for v in m.variants {
+        put_tok(mut buf, m, v.name)
+        put_u32(mut buf, v.fields.start)
+        put_u32(mut buf, v.fields.len)
+    }
+    put_u64(mut buf, list.len(c.field_ty))
+    for t in c.field_ty { physical_type(mut buf, c, mut seen, t) }
+    put_u64(mut buf, list.len(m.fields))
+    for f in m.fields {
+        put_tok(mut buf, m, f.name)
+        hash_type_expr(mut buf, m, f.ty)
+    }
+    put_u64(mut buf, list.len(m.constants))
+    for k in 0u64 .. list.len(m.constants) {
+        let d = m.constants[k]
+        put_str(mut buf, qualified_name(m, d.unit, d.name))
+        let at: u64 = int.widen(d.value.index)
+        physical_type(mut buf, c, mut seen, c.types[at])
+        put_u8(mut buf, c.kind[at])
+        put_u64(mut buf, c.bits[at])
+        hash_expr_structure(mut buf, m, d.value)
+        put_u64(mut buf, list.len(c.const_words[k]))
+        for word in c.const_words[k] { put_u64(mut buf, word) }
+    }
+    put_ids(mut buf, c.finalizer_self)
+    put_u64(mut buf, list.len(c.local_ty))
+    for t in c.local_ty { physical_type(mut buf, c, mut seen, t) }
+    for b in c.local_mut { put_bool(mut buf, b) }
+    put_u64(mut buf, list.len(c.lifted))
+    for l in c.lifted {
+        put_u32(mut buf, l.first)
+        physical_type(mut buf, c, mut seen, l.ty)
+        put_ids(mut buf, l.captures)
+        put_ids(mut buf, l.writes)
+    }
+    put_u64(mut buf, list.len(c.called))
+    for pair in c.called {
+        put_u32(mut buf, pair.0)
+        physical_type(mut buf, c, mut seen, pair.1)
+    }
+    put_u64(mut buf, c.static_count)
+    list.append(mut buf, c.statics)
+    digest_bytes(buf)
+}
+
+// Replay interns composite types on demand, so two otherwise identical
+// revisions may assign unrelated expression types different numbers.
+// Bind the ID and the full row of each type reached from this key. Nominal
+// rows lead into the field and variant tables bound in resolved_headers.
+fn physical_type(mut buf: Bytes, c: Checked, mut seen: TypeMarks, t: u32) {
+    put_u32(mut buf, t)
+    let i: u64 = int.widen(t)
+    if i < types.FIRST_COMPOSITE || i >= list.len(c.tys) { return }
+    if seen.marks[i] == seen.key {
+        put_u8(mut buf, 0)
+        return
+    }
+    seen.marks[i] = seen.key
+    put_u8(mut buf, 1)
+    put_str(mut buf, types.row_key(c.tys[i]))
+    match c.tys[i] {
+        types.Fixed | types.Formal(..) | types.RecordOf(_) | types.SumOf(_)
+        | types.RegionParam | types.CompactRef(..) | types.FrozenBuffer => {}
+        types.Applied(base: a, args: b) | types.MapOf(k: a, v: b)
+        | types.ResultOf(ok: a, err: b) | types.TupleOf(head: a, rest: b)
+        | types.CallableOf(params: a, result: b, ..) => {
+            physical_type(mut buf, c, mut seen, a)
+            physical_type(mut buf, c, mut seen, b)
+        }
+        types.ServedOf(e) | types.CallOf(e) | types.StaticFnOf(e) | types.ViewParamOf(e)
+        | types.SenderOf(e) | types.ReceiverOf(e) | types.SharedOf(e) | types.CellOf(e)
+        | types.BoxOf(e) | types.ArcOf(e) | types.ClientOf(e) | types.InboxOf(e)
+        | types.TaskOf(e) | types.LatestOf(e) | types.PublisherOf(e) | types.ReaderOf(e)
+        | types.ListOf(e) | types.DequeOf(e) | types.ColumnsOf(e) | types.SimdOf(lane: e, ..)
+        | types.InlineOf(element: e, ..) | types.OptionOf(e) | types.OptionViewOf(payload: e, ..) => {
+            physical_type(mut buf, c, mut seen, e)
+        }
+    }
+}
+
+pub fn resolved_helper(c: Checked, ty: u32, mut seen: TypeMarks) -> Inline[u32, 8] {
+    let mut buf: Bytes = [0x55]
+    seen.key += 1
+    physical_type(mut buf, c, mut seen, ty)
+    digest_bytes(buf)
 }
