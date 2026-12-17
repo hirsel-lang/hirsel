@@ -73,17 +73,20 @@ fn sdk_app_selection_rejects_numeric_length_order_and_duplicate_metadata_substit
 }
 
 #[test]
-fn sdk_app_reopen_reuses_the_committed_request_and_conflicts_before_changed_dispatch() {
+fn sdk_app_lost_issue_reuses_one_request_and_never_dispatches_before_commit_or_on_conflict() {
     use app::{Answer::*, Ask::*, CallError::*, Id, Intent, Journal, Record, call};
     type Choice = (&'static str, &'static str, u64);
     type Saved = Record<u8, Choice>;
-    struct Disk<'a>(&'a std::cell::RefCell<Option<Saved>>);
+    struct Disk<'a> {
+        row: &'a std::cell::RefCell<Option<Saved>>,
+        full: bool,
+    }
     impl Journal<u8, Choice> for Disk<'_> {
         type Error = &'static str;
         fn begin(&mut self, op: Id, intent: &Intent<u8, Choice>) -> Result<Saved, Self::Error> {
             assert_eq!(op, [7; 16]);
             Ok(self
-                .0
+                .row
                 .borrow_mut()
                 .get_or_insert_with(|| Record {
                     intent: intent.clone(),
@@ -93,20 +96,28 @@ fn sdk_app_reopen_reuses_the_committed_request_and_conflicts_before_changed_disp
         }
         fn issued(&mut self, op: Id, id: Id) -> Result<(), Self::Error> {
             assert_eq!(op, [7; 16]);
+            if self.full {
+                return Err("disk full");
+            }
             assert_eq!(
-                self.0.borrow_mut().as_mut().unwrap().request.replace(id),
+                self.row.borrow_mut().as_mut().unwrap().request.replace(id),
                 None
             );
             Ok(())
         }
     }
     let disk = std::cell::RefCell::new(None::<Saved>);
+    let reopen = || Disk {
+        row: &disk,
+        full: false,
+    };
     let intent = Intent {
         grant: 1,
         selection: ("api", "read", 12),
         args: vec![42],
     };
     let mut issues = 0;
+    let mut issued = BTreeMap::new();
     let mut writes = BTreeMap::new();
     let mut operator = |ask: app::Ask<'_, u8, Choice>| match ask {
         AppIssueAsk(grant, op, selection, args) => {
@@ -116,7 +127,13 @@ fn sdk_app_reopen_reuses_the_committed_request_and_conflicts_before_changed_disp
             );
             assert_eq!(disk.borrow().as_ref().unwrap().intent, intent);
             issues += 1;
-            Ok(AppRequestAnswer(vec![9; 16]))
+            match issued.get(&op) {
+                Some(id) => Ok(AppRequestAnswer(Vec::clone(id))),
+                None => {
+                    issued.insert(op, vec![9; 16]);
+                    Err(Uncertain("issue reply lost"))
+                }
+            }
         }
         AppDispatchAsk(grant, selection, id, args) => {
             assert_eq!(
@@ -132,7 +149,34 @@ fn sdk_app_reopen_reuses_the_committed_request_and_conflicts_before_changed_disp
         }
     };
     assert_eq!(
-        call(&mut Disk(&disk), &mut operator, [7; 16], &intent),
+        call(&mut reopen(), &mut operator, [7; 16], &intent),
+        Err(Uncertain("issue reply lost"))
+    );
+    assert_eq!(disk.borrow().as_ref().unwrap().request, None);
+    let changed = Intent {
+        args: vec![43],
+        ..intent.clone()
+    };
+    assert_eq!(
+        call(
+            &mut reopen(),
+            |_| panic!("changed intent reached issue"),
+            [7; 16],
+            &changed
+        ),
+        Err(ConflictClass)
+    );
+    let mut full = Disk {
+        full: true,
+        ..reopen()
+    };
+    assert_eq!(
+        call(&mut full, &mut operator, [7; 16], &intent),
+        Err(Storage("disk full"))
+    );
+    assert_eq!(disk.borrow().as_ref().unwrap().request, None);
+    assert_eq!(
+        call(&mut reopen(), &mut operator, [7; 16], &intent),
         Err(Uncertain("reply lost"))
     );
     for changed in [
@@ -148,25 +192,23 @@ fn sdk_app_reopen_reuses_the_committed_request_and_conflicts_before_changed_disp
             selection: ("api", "read", 13),
             ..intent.clone()
         },
-        Intent {
-            args: vec![43],
-            ..intent.clone()
-        },
+        changed,
     ] {
         assert_eq!(
             call(
-                &mut Disk(&disk),
+                &mut reopen(),
                 |_| panic!("changed intent reached operator"),
                 [7; 16],
                 &changed
             ),
-            Err(Conflict)
+            Err(ConflictClass)
         );
     }
     assert_eq!(
-        call(&mut Disk(&disk), &mut operator, [7; 16], &intent).unwrap(),
+        call(&mut reopen(), &mut operator, [7; 16], &intent).unwrap(),
         [86]
     );
-    assert_eq!(issues, 1);
+    assert_eq!(issues, 3);
+    assert_eq!(issued, BTreeMap::from([([7; 16], vec![9; 16])]));
     assert_eq!(writes, BTreeMap::from([([9; 16], vec![86])]));
 }

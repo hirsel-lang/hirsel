@@ -80,7 +80,7 @@ export interface AppIntent {
 }
 
 export interface AppJournal {
-  /** Atomically insert if absent and return the durable record for this caller operation. */
+  /** Atomically insert if absent. Always return the original durable record, even on conflict. */
   begin(operation: Uint8Array, intent: AppIntent): Promise<{intent: AppIntent; request: Uint8Array | null}>;
   /** Commit before resolving. Refuse replacement of a previously saved request. */
   issued(operation: Uint8Array, request: Uint8Array): Promise<void>;
@@ -90,6 +90,13 @@ export type AppAsk =
   | {tag: 'AppIssueAsk'; values: [AppGrant, Uint8Array, AppSelection, Uint8Array]}
   | {tag: 'AppDispatchAsk'; values: [AppGrant, AppSelection, Uint8Array, Uint8Array]};
 export type AppOperator = (ask: AppAsk) => Promise<{tag: 'AppRequestAnswer' | 'AppResultAnswer'; value: Uint8Array}>;
+
+export class ConflictClass extends Error {
+  constructor() {
+    super('App operation already bound to a different intent');
+    this.name = 'ConflictClass';
+  }
+}
 
 function sameScope(a: AppScope, b: AppScope): boolean {
   const x = a.release, y = b.release;
@@ -123,7 +130,7 @@ export async function callApp(
   const {grant, selection, args} = input;
   if (!valid(selection) || !name(selection.scope.member)) throw new Error('InvalidBinding');
   const saved = await journal.begin(op.slice(), structuredClone(input));
-  if (!sameIntent(input, saved.intent)) throw new Error('Conflict');
+  if (!sameIntent(input, saved.intent)) throw new ConflictClass();
   let request: Uint8Array;
   if (saved.request === null) {
     const answer = await operator({tag: 'AppIssueAsk', values: structuredClone([grant, op, selection, args])});

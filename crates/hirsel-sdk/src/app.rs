@@ -106,7 +106,8 @@ pub struct Record<G, S> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CallError<E> {
-    Conflict,
+    /// The caller operation is already bound to another intent.
+    ConflictClass,
     InvalidAnswer,
     Storage(E),
     Refused(E),
@@ -119,6 +120,7 @@ pub trait Journal<G, S> {
     type Error;
 
     /// Atomically insert the intent if absent and return the persisted record.
+    /// On collision return the original intent so call can classify a conflict.
     fn begin(&mut self, operation: Id, intent: &Intent<G, S>) -> Result<Record<G, S>, Self::Error>;
     /// Commit the request to that operation, refusing a different prior ID.
     fn issued(&mut self, operation: Id, request: Id) -> Result<(), Self::Error>;
@@ -146,7 +148,7 @@ pub fn call<G: Eq, S: Eq, J: Journal<G, S>>(
         .begin(operation, intent)
         .map_err(CallError::Storage)?;
     if saved.intent != *intent {
-        return Err(CallError::Conflict);
+        return Err(CallError::ConflictClass);
     }
     let Intent {
         grant,

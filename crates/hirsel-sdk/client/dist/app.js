@@ -105,6 +105,15 @@ export function selectOffer(member, offers, wanted) {
  * @typedef {(ask: AppAsk) => Promise<{tag: 'AppRequestAnswer' | 'AppResultAnswer'; value: Uint8Array}>} AppOperator
  */
 /**
+ * @extends {Error}
+ */
+export class ConflictClass extends Error {
+    constructor() {
+        super('App operation already bound to a different intent');
+        this.name = 'ConflictClass';
+    }
+}
+/**
  * @param {AppScope} a
  * @param {AppScope} b
  * @returns {boolean}
@@ -155,7 +164,7 @@ export async function callApp(journal, operator, operation, intent) {
         throw new Error('InvalidBinding');
     const saved = await journal.begin(op.slice(), structuredClone(input));
     if (!sameIntent(input, saved.intent))
-        throw new Error('Conflict');
+        throw new ConflictClass();
     /**
      * @type {Uint8Array}
      */

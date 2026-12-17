@@ -128,7 +128,7 @@ test('native reply reads respect view offsets, payload boundaries and truncated 
   assert.deepEqual(events, [...payloads, ...payloads, 'invalid']);
 });
 
-const {callApp, selectOffer} = await import(join(sdk.dir, 'app.js'));
+const {callApp, ConflictClass, selectOffer} = await import(join(sdk.dir, 'app.js'));
 const bytes16 = n => new Uint8Array(16).fill(n);
 const session = {issuer: bytes16(1), caller: bytes16(2), session: bytes16(3), grant: bytes16(4), until_ms: high};
 const scope = {
@@ -187,34 +187,50 @@ test('App dispatch after a lost reply and restart cannot mint a second request o
   ]) {
     const changed = structuredClone(input);
     change(changed);
-    await assert.rejects(callApp(reopen(records), operator, operation, changed), /Conflict/);
+    await assert.rejects(callApp(reopen(records), operator, operation, changed), ConflictClass);
   }
   assert.deepEqual(await callApp(reopen(records), operator, operation, input), Uint8Array.of(82));
   assert.deepEqual(asks, ['AppIssueAsk', 'AppDispatchAsk', 'AppDispatchAsk']);
   assert.deepEqual([...receipts.keys()], [request.toString()]);
 });
 
-test('App issue recovery keeps the operation and stops before dispatch on malformed IDs or failed persistence', async () => {
+test('App lost issuance recovers the first request and cannot dispatch on conflict, malformed ID or failed commit', async () => {
   const records = new Map(), op = bytes16(13), input = intent('one');
-  const sent = [];
-  const issue = async ({tag, values}) => {
-    assert.equal(tag, 'AppIssueAsk');
+  const issued = new Map(), sent = [];
+  const operator = async ({tag, values}) => {
+    const saved = records.get(op.toString());
+    assert.deepEqual(saved.intent, input);
+    sent.push(tag);
+    if (tag === 'AppDispatchAsk') {
+      const request = issued.get(op.toString());
+      assert.deepEqual(saved.request, request);
+      assert.deepEqual(values, [session, input.selection, request, input.args]);
+      return {tag: 'AppResultAnswer', value: Uint8Array.of(5)};
+    }
     assert.deepEqual(values, [session, op, input.selection, input.args]);
-    sent.push(values[1]);
-    if (sent.length === 1) throw new Error('lost issue reply');
-    return {tag: 'AppRequestAnswer', value: sent.length === 2 ? bytes16(1).slice(1) : bytes16(14)};
+    const operation = values[1].toString();
+    if (!issued.has(operation)) {
+      issued.set(operation, bytes16(14 + issued.size));
+      throw new Error('lost issue reply');
+    }
+    const id = issued.get(operation);
+    return {tag: 'AppRequestAnswer', value: sent.length === 2 ? id.slice(1) : id};
   };
-  await assert.rejects(callApp(reopen(records), issue, op, input), /lost issue reply/);
-  await assert.rejects(callApp(reopen(records), issue, op, input), /InvalidAppId/);
+  await assert.rejects(callApp(reopen(records), operator, op, input), /lost issue reply/);
+  assert.equal(records.get(op.toString()).request, null);
+  await assert.rejects(callApp(reopen(records), operator, op, {...input, args: Uint8Array.of(6)}), ConflictClass);
+  await assert.rejects(callApp(reopen(records), operator, op, input), /InvalidAppId/);
   const broken = {...reopen(records), async issued() { throw new Error('disk full'); }};
-  await assert.rejects(callApp(broken, issue, op, input), /disk full/);
-  const result = await callApp(reopen(records), async ask => {
-    if (ask.tag === 'AppIssueAsk') return issue(ask);
-    assert.deepEqual(ask.values[2], bytes16(14));
-    return {tag: 'AppResultAnswer', value: Uint8Array.of(5)};
-  }, op, input);
+  await assert.rejects(callApp(broken, operator, op, input), /disk full/);
+  assert.equal(records.get(op.toString()).request, null);
+  const journal = reopen(records);
+  const result = await callApp({...journal, async issued(operation, request) {
+    await Promise.resolve();
+    await journal.issued(operation, request);
+  }}, operator, op, input);
   assert.deepEqual(result, Uint8Array.of(5));
-  assert.deepEqual(sent, [op, op, op, op]);
+  assert.deepEqual(issued, new Map([[op.toString(), bytes16(14)]]));
+  assert.deepEqual(sent, [...Array(4).fill('AppIssueAsk'), 'AppDispatchAsk']);
 });
 
 test('App keys sharing a callable cannot inherit sibling consent or authority claimed by the payload', async () => {

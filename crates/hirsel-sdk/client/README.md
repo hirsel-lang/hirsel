@@ -118,8 +118,10 @@ Supply the authenticated grant separately from argument bytes. The operator
 accepts the tagged asks and returns the corresponding answer or rejects with
 the original refusal, conflict or transport error. Use a distinct 16-byte
 caller operation for each intentional call. Journal `begin` must atomically
-save the operation and full intent if absent and return the persisted row
-with a null request until issuance succeeds. Journal `issued` must durably
+save the operation and full intent if absent and return the original row
+with a null request until issuance succeeds. If the grant, selection or
+arguments changed, `callApp` throws `ConflictClass` before contacting the
+operator. Journal `issued` must durably
 bind the 16-byte Platform request before resolving. Serialize updates per
 operation and never replace a binding or treat a failed read as absence.
 

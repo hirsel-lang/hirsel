@@ -42,7 +42,7 @@ export interface AppIntent {
     args: Uint8Array;
 }
 export interface AppJournal {
-    /** Atomically insert if absent and return the durable record for this caller operation. */
+    /** Atomically insert if absent. Always return the original durable record, even on conflict. */
     begin(operation: Uint8Array, intent: AppIntent): Promise<{
         intent: AppIntent;
         request: Uint8Array | null;
@@ -61,6 +61,9 @@ export type AppOperator = (ask: AppAsk) => Promise<{
     tag: 'AppRequestAnswer' | 'AppResultAnswer';
     value: Uint8Array;
 }>;
+export declare class ConflictClass extends Error {
+    constructor();
+}
 /** Resume with the original operation, including when either reply was lost.
  * The authenticated operator must reject on refusal, conflict or uncertainty. */
 export declare function callApp(journal: AppJournal, operator: AppOperator, operation: Uint8Array, intent: AppIntent): Promise<Uint8Array>;
