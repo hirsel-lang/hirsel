@@ -21,6 +21,52 @@ fn runtime_fails(t: u8) -> bool {
     }
 }
 
+// A field can contain both a directly fallible handle and edges to
+// other declared rows. A zero-length array discards its entire subtree,
+// including just one arm of a map. Walk the validated prefix encoding
+// with an explicit stack and retain only the reachable dependencies.
+fn drop_dependencies(raw: Bytes, field: Span, mut deps: List[u32], mut d: Debit) -> Result[bool, AdmissionError] {
+    let mut at = field.start
+    let mut stack: List[(u8, u64, bool)] = list.new()
+    let mut space = growth()
+    let mut fails = false
+    loop {
+        let kind = raw[at]
+        at += 1
+        if kind == 3 || kind == 7 || kind == 11 || kind == 13 || kind == 15 || kind == 16 ||
+            kind == 17 || kind == 19 || kind == 22 || kind == 30 || kind == 32 {
+            reserve_rows(mut d, mut space, 1, 24)?
+            list.push(mut stack, (kind, list.len(deps), fails))
+            continue
+        }
+        if kind == 0 || kind == 12 || kind == 23 {
+            let item = raw[at]
+            at += 1
+            if kind == 12 && (item == 0 || item == 2 || item == 16) { fails = true }
+        } else if kind != 14 && kind != 20 && kind != 24 && kind != 25 {
+            let target = index(raw, mut at)?
+            if kind == 9 { fails = true }
+            if kind == 1 || kind == 2 || kind == 4 || kind == 5 || kind == 21 {
+                list.push(mut deps, target)
+            }
+        }
+        loop {
+            let Some((parent, before, earlier)) = list.pop(mut stack) else {
+                d.decoded -= space.capacity*24
+                return Ok(fails)
+            }
+            space.len -= 1
+            if parent == 13 { break }
+            let mut retain = parent == 3 || parent == 22
+            if parent == 7 { retain = word64(raw, mut at)? != 0 }
+            if !retain {
+                list.truncate(mut deps, before)
+                fails = earlier
+            }
+        }
+    }
+}
+
 fn fallible_drop(raw: Bytes, m: Module, root: u32, mut d: Debit) -> Result[bool, AdmissionError] {
     let n = list.len(m.tables.shapes)
     charge(mut d, n*5)?
@@ -31,43 +77,23 @@ fn fallible_drop(raw: Bytes, m: Module, root: u32, mut d: Debit) -> Result[bool,
     while let Some(id) = list.pop(mut pending) {
         let row = view m.tables.shapes[int.widen(id)]
         if option.is_some(row.hooks[0]) { return Ok(true) }
-        let mut cursor = 0u64
+        let held = d.decoded
+        charge(mut d, list.len(row.refs)*4)?
+        let mut deps: List[u32] = list.with_capacity(list.len(row.refs))
         for field in row.field_ranges {
-            let mut end = field.end
-            let mut start = field.start
-            while raw[start] == 3 || raw[start] == 7 || raw[start] == 22 {
-                if raw[start] == 7 {
-                    end -= 8
-                    let len: u64 = list.word_le(raw, end)
-                    if len == 0 {
-                        start = end
-                        break
-                    }
-                }
-                start += 1
-            }
-            if start == end { continue }
-            let t = raw[start]
-            if t == 9 || (t == 12 && (raw[start+1] == 0 || raw[start+1] == 2 || raw[start+1] == 16)) {
-                return Ok(true)
-            }
-            if t != 1 && t != 2 && t != 4 && t != 5 && t != 13 && t != 21 { continue }
-            while cursor < list.len(row.refs) && row.refs[cursor].start < end {
-                let r = view row.refs[cursor]
-                cursor += 1
-                if r.start < start || r.kind != LayoutRef { continue }
-                let k: u64 = int.widen(r.id)
-                if seen[k] == 0 {
-                    seen[k] = 1
-                    list.push(mut pending, r.id)
-                }
+            if drop_dependencies(raw, field, mut deps, mut d)? { return Ok(true) }
+        }
+        for child in deps {
+            let k: u64 = int.widen(child)
+            if seen[k] == 0 {
+                seen[k] = 1
+                list.push(mut pending, child)
             }
         }
+        d.decoded = held
     }
-    d.decoded -= n*5
     Ok(false)
 }
-
 fn instruction_can_fail(raw: Bytes, b: LocalBody, inst: Instruction) -> bool {
     let r = view inst.operands.refs
     let t = inst.opcode
@@ -82,11 +108,15 @@ fn instruction_can_fail(raw: Bytes, b: LocalBody, inst: Instruction) -> bool {
     t == 31 || t == 58 || t == 37 || t == 49
 }
 
-fn can_fail(raw: Bytes, m: Module, b: LocalBody, inst: Instruction, mut d: Debit) -> Result[bool, AdmissionError] {
+fn can_fail(raw: Bytes, m: Module, b: LocalBody, inst: Instruction, mut cache: Map[u32, bool], mut d: Debit) -> Result[bool, AdmissionError] {
     if inst.opcode == 31 || inst.opcode == 58 {
         let index = if inst.opcode == 31 { 1u64 } else { 2u64 }
+        let id = inst.operands.refs[index].id
+        if let Some(hit) = map.get(cache, id) { return Ok(hit) }
+        charge(mut d, 16)?
         let held = d.decoded
-        let fails = fallible_drop(raw, m, inst.operands.refs[index].id, mut d)?
+        let fails = fallible_drop(raw, m, id, mut d)?
+        map.insert(mut cache, id, fails)
         d.decoded = held
         return Ok(fails)
     }
@@ -101,7 +131,10 @@ fn check_scopes(raw: Bytes, m: Module, b: LocalBody, mut d: Debit) -> Result[(),
     }
     if !active { return Ok(()) }
     let n = list.len(b.blocks)
-    charge(mut d, n*24)?
+    let held = d.decoded
+    let mut cache: Map[u32, bool] = map.new()
+    charge(mut d, n*16)?
+    charge(mut d, n*8)?
     let mut depths = absent_ids(n)
     let mut pending: List[u64] = list.with_capacity(n)
     send_depth(mut depths, mut pending, 0, 0)?
@@ -114,7 +147,7 @@ fn check_scopes(raw: Bytes, m: Module, b: LocalBody, mut d: Debit) -> Result[(),
             let inst = view b.instructions[i]
             if let Some(target) = fail_target(b, inst) {
                 send_depth(mut depths, mut pending, target, level)?
-            } else if level != 0 && can_fail(raw, m, b, inst, mut d)? {
+            } else if level != 0 && can_fail(raw, m, b, inst, mut cache, mut d)? {
                 return Error(scope_error())
             }
             if inst.opcode != 17 { continue }
@@ -143,6 +176,6 @@ fn check_scopes(raw: Bytes, m: Module, b: LocalBody, mut d: Debit) -> Result[(),
         }
         if !sent && term.opcode != 4 && level != 0 { return Error(scope_error()) }
     }
-    d.decoded -= n*24
+    d.decoded = held
     Ok(())
 }

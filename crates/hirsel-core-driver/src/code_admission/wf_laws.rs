@@ -708,6 +708,7 @@ fn f2 = n2 g2 extern
 
 #[test]
 fn admission_requires_a_charge_in_a_counted_guest_loop() {
+    parity::nested_drops();
     parity::operations();
     let entry = "app@1/main/entry";
     let source = r#"core v1

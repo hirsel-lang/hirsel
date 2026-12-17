@@ -424,3 +424,37 @@ b3:
         (&wider.replace("4617", "8208"), ""),
     ]);
 }
+
+pub(super) fn nested_drops() {
+    let source = r#"core v1
+type t0 = own "app@1/main/Holder" { inner: map u64 held }
+sig g0 = (&take t0) -> ()
+sig g1 = (u64) -> (bool, u64)
+sig g2 = () -> ()
+inst n0 = app@1/main/clean [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 : t0
+b0(v0: ptr(place t0)):
+  step
+  address a0
+  v1: u64 = const 8
+  v2: bool, v3: u64 = call rt.step_enter g1 (v1)
+  branch v2, b1, b2
+b1:
+  drop a0 t0
+  call rt.step_leave g2 ()
+  return
+b2:
+  drop a0 t0
+  return
+}
+"#;
+    let refused = "unbalanced local step scope";
+    parity_laws(&[
+        (source, refused),
+        (&source.replace("map u64 held", "map u64 u64"), ""),
+        (&source.replace("map u64 held", "seq array 0 held"), ""),
+        (&source.replace("map u64 held", "seq array 1 held"), refused),
+        (&source.replace("map u64 held", "map u64 seq held"), refused),
+    ]);
+}
