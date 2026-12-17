@@ -152,7 +152,7 @@ impl<'a> Frames<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn requirements(
-        &self,
+        &mut self,
         member: &crate::prepared::Member,
         identity: &Identity,
         recipe: &Recipe,
@@ -161,9 +161,14 @@ impl<'a> Frames<'a> {
         seen_tags: &mut [u8; engine::ROW],
         first_engine_err: &mut Option<AdmissionError>,
     ) -> Result<(), AdmissionError> {
+        let mut row = self.requirements.as_ref().map(|_| [0; engine::ROW]);
         for &code in &member.requirements {
+            let req = engine::Requirement::from_code(code)?;
+            if let Some(row) = row.as_mut() {
+                req.insert(row);
+            }
             check_requirement(
-                engine::Requirement::from_code(code)?,
+                req,
                 identity,
                 recipe,
                 budget,
@@ -171,6 +176,9 @@ impl<'a> Frames<'a> {
                 seen_tags,
                 first_engine_err,
             )?;
+        }
+        if let (Some(rows), Some(row)) = (&mut self.requirements, row) {
+            rows.push(row);
         }
         Ok(())
     }

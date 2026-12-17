@@ -517,6 +517,15 @@ fn registered_with_limits(
     fixture: &Fixture,
     limits: AdmissionLimits,
 ) -> Result<u64, AdmissionError> {
+    registered_work(harness, passes, fixture, limits).map(|work| work.0)
+}
+
+fn registered_work(
+    harness: &Harness,
+    passes: &Verdicts,
+    fixture: &Fixture,
+    limits: AdmissionLimits,
+) -> Result<(u64, u64), AdmissionError> {
     thread::scope(|scope| {
         let host = scope.spawn(|| {
             let mut connection = ControlConnection::accept(&harness.control).unwrap();
@@ -537,11 +546,37 @@ fn registered_with_limits(
                 admitted.release().root(),
                 Recipe::hash(&fixture.recipe.encode())
             );
-            Ok(crate::meter::trace::work("admission body WF checks"))
+            Ok((
+                crate::meter::trace::work("admission body WF checks"),
+                crate::meter::trace::work("admission packs reused"),
+            ))
         });
         fixture.send(&mut UnixStream::connect(harness.root.path().join("control")).unwrap());
         host.join().unwrap()
     })
+}
+
+fn pack_fixture(fixture: &mut Fixture) {
+    let bytes = |kind, hash| &fixture.objects[&ObjectKey { kind, hash }];
+
+    let mut builder = hirsel_core_ir::normal::PackedClosureBuilder::default();
+    for pair in &fixture.recipe.bodies {
+        builder
+            .add_body(
+                pair.body.hash,
+                bytes(ObjectKind::Body, pair.body.hash),
+                bytes(ObjectKind::Annex, pair.annex.hash),
+            )
+            .unwrap();
+    }
+    let pack = fixture.object(
+        ObjectKind::Body,
+        packed::compress_pack(&builder.encode()).unwrap(),
+    );
+    fixture.recipe.packs.push(pack);
+    for pair in &mut fixture.recipe.bodies {
+        pair.pack = Some(0);
+    }
 }
 
 #[test]
@@ -558,26 +593,12 @@ fn runtime_reuses_wf_for_authenticated_packed_bodies() {
         let entry = fixture.body("entry", "()", &uses("leaf"), "call f1 g0 ()\nreturn");
         fixture.recipe.exports[0].address =
             fixture.group(&[(entry, vec![Binding::External(target)])], 0);
-        let bytes = |kind, hash| &fixture.objects[&ObjectKey { kind, hash }];
-        let leaf_bytes = bytes(ObjectKind::Body, leaf.body.hash).clone();
-        let mut builder = hirsel_core_ir::normal::PackedClosureBuilder::default();
-        for pair in &fixture.recipe.bodies {
-            builder
-                .add_body(
-                    pair.body.hash,
-                    bytes(ObjectKind::Body, pair.body.hash),
-                    bytes(ObjectKind::Annex, pair.annex.hash),
-                )
-                .unwrap();
-        }
-        let pack = fixture.object(
-            ObjectKind::Body,
-            packed::compress_pack(&builder.encode()).unwrap(),
-        );
-        fixture.recipe.packs.push(pack);
-        for pair in &mut fixture.recipe.bodies {
-            pair.pack = Some(0);
-        }
+        let leaf_bytes = fixture.objects[&ObjectKey {
+            kind: ObjectKind::Body,
+            hash: leaf.body.hash,
+        }]
+            .clone();
+        pack_fixture(&mut fixture);
         (fixture, leaf_bytes)
     }
     let harness = Harness::new(LARGE);
@@ -648,6 +669,29 @@ fn runtime_rechecks_wf_when_a_constant_binding_changes() {
         registered_wf_checks(&harness, &restarted, &first).unwrap(),
         1
     );
+
+    let mut first = first;
+    let mut changed = changed;
+    let mut wrong_value = wrong_value;
+    for row in [&mut first, &mut changed, &mut wrong_value] {
+        pack_fixture(row);
+    }
+    let private = Verdicts::private_session(COMPILER);
+    let run =
+        |passes: &Verdicts, fixture: &Fixture| registered_work(&harness, passes, fixture, limits());
+    assert_eq!(run(&private, &first).unwrap(), (1, 0));
+    assert_eq!(run(&private, &changed).unwrap(), (1, 1));
+    let refused = run(&private, &wrong_value).unwrap_err();
+    assert!(matches!(
+        refused,
+        AdmissionError::Binding("a value object differs from the value its slot binds")
+    ));
+    assert_eq!(
+        refused.to_string(),
+        run(&Verdicts::new(COMPILER), &wrong_value)
+            .unwrap_err()
+            .to_string()
+    );
 }
 
 #[test]
@@ -708,9 +752,21 @@ fn runtime_pack_workers_preserve_cumulative_edges_and_verdicts() {
     let passes = Verdicts::new(COMPILER);
     assert_eq!(check(&passes, 2).unwrap(), 2);
     assert_eq!(check(&passes, 2).unwrap(), 0);
-    let passes = Verdicts::new(COMPILER);
+    let passes = Verdicts::private_session(COMPILER);
     assert_eq!(check(&passes, 64).unwrap(), 2);
-    assert_eq!(check(&passes, 64).unwrap(), 0);
+    assert_eq!(
+        registered_work(
+            &harness,
+            &passes,
+            &fixture,
+            AdmissionLimits {
+                decoded_bytes: 512 << 20,
+                ..limits()
+            }
+        )
+        .unwrap(),
+        (0, 2)
+    );
     let AdmissionError::Limit(Limit::Edges, ctx) = check(&passes, 1).unwrap_err() else {
         panic!("cached WF cannot bypass the cumulative edge limit");
     };
@@ -718,4 +774,111 @@ fn runtime_pack_workers_preserve_cumulative_edges_and_verdicts() {
         (ctx.used, ctx.limit, ctx.hash),
         (Some(2), Some(1), Some(entry.body.hash))
     );
+}
+
+#[test]
+fn private_runtime_reauthenticates_packs_and_rechecks_grants() {
+    use hirsel_core_ids::launch::GrantKind;
+    use hirsel_core_ir::release_recipe::GrantBinding;
+    let harness = Harness::new(LARGE);
+    let session = Verdicts::private_session(COMPILER);
+    let shared = Verdicts::new(COMPILER);
+    let mut a = Fixture::new("entry");
+    let entry = a.foreign_entry("app@1/main/I", "", "return");
+    a.recipe.exports[0].address = a.group(&[(entry, vec![])], 0);
+    a.recipe.launch.grants.push(GrantBinding {
+        ordinal: 0,
+        kind: GrantKind::Foreign,
+        values: vec!["app@1/main/I".into()],
+        archive: None,
+        policy: None,
+    });
+    pack_fixture(&mut a);
+    let mut b = Fixture::leaf();
+    pack_fixture(&mut b);
+    let run = |session: &Verdicts, fixture: &Fixture| {
+        registered_work(&harness, session, fixture, limits())
+    };
+    assert_eq!(run(&session, &a).unwrap(), (1, 0));
+    assert_eq!(run(&session, &b).unwrap(), (1, 0));
+    assert_eq!(run(&session, &a).unwrap(), (0, 1));
+    assert_eq!(run(&shared, &a).unwrap(), (1, 0));
+    assert_eq!(run(&shared, &a).unwrap(), (0, 0));
+    assert_eq!(
+        run(&Verdicts::private_session(COMPILER), &a).unwrap(),
+        (1, 0)
+    );
+
+    let grants = std::mem::take(&mut a.recipe.launch.grants);
+    let refused = run(&session, &a).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            AdmissionError::Binding("launch grant ordinals differ from entry parameters")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.to_string(),
+        run(&Verdicts::new(COMPILER), &a).unwrap_err().to_string()
+    );
+    a.recipe.launch.grants = grants;
+    a.recipe.launch.grants[0].values[0] = "app@1/main/Other".into();
+    let refused = run(&session, &a).unwrap_err();
+    assert!(matches!(
+        refused,
+        AdmissionError::Binding("launch grant type differs from entry parameter")
+    ));
+    assert_eq!(
+        refused.to_string(),
+        run(&Verdicts::new(COMPILER), &a).unwrap_err().to_string()
+    );
+    a.recipe.launch.grants[0].values[0] = "app@1/main/I".into();
+    assert_eq!(run(&session, &a).unwrap(), (0, 1));
+
+    let pack = a.recipe.packs[0];
+    harness.cache(&a, ObjectKind::Body, pack);
+    let path = CodeStore::new(harness.root()).path(ObjectKind::Body, pack.hash);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, bytes).unwrap();
+    let refused = run(&session, &a).unwrap_err();
+    assert!(
+        matches!(refused, AdmissionError::Hash(hash) if hash == pack.hash),
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.to_string(),
+        run(&Verdicts::new(COMPILER), &a).unwrap_err().to_string()
+    );
+    assert_staging_empty(&harness.root());
+}
+
+#[test]
+fn private_runtime_requires_exact_pair_order_and_annexes() {
+    let harness = Harness::new(LARGE);
+    let session = Verdicts::private_session(COMPILER);
+    let mut fixture = Fixture::new("entry");
+    let leaf = fixture.body("leaf", "()", "", "return");
+    let target = fixture.group(&[(leaf, vec![])], 0);
+    let entry = fixture.body("entry", "()", &uses("leaf"), "call f1 g0 ()\nreturn");
+    fixture.recipe.exports[0].address =
+        fixture.group(&[(entry, vec![Binding::External(target)])], 0);
+    pack_fixture(&mut fixture);
+    let run =
+        |passes: &Verdicts, fixture: &Fixture| registered_work(&harness, passes, fixture, limits());
+    assert_eq!(run(&session, &fixture).unwrap(), (2, 0));
+    assert_eq!(run(&session, &fixture).unwrap(), (0, 1));
+    let refused = |fixture: &Fixture| {
+        let warm = run(&session, fixture).unwrap_err();
+        let cold = run(&Verdicts::new(COMPILER), fixture).unwrap_err();
+        assert_eq!(warm.to_string(), cold.to_string());
+    };
+    fixture.recipe.bodies.reverse();
+    refused(&fixture);
+    fixture.recipe.bodies.reverse();
+    let (a, b) = fixture.recipe.bodies.split_at_mut(1);
+    std::mem::swap(&mut a[0].annex, &mut b[0].annex);
+    refused(&fixture);
 }

@@ -349,6 +349,7 @@ fn verify_frames<A>(
     };
     let mut closure = Closure::new(objects.chain([root_key]));
     closure.require(root_key);
+    let runtime = packed::runtime::Request::new(verify_core, recipe, prepared)?;
     let trusted = match verify_core {
         VerifyCore::Admission | VerifyCore::Runtime(_) | VerifyCore::Dev { .. } => prepared,
         VerifyCore::Strict => None,
@@ -376,6 +377,7 @@ fn verify_frames<A>(
         root,
         recipe,
         &mut frames,
+        runtime.as_ref(),
         budget,
         semantics,
         verify_core,
@@ -471,6 +473,9 @@ fn verify_frames<A>(
     budget
         .check()
         .map_err(|e| AdmissionError::from(e).with_limit_context(Some(root), None, None))?;
+    if let Some(runtime) = runtime {
+        runtime.commit();
+    }
     let live = identity_ids
         .iter()
         .map(|ids| 1 + ids.slots.len())

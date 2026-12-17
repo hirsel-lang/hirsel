@@ -84,7 +84,9 @@ pub(super) struct Frames<'a> {
     pub(super) installed_pairs: u64,
     pub(super) unpacked_bodies: u64,
     // Speculative workers must not prime the runtime cache for a serial fallback.
-    pub(super) deferred: Option<Vec<ContentHash>>,
+    pub(super) deferred: Option<Vec<crate::verify_core::Verdict>>,
+    /// The requirements of each member of a private runtime pack, in order.
+    pub(super) requirements: Option<Vec<[u8; engine::ROW]>>,
 }
 
 /// Whether a remembered object is read and hash-checked again before its facts
@@ -112,6 +114,7 @@ impl<'a> Frames<'a> {
             installed_pairs: 0,
             unpacked_bodies: 0,
             deferred: None,
+            requirements: None,
         }
     }
 
@@ -536,7 +539,7 @@ impl<'a> Frames<'a> {
         let slots: Arc<[SlotContract]> = slots.into();
 
         let mut engine_row = [0u8; engine::ROW];
-        let collect_row = self.previous.is_some();
+        let collect_row = self.previous.is_some() || self.requirements.is_some();
         engine::visit(&decoded.module, |req| {
             if collect_row {
                 req.insert(&mut engine_row);
@@ -547,6 +550,9 @@ impl<'a> Frames<'a> {
             e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
         })?;
 
+        if let Some(rows) = &mut self.requirements {
+            rows.push(engine_row);
+        }
         let mut wf_ok = true;
         if constant_slots.is_empty() && !self.verified_core(pair) {
             let wf_scratch = budget.scratch();
@@ -827,7 +833,7 @@ impl<'a> Frames<'a> {
     }
 }
 
-fn check_requirement(
+pub(super) fn check_requirement(
     req: engine::Requirement,
     identity: &Identity,
     recipe: &Recipe,

@@ -24,6 +24,7 @@ pub fn digest(compiler: ContentHash, target: &str, bytes: &[u8]) -> ContentHash 
 }
 
 pub struct PreparedIndex {
+    pub(crate) digest: ContentHash,
     layout: record::Layout,
     len: usize,
 }
@@ -230,7 +231,11 @@ impl PreparedIndex {
         if layout.image != image || layout.compiler != compiler || layout.target != target {
             return Err(AdmissionError::Binding("prepared library layout"));
         }
-        Ok(PreparedIndex { layout, len })
+        Ok(PreparedIndex {
+            digest: expected,
+            layout,
+            len,
+        })
     }
 }
 

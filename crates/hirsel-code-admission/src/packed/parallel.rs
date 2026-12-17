@@ -12,6 +12,7 @@ pub(super) fn verify_packs<'a>(
     root: ContentHash,
     recipe: &Recipe,
     pending: Vec<PendingPack<'a>>,
+    session: Option<&runtime::Request<'_>>,
     budget: &Debit<'_>,
     frames: &mut dev_frames::Frames<'_>,
     verifier: &VerifyCore<'_>,
@@ -133,15 +134,6 @@ pub(super) fn verify_packs<'a>(
                         done.push((task_idx, None));
                         continue;
                     };
-                    let chunk_scratch = held.scratch();
-                    let pack =
-                        decode_pack(compressed, pack_ref.hash, &chunk_scratch).map_err(|e| {
-                            e.with_limit_context(
-                                Some(root),
-                                Some(ObjectKind::Body),
-                                Some(pack_ref.hash),
-                            )
-                        })?;
                     let mut frames = dev_frames::Frames::new(previous, dev_frames::Reread::Never);
                     let mut tags = Vec::new();
                     let scratch = held.scratch();
@@ -158,47 +150,97 @@ pub(super) fn verify_packs<'a>(
                     let before_bytes = held.held_bytes();
                     let before_members = local.used_members();
                     let before_edges = local.used_slots();
-                    for &idx in members {
-                        let pair = &recipe.bodies[idx];
-                        let row = pack
-                            .find_body(pair.body.hash)
-                            .ok_or(AdmissionError::Missing(pair.body.hash))?;
-                        let summary = frames.stream_packed_body(
-                            root,
-                            idx,
-                            pair,
-                            &pack,
-                            row,
+                    let before = crate::verify_core::Cost::remaining(&held);
+                    let reused = if let Some(session) = session {
+                        session.replay(
+                            pack_ref,
                             recipe,
+                            members,
                             &held,
                             &mut |tag| {
                                 tags.push(tag);
                                 true
                             },
-                            verifier,
-                            prepared,
                             &mut local_seen,
                             &mut engine_error,
-                            &mut wf_error,
                             &mut entry,
+                            |idx, summary| summaries.push((idx, summary)),
+                        )?
+                    } else {
+                        false
+                    };
+                    if !reused {
+                        frames.requirements = session.and_then(|s| s.requirements(members.len()));
+                        let chunk_scratch = held.scratch();
+                        let pack = decode_pack(compressed, pack_ref.hash, &chunk_scratch).map_err(
+                            |e| {
+                                e.with_limit_context(
+                                    Some(root),
+                                    Some(ObjectKind::Body),
+                                    Some(pack_ref.hash),
+                                )
+                            },
                         )?;
-                        summaries.push((idx, summary));
-                    }
-                    if members.len() != pack.len() {
-                        for row in 0..pack.len() {
-                            let hash = pack.body_hash(row);
-                            if members
-                                .binary_search_by_key(&hash, |&i| recipe.bodies[i].body.hash)
-                                .is_err()
-                            {
-                                return Err(AdmissionError::Extra(hash));
+                        for &idx in members {
+                            let pair = &recipe.bodies[idx];
+                            let row = pack
+                                .find_body(pair.body.hash)
+                                .ok_or(AdmissionError::Missing(pair.body.hash))?;
+                            let summary = frames.stream_packed_body(
+                                root,
+                                idx,
+                                pair,
+                                &pack,
+                                row,
+                                recipe,
+                                &held,
+                                &mut |tag| {
+                                    tags.push(tag);
+                                    true
+                                },
+                                verifier,
+                                prepared,
+                                &mut local_seen,
+                                &mut engine_error,
+                                &mut wf_error,
+                                &mut entry,
+                            )?;
+                            summaries.push((idx, summary));
+                        }
+                        if members.len() != pack.len() {
+                            for row in 0..pack.len() {
+                                let hash = pack.body_hash(row);
+                                if members
+                                    .binary_search_by_key(&hash, |&i| recipe.bodies[i].body.hash)
+                                    .is_err()
+                                {
+                                    return Err(AdmissionError::Extra(hash));
+                                }
                             }
                         }
+                        drop((pack, chunk_scratch));
+                        if let (Some(session), Some(requirements)) =
+                            (session, frames.requirements.take())
+                            && engine_error.is_none()
+                            && wf_error.is_none()
+                        {
+                            session.remember(
+                                pack_ref,
+                                recipe,
+                                &held,
+                                before,
+                                requirements,
+                                summaries.iter().map(|(i, summary)| (*i, summary)),
+                                entry.as_ref(),
+                            );
+                        }
                     }
-                    drop((pack, chunk_scratch, scratch));
+                    drop(scratch);
+
                     done.push((
                         task_idx,
                         Some(VerifiedRange {
+                            reused,
                             verdicts: frames.deferred.unwrap_or_default(),
                             summaries,
                             tags,
@@ -265,8 +307,13 @@ pub(super) fn verify_packs<'a>(
                 loaded?;
                 unreachable!("None result only produced for failed load");
             };
-            hirsel_meter::trace::count("admission packs decoded", 1);
-            hirsel_meter::trace::count("admission pairs decoded", members.len() as u64);
+            if range.reused {
+                hirsel_meter::trace::count("admission packs reused", 1);
+                hirsel_meter::trace::count("admission pairs reused", members.len() as u64);
+            } else {
+                hirsel_meter::trace::count("admission packs decoded", 1);
+                hirsel_meter::trace::count("admission pairs decoded", members.len() as u64);
+            }
             hirsel_meter::trace::count("admission installed pairs", range.installed_pairs);
             hirsel_meter::trace::count("admission pack bodies unpacked", range.unpacked_bodies);
             retained += range.bytes;
@@ -312,7 +359,8 @@ pub(super) fn verify_packs<'a>(
 }
 
 struct VerifiedRange {
-    verdicts: Vec<ContentHash>,
+    reused: bool,
+    verdicts: Vec<crate::verify_core::Verdict>,
     summaries: Vec<(usize, BodySummary)>,
     tags: Vec<EngineTag>,
     engine_error: Option<AdmissionError>,
@@ -422,6 +470,7 @@ pub(super) fn verify_chunk(
                 summaries.push((idx, summary));
             }
             Ok(VerifiedRange {
+                reused: false,
                 verdicts: Vec::new(),
                 summaries,
                 tags,

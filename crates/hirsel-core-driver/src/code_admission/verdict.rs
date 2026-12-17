@@ -583,6 +583,16 @@ pub struct Verdicts {
 }
 
 impl Verdicts {
+    /// Only the owner of an inherited private session may retain pack facts
+    /// between requests. Public listeners continue to use `new`.
+    pub fn private_session(compiler: CompilerIdentity) -> Self {
+        Self {
+            compiler,
+            bodies: hirsel_code_admission::BodyVerdicts::private_session(),
+            live: Mutex::default(),
+        }
+    }
+
     pub fn new(compiler: CompilerIdentity) -> Self {
         Self {
             compiler,

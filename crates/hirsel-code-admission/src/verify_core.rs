@@ -1,17 +1,79 @@
 use super::*;
+use hirsel_core_ir::decode::DecodeLimits;
 
-/// Positive WF results owned by one running admission verifier. Only digests
-/// survive a request. The set drops a generation when it reaches its row cap.
+/// Replay a successful check's cumulative charges and scratch high-water
+/// mark. If the current envelope is smaller, run the checker so that the
+/// first refusal, object and usage are exactly those of a cold verification.
+#[derive(Clone, Copy)]
+pub(crate) struct Cost {
+    pub(crate) bytes: usize,
+    peak: usize,
+    members: usize,
+    slots: usize,
+    depth: usize,
+}
+
+impl Cost {
+    pub(crate) fn remaining(budget: &Debit<'_>) -> DecodeLimits {
+        budget.pack_worker_limits(usize::MAX, 1)
+    }
+
+    pub(crate) fn measured(before: DecodeLimits, budget: &Debit<'_>) -> Self {
+        let after = Self::remaining(budget);
+        Self {
+            bytes: before.bytes - after.bytes,
+            // A previous high-water mark can only make reuse more conservative.
+            peak: budget
+                .peak_bytes()
+                .saturating_sub(budget.limit_bytes() - before.bytes),
+            members: before.members - after.members,
+            slots: before.slots - after.slots,
+            depth: before.depth,
+        }
+    }
+
+    pub(crate) fn replay(self, budget: &Debit<'_>) -> Result<bool, AdmissionError> {
+        budget.check()?;
+        let now = Self::remaining(budget);
+        if self.depth != now.depth
+            || self.peak > now.bytes
+            || self.members > now.members
+            || self.slots > now.slots
+        {
+            return Ok(false);
+        }
+        budget.charge_members(self.members)?;
+        budget.charge_slots(self.slots)?;
+        budget.charge_bytes(self.peak)?;
+        budget.refund(self.peak - self.bytes);
+        Ok(true)
+    }
+}
+
+pub(crate) type Verdict = (ContentHash, Cost);
+
+/// Owned by one verifier for one compiler. A shared listener retains only
+/// WF digests and their charges. Private sessions may also retain authenticated pack facts.
 #[derive(Default)]
-pub struct BodyVerdicts(std::sync::Mutex<std::collections::HashSet<ContentHash>>);
+pub struct BodyVerdicts {
+    wf: std::sync::Mutex<std::collections::HashMap<ContentHash, Cost>>,
+    pub(super) packs: Option<std::sync::Mutex<packed::runtime::Cache>>,
+}
 
 impl BodyVerdicts {
-    pub(super) fn record(&self, key: ContentHash) {
-        let mut rows = self.0.lock().unwrap();
+    pub fn private_session() -> Self {
+        Self {
+            packs: Some(Default::default()),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn record(&self, (key, cost): Verdict) {
+        let mut rows = self.wf.lock().unwrap();
         if rows.len() == GENERATION_ROWS {
             rows.clear();
         }
-        rows.insert(key);
+        rows.insert(key, cost);
     }
 }
 
@@ -34,7 +96,7 @@ impl VerifyCore<'_> {
         body: &DecodedBody,
         bound: Option<&[(ContentHash, ContentHash)]>,
         budget: &Debit<'_>,
-        deferred: Option<&mut Vec<ContentHash>>,
+        deferred: Option<&mut Vec<Verdict>>,
     ) -> Result<(), AdmissionError> {
         if matches!(self, Self::Strict) {
             return Ok(hirsel_core_ir::wf::metering_strict_with_budget(
@@ -57,17 +119,20 @@ impl VerifyCore<'_> {
             _ => None,
         };
         if let Some((rows, key)) = verdict
-            && rows.0.lock().unwrap().contains(&key)
+            && let Some(cost) = rows.wf.lock().unwrap().get(&key).copied()
+            && cost.replay(budget)?
         {
-            return Ok(budget.check()?);
+            return Ok(());
         }
+        let before = Cost::remaining(budget);
         hirsel_meter::trace::count("admission body WF checks", 1);
         hirsel_core_ir::wf::metering_with_budget(&body.module, budget)?;
         if let Some((rows, key)) = verdict {
+            let checked = (key, Cost::measured(before, budget));
             if let Some(pending) = deferred {
-                pending.push(key);
+                pending.push(checked);
             } else {
-                rows.record(key);
+                rows.record(checked);
             }
         }
         Ok(())

@@ -123,6 +123,7 @@ pub(super) fn stream_verify_bodies(
     root: ContentHash,
     recipe: &Recipe,
     frames: &mut dev_frames::Frames<'_>,
+    runtime: Option<&runtime::Request<'_>>,
     budget: &Debit<'_>,
     semantics: &impl BackendSemantics,
     verify_core: &VerifyCore<'_>,
@@ -221,6 +222,7 @@ pub(super) fn stream_verify_bodies(
         root,
         recipe,
         pending_packs,
+        runtime,
         budget,
         frames,
         verify_core,
@@ -242,12 +244,31 @@ pub(super) fn stream_verify_bodies(
                 Some(pack_ref.hash),
             )
         })?;
+        let compressed_scratch = budget.scratch();
+        let compressed = load(ObjectKind::Body, pack_ref, &compressed_scratch).map_err(|e| {
+            e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pack_ref.hash))
+        })?;
+        if let Some(session) = runtime
+            && session.replay(
+                pack_ref,
+                recipe,
+                &members,
+                budget,
+                &mut supports_tag,
+                &mut seen_tags,
+                first_engine_err,
+                entry_candidate,
+                |idx, summary| slots[idx] = Some(summary),
+            )?
+        {
+            hirsel_meter::trace::count("admission packs reused", 1);
+            hirsel_meter::trace::count("admission pairs reused", members.len() as u64);
+            continue;
+        }
+        let before = crate::verify_core::Cost::remaining(budget);
         hirsel_meter::trace::count("admission packs decoded", 1);
         hirsel_meter::trace::count("admission pairs decoded", members.len() as u64);
         let chunk_scratch = budget.scratch();
-        let compressed = load(ObjectKind::Body, pack_ref, &chunk_scratch).map_err(|e| {
-            e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pack_ref.hash))
-        })?;
         let pack = decode_pack(&compressed, pack_ref.hash, &chunk_scratch).map_err(|e| {
             e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pack_ref.hash))
         })?;
@@ -269,6 +290,7 @@ pub(super) fn stream_verify_bodies(
             &mut slots,
         )?;
         if !parallel {
+            frames.requirements = runtime.and_then(|s| s.requirements(members.len()));
             for &idx in &members {
                 let pair = &recipe.bodies[idx];
                 budget.check().map_err(|e| {
@@ -313,6 +335,22 @@ pub(super) fn stream_verify_bodies(
             }
         }
         drop((pack, chunk_scratch));
+        if let (Some(session), Some(requirements)) = (runtime, frames.requirements.take())
+            && first_wf_err.is_none()
+            && first_engine_err.is_none()
+        {
+            session.remember(
+                pack_ref,
+                recipe,
+                budget,
+                before,
+                requirements,
+                members
+                    .iter()
+                    .map(|&idx| (idx, slots[idx].as_ref().unwrap())),
+                entry_candidate.as_ref(),
+            );
+        }
         if let Some(table) = table {
             frames.record_pack(pack_ref, table);
         }
@@ -404,3 +442,4 @@ pub(super) fn decode_body_for<'b>(
 }
 
 mod parallel;
+pub(super) mod runtime;
