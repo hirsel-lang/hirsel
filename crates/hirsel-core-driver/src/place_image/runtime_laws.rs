@@ -163,6 +163,36 @@ fn startup_projection_checks_the_scoped_installed_provider() {
         .find(|id| id.definition.0.name == "dev_provider")
         .unwrap()
         .clone();
+    let full = export.units.len();
+    let targets: std::collections::BTreeSet<_> = export
+        .addresses
+        .iter()
+        .filter(|(id, _)| {
+            id.definition.0.modules == ["runner"]
+                && matches!(
+                    id.definition.0.name.as_str(),
+                    "checked_dev_wire_bootstrap"
+                        | "serve_checked"
+                        | "serve_installed"
+                        | "serve_installed_reattaching_front"
+                        | "store_hosted"
+                )
+        })
+        .map(|(_, &address)| address)
+        .collect();
+    let required: Vec<_> = export
+        .units
+        .iter()
+        .filter(|(id, unit)| {
+            unit.has_pack_exports
+                || targets.contains(&export.addresses[*id])
+                || unit
+                    .dependencies
+                    .iter()
+                    .any(|address| targets.contains(address))
+        })
+        .map(|(_, unit)| unit.code.body.hash)
+        .collect();
     let specialized = export.units.remove(&wrapper).unwrap();
     assert!(matches!(
         dev_config::project(release.recipe(), &export, &source),
@@ -170,7 +200,12 @@ fn startup_projection_checks_the_scoped_installed_provider() {
     ));
     export.units.insert(wrapper, specialized);
     let factory = Identity::plain(DefPath::from_full("runner@1/runner/dev_fixture_serve").unwrap());
-    assert!(!export.units.remove(&factory).unwrap().has_pack_exports);
+    let factory_unit = export.units.remove(&factory).unwrap();
+    assert!(!factory_unit.has_pack_exports);
+    let code = factory_unit.code;
+    let factory_object = code
+        .pack
+        .map_or(code.body, |i| release.recipe().packs[i as usize]);
     assert!(matches!(
         dev_config::project(release.recipe(), &export, &source),
         Err(NativeStop::Entry(why)) if why == "missing checked startup provider"
@@ -196,8 +231,23 @@ fn startup_projection_checks_the_scoped_installed_provider() {
         assert_eq!(checked.binding, startup.binding);
         assert_eq!(checked.plan, startup.plan);
         assert_eq!(checked.supply.input_kinds(), startup.supply.input_kinds());
-        assert!(!frames.startup_projection().0.is_empty());
+        let order = &*frames.startup_projection().0;
+        assert!(order.len() < full);
+        assert!(required.iter().all(|body| order.contains(body)));
     }
+    let admitted = frames
+        .admit_serving(
+            hirsel_compiler_id::IDENTITY,
+            &store,
+            root,
+            &local_admission_limits(),
+        )
+        .unwrap();
+    std::fs::remove_file(store.path(ObjectKind::Body, factory_object.hash)).unwrap();
+    assert!(matches!(
+        admitted.checked_startup(Some(&mut frames)),
+        Err(NativeStop::Archive(AdmissionError::Missing(hash))) if hash == factory_object.hash
+    ));
 }
 
 // The unit Wire subset of runner-startup-plan.hirsel, in codec field order.

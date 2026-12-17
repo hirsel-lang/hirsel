@@ -13,12 +13,27 @@ pub struct Startup {
     pub supply: Supply,
 }
 
+const BOOTSTRAPS: [&str; 3] = [
+    "checked_dev_bootstrap",
+    "checked_dev_bind_bootstrap",
+    "checked_dev_wire_bootstrap",
+];
+const SERVING: [&str; 3] = [
+    "serve_checked",
+    "serve_installed",
+    "serve_installed_reattaching_front",
+];
+const STORE_HOSTED: &str = "store_hosted";
+
 impl VerifiedRelease {
     pub fn checked_startup(
         mut self,
         frames: Option<&mut DevFrames>,
     ) -> Result<Option<Startup>, NativeStop> {
-        let export = self.serving(true, frames.map(DevFrames::startup_projection), |_| ());
+        let export = self.startup_export(frames, |id| {
+            let name = id.definition.0.name.as_str();
+            name == STORE_HOSTED || SERVING.contains(&name) || BOOTSTRAPS.contains(&name)
+        })?;
         project(self.recipe(), &export, &self.source())
     }
 }
@@ -62,26 +77,16 @@ pub(in super::super) fn project(
     let literal = load(&configure)?;
     let (plan, digest) = frozen_plan(&literal, None)?;
     let dev_provider = plan.dev_provider();
-    const BOOTSTRAPS: [&str; 3] = [
-        "checked_dev_bootstrap",
-        "checked_dev_bind_bootstrap",
-        "checked_dev_wire_bootstrap",
-    ];
     let mut provider = None;
     let mut constructor = None;
     let mut supply = None;
     let mut bindings = hirsel_native_link::module_link::Binding::default();
     let mut specialized = None;
-    const SERVING: [&str; 3] = [
-        "serve_checked",
-        "serve_installed",
-        "serve_installed_reattaching_front",
-    ];
     let mut startup_targets = rustc_hash::FxHashSet::default();
     for (id, &address) in export.addresses.iter() {
         let path = &id.definition;
         let runner = |name| crate::placement::runner_member(path, name, toolchain(&path.0.package));
-        if SERVING.into_iter().any(runner) || runner("store_hosted") {
+        if SERVING.into_iter().any(runner) || runner(STORE_HOSTED) {
             if matches!(plan, StartupPlan::NoService) {
                 return Err(invalid("NoService reaches a serving function"));
             }
@@ -144,7 +149,7 @@ pub(in super::super) fn project(
                     d.name.to_vec(),
                 ))
             };
-            if callee("store_hosted") {
+            if callee(STORE_HOSTED) {
                 let [.., cfg] = args else {
                     return Err(invalid("invalid Store startup operands"));
                 };
