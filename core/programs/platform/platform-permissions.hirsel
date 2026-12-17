@@ -177,6 +177,43 @@ fn app_permissions(
     alias: String,
     member: String,
 ) -> Result[Option[operator.AppPermissions], StackError] waits {
+    let Some((page, _)) = app_target(h, tenant, alias, member)? else {
+        return Ok(None)
+    }
+    Ok(Some(take page))
+}
+
+fn app_published_target(
+    h: Host,
+    revision: StackRevision,
+    head: Bytes,
+    member: String,
+) -> Result[Option[(String, operator.StackSelection, Bytes)], StackError] waits {
+    let (child, selected, projection) = match install_published_child(h, head, member) {
+        Ok(take link) => take link,
+        Error(StackWait(_)) | Error(StackUnknown) | Error(StackConflict(_)) => return Ok(None),
+        Error(take e) => return Error(take e),
+    }
+    let name = clone(child.child.name)
+    if selected.activation == 0
+        || option.is_none(selected.generation)
+        || selected.generation != run_gen(h, name)
+        || projection.digest != child.offer_digest
+        || !app_active(h, revision, child.hub)? {
+        return Ok(None)
+    }
+    let StackReady = stack_live(h, name, selected, false) else {
+        return Ok(None)
+    }
+    Ok(Some((take name, take selected, clone(projection.digest))))
+}
+
+fn app_target(
+    h: Host,
+    tenant: String,
+    alias: String,
+    member: String,
+) -> Result[Option[(operator.AppPermissions, String)], StackError] waits {
     if h.failed || !h.binds_sent || option.is_some(h.unsynced) {
         return Ok(None)
     }
@@ -188,12 +225,23 @@ fn app_permissions(
         return Error(StackStore(Missing("installation")))
     }
     let plan = view saved.plan
-    let name = "\(revision.name)-\(member)"
-    if plan.tenant != tenant
-        || plan.alias != alias
-        || !app_active(h, revision, name)?
-        || !install_children_done(h, head, true)? {
+    if plan.tenant != tenant || plan.alias != alias || !install_children_done(h, head, true)? {
         return Ok(None)
+    }
+    let mut name = "\(revision.name)-\(member)"
+    let mut published: Option[(operator.StackSelection, Bytes)] = None
+    if list.contains(plan.members, member) {
+        if !app_active(h, revision, name)? {
+            return Ok(None)
+        }
+    } else {
+        let Some(
+            (child, selected, digest),
+        ) = app_published_target(h, revision, head, member)? else {
+            return Ok(None)
+        }
+        name = take child
+        published = Some((take selected, take digest))
     }
     let Some(g) = group_row(h, name) ?=> |e| StackStore(take e) else {
         return Ok(None)
@@ -204,8 +252,16 @@ fn app_permissions(
     let Some(verified) = view binding.permissions else {
         return Ok(None)
     }
-    if verified.member.member != member
-        || plan_bytes(verified.offers) != plan_bytes(member_offers(plan, member)) {
+    if verified.member.member != member {
+        return Ok(None)
+    }
+    if let Some((selected, digest)) = view published {
+        if verified.digest != digest
+            || g.incarnation != selected.incarnation
+            || g.activation != selected.activation {
+            return Ok(None)
+        }
+    } else if plan_bytes(verified.offers) != plan_bytes(member_offers(plan, member)) {
         return Ok(None)
     }
     let generation = run_gen(h, name) ?=> |_| StackUnknown
@@ -222,7 +278,12 @@ fn app_permissions(
         generation,
         digest: clone(verified.digest),
     )
-    Ok(Some(operator.AppPermissions(version: 1u32, scope: take scope, projection: clone(verified))))
+    let page = operator.AppPermissions(
+        version: 1u32,
+        scope: take scope,
+        projection: clone(verified),
+    )
+    Ok(Some((take page, take name)))
 }
 
 type AppSession {
@@ -315,9 +376,9 @@ fn app_issue(
 fn app_offer(
     h: Host,
     selection: operator.AppSelection,
-) -> Result[Option[(runner.PermissionOffer, Bytes)], StackError] waits {
+) -> Result[Option[(runner.PermissionOffer, Bytes, String)], StackError] waits {
     let scope = view selection.scope
-    let Some(page) = app_permissions(h, scope.tenant, scope.alias, scope.member)? else {
+    let Some((page, name)) = app_target(h, scope.tenant, scope.alias, scope.member)? else {
         return Ok(None)
     }
     if plan_bytes(scope) != plan_bytes(page.scope) {
@@ -327,7 +388,6 @@ fn app_offer(
         if offer.key == selection.key
             && offer.interface == selection.interface
             && offer.identity == selection.identity {
-            let name = "app-\(scope.install_id:x)-\(scope.member)"
             let group = stack_get(h, h.t.groups, name)? ?=> |_| StackUnknown
             let assets = match group.assets {
                 Some(found) => clone(found),
@@ -336,6 +396,7 @@ fn app_offer(
             return Ok(Some((
                 clone(offer),
                 runner.deployment_digest(page.projection.member.executable, assets),
+                take name,
             )))
         }
     }
@@ -387,7 +448,7 @@ fn app_dispatch(
     if !map.contains(session.selections, id) {
         return Error(app_denied())
     }
-    let Some((offer, release)) = app_offer(h, selection)? else {
+    let Some((offer, release, name)) = app_offer(h, selection)? else {
         let _ = map.remove(mut session.selections, id)
         return Error(app_denied())
     }
@@ -429,11 +490,7 @@ fn app_dispatch(
     )
     let end = int.checked_add(origin, deadline) ?=> |_| app_denied()
     let ticket = next_hub_ticket(mut h) ?=> |_| app_denied()
-    let target = child_of(
-        "app-\(scope.install_id:x)-\(scope.member)",
-        scope.birth,
-        scope.generation,
-    )
+    let target = child_of(name, scope.birth, scope.generation)
     map.insert(
         mut h.calls.apps,
         ticket,
