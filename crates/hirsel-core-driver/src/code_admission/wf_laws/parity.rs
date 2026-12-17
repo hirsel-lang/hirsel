@@ -378,3 +378,49 @@ pub(super) fn scratch_boundaries(source: &str) {
     assert_eq!(size_of::<hirsel_core_layout::FieldDrop>(), 40);
     body_laws(&[(source, "")], true);
 }
+
+pub(super) fn repeat_layout() {
+    // The pair is 16 bytes in storage and nine bytes of metered work.
+    let source = r#"core v1
+type t0 = own "app@1/main/Pair" { a: u8, b: u64 }
+type t1 = own "app@1/main/Array" { items: array 513 t0 }
+sig g0 = (borrow mut(place t1), borrow mut(place t0)) -> ()
+sig g1 = (u64, u64, u64) -> ()
+inst n0 = app@1/main/fill [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 : t1
+  addr a1 = a0 field 0 element v7 : t0
+  addr a2 = v1 : t0
+b0(v0: ptr(place t1), v1: ptr(place t0)):
+  address a0
+  v2: u64 = const 4617
+  v3: u64 = const 12
+  v4: u64 = const 0
+  call rt.work_steps g1 (v2, v3, v4)
+  v5: u64 = const 513
+  v6: u64 = const 1
+  jump b1(v4)
+b1(v7: u64):
+  v8: bool = lt v7, v5
+  branch v8, b2, b3
+b2:
+  address a1
+  address a2
+  v9: u64 = held_size t0
+  copy a1, a2, whole
+  v10: u64 = wrapping_add v7, v6
+  jump b1(v10)
+b3:
+  return
+}
+"#;
+    let refused = "b1: element repeat lacks matching MEM-30 precharge";
+    let wider = source.replace("a: u8", "a: u64");
+    parity_laws(&[
+        (source, ""),
+        (&source.replace("4617", "4616"), refused),
+        (&source.replace("4617", "8208"), refused),
+        (&wider, refused),
+        (&wider.replace("4617", "8208"), ""),
+    ]);
+}

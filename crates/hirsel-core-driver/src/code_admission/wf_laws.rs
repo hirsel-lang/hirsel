@@ -794,6 +794,7 @@ fn admit_strict(fixture: &ReleaseFixture, limits: &AdmissionLimits) -> Result<()
 
 #[test]
 fn admission_checks_repeat_precharge_against_the_loop_bound() {
+    parity::repeat_layout();
     let entry = "app@1/main/entry";
     let source = r#"core v1
 type t0 = own "app@1/main/Array" { items: array 513 u64 }

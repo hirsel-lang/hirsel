@@ -8,24 +8,61 @@ fn word_bytes(ty: u8) -> u64 {
     }
 }
 
-fn repeat_unit(raw: Bytes, b: LocalBody, facts: MeterFacts, latch: u64, counter: u32, next: u32) -> Result[Option[u64], AdmissionError] {
+fn column_write(raw: Bytes, m: Module, b: LocalBody, addr: TableRow, counter: u32) -> Result[bool, AdmissionError] {
+    let base = view addr.refs[0]
+    if base.kind != AddressRef { return Ok(false) }
+    let root = view b.addresses[int.widen(base.id)]
+    let Declared(t) = storage_type(raw, root.place_at)? else { return Ok(false) }
+    let row = view m.tables.shapes[int.widen(t)]
+    if row.is_variant || list.len(row.field_ranges) != 1 || raw[row.field_ranges[0].start] != 22 { return Ok(false) }
+    let mut at = base.end
+    if count(raw, mut at)? != 3 || raw[at] != 0 || raw[at+1] != 1 { return Ok(false) }
+    at += 2
+    if index(raw, mut at)? != 0 || raw[at] != 3 { return Ok(false) }
+    at += 1
+    Ok(index(raw, mut at)? == counter)
+}
+
+fn repeat_unit(raw: Bytes, m: Module, b: LocalBody, facts: MeterFacts, latch: u64, counter: u32, next: u32,
+    mut layouts: List[Option[SizeAlign]], mut d: Debit) -> Result[Option[(u64, u64)], AdmissionError] {
     let rows = view b.blocks[latch].insts
     if rows.end - rows.start > 8 { return Ok(None) }
     let mut unit = 0u64
+    let mut shift = 12u64
     let mut increment = false
     for i in rows.start .. rows.end {
         let inst = view b.instructions[i]
         let t = inst.opcode
         let r = view inst.operands.refs
         if t == 13 || t == 22 {
-            if unit != 0 || (t == 22 && raw[r[1].end] != 0) { return Ok(None) }
+            if unit != 0 { return Ok(None) }
             let addr = view b.addresses[int.widen(r[0].id)]
             let ty = storage_type(raw, addr.place_at)?
-            if let Word(w) = ty {
-                unit = word_bytes(w)
-            } else if t == 22 && raw[addr.place_at] == 0 {
-                unit = 8
-            } else { return Ok(None) }
+            let len = if t == 22 { raw[r[1].end] } else { 0u8 }
+            if let Declared(id) = ty {
+                if t != 22 || len == 1 { return Ok(None) }
+                if len == 2 {
+                    let Some(def) = facts.definitions[int.widen(r[2].id)] else { return Ok(None) }
+                    let op = view b.instructions[def]
+                    let refs = view op.operands.refs
+                    if op.opcode != 39 || raw[refs[0].end] != 1 || refs[1].id != id { return Ok(None) }
+                }
+                if list.is_empty(layouts) { layouts = fixed_layouts(raw, m, mut d)? }
+                let repr = row_repr(raw, m.tables.shapes[int.widen(id)])?
+                if repr == 1 { unit = 8 }
+                else if repr == 2 { unit = 16 }
+                else {
+                    let Some(layout) = layouts[int.widen(id)] else { return Ok(None) }
+                    unit = layout.logical
+                }
+            } else if len != 0 { return Ok(None) }
+            else if let Word(w) = ty { unit = word_bytes(w) }
+            else if t == 22 { unit = 8 }
+            else { return Ok(None) }
+            if column_write(raw, m, b, addr, counter)? {
+                unit = int.saturating_add(unit, 1)
+                shift = 6
+            }
         } else if (t == 5 && raw[r[0].end] == 0) || arith(raw, inst, 0, 0) {
             if r[0].id != next || r[inst.results].id != counter ||
                 fixed(raw, b, facts, r[inst.results+1].id) != Some(1u64) { return Ok(None) }
@@ -34,11 +71,11 @@ fn repeat_unit(raw: Bytes, b: LocalBody, facts: MeterFacts, latch: u64, counter:
             continue
         } else if t != 0 && t != 11 && t != 39 { return Ok(None) }
     }
-    if increment && unit > 0 { return Ok(Some(unit)) }
+    if increment && unit > 0 { return Ok(Some((unit, shift))) }
     Ok(None)
 }
 
-fn paid_latch(raw: Bytes, b: LocalBody, facts: MeterFacts, pre: u64) -> Result[Option[u64], AdmissionError] {
+fn paid_latch(raw: Bytes, m: Module, b: LocalBody, facts: MeterFacts, pre: u64, mut layouts: List[Option[SizeAlign]], mut d: Debit) -> Result[Option[u64], AdmissionError] {
     let entry = view b.blocks[pre]
     if entry.term.opcode != 0 { return Ok(None) }
     let edge = view b.edges[int.widen(entry.term.row.refs[0].id)].refs
@@ -59,7 +96,7 @@ fn paid_latch(raw: Bytes, b: LocalBody, facts: MeterFacts, pre: u64) -> Result[O
         facts.incoming[latch] != 1 || !list.is_empty(body.params.refs) || body.term.opcode != 0 { return Ok(None) }
     let back = view b.edges[int.widen(body.term.row.refs[0].id)].refs
     if back[0].id != edge[0].id || list.len(back) != 2 { return Ok(None) }
-    let Some(unit) = repeat_unit(raw, b, facts, latch, counter, back[1].id)? else { return Ok(None) }
+    let Some((unit, shift)) = repeat_unit(raw, m, b, facts, latch, counter, back[1].id, mut layouts, mut d)? else { return Ok(None) }
     let bound = r[2].id
     let mut count = bound
     let mut after: Option[u32] = None
@@ -75,15 +112,15 @@ fn paid_latch(raw: Bytes, b: LocalBody, facts: MeterFacts, pre: u64) -> Result[O
         Some(n) => Fixed(int.saturating_mul(n, unit)),
         None => Product(count: count, unit: unit, mode: 2),
     }
-    if !prepaid(raw, b, facts, pre, entry.insts.end, needed, after, 12) {
+    if !prepaid(raw, b, facts, pre, entry.insts.end, needed, after, shift) {
         return Error(InvalidCoreIr("b\(head): element repeat lacks matching MEM-30 precharge"))
     }
     Ok(Some(latch))
 }
 
-fn bulk_charges(raw: Bytes, b: LocalBody, facts: MeterFacts, mut paid: Bytes) -> Result[(), AdmissionError] {
+fn bulk_charges(raw: Bytes, m: Module, b: LocalBody, facts: MeterFacts, mut paid: Bytes, mut layouts: List[Option[SizeAlign]], mut d: Debit) -> Result[(), AdmissionError] {
     for bi in 0u64 .. list.len(b.blocks) {
-        if let Some(latch) = paid_latch(raw, b, facts, bi)? { paid[latch] = 1 }
+        if let Some(latch) = paid_latch(raw, m, b, facts, bi, mut layouts, mut d)? { paid[latch] = 1 }
     }
     for bi in 0u64 .. list.len(b.blocks) {
         let block = view b.blocks[bi]
