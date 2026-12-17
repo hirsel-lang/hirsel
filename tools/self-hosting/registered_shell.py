@@ -107,6 +107,11 @@ def check_capabilities(compiler, kit, work):
         (directory / "protected").write_bytes(b"unchanged")
     os.symlink("../protected", child / "link")
     os.symlink("..", child / "middle")
+    for directory in ("from", "taken"):
+        (child / directory).mkdir()
+    (child / "from/marker").write_bytes(b"")
+    (child / "file").write_bytes(b"")
+    os.symlink("taken", child / "aim")
     env = {b"PRIVATE": b"excluded", b"INVALID": b"\xff", b"BUILD_OTHER": b"other",
            b"BUILD_INPUT": b"from snapshot\n"}
 
@@ -120,6 +125,10 @@ def check_capabilities(compiler, kit, work):
     for directory in (root, child):
         if (directory / "protected").read_bytes() != b"unchanged":
             raise SystemExit("read-only grant allowed a write")
+    if not (child / "moved/marker").exists() or (child / "from").exists() or (child / "again").exists():
+        raise SystemExit("directory rename moved the wrong entry")
+    if not ((child / "aim").is_symlink() and (child / "taken").is_dir() and (child / "file").is_file()):
+        raise SystemExit("a refused directory rename changed its operands")
     root.rename(cwd / "moved")
     refused = run("never")
     if refused.returncode != 103 or refused.stdout or (cwd / "moved/child/never").exists():

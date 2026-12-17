@@ -1196,3 +1196,146 @@
 .Lsleep_error:
     mov edx, 5
     ret
+
+# A single name below the frame: not empty, ".", "..", NUL or a separator, and under 1024 bytes.
+.macro rename_name offset
+    mov rbx, [rsi]
+    add rsi, 8
+    mov rcx, [rsi]
+    test rcx, rcx
+    jz .Lrename_denied
+    cmp rcx, 1024
+    jae .Lrename_denied
+    lea rdx, [rbp-\offset]
+    xor r10d, r10d
+.Lrename_byte\@:
+    movzx eax, BYTE PTR [rbx]
+    test eax, eax
+    jz .Lrename_denied
+    cmp eax, 47
+    je .Lrename_denied
+    mov [rdx], al
+    add rdx, 1
+    add rbx, 1
+    cmp eax, 46
+    je .Lrename_dot\@
+    mov r10d, 3
+    jmp .Lrename_next\@
+.Lrename_dot\@:
+    add r10, 1
+.Lrename_next\@:
+    sub rcx, 1
+    jnz .Lrename_byte\@
+    cmp r10, 3
+    jb .Lrename_denied
+    xor eax, eax
+    mov [rdx], al
+.endm
+
+# dir_rename(dir, from, to) moves a directory between names of a writable Dir without
+# following or replacing anything: a non-directory source and a symlink target are denied.
+.section .text.dir_rename,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 2240
+    mov r9, rdi
+    mov r8, rdx
+    mov rax, 0x100000000
+    and rax, r9
+    jnz .Lrename_denied
+    rename_name 2240
+    mov rsi, r8
+    rename_name 1216
+    mov edi, r9d
+    lea rsi, [rbp-2240]
+    lea rdx, [rbp-192]
+    mov r10d, 0x100                  # AT_SYMLINK_NOFOLLOW
+    mov eax, 262
+    syscall
+    test rax, rax
+    js .Lrename_done
+    mov ecx, [rbp-168]
+    and ecx, 0xf000
+    cmp ecx, 0x4000
+    jne .Lrename_denied
+    mov edi, r9d
+    lea rsi, [rbp-1216]
+    lea rdx, [rbp-192]
+    mov r10d, 0x100
+    mov eax, 262
+    syscall
+    cmp rax, -2
+    je .Lrename_move
+    test rax, rax
+    js .Lrename_done
+    mov ecx, [rbp-168]
+    and ecx, 0xf000
+    cmp ecx, 0xa000
+    je .Lrename_denied
+    mov rax, -17
+    jmp .Lrename_done
+.Lrename_move:
+    mov edi, r9d
+    lea rsi, [rbp-2240]
+    mov edx, r9d
+    lea r10, [rbp-1216]
+    mov r8d, 1                       # RENAME_NOREPLACE
+    mov eax, 316
+    syscall
+    cmp rax, -22
+    jne .Lrename_done
+.Lrename_denied:
+    mov rax, -13
+.Lrename_done:
+    leave
+    finish
+
+
+# name_check(bytes, out): host.component's rules in its order. out[0] is the NameError
+# tag plus one (Empty, Dot, Separator, Nul, TooLong) or zero, out[1] the offending index.
+.section .text.name_check,"ax"
+    mov rbx, [rdi]
+    add rdi, 8
+    mov rcx, [rdi]
+    mov r8d, 1
+    test rcx, rcx
+    jz .Lname_done
+    mov r8d, 5
+    cmp rcx, 1023
+    ja .Lname_done
+    mov r8d, 2
+    cmp rcx, 2
+    ja .Lname_scan
+    movzx eax, BYTE PTR [rbx]
+    cmp eax, 46
+    jne .Lname_scan
+    cmp rcx, 1
+    je .Lname_done
+    mov rdx, rbx
+    add rdx, 1
+    movzx eax, BYTE PTR [rdx]
+    cmp eax, 46
+    je .Lname_done
+.Lname_scan:
+    xor edx, edx
+.Lname_byte:
+    movzx eax, BYTE PTR [rbx]
+    mov r8d, 3
+    cmp eax, 47
+    je .Lname_found
+    mov r8d, 4
+    test eax, eax
+    jz .Lname_found
+    add rbx, 1
+    add rdx, 1
+    cmp rdx, rcx
+    jb .Lname_byte
+    xor r8d, r8d
+    jmp .Lname_done
+.Lname_found:
+    add rsi, 8
+    mov [rsi], rdx
+    sub rsi, 8
+.Lname_done:
+    mov [rsi], r8
+    finish
