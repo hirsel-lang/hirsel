@@ -14,6 +14,9 @@ type Writer {
     instructions: u32,
     locals: List[u32],
     base: u32,
+    result: u32,
+    borrowed: u32,
+    terminated: bool,
 }
 
 fn register(mut w: Writer, ty: u32) -> Result[u32, Issue] {
@@ -38,6 +41,7 @@ fn block(mut w: Writer) -> u32 {
 }
 
 fn start(mut w: Writer, id: u32, params: u32) {
+    w.terminated = false
     w.here = int.widen(id)
     list.put_word_le(mut w.blocks[w.here], params)
     for k in 0u32 .. params {
@@ -61,6 +65,7 @@ fn step(mut w: Writer) {
 }
 
 fn end(mut w: Writer, code: u8) {
+    w.terminated = true
     list.set_word_le(mut w.blocks[w.here], w.count, w.instructions)
     list.push(mut w.blocks[w.here], code)
 }
@@ -228,6 +233,9 @@ fn writer(base: u32) -> Writer {
         instructions: 0,
         locals: list.new(),
         base: base,
+        result: types.UNIT,
+        borrowed: 0,
+        terminated: false,
     )
 }
 
@@ -241,7 +249,6 @@ fn emit_body(
     let sig = view c.signatures[i]
     let mut w = writer(c.local_base[i])
     let destination = declared(c, ids, sig.result)
-    let dest = option.is_some(destination)
     if let Some(layout) = destination {
         let _ = pointer(mut w, layout.row)
     }
@@ -277,31 +284,38 @@ fn emit_body(
             w.locals[k] = addr
         }
     }
-    let borrowed = w.paths
+    w.borrowed = w.paths
+    w.result = sig.result
     op(mut w, 50) // stack check on source entry
     byte(mut w, 0)
     let v = expression(m, c, ids, mut w, m.functions[i].body)?
-    if let Some(layout) = destination {
-        // A borrowed argument cannot be moved into the result. Cloning a
-        // sequence requires a separately charged allocation.
-        if octets(c, sig.result) && v < borrowed {
-            return Error(Expression(m.functions[i].body.index))
+    if !w.terminated {
+        return_value(c, ids, mut w, v, m.functions[i].body.index)?
+    }
+    finish(w, ids.functions[i])
+}
+
+fn return_value(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    v: u32,
+    site: u32,
+) -> Result[(), Issue] {
+    if let Some(layout) = declared(c, ids, w.result) {
+        if octets(c, w.result) && v < w.borrowed {
+            return Error(Expression(site))
         }
         let dst = declared_place(mut w, 1, 0, layout.row)
         transfer(mut w, dst, v)
+        returned(mut w, check.NONE)
+    } else {
+        returned(mut w, v)
     }
-    finish(
-        mut w,
-        ids.functions[i],
-        if dest {
-            check.NONE
-        } else {
-            v
-        },
-    )
+    Ok(())
 }
 
-fn finish(mut w: Writer, signature: u32, v: u32) -> Result[Bytes, Issue] {
+fn returned(mut w: Writer, v: u32) {
     end(mut w, 67)
     if v == check.NONE {
         id(mut w, 0)
@@ -309,6 +323,9 @@ fn finish(mut w: Writer, signature: u32, v: u32) -> Result[Bytes, Issue] {
         id(mut w, 1)
         id(mut w, v)
     }
+}
+
+fn finish(w: Writer, signature: u32) -> Result[Bytes, Issue] {
     let mut out: Bytes = list.new()
     list.put_word_le(mut out, signature)
     let frame = 64u64 + int.widen(w.registers) * 8 + int.widen(w.paths) * 16 + w.held
@@ -352,11 +369,7 @@ fn statement(
             } else {
                 v
             }
-            let k: u64 = int.widen(key - w.base)
-            while list.len(w.locals) <= k {
-                list.push(mut w.locals, check.NONE)
-            }
-            w.locals[k] = home
+            bind(mut w, key, home)
         },
         Eval(x) => {
             let _ = expression(m, c, ids, mut w, x)?
@@ -526,6 +539,43 @@ fn expression(
     }
     match source.syntax.expr(m, x) {
         Unit(..) => Ok(check.NONE),
+        Match(subject: v, arms: arms, ..) => match_value(m, c, ids, mut w, x, v, arms),
+        If(
+            condition: cond,
+            yes: yes,
+            no: no,
+            ..,
+        ) => conditional(m, c, ids, mut w, x, cond, yes, no),
+        Try(value: v, ..) => propagate(m, c, ids, mut w, x, v),
+        Return(value: v, ..) => {
+            let r = if let Some(value) = v {
+                expression(m, c, ids, mut w, value)?
+            } else {
+                check.NONE
+            }
+            if !w.terminated {
+                return_value(c, ids, mut w, r, x.index)?
+            }
+            Ok(check.NONE)
+        },
+        Call(args: args, ..) if c.kind[i] == check.FAIL => {
+            let message = m.args[check.low(args)].value
+            let Some(number) = map.get(ids.strings, message.index) else {
+                return Error(Expression(message.index))
+            }
+            let place = declared_slot(mut w, ids.text, 24)
+            op(mut w, 52)
+            id(mut w, place)
+            byte(mut w, 4)
+            id(mut w, number)
+            list.put_word_le(mut w.blocks[w.here], ids.lengths[int.widen(number)])
+            step(mut w)
+            end(mut w, 69)
+            byte(mut w, 2)
+            id(mut w, place)
+            byte(mut w, 0)
+            Ok(check.NONE)
+        },
         Field(base: b, ..) if c.kind[i] == check.FIELD => {
             let from = expression(m, c, ids, mut w, b)?
             get_field(c, ids, mut w, from, 0, c.target[i], t)
@@ -534,6 +584,9 @@ fn expression(
         Block(stmts: stmts, tail: tail, ..) => {
             for s in check.low(stmts) .. check.high(stmts) {
                 statement(m, c, ids, mut w, s)?
+                if w.terminated {
+                    return Ok(check.NONE)
+                }
             }
             if let Some(y) = tail {
                 return expression(m, c, ids, mut w, y)
@@ -588,9 +641,11 @@ fn expression(
             edge(mut w, no)
             start(mut w, yes, 0)
             let _ = expression(m, c, ids, mut w, body)?
-            step(mut w)
-            end(mut w, 64)
-            edge(mut w, head)
+            if !w.terminated {
+                step(mut w)
+                end(mut w, 64)
+                edge(mut w, head)
+            }
             start(mut w, no, 0)
             Ok(check.NONE)
         },

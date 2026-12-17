@@ -1,0 +1,262 @@
+// Branches use typed block parameters for scalar results and a shared
+// destination for inline results. A return or raise has no outgoing leg.
+type Join: plain {
+    block: u32,
+    result: u32,
+    scalar: bool,
+    site: u32,
+    bytes: bool,
+}
+
+fn join(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[Join, Issue] {
+    let t = c.types[int.widen(x.index)]
+    let mut result = check.NONE
+    let mut scalar = false
+    if let Some(layout) = declared(c, ids, t) {
+        result = declared_slot(mut w, layout.row, layout.size)
+    } else if t != types.NEVER && t != types.UNIT {
+        scalar = true
+        result = register(mut w, t)?
+    }
+    Ok(Join(block: check.NONE, result: result, scalar: scalar, site: x.index, bytes: octets(c, t)))
+}
+
+fn leg(mut w: Writer, mut j: Join, v: u32) -> Result[(), Issue] {
+    if w.terminated {
+        return Ok(())
+    }
+    if j.block == check.NONE {
+        j.block = block(mut w)
+    }
+    if j.result != check.NONE && !j.scalar {
+        if j.bytes && v < w.borrowed {
+            return Error(Expression(j.site))
+        }
+        transfer(mut w, j.result, v)
+    }
+    end(mut w, 64)
+    if j.scalar {
+        id(mut w, j.block)
+        id(mut w, 1)
+        id(mut w, v)
+    } else {
+        edge(mut w, j.block)
+    }
+    Ok(())
+}
+
+fn resume(mut w: Writer, j: Join) -> u32 {
+    if j.block == check.NONE {
+        return check.NONE
+    }
+    if j.scalar {
+        w.terminated = false
+        w.here = int.widen(j.block)
+        id(mut w, 1)
+        id(mut w, j.result)
+        w.count = 8
+        id(mut w, 0)
+        w.instructions = 0
+    } else {
+        start(mut w, j.block, 0)
+    }
+    j.result
+}
+
+fn conditional(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    cond: source.syntax.ExprId,
+    yes: source.syntax.ExprId,
+    no: Option[source.syntax.ExprId],
+) -> Result[u32, Issue] {
+    let pred = expression(m, c, ids, mut w, cond)?
+    let mut j = join(c, ids, mut w, x)?
+    let a = block(mut w)
+    let b = block(mut w)
+    end(mut w, 65)
+    id(mut w, pred)
+    edge(mut w, a)
+    edge(mut w, b)
+    start(mut w, a, 0)
+    let y = expression(m, c, ids, mut w, yes)?
+    leg(mut w, mut j, y)?
+    start(mut w, b, 0)
+    let n = if let Some(other) = no {
+        expression(m, c, ids, mut w, other)?
+    } else {
+        check.NONE
+    }
+    leg(mut w, mut j, n)?
+    Ok(resume(mut w, j))
+}
+
+fn bind(mut w: Writer, key: u32, value: u32) {
+    let k: u64 = int.widen(key - w.base)
+    while list.len(w.locals) <= k {
+        list.push(mut w.locals, check.NONE)
+    }
+    w.locals[k] = value
+}
+
+fn selector(mut w: Writer, addr: u32) -> Result[u32, Issue] {
+    let value = register(mut w, types.U64)?
+    op(mut w, 26)
+    id(mut w, value)
+    id(mut w, addr)
+    Ok(value)
+}
+
+fn bind_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    value: u32,
+    site: u32,
+) -> Result[(), Issue] {
+    let index: u64 = int.widen(p.index)
+    let kind = c.pat_kind[index]
+    if kind == patterns.P_WILD {
+        return Ok(())
+    }
+    if kind == patterns.P_BIND {
+        let local = c.pat_target[index]
+        if c.local_mut[int.widen(local)] {
+            return Error(Expression(site))
+        }
+        bind(mut w, local, value)
+        return Ok(())
+    }
+    let arm = if kind == patterns.P_TAG {
+        c.pat_target[index]
+    } else {
+        0u32
+    }
+    let fields = match source.syntax.pattern_of(m, p) {
+        Ctor(fields: fs, ..) => fs,
+        TuplePattern(items: fs, ..) => fs,
+        Bind(..) if kind == patterns.P_TAG => return Ok(()),
+        _ => return Error(Expression(site)),
+    }
+    for k in check.low(fields) .. check.high(fields) {
+        let part = m.pat_fields[k].pattern
+        let at: u64 = int.widen(part.index)
+        if c.pat_kind[at] == patterns.P_WILD {
+            continue
+        }
+        if c.pat_kind[at] != patterns.P_BIND && c.pat_kind[at] != patterns.P_RECORD {
+            return Error(Expression(site))
+        }
+        let v = get_field(c, ids, mut w, value, arm, c.pat_field[k], c.pat_ty[at])?
+        bind_parts(m, c, ids, mut w, part, v, site)?
+    }
+    Ok(())
+}
+
+fn match_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    subject: source.syntax.ExprId,
+    arms: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let t = c.types[int.widen(subject.index)]
+    if types.tags(m, c.tys, t) == 0 || arms.len == 0 {
+        return Error(Expression(x.index))
+    }
+    let from = expression(m, c, ids, mut w, subject)?
+    let key = selector(mut w, from)?
+    let mut j = join(c, ids, mut w, x)?
+    let mut labels: List[u32] = list.new()
+    end(mut w, 66)
+    id(mut w, key)
+    id(mut w, arms.len - 1)
+    for k in check.low(arms) .. check.high(arms) {
+        let a = m.arms[k]
+        let at: u64 = int.widen(a.pattern.index)
+        if a.guard != None {
+            return Error(Expression(x.index))
+        }
+        if k + 1 < check.high(arms) {
+            if c.pat_kind[at] != patterns.P_TAG {
+                return Error(Expression(x.index))
+            }
+            list.put_word_le(mut w.blocks[w.here], int.widen::[u32, u64](c.pat_target[at]))
+        }
+        let label = block(mut w)
+        list.push(mut labels, label)
+        edge(mut w, label)
+    }
+    for k in check.low(arms) .. check.high(arms) {
+        let a = m.arms[k]
+        start(mut w, labels[k - check.low(arms)], 0)
+        bind_parts(m, c, ids, mut w, a.pattern, from, x.index)?
+        let v = expression(m, c, ids, mut w, a.body)?
+        leg(mut w, mut j, v)?
+    }
+    Ok(resume(mut w, j))
+}
+
+// A checked Result may propagate into a different success type. Copy only
+// the error payload, never the source tag or padding.
+fn propagate(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    subject: source.syntax.ExprId,
+) -> Result[u32, Issue] {
+    let t = c.types[int.widen(subject.index)]
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(t)] else {
+        return Error(Expression(x.index))
+    }
+    let types.ResultOf(err: dest, ..) = c.tys[int.widen(w.result)] else {
+        return Error(Expression(x.index))
+    }
+    if dest != err {
+        return Error(Expression(x.index))
+    }
+    let Some(layout) = declared(c, ids, w.result) else {
+        return Error(Layout(w.result))
+    }
+    let from = expression(m, c, ids, mut w, subject)?
+    let value = selector(mut w, from)?
+    let success = block(mut w)
+    let error = block(mut w)
+    end(mut w, 66)
+    id(mut w, value)
+    id(mut w, 1)
+    list.put_word_le(mut w.blocks[w.here], 0u64)
+    edge(mut w, success)
+    edge(mut w, error)
+    start(mut w, error, 0)
+    let dst = declared_place(mut w, 1, 0, layout.row)
+    op(mut w, 27)
+    id(mut w, dst)
+    id(mut w, 1)
+    if err != types.UNIT {
+        let part = get_field(c, ids, mut w, from, 1, 0, err)?
+        let at = field_place(c, ids, mut w, dst, 1, 0, err)?
+        if option.is_some(declared(c, ids, err)) {
+            transfer(mut w, at, part)
+        } else {
+            write(mut w, at, part)
+        }
+    }
+    returned(mut w, check.NONE)
+    start(mut w, success, 0)
+    get_field(c, ids, mut w, from, 0, 0, ok)
+}
