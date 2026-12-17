@@ -163,7 +163,7 @@ def worker_units(work):
     (work / "worker-groups").write_text("\n".join(groups) + "\ngraph\n")
     floats = ["std.float float", "std.float float-ieee", "std.float float-math"]
     graph = ["core.sha3 sha3", "std.sha256 sha256", *floats]
-    lock = ["std.data data", "std.net net", "std.lock lock-schema"]
+    lock = ["std.data data", "std.net net", "std.int int", "std.lock lock-schema"]
     hmac = ["std.sha1 sha1", "std.sha512 sha512", "std.sha384 sha384", "std.hmac hmac"]
     graph.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module not in declared)
     (work / "graph.units").write_text("\n".join(graph) + "\n")
