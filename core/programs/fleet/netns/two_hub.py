@@ -116,47 +116,62 @@ def observe(fixture, phase):
 
 def evaluate(records):
     """PASS, FAIL or OPEN per observation. A stub hook or a missing record is OPEN, never PASS."""
-    stubs = {o for hook in (observers.hub_argv, observers.client_argv, *(h for _, h in observers.OBSERVERS))
-             if getattr(hook, 'stub', None) for o in hook.stub['observations']}
-    by = {o: [r for r in records if r['observation'] == o] for o in OBSERVATIONS}
+    missing = {o: set() for o in OBSERVATIONS}
+    for hook in (observers.hub_argv, observers.client_argv, *(h for _, h in observers.OBSERVERS)):
+        if getattr(hook, 'stub', None):
+            for name in hook.stub['observations']:
+                missing[name].add(hook.stub['source'])
+    for r in records:
+        if r['kind'] == 'open' and r['observation'] is not None:
+            missing[r['observation']].add(r['source'])
+    by = {o: [r for r in records if r['observation'] == o and r['kind'] != 'open'] for o in OBSERVATIONS}
     result = {}
 
-    def verdict(o, ok, why):
-        result[o] = dict(status='OPEN' if o in stubs else ('PASS' if ok else 'FAIL'),
-                         why='owner hook not supplied' if o in stubs else why)
+    def verdict(o, ok, why, *, failed=False):
+        if missing[o] and not failed:
+            result[o] = dict(status='OPEN', why='missing evidence', sources=sorted(missing[o]))
+        else:
+            result[o] = dict(status='PASS' if ok and not failed else 'FAIL', why=why)
 
-    decisions = {r['attempt']: r for r in records if r['kind'] == 'decision' and r['attempt']}
+    answers = [r for r in records if r['kind'] == 'decision' and r['attempt']]
+    refused = {r['attempt'] for r in answers if r['outcome'] in ('refused', 'no_effect')}
     deliveries = [r for r in records if r['kind'] == 'delivery']
     withdrawn = [r for r in by['live_withdrawal'] if r['detail'].get('confirmed') and r['detail'].get('session_open')]
     point = withdrawn[0]['seq'] if withdrawn else None
     grant = withdrawn[0]['grant'] if withdrawn else None
-    early = {a for a, d in decisions.items() if d['outcome'] == 'accepted' and point is not None and d['seq'] < point}
+    early = {d['attempt'] for d in answers if d['outcome'] == 'accepted' and point is not None and d['seq'] < point}
     counters = [r for r in by['packet_path'] if r['kind'] == 'counter']
     routed = [r for r in by['packet_path'] if r['source'] == observers.NETWORK]
     carried = {r['detail']['port'] for r in counters if r['detail']['tx_packets'] or r['detail']['rx_packets']}
     declared = {p for r in routed for p in r['detail'].get('route', {}).get('ports', [])}
     verdict('packet_path', routed and carried and carried <= declared,
-            f'ports carrying traffic {sorted(carried)}, route ports {sorted(declared)}')
+            f'ports carrying traffic {sorted(carried)}, route ports {sorted(declared)}',
+            failed=bool(routed and carried - declared))
     verdict('effects', any(r['kind'] == 'delivery' for r in by['effects']), 'holder effect delivered')
-    verdict('live_withdrawal', bool(withdrawn), 'withdrawal confirmed while the session was open')
+    verdict('live_withdrawal', bool(withdrawn), 'withdrawal confirmed while the session was open',
+            failed=any(r['detail'].get('confirmed') and not r['detail'].get('session_open')
+                       for r in by['live_withdrawal']))
     late = [r['seq'] for r in deliveries if r['grant'] == grant and point is not None and r['seq'] > point
             and r['attempt'] not in early]
-    refused_then = [r['seq'] for r in deliveries if decisions.get(r['attempt'], {}).get('outcome') in ('refused', 'no_effect')]
+    refused_then = [r['seq'] for r in deliveries if r['attempt'] in refused]
     verdict('delayed_delivery_after_withdrawal', point is not None and not late and not refused_then,
-            f'late deliveries {late}, deliveries after refusal {refused_then}')
-    verdict('surviving_sibling', any(r['kind'] == 'delivery' and r['grant'] != grant and point is not None
-                                     and r['seq'] > point for r in by['surviving_sibling']),
-            'sibling grant delivered after the withdrawal')
+            f'late deliveries {late}, deliveries after refusal {refused_then}', failed=bool(late or refused_then))
+    siblings = [r for r in by['surviving_sibling'] if r['kind'] == 'delivery']
+    verdict('surviving_sibling', any(point is not None and r['seq'] > point for r in siblings),
+            'sibling grant delivered after the withdrawal',
+            failed=any(r['grant'] == grant or r['detail'].get('sibling') != r['grant'] for r in siblings))
     reconnects = [r for r in by['reconnect_refused'] if r['kind'] == 'decision']
     verdict('reconnect_refused', {False, True} <= {r['detail'].get('after_restart') for r in reconnects
-                                                   if r['outcome'] == 'refused'}
-            and not any(r['outcome'] == 'accepted' for r in reconnects), 'refused before and after restart')
+                                                   if r['outcome'] == 'refused'},
+            'refused before and after restart', failed=any(r['outcome'] == 'accepted' for r in reconnects))
     counts = {a: sum(1 for r in deliveries if r['attempt'] == a) for a in early}
-    verdict('pre_withdrawal_once', bool(counts) and set(counts.values()) == {1}, f'deliveries per attempt {counts}')
+    verdict('pre_withdrawal_once', bool(counts) and set(counts.values()) == {1}, f'deliveries per attempt {counts}',
+            failed=any(count > 1 for count in counts.values()))
     identities = {(r['detail'].get('receipt'), r['detail'].get('kit')) for r in by['receipt_identity']}
     sources = {r['source'] for r in by['receipt_identity']}
+    invalid = any(not isinstance(field, str) or not field for pair in identities for field in pair)
     verdict('receipt_identity', len(identities) == 1 and {observers.SR, observers.COMPILER} <= sources,
-            f'identities {sorted(map(str, identities))}')
+            f'identities {sorted(map(str, identities))}', failed=invalid or len(identities) > 1)
     return result
 
 
@@ -233,7 +248,18 @@ def run(args):
     return {'PASS': 0, 'FAIL': 1, 'ERROR': 2, 'OPEN': 3}[verdict]
 
 
+def check_open_receipt():
+    records = [dict(observation='receipt_identity', source=source, kind='identity', outcome=None,
+                    detail=dict(receipt='reviewed', kit='sealed')) for source in (observers.COMPILER, observers.SR)]
+    records.append(dict(observation='receipt_identity', source=observers.SR, kind='open',
+                        outcome='open', detail={}))
+    result = evaluate(records)['receipt_identity']
+    if result['status'] != 'OPEN' or observers.SR not in result['sources']:
+        raise AssertionError(result)
+
+
 def selftest(args):
+    check_open_receipt()
     if args.case == 'success':
         _, error, prefix, left = fixture_run(args.out / 'success', 20, '256M', probe)
         print(json.dumps(dict(case='success', prefix=prefix, error=repr(error) if error else None, residue=left)))

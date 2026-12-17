@@ -44,11 +44,10 @@ def runtime(ctx, phase):
     return []
 
 
-@stub(SR, ['effects', 'delayed_delivery_after_withdrawal', 'surviving_sibling', 'reconnect_refused',
-           'pre_withdrawal_once', 'receipt_identity'])
 def holder(ctx, phase):
-    """Session, work, holder effects, sibling, reconnect attempts and receipt identity."""
-    return []
+    """Read terminal Hub answers and independently inspect committed holder effects."""
+    from holder import observe
+    return observe(ctx, phase)
 
 
 @stub(COMPILER, ['receipt_identity'])
