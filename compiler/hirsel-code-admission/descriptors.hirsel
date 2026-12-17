@@ -1,0 +1,109 @@
+fn reference_target(raw: Bytes, m: Module, ty: CoreType, kind: u8, id: u32) -> bool {
+    let Pointer(p) = ty else { return false }
+    let pt = view m.tables.pointees[int.widen(p)]
+    raw[pt.start] == kind && pt.refs[0].id == id
+}
+
+fn reference_op(raw: Bytes, m: Module, b: LocalBody, inst: Instruction, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    let r = view inst.operands.refs
+    let ty = value_type(b, r[0].id)
+    let target = r[1].id
+    if inst.opcode != 3 && b.lanes[int.widen(r[0].id)] != 12 {
+        return Error(invalid_block(f, bi, "v\(r[0].id) is not a pointer"))
+    }
+    if inst.opcode == 1 {
+        if !reference_target(raw, m, ty, 4, target) { return Error(invalid_block(f, bi, "bad static read")) }
+    } else {
+        let g = m.functions[int.widen(target)].signature
+        if inst.opcode == 2 {
+            if !reference_target(raw, m, ty, 5, g) { return Error(invalid_block(f, bi, "bad function reference")) }
+        } else if raw[m.statics[int.widen(r[2].id)].row.start] != 0 || !reference_target(raw, m, ty, 6, g) {
+            return Error(invalid_block(f, bi, "bad descriptor reference"))
+        }
+    }
+    Ok(())
+}
+
+fn zero_bytes_signature(raw: Bytes, m: Module, sig: TableRow) -> Result[bool, AdmissionError] {
+    if list.len(sig.params) != 3 || !list.is_empty(sig.returns) { return Ok(false) }
+    let storage = view sig.params[0]
+    let element = view sig.params[1]
+    let n = view sig.params[2]
+    if storage.mode != 3 || storage.loan != 0 || element.mode != 3 || element.loan != 1 ||
+        n.mode != 0 || word_type(raw, n.at)? != Word(9) { return Ok(false) }
+    let Pointer(p) = formal_word(raw, storage)? else { return Ok(false) }
+    let at = m.tables.pointees[int.widen(p)].start
+    if raw[at] != 3 || raw[at+1] != 3 || raw[at+2] != 0 { return Ok(false) }
+    let scalar = raw[at+3]
+    Ok(scalar >= 2 && scalar <= 9 && points_to(raw, m, formal_word(raw, element)?, Word(scalar))?)
+}
+
+// These operations take only u64 words, except for ZeroBytes whose
+// storage and element loans have to agree on the same integer scalar.
+fn word_descriptor(raw: Bytes, m: Module, sig: TableRow, t: u8, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    let (name, count_in, results) = match t {
+        3 => ("CheckCancel", 0u64, b""),
+        14 => ("DestId", 0u64, b"\x09"),
+        30 => ("StepEnter", 1u64, b"\x00\x09"),
+        31 => ("StepLeave", 0u64, b""),
+        32 => ("StepCatch", 0u64, b"\x00\x09"),
+        42 => ("MapHashWord", 1u64, b"\x09"),
+        59 => ("ZeroBytes", 3u64, b""),
+        60 => ("MapPlaceWord", 1u64, b"\x09"),
+        62 => ("MapStrongWord", 1u64, b"\x09"),
+        85 => ("WorkSteps", 3u64, b""),
+        86 => ("GlueMark", 0u64, b"\x09"),
+        89 => ("GlueCut", 1u64, b""),
+        126 => ("StepRoom", 1u64, b"\x00"),
+        127 => ("StepPaid", 1u64, b""),
+        144 => ("GiveBack", 1u64, b"\x09\x09"),
+        145 => ("StepEnterClamped", 1u64, b"\x09"),
+        147 => ("CtBarrier", 1u64, b"\x09"),
+        154 => ("StepRemaining", 0u64, b"\x09"),
+        195 => ("ReserveNew", 0u64, b"\x09"),
+        196 => ("ReserveRefill", 1u64, b"\x00\x09"),
+        197 => ("ReserveDrop", 1u64, b""),
+        200 => ("InstanceDrop", 2u64, b""),
+        _ => return Ok(()),
+    }
+    let mut ok = !sig.never && option.is_none(sig.dest) && list.is_empty(sig.anchors) &&
+        list.len(sig.params) == count_in && list.len(sig.returns) == list.len(results)
+    if ok && t == 59 {
+        ok = zero_bytes_signature(raw, m, sig)?
+    } else if ok {
+        for p in sig.params {
+            if p.mode != 0 || word_type(raw, p.at)? != Word(9) { ok = false }
+        }
+        for i in 0u64 .. list.len(results) {
+            let p = view sig.returns[i]
+            if p.mode != 0 || word_type(raw, p.at)? != Word(results[i]) { ok = false }
+        }
+    }
+    if !ok { return Error(invalid_block(f, bi, "\(name) through another signature")) }
+    Ok(())
+}
+
+fn callee_type(raw: Bytes, m: Module, b: LocalBody, c: Call, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    let t = raw[c.row.start]
+    let g = c.row.refs[c.args-1].id
+    let sig = call_sig(m, c)
+    if t == 2 { return word_descriptor(raw, m, sig, runtime_tag(raw, c), f, bi) }
+    let id = c.row.refs[0].id
+    if t == 0 && m.functions[int.widen(id)].signature != g {
+        return Error(invalid_block(f, bi, "direct call through another signature"))
+    }
+    if t == 1 || t == 3 {
+        let ty = value_type(b, id)
+        if b.lanes[int.widen(id)] != 12 { return Error(invalid_block(f, bi, "v\(id) is not a pointer")) }
+        if t == 1 && !reference_target(raw, m, ty, 5, g) {
+            return Error(invalid_block(f, bi, "indirect call needs a function of its signature"))
+        }
+        if t == 3 {
+            if !reference_target(raw, m, ty, 9, g) {
+                return Error(invalid_block(f, bi, "pack_export callee must be a pack_entry of its signature"))
+            }
+            if !list.is_empty(sig.returns) { return Error(invalid_block(f, bi, "pack_export call must have empty immediate results")) }
+        }
+    }
+    Ok(())
+}

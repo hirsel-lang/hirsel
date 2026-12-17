@@ -186,3 +186,59 @@ b0:
         ),
     ]);
 }
+
+pub(super) fn operations() {
+    let scalar = r#"core v1
+sig g0 = () -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+b0:
+  v0: u64 = const 8
+  v1: u64 = bitnot v0
+  return
+}
+"#;
+    let descriptor = r#"core v1
+static d0 = align 1 hex 6964
+sig g0 = () -> ()
+pointee p0 = descriptor g0
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+b0:
+  v0: ptr p0 = descriptor f0, d0
+  return
+}
+"#;
+    let work = scalar
+        .replace("inst n0", "sig g1 = (u64, u64, u64) -> ()\ninst n0")
+        .replace("  return", "  call rt.work_steps g1 (v0, v1, v0)\n  return");
+    let wrong = work
+        .replace("(u64, u64, u64)", "(u64, u64)")
+        .replace("(v0, v1, v0)", "(v0, v1)");
+    parity_laws(&[
+        (scalar, ""),
+        (
+            &scalar.replace("bitnot", "neg"),
+            "f0: b0: Neg on Scalar(U64)",
+        ),
+        (
+            &scalar.replace("bitnot v0", "min_number v0, v0"),
+            "f0: b0: MinNumber on Scalar(U64)",
+        ),
+        (
+            &scalar.replace("bitnot v0", "mul_add v0, v0, v0"),
+            "f0: b0: mul_add types",
+        ),
+        (
+            &scalar.replace("u64 = bitnot", "u8 = widen"),
+            "f0: b0: Widen from Scalar(U64) to Scalar(U8)",
+        ),
+        (descriptor, ""),
+        (
+            &descriptor.replace("p0 = descriptor g0", "p0 = fn g0"),
+            "f0: b0: bad descriptor reference",
+        ),
+        (&work, ""),
+        (&wrong, "f0: b0: WorkSteps through another signature"),
+    ]);
+}
