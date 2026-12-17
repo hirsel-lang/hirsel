@@ -39,6 +39,7 @@ impl WorkspaceSettings {
 pub(in crate::launcher) struct WorkspacePool {
     bytes: u64,
     reserve: u64,
+    hold: Duration,
     ledger: Mutex<Ledger>,
 }
 
@@ -46,6 +47,30 @@ pub(in crate::launcher) struct WorkspacePool {
 struct Ledger {
     lent: u64,
     groups: BTreeMap<Group, Budget>,
+    watch: Watch,
+}
+
+#[derive(Default)]
+enum Watch {
+    #[default]
+    Absent,
+    Checking,
+    Parked(std::thread::Thread),
+}
+
+impl Watch {
+    fn wake(&mut self) {
+        if let Self::Parked(thread) = self {
+            thread.unpark();
+            *self = Self::Checking;
+        }
+    }
+}
+
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        self.watch.wake();
+    }
 }
 
 struct Budget {
@@ -75,6 +100,7 @@ impl WorkspacePool {
         Arc::new(Self {
             bytes: settings.bytes,
             reserve: settings.reserve,
+            hold: Duration::from_millis(settings.hold_ms),
             ledger: Mutex::default(),
         })
     }
@@ -85,6 +111,43 @@ impl WorkspacePool {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {
         self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Start before exposing the first streamed seat. A loan must never
+    // need to create a thread or wait for the order reader.
+    pub(super) fn watch(
+        self: &Arc<Self>,
+        check: impl Fn(Duration) + Send + 'static,
+    ) -> std::io::Result<()> {
+        let mut ledger = self.lock();
+        if !matches!(ledger.watch, Watch::Absent) {
+            return Ok(());
+        }
+        let pool = Arc::downgrade(self);
+        let hold = self.hold;
+        let tick = (hold / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
+        std::thread::Builder::new()
+            .name("hirsel-pack-holds".into())
+            .spawn(move || {
+                while let Some(pool) = pool.upgrade() {
+                    let mut ledger = pool.lock();
+                    if ledger.lent == 0 {
+                        // Register under the lending lock. An unpark before park
+                        // leaves a token, including when the last pool owner exits.
+                        ledger.watch = Watch::Parked(std::thread::current());
+                        drop(ledger);
+                        drop(pool);
+                        std::thread::park();
+                    } else {
+                        drop(ledger);
+                        drop(pool);
+                        check(hold);
+                        std::thread::sleep(tick);
+                    }
+                }
+            })?;
+        ledger.watch = Watch::Checking;
+        Ok(())
     }
 
     pub(in crate::launcher) fn reserve(
@@ -158,11 +221,12 @@ impl Reservation {
         let group = ledger.groups.get_mut(&self.group).unwrap();
         let debit = group.serving.get_mut(&self.generation).unwrap();
         debit.loan = debit.loan.checked_add(bytes).ok_or(available)?;
-        if bytes != 0 && state.since.is_none() {
-            state.since = Some(Instant::now());
-        }
         let ceiling = group.ceiling.unwrap_or(u64::MAX);
         ledger.lent = lent;
+        if bytes != 0 && state.since.is_none() {
+            state.since = Some(Instant::now());
+            ledger.watch.wake();
+        }
         Ok(ceiling)
     }
 
@@ -281,15 +345,10 @@ impl Drop for SeatWorkspace {
     }
 }
 
-#[test]
-fn seat_destruction_clears_only_the_residual_loan_before_root_retirement() {
+#[cfg(test)]
+fn launch(generation: u64) -> Launch {
     use crate::launcher::session::{Mode, tests::serve_fixture};
-    let pool = WorkspacePool::new(WorkspaceSettings {
-        bytes: 100,
-        reserve: 10,
-        hold_ms: 1000,
-    });
-    let launch = |generation| Launch {
+    Launch {
         group: Group {
             name: "child".into(),
             incarnation: 3,
@@ -304,7 +363,78 @@ fn seat_destruction_clears_only_the_residual_loan_before_root_retirement() {
         memory: Some(200),
         core_allowances: None,
         net_allowances: None,
+    }
+}
+
+#[test]
+fn the_hold_watch_parks_between_loans_and_expires_during_a_partial_order() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let pool = WorkspacePool::new(WorkspaceSettings {
+        bytes: 100,
+        reserve: 10,
+        hold_ms: 40,
+    });
+    let seat = SeatWorkspace::admit(&pool, &launch(1), 60, true)
+        .unwrap()
+        .1
+        .unwrap();
+    let hold = seat.hold();
+    let (tx, rx) = channel();
+    pool.watch(move |limit| {
+        let now = Instant::now();
+        if let Some(action) = hold.overdue(now, limit) {
+            tx.send((action, now)).unwrap();
+        }
+    })
+    .unwrap();
+    pool.watch(|_| panic!("duplicate watch")).unwrap();
+    let quiet = || {
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        assert!(matches!(pool.lock().watch, Watch::Parked(_)));
     };
+    seat.lend(0).unwrap();
+    assert_eq!(seat.lend(91), Err(90));
+    quiet();
+    seat.lend(5).unwrap();
+    seat.repay(5);
+    quiet();
+
+    let (mut client, orders) = UnixStream::pair().unwrap();
+    client.write_all(&[1]).unwrap();
+    let blocked = std::thread::spawn(move || crate::fd_message::read_message(&orders));
+    let before = Instant::now();
+    seat.lend(5).unwrap();
+    seat.repay(4);
+    let (action, stop) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(action, Overdue::Stop);
+    assert!(stop.duration_since(before) > pool.hold);
+    let (action, kill) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(action, Overdue::Kill);
+    assert!(kill.duration_since(stop) > pool.hold);
+    assert!(!blocked.is_finished());
+    client.write_all(b"\0\0\0x").unwrap();
+    assert_eq!(blocked.join().unwrap().unwrap().0, b"x");
+    drop(seat);
+    quiet();
+    drop(pool);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)),
+        Err(RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn seat_destruction_clears_only_the_residual_loan_before_root_retirement() {
+    let pool = WorkspacePool::new(WorkspaceSettings {
+        bytes: 100,
+        reserve: 10,
+        hold_ms: 1000,
+    });
     let (root, a) = SeatWorkspace::admit(&pool, &launch(1), 60, true).unwrap();
     let a = a.unwrap();
     let b = SeatWorkspace::admit(&pool, &launch(2), 60, true)

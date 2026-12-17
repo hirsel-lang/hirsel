@@ -230,7 +230,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
             pool,
             workspace: WorkspacePool::new(WorkspaceSettings::DEFAULT),
             installer: start_installer(hirsel_compiler::DEFAULT_RETIRED_BYTES).unwrap(),
-            board: Arc::new(Mutex::new(Board::new(notices).unwrap())),
+            board: Arc::new(Mutex::new(Board::new(Arc::new(notices)).unwrap())),
             places: BTreeMap::new(),
             reapable: BTreeSet::new(),
             admitted: AdmittedCache::default(),

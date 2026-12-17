@@ -256,7 +256,7 @@ pub(super) fn order(
     launcher.shutdown(Shutdown::Write).unwrap();
     host.orders(
         runtime,
-        orders,
+        &orders,
         &super::super::session::PoolId::Static("apps".into()),
     )
     .unwrap();
@@ -378,7 +378,7 @@ fn switch(install: &Path, work: &Path) {
             pool,
             workspace: super::WorkspacePool::new(super::WorkspaceSettings::DEFAULT),
             installer,
-            board: Arc::new(Mutex::new(Board::new(notices).unwrap())),
+            board: Arc::new(Mutex::new(Board::new(Arc::new(notices)).unwrap())),
             places: BTreeMap::new(),
             reapable: std::collections::BTreeSet::new(),
             admitted: AdmittedCache::default(),

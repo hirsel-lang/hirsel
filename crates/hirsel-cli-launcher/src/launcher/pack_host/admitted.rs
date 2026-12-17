@@ -184,6 +184,50 @@ mod tests {
     }
 
     #[test]
+    fn only_a_granted_stdout_gets_a_nonterminal_sink_and_replacement_cannot_add_it() {
+        use super::super::{Unstaged, serving_stdout};
+        use hirsel_core_net::{LaunchBinding, LaunchParameter, MaskedGrant};
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let mut plan = fake_admitted(ContentHash([1; 32])).plan;
+        assert!(serving_stdout(&plan).unwrap().is_none());
+        let output = |kind, granted| LaunchParameter {
+            index: 0,
+            name: "output".into(),
+            binding: LaunchBinding::Masked { kind, granted },
+        };
+        plan.parameters = vec![
+            output(MaskedGrant::Stderr, true),
+            output(MaskedGrant::Stdout, false),
+        ];
+        assert!(serving_stdout(&plan).unwrap().is_none());
+        let mut granted = plan.clone();
+        granted.parameters[1] = output(MaskedGrant::Stdout, true);
+        assert_eq!(
+            check_launch([0; 32], [0; 32], &plan, &granted),
+            Err(Unstaged::LaunchResources)
+        );
+        let mut sink = std::fs::File::from(serving_stdout(&granted).unwrap().unwrap());
+        let stat = sink.metadata().unwrap();
+        let null = std::fs::metadata("/dev/null").unwrap();
+        assert_eq!((stat.dev(), stat.ino()), (null.dev(), null.ino()));
+        sink.write_all(b"discard").unwrap();
+        let mut size = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: the live sink and writable winsize span the ioctl call.
+        assert_eq!(
+            unsafe { libc::ioctl(sink.as_raw_fd(), libc::TIOCGWINSZ, &raw mut size) },
+            -1
+        );
+        assert_eq!((size.ws_row, size.ws_col), (0, 0));
+    }
+
+    #[test]
     fn launch_resources_and_stale_generation_are_independent_of_runner_policy() {
         use super::super::Unstaged;
         use hirsel_core_net::{EnvPatterns, LaunchBinding, LaunchParameter};

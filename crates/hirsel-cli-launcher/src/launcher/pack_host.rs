@@ -54,7 +54,7 @@ use hirsel_rt_kernel::units::HostPool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -136,30 +136,21 @@ fn stop_place(board: &mut Board, child: &Child, kill: bool) {
     }
 }
 
-fn watch_holds(board: std::sync::Weak<Mutex<Board>>, hold: std::time::Duration) {
-    let tick = (hold / 4).clamp(
-        std::time::Duration::from_millis(10),
-        std::time::Duration::from_secs(1),
-    );
-    while let Some(board) = board.upgrade() {
-        let mut board = board.lock().unwrap();
-        let now = std::time::Instant::now();
-        let due: Vec<(Child, Overdue)> = board
-            .places
-            .iter()
-            .filter_map(|(child, phase)| match phase {
-                Phase::Serving {
-                    workspace: Some(held),
-                    ..
-                } => Some((child.clone(), held.overdue(now, hold)?)),
-                _ => None,
-            })
-            .collect();
-        for (child, overdue) in due {
-            stop_place(&mut board, &child, overdue == Overdue::Kill);
-        }
-        drop(board);
-        std::thread::sleep(tick);
+fn check_holds(board: &mut Board, hold: std::time::Duration) {
+    let now = std::time::Instant::now();
+    let due: Vec<_> = board
+        .places
+        .iter()
+        .filter_map(|(child, phase)| match phase {
+            Phase::Serving {
+                workspace: Some(held),
+                ..
+            } => Some((child.clone(), held.overdue(now, hold)?)),
+            _ => None,
+        })
+        .collect();
+    for (child, overdue) in due {
+        stop_place(board, &child, overdue == Overdue::Kill);
     }
 }
 
@@ -167,6 +158,13 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 fn null() -> io::Result<OwnedFd> {
     Ok(File::options().write(true).open("/dev/null")?.into())
+}
+
+fn serving_stdout(plan: &LaunchPlan) -> io::Result<Option<OwnedFd>> {
+    use hirsel_core_ids::launch::GrantKind;
+    (plan.grant_mask() & GrantKind::Stdout.bit() != 0)
+        .then(null)
+        .transpose()
 }
 
 fn program_arguments(launch: &Launch, activation: u64) -> Vec<Vec<u8>> {
@@ -370,7 +368,7 @@ impl Host<'_> {
             assets,
             args: program_arguments(&start.launch, serve.activation),
             launch,
-            stdout: Some(null()?),
+            stdout: serving_stdout(&plan)?,
             stderr: Some(stderr),
             serving: Some(ServingScope {
                 front: UnixStream::from(front),
@@ -381,6 +379,12 @@ impl Host<'_> {
         };
         let mut seat = seat;
         let hold = if let Some(workspace) = workspace {
+            let board = Arc::downgrade(&self.board);
+            self.workspace.watch(move |hold| {
+                if let Some(board) = board.upgrade() {
+                    check_holds(&mut board.lock().unwrap(), hold);
+                }
+            })?;
             let hold = workspace.hold();
             seat.as_mut()
                 .ok_or("a streamed seat without its rights")?
@@ -716,7 +720,7 @@ impl Host<'_> {
     fn orders(
         &mut self,
         runtime: &mut ContainedWorker,
-        mut orders: UnixStream,
+        orders: &UnixStream,
         room: &super::session::PoolId,
     ) -> io::Result<()> {
         const COLLECT_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -731,7 +735,7 @@ impl Host<'_> {
             }
             if let Some(rx) = reap_rx.as_mut() {
                 let timeout = if dirty_since.is_some() { 500 } else { -1 };
-                let polled = notices::poll_orders(&orders, rx, timeout)?;
+                let polled = notices::poll_orders(orders, rx, timeout)?;
                 if polled.reap_woken && self.reap_places(runtime) {
                     dirty_since.get_or_insert_with(std::time::Instant::now);
                 }
@@ -747,7 +751,7 @@ impl Host<'_> {
                     continue;
                 }
             }
-            let (bytes, rights) = match read_message(&mut orders) {
+            let (bytes, rights) = match read_message(orders) {
                 Ok(message) => message,
                 Err(error) => {
                     self.board.lock().unwrap().check()?;
@@ -885,7 +889,7 @@ impl Host<'_> {
             if dirty_since.is_some_and(|since| {
                 let elapsed = since.elapsed();
                 elapsed >= COLLECT_MAX_DEFER
-                    || (elapsed >= COLLECT_IDLE && !notices::order_pending(&orders))
+                    || (elapsed >= COLLECT_IDLE && !notices::order_pending(orders))
             }) {
                 self.reap_places(runtime);
                 crate::packed_writer::release_process_memory();
@@ -896,8 +900,8 @@ impl Host<'_> {
 }
 
 /// # Safety
-/// Call only at single-threaded process startup, with any telemetry descriptor
-/// transferred by the launcher and still unowned in this process.
+/// Call only at single-threaded process startup. The launcher transfers
+/// the order socket and any telemetry descriptor with no other owners.
 #[doc(hidden)]
 pub unsafe fn run_worker(
     compiler: hirsel_core_ids::CompilerIdentity,
@@ -909,18 +913,14 @@ pub unsafe fn run_worker(
         eprintln!("hirsel pack host: invalid pool");
         return 1;
     };
-    // SAFETY: fcntl duplicates an open descriptor without taking ownership.
-    let order_fd = unsafe { libc::fcntl(ORDER_FD, libc::F_DUPFD_CLOEXEC, 0) };
-    if order_fd < 0 {
-        eprintln!("hirsel pack host: missing launcher order stream");
-        return 1;
-    }
-    // SAFETY: fcntl returned a newly owned descriptor.
-    let orders = UnixStream::from(unsafe { OwnedFd::from_raw_fd(order_fd) });
-    if let Err(error) = orders.peer_addr() {
-        eprintln!("hirsel pack host: invalid launcher order stream: {error}");
-        return 1;
-    }
+    // SAFETY: the launcher transfers the connected socket at startup.
+    let orders = match unsafe { notices::take_orders(ORDER_FD) } {
+        Ok(stream) => Arc::new(stream),
+        Err(error) => {
+            eprintln!("hirsel pack host: invalid launcher order stream: {error}");
+            return 1;
+        }
+    };
     // SAFETY: the worker has started no thread yet.
     if let Err(error) = unsafe { hirsel_rt_kernel::telemetry::bootstrap() } {
         eprintln!("hirsel pack host: {error}");
@@ -930,14 +930,8 @@ pub unsafe fn run_worker(
     let served = HostPool::scope(workers, POOL_BYTES, |pool| {
         let installer =
             start_installer(retired_code_bytes).map_err(|refused| format!("{refused:?}"))?;
-        let notices = orders.try_clone().and_then(Board::new);
+        let notices = Board::new(orders.clone());
         let board = Arc::new(Mutex::new(notices.map_err(|e| e.to_string())?));
-        let watched = Arc::downgrade(&board);
-        let hold = std::time::Duration::from_millis(workspace.hold_ms);
-        std::thread::Builder::new()
-            .name("hirsel-pack-holds".into())
-            .spawn(move || watch_holds(watched, hold))
-            .map_err(|error| error.to_string())?;
         let mut host = Host {
             compiler,
             pool,
@@ -948,7 +942,7 @@ pub unsafe fn run_worker(
             reapable: BTreeSet::new(),
             admitted: AdmittedCache::default(),
         };
-        ContainedWorker::scope(|runtime| host.orders(runtime, orders, &room))
+        ContainedWorker::scope(|runtime| host.orders(runtime, &orders, &room))
             .map_err(|stop| format!("{stop:?}"))?
             .map_err(|error| error.to_string())
     });

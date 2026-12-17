@@ -1,7 +1,7 @@
 use super::{Child, Notice, PackedError, Phase, Status, Wire, wire::StopCause};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -22,6 +22,26 @@ impl std::fmt::Display for NoticesStalled {
 
 impl std::error::Error for NoticesStalled {}
 
+/// # Safety
+/// At single-threaded startup the launcher transfers ownership of the socket.
+pub(super) unsafe fn take_orders(fd: RawFd) -> io::Result<UnixStream> {
+    // SAFETY: check the slot before borrowing it. If the launcher omitted
+    // it, the generation lease may already own this number as a file.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor stays open through the probe at startup.
+    let slot = unsafe { BorrowedFd::borrow_raw(fd) };
+    if hirsel_core_net::ingress::rights::option(slot, libc::SOL_SOCKET, libc::SO_TYPE)?
+        != libc::SOCK_STREAM
+    {
+        return Err(io::Error::other("expected a stream socket"));
+    }
+    let stream = UnixStream::from(hirsel_rt_host::entry::take_inherited(fd)?);
+    stream.peer_addr()?;
+    Ok(stream)
+}
+
 pub(super) struct Board {
     queue: Option<SyncSender<Vec<u8>>>,
     stream: Arc<UnixStream>,
@@ -34,13 +54,13 @@ pub(super) struct Board {
 }
 
 impl Board {
-    pub(super) fn new(notices: UnixStream) -> io::Result<Self> {
+    pub(super) fn new(notices: Arc<UnixStream>) -> io::Result<Self> {
         let (reap_rx, reap_tx) = UnixStream::pair()?;
         reap_rx.set_nonblocking(true)?;
         reap_tx.set_nonblocking(true)?;
         Ok(Self {
             queue: None,
-            stream: Arc::new(notices),
+            stream: notices,
             reap_tx,
             reap_rx: Some(reap_rx),
             stalled: false,
@@ -245,9 +265,72 @@ mod tests {
     use std::os::fd::AsRawFd;
 
     #[test]
+    fn one_order_socket_carries_fragmented_rights_and_notices_through_half_close() {
+        use crate::fd_message::{read_message, write_part};
+        use crate::launcher::{laws::group, session::Role};
+        use std::os::fd::IntoRawFd;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: this regular file is never transferred, even in a vacant launcher slot.
+        assert_eq!(
+            unsafe { take_orders(file.as_raw_fd()) }
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOTSOCK)
+        );
+        assert!(file.metadata().is_ok());
+        let (host, mut client) = UnixStream::pair().unwrap();
+        let slot = host.into_raw_fd();
+        // SAFETY: the test transferred sole ownership of the socket.
+        let orders = Arc::new(unsafe { take_orders(slot) }.unwrap());
+        let mut board = Board::new(orders.clone()).unwrap();
+        assert_eq!(board.stream.as_raw_fd(), slot);
+        // SAFETY: the socket remains open throughout these flag queries.
+        unsafe {
+            assert_eq!(
+                libc::fcntl(slot, libc::F_GETFD) & libc::FD_CLOEXEC,
+                libc::FD_CLOEXEC
+            );
+            assert_eq!(libc::fcntl(slot, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+        }
+        let (mut link, right) = UnixStream::pair().unwrap();
+        assert_eq!(
+            write_part(&mut client, &[3], &[right.as_raw_fd()]).unwrap(),
+            1
+        );
+        drop(right);
+        client.write_all(b"\0\0\0abc").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let (bytes, mut rights) = read_message(&orders).unwrap();
+        assert_eq!(bytes, b"abc");
+        assert_eq!(rights.len(), 1);
+        UnixStream::from(rights.pop().unwrap())
+            .write_all(b"x")
+            .unwrap();
+        let mut mark = [0];
+        link.read_exact(&mut mark).unwrap();
+        assert_eq!(&mark, b"x");
+        assert_eq!(
+            read_message(&orders).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let child = Child {
+            group: group(),
+            role: Role::Serving(1),
+        };
+        board.tell(Notice::Started(child.clone()));
+        assert_eq!(
+            Notice::decode(&read_message(&client).unwrap().0).unwrap(),
+            Notice::Started(child)
+        );
+        drop(board);
+        drop(orders);
+        assert_eq!(client.read(&mut mark).unwrap(), 0);
+    }
+
+    #[test]
     fn notify_reap_wakes_poll_without_blocking_even_when_repeated() {
         let (host_end, _launcher_end) = UnixStream::pair().unwrap();
-        let mut board = Board::new(host_end).unwrap();
+        let mut board = Board::new(Arc::new(host_end)).unwrap();
         let mut rx = board.take_reap_rx().expect("reap_rx present once");
         assert!(board.take_reap_rx().is_none());
 
@@ -276,11 +359,11 @@ mod tests {
     #[test]
     fn backpressured_notices_preserve_frame_tails_and_order() {
         use crate::launcher::{laws::group, session::Role};
-        let (socket, mut reader) = UnixStream::pair().unwrap();
+        let (socket, reader) = UnixStream::pair().unwrap();
         reader
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
-        let mut board = Board::new(socket).unwrap();
+        let mut board = Board::new(Arc::new(socket)).unwrap();
         let child = Child {
             group: group(),
             role: Role::Serving(1),
@@ -293,7 +376,7 @@ mod tests {
             Notice::Refused(child.clone(), reason),
             Notice::Started(child),
         ] {
-            let (frame, fds) = crate::fd_message::read_message(&mut reader).unwrap();
+            let (frame, fds) = crate::fd_message::read_message(&reader).unwrap();
             assert!(fds.is_empty());
             assert_eq!(Notice::decode(&frame).unwrap(), expected);
         }
@@ -317,7 +400,7 @@ mod tests {
         use hirsel_pack::RunError;
         use hirsel_rt_kernel::run_stop::{EndReason, Stop};
         let (host, mut launcher) = UnixStream::pair().unwrap();
-        let mut board = Board::new(host).unwrap();
+        let mut board = Board::new(Arc::new(host)).unwrap();
         for (generation, error, expected) in [
             (
                 1,

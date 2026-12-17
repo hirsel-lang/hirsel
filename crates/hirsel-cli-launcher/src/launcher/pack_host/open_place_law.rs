@@ -83,7 +83,7 @@ fn unread_notices_close_the_host_instead_of_hanging() {
             pool,
             workspace: super::WorkspacePool::new(super::WorkspaceSettings::DEFAULT),
             installer: start_installer(hirsel_compiler::DEFAULT_RETIRED_BYTES).unwrap(),
-            board: Arc::new(Mutex::new(Board::new(notices).unwrap())),
+            board: Arc::new(Mutex::new(Board::new(Arc::new(notices)).unwrap())),
             places: BTreeMap::new(),
             reapable: std::collections::BTreeSet::new(),
             admitted: AdmittedCache::default(),
@@ -95,7 +95,7 @@ fn unread_notices_close_the_host_instead_of_hanging() {
                 ours.shutdown(std::net::Shutdown::Write).unwrap();
                 host.orders(
                     runtime,
-                    theirs,
+                    &theirs,
                     &super::super::session::PoolId::Static("g".into()),
                 )
                 .err()
@@ -429,7 +429,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
             pool,
             workspace: super::WorkspacePool::new(super::WorkspaceSettings::DEFAULT),
             installer,
-            board: Arc::new(Mutex::new(Board::new(notices).unwrap())),
+            board: Arc::new(Mutex::new(Board::new(Arc::new(notices)).unwrap())),
             places: BTreeMap::new(),
             reapable: std::collections::BTreeSet::new(),
             admitted: AdmittedCache::default(),

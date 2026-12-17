@@ -49,12 +49,12 @@ pub(crate) fn write_part(
     Ok(sent as usize)
 }
 
-pub fn read_message(stream: &mut UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+pub fn read_message(stream: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
     read_bounded(stream, u32::MAX as usize)
 }
 
 pub(crate) fn read_bounded(
-    stream: &mut UnixStream,
+    mut stream: &UnixStream,
     limit: usize,
 ) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
     let mut length = [0u8; 4];
