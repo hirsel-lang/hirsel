@@ -686,6 +686,18 @@ class EvidenceTest(unittest.TestCase):
             self.assertEqual((unsealed / "bin/ld.lld").stat().st_mode & 0o777, 0o755)
             self.assertEqual((unsealed / "hirsel-build.json").read_text(), "second")
 
+            compare = runpy.run_path(str(HERE / "check-repro"))["compare_release"]
+            pack(prefix, two, None, "x86")
+            self.assertTrue(compare(three, prefix, two))
+            # Gzip MTIME leaves every extracted byte intact but changes the signed asset.
+            with two.open("r+b") as output:
+                output.seek(4)
+                output.write(b"\x01")
+            with tarfile.open(two, "r:gz") as archive:
+                self.assertEqual(archive.extractfile("./hirsel-build.json").read(), b"second")
+            self.assertFalse(compare(three, prefix, two))
+            self.assertFalse(compare(one, prefix, one))
+
             (part,) = cache.glob("*.deflate")
             part.write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "fragment .* has changed"):
