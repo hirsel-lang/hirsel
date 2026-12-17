@@ -317,8 +317,8 @@ fn browser_prefix(prefix: String) -> bool {
     std.string.ends_with(prefix, "/") && std.edge_claim.canonical_path(string.as_bytes(prefix))
 }
 
-fn browser_site(input: Bytes, head: std.http1.Head, authority: String) -> Result[(), u16] {
-    let host = edge_authority(input, head)?
+fn browser_site(actual: String, authority: String) -> Result[(), u16] {
+    let host = front_authority(string.as_bytes(actual)) ?=> |_| 403u16
     let approved = front_authority(string.as_bytes(authority)) ?=> |_| 403u16
     let name = string.as_bytes(approved.name)
     if host.name != approved.name
@@ -353,40 +353,48 @@ fn browser_cookie(value: Bytes) -> Result[Bytes, u16] {
     }
 }
 
-/// A parsed credential still requires a current decision from the issuing Hub.
-pub fn browser_request(
-    input: Bytes,
+pub type BrowserMethod: codec + key + send = AssetGet | AssetHead | HandoffPost
+
+// Only the selected cookie or the 64-byte code from the fixed handoff form
+// survives parsing. No HTTP field list, local Caller or ingress stamp travels.
+pub type BrowserRequest: codec + send {
+    method: BrowserMethod,
     authority: String,
-    prefix: String,
-    origins: List[String],
-) -> Result[(WirePath, String, String, Bytes), u16] {
-    let mut head = std.http1.head()
-    if std.http1.request(input, mut head) != Complete || head.version != 1u8 {
-        return Error(400u16)
+    path: String,
+    origin: String,
+    credential: Bytes,
+}
+
+pub type BrowserResponse: codec + send =
+    HandoffDocument(String, Bytes)
+    | AssetDocument(String, Bytes)
+    | AssetMetadata(String, u64)
+
+fn browser_packet[T: codec](value: T) -> Result[Bytes, u16] {
+    let c: std.codec.Codec[T] = std.codec.of()
+    let size = std.codec.encoded_len(c, value) ?=> |_| 413u16
+    if size > INGRESS_MAX_FRAME {
+        return Error(413u16)
     }
-    let _ = std.http_connection_fields.request_policy(input, view head)?
-    browser_site(input, head, authority)?
+    let mut data: Bytes = list.with_capacity(size)
+    std.codec.encode_bounded(c, mut data, value, INGRESS_MAX_FRAME) ?=> |_| 413u16
+    Ok(take data)
+}
+
+// The Front parses the public request once, before the protected handoff.
+fn browser_parse(
+    input: Bytes,
+    head: std.http1.Head,
+    kind: WirePath,
+) -> Result[BrowserRequest, u16] {
+    let _ = edge_authority(input, head)?
     let method = list.slice(input, head.method.start, head.method.end)
     let target = list.slice(input, head.target.start, head.target.end)
-    let handoff = target == b"/hirsel/handoff"
-    if !browser_prefix(prefix) || !std.edge_claim.canonical_path(target) {
+    let handoff = kind == BrowserHandoff
+    if kind == DirectWire || !std.edge_claim.canonical_path(target) {
         return Error(400u16)
     }
-    if handoff {
-        if method != b"POST" {
-            return Error(405u16)
-        }
-    } else {
-        if method != b"GET" && method != b"HEAD" {
-            return Error(405u16)
-        }
-        let OwnTarget = place_target(target) else {
-            return Error(404u16)
-        }
-        if !starts_with_bytes(target, string.as_bytes(prefix)) {
-            return Error(404u16)
-        }
-    }
+    let mut authority = string.from("")
     let mut supplied = false
     let mut site: Option[bool] = None
     let mut navigate: Option[bool] = None
@@ -398,7 +406,9 @@ pub fn browser_request(
         let field = head.fields[i]
         let name = list.slice(input, field.name.start, field.name.end)
         let value = list.slice(input, field.value.start, field.value.end)
-        if std.http1.equal_ascii(name, b"origin") {
+        if std.http1.equal_ascii(name, b"host") {
+            authority = string.from_utf8(clone(value)) ?=> |_| 400u16
+        } else if std.http1.equal_ascii(name, b"origin") {
             supplied = true
         } else if std.http1.equal_ascii(name, b"sec-fetch-site") && !handoff {
             if option.is_some(site) || value != b"same-origin" && value != b"none" {
@@ -439,11 +449,7 @@ pub fn browser_request(
     }
     let observed = if handoff || supplied {
         let origin = std.http_origin.canonical_origin(input, view head) ?=> |_| 403u16
-        let text = string.from_utf8(clone(origin)) ?=> |_| 403u16
-        if !list.contains(origins, text) {
-            return Error(403u16)
-        }
-        take text
+        string.from_utf8(clone(origin)) ?=> |_| 403u16
     } else {
         string.from("")
     }
@@ -457,7 +463,13 @@ pub fn browser_request(
         if !browser_secret(code) {
             return Error(403u16)
         }
-        return Ok((BrowserHandoff, take observed, take path, clone(code)))
+        return Ok(BrowserRequest(
+            method: HandoffPost,
+            authority: take authority,
+            path: take path,
+            origin: take observed,
+            credential: clone(code),
+        ))
     }
     if option.is_none(site)
         || (site == Some(true) && (navigate != Some(true) || document != Some(true)))
@@ -467,7 +479,94 @@ pub fn browser_request(
     let Some(take token) = take cookie else {
         return Error(403u16)
     }
-    Ok((BrowserAsset, take observed, take path, take token))
+    let op: BrowserMethod = if method == b"HEAD" {
+        AssetHead
+    } else {
+        AssetGet
+    }
+    Ok(BrowserRequest(
+        method: op,
+        authority: take authority,
+        path: take path,
+        origin: take observed,
+        credential: take token,
+    ))
+}
+
+// The current service, release and issuer still have to authorize the request.
+pub fn browser_request(
+    input: Bytes,
+    authority: String,
+    prefix: String,
+    origins: List[String],
+) -> Result[BrowserRequest, u16] {
+    if list.len(input) > INGRESS_MAX_FRAME {
+        return Error(413u16)
+    }
+    let c: std.codec.Codec[BrowserRequest] = std.codec.of()
+    let request = std.codec.decode(c, input) ?=> |_| 400u16
+    browser_site(request.authority, authority)?
+    {
+        let target = string.as_bytes(request.path)
+        if !browser_prefix(prefix) || !std.edge_claim.canonical_path(target) {
+            return Error(400u16)
+        }
+        if !browser_secret(request.credential)
+            || (request.method == HandoffPost || request.origin != "")
+                && (request.origin == "" || !list.contains(origins, request.origin)) {
+            return Error(403u16)
+        }
+        if request.method == HandoffPost {
+            if target != b"/hirsel/handoff" {
+                return Error(405u16)
+            }
+        } else {
+            let OwnTarget = place_target(target) else {
+                return Error(404u16)
+            }
+            if target == b"/hirsel/handoff" || !starts_with_bytes(target, string.as_bytes(prefix)) {
+                return Error(404u16)
+            }
+        }
+    }
+    Ok(take request)
+}
+
+pub fn encode_browser_response(response: BrowserResponse) -> Result[Bytes, u16] {
+    // The launcher adds the kind, socket, serial and expiry to the reply.
+    let data = browser_packet(response)?
+    if list.len(data) + 25u64 > INGRESS_ORDER_MAX {
+        return Error(413u16)
+    }
+    Ok(take data)
+}
+
+pub fn render_browser_response(method: BrowserMethod, data: Bytes) -> Result[Bytes, u16] {
+    if list.len(data) > INGRESS_MAX_FRAME {
+        return Error(413u16)
+    }
+    let c: std.codec.Codec[BrowserResponse] = std.codec.of()
+    let response = std.codec.decode(c, data) ?=> |_| 400u16
+    let reply = match response {
+        HandoffDocument(
+            prefix,
+            session,
+        ) if method == HandoffPost => browser_redirect(prefix, session)?,
+        AssetDocument(
+            media,
+            body,
+        ) if method == AssetGet => browser_response(media, list.len(body), body)?,
+        AssetMetadata(
+            media,
+            length,
+        ) if method == AssetHead
+            && length <= INGRESS_MAX_FRAME => browser_response(media, length, b"")?,
+        _ => return Error(400u16),
+    }
+    if list.len(reply) > INGRESS_MAX_FRAME {
+        return Error(413u16)
+    }
+    Ok(take reply)
 }
 
 fn browser_finish(mut reply: Bytes) {
@@ -478,7 +577,7 @@ fn browser_finish(mut reply: Bytes) {
 }
 
 // Commit a document at the birth site. A redirect chain keeps the initiating site's Fetch Metadata.
-pub fn browser_redirect(prefix: String, session: Bytes) -> Result[Bytes, u16] {
+fn browser_redirect(prefix: String, session: Bytes) -> Result[Bytes, u16] {
     if !browser_prefix(prefix) || !browser_secret(session) {
         return Error(403u16)
     }
@@ -503,28 +602,18 @@ pub fn browser_redirect(prefix: String, session: Bytes) -> Result[Bytes, u16] {
     Ok(take reply)
 }
 
-pub fn browser_response(input: Bytes, media: String, body: Bytes) -> Result[Bytes, u16] {
-    let mut head = std.http1.head()
-    if std.http1.request(input, mut head) != Complete || head.end != list.len(input) {
-        return Error(400u16)
-    }
-    let method = list.slice(input, head.method.start, head.method.end)
-    if method != b"GET" && method != b"HEAD" {
-        return Error(405u16)
-    }
+fn browser_response(media: String, length: u64, body: Bytes) -> Result[Bytes, u16] {
     let _ = std.media_type.parse(string.as_bytes(media)) ?=> |_| 400u16
     if !std.http1.valid_field(b"Content-Type", string.as_bytes(media)) {
         return Error(400u16)
     }
     let mut reply: Bytes = b"HTTP/1.1 200 OK\r\nContent-Type: "
     list.append(mut reply, string.as_bytes(media))
-    list.append(mut reply, string.as_bytes("\r\nContent-Length: \(list.len(body))"))
+    list.append(mut reply, string.as_bytes("\r\nContent-Length: \(length)"))
     browser_finish(mut reply)
-    if method == b"GET" {
-        if list.len(reply) + list.len(body) > INGRESS_MAX_FRAME {
-            return Error(413u16)
-        }
-        list.append(mut reply, body)
+    if list.len(reply) + list.len(body) > INGRESS_MAX_FRAME {
+        return Error(413u16)
     }
+    list.append(mut reply, body)
     Ok(take reply)
 }
