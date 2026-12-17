@@ -1876,10 +1876,19 @@ line's `memory_bytes` as the ceiling, and the kernel refuses growth past it. The
 reaches the pack host on the child's start (`Launch.memory`), and the Unit asks through
 its seat's `workspace_widen` and `workspace_release` rights. Each answers 0 when no
 host funds the Unit's root, 1 when done, and otherwise 2 plus the bytes still
-available. That
-call is where a Place's live root limit is held to `memory_bytes`, as publish holds
-the recipe's root limit ([Published classes](launch.md#published-classes)). `give_back_unit_root`
-returns unused root room to the pack host's pool.
+available. For a packed child, each serving Start reserves the recipe root before
+opening grants. All serving generations of the same group and incarnation share
+one ceiling, including starts without a journal. The pack host admits a root or a
+loan only when the sum of those roots and loans still fits. The reservation lasts
+until execution retirement or rolls back on a failed start. A live group cannot
+move across pack workers or switch to a dedicated process. A bounded dedicated
+serving or Store-control process holds the group exclusively.
+
+The seat owes only successful widens. A failed kernel widen returns the loan.
+A release above the outstanding debt reports that debt as available and leaves
+the root unchanged. Otherwise the host repays only after `give_back_unit_root`
+succeeds. A failed shrink leaves the whole loan outstanding for a later release.
+Seat destruction returns only the residual balance.
 
 The pool is [`host.places.workspace.bytes`](../launch-settings.md#host-places-workspace-bytes),
 shared by every Place one pack host serves, and is the only room a widen takes. Its last

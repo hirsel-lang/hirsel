@@ -24,6 +24,11 @@ fn run_control_entry(case: &str) -> u8 {
     unsafe extern "C" fn opened(ctx: *mut Context, cfg: *const Config, _: *mut MainResult) -> u8 {
         // SAFETY: the OS entry pins this run and its grants through the callback.
         unsafe {
+            if std::env::var_os("HIRSEL_TEST_STREAMED_SEAT").as_deref()
+                == Some(std::ffi::OsStr::new("control-workspace"))
+            {
+                check_workspace(ctx);
+            }
             assert_eq!((*cfg).grants_len, 8);
             for (stream, fd) in [(Data, 10), (Control, 11), (Object, 14)] {
                 let slot = take_seat_journal(ctx, stream).unwrap();
@@ -87,10 +92,17 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
 
     if let Some(case) = std::env::var_os(CHILD) {
         let case = case.to_string_lossy();
-        if matches!(&*case, "control" | "control-describe" | "ordinary") {
+        if matches!(
+            &*case,
+            "control" | "control-workspace" | "control-describe" | "ordinary"
+        ) {
             assert_eq!(
                 run_control_entry(&case),
-                if case == "control" { 0 } else { 103 }
+                if case == "control" || case == "control-workspace" {
+                    0
+                } else {
+                    103
+                }
             );
             return;
         }
@@ -216,6 +228,7 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
     for case in [
         "valid",
         "control",
+        "control-workspace",
         "control-describe",
         "ordinary",
         "signed",
@@ -246,6 +259,7 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
         // Every case but the two that test it states a valid ceiling, so each refusal
         // is the one it names.
         match case {
+            "control-workspace" => records.push(ceiling("268435456")),
             "no-ceiling" => {}
             "ceiling-not-a-number" => records.push(ceiling("64 MiB")),
             _ => records.push(ceiling("67108864")),
@@ -253,6 +267,7 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
         match case {
             "valid"
             | "control"
+            | "control-workspace"
             | "control-describe"
             | "ordinary"
             | "signed"
@@ -508,5 +523,32 @@ fn fork_worker_takes_only_its_fork_links() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+}
+
+/// # Safety
+/// The caller pins this test Unit and its streamed seat throughout the check.
+unsafe fn check_workspace(ctx: *mut hirsel_rt_kernel::Context) {
+    use hirsel_rt_host::secret::rights::seat;
+    // SAFETY: this is the only task. The synthetic charge is refunded once below.
+    unsafe {
+        let root = &(*ctx).current;
+        let base = root.available();
+        let phase = 35_932_060;
+        let widen = |bytes| seat(ctx, bytes, 7);
+        let release = |bytes| seat(ctx, bytes, 8);
+        assert_eq!(widen(134_217_729), 134_217_730);
+        assert_eq!(release(1), 2);
+        assert_eq!(root.available(), base);
+        assert_eq!(widen(phase), 1);
+        assert_eq!(release(phase + 1), phase + 2);
+        assert_eq!(root.available(), base + phase);
+        let charge = root.unit_charge(base + 1).unwrap();
+        assert_eq!(release(phase), phase + 1);
+        assert_eq!(root.available(), phase - 1);
+        charge.unit_refund(base + 1);
+        assert_eq!(release(phase), 1);
+        assert_eq!(release(1), 2);
+        assert_eq!(root.available(), base);
     }
 }

@@ -11,7 +11,8 @@ use hirsel_core_net::{
         designation,
     },
 };
-use hirsel_rt_kernel::Context;
+use hirsel_rt_kernel::{Context, limit::Capacity};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     io::{self, Read},
     os::fd::{AsRawFd, OwnedFd},
@@ -54,7 +55,7 @@ pub struct SeatRights {
     journal_object: Mutex<Option<OwnedFd>>,
     fork_place: Mutex<Option<OwnedFd>>,
     fork_code: Mutex<Option<OwnedFd>>,
-    workspace: Option<Box<dyn Workspace>>,
+    workspace: Option<SeatFunding>,
     /// The launch's credential rights by label (sets `EDGE_DNS_CRED` and `BUCKET_TOOL_CRED`),
     /// each a sealed `Cred`.
     cred_rights: Box<[(u64, crate::cred::Granted)]>,
@@ -371,7 +372,7 @@ impl SeatRights {
             journal_object: Mutex::new(journal_object),
             fork_place: Mutex::new(fork_place),
             fork_code: Mutex::new(fork_code),
-            workspace,
+            workspace: workspace.map(SeatFunding::new),
             cred_rights: cred_rights.into_boxed_slice(),
             checkpoint_key,
         })
@@ -420,7 +421,7 @@ impl SeatRights {
         if !self.has_journal() || self.workspace.is_some() {
             return Err(refusal());
         }
-        self.workspace = Some(workspace);
+        self.workspace = Some(SeatFunding::new(workspace));
         Ok(())
     }
 
@@ -654,21 +655,19 @@ pub unsafe fn seat(context: *mut Context, index: u64, role: u64) -> u64 {
         // `workspace_widen` and `workspace_release`: 0 without a workspace, 1 when done,
         // else 2 plus the bytes still available.
         7 | 8 => {
-            let Some(workspace) = seat.workspace.as_deref() else {
+            let Some(funding) = &seat.workspace else {
                 return 0;
             };
             if role == 7 {
-                // SAFETY: the guest entry pins the context.
-                unsafe { widen(context, workspace, index) }
+                funding.widen(index, |ceiling| {
+                    // SAFETY: the guest entry pins the context.
+                    unsafe { hirsel_rt_kernel::tasks::widen_unit_root(context, index, ceiling) }
+                })
             } else {
-                // SAFETY: the guest entry pins the context.
-                match unsafe { hirsel_rt_kernel::tasks::give_back_unit_root(context, index) } {
-                    Ok(()) => {
-                        workspace.repay(index);
-                        1
-                    }
-                    Err(capacity) => capacity.available.saturating_add(2),
-                }
+                funding.release(index, || {
+                    // SAFETY: the guest entry pins the context.
+                    unsafe { hirsel_rt_kernel::tasks::give_back_unit_root(context, index) }
+                })
             }
         }
         3 => seat
@@ -686,20 +685,56 @@ pub unsafe fn seat(context: *mut Context, index: u64, role: u64) -> u64 {
     }
 }
 
-/// Widen the Unit root by `bytes` the host lends, refused past its ceiling.
-/// # Safety
-/// The guest entry pins the context.
-unsafe fn widen(context: *mut Context, workspace: &dyn Workspace, bytes: u64) -> u64 {
-    let ceiling = match workspace.lend(bytes) {
-        Ok(ceiling) => ceiling,
-        Err(available) => return available.saturating_add(2),
-    };
-    // SAFETY: the caller pins the context.
-    match unsafe { hirsel_rt_kernel::tasks::widen_unit_root(context, bytes, ceiling) } {
-        Ok(()) => 1,
-        Err(capacity) => {
-            workspace.repay(bytes);
-            capacity.available.saturating_add(2)
+struct SeatFunding {
+    lender: Box<dyn Workspace>,
+    // Only confirmed widens become releasable. Reserve a return before entering
+    // the kernel, with neither a pool lock nor a seat lock across that call.
+    debt: AtomicU64,
+}
+
+impl SeatFunding {
+    fn new(lender: Box<dyn Workspace>) -> Self {
+        Self {
+            lender,
+            debt: AtomicU64::new(0),
+        }
+    }
+
+    fn widen(&self, bytes: u64, widen: impl FnOnce(u64) -> Result<(), Capacity>) -> u64 {
+        let ceiling = match self.lender.lend(bytes) {
+            Ok(ceiling) => ceiling,
+            Err(room) => return room.saturating_add(2),
+        };
+        match widen(ceiling) {
+            Ok(()) => {
+                self.debt.fetch_add(bytes, Ordering::Relaxed);
+                1
+            }
+            Err(capacity) => {
+                self.lender.repay(bytes);
+                capacity.available.saturating_add(2)
+            }
+        }
+    }
+
+    fn release(&self, bytes: u64, shrink: impl FnOnce() -> Result<(), Capacity>) -> u64 {
+        if let Err(debt) = self
+            .debt
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |debt| {
+                debt.checked_sub(bytes)
+            })
+        {
+            return debt.saturating_add(2);
+        }
+        match shrink() {
+            Ok(()) => {
+                self.lender.repay(bytes);
+                1
+            }
+            Err(capacity) => {
+                self.debt.fetch_add(bytes, Ordering::Relaxed);
+                capacity.available.saturating_add(2)
+            }
         }
     }
 }
