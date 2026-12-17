@@ -1,3 +1,4 @@
+use super::code_store::publication::body_laws;
 use super::{
     AdmissionError, AdmissionLimits, AdmissionStore, ControlConnection, Limit, NativeSemantics,
     ObjectKey, ObjectKind, admit_local,
@@ -325,6 +326,29 @@ fn f2 = n2 g2 extern
 "#;
     let double_drop_entry = valid_entry.replace("  drop a0 t0\n", "  drop a0 t0\n  drop a0 t0\n");
 
+    let joined = valid_entry.replace(
+        "  drop a0 t0\n",
+        "  v1: bool = const true\n  branch v1, b1, b2\nb1:\n  drop a0 t0\n  jump b2\nb2:\n  drop a0 t0\n",
+    );
+    body_laws(
+        &[
+            (valid_entry, ""),
+            (
+                &joined,
+                "f0: b2: a0: drops s0 where it may be dropped already",
+            ),
+            (
+                &joined.replace("branch v1", "branch v0"),
+                "f0: b0: branch on a non-bool",
+            ),
+            (&joined.replace("b1:\n  drop a0 t0", "b1:"), ""),
+            (
+                &double_drop_entry,
+                "f0: b0: a0: drops s0 where it may be dropped already",
+            ),
+        ],
+        false,
+    );
     let good = ReleaseFixture::from_modules(
         "app@1/main/entry",
         &[
@@ -417,6 +441,10 @@ fn f1 = n1 g1 extern
 fn f2 = n2 g2 extern
 fn f3 = n3 g3 extern
 "#;
+    body_laws(
+        &[(uad_entry, "f0: b0: a0: s0 is used where it may be dropped")],
+        false,
+    );
     let bad = ReleaseFixture::from_modules(
         "app@1/main/entry",
         &[
@@ -593,6 +621,23 @@ b0:
 fn f1 = n1 g1 extern
 fn f2 = n2 g2 extern
 "#;
+    body_laws(
+        &[
+            (
+                dangling_view_entry,
+                "f0: b0: a1: s1 is used where it may be dropped",
+            ),
+            (
+                leak_ptr_helper,
+                "f0: b0: v1: returns a pointer into local slot s0",
+            ),
+            (
+                leak_dest_helper,
+                "f0: b0: returns a view anchored on a local slot",
+            ),
+        ],
+        false,
+    );
     let bad_dest = ReleaseFixture::from_modules(
         "app@1/main/entry",
         &[
@@ -646,6 +691,7 @@ fn f2 = n2 g2 extern
             ("app@1/main/drop_r", HELPER_DROP),
         ],
     );
+    body_laws(&[(valid_entry, "")], true);
     let mut tight = limits();
     tight.decoded_bytes = 64;
     assert!(matches!(

@@ -17,7 +17,7 @@ use tempfile::TempDir;
 mod built;
 mod fixture_body;
 mod foreign;
-mod publication;
+pub(super) mod publication;
 mod streaming_laws;
 
 use crate::test_fixtures::admission::{

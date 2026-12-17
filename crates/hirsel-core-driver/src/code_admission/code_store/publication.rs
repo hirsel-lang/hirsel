@@ -533,3 +533,26 @@ pub(super) fn packed_inline() {
     fixture.recipe.inline_groups = singles;
     fixture_source(&fixture, "tests/packed_inline", "");
 }
+
+/// Supply canonical wire bytes from the writer. Each case specifies its own
+/// expected reason, independent of any outcome from the admitting verifier.
+pub(in crate::code_admission) fn body_laws(cases: &[(&str, &str)], scratch: bool) {
+    use hirsel_core_ir::{FuncId, normal, source::SourceMap, text};
+    use std::fmt::Write;
+    let sources = SourceMap::default();
+    let mut code = String::from("fn check_inventory() -> u64 {\n");
+    for (i, (source, reason)) in cases.iter().enumerate() {
+        let module = text::parse(source).unwrap_or_else(|e| panic!("{}: {}", e.line, e.message));
+        let (body, _) = normal::encode_with_annex(&module, FuncId(0), &sources.positions());
+        let hash = ObjectKind::Body.hash(&body.bytes).0;
+        let raw = bytes_literal(&body.bytes);
+        writeln!(
+            code,
+            "    if !body_case({raw}, {hash:?}, {reason:?}, {scratch}) {{ return {} }}",
+            i + 1
+        )
+        .unwrap();
+    }
+    code.push_str("    0\n}\n");
+    evaluate(&code, "tests/body", None);
+}

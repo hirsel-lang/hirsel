@@ -1,0 +1,236 @@
+// Read type positions recorded by the canonical decoder. Layout and
+// pointee indices belong to distinct tables even when their bits agree.
+type CoreType: key = Word(u8) | Pointer(u32) | Declared(u32)
+
+fn word_type(raw: Bytes, start: u64) -> Result[CoreType, AdmissionError] {
+    if raw[start] == 1 {
+        let mut at = start + 1
+        return Ok(Pointer(index(raw, mut at)?))
+    }
+    Ok(Word(if raw[start] == 0 { raw[start+1] } else { 13u8 + raw[start+1] }))
+}
+
+fn storage_type(raw: Bytes, start: u64) -> Result[CoreType, AdmissionError] {
+    if raw[start] == 0 { return word_type(raw, start+1) }
+    let mut at = start+1
+    Ok(Declared(index(raw, mut at)?))
+}
+
+fn value_type(b: LocalBody, id: u32) -> CoreType {
+    let v: u64 = int.widen(id)
+    if b.lanes[v] == 12 { return Pointer(b.values[v].refs[0].id) }
+    Word(b.lanes[v])
+}
+
+fn points_to(raw: Bytes, m: Module, actual: CoreType, expected: CoreType) -> Result[bool, AdmissionError] {
+    let Pointer(p) = actual else { return Ok(false) }
+    let pt = view m.tables.pointees[int.widen(p)]
+    Ok(raw[pt.start] == 0 && storage_type(raw, pt.place_at)? == expected)
+}
+
+fn formal_word(raw: Bytes, p: Formal) -> Result[CoreType, AdmissionError] {
+    if p.mode == 0 { return word_type(raw, p.at) }
+    let mut at = p.at
+    Ok(Pointer(index(raw, mut at)?))
+}
+
+fn formal_match(raw: Bytes, m: Module, b: LocalBody, supplied: Reference, expected: CoreType, entry: bool) -> Result[bool, AdmissionError] {
+    if entry { return points_to(raw, m, value_type(b, supplied.id), expected) }
+    if supplied.kind != AddressRef { return Ok(false) }
+    Ok(storage_type(raw, b.addresses[int.widen(supplied.id)].place_at)? == expected)
+}
+
+fn arguments_match(raw: Bytes, m: Module, b: LocalBody, sig: TableRow, args: List[Reference], skip: u64, entry: bool) -> Result[bool, AdmissionError] {
+    let mut pos = 0u64
+    if let Some(t) = sig.dest {
+        if list.is_empty(args) || !formal_match(raw, m, b, args[0], Declared(t), entry)? { return Ok(false) }
+        pos += 1
+    }
+    if list.len(args) + skip != pos + list.len(sig.params) || skip > list.len(sig.params) { return Ok(false) }
+    for i in skip .. list.len(sig.params) {
+        let p = view sig.params[i]
+        let a = view args[pos]
+        if p.mode == 1 {
+            if !formal_match(raw, m, b, a, storage_type(raw, p.at)?, entry)? { return Ok(false) }
+        } else if a.kind != ValueRef || value_type(b, a.id) != formal_word(raw, p)? { return Ok(false) }
+        pos += 1
+    }
+    Ok(true)
+}
+
+fn results_match(raw: Bytes, b: LocalBody, sig: TableRow, vals: List[Reference]) -> Result[bool, AdmissionError] {
+    if list.len(vals) != list.len(sig.returns) { return Ok(false) }
+    for i in 0u64 .. list.len(vals) {
+        if value_type(b, vals[i].id) != formal_word(raw, sig.returns[i])? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn invalid_block(f: u64, bi: u64, why: String) -> AdmissionError {
+    InvalidCoreIr("f\(f): b\(bi): \(why)")
+}
+
+fn call_sig(m: Module, c: Call) -> View[TableRow] in m {
+    m.tables.signatures[int.widen(c.row.refs[c.args-1].id)]
+}
+
+fn check_invocation(raw: Bytes, m: Module, b: LocalBody, f: u64, bi: u64, i: u64) -> Result[(), AdmissionError] {
+    let block = view b.blocks[bi]
+    let c = view b.calls[int.widen(b.instructions[i].operands.refs[0].id)]
+    let callee = raw[c.row.start]
+    let sig = call_sig(m, c)
+    if callee == 0 && m.functions[int.widen(c.row.refs[0].id)].signature != c.row.refs[c.args-1].id {
+        return Error(invalid_block(f, bi, "direct call through another signature"))
+    }
+    let args = list.slice(c.row.refs, c.args, c.results.start)
+    let skip = if callee == 4 { 1u64 } else { 0u64 }
+    let dest = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
+    if list.len(args)+skip != dest + list.len(sig.params) { return Error(invalid_block(f, bi, "call arity")) }
+    if !arguments_match(raw, m, b, sig, args, skip, false)? {
+        return Error(invalid_block(f, bi, "call argument differs from the signature"))
+    }
+    if !results_match(raw, b, sig, result_refs(b, i))? {
+        return Error(invalid_block(f, bi, "call results differ from the signature"))
+    }
+    if sig.never && (i+1 != block.insts.end || block.term.opcode != 4) {
+        return Error(invalid_block(f, bi, "a never call must end its block, before unreachable"))
+    }
+    Ok(())
+}
+
+fn const_bits(raw: Bytes, inst: Instruction) -> u64 {
+    list.word_le(raw, inst.operands.refs[0].end)
+}
+
+fn const_fits(ty: u8, bits: u64) -> bool {
+    match ty {
+        0 => bits <= 1,
+        1 => bits <= 0x10ffff && (bits < 0xd800 || bits > 0xdfff),
+        2 | 6 => bits <= 255,
+        3 | 7 => bits <= 65535,
+        4 | 8 | 10 => bits <= 0xffffffff,
+        5 | 9 | 11 | 12 => true,
+        _ => false,
+    }
+}
+
+fn instruction_types(raw: Bytes, m: Module, b: LocalBody, f: u64, bi: u64, i: u64) -> Result[(), AdmissionError] {
+    let op = view b.instructions[i]
+    let r = view op.operands.refs
+    if op.opcode == 0 {
+        let v = r[0].id
+        let ty = b.lanes[int.widen(v)]
+        let bits = const_bits(raw, op)
+        if !const_fits(ty, bits) { return Error(invalid_block(f, bi, "const v\(v) does not fit its type")) }
+        if ty == 12 && bits != 0 { return Error(invalid_block(f, bi, "v\(v): a pointer constant is null")) }
+        if (ty == 10 && (bits & 0x7fffffff) > 0x7f800000 && bits != 0x7fc00000) ||
+            (ty == 11 && (bits & 0x7fffffffffffffff) > 0x7ff0000000000000 && bits != 0x7ff8000000000000) {
+            return Error(invalid_block(f, bi, "const v\(v) is a NaN other than the canonical one"))
+        }
+    } else if op.opcode == 4 && value_type(b, r[0].id) != value_type(b, r[1].id) {
+        return Error(invalid_block(f, bi, "unary result type"))
+    } else if op.opcode == 5 && (value_type(b, r[0].id) != value_type(b, r[1].id) ||
+        value_type(b, r[0].id) != value_type(b, r[2].id)) {
+        return Error(invalid_block(f, bi, "binary operand types"))
+    } else if op.opcode == 6 {
+        if value_type(b, r[0].id) != Word(0) || value_type(b, r[1].id) != value_type(b, r[2].id) {
+            return Error(invalid_block(f, bi, "compare types"))
+        }
+        let ty = b.lanes[int.widen(r[1].id)]
+        if ty > 12 || (ty == 12 && raw[r[0].end] > 1) {
+            return Error(invalid_block(f, bi, "ordered pointer compare"))
+        }
+    } else if op.opcode == 13 {
+        if storage_type(raw, b.addresses[int.widen(r[0].id)].place_at)? != value_type(b, r[1].id) {
+            return Error(invalid_block(f, bi, "store type"))
+        }
+    } else if op.opcode == 17 {
+        check_invocation(raw, m, b, f, bi, i)?
+    } else if op.opcode == 18 {
+        let place = storage_type(raw, b.addresses[int.widen(r[1].id)].place_at)?
+        if !points_to(raw, m, value_type(b, r[0].id), place)? {
+            return Error(invalid_block(f, bi, "v\(r[0].id): pointer result pointee does not match a\(r[1].id)'s place"))
+        }
+    } else if op.opcode == 31 && storage_type(raw, b.addresses[int.widen(r[0].id)].place_at)? != Declared(r[1].id) {
+        return Error(invalid_block(f, bi, "drop of a place of another type"))
+    }
+    Ok(())
+}
+
+fn block_types(raw: Bytes, m: Module, b: LocalBody, sig: TableRow, f: u64) -> Result[(), AdmissionError] {
+    for i in 0u64 .. list.len(b.addresses) {
+        let addr = view b.addresses[i]
+        let base = view addr.refs[0]
+        if base.kind == AddressRef && int.widen(base.id) >= i {
+            return Error(InvalidCoreIr("f\(f): a\(i): base address must come first"))
+        }
+        if base.kind == ValueRef && b.lanes[int.widen(base.id)] != 12 {
+            return Error(InvalidCoreIr("f\(f): a\(i): base is not a pointer"))
+        }
+        for j in 1u64 .. list.len(addr.refs) {
+            let step = view addr.refs[j]
+            if step.kind != ValueRef { continue }
+            let ty = b.lanes[int.widen(step.id)]
+            if ty < 2 || ty > 9 { return Error(InvalidCoreIr("f\(f): a\(i): index is not an integer")) }
+        }
+    }
+    if !arguments_match(raw, m, b, sig, b.blocks[0].params.refs, 0, true)? {
+        return Error(InvalidCoreIr("f\(f): entry parameters differ from the signature"))
+    }
+    for bi in 0u64 .. list.len(b.blocks) {
+        let block = view b.blocks[bi]
+        for i in block.insts.start .. block.insts.end { instruction_types(raw, m, b, f, bi, i)? }
+        let t = view block.term
+        if t.opcode == 1 && value_type(b, t.row.refs[0].id) != Word(0) {
+            return Error(invalid_block(f, bi, "branch on a non-bool"))
+        } else if t.opcode == 2 {
+            let ty = b.lanes[int.widen(t.row.refs[0].id)]
+            if ty < 2 || ty > 9 { return Error(invalid_block(f, bi, "switch on a non-integer")) }
+        } else if t.opcode == 3 {
+            if sig.never { return Error(invalid_block(f, bi, "a never function returns")) }
+            if !results_match(raw, b, sig, t.row.refs)? {
+                return Error(invalid_block(f, bi, "return differs from the signature"))
+            }
+        }
+        for r in t.row.refs {
+            if r.kind != EdgeRef { continue }
+            let e = view b.edges[int.widen(r.id)].refs
+            let target = e[0].id
+            let params = view b.blocks[int.widen(target)].params.refs
+            if list.len(e) != list.len(params)+1 { return Error(InvalidCoreIr("f\(f): edge to b\(target): arity")) }
+            for j in 0u64 .. list.len(params) {
+                let v = e[j+1].id
+                if value_type(b, v) != value_type(b, params[j].id) {
+                    return Error(InvalidCoreIr("f\(f): edge to b\(target): v\(v) has the wrong type"))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn structural(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] {
+    let held = d.decoded
+    charge(mut d, 32 * list.len(m.tables.shapes))?
+    let mut names: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(m.tables.shapes) {
+        let name = view m.tables.shapes[i].name
+        let mut open = false
+        for ch in string.as_bytes(name) { if ch == 36 { open = true } }
+        if open { continue }
+        if let Some(first) = map.get(names, name) {
+            return Error(InvalidCoreIr("duplicate closed type rows: t\(first)/t\(i) \(name)"))
+        }
+        map.insert(mut names, string.from(name), i)
+    }
+    signature_types(raw, m, mut d)?
+    for f in 0u64 .. list.len(m.functions) {
+        let function = view m.functions[f]
+        let Some(b) = view function.body else { continue }
+        let sig = view m.tables.signatures[int.widen(function.signature)]
+        block_types(raw, m, b, sig, f)?
+        flow(raw, m, b, sig, f, mut d)?
+    }
+    d.decoded = held
+    Ok(())
+}

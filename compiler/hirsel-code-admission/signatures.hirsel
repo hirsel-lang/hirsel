@@ -1,0 +1,128 @@
+fn anchor_before(a: Anchor, b: Anchor) -> bool {
+    if a.held != b.held { return a.held < b.held }
+    if a.target != b.target { return a.target < b.target }
+    if a.source != b.source { return a.source < b.source }
+    if a.param != b.param { return a.param < b.param }
+    for i in 0u64 .. list.len(a.path) {
+        if i >= list.len(b.path) { return false }
+        if a.path[i] != b.path[i] { return a.path[i] < b.path[i] }
+    }
+    list.len(a.path) < list.len(b.path)
+}
+
+fn region_param(raw: Bytes, m: Module, p: Formal) -> Result[bool, AdmissionError] {
+    let candidate = if p.mode == 3 && p.loan == 1 { formal_word(raw, p)? }
+        else if p.mode == 1 && p.loan == 0 { storage_type(raw, p.at)? }
+        else { return Ok(false) }
+    let Pointer(id) = candidate else { return Ok(false) }
+    let start = m.tables.pointees[int.widen(id)].start
+    Ok(raw[start] == 10 && raw[start+1] == 0)
+}
+
+fn check_signature(raw: Bytes, m: Module, sig: TableRow, g: u64) -> Result[(), AdmissionError] {
+    for p in sig.params {
+        if p.mode == 0 && raw[p.at] == 1 { return Error(InvalidCoreIr("g\(g): a pointer parameter states no mode")) }
+    }
+    for p in sig.returns {
+        if p.mode == 0 && raw[p.at] == 1 { return Error(InvalidCoreIr("g\(g): a pointer result states no mode")) }
+        if let Pointer(id) = formal_word(raw, p)? {
+            if raw[m.tables.pointees[int.widen(id)].start] == 11 {
+                return Error(InvalidCoreIr("g\(g): a writer cannot leave its invocation"))
+            }
+        }
+    }
+    if sig.never && (!list.is_empty(sig.returns) || option.is_some(sig.dest)) {
+        return Error(InvalidCoreIr("g\(g): a never signature has results"))
+    }
+    for a in sig.anchors {
+        if a.held == 0 && !option.is_some(sig.dest) { return Error(InvalidCoreIr("g\(g): anchors a result with no dest")) }
+    }
+    for p in sig.returns {
+        if p.mode == 2 {
+            return Error(InvalidCoreIr("g\(g): a borrowed result is not the anchored lone result of a specialized signature"))
+        }
+    }
+    for i in 1u64 .. list.len(sig.anchors) {
+        if !anchor_before(sig.anchors[i-1], sig.anchors[i]) {
+            return Error(InvalidCoreIr("g\(g): anchors are not ascending"))
+        }
+    }
+    let n = list.len(sig.params)
+    for a in sig.anchors {
+        let src: u64 = int.widen(a.param)
+        let dst: u64 = int.widen(a.target)
+        if a.source == 1 {
+            if src >= n || !region_param(raw, m, sig.params[src])? {
+                return Error(InvalidCoreIr("g\(g): anchor \(src) is not a borrowed region token"))
+            }
+        } else if src >= n || sig.params[src].mode != 1 {
+            return Error(InvalidCoreIr("g\(g): anchor \(src) is not an address parameter"))
+        } else if !list.is_empty(a.path) {
+            return Error(InvalidCoreIr("g\(g): region anchor has an invalid output field path"))
+        }
+        if a.held == 2 && (a.source != 1 || dst == src || dst >= n || sig.params[dst].mode == 0) {
+            return Error(InvalidCoreIr("g\(g): region input must bind a distinct place to its region witness"))
+        }
+        if a.held == 1 && (dst == src || dst >= n || sig.params[dst].mode != 1 || sig.params[dst].loan != 0) {
+            return Error(InvalidCoreIr("g\(g): anchor \(src) is kept by \(dst), not another mut address parameter"))
+        }
+    }
+    Ok(())
+}
+
+fn unique_types(raw: Bytes, rows: List[TableRow], sig: bool) -> Result[(), AdmissionError] {
+    let mut seen: Map[Inline[u8, 32], u64] = map.new()
+    for i in 0u64 .. list.len(rows) {
+        let item = view rows[i]
+        let mut h = std.sha256.start()
+        std.sha256.add(mut h, raw, item.start, item.end)
+        let key = std.sha256.finish(h)
+        if let Some(first) = map.get(seen, key) {
+            if sig { return Error(InvalidCoreIr("duplicate signature rows: g\(first)/g\(i)")) }
+            return Error(InvalidCoreIr("duplicate pointee rows: p\(first)/p\(i)"))
+        }
+        map.insert(mut seen, key, i)
+    }
+    Ok(())
+}
+
+fn signature_types(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] {
+    let held = d.decoded
+    let ns = list.len(m.tables.signatures)
+    let n = ns + list.len(m.tables.pointees)
+    charge(mut d, n*32)?
+    unique_types(raw, m.tables.pointees, false)?
+    unique_types(raw, m.tables.signatures, true)?
+    for i in 0u64 .. ns { check_signature(raw, m, m.tables.signatures[i], i)? }
+    charge(mut d, n*17)?
+    let mut color = filled(n, 0)
+    let mut stack: List[(u64, u64)] = list.with_capacity(n)
+    for start in 0u64 .. n {
+        if color[start] != 0 { continue }
+        list.push(mut stack, (start, 0u64))
+        while let Some((node, at)) = list.pop(mut stack) {
+            color[node] = 1
+            let row = if node < ns { view m.tables.signatures[node] } else { view m.tables.pointees[node-ns] }
+            let mut exiting = true
+            for j in at .. list.len(row.refs) {
+                let r = view row.refs[j]
+                let id: u64 = int.widen(r.id)
+                let next = match r.kind {
+                    SignatureRef => id,
+                    PointeeRef => ns + id,
+                    _ => continue,
+                }
+                if color[next] == 1 { return Error(InvalidCoreIr("cycle in signature and pointee tables")) }
+                if color[next] == 0 {
+                    list.push(mut stack, (node, j+1))
+                    list.push(mut stack, (next, 0u64))
+                    exiting = false
+                    break
+                }
+            }
+            if exiting { color[node] = 2 }
+        }
+    }
+    d.decoded = held
+    Ok(())
+}
