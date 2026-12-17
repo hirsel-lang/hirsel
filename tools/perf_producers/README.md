@@ -22,7 +22,8 @@ The runner never builds a toolchain.
 Read only `status == "measured"` rows and check each sample array has
 `runs` values. A failed command, receipt mismatch or incomplete iteration
 blocks the whole flow with zero runs, empty arrays and null statistics.
-The process can still write a successful report containing blocked rows.
+A blocked flow exits 3 after writing the report and naming each cause on stderr.
+Use `--kit /path/to/kit --check-wasm` to verify both scalar calls without timing.
 Use the failure reason for diagnosis. A local prerequisite failure does
 not imply a missing compiler or runtime interface.
 

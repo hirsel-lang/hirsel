@@ -94,11 +94,17 @@ def refresh(state, kit, clock, *, night, head, seconds, command=None):
         except OSError as error:
             receipt.update(outcome="failed", reason=str(error)[:300])
             return _record(root, receipt, clock)
-        if status != 0 or not out.is_file():
+        if status not in (0, 3) or not out.is_file():
             receipt.update(outcome="failed", reason=f"exit {status}: {_tail(run / 'producer.log')}")
             return _record(root, receipt, clock)
         try:
-            render.flow_report(out.read_bytes())
+            rows = render.flow_report(out.read_bytes())["flows"]
+            missing = sorted(render.FLOW_METRICS.keys() - rows.keys())
+            blocked = [f"{name}: {row['blocked_reason']}" for name, row in rows.items() if row["status"] == "blocked"]
+            if missing:
+                raise ValueError(f"missing nightly flows: {missing}")
+            if status and not blocked:
+                raise ValueError(f"exit {status} without a blocked flow")
         except (KeyError, TypeError, ValueError) as error:
             receipt.update(outcome="refused", reason=str(error)[:300])
             return _record(root, receipt, clock)
@@ -111,7 +117,8 @@ def refresh(state, kit, clock, *, night, head, seconds, command=None):
             return _record(root, receipt, clock)
         os.replace(out, target)
         sync_dir(flows)
-        receipt.update(outcome="written", report=f"flows/{target.name}")
+        receipt.update(outcome="failed" if blocked else "written", report=f"flows/{target.name}",
+                       reason="; ".join(blocked) if blocked else None)
         prune(flows)
         return _record(root, receipt, clock)
 

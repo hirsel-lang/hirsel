@@ -126,6 +126,7 @@ def main(argv=None):
     parser.add_argument("--archive", type=Path, help="matching kit tar.gz with hirsel at its root")
     parser.add_argument("--flows", default="all", help="all or comma-separated: " + ", ".join(FLOWS))
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--check-wasm", action="store_true", help="verify the scalar ABI twice without timing")
     parser.add_argument("--out", type=Path, help="write JSON here instead of stdout")
     args = parser.parse_args(argv)
     names = list(FLOWS) if args.flows == "all" else args.flows.split(",")
@@ -139,6 +140,18 @@ def main(argv=None):
     if not args.hirsel.is_file():
         parser.error(f"no compiler at {args.hirsel}")
     args.kit = (args.kit or args.hirsel.parent).resolve()
+    if args.check_wasm:
+        if args.out or args.archive or args.flows != "all":
+            parser.error("--check-wasm takes only a compiler or kit")
+        node = p.node_executable()
+        with tempfile.TemporaryDirectory(prefix="hf-check-") as directory:
+            root = Path(directory)
+            version = p.command(root, p.environment(root), node, "--version").strip()
+            p.require(version, "node --version returned empty output")
+            result = p.run_wasm(args.hirsel, HERE / "scalar", node, "--check")
+            p.require(result == [42, 43], "missing scalar identity calls")
+            print(f"Node {version} scalar identity verified on fresh and reused instance: {result}")
+        return 0
     args.kit_sha256 = p.kit_hash(args.hirsel)
     report = dict(schema="hirsel-perf-flows/1", contract_version=1, harness_sha256=harness_hash(),
                   kit_sha256=args.kit_sha256, env_fingerprint=fingerprint(),
@@ -149,7 +162,12 @@ def main(argv=None):
         atomic_write_bytes(args.out, output.encode())
     else:
         sys.stdout.write(output)
+    blocked = [f"{name}: {row['blocked_reason']}" for name, row in report["flows"].items()
+               if row["status"] == "blocked"]
+    for reason in blocked:
+        print(reason, file=sys.stderr)
+    return 3 if blocked else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

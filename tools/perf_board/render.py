@@ -281,6 +281,8 @@ def _flow_run(state):
         head = wire.digest(run["head"], "flow run head", (40,)) if run.get("head") else None
         line = (f"Flow producer: night {_safe(run['night'], 20)} at HEAD {head[:12] if head else 'unknown'} "
                 f"{run['outcome']} at {_safe(run['finished'], 24)}")
+        if run["outcome"] == "failed" and run.get("report"):
+            return f"{line}: {_safe(run['reason'], 200)}. See `{_safe(run['report'], 60)}`."
         if run["outcome"] == "written":
             return f"{line} as `{_safe(run['report'], 60)}`."
         return f"{line}: {_safe(run['reason'], 200)}; no new report, never counted as a run."

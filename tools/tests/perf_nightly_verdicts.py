@@ -473,7 +473,7 @@ class FlowIntakeTest(unittest.TestCase):
         clock = Clock(datetime(2026, 12, 6, 18, 31, 5, tzinfo=timezone.utc))
         receipt = flows.refresh(state, self.kit(state), clock, night="2026-12-06", head=HEAD, seconds=600,
                                 command=command)
-        self.assertEqual((receipt["outcome"], receipt["report"]), ("written", "flows/2026-12-06T183105Z.json"))
+        self.assertEqual((receipt["outcome"], receipt["report"]), ("failed", "flows/2026-12-06T183105Z.json"))
         kept = sorted(path.name for path in (state / "flows").iterdir())
         self.assertEqual(len(kept), flows.KEPT + 2)
         self.assertIn("2026-11-20T200000Z.json", kept)
@@ -487,8 +487,9 @@ class FlowIntakeTest(unittest.TestCase):
         self.assertIn("| Edit to diagnostic to live response | not measured | – | – | newest run blocked: stage "
                       "refused: the candidate has no authorized supplier for this generation; never counted as a "
                       "bench |", page)
-        self.assertIn(f"Flow producer: night 2026-12-06 at HEAD {HEAD[:12]} written at 2026-12-06T18:31:05Z as "
-                      "`flows/2026-12-06T183105Z.json`.", page)
+        self.assertIn(f"Flow producer: night 2026-12-06 at HEAD {HEAD[:12]} failed at 2026-12-06T18:31:05Z", page)
+        self.assertIn("wasm_fresh_vs_reused: no hook for live reply", receipt["reason"])
+        self.assertIn("See `flows/2026-12-06T183105Z.json`.", page)
 
     def test_a_timed_out_or_failed_producer_publishes_nothing_and_says_so(self):
         state = Path(tempfile.mkdtemp())

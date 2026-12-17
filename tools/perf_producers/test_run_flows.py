@@ -33,6 +33,15 @@ class FlowTests(unittest.TestCase):
                 r.main(["--kit", str(self.kit), flag, arg])
             self.assertEqual(failure.exception.code, 2)
 
+    def test_wasm_without_node_writes_the_cause_and_fails_the_command(self):
+        out = self.root / "failed.json"
+        with patch.dict(os.environ, {"HIRSEL_NODE": str(self.root / "missing-node")}), patch("sys.stderr"):
+            status = r.main(["--kit", str(self.kit), "--flows", r.WASM, "--out", str(out)])
+        self.assertEqual(status, 3)
+        row = json.loads(out.read_text())["flows"][r.WASM]
+        self.assert_blocked(row)
+        self.assertIn("missing-node", row["blocked_reason"])
+
     def test_summary_nearest_rank_and_invalid_durations(self):
         self.assertEqual(r.summary([9, 1]), dict(samples_ms=[9, 1], median_ms=5, p95_ms=9))
         self.assertEqual(r.summary(list(range(20, 0, -1)))["p95_ms"], 19)

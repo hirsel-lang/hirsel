@@ -18,13 +18,22 @@ function identity({ memory, hc_control, hc_begin, hc_run, hc_release }, word) {
   if (hc_release() !== 0) throw Error('hc_release');
 }
 
-const samples = [];
-for (let i = 0; i < Number(process.argv[3]); i++) {
-  const start = performance.now();
+if (process.argv[3] === '--check') {
   const instance = new WebAssembly.Instance(module);
-  identity(instance.exports, 42n);
-  const mid = performance.now();
-  identity(instance.exports, 43n);
-  samples.push({ fresh_ms: mid - start, reused_ms: performance.now() - mid });
+  const words = [42, 43];
+  for (const word of words) identity(instance.exports, BigInt(word));
+  console.log(JSON.stringify(words));
+} else {
+  const count = Number(process.argv[3]);
+  if (!Number.isSafeInteger(count) || count < 1 || count > 100) throw Error('invalid Wasm run count');
+  const samples = [];
+  for (let i = 0; i < count; i++) {
+    const start = performance.now();
+    const instance = new WebAssembly.Instance(module);
+    identity(instance.exports, 42n);
+    const mid = performance.now();
+    identity(instance.exports, 43n);
+    samples.push({ fresh_ms: mid - start, reused_ms: performance.now() - mid });
+  }
+  console.log(JSON.stringify(samples));
 }
-console.log(JSON.stringify(samples));

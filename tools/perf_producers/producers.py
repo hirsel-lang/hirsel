@@ -207,9 +207,12 @@ def cache(options, fixture):
 
 
 def wasm(options, fixture, node=None):
-    node = node_executable() if node is None else node
+    yield from run_wasm(options.hirsel, fixture, node_executable() if node is None else node, str(options.runs))
+
+
+def run_wasm(compiler, fixture, node, mode):
     with sandbox(fixture) as (root, app, env):
         module = root / "scalar.wasm"
-        command(app, env, options.hirsel, "build", "--target", "wasm32", "--entry",
+        command(app, env, compiler, "build", "--target", "wasm32", "--entry",
                 "app.example/scalar@1/scalar/identity", "-o", module)
-        yield from json.loads(command(root, env, node, HERE / "wasm.mjs", module, str(options.runs)))
+        return json.loads(command(root, env, node, HERE / "wasm.mjs", module, mode))
