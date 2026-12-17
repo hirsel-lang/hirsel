@@ -9,7 +9,10 @@ for language and capability rules.
 Choose a verified command for your platform and release in the [install selector](https://hirsel.ai/docs/install/).
 Open a new terminal and run `hirsel --version` to verify the version.
 
-For the legacy hosted bootstrap (pinned to `v0.4.2-pre`, Linux x86-64 and macOS Apple Silicon only), run `curl -fsSL https://hirsel.ai/install.sh | sh`. For Linux ARM64 or the current `v0.5.2-pre` prerelease, use the [install selector](https://hirsel.ai/docs/install/) or the release-tagged installer script.
+The legacy hosted bootstrap is pinned to `v0.4.2-pre` and supports only Linux x86-64
+and macOS on Apple Silicon. Start it with `curl -fsSL https://hirsel.ai/install.sh | sh`.
+For Linux ARM64 or the current `v0.5.2-pre` prerelease, use the
+[install selector](https://hirsel.ai/docs/install/) or the release-tagged installer script.
 Re-run the standalone installer to install a new release. Set `HIRSEL_VERSION`
 on the shell side of the pipe to pin the release.
 
