@@ -109,14 +109,25 @@ def invocation(ref, commands):
     while words and words[0] in row['subcommands']:
         name += ' ' + words.pop(0)
         row = commands[name]
-    if words and row['operands'] == 'namespace' and re.fullmatch(r'[a-z][\w-]*', words[0]):
+    allowed = None
+    if words and '|' in words[0] and row['subcommands']:
+        branches = words[0].split('|')
+        if all(re.fullmatch(r'[a-z][\w-]*', branch) for branch in branches):
+            words.pop(0)
+            for branch in branches:
+                if branch not in row['subcommands']:
+                    return f'hirsel {name} {branch}', set(), None
+            name = f"{name} {'|'.join(branches)}"
+            allowed = set.intersection(*(flags_for(commands[f"{name.rsplit(' ', 1)[0]} {branch}"]) for branch in branches))
+    if allowed is None and words and row['operands'] == 'namespace' and re.fullmatch(r'[a-z][\w-]*', words[0]):
         return f'hirsel {name} {words[0]}', set(), None
     if name == 'help' and words and re.fullmatch(r'[a-z][\w-]*', words[0]):
         target = ' '.join(takewhile(lambda word: not word.startswith('-'), words))
         if target not in commands:
             return f'hirsel help {target}', set(), None
     mentioned = arguments(' '.join(words))
-    allowed = flags_for(row)
+    if allowed is None:
+        allowed = flags_for(row)
     if json_prefix:
         mentioned.add('--json')
     if prefix:

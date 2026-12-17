@@ -167,12 +167,13 @@ class CheckAgentDocsTests(unittest.TestCase):
     def setUp(self):
         self.commands = {
             'help': dict(options=[dict(names=['--json'])], operands='many', subcommands=[]),
-            'docs': dict(options=[], operands='namespace', subcommands=['show']),
-            'docs show': dict(options=[dict(names=['--json'])], operands='one', subcommands=[]),
+            'docs': dict(options=[], operands='namespace', subcommands=['show', 'list']),
+            'docs show': dict(options=[dict(names=['--json', '--app'])], operands='one', subcommands=[]),
+            'docs list': dict(options=[dict(names=['--json'])], operands='one', subcommands=[]),
             'run': dict(options=[dict(names=['--grant'])], operands='guest_tail', subcommands=[]),
             'test': dict(options=[dict(names=['--laws'])], operands='one', subcommands=[]),
         }
-        self.flags = {'--json', '--grant', '--laws'}
+        self.flags = {'--json', '--app', '--grant', '--laws'}
 
     def check(self, markdown):
         return list(check_agent_docs.check_document(markdown, self.commands, self.flags))
@@ -180,6 +181,7 @@ class CheckAgentDocsTests(unittest.TestCase):
     def test_selects_command_before_checking_flags(self):
         self.assertEqual(self.check(
             'See `hirsel docs show guide/primer --json` and `hirsel help docs show --json`.\n'
+            'Use `hirsel docs show|list --json`.\n'
             'Use `hirsel run --grant "Dir=--test" -- --guest-flag`.\n'
             'The planned `hirsel docs plan`<!-- doc-ref: planned --> is specified elsewhere.\n'
         ), [])
@@ -191,11 +193,15 @@ class CheckAgentDocsTests(unittest.TestCase):
             '```\n'
             'Use `hirsel test [--laws | --typo]`.\n'
             'Use `hirsel docs show guide/primer\n --laws`.\n'
+            'Use `hirsel docs show|list --app PATH`.\n'
+            'Use `hirsel docs show|bogus --json`.\n'
         ), [
             (1, 'unknown command hirsel docs launch'),
             (3, 'unknown flag --laws for hirsel docs show'),
             (6, 'unknown flag --typo for hirsel test'),
             (7, 'unknown flag --laws for hirsel docs show'),
+            (9, 'unknown flag --app for hirsel docs show|list'),
+            (10, 'unknown command hirsel docs bogus'),
         ])
 
     def test_checks_fence_tags_and_stale_text_in_code(self):

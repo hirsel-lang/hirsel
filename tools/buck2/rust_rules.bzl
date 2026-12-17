@@ -281,12 +281,21 @@ _EVAL_MAPPED_SRCS = {
     "//:eval-package[verifier]": "crates/hirsel-core-eval/evaluator.verifier",
 }
 
+_COMPILER_ID_MAPPED_SRCS = {
+    "//:compiler-identity[checker]": "crates/hirsel-compiler-id/checker.digest",
+    "//:compiler-identity[darwin-aarch64]": "crates/hirsel-compiler-id/darwin-aarch64.digest",
+    "//:compiler-x86-closure": "crates/hirsel-compiler-id/x86-closure.digest",
+}
+
 GENERATED_MAPPED_SRCS = {
     root.split("/src/")[0] + "/" + program + extension: "//:" + program + "-package" + suffix
     for root, programs in _PACKAGE_PROGRAMS.items()
     for program in programs
     for suffix, extension in [("", ".ir"), ("[digest]", ".digest")]
-} | {dest: target for target, dest in _EVAL_MAPPED_SRCS.items()}
+} | {dest: target for target, dest in _EVAL_MAPPED_SRCS.items()} | {
+    dest: target
+    for target, dest in _COMPILER_ID_MAPPED_SRCS.items()
+}
 
 def _rust(rule, name, component = None, **attrs):
     if name in [_DISTRIBUTION_FAULT_WORKER, _FAULT_PROTOCOL]:
@@ -309,11 +318,7 @@ def _rust(rule, name, component = None, **attrs):
     if attrs.get("crate_root") == "crates/hirsel-data/src/lib.rs":
         attrs["srcs"] = attrs["srcs"] + ["compiler/hirsel-guest-eval/witness.hirsel"]
     if attrs.get("crate_root") == "crates/hirsel-compiler-id/src/lib.rs":
-        attrs["mapped_srcs"] = {
-            "//:compiler-identity[checker]": "crates/hirsel-compiler-id/checker.digest",
-            "//:compiler-identity[darwin-aarch64]": "crates/hirsel-compiler-id/darwin-aarch64.digest",
-            "//:compiler-x86-closure": "crates/hirsel-compiler-id/x86-closure.digest",
-        }
+        attrs["mapped_srcs"] = _COMPILER_ID_MAPPED_SRCS
     if attrs.get("crate_root") == "crates/hirsel-core-eval/src/lib.rs":
         attrs["mapped_srcs"] = select({
             "root//tools/buck2:eval_generator": {},

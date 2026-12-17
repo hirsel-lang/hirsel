@@ -2352,7 +2352,7 @@ packs. Replaying a committed finish returns the recorded order after first claim
 
 ### Class history retention
 
-```
+```text
 hirsel fleet class-history --group NAME@INC --class PARAM@INC --days DAYS --request-id U64 [--context NAME|/FILE] [--json]
 ```
 

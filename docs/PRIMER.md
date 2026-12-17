@@ -26,13 +26,11 @@ ada grace 2
 
 Outcome: success.
 
-`List[String]` reserves two slots here. Without an expected type, the literal builds an `Inline[String, 2]`.
+`List[String]` reserves two slots; without an expected type, the literal builds `Inline[String, 2]`.
 
-Every outside effect enters as a parameter: `main` writes only because it receives
-`Stdout`. `main` may wait with or without the `waits` marker. It returns `Result[(), E]`:
-`Ok(())` exits 0, `Error(Exit(status: n))` exits with status `n` without printing an error
-value, and any other `Error(e)` exits 1 after writing `error: ` and `e` as Hirsel source on
-stderr.
+Every effect enters as a parameter (`main` writes via `Stdout`). `main` may wait with or
+without `waits`. It returns `Result[(), E]`: `Ok(())` exits 0, `Error(Exit(status: n))`
+exits `n` silently, and any other `Error(e)` exits 1 after printing `error: ` and `e` on stderr.
 
 ## 2. What is not there
 
@@ -74,12 +72,11 @@ fn area(s: Shape) -> f64 { match s { Circle(r) => 3.14 * r * r, Rect(w: w, h: h)
 fn origin() -> Point { Point(x: 0, y: 0) }
 ```
 
-A record constructor names every field. `take old with { y: old.y + 1 }`
-reads `old.y`, then consumes `old` and moves its other fields.
-`match` is exhaustive. Top-level functions write their signatures. A call's expected result type
-can fix its type parameters before its arguments are checked. Expected types reach
-nested calls, including through `?`. Inference is local to the expression. Unsuffixed
-literals need an expected type:
+A record constructor names every field. `take old with { y: old.y + 1 }` reads `old.y`,
+consumes `old`, and moves its other fields. `match` is exhaustive. Top-level functions write
+signatures. A call's expected result type can fix its type parameters before checking arguments
+and reaches nested calls, including through `?`. Inference is local; unsuffixed literals need
+an expected type:
 
 ```hirsel
 fn total(xs: List[u64]) -> u64 {
@@ -199,15 +196,13 @@ fn stylesheet() -> String {
 }
 ```
 
-An interpolated value owns its bytes. Passing the literal directly to `string.push`
-appends without making an intermediate string. Use `std.format.write` for buffered output and flush explicitly. Each `#|` line preserves
-everything after the marker without interpreting escapes; the empty final marker
-above gives the stylesheet a trailing newline.
+An interpolated value owns its bytes. Passing the literal to `string.push` appends without
+an intermediate string. Use `std.format.write` for buffered output and flush explicitly. `#|`
+lines keep everything after the marker unescaped; the empty final marker adds a trailing newline.
 
-Use `string.join` for a list of strings and `string.join_with` for a scoped
-producer. `string.trim` and `string.rsplit_once` return views. `string.each_line`
-passes each line to a callback. Use the protocol's writer to escape JSON, HTML,
-or URL components.
+Use `string.join` for a list of strings and `string.join_with` for a scoped producer.
+`string.trim` and `string.rsplit_once` return views; `string.each_line` invokes a callback
+per line. Use the protocol's writer to escape JSON, HTML, or URL components.
 
 ## 6. Errors and failures
 
@@ -233,15 +228,13 @@ non-waiting closure as `Ok(Error(causes))` without undoing prior mutations.
 
 ## 7. Memory: `bound bytes`, `bound steps`, `bytes[T]`, `region`, `@compact`, `Inline`, and `Simd`
 
-Every charged program allocation counts against a logical byte limit (provider-side host
-buffers stay outside the logical budget unless specified). `bound bytes n { .. }` runs its
-body under a sublimit `n` and returns `Result[T, Capacity]`: `Error` means `n` itself could
-not be admitted, while an over-budget allocation inside the body raises `Capacity` (caught
-by `isolate`). `bound steps n { .. }` caps loop back-edges and calls independently of memory
-and returns `Result[T, OutOfTime]`. `bytes[T]` evaluates at compile time to `T`'s logical
-byte size under `charge-v1`, usable in `const` and generic code alongside `charge.*`
-helpers. `region r { .. }` opens a region whose data frees all at once on exit; no value
-naming `r` may escape.
+Every charged allocation counts against a logical byte limit (provider host buffers stay
+outside unless specified). `bound bytes n { .. }` runs under sublimit `n` and returns
+`Result[T, Capacity]`: `Error` means `n` was not admitted, while over-budget allocation inside
+raises `Capacity` (caught by `isolate`). `bound steps n { .. }` caps back-edges and calls,
+returning `Result[T, OutOfTime]`. `bytes[T]` gives `T`'s compile-time logical size under
+`charge-v1` for `const` and generic code alongside `charge.*`. `region r { .. }` frees all at
+once on exit; no value naming `r` may escape.
 
 ```hirsel
 fn one(limit: u64) -> Result[u64, Capacity] {
@@ -354,9 +347,9 @@ pkg_v1.Package(
 )
 ```
 
-`local/*` names are workspace-only; published libraries use scoped names such as `hirsel.ai/sqlite` with SemVer versions, SHA-256 content roots pinned in `hirsel.lock` v2, and per-dependency `authority` ceilings checked by `hirsel audit`. Each `sources` entry maps a file to a namespace. Test files call `pub` definitions by path, such as `main.twice(21)`.
+`local/*` names are workspace-only; published libraries use scoped names (`hirsel.ai/sqlite`), SemVer, SHA-256 roots in `hirsel.lock` v2, and per-dependency `authority` ceilings checked by `hirsel audit`. Each `sources` entry maps a file to a namespace; tests call `pub` items by path (`main.twice(21)`).
 
-To test that a dependent cannot misuse your API, list refusal cases in `tests.refusals`, such as `refusals: Some(["refusals/private-read.hirsel"])`. `hirsel test` checks each case as the one module of a dependent package, so it sees only your `pub` items, and the case passes when the check refuses exactly where its `// expect: refuse RULE at LINE:COL` lines say ([PROG-4](spec/programs.md#refusal-cases)).
+List dependent-misuse cases in `tests.refusals` (e.g. `refusals: Some(["refusals/private-read.hirsel"])`). `hirsel test` checks each as a dependent package seeing only `pub` items and matching `// expect: refuse RULE at LINE:COL` ([PROG-4](spec/programs.md#refusal-cases)).
 
 ## 10. The loop
 

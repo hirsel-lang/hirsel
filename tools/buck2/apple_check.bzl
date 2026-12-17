@@ -24,6 +24,15 @@ cargo_registry = rule(impl = _registry, attrs = {
     "_script": attrs.source(default = "root//tools/buck2:apple_action.py"),
 })
 
+def _cargo_sealed_fixtures(ctx):
+    return [DefaultInfo(default_output = ctx.actions.symlinked_dir("cargo-sealed-fixtures", ctx.attrs.mapped_srcs))]
+
+# Generated inputs a plain Cargo build reads from the workspace, laid out at
+# their workspace paths for the Linux Cargo job to copy into its checkout.
+cargo_sealed_fixtures = rule(impl = _cargo_sealed_fixtures, attrs = {
+    "mapped_srcs": attrs.dict(attrs.string(), attrs.source()),
+})
+
 def _check(ctx):
     stamp = ctx.actions.declare_output("checked")
     clang = ctx.attrs._clang[DefaultInfo].default_outputs[0]
@@ -56,6 +65,13 @@ apple_metadata_check = rule(impl = _check, attrs = {
 })
 
 def apple_metadata_checks(targets):
+    cargo_sealed_fixtures(
+        name = "cargo-sealed-fixtures",
+        mapped_srcs = GENERATED_MAPPED_SRCS | {
+            "crates/hirsel-core-rt/libhirsel_data_decode_component.a": "//:hirsel-data-decode-component[x86_64]",
+        },
+        visibility = ["PUBLIC"],
+    )
     sources = native.glob([
         "compiler/**",
         "crates/**",

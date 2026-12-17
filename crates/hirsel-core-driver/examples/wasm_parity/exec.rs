@@ -584,6 +584,7 @@ pub fn run_native(
         .arg(scratch.path().join("input.o"))
         .arg("-fPIC")
         .arg(runtime_archive)
+        .arg(runtime_archive.with_file_name("libhirsel_data_decode_component.a"))
         .args(["-lm", "-ldl", "-lpthread", "-lrt", "-lutil", "-pie", "-o"])
         .arg(&executable)
         .output()
@@ -728,12 +729,26 @@ pub struct CallFailure {
 
 pub fn run_source_batch(
     env: &ParityEnv,
-    request: CheckRequest,
+    mut request: CheckRequest,
     package: &PackageId,
     roots: &[DefPath],
     calls: &[SourceCall],
     profile: ComputeProfile,
 ) -> Result<Vec<CallFailure>, Box<dyn Error>> {
+    let core_root = env.checkout.join("core/core").canonicalize()?;
+    let core_id = hirsel_core_driver::package("core");
+    for pkg in &mut request.inputs.packages {
+        if pkg.package == core_id
+            && !pkg.sources.is_empty()
+            && pkg.sources.iter().all(|s| {
+                s.file
+                    .canonicalize()
+                    .is_ok_and(|p| p.starts_with(&core_root))
+            })
+        {
+            pkg.toolchain = true;
+        }
+    }
     let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
     let mut meter = Meter::new(false);
 
@@ -752,8 +767,11 @@ pub fn run_source_batch(
         )
         .map_err(|e| e.to_string())?;
     let unit_modules = units.modules()?;
-    let (ir_module, _) = hirsel_core_materialize::join(&unit_modules, &identities[0])
+    let (mut ir_module, _) = hirsel_core_materialize::join(&unit_modules, &identities[0])
         .map_err(|e| format!("join: {e}"))?;
+    ir_module.toolchain_cursors = product
+        .index
+        .supplied_by_toolchain(&hirsel_core_driver::package("core"));
 
     let func_by_def = plain_functions(&ir_module);
     let in_module = plain_functions(&module);

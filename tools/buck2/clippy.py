@@ -25,11 +25,16 @@ CONFIG = ['-c', 'hirsel.clippy=true']
 QUERY = 'attrregexfilter(name, "-clippy$", kind("^rust_(library|binary)$", root//:))'
 
 
+def query_targets():
+    output = subprocess.run(
+        [str(BUCK2), 'cquery', *CONFIG, QUERY],
+        cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    return list(dict.fromkeys(line.split()[0] for line in output.splitlines() if line.strip()))
+
+
 def main():
     argparse.ArgumentParser(description=__doc__).parse_args()
-    targets = subprocess.run(
-        [str(BUCK2), 'uquery', *CONFIG, QUERY],
-        cwd=ROOT, check=True, capture_output=True, text=True).stdout.split()
+    targets = query_targets()
     if not targets:
         raise SystemExit('clippy: empty target query; refusing an unchecked aggregate')
     report = event_logs.run(

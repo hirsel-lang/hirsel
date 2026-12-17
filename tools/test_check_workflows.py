@@ -230,5 +230,22 @@ class CiReachCensusTests(unittest.TestCase):
                 problems = check_ci_reach.release_cut_problems(mutated)
                 self.assertTrue(any(expected in p for p in problems), problems)
 
+    def test_user_tree_run_steps_pass_hosted_runner(self):
+        # user_tree.sh refuses a runner outside its systemd user manager unless
+        # HOSTED_RUNNER=true; a step that omits it fails on every hosted runner.
+        seen = []
+        for wf_name, workflow in sorted(check_ci_reach.load_workflows(check_ci_reach.ROOT).items()):
+            for job_name, job in (workflow.get('jobs') or {}).items():
+                for step in job.get('steps') or []:
+                    if 'tools/ci/user_tree.sh run' not in str(step.get('run') or ''):
+                        continue
+                    seen.append((wf_name, job_name))
+                    self.assertEqual(
+                        (step.get('env') or {}).get('HOSTED_RUNNER'),
+                        "${{ runner.environment == 'github-hosted' }}",
+                        f'{wf_name} job `{job_name}` step `{step.get("name")}` omits HOSTED_RUNNER',
+                    )
+        self.assertTrue(seen, 'no workflow step runs tools/ci/user_tree.sh run')
+
 if __name__ == '__main__':
     unittest.main()
