@@ -60,7 +60,10 @@ or invalid chain fails the call. There is no system trust lookup.
 `into_parts(take stream)` returns the reader, writer, ALPN selection and that
 evidence. The record carries `sni`, the verified `issuer_spki_sha256`,
 `not_after` (earliest chain expiry in Unix milliseconds) and the set
-`version`. It stays fixed even during rotation. Before releasing data, check
+`version`. The `chain_sha256` digest covers every DER certificate in leaf-first
+order, each prefixed with its byte length as a big-endian u64. It distinguishes
+different chains even when a replacement server reuses the same version,
+issuer and expiry. Stream evidence stays fixed during rotation. Before releasing data, check
 the current review policy and call `recheck_served(server, bound, clock)`
 on the same server. Any set revision, including renewal under the same key,
 invalidates the binding. Rotating the issuing key needs a new review.
