@@ -394,7 +394,12 @@ def distribution_gates(out, call, Raw, reads, slots):
     retain_sources = Raw(f'glob({retain_patterns!r}, exclude = ["core/std/tests/**"])')
     out.append("\n" + call("hirsel_store_retain", name="store-retain", hirsel="//:hirsel-cli-bin-hirsel",
                             receiver="//:hirsel-store-retain", sources=retain_sources, visibility=["PUBLIC"]))
-    component_patterns = ["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"] + [
+    libraries = ["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
+    release_sources = libraries + ["compiler/hirsel-release-zstd/component.hirsel", "compiler/hirsel-release-zstd/hirsel.hcfg"]
+    out.append("\n" + call("hirsel_release_zstd_component", name="hirsel-release-zstd-component",
+                            sources=Raw(f'glob({release_sources!r}, exclude = ["core/core/tests/**", "core/std/tests/**"])'),
+                            visibility=["PUBLIC"]))
+    component_patterns = libraries + [
         f"compiler/{package}/{file}" for package in ("hirsel-guest-eval", "hirsel-source")
         for file in ("*.hirsel", "hirsel.hcfg")
     ]

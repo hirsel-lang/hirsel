@@ -1,0 +1,295 @@
+pub type Codec = Empty | Decode(std.zstd.Decoder) | Encode(std.zstd.Encoder)
+
+pub type Session {
+    codec: Codec,
+    size: u64,
+    maximum: u64,
+    consumed: u64,
+    produced: u64,
+    phase: u32,
+    wire_limit: u64,
+    plain_limit: u64,
+}
+
+pub type Settled {
+    consumed: u64,
+    produced: u64,
+    size: u64,
+    status: u32,
+    detail: u32,
+}
+
+const WIRE: u64 = 2147483648
+
+const PLAIN: u64 = 8589934592
+
+const CHUNK: u64 = 131072
+
+const OPEN_DECODE: u32 = 1
+
+const OPEN_ENCODE: u32 = 2
+
+const STEP: u32 = 3
+
+const END: u32 = 4
+
+const DONE: u32 = 0
+
+const READY: u32 = 1
+
+const INPUT: u32 = 2
+
+const OUTPUT: u32 = 3
+
+const FRAME_END: u32 = 4
+
+const FINISHING: u32 = 5
+
+const FAILED: u32 = 6
+
+const CONTRACT: u32 = 31
+
+fn refusal(status: u32, detail: u32) -> Settled {
+    Settled(consumed: 0, produced: 0, size: 0, status: status, detail: detail)
+}
+
+fn fault(error: std.zstd.ZstdError) -> Settled {
+    match error {
+        Truncated => refusal(16, 0),
+        BadMagic => refusal(17, 1),
+        ReservedBit => refusal(17, 2),
+        WindowTooLarge(_) => refusal(19, 0),
+        ContentSize => refusal(20, 3),
+        Checksum => refusal(22, 0),
+        Corrupt => refusal(23, 1),
+        BlockOversize => refusal(23, 2),
+        TrailingData(_) => refusal(24, 0),
+        TooLarge => refusal(26, 0),
+    }
+}
+
+fn ready(mut s: Session, size: u64) -> Settled {
+    s.size = size
+    s.consumed = 0
+    s.produced = 0
+    s.phase = READY
+    Settled(consumed: 0, produced: 0, size: size, status: READY, detail: 0)
+}
+
+fn open_decode(mut s: Session, input: Bytes) -> Settled {
+    if let Encode(_) = s.codec {
+        return refusal(CONTRACT, 0)
+    }
+    if list.len(input) > 18 || list.len(input) > s.wire_limit {
+        return refusal(25, 0)
+    }
+    let h = match std.zstd.inspect_header(input) {
+        Ok(header) => header,
+        Error(Truncated) => return refusal(
+            if list.len(input) < 18 {
+                INPUT
+            } else {
+                16
+            },
+            0,
+        ),
+        Error(e) => return fault(e),
+    }
+    if let Some(_) = h.dictionary_id {
+        return refusal(18, 0)
+    }
+    if h.window > 134217728 {
+        return refusal(19, 0)
+    }
+    let Some(size) = h.content_size else {
+        return refusal(20, 1)
+    }
+    if size == 0 {
+        return refusal(20, 2)
+    }
+    if size > s.plain_limit {
+        return refusal(26, 0)
+    }
+    if !h.checksum {
+        return refusal(21, 0)
+    }
+    if let Empty = s.codec {
+        let Ok(d) = std.zstd.try_decoder(27, PLAIN, WIRE) else {
+            return refusal(28, 0)
+        }
+        s.codec = Decode(take d)
+    }
+    if let Decode(mut d) = s.codec {
+        std.zstd.reset_decoder(mut d, size)
+    }
+    ready(mut s, size)
+}
+
+fn open_encode(mut s: Session, size: u64) -> Settled {
+    if let Decode(_) = s.codec {
+        return refusal(CONTRACT, 0)
+    }
+    if size == 0 || size > s.plain_limit {
+        return refusal(27, 0)
+    }
+    if let Empty = s.codec {
+        let Some(level) = std.zstd.checked_level(19) else {
+            return refusal(CONTRACT, 0)
+        }
+        let profile = std.zstd.Profile(level: level, window_log: 27, checksum: true)
+        let Ok(e) = std.zstd.try_encoder(profile, size) else {
+            return refusal(28, 0)
+        }
+        s.codec = Encode(take e)
+        s.maximum = size
+    }
+    if size > s.maximum {
+        return refusal(27, 0)
+    }
+    if let Encode(mut e) = s.codec {
+        std.zstd.reset_encoder(mut e, size)
+    }
+    ready(mut s, size)
+}
+
+fn advance(mut s: Session, input: Bytes, mut output: Bytes, end: bool) -> Settled {
+    let n = list.len(input)
+    let decoding = match s.codec {
+        Decode(_) => true,
+        Encode(_) => false,
+        Empty => return refusal(CONTRACT, 0),
+    }
+    if end && decoding {
+        if list.capacity(output) != 0 {
+            return refusal(CONTRACT, 0)
+        }
+        if s.phase != FRAME_END {
+            return refusal(16, 0)
+        }
+        s.phase = DONE
+        return Settled(consumed: 0, produced: 0, size: s.size, status: DONE, detail: 0)
+    }
+    if s.phase != READY && s.phase != INPUT && s.phase != OUTPUT && !(end && s.phase == FINISHING) {
+        return refusal(CONTRACT, 0)
+    }
+    if n > CHUNK || list.capacity(output) != CHUNK || (end && s.phase == OUTPUT) {
+        return refusal(CONTRACT, 0)
+    }
+    if decoding {
+        if n > s.wire_limit - s.consumed {
+            return refusal(25, 0)
+        }
+    } else if n > s.size - s.consumed || (end && s.consumed != s.size) {
+        return refusal(27, 0)
+    }
+    let step = if let Decode(mut d) = s.codec {
+        match std.zstd.decode_step(mut d, mut output, input, 0, n) {
+            Ok(progress) => progress,
+            Error(e) => return fault(e),
+        }
+    } else if let Encode(mut e) = s.codec {
+        if end {
+            std.zstd.finish_step(mut e, mut output)
+        } else {
+            std.zstd.encode_step(mut e, mut output, input, 0, n)
+        }
+    } else {
+        return refusal(CONTRACT, 0)
+    }
+    if step.consumed > n || step.produced != list.len(output) {
+        return refusal(CONTRACT, 0)
+    }
+    if decoding && step.produced > s.size - s.produced {
+        return refusal(20, 3)
+    }
+    if !decoding && step.produced > s.wire_limit - s.produced {
+        return refusal(25, 0)
+    }
+    let status = match step.stop {
+        NeedInput => {
+            if end || step.consumed != n {
+                return refusal(CONTRACT, 0)
+            }
+            INPUT
+        },
+        NeedOutput => OUTPUT,
+        Done => {
+            if decoding {
+                if step.consumed != n {
+                    return refusal(24, 0)
+                }
+                if s.produced + step.produced != s.size {
+                    return refusal(20, 3)
+                }
+                FRAME_END
+            } else if end {
+                DONE
+            } else {
+                return refusal(CONTRACT, 0)
+            }
+        },
+    }
+    if status == OUTPUT && step.consumed == 0 && step.produced == 0 {
+        return refusal(30, 0)
+    }
+    s.consumed += step.consumed
+    s.produced += step.produced
+    s.phase = if end && status == OUTPUT {
+        FINISHING
+    } else {
+        status
+    }
+    Settled(
+        consumed: step.consumed,
+        produced: step.produced,
+        size: s.size,
+        status: status,
+        detail: 0,
+    )
+}
+
+pub fn component(
+    mut state: Session,
+    input: Bytes,
+    mut output: Bytes,
+    op: u32,
+    pledge: u64,
+    wire_limit: u64,
+    plain_limit: u64,
+) -> Settled {
+    let opening = op == OPEN_DECODE || op == OPEN_ENCODE
+    let invalid = wire_limit == 0
+        || wire_limit > WIRE
+        || plain_limit == 0
+        || plain_limit > PLAIN
+        || (
+            state.wire_limit != 0
+                && (state.wire_limit != wire_limit || state.plain_limit != plain_limit)
+        )
+        || (op != OPEN_ENCODE && pledge != 0)
+        || list.len(output) != 0
+        || (
+            opening
+                && (list.capacity(output) != 0 || (state.phase != DONE && state.phase != FAILED))
+        )
+        || ((op == OPEN_ENCODE || op == END) && list.len(input) != 0)
+    if invalid {
+        state.phase = FAILED
+        return refusal(CONTRACT, 0)
+    }
+    state.wire_limit = wire_limit
+    state.plain_limit = plain_limit
+    let result = if op == OPEN_DECODE {
+        open_decode(mut state, input)
+    } else if op == OPEN_ENCODE {
+        open_encode(mut state, pledge)
+    } else if op == STEP || op == END {
+        advance(mut state, input, mut output, op == END)
+    } else {
+        refusal(CONTRACT, 0)
+    }
+    if result.status >= 16 || (opening && result.status != READY) {
+        state.phase = FAILED
+    }
+    result
+}

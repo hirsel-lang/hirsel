@@ -375,6 +375,22 @@ def dist_link_probe(name, crate_root, srcs):
         visibility = ["PUBLIC"],
     )
 
+def _release_zstd_bootstrap(deps):
+    name = "hirsel-release-zstd-bootstrap"
+    source = "release_zstd_bootstrap.rs"
+    native.rust_binary(
+        name = name,
+        crate = "release_zstd_bootstrap",
+        crate_root = source,
+        mapped_srcs = {"//tools/buck2:" + source: source},
+        edition = "2024",
+        deps = _check_identity_deps([dep for dep in deps if dep.split("-features-")[0] in [
+            "//:hirsel-core-driver", "//:hirsel-core-ids", "//:hirsel-core-resolve", "//:hirsel-compiler-id", "//:hirsel-guard",
+        ]]),
+        rustc_flags = _flags("tools/buck2", LLVM_RPATH + EXECUTABLE_LINK_FLAGS, target = name),
+        exec_compatible_with = _compile_constraints(name),
+    )
+
 def _eval_producer(deps):
     source = "crates/hirsel-core-check/tools/evaluator.rs"
     native.rust_binary(
@@ -507,6 +523,7 @@ def hirsel_binary(name, bin_name, crate, crate_root, srcs, features, deps, manif
     flags = _flags(manifest_dir, rpath + EXECUTABLE_LINK_FLAGS + link_flags, target = name)
     component = None
     if name == "hirsel-cli-bin-hirsel":
+        _release_zstd_bootstrap(deps)
         # Only the bootstrap compiler must interpret validation rules. It emits
         # the archive that the shipped compiler links and includes in its identity.
         component = {"deps": _check_identity_deps(deps), "rustc_flags": flags}

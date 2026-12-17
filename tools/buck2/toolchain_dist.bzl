@@ -3,7 +3,7 @@
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST", "BUILT_HELPERS", "EMBED_RUNTIME_TARGETS", "EXEC_HELPER_TARGETS", "RUNTIME_TARGETS")
 load(":platforms.bzl", "budget_constraint", "pool_budget_name")
 load(":exec_sizes.bzl", "SPECIAL_REQUESTS")
-load(":rust_rules.bzl", "DIST_BOLT", "SCRATCH_SH", "component_target")
+load(":rust_rules.bzl", "DIST_BOLT", "SCRATCH_SH")
 load(":script_tests.bzl", _HCFG_LIB = "HCFG_LIB")
 load(":runtime_archives.bzl", "runtime_target_key", _bundle_runtime = "bundle_runtime")
 load("@toolchains//:apple.bzl", "APPLE_TARGETS")
@@ -961,35 +961,3 @@ _store_retain_darwin_program = rule(
         "_parts": attrs.source(default = "//tools/buck2:runtime_parts.py"),
     },
 )
-
-def _data_decode_component_impl(ctx):
-    sources = ctx.actions.symlinked_dir("component-sources", {source.short_path: source for source in ctx.attrs.sources})
-    entries = {}
-    views = {}
-    for triple in RUNTIME_TARGETS.keys() + EMBED_RUNTIME_TARGETS.keys():
-        archive = ctx.actions.declare_output(triple + "/libhirsel_data_decode_component.a")
-        ctx.actions.run(
-            cmd_args("/bin/sh", "-c", SCRATCH_SH + 'exec python3 "$@" "$scratch"', "sh",
-                     ctx.attrs._component, ctx.attrs.hirsel[DefaultInfo].default_outputs[0], sources,
-                     cmd_args(ctx.attrs._llvm[DefaultInfo].default_outputs[0], format = "{}/bin/llvm-ar"),
-                     archive.as_output(), triple),
-            env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"},
-            category = "data_decode_component",
-            identifier = triple,
-        )
-        entries[triple + "/libhirsel_data_decode_component.a"] = archive
-        views[runtime_target_key(triple)] = [DefaultInfo(default_output = archive)]
-    return [DefaultInfo(default_output = ctx.actions.symlinked_dir(ctx.label.name, entries), sub_targets = views)]
-
-_data_decode_component = rule(
-    impl = _data_decode_component_impl,
-    attrs = {
-        "hirsel": attrs.configured_dep(),
-        "sources": attrs.list(attrs.source()),
-        "_component": attrs.source(default = "root//tools/toolchain-dist:data_decode_component.py"),
-        "_llvm": attrs.dep(default = "toolchains//:clang"),
-    },
-)
-
-def hirsel_data_decode_component(hirsel, **kwargs):
-    _data_decode_component(hirsel = (component_target(hirsel), "root//tools/buck2:checked"), **kwargs)

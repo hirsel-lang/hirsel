@@ -1,5 +1,5 @@
 //! The private ClosedComponent product: a closed root compiled without the
-//! guest runtime and linked into core-rt. Its object may define one global,
+//! guest runtime and linked into its host. Its object may define one global,
 //! the entry, and may import only the row's providers and the C memory
 //! intrinsics. Anything else is refused before the object reaches a link.
 use crate::native::{Backend, NativeOptions};
@@ -33,8 +33,25 @@ pub const DATA_DECODE: Row = Row {
     ],
 };
 
+pub const RELEASE_ZSTD: Row = Row {
+    abi: "release_zstd/1",
+    root: "hirsel.ai/release_zstd@1/component/component",
+    entry: "hirsel_release_zstd_v1",
+    providers: &["hirsel_release_zstd_alloc", "hirsel_release_zstd_free"],
+};
+
+impl Row {
+    fn admits(&self, backend: Backend, target: Target) -> bool {
+        self.abi != RELEASE_ZSTD.abi
+            || (backend == Backend::Cranelift
+                && target
+                    .admits(hirsel_core_layout::OutputKind::Executable)
+                    .is_ok())
+    }
+}
+
 /// The closed component rows a build may emit.
-pub const ROWS: [&Row; 1] = [&DATA_DECODE];
+pub const ROWS: [&Row; 2] = [&DATA_DECODE, &RELEASE_ZSTD];
 
 pub(crate) fn row(root: &DefPath) -> Option<&'static Row> {
     ROWS.into_iter()
@@ -165,6 +182,12 @@ pub(crate) fn emit(
     };
     let target = Target::from_triple(&options.target)
         .ok_or_else(|| stop(format!("{} is not a native target", options.target)))?;
+    if !row.admits(options.backend, target) {
+        return Err(stop(format!(
+            "{} does not support {:?} on {}",
+            row.abi, options.backend, options.target
+        )));
+    }
     let root = Identity::plain(definition.clone());
     let units = product
         .units_for([root.clone()], options.instances(), target)
@@ -279,6 +302,54 @@ mod tests {
         ];
         parts.extend(extra);
         parts
+    }
+
+    #[test]
+    fn release_zstd_seals_the_host_entry_and_only_its_allocator() {
+        let root =
+            super::DefPath::from_full("hirsel.ai/release_zstd@1/component/component").unwrap();
+        let row = super::row(&root).expect("release codec has no closed entry");
+        for target in Target::ALL {
+            assert!(!row.admits(super::Backend::Llvm, target));
+            assert_eq!(
+                row.admits(super::Backend::Cranelift, target),
+                match target {
+                    Target::X86_64Linux | Target::Aarch64Linux | Target::Aarch64Darwin => true,
+                    Target::Aarch64Ios | Target::Aarch64IosSim => false,
+                }
+            );
+        }
+        for (format, arch, target) in [
+            (BinaryFormat::Elf, Architecture::X86_64, Target::X86_64Linux),
+            (
+                BinaryFormat::Elf,
+                Architecture::Aarch64,
+                Target::Aarch64Linux,
+            ),
+            (
+                BinaryFormat::MachO,
+                Architecture::Aarch64,
+                Target::Aarch64Darwin,
+            ),
+        ] {
+            let mut parts = vec![
+                Part::Global("hirsel_release_zstd_v1", SymbolKind::Text),
+                Part::Import("hirsel_release_zstd_alloc"),
+                Part::Import("hirsel_release_zstd_free"),
+                Part::Import("memmove"),
+            ];
+            let seal = |parts: &[Part]| check(row, target, &image(format, arch, parts));
+            assert_eq!(seal(&parts), Ok(()));
+            parts.push(Part::Import("ZSTD_decompressStream"));
+            assert_eq!(
+                seal(&parts),
+                Err(vec![Violation::Import("ZSTD_decompressStream".into())])
+            );
+            assert_eq!(
+                seal(&parts[..2]),
+                Err(vec![Violation::MissingProvider("hirsel_release_zstd_free")])
+            );
+        }
     }
 
     #[test]
