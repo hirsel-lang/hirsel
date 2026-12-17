@@ -48,6 +48,7 @@ impl Options {
         let mut opts = Self::default();
         for option in options {
             match option {
+                Output(_) => return Err(Refusal::usage("-o requires a signed App archive")),
                 PublishWorkspace => opts.workspace = true,
                 RegistryDryRun => opts.dry_run = true,
                 // Accepted for existing scripts; confirmation never authorizes enrollment here.

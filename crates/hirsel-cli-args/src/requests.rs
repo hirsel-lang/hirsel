@@ -100,6 +100,7 @@ pub enum RegistryKeygenOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishOption {
+    Output(String),
     RegistryDryRun,
     RegistryYes,
     Json,

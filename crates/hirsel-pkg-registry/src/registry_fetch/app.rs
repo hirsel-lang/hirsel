@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 pub struct AppEvidence {
     release: Proof,
     status: Proof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inclusion: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,14 +67,28 @@ pub struct AppPrefix {
     pub transitions: Vec<serde_json::Value>,
     pub status: StatusReplay,
     pub release: Checkpoint,
+    pub inclusion: Option<(u64, serde_json::Value)>,
 }
 
 impl Client<'_> {
     pub fn app_evidence(&self, head: &Checkpoint, scope: &str, time: u64) -> Result<AppEvidence> {
+        self.app_export(head, scope, time, None)
+    }
+
+    pub fn app_export(
+        &self,
+        head: &Checkpoint,
+        scope: &str,
+        time: u64,
+        inclusion: Option<u64>,
+    ) -> Result<AppEvidence> {
         let mut left = 5 << 20;
         let mut release = Proof::new(head);
         self.release_log(head)?.prove(|o| {
             let history = head.scope_history(scope, |p| release.capture(o, p, &mut left))?;
+            if let Some(index) = inclusion {
+                head.release_entry(index, |p| release.capture(o, p, &mut left))?;
+            }
             for change in history.changes {
                 head.release_entry(change.index, |p| release.capture(o, p, &mut left))?;
             }
@@ -90,7 +106,11 @@ impl Client<'_> {
                 |_, _| Err(Error::MissingEvidence),
             )
         })?;
-        Ok(AppEvidence { release, status })
+        Ok(AppEvidence {
+            release,
+            status,
+            inclusion: inclusion.map(|n| n.to_string()),
+        })
     }
 
     pub fn app_prefix(&self, evidence: &AppEvidence, scope: &str, time: u64) -> Result<AppPrefix> {
@@ -112,7 +132,17 @@ impl Client<'_> {
             self.route.legal_key(),
             |_, _| Err(Error::MissingEvidence),
         )?;
+        let inclusion = if let Some(s) = &evidence.inclusion {
+            let index = crate::registry_verify::decimal(s).ok_or(Error::Entry)?;
+            Some((
+                index,
+                release.release_entry(index, |p| evidence.release.read(p))?,
+            ))
+        } else {
+            None
+        };
         Ok(AppPrefix {
+            inclusion,
             history,
             transitions,
             status,

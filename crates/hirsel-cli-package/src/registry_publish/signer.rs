@@ -783,7 +783,8 @@ impl Signers {
         &mut self,
         statement: &hirsel_core_driver::app::distribution::ReleaseStatement,
         binding: &hirsel_pkg_registry::registry_verify::ScopeBinding,
-        wire: [u8; 32],
+        message: &[u8],
+        expected: Option<&Value>,
     ) -> Result<Value, Failure> {
         let (scope, name) = statement
             .scoped_name
@@ -799,6 +800,9 @@ impl Signers {
         let (index, grant) =
             least_privileged(&held, action).ok_or("no signer permitted for App")?;
         let candidate = &mut *candidates[index];
+        if expected.is_some_and(|s| s != &grant.subject) {
+            return Err("selected App publisher differs from the verified file signer".into());
+        }
         let mut sign = |bytes: &[u8]| -> Result<String, Failure> {
             let signature = match &mut candidate.signer {
                 Signer::Key(k) => k.sign(ssh::NAMESPACE, bytes)?,
@@ -813,7 +817,7 @@ impl Signers {
             grant.subject,
             binding.generation.to_string(),
             sign(&digest)?,
-            sign(&wire)?
+            sign(message)?
         ]))
     }
 }

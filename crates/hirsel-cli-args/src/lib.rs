@@ -220,9 +220,9 @@ commands! {
         [Deploy] Deploy(DeployOption), One: HELP, AppAlias as Once, AppRoot as Once, MemberRecipe as Repeatable, SourceDir as Once, PackageStore as Once, CodeStore as Once, Setting as Repeatable, Plan as Once, PlanOut as Once, DeployApprove as Once, Offline as Once, Wait as Once, RequestId as Once, Context as Once, GroupName as Once, Json as Once;
         exits Finite [NeedsFlag];
     #[first_day]
-    "publish", "publish [DIR|FILE.hpkg] [--workspace] [--key PATH | --agent-key FINGERPRINT] [--json] [--dry-run]", "Check, sign and publish a library under an enrolled registry scope.";
+    "publish", "publish [DIR|FILE.hpkg] [-o LOGGED.hpkg] [--workspace] [--key PATH | --agent-key FINGERPRINT] [--json] [--dry-run]", "Check and publish a library or a signed App under an enrolled registry scope.";
         [RegistrySubmit] Publish(PublishOption), One:
-            PublishWorkspace, SignerKey as Once, SignerAgentKey as Once, PublishSourceCommit as Once, PackageStore, Libraries, HELP,
+            PublishWorkspace, Output as Once, SignerKey as Once, SignerAgentKey as Once, PublishSourceCommit as Once, PackageStore, Libraries, HELP,
             Json as Once, RegistryDryRun as Once, RegistryYes as Once;
         exits Registry [];
 

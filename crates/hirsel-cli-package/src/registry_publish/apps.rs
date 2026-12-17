@@ -283,8 +283,26 @@ pub(crate) fn verify_file(
     } else {
         "witnessed"
     };
+    if let Some((index, row)) = &prefix.inclusion {
+        if row[0] != "app-release-v1" || row[1] != B64.encode(s.encode()?) {
+            return Err("wrong App inclusion proof".into());
+        }
+        let binding = prefix
+            .history
+            .changes
+            .iter()
+            .rev()
+            .find(|c| c.index < *index)
+            .ok_or("release predates publisher")?;
+        check_proof(s, &binding.binding, &row[4])?;
+        let digest = hex::decode_lower_32(row[2].as_str().ok_or("missing archive hash")?)
+            .ok_or("invalid archive hash")?;
+        let intent = publication_intent(s, number(&row[4][1])?, digest, number(&row[3])?)?;
+        verify_signature(&row[4][0], &serde_json::to_vec(&intent)?, &row[4][3])?;
+    }
     let report = json!({
         "trust":trust,
+        "inclusion":prefix.inclusion.as_ref().map(|(i,_)|i.to_string()),
         "subject":proof[0],
         "generation":proof[1],
         "release_prefix":prefix.release.size().to_string(),
@@ -322,9 +340,9 @@ pub fn sign(
         )
         .map_err(|e| e.to_string())?;
     let mut signers = Signers::discover(key, agent)?;
-    let mut sign = |wire| {
+    let mut sign = |wire: [u8; 32]| {
         let proof = signers
-            .app(&s, publisher.binding(), wire)
+            .app(&s, publisher.binding(), &wire, None)
             .map_err(|e| e.to_string())?;
         serde_json::to_vec(&(proof, &evidence)).map_err(|e| e.to_string())
     };
@@ -462,6 +480,9 @@ pub(crate) fn resolve_at(
     }
     Ok((statement, bytes))
 }
+
+mod submit;
+pub use submit::publish;
 
 #[test]
 fn signed_registry_release_requires_generation_and_name_authority() {

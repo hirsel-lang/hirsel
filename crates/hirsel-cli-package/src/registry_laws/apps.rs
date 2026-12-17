@@ -145,6 +145,18 @@ fn app_registry_selects_verified_exact_and_stable() {
     let (proof, report) = verify(wire).unwrap();
     assert_eq!(proof[0], subject);
     assert_eq!(report["release_prefix"], "5");
+    let with_inclusion = |index| {
+        let export = client_online
+            .app_export(&head, scope, time, Some(index))
+            .unwrap();
+        let data = serde_json::to_vec(&(&proof, export)).unwrap();
+        crate::registry_publish::apps::verify_file(&verifier, &s, wire, &data).map(|(_, r)| r)
+    };
+    assert_eq!(with_inclusion(2).unwrap()["inclusion"], "2");
+    assert_eq!(
+        with_inclusion(1).unwrap_err().to_string(),
+        "wrong App inclusion proof"
+    );
     assert!(report["trust"].as_str().unwrap().contains("unwitnessed"));
     assert_eq!(
         verify([12; 32]).unwrap_err().to_string(),

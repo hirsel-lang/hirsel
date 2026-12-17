@@ -179,6 +179,28 @@ pub(super) fn submit(
     send(store, client, Some(root), body, size, proof)
 }
 
+pub(super) fn submit_app(
+    store: &PackageSources,
+    client: &Client<'_>,
+    root: Root,
+    metadata: &Value,
+    archive: &[u8],
+    proof: &str,
+) -> AgentResult<Receipt> {
+    let mut frame = metadata_frame(metadata)?;
+    let len = u32::try_from(archive.len()).map_err(Refusal::internal)?;
+    frame.extend_from_slice(&len.to_be_bytes());
+    let size = frame.len() as u64 + u64::from(len);
+    send(
+        store,
+        client,
+        Some(root),
+        Cursor::new(frame).chain(archive),
+        size,
+        proof,
+    )
+}
+
 pub(super) fn submit_operation(
     store: &PackageSources,
     client: &Client<'_>,

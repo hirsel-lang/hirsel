@@ -167,6 +167,12 @@ pub fn resolve(
     }
     let provenance = match (&app.release, offline, registry) {
         (None, _, _) => "publisher, version and revocation unverified",
+        (Some(_), true, _) if prefix.as_ref().is_some_and(|p| p["inclusion"].is_string()) => {
+            "signed offline, registry inclusion verified, current freshness and revocation unknown"
+        }
+        (Some(_), false, None) if prefix.as_ref().is_some_and(|p| p["inclusion"].is_string()) => {
+            "signed file, registry inclusion verified"
+        }
         (Some(_), true, _) => "signed offline, current freshness and revocation unknown",
         (Some(_), false, Some(_)) => "registry inclusion verified",
         (Some(_), false, None) => "signed file, no registry inclusion claim",

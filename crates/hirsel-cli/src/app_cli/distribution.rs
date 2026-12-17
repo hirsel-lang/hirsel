@@ -58,11 +58,17 @@ pub(crate) fn publish(
 ) -> Result<i32, Error> {
     let mut cache = None;
     let mut dry = false;
+    let mut output = None;
+    let mut key = None;
+    let mut agent = None;
     let mut json = false;
     for o in req.options {
         match o {
             PublishOption::PackageStore(path) => cache = Some(std::path::PathBuf::from(path)),
             PublishOption::RegistryDryRun => dry = true,
+            PublishOption::Output(path) => output = Some(std::path::PathBuf::from(path)),
+            PublishOption::SignerKey(k) => key = Some(k),
+            PublishOption::SignerAgentKey(k) => agent = Some(k),
             PublishOption::Json => json = true,
             _ => {
                 return Err(
@@ -84,11 +90,25 @@ pub(crate) fn publish(
         cache.as_deref(),
         false,
     )?;
-    let report = hirsel_cli_package::registry_publish::apps::publication_plan(&item)?;
-    if !dry {
-        return Err("App publication requires bounded registry App admission".into());
+    if key.is_some() && agent.is_some() {
+        return Err("choose one of --key and --agent-key".into());
     }
-    display(report, json, "publish")
+    let store = PackageSources::with_transport(cache, Transport::online())?;
+    let result = hirsel_cli_package::registry_publish::apps::publish(
+        &store,
+        &item,
+        key,
+        agent,
+        output.as_deref(),
+        dry,
+    );
+    Ok(hirsel_cli_package::registry_publish::contract::render(
+        "publish",
+        hirsel_cli_args::default_contract("publish"),
+        dry,
+        json,
+        result,
+    ))
 }
 
 pub(crate) fn run(compiler: CompilerIdentity, req: Request<Opt>) -> Result<i32, Error> {
