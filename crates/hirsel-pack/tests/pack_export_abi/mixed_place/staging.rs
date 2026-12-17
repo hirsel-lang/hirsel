@@ -236,10 +236,11 @@ pub(super) fn exercise(pool: &hirsel_rt_kernel::units::HostPool, starter: &Path)
         &starter.join("release"),
         &starter.join("place.mod"),
     );
+    let edited = input("HIRSEL_MIXED_CRANELIFT_NEXT");
     let next = admitted(
         installer,
-        &starter.join("next-release"),
-        &starter.join("next.mod"),
+        &edited.join("release"),
+        &edited.join("place.mod"),
     );
     assert_ne!(
         first.recipe.factory.revision, next.recipe.factory.revision,

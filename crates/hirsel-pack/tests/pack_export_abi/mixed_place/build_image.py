@@ -41,25 +41,22 @@ def build(backend, kind, output, base, packages):
                 continue
             shutil.copy(archive, prefix / "core-packages" / archive.name)
         driver = prefix / "hirsel"
-        if kind == "starter":
+        if kind in ("starter", "next"):
             subprocess.run([driver, "new", "app", "--place"], check=True, cwd=work, env=env)
-            source = work / "app" / "main.hirsel"
-            for module, release, owner in (("place", "release", "local"),
-                                           ("next", "next-release", "edited")):
+            if kind == "next":
+                source = work / "app" / "main.hirsel"
                 text = source.read_text()
                 if text.count('owner: "local"') != 1:
                     raise RuntimeError("the starter's note owner moved")
-                source.write_text(
-                    text.replace('owner: "local"', f'owner: "{owner}"'))
-                built = subprocess.run([driver, "build", work / "app", "--locked", "--backend",
-                                        backend, "--emit", "module", "--json", "--code-store",
-                                        output / release, "-o", output / f"{module}.mod"],
-                                       cwd=work, env=env, stdout=subprocess.PIPE)
-                source.write_text(text)
-                if built.returncode:
-                    sys.stderr.buffer.write(built.stdout)
-                    built.check_returncode()
-                (output / f"{module}.json").write_bytes(built.stdout)
+                source.write_text(text.replace('owner: "local"', 'owner: "edited"'))
+            release = output / "release" if backend == "cranelift" else work / "release"
+            built = subprocess.run([driver, "build", work / "app", "--locked", "--backend",
+                                    backend, "--emit", "module", "--json", "--code-store",
+                                    release, "-o", output / "place.mod"],
+                                   cwd=work, env=env, stdout=subprocess.PIPE)
+            if built.returncode:
+                sys.stderr.buffer.write(built.stdout)
+                built.check_returncode()
             return
         package = work / "mixed"
         package.mkdir()

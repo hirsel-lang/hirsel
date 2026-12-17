@@ -129,14 +129,15 @@ PLACE_INSTALL_CASES = {
     },
 }
 
-# Both library selections exercise the same recipe-edit latency gate on
-# shard 1. Give the other cases exact owners without the cold Serve builds.
 PACK_SUITE = "hirsel-pack-test-pack_export_abi"
-PACK_RECIPE_FILES = ["HIRSEL_MIXED_CRANELIFT_CALLERS"] + [
-    "HIRSEL_RECIPE_{}_{}".format(arm, part)
-    for arm in ["INSTALLED", "SOURCE"]
-    for part in ["PREPARE", "0", "1", "2"]
-]
+PACK_SOURCE_RECIPE = "mixed_place::recipe_edits::source_recipe_leaf_edits"
+
+def _recipe_files(arm):
+    return ["HIRSEL_MIXED_CRANELIFT_CALLERS"] + [
+        "HIRSEL_RECIPE_{}_{}".format(arm, part)
+        for part in ["PREPARE", "0", "1", "2"]
+    ]
+
 _BUILD = ["HIRSEL_PACK_TEST_TOOLCHAIN", "HIRSEL_PLACE_TEST_PACKAGES"]
 _PLACE = ["HIRSEL_MIXED_CRANELIFT_PLACE", "HIRSEL_PREPARED_INSTALL"]
 PACK_CASE_FILES = {
@@ -154,7 +155,7 @@ PACK_CASE_FILES = {
         for backend in ["CRANELIFT", "LLVM"]
         for kind in ["PLACE", "CALLERS", "STARTER", "EXE"]
     ],
-    "mixed_place::packed_starter_switches_its_resident_generation": ["HIRSEL_MIXED_CRANELIFT_STARTER", "HIRSEL_PREPARED_INSTALL"],
+    "mixed_place::packed_starter_switches_its_resident_generation": ["HIRSEL_MIXED_CRANELIFT_STARTER", "HIRSEL_MIXED_CRANELIFT_NEXT", "HIRSEL_PREPARED_INSTALL"],
     "mixed_place::own_process_place_refuses_a_factory_of_another_registration": _BUILD,
     "mixed_place::class_install::private_setup_cannot_supply_the_factory_argument": _BUILD,
     "mixed_place::closed_generic_registration_keys": _BUILD,
@@ -169,6 +170,8 @@ PACK_CASE_FILES = {
     "slot_laws::closed_numeric_adapter_checks_width_before_invocation": [],
     "slot_laws::law_3_same_carrier_wrong_signature_and_waits_mismatch_leave_slab_unchanged_on_both_backends": [],
     "slot_laws::law_4_slot_activate_dispatch_and_pinning_on_both_backends": [],
+    "mixed_place::recipe_edits::installed_recipe_leaf_edits": _recipe_files("INSTALLED"),
+    PACK_SOURCE_RECIPE: _recipe_files("SOURCE"),
 }
 
 # Give these laws their own action on the pool.

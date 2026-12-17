@@ -133,6 +133,7 @@ TEST_FILES_ENV = {
         "HIRSEL_PREPARED_INSTALL": "//:prepared-install-fixture",
         **{f"HIRSEL_RECIPE_{arm.upper()}_{part.upper()}": f"//:mixed-recipe-{arm}-{part}"
            for arm in ("installed", "source") for part in ("prepare", "0", "1", "2")},
+        "HIRSEL_MIXED_CRANELIFT_NEXT": "//:mixed-place-cranelift-next",
         "HIRSEL_SERIAL_CRANELIFT_0": "//:mixed-place-cranelift-serial0",
         "HIRSEL_SERIAL_CRANELIFT_1": "//:mixed-place-cranelift-serial1",
         "HIRSEL_SERIAL_LLVM_0": "//:mixed-place-llvm-serial0",
@@ -213,7 +214,6 @@ TEST_DATA = {
     "hirsel-native-link-unittest": ["//tools/target-shell:aarch64-unknown-linux-gnu.s", "//tools/target-shell:shell.ld"],
     "hirsel-test-runner-test-admission": ["core/core/**", "core/std/**"],
     "hirsel-test-runner-test-io_sweep": ["core/core/**", "core/std/**"],
-    "hirsel-pack-test-pack_export_abi": ["core/core/**", "core/std/**"],
     "hirsel-check-tests-test-check": ["core/core/**", "core/std/**"],
     "hirsel-check-tests-test-link": ["core/core/**", "core/std/**"],
     "hirsel-driver-tests-test-native": [

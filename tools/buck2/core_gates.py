@@ -114,13 +114,17 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
     # measured special request (action-sizes.json, both backends' runs).
     mixed = "crates/hirsel-pack/tests/pack_export_abi/mixed_place"
     for backend in ("cranelift", "llvm"):
-        serial = ("serial0", "serial1") if backend == "cranelift" else ("serial0",)
-        for kind in ("place", "callers", "starter", "exe", *serial):
-            key = f"mixed_place_{kind}"
+        extra = ("serial1", "next") if backend == "cranelift" else ()
+        for kind in ("place", "callers", "starter", "exe", "serial0", *extra):
+            starter = kind in ("starter", "next")
+            inputs = [f"{mixed}/build_image.py"]
+            if not starter:
+                inputs += [f"{mixed}/main.hirsel", f"{mixed}/hirsel.hcfg"]
+            key = "mixed_place_starter" if starter else f"mixed_place_{kind}"
             sized = dict(exec_compatible_with=Raw(f"[special_budget({key!r})]")) if key in special_requests else {}
             out.append("\n" + call(
                 "genrule", name=f"mixed-place-{backend}-{kind}", out=kind, remote=True,
-                srcs=Raw(f'{{p: p for p in glob(["{mixed}/*.hirsel", "{mixed}/hirsel.hcfg", "{mixed}/build_image.py"])}}'),
+                srcs=Raw(f"{{p: p for p in glob({inputs!r})}}"),
                 cmd=f'python3 "$SRCDIR/{mixed}/build_image.py" {backend} {kind} "$OUT" '
                     '"$(location :hirsel-toolchain-base)" "$(location :place-starter-packages)"',
                 **sized,
