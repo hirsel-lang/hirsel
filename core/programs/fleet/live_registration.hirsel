@@ -15,12 +15,25 @@ fn registered(
     tables: ControlTables,
     node: u64,
     key: platform.operator.RegistrationKey,
-) -> Result[Option[RegisteredRow], MoveError] waits {
-    let reader = store.reader(db) ?=> |_| Storage
-    Ok(
-        store.get(reader, store.snapshot(db), tables.registrations, registration_key(node, key))
-            ?=> |_| Storage,
-    )
+) -> Result[Option[RegisteredRow], store.Error] waits {
+    let reader = store.reader(db)?
+    store.get(reader, store.snapshot(db), tables.registrations, registration_key(node, key))
+}
+
+fn finish_registration[R](
+    mut db: store.Db,
+    take ran: store.Outcome[R, store.Error],
+) -> Result[R, String] waits {
+    match take ran {
+        Committed(store.Done(value: take value, ticket: ticket, ..)) => {
+            store.durable(mut db, ticket) ?=> |e| "durability failed: \(store.refusal_text(e))"
+            Ok(take value)
+        },
+        Aborted(why) => Error("transaction aborted: \(store.refusal_text(why.value))"),
+        Failed(_) => Error("transaction failed"),
+        Refused(_) => Error("transaction capacity refused"),
+        Stopped(_) => Error("transaction timed out"),
+    }
 }
 
 fn register_host(
@@ -29,8 +42,8 @@ fn register_host(
     node: u64,
     incarnation: u64,
     row: platform.operator.RegistrationRow,
-) -> Result[(), MoveError] waits {
-    if let Some(old) = registered(db, tables, node, row.at)? {
+) -> Result[(), String] waits {
+    if let Some(old) = registered(db, tables, node, row.at) ?=> |e| store.refusal_text(e) {
         if old.incarnation > incarnation
             || old.incarnation == incarnation && old.version >= row.version {
             return Ok(())
@@ -60,12 +73,8 @@ fn register_host(
             store.put(mut tx, e.0, e.1, clone(e.2))
         },
     )
-        ?=> |_| Storage
-    let Committed(take done) = take ran else {
-        return Error(Storage)
-    }
-    let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
-    Ok(())
+        ?=> |e| store.refusal_text(e)
+    finish_registration(mut db, take ran)
 }
 
 const REGISTRATION_PART: u64 = 960u64
@@ -179,7 +188,7 @@ fn receive_registration(
     let Ok(take row) = std.codec.decode(co, raw) else {
         return Ok(0)
     }
-    accept_registration(mut c, mut d, mut db, node, incarnation, row)?
+    accept_registration(mut c, mut d, mut db, node, incarnation, row) ?=> |_| Storage
     Ok(size)
 }
 
@@ -190,22 +199,26 @@ fn accept_registration(
     node: u64,
     incarnation: u64,
     row: platform.operator.RegistrationRow,
-) -> Result[(), MoveError] waits {
+) -> Result[(), String] waits {
     if let (GroupRegistration(child), Some(seat)) = (view row.at, view row.class_seat) {
         if seat.binding.child == child {
-            let active = record_class_seat(mut db, c.tables, d, node, incarnation, seat)?
+            let active = record_class_seat(mut db, c.tables, d, node, incarnation, seat)
+                ?=> |why| "class seat registration failed: \(why)"
             if active && incarnation > seat.binding.incarnation {
                 if let Some(RegisteredGroup(group_incarnation, Some(parent))) = view row.facts {
                     if group_incarnation == seat.binding.group_incarnation
                         && parent.hub == seat.binding.hub
                         && parent.param == seat.binding.param {
-                        renew_class_order(mut c, mut d, mut db, seat.binding, incarnation)?
+                        renew_class_order(mut c, mut d, mut db, seat.binding, incarnation)
+                            ?=> |_| "class order renewal failed"
                     }
                 }
             }
         }
     }
     register_host(mut db, c.tables, node, incarnation, row)
+        ?=> |why| "host registration failed: \(why)"
+    Ok(())
 }
 
 fn renew_class_order(
@@ -239,7 +252,7 @@ fn founder_registration(
     net: Net,
     clock: Clock,
     incarnation: u64,
-) -> Result[(), MoveError] waits {
+) -> Result[(), String] waits {
     let Ok(RegistrationDueAnswer(due)) = local_catalog(clock, net, RegistrationDueAsk(0)) else {
         return Ok(())
     }
@@ -270,7 +283,7 @@ fn record_class_seat(
     node: u64,
     incarnation: u64,
     seat: platform.operator.SignedClassSeat,
-) -> Result[bool, MoveError] waits {
+) -> Result[bool, String] waits {
     let binding = view seat.binding
     if binding.place == 0
         || binding.catalog != node
@@ -280,15 +293,18 @@ fn record_class_seat(
         return Ok(false)
     }
     let snap = store.snapshot(db)
-    let reader = store.reader(db) ?=> |_| Storage
-    let Some(public) = store.get(reader, snap, d.tables.catalog_keys, node) ?=> |_| Storage else {
+    let reader = store.reader(db) ?=> |e| store.refusal_text(e)
+    let Some(
+        public,
+    ) = store.get(reader, snap, d.tables.catalog_keys, node) ?=> |e| store.refusal_text(e) else {
         return Ok(false)
     }
     if !ed25519.verify(public, platform.operator.class_seat_message(binding), seat.signature) {
         return Ok(false)
     }
-    let held = store.get(reader, snap, d.tables.orders, binding.place) ?=> |_| Storage
-    let forked = store.get(reader, snap, tables.fork_orders, binding.place) ?=> |_| Storage
+    let held = store.get(reader, snap, d.tables.orders, binding.place) ?=> |e| store.refusal_text(e)
+    let forked = store.get(reader, snap, tables.fork_orders, binding.place)
+        ?=> |e| store.refusal_text(e)
     let authority: SeatAuthority = match (take held, take forked) {
         (Some(h), _) => {
             let original = Order(
@@ -402,12 +418,8 @@ fn record_class_seat(
             Ok(!removing && !owed && !e.4)
         },
     )
-        ?=> |_| Storage
-    let Committed(done) = ran else {
-        return Error(Storage)
-    }
-    let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
-    Ok(done.value)
+        ?=> |e| store.refusal_text(e)
+    finish_registration(mut db, take ran)
 }
 
 fn class_removal_step(
