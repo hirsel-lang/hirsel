@@ -397,8 +397,76 @@ fn handle_member(m: source.syntax.Module, q: u32, n: u32) -> bool {
         || spelled(m, q, "shared") && listed(" new share ", token_text(m, n))
         || spelled(m, q, "arc") && listed(" new share try_unwrap ", token_text(m, n))
         || spelled(m, q, "latest") && core_name("latest", token_text(m, n))
-        || spelled(m, q, "task") && spelled(m, n, "cancel")
+        || spelled(m, q, "task") && listed(" spawn try_spawn join try_join cancel check_cancel ", token_text(m, n))
         || spelled(m, q, "conn") && listed(" new client send receive ", token_text(m, n))
+}
+
+// CONC-3. A named function and a literal both need a plain callable context.
+// In particular, inferring the literal as scoped would let it borrow its parent.
+fn task_spawn(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    n: u32,
+    args: source.syntax.Range,
+    explicit: Option[(source.syntax.Range, u32)],
+) -> Result[u32, Refusal] {
+    arity(m, n, args, 4)?
+    no_alloc(m, c, n)?
+    let _ = plain_arg(m, mut c, args, 0, types.TASKS)?
+    let _ = plain_arg(m, mut c, args, 1, types.U64)?
+    let body = arg(m, args, 3).value
+    let mut input = types.NO_TYPE
+    let mut result = types.NO_TYPE
+    if let Some((r, at)) = explicit {
+        if r.len != 2 { return Error(refuse(m, at, "expected two type arguments")) }
+        input = type_argument(m, mut c, c.unit, m.type_args[low(r)])?
+        result = type_argument(m, mut c, c.unit, m.type_args[low(r) + 1])?
+    } else if let Some(f) = named_function(m, c, body)? {
+        let i: u64 = int.widen(f)
+        if m.functions[i].generics.len != 0 {
+            return Error(refuse(m, token_of(m, body), "a generic function is only called"))
+        }
+        if list.len(c.signatures[i].params) == 1 { input = c.signatures[i].params[0] }
+        result = c.signatures[i].result
+    } else if let Closure(params: ps, result: r, ..) = source.syntax.expr(m, body) {
+        if ps.len == 1 {
+            let p = m.params[low(ps)]
+            input = match source.syntax.type_expr_of(m, p.ty) {
+                Inferred(..) => types.NO_TYPE,
+                _ => literal_parameter(m, mut c, p)?,
+            }
+        }
+        result = match r {
+            Some(t) => resolve_type(m, mut c, c.unit, t)?,
+            None => types.UNIT,
+        }
+    }
+    let x = handle_input(m, mut c, args, 2, input)?
+    let mut seen: List[u32] = list.new()
+    if !has_bound(m, c, x, "send", mut seen) {
+        return Error(refuse(m, n, "a task input must be send"))
+    }
+    let mut actual = types.NO_TYPE
+    if result == types.NO_TYPE {
+        actual = plain_arg(m, mut c, args, 3, types.NO_TYPE)?
+        let Some((_, r)) = types.callable_parts(c.tys, actual) else {
+            return Error(refuse(m, token_of(m, body), "expected a task function"))
+        }
+        result = r
+    }
+    let want = callable(m, mut c, n, source.syntax.PLAIN, [x], [source.syntax.TAKE], result, true, false)?
+    if actual == types.NO_TYPE {
+        let _ = passed(m, mut c, args, 3, want)?
+    } else {
+        expect(m, c, body, actual, want)?
+    }
+    let handle = intern(mut c, types.TaskOf(result))
+    handle_bound(m, c, n, handle)?
+    if spelled(m, n, "try_spawn") {
+        let back = tuple_of(mut c, [types.CAPACITY, x])
+        return Ok(intern(mut c, types.ResultOf(ok: handle, err: back)))
+    }
+    Ok(handle)
 }
 
 fn handle_call(
@@ -412,6 +480,18 @@ fn handle_call(
     ok_hint: u32,
     explicit: Option[(source.syntax.Range, u32)],
 ) -> Result[u32, Refusal] {
+    let task = spelled(m, q, "task")
+    if task && spelled(m, n, "check_cancel") {
+        if let Some(_) = explicit { return Error(refuse(m, n, EXPLICIT)) }
+        arity(m, n, args, 0)?
+        c.kind[int.widen(e.index)] = LIBRARY_CALL
+        return Ok(types.UNIT)
+    }
+    if task && (spelled(m, n, "spawn") || spelled(m, n, "try_spawn")) {
+        c.kind[int.widen(e.index)] = HANDLE_TAKE
+        c.target[int.widen(e.index)] = 2
+        return task_spawn(m, mut c, n, args, explicit)
+    }
     let connection = spelled(m, q, "conn")
     let create = spelled(m, n, "new")
     let latest = spelled(m, q, "latest")
@@ -430,10 +510,11 @@ fn handle_call(
     )?
     let arc = spelled(m, q, "arc")
     let shared = spelled(m, q, "shared")
+    let join = task && (spelled(m, n, "join") || spelled(m, n, "try_join"))
     let unwrap = spelled(m, n, "try_unwrap")
     c.kind[int.widen(e.index)] = if create && connection {
         CONNECTION_NEW
-    } else if create && (arc || shared || latest) || unwrap || publish || send {
+    } else if create && (arc || shared || latest) || unwrap || join || publish || send {
         c.target[int.widen(e.index)] = if publish || send {
             1
         } else {
@@ -493,10 +574,10 @@ fn handle_call(
         let pair = if connection { result_payload(c, want, ok_hint, types.CAPACITY) } else { want }
         return endpoint_pair(m, mut c, n, args, item, pair, connection)
     }
-    let cancel = spelled(m, q, "task")
+    let cancel = task && !join
     let h = if cancel {
         mut_arg(m, mut c, args, 0)?
-    } else if unwrap {
+    } else if unwrap || join {
         handle_input(m, mut c, args, 0, types.NO_TYPE)?
     } else {
         plain_arg(m, mut c, args, 0, types.NO_TYPE)?
@@ -507,13 +588,21 @@ fn handle_call(
         types.ArcOf(t) if arc => t,
         types.ClientOf(t) if connection && !receive => t,
         types.InboxOf(t) if receive => t,
-        types.TaskOf(t) if cancel => t,
+        types.TaskOf(t) if task => t,
         types.LatestOf(t) if latest => t,
         types.ReceiverOf(t) if depth => t,
         types.SenderOf(t) if spelled(m, n, "sender") => t,
         _ => return Error(refuse(m, n, "wrong handle type")),
     }
     expect(m, c, arg(m, args, 0).value, t, item)?
+    if join {
+        let poll = spelled(m, n, "try_join")
+        if !poll && !c.waits { return Error(refuse(m, n, "a waiting call requires `waits`")) }
+        let err = prelude_type(m, mut c, "JoinError")?
+        let outcome = intern(mut c, types.ResultOf(ok: t, err: err))
+        if poll { return Ok(intern(mut c, types.ResultOf(ok: outcome, err: h))) }
+        return Ok(outcome)
+    }
     if send || receive {
         if !c.waits { return Error(refuse(m, n, "a waiting call requires `waits`")) }
         no_alloc(m, c, n)?
