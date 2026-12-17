@@ -286,11 +286,24 @@ fn app_target(
     Ok(Some((take page, take name)))
 }
 
+type AppChoice: codec + send {
+    set: Bytes,
+    since: u64,
+    selection: operator.AppSelection,
+}
+
+type AppEdit: codec + send {
+    edit: Bytes,
+    intent: Bytes,
+    revision: u64,
+}
+
 type AppSession {
     grant: operator.AppGrant,
     expires_ns: u64,
-    consented: bool,
-    selections: Map[Bytes, operator.AppSelection],
+    revision: u64,
+    selections: Map[Bytes, AppChoice],
+    edits: List[AppEdit],
     manager: Bytes,
     paired: Option[(Bytes, Bytes)],
 }
@@ -366,8 +379,9 @@ fn app_issue(
             paired: take paired,
             grant: clone(grant),
             expires_ns,
-            consented: false,
+            revision: 0,
             selections: map.new(),
+            edits: list.new(),
         ),
     )
     Ok(AppGrantAnswer(take grant))
@@ -407,19 +421,45 @@ fn app_denied() -> StackError {
     StackStore(Denied("application permission is not active for this session"))
 }
 
-fn app_consent(
+fn app_consent_edit(
     h: Host,
     mut session: AppSession,
-    choices: List[operator.AppSelection],
-) -> Result[(), StackError] waits {
-    if session.consented || list.len(choices) > 64 {
+    edit: operator.AppConsentEdit,
+) -> Result[(u64, Option[List[Bytes]]), StackError] waits {
+    if list.len(edit.edit) != 16 || list.len(edit.set) != 16 {
+        return Error(StackInvalid("consent edit and set ids must be 16 bytes"))
+    }
+    let intent = digest_of(plan_bytes((edit.expected, clone(edit.set), clone(edit.selections))))
+    for past in session.edits {
+        if past.edit == edit.edit {
+            if past.intent != intent {
+                return Error(StackConflict("consent edit differs from its original intent"))
+            }
+            return Ok((past.revision, None))
+        }
+    }
+    if edit.expected != session.revision {
+        return Error(StackConflict("consent revision is stale"))
+    }
+    if list.len(edit.selections) > 64 {
         return Error(app_denied())
     }
-    let mut accepted: Map[Bytes, operator.AppSelection] = map.new()
-    for choice in choices {
+    let revision = int.checked_add(session.revision, 1) ?=> |_| app_denied()
+    let mut accepted: Map[Bytes, AppChoice] = map.new()
+    let mut removed: List[Bytes] = list.new()
+    for (id, kept) in session.selections {
+        if kept.set != edit.set {
+            map.insert(mut accepted, clone(id), clone(kept))
+        }
+    }
+    for choice in edit.selections {
         let id = digest_of(plan_bytes(choice))
         if map.contains(accepted, id) || option.is_none(app_offer(h, choice)?) {
             return Error(app_denied())
+        }
+        let since = match map.get(session.selections, id) {
+            Some(kept) => kept.since,
+            None => revision,
         }
         if let Some((ref_id, owner)) = view session.paired {
             let (_, manager) = app_pairing(h, ref_id)?
@@ -427,11 +467,50 @@ fn app_consent(
                 return Error(app_denied())
             }
         }
-        map.insert(mut accepted, take id, clone(choice))
+        map.insert(
+            mut accepted,
+            take id,
+            AppChoice(set: clone(edit.set), since, selection: clone(choice)),
+        )
+    }
+    if map.len(accepted) > 256 {
+        return Error(app_denied())
+    }
+    for (id, _) in session.selections {
+        if !map.contains(accepted, id) {
+            list.push(mut removed, clone(id))
+        }
     }
     session.selections = take accepted
-    session.consented = true
-    Ok(())
+    session.revision = revision
+    if list.len(session.edits) >= 64 {
+        let _ = list.remove(mut session.edits, 0)
+    }
+    list.push(mut session.edits, AppEdit(edit: clone(edit.edit), intent: take intent, revision))
+    Ok((revision, Some(take removed)))
+}
+
+fn app_consent(session: AppSession) -> operator.AppConsent {
+    let mut sets: List[operator.AppConsentSet] = list.new()
+    for (_, choice) in session.selections {
+        let mut found = false
+        for i in 0 .. list.len(sets) {
+            if sets[i].set == choice.set {
+                list.push(mut sets[i].selections, clone(choice.selection))
+                found = true
+            }
+        }
+        if !found {
+            list.push(
+                mut sets,
+                operator.AppConsentSet(
+                    set: clone(choice.set),
+                    selections: [clone(choice.selection)],
+                ),
+            )
+        }
+    }
+    operator.AppConsent(revision: session.revision, sets: take sets)
 }
 
 fn app_dispatch(
@@ -443,9 +522,13 @@ fn app_dispatch(
     args: Bytes,
     mut out: List[launcher.Request],
 ) -> Result[(), StackError] waits {
-    let intent = app_bound_request(h, request, session.grant, selection, args)?
     let id = digest_of(plan_bytes(selection))
-    if !map.contains(session.selections, id) {
+    let since = match map.get(session.selections, id) {
+        Some(choice) => choice.since,
+        None => 0,
+    }
+    let intent = app_bound_request(h, request, session.grant, selection, since, args)?
+    if since == 0 {
         return Error(app_denied())
     }
     let Some((offer, release, name)) = app_offer(h, selection)? else {
@@ -525,17 +608,17 @@ fn app_live(h: Host, session: AppSession, grant: operator.AppGrant) -> bool {
         && plan_bytes(grant) == plan_bytes(session.grant)
 }
 
-fn app_selected(h: Host, id: Bytes, selection: operator.AppSelection) -> bool waits {
-    let Some(session) = map.get(h.sessions, id) else {
-        return false
-    }
-    if !map.contains(session.selections, digest_of(plan_bytes(selection))) {
-        return false
-    }
+fn app_since(h: Host, id: Bytes, selection: operator.AppSelection) -> Option[u64] waits {
+    let session = map.get(h.sessions, id)?
+    let choice = map.get(session.selections, digest_of(plan_bytes(selection)))?
     match app_offer(h, selection) {
-        Ok(Some(_)) => true,
-        _ => false,
+        Ok(Some(_)) => Some(choice.since),
+        _ => None,
     }
+}
+
+fn app_selected(h: Host, id: Bytes, selection: operator.AppSelection) -> bool waits {
+    option.is_some(app_since(h, id, selection))
 }
 
 fn app_selection_current(
@@ -581,16 +664,25 @@ fn app_request(
         return
     }
     let mut session = take found
+    let mut edited: Option[u64] = None
+    let mut changed = false
     let decision: Result[(), StackError] = match ask {
-        AppConsentAsk(_, choices) => app_consent(h, mut session, choices),
-        AppRevokeAsk(_, selection) => {
-            let digest = digest_of(plan_bytes(selection))
-            let _ = map.remove(mut session.selections, digest)
-            if let Some((id, _)) = view session.paired {
-                app_wake(mut h, id, Some((clone(grant.grant), clone(digest))))
-            }
-            Ok(())
+        AppConsentEditAsk(_, edit) => match app_consent_edit(h, mut session, edit) {
+            Ok((revision, removed)) => {
+                edited = Some(revision)
+                if let Some(gone) = view removed {
+                    changed = true
+                    if let Some((id, _)) = view session.paired {
+                        for digest in gone {
+                            app_wake(mut h, id, Some((clone(grant.grant), clone(digest))))
+                        }
+                    }
+                }
+                Ok(())
+            },
+            Error(take e) => Error(take e),
         },
+        AppConsentAsk(_) => Ok(()),
         AppDispatchAsk(..) if option.is_some(session.paired) => Error(app_denied()),
         AppDispatchAsk(
             _,
@@ -600,26 +692,26 @@ fn app_request(
         ) => app_dispatch(mut h, mut session, conn, selection, request, args, mut out),
         _ => Error(app_denied()),
     }
-    if result.is_ok(decision) {
-        match ask {
-            AppConsentAsk(..) | AppRevokeAsk(..) => {
-                if let Error(_) = app_save(mut h, session) {
-                    fail_catalog(mut h)
-                    return
-                }
-            },
-            _ => (),
+    if changed {
+        if let Error(_) = app_save(mut h, session) {
+            fail_catalog(mut h)
+            return
         }
     }
+    let consent = app_consent(session)
     map.insert(mut h.sessions, clone(grant.grant), take session)
-    if let AppRevokeAsk(..) = ask {
+    if changed {
         app_cancel(mut h, None, false, mut out)
     }
     match decision {
         Error(e) => stack_refuse(mut h, conn, e),
         Ok(()) => match ask {
             AppDispatchAsk(..) => (),
-            _ => say(mut h, conn, AppAcceptedAnswer, true),
+            AppConsentAsk(_) => say(mut h, conn, AppConsentAnswer(take consent), true),
+            _ => match edited {
+                Some(revision) => say(mut h, conn, AppConsentEditedAnswer(revision), true),
+                None => say(mut h, conn, AppAcceptedAnswer, true),
+            },
         },
     }
 }
