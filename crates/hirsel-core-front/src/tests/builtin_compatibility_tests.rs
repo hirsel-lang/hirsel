@@ -11,7 +11,10 @@ fn incompatible_core_builtin_signature_is_refused() {
         }
     }
     let list = std::fs::read_to_string(core_dir().join("list.hirsel")).unwrap();
-    let incompatible = list
+    // Work cursor calls in list.sum require the original, unmodified module bytes.
+    let (before_sum, from_sum) = list.split_once("\npub fn sum[").unwrap();
+    let (_, after_sum) = from_sum.split_once("\n}\n").unwrap();
+    let incompatible = format!("{before_sum}{after_sum}")
         .replace("pub fn new[T]() -> List[T]", "pub fn new() -> List[u64]")
         .replace(
             "pub fn slice[T](xs: List[T], lo: u64, hi: u64)",
@@ -46,16 +49,18 @@ fn incompatible_core_builtin_signature_is_refused() {
             panic!("{check:?}");
         };
         assert_eq!(refusal.rule, "LANG-8");
-        assert!(
-            refusal.message.contains("incompatible core sources"),
-            "{refusal:?}"
-        );
-        assert!(
-            refusal.message.contains(&format!("core@1/list/{name}")),
-            "{refusal:?}"
+        assert_eq!(
+            refusal.message,
+            format!(
+                "incompatible core sources for builtin `core@1/list/{name}`. \
+                 Use the core libraries bundled with this compiler or rebuild the compiler for the selected --libraries sources"
+            )
         );
         assert_eq!(refusal.declared.as_deref(), Some(declared));
         assert_eq!(refusal.required.as_deref(), Some(required));
-        assert!(check.gaps.is_empty(), "{check:?}");
+        assert!(
+            check.function.is_none() && check.resource_refusal.is_none() && check.gaps.is_empty(),
+            "{check:?}"
+        );
     }
 }
