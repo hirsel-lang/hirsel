@@ -84,13 +84,7 @@ pub(crate) fn publish(
         cache.as_deref(),
         false,
     )?;
-    let release = item
-        .app
-        .release
-        .as_ref()
-        .ok_or("App publication requires a signed archive")?;
-    let mut report = item.report();
-    report["mapping"] = hirsel_core_ids::hex::encode(&release.mapping()?).into();
+    let report = hirsel_cli_package::registry_publish::apps::publication_plan(&item)?;
     if !dry {
         return Err("App publication requires bounded registry App admission".into());
     }

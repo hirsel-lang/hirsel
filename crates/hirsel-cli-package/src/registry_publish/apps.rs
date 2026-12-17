@@ -285,6 +285,8 @@ pub(crate) fn verify_file(
     };
     let report = json!({
         "trust":trust,
+        "subject":proof[0],
+        "generation":proof[1],
         "release_prefix":prefix.release.size().to_string(),
         "release_head":hex::encode(&prefix.release.root()),
         "status_prefix":status.size().to_string(),
@@ -330,6 +332,52 @@ pub fn sign(
         statement: &s,
         sign: &mut sign,
     }))?)
+}
+
+fn publication_intent(
+    s: &ReleaseStatement,
+    generation: u64,
+    digest: [u8; 32],
+    length: u64,
+) -> Result<Value> {
+    Ok(signer::Intent {
+        origin: &s.lineage.origin.to_string(),
+        scope: &s.lineage.scope,
+        action: "publish-app",
+        generation,
+        root: Some(&hex::encode(&s.mapping()?)),
+        body: json!(["app-v1", hex::encode(&digest), length.to_string()]),
+    }
+    .value())
+}
+
+/// The registry checks a complete unsigned closure. The file proof covers
+/// different bytes and must never be replayed as an upload signature.
+pub fn publication_plan(item: &crate::apps::Resolved) -> Result<Value> {
+    let statement = item
+        .app
+        .release
+        .as_ref()
+        .ok_or("App publication requires a signed archive")?;
+    let proof = item
+        .prefix
+        .as_ref()
+        .ok_or("missing verified App file proof")?;
+    let archive = item.app.content.archive(None)?;
+    let intent = publication_intent(
+        statement,
+        number(&proof["generation"])?,
+        Sha256::digest(&archive).into(),
+        archive.len() as u64,
+    )?;
+    let mut report = item.report();
+    report["mapping"] = intent[5].clone();
+    report["submission"] = json!({
+        "method":"POST", "path":"/v1/submit", "kind":"publish-app-v1",
+        "statement":B64.encode(statement.encode()?),
+        "intent":intent, "intent_sha256":hex::encode(&Sha256::digest(serde_json::to_vec(&intent)?)),
+    });
+    Ok(report)
 }
 
 pub fn resolve(store: &PackageSources, reference: &str) -> Result<(ReleaseStatement, Vec<u8>)> {
@@ -388,15 +436,8 @@ pub(crate) fn resolve_at(
         let digest = hex::decode_lower_32(digest.as_str().ok_or("invalid archive hash")?)
             .ok_or("invalid App archive hash")?;
         let length = number(length)?;
-        let intent = signer::Intent {
-            origin: &s.lineage.origin.to_string(),
-            scope: &s.lineage.scope,
-            action: "publish-app",
-            generation: number(&proof[1])?,
-            root: Some(&hex::encode(&mapping)),
-            body: json!(["app-v1", hex::encode(&digest), length.to_string()]),
-        };
-        verify_signature(&proof[0], &serde_json::to_vec(&intent.value())?, &proof[3])?;
+        let intent = publication_intent(&s, number(&proof[1])?, digest, length)?;
+        verify_signature(&proof[0], &serde_json::to_vec(&intent)?, &proof[3])?;
         let age = time
             .checked_sub(number(when)?)
             .ok_or("future App publication")?;

@@ -149,16 +149,15 @@ pub fn resolve(
         bytes
     };
     let mut prefix = None;
-    let app = e.reopen(&bytes, pin, selection, |statement, wire, proof| {
-        crate::registry_publish::apps::verify(&store, statement, wire, proof)
-            .map(|p| prefix = Some(p))
-            .map_err(|e| e.to_string())
-    })?;
-    if let Some(expected) = &registry
-        && app.release.as_ref() != Some(expected)
-    {
-        return Err("App archive differs from logged release".into());
-    }
+    let app = if let Some(expected) = &registry {
+        reopen_logged(e, &bytes, selection, pin, expected)?
+    } else {
+        e.reopen(&bytes, pin, selection, |statement, wire, proof| {
+            crate::registry_publish::apps::verify(&store, statement, wire, proof)
+                .map(|p| prefix = Some(p))
+                .map_err(|e| e.to_string())
+        })?
+    };
     if app.release.is_none()
         && pin.is_none()
         && selection.command != hirsel_core_driver::app::Command::Inspect
@@ -178,5 +177,29 @@ pub fn resolve(
         provenance,
     })
 }
+
+/// Only a verified log selection may supply the detached release statement.
+pub(crate) fn reopen_logged(
+    e: &mut Evaluator,
+    bytes: &[u8],
+    selection: &Selection,
+    pin: Option<AppRoot>,
+    expected: &ReleaseStatement,
+) -> Result<Reopened> {
+    if pin.is_some_and(|p| p != expected.root) {
+        return Err("registry App root differs from trusted pin".into());
+    }
+    let mut app = e.reopen(bytes, Some(expected.root), selection, |_, _, _| {
+        Err("registry App closure must be unsigned".into())
+    })?;
+    if app.content.declarations() != expected.declarations
+        || app.content.requirements() != &expected.requirements
+    {
+        return Err("App archive differs from logged release".into());
+    }
+    app.release = Some(expected.clone());
+    Ok(app)
+}
+
 mod review;
 pub use review::{Floor, Previous};

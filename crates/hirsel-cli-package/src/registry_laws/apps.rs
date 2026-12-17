@@ -223,7 +223,65 @@ fn app_registry_selects_verified_exact_and_stable() {
             },
         )
         .unwrap();
-    assert_eq!(reopened.release, Some(real));
+    assert_eq!(reopened.release.as_ref(), Some(&real));
     assert_eq!(reopened.plan.release.roots, ["api", "jobs"]);
     assert_eq!(reopened.content.members()["api"], content.members()["api"]);
+
+    let item = crate::apps::Resolved {
+        app: reopened,
+        prefix: Some(report),
+        evidence: Sha256::digest(&bytes).into(),
+        provenance: "signed file",
+    };
+    let plan = crate::registry_publish::apps::publication_plan(&item).unwrap();
+    let unsigned = content.archive(None).unwrap();
+    let intent = json!([
+        "hirsel-intent-v1",
+        origin,
+        "publish-app",
+        scope,
+        "1",
+        hex(&real.mapping().unwrap()),
+        [
+            "app-v1",
+            hex(&Sha256::digest(&unsigned)),
+            unsigned.len().to_string()
+        ]
+    ]);
+    assert_eq!(plan["submission"]["intent"], intent);
+    assert_eq!(
+        plan["submission"]["statement"],
+        b64(&real.encode().unwrap())
+    );
+    assert_eq!(
+        plan["submission"]["intent_sha256"],
+        hex(&Sha256::digest(serde_json::to_vec(&intent).unwrap()))
+    );
+    assert_eq!(plan["effects"], "none");
+    let mut logged = |data: &[u8], statement: &ReleaseStatement, pin| {
+        crate::apps::reopen_logged(&mut recipient, data, &Selection::default(), pin, statement)
+            .map(|app| app.release)
+            .map_err(|e| e.to_string())
+    };
+    assert_eq!(logged(&unsigned, &real, None).unwrap(), Some(real.clone()));
+    assert_eq!(
+        logged(&unsigned, &real, Some(AppRoot([0; 32]))).unwrap_err(),
+        "registry App root differs from trusted pin"
+    );
+    assert_eq!(
+        logged(&bytes, &real, None).unwrap_err(),
+        "registry App closure must be unsigned"
+    );
+    let mut other = real.clone();
+    other.declarations = DeclarationDigest([0; 32]);
+    assert_eq!(
+        logged(&unsigned, &other, None).unwrap_err(),
+        "App archive differs from logged release"
+    );
+    let mut other = real.clone();
+    other.requirements.std = [0; 32];
+    assert_eq!(
+        logged(&unsigned, &other, None).unwrap_err(),
+        "App archive differs from logged release"
+    );
 }
