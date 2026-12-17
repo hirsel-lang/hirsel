@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bootstrap makes a fresh worktree buildable, and the wrapper refuses missing build inputs."""
+"""Bootstrap makes a fresh worktree buildable, and the wrapper restores missing build inputs."""
 import os
 from pathlib import Path
 import shutil
@@ -41,9 +41,9 @@ class FreshWorktree(unittest.TestCase):
         self.addCleanup(git, 'worktree', 'remove', '--force', str(self.tree))
         self.addCleanup(self.stop_daemons)
 
-    def buck2(self, *arguments):
+    def buck2(self, *arguments, env=None):
         return subprocess.run([str(self.tree / '.buck2/bin/buck2'), *arguments], cwd=self.tree,
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, env=env)
 
     def stop_daemons(self):
         if (self.tree / '.buck2/bin/buck2').exists():
@@ -59,7 +59,7 @@ class FreshWorktree(unittest.TestCase):
         result = self.script(name, *arguments, env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_prepare_makes_a_fresh_tree_build_and_the_wrapper_refuses_missing_inputs(self):
+    def test_prepare_makes_a_fresh_tree_build_and_the_wrapper_restores_missing_inputs(self):
         self.assertFalse(any((self.tree / path).exists() for path in generated.BUILD_INPUTS))
         # A daemon started before prepare.py writes `.buckconfig.local` (a query
         # run first) must not keep a remote-execution client with no engine.
@@ -83,12 +83,15 @@ class FreshWorktree(unittest.TestCase):
                                         text=True, check=True).stdout, '')
         for path in generated.BUILD_INPUTS:
             (self.tree / path).unlink()
-        stale = self.buck2('build', '-j4', '--materializations', 'none', TARGET)
-        self.assertEqual(stale.returncode, 1)
-        self.assertEqual(stale.stderr.strip(),
-                         'buck2: generated inputs are stale; run python3 tools/buck2/sync.py --if-stale')
-        self.must_run('sync.py', '--if-stale')
-        self.assertEqual(self.buck2('uquery', TARGET).returncode, 0)
+        projections.unlink()
+        env = dict(os.environ, CI='')
+        env.pop('HIRSEL_CONFIG_PROJECTIONS', None)
+        env.pop('HIRSEL_CONFIG_EXPORTER', None)
+        restored = self.buck2('build', '-j4', '--materializations', 'none', TARGET, env=env)
+        self.assertEqual(restored.returncode, 0, restored.stderr[-4000:])
+        self.assertTrue(generated.current(self.tree))
+        self.assertEqual(subprocess.check_output(['git', 'status', '--porcelain'], cwd=self.tree, text=True), '')
+
 
 if __name__ == '__main__':
     unittest.main()

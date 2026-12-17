@@ -52,6 +52,7 @@ import tomllib
 
 from action_sizes_from_log import CPU_CLASSES
 import apple_records
+import bootstrap
 import bootstrap_store
 import compiler_source
 import generated
@@ -354,7 +355,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
     out.append("\n" + call("hirsel_core_image", name="hirsel-core-image", srcs=Raw('glob(["core/core/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"], exclude = ["core/std/tests/**"])')))
     out.append("\n" + call("hirsel_script_test", name="test-filter", script="tools/tests/test_filter.py",
                            data=["tools/test-filter", "tools/consumers", "//tools/buck2:event_logs.py",
-                                 "//tools/buck2:stall_watch.py"]))
+                                 "//tools/buck2:stall_watch.py", "//tools/buck2:generated.py"]))
     out.append("\n" + call("hirsel_script_test", name="test-consumers", script="tools/tests/consumers.py",
                            args=["-v"],
                            data=Raw('["tools/consumers", "tools/capped", '
@@ -685,17 +686,37 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--if-stale", action="store_true",
                         help="regenerate only the parts whose outputs or inputs changed since they were generated")
-    parser.add_argument("--check", action="store_true",
-                        help="reject stale Apple target records and regenerate stale gitignored files")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true",
+                      help="reject stale Apple target records and regenerate stale gitignored files")
     parser.add_argument("--strict-production-features", action="store_true",
                         help="fail on every production test feature, including the explicitly recorded baseline leaks")
+    mode.add_argument("--for-build", choices=("configured", "offline"),
+                      help="refresh only ignored inputs in a prepared checkout before Buck reads the graph")
     args = parser.parse_args()
-    prepare.configure_test_executor(ROOT)
-    apple_records.sync(ROOT, args.check)
+    if args.for_build:
+        with bootstrap.preparation_lock(ROOT / ".buck2"):
+            return synchronize(args)
+    return synchronize(args)
+
+
+def synchronize(args) -> int:
+    if not args.for_build:
+        prepare.configure_test_executor(ROOT)
+    apple_records.sync(ROOT, args.check or bool(args.for_build))
     if not REINDEER.is_file():
         raise SystemExit("Reindeer is missing. Run `python3 tools/buck2/prepare.py`.")
-    parts = generated.stale(ROOT, refresh=True) if args.if_stale or args.check else list(generated.PARTS)
+    parts = generated.stale(ROOT, refresh=True) if args.if_stale or args.check or args.for_build else list(generated.PARTS)
     if parts:
+        if args.for_build:
+            import bootstrap_reindeer
+            import bootstrap_rust_toolchain as rust
+
+            if not rust.check(rust.DEFAULT_OUTPUT, rust.load_lock()):
+                raise SystemExit("Missing or stale Rust toolchain. Run python3 tools/buck2/prepare.py.")
+            if "third-party" in parts and not bootstrap_reindeer.current(REINDEER, bootstrap_reindeer.load_lock()):
+                raise SystemExit("Missing or stale Reindeer. Run python3 tools/buck2/prepare.py.")
+            prepare.refresh_projections(offline=args.for_build == "offline")
         for part, reads in generate(ROOT, parts).items():
             generated.record(ROOT, part, reads)
     if args.strict_production_features:
@@ -705,4 +726,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"sync: {error}") from None

@@ -46,7 +46,8 @@ class ProductionBoundaries(unittest.TestCase):
             manifest = root / 'core/programs/fixture/hirsel.hcfg'
             manifest.parent.mkdir(parents=True)
             manifest.write_text('pkg_v1.Package(name: "fixture", version: "1.0.0", charge: ChargeV1, sources: [], dependencies: [])\n')
-            subprocess.run(['git', 'add', 'core/programs'], cwd=root, check=True)
+            (root / 'tools/helper.py').write_text('pass\n')
+            subprocess.run(['git', 'add', 'tools/helper.py'], cwd=root, check=True)
 
             exporter = root / 'exporter'
             exporter.write_text('#!/bin/sh\ntouch exporter-started\nexit 97\n')
@@ -60,6 +61,9 @@ class ProductionBoundaries(unittest.TestCase):
                 self.assertFalse((root / 'exporter-started').exists(), hook.stderr)
                 return hook
 
+            hook = run_hook()
+            self.assertEqual(hook.returncode, 0, hook.stderr)
+            subprocess.run(['git', 'add', 'core/programs'], cwd=root, check=True)
             hook = run_hook()
             self.assertEqual(hook.returncode, 1, hook.stderr)
             self.assertIn('.buck2/config-projections.json: cannot read', hook.stderr)

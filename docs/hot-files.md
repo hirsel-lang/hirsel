@@ -31,8 +31,8 @@ an existing results file; do not add per-lane result files to the public repo.
 Never union-merge Markdown tables: adjacent rows can have different headings,
 units, sessions and interpretation.
 
-BUCK inventories and related build inputs are ignored. Regenerate them with
-`python3 tools/buck2/sync.py --if-stale` after a rebase.
+BUCK inventories and related build inputs are ignored. In a prepared checkout,
+the next Buck build, test or `tools/test-filter` run refreshes them after a rebase.
 
 ## Verification
 

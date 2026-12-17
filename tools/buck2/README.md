@@ -24,13 +24,13 @@ No lane commits a generated file, so no rebase can conflict on one
   same includes, path attributes, macro literals, guard and doctest flags
   that generation uses. An ordinary function edit only updates the stamp.
   A file also read as raw bytes still requires byte equality. Each part
-  replaces an output only when its bytes change. `sync.py` without flags regenerates both parts. After
-  you edit sources or rebase, `.buck2/bin/buck2 build|test` checks the stamp
-  before starting Buck and refuses stale inputs with the command
-  `python3 tools/buck2/sync.py --if-stale`. It compares content digests,
-  existence probes and glob matches; fresh inputs are never regenerated.
-  `kill`, `status` and `log` bypass the check. Use `prepare.py` in a fresh
-  checkout to install the wrapper and generate the build files.
+  replaces an output only when its bytes change. After edits or a rebase,
+  `.buck2/bin/buck2 build`, `test` and `tools/test-filter` refresh stale
+  parts before reading the graph. They use the installed tools offline,
+  check committed Apple records without rewriting them and refuse a graph
+  that is still stale. CI refuses stale inputs. Use
+  `python3 tools/buck2/sync.py --if-stale` to update committed Apple records.
+  Maintenance commands such as `kill`, `status` and `log` skip the check.
 - **Files many lanes add to merge themselves.** `.gitattributes` gives
   `third-party/NOTICES.md` and the `modules.rs` registries the `hirsel` merge
   driver, which `bootstrap.py` installs. The driver keeps notice additions from
@@ -126,7 +126,13 @@ and release archive builds in that mode.
 
 `prepare.py` writes `.buck2/config-projections.json`. The source checks read the
 worktree manifest bytes and the hook reads the exact bytes in the Git index.
-Run `python3 tools/buck2/project_config.py` to refresh both after a manifest edit.
+The pre-commit hook checks package boundaries when a package or its checker
+changes. When a manifest is missing from the projections, development lint
+and build-file regeneration announce and run the projection step using the
+prepared checkout's execution mode. A remote checkout uses its configured
+pool for that step. Offline requests never start a remote projection.
+CI, full-tree lint and explicit projection or exporter overrides keep their
+own inputs. Use `python3 tools/buck2/project_config.py` for an explicit refresh.
 
 ## Landing on main
 
@@ -265,7 +271,6 @@ export CARGO_BUILD_JOBS=4 HIRSEL_JOBS=4 RUST_TEST_THREADS=4
 .buck2/bin/buck2 test //:hirsel-core-syntax-unittest       # one crate's unit tests
 .buck2/bin/buck2 test -c hirsel.tests=focus //:hirsel-core-front-unittest -- --test-arg=tests::m1_program_manifest --test-arg=--exact
 .buck2/bin/buck2 test //:core-driver-native-openat2   # bodies that need the host's openat2, on this host
-python3 tools/buck2/sync.py --if-stale            # the generated build files, after any edit or rebase
 tools/affected                                    # every target the change can affect
 python3 tools/buck2/fmt.py                       # format changed Rust
 ```

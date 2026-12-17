@@ -39,7 +39,7 @@ def download(url, archive, attempts=3):
         time.sleep(2 * attempt)
 
 
-def install(root, pin):
+def install(root, pin, *, offline=False):
     def fetch(tree):
         tree.mkdir()
         archive = tree.parent / 'cargo-deny.tar.gz'
@@ -59,6 +59,8 @@ def install(root, pin):
     executable = state / f"cargo-deny-{pin['executable_sha256']}"
     if executable.is_file() and digest(executable) == pin['executable_sha256']:
         return executable
+    if offline:
+        raise SystemExit('Missing or invalid pinned cargo-deny. Run python3 tools/buck2/prepare.py.')
     with tempfile.TemporaryDirectory(prefix='cargo-deny-', dir=state) as scratch:
         tree = Path(scratch) / 'tool'
         if not bootstrap_store.materialize(root, 'cargo-deny', pin, fetch, tree):
@@ -71,7 +73,7 @@ def install(root, pin):
 
 
 def check(root, pin, checks, env, *, offline=False):
-    command = [str(install(root, pin)), '--locked', '--config', str(root / 'deny.toml')]
+    command = [str(install(root, pin, offline=offline)), '--locked', '--config', str(root / 'deny.toml')]
     if offline:
         command.append('--offline')
     return subprocess.run([*command, 'check', '--show-stats', *checks], cwd=root, env=env).returncode

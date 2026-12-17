@@ -263,6 +263,28 @@ def current(root: Path) -> bool:
     return not stale(root)
 
 
+def offline(arguments=()) -> bool:
+    options = arguments[:arguments.index('--')] if '--' in arguments else arguments
+    return (bool(os.environ.get('HIRSEL_OFFLINE')) or os.environ.get('CARGO_NET_OFFLINE') in ('true', '1')
+            or any(arg in ('--local-only', '--offline', '--no-remote-cache') or 'hirsel.execution=local' in arg
+                   for arg in options))
+
+
+def for_build(root: Path, arguments) -> None:
+    """Refresh before Buck reads the graph, including test-filter's discovery query."""
+    if current(root):
+        return
+    if os.environ.get('CI'):
+        raise SystemExit('buck2: generated inputs are stale; run python3 tools/buck2/sync.py --if-stale')
+    command = [sys.executable, str(root / 'tools/buck2/sync.py'), '--for-build',
+               'offline' if offline(arguments) else 'configured']
+    result = subprocess.run(command, cwd=root, stdout=sys.stderr)
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    if not current(root):
+        raise SystemExit('buck2: generated inputs still stale after sync. Check for concurrent edits.')
+
+
 def ensure(root: Path) -> subprocess.CompletedProcess | None:
     """Regenerate the build inputs when they are stale: None when they were
     current, otherwise sync.py's result."""

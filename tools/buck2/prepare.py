@@ -26,12 +26,14 @@ Buck2 itself is installed at `.buck2/bin/buck2`, not on PATH; on success
 prepare.py prints that path and an example invocation.
 """
 from pathlib import Path
+import json
 import os
 import re
 import subprocess
 import sys
 
 import bootstrap
+import bootstrap_store
 import generated
 import merging
 import project_config
@@ -123,18 +125,11 @@ def configure(state, lock_fd, local_execution, projection_output):
     sync = ['--if-stale'] if needs_sync else None
     if full:
         bootstrap.prepare_tool('bootstrap_reindeer.py', lock_fd, env)
-    identity = remote_prepare.projection_identity(env, local_execution)
-    projections = project_config.Stamp(ROOT, destination, identity)
-    if sync is not None or not projections.current():
         if local_execution:
-            from bootstrap_config_exporter import write_projections
+            import supply_chain
 
-            write_projections(destination)
-        else:
-            remote_prepare.run(executable, env, destination=destination, sync=sync)
-        if remote_prepare.projection_identity(env, local_execution) != identity:
-            raise ValueError('config projection inputs changed during preparation. Run prepare.py again.')
-        projections.record()
+            supply_chain.install(ROOT, bootstrap_store.host_pin(bootstrap.PINS, 'cargo-deny'))
+    project(executable, env, destination, local_execution, sync)
     if not full:
         return
     env.pop('HIRSEL_CONFIG_EXPORTER', None)
@@ -147,6 +142,48 @@ def configure(state, lock_fd, local_execution, projection_output):
         # A daemon's watcher can miss files in a replaced toolchain tree.
         subprocess.run([executable, 'kill'], cwd=ROOT, capture_output=True)
     merging.install(ROOT)
+
+
+def project(executable, env, destination, local_execution, sync=None):
+    identity = remote_prepare.projection_identity(env, local_execution)
+    projections = project_config.Stamp(ROOT, destination, identity)
+    if sync is not None or not projections.current():
+        if local_execution:
+            from bootstrap_config_exporter import write_projections
+
+            write_projections(destination)
+        else:
+            remote_prepare.run(executable, env, destination=destination, sync=sync)
+        if remote_prepare.projection_identity(env, local_execution) != identity:
+            raise ValueError('config projection inputs changed during preparation. Run prepare.py again.')
+        projections.record()
+
+
+def refresh_projections(*, offline=False):
+    """Called under the preparation lock, only for the default prepared checkout."""
+    if any(os.environ.get(key) for key in ('CI', 'HIRSEL_CONFIG_PROJECTIONS', 'HIRSEL_CONFIG_EXPORTER')):
+        return
+    destination = ROOT / project_config.PROJECTIONS
+    if not (ROOT / project_config.STAMP).is_file():
+        return
+    if destination.is_file():
+        records = json.loads(destination.read_bytes())
+        if not isinstance(records, dict):
+            raise ValueError(f'{destination}: malformed config projections')
+        if project_config.inputs(ROOT).keys() <= records.keys():
+            return
+    local = ROOT / '.buckconfig.local'
+    executable = ROOT / '.buck2/bin' / ('buck2-' + bootstrap.PIN['executable_sha256'])
+    if not local.is_file() or not executable.is_file():
+        raise ValueError('incomplete Buck2 setup. Run python3 tools/buck2/prepare.py.')
+    remote = is_remote(local)
+    if remote and (offline or generated.offline()):
+        raise ValueError('stale config projections in offline mode. Run python3 tools/buck2/project_config.py.')
+    if not remote and 'execution = local' not in local.read_text():
+        raise ValueError('unknown Buck2 execution configuration. Run python3 tools/buck2/prepare.py.')
+    route = 'on the configured RE pool' if remote else 'locally'
+    print(f'buck2: refreshing stale config projections {route}', file=sys.stderr, flush=True)
+    project(executable, rust_environment.environment(ROOT), destination, not remote)
 
 
 def configure_execution(local, local_execution, env):

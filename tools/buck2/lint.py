@@ -129,6 +129,16 @@ def main(argv=None):
     parser.add_argument('--full-tree', action='store_true', help='Run every source check.')
     args = parser.parse_args(argv)
     selected = [(name, check) for name, enabled, check in checks(None if args.full_tree else Changes(ROOT)) if enabled]
+    if (not args.full_tree and (ROOT / '.buck2/projection-stamp.json').is_file()
+            and any(name in ('boundaries', 'bug classes', 'test runners', 'notices') for name, _ in selected)):
+        import prepare
+
+        try:
+            with prepare.bootstrap.preparation_lock(ROOT / '.buck2'):
+                prepare.refresh_projections()
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            print(f'lint: {error}', file=sys.stderr)
+            return 1
     with ThreadPoolExecutor(max_workers=4) as executor:
         results = [executor.submit(run_check, name, check) for name, check in selected]
         return int(not all([result.result() for result in results]))

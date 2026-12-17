@@ -331,14 +331,38 @@ def reattach(arguments):
     return wait_run(run)
 
 
+def llvm_bootstrap(offline):
+    from tools.lib import hcfg
+
+    try:
+        import bootstrap_llvm
+    except hcfg.ProjectionUnavailable:
+        if os.environ.get('CI') or os.environ.get('HIRSEL_CONFIG_PROJECTIONS'):
+            raise
+        import prepare
+
+        with prepare.bootstrap.preparation_lock(ROOT / '.buck2'):
+            prepare.refresh_projections(offline=offline)
+        import bootstrap_llvm
+    return bootstrap_llvm
+
+
 def main():
     if sys.argv[1:2] == ['reattach']:
         sys.exit(reattach(sys.argv[1:]))
+    import bootstrap_store
+    pins = json.loads((ROOT / 'tools/buck2/pins.json').read_text())
+    pin = bootstrap_store.host_pin(pins, 'buck2')['executable_sha256']
+    executable = ROOT / f'.buck2/bin/buck2-{pin}'
+    if not executable.is_file():
+        sys.exit('buck2: the pinned Buck2 release is not installed; run python3 tools/buck2/prepare.py')
     if command(sys.argv[1:]) in ('build', 'test'):
         import generated
+        generated.for_build(ROOT, sys.argv[1:])
+        offline = generated.offline(sys.argv[1:])
         try:
-            import bootstrap_llvm
-        except (OSError, ValueError) as error:
+            bootstrap_llvm = llvm_bootstrap(offline)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
             sys.exit(f'buck2: {error}')
         problem = None
         try:
@@ -354,15 +378,8 @@ def main():
             problem = f'malformed LLVM receipt {bootstrap_llvm.DEFAULT_OUTPUT / bootstrap_llvm.RECEIPT}'
         if problem:
             sys.exit(f'buck2: {problem}; run python3 tools/buck2/prepare.py')
-        if generated.stale(ROOT):
-            sys.exit('buck2: generated inputs are stale; run python3 tools/buck2/sync.py --if-stale')
-        refresh_stale_runtime(ROOT)
-    import bootstrap_store
-    pins = json.loads((ROOT / 'tools/buck2/pins.json').read_text())
-    pin = bootstrap_store.host_pin(pins, 'buck2')['executable_sha256']
-    executable = ROOT / f'.buck2/bin/buck2-{pin}'
-    if not executable.is_file():
-        sys.exit('buck2: the pinned Buck2 release is not installed; run python3 tools/buck2/prepare.py')
+        if not offline:
+            refresh_stale_runtime(ROOT)
     argv = [str(executable), *with_toolchain_commit(sys.argv[1:])]
     if detaches(sys.argv[1:], os.environ):
         try:

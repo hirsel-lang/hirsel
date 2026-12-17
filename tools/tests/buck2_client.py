@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The installed Buck entry point refuses stale inventories before invoking the pinned Buck client."""
+"""The installed Buck entry point refreshes stale inventories before invoking the pinned Buck client."""
 import fcntl
 import hashlib
 import json
@@ -35,6 +35,10 @@ class ClientCheckout(unittest.TestCase):
                      'llvm-cxx-headers-lock.json'):
             if (SCRIPTS / name).exists():
                 shutil.copy(SCRIPTS / name, scripts / name)
+        lib = scripts.parent / 'lib'
+        lib.mkdir()
+        for name in ('__init__.py', 'hashutil.py', 'hcfg.py'):
+            shutil.copy(SCRIPTS.parent / 'lib' / name, lib / name)
         dist = scripts.parent / 'toolchain-dist'
         dist.mkdir()
         for name in ('product.py', 'hcfg.py', 'product.hcfg'):
@@ -91,19 +95,36 @@ class ClientCheckout(unittest.TestCase):
 
 
 class BuckClient(ClientCheckout):
-    def test_changed_or_added_input_refuses_before_buck(self):
-        for change in ('edit', 'add'):
-            with self.subTest(change=change):
-                if change == 'edit':
-                    (self.root / 'source/a.rs').write_text('changed')
-                else:
-                    (self.root / 'source/a.rs').write_text('original')
-                    (self.root / 'source/b.rs').touch()
-                result = self.run_client('--isolation-dir', 'test', 'build', '//:new-target')
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn('python3 tools/buck2/sync.py --if-stale', result.stderr)
-                self.assertEqual(len(result.stderr.splitlines()), 1)
-                self.assertFalse(self.called.exists())
+    def test_stale_graph_must_be_repaired_before_buck(self):
+        script = self.root / 'tools/buck2/sync.py'
+        (self.root / 'source/b.rs').touch()
+        with patch.dict(os.environ, CI='1'):
+            refused = self.run_client('build', '//:target')
+        self.assertIn('generated inputs are stale', refused.stderr)
+        self.assertFalse(self.called.exists())
+        with patch.dict(os.environ, CI=''):
+            script.write_text('raise SystemExit("dependency policy failed")')
+            failed = self.run_client('test', '//:target')
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn('dependency policy failed', failed.stderr)
+            self.assertFalse(self.called.exists())
+            script.write_text('')
+            unchanged = self.run_client('test', '//:target')
+            self.assertNotEqual(unchanged.returncode, 0)
+            self.assertFalse(self.called.exists())
+            script.write_text("""from pathlib import Path
+import generated
+root = Path.cwd()
+for part in generated.PARTS:
+    reads = generated.Reads(root)
+    reads.glob(root / 'source', '*.rs')
+    generated.record(root, part, reads)
+""")
+            args = ['--isolation-dir', 'test', 'build', '//:new-target']
+            result = self.run_client(*args)
+            self.assertEqual(result.returncode, 17, result.stderr)
+            self.assertEqual(self.called.read_text().splitlines(), args)
+            self.assertTrue(generated.current(self.root))
 
     def test_fresh_build_and_test_preserve_arguments_without_regeneration(self):
         before = (self.root / generated.STAMP).read_bytes()
