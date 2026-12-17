@@ -8,7 +8,8 @@
         every training and held-out program through both libraries; passes only if each
         program's .text is byte-identical across them and the candidate's warm build cost
         geomean stays within or below the measured noise bands around stock (1.0) and,
-        if supplied, RATIO (the previous pin's llvm-23.lock engine_llvm_guard record)
+        if supplied, RATIO (the previous pin's llvm-23.lock engine_llvm_guard record).
+        The held-out geomean must also stay within or below its own stock band.
 
 JSON is a core/tools/measurement_artifacts.py identity: the compiler and runtime archive
 every build uses. Training programs: the LangArena suite, every M1 program and the
@@ -33,13 +34,14 @@ import argparse
 import hashlib
 import importlib.util
 import json
-import math
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
+
+import engine_guard
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'core/tools'), str(ROOT / 'core/langarena/layout'), str(ROOT / 'tools/toolchain-dist')]
@@ -213,51 +215,6 @@ def measure(compiler, runtime, jobs, out, resident_limit, cpu):
     return results
 
 
-def geomean(xs):
-    return math.exp(sum(map(math.log, xs)) / len(xs))
-
-
-def warm_spread(programs):
-    pairs = [(p['warm'], p['warm_repeat']) for p in programs.values()]
-    return geomean([max(pair) / min(pair) for pair in pairs])
-
-
-def warm_comparison(ratio, baseline, spread):
-    lower, upper = baseline / spread, baseline * spread
-    verdict = 'inconclusive'
-    if ratio < lower:
-        verdict = 'better'
-    elif ratio > upper:
-        verdict = 'worse'
-    return dict(baseline=baseline, lower=lower, upper=upper, verdict=verdict)
-
-
-def report_guard(sides, out, previous_warm):
-    stock, candidate = sides['stock'], sides['candidate']
-    report = dict(programs=sides, differing=[t for t in stock if stock[t]['text'] != candidate[t]['text']],
-                  warm=geomean([candidate[t]['warm'] / stock[t]['warm'] for t in stock]),
-                  cold=geomean([candidate[t]['cold'] / stock[t]['cold'] for t in stock]))
-    failures = [f'.text differs on {t}' for t in report['differing']]
-    # The warm ratio can move by both spreads if the two libraries vary in opposite directions.
-    spread = warm_spread(stock) * warm_spread(candidate)
-    comparisons = {'stock': warm_comparison(report['warm'], 1.0, spread)}
-    if previous_warm is not None:
-        comparisons['previous pin'] = warm_comparison(report['warm'], previous_warm, spread)
-    report['warm_comparisons'] = comparisons
-    (out / 'guard.json').write_text(json.dumps(report, indent=1))
-    print(f"engine_llvm guard: warm {report['warm']:.10f}, cold {report['cold']:.3f}, "
-          f"{len(stock) - len(report['differing'])}/{len(stock)} .text identical")
-    for name, comparison in comparisons.items():
-        verdict = comparison['verdict']
-        band = f"[{comparison['lower']:.10f}, {comparison['upper']:.10f}]"
-        print(f'engine_llvm guard: warm vs {name}: {verdict} (band {band})', flush=True)
-        if verdict == 'worse':
-            failures.append(f"warm build cost geomean {report['warm']:.10f} exceeds the {name} band {band}")
-    for failure in failures:
-        print('engine_llvm guard: FAIL', failure, file=sys.stderr)
-    return 1 if failures else 0
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -286,23 +243,21 @@ def main():
         if ((cgroup / 'memory.max').read_text().strip(), (cgroup / 'memory.swap.max').read_text().strip()) != ('2147483648', '0'):
             parser.error('--resident-limit requires a 2 GiB memory cgroup with no swap')
     identity = json.loads(args.artifacts.read_text())
+    if args.command == 'guard':
+        try:
+            return engine_guard.run(sys.modules[__name__], args, identity, cpu=cpu, resident_limit=args.resident_limit)
+        except ValueError as error:
+            parser.error(str(error))
     compiler, runtime = Path(identity['compiler']), Path(identity['runtime'])
     shutil.rmtree(args.out, ignore_errors=True)
     args.out.mkdir(parents=True)
     inputs = args.out / 'inputs'
     inputs.mkdir()
-    if args.command == 'train':
-        exe = shadow(args.library, compiler, args.out / 'shadow')
-        memory_limit = os.environ.get('HIRSEL_MEMORY_LIMIT', '8G')
-        for tag, build_args in training(inputs):
-            build(exe, runtime, build_args, args.out / tag, args.out / 'xdg', memory_limit=memory_limit)
-        return 0
-    jobs = training(inputs) + held_out(inputs)
-    sides = {}
-    for side, library in (('stock', args.stock), ('candidate', args.candidate)):
-        exe = shadow(library, compiler, args.out / side / 'shadow')
-        sides[side] = measure(exe, runtime, jobs, args.out / side, args.resident_limit, cpu)
-    return report_guard(sides, args.out, args.previous_warm)
+    exe = shadow(args.library, compiler, args.out / 'shadow')
+    memory_limit = os.environ.get('HIRSEL_MEMORY_LIMIT', '8G')
+    for tag, build_args in training(inputs):
+        build(exe, runtime, build_args, args.out / tag, args.out / 'xdg', memory_limit=memory_limit)
+    return 0
 
 
 if __name__ == '__main__':

@@ -23,7 +23,7 @@ https://github.com/hirsel-lang/hirsel/releases/tag/toolchain-llvm-23.1.5.
   `bin/ld.lld` (the lock's `static_lld` record). See below.
 - `darwin/<library>.symbols` and `linux/<library>.symbols`: the audited FFI-3 imports
   for each supported library. See Link kit.
-- `build-libllvm DIR ARTIFACTS`, `engine_llvm.py`: build the compiler's engine libLLVM
+- `build-libllvm DIR ARTIFACTS`, `engine_llvm.py`, `engine_guard.py`: build the compiler's engine libLLVM
   (the lock's `engine_llvm` record) and guard it. See below.
 
 ## Freestanding compute compiler tools
@@ -88,10 +88,30 @@ erratum veneer. The `guard` stage checks it again before qualification.
 The guard builds the training programs and four held-out ones (the graph and json
 layout families and the M2b table and dispatch_cross_package workloads). It compares
 the host's retained distribution build with the new engine through the same compiler.
-Every executable must have byte-identical `.text`. The candidate/stock warm
-instruction geomean must be below 1 and at or below the host's previous
-`engine_llvm_guard` ratio when it has one. `engine_llvm_guard_source` pins the compiler and workloads
-that set this ratio. Changes in how Hirsel builds and caches std affect the ratio.
+Every warm executable must have byte-identical `.text`. The guard records each
+program's instruction counts and digest, the pooled warm and cold ratios and
+separate training and held-out warm ratios in `DIR/guard/guard.json`. Each
+ratio is the geometric mean of candidate instructions divided by stock
+instructions per program. The held-out group has its own comparison against
+stock. Individual programs within the group can trade off.
+
+`build-libllvm guard` uses the compiler, workloads, library loading and
+measurement functions from `engine_llvm_guard_source`. The launching checkout's
+`engine_guard.py` judges the resulting rows. The current pin (`8b13c258`)
+measures warm cost once, so it gets no noise allowance. The pooled warm
+ratio must be below 1 and at or below the host's previous `engine_llvm_guard`
+ratio. The held-out warm ratio must be at most 1. The previous ratio applies
+only to the full workload set because it was measured across that set.
+
+A direct `engine_llvm.py guard` run in this checkout takes a second warm
+measurement on each library for every program. For each group and the full
+set, the spread is the product of the two libraries' geometric means of
+larger over smaller warm count. Each comparison reports the band from
+baseline divided by spread to baseline times spread. Values inside the
+band are inconclusive and pass. Only the pooled comparisons against stock
+and an optional `--previous-warm` use the full spread. The held-out comparison
+uses just the four held-out pairs per library. A missing repeat fails the run.
+
 Before training or running the guard, set `HIRSEL_MEASURE_CPU` to a CPU in
 the process's affinity mask.
 

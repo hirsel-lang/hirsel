@@ -255,6 +255,7 @@ def python_gates(out, reads, root):
         ("test-merging", "tools/tests/merging.py", ["//tools/buck2:merging.py"]),
         ("test-native-toolchain", "tools/tests/native_toolchain.py",
          ["//tools/buck2/native-toolchain:unpack-source", "tools/native-toolchain/engine_llvm.py", "//tools/buck2:runtime_parts.py",
+          "tools/native-toolchain/engine_guard.py", "tools/native-toolchain/llvm_lock.py", "tools/native-toolchain/build-libllvm", "tools/native-toolchain/llvm-23.lock",
           "tools/native-toolchain/wasm32/runtime_archive.py", "tools/native-toolchain/wasm32/wasm_object.py",
           *(f"tools/native-toolchain/wasm32/rt/{name}" for name in (
               "abi.h", "abort.c", "causes.h", "compute-rt.json", "drop.h", "heap.h", "map.h", "packet.h", "packet_owner.h",
