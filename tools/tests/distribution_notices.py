@@ -325,6 +325,26 @@ def distribution_build():
 
 
 class DistributionBuild(unittest.TestCase):
+    def test_source_registration_is_for_the_shipped_target_and_executable(self):
+        check = distribution_build().check_reader
+        target = 'x86_64-unknown-linux-gnu'
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            reader = root / 'libexec/hirsel/hirsel-read-source'
+            reader.parent.mkdir(parents=True)
+            reader.write_bytes(b'reader')
+            reader.chmod(0o755)
+            pin = reader.with_suffix(f'.{target}.pin')
+            pin.write_bytes(notices.hashlib.sha256(
+                (16).to_bytes(8, 'little') + b'hirsel.worker.v1' + (6).to_bytes(8, 'little') + b'reader'
+            ).digest())
+            check(root, target)
+            with self.assertRaisesRegex(SystemExit, 'missing source reader or registration'):
+                check(root, 'aarch64-unknown-linux-gnu')
+            reader.write_bytes(b'edited')
+            with self.assertRaisesRegex(SystemExit, 'source reader registration mismatch'):
+                check(root, target)
+
     def test_darwin_prebuilt_runtime_roundtrip(self):
         import darwin_host
 

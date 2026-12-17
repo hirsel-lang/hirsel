@@ -178,6 +178,8 @@ pub struct Plan<'a> {
     /// PROG-3: the encoded text program of a non-`Exit` error.
     error_text: Option<Vec<u8>>,
     parameters: &'a [hirsel_core_net::LaunchParameter],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_pin: Option<hirsel_core_ids::ContentHash>,
     cleanup: Option<String>,
     launch_digest_unused: bool,
     /// The linked image is closed and self-contained over its release std, so
@@ -363,6 +365,7 @@ impl<'a> Plan<'a> {
             exit_offset: binding.exit_offset,
             error_text: binding.error_text.as_ref().map(|show| show.encode()),
             parameters: &launch.parameters,
+            source_pin: options.source_pin().map_err(NativeStop::Entry)?,
             launch_digest_unused: launch_digest_unused && cleanup.is_none(),
             closed_image: false,
             release_sites: &[],

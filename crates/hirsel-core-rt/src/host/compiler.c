@@ -1,6 +1,6 @@
 #include "hirsel_core_rt.h"
 
-struct HirselCoreCompilerOperations {
+struct CompilerTable {
     const void *methods;
     void (*install)(void);
 };
@@ -13,5 +13,13 @@ __attribute__((visibility("hidden"))) extern void __hirsel_settings_bind(void);
 static void __hirsel_settings_bind(void) {}
 #endif
 
-const HirselCoreCompilerOperations hirsel_core_os_compiler_ops = {
+struct HirselCoreCompilerOperations {
+    const struct CompilerTable *table;
+    unsigned char source_pin[32];
+};
+
+const struct CompilerTable hirsel_core_os_compiler_table = {
     &__hirsel_compiler_methods, __hirsel_settings_bind};
+
+const HirselCoreCompilerOperations hirsel_core_os_compiler_ops = {
+    &hirsel_core_os_compiler_table, {0}};

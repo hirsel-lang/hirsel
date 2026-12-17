@@ -74,6 +74,7 @@ pub fn test_options(options: &NativeOptions) -> impl Serialize + '_ {
         output_kind: _,
         runtime: _,
         registered_runtime_digest: _,
+        source_worker: _,
         contained_runtime: _,
         engine: _,
         link: _,

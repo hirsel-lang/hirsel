@@ -518,6 +518,15 @@ def build(output, work, archives):
     darwin_foreign.install(output / 'libexec/hirsel/darwin-foreign', kit,
                            native_tools / 'llvm-23.lock', native_tools / 'darwin', TARGET)
     shutil.copy2(profiler_image, output / 'libexec/hirsel/prof')
+    # Register the final signed executable. Neither tool holds Compiler.
+    reader = output / 'libexec/hirsel/hirsel-read-source'
+    binder = scratch / 'hirsel-pin-source'
+    standalone = shutil.copytree(ROOT / 'compiler' / binder.name, scratch / 'binder')
+    for package, program in ((ROOT / 'compiler' / reader.name, reader), (standalone, binder)):
+        run([output / 'hirsel', 'build', package, '--no-debug-bundle',
+             '-o', program], env=install, stdout=subprocess.DEVNULL)
+    with reader.open('rb') as source, reader.with_suffix(f'.{TARGET}.pin').open('wb') as pin:
+        run([binder, str(reader.stat().st_size)], stdin=source, stdout=pin, env=install)
     run(['cargo', 'rustc', *cli, '--bin', 'hirsel-pack-host', '--', *unused_dylibs],
         cwd=ROOT, env=env)
     pack_host = output / 'libexec/hirsel/pack_host'

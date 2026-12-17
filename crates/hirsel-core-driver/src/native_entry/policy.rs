@@ -50,6 +50,7 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
         // The toolchain image and link recipe name these.
         runtime: _,
         registered_runtime_digest: _,
+        source_worker: _,
         contained_runtime: _,
         link: _,
         // The build key hashes the archive the link selected.
@@ -79,7 +80,7 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
         remote: _,
         verdict_epochs: _,
     } = options;
-    (
+    let launch: Launch<'_> = (
         *root_limit,
         *grant_mask,
         (net_rules, unix_roots),
@@ -102,9 +103,21 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
         (*place_allowance, *default_place_root),
         entry_providers,
         *cores,
-    )
+    );
+    Policy {
+        launch,
+        source: options.source_pin().transpose(),
+    }
 }
-pub type Policy<'a> = (
+
+#[derive(serde::Serialize)]
+pub struct Policy<'a> {
+    launch: Launch<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<Result<hirsel_core_ids::ContentHash, String>>,
+}
+
+type Launch<'a> = (
     u64,
     u64,
     (

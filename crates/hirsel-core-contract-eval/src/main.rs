@@ -127,7 +127,8 @@ fn run(
                 &[],
                 hirsel_guard::limit().unwrap_or(hirsel_guard::DEFAULT_LIMIT),
             )?;
-            let service = hirsel_compiler::grant::Designation::new(worker, caps);
+            let service =
+                hirsel_compiler::grant::Designation::with_source_pin(worker, caps, source_pin());
             Ok::<_, String>(std::sync::Arc::new(
                 move |op, bytes: &[u8], path: &[u8], limit| match op {
                     hirsel_core_ir::HostOp::CheckLibrary => service.check(bytes),
@@ -298,6 +299,29 @@ fn request(driver: &mut Driver, store: &Path, input: &Value) -> Value {
         Err(fault) => fault_report(fault),
     }
 }
+// Only this test evaluator is bound after linking. Native programs carry
+// the pin in their checked Compiler grant table.
+#[repr(C)]
+struct SourcePin {
+    marker: [u8; 16],
+    digest: [u8; 32],
+}
+
+#[used]
+static SOURCE_PIN: SourcePin = SourcePin {
+    marker: *b"HIRSEL-SRC-PIN\0\x01",
+    digest: [0; 32],
+};
+
+/// The digest of the source worker this binary serves reads with.
+fn source_pin() -> [u8; 32] {
+    // SAFETY: the record is initialized, aligned, and never written in the
+    // running process. A volatile load observes the stamped bytes even with
+    // link-time optimization.
+    let pin = unsafe { std::ptr::read_volatile(&raw const SOURCE_PIN) };
+    pin.digest
+}
+
 fn main() {
     // As `hirsel-cli-bin` does, so multi-task evaluator runs fit under the 4
     // GiB guard.

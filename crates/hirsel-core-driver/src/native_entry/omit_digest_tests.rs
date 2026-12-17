@@ -316,6 +316,88 @@ fn only_store_control_links_the_journal_opening_entry() {
 }
 
 #[test]
+fn only_live_compiler_grants_key_and_link_the_registered_reader() {
+    use hirsel_core_ids::launch::GrantKind;
+    let target = crate::host::HOST_TARGET.triple();
+    let mut binding = empty_binding();
+    binding
+        .parameters
+        .push(hirsel_core_ir::normal::EntryParameter {
+            ty: "core@1/core/Compiler".into(),
+            name: "compiler".into(),
+            hub: None,
+        });
+    let build = |worker: &[u8], granted: bool, replay: bool| {
+        let mut options = NativeOptions::development(
+            CompilerIdentity::new(ContentHash([0; 32])),
+            target.to_owned(),
+            "/runtime.a".into(),
+            crate::native::Link::Driver("/cc".into()),
+            "/out".into(),
+            "/cas".into(),
+        );
+        let digest = ContentHash::of_parts(hirsel_compiler::WORKER_DIGEST_DOMAIN, [worker]);
+        options.source_worker = std::sync::Arc::new(std::sync::OnceLock::from(
+            crate::native::options::SourceRegistration {
+                target: target.into(),
+                digest: Ok(Some(digest)),
+            },
+        ));
+        if granted {
+            options.grant_mask = GrantKind::Compiler.bit();
+        }
+        options.replay = replay.then(|| crate::native::ReplayPlan {
+            path: "tape".into(),
+            diagnose: false,
+        });
+        let launch = launch_plan("main", &binding.parameters, &options).unwrap();
+        let plan = Plan::new(
+            "h_entry".into(),
+            "app@1/main/main".into(),
+            &binding,
+            None,
+            false,
+            &launch,
+            &options,
+        )
+        .unwrap();
+        let bytes = plan
+            .emit(
+                target,
+                &SourceMap::default(),
+                ContentHash([0; 32]),
+                &[0; 32],
+                &[0; 32],
+                &[],
+                (false, RuntimeUses::default(), (&[], &[])),
+            )
+            .unwrap();
+        let designated = granted && !replay;
+        assert_eq!(
+            emitted_reloc_names(&bytes).contains("hirsel_core_os_compiler_table"),
+            designated
+        );
+        assert_eq!(
+            bytes.windows(32).any(|window| window == digest.0),
+            designated
+        );
+        (
+            crate::encode(&policy(&options)).unwrap(),
+            crate::encode(&plan).unwrap(),
+            bytes,
+        )
+    };
+    for (granted, replay) in [(false, false), (true, false), (true, true)] {
+        let a = build(b"reader a", granted, replay);
+        let b = build(b"reader b", granted, replay);
+        let stable = !granted || replay;
+        assert_eq!(a.0 == b.0, stable);
+        assert_eq!(a.1 == b.1, stable);
+        assert_eq!(a.2 == b.2, stable);
+    }
+}
+
+#[test]
 fn only_live_loader_grants_reference_the_pool_opener() {
     use hirsel_core_net::{LaunchBinding, LaunchParameter};
     let dir = tempfile::tempdir().unwrap();

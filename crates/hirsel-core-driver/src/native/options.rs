@@ -183,6 +183,46 @@ impl RuntimeArchive {
     }
 }
 
+pub(crate) struct SourceRegistration {
+    pub(crate) target: String,
+    pub(crate) digest: Result<Option<ContentHash>, String>,
+}
+
+fn source_registration(target: &str) -> io::Result<Option<ContentHash>> {
+    use hirsel_config_schema::install_layout::{LIBEXEC, installed_toolchain_root};
+    let target = hirsel_core_layout::Target::from_triple(target)
+        .ok_or_else(|| io::Error::other("invalid source worker target"))?;
+    let executable = hirsel_host_tools::compiler_executable()?;
+    let installed = installed_toolchain_root(&executable)?;
+    let root = installed
+        .or_else(|| executable.parent())
+        .ok_or_else(|| io::Error::other("compiler has no installation directory"))?;
+    let name = hirsel_config_schema::install_layout::SOURCE_WORKER;
+    let path = root
+        .join(LIBEXEC)
+        .join(format!("{name}.{}.pin", target.triple()));
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && (installed.is_none() || target != crate::host::HOST_TARGET) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    };
+    use std::io::Read;
+    let mut digest = [0; 32];
+    file.read_exact(&mut digest)?;
+    if digest == [0; 32] || file.read(&mut [0])? != 0 {
+        return Err(io::Error::other(format!(
+            "invalid source worker pin in {}",
+            path.display()
+        )));
+    }
+    Ok(Some(ContentHash(digest)))
+}
+
 /// Runtime and linker inputs are explicit, independently produced artifacts.
 #[derive(Clone)]
 pub struct NativeOptions {
@@ -214,6 +254,8 @@ pub struct NativeOptions {
     pub runtime: PathBuf,
     /// Required content digest when `runtime` came from the installation.
     pub registered_runtime_digest: Option<ContentHash>,
+    /// One installation observation shared between request, reach and link.
+    pub(crate) source_worker: Arc<std::sync::OnceLock<SourceRegistration>>,
     /// The same flavour's contained runtime archive, the base runtime plus
     /// the contained module engine, when the request has one. A link takes
     /// it exactly when its checked reach calls a contained module.
@@ -506,6 +548,23 @@ impl NativeOptions {
         }
     }
 
+    pub(crate) fn source_pin(&self) -> Result<Option<ContentHash>, String> {
+        if self.grant_mask & hirsel_core_ids::launch::GrantKind::Compiler.bit() == 0
+            || self.replay.is_some()
+            || self.output_kind != OutputKind::Executable
+        {
+            return Ok(None);
+        }
+        let registration = self.source_worker.get_or_init(|| SourceRegistration {
+            target: self.target.clone(),
+            digest: source_registration(&self.target).map_err(|error| error.to_string()),
+        });
+        if registration.target != self.target {
+            return Err("source worker target changed within a build".into());
+        }
+        registration.digest.clone()
+    }
+
     pub fn llvm_release(&self) -> bool {
         matches!(self.backend, Backend::Llvm) && self.codegen.optimized()
     }
@@ -554,6 +613,7 @@ impl NativeOptions {
             target,
             runtime,
             registered_runtime_digest: None,
+            source_worker: Arc::default(),
             contained_runtime: RuntimeSlots::Supplied,
             engine: None,
             link,

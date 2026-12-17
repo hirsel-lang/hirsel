@@ -45,7 +45,15 @@ fn every_code_affecting_option_changes_the_identity_and_no_other_option_does() {
         base,
         "installed library"
     );
-    let unchanged: [(&str, fn(&mut NativeOptions)); 10] = [
+    let unchanged: [(&str, fn(&mut NativeOptions)); 11] = [
+        ("source worker", |o| {
+            o.source_worker = std::sync::Arc::new(std::sync::OnceLock::from(
+                crate::native::options::SourceRegistration {
+                    target: o.target.clone(),
+                    digest: Ok(Some(ContentHash([7; 32]))),
+                },
+            ));
+        }),
         ("output", |o| o.output = "/elsewhere".into()),
         ("cas", |o| o.cas = "/other-cas".into()),
         ("Place scratch", |o| o.use_place_scratch("/scratch".into())),

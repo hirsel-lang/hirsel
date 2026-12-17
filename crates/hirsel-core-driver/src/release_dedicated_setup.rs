@@ -64,6 +64,10 @@ pub(super) fn dedicated_setup(
     let emitter = emitter(&options, tools.runtime, &target)?;
     use std::os::unix::ffi::OsStrExt;
     let image = archive::toolchain_image(&options, tools.image)?;
+    let image = match options.source_pin().map_err(NativeStop::Entry)? {
+        Some(pin) => key("hirsel.dedicated-source-worker.v1", &(image, pin))?,
+        None => image,
+    };
     let codegen = key(
         "hirsel.release-codegen.v2",
         &(

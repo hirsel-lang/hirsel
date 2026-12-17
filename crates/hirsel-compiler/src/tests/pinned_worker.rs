@@ -49,6 +49,45 @@ fn refused_before_any_job(service: &Service, scratch: &Path, expect: &str) {
     assert!(!scratch.exists(), "a refused pinned worker opened a job");
 }
 
+#[test]
+fn the_program_pin_controls_the_installed_compiler_grant() {
+    use hirsel_config_schema::install_layout::{LIBEXEC, REGISTRATION};
+    let root = tempfile::tempdir().unwrap();
+    let compiler = root.path().join("hirsel");
+    script(&compiler, "exit 1");
+    std::fs::write(root.path().join(REGISTRATION), b"{}").unwrap();
+    let helper = root.path().join(LIBEXEC);
+    std::fs::create_dir_all(&helper).unwrap();
+    let worker = helper.join(read_source::WORKER_NAME);
+    std::fs::copy(read_source_worker_path(), &worker).unwrap();
+    let digest = worker_digest(&worker).unwrap();
+    let settings = GrantSettings::read(None, &[], 2 << 30).unwrap();
+    let grant = |pin| grant::Designation::with_source_pin(compiler.clone(), settings.clone(), pin);
+    let read = |grant: &grant::Designation| {
+        grant.read_source_cancellable(ARCHIVE, b"\0src/one.hirsel", 13, &AtomicBool::new(false))
+    };
+    assert_eq!(
+        read(&grant([0; 32])),
+        (9, read_source::UNBOUND.as_bytes().to_vec())
+    );
+    let bound = grant(digest.0);
+    if let Some(reason) = super::host::missing_confinement() {
+        assert!(
+            std::env::var_os("HIRSEL_TEST_DELEGATED_CGROUP").is_none(),
+            "{reason}"
+        );
+        assert_eq!(read(&bound).0, 9);
+    } else {
+        assert_eq!(read(&bound), (0, "// 猫\n// α\n".as_bytes().to_vec()));
+    }
+    let marker = root.path().join("ran");
+    script(&worker, &format!("touch '{}'", marker.display()));
+    let (tag, reason) = read(&bound);
+    assert_eq!(tag, 9);
+    assert!(String::from_utf8_lossy(&reason).contains("substituted"));
+    assert!(!marker.exists());
+}
+
 /// The pinned source worker serves `__read-source` under the registry's
 /// confinement and caps, never the code-generating `hirsel`.
 #[test]

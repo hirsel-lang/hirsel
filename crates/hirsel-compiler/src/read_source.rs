@@ -9,30 +9,7 @@ use std::sync::atomic::AtomicBool;
 
 pub const WORKER_ARG: &str = "__read-source";
 /// The source worker's file name in the toolchain's `libexec/hirsel`.
-pub const WORKER_NAME: &str = "hirsel-read-source";
-// A zero digest leaves the runtime unbound. The source worker itself
-// links that unbound runtime so its digest never depends on its own pin.
-#[repr(C)]
-struct SourcePin {
-    marker: [u8; 16],
-    digest: [u8; 32],
-}
-
-#[used]
-static SOURCE_PIN: SourcePin = SourcePin {
-    marker: *b"HIRSEL-SRC-PIN\0\x01",
-    digest: [0; 32],
-};
-
-/// The digest of the source worker this binary serves reads with.
-pub(crate) fn pin() -> Option<ContentHash> {
-    // SAFETY: the record is initialized, aligned, and never written in the
-    // running process. A volatile load observes the stamped bytes even with
-    // link-time optimization.
-    let pin = unsafe { std::ptr::read_volatile(&raw const SOURCE_PIN) };
-    (pin.digest != [0; 32]).then_some(ContentHash(pin.digest))
-}
-
+pub use hirsel_config_schema::install_layout::SOURCE_WORKER as WORKER_NAME;
 /// The largest operation descriptor is two window coordinates plus a PACK path.
 pub const MAX_REQUEST: usize = 1 + 16 + 1024;
 const INDEX_FILES: i32 = 78;

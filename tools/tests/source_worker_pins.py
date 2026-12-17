@@ -1,6 +1,5 @@
 """Check the binding in the actual runtime outputs and every refusal before output."""
 import hashlib
-import mmap
 import os
 from pathlib import Path
 import struct
@@ -18,16 +17,12 @@ def worker_digest(worker):
 
 
 class SourcePins(unittest.TestCase):
-    def test_base_and_contained_bind_the_same_worker_without_other_edits(self):
+    def test_registration_matches_worker_and_leaves_both_archives_unbound(self):
         digest = worker_digest(Path(os.environ['SOURCE_WORKER']).read_bytes())
+        self.assertEqual(Path(os.environ['SOURCE_PIN']).read_bytes(), digest)
         for variant in ('BASE', 'CONTAINED'):
             with self.subTest(variant=variant):
-                raw = Path(os.environ[variant]).read_bytes()
-                self.assertGreater(raw.count(EMPTY), 0)
-                self.assertEqual(raw.count(MARKER), raw.count(EMPTY))
-                with open(os.environ[variant + '_PINNED'], 'rb') as binary, \
-                        mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as pinned:
-                    self.assertTrue(memoryview(pinned) == raw.replace(EMPTY, MARKER + digest))
+                self.assertNotIn(MARKER, Path(os.environ[variant]).read_bytes())
 
     def test_multiple_records_and_invalid_inputs(self):
         program = os.environ['SOURCE_BINDER']

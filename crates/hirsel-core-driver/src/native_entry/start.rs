@@ -176,13 +176,31 @@ pub(super) fn emit(
         "hirsel_core_os_env_ops",
     )?;
     let exec_ops = table(!plan.exec.is_empty(), "hirsel_core_os_exec_ops")?;
-    let compiler_ops = table(plan.designates_compiler(), "hirsel_core_os_compiler_ops")?;
     let stdin_secret_ops = table(
         plan.replay.is_none() && uses.reads_secret && grant_mask & GrantKind::Stdin.bit() != 0,
         "hirsel_core_os_stdin_secret_ops",
     )?;
     let places_ops = table(plan.uses_places_stream(), "hirsel_core_os_places_ops")?;
     let place_ops = table(plan.place, "hirsel_core_os_place_ops")?;
+    let compiler_ops = if plan.designates_compiler() {
+        has_startup_table = true;
+        // CompilerOperations lives in this entry, including for a shared slab host.
+        let methods = f
+            .object
+            .declare_data(
+                "hirsel_core_os_compiler_table",
+                Linkage::Import,
+                false,
+                false,
+            )
+            .map_err(error)?;
+        let mut grant = vec![0; 8];
+        grant.extend_from_slice(&plan.source_pin.map_or([0; 32], |hash| hash.0));
+        let grant = data::define(f.object, None, grant, 8, &[(0, methods)])?;
+        f.address(grant)
+    } else {
+        f.constant(0)
+    };
     let revision = f
         .object
         .declare_data("hirsel_code_revision", Linkage::Import, false, false)

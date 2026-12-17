@@ -9,7 +9,7 @@ Code Hirsel adapts into its own sources is listed in [third-party/NOTICES.md](th
 | Path | Contents | Notices |
 |---|---|---|
 | `hirsel` | the compiler, launcher and embedded platform host | Hirsel; the Rust standard library; crates linked into `hirsel`, below |
-| `hirsel-worker` | the engine-free compiler worker that serves source reads, guest evaluation and library checks | Hirsel; the Rust standard library; crates linked into `hirsel-worker`, below |
+| `hirsel-worker` | the engine-free compiler worker for guest evaluation and library checks | Hirsel; the Rust standard library; crates linked into `hirsel-worker`, below |
 | `runtime/*/*/libhirsel_core_rt.a` | the runtime archive a program links, per target | Hirsel; the Rust standard library; crates linked into `runtime/*/*/libhirsel_core_rt.a`, below |
 | `runtime/*/*/libhirsel_data_decode_component.a` | the Hirsel data decoding component linked with the runtime, per target | Hirsel |
 | `runtime/*/*/hirsel-exec-helper` | the executable that supervises embedded Exec children, per desktop target | Hirsel; the Rust standard library; crates linked into `runtime/*/*/hirsel-exec-helper`, below |
@@ -19,6 +19,8 @@ Code Hirsel adapts into its own sources is listed in [third-party/NOTICES.md](th
 | `link/kit/aarch64-apple-darwin/*.tbd` | link-only text stubs generated from Hirsel's Darwin symbol allowlists | Hirsel |
 | `link/kit/aarch64-apple-ios*/*.tbd` | link-only text stubs generated from Hirsel's iOS symbol allowlists | Hirsel |
 | `core-packages/*` | the core and std package images and the Store source archive | Hirsel |
+| `libexec/hirsel/hirsel-read-source` | the bounded Hirsel source archive reader | Hirsel |
+| `libexec/hirsel/hirsel-read-source.*.pin` | the source reader digest for the program target | Hirsel |
 | `libexec/hirsel/pin_reader` | the Hirsel offline pin reader, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/pack_host` | the dedicated serving entry of the compiler's runtime and pack loader crates | Hirsel |
 | `hirsel-host.json` | the host payload inventory and shared-library floor | Hirsel |
@@ -2937,7 +2939,7 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
    "path": "hirsel"
   },
   {
-   "contents": "the engine-free compiler worker that serves source reads, guest evaluation and library checks",
+   "contents": "the engine-free compiler worker for guest evaluation and library checks",
    "crates": "root//:hirsel-worker-bin-hirsel-worker",
    "package": "hirsel-worker",
    "path": "hirsel-worker"
@@ -2985,6 +2987,14 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
   {
    "contents": "the core and std package images and the Store source archive",
    "path": "core-packages/*"
+  },
+  {
+   "contents": "the bounded Hirsel source archive reader",
+   "path": "libexec/hirsel/hirsel-read-source"
+  },
+  {
+   "contents": "the source reader digest for the program target",
+   "path": "libexec/hirsel/hirsel-read-source.*.pin"
   },
   {
    "contents": "the Hirsel offline pin reader, linked with the shipped runtime archive",

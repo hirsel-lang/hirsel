@@ -28,6 +28,7 @@ struct Bound {
 /// between every call. An unused designation creates no files.
 pub struct Designation {
     worker: PathBuf,
+    source_pin: Option<ContentHash>,
     bounds: CheckLibraryCaps,
     images: ImageCache,
     evaluate: EvaluateLimits,
@@ -38,8 +39,14 @@ pub struct Designation {
 
 impl Designation {
     pub fn new(worker: PathBuf, settings: GrantSettings) -> Self {
+        Self::with_source_pin(worker, settings, [0; 32])
+    }
+
+    /// The program's checked Compiler designation, never the worker's own claim.
+    pub fn with_source_pin(worker: PathBuf, settings: GrantSettings, digest: [u8; 32]) -> Self {
         Self {
             worker,
+            source_pin: (digest != [0; 32]).then_some(ContentHash(digest)),
             bounds: settings.check,
             images: settings.images,
             evaluate: settings.evaluate,
@@ -87,7 +94,10 @@ impl Designation {
         );
         let compiler = crate::host::canonicalize(&self.worker)?;
         let service = service.with_engine_free(compiler.with_file_name(crate::ENGINE_FREE_WORKER));
-        let service = match read_source::pin().map(|pin| read_source::binding(&compiler, pin)) {
+        let service = match self
+            .source_pin
+            .map(|pin| read_source::binding(&compiler, pin))
+        {
             Some(Ok((worker, running))) => service.with_read_source(worker, running),
             Some(Err(error)) => service.without_read_source(format!("source worker: {error}")),
             None => service,
