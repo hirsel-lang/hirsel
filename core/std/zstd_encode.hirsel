@@ -18,8 +18,6 @@ const ENC_DEPTH: Inline[
     19,
 ] = [1, 2, 6, 10, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048]
 
-const ENC_SLEN: Inline[u64, 19] = [5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]
-
 const ENC_TLEN: Inline[
     u64,
     19,
@@ -77,18 +75,16 @@ pkg type EncTables: send {
     huff_hdr: Inline[u8, 136]
 }
 
-// One frame's encoder. heads and chains hold table positions plus one (0 is
-// empty); a position below rel_base, the position of buf[0], is from an earlier
-// frame or slide and reads as empty, so reset_frame starts a frame in O(1).
-// buf_base is the stream offset of buf[0]. limit bounds the frame's bytes for
-// encode_bounded; emitted counts the bytes already drained to the caller.
+// Table positions are one-based. buf_base and rel_base locate buf[0] in
+// the stream and in the current u32 table epoch respectively. After wrap,
+// positions before rel_base can still address the previous lap.
 pkg type State: send {
     level: u8,
     wlog: u64,
     hlog: u64,
     clog: u64,
     depth: u64,
-    slen: u64,
+    block_end: u64,
     tlen: u64,
     lazy: u64,
     window_size: u64,
@@ -175,6 +171,14 @@ fn encode_offset_value(lit_len: u64, dist: u64, mut reps: Inline[u64, 3]) -> u64
     dist + 3
 }
 
+fn history_at(at: u64, dist: u64, ring: u64) -> u64 noalloc {
+    if dist <= at {
+        at - dist
+    } else {
+        at + ring - dist
+    }
+}
+
 fn shared(data: Bytes, a: u64, b: u64, limit: u64) -> u64 noalloc {
     let mut n: u64 = 0
     while n + 8 <= limit {
@@ -249,7 +253,7 @@ fn find_best_match(
     at: u64,
     end: u64,
     rel_pos: u64,
-    min_rel: u64,
+    ring: u64,
     first_cand: u64,
     reps: Inline[u64, 3],
     lit_len: u64,
@@ -266,11 +270,11 @@ fn find_best_match(
     let mut best_rep = false
     let mut best_score: u64 = 0
     // 1. Check repeat offsets first using a 32-bit pre-filter before shared().
-    let max_dist = zstd.smaller(rel_pos - min_rel, window_size)
+    let max_dist = zstd.smaller(at + ring, window_size)
     if lit_len > 0 {
         let r0 = reps[0]
         if r0 <= max_dist {
-            let m = rep_match_len(src, at - r0, at, avail, cur_w4)
+            let m = rep_match_len(src, history_at(at, r0, ring), at, avail, cur_w4)
             if m >= 3 {
                 best_len = m
                 best_dist = r0
@@ -284,7 +288,7 @@ fn find_best_match(
     } else if reps[0] > 1 {
         let rd = reps[0] - 1
         if rd <= max_dist {
-            let m = rep_match_len(src, at - rd, at, avail, cur_w4)
+            let m = rep_match_len(src, history_at(at, rd, ring), at, avail, cur_w4)
             if m >= 3 {
                 best_len = m
                 best_dist = rd
@@ -298,7 +302,7 @@ fn find_best_match(
     }
     let r1 = reps[1]
     if r1 <= max_dist {
-        let m = rep_match_len(src, at - r1, at, avail, cur_w4)
+        let m = rep_match_len(src, history_at(at, r1, ring), at, avail, cur_w4)
         if m >= 3 {
             let sc = match_score(m, r1, true)
             if sc > best_score {
@@ -314,7 +318,7 @@ fn find_best_match(
     }
     let r2 = reps[2]
     if r2 <= max_dist {
-        let m = rep_match_len(src, at - r2, at, avail, cur_w4)
+        let m = rep_match_len(src, history_at(at, r2, ring), at, avail, cur_w4)
         if m >= 3 {
             let sc = match_score(m, r2, true)
             if sc > best_score {
@@ -333,14 +337,14 @@ fn find_best_match(
     let mut hops = depth
     while cand != 0 && hops > 0 {
         let c_rel = cand - 1
-        if c_rel < min_rel || rel_pos <= c_rel {
+        if rel_pos <= c_rel {
             break
         }
         let dist = rel_pos - c_rel
-        if dist > window_size {
+        if dist > max_dist {
             break
         }
-        let c_idx = at - dist
+        let c_idx = history_at(at, dist, ring)
         if best_len <= 4 || (best_len < avail && src[c_idx + best_len] == src[at + best_len]) {
             let w: u32 = list.word_le(src, c_idx)
             if w == cur_w4 {
@@ -377,6 +381,7 @@ fn scan_block_src(
     end: u64,
     level: u8,
     min_rel: u64,
+    ring: u64,
     hlog: u64,
     clog: u64,
     depth: u64,
@@ -395,6 +400,7 @@ fn scan_block_src(
             block_start,
             end,
             min_rel,
+            ring,
             hlog,
             window_size,
             initial_reps,
@@ -409,6 +415,7 @@ fn scan_block_src(
             block_start,
             end,
             min_rel,
+            ring,
             hlog,
             clog,
             window_size,
@@ -450,7 +457,7 @@ fn scan_block_src(
             at,
             end,
             rel,
-            min_rel,
+            ring,
             first,
             reps,
             lit_len,
@@ -491,7 +498,7 @@ fn scan_block_src(
                 at + 1,
                 end,
                 rel_next,
-                min_rel,
+                ring,
                 first_next,
                 reps,
                 at - anchor + 1,
@@ -898,6 +905,7 @@ fn build_compressed_block_src(
     last: bool,
     level: u8,
     min_rel: u64,
+    ring: u64,
     hlog: u64,
     clog: u64,
     depth: u64,
@@ -922,6 +930,7 @@ fn build_compressed_block_src(
         end,
         level,
         min_rel,
+        ring,
         hlog,
         clog,
         depth,
@@ -1139,19 +1148,53 @@ fn write_frame_header(mut e: State, content_size: Option[u64]) noalloc {
     e.header_written = true
 }
 
-// Restart positions at 0 once they near REBASE_AT, when ahead more bytes are still to
-// come; zeroing the tables empties every stored position.
-fn rebase(mut e: State, ahead: u64) noalloc {
-    let at = e.rel_base + list.len(e.buf)
-    if at > REBASE_AT || ahead > REBASE_AT - at {
-        list.fill_slice(mut e.heads, 0, list.len(e.heads), 0)
-        list.fill_slice(mut e.chains, 0, list.len(e.chains), 0)
-        e.rel_base = 0
+fn shift_positions(mut table: List[u32], delta: u32) noalloc {
+    for i in 0u64 .. list.len(table) {
+        let v = table[i]
+        table[i] = if v > delta {
+            v - delta
+        } else {
+            0
+        }
+    }
+}
+
+fn advance_history(mut e: State) noalloc {
+    if e.window_size >= 524288 {
+        let span = e.window_size + e.block_limit
+        if e.block_end != span {
+            return
+        }
+        if e.buf_base == 0 {
+            let _ = list.fill_within(mut e.buf, e.block_limit, 0)
+        }
+        e.buf_base += span
+        e.rel_base += span
+        e.block_start = 0
+        e.block_end = 0
+    } else {
+        if e.buf_cap - e.block_end >= e.block_limit || e.block_end <= e.window_size {
+            return
+        }
+        let shift = e.block_end - e.window_size
+        list.copy_within(mut e.buf, shift, 0, e.window_size)
+        list.truncate(mut e.buf, e.window_size)
+        e.buf_base += shift
+        e.rel_base += shift
+        e.block_start = e.window_size
+        e.block_end = e.window_size
+    }
+    if e.rel_base > REBASE_AT {
+        // Keep live links in the same chain slots while renumbering both tables.
+        let delta = ((e.rel_base - e.window_size) >> e.clog) << e.clog
+        shift_positions(mut e.heads, int.narrow(delta))
+        shift_positions(mut e.chains, int.narrow(delta))
+        e.rel_base -= delta
     }
 }
 
 fn flush_block(mut e: State, last: bool) noalloc {
-    let end = list.len(e.buf)
+    let end = e.block_end
     let start = e.block_start
     let len = end - start
     if last {
@@ -1184,6 +1227,16 @@ fn flush_block(mut e: State, last: bool) noalloc {
         return
     }
     let budget = e.limit - used - tail
+    let ring = if e.buf_base != 0 && e.window_size >= 524288 {
+        e.window_size + e.block_limit
+    } else {
+        0u64
+    }
+    // A match spans at most one block. Mirror just the first block so
+    // every candidate remains contiguous across the physical boundary.
+    if ring != 0 && start == 0 {
+        list.copy_within(mut e.buf, 0, ring, len)
+    }
     if e.checksum && len > 0 {
         zstd.xxh_add(mut e.hash, list.slice(e.buf, start, end))
     }
@@ -1211,6 +1264,7 @@ fn flush_block(mut e: State, last: bool) noalloc {
                 last,
                 e.level,
                 e.rel_base,
+                ring,
                 e.hlog,
                 e.clog,
                 e.depth,
@@ -1245,18 +1299,7 @@ fn flush_block(mut e: State, last: bool) noalloc {
     }
     e.block_start = end
     if !last {
-        if e.buf_cap - end < e.block_limit {
-            let keep = zstd.smaller(end, e.window_size)
-            let shift = end - keep
-            if shift > 0 {
-                list.copy_within(mut e.buf, shift, 0, keep)
-                list.truncate(mut e.buf, keep)
-                e.buf_base += shift
-                e.rel_base += shift
-                e.block_start = keep
-            }
-        }
-        rebase(mut e, 0)
+        advance_history(mut e)
     }
 }
 
@@ -1353,7 +1396,7 @@ pkg fn shape(level: zstd.Level, window_log: u64, max_input: Option[u64]) -> Shap
     let wlog = clamp_window_log(window_log)
     let window_size = 1u64 << wlog
     let block_limit = zstd.smaller(window_size, zstd.BLOCK_LIMIT)
-    let mut buf = window_size + zstd.smaller(window_size, 524288)
+    let mut buf = window_size + zstd.smaller(window_size, 262144)
     let mut blk = block_limit
     if let Some(n) = max_input {
         if n <= window_size {
@@ -1442,7 +1485,7 @@ pkg fn state(level: zstd.Level, window_log: u64, checksum: bool, max_input: Opti
         hlog: 0,
         clog: 0,
         depth: ENC_DEPTH[idx],
-        slen: ENC_SLEN[idx],
+        block_end: 0,
         tlen: ENC_TLEN[idx],
         lazy: ENC_LAZY[idx],
         window_size: window_size,
@@ -1495,7 +1538,8 @@ pkg fn reset_frame(mut e: State, known_size: Option[u64]) noalloc {
     e.limit = 0xffffffffffffffff
     e.emitted = 0
     e.over = false
-    e.rel_base += list.len(e.buf)
+    e.rel_base += e.block_end
+    e.block_end = 0
     list.clear(mut e.buf)
     e.buf_base = 0
     e.block_start = 0
@@ -1511,14 +1555,15 @@ pkg fn reset_frame(mut e: State, known_size: Option[u64]) noalloc {
     e.tables[0].cand_ll.valid = false
     e.tables[0].cand_of.valid = false
     e.tables[0].cand_ml.valid = false
-    // A frame of known size rebases here or not at all, as a fresh encoder would.
-    rebase(
-        mut e,
-        match known_size {
-            Some(n) => n,
-            None() => 0,
-        },
-    )
+    let ahead = match known_size {
+        Some(n) => n,
+        None() => 0u64
+    }
+    if e.rel_base > REBASE_AT || (ahead > REBASE_AT - e.rel_base && e.rel_base != 0) {
+        list.fill_slice(mut e.heads, 0, list.len(e.heads), 0)
+        list.fill_slice(mut e.chains, 0, list.len(e.chains), 0)
+        e.rel_base = 0
+    }
 }
 
 pkg fn new_encoder(level: zstd.Level, known_size: Option[u64]) -> State {
@@ -1551,7 +1596,7 @@ pkg fn encode_step(
     }
     let mut drained = drain_encoder(mut e, mut out)
     while drained && at < end && !e.over {
-        let block_len = list.len(e.buf) - e.block_start
+        let block_len = e.block_end - e.block_start
         if block_len == e.block_limit {
             flush_block(mut e, false)
             drained = drain_encoder(mut e, mut out)
@@ -1559,9 +1604,14 @@ pkg fn encode_step(
                 break
             }
         }
-        let room = e.block_limit - (list.len(e.buf) - e.block_start)
+        let room = e.block_limit - (e.block_end - e.block_start)
         let n = zstd.smaller(room, end - at)
-        zstd.put_all(mut e.buf, list.slice(source, at, at + n))
+        if e.block_end == list.len(e.buf) {
+            zstd.put_all(mut e.buf, list.slice(source, at, at + n))
+        } else {
+            list.copy_from_slice(mut e.buf, e.block_end, list.slice(source, at, at + n))
+        }
+        e.block_end += n
         at += n
     }
     let stop: flate.Stop = if drained {
@@ -1689,6 +1739,7 @@ pkg fn encode_bounded(
                     last,
                     e.level,
                     e.rel_base,
+                    0,
                     e.hlog,
                     e.clog,
                     e.depth,
@@ -1831,6 +1882,7 @@ pkg fn encode(mut out: Bytes, data: Bytes, level: zstd.Level) {
                     len,
                     last,
                     level_val,
+                    0,
                     0,
                     hlog,
                     clog,
