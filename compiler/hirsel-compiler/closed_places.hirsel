@@ -1,0 +1,179 @@
+// copy_function retains the template name token and written types. A formal
+// occupies an inline place before specialization, even when the concrete ABI
+// erases a unit argument or passes a scalar in a register.
+fn formal(m: source.syntax.Module, params: source.syntax.Range, t: source.syntax.TypeId) -> bool {
+    let source.syntax.Named(name: name, args: args) = source.syntax.type_expr_of(m, t) else {
+        return false
+    }
+    if args.len != 0 {
+        return false
+    }
+    for i in check.low(params) .. check.high(params) {
+        if check.same_name(m, m.generics[i].name, name) {
+            return true
+        }
+    }
+    false
+}
+
+fn specialize_places(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    f: u64,
+    parameters: source.syntax.Range,
+) -> Result[(), Issue] {
+    let definition = m.functions[f]
+    let sig = view c.signatures[f]
+    let number = ids.functions[f]
+    for k in 0u64 .. list.len(sig.params) {
+        if sig.params[k] == types.UNIT
+            && formal(m, parameters, m.params[check.low(definition.params) + k].ty) {
+            let _ = measure(m, c, mut ids, types.UNIT, 0)?
+            map.insert(mut ids.unit_params, (number, k), true)
+        }
+    }
+    let Some(result) = definition.result else {
+        return Ok(())
+    }
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(sig.result)] else {
+        return Ok(())
+    }
+    let source.syntax.Named(args: args, ..) = source.syntax.type_expr_of(m, result) else {
+        return Ok(())
+    }
+    if args.len != 2 {
+        return Ok(())
+    }
+    for arm in 0u32 .. 2 {
+        let t = if arm == 0 {
+            ok
+        } else {
+            err
+        }
+        if formal(m, parameters, m.type_args[check.low(args) + int.widen(arm)]) {
+            if let Ok(_) = tag(t) {
+                scalar_pointer(m, c, mut ids, t)?
+            }
+            map.insert(mut ids.formal_arms, (number, arm), true)
+        }
+    }
+    Ok(())
+}
+
+fn unit_place(ids: Indices, mut w: Writer) -> Result[u32, Issue] {
+    let Some(layout) = map.get(ids.fixed, types.UNIT) else {
+        return Error(Layout(types.UNIT))
+    }
+    let at = declared_slot(mut w, layout.row, layout.size)
+    Ok(address_of(mut w, at, layout.row))
+}
+
+fn points_at(w: Writer, reg: u32, at: u32) -> bool {
+    let Some(address) = map.get(w.origins, reg) else {
+        return false
+    }
+    address == at
+}
+
+// A read-only direct call can lend plain places until argument checking
+// reveals a non-plain input. Snapshot the copyable places in that case.
+fn reads_only(m: source.syntax.Module, x: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, x) {
+        Literal(..) | Name(..) | Unit(..) => true,
+        Field(base: b, ..) | Ascribe(value: b, ..) | Unary(operand: b, ..) => reads_only(m, b),
+        Index(base: a, index: b, ..)
+            | Binary(left: a, right: b, ..) => reads_only(m, a) && reads_only(m, b),
+        _ => false,
+    }
+}
+
+fn snapshot_arguments(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    sig: check.Signature,
+    args: source.syntax.Range,
+    mut values: List[u32],
+) {
+    let mut plain = true
+    let start = check.low(args)
+    for k in 0u64 .. list.len(sig.params) {
+        if sig.modes[k] != source.syntax.PLAIN || !reads_only(m, m.args[start + k].value) {
+            return
+        }
+        if !types.plain(m, c.tys, c.field_ty, sig.params[k]) {
+            plain = false
+        }
+    }
+    if plain {
+        return
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        let t = sig.params[k]
+        let site = int.widen::[u32, u64](m.args[start + k].value.index)
+        if (c.kind[site] == check.LOCAL || c.kind[site] == check.FIELD)
+            && types.plain(m, c.tys, c.field_ty, t) {
+            if let Some(layout) = declared(c, ids, t) {
+                let ptr = snapshot(mut w, layout, values[k])
+                values[k] = ptr
+            }
+        }
+    }
+}
+
+// The parser represents let-else as a match whose success arm holds the
+// rest of the block. Only the normal continuation may return this local.
+fn tail_local(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> u32 {
+    let i: u64 = int.widen(x.index)
+    if c.kind[i] == check.LOCAL {
+        return c.target[i]
+    }
+    match source.syntax.expr(m, x) {
+        Block(tail: Some(y), ..) => tail_local(m, c, y),
+        Match(
+            arms: a,
+            token: t,
+            ..,
+        ) if a.len == 2
+            && check.token_text(m, t) == "let" => tail_local(m, c, m.arms[check.low(a)].body),
+        Moved(operand: y, mode: mode, ..) if mode == source.syntax.TAKE => tail_local(m, c, y),
+        _ => check.NONE,
+    }
+}
+
+// A different return or a propagation after initialization could observe
+// a partially constructed destination. Keep the local separate in that case.
+fn returned_bytes(m: source.syntax.Module, c: check.Checked, body: source.syntax.ExprId) -> u32 {
+    let key = tail_local(m, c, body)
+    if key == check.NONE {
+        return check.NONE
+    }
+    let mut block = body
+    loop {
+        match source.syntax.expr(m, block) {
+            Block(stmts: ss, tail: Some(y), ..) => {
+                for s in check.low(ss) .. check.high(ss) {
+                    if let Let(mutable: true, value: x, ..) = m.stmts[s] {
+                        if c.binds[s] != key || c.kind[int.widen(x.index)] != check.LIST_NEW {
+                            continue
+                        }
+                        for j in x.index .. body.index {
+                            match source.syntax.expr(m, source.syntax.ExprId(index: j)) {
+                                Return(..) | Try(..) | TryMap(..) => return check.NONE,
+                                _ => {},
+                            }
+                        }
+                        return key
+                    }
+                }
+                block = y
+            },
+            Match(arms: a, token: t, ..) if a.len == 2 && check.token_text(m, t) == "let" => {
+                block = m.arms[check.low(a)].body
+            },
+            _ => return check.NONE,
+        }
+    }
+}
