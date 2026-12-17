@@ -294,15 +294,23 @@ impl Compiler {
         request.push(b'\n');
         self.channel.get_ref().write_all(&request)?;
         let mut line = Vec::new();
+        let mut admitted = false;
         while !stopped() {
             match self.channel.read_until(b'\n', &mut line) {
                 Ok(0) => break,
                 Ok(_) => match serde_json::from_slice(&line)? {
                     Reply::Admitted(root) => {
                         on_admission(root)?;
+                        hirsel_meter::trace::mark("supervisor ready");
+                        admitted = true;
                         line.clear();
                     }
-                    Reply::Finished(result) => return Ok(result),
+                    Reply::Finished(result) => {
+                        if admitted {
+                            hirsel_meter::trace::mark("supervisor join");
+                        }
+                        return Ok(result);
+                    }
                 },
                 Err(error)
                     if matches!(
@@ -616,6 +624,43 @@ mod tests {
             timing: timing(),
             child: spawn_worker(command).unwrap(),
             channel: BufReader::new(parent),
+        }
+    }
+
+    #[test]
+    fn repaired_module_finishes_after_both_admissions_and_the_next_request_starts_clear() {
+        use hirsel_meter::trace;
+        let roots = [ContentHash([1; 32]), ContentHash([2; 32])];
+        let replies = roots.map(|root| serde_json::to_string(&Reply::Admitted(root)).unwrap());
+        let mut worker = stand_in(&format!(
+            r#"read -r line
+            echo '{}' >&0
+            echo '{}' >&0
+            echo '{{"Finished":{{"Built":null}}}}' >&0
+            read -r line
+            echo '{{"Finished":"Unchanged"}}' >&0"#,
+            replies[0], replies[1]
+        ));
+        let mut seen = Vec::new();
+        for changed in [true, false] {
+            if trace::enabled() {
+                trace::begin();
+            }
+            let answer = worker
+                .request(&[], RequestKind::Build(None), |root| {
+                    seen.push(root);
+                    trace::mark("admission callback");
+                    Ok(())
+                })
+                .unwrap();
+            if trace::enabled() {
+                trace::finish();
+            }
+            assert!(matches!(
+                (changed, answer),
+                (true, ResultKind::Built(None)) | (false, ResultKind::Unchanged)
+            ));
+            assert_eq!(seen, roots);
         }
     }
 
