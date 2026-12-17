@@ -285,6 +285,7 @@ fn explain_has_offline_first_day_and_cookbook_guides() {
     use hirsel_native_fixtures::PackageLaw;
     let law = PackageLaw::new();
     for (topic, text) in [
+        ("index", include_str!("../../../docs/index.md")),
         ("first-day", include_str!("../../../docs/FIRST-DAY.md")),
         ("cookbook", include_str!("../../../docs/COOKBOOK.md")),
     ] {

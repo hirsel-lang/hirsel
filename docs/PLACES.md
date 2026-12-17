@@ -49,7 +49,9 @@ See the [Place Store guide](place-store.md) to add a recovered transaction, serv
 
 Use `runner.room` when sessions need to exchange presence or messages. Members with the same room entry and argument join the same Room. Its admission view determines what each caller may do. Keep notes in Store so they outlive a membership. See [Room behavior](../core/programs/runner/RUNNER-SPEC.md#4-subscriptions).
 
-Use a Runner trigger for scheduled work. For a reminder, use `triggers.write` to record the job and its due time in the transaction that creates the reminder. The serving Place drives pending triggers against its Store and records their outcomes. For a recurring job, see `schedule.every` in the [schedule example](../core/programs/runner/schedule_laws.hirsel).
+For scheduled work, call `triggers.declare_tables` when declaring the Store schema. Register the target entries in `PlaceConfig.triggers`. Granted entries also need an attempt mint in `PlaceConfig.grants.attempt`. Without entries or a mint, pending rows stay pending. See the [Runner lifecycle](../core/programs/runner/RUNNER-SPEC.md#121-lifecycle).
+
+Use a Runner trigger for each job. For a reminder, use `triggers.write` to record the job and its due time in the transaction that creates the reminder. The serving Place drives pending triggers against its Store and records their outcomes. For a recurring job, pass the trigger tables to `schedule.declare_tables`, then use `schedule.every` as in the [schedule example](../core/programs/runner/schedule_laws.hirsel).
 
 ## Run the Place on a host
 

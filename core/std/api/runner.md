@@ -605,8 +605,8 @@ reports is not listed.
 
 ### Store triggers
 
-A place enables the trigger library by calling `triggers.migrate` from its
-schema migration and setting `PlaceConfig.triggers` before calling
+A place enables the trigger library by calling `triggers.declare_tables` in its
+schema declaration and setting `PlaceConfig.triggers` before calling
 `runner.operate`. The `TriggerConfig` supplies the entry list and the
 Caller for triggered transactions. A granted entry's `G` for each attempt comes from
 `PlaceConfig.grants.attempt`, a `Mint` whose function
@@ -614,9 +614,10 @@ Caller for triggered transactions. A granted entry's `G` for each attempt comes 
 the mint's `mint_bytes` and `mint_steps`. Listing a granted entry without an `attempt` mint
 refuses the open with `TriggerNoGrant`; a list of transact entries alone needs no mint and
 its triggers run.
-With `None` or an empty entry list a place starts no new trigger, but its head still
-settles the rows already in its store: cancels and holds run, and a row whose entry is
-gone is consumed `Gone`.
+Without entries or an attempt mint, the head leaves pending rows in place.
+With an attempt mint and no entries, it can settle a local pending row as `Gone`.
+For recurring jobs, pass the trigger tables to `schedule.declare_tables` before using
+`schedule.every`.
 
 A transaction uses `triggers.write(mut tx, tables, entries, target, arg, when)`
 with a typed entry reference from `triggers.transact`, `triggers.transact_via` or

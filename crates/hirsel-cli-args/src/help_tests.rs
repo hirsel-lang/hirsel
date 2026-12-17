@@ -4,8 +4,13 @@ use crate::Action;
 /// every example line there must parse as written.
 #[test]
 fn every_start_here_command_on_the_first_help_screen_parses() {
+    let help = crate::help(None);
+    let first_screen = help.split_once("\nFirst day:").unwrap().0;
+    assert!(first_screen.contains(crate::help_text::START_HERE.trim_end()));
+    assert!(first_screen.contains("hirsel explain index"));
     let mut commands = 0;
-    for line in crate::help_text::START_HERE.lines() {
+    let (_, examples) = first_screen.split_once("\nStart here:\n").unwrap();
+    for line in examples.lines() {
         let Some(example) = line.trim_start().strip_prefix("hirsel ") else {
             continue;
         };

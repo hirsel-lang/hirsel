@@ -40,8 +40,8 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 ## Durable workflows and restart-safe work
 
-- Scheduled and retried jobs: Runner `triggers.write` in the creating transaction; recurring jobs with `schedule.every`. `guide/places#add-a-room-or-a-scheduled-job`, `guide/runner-spec#12-6-claimed-work`
-- External effects: commit the change and an outbox row together. After `store.durable`, a worker sends with a stable key. The receiver deduplicates retries. Delete the row only after acknowledgement. `guide/place-store#transactions-isolation-and-boundaries`, `guide/fleet-and-scaling#why-hirsel-has-no-cross-place-2pc`
+- Scheduled and retried jobs: Call `triggers.declare_tables` and set `PlaceConfig.triggers`. Use `triggers.write` in the creating transaction. Recurring jobs also need `schedule.declare_tables` and `schedule.every`. `guide/places#add-a-room-or-a-scheduled-job`, `guide/runner-spec#12-1-lifecycle`
+- External effects: commit the change and an outbox row together. After `store.durable`, a worker sends with a stable key. Delivery is at least once. The receiver deduplicates by that key. Delete the row only after acknowledgement. `guide/place-store#transactions-isolation-and-boundaries`, `guide/fleet-and-scaling#why-hirsel-has-no-cross-place-2pc`
 - Idempotent retried requests: `guide/place-store#add-a-recovered-transaction`
 - Registry packages: `hirsel.ai/effect@1` (durable effects), `hirsel.ai/coordination@1` (outbox, delivery, quotas, reservations), `hirsel.ai/inbox@1` (deduplicated inbound messages). Read one with `hirsel info hirsel.ai/effect@1` before `hirsel add`.
 
