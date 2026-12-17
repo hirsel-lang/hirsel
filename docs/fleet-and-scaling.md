@@ -66,12 +66,39 @@ Provision the child with `places.ensure_from(p, child_key, seed, parent_key, exp
 
 The child receives a separately resealed copy of the selected data with its own Store identity and commit history. Inherited intents stay inert, so a fork cannot send on or fence its origin's call streams.
 
-## Bare-box Fleet: enroll, deploy, and live moves
+## Bare-box Fleet: found, enroll, place and drain
 
-Fleet runs Places on ordinary Linux servers or VMs you control, with no Kubernetes control plane and no cloud-vendor lock-in.
+Fleet runs Places on ordinary Linux servers or VMs you control, with no Kubernetes control plane and no cloud-vendor lock-in. Multi-host Fleet is in preview.
 
-1. **Bootstrap a host.** Install the platform host and launcher (`sudo hirsel up`) and follow [Deploy](/docs/deploy/) to create an operator context (`hirsel login HOST --invitation FILE`) and deploy a Place (`hirsel deploy .`).
-2. **Enroll hosts in a Fleet.** Mint a single-use token with `hirsel fleet invite --state DIR` and join the new host with `sudo hirsel up --join TOKEN`. The invitation pins the Fleet and its bucket coordinates. Control traffic rides over a pinned link; inter-host compute uses a separate pinned QUIC connection (`hirsel-compute-1`) with explicit egress burst caps (`COMP-10`) so compute traffic cannot starve control packets.
-3. **Move Places without clock leases (`FLT-2`).** On an `objects@1` Bucket Store, every writer claim carries a `ClaimAuth` precondition (`expect: (epoch, holder)`, `class: Permit | Continue | Adopt`) and writes a 49-byte `ORIGIN` frame atomically via S3 conditional PUT (`If-Match: <ETag>`). Fleet writes a durable move permit before telling the destination host to claim, and settles uncertain moves with one read-only `head` GET (`store.settle_permit`). Rule F1 admits at most one predecessor per open permit set, and the [Fleet kernel model](../core/programs/fleet_kernel/move_world.hirsel) checks the production reducer against the executable FLT-2 specification on every bounded transition. [`FleetMoveVeil.lean`](../proofs/fleet/FleetMoveVeil.lean) proves the abstract fencing protocol for unbounded nodes and epochs.
+### Choose the bucket before founding
 
-Because fencing rests on object-store conditional writes rather than wall-clock leases, a stalled writer or clock skew cannot let a former holder claim or advance the head. If the Fleet control plane goes unreachable, Places that are already placed keep serving reads and writes under their durable tenure; only new placements and moves wait for the control plane to return.
+The first start decides where the Fleet's Places live, and nothing converts it later.
+
+- **One host.** `sudo hirsel up` with no Fleet settings starts a loopback bucket under `STATE/bucket` and a controller on `127.0.0.1:7443`, then founds node 1 on them. An invitation minted on this host carries those loopback coordinates, which no other host can reach. This Fleet stays on one host.
+- **Several hosts.** Found on an external S3 bucket that every host can reach. Before the first start, configure the bucket's versioning and lifecycle rule ([`fleet.bucket.recover_days`](/docs/operator-settings/#fleet-bucket-recover-days)). Install the `fleet_bucket` and `fleet_control_write` credentials in the host's sealed vault and set the four `HIRSEL_FLEET_BUCKET_*` variables with `systemctl set-environment`. Then run `sudo hirsel up --fleet-listen IP:PORT` with an address the other hosts can route to. The founding start writes the coordinates to `STATE/store`; later starts read them from there. See [Fleet: external bucket](/docs/spec/fleet/#flt-3-control-place-fleet1-and-controller-takeover).
+
+There is no Directory-to-bucket or loopback-to-external conversion command. To grow a one-host install, found a new Fleet on an external bucket and deploy your Apps to it.
+
+### Enroll hosts
+
+On the controller host, `hirsel fleet invite --state DIR [--failure-domain LABEL]` prints a single-use token. Transfer it privately. On the new host, `sudo hirsel up --join TOKEN` dials the pinned controller and enrolls. `hirsel fleet status --state DIR` lists each node as `serving`, `draining` or `drained` with the Places it holds. Control traffic rides over a pinned link. Inter-host compute uses a separate pinned QUIC connection (`hirsel-compute-1`) with egress burst caps (`COMP-10`), so compute traffic cannot starve control packets.
+
+### Admission, placement and readiness are separate
+
+1. **App admission.** `hirsel op decide` approves the plan in [Deploy](/docs/deploy/), and the catalog admits the App's root groups. Admission does not place a Place on a host.
+2. **Placement.** If `hirsel op get` reports the effect `awaiting_store`, the root group is admitted and waits for an operator Placement. `hirsel fleet place --group NAME --place P [--node N]...` asks the controller to assign it. `PlacementAccepted` names the chosen node and incarnation. It is a committed verdict, not proof that the group serves. After a `busy` answer or a lost connection, resend only with the same `--request-id`.
+3. **Readiness.** `hirsel status --group NAME --ready` exits 0 for fresh serving evidence, 1 for a known unready state and 75 when evidence is missing or indeterminate. This is the readiness check.
+
+A durable commit acknowledgement says a write is durable in the Place's Store. It says nothing about whether a group is serving reads. Owed background work does not affect `--ready`; read it from the `owed` list in `hirsel status --group NAME --json`.
+
+### Moves and drain
+
+`hirsel fleet drain NODE --state DIR --wait` closes admission to NODE and prints a receipt. The controller then moves each Place the node holds to an eligible destination: a serving, recently heard host with a free slot. The drain is `completed` only when the node holds no Place and no open permit targets it. A Place with no eligible destination stays on the node, and the drain stays incomplete. When a strict majority of a failure domain is suspect, the correlated-disruption breaker freezes drain permits. With `--wait` the command exits 75 when the receipt goes stale or the controller stops answering. Run the same drain again to reread it. See [FLT-4](/docs/spec/fleet/#flt-4-scoped-takeover-barrier-membership-routing-and-drain).
+
+A move resets the Place's `PlaceSessionStream` sessions, so clients reconnect. A drain needs nothing from the drained node: a silent host's Places move once a destination wins each head. Fleet makes no recovery-time promise. How long a lost host's Places take to serve elsewhere depends on detection windows, destination capacity and the bucket.
+
+Moves use no clock leases (`FLT-2`). On an `objects@1` Bucket Store, every writer claim carries a `ClaimAuth` precondition (`expect: (epoch, holder)`, `class: Permit | Continue | Adopt`) and writes a 49-byte `ORIGIN` frame atomically via S3 conditional PUT (`If-Match: <ETag>`). Fleet writes a durable move permit before telling the destination host to claim, and settles uncertain moves with one read-only `head` GET (`store.settle_permit`). Rule F1 admits at most one predecessor per open permit set, and the [Fleet kernel model](../core/programs/fleet_kernel/move_world.hirsel) checks the production reducer against the executable FLT-2 specification on every bounded transition. [`FleetMoveVeil.lean`](../proofs/fleet/FleetMoveVeil.lean) proves the abstract fencing protocol for unbounded nodes and epochs. A stalled writer or clock skew cannot let a former holder claim or advance the head. If the controller is unreachable, placed Places keep their tenure; new placements, moves and drains wait for it.
+
+### What single-host tests prove
+
+The Fleet laws run the controller and hosts as separate processes on one machine, or as several nodes on loopback addresses, often against a simulated S3 service. They check fencing, move settlement, drain completion, enrollment and deploy delivery. They do not exercise real network partitions, cross-host latency, a provider's conditional writes and lifecycle rules, DNS propagation or recovery times. Before relying on a multi-host Fleet, rehearse a placement, a drain and a host loss on your own hosts and bucket.

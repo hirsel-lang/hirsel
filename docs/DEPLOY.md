@@ -1,6 +1,6 @@
 # Deploy a Place
 
-Start with the notes project you ran locally. For a single-host deployment, run `sudo hirsel up` on a Linux systemd host with cgroup v2. For a multi-host deployment, select an enrolled host. Pin the operator context for the target host and configure an HTTPS hostname that routes to it. The host needs enough memory to assemble and run the Place. Use a toolchain and host release that support the same launch contract. See [Places](PLACES.md), [Starting the host](spec/launch.md#starting-the-host) and [Operator reads and pairing](spec/cli.md#operator-reads).
+Start with the notes project you ran locally. For a single-host deployment, run `sudo hirsel up` on a Linux systemd host with cgroup v2. For a multi-host deployment, select an enrolled host. A single-host install cannot add hosts later: found a multi-host Fleet on an external bucket from the start. See [Bare-box Fleet](fleet-and-scaling.md#bare-box-fleet-found-enroll-place-and-drain) for placement, readiness and drain. Pin the operator context for the target host and configure an HTTPS hostname that routes to it. The host needs enough memory to assemble and run the Place. Use a toolchain and host release that support the same launch contract. See [Places](PLACES.md), [Starting the host](spec/launch.md#starting-the-host) and [Operator reads and pairing](spec/cli.md#operator-reads).
 
 ## Package the application and its web files
 
