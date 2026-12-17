@@ -250,6 +250,7 @@ fn inc_bundle_append_rev(
 }
 
 type IncCaps: key {
+    index_charge: u64,
     image: u64,
     starts: u64,
     cells: u64,
@@ -273,6 +274,7 @@ fn inc_caps(l: layout.Link) -> IncCaps {
         member_refs += list.capacity(m.refs)
     }
     IncCaps(
+        index_charge: layout.index_charge(l),
         image: list.capacity(l.image),
         starts: list.capacity(l.starts),
         cells: list.capacity(l.cells),
@@ -785,6 +787,10 @@ fn bundle_export_real_caller_replay_parity_causes_and_long_toggles() -> Result[(
         assert(inc_json_str(doc, "/layout/mode") == "clean")
         assert(option.is_none(std.json.pointer(doc, "/layout/equals_clean")))
         assert(inc_json_u64(doc, "/layout/retained/members") == 3)
+        assert(inc_json_u64(doc, "/layout/retained/bindings") == 3)
+        assert(inc_json_u64(doc, "/layout/retained/edges") == 2)
+        assert(inc_json_str(doc, "/members/0/relocations/0/target_member") == "m1")
+        assert(inc_json_str(doc, "/members/0/relocations/1/target_symbol") == "sym_tail")
         rev0_hex = inc_json_str(doc, "/layout/image_hex")
         rev0_img_bytes = inc_json_u64(doc, "/layout/retained/image_bytes")
         rev0_member_bytes = inc_json_u64(doc, "/layout/retained/member_bytes")
@@ -1770,5 +1776,193 @@ fn semantic_session_closures_statics_generics_and_move_refusal_parity() -> Resul
     assert(inc_find_body_cause(d_move, "own_use") == (true, check.BodyChanged))
     assert(inc_find_body_cause(d_move, "second") == (false, check.Unchanged))
     let _ = inc_assert_semantic_cold_parity(u_move_ok, m_move, c_move, plan)
+    Ok(())
+}
+
+fn inc_call(target: member.Symbol) -> member.Reference {
+    member.Reference(
+        kind: member.CallRel32,
+        section: 0,
+        insn: 0,
+        field: 1,
+        width: 4,
+        addend: -4,
+        pc: member.FieldStart,
+        target: target,
+    )
+}
+
+fn inc_unchanged_after_fault(
+    mut live: layout.Link,
+    members: List[member.Member],
+    fault: layout.LinkFault,
+) {
+    let before = clone(live)
+    let plan = live.plan
+    assert(link_fault(plan, members) == Some(fault))
+    let Error(actual) = layout.repair_in_place(mut live, plan, members) else {
+        fail("bad revision accepted")
+    }
+    assert(actual == fault)
+    assert(live.image == before.image && live.starts == before.starts && live.cells == before.cells)
+    assert(live.work == before.work && layout.retained(live) == layout.retained(before))
+    for i in 0u64 .. list.len(before.members) {
+        for r in 0u64 .. list.len(before.members[i].refs) {
+            assert(layout.target_owner(live, i, r) == layout.target_owner(before, i, r))
+        }
+    }
+}
+
+@test
+fn sparse_bindings_follow_only_changed_definitions_and_retargeted_edges() -> Result[(), ()] {
+    let plan = inc_plan()
+    let f = member.Function(4294967295)
+    let p = member.Pool(4294967295)
+    let rt = member.Runtime(4294967295)
+    let mut members: List[member.Member] = list.new()
+    for i in 0u64 .. 96 {
+        let target = if i < 64 {
+            f
+        } else if i < 80 {
+            p
+        } else {
+            rt
+        }
+        list.push(
+            mut members,
+            inc_dummy_x86(
+                member.Function(int.narrow(i)),
+                [0xE8u8, 0, 0, 0, 0, 0xC3],
+                [inc_call(target)],
+            ),
+        )
+    }
+    for symbol in [f, p, rt] {
+        list.push(mut members, inc_dummy_x86(symbol, [0x90u8, 0xC3], []))
+    }
+    let base = inc_clean(plan, members)
+    assert(layout.retained(base).bindings == 99 && layout.retained(base).edges == 96)
+    assert(base.work == layout.Work(lookups: 96, incoming: 0, patches: 96))
+    assert(layout.target_owner(base, 0, 0) == 96)
+    assert(layout.target_owner(base, 64, 0) == 97)
+    assert(layout.target_owner(base, 80, 0) == 98)
+    let mut live = clone(base)
+    let mut edit = clone(members)
+    edit[96].bytes[0] = 0xC3
+    let Ok(
+        layout.RepairedWindow(rewritten: 1, ..),
+    ) = layout.repair_in_place(mut live, plan, edit) else {
+        return Error(())
+    }
+    assert(live.work == layout.Work(lookups: 0, incoming: 0, patches: 0))
+    assert(live.image == inc_clean(plan, edit).image)
+
+    edit[97].defs[0].offset = 1
+    edit[97].defs[0].extent = 1
+    let Ok(
+        layout.RepairedWindow(rewritten: 16, causes: causes, ..),
+    ) = layout.repair_in_place(mut live, plan, edit) else {
+        return Error(())
+    }
+    assert(live.work == layout.Work(lookups: 0, incoming: 16, patches: 16))
+    assert(causes[97] == layout.Unchanged && causes[63] == layout.Unchanged)
+    assert(causes[64] == layout.ReferenceTargetMoved(reference: 0, target: p, was: 6208, now: 6209))
+    assert(i32_at(live.image, 4097) == 6209 - 4101)
+    assert(live.image == inc_clean(plan, edit).image)
+
+    edit[64].refs[0].target = rt
+    let Ok(
+        layout.RepairedWindow(rewritten: 1, ..),
+    ) = layout.repair_in_place(mut live, plan, edit) else {
+        return Error(())
+    }
+    assert(live.work.lookups == 4 && live.work.patches == 1)
+    assert(layout.target_owner(live, 64, 0) == 98)
+    let Some(moved) = list.pop(mut edit[97].defs) else {
+        return Error(())
+    }
+    list.push(mut edit[98].defs, moved)
+    let Ok(
+        layout.RepairedWindow(rewritten: 15, ..),
+    ) = layout.repair_in_place(mut live, plan, edit) else {
+        return Error(())
+    }
+    assert(live.work.incoming == 15 && live.work.patches == 15)
+    assert(layout.target_owner(live, 65, 0) == 98)
+    assert(live.image == inc_clean(plan, edit).image)
+    let Ok(_) = layout.repair_in_place(mut live, plan, members) else {
+        return Error(())
+    }
+    assert(live.image == base.image && layout.retained(live) == layout.retained(base))
+    Ok(())
+}
+
+@test
+fn binding_faults_preserve_reference_order_and_the_last_good_link() -> Result[(), ()] {
+    let plan = inc_plan()
+    let target = member.Runtime(42)
+    let caller = inc_dummy_x86(member.Function(0), [0xE8u8, 0, 0, 0, 0, 0xC3], [inc_call(target)])
+    let mut first = inc_dummy_x86(target, [0xC3u8, 0], [])
+    first.sections[0].len = 1
+    first.defs[0].extent = 1
+    first.header.sections = 2
+    list.push(
+        mut first.sections,
+        member.Section(role: member.Data, align: 1, start: 1, len: 1, zero: 0),
+    )
+    let last = inc_dummy_x86(member.Function(2), [0xC3u8], [])
+    let good = order(caller, first, last)
+    let mut live = inc_clean(plan, good)
+    let mut bad = clone(good)
+    list.clear(mut bad[1].defs)
+    inc_unchanged_after_fault(mut live, bad, layout.Unresolved(index: 0, reference: 0))
+    list.push(mut bad[1].defs, first.defs[0])
+    list.push(mut bad[2].defs, first.defs[0])
+    inc_unchanged_after_fault(mut live, bad, layout.Ambiguous(index: 0, reference: 0))
+    bad[1].defs[0].section = 1
+    bad[1].defs[0].role = member.Data
+    inc_unchanged_after_fault(mut live, bad, layout.NotCode(index: 0, reference: 0))
+    let _ = list.pop(mut bad[2].defs)
+    inc_unchanged_after_fault(mut live, bad, layout.NotCode(index: 0, reference: 0))
+    let mut overflow = clone(good)
+    overflow[0].refs[0].addend = 9223372036854775807
+    inc_unchanged_after_fault(mut live, overflow, layout.Range(index: 0, reference: 0))
+    let mut harmless = clone(good)
+    list.push(mut harmless[1].defs, last.defs[0])
+    let Ok(
+        layout.RepairedWindow(rewritten: 0, ..),
+    ) = layout.repair_in_place(mut live, plan, harmless) else {
+        return Error(())
+    }
+    assert(live.image == inc_clean(plan, good).image)
+    Ok(())
+}
+
+@test
+fn page_and_low_fixups_track_placement_reversion_and_late_patch_failure() -> Result[(), ()] {
+    let plan = inc_plan()
+    let prefix = inc_dummy_arm(member.Function(0), 2, [])
+    let target = inc_dummy_arm(member.Function(1), 8, [])
+    let small = order(addressing(16), prefix, target)
+    let base = inc_clean(plan, small)
+    let mut live = clone(base)
+    let mut grown = clone(small)
+    grown[1].sections[0].zero = 4096
+    let Ok(
+        layout.RepairedWindow(rewritten: 3, ..),
+    ) = layout.repair_in_place(mut live, plan, grown) else {
+        return Error(())
+    }
+    assert(live.image == inc_clean(plan, grown).image && live.work.incoming == 3)
+    assert(page_pair(word_at(live.image, 0), word_at(live.image, 1), 0) == 4248)
+    let mut bad = clone(small)
+    bad[2].defs[0].offset = 4
+    bad[2].defs[0].extent = 28
+    inc_unchanged_after_fault(mut live, bad, layout.Misaligned(index: 0, reference: 2))
+    let Ok(_) = layout.repair_in_place(mut live, plan, small) else {
+        return Error(())
+    }
+    assert(live.image == base.image)
+    assert(page_pair(word_at(live.image, 0), word_at(live.image, 2), 0) == 144)
     Ok(())
 }

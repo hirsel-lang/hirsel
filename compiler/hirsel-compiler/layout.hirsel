@@ -17,7 +17,9 @@ pub type Link {
     starts: List[u64],
     cells: List[u64],
     members: List[member.Member],
-    image: List[u8]
+    image: List[u8],
+    index: Index,
+    work: Work
 }
 
 pub type LinkFault: key =
@@ -61,7 +63,9 @@ pub type Retained: key {
     defs: u64,
     refs: u64,
     member_bytes: u64,
-    image_bytes: u64
+    image_bytes: u64,
+    bindings: u64,
+    edges: u64
 }
 
 pub fn retained(l: Link) -> Retained {
@@ -83,6 +87,8 @@ pub fn retained(l: Link) -> Retained {
         refs: refs,
         member_bytes: member_bytes,
         image_bytes: list.len(l.image),
+        bindings: list.len(l.index.bindings),
+        edges: list.len(l.index.edges),
     )
 }
 
@@ -125,7 +131,7 @@ fn place(plan: Plan, members: List[member.Member]) -> Result[(List[u64], List[u6
                 span = stop
             }
         }
-        if span > LIMIT {
+        if span > LIMIT || plan.cell > LIMIT {
             return Error(Full)
         }
         let mut n = (span + plan.cell - 1) / plan.cell
@@ -152,44 +158,116 @@ fn branches(k: member.RefKind) -> bool {
     }
 }
 
-// The image address of the definition of reference `r`'s target.
-fn resolve(
-    members: List[member.Member],
-    starts: List[u64],
-    x: member.Reference,
-    i: u64,
-    r: u64,
-) -> Result[u64, LinkFault] {
-    let mut found: Option[u64] = None
-    for p in 0u64 .. list.len(members) {
-        let m = view members[p]
-        for d in 0u64 .. list.len(m.defs) {
-            let def = m.defs[d]
-            if def.symbol == x.target {
-                if found != None {
-                    return Error(Ambiguous(index: i, reference: r))
-                }
-                let sec = m.sections[def.section]
-                if branches(x.kind) && (def.role != member.Code || sec.role != member.Code) {
-                    return Error(NotCode(index: i, reference: r))
-                }
-                found = Some(starts[p] + sec.start + def.offset)
+type Binding {
+    owner: u64,
+    definition: u64,
+    ambiguous: bool,
+    incoming: u64
+}
+
+// Edges in reference order double as one-based incoming chains. Zero ends a chain.
+type Edge {
+    caller: u64,
+    slot: u64,
+    next: u64
+}
+
+pub opaque type Index {
+    bindings: List[Binding],
+    first: List[u64],
+    edges: List[Edge]
+}
+
+pub type Work: key {
+    lookups: u64,
+    incoming: u64,
+    patches: u64
+}
+
+pub fn index_charge(l: Link) -> u64 {
+    bytes[Index]
+        + bytes[Work]
+        + option.unwrap(charge.seq(bytes[Binding], list.capacity(l.index.bindings)))
+        + option.unwrap(charge.seq(bytes[u64], list.capacity(l.index.first)))
+        + option.unwrap(charge.seq(bytes[Edge], list.capacity(l.index.edges)))
+}
+
+fn definitions(members: List[member.Member], mut symbols: Map[member.Symbol, u64]) -> Index {
+    let mut idx = Index(bindings: list.new(), first: list.new(), edges: list.new())
+    let mut count = 0u64
+    for i in 0u64 .. list.len(members) {
+        count += list.len(members[i].refs)
+        let defs = view members[i].defs
+        for d in 0u64 .. list.len(defs) {
+            let symbol = defs[d].symbol
+            if let Some(slot) = option.copied(map.get(symbols, symbol)) {
+                idx.bindings[slot].ambiguous = true
+            } else {
+                map.insert(mut symbols, symbol, list.len(idx.bindings))
+                list.push(
+                    mut idx.bindings,
+                    Binding(owner: i, definition: d, ambiguous: false, incoming: 0),
+                )
             }
         }
     }
-    match found {
-        Some(a) => Ok(a),
-        None => Error(Unresolved(index: i, reference: r)),
+    list.reserve(mut idx.first, list.len(members))
+    list.reserve(mut idx.edges, count)
+    take idx
+}
+
+// Keep missing targets until patching so failures follow member and reference order.
+fn lookup(symbols: Map[member.Symbol, u64], target: member.Symbol, mut work: Work) -> u64 {
+    work.lookups += 1
+    match option.copied(map.get(symbols, target)) {
+        Some(slot) => slot,
+        None => map.len(symbols),
     }
 }
 
-fn word_at(code: List[u8], at: u64) -> u32 {
-    let mut w = 0u32
-    for k in 0u64 .. 4 {
-        let b: u32 = int.widen(code[at + k])
-        w = w | (b << int.narrow(k * 8))
+fn target_slot(idx: Index, i: u64, r: u64) -> u64 {
+    idx.edges[idx.first[i] + r].slot
+}
+
+pub fn target_owner(l: Link, i: u64, r: u64) -> u64 {
+    l.index.bindings[target_slot(l.index, i, r)].owner
+}
+
+fn connect(mut idx: Index, i: u64, slot: u64) {
+    let mut next = 0u64
+    if slot < list.len(idx.bindings) {
+        next = idx.bindings[slot].incoming
+        idx.bindings[slot].incoming = list.len(idx.edges) + 1
     }
-    w
+    list.push(mut idx.edges, Edge(caller: i, slot: slot, next: next))
+}
+
+fn address(b: Binding, members: List[member.Member], starts: List[u64]) -> u64 {
+    let m = view members[b.owner]
+    let d = m.defs[b.definition]
+    starts[b.owner] + m.sections[d.section].start + d.offset
+}
+
+fn destination(
+    idx: Index,
+    members: List[member.Member],
+    starts: List[u64],
+    i: u64,
+    r: u64,
+) -> Result[u64, LinkFault] {
+    let slot = target_slot(idx, i, r)
+    if slot == list.len(idx.bindings) {
+        return Error(Unresolved(index: i, reference: r))
+    }
+    let b = idx.bindings[slot]
+    let d = members[b.owner].defs[b.definition]
+    if branches(members[i].refs[r].kind) && d.role != member.Code {
+        return Error(NotCode(index: i, reference: r))
+    }
+    if b.ambiguous {
+        return Error(Ambiguous(index: i, reference: r))
+    }
+    Ok(address(b, members, starts))
 }
 
 fn fix_of(k: member.RefKind) -> aarch64.Fix {
@@ -203,7 +281,7 @@ fn fix_of(k: member.RefKind) -> aarch64.Fix {
 
 // The AArch64 word of reference `r` of member `i`, at image address `pc`, reaching `to`.
 fn patch_word(
-    code: List[u8],
+    word: u32,
     x: member.Reference,
     pc: u64,
     s: u64,
@@ -213,7 +291,7 @@ fn patch_word(
     let Some(to) = member.offset_by(s, x.addend) else {
         return Error(Range(index: i, reference: r))
     }
-    match aarch64.patch(fix_of(x.kind), word_at(code, x.field), pc, to) {
+    match aarch64.patch(fix_of(x.kind), word, pc, to) {
         Ok(w) => Ok(w),
         Error(aarch64.Misaligned) => Error(Misaligned(index: i, reference: r)),
         Error(aarch64.Form) => Error(Pattern(index: i, reference: r)),
@@ -223,6 +301,7 @@ fn patch_word(
 
 // The patched values of member `i`'s references, in reference order.
 fn patches(
+    idx: Index,
     members: List[member.Member],
     starts: List[u64],
     i: u64,
@@ -231,11 +310,11 @@ fn patches(
     let mut out: List[u32] = list.new()
     for r in 0u64 .. list.len(m.refs) {
         let x = m.refs[r]
-        let s = resolve(members, starts, x, i, r)?
+        let s = destination(idx, members, starts, i, r)?
         let base = starts[i] + m.sections[x.section].start
         if m.header.target == member.Aarch64Linux {
-            let code = member.section_bytes(m, x.section)
-            list.push(mut out, patch_word(code, x, base + x.insn, s, i, r)?)
+            let word: u32 = list.word_le(m.bytes, m.sections[x.section].start + x.field)
+            list.push(mut out, patch_word(word, x, base + x.insn, s, i, r)?)
             continue
         }
         let at = base
@@ -249,7 +328,9 @@ fn patches(
         let Some(pc): Option[i64] = int.try_narrow(at) else {
             return Error(Range(index: i, reference: r))
         }
-        let v = target + x.addend - pc
+        let Some(v) = int.checked_add(target - pc, x.addend) else {
+            return Error(Range(index: i, reference: r))
+        }
         let Some(narrow): Option[i32] = int.try_narrow(v) else {
             return Error(Range(index: i, reference: r))
         }
@@ -271,39 +352,19 @@ fn write_patched(
     let m = view members[i]
     let start = starts[i]
     let width = cells[i] * plan.cell
-    for k in 0u64 .. width {
-        image[start + k] = plan.fill
-    }
+    list.fill_slice(mut image, start, width, plan.fill)
     for k in 0u64 .. list.len(m.sections) {
         let sec = m.sections[k]
-        for j in 0u64 .. sec.len {
-            image[start + sec.start + j] = m.bytes[sec.start + j]
-        }
-        for j in sec.len .. sec.len + sec.zero {
-            image[start + sec.start + j] = 0
-        }
+        let data = list.slice(m.bytes, sec.start, sec.start + sec.len)
+        list.copy_from_slice(mut image, start + sec.start, data)
+        list.fill_slice(mut image, start + sec.start + sec.len, sec.zero, 0)
     }
     for r in 0u64 .. list.len(values) {
         let x = m.refs[r]
         let v = values[r]
         let at = start + m.sections[x.section].start + x.field
-        for k in 0u64 .. x.width {
-            image[at + k] = int.truncate(v >> int.narrow(k * 8))
-        }
+        list.set_word_le(mut image, at, v)
     }
-}
-
-fn write(
-    mut image: List[u8],
-    plan: Plan,
-    members: List[member.Member],
-    starts: List[u64],
-    cells: List[u64],
-    i: u64,
-) -> Result[(), LinkFault] {
-    let values = patches(members, starts, i)?
-    write_patched(mut image, plan, members, starts, cells, i, values)
-    Ok(())
 }
 
 // Place `members` in order and patch every reference.
@@ -314,10 +375,28 @@ pub fn link(plan: Plan, members: List[member.Member]) -> Result[Link, LinkFault]
     if n > 0 {
         list.fill(mut image, starts[n - 1] + cells[n - 1] * plan.cell, plan.fill)
     }
+    let mut symbols: Map[member.Symbol, u64] = map.new()
+    let mut idx = definitions(members, mut symbols)
+    let mut work = Work(lookups: 0, incoming: 0, patches: 0)
     for i in 0u64 .. n {
-        write(mut image, plan, members, starts, cells, i)?
+        list.push(mut idx.first, list.len(idx.edges))
+        for r in 0u64 .. list.len(members[i].refs) {
+            let slot = lookup(symbols, members[i].refs[r].target, mut work)
+            connect(mut idx, i, slot)
+        }
+        let values = patches(idx, members, starts, i)?
+        work.patches += list.len(values)
+        write_patched(mut image, plan, members, starts, cells, i, values)
     }
-    Ok(Link(plan: plan, starts: starts, cells: cells, members: clone(members), image: image))
+    Ok(Link(
+        plan: plan,
+        starts: starts,
+        cells: cells,
+        members: clone(members),
+        image: take image,
+        index: take idx,
+        work: work,
+    ))
 }
 
 fn relink_cause(prev: Link, plan: Plan, members: List[member.Member]) -> Option[RelinkCause] {
@@ -382,7 +461,103 @@ fn same_sections(a: member.Member, b: member.Member) -> bool {
     true
 }
 
+fn topology_changed(prev: Link, members: List[member.Member]) -> bool {
+    for i in 0u64 .. list.len(members) {
+        let a = view prev.members[i]
+        let b = view members[i]
+        if list.len(a.defs) != list.len(b.defs) || list.len(a.refs) != list.len(b.refs) {
+            return true
+        }
+        for d in 0u64 .. list.len(a.defs) {
+            if a.defs[d].symbol != b.defs[d].symbol {
+                return true
+            }
+        }
+        for r in 0u64 .. list.len(a.refs) {
+            if a.refs[r].target != b.refs[r].target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn reindex(
+    prev: Link,
+    members: List[member.Member],
+    mut remap: List[u64],
+    mut work: Work,
+) -> Index {
+    let mut symbols: Map[member.Symbol, u64] = map.new()
+    let mut idx = definitions(members, mut symbols)
+    for k in 0u64 .. list.len(prev.index.bindings) {
+        let b = prev.index.bindings[k]
+        if b.incoming == 0 {
+            list.push(mut remap, list.len(idx.bindings))
+            continue
+        }
+        let symbol = prev.members[b.owner].defs[b.definition].symbol
+        list.push(mut remap, lookup(symbols, symbol, mut work))
+    }
+    for i in 0u64 .. list.len(members) {
+        list.push(mut idx.first, list.len(idx.edges))
+        let old = view prev.members[i].refs
+        let refs = view members[i].refs
+        for r in 0u64 .. list.len(refs) {
+            let slot = if r < list.len(old) && old[r].target == refs[r].target {
+                remap[target_slot(prev.index, i, r)]
+            } else {
+                lookup(symbols, refs[r].target, mut work)
+            }
+            connect(mut idx, i, slot)
+        }
+    }
+    take idx
+}
+
+fn dirty_callers(
+    prev: Link,
+    members: List[member.Member],
+    starts: List[u64],
+    idx: Index,
+    remap: List[u64],
+    mut work: Work,
+) -> List[bool] {
+    let mut dirty: List[bool] = list.new()
+    list.fill(mut dirty, list.len(members), false)
+    for k in 0u64 .. list.len(prev.index.bindings) {
+        let old = prev.index.bindings[k]
+        let mut at = old.incoming
+        if at == 0 {
+            continue
+        }
+        let slot = if list.len(remap) == 0 {
+            k
+        } else {
+            remap[k]
+        }
+        if slot < list.len(idx.bindings) {
+            let b = idx.bindings[slot]
+            if !b.ambiguous
+                && members[b.owner].defs[b.definition].role
+                    == prev.members[old.owner].defs[old.definition].role
+                && address(b, members, starts) == address(old, prev.members, prev.starts) {
+                continue
+            }
+        }
+        while at != 0 {
+            let edge = prev.index.edges[at - 1]
+            dirty[edge.caller] = true
+            work.incoming += 1
+            at = edge.next
+        }
+    }
+    take dirty
+}
+
 fn member_cause(
+    idx: Index,
+    dirty: bool,
     prev: Link,
     members: List[member.Member],
     starts: List[u64],
@@ -406,9 +581,13 @@ fn member_cause(
     if old.refs != new.refs {
         return Ok(ReferencesChanged)
     }
+    if !dirty {
+        return Ok(Unchanged)
+    }
     for r in 0u64 .. list.len(new.refs) {
-        let was = resolve(prev.members, prev.starts, new.refs[r], i, r)?
-        let now = resolve(members, starts, new.refs[r], i, r)?
+        let b = prev.index.bindings[target_slot(prev.index, i, r)]
+        let was = address(b, prev.members, prev.starts)
+        let now = destination(idx, members, starts, i, r)?
         if was != now {
             return Ok(ReferenceTargetMoved(
                 reference: r,
@@ -434,21 +613,35 @@ pub fn repair_in_place(
     }
     let (starts, cells) = place(plan, members)?
     let n = list.len(members)
-    let mut causes: List[MemberCause] = list.new()
-    let mut rewritten = 0u64
-    for i in 0u64 .. n {
-        let cause = member_cause(prev, members, starts, cells, i)?
-        if cause != Unchanged {
-            rewritten += 1
-        }
-        list.push(mut causes, cause)
+    let mut work = Work(lookups: 0, incoming: 0, patches: 0)
+    let mut remap: List[u64] = list.new()
+    let replacement = if topology_changed(prev, members) {
+        Some(reindex(prev, members, mut remap, mut work))
+    } else {
+        None
     }
-    let mut patched: List[List[u32]] = list.new()
-    for i in 0u64 .. n {
-        if causes[i] != Unchanged {
-            list.push(mut patched, patches(members, starts, i)?)
+    let (causes, patched) = {
+        let idx = match view replacement {
+            Some(next) => view next,
+            None => view prev.index,
         }
+        let dirty = dirty_callers(prev, members, starts, idx, remap, mut work)
+        let mut causes: List[MemberCause] = list.new()
+        for i in 0u64 .. n {
+            let cause = member_cause(idx, dirty[i], prev, members, starts, cells, i)?
+            list.push(mut causes, cause)
+        }
+        let mut patched: List[List[u32]] = list.new()
+        for i in 0u64 .. n {
+            if causes[i] != Unchanged {
+                let values = patches(idx, members, starts, i)?
+                work.patches += list.len(values)
+                list.push(mut patched, take values)
+            }
+        }
+        (take causes, take patched)
     }
+    let rewritten = list.len(patched)
     let size: u64 = if n == 0 {
         0
     } else {
@@ -467,6 +660,10 @@ pub fn repair_in_place(
             p_idx += 1
         }
     }
+    if let Some(take next) = take replacement {
+        prev.index = take next
+    }
+    prev.work = work
     prev.plan = plan
     prev.starts = starts
     prev.cells = cells
