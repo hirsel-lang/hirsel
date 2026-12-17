@@ -303,14 +303,7 @@ fn csim_recovered(
         },
     }
     let n = list.len(st.history)
-    let mut found = n
-    for back in 0 .. n {
-        let i = n - 1 - back
-        if csim_world_equal(seen, st.history[i]) {
-            found = i
-            break
-        }
-    }
+    let found = csim_find_world(st, seen)
     if found == n || !csim_rollback_allowed(st.ev, found, st.floor, mark.seen) {
         let mut text = string.from(
             if found == n {
@@ -378,9 +371,9 @@ fn csim_commit(
     b: Branch,
     rows: Table[u64, Bytes],
     edits: List[(u64, Option[u8])],
-) -> Result[Option[Ticket], Error] waits {
+) -> Result[Outcome[(), Error], Error] waits {
     let job = CsimTx(table: clone(rows), edits: clone(edits))
-    let outcome = run_on(
+    run_on(
         mut db,
         b,
         Some(CSIM_TX_STEPS),
@@ -396,11 +389,36 @@ fn csim_commit(
             }
             Ok(())
         },
-    )?
-    match outcome {
-        Committed(done) => Ok(Some(done.ticket)),
-        _ => Ok(None),
+    )
+}
+
+fn csim_apply(
+    mut db: Db,
+    mut st: CsimState,
+    take answer: Result[Outcome[(), Error], Error],
+    take after: CsimWorld,
+    sync: bool,
+) -> Result[CsimNext, String] waits {
+    let ticket = match take answer {
+        Ok(Committed(done)) => done.ticket,
+        Ok(
+            Aborted(Undone(value: take e, ticket: None)),
+        ) => return csim_error(mut st, "run body", e, None),
+        Ok(Aborted(_)) => return Error(csim_fail(st, "plain run kept an abort reply")),
+        Ok(Refused(_)) => return Error(csim_fail(st, "run refused")),
+        Ok(Failed(_)) => return Error(csim_fail(st, "run failed")),
+        Ok(Stopped(_)) => return Error(csim_fail(st, "run exhausted its step budget")),
+        // Backpressure can fail after append, before the caller gets its ticket.
+        Error(e) => return csim_error(mut st, "run", e, Some(take after)),
     }
+    csim_record(mut st, take after)
+    if sync {
+        if let Error(e) = durable(mut db, ticket) {
+            return csim_error(mut st, "durable", e, None)
+        }
+        csim_ack(mut st)
+    }
+    Ok(Go)
 }
 
 // The head a step's argument selects, by the reference's fixed order.
@@ -453,19 +471,8 @@ fn csim_step(
                     }
                 },
             )
-            let tk = match csim_commit(mut db, handle, rows, edits) {
-                Ok(Some(t)) => t,
-                Ok(None) => return csim_error(mut st, "run", Io(Closed), Some(take after)),
-                Error(e) => return csim_error(mut st, "run", e, Some(take after)),
-            }
-            csim_record(mut st, take after)
-            if op == CS_DURABLE {
-                if let Error(e) = durable(mut db, tk) {
-                    return csim_error(mut st, "durable", e, None)
-                }
-                csim_ack(mut st)
-            }
-            Ok(Go)
+            let answer = csim_commit(mut db, handle, rows, edits)
+            csim_apply(mut db, mut st, take answer, take after, op == CS_DURABLE)
         },
         op if op == CS_CUT => {
             for _ in 0u64 .. 1 + a % 3 {
@@ -829,10 +836,10 @@ fn csim_backup(
         },
     )
     let main_handle = main_branch(db)
-    match csim_commit(mut db, main_handle, rows, edits) {
-        Ok(Some(_)) => csim_record(mut st, take after),
-        Ok(None) => return csim_error(mut st, "run", Io(Closed), Some(take after)),
-        Error(e) => return csim_error(mut st, "run", e, Some(take after)),
+    let answer = csim_commit(mut db, main_handle, rows, edits)
+    let next = csim_apply(mut db, mut st, take answer, take after, false)?
+    if !csim_go(next) {
+        return Ok(next)
     }
     csim_wait_submitted(db)?
     let copy_result = export_copy(take job)
@@ -926,33 +933,12 @@ fn csim_run_outcomes(
         || std.sim.world.swarm_on(s, Misdirect)
         || std.sim.world.swarm_on(s, LostWrite)
         || std.sim.world.swarm_on(s, Rot)
-    let mut st = CsimState(
-        history: list.new(),
-        held: list.new(),
-        tiered: 0,
+    let mut st = csim_start(
+        int.widen(plan.options.group_commits),
         write_faults,
-        damage_seen: false,
-        tap: None,
-        ev: csim_evidence(int.widen(plan.options.group_commits)),
-        floor: 0,
-        tiered_names: map.new(),
-        faulted: false,
-        stats: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        at: 0,
-        note: string.new(),
-        outcomes: [0, 0, 0, 0, 0, 0],
-        cut: false,
-        trace: take retention,
-        replay: if record {
-            Some(string.from("crash sim trace world=\(world_seed)"))
-        } else {
-            None
-        },
-        d6_receipts: list.new(),
-        last_fault: None,
-        kill_fired: None,
-        kill_target: None,
-        kill_triggered: false,
+        take retention,
+        record,
+        world_seed,
     )
     let mut kill_rng = std.rand.new(world_seed, 4242)
     let mut ctrl_plan = match view script_opt {
@@ -964,7 +950,6 @@ fn csim_run_outcomes(
     let mut op_counts: Inline[u64, 17] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     let mut barrier_counts: Inline[u64, 17] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     let mut sync_dir_counts: Inline[u64, 17] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    list.push(mut st.history, csim_empty())
     // A clean setup mount: the store directory and the one table.
     let (
         clean,

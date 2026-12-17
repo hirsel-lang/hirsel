@@ -992,3 +992,121 @@ fn seq_restore_case(tasks: Tasks, root: Dir, c: Clock, r: Random) -> Result[(), 
     let _ = trim_law_receipt(take exhausted)?
     close(take reopened)
 }
+
+fn oc_candidate(st: CsimState, w: CsimWorld) -> bool {
+    let found = csim_find_world(st, w)
+    found < list.len(st.history) && csim_rollback_allowed(st.ev, found, st.floor, 0)
+}
+
+fn oc_run_answers(tasks: Tasks, c: Clock, r: Random, leased: bool) -> Result[(), String] waits {
+    let (tx, rx): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(64)
+    let mut plan = std.sim.world.plan(10)
+    std.sim.world.script(mut plan, 0, Eio)
+    let (
+        d,
+        server,
+    ) = sim_disk_mount_tapped(tasks, c, std.sim.fs.new(), take plan, 4194304, Some(take tx))
+    let Error(Other(5)) = host.open(d, "probe", Read) else {
+        return Error("missing delivered Eio")
+    }
+    let mut st = csim_start(1, false, None, false, 10)
+    st.tap = Some(take rx)
+    csim_drain(mut st)
+    assert(csim_io_excused(st.ev, Io(Other(5))))
+    let opts = law_small_directory_options(true)
+    let source = disk_test_directory(d)
+    let mut db = open_funded(tasks, source, c, r, opts) ?=> |e| csim_error_name(e)
+    let rows = csim_schema(mut db) ?=> |e| csim_error_name(e)
+    let target = disk_test_directory(d)
+    let nonce = exit_attempt(17)
+    let job = if leased {
+        Some(begin_backup(mut db, target, clone(nonce)) ?=> |e| csim_deploy_name(e))
+    } else {
+        None
+    }
+    let main = main_branch(db)
+    let before = csim_empty()
+    let mut after = csim_empty()
+    map.update(
+        mut after.heads,
+        "",
+        scoped fn(mut head: Map[u64, u8]) {
+            map.insert(mut head, 7, 42)
+        },
+    )
+    for mode in 0u64 .. 5 {
+        let steps = if mode == 4 {
+            1u64
+        } else {
+            CSIM_TX_STEPS
+        }
+        let answer = run_on(
+            mut db,
+            main,
+            Some(steps),
+            (copy_env(rows), mode),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[(), Error] {
+                put(mut tx, env.0, 7, csim_value(7, 42))?
+                match env.1 {
+                    0 => Error(Io(Other(5))),
+                    1 => Error(Corrupt(Fault(file: "j-7", offset: 0, why: Checksum))),
+                    2 => {
+                        body_capacity(mut tx, Capacity(requested: 2, available: 1))
+                        Ok(())
+                    },
+                    3 => fail("rollback"),
+                    _ => Ok(()),
+                }
+            },
+        )
+        match (mode, view answer) {
+            (0, Ok(Aborted(Undone(value: Io(Other(5)), ..))))
+                | (1, Ok(Aborted(Undone(value: Corrupt(_), ..))))
+                | (2, Ok(Refused(Allocation(_))))
+                | (3, Ok(Failed(Raised(_))))
+                | (4, Ok(Stopped(_))) => (),
+            _ => return Error("run did not reach rollback outcome \(mode)"),
+        }
+        let judged = csim_apply(mut db, mut st, take answer, clone(after), false)
+        match (mode, judged) {
+            (0, Ok(Crash)) => (),
+            (1, Error(text)) if string.contains(text, "Corrupt(j-7)") => (),
+            (2, Error(text)) if string.contains(text, "refused") => (),
+            (3, Error(text)) if string.contains(text, "failed") => (),
+            (4, Error(text)) if string.contains(text, "step budget") => (),
+            _ => return Error("wrong verdict for rollback outcome \(mode)"),
+        }
+        assert(oc_candidate(st, before) && !oc_candidate(st, after))
+        assert(csim_world_equal(csim_observe(db, rows) ?=> |_| "cannot observe rollback", before))
+    }
+    let edits: List[(u64, Option[u8])] = [(7, Some(42))]
+    let answer = csim_commit(mut db, main, rows, edits)
+    let Ok(Committed(done)) = view answer else {
+        return Error("positive control failed to append")
+    }
+    let ticket = done.ticket
+    let Crash = csim_apply(mut db, mut st, Error(Io(Other(5))), clone(after), false)? else {
+        return Error("lost reply did not crash")
+    }
+    assert(oc_candidate(st, before) && oc_candidate(st, after))
+    durable(mut db, ticket) ?=> |e| csim_error_name(e)
+    csim_ack(mut st)
+    assert(!oc_candidate(st, before) && oc_candidate(st, after))
+    assert(csim_world_equal(csim_observe(db, rows) ?=> |_| "cannot observe commit", after))
+    if let Some(take copying) = take job {
+        let _ = export_copy(take copying) ?=> |e| csim_deploy_name(e)
+        release_export(mut db, nonce)
+    }
+    close(take db) ?=> |e| csim_error_name(e)
+    drop(take source)
+    drop(take target)
+    let image = sim_disk_unmount(take d, take server)
+    assert(std.sim.fs.receipts_dropped(image) == 0)
+    Ok(())
+}
+
+@test
+fn test_csim_commit_answers(tasks: Tasks, c: Clock, r: Random) -> Result[(), String] waits {
+    oc_run_answers(tasks, c, r, false)?
+    oc_run_answers(tasks, c, r, true)
+}
