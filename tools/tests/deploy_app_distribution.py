@@ -245,6 +245,10 @@ def lifecycle(hirsel, work, env, data, phase):
     addresses = data["addresses"]
     groups = data.setdefault("groups", {})
     stores = data.setdefault("stores", {})
+    consent = work / "check-consent"
+    if phase == "personal":
+        source = shutil.copytree(FIXTURE_ROOT / "consent", work / "consent")
+        run_cli(hirsel, env, "build", source, "--offline", "--backend", "cranelift", "-o", consent, cwd=work)
 
     def run(*args, expected=0):
         return run_json(hirsel, env, *args, "--json", expected_code=expected)
@@ -327,8 +331,17 @@ def lifecycle(hirsel, work, env, data, phase):
             stdout, stderr = run_cli(hirsel, env, "call", *target("api"), "--allow", previous,
                                      *invoke, expected_code=2)
             assert not stdout and "stale or foreign application selection" in stderr
-        result = run_json(hirsel, env, "call", *target("api"), "--allow", selection, *invoke)
+        operation = os.urandom(16).hex()
+        result = run_json(hirsel, env, "call", *target("api"), "--allow", selection,
+                          "--request-id", operation, *invoke)
         assert result["tag"] == "Returned" and result["value"] == 14, result
+        authority, encoded = selection.split("/")
+        assert authority == page["authority"] and len(authority) == 32
+        receipts = Path(env["XDG_STATE_HOME"]) / "hirsel/operations"
+        issued = json.loads((receipts / f"call-{authority}-{operation}.issued").read_text())
+        assert isinstance(issued, list) and len(bytes(issued)) == 16
+        if phase == "personal":
+            subprocess.run([consent, authority[:16], authority[16:], encoded], cwd=state, env=env, check=True)
         request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
         for approved in (False, True):
             allow = ["--allow", selection] if approved else []

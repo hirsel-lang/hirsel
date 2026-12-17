@@ -62,35 +62,61 @@ fn approved<'a>(
 }
 
 fn start(host: &Target, selections: &[AppSelection]) -> Result<AppGrant, Error> {
+    open_session(selections, |question| ask(host, question))
+}
+
+fn open_session(
+    selections: &[AppSelection],
+    mut exchange: impl FnMut(Ask) -> Result<Answer, Error>,
+) -> Result<AppGrant, Error> {
     let until_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?
         .checked_add(300_000)
         .ok_or("session deadline overflow")?;
-    let Answer::AppGrant(grant) = ask(host, Ask::AppSession(until_ms))? else {
+    let Answer::AppGrant(grant) = exchange(Ask::AppSession(until_ms))? else {
         return Err("missing App session".into());
     };
-    let edit = AppConsentEdit {
-        edit: random::<16>()?.to_vec(),
-        expected: 0,
-        set: random::<16>()?.to_vec(),
-        selections: selections.to_vec(),
-    };
     let consent = (|| -> Result<(), Error> {
-        let Answer::AppConsent(initial) = ask(host, Ask::AppConsent(grant.clone()))? else {
+        let Answer::AppConsent(initial) = exchange(Ask::AppConsent(grant.clone()))? else {
             return Err("missing App consent".into());
         };
         if initial.revision != 0 || !initial.sets.is_empty() || grant.until_ms != until_ms {
             return Err("expected an empty new session".into());
         }
+        let set = random::<16>()?.to_vec();
+        let edit = AppConsentEdit {
+            edit: random::<16>()?.to_vec(),
+            expected: initial.revision,
+            set: set.clone(),
+            selections: selections.to_vec(),
+        };
         if !matches!(
-            ask(host, Ask::AppConsentEdit(grant.clone(), edit))?,
+            exchange(Ask::AppConsentEdit(grant.clone(), edit))?,
             Answer::AppConsentEdited(1)
         ) {
             return Err("unexpected consent revision".into());
         }
+        let Answer::AppConsent(current) = exchange(Ask::AppConsent(grant.clone()))? else {
+            return Err("missing App consent readback".into());
+        };
+        let [saved] = current.sets.as_slice() else {
+            return Err("expected one App consent set".into());
+        };
+        let ordered = |rows: &[AppSelection]| {
+            let mut keys = rows.iter().map(Wire::encode).collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys
+        };
+        if current.revision != 1
+            || saved.set != set
+            || saved.selections.len() != selections.len()
+            || ordered(&saved.selections) != ordered(selections)
+        {
+            return Err("App consent readback differs from the approved selections".into());
+        }
         Ok(())
     })();
     if let Err(e) = consent {
-        let _ = ask(host, Ask::AppEnd(grant));
+        let _ = exchange(Ask::AppEnd(grant));
         return Err(e);
     }
     Ok(grant)
@@ -561,6 +587,89 @@ mod tests {
             panic!()
         };
         assert_eq!(req.options.len(), 5);
+    }
+
+    #[test]
+    fn consent_readback_matches_the_exact_set_before_use() {
+        use hirsel_cli_launcher::operator::{AppConsent, AppConsentSet};
+        let current = page();
+        let list = describe(17, current.clone()).unwrap();
+        let (one, _) = approved(
+            &current,
+            17,
+            list["offers"][0]["selection"].as_str().unwrap(),
+        )
+        .unwrap();
+        let mut two = one.clone();
+        two.key = "other".into();
+        let wanted = [one, two];
+        for case in [
+            "reordered",
+            "revision",
+            "set",
+            "scope",
+            "duplicate",
+            "extra",
+            "lost",
+        ] {
+            let mut session = None;
+            let mut state = AppConsent {
+                revision: 0,
+                sets: vec![],
+            };
+            let mut ended = false;
+            let result = open_session(&wanted, |ask| {
+                Ok(match ask {
+                    Ask::AppSession(until_ms) => {
+                        let grant = AppGrant {
+                            issuer: vec![0; 16],
+                            caller: vec![1; 16],
+                            grant: vec![2; 16],
+                            session: vec![3; 16],
+                            until_ms,
+                        };
+                        session = Some(grant.clone());
+                        Answer::AppGrant(grant)
+                    }
+                    Ask::AppConsent(grant) => {
+                        assert_eq!(session.as_ref(), Some(&grant));
+                        if case == "lost" && state.revision == 1 {
+                            return Err("unavailable".into());
+                        }
+                        Answer::AppConsent(state.clone())
+                    }
+                    Ask::AppConsentEdit(grant, edit) => {
+                        assert_eq!(session.as_ref(), Some(&grant));
+                        assert_eq!(edit.expected, state.revision);
+                        assert_eq!(edit.selections, wanted);
+                        let mut row = AppConsentSet {
+                            set: edit.set,
+                            selections: edit.selections,
+                        };
+                        row.selections.reverse();
+                        state.revision = 1;
+                        match case {
+                            "revision" => state.revision += 1,
+                            "set" => row.set[0] ^= 1,
+                            "scope" => row.selections[0].scope.generation += 1,
+                            "duplicate" => row.selections[0] = wanted[0].clone(),
+                            "extra" => state.sets.push(row.clone()),
+                            _ => (),
+                        }
+                        state.sets.push(row);
+                        Answer::AppConsentEdited(1)
+                    }
+                    Ask::AppEnd(grant) => {
+                        assert_eq!(session.as_ref(), Some(&grant));
+                        ended = true;
+                        Answer::AppAccepted
+                    }
+                    _ => panic!("unexpected operator request"),
+                })
+            });
+            assert_eq!(result.is_ok(), case == "reordered", "{case}");
+            assert_eq!(ended, case != "reordered", "{case}");
+        }
     }
 
     #[test]
