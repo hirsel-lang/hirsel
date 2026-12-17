@@ -93,6 +93,12 @@ fn startup_projection_checks_the_scoped_installed_provider() {
         Some(DevProvider::Wire)
     ));
     assert!(startup.supply.input_kinds().is_empty());
+    check_frozen_wire_binding(
+        &CodeStore::new(dir.path().join("code")),
+        &release,
+        &mut export,
+        &startup,
+    );
     assert!(
         export
             .units
@@ -169,6 +175,139 @@ fn startup_projection_checks_the_scoped_installed_provider() {
         dev_config::project(release.recipe(), &export, &source),
         Err(NativeStop::Entry(why)) if why == "missing checked startup provider"
     ));
+}
+
+fn wire_edits(original: &dev_config::StartupPlan) -> Vec<(&'static str, dev_config::StartupPlan)> {
+    use dev_config::StartupPlan;
+    fn rename(identity: &mut [u8]) {
+        let name = b"dev_fixture_";
+        let at = identity
+            .windows(name.len())
+            .position(|w| w == name)
+            .unwrap();
+        identity[at] = b'e';
+    }
+
+    let mut cases = Vec::new();
+    for triggers in [false, true] {
+        let mut case = |field, edit: fn(&mut dev_config::ClosedPlan)| {
+            let mut plan = original.clone();
+            let StartupPlan::HasArg { yes, no, .. } = &mut plan else {
+                unreachable!()
+            };
+            edit(if triggers { no } else { yes });
+            cases.push((field, plan));
+        };
+        case("verifier", |p| {
+            rename(&mut p.wire.as_mut().unwrap().identities[0])
+        });
+        case("bind_bytes", |p| p.wire.as_mut().unwrap().limits[0].1 += 1);
+        case("bind_steps", |p| p.wire.as_mut().unwrap().limits[1].1 += 1);
+        case("Bind identity", |p| {
+            rename(&mut p.bind.as_mut().unwrap().identity)
+        });
+        case("Bind bytes", |p| p.bind.as_mut().unwrap().mint_bytes += 1);
+        case("Bind steps", |p| p.bind.as_mut().unwrap().mint_steps += 1);
+        if triggers {
+            case("Attempt identity", |p| {
+                rename(&mut p.attempt.as_mut().unwrap().identity)
+            });
+            case("Attempt bytes", |p| {
+                p.attempt.as_mut().unwrap().mint_bytes += 1
+            });
+            case("Attempt steps", |p| {
+                p.attempt.as_mut().unwrap().mint_steps += 1
+            });
+            case("granted trigger schema", |p| {
+                let row = &mut p.triggers.as_mut().unwrap().entries[0];
+                assert!(row.granted);
+                assert_eq!(row.schema, [3, 0, 0, 0, 0, 6]); // u64
+                row.schema[5] = 7; // i8
+            });
+        }
+    }
+    cases
+}
+
+fn check_frozen_wire_binding(
+    store: &CodeStore,
+    release: &VerifiedRelease,
+    export: &mut ExportClosure<()>,
+    startup: &dev_config::Startup,
+) {
+    use dev_config::{DevConfigRefusal, DevProvider, Startup, StartupPlan, verify_config_digest};
+    let source = release.source();
+    let id = Identity::plain(DefPath::from_full("runner@1/runner/dev_fixture_startup").unwrap());
+    let original = export.units[&id].code;
+    let literal = source.read_module(&original).unwrap();
+    let ty = literal.signatures[literal.functions[0].signature.index()]
+        .dest
+        .unwrap();
+    let hash = literal.closure(ty).hash;
+    let bytes = literal.statics[0].literal_bytes().unwrap();
+    let pinned = startup.binding;
+    verify_config_digest(hash, pinned.config, bytes).unwrap();
+    let listed = ObjectRef {
+        hash: release.root(),
+        len: release.recipe_bytes().len() as u64,
+    };
+    let budget = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
+    let compiler = hirsel_compiler_id::IDENTITY;
+    let (_, annex) = read_serve_entry(store, release.recipe(), budget).unwrap();
+    let launch = retained_launch_plan(release.recipe(), &annex, compiler).unwrap();
+    let read = |binding| Startup::read_packed(store, listed, budget, compiler, &launch, binding);
+    assert_eq!(read(pinned).unwrap().plan, startup.plan);
+    let mismatch = DevConfigRefusal::InvalidEvaluation(
+        "startup configuration bytes do not match pinned digest".into(),
+    );
+
+    // Locate each one-byte edit by its decoded meaning, independent of wire offsets.
+    let mut cases = wire_edits(&startup.plan);
+    for at in 0..bytes.len() {
+        let mut changed = bytes.to_vec();
+        changed[at] = changed[at].wrapping_add(1);
+        let Ok(plan) = StartupPlan::decode(&changed) else {
+            continue;
+        };
+        let Some(index) = cases.iter().position(|(_, expected)| *expected == plan) else {
+            continue;
+        };
+        let (field, expected) = cases.swap_remove(index);
+        assert!(
+            matches!(expected.dev_provider(), Some(DevProvider::Wire)),
+            "{field}"
+        );
+        let mut module = literal.clone();
+        dev_config::frozen::install(&mut module, FuncId(0), changed.clone());
+        let body = normal::encode(&module, FuncId(0));
+        let code = &mut export.units.get_mut(&id).unwrap().code;
+        code.body = store.put(ObjectKind::Body, &body.bytes).unwrap();
+        code.pack = None;
+        let projected = dev_config::project(release.recipe(), export, &source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(projected.plan, expected, "{field}");
+        let config = projected.binding.config;
+        assert_ne!(config, pinned.config, "{field}");
+        assert_eq!(
+            projected.binding,
+            hirsel_mod::DevBinding { config, ..pinned },
+            "{field}"
+        );
+        verify_config_digest(hash, config, &changed).unwrap();
+        assert_eq!(
+            verify_config_digest(hash, pinned.config, &changed),
+            Err(mismatch.clone()),
+            "{field}"
+        );
+        assert_eq!(
+            read(projected.binding).err(),
+            Some(format!("entry: {mismatch}")),
+            "{field}"
+        );
+    }
+    assert!(cases.is_empty(), "unexercised Wire edits: {cases:?}");
+    export.units.get_mut(&id).unwrap().code = original;
 }
 
 #[test]
