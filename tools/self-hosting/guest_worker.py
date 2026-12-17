@@ -155,6 +155,7 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
 def run_laws(root, hirsel):
     """Run hirsel test against the projected worker and its actual provider inventory."""
     cases = (
+        "local/hirsel_compiler@0/laws/guest_archive_selects_split_module_and_locates_the_declaring_file",
         "local/hirsel_compiler@0/laws/guest_archive_rebuilds_the_canonical_head",
         "local/hirsel_compiler@0/laws/guest_archive_rejects_bad_submissions_in_order",
         "local/hirsel_compiler@0/laws/guest_archive_preserves_dependencies_modules_and_assets",
