@@ -1,18 +1,45 @@
-fn submit(mut db: store.Db, h: Handles, take request: Work) -> String waits {
+fn submit(mut db: store.Db, h: Handles, request: Work) -> Result[String, String] waits {
     let written = result
         .unwrap(store.run(
         mut db,
         None,
-        (clone(h), take request),
+        (clone(h), clone(request)),
         fn(mut tx: store.Tx, env: (Handles, Work)) -> Result[String, String] {
             apply_work(mut tx, env.0, store.Caller(issuer: 0u8, subject: b"local"), clone(env.1))
         },
     ))
-    let Committed(store.Done(value: take answer, ticket, ..)) = take written else {
-        fail("work did not commit")
+    match take written {
+        Committed(store.Done(value: take answer, ticket, ..)) => {
+            result.unwrap(store.durable(mut db, ticket))
+            Ok(take answer)
+        },
+        Aborted(store.Undone(value: take why, ..)) => Error(take why),
+        _ => fail("work did not complete"),
     }
-    result.unwrap(store.durable(mut db, ticket))
-    take answer
+}
+
+fn check_history(db: store.Db, h: Handles) waits {
+    let read = result.unwrap(store.reader(db))
+    let snap = store.snapshot(db)
+    assert(result.unwrap(store.count_at(read, snap, h.decisions, Unbounded, Unbounded)) == 3)
+    for (
+        id,
+        work,
+        expected,
+        outcome,
+    ) in [
+        ("write", "blue", 0u64, "accepted"),
+        ("stale", "green", 0u64, "refused"),
+        ("same", "blue", 1u64, "no_effect"),
+    ] {
+        let row = option.unwrap(result.unwrap(store.get(read, snap, h.decisions, id)))
+        assert(row.attempt == id && row.work == work)
+        assert(row.expected == expected && row.outcome == outcome)
+    }
+    assert(result.unwrap(store.cell_get(read, snap, h.sequence)) == Some(1u64))
+    assert(result.unwrap(store.count_at(read, snap, h.effects, Unbounded, Unbounded)) == 1)
+    let effect = option.unwrap(result.unwrap(store.get(read, snap, h.effects, 1u64)))
+    assert(effect.attempt == "write" && effect.work == "blue" && effect.effect == "applied")
 }
 
 @test
@@ -21,13 +48,23 @@ fn holder_outcomes(root: Dir, clock: Clock, random: Random, tasks: Tasks) waits 
     let mut db = result.unwrap(store.open(tasks, root, clock, random, options))
     let h = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
     let first = Work(attempt: "write", work: "blue", expected: 0)
-    assert(submit(mut db, h, clone(first)) == "accepted")
-    assert(submit(mut db, h, Work(attempt: "stale", work: "green", expected: 0)) == "refused")
-    assert(submit(mut db, h, Work(attempt: "same", work: "blue", expected: 1)) == "no_effect")
+    let stale = Work(attempt: "stale", work: "green", expected: 0)
+    let same = Work(attempt: "same", work: "blue", expected: 1)
+    assert(submit(mut db, h, first) == Ok("accepted"))
+    assert(submit(mut db, h, stale) == Ok("refused"))
+    assert(submit(mut db, h, same) == Ok("no_effect"))
     result.unwrap(store.close(take db))
     let reopened = store.writer_opening(Directory, 268435456, store.default_settings())
     let mut live = result.unwrap(store.open(tasks, root, clock, random, reopened))
     let restored = result.unwrap(store.bind_declaration(mut live, Open, schema))
-    assert(submit(mut live, restored, take first) == "accepted")
+    check_history(live, restored)
+    assert(submit(mut live, restored, first) == Ok("accepted"))
+    assert(submit(mut live, restored, stale) == Ok("refused"))
+    assert(submit(mut live, restored, same) == Ok("no_effect"))
+    let changed = Work(attempt: "same", work: "green", expected: 1)
+    let retried = Work(attempt: "stale", work: "green", expected: 1)
+    assert(submit(mut live, restored, changed) == Error("conflicting attempt"))
+    assert(submit(mut live, restored, retried) == Error("conflicting attempt"))
+    check_history(live, restored)
     result.unwrap(store.close(take live))
 }
