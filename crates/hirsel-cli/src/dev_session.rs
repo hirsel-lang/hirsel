@@ -83,6 +83,7 @@ pub(super) struct Releases {
     pub(super) identity: Option<[u8; 32]>,
     pub(super) sdk: BTreeMap<std::path::PathBuf, super::sdk_outputs::State>,
     switching: bool,
+    pub(super) unavailable: bool,
     sessions: Vec<Weak<Bell>>,
     key: Option<String>,
     calls: Option<super::calls::SharedCallRing>,
@@ -125,9 +126,14 @@ impl Releases {
     pub(super) fn publish(&mut self, release: Option<Release>) {
         self.identity = None;
         self.sdk.clear();
+        self.unavailable = false;
         self.active = release.map(Arc::new);
         self.switching = false;
         self.wake_sessions();
+    }
+
+    pub(super) fn unavailable(&mut self) {
+        self.unavailable = true;
     }
 
     pub(super) fn switching(&mut self, under_way: bool) {
@@ -475,6 +481,9 @@ pub(super) fn serve(
     channel: Option<DevChannel>,
     codec: Arc<Schema>,
 ) -> Result<(), Error> {
+    if current.lock().unwrap().unavailable {
+        return Ok(());
+    }
     if plain(&current) {
         return Ok(super::transport::relay_plain(stream, backend)?);
     }
@@ -524,6 +533,9 @@ fn serve_request(
     }
     let (joined, manifest, history) = {
         let releases = current.lock().unwrap();
+        if releases.unavailable {
+            return Ok(());
+        }
         (
             releases.active.clone(),
             incoming.manifest_request(releases.key.as_deref()),

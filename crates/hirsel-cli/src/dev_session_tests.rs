@@ -760,10 +760,20 @@ fn sse_ends_on_an_event_boundary_for_fixed_and_close_delimited_bodies() {
 
 #[test]
 fn call_ring_captures_wire_call_and_batch_outcome() {
+    wire_write(true);
+}
+
+#[test]
+fn uncertain_write_closes_without_rejoining_after_reopen() {
+    wire_write(false);
+}
+
+fn wire_write(reply: bool) {
     use super::calls::CallRing;
     use hirsel_client::protocol::{CallItem, Done, Server, StreamId};
     use std::sync::Mutex;
 
+    const UNIT_FP: u64 = 0x679b0e2adaf39430;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (relay, _) = listener.accept().unwrap();
@@ -773,8 +783,8 @@ fn call_ring_captures_wire_call_and_batch_outcome() {
     let v1 = describe_with(vec![exported(
         EntryKind::Transact,
         "pkg/main/put_row(v1)",
-        50,
-        60,
+        UNIT_FP,
+        UNIT_FP,
         Some(hirsel_sdk::Recovery::Unrecovered),
     )]);
     let ring = Arc::new(Mutex::new(CallRing::in_memory()));
@@ -803,8 +813,8 @@ fn call_ring_captures_wire_call_and_batch_outcome() {
     let hello = Frame::Hello(
         vec![Want {
             identity: entry_id("pkg/main/put_row(v1)"),
-            args_fp: 50,
-            result_fp: 60,
+            args_fp: UNIT_FP,
+            result_fp: UNIT_FP,
             recovery: Some(Recovery::Unrecovered),
         }],
         WindowWant {
@@ -842,8 +852,25 @@ fn call_ring_captures_wire_call_and_batch_outcome() {
         )],
         vec![],
     );
-    write_ws_frame(&mut client, true, 2, &encode(&call_frame).unwrap());
-    let _ = read_ws_frame(&mut place);
+    let write = encode(&call_frame).unwrap();
+    write_ws_frame(&mut client, true, 2, &write);
+    assert_eq!(read_ws_frame(&mut place), (2, write));
+    if !reply {
+        current.lock().unwrap().publish(None);
+        drop(place);
+        current.lock().unwrap().publish(Some(Release::Place(v1)));
+        assert_eq!(
+            read_ws_frame(&mut client),
+            (8, 1012u16.to_be_bytes().to_vec())
+        );
+        serving.join().unwrap().unwrap();
+        backend.set_nonblocking(true).unwrap();
+        assert_eq!(
+            backend.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        return;
+    }
 
     let batch = Frame::Batch(
         5,

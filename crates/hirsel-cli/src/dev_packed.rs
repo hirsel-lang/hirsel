@@ -64,7 +64,8 @@ pub(super) struct Stageable {
     pub(super) revision: Vec<u8>,
     pub(super) target: String,
     pub(super) schema: ContentHash,
-    /// The admitted image, until dev's launcher holds it.
+    /// Keep the admitted module pinned across reopens. Re-reading the generation
+    /// would repeat admission during the readiness wait and could pick up new bytes.
     pub(super) host: Option<crate::launcher::Image>,
 }
 
@@ -441,65 +442,6 @@ pub(super) fn class_slots(
 }
 
 impl<'a> Supervisor<'a> {
-    pub(super) fn reap(&mut self) -> Result<(), Error> {
-        let (packed_end, children) = self
-            .started(|packed, name| packed.reap(name))
-            .transpose()?
-            .unwrap_or_default();
-        control::announce_children(self.options.json, &children)?;
-        use crate::launcher::dev::ServingExit;
-        let ended = match self.active.as_mut() {
-            Some(super::Serving {
-                child: Some(child), ..
-            }) => child.exited()?.map(|status| ServingExit {
-                status,
-                store_error: None,
-            }),
-            Some(super::Serving { child: None, .. }) => packed_end,
-            None => None,
-        };
-        if let Some(exit) = ended {
-            let active = self.active.take().expect("exited Place");
-            let (store, version) = active.store();
-            drop(active.child);
-            self.stop_place()?;
-            if self.ended(exit, active.image.reference.number)? && !stopped() {
-                match self.try_reopen(active.image, store, version)? {
-                    Ok(()) => {
-                        let pid = self.serving_pid();
-                        self.lifecycle("Restarted", serde_json::json!({"pid":pid}))?;
-                    }
-                    Err(error) => {
-                        self.lifecycle("RestartFailed", serde_json::json!({"reason":error}))?
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Reports a child's exit and returns whether dev restarts it. A startup
-    /// refusal (`NOT_STARTED`) answers the session's inputs, so the same image
-    /// would be refused again: dev waits for an input edit, whose cycle starts
-    /// the Place once more. Any other exit is a crash.
-    fn ended(
-        &self,
-        exit: crate::launcher::dev::ServingExit,
-        generation: u64,
-    ) -> Result<bool, Error> {
-        let status = exit.status;
-        let reason = serde_json::json!({"reason": format!("{status:?}")});
-        if status == Status::Code(hirsel_rt_kernel::process::NOT_STARTED.into()) {
-            self.lifecycle("NotStarted", reason)?;
-            return Ok(false);
-        }
-        let crash = self
-            .control
-            .crashed(generation, format!("{status:?}"), exit.store_error);
-        self.lifecycle("PlaceCrashed", crash)?;
-        Ok(true)
-    }
-
     pub(super) fn admit_module(&self, root: ContentHash) -> Admission {
         let mut frames = self.admission.borrow_mut();
         Admission::check(
@@ -532,16 +474,17 @@ impl<'a> Supervisor<'a> {
         self.reopen_module(path, number, root_limit)
     }
 
-    pub(super) fn host_image(&self, image: &mut Image) -> Result<crate::launcher::Image, Error> {
-        let stageable = image.packed.as_mut().expect("packed image");
-        if let Some(host) = stageable.host.take() {
-            return Ok(host);
+    fn host_image(&self, image: &Image) -> Result<crate::launcher::Image, Error> {
+        let stageable = image.packed.as_ref().expect("packed image");
+        let host = stageable
+            .host
+            .as_ref()
+            .ok_or("the Place module was not admitted")?;
+        if stageable.digest != host.digest {
+            return Err("the retained module has another digest".into());
         }
-        let path = self.directory.image(image.reference.number);
-        let mut found =
-            self.reopen_module(path, image.reference.number, image.reference.root_limit)?;
-        let found = found.packed.take().and_then(|found| found.host);
-        found.ok_or_else(|| "the Place module was not admitted".into())
+        host.copy()
+            .ok_or_else(|| "cannot copy the admitted Place module".into())
     }
 
     /// The invoker's `-- ARGS` as the Catalog's text service arguments, in order.
@@ -679,14 +622,22 @@ impl<'a> Supervisor<'a> {
         store: Option<StoreId>,
         version: Option<u64>,
     ) -> Result<Open, Error> {
-        self.packed(|_| Ok(()))?;
+        self.packed(|packed| packed.controller_ready())?;
         let host = self.launch_image(image)?;
         self.classes(&host)?;
         let expected = image.reference.identity;
+        let prior = image.describe.clone();
         let n_place = self.options.n_place;
         let check = |version: Option<u64>, store: Option<StoreId>| {
+            let prior = prior.clone();
             move |ready: &PlaceReady| -> Result<(), Error> {
-                let (_, identity) = Describe::read_with_identity(&ready.describe)?;
+                let (description, identity) = Describe::read_with_identity(&ready.describe)?;
+                if prior
+                    .as_ref()
+                    .is_some_and(|d| d.digest != description.digest)
+                {
+                    return Err("the Place opened another executable".into());
+                }
                 if expected != UNREPORTED && identity != expected {
                     return Err("the Place opened another release".into());
                 }
@@ -721,6 +672,7 @@ impl<'a> Supervisor<'a> {
             }
         }
         Ok(match opened {
+            Packing::Ended(exit) => Open::Ended(exit),
             Packing::Ready(ready) => {
                 image.reported(&ready.describe)?;
                 Open::Ready(None, Some(ready))
@@ -761,7 +713,7 @@ impl<'a> Supervisor<'a> {
             store,
             installed: None,
         };
-        let host = self.host_image(&mut candidate)?;
+        let host = self.host_image(&candidate)?;
         self.classes(&host)?;
         self.locator.pending = Some(pending);
         self.directory.save(&self.locator)?;

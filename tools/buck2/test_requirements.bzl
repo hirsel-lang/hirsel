@@ -281,6 +281,7 @@ DEV_TEST_CASES = DEV_FAULT_CASES + DEV_SEEDED_CASES + [DEV_STAGE_CASE] + ["nativ
     "place_starter::dev_serves_new_mapped_asset_after_edit",
     "place_starter::generated_place_serves_authenticated_rows",
     "place_starter::nested_exec_dies_with_its_caller",
+    "loopback_law::package_dev_recovers_after_controller_and_bucket_loss",
     "place_starter::packed_dev_keeps_the_selected_store_on_a_body_edit",
     "place_starter::workspace_serves_edits_and_restarts",
     "place_starter::public_relay_serves_sequential_writes",

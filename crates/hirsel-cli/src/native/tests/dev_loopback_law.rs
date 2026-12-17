@@ -41,6 +41,14 @@ pub(super) struct StoreHead {
 }
 
 fn head(state: &std::path::Path, prior: Option<&std::path::Path>) -> StoreHead {
+    member_head(state, "runner", prior)
+}
+
+fn member_head(
+    state: &std::path::Path,
+    member: &str,
+    prior: Option<&std::path::Path>,
+) -> StoreHead {
     use hirsel_cli_launcher::operator::{Answer, Ask, connect};
     let mut operator = connect(state).unwrap();
     operator
@@ -55,7 +63,7 @@ fn head(state: &std::path::Path, prior: Option<&std::path::Path>) -> StoreHead {
     let assignment = node
         .assignments
         .iter()
-        .find(|row| row.group == "runner")
+        .find(|row| row.group == member)
         .unwrap();
     let bucket = node.seed.unwrap().bucket;
     let key = format!("{}place/{}/head", bucket.prefix, assignment.place);
@@ -204,4 +212,206 @@ fn package_dev_loopback_refuses_nonzero_objects_cache() {
         assert!(log.contains("objects-cache=0 invariant violated"), "{log}");
         assert!(!package.path().join(".hirsel-dev").exists());
     }
+}
+
+#[test]
+fn package_dev_recovers_after_controller_and_bucket_loss() {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        os::unix::fs::{PermissionsExt, symlink},
+        time::{Duration, Instant},
+    };
+    let law = super::PackageLaw::new();
+    let cli = place_starter::starter_at(&law, place_starter::install_path().join("hirsel"));
+    // Run the package directly. Keep the starter's real credential verifier and
+    // use a transaction whose replay would change the observed counter.
+    fs::remove_file(law.path("app/app.hirsel")).unwrap();
+    let source = fs::read_to_string(law.path("app/main.hirsel")).unwrap();
+    let (main, serve) = source.split_once("\nfn serve(").unwrap();
+    let (_, rest) = serve.split_once("\n}\n").unwrap();
+    let main = main.replace(
+        "    runner.http_fallback(mut entries, respond_site)",
+        "    register_counter(mut entries)?\n    runner.http_fallback(mut entries, respond_site)",
+    );
+    let counter = include_str!("../../testdata/dev_counter.hirsel");
+    law.write("app/main.hirsel", format!("{main}\n{counter}{rest}"));
+    let state = law.path("app/.hirsel-dev/stores/1/fleet");
+    let proxy = law.path("proxy");
+    law.write("proxy", include_str!("../../testdata/dev_bucket_outage.py"));
+    fs::set_permissions(&proxy, fs::Permissions::from_mode(0o700)).unwrap();
+    let helpers = place_starter::install_path().join("libexec/hirsel");
+    symlink(helpers.join("local_bucket"), law.path("bucket")).unwrap();
+    let mut command = cli("dev");
+    command
+        .args(["--backend", "cranelift", "--fresh", "--no-reload"])
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HIRSEL_LOCAL_BUCKET_BIN", proxy);
+    let mut dev = place_starter::start_dev(&law, command, false);
+    let output = fs::read_to_string(&dev.output).unwrap();
+    let address = place_starter::address(&output, PUBLIC);
+    let call = |entry: &str| {
+        let token = cli("dev").arg("token").output().unwrap();
+        assert!(token.status.success());
+        let token = std::str::from_utf8(&token.stdout).unwrap().trim();
+        let reply = cli("call")
+            .args([
+                "--url",
+                &format!("ws://{address}/hirsel"),
+                "--credential-env",
+                "HIRSEL_TEST_PLACE_CREDENTIAL",
+                "--",
+                entry,
+            ])
+            .env(
+                "HIRSEL_TEST_PLACE_CREDENTIAL",
+                hirsel_core_ids::hex::encode(token.as_bytes()),
+            )
+            .output()
+            .unwrap();
+        assert!(reply.status.success(), "{reply:?}");
+        let text = std::str::from_utf8(&reply.stdout).unwrap();
+        serde_json::from_str::<serde_json::Value>(text.lines().last().unwrap()).unwrap()
+    };
+    for n in 1..=2 {
+        call("main/increment");
+        assert_eq!(call("main/count")["value"], n);
+    }
+    let before = member_head(&state, "app", None);
+    let control = |args: &[&str], success: bool| {
+        let start = Instant::now();
+        let reply = cli(args[0]).args(&args[1..]).output().unwrap();
+        assert!(
+            reply.status.success() == success && start.elapsed() < Duration::from_secs(5),
+            "{reply:?}"
+        );
+        eprintln!(
+            "{args:?} returned {} in {:?}",
+            reply.status,
+            start.elapsed()
+        );
+        reply.stdout
+    };
+    let ready = |expected| {
+        let reply = control(
+            &["status", "--context", "dev", "--json", "--ready"],
+            expected,
+        );
+        let status: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(status["result"]["active"].is_object(), expected, "{status}");
+        status["result"].clone()
+    };
+    let refuse_second_controller = || {
+        let start = Instant::now();
+        let reply = cli("fleet")
+            .args(["control", "--state"])
+            .arg(&state)
+            .args(["--listen", "127.0.0.1:7443"])
+            .output()
+            .unwrap();
+        assert!(
+            !reply.status.success() && start.elapsed() < Duration::from_secs(5),
+            "{reply:?}"
+        );
+        let reason = String::from_utf8_lossy(&reply.stderr);
+        assert!(reason.contains("another controller owns"), "{reply:?}");
+        eprintln!(
+            "second controller refused in {:?}: {reason}",
+            start.elapsed()
+        );
+    };
+    let initial = ready(true);
+    refuse_second_controller();
+    let outage = |dev: &super::Dev| {
+        let children = dev.children();
+        let helper = |name: &str| {
+            *children
+                .iter()
+                .find(|pid| {
+                    let comm = Command::new("ps")
+                        .args(["-o", "comm=", "-p", &pid.to_string()])
+                        .output()
+                        .unwrap();
+                    comm.status.success()
+                        && std::path::Path::new(String::from_utf8_lossy(&comm.stdout).trim())
+                            .file_name()
+                            == Some(std::ffi::OsStr::new(name))
+                })
+                .unwrap_or_else(|| panic!("missing {name}: {}", dev.log()))
+        };
+        let targets = [helper("fleet_control"), helper("pack_host")];
+        law.write("offline", "");
+        for pid in targets {
+            assert!(dev.children().contains(&pid));
+            // SAFETY: both helpers are direct children of this test's live dev process.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        }
+    };
+    let lost = Instant::now();
+    outage(&dev);
+    dev.wait_for("PlaceCrashed");
+    dev.wait_for("RestartFailed");
+    let failed = ready(false);
+    assert_eq!(failed["crashes"]["first"]["generation"], "1");
+    assert_eq!(failed["crashes"]["last"]["reason"], "Signal(9)");
+    refuse_second_controller();
+    dev.wait_for("restarting in 16s");
+    std::thread::sleep(Duration::from_secs(20).saturating_sub(lost.elapsed()));
+    assert!(law.path("rejected").exists());
+    let status: serde_json::Value =
+        serde_json::from_slice(&control(&["status", "--context", "dev", "--json"], true)).unwrap();
+    assert!(status["result"]["active"].is_null(), "{status}");
+    assert_eq!(status["result"]["crashes"], failed["crashes"]);
+    let mut connection = TcpStream::connect(address).unwrap();
+    connection
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    assert_eq!(connection.read(&mut [0]).unwrap(), 0);
+    assert!(!dev.log().contains("Restarted"));
+    fs::remove_file(law.path("offline")).unwrap();
+    eprintln!("restored bucket after {:?}", lost.elapsed());
+    dev.wait_for("Restarted");
+    let recovered = ready(true);
+    assert_eq!(recovered["active"], initial["active"]);
+    assert_eq!(recovered["crashes"]["first"], failed["crashes"]["first"]);
+    refuse_second_controller();
+    let mut socket = TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    socket
+        .write_all(b"GET /hirsel/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "));
+    let health: serde_json::Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(health["phase"], "ready");
+    assert_eq!(health["n_place"], 16777216);
+    assert_eq!(call("main/count")["value"], 2);
+    call("main/increment");
+    assert_eq!(call("main/count")["value"], 3);
+    let after = member_head(&state, "app", None);
+    assert_eq!(after.store, before.store);
+    assert_eq!(
+        (after.binding, after.activation),
+        (before.binding, before.activation)
+    );
+    assert!(after.epoch > before.epoch);
+    assert!(!dev.log().contains("installed activation"));
+    let prior = dev.log().len();
+    outage(&dev);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !dev.log()[prior..].contains("PlaceCrashed") {
+        assert!(Instant::now() < deadline, "{}", dev.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    dev.wait_for("restarting in 32s");
+    let stopped = ready(false);
+    assert_eq!(stopped["crashes"]["first"], failed["crashes"]["first"]);
+    assert_eq!(stopped["crashes"]["last"]["reason"], "Signal(9)");
+    eprintln!("counter 1, 2, recovered 2, then 3; {}", dev.log());
+    control(&["dev", "stop"], true);
+    assert!(dev.status().success(), "{}", dev.log());
 }

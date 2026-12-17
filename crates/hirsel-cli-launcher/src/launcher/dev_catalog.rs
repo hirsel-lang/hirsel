@@ -331,6 +331,7 @@ impl Launcher<DevImages> {
         state: &Path,
         program: PathBuf,
         policy: crate::launch_settings::HostPolicy,
+        timing: DevTiming,
         (members, headroom): (u64, super::approval::Headroom),
     ) -> Result<(), Box<dyn std::error::Error>> {
         if members == 0 {
@@ -382,7 +383,13 @@ impl Launcher<DevImages> {
         let udp = std::net::UdpSocket::bind("127.0.0.1:0")?;
         let address = udp.local_addr()?;
         drop(udp);
-        self.start_founder(state, &address.to_string())
+        let listen = address.to_string();
+        self.start_founder(state, &listen)?;
+        self.controller
+            .as_mut()
+            .unwrap()
+            .supervise_dev(listen, policy, timing);
+        Ok(())
     }
 
     /// Add `member`, whose group is named by its exact member key, with the listener its
@@ -448,6 +455,11 @@ impl Launcher<DevImages> {
             if pending.is_some_and(|(_, sent_on)| Some(sent_on) != session) {
                 pending = None;
             }
+            if pending.is_none()
+                && let Some(controller) = &self.controller
+            {
+                controller.available()?;
+            }
             if let Some(session) = session
                 && pending.is_none()
                 && Instant::now() >= retry_at
@@ -485,7 +497,8 @@ impl Launcher<DevImages> {
                 }
             }
         }
-        Err(io::Error::other(
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
             "the dev Catalog did not approve the request",
         ))
     }

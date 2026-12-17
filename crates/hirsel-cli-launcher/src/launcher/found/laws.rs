@@ -123,3 +123,55 @@ fn move_limits_travel_in_both_controller_bootstraps() {
     let error = parse_move_limit(0, "1").unwrap_err();
     assert!(error.to_string().contains("place.move.max_outbox"));
 }
+
+#[test]
+fn dev_controller_restarts_storage_exits_but_stops_on_configuration_refusals() {
+    for code in [2, 64, 65, 66, 78, 103] {
+        assert!(super::permanent(Some(code)), "{code}");
+    }
+    for code in [None, Some(1), Some(74), Some(75)] {
+        assert!(!super::permanent(code), "{code:?}");
+    }
+}
+
+#[test]
+fn dev_restart_refuses_another_owner_and_bounds_stale_socket_readiness() {
+    use std::{
+        io::ErrorKind,
+        time::{Duration, Instant},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let _owner = super::controller_lock(state).unwrap();
+    let poll = Readiness::new().unwrap();
+    let Err(locked) = Controller::start(&poll, state, "127.0.0.1:7443", true, None) else {
+        panic!("a second controller started");
+    };
+    assert!(locked.to_string().contains("another controller owns"));
+    let socket = state.join("placement.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pid = std::process::id() as libc::pid_t;
+    assert!(super::placement_ready(state, pid, deadline).unwrap());
+    assert_eq!(
+        super::placement_ready(state, pid + 1, deadline)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+    assert_eq!(
+        super::prepare_sockets(state).unwrap_err().kind(),
+        ErrorKind::AddrInUse
+    );
+    assert!(socket.exists());
+    drop(listener);
+    assert!(!super::placement_ready(state, pid, deadline).unwrap());
+    assert_eq!(
+        super::placement_ready(state, pid, Instant::now())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::TimedOut
+    );
+    super::prepare_sockets(state).unwrap();
+    assert!(!socket.exists());
+}

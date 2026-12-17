@@ -9,7 +9,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{
     above_launch_slots,
@@ -115,23 +115,79 @@ pub(crate) fn controller_lock(state: &Path) -> io::Result<File> {
         .write(true)
         .mode(0o600)
         .open(state.join("controller.lock"))?;
-    guard
-        .try_lock()
-        .map_err(|_| io::Error::other("the controller bootstrap is in use"))?;
+    guard.try_lock().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "another controller owns the bootstrap lock",
+        )
+    })?;
     Ok(guard)
 }
 
 pub(super) struct Controller {
     state: std::path::PathBuf,
+    running: Option<Running>,
     _bootstrap: File,
+    vault: crate::sealed_store::Vault,
+    clock: crate::host::fleet_clock::ClockBound,
+    bucket: Option<Bootstrap>,
+    dev: Option<DevRestart>,
+}
+
+struct DevRestart {
+    listen: String,
+    backoff: super::bootstrap::RestartBackoff,
+    timing: crate::launch_settings::DevTiming,
+    phase: ControllerPhase,
+}
+
+enum ControllerPhase {
+    Ready,
+    Due(Instant),
+    Opening(Instant),
+    Refused(String),
+}
+
+struct Running {
     watch: Watch,
     process: Option<spawn::Spawned>,
     dns_right: Option<SecretDelivery>,
     seal: super::control_session::Conn,
-    vault: crate::sealed_store::Vault,
-    clock: crate::host::fleet_clock::ClockBound,
-    bucket: Option<Bootstrap>,
+    since: Instant,
 }
+
+// The controller binds placement only after opening its Store. A socket path
+// alone is neither a readiness proof nor permission to replace a listener.
+fn placement_ready(state: &Path, pid: libc::pid_t, deadline: Instant) -> io::Result<bool> {
+    match crate::host::connect_socket(state, "placement.sock") {
+        Ok(stream) if hirsel_host_tools::peer_pid(&stream) == Some(pid) => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "another controller owns placement.sock",
+        )),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Fleet controller failed to open placement.sock before host.dev.ready",
+                ));
+            }
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn permanent(code: Option<i32>) -> bool {
+    matches!(code, Some(2 | 64 | 65 | 66 | 78))
+        || code == Some(hirsel_rt_kernel::process::NOT_STARTED.into())
+}
+
 pub(super) fn command(
     helper: &Path,
     state: &Path,
@@ -217,17 +273,55 @@ impl Controller {
         } else {
             None
         };
+        let running = Self::launch(
+            poll,
+            state,
+            listen,
+            shared.as_ref().map(|b| (b, serves_founder)),
+            local,
+        )?;
+        Ok(Self {
+            state: state.to_owned(),
+            _bootstrap: bootstrap,
+            running: Some(running),
+            vault: crate::sealed_store::Vault::at(state),
+            clock: crate::host::fleet_clock::ClockBound::new(),
+            bucket: shared,
+            dev: None,
+        })
+    }
+
+    pub(super) fn supervise_dev(
+        &mut self,
+        listen: String,
+        policy: crate::launch_settings::HostPolicy,
+        timing: crate::launch_settings::DevTiming,
+    ) {
+        self.dev = Some(DevRestart {
+            listen,
+            backoff: super::bootstrap::RestartBackoff::new(policy),
+            timing,
+            phase: ControllerPhase::Ready,
+        });
+    }
+
+    fn launch(
+        poll: &Readiness,
+        state: &Path,
+        listen: &str,
+        shared: Option<(&Bootstrap, bool)>,
+        local: Option<&super::loopback::Bucket>,
+    ) -> Result<Running, Error> {
         let helper = installed("fleet_control")?;
         let mut services = hirsel_launch::services(&helper)?;
         let (mut cmd, rights) = command(
             &helper,
             state,
             listen,
-            shared.as_ref().map(|shared| (shared, serves_founder)),
+            shared,
             local,
             &mut services.resolver,
         )?;
-        let vault = crate::sealed_store::Vault::at(state);
         services.designate(&mut cmd)?;
         let (ours, theirs) = UnixStream::pair()?;
         let mut seal = super::control_session::Conn::new(poll, ours)?;
@@ -272,34 +366,113 @@ impl Controller {
             let _ = process.signal(libc::SIGKILL);
             let _ = wait_pid(process.pid());
         })?;
-        Ok(Self {
-            state: state.to_owned(),
-            _bootstrap: bootstrap,
+        Ok(Running {
             watch,
             process: Some(process),
             dns_right,
             seal,
-            vault,
-            clock: crate::host::fleet_clock::ClockBound::new(),
-            bucket: shared,
+            since: Instant::now(),
         })
     }
 
-    pub(super) fn turn(&mut self, _poll: &Readiness, events: &[ReadyEvent]) -> io::Result<()> {
-        if self.watch.fired(events) {
-            return Err(io::Error::other(
-                "Fleet controller exited; inspect its service log",
-            ));
+    pub(super) fn available(&self) -> io::Result<()> {
+        match self.dev.as_ref().map(|dev| &dev.phase) {
+            None | Some(ControllerPhase::Ready) => Ok(()),
+            Some(ControllerPhase::Refused(detail)) => Err(io::Error::other(detail.clone())),
+            _ => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Fleet controller unavailable",
+            )),
         }
-        if let Some(delivery) = &mut self.dns_right
+    }
+
+    pub(super) fn turn(
+        &mut self,
+        poll: &Readiness,
+        events: &[ReadyEvent],
+        local: Option<&super::loopback::Bucket>,
+    ) -> io::Result<()> {
+        if self.running.as_ref().is_some_and(|r| r.watch.fired(events)) {
+            let Some(dev) = &mut self.dev else {
+                return Err(io::Error::other(
+                    "Fleet controller exited; inspect its service log",
+                ));
+            };
+            let running = self.running.take().unwrap();
+            let ran = running.since.elapsed();
+            let status = running.reap()?;
+            dev.phase = if permanent(status.code()) {
+                let reason =
+                    format!("Fleet controller refused startup ({status}); inspect its service log");
+                eprintln!("hirsel dev: {reason}");
+                ControllerPhase::Refused(reason)
+            } else {
+                let delay = dev.backoff.delay(ran);
+                eprintln!(
+                    "hirsel dev: Fleet controller exited ({status}); restarting in {delay:?}"
+                );
+                // Reap and release the old watches before probing the listeners
+                // on the next supervisor poll, even for an immediate restart.
+                ControllerPhase::Due(Instant::now() + delay.max(dev.timing.poll))
+            };
+        }
+        if let Some(dev) = &mut self.dev {
+            match dev.phase {
+                ControllerPhase::Due(due) if Instant::now() >= due => {
+                    let start = prepare_sockets(&self.state)
+                        .map_err(Error::from)
+                        .and_then(|()| Self::launch(poll, &self.state, &dev.listen, None, local));
+                    match start {
+                        Ok(running) => {
+                            dev.phase = ControllerPhase::Opening(running.since + dev.timing.ready);
+                            self.running = Some(running);
+                        }
+                        Err(error) => {
+                            eprintln!("hirsel dev: Fleet controller restart refused: {error}");
+                            dev.phase = ControllerPhase::Refused(error.to_string());
+                        }
+                    }
+                }
+                ControllerPhase::Opening(deadline) => {
+                    let pid = self
+                        .running
+                        .as_ref()
+                        .unwrap()
+                        .process
+                        .as_ref()
+                        .unwrap()
+                        .pid();
+                    match placement_ready(&self.state, pid, deadline) {
+                        Ok(true) => dev.phase = ControllerPhase::Ready,
+                        Ok(false) => (),
+                        Err(error) => {
+                            eprintln!("hirsel dev: {error}");
+                            self.running.take();
+                            dev.phase = if error.kind() == io::ErrorKind::TimedOut {
+                                ControllerPhase::Due(
+                                    Instant::now() + dev.backoff.delay(Duration::ZERO),
+                                )
+                            } else {
+                                ControllerPhase::Refused(error.to_string())
+                            };
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        let Some(running) = &mut self.running else {
+            return Ok(());
+        };
+        if let Some(delivery) = &mut running.dns_right
             && delivery.watch.fired(events)
             && delivery.send()?
         {
-            self.dns_right = None;
+            running.dns_right = None;
         }
-        if self.seal.watch.fired(events) {
-            self.seal.fill();
-            if let Some(frame) = self.seal.frame() {
+        if running.seal.watch.fired(events) {
+            running.seal.fill();
+            if let Some(frame) = running.seal.frame() {
                 let envelope = if frame == b"clock lower bound" {
                     self.clock
                         .read()
@@ -330,18 +503,28 @@ impl Controller {
                         .and_then(|recipient| self.vault.fleet_worker_envelope(recipient).ok())
                         .unwrap_or_default()
                 };
-                self.seal.output.extend_from_slice(
+                running.seal.output.extend_from_slice(
                     &(u32::try_from(envelope.len()).map_err(io::Error::other)?).to_le_bytes(),
                 );
-                self.seal.output.extend_from_slice(&envelope);
+                running.seal.output.extend_from_slice(&envelope);
             }
-            self.seal.flush();
-            self.seal.watch()?;
+            running.seal.flush();
+            running.seal.watch()?;
         }
         Ok(())
     }
 }
-impl Drop for Controller {
+impl Running {
+    fn reap(mut self) -> io::Result<std::process::ExitStatus> {
+        let status = wait_pid(self.process.as_ref().unwrap().pid())?;
+        let process = self.process.take();
+        drop(self); // Unregister the exit watch before closing the process handle.
+        drop(process);
+        Ok(status)
+    }
+}
+
+impl Drop for Running {
     fn drop(&mut self) {
         if let Some(process) = &self.process {
             let _ = process.signal(libc::SIGKILL);
@@ -365,17 +548,15 @@ fn serve_with(state: &Path, listen: &str, serves_founder: bool) -> Result<i32, E
     loop {
         let count = poll.wait(None, &mut events)?;
         let events = &events[..count];
-        if controller.watch.fired(events) {
-            let status = wait_pid(controller.process.as_ref().unwrap().pid())?;
-            let process = controller.process.take();
+        if controller.running.as_ref().unwrap().watch.fired(events) {
+            let status = controller.running.take().unwrap().reap()?;
             drop(controller);
-            drop(process);
             let _ = writeln!(
                 hirsel_guard::output::stderr().lock(),
                 "Fleet controller exited ({status})"
             );
             return Ok(status.code().filter(|&code| code != 0).unwrap_or(1));
         }
-        controller.turn(&poll, events)?;
+        controller.turn(&poll, events, None)?;
     }
 }

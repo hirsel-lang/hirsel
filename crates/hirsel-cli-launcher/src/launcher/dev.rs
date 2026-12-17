@@ -24,6 +24,7 @@ use desk::PackedDesk;
 pub mod history;
 #[path = "dev_images.rs"]
 mod images;
+pub use super::bootstrap::RestartBackoff;
 pub use approval::{approve_dev_classes, dev_class_approval};
 pub use desk::{DeskEndpoint, DevEndpoint};
 use images::DevImages;
@@ -32,6 +33,7 @@ pub use images::DevPolicy;
 pub use super::assets::DevAssets;
 
 pub enum Open {
+    Ended(ServingExit),
     Ready(Option<DevChild>, Option<PlaceReady>),
     Refused(HostReply),
     Unproved(String),

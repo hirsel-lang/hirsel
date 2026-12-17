@@ -11,9 +11,26 @@ pub struct ServingExit {
 
 /// How the Catalog's serving open ended.
 pub enum Packing {
+    Ended(ServingExit),
     Ready(PlaceReady),
     Refused(HostReply),
     Unproved(String),
+}
+
+enum NoAnswer {
+    Ended(ServingExit),
+    Refused(String),
+    Timeout,
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ended(exit) => write!(out, "place ended: {:?}", exit.status),
+            Self::Refused(why) => out.write_str(why),
+            Self::Timeout => out.write_str("the place did not answer"),
+        }
+    }
 }
 
 #[path = "dev_stage.rs"]
@@ -117,7 +134,14 @@ impl Packed {
         launcher.supervisor.dev_trace = Some(telemetry);
         let approval = approval::ClassApproval::load(&state)?;
         let headroom = approval.headroom(members)?;
-        launcher.start_package_catalog(compiler, &state, program, policy, (members, headroom))?;
+        launcher.start_package_catalog(
+            compiler,
+            &state,
+            program,
+            policy,
+            timing,
+            (members, headroom),
+        )?;
         Ok(Self {
             launcher,
             history: BTreeMap::new(),
@@ -129,6 +153,14 @@ impl Packed {
             started: (members, headroom),
             _staged: staged,
         })
+    }
+
+    pub fn controller_ready(&self) -> io::Result<()> {
+        self.launcher
+            .controller
+            .as_ref()
+            .expect("package dev controller")
+            .available()
     }
 
     pub fn retain_first_failure(&mut self, first: FirstChildFailure) {
@@ -439,7 +471,7 @@ impl Packed {
         member: &str,
         child: &Child,
         stopped: &impl Fn() -> bool,
-    ) -> io::Result<Result<HostReply, String>> {
+    ) -> io::Result<Result<HostReply, NoAnswer>> {
         let deadline = Instant::now() + self.timing.ready;
         while !stopped() && Instant::now() < deadline {
             let mut answer = None;
@@ -463,11 +495,14 @@ impl Packed {
                         if serving.history.is_none() {
                             serving.child = None;
                         }
-                        answer.get_or_insert_with(|| Err(format!("start refused: {why:?}")));
+                        answer.get_or_insert_with(|| {
+                            Err(NoAnswer::Refused(format!("start refused: {why:?}")))
+                        });
                     }
-                    Event::Ended(c, end) if &c == child => {
-                        self.ended.remove(member);
-                        answer.get_or_insert_with(|| Err(format!("place ended: {:?}", end.status)));
+                    Event::Ended(c, _) if &c == child => {
+                        if let Some(exit) = self.ended.remove(member) {
+                            answer.get_or_insert(Err(NoAnswer::Ended(exit)));
+                        }
                     }
                     _ => {}
                 }
@@ -481,7 +516,7 @@ impl Packed {
                 .min(deadline.saturating_duration_since(Instant::now()));
             self.launcher.wait_turn(Some(wait))?;
         }
-        Ok(Err("the place did not answer".into()))
+        Ok(Err(NoAnswer::Timeout))
     }
 
     /// Start `image` serving `member` over the Store at `activation` (0 for a new one), and
@@ -551,14 +586,23 @@ impl Packed {
                 self.stop(member).map_err(|error| {
                     io::Error::new(error.kind(), format!("{why}. Stopping the Place: {error}"))
                 })?;
-                return Ok(Packing::Unproved(why));
+                return match why {
+                    NoAnswer::Ended(exit) => Ok(Packing::Ended(exit)),
+                    NoAnswer::Timeout => {
+                        Err(io::Error::new(io::ErrorKind::TimedOut, why.to_string()))
+                    }
+                    NoAnswer::Refused(text) => Ok(Packing::Unproved(text)),
+                };
             }
         };
         if let Err(why) = validate(&ready) {
             self.stop(member)?;
             return Ok(Packing::Unproved(why.to_string()));
         }
-        self.accept_store(member, &child, &ready, &stopped)?;
+        if let Err(error) = self.accept_store(member, &child, &ready, &stopped) {
+            self.stop(member)?;
+            return Err(error);
+        }
         self.launcher.objects.images.retain(member, digest);
         Ok(Packing::Ready(ready))
     }
@@ -594,7 +638,7 @@ impl Packed {
         match result {
             Ok(reply) => Ok(Some(reply)),
             Err(_) if stopped() => Ok(None),
-            Err(why) => Err(io::Error::other(why)),
+            Err(why) => Err(io::Error::other(why.to_string())),
         }
     }
 
@@ -691,7 +735,7 @@ impl Packed {
         )?;
         let answer = self.answer(member, &child, &stopped)?;
         let result = if self.serving(member)?.child.as_ref() == Some(&child) {
-            PackedStage::from_answer(answer, report_install)
+            PackedStage::from_answer(answer.map_err(|why| why.to_string()), report_install)
         } else {
             PackedStage::Unproved("the Place ended during stage".into())
         };

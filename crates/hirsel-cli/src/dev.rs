@@ -20,7 +20,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[path = "dev_calls.rs"]
@@ -50,6 +50,8 @@ mod history_tests;
 mod link;
 #[path = "dev_proxy.rs"]
 mod proxy;
+#[path = "dev_recovery.rs"]
+mod recovery;
 #[path = "dev_sdk.rs"]
 mod sdk_outputs;
 #[cfg(test)]
@@ -57,6 +59,7 @@ mod sdk_outputs;
 mod sdk_outputs_tests;
 #[path = "dev_served.rs"]
 pub(crate) mod served;
+use recovery::open_problem;
 #[path = "dev_session.rs"]
 mod session;
 #[cfg(test)]
@@ -150,7 +153,15 @@ struct Pending {
     installed: Option<u64>,
 }
 
+struct Restart<'a> {
+    image: Image,
+    store: Option<StoreId>,
+    version: Option<u64>,
+    generation: Option<directory::Generation<'a>>,
+}
+
 struct Serving {
+    since: Instant,
     image: Image,
     child: Option<DevChild>,
     proof: Option<PlaceReady>,
@@ -195,6 +206,8 @@ struct Supervisor<'a> {
     cycle_started: Option<std::time::Instant>,
     last_describe: Option<Arc<Describe>>,
     active: Option<Serving>,
+    restart: Option<(Instant, Restart<'a>)>,
+    backoff: launcher::RestartBackoff,
     locator: directory::Locator,
     announced: bool,
     sdk: sdk_outputs::Outputs,
@@ -254,9 +267,10 @@ impl<'a> Supervisor<'a> {
             self.places(&executable)?,
         )?;
         if let Some(status) = child.exited()? {
-            return Ok(Open::Unproved(format!(
-                "program exited during launch: {status:?}"
-            )));
+            return Ok(Open::Ended(launcher::ServingExit {
+                status,
+                store_error: None,
+            }));
         }
         Ok(Open::Ready(Some(child), None))
     }
@@ -323,7 +337,9 @@ impl<'a> Supervisor<'a> {
                 .started(|packed, name| packed.desk_endpoint(name))
                 .flatten(),
         });
+        self.restart = None;
         self.active = Some(Serving {
+            since: Instant::now(),
             image,
             child,
             proof,
@@ -485,11 +501,13 @@ impl<'a> Supervisor<'a> {
                 active.image.reference.number
             );
         } else {
+            self.current.lock().unwrap().unavailable();
             eprintln!("hirsel dev: {cause}: {detail}");
         }
     }
 
     fn pending(&self, pending: Pending, detail: impl std::fmt::Display) {
+        self.current.lock().unwrap().unavailable();
         eprintln!(
             "hirsel dev: recovery pending: NEW {}, OLD {}: {detail}",
             hirsel_core_ids::hex::encode(&pending.new.identity),
@@ -508,62 +526,6 @@ impl<'a> Supervisor<'a> {
         }
     }
 
-    fn try_reopen(
-        &mut self,
-        mut image: Image,
-        store: Option<StoreId>,
-        version: Option<u64>,
-    ) -> Result<Result<(), String>, Error> {
-        let result = self.open(&mut image, store, version);
-        match result {
-            Ok(Open::Ready(child, proof)) => {
-                self.serve(image, child, proof, None)?;
-                Ok(Ok(()))
-            }
-            other => Ok(Err(open_problem(other))),
-        }
-    }
-
-    fn recover(&mut self, pending: Pending, refusal: Option<&InstallRefusal>) -> Result<(), Error> {
-        let mut detail = String::new();
-        if refusal.is_none() {
-            let result = match self.retained(pending.new) {
-                Ok(image) => self.try_reopen(image, Some(pending.store), pending.installed)?,
-                Err(error) => Err(error.to_string()),
-            };
-            match result {
-                Ok(()) => return Ok(()),
-                Err(error) => detail = format!("NEW: {error}"),
-            }
-            if pending.installed.is_some() {
-                self.broken("start failed", &detail);
-                self.pending(pending, detail);
-                return Ok(());
-            }
-        }
-        if let Some(refusal) = refusal {
-            self.control.failed(control::Cause::InstallRefused {
-                reason: refusal.clone(),
-            });
-            detail = format!("migration refused: {refusal:?}");
-        }
-        if let Some(old) = pending.old {
-            let result = match self.retained(old) {
-                Ok(image) => self.try_reopen(image, Some(pending.store), None)?,
-                Err(error) => Err(error.to_string()),
-            };
-            match result {
-                Ok(()) => {
-                    self.broken("migration failed; OLD reopened", detail);
-                    return Ok(());
-                }
-                Err(error) => detail.push_str(&format!("; OLD: {error}")),
-            }
-        }
-        self.pending(pending, detail);
-        Ok(())
-    }
-
     fn migrate(
         &mut self,
         candidate: Image,
@@ -578,6 +540,7 @@ impl<'a> Supervisor<'a> {
             store,
             installed: None,
         };
+        self.restart = None;
         self.directory.sync_image(candidate.reference.number)?;
         self.locator.pending = Some(pending);
         self.directory.save(&self.locator)?;
@@ -712,7 +675,13 @@ impl<'a> Supervisor<'a> {
         let previous = self
             .active
             .as_ref()
-            .map(|active| (active.image.reference, active.store()));
+            .map(|active| (active.image.reference, active.store()))
+            .or_else(|| {
+                self.restart
+                    .as_ref()
+                    .filter(|(_, r)| r.generation.is_none())
+                    .map(|(_, r)| (r.image.reference, (r.store, r.version)))
+            });
         let (store, version) = previous
             .filter(|_| candidate.is_place())
             .map_or((None, None), |(_, selection)| selection);
@@ -759,8 +728,21 @@ impl<'a> Supervisor<'a> {
                         reason: reason.clone(),
                     });
                 }
+                let retry = self.retry_open(&other, candidate.reference.number)?;
                 self.broken("start failed", open_problem(other));
-                if let Some((old, (store, version))) = previous {
+                if previous.is_none() && retry {
+                    self.schedule(
+                        Restart {
+                            image: candidate,
+                            store,
+                            version,
+                            generation: Some(generation),
+                        },
+                        Duration::ZERO,
+                    );
+                } else if let Some((old, (store, version))) = previous
+                    && self.restart.is_none()
+                {
                     let recovered = match self.retained(old) {
                         Ok(old) => self.try_reopen(old, store, version)?,
                         Err(error) => Err(error.to_string()),
@@ -773,20 +755,6 @@ impl<'a> Supervisor<'a> {
             }
         }?;
         Ok(false)
-    }
-}
-
-fn open_problem(result: Result<Open, Error>) -> String {
-    match result {
-        Ok(Open::Unproved(detail)) => detail,
-        Ok(Open::FrontRefused(launcher::AttachFailure::Unavailable(reason))) => reason.to_owned(),
-        Ok(Open::FrontRefused(launcher::AttachFailure::Capacity {
-            requested,
-            available,
-        })) => format!("Front capacity: {requested} bytes requested, {available} available"),
-        Ok(Open::Refused(reply)) => format!("{reply:?}"),
-        Ok(Open::Ready(..)) => unreachable!("ready result is handled at its caller"),
-        Err(error) => error.to_string(),
     }
 }
 
@@ -884,7 +852,7 @@ fn serve_place(
     let backend = listener.local_addr()?;
     let relay = options
         .link
-        .then(|| link::Relay::start(backend))
+        .then(|| link::Relay::start(backend, current.clone()))
         .transpose()?;
     let link_address = relay.as_ref().map(link::Relay::address);
     let addresses = serde_json::json!({
@@ -938,6 +906,8 @@ fn serve_place(
         cycle_started: None,
         last_describe: None,
         active: None,
+        restart: None,
+        backoff: launcher::RestartBackoff::new(options.policy.host),
         locator,
         announced: false,
         control,

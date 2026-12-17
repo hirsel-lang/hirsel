@@ -184,16 +184,27 @@ pub(super) enum Next {
     Stop(i32),
 }
 
-pub(super) struct Schedule {
+pub struct RestartBackoff {
     policy: HostPolicy,
     next_delay: Duration,
 }
 
-impl Schedule {
+impl RestartBackoff {
     pub(super) fn ended(&mut self, code: Option<i32>, ran: Duration) -> Next {
         if let Some(code @ (64 | 74)) = code {
             return Next::Stop(code);
         }
+        Next::After(self.delay(ran))
+    }
+
+    pub fn new(policy: HostPolicy) -> Self {
+        Self {
+            policy,
+            next_delay: Duration::ZERO,
+        }
+    }
+
+    pub fn delay(&mut self, ran: Duration) -> Duration {
         if ran >= Duration::from_secs(self.policy.healthy_reset) {
             self.next_delay = Duration::ZERO;
         }
@@ -205,7 +216,7 @@ impl Schedule {
                 .saturating_mul(2)
                 .min(Duration::from_secs(self.policy.max))
         };
-        Next::After(delay)
+        delay
     }
 }
 
@@ -224,7 +235,7 @@ pub(super) struct Bootstrap {
     uid: u32,
     mode: CatalogMode,
     sinks: Option<Sinks>,
-    schedule: Schedule,
+    schedule: RestartBackoff,
     running: Option<Running>,
     due: Option<Instant>,
     stopped: Option<i32>,
@@ -268,10 +279,7 @@ impl Bootstrap {
             uid,
             mode,
             sinks,
-            schedule: Schedule {
-                policy,
-                next_delay: Duration::ZERO,
-            },
+            schedule: RestartBackoff::new(policy),
             running: None,
             due: Some(Instant::now()),
             stopped: None,
@@ -513,7 +521,7 @@ mod tests {
             "host.restart.healthy_reset=5",
         ])
         .unwrap();
-        let mut changed = Schedule {
+        let mut changed = RestartBackoff {
             policy: custom,
             next_delay: Duration::ZERO,
         };
@@ -527,7 +535,7 @@ mod tests {
             changed.ended(None, Duration::from_secs(5)),
             Next::After(Duration::ZERO)
         );
-        let mut s = Schedule {
+        let mut s = RestartBackoff {
             policy: HostPolicy::default(),
             next_delay: Duration::ZERO,
         };
@@ -552,7 +560,7 @@ mod tests {
         );
         assert_eq!(s.ended(Some(64), quick), Next::Stop(64));
         assert_eq!(
-            Schedule {
+            RestartBackoff {
                 policy: HostPolicy::default(),
                 next_delay: Duration::ZERO
             }

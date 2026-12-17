@@ -924,7 +924,7 @@ impl<I: Images> Launcher<I> {
             bucket.turn(events)?;
         }
         if let Some(controller) = &mut self.controller {
-            controller.turn(&self.poll, events)?;
+            controller.turn(&self.poll, events, self.local_bucket.as_ref())?;
         }
         if let Some(bootstrap) = &mut self.bootstrap {
             bootstrap.turn(&self.poll, events)?;

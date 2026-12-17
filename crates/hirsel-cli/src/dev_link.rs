@@ -164,7 +164,10 @@ pub(super) struct Relay {
 }
 
 impl Relay {
-    pub(super) fn start(place: SocketAddr) -> Result<Self, Error> {
+    pub(super) fn start(
+        place: SocketAddr,
+        current: super::session::Current,
+    ) -> Result<Self, Error> {
         let listener = TcpListener::bind(LOOPBACK)?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
@@ -181,6 +184,9 @@ impl Relay {
             while !stopped() && !accepting.lock().closing {
                 match listener.accept() {
                     Ok((client, _)) => {
+                        if current.lock().unwrap().unavailable {
+                            continue;
+                        }
                         client.set_nonblocking(false)?;
                         if let Err(error) = connection(client, place, Arc::clone(&accepting)) {
                             eprintln!("hirsel dev link: {error}");
@@ -629,7 +635,7 @@ mod tests {
                 socket.write_all(&byte).unwrap();
             }
         });
-        let relay = Relay::start(upstream_address).unwrap();
+        let relay = Relay::start(upstream_address, Default::default()).unwrap();
         let control = relay.control();
         let mut socket = TcpStream::connect(control.address).unwrap();
         socket.write_all(b"a").unwrap();
