@@ -434,15 +434,26 @@ pub(super) fn emit(
             let PlaceTy::Value(t) = s else {
                 unreachable!("scalar promoted slot");
             };
-            let clif_ty = ty(t);
-            let var = b.declare_var(clif_ty);
-            let zero = match clif_ty {
+            let native = float_simd::ssa_type(t);
+            let lane = match native.lane_type() {
                 types::F32 => b.ins().f32const(0.0),
                 types::F64 => b.ins().f64const(0.0),
-                _ => b.ins().iconst(clif_ty, 0),
+                ty => b.ins().iconst(ty, 0),
             };
-            b.def_var(var, zero);
-            slots.push(place::SlotHome::ScalarVar(var, clif_ty));
+            let zero = if native.is_vector() {
+                b.ins().splat(native, lane)
+            } else {
+                lane
+            };
+            let mut declare = || {
+                let var = b.declare_var(native);
+                b.def_var(var, zero);
+                var
+            };
+            slots.push(place::SlotHome::ScalarVar(
+                declare(),
+                simd::two_halves(t).then(declare),
+            ));
             continue;
         }
         if slot_plan.carrier[i] {

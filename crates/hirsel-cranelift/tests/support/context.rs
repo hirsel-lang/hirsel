@@ -315,6 +315,8 @@ item i0 = test@0/context/chain
 sig g0 = (u64, u64) -> (u64)
 inst n0 = test@0/context/chain [] []
 fn f0 = n0 g0 versioned {
+  slot s0 = v4xf64
+  addr a0 = s0 : v4xf64
 b0(v0: u64, v1: u64):
   v2: u64 = const 0
   v3: u64 = const 1
@@ -333,20 +335,27 @@ b3:
   v8: u32 = truncate v7
   v9: v4xu32 = simd splat v8
   step at i0 30..31
+  live s0
+  address a0
   v10: v4xf64 = simd from_int v9
+  store a0, v10
   step at i0 40..41
   v11: u64 = add v1, v3 at i0 50..51
   step at i0 60..61
-  v12: v4xf64 = simd sqrt v10
+  v12: v4xf64 = read a0
+  v13: v4xf64 = simd sqrt v12
+  store a0, v13
   step at i0 70..71
-  v13: v4xf64 = simd mul v12, v10
+  v14: v4xf64 = read a0
+  v15: v4xf64 = simd mul v14, v10
   step at i0 80..81
-  v14: v4xf64 = simd div v13, v12
-  v15: f64 = simd_extract v14, 3
-  v16: u64 = reinterpret v15
-  v17: u64 = wrapping_add v16, v7
-  v18: u64 = wrapping_add v17, v11
-  return v18
+  v16: v4xf64 = simd div v15, v14
+  v17: f64 = simd_extract v16, 3
+  v18: u64 = reinterpret v17
+  v19: u64 = wrapping_add v18, v7
+  v20: u64 = wrapping_add v19, v11
+  dead s0
+  return v20
 }
 "#,
     )

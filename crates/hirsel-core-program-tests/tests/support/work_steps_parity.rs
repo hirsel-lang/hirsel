@@ -67,6 +67,20 @@ fn u16_at(xs: Bytes, at: u64) -> u64 {
     let word: u16 = list.word_be(xs, at)
     int.widen(word)
 }
+fn packet_budget(budget: u64) -> u64 {
+    match (bound steps budget {
+        let bit = 1u64 << 59
+        let mut state: Simd[u64, 4] = simd.from([bit, 2, bit, bit])
+        for _ in 0u64 .. 2u64 {
+            state = simd.wrapping_add(state, state)
+            state = simd.wrapping_add(state, state)
+        }
+        simd.bitmask(state)
+    }) {
+        Ok(v) => v,
+        Error(e) => e.steps,
+    }
+}
 fn read_words(budget: u64) -> u64 {
     let raw = b"abc"
     match (bound steps budget {
@@ -275,6 +289,16 @@ fn composite_map_hash(seed: u64) -> u64 {
             });
         }
     }
+    let packet = names["packet_budget"];
+    let packet_steps = 8;
+    for budget in 0..=packet_steps + 1 {
+        cases.push(Case {
+            function: packet,
+            args: vec![budget],
+            limit: 1 << 20,
+            injection: None,
+        });
+    }
     // Each iteration charges the call, the word load, the widening and the back edge.
     for budget in 0..=9 {
         cases.push(Case {
@@ -346,6 +370,15 @@ fn composite_map_hash(seed: u64) -> u64 {
                 "budget={budget}"
             );
         }
+        if case.function == packet {
+            let budget = case.args[0];
+            let value = if budget < packet_steps { budget } else { 13 };
+            assert_eq!(
+                outcome,
+                &eval::Outcome::Returned(vec![value]),
+                "budget={budget}"
+            );
+        }
         if case.function == names["read_words"] {
             let budget = case.args[0];
             let value = if budget < 8 { budget } else { 0x6162 + 0x6263 };
@@ -359,6 +392,7 @@ fn composite_map_hash(seed: u64) -> u64 {
 
     let exports: Vec<_> = [
         "read_words",
+        "packet_budget",
         "read_across_slice",
         "unbounded_then_bounded",
         "work_exact",
@@ -441,6 +475,12 @@ __attribute__((constructor)) static void enable_work_ceiling(void) {
 "#;
     for (label, mode, bindings, object) in [
         ("cranelift", Optimization::None, "", cranelift),
+        (
+            "cranelift-speed",
+            Optimization::Speed,
+            ceiling_binding,
+            module.cranelift_object("x86_64-unknown-linux-gnu", true, false, false),
+        ),
         ("llvm-o0", Optimization::None, "", llvm_o0),
         ("llvm-o3", Optimization::Speed, "", llvm_o3),
         ("llvm-size", Optimization::Speed, "", llvm_size),

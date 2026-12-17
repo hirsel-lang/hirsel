@@ -333,12 +333,78 @@ fn float_simd_stored_oracle() {
         }
         hirsel_core_layout::Arch::Aarch64 => None,
     };
+    check_packet_stores();
     float_simd::verify_fp_controls(|program, _, caller| {
         run_float_simd(program, caller, support.clone())
     });
     float_simd::replay(NATIVE_TARGET, |program, _, caller| {
         vec![((), run_float_simd(program, caller, support.clone()))]
     });
+}
+
+fn check_packet_stores() {
+    for (width, lanes) in [(32, 4), (32, 8), (64, 2), (64, 4)] {
+        let source = format!(
+            r#"
+fn update(mut backing: Inline[f{width}, {extent}], rounds: u64) {{
+    let mut packet: Simd[f{width}, {lanes}] = inline.lanes(backing, 1)
+    for _ in 0u64 .. rounds {{
+        packet = simd.sqrt(packet)
+    }}
+    inline.set_lanes(mut backing, 1, packet)
+}}
+"#,
+            extent = lanes + 1,
+        );
+        let (program, names) = hirsel_core_program_tests::SourceProgram::lower(&source, None);
+        let update = program
+            .identity(program.functions[names["update"].index()].instance)
+            .symbol();
+        let bits = |x: f64| {
+            if width == 32 {
+                u64::from((x as f32).to_bits())
+            } else {
+                x.to_bits()
+            }
+        };
+        let caller = format!(
+            r#"
+#include "hirsel_core_rt.h"
+#include <assert.h>
+{sites}
+extern HirselCoreContext *hirsel_core_test_context_new(uint64_t);
+void hirsel_core_test_drop_trace(uint64_t n) {{ (void)n; }}
+typedef uint{width}_t Word;
+extern uint8_t {update}(HirselCoreContext *, Word *, uint64_t, uint64_t);
+int main(void) {{
+    HirselCoreContext *ctx = hirsel_core_test_context_new(4096);
+    Word input[{lanes}+1] = {{ 17 }};
+    input[{lanes}] = (Word)1 << ({width} - 1);
+    for (int i = 0; i < 2; ++i) {{
+        for (int j = 2; j < {lanes}; ++j) input[j] = UINT64_C({sixteen});
+        input[1] = i ? UINT{width}_MAX : UINT64_C({negative});
+        assert({update}(ctx, input, 2, 0) == 0);
+        assert(input[0] == 17 && input[1] == UINT64_C({nan}));
+        assert(input[{lanes}] == (Word)1 << ({width} - 1));
+        for (int j = 2; j < {lanes}; ++j) assert(input[j] == UINT64_C({two}));
+    }}
+    hirsel_core_context_free(ctx);
+    return 0;
+}}
+"#,
+            sites = program.site_bindings(),
+            sixteen = bits(16.0),
+            two = bits(2.0),
+            negative = bits(-1.0),
+            nan = if width == 32 {
+                0x7fc0_0000u64
+            } else {
+                0x7ff8_0000_0000_0000
+            },
+        );
+        let output = run_float_simd(&program, &caller, None);
+        assert!(output.status.success(), "f{width}x{lanes}: {output:?}");
+    }
 }
 
 fn run_float_simd(

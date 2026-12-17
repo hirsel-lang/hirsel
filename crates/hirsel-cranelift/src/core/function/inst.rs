@@ -52,11 +52,13 @@ impl Function<'_, '_, '_> {
     ) -> Result<()> {
         match self.promoted_addresses[address.index()] {
             Some(crate::core::slots::PromotedAddress::ScalarSlot(slot)) => {
-                let place::SlotHome::ScalarVar(var, _) = self.slots[slot.index()] else {
+                let place::SlotHome::ScalarVar(low, high) = self.slots[slot.index()] else {
                     unreachable!("promoted scalar slot");
                 };
-                let v = self.b.use_var(var);
-                self.set(result, v);
+                self.values[result.index()] = self.b.use_var(low);
+                if let Some(high) = high {
+                    self.high[result.index()] = self.b.use_var(high);
+                }
                 return Ok(());
             }
             Some(crate::core::slots::PromotedAddress::CarrierWord(slot, word)) => {
@@ -100,11 +102,15 @@ impl Function<'_, '_, '_> {
     pub(super) fn emit_store(&mut self, address: AddressId, value: ValueId) -> Result<()> {
         match self.promoted_addresses[address.index()] {
             Some(crate::core::slots::PromotedAddress::ScalarSlot(slot)) => {
-                let place::SlotHome::ScalarVar(var, _) = self.slots[slot.index()] else {
+                let place::SlotHome::ScalarVar(low, high) = self.slots[slot.index()] else {
                     unreachable!("promoted scalar slot");
                 };
-                let v = self.get(value);
-                self.b.def_var(var, v);
+                // Private SSA assignments cannot expose NaN payloads. Canonicalize
+                // at bit observations, memory stores and returns as for any SSA value.
+                self.b.def_var(low, self.get(value));
+                if let Some(high) = high {
+                    self.b.def_var(high, self.high[value.index()]);
+                }
                 return Ok(());
             }
             Some(crate::core::slots::PromotedAddress::CarrierWord(slot, word)) => {
@@ -401,6 +407,11 @@ fn pure_between_steps(
             op: SimdTernaryOp::Select,
             ..
         } => true,
+        Inst::Read { address, .. } | Inst::Store { address, .. } => matches!(
+            promoted_addresses[address.index()],
+            Some(crate::core::slots::PromotedAddress::ScalarSlot(_))
+        ),
+        Inst::StorageDead { .. } => true,
         Inst::StorageLive { slot } => matches!(
             slots[slot.index()],
             place::SlotHome::ScalarVar(_, _) | place::SlotHome::ResultVars(_)
@@ -491,7 +502,8 @@ impl Function<'_, '_, '_> {
             }
             live.extend(outputs);
         }
-        live.retain(|&v| counts[v] != 0);
+        // Promoted addresses have no runtime representation at the join.
+        live.retain(|&v| v < body.values.len() && counts[v] != 0);
 
         let flags = self.step_mem_flags();
         let ctx = self.ctx();

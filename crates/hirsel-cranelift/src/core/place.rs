@@ -3,6 +3,7 @@
 use super::function::{Address, Function};
 use super::*;
 use cranelift_codegen::ir::Value;
+use cranelift_frontend::Variable;
 use hirsel_core_layout::{FieldTy, Fixed, Layout, Recipe, RecipeRow, Repr};
 
 #[derive(Clone, Copy)]
@@ -15,16 +16,16 @@ pub(super) enum ResultCold {
 #[derive(Clone, Copy)]
 pub(super) struct ResultHome {
     pub ok: hirsel_core_ir::native_layout::OkResult,
-    pub tag: cranelift_frontend::Variable,
-    pub fields: [Option<cranelift_frontend::Variable>; 2],
+    pub tag: Variable,
+    pub fields: [Option<Variable>; 2],
     pub cold: ResultCold,
 }
 
 pub(super) enum SlotHome {
     Stack(ir::StackSlot),
     Address(Value),
-    ScalarVar(cranelift_frontend::Variable, ir::Type),
-    CarrierVars([cranelift_frontend::Variable; 3]),
+    ScalarVar(Variable, Option<Variable>),
+    CarrierVars([Variable; 3]),
     ResultVars(ResultHome),
 }
 

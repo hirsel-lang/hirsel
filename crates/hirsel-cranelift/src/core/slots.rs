@@ -328,6 +328,10 @@ pub(super) fn analyze(
             }
         })
         .collect();
+    let compatible = |slot: Ty, access: Ty| match slot {
+        Ty::Vector(_) => slot == access,
+        _ => ty(slot) == ty(access),
+    };
     let mut scalar = vec![false; n_slots];
     let mut carrier = vec![false; n_slots];
     let mut result = vec![None; n_slots + 1];
@@ -340,7 +344,7 @@ pub(super) fn analyze(
             continue;
         }
         match s {
-            PlaceTy::Value(t) if !matches!(t, Ty::Vector(_)) => scalar[i] = true,
+            PlaceTy::Value(_) => scalar[i] = true,
             PlaceTy::Declared(_)
                 if place::is_carrier_slot(input, s)
                     && matches!(place::storage(input, layouts, s), Ok((24, _))) =>
@@ -562,7 +566,7 @@ pub(super) fn analyze(
                         carrier[s.index()] = false;
                         if let PlaceTy::Value(slot_t) = body.slots[s.index()] {
                             if !matches!(mode, c::ReadMode::Bits | c::ReadMode::Take)
-                                || res_ty != ty(slot_t)
+                                || !compatible(slot_t, body.values[out.index()])
                             {
                                 scalar[s.index()] = false;
                             }
@@ -600,7 +604,7 @@ pub(super) fn analyze(
                     RawRoot::Direct(s) => {
                         carrier[s.index()] = false;
                         if let PlaceTy::Value(slot_t) = body.slots[s.index()] {
-                            if val_ty != ty(slot_t) {
+                            if !compatible(slot_t, body.values[value.index()]) {
                                 scalar[s.index()] = false;
                             }
                         } else {

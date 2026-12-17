@@ -900,6 +900,27 @@ fn budget_checks(code: &str) -> usize {
 
 #[test]
 fn metered_packet_chain_keeps_packed_values_in_registers() {
+    let local = r#"core v1
+sig g0 = (v4xf64) -> (v4xf64)
+inst n0 = test@0/packet/update [] []
+fn f0 = n0 g0 versioned {
+  slot s0 = v4xf64
+  addr a0 = s0 : v4xf64
+b0(v0: v4xf64):
+  live s0
+  step
+  address a0
+  store a0, v0
+  step
+  v1: v4xf64 = read a0
+  v2: v4xf64 = simd mul v1, v1
+  store a0, v2
+  step
+  v3: v4xf64 = read a0
+  dead s0
+  return v3
+}
+"#;
     let source = r#"core v1
 sig g0 = (v4xi32, v4xf32) -> (v4xf32)
 inst n0 = test@0/packet/mix [] []
@@ -923,11 +944,16 @@ b0(v0: v4xi32, v1: v4xf32):
     for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
         let code = hot_path(source, target, CodegenProfile::Speed);
         assert_eq!(budget_checks(&code), 1, "{code}");
-        for line in code.lines() {
+        let update = hot_path(local, target, CodegenProfile::Speed);
+        assert_eq!(budget_checks(&update), 1, "{update}");
+        if target.starts_with("x86") {
+            assert_eq!(update.matches("cmpunordpd").count(), 2, "{update}");
+        }
+        for line in code.lines().chain(update.lines()) {
             assert!(
                 !(line.contains("%xmm") && line.contains("%rsp")
                     || line.contains(" q") && line.contains("[sp")),
-                "{code}"
+                "{code}\n{update}"
             );
         }
         let conversions = if target.starts_with("x86") {
