@@ -152,7 +152,8 @@ def check_capabilities(compiler, kit, work):
         raise SystemExit("directory creation made the wrong entries")
     if (child / "tree").exists() or (child / "made/inner").exists() or not (child / "made").is_dir():
         raise SystemExit("tree removal removed the wrong entries")
-    gone = ("staged", "kept", "over", "made/over", "spare", "full", "unlinked", "other")
+    gone = ("staged", "kept", "over", "made/over", "spare", "full", "unlinked", "other", "opened",
+            "named")
     if ((child / "renamed").read_bytes() != b"staged" or any(os.path.lexists(child / n) for n in gone)
             or not (child / "taken").is_dir()):
         raise SystemExit("file rename or removal changed the wrong entries")
