@@ -785,6 +785,11 @@ class GeneratedParts(unittest.TestCase):
             subprocess.run(['git', 'archive', 'HEAD'], cwd=sync.ROOT, check=True, stdout=archive)
             archive.seek(0)
             subprocess.run(['tar', '-x', '-C', str(cls.root)], stdin=archive, check=True)
+        # git archive omits the untracked pinned cargo-deny; link the checkout's copy (supply_chain.install).
+        (cls.root / '.buck2').mkdir(exist_ok=True)
+        for tool in (sync.ROOT / '.buck2').glob('cargo-deny-*'):
+            if tool.is_file():
+                (cls.root / '.buck2' / tool.name).symlink_to(tool)
         cls.addClassCleanup(cls.temp.cleanup)
         cls.patches = [patch.object(sync, 'ROOT', cls.root), patch.object(sync, 'HERE', cls.root / 'tools/buck2'),
                        patch.object(sync, 'THIRD_PARTY', cls.root / 'third-party'), patch.object(sync, 'READS')]
