@@ -84,7 +84,8 @@ class FreshWorktree(unittest.TestCase):
         for path in generated.BUILD_INPUTS:
             (self.tree / path).unlink()
         projections.unlink()
-        env = dict(os.environ, CI='')
+        env = os.environ.copy()
+        env.pop('CI', None)
         env.pop('HIRSEL_CONFIG_PROJECTIONS', None)
         env.pop('HIRSEL_CONFIG_EXPORTER', None)
         restored = self.buck2('build', '-j4', '--materializations', 'none', TARGET, env=env)

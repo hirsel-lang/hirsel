@@ -156,7 +156,11 @@ def run_package(args, member, env, compiler_scratch):
         command += ["--grant", grant]
     with removed(compiler_scratch / member):
         if args.mode != "workspace":
-            return run_tests(member, command, env, logs)
+            # The workspace lock includes content-only pins, even for a dependency-free member.
+            packages = compiler_scratch / "nightly-packages"
+            if not packages.exists():
+                shutil.copytree(ROOT / "core/vendor", packages)
+            return run_tests(member, command + ["--package-store", str(packages)], env, logs)
         status, tests = run_test_report(command + ["--rerun"], env, logs / "tests.jsonl",
                                         logs / "stderr.log")
     labels = law_labels(package_id(manifest), status, tests)

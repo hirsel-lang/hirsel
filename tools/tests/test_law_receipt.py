@@ -26,6 +26,27 @@ class LawReceiptTest(unittest.TestCase):
                 self.assertNotEqual(law_board.run_tests("pkg", [], {}, Path(".")), 0)
                 self.assertIn("pkg: zero executed law bodies", log.getvalue())
 
+    def test_nightly_laws_use_the_vendored_pins_in_a_cold_store(self):
+        import law_board
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vendor = root / "core/vendor/ab"
+            vendor.mkdir(parents=True)
+            (vendor / "cd").write_bytes(b"pinned content")
+            args = SimpleNamespace(compiler="hirsel", mode="nightly", logs=root / "logs", test_cache=root / "cache")
+            def check_inputs(label, command, env, logs):
+                self.assertIn("--locked", command)
+                self.assertIn("--package-store", command)
+                store = Path(command[command.index("--package-store") + 1])
+                self.assertEqual((store / "ab/cd").read_bytes(), b"pinned content")
+                self.assertTrue(store.is_relative_to(root / "scratch"))
+                return 0
+            with patch.object(law_board, "ROOT", root), patch.object(law_board.hcfg, "read",
+                    return_value={"tests": {"case": "None"}}), patch.object(law_board, "run_tests", check_inputs):
+                self.assertEqual(law_board.run_package(args, "checkbox", {}, root / "scratch"), 0)
+
     def test_interrupted_law_reports_keep_only_complete_evidence(self):
         from perf_board.check_jobs import law_receipt
         from law_report import read_test_report
