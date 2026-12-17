@@ -1121,7 +1121,7 @@ revocations. Fleet's `host_links` module persists those changes in the control P
 `fleet.roster` cell. Token redemption assigns the NodeId to the verified SHA-256 SPKI pin and IPv4 or IPv6
 listen address. The joining host starts with the controller's enrolled
 row and its own private key. It dials the controller and presents its catalog incarnation
-over mutually pinned QUIC with ALPN `hirsel-fleet-5`. The roster row includes the optional
+over mutually pinned QUIC with ALPN `hirsel-fleet-6`. The roster row includes the optional
 domain and Compute ingress and egress rates from enrollment (COMP-10); earlier wire rows are not
 accepted. The controller compares the NodeId
 in the request with the enrollment for the authenticated connection pin. It acknowledges
@@ -1164,17 +1164,33 @@ the negotiated path and peer frame can carry the Fleet envelope.
 
 Each host uses one UDP socket. Workers dial the controller and the lower-numbered worker
 in each worker pair. Withdrawing a row closes its live handle and removes its pin from
-incoming handshakes. Live handles expire after 30 seconds of suspend-inclusive time.
-Worker-to-worker RPC admission also requires current controller observations for both
-members, which expire after 30 seconds. Enrolled peers can reestablish pinned links
-for typed Place requests and replies after that observation expires. Both ends check
-the enrolled identities and incarnations. The serving peer checks its Place tenure
-and epoch, and the client correlates the reply with the requested peer, nonce, Place
-and epoch. Each failed dial waits at least 250 milliseconds
+incoming handshakes. A pinned control connection can survive repeated authority renewals.
+The dialer sends authenticated keepalives within the idle budget. Only membership,
+authentication, witness and confirmation traffic can recover an expired session. A link,
+a health sample or a keepalive cannot authorize an application operation.
+
+The helper and the controller's local route owner each draw a fresh 16-byte nonce at
+startup and keep one outstanding challenge with a positive, increasing number. They
+record suspend-inclusive boot time before sending it. Retries every second retain that
+number and start time. An unanswered challenge is discarded at 30 seconds. After an
+answer, renewal starts ten seconds from the original send, sooner if an unconfirmed
+grant requires a new snapshot. Accept the newest outstanding challenge exactly once,
+strictly before the original send plus 30 seconds. Replay, rollback and arithmetic
+overflow cannot extend this interval.
+
+Each side checks current local confirmation and the named members on application RPC,
+Place requests, replies and hints, Compute and Place data. A late timer cannot authorize
+a send or a received frame after suspend. Expiry withdraws the routes and closes their
+dependent channels. With the controller unreachable, even otherwise healthy peers can
+lose service. The bound is local. Global withdrawal needs acknowledgements unless an
+independent clock-rate bound establishes expiry. Previously submitted Store operations
+can still commit. Connection changes never transfer Store tenure.
+
+Each failed dial waits at least 250 milliseconds
 before retry. Application RPCs and lossy `Advanced` reader hints carry up to 1,024 bytes on a
-`hirsel-fleet-5` QUIC datagram. A link's 192 KiB send budget admits a burst of 64 maximum-size
+`hirsel-fleet-6` QUIC datagram. A link's 192 KiB send budget admits a burst of 64 maximum-size
 RPCs into an empty queue. When a datagram's charge exceeds the remaining budget, the call returns
-`Transport(Limit)` without queuing it. Delivery can be lost or reordered, and `hirsel-fleet-5`
+`Transport(Limit)` without queuing it. Delivery can be lost or reordered, and `hirsel-fleet-6`
 grants zero streams. Callers own reply correlation and any retry appropriate to the operation;
 readers follow an `Advanced` hint by calling `fresh`.
 
@@ -1182,16 +1198,16 @@ readers follow an `Advanced` hint by calling `fresh`.
 
 Ordered cross-host Front and Wire sessions (such as a remote reader write leg in
 RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
-`hirsel-place-data/2`, separate from `hirsel-fleet-5` and `hirsel-compute-1`.
+`hirsel-place-data/2`, separate from `hirsel-fleet-6` and `hirsel-compute-1`.
 Both the QUIC endpoint and the Front require this version. A previous profile
 cannot open a data link or register a route. Upgrade both hosts and the Front
 together before enabling remote legs. There is no protocol fallback.
 
 - **Shared identity, isolated connection and budgets.** `hirsel-place-data/2` shares the host's
   UDP socket, enrollment identity and roster SPKI pins, and closes whenever the peer's roster row
-  changes incarnation, is revoked, or loses its verified `hirsel-fleet-5` session. It uses its
+  changes incarnation, is revoked, or loses its verified `hirsel-fleet-6` session. It uses its
   own QUIC connection with zero datagram grants and explicit finite bidirectional stream count,
-  per-stream window, per-link window and send-byte budgets; `hirsel-fleet-5` remains strictly
+  per-stream window, per-link window and send-byte budgets; `hirsel-fleet-6` remains strictly
   zero-stream datagram-only and never shims streams over lossy datagrams.
 - **Reserved control stream and ordered session streams.** Each `hirsel-place-data/2` connection
   reserves one bidirectional control stream (`PlaceControlStream`) with dedicated send and read
@@ -1227,16 +1243,28 @@ together before enabling remote legs. There is no protocol fallback.
   refreshes acknowledged ones every 30 seconds. A host keeps the highest route epoch it has
   seen revoked for each peer and Place and refuses any grant at or below it, so a grant that
   arrives after its revocation installs nothing.
-- **Helper restart.** The helper's route state, including those revoked epochs, is memory
-  only. A starting helper draws a random boot nonce and asks the controller, once a second
-  until answered, for its current routes. The controller answers with a signed roster naming
-  the helper's node and incarnation, the nonce, the challenge number, and the highest route
-  epoch of every peer and Place that the node serves or dials, each marked revoked or not;
-  it then resends that node's orders. A helper installs a grant only when a roster for its
-  own nonce and newest challenge names exactly that route epoch as current, and withdraws
-  any installed route the roster does not. A grant it cannot confirm installs nothing and
-  makes it ask again. So a validly signed grant replayed to a restarted helper never revives
-  a revoked route, and a helper that cannot reach the controller serves no routes.
+- **Confirmation.** Each controller batch selects admitted participants and the latest
+  marks for each requesting endpoint from one control Store version. A mark binds the
+  reading peer, Place, purpose, route epoch, revocation bit and SHA-256 of the entire
+  framed grant input. The controller commits the ordered SHA-256 digests of the framed
+  confirmation inputs to the control Store under its writer claim and waits for durability
+  before signing any answer. This includes the controller's own serving role. A failed
+  or ambiguous write releases nothing. A successful earlier heartbeat is insufficient.
+  The signed confirmation binds the Fleet public key, controller and committed controller
+  incarnation, Store version, recipient and incarnation, boot nonce, challenge, ordered
+  participants with pins, revisions and status, and ordered marks. The recipient checks
+  the complete snapshot before replacement. Unchanged grants keep their live sessions.
+  Missing or superseded grants are withdrawn. A helper starts empty and cannot install
+  a grant from its signature alone.
+- **Signed bytes.** Ed25519 signs two consecutive length-prefixed byte strings, each
+  with a little-endian u32 byte count. The first is ASCII without a terminator,
+  “hirsel fleet grant v2”, “hirsel fleet revoke v2” or “hirsel fleet confirmation v2”.
+  The second is the standard value codec encoding of the corresponding `RouteOrder`
+  including its variant. Both grant and revocation name the two endpoints, Fleet and
+  purpose. A reader grant never authorizes publication. A larger confirmation travels
+  in authenticated datagrams with a shared SHA-256 digest, exact total and contiguous
+  offsets, at most 960 payload bytes per part and 1 MiB total. Missing, mixed and
+  incomplete answers confer no extension.
 - **Takeover.** Grants and revocations are rows of the control Store, so a successor
   controller resends them with their original signatures. It never reuses a route epoch: the
   highest row for a peer and Place is kept while the Place exists, revoked or not. It issues

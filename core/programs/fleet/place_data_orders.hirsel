@@ -1,4 +1,4 @@
-const ROUTE_CHALLENGE_NS: u64 = 1000000000u64
+type RouteScope = (u64, u64, platform.operator.RoutePurpose)
 
 pub type RouteOrderOutcome: key + send =
     RouteApplied
@@ -8,6 +8,7 @@ pub type RouteOrderOutcome: key + send =
     | RouteUnconfirmed
 
 type RouteInstalled {
+    digest: Inline[u8, 32],
     key: Bytes,
     route_epoch: u64,
     serves: bool,
@@ -15,12 +16,10 @@ type RouteInstalled {
 
 pub opaque type RouteBook {
     nonce: Bytes,
-    challenge: u64,
-    answered: u64,
-    asked_ns: u64,
-    current: Map[(u64, u64), u64],
-    floors: Map[(u64, u64), u64],
-    installed: Map[(u64, u64), RouteInstalled],
+    renewal: fleet_kernel.health.Renewal,
+    current: Map[RouteScope, (u64, Inline[u8, 32])],
+    floors: Map[RouteScope, u64],
+    installed: Map[RouteScope, RouteInstalled],
     tenures: Map[Bytes, host_links.PlaceDataTenure],
     served: Map[(Bytes, u64), host_links.PlaceDataRouteAuth],
     dialed: Map[Bytes, u64],
@@ -29,9 +28,7 @@ pub opaque type RouteBook {
 pub fn route_book(take nonce: Bytes) -> RouteBook {
     RouteBook(
         nonce: take nonce,
-        challenge: 1,
-        answered: 0,
-        asked_ns: 0,
+        renewal: fleet_kernel.health.renewal(),
         current: map.new(),
         floors: map.new(),
         installed: map.new(),
@@ -42,12 +39,27 @@ pub fn route_book(take nonce: Bytes) -> RouteBook {
 }
 
 pub fn route_challenge(mut book: RouteBook, now: u64) -> Option[(Bytes, u64)] {
-    if book.answered == book.challenge
-        || (book.asked_ns != 0 && now - book.asked_ns < ROUTE_CHALLENGE_NS) {
+    let id = fleet_kernel.health.challenge(mut book.renewal, now)?
+    Some((clone(book.nonce), id))
+}
+
+pub fn confirmed_route(
+    book: RouteBook,
+    h: host_links.HostLinks,
+    grant: platform.operator.RouteGrant,
+) -> Option[u64] {
+    let pair = (grant.peer_node, grant.place, clone(grant.purpose))
+    if grant.route_epoch <= map.get_or(book.floors, pair, 0u64)
+        || option.copied(map.get(book.current, pair))
+            != Some((grant.route_epoch, platform.operator.route_digest(grant))) {
         return None
     }
-    book.asked_ns = std.order.max(now, 1u64)
-    Some((clone(book.nonce), book.challenge))
+    let deadline = fleet_kernel.health.confirmed_until(book.renewal, host_links.boot_now(h))?
+    if host_links.authority_deadline(h, grant.peer_node) != Some(deadline)
+        || host_links.authority_deadline(h, grant.serving_node) != Some(deadline) {
+        return None
+    }
+    Some(deadline)
 }
 
 fn forget_served(mut book: RouteBook, key: Bytes) {
@@ -117,7 +129,7 @@ fn withdraw_route(
     mut book: RouteBook,
     mut h: host_links.HostLinks,
     mut bridge: IngressBridge,
-    pair: (u64, u64),
+    pair: RouteScope,
     upto: u64,
 ) {
     let held = match map.get(book.installed, pair) {
@@ -133,9 +145,9 @@ fn withdraw_route(
     }
 }
 
-fn raise_floor(mut book: RouteBook, pair: (u64, u64), floor: u64) {
+fn raise_floor(mut book: RouteBook, pair: RouteScope, floor: u64) {
     if floor > map.get_or(book.floors, pair, 0u64) {
-        map.insert(mut book.floors, pair, floor)
+        map.insert(mut book.floors, clone(pair), floor)
     }
 }
 
@@ -149,30 +161,64 @@ fn learn_routes(
         || roster.incarnation != host_links.local_incarnation(h) {
         return RouteNotLocal
     }
-    if roster.nonce != book.nonce || roster.challenge != book.challenge {
+    if roster.nonce != book.nonce {
         return RouteStale
     }
-    book.answered = roster.challenge
+    let mut previous: Option[(u64, u64)] = None
+    for mark in roster.marks {
+        if mark.route_epoch == 0 || mark.purpose != ReaderRoute {
+            return RouteRefused
+        }
+        if let Some(key) = previous {
+            if mark.peer_node < key.0 || mark.peer_node == key.0 && mark.place <= key.1 {
+                return RouteRefused
+            }
+        }
+        previous = Some((mark.peer_node, mark.place))
+    }
+    if !host_links.confirm_participants(mut h, mut book.renewal, roster) {
+        return RouteStale
+    }
     book.current = map.new()
     for mark in roster.marks {
-        let pair = (mark.peer_node, mark.place)
+        let pair = (mark.peer_node, mark.place, clone(mark.purpose))
         if mark.revoked {
             raise_floor(mut book, pair, mark.route_epoch)
-        } else if mark.route_epoch > 0 {
+        } else if mark.route_epoch > map.get_or(book.floors, pair, 0u64) {
             raise_floor(mut book, pair, mark.route_epoch - 1)
-            map.insert(mut book.current, pair, mark.route_epoch)
+            map.insert(mut book.current, take pair, (mark.route_epoch, mark.digest))
         }
     }
-    let mut held: List[((u64, u64), u64)] = list.new()
-    for (pair, installed) in book.installed {
-        list.push(mut held, (pair, installed.route_epoch))
-    }
-    for (pair, route_epoch) in held {
-        if option.copied(map.get(book.current, pair)) != Some(route_epoch) {
-            withdraw_route(mut book, mut h, mut bridge, pair, route_epoch)
-        }
-    }
+    withdraw_obsolete(mut book, mut h, mut bridge)
     RouteApplied
+}
+
+fn current_epoch(book: RouteBook, pair: RouteScope) -> u64 {
+    match map.get(book.current, pair) {
+        Some(held) => held.0,
+        None => 0,
+    }
+}
+
+fn withdraw_obsolete(mut book: RouteBook, mut h: host_links.HostLinks, mut bridge: IngressBridge) {
+    let mut held: List[(RouteScope, u64)] = list.new()
+    for (pair, installed) in book.installed {
+        if option.copied(map.get(book.current, pair))
+            != Some((installed.route_epoch, installed.digest)) {
+            list.push(mut held, (clone(pair), installed.route_epoch))
+        }
+    }
+    for (pair, epoch) in held {
+        withdraw_route(mut book, mut h, mut bridge, pair, epoch)
+    }
+}
+
+pub fn expire_routes(mut book: RouteBook, mut h: host_links.HostLinks, mut bridge: IngressBridge) {
+    if host_links.authority_deadline(h, host_links.local_node(h)) == None
+        && map.len(book.current) > 0 {
+        book.current = map.new()
+        withdraw_obsolete(mut book, mut h, mut bridge)
+    }
 }
 
 pub fn apply_route_order(
@@ -195,10 +241,13 @@ pub fn apply_route_order(
     if grant.serving_node == grant.peer_node || grant.route_epoch == 0 || !(serves || dials) {
         return RouteNotLocal
     }
-    let pair = (grant.peer_node, grant.place)
+    if grant.purpose != ReaderRoute {
+        return RouteRefused
+    }
+    let pair = (grant.peer_node, grant.place, clone(grant.purpose))
     if revoking {
         raise_floor(mut book, pair, grant.route_epoch)
-        if map.get_or(book.current, pair, 0u64) <= grant.route_epoch {
+        if current_epoch(book, pair) <= grant.route_epoch {
             let _ = map.remove(mut book.current, pair)
         }
         withdraw_route(mut book, mut h, mut bridge, pair, grant.route_epoch)
@@ -207,11 +256,8 @@ pub fn apply_route_order(
     if grant.route_epoch <= map.get_or(book.floors, pair, 0u64) {
         return RouteStale
     }
-    if option.copied(map.get(book.current, pair)) != Some(grant.route_epoch) {
-        if book.answered == book.challenge {
-            book.challenge += 1
-            book.asked_ns = 0
-        }
+    if confirmed_route(book, h, grant) == None {
+        fleet_kernel.health.refresh(mut book.renewal)
         return RouteUnconfirmed
     }
     let auth = host_links.PlaceDataRouteAuth(
@@ -245,8 +291,13 @@ pub fn apply_route_order(
     if outcome == RouteApplied {
         map.insert(
             mut book.installed,
-            pair,
-            RouteInstalled(key: clone(grant.key), route_epoch: grant.route_epoch, serves),
+            take pair,
+            RouteInstalled(
+                digest: platform.operator.route_digest(grant),
+                key: clone(grant.key),
+                route_epoch: grant.route_epoch,
+                serves,
+            ),
         )
     }
     outcome

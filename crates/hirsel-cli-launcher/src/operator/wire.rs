@@ -148,7 +148,8 @@ bounded_list!(
 bounded_list!(super::AppSelection, 64);
 bounded_list!(super::AppConsentSet, 256);
 bounded_list!(super::AppHostedOffer, 256);
-bounded_list!(super::RouteMark, (super::MAX_FRAME / 25) as u32);
+bounded_list!(super::RouteParticipant, (super::MAX_FRAME / 57) as u32);
+bounded_list!(super::RouteMark, (super::MAX_FRAME / 61) as u32);
 bounded_list!(StackReceipt, 64);
 bounded_list!(StackRollbackRoot, 64);
 bounded_list!(StackApproval, 64);

@@ -1,4 +1,4 @@
-const ALPN: String = "hirsel-fleet-5"
+const ALPN: String = "hirsel-fleet-6"
 
 const JOIN_ALPN: String = "hirsel-fleet-join-1"
 
@@ -145,7 +145,7 @@ type Link {
     handle: quic.ConnectionHandle,
     ready: bool,
     verified: bool,
-    expires: u64
+    keepalive: u64
 }
 
 pub opaque type HostLinks {
@@ -153,6 +153,9 @@ pub opaque type HostLinks {
     policy: LinkPolicy,
     clock: Clock,
     health: fleet_kernel.health.Freshness,
+    confirmed: Map[u64, u64],
+    confirmed_at: u64,
+    confirmed_until: u64,
     probes: ProbeLinks,
     receive_decode_counts: ReceiveDecodeCounts,
     identity: quic.handshake.Identity,
@@ -353,6 +356,9 @@ pub fn open_links_with_place_data(
         policy,
         clock,
         health: fleet_kernel.health.empty(),
+        confirmed: map.new(),
+        confirmed_at: 0,
+        confirmed_until: 0,
         probes: probe_links(std.clock.boot_ns(clock)),
         receive_decode_counts: ReceiveDecodeCounts(envelope: 0, place_wire: 0),
         identity: take id,
@@ -406,10 +412,118 @@ pub fn boot_now(h: HostLinks) -> u64 {
     std.clock.boot_ns(h.clock)
 }
 
+pub fn route_participants(h: HostLinks) -> List[platform.operator.RouteParticipant] {
+    let mut out: List[platform.operator.RouteParticipant] = list.new()
+    for m in member_rows(h) {
+        if serving(m) {
+            list.push(
+                mut out,
+                platform.operator.RouteParticipant(
+                    node: m.node,
+                    incarnation: m.incarnation,
+                    revision: m.revision,
+                    draining: m.status == Draining,
+                    pin: fleet_kernel.roster.pin_digest(m.pin),
+                ),
+            )
+        }
+    }
+    take out
+}
+
+fn authorized_member(h: HostLinks, node: u64) -> bool {
+    let Some(m) = member(h, node) else {
+        return false
+    }
+    serving(m) && option.copied(map.get(h.confirmed, node)) == Some(m.revision)
+}
+
+fn authority_live(h: HostLinks, now: u64) -> bool {
+    now >= h.confirmed_at
+        && now < h.confirmed_until
+        && authorized_member(h, h.local.node)
+        && authorized_member(h, h.local.controller)
+}
+
+pub fn authority_deadline(h: HostLinks, node: u64) -> Option[u64] {
+    if authority_live(h, boot_now(h)) && authorized_member(h, node) {
+        return Some(h.confirmed_until)
+    }
+    None
+}
+
+fn expire_authority(mut h: HostLinks) {
+    if h.confirmed_until == 0 {
+        return
+    }
+    let now = boot_now(h)
+    if authority_live(h, now) {
+        h.confirmed_at = now
+    } else {
+        h.confirmed_until = 0
+        h.confirmed = map.new()
+        forget_all(mut h)
+    }
+}
+
+pub fn confirm_participants(
+    mut h: HostLinks,
+    mut renewal: fleet_kernel.health.Renewal,
+    roster: platform.operator.RouteRoster,
+) -> bool {
+    if roster.controller != h.local.controller {
+        return false
+    }
+    let mut confirmed: Map[u64, u64] = map.new()
+    let mut last: Option[u64] = None
+    for p in roster.participants {
+        if let Some(previous) = last {
+            if previous >= p.node {
+                return false
+            }
+        }
+        let Some(m) = member(h, p.node) else {
+            return false
+        }
+        if !serving(m)
+            || p.incarnation != m.incarnation
+            || p.revision != m.revision
+            || p.draining != (m.status == Draining)
+            || p.pin != fleet_kernel.roster.pin_digest(m.pin)
+            || p.node == h.local.controller && p.incarnation != roster.controller_epoch {
+            return false
+        }
+        map.insert(mut confirmed, p.node, p.revision)
+        last = Some(p.node)
+    }
+    if !map.contains(confirmed, h.local.node) || !map.contains(confirmed, h.local.controller) {
+        return false
+    }
+    expire_authority(mut h)
+    let now = boot_now(h)
+    let Some(
+        until,
+    ) = fleet_kernel.health.confirm(
+        mut renewal,
+        now,
+        roster.challenge,
+        roster.controller_epoch,
+        roster.revision,
+    ) else {
+        return false
+    }
+    h.confirmed_at = now
+    h.confirmed_until = until
+    h.confirmed = take confirmed
+    close_invalid_compute(mut h)
+    close_invalid_place_data(mut h)
+    true
+}
+
 pub fn connected(h: HostLinks, node: u64) -> bool {
     if let Some(m) = member(h, node) {
         if let Some(link) = fleet_link(h, node) {
-            return link.ready && std.clock.boot_ns(h.clock) < link.expires && m.status != Revoked
+            return link.ready && m.status != Revoked
         }
     }
     false
@@ -446,6 +560,17 @@ pub fn install(
     if before == after {
         return Ok(())
     }
+    if let Some(old) = before {
+        let mut draining = old
+        draining.status = Draining
+        draining.revision = m.revision
+        if old.status == Serving
+            && m == draining
+            && option.copied(map.get(h.confirmed, m.node)) == Some(old.revision) {
+            map.insert(mut h.confirmed, m.node, m.revision)
+        }
+    }
+    expire_authority(mut h)
     let _ = map.remove(mut h.probes.observed, m.node)
     h.probes.revision += 1
     let _ = map.remove(mut h.probes.probing, m.node)
@@ -502,10 +627,14 @@ fn maintain(mut h: HostLinks, now: u64) {
     }
     for m in member_rows(h) {
         if let Some(link) = fleet_link(h, m.node) {
-            if std.clock.boot_ns(h.clock) < link.expires {
-                continue
+            if link.ready && dialer(h, m.node) && now >= link.keepalive {
+                let mut live = link
+                let idle: u64 = int.widen(h.policy.max_idle_ms)
+                live.keepalive = int.saturating_add(now, idle * 500000)
+                map.insert(mut h.links, m.node, live)
+                let _ = transmit(mut h, m.node, Bind)
             }
-            forget(mut h, m.node)
+            continue
         }
         if m.node == h.local.node
             || m.status == Revoked
@@ -531,15 +660,7 @@ fn maintain(mut h: HostLinks, now: u64) {
             map.insert(
                 mut h.links,
                 m.node,
-                Link(
-                    handle,
-                    ready: false,
-                    verified: false,
-                    expires: int.saturating_add(
-                        std.clock.boot_ns(h.clock),
-                        fleet_kernel.health.SESSION_NS,
-                    ),
-                ),
+                Link(handle, ready: false, verified: false, keepalive: 0),
             )
         }
     }
@@ -575,16 +696,7 @@ fn accept_link(mut h: HostLinks, handle: quic.ConnectionHandle) -> bool {
     } else if dialer(h, m.node) {
         return false
     }
-    map.insert(
-        mut h.links,
-        m.node,
-        Link(
-            handle,
-            ready: true,
-            verified: false,
-            expires: int.saturating_add(std.clock.boot_ns(h.clock), fleet_kernel.health.SESSION_NS),
-        ),
-    )
+    map.insert(mut h.links, m.node, Link(handle, ready: true, verified: false, keepalive: 0))
     true
 }
 

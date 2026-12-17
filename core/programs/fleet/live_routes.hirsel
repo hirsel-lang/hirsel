@@ -14,14 +14,33 @@ type RouteSent {
     settled: bool,
 }
 
+fn by_route_end(_id: (u64, u64, u64), row: RouteRow) -> Result[List[u64], Capacity] {
+    Ok([row.grant.peer_node, row.grant.serving_node])
+}
+
+type ConfirmationPages {
+    incarnation: u64,
+    digest: Inline[u8, 32],
+    offset: u64,
+    raw: Bytes,
+}
+
 type RouteLedger {
+    pages: Map[u64, ConfirmationPages],
+    pending: Map[u64, (u64, Bytes, u64)],
     pumped_ns: u64,
     sent: Map[(u64, u64, u64, u64), RouteSent],
     local: List[(platform.operator.RouteOrder, Bytes)],
 }
 
 fn route_ledger() -> RouteLedger {
-    RouteLedger(pumped_ns: 0, sent: map.new(), local: list.new())
+    RouteLedger(
+        pages: map.new(),
+        pending: map.new(),
+        pumped_ns: 0,
+        sent: map.new(),
+        local: list.new(),
+    )
 }
 
 fn route_scan(
@@ -49,6 +68,7 @@ fn route_scan(
 
 fn route_target(
     c: Control,
+    d: Deliveries,
     db: store.Db,
     hub: host_links.HostLinks,
     peer: u64,
@@ -74,6 +94,8 @@ fn route_target(
         _ => return Ok(None),
     }
     Ok(Some(platform.operator.RouteGrant(
+        fleet: fleet_key(d),
+        purpose: ReaderRoute,
         place,
         key: clone(key),
         serving_node: serving,
@@ -87,6 +109,9 @@ fn route_target(
 }
 
 pub fn sign_route_order(s: Signer, order: platform.operator.RouteOrder) -> Option[Bytes] {
+    if let CurrentRoutes(_) = order {
+        return None
+    }
     sign_bytes(s, platform.operator.route_order_message(order))
 }
 
@@ -152,7 +177,7 @@ fn route_sync(
                 let key = string.as_bytes(reader.group)
                 if let Some(
                     take grant,
-                ) = route_target(c, db, hub, node, incarnation, reader.place, key)? {
+                ) = route_target(c, d, db, hub, node, incarnation, reader.place, key)? {
                     if grant.serving_node == reader.holder {
                         map.insert(mut wanted, reader.place, take grant)
                     }
@@ -186,6 +211,7 @@ fn route_sync(
     for (place, grant) in wanted {
         let mut issued = clone(grant)
         issued.route_epoch = match map.get(latest, place) {
+            Some(row) if row.grant.route_epoch == 18446744073709551615u64 => return Error(Storage),
             Some(row) => row.grant.route_epoch + 1,
             None => 1,
         }
@@ -238,6 +264,9 @@ fn route_send(
         let id = (key.0, key.1, key.2, node)
         let settled = match map.get(c.routes.sent, id) {
             Some(sent) if sent.revoked == revoked => {
+                if sent.at_ns == now {
+                    continue
+                }
                 if sent.settled && now - sent.at_ns < ROUTE_REFRESH_NS {
                     continue
                 }
@@ -259,6 +288,74 @@ fn route_forget(mut c: Control, key: (u64, u64, u64), row: RouteRow) {
     let _ = map.remove(mut c.routes.sent, (key.0, key.1, key.2, row.grant.peer_node))
 }
 
+fn route_redeliver(mut c: Control, roster: platform.operator.RouteRoster) {
+    for mark in roster.marks {
+        let _ = map.remove(
+            mut c.routes.sent,
+            (mark.peer_node, mark.place, mark.route_epoch, roster.node),
+        )
+    }
+}
+
+fn queue_confirmation(
+    mut c: Control,
+    mut hub: host_links.HostLinks,
+    node: u64,
+    incarnation: u64,
+    take frame: Wire,
+) {
+    let _ = map.remove(mut c.routes.pages, node)
+    let co: std.codec.Codec[Wire] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(co, mut raw, frame))
+    if list.len(raw) <= host_links.RPC_BODY_MAX {
+        let _ = host_links.rpc(mut hub, node, 0, take raw)
+        return
+    }
+    let digest = std.sha256.hash(raw)
+    map.insert(
+        mut c.routes.pages,
+        node,
+        ConfirmationPages(incarnation, digest, offset: 0, raw: take raw),
+    )
+}
+
+fn pump_confirmations(mut c: Control, mut hub: host_links.HostLinks) {
+    let mut pages = replace(mut c.routes.pages, map.new())
+    let co: std.codec.Codec[Wire] = std.codec.of()
+    let mut nodes: List[u64] = list.new()
+    for (node, _) in pages {
+        list.push(mut nodes, node)
+    }
+    for node in nodes {
+        let mut batch = option.unwrap(map.remove(mut pages, node))
+        if !route_member(hub, node, batch.incarnation) || !host_links.connected(hub, node) {
+            continue
+        }
+        let size = list.len(batch.raw)
+        let limit = order.min(size, batch.offset + 32 * REGISTRATION_PART)
+        while batch.offset < limit {
+            let at = batch.offset
+            let end = order.min(at + REGISTRATION_PART, size)
+            let frame: Wire = RoutePage(
+                batch.digest,
+                at,
+                size,
+                clone(list.slice(batch.raw, at, end)),
+            )
+            let mut raw: Bytes = list.new()
+            result.unwrap(std.codec.encode(co, mut raw, frame))
+            if let Error(_) = host_links.rpc(mut hub, node, 0, take raw) {
+                break
+            }
+            batch.offset = end
+        }
+        if batch.offset < size {
+            map.insert(mut c.routes.pages, node, take batch)
+        }
+    }
+}
+
 fn route_pump(
     mut c: Control,
     d: Deliveries,
@@ -266,6 +363,35 @@ fn route_pump(
     mut hub: host_links.HostLinks,
     now: u64,
 ) -> Result[(), MoveError] waits {
+    let pending = replace(mut c.routes.pending, map.new())
+    if map.len(pending) > 0 {
+        for (order, signature) in route_batch(c, d, mut db, hub, pending)? {
+            if let CurrentRoutes(roster) = order {
+                queue_confirmation(
+                    mut c,
+                    mut hub,
+                    roster.node,
+                    roster.incarnation,
+                    RouteOrderFrame(clone(order), clone(signature)),
+                )
+                route_redeliver(mut c, roster)
+                let rd = store.reader(db) ?=> |_| Storage
+                for mark in roster.marks {
+                    let key = (mark.peer_node, mark.place, mark.route_epoch)
+                    let Some(
+                        row,
+                    ) = store.get(rd, store.snapshot(db), c.tables.routes, key)
+                        ?=> |_| Storage else {
+                        return Error(Storage)
+                    }
+                    if option.is_some(row.revoked) == mark.revoked {
+                        route_send(mut c, mut hub, key, row, now)
+                    }
+                }
+            }
+        }
+    }
+    pump_confirmations(mut c, mut hub)
     if c.routes.pumped_ns != 0 && now - c.routes.pumped_ns < ROUTE_RESEND_NS {
         return Ok(())
     }
@@ -284,6 +410,7 @@ fn route_pump(
         if option.is_none(row.revoked) {
             let current = route_target(
                 c,
+                d,
                 db,
                 hub,
                 grant.peer_node,
@@ -352,53 +479,123 @@ pub fn route_rows(c: Control, db: store.Db) -> Result[List[RouteRow], MoveError]
     Ok(take out)
 }
 
-fn route_roster(
-    mut c: Control,
+fn route_snapshot(
+    c: Control,
     d: Deliveries,
     db: store.Db,
+    hub: host_links.HostLinks,
     node: u64,
-    incarnation: u64,
-    nonce: Bytes,
-    challenge: u64,
-) -> Result[(platform.operator.RouteOrder, Bytes), MoveError] waits {
-    let mut resend: List[((u64, u64, u64, u64), bool)] = list.new()
-    for (id, sent) in c.routes.sent {
-        if id.3 == node && sent.settled {
-            list.push(mut resend, (id, sent.revoked))
-        }
-    }
-    for (id, revoked) in resend {
-        map.insert(mut c.routes.sent, id, RouteSent(revoked, at_ns: 0, settled: false))
-    }
-    c.routes.pumped_ns = 0
+    request: (u64, Bytes, u64),
+    participants: List[platform.operator.RouteParticipant],
+) -> Result[platform.operator.RouteOrder, MoveError] waits {
+    let rd = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let mut rows = store.find(rd, snap, c.tables.route_ends, Included(node), Included(node))
+        ?=> |_| Storage
     let mut top: Map[(u64, u64), platform.operator.RouteMark] = map.new()
-    for (key, row) in route_scan(c, db, None)? {
-        if row.grant.serving_node == node || row.grant.peer_node == node {
-            map.insert(
-                mut top,
-                (key.0, key.1),
-                platform.operator.RouteMark(
-                    peer_node: key.0,
-                    place: key.1,
-                    route_epoch: key.2,
-                    revoked: option.is_some(row.revoked),
-                ),
-            )
+    let mut count = 0u64
+    while let Some((key, row)) = store.next(rd, mut rows) ?=> |_| Storage {
+        count += 1
+        if count > REGISTRATION_FRAME / 61 {
+            return Error(Storage)
         }
+        let grant = view row.grant
+        let mut revoked = option.is_some(row.revoked)
+        if !revoked {
+            let current = route_target(
+                c,
+                d,
+                db,
+                hub,
+                grant.peer_node,
+                grant.peer_incarnation,
+                grant.place,
+                grant.key,
+            )?
+            revoked = match current {
+                Some(wanted) => !same_route(grant, wanted),
+                None => true,
+            }
+        }
+        map.insert(
+            mut top,
+            (key.0, key.1),
+            platform.operator.RouteMark(
+                peer_node: key.0,
+                place: key.1,
+                purpose: clone(grant.purpose),
+                route_epoch: key.2,
+                revoked,
+                digest: platform.operator.route_digest(grant),
+            ),
+        )
     }
     let mut marks: List[platform.operator.RouteMark] = list.new()
     for (_, mark) in top {
         list.push(mut marks, clone(mark))
     }
-    let order: platform.operator.RouteOrder = CurrentRoutes(platform.operator.RouteRoster(
+    Ok(CurrentRoutes(platform.operator.RouteRoster(
+        fleet: fleet_key(d),
+        controller: c.me,
+        controller_epoch: host_links.local_incarnation(hub),
+        revision: store.version(snap),
         node,
-        incarnation,
-        nonce: clone(nonce),
-        challenge,
+        incarnation: request.0,
+        nonce: clone(request.1),
+        challenge: request.2,
+        participants: clone(participants),
         marks: take marks,
-    ))
-    let signature = sign_route_order(d.signer, clone(order)) ?=> |_| Storage
-    Ok((take order, take signature))
+    )))
+}
+
+fn route_batch(
+    c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    pending: Map[u64, (u64, Bytes, u64)],
+) -> Result[List[(platform.operator.RouteOrder, Bytes)], MoveError] waits {
+    let mut orders: List[platform.operator.RouteOrder] = list.new()
+    let mut digests: List[Inline[u8, 32]] = list.new()
+    let mut signed: List[(platform.operator.RouteOrder, Bytes)] = list.new()
+    let participants = host_links.route_participants(hub)
+    for participant in participants {
+        let Some(request) = map.get(pending, participant.node) else {
+            continue
+        }
+        if participant.incarnation != request.0 {
+            continue
+        }
+        let order = route_snapshot(c, d, db, hub, participant.node, request, participants)?
+        let message = platform.operator.route_order_message(order)
+        if list.len(message) + 72 > REGISTRATION_FRAME {
+            return Error(Storage)
+        }
+        list.push(mut digests, std.sha256.hash(message))
+        list.push(mut orders, take order)
+    }
+    if list.len(orders) == 0 {
+        return Ok(take signed)
+    }
+    let ran = store.run(
+        mut db,
+        None,
+        (store.copy_env(c.tables.confirmation_batch), take digests),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.cell_set(mut tx, e.0, clone(e.1))
+        },
+    )
+        ?=> |_| Storage
+    let Committed(take done) = take ran else {
+        return Error(Storage)
+    }
+    let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
+    for order in orders {
+        let signature = sign_bytes(d.signer, platform.operator.route_order_message(order))
+            ?=> |_| Storage
+        list.push(mut signed, (clone(order), take signature))
+    }
+    Ok(take signed)
 }
 
 pub fn route_local_orders(mut c: Control) -> List[(platform.operator.RouteOrder, Bytes)] {
@@ -408,17 +605,23 @@ pub fn route_local_orders(mut c: Control) -> List[(platform.operator.RouteOrder,
 pub fn route_local_roster(
     mut c: Control,
     d: Deliveries,
-    db: store.Db,
+    mut db: store.Db,
     hub: host_links.HostLinks,
     mut book: place_data_remote.RouteBook,
     now: u64,
 ) -> Option[(platform.operator.RouteOrder, Bytes)] waits {
     let (nonce, challenge) = place_data_remote.route_challenge(mut book, now)?
-    let incarnation = host_links.local_incarnation(hub)
-    match route_roster(mut c, d, db, c.me, incarnation, nonce, challenge) {
-        Ok(take current) => Some(take current),
-        Error(_) => None,
+    let mut pending: Map[u64, (u64, Bytes, u64)] = map.new()
+    map.insert(mut pending, c.me, (host_links.local_incarnation(hub), take nonce, challenge))
+    let Ok(take batch) = route_batch(c, d, mut db, hub, pending) else {
+        return None
     }
+    let mut orders = take batch
+    let answer = list.pop(mut orders)?
+    if let CurrentRoutes(roster) = view answer.0 {
+        route_redeliver(mut c, roster)
+    }
+    Some(take answer)
 }
 
 pub type RouteHost {
@@ -446,6 +649,7 @@ pub fn route_host_drive(
     mut hub: host_links.HostLinks,
     clock: Clock,
 ) -> bool waits {
+    place_data_remote.expire_routes(mut routes.book, mut hub, mut routes.bridge)
     let mut events: List[host_links.PlaceDataEvent] = list.new()
     host_links.place_data_events(mut hub, mut events)
     place_data_remote.pump_route_link(mut routes.link, mut routes.bridge, mut hub, clock, events)
@@ -456,10 +660,10 @@ pub fn route_local_pump(
     d: Deliveries,
     mut hub: host_links.HostLinks,
     mut routes: RouteHost,
-    db: store.Db,
+    mut db: store.Db,
     clock: Clock,
 ) -> bool waits {
-    route_local_apply(mut c, d, mut hub, mut routes, db, clock)
+    route_local_apply(mut c, d, mut hub, mut routes, mut db, clock)
     route_host_drive(mut routes, mut hub, clock)
 }
 
@@ -468,26 +672,37 @@ fn route_local_apply(
     d: Deliveries,
     mut hub: host_links.HostLinks,
     mut routes: RouteHost,
-    db: store.Db,
+    mut db: store.Db,
     clock: Clock,
 ) waits {
     let mut orders: List[(platform.operator.RouteOrder, Bytes)] = list.new()
     if let Some(
         take current,
-    ) = route_local_roster(mut c, d, db, hub, mut routes.book, host.mono_ns(clock)) {
+    ) = route_local_roster(mut c, d, mut db, hub, mut routes.book, host_links.boot_now(hub)) {
         list.push(mut orders, take current)
     }
     for queued in route_local_orders(mut c) {
         list.push(mut orders, clone(queued))
     }
-    let Some(net) = d.local_catalog_net else {
-        return
-    }
     for (order, signature) in orders {
-        let Ok(
-            RouteOrderAnswer,
-        ) = local_catalog(clock, net, RouteOrderAsk(clone(order), clone(signature))) else {
-            continue
+        if let Some(net) = d.local_catalog_net {
+            let Ok(
+                RouteOrderAnswer,
+            ) = local_catalog(clock, net, RouteOrderAsk(clone(order), clone(signature))) else {
+                continue
+            }
+        } else {
+            if let CurrentRoutes(_) = order {
+                if !ed25519.verify(
+                    fleet_key(d),
+                    platform.operator.route_order_message(order),
+                    signature,
+                ) {
+                    continue
+                }
+            } else {
+                continue
+            }
         }
         let outcome = place_data_remote.apply_route_order(
             mut routes.book,

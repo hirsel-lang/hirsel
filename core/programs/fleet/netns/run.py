@@ -40,6 +40,8 @@ def build(args):
         edge['name'] = bindings.get(alias, {}).get('package', alias)
     for source in (HERE.parent / 'cluster_laws.hirsel', HERE / 'node.hirsel', HERE / 'bench.hirsel'):
         fleet['sources'].append(dict(file=str(source), modules=['laws'], signatures=False))
+    fleet['sources'].append(dict(file=str(HERE.parent / 'peer_rpc_test_frames.hirsel'),
+                                 modules=['host_links'], signatures=False))
     args.work.mkdir(parents=True, exist_ok=True)
     manifest = args.work / 'inputs.json'
     manifest.write_text(json.dumps(corpus))

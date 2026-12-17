@@ -10,6 +10,7 @@ type RouteEnd {
     frames: List[(u64, Bytes)],
     deaf: bool,
     applied: List[(platform.operator.RouteOrder, place_data_remote.RouteOrderOutcome)],
+    pages: live.StreamFrames,
     learned: u64,
     asked: u64,
 }
@@ -39,6 +40,7 @@ fn route_end(clock: Clock, random: Random, node: u64, incarnation: u64) -> Route
         frames: list.new(),
         deaf: false,
         applied: list.new(),
+        pages: live.stream_frames(),
         learned: 0,
         asked: 0,
     )
@@ -105,11 +107,16 @@ fn route_receive(
     Some(done)
 }
 
-fn route_mail(incoming: List[host_links.Incoming]) -> List[(platform.operator.RouteOrder, Bytes)] {
+fn route_mail(
+    mut pages: live.StreamFrames,
+    incoming: List[host_links.Incoming],
+) -> List[(platform.operator.RouteOrder, Bytes)] {
     let mut out: List[(platform.operator.RouteOrder, Bytes)] = list.new()
     for e in incoming {
-        if let Message(node: 0, data: data, ..) = e {
-            if let Some(RouteOrderFrame(order, signature)) = live.decode(data) {
+        if let Message(node: 0, incarnation: inc, data: data, ..) = e {
+            if let Some(
+                RouteOrderFrame(order, signature),
+            ) = live.stream_frame(mut pages, 0, inc, data) {
                 list.push(mut out, (clone(order), clone(signature)))
             }
         }
@@ -148,7 +155,7 @@ fn route_serve(mut end: RouteEnd, mut hub: host_links.HostLinks) {
 
 fn route_turn(mut cl: MoveCluster, mut e0: RouteEnd, mut e1: RouteEnd, mut e2: RouteEnd) waits {
     move_step(mut cl, cl.clock, cl.random)
-    let now = host.mono_ns(cl.clock)
+    let now = host_links.boot_now(cl.root.hub)
     if let Some((take nonce, challenge)) = place_data_remote.route_challenge(mut e1.book, now) {
         live.send(mut cl.b.hub, 0, 0, RouteChallenge(take nonce, challenge))
     }
@@ -160,19 +167,19 @@ fn route_turn(mut cl: MoveCluster, mut e0: RouteEnd, mut e1: RouteEnd, mut e2: R
     ) = live.route_local_roster(
         mut cl.control,
         cl.deliveries,
-        cl.db,
+        mut cl.db,
         cl.root.hub,
         mut e0.book,
         now,
     ) {
         let _ = route_receive(mut e0, mut cl.root.hub, order, signature)
     }
-    for (order, signature) in route_mail(cl.b.incoming) {
+    for (order, signature) in route_mail(mut e1.pages, cl.b.incoming) {
         if let Some(done) = route_receive(mut e1, mut cl.b.hub, order, signature) {
             live.send(mut cl.b.hub, 0, 0, RouteSettled(done.0, done.1, done.2, done.3))
         }
     }
-    for (order, signature) in route_mail(cl.c.incoming) {
+    for (order, signature) in route_mail(mut e2.pages, cl.c.incoming) {
         if let Some(done) = route_receive(mut e2, mut cl.c.hub, order, signature) {
             live.send(mut cl.c.hub, 0, 0, RouteSettled(done.0, done.1, done.2, done.3))
         }
@@ -371,6 +378,12 @@ fn fleet_route_grants_same_host_synthetic(
         )),
     )
     route_register(mut cl, false, registered)
+    cl.root.signed_renewal = true
+    cl.b.signed_renewal = true
+    cl.c.signed_renewal = true
+    host_links.set_boot_clock(mut cl.root.hub, clock)
+    host_links.set_boot_clock(mut cl.b.hub, clock)
+    host_links.set_boot_clock(mut cl.c.hub, clock)
     let mut e0 = route_end(clock, random, 0, 5)
     let mut e1 = route_end(clock, random, 1, 6)
     let mut e2 = route_end(clock, random, 2, 7)
@@ -407,10 +420,50 @@ fn fleet_route_grants_same_host_synthetic(
     assert(!route_verified(mut e2, GrantRoute(clone(first0.grant)), first0.signature))
     assert(!route_verified(mut e2, RevokeRoute(clone(first2.grant)), first2.signature))
     assert(route_verified(mut e2, GrantRoute(clone(first2.grant)), first2.signature))
+    let mut origin = clone(first2.grant)
+    origin.purpose = OriginRoute([9u8; 32])
+    let other = option
+        .unwrap(live.sign_route_order(fleet_signer(random), GrantRoute(clone(origin))))
+    assert(!route_verified(mut e2, GrantRoute(clone(origin)), other))
+    assert(
+        place_data_remote.apply_route_order(
+            mut e2.book,
+            mut cl.c.hub,
+            mut e2.bridge,
+            0,
+            GrantRoute(take origin),
+            other,
+        )
+            == RouteRefused,
+    )
     assert(list.len(e2.applied) == 0)
 
     route_installed(mut cl, mut e0, mut e1, mut e2, d0, d2, first2.grant)
     route_installed(mut cl, mut e0, mut e1, mut e2, d0, d2, first0.grant)
+    let mut changed = clone(first2.grant)
+    changed.key = b"other"
+    let signed = option
+        .unwrap(live.sign_route_order(fleet_signer(random), GrantRoute(clone(changed))))
+    assert(route_verified(mut e2, GrantRoute(clone(changed)), signed))
+    assert(
+        place_data_remote.apply_route_order(
+            mut e2.book,
+            mut cl.c.hub,
+            mut e2.bridge,
+            0,
+            GrantRoute(take changed),
+            signed,
+        )
+            == RouteUnconfirmed,
+    )
+    assert(
+        runner.front_directory_remote_holder(
+            d2,
+            b"other",
+            At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 200)),
+        )
+            == None,
+    )
     let (take held2, held2_rx) = route_dial(tasks, d2, clock, b"w2", true)
     let (take held0, held0_rx) = route_dial(tasks, d0, clock, b"w0", true)
     let mut got2 = false
@@ -697,5 +750,222 @@ fn fleet_route_grants_same_host_synthetic(
     drop(take d2)
     let _ = task.join(take d0_task)
     let _ = task.join(take d2_task)
+    move_done(take cl)
+}
+
+fn local_confirmation(
+    mut cl: MoveCluster,
+    mut end: RouteEnd,
+) -> Option[(platform.operator.RouteOrder, Bytes)] waits {
+    live.route_local_roster(
+        mut cl.control,
+        cl.deliveries,
+        mut cl.db,
+        cl.root.hub,
+        mut end.book,
+        host_links.boot_now(cl.root.hub),
+    )
+}
+
+fn install_confirmation(
+    mut cl: MoveCluster,
+    mut end: RouteEnd,
+    answer: (platform.operator.RouteOrder, Bytes),
+) -> place_data_remote.RouteOrderOutcome {
+    assert(ed25519.verify(
+        unhex(FLEET_PUBLIC),
+        platform.operator.route_order_message(answer.0),
+        answer.1,
+    ))
+    place_data_remote.apply_route_order(
+        mut end.book,
+        mut cl.root.hub,
+        mut end.bridge,
+        0,
+        answer.0,
+        answer.1,
+    )
+}
+
+@test
+fn fleet_confirmation_delayed(
+    network: Net,
+    time: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, time, random, tasks)
+    let mut end = route_end(time, random, 0, 5)
+    let (boot, take source) = provide.clock(0, 0)
+    let mut hand = take source
+    host_links.set_boot_clock(mut cl.root.hub, boot)
+    let answer = option.unwrap(local_confirmation(mut cl, mut end))
+    clock.advance_to_with_boot(mut hand, 0, 29000000000)
+    assert(install_confirmation(mut cl, mut end, answer) == RouteApplied)
+    result.unwrap(host_links.place_send(mut cl.root.hub, 1, 41, PlaceOp(1, 1, OpRead(99))))
+    clock.advance_to_with_boot(mut hand, 0, 30000000000)
+    let Error(
+        NotConnected,
+    ) = host_links.place_send(mut cl.root.hub, 1, 42, PlaceOp(1, 1, OpRead(99))) else {
+        fail("receipt extended the challenge window")
+    }
+    move_done(take cl)
+}
+
+@test
+fn fleet_confirmation_retry(
+    network: Net,
+    time: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, time, random, tasks)
+    let mut end = route_end(time, random, 0, 5)
+    let (boot, take source) = provide.clock(0, 0)
+    let mut hand = take source
+    host_links.set_boot_clock(mut cl.root.hub, boot)
+    let first = option.unwrap(local_confirmation(mut cl, mut end))
+    clock.advance_to_with_boot(mut hand, 0, 15000000000)
+    let retry = option.unwrap(local_confirmation(mut cl, mut end))
+    let (CurrentRoutes(a), CurrentRoutes(b)) = (clone(first.0), clone(retry.0)) else {
+        fail("expected confirmations")
+    }
+    assert(a.challenge == b.challenge && a.nonce == b.nonce)
+    clock.advance_to_with_boot(mut hand, 0, 30000000000)
+    if install_confirmation(mut cl, mut end, retry) != RouteStale {
+        fail("retransmission renewed the original challenge")
+    }
+    move_done(take cl)
+}
+
+@test
+fn fleet_confirmation_replay(
+    network: Net,
+    time: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, time, random, tasks)
+    let mut end = route_end(time, random, 0, 5)
+    let first = option.unwrap(local_confirmation(mut cl, mut end))
+    assert(install_confirmation(mut cl, mut end, first) == RouteApplied)
+    if install_confirmation(mut cl, mut end, first) != RouteStale {
+        fail("reused an answered controller confirmation")
+    }
+    move_done(take cl)
+}
+
+@test
+fn fleet_confirmation_fenced(
+    network: Net,
+    time: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (take service, port, key) = move_bucket_fixture(network, time, tasks)
+    let mut at = fleet_bucket(network, port, key)
+    at.bucket.prefix = "fleet/control/"
+    at.lanes = s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576)
+    let incumbent = fleet_control.open_retention_control(at, tasks, time, random)
+    let id = store.identity(incumbent)
+    let first = result.unwrap(store.claim_of(incumbent))
+    let mut cl = move_cluster_on(network, time, random, tasks, PLACES, take incumbent)
+    let mut end = route_end(time, random, 0, 5)
+    let answer = option.unwrap(local_confirmation(mut cl, mut end))
+    assert(install_confirmation(mut cl, mut end, answer) == RouteApplied)
+    let (boot, take source) = provide.clock(0, 0)
+    let mut hand = take source
+    host_links.set_boot_clock(mut cl.root.hub, boot)
+    let mut replacement = route_end(time, random, 0, 5)
+    let (
+        nonce,
+        challenge,
+    ) = option.unwrap(place_data_remote.route_challenge(mut replacement.book, 0))
+    let successor = fleet_control.take_over_retained_control(at, tasks, time, random, id)
+    let won = result.unwrap(store.claim_of(successor))
+    assert(won.epoch == first.epoch + 1 && won.holder != first.holder)
+    clock.advance_to_with_boot(mut hand, 0, 1000000000)
+    if option.is_some(local_confirmation(mut cl, mut replacement)) {
+        fail("deposed controller issued a fresh confirmation")
+    }
+    let old = replace(mut cl.db, take successor)
+    let _ = store.close(take old)
+    let reader = result.unwrap(store.reader(cl.db))
+    let committed = result
+        .unwrap(store.cell_get(reader, store.snapshot(cl.db), cl.control.tables.confirmation_batch))
+    assert(committed == Some([std.sha256.hash(platform.operator.route_order_message(answer.0))]))
+    clock.advance_to_with_boot(mut hand, 0, 2000000000)
+    let recovered = option.unwrap(local_confirmation(mut cl, mut replacement))
+    let CurrentRoutes(roster) = view recovered.0 else {
+        fail("missing successor confirmation")
+    }
+    assert(roster.nonce == nonce && roster.challenge == challenge)
+    assert(install_confirmation(mut cl, mut replacement, recovered) == RouteApplied)
+    let MoveCluster(control: take control0, bucket: take bucket, db: take db, ..) = take cl
+    let mut control = take control0
+    live.control_detach_heads(mut control)
+    result.unwrap(store.close(take db))
+    let _ = task.cancel_join(take bucket)
+    let _ = task.cancel_join(take service)
+    Ok(())
+}
+
+@test
+fn fleet_confirmation_continuity(
+    network: Net,
+    time: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, time, random, tasks)
+    let mut end = route_end(time, random, 0, 5)
+    let base = host_links.boot_now(cl.root.hub)
+    let (boot, take source) = provide.clock(0, 0)
+    let mut hand = take source
+    clock.advance_to_with_boot(mut hand, 0, base)
+    cl.root.signed_renewal = true
+    host_links.set_boot_clock(mut cl.root.hub, boot)
+    let original = option.unwrap(local_confirmation(mut cl, mut end))
+    assert(install_confirmation(mut cl, mut end, original) == RouteApplied)
+    let start = host.mono_ns(time)
+    while !host_links.place_data_control_ready(cl.root.hub, 1) {
+        tick(mut cl.root, time)
+        tick(mut cl.b, time)
+        check_time(time, start, "no Place channel")
+    }
+    let handle = host_links.test_handles(cl.root.hub, 1)
+    let mut received: List[host_links.PlaceDataEvent] = list.new()
+    for step in 1u64 .. 11 {
+        clock.advance_to_with_boot(mut hand, 0, base + step * 10000000000 - 1)
+        assert(option.is_none(local_confirmation(mut cl, mut end)))
+        clock.advance_to_with_boot(mut hand, 0, base + step * 10000000000)
+        let answer = option.unwrap(local_confirmation(mut cl, mut end))
+        assert(install_confirmation(mut cl, mut end, original) == RouteStale)
+        assert(install_confirmation(mut cl, mut end, answer) == RouteApplied)
+        result.unwrap(host_links.place_data_send_control(mut cl.root.hub, 1, ControlPing(step)))
+        let mut delivered = false
+        while !delivered {
+            tick(mut cl.root, time)
+            tick(mut cl.b, time)
+            host_links.place_data_events(mut cl.b.hub, mut received)
+            for ev in received {
+                if let PlaceDataControlMsg(node: 0, msg: ControlPing(id)) = ev {
+                    if id == step {
+                        delivered = true
+                    }
+                }
+            }
+            assert(host_links.test_handles(cl.root.hub, 1) == handle)
+            check_time(time, start, "renewal interrupted the original Place channel")
+        }
+    }
+    clock.advance_to_with_boot(mut hand, 0, base + 130000000000)
+    let Error(
+        NotConnected,
+    ) = host_links.place_data_send_control(mut cl.root.hub, 1, ControlPing(11)) else {
+        fail("uncovered Place channel sent after suspend")
+    }
+    tick(mut cl.root, time)
+    assert(!host_links.place_data_connected(cl.root.hub, 1))
     move_done(take cl)
 }
