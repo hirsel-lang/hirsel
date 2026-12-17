@@ -320,3 +320,15 @@ already present in the unmodified browser profile. Check the site, issuer
 and expiry in the plan before approval. An issuer change needs a new review.
 No sites are selected by default. A site without a dedicated hostname and
 verified HTTPS remains unavailable.
+
+### Publication input
+
+`hirsel inspect ARCHIVE.hpkg --member KEY --offline --json` selects a
+unique published child and reconstructs its input from the checked closure.
+The result's `publication_input` names the manager, parameter and member.
+`payload` is the lowercase hex encoding of the exact Places tree body with
+the package selector, ordered grants, projected manifest, lock and files.
+`tree` is the domain-separated review digest. The launcher seals the raw
+payload separately. `assets` maps each named root to relative file names
+and hex contents, including empty roots. `asset_generation` is the reviewed
+generation in hex or null. Inspection conveys no permission to publish.

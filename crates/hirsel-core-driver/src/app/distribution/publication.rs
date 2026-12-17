@@ -59,7 +59,55 @@ fn tree_body(package: &str, grants: &[String], files: &BTreeMap<String, &[u8]>) 
     out
 }
 
-fn generation(plan: &CheckedPlan, child: &str, files: &Files, limit: u64) -> Result<Option<Hash>> {
+/// Exact input to the manager's existing Places interface. Paths are relative
+/// to their named asset roots. A declared empty root is preserved.
+pub struct PublicationInput<'a> {
+    pub payload: Vec<u8>,
+    pub assets: BTreeMap<String, BTreeMap<String, &'a [u8]>>,
+}
+
+impl super::Portable {
+    /// Rebuild only this publication from the captured closure. The selected
+    /// manager, parameter, member, tree and assets must all agree with D.
+    pub fn publication_input(
+        &self,
+        capture: &Capture,
+        plan: &CheckedPlan,
+        hub: &str,
+        param: &str,
+    ) -> Result<PublicationInput<'_>> {
+        let row = self
+            .publications()
+            .iter()
+            .find(|p| p.hub == hub && p.param == param)
+            .ok_or("unknown publication")?;
+        let child = plan
+            .provenance
+            .iter()
+            .map(|(r, _)| r)
+            .find(|r| {
+                r.kind == Kind::Publication
+                    && r.key == hub
+                    && r.slot == param
+                    && r.peer == row.member_key
+            })
+            .ok_or("missing publication source")?;
+        let class = class_of(plan, child)?;
+        let (actual, input) = materialize(capture, plan, &self.files, child, class)?;
+        if *row != actual {
+            return Err("publication differs from the checked declaration".into());
+        }
+        Ok(input)
+    }
+}
+
+fn generation<'a>(
+    plan: &CheckedPlan,
+    child: &str,
+    files: &'a Files,
+    limit: u64,
+    input: &mut PublicationInput<'a>,
+) -> Result<Option<Hash>> {
     let mut roots = BTreeSet::new();
     let mut assets = BTreeMap::new();
     let mut remaining = limit;
@@ -70,12 +118,14 @@ fn generation(plan: &CheckedPlan, child: &str, files: &Files, limit: u64) -> Res
         if !roots.insert(&r.slot) {
             return Err("duplicate publication asset root".into());
         }
+        let root = input.assets.entry(r.slot.clone()).or_default();
         let prefix = format!("{}/", r.value);
         for (path, entry) in files.entries.range(prefix.clone()..) {
             let Some(name) = path.strip_prefix(&prefix) else {
                 break;
             };
             let Some((digest, len)) = entry else { continue };
+            root.insert(name.to_owned(), &files.blobs[digest]);
             remaining = remaining
                 .checked_sub(*len as u64)
                 .ok_or("publication exceeds class asset ceiling")?;
@@ -109,7 +159,7 @@ fn generation(plan: &CheckedPlan, child: &str, files: &Files, limit: u64) -> Res
 
 // Reconstruct the child's production workspace, including a lock derived from
 // resolved edges. Acquisition locators and unrelated workspace members stay out.
-fn tree(capture: &Capture, child: &Fact, files: &Files, grants: &[String]) -> Result<Hash> {
+fn tree(capture: &Capture, child: &Fact, files: &Files, grants: &[String]) -> Result<Vec<u8>> {
     let ws = &capture.resolution.workspace;
     let mut rows = hirsel_pkg_registry::package_lock::make_rows(&capture.resolution);
     let id = rows
@@ -172,7 +222,94 @@ fn tree(capture: &Capture, child: &Fact, files: &Files, grants: &[String]) -> Re
     input.insert("hirsel.lock".into(), lock.as_bytes());
     let body = tree_body(&child.selector, grants, &input);
     Submission::parse(&body)?;
-    Ok(hash("hirsel.app-publication.v1", &body))
+    Ok(body)
+}
+
+fn class_of<'a>(plan: &'a CheckedPlan, child: &Fact) -> Result<&'a Fact> {
+    plan.provenance
+        .iter()
+        .map(|(r, _)| r)
+        .find(|r| r.kind == Kind::Class && r.key == child.key && r.slot == child.slot)
+        .ok_or_else(|| "missing publication class".into())
+}
+
+fn materialize<'a>(
+    capture: &Capture,
+    plan: &CheckedPlan,
+    files: &'a Files,
+    child: &Fact,
+    class: &Fact,
+) -> Result<(Publication, PublicationInput<'a>)> {
+    let permissions = plan
+        .release
+        .permissions
+        .get(&child.peer)
+        .ok_or("missing publication member")?;
+    if !child.value.is_empty() {
+        return Err("publication requires the package entry".into());
+    }
+    let ceiling = plan
+        .class_ceilings
+        .get(&class.peer)
+        .ok_or("missing publication grant ceiling")?;
+    let requested = plan
+        .requested_grants
+        .get(&child.peer)
+        .ok_or("missing publication grants")?;
+    let source = capture
+        .resolution
+        .workspace
+        .members
+        .values()
+        .find(|m| {
+            m.directory == std::path::Path::new(&child.selector)
+                || (child.selector == "." && m.directory.as_os_str().is_empty())
+        })
+        .ok_or("missing publication member")?;
+    let declared = source
+        .package
+        .program
+        .as_ref()
+        .and_then(|p| p.grants.as_ref())
+        .ok_or("missing explicit publication grants")?;
+    let allowed = crate::app::class_grants(declared)
+        .filter(|g| requested.contains(&crate::app::grant_text(g)))
+        .cloned()
+        .collect::<Vec<_>>();
+    if allowed
+        .iter()
+        .any(|g| !ceiling.contains(&crate::app::grant_text(g)))
+    {
+        return Err("publication grants exceed class ceiling".into());
+    }
+    let mut grants = crate::app::publication_grants(allowed);
+    grants.sort();
+    if grants.windows(2).any(|p| p[0] == p[1]) {
+        return Err("duplicate publication grant".into());
+    }
+    let mut input = PublicationInput {
+        payload: tree(capture, child, files, &grants)?,
+        assets: BTreeMap::new(),
+    };
+    let row = Publication {
+        hub: child.key.clone(),
+        param: child.slot.clone(),
+        tree: hash("hirsel.app-publication.v1", &input.payload),
+        assets: generation(
+            plan,
+            &child.peer,
+            files,
+            class
+                .class_policy
+                .as_ref()
+                .ok_or("missing publication policy")?
+                .asset_bytes,
+            &mut input,
+        )?,
+        member_key: child.peer.clone(),
+        permissions: permissions.clone(),
+    };
+    Ok((row, input))
 }
 
 pub(super) fn collect(
@@ -184,78 +321,13 @@ pub(super) fn collect(
     let mut mapped = BTreeSet::new();
     let mut rows = Vec::new();
     for child in facts().filter(|r| r.kind == Kind::Publication) {
-        let class = facts()
-            .find(|r| r.kind == Kind::Class && r.key == child.key && r.slot == child.slot)
-            .ok_or("missing publication class")?;
+        let class = class_of(plan, child)?;
         if !mapped.insert((&class.key, &class.slot))
             || facts().any(|r| r.kind == Kind::Class && r.peer == class.peer && r.required)
         {
             return Err("publication requires a unique exclusively Published class".into());
         }
-        let permissions = plan
-            .release
-            .permissions
-            .get(&child.peer)
-            .ok_or("missing publication member")?;
-        if !child.value.is_empty() {
-            return Err("publication requires the package entry".into());
-        }
-        let ceiling = plan
-            .class_ceilings
-            .get(&class.peer)
-            .ok_or("missing publication grant ceiling")?;
-        let requested = plan
-            .requested_grants
-            .get(&child.peer)
-            .ok_or("missing publication grants")?;
-        let source = capture
-            .resolution
-            .workspace
-            .members
-            .values()
-            .find(|m| {
-                m.directory == std::path::Path::new(&child.selector)
-                    || (child.selector == "." && m.directory.as_os_str().is_empty())
-            })
-            .ok_or("missing publication member")?;
-        let declared = source
-            .package
-            .program
-            .as_ref()
-            .and_then(|p| p.grants.as_ref())
-            .ok_or("missing explicit publication grants")?;
-        let allowed = crate::app::class_grants(declared)
-            .filter(|g| requested.contains(&crate::app::grant_text(g)))
-            .cloned()
-            .collect::<Vec<_>>();
-        if allowed
-            .iter()
-            .any(|g| !ceiling.contains(&crate::app::grant_text(g)))
-        {
-            return Err("publication grants exceed class ceiling".into());
-        }
-        let mut grants = crate::app::publication_grants(allowed);
-        grants.sort();
-        if grants.windows(2).any(|p| p[0] == p[1]) {
-            return Err("duplicate publication grant".into());
-        }
-        rows.push(Publication {
-            hub: child.key.clone(),
-            param: child.slot.clone(),
-            tree: tree(capture, child, files, &grants)?,
-            assets: generation(
-                plan,
-                &child.peer,
-                files,
-                class
-                    .class_policy
-                    .as_ref()
-                    .ok_or("missing publication policy")?
-                    .asset_bytes,
-            )?,
-            member_key: child.peer.clone(),
-            permissions: permissions.clone(),
-        });
+        rows.push(materialize(capture, plan, files, child, class)?.0);
     }
     if !rows.is_empty()
         && facts()

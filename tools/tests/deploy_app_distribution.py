@@ -1,6 +1,7 @@
 """Check portable App declarations and the signed local installation lifecycle."""
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -116,7 +117,25 @@ def check_publication(hirsel, work, env):
 
     source.write_text(original)
     first, tree, _ = packed("publication")
+    staged = run_json(hirsel, env, "inspect", work / "publication.hpkg",
+                      "--member", "api", "--offline", "--json")["result"]["publication_input"]
+    assert (staged["hub"], staged["param"], staged["member"]) == ("worker", "items", "api")
+    assert staged["assets"] == {} and staged["asset_generation"] is None
+    payload = bytes.fromhex(staged["payload"])
+
+    def field(value):
+        return len(value).to_bytes(8, "little") + value
+
+    def digest(body):
+        return hashlib.sha256(field(b"hirsel.app-publication.v1") + field(body)).digest()
+
+    assert digest(payload) == bytes(tree) == bytes.fromhex(staged["tree"])
+    assert digest(payload[:-1] + bytes([payload[-1] ^ 1])) != bytes(tree)
+    assert payload.startswith(field(b"api") + (1).to_bytes(8, "little") + field(b"Clock"))
+    assert field(b"hirsel.lock") in payload and field(b"hirsel.hcfg") in payload
+    assert field(b"worker/main.hirsel") not in payload
     child = checkout / "api/main.hirsel"
+    assert field(b"api/main.hirsel") + field(child.read_bytes()) in payload
     registered = child.read_text()
     body = registered[:registered.index("fn app_permissions")]
     empty = "fn app_permissions() -> List[runner.PermissionOffer] { [] }\n"

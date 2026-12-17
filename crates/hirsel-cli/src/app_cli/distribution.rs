@@ -121,11 +121,13 @@ pub(crate) fn run(compiler: CompilerIdentity, req: Request<Opt>) -> Result<i32, 
     let mut output = None;
     let mut store = None;
     let mut offline = false;
+    let mut member = None;
     let mut locked = false;
     let mut json = false;
     for option in req.options {
         match option {
             Opt::PackageStore(p) => cache = Some(std::path::PathBuf::from(p)),
+            Opt::DevMember(key) if req.command.name == "inspect" => member = Some(key),
             Opt::Store(p) => store = Some(std::path::PathBuf::from(p)),
             Opt::Output(p) => output = Some(p),
             Opt::AppName(v) => name = Some(v),
@@ -159,7 +161,44 @@ pub(crate) fn run(compiler: CompilerIdentity, req: Request<Opt>) -> Result<i32, 
             cache.as_deref(),
             true,
         )?;
-        return display(resolved.report(), json, "inspect");
+        let mut report = resolved.report();
+        if let Some(key) = member {
+            let checked = &resolved.app;
+            let mut rows = checked
+                .content
+                .publications()
+                .iter()
+                .filter(|row| row.member_key == key);
+            let row = rows
+                .next()
+                .ok_or("no publication for the selected member")?;
+            if rows.next().is_some() {
+                return Err("ambiguous publication member".into());
+            }
+            let capture = e.revalidate(&checked.plan).map_err(|why| why.to_string())?;
+            let input =
+                checked
+                    .content
+                    .publication_input(&capture, &checked.plan, &row.hub, &row.param)?;
+            use hirsel_core_ids::hex;
+            let assets = input
+                .assets
+                .into_iter()
+                .map(|(root, files)| {
+                    let files = files
+                        .into_iter()
+                        .map(|(path, bytes)| (path, serde_json::Value::String(hex::encode(bytes))))
+                        .collect();
+                    (root, serde_json::Value::Object(files))
+                })
+                .collect::<serde_json::Map<_, _>>();
+            report["publication_input"] = serde_json::json!({
+                "hub":row.hub,"param":row.param,"member":key,
+                "tree":hex::encode(&row.tree),"payload":hex::encode(&input.payload),
+                "asset_generation":row.assets.as_ref().map(|g|hex::encode(g)),"assets":assets,
+            });
+        }
+        return display(report, json, "inspect");
     }
     let output = output.ok_or("App pack requires -o FILE")?;
     let path = Path::new(input);
