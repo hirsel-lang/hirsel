@@ -159,6 +159,8 @@ def worker_units(work):
     (work / "worker-groups").write_text("\n".join(groups) + "\ngraph\n")
     floats = ["std.float float", "std.float float-ieee", "std.float float-math"]
     graph = ["core.sha3 sha3", "std.sha256 sha256", *floats]
+    lock = ["std.data data", "std.net net", "std.lock lock-schema"]
+    hmac = ["std.sha1 sha1", "std.sha512 sha512", "std.sha384 sha384", "std.hmac hmac"]
     graph.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module not in declared)
     (work / "graph.units").write_text("\n".join(graph) + "\n")
     # The graph entry needs no registry, verifier or worker dispatch.
@@ -177,6 +179,10 @@ def worker_units(work):
             units.extend([*floats, "std.sha256 sha256"])
         if "dev_classes" in members or group in ("reports", "requests"):
             units.append("std.sha256 sha256")
+        if "release_manifest" in members:
+            units.extend(lock)
+        if "dns_providers" in members:
+            units.extend([*hmac, "std.net net"])
         units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
         (work / f"{group}.units").write_text("\n".join(units) + "\n")
         main = arm.sub(lambda match: match[0] if match[1] in members else "", shell)
