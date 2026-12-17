@@ -215,6 +215,7 @@ pub(super) fn run_world_module(
     let m = native.as_ref();
     work_tally::module(m);
     let mut mach = Machine::new(m, recipes, limit, &input);
+    mach.host.world.dir_views = std::mem::take(&mut input.dir_views);
     mach.host.world.random = RandomStream::Seeded(world::random_seed(m, f));
     if input.omit_cleanup_trace {
         mach.trace = None;
@@ -354,6 +355,9 @@ pub(super) fn run_world_module(
                 l.find().subtract(n);
             }
         }
+    }
+    if let Some(deliveries) = input.dir_deliveries {
+        *deliveries = mach.host.world.dir_deliveries;
     }
     if let Some(remaining) = input.network_out {
         *remaining = std::mem::take(&mut mach.host.world.network);

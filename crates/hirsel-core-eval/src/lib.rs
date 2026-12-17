@@ -18,6 +18,8 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         Err(Stop::Run(PureStop::Code))
     }
 }
+mod directory;
+pub use directory::run_directories;
 mod descriptors;
 mod engine;
 pub mod eval_host;
@@ -676,6 +678,8 @@ pub fn run_launch(
 }
 #[derive(Default)]
 struct WorldInput<'a> {
+    dir_views: Vec<directory::View>,
+    dir_deliveries: Option<&'a mut u64>,
     startup: Option<(u64, u64, u64)>,
     serving: Option<serving::Activation>,
     compiler: Option<CompilerGrant>,

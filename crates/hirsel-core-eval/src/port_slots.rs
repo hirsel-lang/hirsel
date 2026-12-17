@@ -136,8 +136,18 @@ impl World {
         {
             return true;
         }
-        if DirOp::from_host(op.code()).is_some() {
-            let key = word & !DIR_READ_ONLY;
+        if op == HostOp::DirRestrict
+            || op.dir_entry()
+            || op.provider_code().and_then(DirOp::from_host).is_some()
+        {
+            let key = if op == HostOp::NextEntries {
+                word
+            } else {
+                let Some(object) = self.live_dir_object(word) else {
+                    return true;
+                };
+                object
+            };
             return ((PORT_GRANT..SERVED_BASE).contains(&key)
                 && !self.port_grants.contains_key(&key))
                 || ((PORT_HANDLE..CALL_BASE).contains(&key)
@@ -277,6 +287,11 @@ impl Machine<'_> {
         };
         if stream_receive && (words[2] == 0 || words[3] == 0) {
             return Ok(port_outcome(vocab, words[0], [0, NET_NO_SPACE, 0, 0, 0]));
+        }
+        if vocab == Vocab::Dir
+            && hirsel_core_ids::dir_port::LiveDirOp::from_word(words[0]).is_some()
+        {
+            self.host.world.dir_deliveries += 1;
         }
         let exec_error = vocab == Vocab::Exec && exec::exec_error_op(words[0]);
         let deadline_error = if exec_error { 2 } else { 6 };

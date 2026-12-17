@@ -12,8 +12,15 @@ impl Machine<'_> {
         if let Some(reply) = self.stale_operand(op, a) {
             return reply;
         }
+        if op.dir_entry() || op == HostOp::DirRestrict {
+            return self.directory_entry(t, op, a);
+        }
         let mode = if op == HostOp::Open { a[2] as u8 } else { 0 };
-        if needs_writable_dir(op.code(), mode) && a[0] & DIR_READ_ONLY != 0 {
+        if op
+            .provider_code()
+            .is_some_and(|code| needs_writable_dir(code, mode))
+            && a[0] & DIR_READ_ONLY != 0
+        {
             self.check_cancel(t)?;
             return Ok(vec![0, DENIED, 0, 0]);
         }
@@ -613,6 +620,14 @@ impl Machine<'_> {
                 self.store(a[1] + 8, 8, cap);
                 vec![]
             }
+            HostOp::DirRestrict
+            | HostOp::OpenRegular
+            | HostOp::CreateExecutable
+            | HostOp::CreateLink
+            | HostOp::ReadLink
+            | HostOp::ClassifyExecutable => {
+                unreachable!("directory entries dispatch before provider issue")
+            }
             HostOp::Open => {
                 let key = match self.host.world.dir_key(a[0], self.carrier_bytes(a[1])) {
                     Ok(key) => key,
@@ -634,6 +649,7 @@ impl Machine<'_> {
                         ]);
                     }
                     (Some(_), 3) => return Ok(error(EXISTS)),
+                    (Some(Node::Link(_)), _) => return Ok(error(DENIED)),
                     (Some(Node::File(file)), _) => Arc::clone(file),
                     (None, _) => w.new_file(key),
                 };
@@ -648,71 +664,24 @@ impl Machine<'_> {
                     at: 0,
                     lock: None,
                     mode,
+                    classify: false,
+                    write_only: false,
                     read_only_dir: a[0] & DIR_READ_ONLY != 0,
                 }));
                 ok(FILE_BASE + w.files.len() as u64 - 1, 0)
             }
             HostOp::OpenDir => match self.host.world.find_dir(a[0], self.carrier_bytes(a[1])) {
-                Ok(dir) => ok(dir | (a[0] & DIR_READ_ONLY), 0),
+                Ok(dir) => ok(self.host.world.descend(a[0], dir), 0),
                 Err(e) => resolve(e),
             },
-            HostOp::Entries => {
-                let dir = if a[1] == 0 {
-                    a[0]
-                } else {
-                    match self.host.world.find_dir(a[0], self.carrier_bytes(a[1])) {
-                        Ok(dir) => dir,
-                        Err(e) => return Ok(resolve(e)),
-                    }
-                };
-                let records = self
-                    .host
-                    .world
-                    .children(dir)
-                    .map(|((_, name), node)| {
-                        let kind = u8::from(matches!(node, Node::Dir(_)));
-                        let mut record = vec![kind];
-                        record.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                        record.extend_from_slice(name);
-                        record
-                    })
-                    .collect();
-                let h = LISTING_HANDLE | self.host.world.listings.len() as u64;
-                self.host.world.listings.push(Some(records));
-                ok(h, 0)
-            }
-            HostOp::NextEntries => {
-                let (_, data, len, cap) = self.carrier(a[1]);
-                let spare = cap.saturating_sub(len);
-                if spare < hirsel_core_ids::dir_port::ENTRY_RECORD_MAX as u64 {
-                    return Err(Stop::Cause("Bounds"));
-                }
-                let Some(records) =
-                    self.host.world.listings[(a[0] & !LISTING_HANDLE) as usize].as_mut()
-                else {
-                    return Ok(error(CLOSED));
-                };
-                let mut bytes = Vec::new();
-                let mut count = 0;
-                while records
-                    .front()
-                    .is_some_and(|r| bytes.len() as u64 + r.len() as u64 <= spare)
-                {
-                    bytes.extend(records.pop_front().unwrap());
-                    count += 1;
-                }
-                if count != 0 {
-                    self.put(data + len, &bytes);
-                    self.store(a[1] + 8, 8, len + bytes.len() as u64);
-                }
-                ok(count, 0)
-            }
+            HostOp::Entries | HostOp::NextEntries => return self.list_entries(op, a),
             HostOp::Stat => {
                 let key = match self.host.world.dir_key(a[0], self.carrier_bytes(a[1])) {
                     Ok(key) => key,
                     Err(e) => return Ok(stat_error(e)),
                 };
                 match self.host.world.nodes.get(&key) {
+                    Some(Node::Link(target)) => stat(2, target.len() as u64, 0, 0),
                     Some(Node::Dir(dir)) => stat(1, 0, 0, *dir),
                     Some(Node::File(f)) => {
                         let f = f.lock().unwrap();
@@ -737,7 +706,7 @@ impl Machine<'_> {
                 let Some(f) = self.host.world.files[i].as_ref() else {
                     return Ok(error(CLOSED));
                 };
-                if positioned && !matches!(f.mode, 0 | 4) {
+                if f.write_only || positioned && !matches!(f.mode, 0 | 4) {
                     return Ok(error(DENIED));
                 }
                 let at = if positioned { a[1] } else { f.at };
@@ -887,7 +856,7 @@ impl Machine<'_> {
                 match self.host.world.nodes.get(&from) {
                     None => return Ok(error(NOT_FOUND)),
                     Some(Node::Dir(_)) => return Ok(error(DENIED)),
-                    Some(Node::File(_)) => {}
+                    Some(Node::File(_) | Node::Link(_)) => {}
                 }
                 if let Some(Node::Dir(_)) = self.host.world.nodes.get(&to) {
                     return Ok(error(DENIED));
@@ -910,7 +879,7 @@ impl Machine<'_> {
                 };
                 let dir_id = match self.host.world.nodes.get(&from) {
                     None => return Ok(error(NOT_FOUND)),
-                    Some(Node::File(_)) => return Ok(error(DENIED)),
+                    Some(Node::File(_) | Node::Link(_)) => return Ok(error(DENIED)),
                     Some(Node::Dir(id)) => *id,
                 };
                 if to_bytes.len() > from_bytes.len()
@@ -967,12 +936,13 @@ impl Machine<'_> {
                     if full.len() > hirsel_core_ids::dir_port::ENTRY_NAME_MAX {
                         return Ok(resolve((OTHER, 36)));
                     }
-                    let key = (a[0], full);
+                    let key = (self.host.world.dir_object(a[0]), full);
                     if !self.host.world.nodes.contains_key(&key) {
                         self.put(data + len, &suffix);
                         self.store(a[1] + 8, 8, len + suffix.len() as u64);
                         if op == HostOp::Mkdtemp {
-                            return Ok(ok(self.host.world.new_dir(key), 0));
+                            let object = self.host.world.new_dir(key);
+                            return Ok(ok(self.host.world.descend(a[0], object), 0));
                         }
                         let file = self.host.world.new_file(key);
                         self.host.world.files.push(Some(OpenFile {
@@ -980,6 +950,8 @@ impl Machine<'_> {
                             at: 0,
                             lock: None,
                             mode: 3,
+                            classify: false,
+                            write_only: false,
                             read_only_dir: false,
                         }));
                         return Ok(ok(FILE_BASE + self.host.world.files.len() as u64 - 1, 0));

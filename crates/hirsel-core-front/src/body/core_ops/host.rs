@@ -131,6 +131,7 @@ impl Cx<'_, '_, '_> {
                 | HostOp::ReadAt
                 | HostOp::WriteAt
                 | HostOp::NextEntries
+                | HostOp::ClassifyExecutable
                 | HostOp::StatFile
                 | HostOp::Close
                 | HostOp::TryLock
@@ -146,6 +147,8 @@ impl Cx<'_, '_, '_> {
         let mut args = [Arg::Value(handle); 3];
         let len = match op {
             HostOp::Rename
+            | HostOp::ReadLink
+            | HostOp::CreateLink
             | HostOp::RenameDir
             | HostOp::ReadAt
             | HostOp::WriteAt
@@ -170,6 +173,9 @@ impl Cx<'_, '_, '_> {
             }
             HostOp::Read
             | HostOp::Write
+            | HostOp::OpenRegular
+            | HostOp::CreateExecutable
+            | HostOp::DirRestrict
             | HostOp::OpenDir
             | HostOp::NextEntries
             | HostOp::Stat
@@ -228,7 +234,11 @@ impl Cx<'_, '_, '_> {
             ok,
             n,
             |cx, to, ty| match op {
-                HostOp::Open | HostOp::Entries | HostOp::Mkstemp => {
+                HostOp::Open
+                | HostOp::Entries
+                | HostOp::Mkstemp
+                | HostOp::OpenRegular
+                | HostOp::CreateExecutable => {
                     if let Some(to) =
                         cx.runtime_field(to, &[Step::CaseField { case: 0, field: 0 }], ty, n)
                     {
@@ -239,6 +249,8 @@ impl Cx<'_, '_, '_> {
                 | HostOp::ReadAt
                 | HostOp::Mkdtemp
                 | HostOp::Random
+                | HostOp::ReadLink
+                | HostOp::DirRestrict
                 | HostOp::OpenDir
                 | HostOp::NextEntries => cx.runtime_case_payload(to, 0, ty, Some(value), n),
                 HostOp::Stat | HostOp::StatFile => {
@@ -251,6 +263,7 @@ impl Cx<'_, '_, '_> {
                 HostOp::TryLock
                 | HostOp::TryLockShared
                 | HostOp::ZeroExtension
+                | HostOp::ClassifyExecutable
                 | HostOp::DirWindowsBacked => {
                     if let Some(boolean) = cx.runtime_nonzero(u64t, value, n) {
                         cx.runtime_case_payload(to, 0, ty, Some(boolean), n);
@@ -264,7 +277,11 @@ impl Cx<'_, '_, '_> {
                 {
                     if matches!(
                         op,
-                        HostOp::Write | HostOp::WriteAt | HostOp::Stdout | HostOp::Stderr
+                        HostOp::Write
+                            | HostOp::WriteAt
+                            | HostOp::Stdout
+                            | HostOp::Stderr
+                            | HostOp::CreateExecutable
                     ) {
                         cx.runtime_write_error(to, ty, written, error, code, n);
                     } else {

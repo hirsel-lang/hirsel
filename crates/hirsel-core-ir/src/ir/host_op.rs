@@ -263,6 +263,12 @@ pub enum HostOp {
     SharedTxStampsDropped = hirsel_core_ids::host_op::SHARED_TX_STAMPS_DROPPED as isize,
     SharedInfo = hirsel_core_ids::host_op::SHARED_INFO as isize,
     NetNarrowCeiling = hirsel_core_ids::host_op::NET_NARROW_CEILING as isize,
+    OpenRegular = 285,
+    ClassifyExecutable = 286,
+    ReadLink = 287,
+    CreateExecutable = 288,
+    CreateLink = 289,
+    DirRestrict = 290,
 }
 
 mod authority;
@@ -289,9 +295,26 @@ impl HostOp {
         )
     }
 
+    pub fn udp_operation(self) -> bool {
+        self.provider_code()
+            .is_some_and(hirsel_core_ids::host_op::udp_operation)
+    }
+
+    pub const fn dir_entry(self) -> bool {
+        matches!(
+            self,
+            Self::OpenRegular
+                | Self::ClassifyExecutable
+                | Self::ReadLink
+                | Self::CreateExecutable
+                | Self::CreateLink
+        )
+    }
+
     pub fn io_symbol(self) -> native_import::Symbol {
         match self {
             Self::WallMs | Self::MonoNs | Self::BootNs => native_import::hirsel_core_host_clock,
+            op if op.dir_entry() => native_import::hirsel_core_host_dir_entry,
             Self::Stat | Self::StatFile => native_import::hirsel_core_host_stat,
             Self::Random | Self::Stdout | Self::Stderr | Self::Stopped => {
                 native_import::hirsel_core_host_io
@@ -561,6 +584,12 @@ impl HostOp {
         HostOp::SharedTxStampsDropped,
         HostOp::SharedInfo,
         HostOp::NetNarrowCeiling,
+        HostOp::OpenRegular,
+        HostOp::ClassifyExecutable,
+        HostOp::ReadLink,
+        HostOp::CreateExecutable,
+        HostOp::CreateLink,
+        HostOp::DirRestrict,
     ];
     pub const fn terminal_stream(self) -> Option<u8> {
         match self {

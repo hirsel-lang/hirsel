@@ -26,6 +26,12 @@ impl HostOp {
         row_name! { self;
             HostOp::Open => "host_open",
             HostOp::Read => "host_read",
+            HostOp::OpenRegular => "host_open_regular",
+            HostOp::ClassifyExecutable => "host_classify_executable",
+            HostOp::ReadLink => "host_read_link",
+            HostOp::CreateExecutable => "host_create_executable",
+            HostOp::CreateLink => "host_create_link",
+            HostOp::DirRestrict => "host_dir_restrict",
             HostOp::OpenDir => "host_open_dir",
             HostOp::Entries => "host_entries",
             HostOp::NextEntries => "host_next_entries",

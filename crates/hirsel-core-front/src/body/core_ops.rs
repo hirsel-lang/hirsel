@@ -1935,7 +1935,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         result: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
-        if hirsel_core_ids::host_op::udp_operation(op.code()) {
+        if op.udp_operation() {
             return self.runtime_udp(op, f, vals, result, n);
         }
         if let Some(lowered) = self.runtime_net_apart(op, vals, result, n) {

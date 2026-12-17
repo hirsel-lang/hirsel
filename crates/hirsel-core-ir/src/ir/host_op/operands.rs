@@ -383,6 +383,8 @@ impl HostOp {
             | HostOp::ScramFinalLen
             | HostOp::SecretRedact
             | HostOp::Rename
+            | HostOp::CreateLink
+            | HostOp::ReadLink
             | HostOp::RenameDir => (vec![v(u64_), v(bytes), v(bytes)], outcome),
             HostOp::SecretJwsHmacSign => (
                 vec![
@@ -623,6 +625,7 @@ impl HostOp {
             HostOp::StdinRead | HostOp::StdinSecret => {
                 (vec![v(u64_), v(bytes), v(u8_), v(u64_), v(u64_)], outcome)
             }
+            HostOp::DirRestrict => (vec![v(u64_), v(u8_)], outcome),
             HostOp::Open => (vec![v(u64_), v(bytes), v(u8_)], outcome),
             HostOp::SleepUntil | HostOp::SleepUntilWall | HostOp::WaitUntil => {
                 (vec![v(u64_), v(u64_)], outcome)
@@ -645,6 +648,7 @@ impl HostOp {
             | HostOp::Sync
             | HostOp::SyncDir
             | HostOp::ZeroExtension
+            | HostOp::ClassifyExecutable
             | HostOp::DirWindowsBacked => (vec![v(u64_)], outcome),
             HostOp::ZeroAt => (vec![v(u64_), v(u64_), v(u64_)], outcome),
             HostOp::Random => (vec![v(u64_), v(bytes)], vec![]),

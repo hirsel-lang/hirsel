@@ -208,6 +208,8 @@ impl Machine<'_> {
             matches!(tag, 0 | 2)
         } else {
             hirsel_core_ids::dir_port::answers(op, tag)
+                || hirsel_core_ids::dir_port::LiveDirOp::from_word(op)
+                    .is_some_and(|row| row.answers(tag))
         };
         if !answers
             || (dir
@@ -217,7 +219,28 @@ impl Machine<'_> {
         {
             return None;
         }
-        let read = dir && matches!(DirOp::from_word(op), Some(DirOp::Read | DirOp::ReadAt));
+        let live = dir
+            .then(|| hirsel_core_ids::dir_port::LiveDirOp::from_word(op))
+            .flatten();
+        let link_read = live == Some(hirsel_core_ids::dir_port::LiveDirOp::ReadLink);
+        if live.is_some() && !call.staged.is_empty() && (!link_read || tag != reply::COUNT) {
+            return None;
+        }
+        if live.is_some()
+            && matches!(tag, reply::FAILED | reply::CREATED_FAILED)
+            && (w[1] > u64::from(u32::MAX) || (w[0] != OTHER && w[1] != 0))
+        {
+            return None;
+        }
+        if link_read
+            && tag == reply::COUNT
+            && (w[0] > call.words[3]
+                || !hirsel_core_ids::dir_rights::valid_link_target(&call.staged))
+        {
+            return None;
+        }
+        let read =
+            link_read || dir && matches!(DirOp::from_word(op), Some(DirOp::Read | DirOp::ReadAt));
         let io = |t: u64| ((1..=5).contains(&t) || (read && t == NO_SPACE)).then_some(t);
         let len = match (dir, DirOp::from_word(op)) {
             (false, _) => call.words[1],
@@ -240,6 +263,9 @@ impl Machine<'_> {
                 }
                 ([w[0], 0, 0, 0, 0], None)
             }
+            reply::EXECUTABLE if w[0] > 1 => return None,
+            reply::EXECUTABLE => ([w[0], 0, 0, 0, 0], None),
+            reply::CREATED_FAILED => ([0, io(w[0])?, w[1] & 0xffff_ffff, 1, 0], None),
             reply::LOCKED | reply::ZERO_EXTENSION | reply::WINDOWS_BACKED => {
                 ([u64::from(w[0] != 0), 0, 0, 0, 0], None)
             }

@@ -916,6 +916,12 @@ tags!(wide HostOp {
     257 => SharedTakeSelected,
     258 => SharedAbortWriter,
     259 => PlaceHosted,
+    260 => OpenRegular,
+    261 => ClassifyExecutable,
+    262 => ReadLink,
+    263 => CreateExecutable,
+    264 => CreateLink,
+    265 => DirRestrict,
 });
 
 tags!(RaiseCause {

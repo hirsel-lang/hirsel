@@ -166,6 +166,12 @@ impl Machine<'_> {
                 self.port_release(a[0]);
             }
         })?;
+        if matches!(op, HostOp::Read | HostOp::ReadAt)
+            && let VirtualCell::Port { handles, .. } = &self.host.world.cells[c]
+            && handles.get(&h).is_some_and(|file| file.write_only_file)
+        {
+            return Ok(vec![0, DENIED, 0, 0]);
+        }
         if matches!(op, HostOp::Write | HostOp::WriteAt | HostOp::ZeroAt)
             && let VirtualCell::Port { handles, .. } = &self.host.world.cells[c]
             && handles
@@ -238,7 +244,10 @@ impl Machine<'_> {
             }
         }
         let path = |m: &Self, i: usize| m.carrier_bytes(a[i]).to_vec();
-        let dir_op = DirOp::from_host(op.code()).expect("a Dir, file or listing operation");
+        let dir_op = op
+            .provider_code()
+            .and_then(DirOp::from_host)
+            .expect("a Dir, file or listing operation");
         let (kind, fields, payload, out): (u8, [u64; 3], Vec<Vec<u8>>, Option<u64>) = match dir_op {
             DirOp::Open => {
                 let p = path(self, 1);
@@ -314,8 +323,8 @@ impl Machine<'_> {
                 handle.read_only_file =
                     narrow || a[2] as u8 == hirsel_core_ids::host_op::MODE_READ_DEVICE;
                 handle.file_mode = a[2] as u8;
-            } else if narrow && matches!(op, HostOp::OpenDir | HostOp::Mkdtemp) {
-                answer[0] |= DIR_READ_ONLY;
+            } else if matches!(op, HostOp::OpenDir | HostOp::Mkdtemp) {
+                answer[0] = self.host.world.descend(a[0], answer[0]);
             }
         }
         Ok(answer)
@@ -608,6 +617,11 @@ impl Machine<'_> {
                     .then(|| DirOp::from_word(call.words[0]))
                     .flatten();
                 let offer = match (*vocab, call.words[0]) {
+                    (Vocab::Dir, op)
+                        if op == hirsel_core_ids::dir_port::LiveDirOp::ReadLink.word() =>
+                    {
+                        call.words[3]
+                    }
                     _ if matches!(dir, Some(DirOp::Read | DirOp::NextEntries)) => call.words[2],
                     _ if matches!(dir, Some(DirOp::Mkdtemp | DirOp::ReadAt | DirOp::Mkstemp)) => {
                         call.words[3]
@@ -745,7 +759,12 @@ impl Machine<'_> {
             | HostOp::Unlock
             | HostOp::Close
             | HostOp::NextEntries => {
-                let (c, h) = self.port_handle(a[0] & !DIR_READ_ONLY)?;
+                let object = if op == HostOp::NextEntries {
+                    a[0]
+                } else {
+                    self.host.world.dir_object(a[0])
+                };
+                let (c, h) = self.port_handle(object)?;
                 return Some(self.dir_call(t, op, c, h, a));
             }
             HostOp::WallMs

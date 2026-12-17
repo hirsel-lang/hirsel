@@ -27,6 +27,12 @@ impl HostOp {
             | Self::RenameDir
             | Self::Sync
             | Self::SyncDir
+            | Self::OpenRegular
+            | Self::ClassifyExecutable
+            | Self::ReadLink
+            | Self::CreateExecutable
+            | Self::CreateLink
+            | Self::DirRestrict
             | Self::OpenDir
             | Self::Entries
             | Self::NextEntries

@@ -18,6 +18,8 @@ pub(super) struct World {
     pub(super) stderr: Vec<u8>,
     pub(super) clock: u64,
     pub(super) nodes: BTreeMap<DirKey, Node>,
+    pub(super) dir_views: Vec<directory::View>,
+    pub(super) dir_deliveries: u64,
     pub(super) directories: u64,
     pub(super) listings: Vec<Option<VecDeque<Vec<u8>>>>,
     pub(super) files: Vec<Option<OpenFile>>,
@@ -134,6 +136,8 @@ pub(super) struct PortHandle {
     pub(super) kind: u8,
     pub(super) state: PortState,
     pub(super) write: Option<PortState>,
+    pub(super) classify: bool,
+    pub(super) write_only_file: bool,
     pub(super) read_only_file: bool,
     pub(super) client_socket: bool,
     pub(super) accepted: Option<u16>,
@@ -147,6 +151,8 @@ impl PortHandle {
             kind,
             state: PortState::Live,
             write: None,
+            classify: false,
+            write_only_file: false,
             read_only_file: false,
             client_socket: false,
             accepted: None,
@@ -268,6 +274,7 @@ pub(super) struct EvalSlot {
 pub(super) type DirKey = (u64, Vec<u8>);
 
 pub(super) enum Node {
+    Link(Vec<u8>),
     File(Arc<Mutex<ModelFile>>),
     Dir(u64),
 }
@@ -313,7 +320,7 @@ impl World {
     }
 
     pub(super) fn dir_key(&self, mut dir: u64, path: &[u8]) -> Result<DirKey, (u64, u64)> {
-        dir &= !DIR_READ_ONLY;
+        dir = self.dir_object(dir);
         let parts = path.split(|&b| b == b'/');
         for part in parts.clone() {
             if part.is_empty() || matches!(part, b"." | b"..") || part.contains(&0) {
@@ -331,6 +338,7 @@ impl World {
             }
             dir = match self.nodes.get(&key) {
                 Some(Node::Dir(dir)) => *dir,
+                Some(Node::Link(_)) => return Err((DENIED, 0)),
                 Some(Node::File(_)) => return Err((OTHER, 20)),
                 None => return Err((NOT_FOUND, 0)),
             };
@@ -348,13 +356,13 @@ impl World {
         })?;
         match self.nodes.get(&key) {
             Some(Node::Dir(dir)) => Ok(*dir),
-            Some(Node::File(_)) => Err((DENIED, 0)),
+            Some(Node::File(_) | Node::Link(_)) => Err((DENIED, 0)),
             None => Err((NOT_FOUND, 0)),
         }
     }
 
     pub(super) fn children(&self, dir: u64) -> impl Iterator<Item = (&DirKey, &Node)> {
-        let dir = dir & !DIR_READ_ONLY;
+        let dir = self.dir_object(dir);
         self.nodes
             .range((dir, Vec::new())..)
             .take_while(move |((id, _), _)| *id == dir)

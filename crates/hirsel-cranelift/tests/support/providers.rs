@@ -91,7 +91,7 @@ fn execute_runs(module: &c::Module, runs: &[Run], optimize: bool) {
             writeln!(
                 source,
                 "world.matrix=1; world.operation={}; world.failing={};",
-                op.code(),
+                op.provider_code().expect("provider operation"),
                 u8::from(failing)
             )
             .unwrap();
@@ -109,9 +109,9 @@ fn execute_runs(module: &c::Module, runs: &[Run], optimize: bool) {
                     | HostOp::WriteAt
             ) {
                 let operation = if op == HostOp::NextEntries {
-                    HostOp::Entries.code()
+                    HostOp::Entries.provider_code().expect("provider operation")
                 } else {
-                    HostOp::Open.code()
+                    HostOp::Open.provider_code().expect("provider operation")
                 };
                 let mode = if op == HostOp::WriteAt { 1 } else { 0 };
                 writeln!(source,"world.seeding=1; HirselCoreHostRequest seed={{.operation={operation},.mode={mode}}}; HirselCoreHostOutcome opened=hirsel_core_host_file_open(ctx,cfg->provider,&seed); require(!opened.error.tag && !opened.status); world.seeding=0;").unwrap();

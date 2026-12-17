@@ -2,8 +2,14 @@ use super::HostOp;
 use hirsel_core_ids::native_import;
 
 impl HostOp {
-    pub const fn code(self) -> u8 {
-        match self {
+    pub const fn provider_code(self) -> Option<u8> {
+        Some(match self {
+            Self::DirRestrict => return None,
+            Self::OpenRegular => hirsel_core_ids::host_op::OPEN_REGULAR,
+            Self::ClassifyExecutable => hirsel_core_ids::host_op::CLASSIFY_EXECUTABLE,
+            Self::ReadLink => hirsel_core_ids::host_op::READ_LINK,
+            Self::CreateExecutable => hirsel_core_ids::host_op::CREATE_EXECUTABLE,
+            Self::CreateLink => hirsel_core_ids::host_op::CREATE_LINK,
             Self::MlKemDraw
             | Self::SecretOfferClient
             | Self::SecretAnswerServer
@@ -28,10 +34,11 @@ impl HostOp {
             Self::StderrSize => Self::StdoutSize as u8,
             Self::WaitUntil => Self::SleepUntil as u8,
             _ => self as u8,
-        }
+        })
     }
     pub const fn adapter_symbol(self) -> Option<native_import::Symbol> {
         Some(match self {
+            Self::DirRestrict => native_import::hirsel_core_host_dir_restrict,
             Self::Connect => native_import::hirsel_core_host_connect,
             Self::ConnectWith => native_import::hirsel_core_host_connect_with,
             Self::Resolve => native_import::hirsel_core_host_resolve,
@@ -292,6 +299,11 @@ impl HostOp {
             | Self::DirWindowsBacked
             | Self::Random
             | Self::Stopped
+            | Self::OpenRegular
+            | Self::ClassifyExecutable
+            | Self::ReadLink
+            | Self::CreateExecutable
+            | Self::CreateLink
             | Self::OpenDir
             | Self::Entries
             | Self::NextEntries

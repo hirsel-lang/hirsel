@@ -142,6 +142,8 @@ macro_rules! native_imports {
             hirsel_core_host_connect_datagram Provider,
             hirsel_core_host_connect_unix Provider,
             hirsel_core_host_connect_with Provider,
+            hirsel_core_host_dir_entry Provider,
+            hirsel_core_host_dir_restrict Provider,
             hirsel_core_host_handover_adopt Provider,
             hirsel_core_host_handover_claim Provider,
             hirsel_core_host_handover_exchange Provider,

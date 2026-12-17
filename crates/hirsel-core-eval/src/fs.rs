@@ -8,6 +8,8 @@ pub(super) struct OpenFile {
     pub(super) at: u64,
     pub(super) lock: Option<FileLock>,
     pub(super) mode: u8,
+    pub(super) classify: bool,
+    pub(super) write_only: bool,
     pub(super) read_only_dir: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,6 +21,7 @@ const FILE_PAGE: u64 = 4096;
 
 #[derive(Default)]
 pub(super) struct ModelFile {
+    pub(super) executable: bool,
     pub(super) inode: u64,
     pub(super) len: u64,
     pub(super) modified_ns: u64,

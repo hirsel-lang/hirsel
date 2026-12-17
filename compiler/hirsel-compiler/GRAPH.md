@@ -107,6 +107,12 @@ descriptors and immutable environment snapshots live until process exit.
 Opening a root or constructing a snapshot must succeed before calling user
 code. The wrapper returns the program's `Result[(), Exit]` unchanged.
 
+Standalone Direct objects have no run-local directory registry. They refuse
+`DirView` grants and refuse emission of `host.restrict`, `host.open_regular`,
+`host.classify_executable`, `host.read_link`, `host.create_executable` and
+`host.create_link`. The checker still verifies the argument, result and waiting
+requirements of each call.
+
 On Linux x86-64, `--grant Process` installs the SIGINT/SIGTERM stop latch.
 `--grant Clock` supplies the monotonic nanosecond clock. Child waits and pipe
 operations accept `Never` and absolute `At(clock, ns)` deadlines. A timeout

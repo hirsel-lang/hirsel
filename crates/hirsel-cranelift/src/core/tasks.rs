@@ -283,9 +283,23 @@ impl Function<'_, '_, '_> {
                 let values = if let Some(symbol) = op.adapter_symbol() {
                     self.host_adapter(op, symbol, &args, site)?
                 } else {
-                    let code = self.b.ins().iconst(types::I8, i64::from(op.code()));
+                    let code = self.b.ins().iconst(
+                        types::I8,
+                        i64::from(op.provider_code().expect("provider operation")),
+                    );
                     let (operand, mode) = self.host_io_operands(op, &args);
                     match op {
+                        op if op.dir_entry() => {
+                            let null = self.b.ins().iconst(types::I64, 0);
+                            let name = args[..inputs.len()].get(1).copied().unwrap_or(null);
+                            let data = args[..inputs.len()].get(2).copied().unwrap_or(null);
+                            self.ctx_call(
+                                op.io_symbol(),
+                                &[P, K, U, P, P, U],
+                                &[U, K, Ty::Scalar(Scalar::U32), U, K],
+                                &[code, args[0], name, data, site],
+                            )?
+                        }
                         HostOp::ZeroAt => self.host_zero_at(&args, site)?,
                         HostOp::ReadAt | HostOp::WriteAt => self.ctx_call(
                             hirsel_core_host_at,
