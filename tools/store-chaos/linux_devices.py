@@ -103,12 +103,12 @@ class Volume:
             raise ValueError('drop_writes failed to drop the sentinel')
         return dict(dm='flakey', feature='drop_writes', completed_bytes=len(sample), underlying_changed=False)
 
-    def finish_log(self):
+    def finish_log(self, select=cases):
         self.mark('end-window')
         self.unmount()
         self.remove()
         self.size, self.records = entries(self.log)
-        return list(cases(self.records))
+        return list(select(self.records))
 
     def close_replay(self):
         self.unmount()

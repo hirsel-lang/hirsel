@@ -16,11 +16,23 @@ def digest(state):
 
 
 class History:
-    def __init__(self, path, base):
+    def __init__(self, path, base, *, parent=None):
         self.path = Path(path)
-        with self.path.open('x'):
-            pass
-        self.record('base', version=base)
+        with self.path.open('xb') as f:
+            if parent:
+                f.write(parent.path.read_bytes())
+        if parent:
+            self.record('branch', source=parent.path.name)
+        else:
+            self.record('base', version=base)
+        fd = os.open(self.path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def branch(self, path):
+        return History(path, None, parent=self)
 
     def record(self, event, **row):
         with self.path.open('a') as f:
@@ -43,11 +55,27 @@ class History:
         require(echoed == op, 'unknown operation in reply')
         self.record('ack', op=op, version=v, reads=[left, right])
 
+    def observe(self, dump):
+        result, snapshot = self._check(dump)
+        self.record('open', **snapshot)
+        return result
+
     def verify(self, dump):
+        return self._check(dump)[0]
+
+    def _check(self, dump):
         events = [json.loads(s) for s in self.path.read_text().splitlines()]
         base = events[0]['version']
         invoked, ack, recovered, actual, state = {}, {}, {}, {}, {}
+        observed = None
         for i, event in enumerate(events[1:], 1):
+            if event['event'] == 'branch':
+                continue
+            if event['event'] == 'open':
+                require(event['boundary'] == len(invoked) and
+                        event['head'] == base + len(event['ordered']), 'invalid recovery boundary')
+                observed = event
+                continue
             op = event['op']
             if event['event'] == 'invoke':
                 require(op not in invoked, 'op id reused')
@@ -84,4 +112,11 @@ class History:
         require(ack and set(ack) <= recovered.keys(), 'lost durable acknowledgement or empty control')
         require(head == base + len(recovered), 'inconsistent recovered head')
         require(state == actual, 'final state differs from ledger replay')
-        return dict(acked=len(ack), recovered=len(recovered), acked_loss=0, digest=digest(actual))
+        ordered = list(recovered)
+        if observed:
+            prefix = observed['ordered']
+            require(ordered[:len(prefix)] == prefix, 'observed recovery prefix changed')
+            excluded = set(list(invoked)[:observed['boundary']]) - set(prefix)
+            require(excluded.isdisjoint(ordered), 'absent transaction reappeared after recovery')
+        snapshot = dict(head=head, ordered=ordered, boundary=len(invoked))
+        return dict(acked=len(ack), recovered=len(recovered), acked_loss=0, digest=digest(actual)), snapshot

@@ -17,6 +17,7 @@ import time
 
 import fault_disk as disk
 from linux_devices import Volume, run
+from log_writes import recovery_cases
 
 HERE = Path(__file__).resolve().parent
 FIXTURE = Path(os.environ.get('HIRSEL_CHAOS_FIXTURE', str(HERE / 'fixture')))
@@ -24,6 +25,27 @@ FIXTURE = Path(os.environ.get('HIRSEL_CHAOS_FIXTURE', str(HERE / 'fixture')))
 
 def pack(path):
     return base64.b64encode(gzip.compress(path.read_bytes(), compresslevel=1)).decode()
+
+
+def frame(reply):
+    row, = [line for line in reply.splitlines() if line.startswith('FRAME ')]
+    seq, end = map(int, row.split()[1:])
+    return seq, end
+
+
+def torn_tail(store, seed, floor, last):
+    seq, start = floor
+    number, end = last
+    journal = f'j-{seq}'
+    covered = struct.unpack_from('<Q', (seed / (journal + '.end')).read_bytes(), 88)[0]
+    raw = (store / journal).read_bytes()
+    kind, flags, length = struct.unpack_from('<HHI', raw, start)
+    if (number != seq or not 72 <= covered <= start or kind not in (0x11, 0x14) or flags != 1 or
+            not length or start + 16 + length != end or end > len(raw) or
+            (seed / journal).read_bytes()[:start] != raw[:start]):
+        raise ValueError('timeout frame does not extend the acknowledged prefix')
+    (seed / journal).write_bytes(raw[:end - 1])
+    return dict(segment=seq, valid_end=start, covered=covered, frame_end=end)
 
 
 class Guest:
@@ -34,6 +56,7 @@ class Guest:
 
     def setup(self, fs, fault):
         self.fault = fault
+        self.recovery = fs == 'delalloc' and fault == 'log-writes'
         target = ('dust' if fault.startswith('dust') else 'flakey' if fault.startswith('flakey')
                   else 'log-writes' if fault == 'log-writes' else 'linear')
         # dmsetup targets lists loaded targets only. Request this one before checking.
@@ -53,7 +76,7 @@ class Guest:
         backend = {'epoll': 'Epoll', 'auto': 'Auto', 'io_uring': 'IoUring'}[reactor]
         settings = self.vol.root / 'network.hcfg'
         settings.write_text(f'host_v1.Network(udp: Some(UdpSettings(backend: Some({backend}))))')
-        env = dict(os.environ, HIRSEL_NETWORK_SETTINGS=str(settings))
+        self.env = dict(os.environ, HIRSEL_NETWORK_SETTINGS=str(settings))
         cmd = [str(FIXTURE), 'serve']
         rules = {'space-journal': disk.JOURNAL_POSITIONED if fs == 'xfs' else disk.JOURNAL_WRITE,
                  'space-pack': disk.PACK_WRITE, 'space-manifest': disk.MANIFEST_WRITE,
@@ -77,7 +100,7 @@ class Guest:
             from ring import Ring
             self.ring = Ring(self.vol.root, self.stack)
         self.writer = subprocess.Popen(cmd, cwd=self.vol.store, stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=sys.stderr, env=env, pass_fds=pass_fds)
+                                       stdout=subprocess.PIPE, stderr=sys.stderr, env=self.env, pass_fds=pass_fds)
         self.stack.callback(self.stop)
         if self.controller:
             self.controller.start()
@@ -108,6 +131,16 @@ class Guest:
             self.writer.stdin.flush()
         except BrokenPipeError:
             return ''
+        reply = self.read_reply()
+        if self.recovery and op == 2:
+            self.floor = frame(reply)
+        if self.recovery and ambiguous:
+            self.tear = torn_tail(self.vol.store, self.torn, self.floor, frame(reply))
+        if crash:
+            self.stop()
+        return '' if ambiguous else reply
+
+    def read_reply(self):
         rows = []
         while True:
             line = self.writer.stdout.readline().decode()
@@ -116,14 +149,16 @@ class Guest:
             rows.append(line)
             if line.startswith(('ACK ', 'CUT')):
                 break
-        if crash:
-            self.stop()
-        return '' if ambiguous else ''.join(rows)
+        return ''.join(rows)
 
     def arm(self):
         if self.controller:
             self.controller.arm()
         if self.fault == 'log-writes':
+            if self.recovery:
+                self.source = self.vol
+                self.torn = self.vol.root / 'torn'
+                shutil.copytree(self.vol.store, self.torn)
             self.vol.mark('ack-floor')
         if self.fault == 'flakey-drop':
             self.stop()
@@ -153,6 +188,50 @@ class Guest:
         if case is not None:
             self.vol.open_replay(case)
         return {p.name: pack(p) for p in self.vol.store.iterdir() if p.is_file()}
+
+    def seed(self, split):
+        if not self.recovery:
+            raise ValueError('unexpected recovery cell')
+        if split is None:
+            source = self.torn
+        else:
+            self.source.open_replay(split)
+            source = self.source.store
+        self.vol = Volume('delalloc', 'log-writes', self.stack)
+        shutil.copytree(source, self.vol.store, dirs_exist_ok=True)
+        run('sync', '-f', self.vol.store)
+        return dict(image=self.image(), native=split or self.tear)
+
+    def recover(self):
+        self.controller = self.stack.enter_context(disk.Controller(FIXTURE, self.vol.store))
+        self.vol.mark('open-start')
+        self.writer = subprocess.Popen([FIXTURE, self.controller.argument(), 'serve', 'recover'],
+                                       cwd=self.vol.store, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       env=self.env, pass_fds=(self.controller.peer.fileno(),))
+        self.stack.callback(self.stop)
+        self.controller.start()
+        rows = []
+        for line in self.writer.stdout:
+            if line == b'READY\n':
+                self.vol.mark('open-ready')
+                return b''.join(rows).decode()
+            rows.append(line)
+        raise ValueError(f'recovery failed before reply: {rows}')
+
+    def observed(self):
+        self.vol.mark('open-reply')
+
+    def continuation(self, first, second):
+        self.writer.stdin.write(bytes([first, second]))
+        self.writer.stdin.flush()
+        return [self.read_reply(), self.read_reply()]
+
+    def finish_recovery(self):
+        self.vol.mark('continued')
+        self.stop()
+        self.controller.finish()
+        return dict(cases=self.vol.finish_log(recovery_cases),
+                    events=[asdict(e) for e in self.controller.events if e.phase == disk.AFTER])
 
     def dump(self):
         return run(FIXTURE, 'dump', cwd=self.vol.store).decode()
@@ -240,7 +319,9 @@ def main():
             action, *args = json.loads(line)
             try:
                 if action.startswith('_') or action not in ('setup', 'tx', 'arm', 'cold', 'image', 'dump',
-                                                             'witness', 'dust', 'damage', 'close'):
+                                                             'witness', 'dust', 'damage', 'close',
+                                                             'seed', 'recover', 'observed', 'continuation',
+                                                             'finish_recovery'):
                     raise ValueError('unknown action')
                 response = dict(ok=getattr(guest, action)(*args))
             except Exception as exc:

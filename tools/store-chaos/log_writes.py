@@ -36,9 +36,33 @@ def entries(path):
         return size, records
 
 
-def cases(records):
-    start, = [i for i, e in enumerate(records) if e.name == 'ack-floor']
-    end, = [i for i, e in enumerate(records) if e.name == 'end-window']
+def marker(records, name):
+    hits = [i for i, e in enumerate(records) if e.flags & MARK and e.name == name]
+    if len(hits) != 1:
+        raise ValueError(f'expected one {name} marker, found {len(hits)}')
+    return hits[0]
+
+
+def recovery_cases(records):
+    names = ('open-start', 'open-ready', 'open-reply', 'continued', 'end-window')
+    start, ready, reply, continued, end = (marker(records, name) for name in names)
+    if not start < ready < reply < continued < end:
+        raise ValueError('recovery markers out of order')
+    for lo, hi in ((start, ready), (reply, continued)):
+        window = records[lo + 1:hi]
+        if not (any(e.count and not e.flags & (MARK | DISCARD) for e in window) and
+                any(e.flags & (FLUSH | FUA) for e in window)):
+            raise ValueError('no writes or barriers in recovery or continuation')
+    for cut in cases(records, start, ready):
+        yield dict(cut, phase='during')
+    yield dict(phase='replied', stop=reply, variant='prefix')
+    yield dict(phase='continued', stop=continued, variant='prefix')
+
+
+def cases(records, start=None, end=None):
+    if start is None:
+        start = marker(records, 'ack-floor')
+        end = marker(records, 'end-window')
     previous = start + 1
     for i in range(previous, end):
         e = records[i]

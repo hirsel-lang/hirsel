@@ -8,6 +8,7 @@ import sys
 
 from history import History, require
 from recover import verify_copy
+import linux_recovery as recovery
 
 FAULTS = ('log-writes', 'flakey-drop', 'flakey-eio', 'space-journal', 'space-pack',
           'space-manifest', 'space-rename', 'ring', 'dust-pack', 'dust-journal', 'damage-D6')
@@ -34,11 +35,12 @@ def qualify(call, fs, fault, directory, hirsel):
             history.returned(op, response)
             return response
         for op in (1, 2):
-            require('ACK' in tx(op), 'baseline transaction did not acknowledge')
+            require(any(line.startswith('ACK ') for line in tx(op).splitlines()),
+                    'baseline transaction did not acknowledge')
         witness = call('arm')
         if fault == 'log-writes':
-            tx(3, ambiguous=True)
-            call('tx', 0)  # Include cut/rename/dir-sync in the captured device log.
+            require(not tx(3, ambiguous=True), 'unexpected reply to timed-out transaction')
+            require(call('tx', 0).strip() == 'CUT', 'checkpoint did not complete')
         elif fault in ('space-journal', 'ring'):
             for op in range(3, 255):
                 if 'ACK' not in tx(op):
@@ -50,6 +52,7 @@ def qualify(call, fs, fault, directory, hirsel):
                 if 'ACK' not in tx(op):
                     break
         elif fault == 'damage-D6':
+            before = history.branch(directory / (name + '.prefix'))
             reply = tx(3, crash=True)
             frame, = [line for line in reply.splitlines() if line.startswith('FRAME ')]
             witness = call('damage', *map(int, frame.split()[1:]))
@@ -61,6 +64,8 @@ def qualify(call, fs, fault, directory, hirsel):
             witness = call('witness')
         if not cuts:
             emit('incomplete', native=[], reason='no PREFLUSH/FUA in the marked window')
+        continuing = name == 'delalloc-log-writes'
+        split = None
         for i, case in enumerate(cuts):
             target = directory / f'{name}-{i}'
             raw = call('image', case)
@@ -71,23 +76,24 @@ def qualify(call, fs, fault, directory, hirsel):
                 continue
             dump = call('dump')
             if fault == 'damage-D6' and witness:
-                # Exactly the last transaction's frame is damaged. Its two
-                # predecessors were acknowledged before the damaged operation.
-                before = History(directory / (name + '.prefix'), init['base'])
-                events = [json.loads(line) for line in history.path.read_text().splitlines()][1:]
-                for event in events:
-                    if event['op'] != 3:
-                        event.pop('ns')
-                        before.record(event.pop('event'), **event)
-                prefix = before.verify(dump)
+                prefix = before.observe(dump)
                 emit('pass', native=witness, surviving_prefix=prefix['recovered'], dropped=1)
                 continue
-            oracle = history.verify(dump)
+            branch = history.branch(target.with_suffix('.history')) if case is not None else history
+            oracle = branch.observe(dump)
+            if continuing and split is None and case['variant'] == 'barrier':
+                a, b = recovery.slots(target)
+                if a != b:
+                    split = case
             native = case if case is not None else witness
-            extra = {}
+            extra = dict(history=branch.path.name)
             if not native and fault == 'space-rename':
                 extra['reason'] = 'renameat over existing MANIFEST succeeded without ENOSPC'
             emit('pass' if native else 'incomplete', native=native, **extra, **oracle)
+        if continuing and cuts:
+            recovery.exercise(call, history, directory / f'{name}-torn', hirsel, None, emit)
+            require(split is not None, 'no split manifest barrier in checkpoint log')
+            recovery.exercise(call, history, directory / f'{name}-split', hirsel, split, emit)
         incomplete = [reason or 'missing native witness' for status, reason in emitted if status != 'pass']
         if not emitted or incomplete:
             return 'incomplete', '; '.join(incomplete) or 'no results emitted'
