@@ -1,12 +1,5 @@
-//! Target shell image laws over the real x86-64 and AArch64 Linux shells that
-//! `//tools/target-shell:shells` links from the startup object and the
-//! base Core runtime archive. Run them with `//tools/target-shell:image-laws`,
-//! which supplies both shells and the tool and runtime inputs.
-//!
-//! The descriptor is derived from the shell's own bytes, bound into the
-//! target kit inventory and admitted through `admit_edge`. Every missing,
-//! substituted, already filled or misbound shell is refused before any
-//! layout is accepted.
+//! Image laws over the linked base, live and Exec shells for Linux x86-64
+//! and AArch64. Run with `//tools/target-shell:image-laws`.
 
 use crate::native_kit_laws::{EXECUTION, edge, kit};
 use hirsel_core_layout::Target;
@@ -15,8 +8,8 @@ use hirsel_rt_host::native_kit::shell::image::{
     DIRECT_ENTRY, ShellImageRefusal, X86_64_ENTRY_STUB, read_shell_image, verify_shell_image,
 };
 use hirsel_rt_host::native_kit::shell::{
-    LayoutGeometry, LoadSegment, Protection, ShellRefusal, TargetShellDescriptor,
-    bind_target_shell, validate_target_shell,
+    LayoutGeometry, LoadSegment, Protection, ShellImage, ShellRefusal, bind_target_shell,
+    validate_target_shell,
 };
 use hirsel_rt_host::native_kit::{
     AdmittedKit, Engine, Kit, KitInput, KitRefusal, Role, Side, admit_edge, digest, operation_table,
@@ -161,7 +154,7 @@ fn check_archive(bytes: &[u8], target: Target) {
 
 /// Both sides of the layout use the real build artifacts. The shell
 /// descriptor the writer uses must match the one derived by the inventory.
-pub(crate) fn admitted(shell: &TargetShellDescriptor) -> AdmittedKit {
+pub(crate) fn admitted(shell: &ShellImage) -> AdmittedKit {
     let producer = inventory(STANDALONE, Side::Producer, X86);
     let target = inventory(STANDALONE, Side::Target, shell.target);
     assert_eq!(target.inputs[&KitInput::TargetShell], shell.digest());
@@ -220,7 +213,7 @@ fn native_kit_real_inputs_bind_each_side_and_only_the_requested_engine() {
 
 /// A plan appending code and read-only metadata at the start of the shell's
 /// window, the shape a standalone layout appends.
-fn plan(shell: &TargetShellDescriptor) -> LayoutGeometry {
+fn plan(shell: &ShellImage) -> LayoutGeometry {
     let page = shell.geometry.page_align;
     let start = shell.geometry.addresses.start;
     let segment = |address: u64, execute| LoadSegment {
@@ -396,7 +389,10 @@ fn native_kit_shell_image_missing_or_misbound_shells_are_refused() {
     // A descriptor that differs from the bound one in a single export.
     let kit_bound = admitted(&shell);
     let mut widened = shell.clone();
-    widened.exports.insert("hirsel_core_run".to_owned());
+    widened
+        .descriptor
+        .exports
+        .insert("hirsel_core_run".to_owned());
     assert_eq!(
         validate_target_shell(&widened, &kit_bound, &plan(&shell)),
         Err(ShellRefusal::Tampered)
@@ -767,5 +763,233 @@ fn task_shell_rejects_stale_signatures_and_context_offsets_at_inventory() {
                 Err(ShellImageRefusal::Section(".hirsel_task_abi"))
             );
         }
+    }
+}
+
+fn exec_bytes(target: Target) -> Vec<u8> {
+    let dir = Path::new("../..").join(std::env::var_os("HIRSEL_EXEC_SHELLS").unwrap());
+    let triple = if target == X86 {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "aarch64-unknown-linux-gnu"
+    };
+    std::fs::read(dir.join(triple).join("hirsel-target-shell")).unwrap()
+}
+
+const OBJECT: &str = "hirsel_core_os_exec_ops";
+const SLOT: &str = "__hirsel_atom_exec_binding";
+const MARKER: &str = ".hirsel_exec_binding";
+
+#[test]
+#[ignore = "reads the built shell; run //tools/target-shell:image-laws"]
+fn exec_shell_requires_the_exact_relro_pair_and_loader_writes() {
+    use object::{ObjectSection, ObjectSymbol};
+    let mut failures = Vec::new();
+    for target in [X86, ARM] {
+        let bytes = exec_bytes(target);
+        let image = read_shell_image(target, &bytes).unwrap();
+        let elf = object::File::parse(&*bytes).unwrap();
+        let section = |name| elf.section_by_name(name).unwrap();
+        let offset = |name| section(name).file_range().unwrap().0 as usize;
+        let address = |name| elf.symbol_by_name(name).unwrap().address();
+        let word = |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let index = |name| offset(".symtab") + elf.symbol_by_name(name).unwrap().index().0 * 24;
+        let slot = address(SLOT);
+        let object = address(OBJECT);
+        let binding = image.exec_binding.unwrap();
+        assert_eq!((binding.slot, binding.object), (slot, object));
+        assert_eq!(binding.relative, if target == X86 { 8 } else { 1027 });
+        let table = address("__hirsel_atom_host_imports");
+        let rela = offset(".rela.dyn");
+        let rows = (rela..rela + section(".rela.dyn").size() as usize).step_by(24);
+        let row = |site| rows.clone().find(|&at| word(at) == site).unwrap();
+        let other = rows
+            .clone()
+            .find(|&at| {
+                word(at) != object
+                    && word(at) != slot
+                    && !(table..table + 8 * 54).contains(&word(at))
+            })
+            .unwrap();
+        let ph = |kind: u32| {
+            (0..usize::from(u16::from_le_bytes(bytes[56..58].try_into().unwrap())))
+                .map(|i| word(32) as usize + 56 * i)
+                .find(|&at| bytes[at..at + 4] == kind.to_le_bytes())
+                .unwrap()
+        };
+        let dynent = |tag| {
+            (offset(".dynamic")..)
+                .step_by(16)
+                .find(|&at| word(at) == tag)
+                .unwrap()
+        };
+        let mut check = |label: &str, at: usize, value: &[u8], expected| {
+            let mut bad = bytes.clone();
+            assert_ne!(&bad[at..at + value.len()], value);
+            bad[at..at + value.len()].copy_from_slice(value);
+            let result = read_shell_image(target, &bad).map(|_| ());
+            eprintln!("{target:?} {label}: {result:?}, expected {expected:?}");
+            if result != Err(expected) {
+                failures.push((target, label.to_owned()));
+            }
+        };
+        use ShellImageRefusal::{Missing, Section};
+        let mut reject = |label, at, value: &[u8]| check(label, at, value, Section(MARKER));
+        reject(
+            "marker absent",
+            find(&bytes, b".hirsel_exec_binding\0") + 1,
+            b"x",
+        );
+        reject("slot absent", index(SLOT), &[0; 4]);
+        for name in [SLOT, OBJECT] {
+            let at = index(name);
+            reject("duplicate", index("main"), &bytes[at..at + 4]);
+        }
+        reject("stale marker", offset(MARKER), b"x");
+        reject("function", index(OBJECT) + 4, &[0x12]);
+        let mut wrong = |label, at, value: u64| reject(label, at, &value.to_le_bytes());
+        wrong("arbitrary RELRO", row(slot) + 16, table);
+        wrong("slot points to function", row(slot) + 16, address("main"));
+        wrong("object instead of slot", index(SLOT) + 8, object);
+        wrong("slot outside image", index(SLOT) + 8, u64::MAX - 7);
+        wrong("slot aliases function", index(SLOT) + 8, table);
+        wrong("swapped slot", row(slot), object);
+        wrong("PLT overlap", offset(".rela.plt"), object - 3);
+        for site in [slot, object] {
+            wrong("wrong type", row(site) + 8, 0);
+            wrong("wrong symbol", row(site) + 8, word(row(site) + 8) | 1 << 32);
+            wrong("wrong addend", row(site) + 16, object + 1);
+            wrong("missing relocation", row(site), 0);
+            for place in [site - 1, site + 1] {
+                wrong("partial overlap", other, place);
+            }
+        }
+        for site in [slot, object] {
+            reject(
+                "duplicate relocation",
+                other,
+                &bytes[row(site)..row(site) + 24],
+            );
+        }
+        check(
+            "missing tasks",
+            find(&bytes, b".hirsel_task_abi\0") + 1,
+            b"x",
+            Missing(".hirsel_task_abi"),
+        );
+        check(
+            "no DT_NULL",
+            dynent(0),
+            &1u64.to_le_bytes(),
+            Section(".dynamic"),
+        );
+        check("wrong PT_DYNAMIC", ph(2) + 8, &[0; 8], Section(".dynamic"));
+        check(
+            "wrong DT_RELAENT",
+            dynent(9) + 8,
+            &16u64.to_le_bytes(),
+            Section(".dynamic"),
+        );
+        check(
+            "wrong DT_RELA",
+            dynent(7) + 8,
+            &[0; 8],
+            Section(".rela.dyn"),
+        );
+        check(
+            "wrong DT_RELASZ",
+            dynent(8) + 8,
+            &[0; 8],
+            Section(".rela.dyn"),
+        );
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+#[ignore = "reads the built shell; run //tools/target-shell:image-laws"]
+fn exec_shell_pins_the_variant_but_refuses_placement() {
+    for target in [X86, ARM] {
+        let bytes = exec_bytes(target);
+        let shell = read_shell_image(target, &bytes).unwrap();
+        let live = read_shell_image(target, &shell_bytes(target)).unwrap();
+        let producer = inventory(STANDALONE, Side::Producer, X86);
+        let mut supplied = inventory(STANDALONE, Side::Target, target);
+        bind_target_shell(&mut supplied, &shell).unwrap();
+        let pins = edge(STANDALONE, &producer, &supplied);
+        let kit = admit_edge(STANDALONE, X86, target, &pins, &producer, Some(&supplied))
+            .unwrap()
+            .target
+            .unwrap();
+        let mut layout = plan(&shell);
+        let mut old = shell.descriptor.clone();
+        old.abi = live.abi;
+        let mut prior = supplied.clone();
+        prior.inputs.insert(KitInput::TargetShell, old.digest());
+        let old_pins = edge(STANDALONE, &producer, &prior);
+        assert_eq!(
+            admit_edge(
+                STANDALONE,
+                X86,
+                target,
+                &old_pins,
+                &producer,
+                Some(&supplied)
+            ),
+            Err(KitRefusal::Inventory { side: Side::Target })
+        );
+        let stale = admit_edge(STANDALONE, X86, target, &old_pins, &producer, Some(&prior))
+            .unwrap()
+            .target
+            .unwrap();
+        let expected = match target {
+            X86 => "def08a5d15ff9646600341cc1052709c52784eb87a08a7ce4e60fbe110dba637",
+            _ => "2f97ab44f72aa9c3d0364fb789aff5e243f1bd86d256bed5f43c3656b6cb24c5",
+        };
+        assert_eq!(hex(&shell.abi), expected);
+        assert_eq!(shell.exports, live.exports);
+        eprintln!(
+            "{target:?} old {} current {} ABI {}",
+            hex(&old.digest()),
+            hex(&shell.digest()),
+            hex(&shell.abi)
+        );
+        assert_eq!(
+            validate_target_shell(&shell, &stale, &layout),
+            Err(ShellRefusal::Tampered)
+        );
+        assert_eq!(
+            validate_target_shell(&live, &kit, &layout),
+            Err(ShellRefusal::Tampered)
+        );
+        assert_eq!(
+            validate_target_shell(&shell, &kit, &plan(&live)),
+            Err(ShellRefusal::Abi)
+        );
+        assert_eq!(
+            verify_shell_image(&shell, &shell_bytes(target)),
+            Err(ShellImageRefusal::Substituted)
+        );
+        layout.relro_growth = shell.geometry.page_align;
+        assert_eq!(
+            validate_target_shell(&shell, &kit, &layout),
+            Err(ShellRefusal::ExecClosed)
+        );
+        verify_shell_image(&shell, &bytes).unwrap();
+        let reused = read_shell_image(target, &bytes).unwrap();
+        assert_eq!(
+            validate_target_shell(&reused, &kit, &layout),
+            Err(ShellRefusal::ExecClosed)
+        );
+        layout.relro_growth = 0;
+        assert_eq!(
+            validate_target_shell(&reused, &kit, &layout),
+            Err(ShellRefusal::RelroGrowth(0))
+        );
+        layout.imports.insert(OBJECT.into());
+        assert_eq!(
+            validate_target_shell(&reused, &kit, &layout),
+            Err(ShellRefusal::UnauthorizedImport(OBJECT.into()))
+        );
     }
 }

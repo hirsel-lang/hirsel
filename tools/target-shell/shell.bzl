@@ -9,7 +9,7 @@ kit binds its `TargetShellDescriptor` digest, which
 
 # C signatures and aggregate fields in declaration order, using each target's
 # normal LP64 psABI. ctx is Context*, ptr is a pointer, and the callback types
-# are function pointers. The live variant has no recording or data imports.
+# are function pointers. Only the Exec variant adds a data import.
 # Pin the names and this inventory together in native_kit/shell/image.rs.
 _TASK_LAYOUT = [
     "hirsel-direct-tasks-v1 linux-lp64 live",
@@ -86,7 +86,7 @@ def _task_startup(ctx, triple, source):
     abi = _TASK_LAYOUT + [name + " " + _TASK_FUNCTIONS[name] for name in functions]
     # Generate both tables from the same ordering. The signature section
     # stays outside the load image but inside the kit's image digest.
-    return ctx.actions.write(triple + "/tasks.s", [
+    lines = [
         ".set HIRSEL_TASKS, 1",
         cmd_args(source, format = '.include "{}"'),
         '.section .data.rel.ro.hirsel_host_imports,"awR",%progbits',
@@ -98,8 +98,20 @@ def _task_startup(ctx, triple, source):
         '.ascii "' + "\\0".join(names) + '"',
         '.section .hirsel_task_abi,"R",%progbits',
         "\n".join(['.ascii "' + line + '\\n"' for line in abi]),
-        "",
-    ], with_inputs = True)
+    ]
+    if ctx.attrs.variant == "exec":
+        lines.extend([
+            '.section .data.rel.ro.hirsel_exec_binding,"awR",%progbits',
+            ".p2align 3",
+            ".local __hirsel_atom_exec_binding",
+            ".type __hirsel_atom_exec_binding,%object",
+            "__hirsel_atom_exec_binding:",
+            ".quad hirsel_core_os_exec_ops",
+            ".size __hirsel_atom_exec_binding, 8",
+            '.section .hirsel_exec_binding,"R",%progbits',
+            '.ascii "v1:relro-object:hirsel_core_os_exec_ops"',
+        ])
+    return ctx.actions.write(triple + "/tasks.s", lines + [""], with_inputs = True)
 
 def _target_shells_impl(ctx):
     kit = ctx.attrs._kit[DefaultInfo].default_outputs[0]
@@ -107,7 +119,7 @@ def _target_shells_impl(ctx):
     outputs = {}
     views = {}
     for triple, source in ctx.attrs.startup.items():
-        if ctx.attrs.tasks:
+        if ctx.attrs.variant != "base":
             source = _task_startup(ctx, triple, source)
         startup = ctx.actions.declare_output(triple + "/startup.o")
         ctx.actions.run(
@@ -134,7 +146,7 @@ def _target_shells_impl(ctx):
 hirsel_target_shells = rule(
     impl = _target_shells_impl,
     attrs = {
-        "tasks": attrs.bool(),
+        "variant": attrs.enum(["base", "live", "exec"]),
         "startup": attrs.dict(attrs.string(), attrs.source()),
         "runtimes": attrs.dict(attrs.string(), attrs.dep()),
         "layout": attrs.source(),

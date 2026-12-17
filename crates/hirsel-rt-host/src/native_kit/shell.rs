@@ -2,7 +2,7 @@
 //! verification and independent of both.
 //!
 //! The target kit supplies a native shell (startup, loader contract, runtime)
-//! and its [`TargetShellDescriptor`]. The descriptor's canonical digest is the
+//! and its [`ShellImage`]. The complete descriptor digest is the
 //! kit's [`KitInput::TargetShell`] input, so it is bound to the kit inventory
 //! the target pin records. A layout plan ([`LayoutGeometry`]) is admitted only
 //! by [`validate_target_shell`], before anything is published: every appended
@@ -66,7 +66,7 @@ pub struct ShellGeometry {
     pub relro_growth: u64,
 }
 
-/// The verified native shell of a target kit.
+/// Geometry and callable interface shared by the shell variants.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TargetShellDescriptor {
     pub target: Target,
@@ -88,6 +88,35 @@ pub struct TargetShellDescriptor {
     pub link_fields: Vec<ByteRange>,
     /// File offsets where the layout may anchor its unwind lookup.
     pub unwind_anchors: BTreeSet<u64>,
+}
+
+/// A data import distinct from the callable export inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExecBinding {
+    pub slot: u64,
+    pub relative: u64,
+    pub object: u64,
+}
+
+/// The complete inventory derived from a linked image.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellImage {
+    pub descriptor: TargetShellDescriptor,
+    pub exec_binding: Option<ExecBinding>,
+}
+
+impl std::ops::Deref for ShellImage {
+    type Target = TargetShellDescriptor;
+
+    fn deref(&self) -> &Self::Target {
+        &self.descriptor
+    }
+}
+
+impl ShellImage {
+    pub fn digest(&self) -> Digest {
+        self.descriptor.digest_with(self.exec_binding)
+    }
 }
 
 fn put_u64(out: &mut Vec<u8>, value: u64) {
@@ -115,9 +144,12 @@ fn put_ranges(out: &mut Vec<u8>, ranges: &[ByteRange]) {
 }
 
 impl TargetShellDescriptor {
-    /// The digest of the canonical encoding: the kit's
-    /// [`KitInput::TargetShell`] input digest.
+    /// Canonical digest for a shell without a data binding.
     pub fn digest(&self) -> Digest {
+        self.digest_with(None)
+    }
+
+    fn digest_with(&self, binding: Option<ExecBinding>) -> Digest {
         let mut out = b"hirsel-target-shell\0".to_vec();
         out.extend(super::OPERATION_ABI_VERSION.to_le_bytes());
         out.push(target_tag(self.target));
@@ -139,6 +171,11 @@ impl TargetShellDescriptor {
         for anchor in &self.unwind_anchors {
             put_u64(&mut out, *anchor);
         }
+        if let Some(binding) = binding {
+            put_u64(&mut out, binding.slot);
+            put_u64(&mut out, binding.relative);
+            put_u64(&mut out, binding.object);
+        }
         digest(&out)
     }
 }
@@ -146,7 +183,7 @@ impl TargetShellDescriptor {
 /// Binds `shell` into the target kit's inventory as its
 /// [`KitInput::TargetShell`] input. A shell for another target is refused and
 /// the kit is left unchanged.
-pub fn bind_target_shell(kit: &mut Kit, shell: &TargetShellDescriptor) -> Result<(), ShellRefusal> {
+pub fn bind_target_shell(kit: &mut Kit, shell: &ShellImage) -> Result<(), ShellRefusal> {
     if shell.target != kit.target {
         return Err(ShellRefusal::Target {
             shell: shell.target,
@@ -223,6 +260,7 @@ pub enum ShellRefusal {
         required: Target,
     },
     Abi,
+    ExecClosed,
     PageAlign(u64),
     /// The descriptor's own patchable or link fields overlap or overflow.
     PatchableFields,
@@ -298,10 +336,33 @@ impl VerifiedShell {
     }
 }
 
+pub struct ShellRef<'a> {
+    descriptor: &'a TargetShellDescriptor,
+    binding: Option<ExecBinding>,
+}
+
+impl<'a> From<&'a TargetShellDescriptor> for ShellRef<'a> {
+    fn from(descriptor: &'a TargetShellDescriptor) -> Self {
+        Self {
+            descriptor,
+            binding: None,
+        }
+    }
+}
+
+impl<'a> From<&'a ShellImage> for ShellRef<'a> {
+    fn from(image: &'a ShellImage) -> Self {
+        Self {
+            descriptor: &image.descriptor,
+            binding: image.exec_binding,
+        }
+    }
+}
+
 /// Validates `geometry` against `shell`, bound to the admitted target kit of
 /// a standalone Direct layout, before publication.
-pub fn validate_target_shell(
-    shell: &TargetShellDescriptor,
+pub fn validate_target_shell<'a>(
+    shell: impl Into<ShellRef<'a>>,
     kit: &AdmittedKit,
     geometry: &LayoutGeometry,
 ) -> Result<VerifiedShell, ShellRefusal> {
@@ -324,7 +385,11 @@ pub fn validate_target_shell(
         .inputs
         .get(&KitInput::TargetShell)
         .ok_or(ShellRefusal::MissingShell)?;
-    if *bound != shell.digest() {
+    let ShellRef {
+        descriptor: shell,
+        binding,
+    } = shell.into();
+    if *bound != shell.digest_with(binding) {
         return Err(ShellRefusal::Tampered);
     }
     for (shell_target, required) in [
@@ -344,6 +409,12 @@ pub fn validate_target_shell(
     check_segments(&shell.geometry, geometry)?;
     check_patches(shell, geometry)?;
     check_symbols(shell, geometry)?;
+    if binding.is_some() {
+        if geometry.relro_growth == 0 {
+            return Err(ShellRefusal::RelroGrowth(0));
+        }
+        return Err(ShellRefusal::ExecClosed);
+    }
     Ok(VerifiedShell {
         shell: *bound,
         image: shell.image,
