@@ -216,6 +216,93 @@ fn runner_sizing_description_and_pure_check() {
 }
 
 #[test]
+fn release_sizing_uses_the_selected_native_target_and_root() {
+    use crate::code_admission::{limits::control_limits, read_stored_recipe};
+    use crate::code_store::CodeStore;
+    use hirsel_core_layout::{Arch, Target};
+
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(
+        app.join("main.hirsel"),
+        include_str!("testdata/target_sizing.hirsel"),
+    )
+    .unwrap();
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
+    let request = CheckRequest::program(&app, &core, &work.path().join("store")).unwrap();
+    let entry = request.entry.clone().unwrap();
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(request, &mut Meter::new(false))
+        .unwrap();
+    assert!(product.accepted(), "{:?}", product.diagnostics);
+    let sizing = DefPath::from_full("local/app@1/main/bounded").unwrap();
+    let missing = DefPath::from_full("local/app@1/main/missing").unwrap();
+    for triple in [
+        "host",
+        "wasm32-unknown-unknown",
+        "aarch64-apple-ios-simulator",
+    ] {
+        assert_eq!(
+            product.sizing_evidence(&missing, triple, None).unwrap_err(),
+            "sizing requires a native target"
+        );
+    }
+
+    let code = CodeStore::new(work.path().join("objects"));
+    let options = crate::test_fixtures::native_options(
+        hirsel_compiler_id::IDENTITY,
+        crate::native::Backend::Cranelift,
+        work.path(),
+    );
+    let publish = |target: Target, root| {
+        let mut options = options.clone();
+        options.target = target.triple().into();
+        options.sizing = Some(sizing.clone());
+        options.root_limit = root;
+        let reached = product.reachable_recipe(&entry, &options).unwrap();
+        let (hash, _) = product.publish_recipe(&entry, &reached, &options, &code, 0)?;
+        let launch = read_stored_recipe(&code, hash, &control_limits())
+            .unwrap()
+            .launch;
+        assert_eq!(launch.target, target.triple());
+        assert_eq!(launch.root_limit, root);
+        Ok::<_, NativeStop>(launch.sizing.unwrap())
+    };
+    let requires = |path: &str| {
+        let mut proof = Vec::from([1, 0, 0, 0, 1, 0, 0, 0]);
+        proof.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        proof.extend_from_slice(path.as_bytes());
+        proof.extend_from_slice(b"\x04\0\0\0root");
+        proof
+    };
+    for target in Target::ALL {
+        let triple = target.triple();
+        assert_eq!(
+            product.sizing_evidence(&sizing, triple, None).unwrap(),
+            requires(triple)
+        );
+        let (proof, reason) = match target.arch() {
+            Arch::X86_64 => (9u32.to_le_bytes().to_vec(), "x86: short"),
+            Arch::Aarch64 => (requires("arm"), "arm: short"),
+        };
+        assert_eq!(publish(target, 1_048_576).unwrap(), proof, "{triple}");
+        let refusal = publish(target, 1_048_575).unwrap_err();
+        assert!(
+            matches!(&refusal, NativeStop::Entry(message) if message == reason),
+            "{triple}: {refusal}"
+        );
+    }
+    let target = Target::Aarch64Linux;
+    assert_eq!(publish(target, 2 << 20).unwrap(), vec![7; 2 << 20]);
+    let refusal = publish(target, (2 << 20) + 1).unwrap_err();
+    assert!(
+        matches!(&refusal, NativeStop::Entry(message) if message == "invalid program.sizing result"),
+        "{refusal}"
+    );
+}
+
+#[test]
 fn runner_describe_capture_matches_reply_schema() {
     let directory = tempfile::tempdir().unwrap();
     let product = runner_launch_fixture(directory.path(), None);
