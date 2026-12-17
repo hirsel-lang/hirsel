@@ -54,7 +54,12 @@ pub type PlaceDataEvent =
     | PlaceDataDown(node: u64)
     | PlaceDataControlMsg(node: u64, msg: PlaceDataControl)
     | PlaceDataSessionAdmitted(node: u64, stream: quic.StreamId, session_id: u64, tenure_epoch: u64)
-    | PlaceDataSessionRefused(node: u64, stream: quic.StreamId, why: PlaceDataRefusal)
+    | PlaceDataSessionRefused(
+        node: u64,
+        stream: quic.StreamId,
+        why: PlaceDataRefusal,
+        session_id: u64,
+    )
     | PlaceDataSessionOpened(
         node: u64,
         stream: quic.StreamId,
@@ -63,9 +68,9 @@ pub type PlaceDataEvent =
         tenure_epoch: u64,
         credential: Bytes,
     )
-    | PlaceDataSessionFrame(node: u64, stream: quic.StreamId, payload: Bytes)
-    | PlaceDataSessionClosed(node: u64, stream: quic.StreamId, code: u16)
-    | PlaceDataSessionReset(node: u64, stream: quic.StreamId, code: u64)
+    | PlaceDataSessionFrame(node: u64, stream: quic.StreamId, payload: Bytes, session_id: u64)
+    | PlaceDataSessionClosed(node: u64, stream: quic.StreamId, code: u16, session_id: u64)
+    | PlaceDataSessionReset(node: u64, stream: quic.StreamId, code: u64, session_id: u64)
     | PlaceDataWritable(node: u64, stream: quic.StreamId)
 
 pub type PlaceHintEvent {
@@ -171,14 +176,20 @@ pub fn bind_place_data_transport(
 type PlaceDataSession {
     place_key: Bytes,
     tenure: PlaceDataTenure,
+    auth: PlaceDataRouteAuth,
     admitted: bool,
     outbound: bool,
     session_id: u64,
 }
 
+type PlaceDataGrant {
+    incarnation: u64,
+    auth: PlaceDataRouteAuth,
+}
+
 type PlaceDataTarget {
     tenure: PlaceDataTenure,
-    authorized: Map[u64, PlaceDataRouteAuth],
+    authorized: Map[(u64, u64), PlaceDataGrant],
 }
 
 type PlaceDataLink {
@@ -195,10 +206,10 @@ type PlaceDataLink {
     data_in_flight: u64,
     pending: bool,
     control_pending: bool,
-    next_session_id: u64,
 }
 
 type PlaceDataLinks {
+    next_session_id: u64,
     policy: PlaceDataTransportPolicy,
     links: Map[u64, PlaceDataLink],
     retry: Map[u64, u64],
@@ -211,6 +222,7 @@ type PlaceDataLinks {
 
 fn place_data_links(policy: PlaceDataTransportPolicy) -> PlaceDataLinks {
     PlaceDataLinks(
+        next_session_id: 1,
         policy,
         links: map.new(),
         retry: map.new(),
@@ -356,18 +368,20 @@ pub fn place_data_register_target(
     if !place_data_valid_tenure(tenure) {
         return Error(PlaceData(PlaceDataInvalidTenure))
     }
-    let previous = map.remove(mut h.place_data.targets, key)
-    let authorized = match take previous {
-        Some(take old) => {
-            let PlaceDataTarget(tenure: take old_tenure, authorized: take old_auth) = take old
-            if old_tenure != tenure {
-                revoke_place_data_tenure(mut h, key, old_tenure)
-            }
-            take old_auth
-        },
-        None => map.new(),
+    if let Some(old) = map.get(h.place_data.targets, key) {
+        if old.tenure == tenure {
+            return Ok(())
+        }
+        if old.tenure.epoch >= tenure.epoch {
+            return Error(PlaceData(PlaceDataInvalidTenure))
+        }
     }
-    map.insert(mut h.place_data.targets, take key, PlaceDataTarget(tenure: take tenure, authorized))
+    place_data_withdraw_target(mut h, key)
+    map.insert(
+        mut h.place_data.targets,
+        take key,
+        PlaceDataTarget(tenure: take tenure, authorized: map.new()),
+    )
     Ok(())
 }
 
@@ -380,25 +394,65 @@ pub fn place_data_authorize_route(
     if !place_data_valid_key(key) {
         return Error(PlaceData(PlaceDataInvalidKey))
     }
-    if !place_data_valid_auth(auth) {
+    let Some(peer) = member(h, peer_node) else {
+        return Error(NotConnected)
+    }
+    if !serving(peer) || !place_data_valid_auth(auth) || auth.issuer_node != h.local.controller {
         return Error(PlaceData(PlaceDataMissingAuthority))
     }
     let Some(take held) = map.remove(mut h.place_data.targets, key) else {
         return Error(PlaceData(PlaceDataInvalidKey))
     }
     let mut target = take held
-    map.insert(mut target.authorized, peer_node, take auth)
-    map.insert(mut h.place_data.targets, clone(key), take target)
+    let id = (peer_node, auth.route_epoch)
+    let prior = match map.get(target.authorized, id) {
+        Some(old) => Some(old.incarnation == peer.incarnation && old.auth == auth),
+        None => None,
+    }
+    if let Some(same) = prior {
+        map.insert(mut h.place_data.targets, clone(key), take target)
+        if !same {
+            return Error(PlaceData(PlaceDataMissingAuthority))
+        }
+    } else {
+        map.insert(
+            mut target.authorized,
+            id,
+            PlaceDataGrant(incarnation: peer.incarnation, auth: take auth),
+        )
+        map.insert(mut h.place_data.targets, clone(key), take target)
+    }
     Ok(())
 }
 
-pub fn place_data_revoke_route(mut h: HostLinks, key: Bytes, peer_node: u64) {
-    if let Some(take held) = map.remove(mut h.place_data.targets, key) {
-        let mut target = take held
-        let _ = map.remove(mut target.authorized, peer_node)
-        map.insert(mut h.place_data.targets, clone(key), take target)
+pub fn place_data_revoke_route(
+    mut h: HostLinks,
+    key: Bytes,
+    peer_node: u64,
+    auth: PlaceDataRouteAuth,
+) {
+    let Some(take held) = map.remove(mut h.place_data.targets, key) else {
+        return
     }
-    reset_peer_place_sessions(mut h, peer_node, key, PLACE_DATA_RESET_UNAUTHORIZED)
+    let mut target = take held
+    let id = (peer_node, auth.route_epoch)
+    let matches = match map.get(target.authorized, id) {
+        Some(grant) => grant.auth == auth,
+        None => false,
+    }
+    if matches {
+        let _ = map.remove(mut target.authorized, id)
+    }
+    map.insert(mut h.place_data.targets, clone(key), take target)
+    if matches {
+        reset_place_sessions(
+            mut h,
+            peer_node,
+            key,
+            Some(clone(auth)),
+            PLACE_DATA_RESET_UNAUTHORIZED,
+        )
+    }
 }
 
 pub fn place_data_withdraw_target(mut h: HostLinks, key: Bytes) {
@@ -421,64 +475,127 @@ fn inc_place_count(mut counts: Map[Bytes, u64], key: Bytes) {
     map.insert(mut counts, clone(key), cur + 1)
 }
 
-fn reset_peer_place_sessions(mut h: HostLinks, node: u64, key: Bytes, code: u64) {
+fn reset_place_sessions(
+    mut h: HostLinks,
+    node: u64,
+    key: Bytes,
+    auth: Option[PlaceDataRouteAuth],
+    code: u64,
+) {
     let Some(take held) = map.remove(mut h.place_data.links, node) else {
         return
     }
     let mut link = take held
     let mut victims: List[quic.StreamId] = list.new()
     for (s, sess) in link.sessions {
-        if sess.place_key == key {
+        let selected = match view auth {
+            Some(grant) => grant == sess.auth,
+            None => true,
+        }
+        if !sess.outbound && sess.place_key == key && selected {
             list.push(mut victims, s)
         }
     }
     for s in victims {
-        if let Some(take removed) = map.remove(mut link.sessions, s) {
-            dec_place_count(mut link.place_counts, removed.place_key)
-        }
-        let _ = map.remove(mut link.rx_buffers, s)
-        let _ = map.remove(mut link.stream_kinds, s)
-        let _ = quic.reset(mut h.ep, link.handle, s, code, 0)
-        let _ = quic.stop(mut h.ep, link.handle, s, code)
-        list.push(mut h.place_data.events, PlaceDataSessionReset(node, stream: s, code))
+        place_data_reset_inbound(mut h, mut link, s, code)
     }
     map.insert(mut h.place_data.links, node, take link)
 }
 
 fn revoke_place_data_tenure(mut h: HostLinks, key: Bytes, old: PlaceDataTenure) {
     for node in place_data_nodes(h) {
-        let mut had_match = false
-        if let Some(take held) = map.remove(mut h.place_data.links, node) {
-            let mut link = take held
-            let mut victims: List[quic.StreamId] = list.new()
-            for (s, sess) in link.sessions {
-                if sess.place_key == key && sess.tenure == old {
-                    list.push(mut victims, s)
-                }
-            }
-            for s in victims {
-                had_match = true
-                if let Some(take removed) = map.remove(mut link.sessions, s) {
-                    dec_place_count(mut link.place_counts, removed.place_key)
-                }
-                let _ = map.remove(mut link.rx_buffers, s)
-                let _ = map.remove(mut link.stream_kinds, s)
-                let _ = quic.reset(mut h.ep, link.handle, s, PLACE_DATA_RESET_TENURE_CHANGED, 0)
-                let _ = quic.stop(mut h.ep, link.handle, s, PLACE_DATA_RESET_TENURE_CHANGED)
-                list.push(
-                    mut h.place_data.events,
-                    PlaceDataSessionReset(node, stream: s, code: PLACE_DATA_RESET_TENURE_CHANGED),
-                )
-            }
-            map.insert(mut h.place_data.links, node, take link)
-        }
-        if had_match || place_data_control_ready(h, node) {
+        reset_place_sessions(mut h, node, key, None, PLACE_DATA_RESET_TENURE_CHANGED)
+        if place_data_control_ready(h, node) {
             let _ = place_data_send_control(
                 mut h,
                 node,
                 ControlTenureRevoke(key: clone(key), epoch: old.epoch),
             )
         }
+    }
+}
+
+pub fn place_data_session_id(h: HostLinks, node: u64, stream: quic.StreamId) -> Option[u64] {
+    let link = map.get(h.place_data.links, node)?
+    let sess = map.get(link.sessions, stream)?
+    Some(sess.session_id)
+}
+
+pub fn place_data_session_target(
+    h: HostLinks,
+    node: u64,
+    stream: quic.StreamId,
+    key: Bytes,
+    epoch: u64,
+) -> bool {
+    let Some(link) = map.get(h.place_data.links, node) else {
+        return false
+    }
+    let Some(sess) = map.get(link.sessions, stream) else {
+        return false
+    }
+    sess.place_key == key && sess.tenure.epoch == epoch
+}
+
+pub fn place_data_session_matches(
+    h: HostLinks,
+    node: u64,
+    stream: quic.StreamId,
+    key: Bytes,
+    tenure: PlaceDataTenure,
+    auth: PlaceDataRouteAuth,
+) -> bool {
+    let Some(link) = map.get(h.place_data.links, node) else {
+        return false
+    }
+    let Some(sess) = map.get(link.sessions, stream) else {
+        return false
+    }
+    link.ready
+        && place_data_link_valid(h, node)
+        && sess.place_key == key
+        && sess.tenure == tenure
+        && sess.auth == auth
+}
+
+pub fn place_data_session_live(
+    h: HostLinks,
+    node: u64,
+    stream: quic.StreamId,
+    session_id: u64,
+    outbound: bool,
+) -> bool {
+    let Some(link) = map.get(h.place_data.links, node) else {
+        return false
+    }
+    let Some(sess) = map.get(link.sessions, stream) else {
+        return false
+    }
+    if !link.ready
+        || !place_data_link_valid(h, node)
+        || !sess.admitted
+        || sess.session_id != session_id
+        || sess.outbound != outbound {
+        return false
+    }
+    if outbound {
+        return true
+    }
+    let Some(target) = map.get(h.place_data.targets, sess.place_key) else {
+        return false
+    }
+    target.tenure == sess.tenure && route_granted(target, node, link.incarnation, sess.auth)
+}
+
+fn route_granted(
+    target: PlaceDataTarget,
+    node: u64,
+    incarnation: u64,
+    auth: PlaceDataRouteAuth,
+) -> bool {
+    match map.get(target.authorized, (node, auth.route_epoch)) {
+        Some(grant) => grant.incarnation == incarnation && grant.auth == auth,
+        None => false,
     }
 }
 
@@ -567,6 +684,7 @@ pub fn place_data_open_session(
     }
     let key_copy: Bytes = clone(open.place_key)
     let tenure_copy = clone(open.tenure)
+    let auth_copy = clone(open.auth)
     let codec: std.codec.Codec[PlaceDataSessionMsg] = std.codec.of()
     let Ok(
         take encoded,
@@ -601,11 +719,13 @@ pub fn place_data_open_session(
                 PlaceDataSession(
                     place_key: clone(key_copy),
                     tenure: take tenure_copy,
+                    auth: take auth_copy,
                     admitted: false,
                     outbound: true,
-                    session_id: 0,
+                    session_id: h.place_data.next_session_id,
                 ),
             )
+            h.place_data.next_session_id += 1
             inc_place_count(mut link.place_counts, key_copy)
             map.insert(mut link.stream_kinds, s, PlaceSessionStream)
             link.data_in_flight += frame_len
@@ -808,7 +928,6 @@ fn place_data_maintain(mut h: HostLinks, now: u64) {
                     data_in_flight: 0,
                     pending: false,
                     control_pending: false,
-                    next_session_id: 1,
                 ),
             )
         }
@@ -882,7 +1001,6 @@ fn accept_place_data(mut h: HostLinks, c: quic.ConnectionHandle) -> bool {
             data_in_flight: 0,
             pending: control_pending,
             control_pending,
-            next_session_id: 1,
         ),
     )
     if !place_data_link_valid(h, m.node) {
@@ -1090,13 +1208,21 @@ fn place_data_on_stream_lost(
         list.push(mut h.place_data.events, PlaceDataDown(node))
         return
     }
+    forget_session(mut h, mut link, s, code)
+    map.insert(mut h.place_data.links, node, take link)
+}
+
+fn forget_session(mut h: HostLinks, mut link: PlaceDataLink, s: quic.StreamId, code: u64) {
     if let Some(take removed) = map.remove(mut link.sessions, s) {
         dec_place_count(mut link.place_counts, removed.place_key)
+        list.push(
+            mut h.place_data.events,
+            PlaceDataSessionReset(node: link.node, stream: s, code, session_id: removed.session_id),
+        )
     }
+    let _ = map.remove(mut link.pending_reads, s)
     let _ = map.remove(mut link.rx_buffers, s)
     let _ = map.remove(mut link.stream_kinds, s)
-    map.insert(mut h.place_data.links, node, take link)
-    list.push(mut h.place_data.events, PlaceDataSessionReset(node, stream: s, code))
 }
 
 fn place_data_reset_inbound(
@@ -1105,14 +1231,9 @@ fn place_data_reset_inbound(
     s: quic.StreamId,
     code: u64,
 ) {
-    if let Some(take removed) = map.remove(mut link.sessions, s) {
-        dec_place_count(mut link.place_counts, removed.place_key)
-    }
-    let _ = map.remove(mut link.rx_buffers, s)
-    let _ = map.remove(mut link.stream_kinds, s)
+    forget_session(mut h, mut link, s, code)
     let _ = quic.reset(mut h.ep, link.handle, s, code, 0)
     let _ = quic.stop(mut h.ep, link.handle, s, code)
-    list.push(mut h.place_data.events, PlaceDataSessionReset(node: link.node, stream: s, code))
 }
 
 fn place_data_admit_open(
@@ -1132,10 +1253,7 @@ fn place_data_admit_open(
     let Some(target) = map.get(h.place_data.targets, open.place_key) else {
         return Error(PlaceDataUnavailable)
     }
-    let Some(granted) = map.get(target.authorized, peer_node) else {
-        return Error(PlaceDataDenied)
-    }
-    if granted != open.auth {
+    if !route_granted(target, peer_node, link.incarnation, open.auth) {
         return Error(PlaceDataDenied)
     }
     if target.tenure != open.tenure {
@@ -1300,8 +1418,8 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
                                 }
                                 match place_data_admit_open(h, node, open, link) {
                                     Ok(take tenure) => {
-                                        let sid = link.next_session_id
-                                        link.next_session_id += 1
+                                        let sid = h.place_data.next_session_id
+                                        h.place_data.next_session_id += 1
                                         let key_copy: Bytes = clone(open.place_key)
                                         let epoch = tenure.epoch
                                         map.insert(
@@ -1310,6 +1428,7 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
                                             PlaceDataSession(
                                                 place_key: clone(key_copy),
                                                 tenure: take tenure,
+                                                auth: clone(open.auth),
                                                 admitted: true,
                                                 outbound: false,
                                                 session_id: sid,
@@ -1383,7 +1502,10 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
                                     break
                                 }
                                 let mut sess = take sess_held
-                                if !sess.outbound || sess.admitted {
+                                if !sess.outbound
+                                    || sess.admitted
+                                    || sess.tenure.epoch != tenure_epoch
+                                    || session_id == 0 {
                                     map.insert(mut link.sessions, s, take sess)
                                     place_data_reset_inbound(
                                         mut h,
@@ -1395,14 +1517,14 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
                                     break
                                 }
                                 sess.admitted = true
-                                sess.session_id = session_id
+                                let local_id = sess.session_id
                                 map.insert(mut link.sessions, s, take sess)
                                 list.push(
                                     mut h.place_data.events,
                                     PlaceDataSessionAdmitted(
                                         node,
                                         stream: s,
-                                        session_id,
+                                        session_id: local_id,
                                         tenure_epoch,
                                     ),
                                 )
@@ -1422,17 +1544,22 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
                                 let _ = map.remove(mut link.stream_kinds, s)
                                 list.push(
                                     mut h.place_data.events,
-                                    PlaceDataSessionRefused(node, stream: s, why),
+                                    PlaceDataSessionRefused(
+                                        node,
+                                        stream: s,
+                                        why,
+                                        session_id: sess_held.session_id,
+                                    ),
                                 )
                                 keep_stream = false
                                 break
                             },
                             SessionFrame(take payload) => {
-                                let is_admitted = match map.get(link.sessions, s) {
-                                    Some(sess) => sess.admitted,
-                                    None => false,
+                                let sid = match map.get(link.sessions, s) {
+                                    Some(sess) if sess.admitted => sess.session_id,
+                                    _ => 0u64,
                                 }
-                                if !is_admitted {
+                                if sid == 0 {
                                     place_data_reset_inbound(
                                         mut h,
                                         mut link,
@@ -1444,18 +1571,28 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
                                 }
                                 list.push(
                                     mut h.place_data.events,
-                                    PlaceDataSessionFrame(node, stream: s, payload: take payload),
+                                    PlaceDataSessionFrame(
+                                        node,
+                                        stream: s,
+                                        payload: take payload,
+                                        session_id: sid,
+                                    ),
                                 )
                             },
                             SessionClose(code) => {
                                 if let Some(take removed) = map.remove(mut link.sessions, s) {
                                     dec_place_count(mut link.place_counts, removed.place_key)
+                                    list.push(
+                                        mut h.place_data.events,
+                                        PlaceDataSessionClosed(
+                                            node,
+                                            stream: s,
+                                            code,
+                                            session_id: removed.session_id,
+                                        ),
+                                    )
                                 }
                                 let _ = map.remove(mut link.stream_kinds, s)
-                                list.push(
-                                    mut h.place_data.events,
-                                    PlaceDataSessionClosed(node, stream: s, code),
-                                )
                                 keep_stream = false
                                 break
                             },
@@ -1485,6 +1622,7 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
                                 node,
                                 stream: s,
                                 code: PLACE_DATA_RESET_SESSION_LOST,
+                                session_id: removed.session_id,
                             ),
                         )
                     }

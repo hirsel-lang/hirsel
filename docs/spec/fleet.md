@@ -1204,9 +1204,14 @@ RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
   a live roster member at the expected incarnation, and the serving host's live durable Place
   tenure `(epoch, holder)`. A roster pin authenticates the peer host only and never confers a
   Wire Caller, reader-hold right or owner stamp. A target tenure change or withdrawal resets
-  sessions bound to the old tenure and signals revocation on the control stream. The Fleet
-  controller is the `HC-8` route-authority issuer, and selective revocation of one route
-  authority is preserved independently of controller takeover; this is unbuilt (Tier 2).
+  sessions bound to the old tenure, drops every route authority granted under it and signals
+  revocation on the control stream. A new tenure admits only authorities granted to it. The
+  serving host holds each route authority by peer and route epoch, bound to the peer's
+  incarnation, and accepts only authorities issued by the Fleet controller, the `HC-8`
+  route-authority issuer. Revoking one authority resets the sessions admitted under it and
+  refuses its reconnection, while sessions under the peer's other authorities continue.
+  Controller issuance and delivery of these grants and revocations to serving hosts, and their
+  preservation across controller takeover, are unbuilt (Tier 2).
 - **Per-session loss and refusal.** A stream reset is ordinary per-session loss for that single
   session and never triggers transport replay or disturbs sibling streams. Until a reliable
   `hirsel-place-data/1` data binding exists for a target, the Front directory advertises no

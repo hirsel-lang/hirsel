@@ -22,11 +22,6 @@ pub type RemoteRouteRefusal: codec + key + send =
     | Busy
     | SessionReset(u64)
 
-pub type RemoteLegDecision: codec + key + send =
-    UseRemoteBinding(RemoteHolderBinding)
-    | UsePublicSession
-    | RefuseRemote(RemoteRouteRefusal)
-
 pub fn validate_remote_binding(binding: RemoteHolderBinding) -> Result[(), RemoteRouteRefusal] {
     if binding.alpn != PLACE_DATA_ALPN {
         return Error(WrongProtocol)
@@ -43,28 +38,33 @@ pub fn validate_remote_binding(binding: RemoteHolderBinding) -> Result[(), Remot
     Ok(())
 }
 
-pub fn select_remote_leg(
-    take binding: Option[RemoteHolderBinding],
-    public_authorized: bool,
-) -> RemoteLegDecision {
-    match binding {
-        Some(take b) => match validate_remote_binding(b) {
-            Ok(()) => UseRemoteBinding(take b),
-            Error(why) => RefuseRemote(why),
-        },
-        None => if public_authorized {
-            UsePublicSession
-        } else {
-            RefuseRemote(Unavailable)
-        },
+pub fn check_remote_leg(
+    leg: RemoteWriteLeg,
+    key: Bytes,
+    current: Option[RemoteHolderBinding],
+) -> Result[(), RemoteRouteRefusal] {
+    let Some(binding) = current else {
+        return Error(Unavailable)
     }
-}
-
-pub fn after_remote_refusal(
-    why: RemoteRouteRefusal,
-    _public_authorized: bool,
-) -> RemoteLegDecision {
-    RefuseRemote(why)
+    if leg.key != key || !place_key(key) {
+        return Error(InvalidKey)
+    }
+    validate_remote_binding(binding)?
+    if leg.binding.alpn != binding.alpn {
+        return Error(WrongProtocol)
+    }
+    if leg.binding.node != binding.node || leg.binding.incarnation != binding.incarnation {
+        return Error(InvalidIncarnation)
+    }
+    if leg.binding.tenure_epoch != binding.tenure_epoch
+        || leg.binding.tenure_holder != binding.tenure_holder {
+        return Error(StaleTenure)
+    }
+    if leg.binding.route_epoch != binding.route_epoch
+        || leg.binding.authority != binding.authority {
+        return Error(Denied)
+    }
+    Ok(())
 }
 
 pub type RemoteWriteLeg: send {
@@ -202,14 +202,23 @@ pub fn withdraw_remote_route(take producer: RemoteRouteProducer) waits {
 
 pub fn remote_leg_accept(
     take leg: RemoteWriteLeg,
-) -> Result[(core.Client[Bytes], Inbox[Bytes]), std.wsock.Error] {
+    key: Bytes,
+    current: Option[RemoteHolderBinding],
+) -> Result[(core.Client[Bytes], Inbox[Bytes]), RemoteRouteRefusal] {
+    if let Error(why) = check_remote_leg(leg, key, current) {
+        remote_leg_refuse(take leg, why)
+        return Error(why)
+    }
+    let Ok(
+        (take to, take from),
+    ) = std.wsock.local_conn(std.wsock.defaults(std.http_origin.native_origin())) else {
+        remote_leg_refuse(take leg, Busy)
+        return Error(Busy)
+    }
     let RemoteWriteLeg(back: take back, accept: take accept, ..) = take leg
-    let (
-        take to,
-        take from,
-    ) = std.wsock.local_conn(std.wsock.defaults(std.http_origin.native_origin()))?
-    // try_send-drop-ok: requester-owned one-shot reply; failure means caller gave up
-    let _ = conn.try_send(accept, std.wsock.Accepted(code: 101u16, to: take to))
+    if let Error(_) = conn.try_send(accept, std.wsock.Accepted(code: 101u16, to: take to)) {
+        return Error(Unavailable)
+    }
     Ok((take back, take from))
 }
 
@@ -277,12 +286,11 @@ pub fn dial_local_place_holder(
     ) {
         return Error(Busy)
     }
-    let Ok(
-        std.wsock.Accepted(code: 101u16, to: take to),
-    ) = conn.receive_until(answers, until) else {
-        return Error(Unavailable)
+    match conn.receive_until(answers, until) {
+        Ok(std.wsock.Accepted(code: 101u16, to: take to)) => Ok((take to, take replies)),
+        Ok(std.wsock.Accepted(code: 403u16, ..)) => Error(Denied),
+        _ => Error(Unavailable),
     }
-    Ok((take to, take replies))
 }
 
 pub fn front_directory_remote_holder(
