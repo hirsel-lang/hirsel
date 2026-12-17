@@ -114,23 +114,22 @@ fn freeze_binding(
     }
     let optional = is_view_option(c, c.types[at])
     let reader = types.has_view_field(m, c.tys, c.types[at])
-    if reader || optional {
-        match source.syntax.expr(m, e) {
-            Block(tail: Some(x), ..) | Ascribe(value: x, ..) | Try(value: x, ..) => {
-                return freeze_binding(m, mut c, x)
-            }
-            If(yes: a, no: Some(b), ..) => {
-                freeze_binding(m, mut c, a)?
-                return freeze_binding(m, mut c, b)
-            }
-            Match(arms: arms, ..) => {
-                for i in low(arms) .. high(arms) {
-                    freeze_binding(m, mut c, m.arms[i].body)?
-                }
-                return Ok(())
-            }
-            _ => {}
+    match source.syntax.expr(m, e) {
+        Block(tail: Some(x), ..) => return freeze_binding(m, mut c, x),
+        Ascribe(value: x, ..) | Try(value: x, ..) if reader || optional => {
+            return freeze_binding(m, mut c, x)
         }
+        If(yes: a, no: Some(b), ..) => {
+            freeze_binding(m, mut c, a)?
+            return freeze_binding(m, mut c, b)
+        }
+        Match(arms: arms, ..) => {
+            for i in low(arms) .. high(arms) {
+                freeze_binding(m, mut c, m.arms[i].body)?
+            }
+            return Ok(())
+        }
+        _ => {}
     }
     if kind == RECORD && reader || kind == VARIANT && (optional || reader) {
         if let Call(args: args, ..) = source.syntax.expr(m, e) {
@@ -157,7 +156,10 @@ fn freeze_binding(
         return Ok(())
     }
     let byte_list = types.element(c.tys, c.types[at]) == Some(types.U8)
-    if borrows_first(kind) || byte_list && (kind == LIST_SLICE || kind == SAME_WORDS) {
+    if borrows_first(kind)
+        || kind == LIST_SLICE
+        || kind == STRING_SLICE
+        || byte_list && kind == SAME_WORDS {
         let _ = freeze(m, mut c, e)
     } else if let Moved(mode: md, ..) = source.syntax.expr(m, e) {
         if md == source.syntax.VIEW {
@@ -625,58 +627,78 @@ fn released(
     Ok(())
 }
 
-// The arm bindings are not in the flow yet. Trace projections to their pattern
-// or to a view already live outside the match.
+// A called match subject can add a freeze. Commit it only if every
+// continuing branch yields a view.
 fn view_match(m: source.syntax.Module, mut c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
-    let Match(subject: x, arms: arms, ..) = source.syntax.expr(m, e) else {
-        return false
+    match source.syntax.expr(m, e) {
+        If(..) | Match(..) => {}
+        _ => return false,
     }
-    if !is_view_option(c, c.types[int.widen(x.index)]) {
-        return false
+    let mark = list.len(c.frozen)
+    if yields_view(m, mut c, w, e, None) {
+        return true
     }
-    if c.kind[int.widen(x.index)] != LOCAL {
-        let Call(..) = source.syntax.expr(m, x) else {
-            return false
-        }
-    }
-    for i in low(arms) .. high(arms) {
-        let a = m.arms[i]
-        if c.types[int.widen(a.body.index)] == types.NEVER {
-            continue
-        }
-        let y = arm_yield(m, a.body)
-        if let Moved(mode: md, ..) = source.syntax.expr(m, y) {
-            if md != source.syntax.VIEW {
-                return false
-            }
-            continue
-        }
-        let Some(local) = root_local(m, c, y) else {
-            return false
-        }
-        if !binds_view(m, c, a.pattern, local) && !w.views[int.widen(local) - w.base] {
-            return false
-        }
-    }
-    let Ok(()) = freeze_binding(m, mut c, x) else {
-        return false
-    }
-    for i in low(arms) .. high(arms) {
-        let y = arm_yield(m, m.arms[i].body)
-        if let Moved(..) = source.syntax.expr(m, y) {
-            if !freeze(m, mut c, y) {
-                return false
-            }
-        }
-    }
-    true
+    list.truncate(mut c.frozen, mark)
+    false
 }
 
-fn arm_yield(m: source.syntax.Module, e: source.syntax.ExprId) -> source.syntax.ExprId {
-    match source.syntax.expr(m, e) {
-        Block(tail: Some(x), ..) => arm_yield(m, x),
-        _ => e,
+// Before the move walk, an arm's own locals have no names in the flow.
+// Only a borrowed pattern or an outer place can outlive that arm.
+fn yields_view(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    w: Flow,
+    e: source.syntax.ExprId,
+    pattern: Option[source.syntax.PatId],
+) -> bool {
+    if c.types[int.widen(e.index)] == types.NEVER {
+        return true
     }
+    match source.syntax.expr(m, e) {
+        Block(tail: Some(x), ..) => return yields_view(m, mut c, w, x, pattern),
+        If(yes: a, no: Some(b), ..) => {
+            return yields_view(m, mut c, w, a, pattern) && yields_view(m, mut c, w, b, pattern)
+        }
+        Match(subject: x, arms: arms, ..) => {
+            let optional = is_view_option(c, c.types[int.widen(x.index)])
+            if optional && c.kind[int.widen(x.index)] != LOCAL {
+                let Call(..) = source.syntax.expr(m, x) else {
+                    return false
+                }
+            }
+            for i in low(arms) .. high(arms) {
+                let a = m.arms[i]
+                let binding = if optional {
+                    Some(a.pattern)
+                } else {
+                    pattern
+                }
+                if !yields_view(m, mut c, w, a.body, binding) {
+                    return false
+                }
+            }
+            if optional {
+                let Ok(()) = freeze_binding(m, mut c, x) else {
+                    return false
+                }
+            }
+            return true
+        }
+        _ => {}
+    }
+    let Some(place) = anchor(m, c, e) else {
+        return false
+    }
+    let Some(local) = root_local(m, c, place) else {
+        return false
+    }
+    if let Some(p) = pattern {
+        if binds_view(m, c, p, local) {
+            return true
+        }
+    }
+    let k = int.widen(local) - w.base
+    w.names[k] != source.syntax.NO_TOKEN && (w.views[k] || view_value(m, c, w, e))
 }
 
 // Whether pattern `p` binds `local` by view, neither taken nor mutable.
