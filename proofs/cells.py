@@ -68,10 +68,14 @@ def cells():
     return out
 
 
-def fleet_checks(cell):
-    """Fleet lists tlc/MODEL/CONFIG.cfg, including shared progress instances."""
-    return [check.split("/")[1:] for module, check in listed("fleet")
+def fleet_inputs(cell):
+    """Fleet lists tlc/MODEL/CONFIG.cfg with an optional /traces/FILE.ndjson."""
+    return [check.split("/", 3)[1:] for module, check in listed("fleet")
             if module == cell["module"] and check.startswith("tlc/")]
+
+
+def fleet_checks(cell):
+    return sorted({(model, config) for model, config, *_ in fleet_inputs(cell)})
 
 
 def model_files(cell, removed=()):
@@ -123,8 +127,7 @@ def selected(cell, changed, mutants):
     if any(str(path.relative_to(ROOT)) in changed for path in models):
         return True
     if area == "fleet":
-        if any(config in inputs for _, config in fleet_checks(cell)):
-            return True
+        return any(path in inputs for _, *paths in fleet_inputs(cell) for path in paths)
     elif any(path.endswith(".cfg") and any(path.startswith(root.stem) for root in roots) for path in inputs):
         return True
     if not any(root.stem.startswith("Trace") and root.is_file() for root in roots):
