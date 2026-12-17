@@ -146,15 +146,23 @@ fn csim_damaged_read(r: std.sim.world.Receipt) -> bool {
     }
 }
 
+type CsimD6 {
+    write: u64,
+    read: u64,
+    boundary: Option[(u64, u64)]
+}
+
 fn csim_record_d6(
     ev: CsimEvidence,
     open_seen: u64,
-    rolled_back: bool,
+    reason: CsimD6,
     mut out: List[std.sim.world.Receipt],
 ) {
-    // Keep the first accepted rollback's evidence for replay comparison.
-    if !rolled_back || list.len(out) != 0 {
-        return
+    list.push(mut out, clone(ev.journal[reason.write].receipt))
+    list.push(mut out, clone(ev.seen[reason.read]))
+    if let Some((end, read)) = reason.boundary {
+        list.push(mut out, clone(ev.journal_ends[end].receipt))
+        list.push(mut out, clone(ev.seen[read]))
     }
     for w in ev.journal {
         list.push(mut out, clone(w.receipt))
@@ -241,10 +249,11 @@ fn csim_receipt_at_or_after(later: std.sim.world.Receipt, earlier: std.sim.world
 // durable write fault or rot and the judged open read it as damaged. With `d`
 // lost, even a clean `close` + `open` (no crash) falls back to the torn-tail /
 // absent-segment rule on the damaged `j-<seq>`.
-fn csim_end_lost(ev: CsimEvidence, w: std.sim.world.Receipt, open_seen: u64) -> bool {
+fn csim_end_lost(ev: CsimEvidence, w: std.sim.world.Receipt, open_seen: u64) -> Option[(u64, u64)] {
     let mut end_path = string.from(w.path)
     string.push(mut end_path, ".end")
-    for we in ev.journal_ends {
+    for j in 0 .. list.len(ev.journal_ends) {
+        let we = ev.journal_ends[j]
         if we.receipt.path != end_path {
             continue
         }
@@ -261,11 +270,11 @@ fn csim_end_lost(ev: CsimEvidence, w: std.sim.world.Receipt, open_seen: u64) -> 
                 && re.node == we.receipt.node
                 && re.path == end_path
                 && csim_receipt_at_or_after(re, we.receipt) {
-                return true
+                return Some((j, i))
             }
         }
     }
-    false
+    None
 }
 
 // Whether a recovery may show world `found` when the floor is `floor`
@@ -292,36 +301,43 @@ fn csim_end_lost(ev: CsimEvidence, w: std.sim.world.Receipt, open_seen: u64) -> 
 // (§3.4's stated residual), so it too is bounded only by the cut-level
 // point. A Torn receipt explains nothing here: a power cut tears only a
 // write whose success was never delivered.
-fn csim_rollback_allowed(ev: CsimEvidence, found: u64, floor: u64, open_seen: u64) -> bool {
-    if found >= floor {
-        return true
-    }
-    for w in ev.journal {
+fn csim_d6(ev: CsimEvidence, found: u64, open_seen: u64) -> Option[CsimD6] {
+    for j in 0 .. list.len(ev.journal) {
+        let w = ev.journal[j]
         let (older, at_rest_or_synced) = match w.receipt.fault {
             Some(Rot) => (true, true),
             Some(Corrupt) => (true, csim_synced(ev, w.receipt)),
             _ => (w.receipt.landed < w.receipt.at, csim_synced(ev, w.receipt)),
         }
         if at_rest_or_synced && (older || found + ev.group + 1 >= w.worlds) {
-            for i in 0 .. list.len(ev.seen) {
+            for i in open_seen .. list.len(ev.seen) {
                 let r = ev.seen[i]
-                if csim_damaged_read(r)
-                    && r.node == w.receipt.node
-                    && (
-                        w.receipt.crashes < r.crashes
-                            || w.crashes < ev.crashes
-                            || (
-                                i >= open_seen
-                                    && csim_receipt_at_or_after(r, w.receipt)
-                                    && csim_end_lost(ev, w.receipt, open_seen)
-                            )
-                    ) {
-                    return true
+                if !csim_damaged_read(r)
+                    || r.node != w.receipt.node
+                    || !csim_receipt_at_or_after(r, w.receipt) {
+                    continue
+                }
+                if w.receipt.crashes < r.crashes || w.crashes < ev.crashes {
+                    return Some(CsimD6(write: j, read: i, boundary: None))
+                }
+                if let Some(pair) = csim_end_lost(ev, w.receipt, open_seen) {
+                    return Some(CsimD6(write: j, read: i, boundary: Some(pair)))
                 }
             }
         }
     }
-    false
+    None
+}
+
+fn csim_rollback_allowed(ev: CsimEvidence, found: u64, floor: u64, open_seen: u64) -> bool {
+    found >= floor || option.is_some(csim_d6(ev, found, open_seen))
+}
+
+fn csim_observation(gates: Option[Sender[std.sim.fs.ServeGate]], ev: CsimEvidence) -> CsimMark {
+    if let Some(tx) = view gates {
+        assert(result.is_ok(channel.try_send(tx, BeginObservation)))
+    }
+    csim_mark(ev)
 }
 
 type CsimMark {
@@ -387,4 +403,33 @@ fn csim_show_evidence(ev: CsimEvidence, mut text: String) {
             }
         }
     }
+}
+
+// Close would run this cut inside its test teardown, where a newly damaged
+// pack aborts the law before the disk's read receipt can be checked.
+fn csim_final_close(take reopened: Db, mut st: CsimState) -> Result[(), Error] waits {
+    let mut db = take reopened
+    if st.write_faults && queue_accounting(disk_state(db)).uncovered != 0 {
+        let _ = checkpoint(mut db)?
+        csim_drain(mut st)
+        let first = list.len(st.ev.seen)
+        if let Error(e) = trust_directory(log_directory(db)?) {
+            csim_drain(mut st)
+            if let Corrupt(fault) = e {
+                for i in first .. list.len(st.ev.seen) {
+                    let r = st.ev.seen[i]
+                    if csim_damaged_read(r)
+                        && r.path == "/s/\(fault.file)"
+                        && csim_damage_excused(st.ev, e) {
+                        trust_opt_out("crash-sim/fault", mut db)
+                        close(take db)?
+                        return Error(clone(e))
+                    }
+                }
+                fail(csim_fail(st, "final checkpoint damage without a matching read"))
+            }
+            return Error(clone(e))
+        }
+    }
+    close(take db)
 }
