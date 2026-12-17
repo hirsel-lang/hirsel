@@ -14,8 +14,6 @@ def workspace_inputs(reads, root, name, member, nodes, packages, members):
         return ["tools/native-toolchain/system-libraries.json", "tools/native-toolchain/darwin/*.symbols"], [], {
             ".hirsel-native-inputs/baseline-fma.o": "toolchains//:baseline-fma",
         }
-    if name == "hirsel-cli-launcher":
-        return compiler_source.OPERATOR_WIRE, [], None
     if name == "hirsel-bundled":
         return compiler_source.bundle_inputs(reads, root)
     return BUILD_SCRIPT_INPUTS[name], [], None

@@ -538,7 +538,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
         input_files=id_files,
         input_groups=id_groups,
         lists=compiler_source.LISTS,
-        operator_wire=render_platform(resolution.build_script_of("hirsel-cli-bin-hirsel", "hirsel-cli-launcher")),
+        operator_wire="//:operator-wire",
         bundled=render_platform(resolution.build_script_of("hirsel-cli-bin-hirsel", "hirsel-bundled")),
         foreign_x86_closure="//:foreign-x86-closure",
     ))

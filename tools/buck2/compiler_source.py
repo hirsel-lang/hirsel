@@ -30,26 +30,6 @@ except ModuleNotFoundError:
         hcfg = None
 
 LISTS = "crates/hirsel-build-inputs/src/compiler_source.toml"
-# The sources read by hirsel_build_inputs::operator_schema::generate.
-OPERATOR_WIRE = [
-    "core/programs/platform/operator.hirsel",
-    "core/programs/platform/operator-cut-pin.hirsel",
-    "core/core/places.hirsel",
-    "core/programs/store/restore-plan.hirsel",
-    "core/programs/store/restore-cut-output.hirsel",
-    "core/programs/store/store-page-inventory.hirsel",
-    "core/programs/runner/runner.hirsel",
-    "core/programs/runner/runner-participating.hirsel",
-    "core/programs/runner/runner-permissions.hirsel",
-    "core/programs/runner/runner-startup.hirsel",
-    "core/programs/runner/runner-local-status.hirsel",
-    "core/programs/runner/runner-execution-history.hirsel",
-    "core/programs/runner/runner-front-edge.hirsel",
-    "core/programs/runner/runner-front-supervised.hirsel",
-    "core/programs/runner/runner-wire-opening.hirsel",
-    "core/std/http_origin.hirsel",
-    "core/programs/runner/edge-policy-schema.hirsel",
-]
 PRODUCT = "tools/toolchain-dist/product.hcfg"
 TOOLCHAIN_MANIFEST = "core/programs/toolchain-packages.hcfg"
 SOURCE_DOMAIN = b"hirsel.compiler-source.v1"

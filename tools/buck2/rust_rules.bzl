@@ -12,6 +12,7 @@ names the crate from any package directory, locally or on the pool, and so do
 CARGO_TARGET_TMPDIR and CARGO_BIN_EXE_<name>.
 """
 
+load("@root//compiler/hirsel-operator-wire:operator_wire.bzl", "operator_wire")
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST")
 load(":platforms.bzl", "CLIPPY_REQUEST", "PROBE_CPUS", "budget_constraint", "compile_request", "doctest_properties", "dist_compile_request", "floor_exec", "pool_budget_name", "test_budget_name", "test_executor", "test_request", "test_memory_limit")
 load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_TEST_BINARIES", "NAMESPACE_TEST_CASES", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "OPERATOR_ROOT_TEST_CASES", "host_case_target", "PACK_CASE_FILES", "PACK_SOURCE_RECIPE", "PACK_SUITE", "PARALLEL_TEST_SHARDS", "PERF_TEST_CASES", "PLACE_INSTALL_CASES", "POOL_TEST_CASES", "USER_SCOPE_TEST_CASES", "without_dev_caches")
@@ -235,6 +236,8 @@ def _compile_env(package_name, crate, version, build_script):
             value = read_root_config("host.net", key)
             if value != None:
                 env[variable] = value
+    if package_name == "hirsel-cli-launcher":
+        env["OUT_DIR"] = "$(location //:operator-wire)"
     if package_name == "hirsel-llvm-lazy":
         env["OUT_DIR"] = "$(location //crates/hirsel-llvm-lazy/bridge:image)"
     if build_script != None:
@@ -442,6 +445,8 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
     documentation examples, as `cargo test` runs them (label `doctest`)."""
     if name == "hirsel-core-check":
         _eval_producer(deps)
+    if name == "hirsel-cli-launcher":
+        operator_wire()
     if package_name == "hirsel-core-driver":
         driver_srcs = srcs
         srcs = selects.apply(features, lambda enabled: driver_srcs if "native-test-fixtures" in enabled else [
