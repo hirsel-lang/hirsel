@@ -34,7 +34,7 @@ import { callsMax } from './credit.js';
  */
 import { intentBytes } from './publication-driver.js';
 /**
- * @typedef {{ record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; readonly once: boolean; slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true; lane?: Lane; local?: bigint; memorySlot?: MemorySlot }} Item
+ * @typedef {{ record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; readonly once: boolean; slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true; issueWhenStored?: true; lane?: Lane; local?: bigint; memorySlot?: MemorySlot }} Item
  */
 /**
  * @implements {Item}
@@ -794,16 +794,19 @@ export class Queues {
     finishStore(queue, items, ok) {
         if (!ok)
             this.failStore(items, new ClientError('Fenced'));
+        let resume = false;
         for (let i = 0; i < items.length; i++) {
             const item = items[i];
             if (!item.withdrawn) {
                 item.durable = true;
+                if (item.issueWhenStored)
+                    resume = true;
                 this.schedule(item);
             }
         }
         this.tally(queue);
         const head = queue.items.first;
-        if (head && this.waiting(head))
+        if (resume || head && this.waiting(head))
             this.host.issue();
     }
     /**
@@ -887,12 +890,7 @@ export class Queues {
                 }
                 if (slot !== undefined) {
                     item.memorySlot = slot;
-                    item.durable = true;
-                    this.tally(queue);
-                    this.schedule(item);
-                    const head = queue.items.first;
-                    if (head && this.waiting(head))
-                        this.host.issue();
+                    this.finishStore(queue, items, true);
                     empty(items);
                     this.spareItems = items;
                     return;

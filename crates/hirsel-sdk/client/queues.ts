@@ -17,7 +17,7 @@ import {intentBytes} from './publication-driver.js';
 export interface Item {
   record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; readonly once: boolean;
   // The submission write has committed. Nothing is dispatched before it.
-  slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true;
+  slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true; issueWhenStored?: true;
   // The lane whose stream position the intent is bound to, or the LocalItem id of its one send.
   lane?: Lane; local?: bigint;
   // Direct slot handle in un-overridden MemoryStorage.
@@ -455,16 +455,18 @@ export class Queues {
 
   private finishStore(queue: Queue, items: Item[], ok: boolean): void {
     if (!ok) this.failStore(items, new ClientError('Fenced'));
+    let resume = false;
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       if (!item.withdrawn) {
         item.durable = true;
+        if (item.issueWhenStored) resume = true;
         this.schedule(item);
       }
     }
     this.tally(queue);
     const head = queue.items.first;
-    if (head && this.waiting(head)) this.host.issue();
+    if (resume || head && this.waiting(head)) this.host.issue();
   }
 
   private failStore(items: Item[], error: unknown): never {
@@ -522,11 +524,7 @@ export class Queues {
         }
         if (slot !== undefined) {
           item.memorySlot = slot;
-          item.durable = true;
-          this.tally(queue);
-          this.schedule(item);
-          const head = queue.items.first;
-          if (head && this.waiting(head)) this.host.issue();
+          this.finishStore(queue, items, true);
           empty(items);
           this.spareItems = items;
           return;

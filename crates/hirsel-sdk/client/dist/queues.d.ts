@@ -19,6 +19,7 @@ export interface Item {
     inFlight?: bigint;
     durable: boolean;
     withdrawn?: true;
+    issueWhenStored?: true;
     lane?: Lane;
     local?: bigint;
     memorySlot?: MemorySlot;

@@ -482,6 +482,31 @@ test('a suspended settlement and receipt keep adjacent replies separate from ree
   await t.waitFor(async () => assert.deepEqual((await storage.read()).queue, {}));
 });
 
+test('adjacent WAL receipts refill a numbered queue before any outstanding suffix replies', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'hirsel-refill-'));
+  const {client, storage, calls, emit} = await openOrdered(t, [want], 40, undefined, undefined, new sdk.NodeStorage(dir));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const submit = n => client.call(want, bytes(n), raw => raw[0]);
+  const pending = Array.from({length: 40}, (_, i) => submit(i));
+  const reply = (version, group, grant) => emit({tag: 'Batch', values: [version, {tag: 'Holder'}, 0n, [], [], [],
+    group.map(({handle, epoch, position, send_id, arg}) => ({handle, epoch, position, send_id,
+      result: {tag: 'Decided', value: {tag: 'Returned', value: arg}}})), grant, none]});
+  await t.waitFor(() => assert.equal(calls.length, 40));
+  const refill = pending.slice(0, 4).map((call, i) => call.then(() => { pending.push(submit(40 + i)); }));
+  for (let i = 0; i < 4; i++) {
+    reply(BigInt(i + 1), [calls[i]], {tag: 'Some', value: {calls: BigInt(41 + i), byte_count: 65536n,
+      share_calls: 40, share_bytes: 65536n}});
+  }
+  await Promise.all(refill);
+  await Promise.all(pending.slice(40).map(call => call.stored));
+  await t.waitFor(() => assert.equal(calls.length, 44));
+  assert.deepEqual(calls.map(c => [c.send_id, c.position, c.arg[0]]),
+    Array.from({length: 44}, (_, i) => [BigInt(i), BigInt(i), i]));
+  reply(5n, calls.slice(4), none);
+  assert.deepEqual(await Promise.all(pending), Array.from({length: 44}, (_, value) => ({tag: 'Returned', value})));
+  await t.waitFor(async () => assert.deepEqual((await storage.read()).queue, {}));
+});
+
 test('ordered WAL settlement follows another writer through partial receipts, replacement and reopen', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'hirsel-ordered-'));
   const storage = new sdk.NodeStorage(dir), other = new sdk.NodeStorage(dir);

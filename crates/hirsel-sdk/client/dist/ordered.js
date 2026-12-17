@@ -391,7 +391,7 @@ export class OrderedDispatch {
      * @param {number} limit
      * @returns {void}
      */
-    eligible(claim, out, limit) {
+    eligible(claim, out, limit, dispatch = false) {
         const { items } = claim.queue, first = items.first;
         if (first === undefined || claim.handle === undefined || claim.blocked || !this.limits || first.record.delivery)
             return;
@@ -403,7 +403,14 @@ export class OrderedDispatch {
          */
         let available;
         for (; item && out.length < limit; item = items.next(item)) {
-            if (!item.durable || item.record.delivery || item.record.retained)
+            if (!item.durable) {
+                // A receipt can queue a pump ahead of the next submission write.
+                // Resume at that commit even if the numbered head is still in flight.
+                if (dispatch && !item.once)
+                    item.issueWhenStored = true;
+                break;
+            }
+            if (item.record.delivery || item.record.retained)
                 break;
             if (item.once) {
                 if (item === first && item.inFlight === undefined && !item.record.sent)
@@ -758,7 +765,7 @@ export class OrderedDispatch {
                 if (!claim || (hasOpening && this.opening.has(queue)))
                     continue;
                 empty(candidates);
-                this.eligible(claim, candidates, Math.min(callsMax + 1, availCalls + 1));
+                this.eligible(claim, candidates, Math.min(callsMax + 1, availCalls + 1), true);
                 for (let ci = 0; ci < candidates.length; ci++) {
                     const item = candidates[ci], slot = item.call.binding?.slot;
                     if (item.record.position === undefined && slot !== undefined && this.host.gone(slot)) {
