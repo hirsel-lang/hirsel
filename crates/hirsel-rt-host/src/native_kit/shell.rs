@@ -10,7 +10,6 @@
 //! geometry and exact inventories. Symbols are compared as sets, never by
 //! their spelling.
 
-pub mod filled;
 pub mod image;
 
 use super::{AdmittedKit, Digest, Grant, Kit, KitInput, Role, Side, batch::target_tag, digest};
