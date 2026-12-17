@@ -7,7 +7,7 @@ import shutil
 import subprocess
 
 
-def build(kit, out, runner):
+def compile_reader(kit, out, runner=()):
     source = out / 'receipt'
     source.mkdir(mode=0o700)
     for name in ('hirsel.hcfg', 'main.hirsel'):
@@ -15,6 +15,11 @@ def build(kit, out, runner):
     reader = out / 'fleet-receipt'
     subprocess.run([*runner, kit / 'hirsel', 'build', source, '--backend', 'cranelift', '-o', reader],
                    cwd=out, check=True)
+    return reader
+
+
+def build(kit, out, runner):
+    reader = compile_reader(kit, out, runner)
     with reader.open('rb') as binary:
         digest = hashlib.file_digest(binary, 'sha256').hexdigest()
     inventory = hashlib.sha256((kit.parent / 'kit.sha256').read_bytes()).hexdigest()

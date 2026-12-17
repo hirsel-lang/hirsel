@@ -21,6 +21,11 @@ def python_gates(out, reads, root):
     out.append("\n" + call("hirsel_script_test", name="test-fleet-launch", script=f"{netns}/test_launch.py",
                             needs_llvm=False, data=hooks + [f"{netns}/wake_holder.py",
                             "crates/hirsel-cli-launcher/src/launcher/fixtures/socket_activation.py"]))
+    receipt = "tools/tests/fixtures/fleet-receipt"
+    out.append("\n" + call("hirsel_script_test", name="test-fleet-receipt", script=f"{receipt}/test_receipt.py",
+                            data=[f"{receipt}/{name}" for name in ("build.py", "hirsel.hcfg", "main.hirsel")],
+                            native_tools=True,
+                            files_env={"HIRSEL_PREPARED_INSTALL": "//:hirsel-repro-platform"}))
     for part in ("delivery", "runner", "store", "deploy"):
         name = "core-runner-http-" + ("delivery" if part == "delivery" else f"keyed-{part}")
         args = [] if part == "delivery" else ["--keyed-replay", part]
