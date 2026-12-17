@@ -3565,10 +3565,17 @@ calls `places.wire(p, n, reach, AnyHostLink, room)`. The default policy remains
 `PublicOnly`. A private link still performs the ordinary Wire handshake and
 the child's Caller binding.
 
-Front serves `/` and `/hirsel` on the isolated origin for that birth alone. The shared
-`/place/<PlaceKey>/` path remains an inert relay. A route exists from the commit that
-creates the child and ends at the commit that marks it retiring. The Place route meets
-three requirements for a class child:
+An issued Reach identifies a birth. Plain HTTP/1.1 cannot open a class child by
+its birth label, even through the loopback listener or the shared
+`/place/<PlaceKey>/` path. Front returns an empty `403` before lookup or wake.
+The owning Hub can query `places.endpoint` for the birth. A `Private` result
+leaves the child accessible through its approved private calls or links.
+
+On a published isolated origin, the protected Front checks TLS, the birth,
+the active release and the service's method and credential policy. Only an
+admitted request can reach the child. Registration starts at the commit that
+creates the child and ends at the commit that marks it retiring. The following
+wake rules apply to authorized routes that permit wake:
 
 1. **A request for a registered cold child is a wake cause.** The Front asks the host to
    wake the child and serves the request once the child serves, under the wake rules of
@@ -4691,12 +4698,13 @@ only host-side end of that Place stream. A serving child whose attachment is ref
 or whose group ends while it still accepts, receives SIGTERM. The built-in
 `certs@1` attachment has the lifetime specified below.
 
-**Place routes.** Every listener the ingress holds serves one more route beside its
-own Place's routes: every path below `/place/<key>/` reaches the Place registered under
-`<key>`, its Wire under `/hirsel` and its app HTTP routes alike: a WebSocket upgrade,
-plain HTTP, an SSE stream and a keyed operation. A browser
-on one origin reaches every Place of the host this way and needs no other port. The
-Front has no direct-port route to a Place.
+**Place routes.** For an ordinary registered key, the shared route
+`/place/<key>/` carries app HTTP requests, SSE streams, keyed operations and
+Wire upgrades under `/hirsel`. The Front has no direct-port route to a Place.
+Class birth labels are reserved. On HTTP/1.1 the shared path refuses a birth
+before directory lookup, including a manifest request or WebSocket upgrade.
+The answer is the same for a cold, warm, retired or unknown birth. A published
+birth uses its protected isolated origin (see “Front route” above).
 
 A key is 1 to 128 bytes of ASCII letters, digits, `-`, `.`, `_` and `~`. The Front
 treats it as opaque. The launcher sends a group's name as its key when the name has
@@ -4765,7 +4773,9 @@ request is refused with 400. A wrong suffix or port, an unknown or retired birth
 any `/place` path at a birth origin receive 404. The registrant applies its `std.http_origin.OriginPolicy`
 to the upgrade. The exchange counts toward the registrant's connections.
 
-A client receives exactly one of these for each exchange:
+On HTTP/1.1 a shared path naming a class birth receives `403 Forbidden` with
+an empty body and `Connection: close`. For ordinary keys a client receives
+exactly one of these for each exchange:
 
 | Condition | Answer |
 |-----------|--------|

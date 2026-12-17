@@ -25,12 +25,21 @@ SOURCE = FIXTURES / "dev-pinned"
 PINS = ("manager", "pieces", "checks")
 
 
-def ensure(handle, key):
+def ensure(handle, key, *, owner=None):
+    verification = ""
+    if owner:
+        verification = f'''    let rows = result.unwrap(places.list({owner}, None, 2u32))
+    assert(list.len(rows) == 1u64 && rows[0].key == {key})
+    assert(rows[0].reach.place == reach.place && rows[0].reach.base == reach.base)
+    let Ok(Private) = places.endpoint({owner}, reach.place) else {{
+        return Ok(Reply(std.http.response(500u16, b"expected private endpoint", false)?))
+    }}
+'''
     return f'''    let reach = match result.unwrap(places.ensure({handle}, {key}, b"")) {{
         Created(take r) => take r,
         Exists(take r) => take r,
     }}
-    let body = string.from(reach.base)'''
+{verification}    let body = string.from(reach.base)'''
 
 
 def member(root, name, slots=(), extra="", probe=None):
@@ -93,8 +102,8 @@ def stage(root, hirsel):
         f'places.TreeFile(path: "{name}", content: b{json.dumps((published / name).read_text())})'
         for name in ("hirsel.hcfg", "hirsel.lock", "main.hirsel")
     )
-    member(root, "hub", [(name, "places.Places") for name in (*PINS, "open")], probe='''    let class = match std.http.field(req, b"x-class") {
-        Some(v) if v == b"checks" => app.checks,
+    member(root, "hub", [(name, "places.Places") for name in (*PINS, "open")], probe='''    let (class, owner) = match std.http.field(req, b"x-class") {
+        Some(v) if v == b"checks" => (app.checks, app.checks),
         Some(v) if v == b"retire" => {
             let prior = match places.inspect(app.checks, b"item") {
                 Ok(take value) => take value,
@@ -125,6 +134,9 @@ def stage(root, hirsel):
         Some(v) if v == b"listed" => {
             let rows = result.unwrap(places.list(app.open, None, 2u32))
             assert(list.len(rows) == 1u64 && rows[0].key == b"item")
+            let Ok(Private) = places.endpoint(app.open, rows[0].reach.place) else {
+                return Ok(Reply(std.http.response(500u16, b"expected private publication", false)?))
+            }
             let base = clone(string.as_bytes(rows[0].reach.base))
             return Ok(Reply(std.http.response(200u16, take base, false)?))
         },
@@ -152,11 +164,11 @@ def stage(root, hirsel):
                 Error(Busy) => return Ok(Reply(std.http.response(500u16, b"publication busy", false)?)),
                 Error(Unavailable) => return Ok(Reply(std.http.response(500u16, b"publication unavailable", false)?)),
             }
-            places.on(app.open, publication.template)
+            (places.on(app.open, publication.template), app.open)
         },
-        _ => app.manager,
+        _ => (app.manager, app.manager),
     }
-''' + ensure("class", 'b"item"'))
+''' + ensure("class", 'b"item"', owner="owner"))
 
 
 def probe(port, host="127.0.0.1", kind="", *, refused=False):
@@ -217,6 +229,26 @@ def native(base, delta=None, expected=None):
         connection.close()
 
 
+def plain_birth_refusals(rows):
+    upgrade = {
+        "Connection": "Upgrade", "Upgrade": "websocket",
+        "Sec-WebSocket-Version": "13", "Sec-WebSocket-Protocol": "hirsel.17",
+        "Sec-WebSocket-Key": base64.b64encode(b"the sample nonce").decode("ascii"),
+    }
+    for kind, base in rows:
+        address = urlsplit(base)
+        prefix = address.path.removesuffix("/hirsel")
+        for suffix, headers in (("/probe", {}), ("/hirsel/manifest.json", {}), ("/hirsel", upgrade)):
+            connection = http.client.HTTPConnection("127.0.0.1", address.port, timeout=60)
+            try:
+                connection.request("GET", prefix + suffix, headers={"Connection": "close", **headers})
+                reply = connection.getresponse()
+                body = reply.read()
+                assert (reply.status, body) == (403, b""), (kind, base, suffix, reply.status, body)
+            finally:
+                connection.close()
+
+
 def private_classes(port, work, phase):
     # Only the Hub has a published site. Its children share a separate
     # loopback listener and carry their birth in the private route.
@@ -249,6 +281,7 @@ def private_classes(port, work, phase):
         assert published == reach("listed")
         assert published not in current.values()
         current["open"] = published
+    retired = None
     if phase == "restart":
         old = urlsplit(current["checks"]).path.split("/")[2]
         probe(listener, "c" + "a" * 40 + ".localhost", refused=True)
@@ -256,7 +289,18 @@ def private_classes(port, work, phase):
         replacement = reach("checks")
         assert replacement not in current.values()
         probe(listener, old + ".localhost", refused=True)
-    else:
+        retired, current["checks"] = current["checks"], replacement
+    unknown = f"http://127.0.0.1:{listener}/place/c{'a' * 40}/hirsel"
+    assert unknown not in current.values() and unknown != retired
+    rows = (
+        ("manager", current["manager"]),
+        ("checks", current["checks"]),
+        ("published", current.get("open")),
+        ("retired", retired),
+        ("unknown", unknown),
+    )
+    plain_birth_refusals((kind, base) for kind, base in rows if base is not None)
+    if phase != "restart":
         path.write_text(json.dumps(current))
     print(phase, "passed", current, flush=True)
 
