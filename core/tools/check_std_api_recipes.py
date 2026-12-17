@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,50 +32,41 @@ def fences(path):
     return found
 
 
-def first_token(source):
+def first_line(source):
     for line in source.splitlines():
         stripped = line.strip()
         if stripped and not stripped.startswith("//"):
-            return stripped.split(None, 1)[0]
+            return stripped
     return ""
 
 
 def recipes():
     result = []
     for path in sorted(API.rglob("*.md")):
-        recipe_index = 0
         for line, source in fences(path):
-            token = first_token(source)
-            if token.startswith("pub") or not token:
+            first = first_line(source)
+            if first.startswith("pub") or not first:
                 continue
-            key = f"{path.relative_to(API)}:{recipe_index}"
-            result.append((key, line, source))
-            recipe_index += 1
+            result.append((path.relative_to(API).as_posix(), line, source))
     return result
 
 
 FRAGMENTS = {
-    "config.md:0": (
+    "std.config.new": (
         "fn start(address: String, port: u16, timeout: u64) {}\n"
         "fn report(message: String) {}\n"
         "fn recipe(e: Env, a: Args) {\n",
         "\n}\n",
     ),
-    "dir.md:0": (
-        "fn visit(e: std.dir.Entry) {}\n"
-        "fn report(problem: std.dir.WalkError) {}\n"
-        "fn recipe(d: Dir) waits {\n",
-        "\n}\n",
-    ),
-    "file.md:0": (
+    "std.file.replace": (
         "fn recipe(d: Dir, payload: Bytes) -> Result[(), std.file.ReplaceError] waits {\n",
         "\nOk(())\n}\n",
     ),
-    "http_client.md:0": (
+    "std.http_client.pool": (
         "fn recipe(n: Net, c: Clock, tasks: Tasks, token: Secret) -> Result[(), std.http_client.FetchError] waits {\n",
         "\nOk(())\n}\n",
     ),
-    "trace.md:0": (
+    "std.trace.logger": (
         "fn recipe(c: Clock, err: Stderr, level: telemetry.Level, scope: telemetry.Scope, n: i64) -> Result[(), core.WriteError] waits {\n",
         "\nOk(())\n}\n",
     ),
@@ -87,11 +79,15 @@ def config_main_body(source):
     return source[opening + 1:closing]
 
 
-def consumer_module(key, source):
-    if key in FRAGMENTS:
-        prefix, suffix = FRAGMENTS[key]
-        return prefix + source + suffix
-    if key == "config.md:1" and source.lstrip().startswith("fn main("):
+def consumer_module(document, source):
+    first = first_line(source)
+    if document == "dir.md" and first.startswith("fn visit_sources("):
+        return (
+            "fn visit(e: std.dir.Entry) {}\n"
+            "fn report(problem: std.dir.WalkError) {}\n"
+            + source + "\n"
+        )
+    if document == "config.md" and first.startswith("fn main("):
         return (
             "fn run(port: u16, verbose: bool, tags: List[String], level: telemetry.Level, inputs: List[String]) -> Result[(), String] { Ok(()) }\n"
             "fn recipe(e: Env, a: Args, err: Stderr) -> Result[(), String] waits {\n"
@@ -99,10 +95,14 @@ def consumer_module(key, source):
             + config_main_body(source)
             + "\n}\n"
         )
-    token = first_token(source)
-    if token in {"type", "fn", "@test"} or token.startswith("type"):
+    if first.split(None, 1)[0] in {"type", "fn", "@test"}:
         return source + "\n"
-    raise ValueError(f"std API recipe {key} has no consumer context")
+    calls = re.findall(r'//[^\n]*|"(?:\\.|[^"\\])*"|\b(std\.\w+\.\w+)\s*\(', source)
+    contexts = set(calls).intersection(FRAGMENTS)
+    if len(contexts) != 1:
+        raise ValueError(f"std API recipe {document} needs one consumer context, found {sorted(contexts)}")
+    prefix, suffix = FRAGMENTS[contexts.pop()]
+    return prefix + source + suffix
 
 
 def module_name(index):
@@ -114,13 +114,13 @@ def write_consumer(work, found):
     package.mkdir()
     entries = ['("main.hirsel", "main")']
     (package / "main.hirsel").write_text("pub fn main() -> Result[(), u8] { Ok(()) }\n")
-    for index, (key, _line, source) in enumerate(found):
+    for index, (document, line, source) in enumerate(found):
         name = module_name(index)
         filename = name + ".hirsel"
         try:
-            text = consumer_module(key, source)
+            text = consumer_module(document, source)
         except ValueError as error:
-            raise ValueError(f"{error} (fence line {_line})") from None
+            raise ValueError(f"{error} (fence line {line})") from None
         (package / filename).write_text(text)
         entries.append(f'("{filename}", "{name}")')
     manifest = ('pkg_v1.Package(name: "local/std_api_recipes", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, '
