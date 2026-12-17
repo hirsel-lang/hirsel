@@ -48,9 +48,47 @@ pub type Policy {
     system: List[SystemLibrary]
 }
 
+fn since(major: u32, minor: u32, patch: u32) -> Release {
+    Release(major: major, minor: minor, patch: patch)
+}
+
+fn system_row(linux: bool, name: String, from: Release) -> SystemLibrary {
+    SystemLibrary(linux: linux, name: clone(name), since: from)
+}
+
+/// The admission policy the toolchain at release `running` reads archives under; release
+/// 0.0.0 is a local build.
+pub fn policy(running: Release) -> Policy {
+    let base = since(0, 4, 4)
+    let later = since(0, 4, 5)
+    let mut system: List[SystemLibrary] = list.new()
+    for name in ["pipewire-0.3", "vulkan", "wayland-client", "xkbcommon"] {
+        list.push(mut system, system_row(true, name, base))
+    }
+    for name in [
+        "AppKit", "AudioToolbox", "CoreAudio", "CoreFoundation", "CoreGraphics", "CoreVideo",
+        "Foundation", "GameController", "IOKit", "Metal", "QuartzCore", "objc",
+    ] {
+        list.push(mut system, system_row(false, name, base))
+    }
+    for name in ["ApplicationServices", "Carbon", "CoreMedia", "CoreServices", "ScreenCaptureKit"] {
+        list.push(mut system, system_row(false, name, later))
+    }
+    let mut toolchain: List[ToolchainPackage] = list.new()
+    // std, then core/programs/toolchain-packages.hcfg, each at major 1.
+    for name in [
+        "std", "claim_rule", "reservation", "fleet_kernel", "store", "runner", "runner_driver", "jwtbind",
+        "lease_directory", "registry_policy", "replay", "platform", "telemetry",
+    ] {
+        list.push(mut toolchain, ToolchainPackage(name: clone(name), major: 1))
+    }
+    Policy(running: running, base: base, toolchain: take toolchain, system: take system)
+}
+
 /// One source member: its canonical path, module components, and its bytes as the range
 /// `start .. start + len` of the C bytes.
 pub type Member {
+    row: u64,
     path: String,
     module: List[String],
     start: u64,
@@ -60,7 +98,19 @@ pub type Member {
 /// A decoded archive: members in path order, and the module paths compiled as foreign
 /// declarations.
 pub type Archive {
+    name: String,
+    major: u32,
+    minor: u32,
+    patch: u32,
+    pre: String,
+    minimum: Release,
+    bindings_start: u64,
+    bindings: List[Bound],
+    members_start: u64,
     members: List[Member],
+    tail: u64,
+    rows: List[String],
+    assets: List[String],
     foreign: List[List[String]]
 }
 
@@ -83,9 +133,9 @@ type Reader {
     at: u64
 }
 
-fn raw(mut r: Reader, len: u64) -> Result[u64, ()] {
+fn raw(mut r: Reader, len: u64) -> Result[u64, String] {
     if len > list.len(r.data) - r.at {
-        return Error(())
+        return Error("truncated at \(r.at)")
     }
     let start = r.at
     r.at += len
@@ -93,54 +143,55 @@ fn raw(mut r: Reader, len: u64) -> Result[u64, ()] {
 }
 
 // LEB128 with no redundant high zero group, at most ten groups, refused above `max`.
-fn number(mut r: Reader, max: u64) -> Result[u64, ()] {
+fn number(mut r: Reader, max: u64) -> Result[u64, String] {
+    let start = r.at
     let mut value = 0u64
     let mut shift = 0u64
     while shift <= 63 {
         let at = raw(mut r, 1)?
         let b = r.data[at]
         if shift == 63 && b > 1 {
-            return Error(())
+            break
         }
         let group: u64 = int.widen(b & 127)
         value = value | (group << shift)
         if b & 128 == 0 {
             if (shift != 0 && b == 0) || value > max {
-                return Error(())
+                break
             }
             return Ok(value)
         }
         shift += 7
     }
-    Error(())
+    Error("bad number at byte \(start)")
 }
 
-fn count(mut r: Reader) -> Result[u64, ()] {
+fn count(mut r: Reader) -> Result[u64, String] {
     number(mut r, U64_MAX)
 }
 
-fn small(mut r: Reader) -> Result[u32, ()] {
+fn small(mut r: Reader) -> Result[u32, String] {
     let n = number(mut r, U32_MAX)?
     Ok(int.narrow(n))
 }
 
-fn frame(mut r: Reader) -> Result[u64, ()] {
+fn frame(mut r: Reader) -> Result[u64, String] {
     let len = count(mut r)?
     raw(mut r, len)
 }
 
-fn text(mut r: Reader) -> Result[String, ()] {
+fn text(mut r: Reader) -> Result[String, String] {
     let len = count(mut r)?
     let start = raw(mut r, len)?
     let mut piece: Bytes = list.new()
     list.append(mut piece, list.slice(r.data, start, start + len))
     match string.from_utf8(take piece) {
         Ok(take s) => Ok(take s),
-        Error(_) => Error(()),
+        Error(_) => Error("bad text at byte \(start)"),
     }
 }
 
-fn digest(mut r: Reader) -> Result[u64, ()] {
+fn digest(mut r: Reader) -> Result[u64, String] {
     raw(mut r, 32)
 }
 
@@ -166,18 +217,28 @@ fn component(part: String) -> bool {
     }
 }
 
-fn module(mut r: Reader) -> Result[List[String], ()] {
+fn joined(parts: List[String]) -> String {
+    let mut name = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push(mut name, ".")
+        }
+        string.push(mut name, parts[i])
+    }
+    take name
+}
+
+fn module(mut r: Reader) -> Result[List[String], String] {
     let n = count(mut r)?
     let mut parts: List[String] = list.new()
+    let mut valid = n > 0
     for _ in 0u64 .. n {
         let part = text(mut r)?
-        if !component(part) {
-            return Error(())
-        }
+        valid = valid && component(part)
         list.push(mut parts, take part)
     }
-    if list.len(parts) == 0 {
-        return Error(())
+    if !valid {
+        return Error("bad path \(quoted(joined(parts))): invalid module path")
     }
     Ok(take parts)
 }
@@ -200,18 +261,6 @@ fn module_before(a: List[String], b: List[String]) -> bool {
         }
     }
     list.len(a) < list.len(b)
-}
-
-fn same_module(a: List[String], b: List[String]) -> bool {
-    if list.len(a) != list.len(b) {
-        return false
-    }
-    for i in 0u64 .. list.len(a) {
-        if a[i] != b[i] {
-            return false
-        }
-    }
-    true
 }
 
 fn ends_with(s: String, suffix: String) -> bool {
@@ -381,40 +430,83 @@ fn toolchain_major(p: Policy, name: String) -> Option[u32] {
     None
 }
 
+fn quoted(value: String) -> String {
+    let mut out = b"\""
+    let hex = b"0123456789abcdef"
+    for b in string.as_bytes(value) {
+        match b {
+            0 => list.append(mut out, b"\\0"),
+            9 => list.append(mut out, b"\\t"),
+            10 => list.append(mut out, b"\\n"),
+            13 => list.append(mut out, b"\\r"),
+            34 => list.append(mut out, b"\\\""),
+            92 => list.append(mut out, b"\\\\"),
+            _ => {
+                if b < 32 || b == 127 {
+                    list.append(mut out, b"\\u{")
+                    let n: u64 = int.widen(b)
+                    if n > 15 {
+                        list.push(mut out, hex[n >> 4])
+                    }
+                    list.push(mut out, hex[n & 15])
+                    list.push(mut out, b'}')
+                } else {
+                    list.push(mut out, b)
+                }
+            },
+        }
+    }
+    list.push(mut out, b'"')
+    result.unwrap(string.from_utf8(take out))
+}
+
 /// The canonical relative path rule: at most 1024 bytes, `/`-separated components of at most
 /// 255 bytes, each starting with a letter, digit or `_` and continuing with those, `.` or `-`,
 /// ending in `suffix`.
-pub fn path_rule(path: String, suffix: String) -> bool {
+pub fn check_path(path: String, suffix: String) -> Result[(), String] {
     let b = string.as_bytes(path)
     let n = list.len(b)
     if n > 1024 {
-        return false
+        return Error("path over 1024 bytes")
     }
     let mut start = 0u64
     for i in 0u64 .. n + 1 {
         if i == n || b[i] == b'/' {
-            if i - start > 255 || i == start {
-                return false
+            if i - start > 255 {
+                return Error("component over 255 bytes")
+            }
+            if i == start {
+                return Error("bad component \(quoted(string.slice(path, start, i)))")
             }
             let first = b[start]
             if !(lower(first) || upper(first) || digit(first) || first == b'_') {
-                return false
+                return Error("bad component \(quoted(string.slice(path, start, i)))")
             }
             for j in start + 1 .. i {
                 let c = b[j]
                 if !(lower(c) || upper(c) || digit(c) || c == b'_' || c == b'.' || c == b'-') {
-                    return false
+                    return Error("bad component \(quoted(string.slice(path, start, i)))")
                 }
             }
             start = i + 1
         }
     }
-    ends_with(path, suffix)
+    if !ends_with(path, suffix) {
+        return Error("does not end in \(suffix)")
+    }
+    Ok(())
+}
+
+pub fn path_rule(path: String, suffix: String) -> bool {
+    match check_path(path, suffix) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
 }
 
 // Each lowercased path prefix: the spelling of its last component, the first path that
 // reached it, and whether that path ends there.
-type Prefix {
+pub type Prefix {
     spelling: String,
     first: String,
     file: bool
@@ -422,10 +514,17 @@ type Prefix {
 
 // Paths of one archive: no repeat, no two differing only in case, no file that is also a
 // directory, one spelling per directory.
-fn admit_path(mut tree: Map[String, Prefix], path: String, suffix: String) -> Result[(), ()] {
-    if !path_rule(path, suffix) {
-        return Error(())
+fn admit_path(mut tree: Map[String, Prefix], path: String, suffix: String) -> Result[(), String] {
+    if let Error(rule) = check_path(path, suffix) {
+        return Error("bad path \(quoted(path)): \(rule)")
     }
+    if let Error(rule) = insert_path(mut tree, path) {
+        return Error("bad path \(quoted(path)): \(rule)")
+    }
+    Ok(())
+}
+
+pub fn insert_path(mut tree: Map[String, Prefix], path: String) -> Result[(), String] {
     let b = string.as_bytes(path)
     let n = list.len(b)
     let mut prefix = string.new()
@@ -442,11 +541,26 @@ fn admit_path(mut tree: Map[String, Prefix], path: String, suffix: String) -> Re
             let file = i == n
             match map.get(tree, prefix) {
                 Some(seen) => {
-                    if seen.file || file {
-                        return Error(())
+                    if !seen.file && !file && seen.spelling == part {
+                        start = i + 1
+                        continue
+                    }
+                    let a = quoted(seen.first)
+                    let b = quoted(path)
+                    if seen.file && file {
+                        if seen.first == path {
+                            return Error("\(b) is named twice")
+                        }
+                        return Error("\(a) and \(b) differ only in case")
+                    }
+                    if seen.file {
+                        return Error("\(a) is a file and also a directory of \(b)")
+                    }
+                    if file {
+                        return Error("\(b) is a file and also a directory of \(a)")
                     }
                     if seen.spelling != part {
-                        return Error(())
+                        return Error("\(a) and \(b) spell directory \(quoted(seen.spelling)) differently")
                     }
                 }
                 None => map.insert(
@@ -461,14 +575,19 @@ fn admit_path(mut tree: Map[String, Prefix], path: String, suffix: String) -> Re
     Ok(())
 }
 
-fn add_files(total: u64, added: u64) -> Result[u64, ()] {
+fn add_files(total: u64, added: u64) -> Result[u64, String] {
     if added > FILE_LIMIT || total + added > FILE_LIMIT {
-        return Error(())
+        return Error("over the limit of 65536 files and archive rows")
     }
     Ok(total + added)
 }
 
-type Bound {
+/// Original half-open row range. The pin is an offset into the same
+/// canonical bytes for exact (1) and floor (2) bindings. Toolchain (0) has none.
+pub type Bound {
+    row: u64,
+    end: u64,
+    alias: String,
     name: String,
     major: u32,
     tag: u64,
@@ -484,30 +603,39 @@ fn same_binding(data: Bytes, a: Bound, b: Bound) -> bool {
     a.tag == 0 || list.slice(data, a.pin, a.pin + 32) == list.slice(data, b.pin, b.pin + 32)
 }
 
-fn bindings(mut r: Reader, p: Policy, name: String, major: u32) -> Result[(), ()] {
+fn bindings(mut r: Reader, p: Policy, name: String, major: u32) -> Result[List[Bound], String] {
     let n = count(mut r)?
     let mut last = string.new()
     let mut seen: List[Bound] = list.new()
+    let mut identities: Map[String, u64] = map.new()
     for k in 0u64 .. n {
+        let start = r.at
         let alias = text(mut r)?
-        if !identifier(alias) || alias == "core" || (k > 0 && !before(last, alias)) {
-            return Error(())
+        if !identifier(alias) || alias == "core" {
+            return Error("bad alias \(quoted(alias))")
         }
-        last = take alias
+        if k > 0 && !before(last, alias) {
+            return Error("bindings out of order at \(alias)")
+        }
+        last = clone(alias)
         let bound = text(mut r)?
-        if bound != "core" && !registry_name(bound) && toolchain_major(p, bound) == None {
-            return Error(())
+        let bare = !registry_name(bound)
+        if bound != "core" && bare && toolchain_major(p, bound) == None {
+            return Error("bad package name \(quoted(bound))")
         }
         let bound_major = small(mut r)?
-        let bare = !registry_name(bound)
+        let id = "\(bound)@\(bound_major)"
         if bound == "core" || (bound == name && bound_major == major) {
-            return Error(())
+            return Error("bad binding \(alias) = \(id)")
         }
-        let tag = number(mut r, U64_MAX)?
-        let mut row = Bound(name: clone(bound), major: bound_major, tag: tag, pin: 0, minor: 0, patch: 0)
+        let tag = count(mut r)?
+        let mut row = Bound(
+            row: start, end: 0, alias: clone(alias), name: clone(bound), major: bound_major,
+            tag: tag, pin: 0, minor: 0, patch: 0,
+        )
         if tag == 0 {
             if toolchain_major(p, bound) != Some(bound_major) {
-                return Error(())
+                return Error("bad binding \(alias) = \(id)")
             }
         } else if tag == 1 && !bare {
             row.pin = digest(mut r)?
@@ -516,30 +644,94 @@ fn bindings(mut r: Reader, p: Policy, name: String, major: u32) -> Result[(), ()
             row.minor = small(mut r)?
             row.patch = small(mut r)?
         } else {
-            return Error(())
+            return Error("bad binding \(alias) = \(id)")
         }
-        for i in 0u64 .. list.len(seen) {
-            if seen[i].name == row.name && seen[i].major == row.major && !same_binding(r.data, seen[i], row) {
-                return Error(())
+        row.end = r.at
+        if let Some(i) = map.get(identities, id) {
+            if !same_binding(r.data, seen[i], row) {
+                return Error("bindings of \(id) differ")
             }
+        } else {
+            map.insert(mut identities, take id, k)
         }
         list.push(mut seen, take row)
     }
-    Ok(())
+    Ok(take seen)
 }
 
-fn system_library(p: Policy, target: String, name: String, minimum: Release) -> bool {
+fn release_text(v: Release) -> String {
+    "\(v.major).\(v.minor).\(v.patch)"
+}
+
+fn system_library(p: Policy, target: String, name: String, minimum: Release, field: String) -> Result[(), String] {
     let linux = target == "x86_64-unknown-linux-gnu" || target == "aarch64-unknown-linux-gnu"
-    if !linux && target != "aarch64-apple-darwin" {
-        return false
-    }
-    for i in 0u64 .. list.len(p.system) {
-        let row = p.system[i]
-        if row.linux == linux && row.name == name {
-            return !release_before(minimum, row.since)
+    if linux || target == "aarch64-apple-darwin" {
+        for row in p.system {
+            if row.linux == linux && row.name == name {
+                if release_before(minimum, row.since) {
+                    let v = release_text(row.since)
+                    return Error("min_hirsel: \(name) is a system library of \(target) from Hirsel \(v); declare at least \"\(v)\"")
+                }
+                return Ok(())
+            }
         }
     }
-    false
+    Error("\(field): \(name) is not a system library of \(target)")
+}
+
+// Revision 3 adds the Wasm host binding after its imports. A default
+// binding must use the shorter revision 1 encoding.
+fn wasm_binding(mut r: Reader) -> Result[(), String] {
+    let instances = number(mut r, 2)?
+    let memory = text(mut r)?
+    let initialize = text(mut r)?
+    let loans = text(mut r)?
+    let exports = count(mut r)?
+    let mut last = string.new()
+    for _ in 0u64 .. exports {
+        let key = text(mut r)?
+        let value = text(mut r)?
+        if !before(last, key) || string.is_empty(value) {
+            return Error("invalid Wasm export map")
+        }
+        last = take key
+    }
+    let results = count(mut r)?
+    last = string.new()
+    for _ in 0u64 .. results {
+        let key = text(mut r)?
+        if !before(last, key) {
+            return Error("invalid Wasm byte result map")
+        }
+        number(mut r, 1)?
+        small(mut r)?
+        last = take key
+    }
+    let imported = number(mut r, 1)?
+    if imported == 1 {
+        text(mut r)?
+        text(mut r)?
+        small(mut r)?
+        let _ = small(mut r)?
+    }
+    let allocator = number(mut r, 1)?
+    if allocator == 1 {
+        small(mut r)?
+        text(mut r)?
+        small(mut r)?
+        number(mut r, 4294967296)?
+        small(mut r)?
+        let place = number(mut r, 1)?
+        number(mut r, 1)?
+        if place == 1 && !string.is_empty(loans) {
+            return Error("conflicting loan allocators")
+        }
+    }
+    if instances == 0 && string.is_empty(memory) && string.is_empty(initialize)
+        && string.is_empty(loans) && exports == 0 && results == 0 && imported == 0 && allocator == 0 {
+        return Error("redundant Wasm binding")
+    }
+    Ok(())
 }
 
 fn foreign_modules(
@@ -549,36 +741,39 @@ fn foreign_modules(
     members: List[Member],
     mut tree: Map[String, Prefix],
     files: u64,
-) -> Result[(List[List[String]], u64), ()] {
+    mut paths: List[String],
+) -> Result[(List[List[String]], u64), String] {
     let mut total = files
     let n = count(mut r)?
     let mut modules: List[List[String]] = list.new()
-    let mut prefixes: List[String] = list.new()
+    let mut prefixes: Map[String, bool] = map.new()
+    let mut counts: Map[String, u64] = map.new()
+    for member in members {
+        let name = joined(member.module)
+        let n = option.unwrap_or(option.copied(map.get(counts, name)), 0u64)
+        map.insert(mut counts, take name, n + 1)
+    }
     for k in 0u64 .. n {
         let m = module(mut r)?
+        let name = joined(m)
         if k > 0 && !module_before(modules[k - 1], m) {
-            return Error(())
+            return Error("foreign modules out of order at \(name)")
         }
-        let mut forming = 0u64
-        for i in 0u64 .. list.len(members) {
-            if same_module(members[i].module, m) {
-                forming += 1
-            }
-        }
+        let forming = option.unwrap_or(option.copied(map.get(counts, name)), 0u64)
         if forming != 1 {
-            return Error(())
+            return Error("foreign module \(name) is formed by \(forming) files")
         }
         let symbols = text(mut r)?
-        if !symbol_prefix(symbols) {
-            return Error(())
+        let code = number(mut r, 3)?
+        if code == 2 {
+            return Error("unsupported Wasm binding revision")
         }
-        for i in 0u64 .. list.len(prefixes) {
-            if prefixes[i] == symbols {
-                return Error(())
+        if code == 0 || !string.is_empty(symbols) {
+            if !symbol_prefix(symbols) || option.is_some(map.get(prefixes, symbols)) {
+                return Error("bad symbol prefix \(quoted(symbols)) of \(name)")
             }
+            map.insert(mut prefixes, take symbols, true)
         }
-        list.push(mut prefixes, take symbols)
-        let code = number(mut r, 1)?
         if code == 0 {
             number(mut r, 2)?
             let rows = count(mut r)?
@@ -586,8 +781,11 @@ fn foreign_modules(
             let mut last = string.new()
             for j in 0u64 .. rows {
                 let target = text(mut r)?
-                if (j > 0 && !before(last, target)) || !target_name(target) {
-                    return Error(())
+                if j > 0 && !before(last, target) {
+                    return Error("archive rows out of order at \(target)")
+                }
+                if !target_name(target) {
+                    return Error("bad target \(quoted(target)) of \(name)")
                 }
                 let path = text(mut r)?
                 admit_path(mut tree, path, ".a")?
@@ -596,13 +794,16 @@ fn foreign_modules(
                 let mut previous = string.new()
                 for l in 0u64 .. libraries {
                     let library = text(mut r)?
-                    if (l > 0 && !before(previous, library))
-                        || !system_library(p, target, library, minimum) {
-                        return Error(())
+                    if l > 0 && !before(previous, library) {
+                        return Error("system libraries out of order at \(library)")
                     }
+                    system_library(p, target, library, minimum, name)?
                     previous = take library
                 }
-                pinned(mut r, pin)?
+                if !pinned(mut r, pin)? {
+                    return Error("archive \(quoted(path)) of \(name) for \(target) does not match its pin")
+                }
+                list.push(mut paths, take path)
                 last = take target
             }
         } else {
@@ -610,16 +811,22 @@ fn foreign_modules(
             let path = text(mut r)?
             admit_path(mut tree, path, ".wasm")?
             let pin = digest(mut r)?
-            pinned(mut r, pin)?
+            if !pinned(mut r, pin)? {
+                return Error("module \(quoted(path)) of \(name) does not match its pin")
+            }
+            list.push(mut paths, take path)
             let imports = count(mut r)?
             let mut last = string.new()
             for j in 0u64 .. imports {
                 let namespace = text(mut r)?
                 if j > 0 && !before(last, namespace) {
-                    return Error(())
+                    return Error("import namespaces out of order at \(namespace)")
                 }
                 module(mut r)?
                 last = take namespace
+            }
+            if code == 3 {
+                wasm_binding(mut r)?
             }
         }
         list.push(mut modules, take m)
@@ -628,18 +835,15 @@ fn foreign_modules(
 }
 
 // A framed body whose SHA-256 is the 32 bytes at `pin`.
-fn pinned(mut r: Reader, pin: u64) -> Result[(), ()] {
+fn pinned(mut r: Reader, pin: u64) -> Result[bool, String] {
     let start = frame(mut r)?
-    let len = r.at - start
-    let mut body: Bytes = list.new()
-    list.append(mut body, list.slice(r.data, start, start + len))
-    let d = std.sha256.hash(body)
+    let d = std.sha256.hash(list.slice(r.data, start, r.at))
     for i in 0u64 .. 32 {
         if d[i] != r.data[pin + i] {
-            return Error(())
+            return Ok(false)
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 const ASSET_SUFFIXES: String = ".js .mjs .wasm .css .json .wgsl .woff2 .png .webp .bin"
@@ -660,98 +864,157 @@ fn asset_suffix(path: String) -> Option[String] {
     None
 }
 
-fn assets(mut r: Reader, minimum: Release, mut tree: Map[String, Prefix], total: u64) -> Result[(), ()] {
+fn assets(mut r: Reader, minimum: Release, mut tree: Map[String, Prefix], total: u64) -> Result[List[String], String] {
     let n = count(mut r)?
     if n > ASSET_COUNT {
-        return Error(())
+        return Error("over the limit of 64 assets")
     }
     add_files(total, n)?
+    let mut paths: List[String] = list.new()
     let mut remaining = ASSET_BYTES
     let mut last = string.new()
     for k in 0u64 .. n {
         let path = text(mut r)?
         let Some(suffix) = asset_suffix(path) else {
-            return Error(())
+            return Error("bad path \(quoted(path)): does not end in an admitted asset suffix")
         }
         if !is_local(minimum) && release_before(minimum, Release(major: 0, minor: 6, patch: 0)) {
-            return Error(())
+            return Error("min_hirsel: \(suffix) assets require Hirsel 0.6.0 or later")
         }
         admit_path(mut tree, path, suffix)?
         if k > 0 && !before(last, path) {
-            return Error(())
+            return Error("assets out of order at \(path)")
         }
         let len = count(mut r)?
         if len > remaining {
-            return Error(())
+            return Error("over the limit of 1048576 asset bytes")
         }
         remaining -= len
         raw(mut r, len)?
-        last = take path
+        last = clone(path)
+        list.push(mut paths, take path)
     }
-    Ok(())
+    Ok(take paths)
 }
 
-/// Decode `data` under `p`, or refuse it.
+fn version_text(major: u32, minor: u32, patch: u32, pre: String) -> String {
+    if string.is_empty(pre) {
+        "\(major).\(minor).\(patch)"
+    } else {
+        "\(major).\(minor).\(patch)-\(pre)"
+    }
+}
+
+fn minimum_subject(mut r: Reader) -> Result[String, String] {
+    let name = text(mut r)?
+    let major = small(mut r)?
+    let minor = small(mut r)?
+    let patch = small(mut r)?
+    let pre = text(mut r)?
+    if !registry_name(name) || (!string.is_empty(pre) && !prerelease(pre)) {
+        return Error("invalid package identity")
+    }
+    Ok("\(name)@\(major) \(version_text(major, minor, patch, pre))")
+}
+
 pub fn decode(data: Bytes, p: Policy) -> Result[Archive, ()] {
+    match decode_verified(data, p, "") {
+        Ok(take archive) => Ok(take archive),
+        Error(_) => Error(()),
+    }
+}
+
+/// Decode canonical library bytes with a verified root as the fallback
+/// subject for a release refusal when the identity itself is unreadable.
+pub fn decode_verified(data: Bytes, p: Policy, subject: String) -> Result[Archive, String] {
     if list.len(data) > LIMIT {
-        return Error(())
+        return Error("over the limit of \(LIMIT) bytes")
     }
     let mut r = Reader(data: clone(data), at: 0)
     let version = count(mut r)?
     if version < ENCODING {
-        return Error(())
+        return Error("unknown version \(version)")
     }
     let minimum = Release(major: small(mut r)?, minor: small(mut r)?, patch: small(mut r)?)
     if !is_local(p.running) && release_before(p.running, minimum) {
-        return Error(())
+        let mut label = clone(subject)
+        if version <= 8 {
+            if let Ok(take id) = minimum_subject(mut r) {
+                label = take id
+            }
+        }
+        return Error("\(label) requires Hirsel \(release_text(minimum)) or later; this is Hirsel \(release_text(p.running))\n  this compiler was selected by direct path")
     }
     if version != ENCODING {
-        return Error(())
+        return Error("unknown version \(version)")
     }
     let name = text(mut r)?
-    if !registry_name(name) || is_local(minimum) || release_before(minimum, p.base) {
-        return Error(())
+    if !registry_name(name) {
+        return Error("bad package name \(quoted(name))")
+    }
+    if is_local(minimum) || release_before(minimum, p.base) {
+        return Error("bad minimum \(release_text(minimum))")
     }
     let major = small(mut r)?
-    small(mut r)?
-    small(mut r)?
+    let minor = small(mut r)?
+    let patch = small(mut r)?
     let pre = text(mut r)?
     if !string.is_empty(pre) && !prerelease(pre) {
-        return Error(())
+        return Error("bad version \(quoted(version_text(major, minor, patch, pre)))")
     }
-    if text(mut r)? != "charge-v1" {
-        return Error(())
+    let charge = text(mut r)?
+    if charge != "charge-v1" {
+        return Error("unknown charge policy \(quoted(charge))")
     }
     number(mut r, U64_MAX)?
     number(mut r, U64_MAX)?
     number(mut r, U32_MAX)?
     number(mut r, U64_MAX)?
-    bindings(mut r, p, name, major)?
+    let bindings_start = r.at
+    let bound = bindings(mut r, p, name, major)?
+    let members_start = r.at
     let mut tree: Map[String, Prefix] = map.new()
     let files = count(mut r)?
     if files == 0 {
-        return Error(())
+        return Error("no files")
     }
-    let mut total = add_files(0, files)?
+    let total = add_files(0, files)?
     let mut members: List[Member] = list.new()
     let mut last = string.new()
     for k in 0u64 .. files {
+        let row = r.at
         let path = text(mut r)?
         if k > 0 && !before(last, path) {
-            return Error(())
+            return Error("files out of order at \(path)")
         }
         admit_path(mut tree, path, ".hirsel")?
         let m = module(mut r)?
         let len = count(mut r)?
         let start = raw(mut r, len)?
         last = clone(path)
-        list.push(mut members, Member(path: take path, module: take m, start: start, len: len))
+        list.push(mut members, Member(row: row, path: take path, module: take m, start: start, len: len))
     }
-    let (foreign, after) = foreign_modules(mut r, p, minimum, members, mut tree, total)?
-    total = after
-    assets(mut r, minimum, mut tree, total)?
+    let tail = r.at
+    let mut rows: List[String] = list.new()
+    let (foreign, after) = foreign_modules(mut r, p, minimum, members, mut tree, total, mut rows)?
+    let asset_paths = assets(mut r, minimum, mut tree, after)?
     if r.at != list.len(r.data) {
-        return Error(())
+        return Error("trailing bytes at \(r.at)")
     }
-    Ok(Archive(members: take members, foreign: take foreign))
+    Ok(Archive(
+        name: take name,
+        major: major,
+        minor: minor,
+        patch: patch,
+        pre: take pre,
+        minimum: minimum,
+        bindings_start: bindings_start,
+        bindings: take bound,
+        members_start: members_start,
+        members: take members,
+        tail: tail,
+        foreign: take foreign,
+        rows: take rows,
+        assets: take asset_paths,
+    ))
 }
