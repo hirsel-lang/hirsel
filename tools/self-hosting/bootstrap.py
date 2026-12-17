@@ -94,7 +94,7 @@ def package_units(package):
     return _package_inventory(Path(package))[1]
 
 
-def _package_inventory(package):
+def _package_inventory(package, *, select=None):
     config = package / 'hirsel.hcfg'
     if not config.is_file():
         raise Refused(f'missing input: {config}')
@@ -113,7 +113,9 @@ def _package_inventory(package):
         if (_list(dep_text, 'dependencies') or '').strip():
             raise Refused(f'{dep_config}: a path dependency with dependencies of its own')
         units += [(dep / f, f'{alias}.{u}') for f, u in re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', _list(dep_text, 'sources') or '')]
-    units += [(package / f, u) for f, u in re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', _list(text, 'sources') or '')]
+    for file, unit in re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', _list(text, 'sources') or ''):
+        if select is None or select(file, unit):
+            units.append((package / file, unit))
     if not units:
         raise Refused(f'{config}: no sources')
     missing = [str(path) for path, _ in units if not path.is_file()]
@@ -164,17 +166,18 @@ def guest_producer(package=PACKAGE):
     """Select the closed checker from the compiler inventory, preserving source order."""
     package = Path(package).resolve()
     modules = {'ir', 'types', 'check', 'patterns', 'intrinsic', 'pack_export', 'closed'}
-    text, inventory = _package_inventory(package)
+
+    def selected(file, unit):
+        return unit in modules or (unit == 'standalone' and Path(file).name == 'standalone_sha256.hirsel')
+
+    text, inventory = _package_inventory(package, select=selected)
     sources = []
     for path, unit in inventory:
         if unit.startswith('source.'):
             if path.parent != package.parent / 'hirsel-source':
                 raise Refused(f'unexpected guest source dependency: {path}')
-        elif unit in modules or (unit == 'standalone' and path.name == 'standalone_sha256.hirsel'):
-            if path.parent != package:
-                raise Refused(f'unexpected guest producer path: {path}')
-        else:
-            continue
+        elif path.parent != package:
+            raise Refused(f'unexpected guest producer path: {path}')
         sources.append((path.relative_to(package.parent), unit, path.read_bytes()))
     rows = ''.join(f'        ("{path.relative_to(package.name)}", "{unit}"),\n'
                    for path, unit, _ in sources if not unit.startswith('source.'))

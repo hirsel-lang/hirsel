@@ -198,6 +198,41 @@ class FixturesAndParsersTest(unittest.TestCase):
 
 
 class SeedAndManifestTest(unittest.TestCase):
+    def test_guest_producer_needs_only_its_declared_sources(self):
+        bootstrap = seed.load_bootstrap()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_fake_compiler_root(Path(tmp))
+            package = root / "hirsel-compiler"
+            manifest = package / "hirsel.hcfg"
+            manifest.write_text(manifest.read_text().replace(
+                '        ("liveness.hirsel", "liveness"),',
+                '        ("body.hirsel", "closed"),\n'
+                '        ("standalone.hirsel", "standalone"),\n'
+                '        ("compact.hirsel", "closed"),\n'
+                '        ("standalone_sha256.hirsel", "standalone"),',
+            ))
+            (package / "body.hirsel").write_bytes(b"fn body() {}")
+            compact = package / "compact.hirsel"
+            compact.write_bytes(b"fn compact() { body() }")
+            (package / "standalone_sha256.hirsel").write_bytes(b"fn digest() {}")
+            (package / "main.hirsel").unlink()
+            selected = bootstrap.guest_producer(package)
+            self.assertEqual(selected.units, (
+                ("source.lex", (root / "hirsel-source/lex.hirsel").read_bytes()),
+                ("closed", b"fn body() {}"),
+                ("closed", b"fn compact() { body() }"),
+                ("standalone", b"fn digest() {}"),
+            ))
+            with self.assertRaisesRegex(bootstrap.Refused, "missing input: .*main.hirsel"):
+                bootstrap.package_units(package)
+            compact.unlink()
+            with self.assertRaisesRegex(bootstrap.Refused, "missing input: .*compact.hirsel"):
+                bootstrap.guest_producer(package)
+            staged = root / "staged"
+            shutil.copytree(root / "hirsel-source", staged / "hirsel-source")
+            selected.write_package(staged / package.name)
+            self.assertEqual(bootstrap.guest_producer(staged / package.name).units, selected.units)
+
     def test_seed_verification_requires_external_digest_and_catches_tampering(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
