@@ -327,7 +327,7 @@ impl Install<'_> {
                 resolved
                     .app
                     .content
-                    .publication_input(&capture, &plan, &row.hub, &row.param)
+                    .publication_input(&capture, &resolved.app.plan, &row.hub, &row.param)
                     .map_err(|why| bad(why.to_string()))?;
                 let group = declaration
                     .plan_group(&row.hub)

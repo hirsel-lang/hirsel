@@ -2,7 +2,8 @@ use super::{
     BTreeMap, BTreeSet, Digest, Hash, Output, PermissionOffer, Result, Sha256, capture::Files,
     hash, manifest::Manifests,
 };
-use crate::app::{Capture, CheckedPlan, Fact, Kind};
+use crate::app::{Capture, CheckedPlan, ClassPolicy, Fact, Kind};
+use hirsel_core_ids::launch::ClassFront;
 use hirsel_pkg::{
     package_lock::{self, LockSource, RowKind},
     root_evidence::Submission,
@@ -10,9 +11,23 @@ use hirsel_pkg::{
 use serde::Serialize;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "code")]
+pub enum PublicationCeiling {
+    Published {
+        count: u64,
+        package: String,
+        policy: ClassPolicy,
+        grants: Vec<String>,
+        front: Option<ClassFront>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Publication {
     pub hub: String,
     pub param: String,
+    /// Projected from the class and package already bound in the declaration.
+    pub ceiling: PublicationCeiling,
     pub tree: Hash,
     pub assets: Option<Hash>,
     pub member_key: String,
@@ -67,7 +82,7 @@ pub struct PublicationInput<'a> {
 }
 
 impl super::Portable {
-    /// Rebuild only this publication from the captured closure. The selected
+    /// Rebuild from the captured closure and its plan before site binding. The selected
     /// manager, parameter, member, tree and assets must all agree with D.
     pub fn publication_input(
         &self,
@@ -291,21 +306,22 @@ fn materialize<'a>(
         payload: tree(capture, child, files, &grants)?,
         assets: BTreeMap::new(),
     };
+    let policy = class
+        .class_policy
+        .as_ref()
+        .ok_or("missing publication policy")?;
     let row = Publication {
         hub: child.key.clone(),
         param: child.slot.clone(),
+        ceiling: PublicationCeiling::Published {
+            count: class.publications,
+            package: class.selector.clone(),
+            policy: policy.clone(),
+            grants: ceiling.clone(),
+            front: super::capture::class_front(plan, class).cloned(),
+        },
         tree: hash("hirsel.app-publication.v1", &input.payload),
-        assets: generation(
-            plan,
-            &child.peer,
-            files,
-            class
-                .class_policy
-                .as_ref()
-                .ok_or("missing publication policy")?
-                .asset_bytes,
-            &mut input,
-        )?,
+        assets: generation(plan, &child.peer, files, policy.asset_bytes, &mut input)?,
         member_key: child.peer.clone(),
         permissions: permissions.clone(),
     };

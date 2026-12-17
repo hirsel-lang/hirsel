@@ -13,7 +13,7 @@ mod permissions;
 mod publication;
 mod recipe;
 pub use permissions::{PermissionKind, PermissionOffer, PermissionRecovery};
-pub use publication::{Publication, PublicationInput};
+pub use publication::{Publication, PublicationCeiling, PublicationInput};
 mod wire;
 pub use archive::{Reopened, Signing, is_archive};
 pub use capture::Portable;

@@ -86,6 +86,8 @@ impl Portable {
     pub fn requirements(&self) -> &Requirements {
         &self.requirements
     }
+    /// One checked child per (manager, parameter), ordered by the encoded pair.
+    /// Runtime template identities are assigned only when the manager publishes.
     pub fn publications(&self) -> &[super::Publication] {
         &self.publications
     }
@@ -109,6 +111,18 @@ fn selector(path: &Path) -> Result<String> {
         p => p,
     }
     .to_owned())
+}
+
+pub(super) fn class_front<'a>(
+    plan: &'a CheckedPlan,
+    class: &crate::app::Fact,
+) -> Option<&'a ClassFront> {
+    plan.release
+        .class_fronts
+        .get(&class.key)
+        .or_else(|| plan.own.class_fronts.get(&class.key))
+        .and_then(|m| m.get(&class.slot))
+        .map(|front| &front.ceiling)
 }
 
 fn declarations(
@@ -184,14 +198,8 @@ fn declarations(
                     row.number(n)
                 }
             }
-            let front = plan
-                .release
-                .class_fronts
-                .get(&r.key)
-                .or_else(|| plan.own.class_fronts.get(&r.key))
-                .and_then(|m| m.get(&r.slot));
-            if let Some(front) = front {
-                let (tag, surface, path, origins, wake, admission) = match &front.ceiling {
+            if let Some(front) = class_front(plan, r) {
+                let (tag, surface, path, origins, wake, admission) = match front {
                     ClassFront::WireOnly {
                         surface,
                         path,

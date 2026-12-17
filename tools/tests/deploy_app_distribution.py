@@ -89,13 +89,16 @@ def check_publication(hirsel, work, env):
         'charge: ChargeV1, sources: [], dependencies: [], program: Some(Program(grants: Some([Clock]))))'
     )
     source = checkout / "app.hirsel"
-    original = source.read_text().replace("app.host(a)", "app.local(a)").replace(
-        "app.host(b),",
-        '''app.host(b),
-        app.class(b, "items", app.published(app.template("child", "ceiling"), 3),
+
+    def binding(param, count):
+        return f'''
+        app.class(b, "{param}", app.published(app.template("child", "ceiling"), {count}),
             app.ClassPolicy(children: 2, memory: 4096, retire: app.Keep, room: app.Process,
                 fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),
-        app.publication(b, "items", a),''',
+        app.publication(b, "{param}", a),'''
+
+    original = source.read_text().replace("app.host(a)", "app.local(a)").replace(
+        "app.host(b),", "app.host(b)," + binding("items", 3),
     )
 
     def packed(name, refusal=None):
@@ -109,6 +112,13 @@ def check_publication(hirsel, work, env):
         [publication] = result["publications"]
         assert publication["hub"] == "worker" and publication["param"] == "items"
         assert publication["member_key"] == "api"
+        ceiling = publication["ceiling"]
+        assert (ceiling["code"], ceiling["count"], ceiling["package"]) == ("Published", 3, "ceiling")
+        assert ceiling["grants"] == ["Clock"] and ceiling["front"] is None
+        assert ceiling["policy"] == {
+            "children": 2, "memory": 4096, "retire": "Keep", "room": "Process",
+            "fork": False, "origin": None, "asset_bytes": 0, "net_allowances": None, "delegation": None,
+        }
         assert publication["permissions"] == result["permissions"]["api"]
         assert publication["assets"] is None
         assert report["result"]["declarations"] == result["declarations"]
@@ -173,6 +183,20 @@ fn check(_context: runner.PermissionContext, _offer: runner.PermissionOffer, _ar
         assert original.count(old) == 1
         source.write_text(original.replace(old, new))
         packed("refused", refusal)
+
+    # The encoded parameter "z" sorts before "items" even though it was declared last.
+    child.write_text(registered)
+    manager.write_text(manager.read_text().replace("main(items:", "main(z: places.Places, items:"))
+    source.write_text(original.replace(binding("items", 3), binding("items", 3) + binding("z", 7)))
+    pair = work / "pair.hpkg"
+    run_json(hirsel, env, "pack", source, "--offline", "-o", pair, "--json")
+    rows = run_json(hirsel, env, "inspect", pair, "--offline", "--json")["result"]["publications"]
+    assert [(r["hub"], r["param"], r["member_key"], r["ceiling"]["count"]) for r in rows] == [
+        ("worker", "z", "api", 7), ("worker", "items", "api", 3),
+    ]
+    assert rows[0]["tree"] == rows[1]["tree"] == tree
+    ambiguous = run_json(hirsel, env, "inspect", pair, "--member", "api", "--offline", "--json", expected_code=2)
+    assert "ambiguous publication member" in str(ambiguous)
 
 
 def counter_bindings(registration, member):
