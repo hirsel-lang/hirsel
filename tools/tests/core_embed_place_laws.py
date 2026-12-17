@@ -30,6 +30,7 @@ from tools.tests._support.harness import extract_header_v4, free_port as alloc_f
 ROOT = Path(__file__).resolve().parents[2]
 PLACE_DIR = ROOT / "crates/hirsel-core-rt/testdata/embed_place"
 HOST_C = ROOT / "crates/hirsel-core-rt/testdata/embed_place_host.c"
+OWNER = bytes(range(1, 17)).hex()
 
 
 def parse_kv(stdout: str) -> dict:
@@ -60,7 +61,7 @@ def ws_connect(port: int, timeout: float = 10.0) -> socket.socket:
         f"Sec-WebSocket-Key: {key}\r\n"
         f"Sec-WebSocket-Version: 13\r\n"
         f"Sec-WebSocket-Protocol: hirsel.17\r\n"
-        f"Authorization: Bearer {bytes(range(1, 17)).hex()}\r\n\r\n"
+        f"Authorization: Bearer {OWNER}\r\n\r\n"
     )
     sock.sendall(req.encode("ascii"))
     buf = b""
@@ -227,12 +228,16 @@ def skip_covers(payload: bytes, off: int) -> int:
     return off
 
 
-def recv_batch_outcome(sock: socket.socket) -> str:
+def recv_batch(sock: socket.socket) -> bytes:
     while True:
         payload = ws_recv_binary(sock)
         (tag,) = struct.unpack_from("<I", payload)
         if tag != 13:  # Credit may be written before the Batch.
-            return extract_first_outcome_from_batch(payload).hex()
+            return payload
+
+
+def recv_batch_outcome(sock: socket.socket) -> str:
+    return extract_first_outcome_from_batch(recv_batch(sock)).hex()
 
 
 COMPILER = None
@@ -541,6 +546,57 @@ class EmbedRealPlaceLaws(unittest.TestCase):
         out_rel = self._run_host("m4-refused", store, bad_rel_grants, bases_a, extra_env=bogus_env)
         self.assertIn("SecretSource", out_rel)
 
+    def _check_query_clients(self, port, version):
+        endpoint = ["--url", f"ws://127.0.0.1:{port}/hirsel", "--credential-env", "ITEMS_TOKEN"]
+        entry = "main/list_items"
+        uri = f"hirsel://place/{entry}"
+        resource = {"uri": uri, "name": entry, "mimeType": "application/json"}
+        expected = {
+            "tag": "Cut", "version": version, "complete": True, "basis": "live", "value": None,
+            "slots": [{"name": "items", "kind": "table", "disclosed": False}],
+            "coverage": [{"slot": "items", "tag": "Opaque"}],
+            "retention": {"tag": "cached"},
+            "rows": [{"slot": "items", "key": struct.pack(">Q", 100).hex(),
+                      "value": {"tag": "Some", "value": b"diff-hello".hex()}}],
+        }
+        protocol = "2025-06-18"
+        messages = [
+            {"id": 1, "method": "initialize", "params": {
+                "protocolVersion": protocol, "capabilities": {}, "clientInfo": {"name": "items", "version": "1"},
+            }},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "resources/list", "params": {}},
+            {"id": 3, "method": "resources/read", "params": {"uri": uri}},
+        ]
+        requests = "".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in messages)
+        refused = "the server closed the session with code 1008"
+        for token in (OWNER, bytes(range(2, 18)).hex()):
+            env = os.environ | {"ITEMS_TOKEN": token.encode().hex()}
+            mcp = subprocess.run([self.compiler, "mcp", *endpoint], env=env, input=requests,
+                                 capture_output=True, text=True)
+            self.assertEqual(mcp.returncode, 0, mcp.stderr)
+            init, listing, read = map(json.loads, mcp.stdout.splitlines())
+            self.assertEqual(init["id"], 1)
+            self.assertEqual(init["result"]["protocolVersion"], protocol)
+            self.assertEqual(listing["id"], 2)
+            self.assertIn(resource, listing["result"]["resources"])
+            self.assertEqual(read["id"], 3)
+            call = subprocess.run([self.compiler, "call", *endpoint, "--", entry], env=env,
+                                  capture_output=True, text=True)
+            if token == OWNER:
+                self.assertIn("result", read, read)
+                content, = read["result"]["contents"]
+                self.assertEqual(content["uri"], uri)
+                self.assertEqual(json.loads(content["text"]), expected)
+                self.assertEqual(call.returncode, 0, call.stderr)
+                self.assertEqual(json.loads(call.stdout), expected)
+            else:
+                self.assertEqual(read, {"jsonrpc": "2.0", "id": 3,
+                                        "error": {"code": -32603, "message": refused}})
+                self.assertEqual(call.returncode, 2, call.stderr)
+                self.assertIn(refused, call.stderr)
+                self.assertEqual(call.stdout, "")
+
     def test_differential_embed_abi_vs_standalone_websocket_outcome_bytes(self):
         base = self.dir / "diff"
         embed_store = base / "embed_store"
@@ -556,7 +612,12 @@ class EmbedRealPlaceLaws(unittest.TestCase):
 
         out_embed = self._run_host("diff-embed", embed_store, grants, bases)
         kv_embed = parse_kv(out_embed)
+        ws_put, ws_get100, ws_get999 = self._standalone_outcomes()
+        self.assertEqual(kv_embed["diff_put100"], ws_put)
+        self.assertEqual(kv_embed["diff_get100"], ws_get100)
+        self.assertEqual(kv_embed["diff_get999"], ws_get999)
 
+    def _standalone_outcomes(self):
         port = alloc_free_port()
         proc = subprocess.Popen(
             [str(self.standalone_exe), str(port)],
@@ -584,16 +645,16 @@ class EmbedRealPlaceLaws(unittest.TestCase):
                 ws_get100 = recv_batch_outcome(sock)
 
                 ws_send_binary(sock, enc_call(now_ms, 1, 2, 1, 5000, args_get999))
-                ws_get999 = recv_batch_outcome(sock)
+                last_batch = recv_batch(sock)
+                ws_get999 = extract_first_outcome_from_batch(last_batch).hex()
 
                 self.assertTrue(ws_put.startswith("00000000"), f"put not Returned: {ws_put}")
                 self.assertIn("646966662d68656c6c6f", ws_get100)  # "diff-hello"
                 self.assertEqual(ws_get999, "00000000080000000000000000000000")
-                self.assertEqual(kv_embed["diff_put100"], ws_put)
-                self.assertEqual(kv_embed["diff_get100"], ws_get100)
-                self.assertEqual(kv_embed["diff_get999"], ws_get999)
             finally:
                 sock.close()
+            version, = struct.unpack_from("<Q", last_batch, 4)
+            self._check_query_clients(port, version)
             front = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
             try:
                 front.request("GET", "/hirsel/manifest.json")
@@ -611,6 +672,7 @@ class EmbedRealPlaceLaws(unittest.TestCase):
                 self.assertEqual(live, self.manifest)
             finally:
                 front.close()
+            return ws_put, ws_get100, ws_get999
         finally:
             proc.terminate()
             try:
