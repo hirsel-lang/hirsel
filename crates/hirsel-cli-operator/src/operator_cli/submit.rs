@@ -323,6 +323,14 @@ fn submit(
     req: Request<O>,
     env: &mut Envelope,
 ) -> Result<(), Failure> {
+    if hirsel_cli_launcher::operator_cli::store_process::is_recording_or_replaying()
+        && !req.options.contains(&O::Offline)
+    {
+        return Err(Failure::input(
+            "recording",
+            "live deployment is unavailable during recording or replay",
+        ));
+    }
     let (mut context, mut name, mut request, mut wait) = (None, None, None, None);
     let mut revision: Option<String> = None;
     let is_rollback = req.command.name == "rollback";
@@ -592,8 +600,7 @@ fn submit(
             let live = if offline {
                 None
             } else {
-                let request =
-                    super::request_id(request).map_err(|e| Failure::input("request-id", e))?;
+                let request = super::receipt::fleet::approved_request(approve.as_ref(), request)?;
                 if context.as_deref() == Some("dev") {
                     return Err(Failure::input(
                         "context",

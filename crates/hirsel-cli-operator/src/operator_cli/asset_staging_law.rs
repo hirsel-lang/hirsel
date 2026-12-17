@@ -490,7 +490,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
                 }
             })
             .collect();
-        let revision = vec![0x55; 32];
+        let revision = crate::operator_cli::receipt::fleet::revision(authority, &plan);
         write_ans(&mut s, Answer::StackSaved(revision.clone()));
         let (mut s, req) = accept_pinned(&listener);
         assert_eq!(req, Ask::StackStatus(revision.clone()));
@@ -623,15 +623,11 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
 
     let generation = server.join().unwrap();
     let operations = hirsel_cli_launcher::operator_cli::receipt::operations_dir().unwrap();
-    let receipt = fs::read_to_string(
-        fs::read_dir(operations)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path(),
-    )
-    .unwrap();
+    let request = env.operation.as_ref().unwrap()["children"][0]["request"]
+        .as_str()
+        .unwrap();
+    let path = operations.join(format!("host-{authority:032x}-{request}.json"));
+    let receipt = fs::read_to_string(path).unwrap();
     assert!(!receipt.contains("operator-packages"));
     let receipt: super::receipt::Receipt = serde_json::from_str(&receipt).unwrap();
     assert_eq!(receipt.inputs.code.as_deref(), Some(code_dir.as_path()));

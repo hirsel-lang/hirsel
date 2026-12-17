@@ -446,7 +446,7 @@ fn deploy_already_at_single_and_mixed_stack() {
         let Ask::StackSave(plan) = req else {
             panic!("expected StackSave, got {req:?}");
         };
-        let rev_hash = vec![0x55; 32];
+        let rev_hash = crate::operator_cli::receipt::fleet::revision(authority, &plan);
         let receipts: Vec<StackReceipt> = plan
             .roots
             .iter()

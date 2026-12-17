@@ -5,7 +5,10 @@ use super::{
     conversation::{Exchange, locate},
     decision::{self, DeployApprove},
     finite::{Envelope, Failure},
-    receipt::{Inputs, Location, Receipt, digest},
+    receipt::{
+        Inputs, Location, Receipt, digest,
+        fleet::{self, Parent, Review},
+    },
     submit::save_intent,
     wait::Wait,
 };
@@ -120,6 +123,19 @@ pub(super) fn submit(
         }
         stack_name = install.stack_name();
     }
+    let prior_parent = Parent::load(request)?;
+    let approved = fleet::approval(approve)?;
+    let issued = prior_parent
+        .as_ref()
+        .map(Parent::issued)
+        .transpose()?
+        .unwrap_or(false);
+    if approved.is_some() && prior_parent.is_none() {
+        return Err(Failure::input(
+            "request-id",
+            "OutcomeUnknown: missing reviewed parent operation",
+        ));
+    }
     let mut retained = retained_members(&declaration, target, authority, wait)?;
     let mut children = Vec::new();
     let mut roots = Vec::new();
@@ -134,13 +150,18 @@ pub(super) fn submit(
         let job = group.job;
         desired = Some(hex::encode(&group.desired_digest));
         let dependencies = group.dependencies.clone();
-        let mut hasher = Sha256::new();
-        hasher.update(b"hirsel.stack.child.v1");
-        hasher.update(request);
-        hasher.update(&physical);
-        let id = hasher.finalize()[..16].to_vec();
+        let id = match &prior_parent {
+            Some(parent) => parent.child_id(authority, prepared_roots.len(), &physical)?,
+            None => super::request_id(None).map_err(|e| Failure::input("request-id", e))?,
+        };
         let loc = Location::new(authority, &id)?;
         let prior = loc.read()?;
+        if prior_parent.is_some() && prior.is_none() && !retained.contains_key(&physical) {
+            return Err(Failure::input(
+                "receipt",
+                "OutcomeUnknown: missing original child receipt",
+            ));
+        }
         let mut inputs = inputs.clone();
         inputs.member = Some(name.into());
         let prepared = inputs.prepare(
@@ -160,11 +181,13 @@ pub(super) fn submit(
             job,
         ));
     }
-    let mut observed = Vec::new();
+    // Recipe verification and capture are local work. No host reply is pending.
+    wait.map(Wait::restart).transpose()?;
+    let mut receipts = Vec::new();
     for (name, prior, inputs, prepared, loc, id, dependencies, job) in prepared_roots {
         let subject = match prior {
-            Some(r) => r.precondition()?,
-            None => match target.query(authority, &Ask::ObserveGroup(name.clone()), wait)? {
+            Some(r) if issued || distributed => r.precondition()?,
+            _ => match target.query(authority, &Ask::ObserveGroup(name.clone()), wait)? {
                 Answer::Precondition(p) if p.name == name => p,
                 Answer::Error(c, v) => return Err(Failure::authority(c, v)),
                 _ => return Err(Failure::damaged("expected matching group precondition")),
@@ -176,10 +199,6 @@ pub(super) fn submit(
         {
             return Err(super::repair::untrusted_author());
         }
-        observed.push((name, subject, inputs, prepared, loc, id, dependencies, job));
-    }
-    before_effects()?;
-    for (name, subject, inputs, prepared, loc, id, dependencies, job) in observed {
         if let Some((request, root)) = retained.remove(&name) {
             let loc = Location::new(authority, &request)?;
             let ask = Ask::decode(&root.begin).map_err(Failure::io)?;
@@ -187,17 +206,28 @@ pub(super) fn submit(
             children.push((name, request, loc, ask, None, None));
             continue;
         }
-        let ask = save_intent(
-            &loc,
+        let pre = hex::encode(&subject.encode());
+        let input_digest = digest(&prepared.input);
+        let ask = super::submit::intent(
             &id,
             subject,
-            inputs,
             prepared.registration,
             prepared.input,
             prepared.approvals,
-            plan && !distributed,
+            false,
         )?;
-        roots.push(stack_root(&ask, dependencies, job));
+        let root = stack_root(&ask, dependencies, job);
+        receipts.push((
+            children.len(),
+            Receipt {
+                id: loc.id.clone(),
+                intent_digest: hex::encode(&root.intent_digest),
+                input_digest,
+                subject: pre,
+                inputs,
+            },
+        ));
+        roots.push(root);
         children.push((
             name.to_owned(),
             id,
@@ -217,13 +247,39 @@ pub(super) fn submit(
     env.set_target(json!(target));
     env.set_operation(json!({"kind":"stack","request_id":hex::encode(request)}));
     fits_frame(&revision)?;
+    let mut review = Review::new(request);
+    review.stack(authority, &bounds, &revision)?;
+    let parent = review.finish();
+    if let Some(reply) = &approved {
+        parent.approve(reply, &revision.name, desired.as_deref())?;
+    }
+    if prior_parent.as_ref().is_some_and(|p| p != &parent) {
+        return Err(Failure::input(
+            "request-id",
+            "StalePlan: parent already names a different release",
+        ));
+    }
+    env.operation_mut()["children"] = json!(parent.children());
+    env.operation_mut()["review_digest"] = json!(parent.review_digest);
+    before_effects()?;
+    for (index, receipt) in receipts {
+        children[index].2.save(&receipt)?;
+    }
+    if plan {
+        parent.record(true)?;
+        env.set_outcome("Planned", super::finite::Effect::None);
+        env.set_result(json!({"review_digest":parent.review_digest,"desired_digest":desired,"stack":revision.name}));
+        if !distributed {
+            return Ok(());
+        }
+    }
     if let Some(decision) =
         revision.installation_decision((authority >> 64) as u64, authority as u64)
     {
         let install = revision.installation.as_ref().unwrap();
         if plan {
             env.set_outcome("Planned", super::finite::Effect::None);
-            env.set_result(json!({"installation_decision":hex::encode(&decision), "install_id":hex::encode(&install.install_id), "previous":revision.previous.as_deref().map(hex::encode), "members":install.members,"stack":revision.name,"desired_digest":desired}));
+            env.set_result(json!({"review_digest":parent.review_digest,"installation_decision":hex::encode(&decision), "install_id":hex::encode(&install.install_id), "previous":revision.previous.as_deref().map(hex::encode), "members":install.members,"stack":revision.name,"desired_digest":desired}));
             return Ok(());
         }
         let stage = hirsel_core_driver::app::distribution::review_digest(
@@ -240,78 +296,123 @@ pub(super) fn submit(
             ));
         }
     }
+    let expected = fleet::revision(authority, &revision);
+    let resume = parent.record(false)?;
+    // The deploy idle window starts after the local durability barrier.
+    wait.map(Wait::restart).transpose()?;
     env.outcome.effect = super::finite::Effect::Possible;
     eprintln!("stack request {}", hex::encode(request));
-    let digest = match target.query(authority, &Ask::StackSave(revision), wait)? {
-        Answer::AlreadyAt {
-            recipe,
-            desired_digest,
-        } => {
-            let desired_hex = hex::encode(&desired_digest);
-            let recipe_hex = hex::encode(&recipe);
-            let mut results = Vec::with_capacity(children.len());
-            for (name, _, loc, ask, _, _) in children {
-                let member_recipe = match &ask {
-                    Ask::Begin(_, _, crate::operator::BeginInput::Attested(r), ..)
-                    | Ask::Begin(_, _, crate::operator::BeginInput::Publication(r), ..) => {
-                        hex::encode(r)
-                    }
-                    _ => recipe_hex.clone(),
-                };
-                env.text
-                    .push(format!("{name}: already at recipe {member_recipe}"));
-                results.push(json!({
-                    "group": name,
-                    "operation": loc.id,
-                    "outcome": {"kind": "AlreadyAt", "effect": "none"},
-                    "result": {
-                        "already_at": true,
-                        "recipe": member_recipe,
-                    },
-                }));
+    env.operation_mut()["revision"] = json!(hex::encode(&expected));
+    env.operation_mut()["reconciling"] = json!(resume);
+    let reconciled = if resume {
+        match target.query(authority, &Ask::StackStatus(expected.clone()), wait)? {
+            Answer::StackStatus(hash, true, rows)
+                if hash == expected && rows.len() == children.len() =>
+            {
+                Some(rows)
             }
-            env.exit = 0;
-            env.exit_class = super::finite::ExitClass::Ok;
-            env.error = None;
-            env.set_outcome("AlreadyAt", super::finite::Effect::None);
-            env.set_result(json!({
-                "already_at": true,
-                "desired_digest": desired_hex,
-                "recipe": (!recipe.is_empty()).then_some(recipe_hex),
-                "roots": results,
-            }));
-            return Ok(());
+            Answer::Error(crate::operator::Class::UnknownRequest, _) => None,
+            Answer::Error(c, v) => return Err(Failure::authority(c, v)),
+            _ => {
+                return Err(Failure::damaged(
+                    "expected the original current stack revision",
+                ));
+            }
         }
-        Answer::StackSaved(hash) if hash.len() == 32 => hash,
-        Answer::Error(c, v) => {
-            env.outcome.effect = super::finite::Effect::None;
-            return Err(Failure::authority(c, v));
-        }
-        _ => return Err(Failure::damaged("expected stack revision digest")),
+    } else {
+        None
     };
-    env.operation_mut()["revision"] = json!(hex::encode(&digest));
-    let status = match target.query(authority, &Ask::StackStatus(digest.clone()), wait)? {
-        Answer::StackStatus(hash, true, rows) if hash == digest && rows.len() == children.len() => {
-            rows
-        }
-        Answer::Error(c, v) => return Err(Failure::authority(c, v)),
-        _ => return Err(Failure::damaged("expected the current stack revision")),
+    let (digest, status) = if let Some(rows) = reconciled {
+        (expected, rows)
+    } else {
+        let digest = match target.query(authority, &Ask::StackSave(revision), wait)? {
+            Answer::AlreadyAt {
+                recipe,
+                desired_digest,
+            } => {
+                let desired_hex = hex::encode(&desired_digest);
+                let recipe_hex = hex::encode(&recipe);
+                let mut results = Vec::with_capacity(children.len());
+                for (name, _, loc, ask, _, _) in children {
+                    let member_recipe = match &ask {
+                        Ask::Begin(_, _, crate::operator::BeginInput::Attested(r), ..)
+                        | Ask::Begin(_, _, crate::operator::BeginInput::Publication(r), ..) => {
+                            hex::encode(r)
+                        }
+                        _ => recipe_hex.clone(),
+                    };
+                    env.text
+                        .push(format!("{name}: already at recipe {member_recipe}"));
+                    results.push(json!({
+                        "group": name,
+                        "operation": loc.id,
+                        "outcome": {"kind": "AlreadyAt", "effect": "none"},
+                        "result": {
+                            "already_at": true,
+                            "recipe": member_recipe,
+                        },
+                    }));
+                }
+                env.exit = 0;
+                env.exit_class = super::finite::ExitClass::Ok;
+                env.error = None;
+                env.set_outcome("AlreadyAt", super::finite::Effect::None);
+                env.set_result(json!({
+                    "already_at": true,
+                    "desired_digest": desired_hex,
+                    "recipe": (!recipe.is_empty()).then_some(recipe_hex),
+                    "roots": results,
+                }));
+                return Ok(());
+            }
+            Answer::StackSaved(hash) if hash == expected => hash,
+            Answer::Error(c, v) => {
+                env.outcome.effect = super::finite::Effect::None;
+                return Err(Failure::authority(c, v));
+            }
+            _ => return Err(Failure::damaged("expected stack revision digest")),
+        };
+
+        let status = match target.query(authority, &Ask::StackStatus(digest.clone()), wait)? {
+            Answer::StackStatus(hash, true, rows)
+                if hash == digest && rows.len() == children.len() =>
+            {
+                rows
+            }
+            Answer::Error(c, v) => return Err(Failure::authority(c, v)),
+            _ => return Err(Failure::damaged("expected the current stack revision")),
+        };
+        (digest, status)
     };
-    let mut results = Vec::new();
-    for ((_, id, loc, ask, upload, assets), row) in children.into_iter().zip(status) {
-        if row.request != id || row.intent_digest != Sha256::digest(ask.encode()).as_slice() {
+    // Validate the entire answer before any root can be submitted.
+    for (intent, row) in parent.children().iter().zip(&status) {
+        if row.name != intent.group
+            || hex::encode(&row.request) != intent.request
+            || hex::encode(&row.intent_digest) != intent.intent_digest
+        {
             return Err(Failure::damaged(
                 "stack receipt differs from the saved intent",
             ));
         }
-        if distributed && matches!(row.phase, Some(crate::operator::Phase::Installed(..))) {
-            results.push(json!({"group":row.name,"operation":loc.id,"outcome":{"kind":"Installed","effect":"none"}}));
+    }
+    env.set_result(json!({"desired_digest":desired,"revision":hex::encode(&digest),"roots":[]}));
+    for ((_, id, loc, ask, upload, assets), row) in children.into_iter().zip(status) {
+        if let Some(crate::operator::Phase::Installed(activation, assembly, report)) = &row.phase {
+            let failed = matches!(report.pause, crate::operator::Pause::StartFailed(_));
+            if failed {
+                env.exit = 1;
+            }
+            env.result_mut()["roots"].as_array_mut().unwrap().push(json!({
+                "group":row.name,"operation":loc.id,
+                "outcome":{"kind":if failed {"Failed"} else {"Installed"},"effect":"none"},
+                "result":{"phase":"installed","activation":activation.to_string(),"assembly":hex::encode(assembly),"report":super::report_json(report)}
+            }));
             continue;
         }
         loc.announce()?;
         if !row.blocked.is_empty() && row.phase.is_none() {
-            results.push(json!({"group":row.name,"operation":loc.id,"blocked":row.blocked.iter().map(|d|&d.group).collect::<Vec<_>>()}));
-            if !plan {
+            env.result_mut()["roots"].as_array_mut().unwrap().push(json!({"group":row.name,"operation":loc.id,"blocked":row.blocked.iter().map(|d|&d.group).collect::<Vec<_>>()}));
+            if env.exit == 0 {
                 env.exit = 75;
             }
             continue;
@@ -330,7 +431,7 @@ pub(super) fn submit(
             plan,
         }
         .run(&ask, &mut child)?;
-        if let Some(approve) = approve {
+        if let Some(approve) = approve.filter(|_| approved.is_none()) {
             decision::auto_approve(
                 target,
                 authority,
@@ -355,12 +456,16 @@ pub(super) fn submit(
         }
         env.diagnostics.extend(child.inner.diagnostics);
         env.next.extend(child.inner.next);
-        results.push(json!({"group":row.name,"operation":loc.id,"outcome":child.inner.outcome,"result":child.inner.result}));
+        env.result_mut()["roots"].as_array_mut().unwrap().push(json!({"group":row.name,"operation":loc.id,"outcome":child.inner.outcome,"result":child.inner.result}));
     }
-    env.set_result(
-        json!({"desired_digest":desired,"revision":hex::encode(&digest),"roots":results}),
+    env.set_outcome(
+        "StackSaved",
+        if env.exit == 0 {
+            super::finite::Effect::Committed
+        } else {
+            super::finite::Effect::Partial
+        },
     );
-    env.set_outcome("StackSaved", super::finite::Effect::Committed);
     Ok(())
 }
 

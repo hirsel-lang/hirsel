@@ -474,7 +474,10 @@ fn dogfood_stack_over_frame_uploads_recipes_on_demand() {
                 }
             })
             .collect();
-        let revision = vec![0x55; 32];
+        let revision = crate::operator_cli::receipt::fleet::revision(
+            (u128::from(host.hi) << 64) | u128::from(host.lo),
+            &plan,
+        );
         MockHost::write_ans(&mut socket, Answer::StackSaved(revision.clone()));
         let (mut socket, ask, size) = host.accept();
         sent += size;
@@ -737,3 +740,6 @@ fn explicit_package_store_binds_review_and_staging_without_default_fallback() {
     assert!(err.contains("APP-PACKAGE") && err.contains("lock"), "{err}");
     assert_eq!(fs::read(&lock).unwrap(), b"invalid");
 }
+
+#[path = "fleet_stack_laws.rs"]
+mod fleet_laws;

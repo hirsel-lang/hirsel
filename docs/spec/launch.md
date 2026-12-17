@@ -2136,6 +2136,33 @@ group operations and their dependency graph. Each root names the original canoni
 Register request and its SHA-256 intent digest. A class child still has its class identity and
 enters through its Hub's Places grant. A stack cannot list it as a root.
 
+A live App Stack preview reads the pinned Catalog's bounds and group
+preconditions. It stops before `StackSave`, Begin, Register or upload. The
+operator saves the parent and child intents privately for later approval.
+The review digest is SHA-256 over the operator codec for the string
+`hirsel.operator.stack.review.v1`, Bounds with the local state path cleared,
+then the Catalog StoreId (high and low u64) and ordered StackPlan. For this
+digest alone, clear the installation decision, zero each 16-byte child
+request in the inner Ask and recompute its intent digest. This binds the
+target, limits, group precondition, registration, grants, captured artifacts,
+roles and dependencies independently of the connection or fresh request IDs.
+The saved operation separately binds the actual requests and inner Ask
+digests. The review authorizes submission of exactly this Stack. Each later
+held decision still needs its own review.
+
+Before first submission the operator durably publishes a private parent map
+and a dispatch marker under the parent request. Each new root or job receives
+a fresh 16-byte request. The map binds its role, operation kind, Catalog,
+group, full predecessor, input and intent digests. A retained installation
+member keeps its existing committed identity. A conflicting map, missing
+child receipt or orphaned marker prevents dispatch. On resume the operator
+queries the pinned `StackStatus` for the expected revision first. Only an
+explicit unknown revision permits resubmission of the original Stack.
+Check every ordered receipt against its group, request and exact intent
+before dispatching any child. Report installed children without submitting
+them again. A held sibling leaves the operation partial. A Stack receipt
+alone proves neither a remote placement nor live origin authority.
+
 On the Operator socket, `StackSave` compares the supplied predecessor revision with the
 catalog's current revision for the stack name. The catalog checks the child preconditions,
 unique names and request IDs, dependency types and acyclicity, listener and hostname

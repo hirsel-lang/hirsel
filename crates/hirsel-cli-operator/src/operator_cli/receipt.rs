@@ -55,23 +55,9 @@ impl Location {
         })
     }
     pub fn read(&self) -> Result<Option<Receipt>, Failure> {
-        let mut opts = fs::OpenOptions::new();
-        let file = match opts
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Failure::io(e)),
+        let Some(file) = private_file(&self.path)? else {
+            return Ok(None);
         };
-        let meta = file.metadata().map_err(Failure::io)?;
-        if !meta.is_file()
-            || meta.uid() != crate::operator::operator_uid()
-            || meta.mode() & 0o077 != 0
-        {
-            return Err(Failure::input("receipt", "untrusted intent receipt"));
-        }
         let r: Receipt = serde_json::from_reader(file).map_err(|e| Failure::input("receipt", e))?;
         if self.id != r.id {
             return Err(Failure::input(
@@ -156,3 +142,24 @@ impl Receipt {
             .ok_or_else(|| Failure::input("receipt", "invalid stored precondition"))
     }
 }
+
+fn private_file(path: &std::path::Path) -> Result<Option<fs::File>, Failure> {
+    let mut opts = fs::OpenOptions::new();
+    let file = match opts
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Failure::io(e)),
+    };
+    let meta = file.metadata().map_err(Failure::io)?;
+    if !meta.is_file() || meta.uid() != crate::operator::operator_uid() || meta.mode() & 0o077 != 0
+    {
+        return Err(Failure::input("receipt", "untrusted intent receipt"));
+    }
+    Ok(Some(file))
+}
+
+pub(super) mod fleet;

@@ -136,7 +136,7 @@ pub(crate) fn attach_rights(
     })
 }
 
-pub(crate) fn is_recording_or_replaying() -> bool {
+pub fn is_recording_or_replaying() -> bool {
     std::env::var_os("HIRSEL_RECORD").is_some()
         || std::env::var_os("HIRSEL_RECORD_ID").is_some()
         || std::env::var_os("HIRSEL_REPLAY").is_some()
