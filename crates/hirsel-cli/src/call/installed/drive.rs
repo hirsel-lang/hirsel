@@ -58,7 +58,10 @@ impl Session {
             return Ok((None, Vec::new()));
         }
         let selections = entries.values().map(|(s, _)| s.clone()).collect::<Vec<_>>();
-        let grant = start(&host, &selections)?;
+        let journal = journal::Calls::open(authority)?;
+        let grant = open_session(&journal, random::<16>()?, &selections, |question| {
+            ask(&host, question)
+        })?;
         let session = Self {
             host: Mutex::new(host),
             grant,

@@ -368,8 +368,12 @@ additional access. MCP accepts at most one selection per entry.
 A changed installation, birth, activation or offer requires a fresh selection.
 
 For a recovered transaction, keep the same `--request-id` (32 hex digits)
-when retrying an interrupted call while the session is live. The original
-selection and arguments recover the same request. Changing either conflicts.
+when retrying an interrupted call while the session is live. Before sending
+a consent edit, the CLI saves the grant, edit and set IDs, expected revision
+and exact selections. After a lost edit reply it replays that edit and
+checks the current consent before use. Before issuance it saves the exact
+call intent. The original selection and arguments recover the same request
+after a lost issue reply. Changing either after issuance conflicts.
 Removing and later approving the selection again does not revive that request.
 
 ### Publication input

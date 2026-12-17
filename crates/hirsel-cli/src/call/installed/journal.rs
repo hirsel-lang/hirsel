@@ -1,5 +1,5 @@
 //! Preserve the exact pinned issuer request before issue and its receipt before dispatch.
-use super::{AppGrant, AppSelection, Ask, Error, Wire, hex};
+use super::{AppConsentEdit, AppGrant, AppSelection, Ask, Error, Wire, hex};
 use hirsel_cli_launcher::operator_cli::receipt::{operations_dir, persist};
 use hirsel_sdk::app::{Id, Intent, Journal, Record};
 use std::io;
@@ -64,6 +64,37 @@ impl Calls {
             self.authority,
             hex::encode(&id)
         ))
+    }
+    pub(super) fn consent(&self, id: Id) -> Result<Option<(AppGrant, AppConsentEdit)>, Error> {
+        let Some((saved, record)) = read::<(Id, String)>(&self.path(id).with_extension("consent"))?
+        else {
+            return Ok(None);
+        };
+        let bytes = hex::decode(&record).ok_or("damaged App consent")?;
+        match Ask::decode(&bytes)? {
+            Ask::AppConsentEdit(grant, edit)
+                if saved == id
+                    && edit.expected == 0
+                    && edit.edit.len() == 16
+                    && edit.set.len() == 16 =>
+            {
+                Ok(Some((grant, edit)))
+            }
+            _ => Err("damaged App consent".into()),
+        }
+    }
+    pub(super) fn save_consent(
+        &self,
+        id: Id,
+        grant: &AppGrant,
+        edit: &AppConsentEdit,
+    ) -> Result<(), Error> {
+        let ask = Ask::AppConsentEdit(grant.clone(), edit.clone());
+        persist(
+            &self.path(id).with_extension("consent"),
+            &(id, hex::encode(&ask.encode())),
+        )?;
+        Ok(())
     }
     fn saved(&self, id: Id) -> Result<Option<Call>, Error> {
         let Some(record) = read::<String>(&self.path(id))? else {

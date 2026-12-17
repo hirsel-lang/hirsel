@@ -61,38 +61,62 @@ fn approved<'a>(
     Ok((selection, offer))
 }
 
-fn start(host: &Target, selections: &[AppSelection]) -> Result<AppGrant, Error> {
-    open_session(selections, |question| ask(host, question))
-}
-
-fn open_session(
+fn prepare_consent(
+    journal: &journal::Calls,
+    operation: app::Id,
     selections: &[AppSelection],
-    mut exchange: impl FnMut(Ask) -> Result<Answer, Error>,
-) -> Result<AppGrant, Error> {
+    exchange: &mut impl FnMut(Ask) -> Result<Answer, Error>,
+) -> Result<(AppGrant, AppConsentEdit), Error> {
+    if let Some((grant, edit)) = journal.consent(operation)? {
+        if edit.selections != selections {
+            return Err(
+                "ConflictClass: application operation belongs to a different selection".into(),
+            );
+        }
+        return Ok((grant, edit));
+    }
     let until_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?
         .checked_add(300_000)
         .ok_or("session deadline overflow")?;
     let Answer::AppGrant(grant) = exchange(Ask::AppSession(until_ms))? else {
         return Err("missing App session".into());
     };
-    let consent = (|| -> Result<(), Error> {
+    let prepared = (|| -> Result<AppConsentEdit, Error> {
         let Answer::AppConsent(initial) = exchange(Ask::AppConsent(grant.clone()))? else {
             return Err("missing App consent".into());
         };
         if initial.revision != 0 || !initial.sets.is_empty() || grant.until_ms != until_ms {
             return Err("expected an empty new session".into());
         }
-        let set = random::<16>()?.to_vec();
         let edit = AppConsentEdit {
             edit: random::<16>()?.to_vec(),
             expected: initial.revision,
-            set: set.clone(),
+            set: random::<16>()?.to_vec(),
             selections: selections.to_vec(),
         };
-        if !matches!(
-            exchange(Ask::AppConsentEdit(grant.clone(), edit))?,
-            Answer::AppConsentEdited(1)
-        ) {
+        journal.save_consent(operation, &grant, &edit)?;
+        Ok(edit)
+    })();
+    match prepared {
+        Ok(edit) => Ok((grant, edit)),
+        Err(e) => {
+            let _ = exchange(Ask::AppEnd(grant));
+            Err(e)
+        }
+    }
+}
+
+fn open_session(
+    journal: &journal::Calls,
+    operation: app::Id,
+    selections: &[AppSelection],
+    mut exchange: impl FnMut(Ask) -> Result<Answer, Error>,
+) -> Result<AppGrant, Error> {
+    let (grant, edit) = prepare_consent(journal, operation, selections, &mut exchange)?;
+    let set = edit.set.clone();
+    let answer = exchange(Ask::AppConsentEdit(grant.clone(), edit))?;
+    let consent = (|| -> Result<(), Error> {
+        if !matches!(answer, Answer::AppConsentEdited(1)) {
             return Err("unexpected consent revision".into());
         }
         let Answer::AppConsent(current) = exchange(Ask::AppConsent(grant.clone()))? else {
@@ -368,11 +392,17 @@ pub(crate) fn run(req: Request<Opt>) -> Result<i32, Error> {
         None => random::<16>()?,
     };
     let journal = journal::Calls::open(authority)?;
+    eprintln!("App operation {}", hex::encode(&operation));
     let saved = journal.resume(operation, &selection)?;
     let fresh = saved.is_none();
     let grant = match saved {
         Some(g) => g,
-        None => start(&host, std::slice::from_ref(&selection))?,
+        None => open_session(
+            &journal,
+            operation,
+            std::slice::from_ref(&selection),
+            |question| ask(&host, question),
+        )?,
     };
     let prepare = (|| -> Result<_, Error> {
         let (args, result) = schemas(&host, &grant, &page, &selection, offer)?;
@@ -391,7 +421,6 @@ pub(crate) fn run(req: Request<Opt>) -> Result<i32, Error> {
             return Err(e);
         }
     };
-    eprintln!("App operation {}", hex::encode(&operation));
     let outcome = invoke(
         &host,
         journal,
@@ -669,7 +698,9 @@ mod tests {
                 sets: vec![],
             };
             let mut ended = false;
-            let result = open_session(&wanted, |ask| {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = journal::Calls::at(dir.path().join("operations"), 17);
+            let result = open_session(&journal, [8; 16], &wanted, |ask| {
                 Ok(match ask {
                     Ask::AppSession(until_ms) => {
                         let grant = AppGrant {
@@ -724,6 +755,74 @@ mod tests {
     }
 
     #[test]
+    fn lost_consent_edit_reply_resumes_only_the_saved_edit() {
+        use hirsel_cli_launcher::operator::{AppConsent, AppConsentSet};
+        let current = page();
+        let list = describe(17, current.clone()).unwrap();
+        let (one, _) = approved(
+            &current,
+            17,
+            list["offers"][0]["selection"].as_str().unwrap(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let open = || journal::Calls::at(dir.path().join("operations"), 17);
+        let id = [8; 16];
+        let wanted = [one];
+        let mut sent = None;
+        let lost = open_session(&open(), id, &wanted, |ask| match ask {
+            Ask::AppSession(until_ms) => Ok(Answer::AppGrant(AppGrant {
+                issuer: vec![0; 16],
+                caller: vec![1; 16],
+                grant: vec![2; 16],
+                session: vec![3; 16],
+                until_ms,
+            })),
+            Ask::AppConsent(_) => Ok(Answer::AppConsent(AppConsent {
+                revision: 0,
+                sets: vec![],
+            })),
+            Ask::AppConsentEdit(grant, edit) => {
+                assert_eq!(edit.expected, 0);
+                assert_eq!(edit.selections, wanted);
+                sent = Some((grant, edit));
+                assert_eq!(open().consent(id).unwrap(), sent);
+                Err("lost edit reply".into())
+            }
+            _ => panic!("unexpected exchange after losing the reply"),
+        });
+        assert_eq!(lost.unwrap_err().to_string(), "lost edit reply");
+        let (grant, edit) = sent.unwrap();
+        let mut changed = wanted.clone();
+        changed[0].scope.activation += 1;
+        let conflict = open_session(&open(), id, &changed, |_| panic!("changed edit sent"));
+        assert!(conflict.unwrap_err().to_string().contains("ConflictClass"));
+        let mut replayed = false;
+        let recovered = open_session(&open(), id, &wanted, |ask| match ask {
+            Ask::AppConsentEdit(g, e) => {
+                assert!(!replayed);
+                assert_eq!(g, grant);
+                assert_eq!(e, edit);
+                replayed = true;
+                Ok(Answer::AppConsentEdited(1))
+            }
+            Ask::AppConsent(g) => {
+                assert!(replayed);
+                assert_eq!(g, grant);
+                Ok(Answer::AppConsent(AppConsent {
+                    revision: 1,
+                    sets: vec![AppConsentSet {
+                        set: edit.set.clone(),
+                        selections: wanted.to_vec(),
+                    }],
+                }))
+            }
+            _ => panic!("replaced the saved session"),
+        });
+        assert_eq!(recovered.unwrap(), grant);
+    }
+
+    #[test]
     fn journal_recovery_preserves_issue_and_exact_intent() {
         use hirsel_sdk::app::Journal;
         use std::os::unix::fs::PermissionsExt;
@@ -753,12 +852,58 @@ mod tests {
             args: vec![1],
         };
         assert!(open().resume(id, &intent.selection).unwrap().is_none());
-        assert_eq!(open().begin(id, &intent).unwrap().request, None);
+        let lost = app::call(
+            &mut open(),
+            |ask| {
+                let app::Ask::AppIssueAsk(g, op, s, args) = ask else {
+                    panic!("dispatch before issue confirmed")
+                };
+                assert_eq!(op, id);
+                assert_eq!(
+                    (g, s, args),
+                    (&intent.grant, &intent.selection, intent.args.as_slice())
+                );
+                assert_eq!(open().resume(id, s).unwrap().as_ref(), Some(g));
+                Err(CallError::Uncertain("lost issue reply".into()))
+            },
+            id,
+            &intent,
+        );
+        assert!(matches!(lost, Err(CallError::Uncertain(_))));
         assert_eq!(
             open().resume(id, &intent.selection).unwrap().as_ref(),
             Some(&intent.grant)
         );
-        open().issued(id, request).unwrap();
+        let mut replayed = false;
+        let response = app::call(
+            &mut open(),
+            |ask| match ask {
+                app::Ask::AppIssueAsk(g, op, s, args) => {
+                    assert!(!replayed);
+                    assert_eq!(op, id);
+                    assert_eq!(
+                        (g, s, args),
+                        (&intent.grant, &intent.selection, intent.args.as_slice())
+                    );
+                    replayed = true;
+                    Ok(app::Answer::AppRequestAnswer(request.to_vec()))
+                }
+                app::Ask::AppDispatchAsk(g, s, issued, args) => {
+                    assert!(replayed);
+                    assert_eq!(issued, request);
+                    assert_eq!(
+                        (g, s, args),
+                        (&intent.grant, &intent.selection, intent.args.as_slice())
+                    );
+                    assert_eq!(open().begin(id, &intent).unwrap().request, Some(request));
+                    Ok(app::Answer::AppResultAnswer(vec![42]))
+                }
+            },
+            id,
+            &intent,
+        )
+        .unwrap();
+        assert_eq!(response, [42]);
         assert_eq!(open().begin(id, &intent).unwrap().request, Some(request));
         assert!(open().issued(id, [0; 16]).is_err());
         let original = intent.clone();
