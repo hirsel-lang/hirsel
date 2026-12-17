@@ -156,7 +156,9 @@ class DriverInputsExportTest(unittest.TestCase):
             (root / "buck-out/kit").mkdir(parents=True)
             (root / "buck-out/kit/manifest.json").write_text("{}\n")
             (root / "buck-out/libhirsel_data_decode_component.a").write_text("decode-darwin")
+            (root / "buck-out/libhirsel_release_zstd.a").write_text("codec-darwin")
             runtime_outputs = {
+                mac_native.RELEASE_ZSTD_TARGET: "buck-out/libhirsel_release_zstd.a",
                 mac_native.LINK_KIT: "buck-out/kit",
                 mac_native.DECODE_COMPONENT: "buck-out/libhirsel_data_decode_component.a",
             }
@@ -181,8 +183,12 @@ class DriverInputsExportTest(unittest.TestCase):
             self.assertEqual((pkg_dest / "mapped-srcs/.buck2/config-projections.json").read_text(), '{"ok":true}\n')
 
             with (patch.object(mac_native, "ROOT", root),
+                  patch("mac_cargo_fixtures.source_commit", return_value="a" * 40),
                   patch.object(mac_native, "buck_outputs", return_value=runtime_outputs) as buck_rt):
                 mac_native.export_driver_inputs(rt_dest, "runtimes")
+                codec = mac_native.checked_release_archive(root, rt_dest / mac_native.RELEASE_ZSTD)
+                self.assertEqual(codec.read_text(), "codec-darwin")
+            self.assertIn(mac_native.RELEASE_ZSTD_TARGET, buck_rt.call_args.args)
             self.assertIn(mac_native.DECODE_COMPONENT, buck_rt.call_args.args)
             self.assertEqual((rt_dest / "libhirsel_data_decode_component.a").read_text(), "decode-darwin")
             self.assertTrue((rt_dest / "kit/manifest.json").is_file())

@@ -105,13 +105,11 @@ def _llvm_rpath(target):
         "-Clink-arg=-Wl,-rpath,{}/{}:{}/{}".format(base, target.engine_dir, base, target.library.rsplit("/", 1)[0]),
     ]
 
+def _component_link(flag):
+    return llvm_for_target(lambda target: [flag.format("aarch64-apple-darwin" if target.macho else target.arch)])
+
 LLVM_RPATH = llvm_for_target(_llvm_rpath)
-
-def _decode_link(target):
-    key = "aarch64-apple-darwin" if target.macho else target.arch
-    return ["-Clink-arg=$(location //:hirsel-data-decode-component[{}])".format(key)]
-
-_DECODE_LINK = llvm_for_target(_decode_link)
+_DECODE_LINK = _component_link("-Clink-arg=$(location //:hirsel-data-decode-component[{}])")
 
 # Line tables were 61% of a whole-compiler executable (128 of 210 MB), which
 # every link uploads to the cache and every test run fetches. lld compresses
@@ -305,6 +303,8 @@ def _rust(rule, name, component = None, **attrs):
         attrs["labels"] = attrs.get("labels", []) + ["hirsel_fault_laws"]
     elif attrs.get("crate_root", "").split("/")[1:2] in [[package] for package in _FAULT_PACKAGES]:
         attrs["labels"] = attrs.get("labels", []) + select({_FAULT_CFG: ["hirsel_fault_laws"], "DEFAULT": []})
+    if attrs.get("crate_root") == "crates/hirsel-distribution/src/lib.rs":
+        attrs["rustc_flags"] += _component_link("-Lnative=$(location //:hirsel-release-zstd-component[{}][lib])")
     if attrs.get("crate_root", "").startswith("crates/hirsel-distribution/"):
         trust = ["tools/toolchain-dist/release-trust/" + file for file in ["keys.json", "root.pub"]]
         attrs["srcs"] = selects.apply(attrs["srcs"], lambda paths: [p for p in paths if p not in trust])

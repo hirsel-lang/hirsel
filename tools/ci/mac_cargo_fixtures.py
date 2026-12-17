@@ -1,6 +1,7 @@
 """Discover and stage Buck2 mapped_srcs and config projections for Mac Cargo builds."""
 
 import ast
+import hashlib
 from contextlib import contextmanager
 import json
 import os
@@ -17,6 +18,30 @@ PROJECTIONS_ENV = "HIRSEL_CONFIG_PROJECTIONS"
 DATA_DECODE_COMPONENT_REL = "crates/hirsel-core-rt/libhirsel_data_decode_component.a"
 DATA_DECODE_COMPONENT_TARGET = "root//:hirsel-data-decode-component[aarch64-apple-darwin]"
 DATA_DECODE_COMPONENT_ENV = "HIRSEL_DATA_DECODE_COMPONENT"
+RELEASE_ZSTD = "libhirsel_release_zstd.a"
+RELEASE_ZSTD_TARGET = "root//:hirsel-release-zstd-component[aarch64-apple-darwin]"
+RELEASE_ZSTD_ENV = "HIRSEL_RELEASE_ZSTD_COMPONENT"
+
+
+def source_commit(checkout):
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
+
+
+def release_identity(checkout, path):
+    if path.name != RELEASE_ZSTD or path.is_symlink() or not _nonempty_file(path):
+        raise SystemExit(f"Missing release codec archive: {path}")
+    commit = source_commit(checkout)
+    with path.open("rb") as archive:
+        digest = hashlib.file_digest(archive, "sha256").hexdigest()
+    return {"source": commit, "target": RELEASE_ZSTD_TARGET, "sha256": digest}
+
+
+def checked_release_archive(checkout, path):
+    identity = release_identity(checkout, path)
+    manifest = path.with_suffix(".json")
+    if manifest.is_symlink() or not manifest.is_file() or json.loads(manifest.read_bytes()) != identity:
+        raise SystemExit(f"Stale or mismatched release codec archive: {path}")
+    return path.resolve(strict=True)
 
 
 class _Unresolved(Exception):
@@ -358,6 +383,7 @@ def staged_cargo_fixtures(checkout=ROOT, *, mapped_srcs_dir=None, rules_path=Non
     decode_override = active_env.get(DATA_DECODE_COMPONENT_ENV)
     saved_decode_env = None
     mutated_decode_env = False
+    created_release_env = False
     try:
         _ensure_config_projections(checkout, source_dir, active_env, created)
         if decode_override:
@@ -443,8 +469,25 @@ def staged_cargo_fixtures(checkout=ROOT, *, mapped_srcs_dir=None, rules_path=Non
                 saved_decode_env = env.get(DATA_DECODE_COMPONENT_ENV)
                 env[DATA_DECODE_COMPONENT_ENV] = str((checkout / DATA_DECODE_COMPONENT_REL).resolve())
                 mutated_decode_env = True
+        if RELEASE_ZSTD_ENV in active_env:
+            checked_release_archive(checkout, Path(active_env[RELEASE_ZSTD_ENV]))
+        elif source_dir is not None:
+            archive = source_dir / RELEASE_ZSTD
+            if not archive.exists():
+                archive = source_dir.parent / RELEASE_ZSTD
+            active_env[RELEASE_ZSTD_ENV] = str(checked_release_archive(checkout, archive))
+            created_release_env = True
+        else:
+            built = buck_builder(RELEASE_ZSTD_TARGET) if buck_builder else _default_buck_outputs(checkout, [RELEASE_ZSTD_TARGET])
+            archive = checkout / built[RELEASE_ZSTD_TARGET]
+            if not _nonempty_file(archive):
+                raise SystemExit(f"Missing release codec archive: {archive}")
+            active_env[RELEASE_ZSTD_ENV] = str(archive.resolve())
+            created_release_env = True
         yield required
     finally:
+        if created_release_env:
+            active_env.pop(RELEASE_ZSTD_ENV, None)
         if mutated_decode_env and env is not None:
             if saved_decode_env is None:
                 env.pop(DATA_DECODE_COMPONENT_ENV, None)

@@ -25,6 +25,11 @@ from mac_cargo_fixtures import (
     DATA_DECODE_COMPONENT_ENV,
     DATA_DECODE_COMPONENT_REL,
     DATA_DECODE_COMPONENT_TARGET,
+    RELEASE_ZSTD,
+    RELEASE_ZSTD_TARGET,
+    RELEASE_ZSTD_ENV,
+    checked_release_archive,
+    release_identity,
     MAPPED_SRCS_ENV,
     PROJECTIONS_ENV,
     RUST_RULES,
@@ -476,13 +481,23 @@ def export_supervisor(destination):
     return image
 
 
+def export_release_zstd(destination, built=None):
+    if built is None:
+        built = buck_outputs(RELEASE_ZSTD_TARGET)
+    destination.mkdir(parents=True, exist_ok=True)
+    path = destination / RELEASE_ZSTD
+    shutil.copyfile(ROOT / built[RELEASE_ZSTD_TARGET], path)
+    path.with_suffix(".json").write_text(json.dumps(release_identity(ROOT, path)) + "\n")
+
+
 def export_mapped_srcs(destination, *, rules_path=RUST_RULES):
     """Build every generated Buck2 mapped_srcs target and stage it under destination."""
     mapped = discover_mapped_srcs(rules_path)
     if not mapped:
         raise SystemExit(f"No Buck2 mapped_srcs discovered in {rules_path}")
     mapped[DATA_DECODE_COMPONENT_REL] = DATA_DECODE_COMPONENT_TARGET
-    built = buck_outputs(*dict.fromkeys(mapped.values()))
+    built = buck_outputs(*dict.fromkeys(mapped.values()), RELEASE_ZSTD_TARGET)
+    export_release_zstd(destination, built)
     stage_built_mapped_srcs(destination, mapped, built, root=ROOT)
     projections = ROOT / CONFIG_PROJECTIONS
     if projections.is_file() and projections.stat().st_size > 0:
@@ -516,14 +531,16 @@ def export_driver_inputs(destination, part, release_runtimes=None):
             slot: f"root//:hirsel-core-rt{config['buck_suffix']}-archives[{macos}]"
             for slot, config in runtime_slots(load(), macos).items()
         }
-    built = buck_outputs(LINK_KIT, DECODE_COMPONENT, *dict.fromkeys([*targets.values(), *archives.values()]))
+    built = buck_outputs(LINK_KIT, DECODE_COMPONENT, RELEASE_ZSTD_TARGET, *dict.fromkeys([*targets.values(), *archives.values()]))
     destination.mkdir(parents=True)
+    export_release_zstd(destination, built)
     shutil.copytree(ROOT / built[LINK_KIT], destination / "kit")
     shutil.copyfile(ROOT / built[DECODE_COMPONENT], destination / "libhirsel_data_decode_component.a")
     for name, target in targets.items():
         shutil.copyfile(ROOT / built[target], destination / f"{name}.a")
     if release_runtimes is not None:
         release_runtimes.mkdir()
+        export_release_zstd(release_runtimes, built)
         for slot, target in archives.items():
             shutil.copyfile(ROOT / built[target], release_runtimes / f"{slot}.a")
 
@@ -923,7 +940,7 @@ def run_driver(source, inputs, shard=0, shards=1):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("build", "run", "export-driver-inputs", "export-mapped-srcs",
+    parser.add_argument("command", choices=("build", "run", "export-release-zstd", "check-release-zstd", "export-driver-inputs", "export-mapped-srcs",
                                             "export-supervisor", "build-driver-part", "build-driver", "run-driver"))
     parser.add_argument("path", type=Path)
     parser.add_argument("inputs", type=Path, nargs="?")
@@ -958,6 +975,10 @@ def main():
             build(args.path, FAST_SUITES if args.fast else SUITES, mapped_srcs_dir=args.mapped_srcs)
         case "run":
             return run(args.path, FAST_SUITES if args.fast else SUITES, supervisor_dir=args.supervisor)
+        case "export-release-zstd":
+            export_release_zstd(args.path)
+        case "check-release-zstd":
+            print(checked_release_archive(ROOT, args.path / RELEASE_ZSTD))
         case "export-driver-inputs":
             export_driver_inputs(args.path, args.part, args.release_runtimes)
         case "export-mapped-srcs":

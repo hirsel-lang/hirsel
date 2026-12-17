@@ -22,7 +22,11 @@ def _closed_component_impl(ctx):
             identifier = triple,
         )
         entries[path] = archive
-        views[runtime_target_key(triple)] = [DefaultInfo(default_output = archive)]
+        sub_targets = {}
+        if ctx.attrs.component == "release_zstd":
+            library = ctx.actions.symlinked_dir(triple + "/lib", {archive.basename: archive})
+            sub_targets["lib"] = [DefaultInfo(default_output = library)]
+        views[runtime_target_key(triple)] = [DefaultInfo(default_output = archive, sub_targets = sub_targets)]
     return [DefaultInfo(default_output = ctx.actions.symlinked_dir(ctx.label.name, entries), sub_targets = views)]
 
 _closed_component = rule(
