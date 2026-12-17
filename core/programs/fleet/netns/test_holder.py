@@ -195,3 +195,7 @@ class HolderTest(unittest.TestCase):
         self.decisions[0]['value']['attempt'] = 'another'
         self.observe('collect')
         self.assertEqual(two_hub.evaluate(self.records)['effects']['status'], 'FAIL')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

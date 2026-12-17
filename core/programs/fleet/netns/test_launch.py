@@ -77,3 +77,7 @@ class LaunchTest(unittest.TestCase):
         (self.kit / 'hirsel').write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, 'sealed kit'):
             observers.client_argv(self.ctx)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

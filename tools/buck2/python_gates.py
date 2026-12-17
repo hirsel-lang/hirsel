@@ -13,6 +13,13 @@ def python_gates(out, reads, root):
     out.append("\n" + call("hirsel_script_test", name="test-runner-subscriptions",
                             script="core/programs/runner/models/subs_model.py", needs_llvm=False,
                             data=["core/programs/runner/models/shared_views.py"]))
+    netns = "core/programs/fleet/netns"
+    hooks = [f"{netns}/observers.py", f"{netns}/holder.py"]
+    out.append("\n" + call("hirsel_script_test", name="test-fleet-holder", script=f"{netns}/test_holder.py",
+                            needs_llvm=False, data=hooks + [f"{netns}/two_hub.py", f"{netns}/run.py",
+                            "core/tools/bench_cpus.py", "//tools/toolchain-dist:hcfg.py", "//tools/lib:hcfg.py"]))
+    out.append("\n" + call("hirsel_script_test", name="test-fleet-launch", script=f"{netns}/test_launch.py",
+                            needs_llvm=False, data=hooks + ["crates/hirsel-cli-launcher/src/launcher/fixtures/socket_activation.py"]))
     for part in ("delivery", "runner", "store", "deploy"):
         name = "core-runner-http-" + ("delivery" if part == "delivery" else f"keyed-{part}")
         args = [] if part == "delivery" else ["--keyed-replay", part]
