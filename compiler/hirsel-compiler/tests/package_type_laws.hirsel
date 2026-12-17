@@ -1229,3 +1229,114 @@ fn connection_send_borrows_the_client_and_returns_the_unsent_payload() -> Result
     assert(string.ends_with(reason, ": library call outside the native subset"))
     Ok(())
 }
+
+@test
+fn connection_receive_borrows_an_inbox_and_returns_an_owned_item() -> Result[(), ()] {
+    let read = "fn read(i: Inbox[u32]) -> Result[u32, InboxError] waits { conn.receive(i) }\n"
+    assert(checked(swap(read, "conn.receive", "core.conn.receive::[u32]")) == Ok(()))
+    let twice = "fn f(take i: Inbox[u32]) waits { let _ = conn.receive(i)\n let _ = conn.receive(i) }\n"
+    assert(twins(swap(twice, "let _ = conn.receive(i)\n", "drop(take i)\n"), twice, "`i` was moved"))
+    assert(program_twins(
+        ["std.conn", "main"],
+        ["pub fn receive() {}\n", clone(read)],
+        ["pub fn other() {}\n", clone(read)],
+        "extension redeclares a core member",
+    ))
+    for (bad, why) in [
+        (swap(read, " waits", ""), "a waiting call requires `waits`"),
+        (swap(read, " waits", " waits noalloc"), "a `noalloc` function allocates here"),
+        (swap(read, "Inbox[", "Client["), "wrong handle type"),
+        (swap(read, "Inbox[u32]", "Inbox[Inbox[u32]]"), "a connection payload must be cross"),
+        (swap(read, "receive(i)", "receive(i, i)"), "expected 1 arguments, found 2"),
+        (swap(read, "receive(i)", "receive(mut i)"), "unexpected `mut`"),
+        (swap(read, "receive(i)", "receive(take i)"), "cannot move out of a view"),
+        (swap(read, "receive(", "receive::[u64]("), "expected u64, found u32"),
+        (swap(read, "InboxError", "InboxPoll"), "expected Result[u32, InboxPoll], found Result[u32, InboxError]"),
+    ] {
+        let Error(got) = checked(bad) else { fail(clone(bad)) }
+        if got != why { fail(take got) }
+    }
+    let Error(reason) = lowered(["main"], [read]) else { return Error(()) }
+    assert(string.ends_with(reason, ": library call outside the native subset"))
+    let bytes_read = "fn f(i: Inbox[Bytes]) -> Bytes waits { match conn.receive(i) { Ok(take x) => take x, Error(_) => [], } }\n"
+    let (m, c) = reach_check(bytes_read)?
+    let Error(why) = native.connection_bodies(m, c) else { return Error(()) }
+    assert(string.ends_with(why, ": library call outside the native subset"))
+    Ok(())
+}
+
+fn connection_run(text: String, take vm: RnVm, args: List[u64]) -> Result[Option[List[u64]], ()] {
+    let (m, c) = reach_check(text)?
+    let bodies = match native.connection_bodies(m, c) {
+        Ok(take bs) => take bs,
+        Error(why) => fail(clone(why)),
+    }
+    let mut state = take vm
+    let result = rn_body(mut state, bodies, 0, args)
+    for h in state.handles { let RnGone = h else { fail("live endpoint") } }
+    assert(map.len(state.live) == 0)
+    Ok(take result)
+}
+
+@test
+fn connection_graph_reads_until_closed_and_releases_on_failure() -> Result[(), ()] {
+    let source =
+        #|fn roundtrip() -> u32 waits {
+        #|    let made: Result[(Client[u32], Inbox[u32]), Capacity] = conn.new(1, bytes 0)
+        #|    let (take tx, take rx) = result.unwrap(take made)
+        #|    result.unwrap(conn.send(tx, 7u32))
+        #|    drop(take tx)
+        #|    let n = result.unwrap(conn.receive(rx))
+        #|    match conn.receive(rx) { Error(Closed) => n + 1u32, _ => 0u32, }
+        #|}
+        #|
+    assert(connection_run(source, rn_vm(), [])? == Some([8u64]))
+    assert(connection_run(swap(source, "7u32", "9u32"), rn_vm(), [])? == Some([10u64]))
+    assert(connection_run(swap(source, "result.unwrap(conn.send(tx, 7u32))", ""), rn_vm(), [])? == None)
+    Ok(())
+}
+
+@test
+fn connection_graph_recovers_the_client_when_its_destination_is_closed() -> Result[(), ()] {
+    let source =
+        #|fn recover(take route: Client[Client[u32]]) -> u32 waits {
+        #|    let made: Result[(Client[u32], Inbox[u32]), Capacity] = conn.new(1, bytes 0)
+        #|    let (take tx, take rx) = result.unwrap(take made)
+        #|    let Error(Closed(take back)) = conn.send(route, take tx) else { return 0u32 }
+        #|    result.unwrap(conn.send(back, 42u32))
+        #|    result.unwrap(conn.receive(rx))
+        #|}
+        #|
+    let made: Result[(Client[Client[u32]], Inbox[Client[u32]]), Capacity] = conn.new(1, bytes 0)
+    let (take route, take dead) = result.unwrap(take made)
+    drop(take dead)
+    let mut vm = rn_vm()
+    list.push(mut vm.handles, RnRoute(take route))
+    assert(connection_run(source, take vm, [1])? == Some([42u64]))
+    Ok(())
+}
+
+@test
+fn connection_graph_transfers_a_live_client_and_retires_the_route() -> Result[(), ()] {
+    let source =
+        #|fn relay(take route: Client[Client[u32]], take item: Client[u32]) -> u32 waits {
+        #|    result.unwrap(conn.send(route, take item))
+        #|    1u32
+        #|}
+        #|
+    let routes: Result[(Client[Client[u32]], Inbox[Client[u32]]), Capacity] = conn.new(1, bytes 0)
+    let (take route, take delivered) = result.unwrap(take routes)
+    let items: Result[(Client[u32], Inbox[u32]), Capacity] = conn.new(1, bytes 0)
+    let (take item, take answer) = result.unwrap(take items)
+    let mut vm = rn_vm()
+    list.push(mut vm.handles, RnRoute(take route))
+    list.push(mut vm.handles, RnTx(take item))
+    assert(connection_run(source, take vm, [1, 2])? == Some([1u64]))
+    let sent = result.unwrap(conn.try_receive(delivered))
+    let Error(Closed) = conn.try_receive(delivered) else { fail("route still live") }
+    result.unwrap(conn.try_send(sent, 37u32))
+    drop(take sent)
+    assert(result.unwrap(conn.try_receive(answer)) == 37u32)
+    let Error(Closed) = conn.try_receive(answer) else { fail("client still live") }
+    Ok(())
+}

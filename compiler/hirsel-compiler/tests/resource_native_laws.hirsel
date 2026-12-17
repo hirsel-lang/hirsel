@@ -21,7 +21,20 @@ type RnVm {
     next: u64,
     sp: u64,
     out: List[u8],
-    fuel: u64
+    fuel: u64,
+    handles: List[RnEndpoint]
+}
+
+fn rn_vm() -> RnVm {
+    RnVm(
+        mem: map.new(),
+        live: map.new(),
+        next: RN_HEAP,
+        sp: RN_STACK,
+        out: list.new(),
+        fuel: RN_FUEL,
+        handles: [RnGone],
+    )
 }
 
 // What a run gives: the entry's result words or a failure, the bytes written, and how
@@ -205,6 +218,83 @@ fn rn_runtime(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[
         if args[0] != 0 {
             rn_free(mut vm, rn_load(vm, args[0]))
             rn_free(mut vm, args[0])
+        }
+        return Some([])
+    }
+    rn_connection(mut vm, b, r, args)
+}
+
+// The synchronous evaluator exercises ready and closed endpoints. Any operation
+// that would need a scheduler fails the test. Slot zero is the moved-out handle.
+type RnEndpoint = RnTx(Client[u32]) | RnRx(Inbox[u32]) | RnRoute(Client[Client[u32]]) | RnGone
+
+fn rn_connection(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[List[u64]] {
+    if list.len(args) == 0 { fail("missing connection argument") }
+    let h = args[0]
+    if ir.spelled(b, r, "conn_new_u32") {
+        let made: Result[(Client[u32], Inbox[u32]), Capacity] = conn.new(args[1], bytes args[2])
+        match take made {
+            Ok((take tx, take rx)) => {
+                let id = list.len(vm.handles)
+                list.push(mut vm.handles, RnTx(take tx))
+                list.push(mut vm.handles, RnRx(take rx))
+                rn_store(mut vm, h, id)
+                rn_store(mut vm, h + 8, id + 1)
+                return Some([0])
+            },
+            Error(c) => {
+                rn_store(mut vm, h, c.requested)
+                rn_store(mut vm, h + 8, c.available)
+                return Some([1])
+            },
+        }
+    }
+    if ir.spelled(b, r, "conn_send_client_u32") {
+        let id = args[1]
+        let RnTx(take item) = list.set(mut vm.handles, id, RnGone) else { fail("missing payload") }
+        let receipt = {
+            let RnRoute(tx) = vm.handles[h] else { fail("missing route") }
+            conn.try_send(tx, take item)
+        }
+        match take receipt {
+            Ok(()) => return Some([0]),
+            Error(Full(_)) => fail("send would block"),
+            Error(Closed(take x)) => {
+                let _ = list.set(mut vm.handles, id, RnTx(take x))
+                return Some([1])
+            },
+        }
+    }
+    if ir.spelled(b, r, "conn_send_u32") {
+        let RnTx(tx) = vm.handles[h] else { fail("missing client") }
+        match conn.try_send(tx, int.narrow::[u64, u32](args[1])) {
+            Ok(()) => return Some([0]),
+            Error(Closed(_)) => return Some([1]),
+            Error(Full(_)) => fail("send would block"),
+        }
+    }
+    if ir.spelled(b, r, "conn_receive_u32") {
+        let received = {
+            let RnRx(rx) = vm.handles[args[1]] else { fail("missing inbox") }
+            conn.try_receive(rx)
+        }
+        let (tag, a, other): (u64, u64, u64) = match received {
+            Ok(x) => (0u64, int.widen::[u32, u64](x), 0u64),
+            Error(Empty) => fail("receive would block"),
+            Error(Closed) => (1u64, 0u64, 0u64),
+            Error(Capacity(c)) => (2u64, c.requested, c.available),
+        }
+        rn_store(mut vm, h, a)
+        rn_store(mut vm, h + 8, other)
+        return Some([tag])
+    }
+    let client = ir.spelled(b, r, "client_drop")
+    if client || ir.spelled(b, r, "inbox_drop") {
+        if h == 0 { return Some([]) }
+        match list.set(mut vm.handles, h, RnGone) {
+            RnTx(_) | RnRoute(_) => assert(client),
+            RnRx(_) => assert(!client),
+            RnGone => fail("double release"),
         }
         return Some([])
     }
@@ -551,14 +641,7 @@ fn rn_start(c: check.Checked, bodies: List[ir.Body]) -> RnRan {
     let Some(entry) = c.entry else {
         fail("no main")
     }
-    let mut vm = RnVm(
-        mem: map.new(),
-        live: map.new(),
-        next: RN_HEAP,
-        sp: RN_STACK,
-        out: list.new(),
-        fuel: RN_FUEL,
-    )
+    let mut vm = rn_vm()
     if c.static_count != 0 {
         let elf = native.elf([], c)
         let offset: u64 = list.word_le(elf, 72)
