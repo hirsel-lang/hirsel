@@ -926,6 +926,7 @@ impl CheckProduct {
             instances,
             records,
             None,
+            None,
             false,
             store_teardown,
             jobs,

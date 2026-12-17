@@ -515,13 +515,14 @@ impl CheckProduct {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn instances_observed_recipe(
+    pub(crate) fn instances_observed_recipe(
         &self,
         roots: impl IntoIterator<Item = Identity>,
         limit: InstanceLimit,
         instances: &mut InstanceSet,
         records: Option<(&Records, Expand<'_>)>,
         recipe_prior: Option<&Arc<RecipeWalk>>,
+        checked: Option<&InstanceSet>,
         capture_recipe_walk: bool,
         store_teardown: bool,
         jobs: usize,
@@ -536,19 +537,32 @@ impl CheckProduct {
             instances,
             recipe_prior: recipe_prior.map(Arc::as_ref),
         };
+        // The paired export walk can vouch only for hits in this exact
+        // table. New or changed rows still take the ordinary path.
+        let checked = checked.filter(|export| {
+            records.is_none()
+                && export.target == walk.instances.target
+                && export.teardown_constructor == walk.instances.teardown_constructor
+                && export
+                    .recipe_prior
+                    .as_ref()
+                    .zip(recipe_prior)
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        });
         let reuse = |walk: &Walk<'_>, key: &Identity, row: u32| {
             let instances = &*walk.instances;
             let prior = walk
                 .recipe_prior
                 .expect("a retained row belongs to a prior walk");
-            if records.is_some() || self.is_foreign(&key.definition) {
-                return Ok(None);
-            }
-            self.check_columns_instance(&key.definition)?;
-            let target = view_walk.target;
             let entry = prior.entry(row as usize);
-            if !self.recipe_entry_valid(key, entry, prior, instances, target)? {
-                return Ok(None);
+            if !checked.is_some_and(|export| export.recipe_table.contains(row)) {
+                if records.is_some() || self.is_foreign(&key.definition) {
+                    return Ok(None);
+                }
+                self.check_columns_instance(&key.definition)?;
+                if !self.recipe_entry_valid(key, entry, prior, instances, view_walk.target)? {
+                    return Ok(None);
+                }
             }
             observe(key, "start");
             observe(key, "recipe-table");

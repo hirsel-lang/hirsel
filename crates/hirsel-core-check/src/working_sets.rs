@@ -789,7 +789,7 @@ pub static RECIPE_REACH: WorkingMemo<
 
 pub static REPLAY_WALKS: WorkingMemo<
     ContentHash,
-    Arc<Mutex<Option<Arc<crate::instances::RecipeWalk>>>>,
+    Arc<Mutex<Option<crate::reachability::RecipeGraph>>>,
 > = WorkingMemo::for_dev_capped(RELEASE_TABLES_CAP).shed(Shed::FRONTEND_AND_RECIPES);
 
 pub(crate) static COMPOSED_IMAGES: Memo<ContentHash, Arc<crate::image::CoreImage>> =

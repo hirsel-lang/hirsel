@@ -22,7 +22,7 @@ impl NativeSourcesProduct for CheckProduct {
         reached: &mut crate::native::ReachedObjects<'_>,
         options: &NativeOptions,
     ) -> Result<BuildProduct, NativeStop> {
-        self.walk_program_exports(entry, reached, options, |_, _, _| Ok(()))?;
+        self.walk_program_exports(entry, reached, options, None)?;
         let options = &options.with_bound_exec()?;
         let mut refused = BTreeSet::new();
         let mut rebuild = BTreeSet::new();

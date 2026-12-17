@@ -73,13 +73,21 @@ pub trait ReachedProduct {
     ) -> io::Result<ReachedObjects<'_>>;
 }
 
+type ExportVisitor<'a> = dyn FnMut(
+        &str,
+        &ProgramExport,
+        &Reachable<'_>,
+        Option<crate::reachability::AdapterReach>,
+    ) -> Result<(), NativeStop>
+    + 'a;
+
 pub(crate) trait ReachedSteps {
     fn walk_program_exports(
         &self,
         entry: &DefPath,
         reached: &Reachable<'_>,
         options: &NativeOptions,
-        visit: impl FnMut(&str, &ProgramExport, &Reachable<'_>) -> Result<(), NativeStop>,
+        visit: Option<&mut ExportVisitor<'_>>,
     ) -> Result<(), NativeStop>;
 }
 
@@ -278,7 +286,7 @@ impl ReachedSteps for CheckProduct {
         entry: &DefPath,
         reached: &Reachable<'_>,
         options: &NativeOptions,
-        mut visit: impl FnMut(&str, &ProgramExport, &Reachable<'_>) -> Result<(), NativeStop>,
+        mut visit: Option<&mut ExportVisitor<'_>>,
     ) -> Result<(), NativeStop> {
         let instances = reached.require()?;
         let selected_entry = self
@@ -294,20 +302,26 @@ impl ReachedSteps for CheckProduct {
         if !selected_entry {
             return Ok(());
         }
-        let registers_place = instances.iter().any(|identity| {
-            let definition = &identity.definition.0;
-            definition
-                .is_toolchain_registration(self.index.supplied_by_toolchain(&definition.package))
-        });
-        if registers_place && self.program_exports.is_none() {
-            return Err(NativeStop::Entry(
-                "a Place must use a hirsel.hcfg package manifest".into(),
-            ));
-        }
-        let may_replay = self.reaches_place(instances.iter());
+        let Some(exports) = &self.program_exports else {
+            if instances.iter().any(|identity| {
+                let definition = &identity.definition.0;
+                definition.is_toolchain_registration(
+                    self.index.supplied_by_toolchain(&definition.package),
+                )
+            }) {
+                return Err(NativeStop::Entry(
+                    "a Place must use a hirsel.hcfg package manifest".into(),
+                ));
+            }
+            return Ok(());
+        };
+        let may_replay = exports
+            .values()
+            .any(|export| export.role == ProgramExportRole::Replay)
+            && self.reaches_place(instances.iter());
         let mut foreign = reached.foreign_functions().next().is_some();
         let mut replay = false;
-        for (name, export) in self.program_exports.iter().flatten() {
+        for (name, export) in exports {
             if &export.path == entry {
                 return Err(NativeStop::Entry(
                     "program.exports: the selected entry has role Serve".into(),
@@ -319,10 +333,47 @@ impl ReachedSteps for CheckProduct {
                 }
                 replay = true;
             }
-            let reach = self.reachable_recipe(&export.path, options)?;
-            reach.require()?;
+            let (reach, adapter) = if visit.is_some() && export.role == ProgramExportRole::Replay {
+                let identity = Identity::plain(export.path.clone());
+                let adapter = hirsel_code_admission::placement::replay_adapter_identity(&identity);
+                let slot = if crate::working_sets::retaining() && !options.store_teardown {
+                    let key = hirsel_core_ids::encoding::key(
+                        "hirsel.replay-walk.v1",
+                        &(
+                            self.environment,
+                            self.image.as_ref().map(|i| i.identity),
+                            &adapter,
+                            options.instance_limit,
+                            &options.target,
+                        ),
+                    )?;
+                    Some(
+                        crate::working_sets::REPLAY_WALKS
+                            .get_or(Some(key), || Ok::<_, io::Error>(Arc::default()))?,
+                    )
+                } else {
+                    None
+                };
+                let (reach, adapter) = self.reachable_with_adapter(
+                    &export.path,
+                    adapter,
+                    options.instances(),
+                    build_target(options)?,
+                    options.store_teardown,
+                    slot.as_ref()
+                        .map(|slot| slot.lock().unwrap())
+                        .as_deref_mut(),
+                )?;
+                (reach, Some(adapter))
+            } else {
+                let reach = self.reachable_recipe(&export.path, options)?;
+                reach.require()?;
+                (reach, None)
+            };
             foreign |= reach.foreign_functions().next().is_some();
-            visit(name, export, &reach)?;
+            if let Some(visit) = &mut visit {
+                visit(name, export, &reach, adapter)?;
+            }
         }
         if foreign && replay {
             return Err(NativeStop::Entry(
@@ -374,4 +425,83 @@ pub(crate) fn build_target(options: &NativeOptions) -> io::Result<hirsel_core_la
             options.target
         ))
     })
+}
+
+#[test]
+fn adapter_walk_shares_only_the_exports_current_rows_and_keeps_its_own_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut driver = crate::Driver::new(hirsel_compiler_id::IDENTITY);
+    let path = |name| DefPath::from_full(&format!("app@1/main/{name}")).unwrap();
+    let entry = path("plain");
+    let adapter = Identity::plain(path("adapted"));
+    let target = crate::host::HOST_TARGET;
+    let mut graph = None;
+    for (step, body) in ["x + 1u64", "x + 1u64", "x + 2u64"].iter().enumerate() {
+        let source = format!(
+            r#"
+fn leaf(x: u64) -> u64 {{ {body} }}
+fn plain(x: u64) -> u64 {{ leaf(x) }}
+fn side(x: u64) -> u64 {{ x + 3u64 }}
+fn adapted(x: u64) -> u64 {{ side(plain(x)) }}
+"#
+        );
+        let product = driver
+            .check(
+                crate::tests::request(&source, dir.path()),
+                &mut crate::Meter::new(false),
+            )
+            .unwrap();
+        let limit = crate::InstanceLimit::fixed(4);
+        let (export, offline) = product
+            .reachable_with_adapter(
+                &entry,
+                adapter.clone(),
+                limit,
+                target,
+                false,
+                Some(&mut graph),
+            )
+            .unwrap();
+        let cold = product
+            .reachable_inner(&adapter.definition, limit, None, None, Some(target), false)
+            .unwrap();
+        assert_eq!(export.require().unwrap().len(), 2);
+        assert_eq!(offline.instances, cold.require().unwrap());
+        for id in &offline.instances {
+            let actual = offline.materialized.meta(id);
+            let fresh = cold.materialized.meta(id);
+            assert_eq!(actual.body, fresh.body);
+            assert_eq!(actual.signatures.own, fresh.signatures.own);
+        }
+        if step == 1 {
+            assert_eq!(export.materialized.recipe_table.len(), 2);
+            assert_eq!(offline.materialized.recipe_table.len(), 4);
+            assert!(Arc::ptr_eq(
+                export.materialized.recipe_prior.as_ref().unwrap(),
+                offline.materialized.recipe_prior.as_ref().unwrap()
+            ));
+        }
+        if step == 2 {
+            assert!(
+                export
+                    .materialized
+                    .get_opt(&Identity::plain(path("leaf")))
+                    .is_some()
+            );
+            assert!(matches!(
+                product.reachable_with_adapter(
+                    &entry,
+                    adapter.clone(),
+                    crate::InstanceLimit::fixed(2),
+                    target,
+                    false,
+                    Some(&mut graph)
+                ),
+                Err(NativeStop::Entry(_))
+            ));
+            assert!(matches!(
+                product.reachable_with_adapter(&entry, Identity::plain(path("side")), limit,
+                    target, false, None), Err(NativeStop::Entry(message)) if message == "invalid offline Replay closure"));
+        }
+    }
 }

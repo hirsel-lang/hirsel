@@ -45,6 +45,12 @@ pub struct ReachRecords<'a> {
     pub materialize_hits: bool,
 }
 
+pub struct AdapterReach {
+    pub root: Identity,
+    pub instances: Vec<Identity>,
+    pub materialized: crate::instances::InstanceSet,
+}
+
 pub struct RecipeGraph {
     target: Option<hirsel_core_layout::Target>,
     instances: Vec<Identity>,
@@ -435,7 +441,7 @@ impl CheckProduct {
         entry: &DefPath,
         limit: InstanceLimit,
         records: Option<ReachRecords<'_>>,
-        mut recipe_record: Option<&mut Option<RecipeGraph>>,
+        recipe_record: Option<&mut Option<RecipeGraph>>,
         target: Option<hirsel_core_layout::Target>,
         store_teardown: bool,
     ) -> io::Result<Reachable<'_>> {
@@ -443,7 +449,7 @@ impl CheckProduct {
             .as_deref()
             .and_then(|r| r.as_ref())
             .and_then(|r| r.walk.clone());
-        let (mut materialized, instances, next_walk) = self.walk_instances_with_teardown(
+        let walk = self.walk_instances_with_teardown(
             entry,
             limit,
             records,
@@ -452,6 +458,88 @@ impl CheckProduct {
             target,
             store_teardown,
         );
+        self.finish_reach(entry, limit, records, recipe_record, target, walk)
+    }
+
+    /// Check the export's own graph first. Its adapter is a separate root
+    /// with its own limit, recursion chains and offline closure. Retain the
+    /// adapter's superset of instance rows once, alongside the export graph.
+    pub fn reachable_with_adapter(
+        &self,
+        entry: &DefPath,
+        adapter: Identity,
+        limit: InstanceLimit,
+        target: hirsel_core_layout::Target,
+        store_teardown: bool,
+        mut record: Option<&mut Option<RecipeGraph>>,
+    ) -> Result<(Reachable<'_>, AdapterReach), NativeStop> {
+        // An offline adapter never pins the test teardown verifier.
+        if store_teardown {
+            record = None;
+        }
+        let prior = record
+            .as_deref()
+            .and_then(|r| r.as_ref())
+            .and_then(|r| r.walk.clone());
+        let target = Some(target);
+        let export = hirsel_core_ids::published::catch_io(|| {
+            let walk = self.walk_instances_with_teardown(
+                entry,
+                limit,
+                None,
+                prior.as_ref(),
+                false,
+                target,
+                store_teardown,
+            );
+            self.finish_reach(entry, limit, None, record.as_deref_mut(), target, walk)
+        })?;
+        export.require()?;
+
+        let mut materialized = crate::instances::InstanceSet::for_reach().for_target(target);
+        let (instances, next) = self.instances_observed_recipe(
+            [adapter.clone()],
+            limit,
+            &mut materialized,
+            None,
+            prior.as_ref(),
+            Some(&export.materialized),
+            record.is_some(),
+            false,
+            hirsel_guard::jobs(),
+            &|_, _| {},
+        );
+        let instances = instances.map_err(|e| NativeStop::Entry(e.to_string()))?;
+        if !materialized.foreign.is_empty() || !instances.contains(&Identity::plain(entry.clone()))
+        {
+            return Err(NativeStop::Entry("invalid offline Replay closure".into()));
+        }
+        if let Some(Some(graph)) = record {
+            graph.walk = next;
+        }
+        Ok((
+            export,
+            AdapterReach {
+                root: adapter,
+                instances,
+                materialized,
+            },
+        ))
+    }
+
+    fn finish_reach(
+        &self,
+        entry: &DefPath,
+        limit: InstanceLimit,
+        records: Option<ReachRecords<'_>>,
+        mut recipe_record: Option<&mut Option<RecipeGraph>>,
+        target: Option<hirsel_core_layout::Target>,
+        (mut materialized, instances, next_walk): (
+            crate::instances::InstanceSet,
+            Result<Vec<Identity>, InstanceStop>,
+            Option<Arc<crate::instances::RecipeWalk>>,
+        ),
+    ) -> io::Result<Reachable<'_>> {
         let image_directory = self.image.as_ref().map(|i| i.directory()).transpose()?;
         let constants = match records.and_then(|r| r.constants) {
             Some(constants) => constants.to_vec(),

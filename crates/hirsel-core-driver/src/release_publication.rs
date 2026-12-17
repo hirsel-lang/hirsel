@@ -498,67 +498,20 @@ impl ReleasePublicationSteps for CheckProduct {
             &entry.definition,
             reached,
             options,
-            |name, declared, reached| {
+            Some(&mut |name, declared, reached, replay| {
                 let role = match declared.role {
                     crate::ProgramExportRole::Replay => Role::Replay,
                     crate::ProgramExportRole::Publish => Role::Publish,
                 };
                 let meta = &self.export_declarations[&declared.path];
                 let identity = Identity::plain(declared.path.clone());
-                let mut replay_instances;
-                let replay_order;
                 let materialized;
-                let mut released = if role == Role::Replay {
-                    let adapter =
-                        hirsel_code_admission::placement::replay_adapter_identity(&identity);
-                    let target = hirsel_core_layout::Target::from_triple(&options.target);
-                    let retain = crate::working_sets::retaining();
-                    let replay_slot = if retain {
-                        let key = hirsel_core_ids::encoding::key(
-                            "hirsel.replay-walk.v1",
-                            &(
-                                self.environment,
-                                self.image.as_ref().map(|i| i.identity),
-                                &adapter,
-                                options.instance_limit,
-                                &options.target,
-                            ),
-                        )?;
-                        Some(
-                            crate::working_sets::REPLAY_WALKS
-                                .get_or(Some(key), || Ok::<_, io::Error>(Arc::default()))?,
-                        )
-                    } else {
-                        None
-                    };
-                    let prior_walk = replay_slot
-                        .as_ref()
-                        .and_then(|slot| slot.lock().unwrap().clone());
-                    replay_instances =
-                        crate::instances::InstanceSet::for_reach().for_target(target);
-                    let (instances, next_walk) = self.instances_observed_recipe(
-                        [adapter.clone()],
-                        options.instances(),
-                        &mut replay_instances,
-                        None,
-                        prior_walk.as_ref(),
-                        retain,
-                        false,
-                        hirsel_guard::jobs(),
-                        &|_, _| {},
-                    );
-                    replay_order = instances.map_err(|e| NativeStop::Entry(e.to_string()))?;
-                    if !replay_instances.foreign.is_empty() || !replay_order.contains(&identity) {
-                        return Err(NativeStop::Entry("invalid offline Replay closure".into()));
-                    }
-                    if let (Some(slot), Some(next_walk)) = (replay_slot, next_walk) {
-                        *slot.lock().unwrap() = Some(next_walk);
-                    }
-                    let replay_index = Memos::open(options, &adapter, store)?;
-                    materialized = &replay_instances;
+                let mut released = if let Some(adapter) = &replay {
+                    let replay_index = Memos::open(options, &adapter.root, store)?;
+                    materialized = &adapter.materialized;
                     self.release_instance_units(
-                        &[identity.clone(), adapter],
-                        &replay_order,
+                        &[identity.clone(), adapter.root.clone()],
+                        &adapter.instances,
                         materialized,
                         store,
                         Some(RootAnnex::Export(meta)),
@@ -645,7 +598,7 @@ impl ReleasePublicationSteps for CheckProduct {
                     units.insert(identity, export);
                 }
                 Ok(())
-            },
+            }),
         )?;
         drop(exports_phase);
         exports.sort_unstable_by(|a, b| a.name.cmp(&b.name));

@@ -27,6 +27,7 @@ impl CheckProduct {
             &mut materialized,
             records.map(|r| (r.records, r.expand)),
             recipe_prior,
+            None,
             capture_recipe_walk,
             store_teardown,
             hirsel_guard::jobs(),

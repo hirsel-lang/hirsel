@@ -191,7 +191,7 @@ impl RecipeHits {
         self.count == 0
     }
 
-    fn contains(&self, row: u32) -> bool {
+    pub(super) fn contains(&self, row: u32) -> bool {
         self.bits.get(row as usize).copied().unwrap_or(false)
     }
 }
@@ -272,6 +272,19 @@ impl RecipeWalk {
         resolver: &Resolver,
     ) -> Arc<Self> {
         debug_assert!(reached.is_sorted());
+        // Every old row was revalidated and no new identity was reached.
+        // With no foreign edges the closure, indices and pool are unchanged.
+        if let Some(prior) = prior
+            && instances.recipe_table.len() == prior.len()
+            && reached.len() == prior.len()
+            && prior.foreign_children.is_empty()
+            && instances.foreign.is_empty()
+            && prior.image == image
+            && prior.store_teardown == store_teardown
+            && prior.verifier == verifier
+        {
+            return Arc::clone(prior);
+        }
         let same_order = prior.is_some_and(|prior| {
             prior.entries.len() == reached.len()
                 && prior

@@ -617,7 +617,7 @@ impl StagedProduct for CheckProduct {
                 "staged object builds require an executable output".into(),
             ));
         }
-        self.walk_program_exports(entry, &reached, options, |_, _, _| Ok(()))?;
+        self.walk_program_exports(entry, &reached, options, None)?;
         let options = options.with_bound_exec()?.into_owned();
         let ReachedObjects {
             reached: mut reached,
