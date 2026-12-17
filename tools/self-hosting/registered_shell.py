@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import resource
 import signal
+import stat
 import struct
 import subprocess
 
@@ -119,6 +120,12 @@ def check_capabilities(compiler, kit, work):
         (child / f"tree/d0/n{i:03}").write_bytes(b"")
     os.symlink("../file", child / "tree/flink")
     os.symlink("../taken", child / "tree/dlink")
+    listed = child / "listed"
+    (listed / "d").mkdir(parents=True)
+    for name in ("f", "n" * 250, *(f"e{i:03}" for i in range(300))):
+        (listed / name).write_bytes(b"")
+    os.symlink("f", listed / "l")
+    os.mkfifo(listed / "p")
     env = {b"PRIVATE": b"excluded", b"INVALID": b"\xff", b"BUILD_OTHER": b"other",
            b"BUILD_INPUT": b"from snapshot\n"}
 
@@ -150,6 +157,23 @@ def check_capabilities(compiler, kit, work):
                                    and t.lstat().st_mode & 0o7777 == 0o700 for t in temps)
             or sorted(os.listdir(t) for t in temps) != [[], ["in"]]):
         raise SystemExit(f"temporary directories are wrong: {[t.name for t in temps]}")
+    def records(path):
+        raw, out = path.read_bytes(), []
+        while raw:
+            size = int.from_bytes(raw[1:3], "little")
+            out.append((raw[0], raw[3:3 + size].decode()))
+            raw = raw[3 + size:]
+        return sorted(out)
+
+    def kinds(directory, names):
+        order = (stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK)
+        return sorted((order.index(stat.S_IFMT(m)) if stat.S_IFMT(m) in order else 3, n)
+                      for n in names for m in [(directory / n).lstat().st_mode])
+
+    shown = kinds(listed, os.listdir(listed))
+    top = kinds(child, set(os.listdir(child)) - {"listing", "relisting", "top", "observed"})
+    if (records(child / "listing"), records(child / "relisting"), records(child / "top")) != (shown, shown, top):
+        raise SystemExit("directory listing records are wrong")
     root.rename(cwd / "moved")
     refused = run("never")
     if refused.returncode != 103 or refused.stdout or (cwd / "moved/child/never").exists():

@@ -1821,3 +1821,261 @@
 .Ltemp_done:
     leave
     finish
+
+# dir_entries(dir, some, path) opens a listing of the Dir or a directory beneath it: a cursor
+# block of 8192 bytes holding the descriptor, end of stream, position, end, a pending error
+# and the read records from offset 64. A non-directory is denied.
+.section .text.dir_entries,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4128
+    mov r9, rdi
+    test rsi, rsi
+    jnz .Lentries_path
+    mov eax, 46
+    mov [rsp], eax
+    jmp .Lentries_open
+.Lentries_path:
+    mov rsi, rdx
+    beneath_path .Lentries_denied, .Lentries_long
+.Lentries_open:
+    mov QWORD PTR [rbp-24], 0xb0000  # O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    mov QWORD PTR [rbp-16], 0
+    mov QWORD PTR [rbp-8], 10        # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
+    mov edi, r9d
+    mov rsi, rsp
+    lea rdx, [rbp-24]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    cmp rax, -20
+    je .Lentries_denied
+    test rax, rax
+    js .Lentries_done
+    mov rbx, rax
+    xor edi, edi
+    mov esi, 8192
+    mov edx, 3
+    mov r10d, 0x22
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    test rax, rax
+    js .Lentries_unmapped
+    mov [rax], rbx
+    jmp .Lentries_done
+.Lentries_unmapped:
+    mov r8, rax
+    mov edi, ebx
+    mov eax, 3
+    syscall
+    mov rax, r8
+    jmp .Lentries_done
+.Lentries_long:
+    mov rax, -36
+    jmp .Lentries_done
+.Lentries_denied:
+    mov rax, -13
+.Lentries_done:
+    leave
+    finish
+
+# entries_next(listing, buf) appends whole records (kind, u16 name length, name) while the
+# spare capacity holds the next one, skipping "." and "..". A record that does not fit stays
+# next. An error after a record waits for the next call.
+.section .text.entries_next,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 192
+    mov [rbp-152], rdi
+    mov [rbp-160], rsi
+    mov QWORD PTR [rbp-168], 0
+.Lnext_loop:
+    mov rsi, [rbp-160]
+    add rsi, 8
+    mov r8, [rsi]
+    add rsi, 8
+    mov r9, [rsi]
+    sub r9, r8
+    cmp r9, 4
+    jb .Lnext_end
+    mov rbx, [rbp-152]
+    mov rax, [rbx+32]
+    test rax, rax
+    jz .Lnext_ready
+    mov rcx, [rbp-168]
+    test rcx, rcx
+    jnz .Lnext_end
+    xor ecx, ecx
+    mov [rbx+32], rcx
+    jmp .Lnext_done
+.Lnext_ready:
+    mov rax, [rbx+16]
+    cmp [rbx+24], rax
+    ja .Lnext_entry
+    mov rax, [rbx+8]
+    test rax, rax
+    jnz .Lnext_end
+    mov edi, [rbx]
+    lea rsi, [rbx+64]
+    mov edx, 4096
+    mov eax, 217
+    syscall
+    test rax, rax
+    js .Lnext_failed
+    jz .Lnext_exhausted
+    mov [rbx+24], rax
+    xor ecx, ecx
+    mov [rbx+16], rcx
+    jmp .Lnext_loop
+.Lnext_exhausted:
+    mov ecx, 1
+    mov [rbx+8], rcx
+    jmp .Lnext_end
+.Lnext_failed:
+    mov rcx, [rbp-168]
+    test rcx, rcx
+    jz .Lnext_done
+    mov [rbx+32], rax
+    jmp .Lnext_end
+.Lnext_entry:
+    lea r10, [rbx+64]
+    add r10, rax
+    mov ecx, [r10+16]
+    and ecx, 0xffff
+    mov [rbp-176], rcx
+    lea rdx, [r10+19]
+    mov rcx, rdx
+.Lnext_strlen:
+    movzx eax, BYTE PTR [rcx]
+    test eax, eax
+    jz .Lnext_measured
+    add rcx, 1
+    jmp .Lnext_strlen
+.Lnext_measured:
+    sub rcx, rdx
+    cmp rcx, 2
+    ja .Lnext_named
+    movzx eax, BYTE PTR [rdx]
+    cmp eax, 46
+    jne .Lnext_named
+    cmp rcx, 1
+    je .Lnext_skip
+    movzx eax, BYTE PTR [rdx+1]
+    cmp eax, 46
+    je .Lnext_skip
+.Lnext_named:
+    mov [rbp-184], rcx
+    movzx eax, BYTE PTR [r10+18]
+    test eax, eax
+    jnz .Lnext_typed
+    mov edi, [rbx]
+    mov rsi, rdx
+    lea rdx, [rbp-144]
+    mov r10d, 0x100                  # AT_SYMLINK_NOFOLLOW
+    mov eax, 262
+    syscall
+    cmp rax, -2
+    je .Lnext_skip
+    test rax, rax
+    js .Lnext_stat_failed
+    mov ecx, [rbp-120]
+    and ecx, 0xf000
+    mov eax, 1
+    mov edx, 8
+    cmp ecx, 0x8000
+    cmove eax, edx
+    mov edx, 4
+    cmp ecx, 0x4000
+    cmove eax, edx
+    mov edx, 10
+    cmp ecx, 0xa000
+    cmove eax, edx
+    mov rbx, [rbp-152]
+    lea r10, [rbx+64]
+    mov rcx, [rbx+16]
+    add r10, rcx
+    mov [r10+18], al
+.Lnext_typed:
+    mov rbx, [rbp-152]
+    lea r10, [rbx+64]
+    mov rcx, [rbx+16]
+    add r10, rcx
+    movzx eax, BYTE PTR [r10+18]
+    mov edx, 3
+    xor ecx, ecx
+    cmp eax, 8
+    cmove edx, ecx
+    mov ecx, 1
+    cmp eax, 4
+    cmove edx, ecx
+    mov ecx, 2
+    cmp eax, 10
+    cmove edx, ecx
+    mov rcx, [rbp-184]
+    lea r8, [rcx+3]
+    mov rsi, [rbp-160]
+    mov rdi, [rsi]
+    add rsi, 8
+    mov r9, [rsi]
+    add rsi, 8
+    mov rax, [rsi]
+    sub rax, r9
+    cmp rax, r8
+    jb .Lnext_end
+    add rdi, r9
+    mov [rdi], dl
+    add rdi, 1
+    mov [rdi], cl
+    add rdi, 1
+    mov eax, ecx
+    shr eax, 8
+    mov [rdi], al
+    add rdi, 1
+    lea rsi, [r10+19]
+.Lnext_copy:
+    movzx eax, BYTE PTR [rsi]
+    mov [rdi], al
+    add rdi, 1
+    add rsi, 1
+    sub rcx, 1
+    jnz .Lnext_copy
+    add r9, r8
+    mov rsi, [rbp-160]
+    add rsi, 8
+    mov [rsi], r9
+    mov rcx, [rbp-168]
+    add rcx, 1
+    mov [rbp-168], rcx
+.Lnext_skip:
+    mov rbx, [rbp-152]
+    mov rcx, [rbx+16]
+    mov rdx, [rbp-176]
+    add rcx, rdx
+    mov [rbx+16], rcx
+    jmp .Lnext_loop
+.Lnext_stat_failed:
+    mov rbx, [rbp-152]
+    mov rcx, [rbx+16]
+    mov rdx, [rbp-176]
+    add rcx, rdx
+    mov [rbx+16], rcx
+    jmp .Lnext_failed
+.Lnext_end:
+    mov rax, [rbp-168]
+.Lnext_done:
+    leave
+    finish
+
+# entries_close(listing) closes the listing's descriptor and unmaps its cursor block.
+.section .text.entries_close,"ax"
+    mov rbx, rdi
+    mov edi, [rbx]
+    mov eax, 3
+    syscall
+    mov rdi, rbx
+    mov esi, 8192
+    mov eax, 11
+    syscall
+    finish
