@@ -1,10 +1,10 @@
-use super::{Key, Refusal};
+use super::Refusal;
 use rustc_hash::FxHashMap;
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileId {
@@ -40,83 +40,52 @@ pub(super) struct Index {
 struct Verdict {
     path: PathBuf,
     file: FileId,
-    /// Held, so no other key takes its address while the verdict lives.
-    _key: Key,
     index: Result<Index, Refusal>,
 }
 
 #[derive(Default)]
-struct Table {
-    by_file: FxHashMap<(u64, u64, usize), Verdict>,
+pub(super) struct Table {
+    by_file: FxHashMap<(u64, u64), Verdict>,
+    #[cfg(test)]
+    pub(super) checks: usize,
     swept: usize,
 }
 
-static VERIFIED: LazyLock<Mutex<Table>> = LazyLock::new(Default::default);
+impl Table {
+    pub(super) fn reuse(&self, path: &Path, file: FileId) -> Option<Result<Index, Refusal>> {
+        let verdict = self.by_file.get(&(file.dev, file.ino))?;
+        (verdict.file == file && verdict.path == path).then(|| verdict.index.clone())
+    }
 
-pub(super) fn reuse(path: &Path, file: FileId, key: &Key) -> Option<Result<Index, Refusal>> {
-    let table = VERIFIED.lock().unwrap();
-    let verdict = table.by_file.get(&(file.dev, file.ino, key.address()))?;
-    (verdict.file == file && verdict.path == path).then(|| verdict.index.clone())
-}
-
-pub(super) fn remember(path: &Path, file: FileId, key: &Key, index: Result<Index, Refusal>) {
-    let mut table = VERIFIED.lock().unwrap();
-    table.by_file.insert(
-        (file.dev, file.ino, key.address()),
-        Verdict {
-            path: path.to_owned(),
-            file,
-            _key: key.clone(),
-            index,
-        },
-    );
-    if table.by_file.len() >= (2 * table.swept).max(64) {
-        table.by_file.retain(|_, verdict| {
-            std::fs::symlink_metadata(&verdict.path)
-                .is_ok_and(|metadata| FileId::of(&metadata) == verdict.file)
-        });
-        table.swept = table.by_file.len();
+    pub(super) fn remember(&mut self, path: &Path, file: FileId, index: Result<Index, Refusal>) {
+        self.by_file.insert(
+            (file.dev, file.ino),
+            Verdict {
+                path: path.to_owned(),
+                file,
+                index,
+            },
+        );
+        if self.by_file.len() >= (2 * self.swept).max(64) {
+            self.by_file.retain(|_, verdict| {
+                std::fs::symlink_metadata(&verdict.path)
+                    .is_ok_and(|metadata| FileId::of(&metadata) == verdict.file)
+            });
+            self.swept = self.by_file.len();
+        }
     }
 }
 
-/// Carry verdict across rename: ctime and path change, bytes and inode do not.
-pub(in crate::store) fn renamed(from: &Path, to: &Path, file: FileId, key: &Key) {
-    let mut table = VERIFIED.lock().unwrap();
-    if let Some(verdict) = table.by_file.get_mut(&(file.dev, file.ino, key.address()))
-        && verdict.path == from
-        && verdict.file.len == file.len
-        && verdict.file.mtime == file.mtime
-    {
-        verdict.path = to.to_owned();
-        verdict.file = file;
-    }
-}
-
-#[cfg(any(test, feature = "test-internals"))]
-pub mod tests {
-    use super::FileId;
-    use rustc_hash::FxHashMap;
-    use std::path::Path;
-    use std::sync::{LazyLock, Mutex};
-
-    static CHECKS: LazyLock<Mutex<FxHashMap<(u64, u64), usize>>> = LazyLock::new(Default::default);
-
-    pub(in crate::store) fn count_check(file: FileId) {
-        *CHECKS
-            .lock()
-            .unwrap()
-            .entry((file.dev, file.ino))
-            .or_default() += 1;
-    }
-
-    pub fn index_checks(path: &Path) -> usize {
-        let metadata = std::fs::metadata(path).unwrap();
-        let file = FileId::of(&metadata);
-        CHECKS
-            .lock()
-            .unwrap()
-            .get(&(file.dev, file.ino))
-            .copied()
-            .unwrap_or(0)
+impl super::Key {
+    /// Carry verdict across rename: ctime and path change, bytes and inode do not.
+    pub(in crate::store) fn renamed(&self, from: &Path, to: &Path, file: FileId) {
+        if let Some(verdict) = self.verified().by_file.get_mut(&(file.dev, file.ino))
+            && verdict.path == from
+            && verdict.file.len == file.len
+            && verdict.file.mtime == file.mtime
+        {
+            verdict.path = to.to_owned();
+            verdict.file = file;
+        }
     }
 }

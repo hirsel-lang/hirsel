@@ -1,3 +1,4 @@
+use super::verified::Table;
 use crate::store::commit_work;
 use ring::hmac;
 use sha2::{Digest, Sha256};
@@ -8,7 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Clone)]
-pub struct Key(Arc<hmac::Key>);
+pub struct Key(Arc<Inner>);
+
+struct Inner {
+    mac: hmac::Key,
+    verified: Mutex<Table>,
+}
 
 impl Key {
     /// Only key creation is synced.
@@ -42,19 +48,27 @@ impl Key {
     }
 
     pub fn of(bytes: &[u8; 32]) -> Self {
-        Self(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, bytes)))
+        Self(Arc::new(Inner {
+            mac: hmac::Key::new(hmac::HMAC_SHA256, bytes),
+            verified: Default::default(),
+        }))
     }
 
     pub(super) fn sign(&self, root: &[u8; 32]) -> [u8; 32] {
-        hmac::sign(&self.0, root).as_ref().try_into().unwrap()
+        hmac::sign(&self.0.mac, root).as_ref().try_into().unwrap()
     }
 
-    pub(super) fn address(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
+    pub(super) fn verified(&self) -> std::sync::MutexGuard<'_, Table> {
+        self.0.verified.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(in crate::store) fn index_checks(&self) -> usize {
+        self.verified().checks
     }
 
     pub(super) fn verifies(&self, root: &[u8; 32], tag: &[u8]) -> bool {
-        hmac::verify(&self.0, root, tag).is_ok()
+        hmac::verify(&self.0.mac, root, tag).is_ok()
     }
 }
 

@@ -8,6 +8,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use twox_hash::XxHash3_64;
 
+// A concurrent fork can retain a dropped lock until exec. Tests that require
+// immediate nonblocking acquisition need their own descriptor table.
+#[cfg(test)]
+macro_rules! isolate_lock_test {
+    () => {
+        if hirsel_test_platform::process::run_isolated(std::thread::current().name().unwrap()) {
+            return;
+        }
+    };
+}
+
 #[path = "store/blob.rs"]
 mod blob;
 #[path = "store/check_records.rs"]

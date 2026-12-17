@@ -1,4 +1,4 @@
-use super::super::hpack::verified::{self, FileId};
+use super::super::hpack::verified::FileId;
 use super::super::hpack::{Pack, Put};
 use super::{Entry, Listed, Packs, SUFFIX, TMP, make_dir, stamp};
 use std::fs;
@@ -57,7 +57,7 @@ impl Packs {
             fs::rename(&staged, &target)?;
             if pack.is_some() {
                 let file = FileId::of(&file.metadata()?);
-                verified::renamed(&staged, &target, file, &self.key);
+                self.key.renamed(&staged, &target, file);
             }
             self.written.push((target, std::time::Instant::now()));
             Ok(allocated)

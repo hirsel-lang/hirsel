@@ -84,7 +84,7 @@ impl Pack {
     pub fn open(file: &File, path: &Path, key: &Key) -> io::Result<Result<Self, Refusal>> {
         let metadata = file.metadata()?;
         let id = verified::FileId::of(&metadata);
-        let index = match verified::reuse(path, id, key) {
+        let index = match key.verified().reuse(path, id) {
             Some(Err(refusal)) => return Ok(Err(refusal)),
             Some(Ok(index)) => Some(index),
             None => None,
@@ -99,8 +99,10 @@ impl Pack {
         if let Some(index) = index {
             return Ok(Ok(Self::verified(map, index)));
         }
-        #[cfg(any(test, feature = "test-internals"))]
-        verified::tests::count_check(id);
+        #[cfg(test)]
+        {
+            key.verified().checks += 1;
+        }
         let pack = Self::check(map, 0, Vouch::Mac(key));
         let index = pack
             .as_ref()
@@ -113,7 +115,7 @@ impl Pack {
                 checked: pack.checked.clone(),
             })
             .map_err(|refusal| *refusal);
-        verified::remember(path, id, key, index);
+        key.verified().remember(path, id, index);
         Ok(pack)
     }
 

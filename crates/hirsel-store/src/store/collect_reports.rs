@@ -125,6 +125,7 @@ mod tests {
 
     #[test]
     fn only_explicit_collection_releases_an_inactive_report() {
+        isolate_lock_test!();
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("cache");
         let active = TestReport::begin(&root).unwrap();

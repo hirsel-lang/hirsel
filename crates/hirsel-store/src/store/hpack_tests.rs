@@ -114,14 +114,14 @@ fn local_pack_reopens_with_the_same_untrusted_format_refusal() {
         head[8] = word;
         file.write_all(&head).unwrap();
         let path = file.path();
-        let checks = verified::tests::index_checks(path);
+        let checks = key.index_checks();
         for _ in 0..2 {
             assert_eq!(
                 Pack::open(file.as_file(), path, &key).unwrap().err(),
                 Some(refusal)
             );
         }
-        assert_eq!(verified::tests::index_checks(path), checks + 1);
+        assert_eq!(key.index_checks(), checks + 1);
     }
 }
 

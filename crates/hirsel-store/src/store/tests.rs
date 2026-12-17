@@ -1,4 +1,4 @@
-use super::Store;
+use super::{Store, collect};
 
 #[test]
 fn product_pack_paths_and_bytes_are_reproducible() {
@@ -314,8 +314,9 @@ fn paired_body_copy_forward_keeps_ir_across_generation_flips() {
 
 #[test]
 fn clean_never_runs_beside_an_open_store_and_finishes_after_any_kill() {
-    use super::collect::{self, KILL_AFTER};
+    use super::collect::KILL_AFTER;
     use std::fs;
+    isolate_lock_test!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
     let trash = dir.path().join("store.trash");
@@ -389,8 +390,9 @@ fn clean_never_runs_beside_an_open_store_and_finishes_after_any_kill() {
 
 #[test]
 fn an_empty_format_re_claims_the_store() {
-    use super::collect::{self, KILL_AFTER};
+    use super::collect::KILL_AFTER;
     use std::fs;
+    isolate_lock_test!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
     for n in 0.. {
@@ -448,8 +450,9 @@ fn gc_key(n: u8) -> String {
 
 #[test]
 fn gc_bounds_the_whole_store_least_recently_used_first_never_an_open_entry() {
-    use super::collect::{self, KILL_AFTER};
+    use super::collect::KILL_AFTER;
     use std::fs;
+    isolate_lock_test!();
     const ENTRY: usize = 40 << 10;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
@@ -502,7 +505,7 @@ fn gc_bounds_the_whole_store_least_recently_used_first_never_an_open_entry() {
 
 #[test]
 fn gc_keeps_a_recently_used_old_entry_over_a_newer_unused_one() {
-    use super::collect;
+    isolate_lock_test!();
     const ENTRY: usize = 40 << 10;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
@@ -530,7 +533,6 @@ fn gc_keeps_a_recently_used_old_entry_over_a_newer_unused_one() {
 
 #[test]
 fn gc_sheds_dead_root_names_of_a_claimed_store_and_never_a_live_one() {
-    use super::collect;
     use std::os::unix::ffi::OsStrExt;
     use std::{ffi::OsStr, fs};
     let dir = tempfile::tempdir().unwrap();
@@ -584,7 +586,6 @@ fn gc_sheds_dead_root_names_of_a_claimed_store_and_never_a_live_one() {
 
 #[test]
 fn gc_and_clean_refuse_an_unclaimed_root_with_a_stray_and_change_nothing() {
-    use super::collect;
     use std::fs;
     for format in [
         None,
@@ -627,7 +628,7 @@ fn walkdir(path: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 #[test]
 fn store_enforces_its_capacity_on_write_without_explicit_gc() {
-    use super::collect;
+    isolate_lock_test!();
     const CAP: u64 = 240 << 10;
     const ENTRY: usize = 40 << 10;
     {
@@ -657,7 +658,6 @@ fn store_enforces_its_capacity_on_write_without_explicit_gc() {
 
 #[test]
 fn trim_on_write_counts_bytes_committed_before_the_counter_existed() {
-    use super::collect;
     const CAP: u64 = 160 << 10;
     const ENTRY: usize = 40 << 10;
     {
@@ -683,7 +683,6 @@ fn trim_on_write_counts_bytes_committed_before_the_counter_existed() {
 
 #[test]
 fn trim_on_write_preserves_the_bootstrap_cache_and_reclaims_compiler_bytes() {
-    use super::collect;
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     const CAP: u64 = 240 << 10;
@@ -735,7 +734,7 @@ fn trim_on_write_preserves_the_bootstrap_cache_and_reclaims_compiler_bytes() {
 
 #[test]
 fn trim_on_write_skips_without_blocking_when_gc_lock_is_held() {
-    use super::collect;
+    isolate_lock_test!();
     const CAP: u64 = 160 << 10;
     const ENTRY: usize = 40 << 10;
     {
@@ -767,8 +766,8 @@ fn trim_on_write_skips_without_blocking_when_gc_lock_is_held() {
 
 #[test]
 fn default_store_capacity_exceeds_pack_capacity_and_sweeps_stray_slab_temps() {
-    use super::collect;
     use std::fs;
+    isolate_lock_test!();
     assert!(collect::DEFAULT_CAPACITY > super::packs::CAPACITY);
     assert_eq!(
         collect::pack_capacity(collect::DEFAULT_CAPACITY),
@@ -807,7 +806,6 @@ fn default_store_capacity_exceeds_pack_capacity_and_sweeps_stray_slab_temps() {
 
 #[test]
 fn gc_sweeps_only_stale_unheld_test_locks_and_expires_a_dispute_with_its_record() {
-    use super::collect;
     use hirsel_core_ids::ContentHash;
     use std::fs::{self, File};
     use std::time::{Duration, SystemTime};
@@ -851,8 +849,8 @@ fn gc_sweeps_only_stale_unheld_test_locks_and_expires_a_dispute_with_its_record(
 
 #[test]
 fn trim_on_write_resyncs_drifted_bytes_and_skips_early_pack_rotation() {
-    use super::collect;
     use std::fs;
+    isolate_lock_test!();
     const CAP: u64 = 640 << 10;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
@@ -951,6 +949,9 @@ fn opt_in_cache_diagnostics_skip_when_inactive_and_emit_numeric_only_stats() {
     };
     use hirsel_core_ids::ContentHash;
 
+    if hirsel_test_platform::process::run_isolated(std::thread::current().name().unwrap()) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("private-secret-path");
     let store = Store::cas(&root).unwrap();
@@ -958,7 +959,6 @@ fn opt_in_cache_diagnostics_skip_when_inactive_and_emit_numeric_only_stats() {
     let key = store.put(payload).unwrap();
     store.commit().unwrap();
 
-    // Inactive meter must not activate cache diagnostics or timers.
     assert!(!active());
     assert!(timer(CacheCount::CodegenNs).is_none());
     let inactive = Meter::new(false);

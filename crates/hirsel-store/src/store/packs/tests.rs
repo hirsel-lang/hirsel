@@ -174,6 +174,7 @@ fn file_limit_size_checks_match_pack_layout() {
 
 #[test]
 fn hot_entries_survive_merges_and_flips_and_the_capacity_holds() {
+    isolate_lock_test!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
     let key = Key::of(&[3; 32]);
@@ -525,6 +526,7 @@ fn mutable_copy_forward_batches_only_live_checked_revisions() {
 
 #[test]
 fn merge_preserves_mutable_write_revision_and_recovers_corrupt_counter() {
+    isolate_lock_test!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("packs");
     let key = Key::of(&[13; 32]);
@@ -705,17 +707,17 @@ fn a_pack_index_is_checked_once_per_version_of_its_file() {
         .map(|row| row.unwrap().path())
         .find(|path| path.extension().is_some_and(|ext| ext == "hpack"))
         .unwrap();
-    let checks = || hpack::verified::tests::index_checks(&pack);
     for _ in 0..3 {
         assert_eq!(read(&mut process(&key), entry.0), Some(entry.1.clone()));
     }
-    assert_eq!(checks(), 1, "an unchanged pack was checked again");
+    assert_eq!(key.index_checks(), 1, "an unchanged pack was checked again");
     let other = Key::of(&[7; 32]);
     assert_eq!(read(&mut process(&other), entry.0), None);
-    assert_eq!(checks(), 2, "the other key did not check the pack once");
+    let checks = || (key.index_checks(), other.index_checks());
+    assert_eq!(checks(), (1, 1), "expected one check per key");
     assert_eq!(read(&mut process(&other), entry.0), None);
     assert_eq!(read(&mut process(&key), entry.0), Some(entry.1.clone()));
-    assert_eq!(checks(), 2, "a verdict on an unchanged pack was not reused");
+    assert_eq!(checks(), (1, 1), "unchanged verdict not reused");
     // Set mtime explicitly so the check does not depend on filesystem timestamp granularity.
     let mut bytes = fs::read(&pack).unwrap();
     let row = hpack::index_start(&bytes).unwrap() as usize;
@@ -727,12 +729,12 @@ fn a_pack_index_is_checked_once_per_version_of_its_file() {
     file.set_modified(modified + std::time::Duration::from_secs(1))
         .unwrap();
     assert_eq!(read(&mut process(&key), entry.0), None);
-    assert_eq!(checks(), 3, "the rewritten pack was not checked once again");
+    assert_eq!(checks(), (2, 1), "expected one recheck after rewrite");
 }
 
 #[test]
 fn product_commit_fences_staging_dir_and_sweeps_abandoned_staging() {
-    use std::os::fd::AsRawFd;
+    isolate_lock_test!();
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -749,11 +751,7 @@ fn product_commit_fences_staging_dir_and_sweeps_abandoned_staging() {
     fs::create_dir(&live).unwrap();
     fs::write(live.join("active.hpack"), b"in-flight").unwrap();
     let live_lock = File::open(&live).unwrap();
-    // SAFETY: live_lock owns a valid open directory fd for the duration of this test.
-    assert_eq!(
-        unsafe { libc::flock(live_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    live_lock.try_lock().unwrap();
 
     let _sweeper = crate::store::Store::new(root).unwrap();
     assert!(
