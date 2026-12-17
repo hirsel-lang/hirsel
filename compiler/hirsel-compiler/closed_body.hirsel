@@ -240,15 +240,22 @@ fn emit_body(
     let i: u64 = int.widen(function)
     let sig = view c.signatures[i]
     let mut w = writer(c.local_base[i])
-    let dest = octets(c, sig.result)
-    if dest {
-        let _ = pointer(mut w, 0)
+    let destination = declared(c, ids, sig.result)
+    let dest = option.is_some(destination)
+    if let Some(layout) = destination {
+        let _ = pointer(mut w, layout.row)
     }
-    for t in sig.params {
+    for k in 0u64 .. list.len(sig.params) {
+        let t = sig.params[k]
         let reg = if t == types.UNIT {
             check.NONE
-        } else if octets(c, t) {
-            pointer(mut w, 0)
+        } else if let Some(layout) = declared(c, ids, t) {
+            pointer(mut w, layout.row)
+        } else if sig.modes[k] == source.syntax.MUT {
+            let Some(row) = map.get(ids.pointers, t) else {
+                return Error(Layout(t))
+            }
+            pointer(mut w, row)
         } else if let Some(row) = code_row(ids, t) {
             pointer(mut w, row)
         } else {
@@ -259,29 +266,29 @@ fn emit_body(
     let first = block(mut w)
     let parameters = w.registers
     start(mut w, first, parameters)
-    let mut borrowed = 0u32
     for k in 0u64 .. list.len(sig.params) {
-        if octets(c, sig.params[k]) {
+        if let Some(layout) = declared(c, ids, sig.params[k]) {
             let reg = w.locals[k]
-            let addr = declared_place(mut w, 1, reg, 0)
-            borrowed += 1
+            let addr = declared_place(mut w, 1, reg, layout.row)
+            w.locals[k] = addr
+        } else if sig.modes[k] == source.syntax.MUT {
+            let reg = w.locals[k]
+            let addr = place(mut w, 1, reg, None, sig.params[k])?
             w.locals[k] = addr
         }
     }
+    let borrowed = w.paths
     op(mut w, 50) // stack check on source entry
     byte(mut w, 0)
     let v = expression(m, c, ids, mut w, m.functions[i].body)?
-    if dest {
+    if let Some(layout) = destination {
         // A borrowed argument cannot be moved into the result. Cloning a
         // sequence requires a separately charged allocation.
-        if v < borrowed {
+        if octets(c, sig.result) && v < borrowed {
             return Error(Expression(m.functions[i].body.index))
         }
-        let dst = declared_place(mut w, 1, 0, 0)
-        op(mut w, 48)
-        id(mut w, dst)
-        id(mut w, v)
-        byte(mut w, 0)
+        let dst = declared_place(mut w, 1, 0, layout.row)
+        transfer(mut w, dst, v)
     }
     finish(
         mut w,
@@ -338,7 +345,7 @@ fn statement(
             let v = expression(m, c, ids, mut w, x)?
             let key = c.binds[s]
             let t = c.local_ty[int.widen(key)]
-            let home = if mutable && t != types.UNIT && !octets(c, t) {
+            let home = if mutable && t != types.UNIT && option.is_none(declared(c, ids, t)) {
                 let at = slot(mut w, t)?
                 write(mut w, at, v)
                 at
@@ -386,7 +393,7 @@ fn call(
     args: source.syntax.Range,
     indirect: Option[source.syntax.ExprId],
 ) -> Result[u32, Issue] {
-    let (kind, callee, signature, source) = if let Some(x) = indirect {
+    let (kind, callee, signature, function) = if let Some(x) = indirect {
         let Some(sig) = map.get(ids.signatures, target) else {
             return Error(Layout(target))
         }
@@ -397,13 +404,14 @@ fn call(
         let sig = ids.functions[int.widen(target)]
         (0u8, sig, sig, target)
     }
-    let sig = view c.signatures[int.widen(source)]
+    let sig = view c.signatures[int.widen(function)]
     let mut operands: Bytes = list.new()
     let mut n = 0u32
-    let dest = octets(c, sig.result)
+    let destination = declared(c, ids, sig.result)
+    let dest = option.is_some(destination)
     let mut result = check.NONE
-    if dest {
-        result = declared_slot(mut w, 0, 24)
+    if let Some(layout) = destination {
+        result = declared_slot(mut w, layout.row, layout.size)
         list.push(mut operands, 1u8)
         list.put_word_le(mut operands, result)
         n += 1
@@ -418,12 +426,22 @@ fn call(
         n += 1
     }
     for k in check.low(args) .. check.high(args) {
-        let v = expression(m, c, ids, mut w, m.args[k].value)?
+        let x = m.args[k].value
         let t = sig.params[k - check.low(args)]
+        let mutable = sig.modes[k - check.low(args)] == source.syntax.MUT
+        let v = if mutable {
+            let site: u64 = int.widen(x.index)
+            if c.kind[site] != check.LOCAL || !c.local_mut[int.widen(c.target[site])] {
+                return Error(Expression(x.index))
+            }
+            local(w, c.target[site])?
+        } else {
+            expression(m, c, ids, mut w, x)?
+        }
         if t != types.UNIT {
             list.push(
                 mut operands,
-                if octets(c, t) {
+                if mutable || option.is_some(declared(c, ids, t)) {
                     1u8
                 } else {
                     0u8
@@ -492,19 +510,27 @@ fn expression(
         }
         return literal(mut w, t, c.bits[int.widen(bound.index)])
     }
+    if c.kind[i] == check.VARIANT || c.kind[i] == check.RECORD {
+        return construct(m, c, ids, mut w, x)
+    }
     if c.kind[i] == check.FUNCTION_VALUE {
         return named(mut w, ids, t, c.target[i])
     }
     if c.kind[i] == check.LOCAL {
         let key = c.target[i]
         let home = local(w, key)?
-        if c.local_mut[int.widen(key)] && t != types.UNIT && !octets(c, t) {
+        if c.local_mut[int.widen(key)] && t != types.UNIT && option.is_none(declared(c, ids, t)) {
             return read(mut w, home, t)
         }
         return Ok(home)
     }
     match source.syntax.expr(m, x) {
         Unit(..) => Ok(check.NONE),
+        Field(base: b, ..) if c.kind[i] == check.FIELD => {
+            let from = expression(m, c, ids, mut w, b)?
+            get_field(c, ids, mut w, from, 0, c.target[i], t)
+        },
+        Tuple(..) => construct(m, c, ids, mut w, x),
         Block(stmts: stmts, tail: tail, ..) => {
             for s in check.low(stmts) .. check.high(stmts) {
                 statement(m, c, ids, mut w, s)?

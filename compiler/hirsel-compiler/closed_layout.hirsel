@@ -1,0 +1,417 @@
+// Fixed, inline values in the closed machine. Native sizes and alignments
+// determine member offsets. Logical sizes are declaration facts (MEM-24).
+type Niche: plain {
+    offset: u64,
+    width: u64,
+    start: u64,
+    count: u64,
+}
+
+type Fixed: plain {
+    row: u32,
+    logical: u64,
+    size: u64,
+    align: u64,
+    spare: Niche,
+}
+
+fn empty_niche() -> Niche {
+    Niche(offset: 0, width: 0, start: 0, count: 0)
+}
+
+fn declared(c: check.Checked, ids: Indices, t: u32) -> Option[Fixed] {
+    if t == types.UNIT {
+        return None
+    }
+    if octets(c, t) {
+        return Some(Fixed(row: 0, logical: 24, size: 24, align: 8, spare: empty_niche()))
+    }
+    Some(clone(map.get(ids.fixed, t)?))
+}
+
+fn include_type(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    t: u32,
+) -> Result[(), Issue] {
+    if types.is_product(c.tys, t) || types.tags(m, c.tys, t) != 0 {
+        let _ = measure(m, c, mut ids, t, 0)?
+    }
+    Ok(())
+}
+
+fn aligned(size: u64, align: u64, ty: u32) -> Result[u64, Issue] {
+    let Some(end) = int.checked_add(size, align - 1) else {
+        return Error(Layout(ty))
+    }
+    Ok(end - end % align)
+}
+
+type Case {
+    types: List[u32],
+    measures: List[Fixed],
+    offsets: List[u64],
+    size: u64,
+    spare: Niche,
+}
+
+// Descending alignment, then size, with ties in declaration order. The
+// operation table itself stays indexed by declaration position.
+fn place_case(mut fields: Case, start: u64, ty: u32) -> Result[(), Issue] {
+    let mut order: List[u64] = list.new()
+    for i in 0u64 .. list.len(fields.measures) {
+        let field = fields.measures[i]
+        list.push(mut order, i)
+        let mut j = i
+        while j > 0 {
+            let other = fields.measures[order[j - 1]]
+            if field.align < other.align
+                || (field.align == other.align && field.size <= other.size) {
+                break
+            }
+            list.swap(mut order, j - 1, j)
+            j -= 1
+        }
+    }
+    let mut cursor = start
+    let mut best = empty_niche()
+    for index in order {
+        let field = fields.measures[index]
+        let at = aligned(cursor, field.align, ty)?
+        fields.offsets[index] = at
+        if field.spare.count > best.count {
+            best = field.spare
+            best.offset += at
+        }
+        let Some(next) = int.checked_add(at, field.size) else {
+            return Error(Layout(ty))
+        }
+        cursor = next
+    }
+    fields.size = cursor
+    fields.spare = best
+    Ok(())
+}
+
+fn measure(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    t: u32,
+    depth: u64,
+) -> Result[Fixed, Issue] {
+    if let Some(done) = map.get(ids.fixed, t) {
+        return Ok(clone(done))
+    }
+    if depth > 64 {
+        return Error(Layout(t))
+    }
+    if let Ok(_) = pack_export.scalar(t) {
+        let Some(n) = types.logical_size(m, c.tys, c.field_ty, t) else {
+            return Error(Layout(t))
+        }
+        let spare = if t == types.BOOL {
+            Niche(offset: 0, width: 1, start: 2, count: 254)
+        } else if t == types.CHAR {
+            Niche(offset: 0, width: 4, start: 0x110000, count: 0xffef0000)
+        } else {
+            empty_niche()
+        }
+        return Ok(Fixed(row: check.NONE, logical: n, size: n, align: n, spare: spare))
+    }
+    let tags = types.tags(m, c.tys, t)
+    let cases = if tags == 0 {
+        1u32
+    } else {
+        tags
+    }
+    match c.tys[int.widen(t)] {
+        types.RecordOf(r) => {
+            let rec = m.records[int.widen(r)]
+            if rec.is_resource
+                || rec.is_scoped
+                || rec.compact != source.syntax.NO_TOKEN
+                || rec.finalizer != None {
+                return Error(Layout(t))
+            }
+        },
+        types.SumOf(s) => {
+            let def = m.sums[int.widen(s)]
+            if def.is_scoped || def.compact != source.syntax.NO_TOKEN {
+                return Error(Layout(t))
+            }
+        },
+        types.TupleOf(..) | types.OptionOf(_) | types.ResultOf(..) => {},
+        _ if t == types.UNIT => {},
+        _ => return Error(Layout(t)),
+    }
+    let mut rows: List[Case] = list.new()
+    let mut align = 1u64
+    let mut largest = 0u64
+    let mut logical = 0u64
+    for k in 0u32 .. cases {
+        let ts = types.payload(m, c.tys, c.field_ty, t, k)
+        let mut row = Case(
+            types: take ts,
+            measures: list.new(),
+            offsets: list.new(),
+            size: 0,
+            spare: empty_niche(),
+        )
+        let mut length = if tags == 0 {
+            0u64
+        } else {
+            8u64
+        }
+        for j in 0u64 .. list.len(row.types) {
+            let part = measure(m, c, mut ids, row.types[j], depth + 1)?
+            let Some(sum) = int.checked_add(length, part.logical) else {
+                return Error(Layout(t))
+            }
+            length = sum
+            if part.align > align {
+                align = part.align
+            }
+            list.push(mut row.measures, part)
+            list.push(mut row.offsets, 0u64)
+        }
+        if length > logical {
+            logical = length
+        }
+        place_case(mut row, 0, t)?
+        if k != 0 && row.size > rows[largest].size {
+            largest = int.widen(k)
+        }
+        list.push(mut rows, take row)
+    }
+    let mut discriminant: Bytes = list.new()
+    let mut spare = rows[largest].spare
+    let mut size = aligned(rows[largest].size, align, t)?
+    if tags == 0 {
+        list.push(mut discriminant, 0u8)
+    } else {
+        let n: u64 = int.widen(tags)
+        let first = if largest == 0 {
+            1u64
+        } else {
+            0u64
+        }
+        let last = if largest + 1 == n && n > 1 {
+            n - 2
+        } else {
+            n - 1
+        }
+        let mut niche = n > 1 && spare.count >= last + 1 - first
+        if niche {
+            for j in 0u64 .. n {
+                if j == largest || rows[j].size <= spare.offset {
+                    continue
+                }
+                if list.len(rows[largest].types) > 1 {
+                    return Error(Layout(t))
+                }
+                place_case(mut rows[j], spare.offset + spare.width, t)?
+                if rows[j].size > size {
+                    niche = false
+                }
+            }
+        }
+        list.push(mut discriminant, 1u8)
+        if niche {
+            list.put_word_le(mut discriminant, spare.offset)
+            list.push(mut discriminant, int.narrow::[u64, u8](spare.width))
+            list.push(mut discriminant, 1u8)
+            for k in [largest, first, last] {
+                list.put_word_le(mut discriminant, int.narrow::[u64, u32](k))
+            }
+            list.put_word_le(mut discriminant, spare.start)
+            let taken = last + 1 - first
+            spare.start += taken
+            spare.count -= taken
+        } else {
+            let width = if n <= 256 {
+                1u64
+            } else if n <= 65536 {
+                2u64
+            } else {
+                4u64
+            }
+            if width > align {
+                align = width
+            }
+            let start = aligned(width, align, t)?
+            size = 0
+            for j in 0u64 .. n {
+                place_case(mut rows[j], start, t)?
+                if rows[j].size > size {
+                    size = rows[j].size
+                }
+            }
+            size = aligned(size, align, t)?
+            list.put_word_le(mut discriminant, 0u64)
+            list.push(mut discriminant, int.narrow::[u64, u8](width))
+            list.push(mut discriminant, 0u8)
+            spare = Niche(offset: 0, width: width, start: n, count: (1u64 << (8 * width)) - n)
+        }
+    }
+    let layout = Fixed(row: ids.rows, logical: logical, size: size, align: align, spare: spare)
+    ids.rows += 1
+    map.insert(mut ids.fixed, t, layout)
+    list.put_word_le(mut ids.tables, size)
+    list.put_word_le(mut ids.tables, size)
+    list.put_word_le(mut ids.tables, logical)
+    list.put_word_le(mut ids.tables, align)
+    list.push(mut ids.tables, 0u8)
+    list.append(mut ids.tables, discriminant)
+    list.put_word_le(mut ids.tables, cases)
+    for row in rows {
+        list.put_word_le(mut ids.tables, int.narrow::[u64, u32](list.len(row.types)))
+        for j in 0u64 .. list.len(row.types) {
+            list.put_word_le(mut ids.tables, row.offsets[j])
+            let child = row.measures[j].row
+            if child == check.NONE {
+                list.append(mut ids.tables, [0u8, tag(row.types[j])?])
+            } else {
+                list.push(mut ids.tables, 2u8)
+                list.put_word_le(mut ids.tables, child)
+            }
+        }
+    }
+    list.push(mut ids.tables, 0u8)
+    Ok(layout)
+}
+
+fn field_place(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    base: u32,
+    arm: u32,
+    index: u32,
+    t: u32,
+) -> Result[u32, Issue] {
+    let dst = w.paths
+    w.paths += 1
+    list.push(mut w.addresses, 2u8)
+    list.put_word_le(mut w.addresses, base)
+    list.put_word_le(mut w.addresses, 1u32)
+    list.push(mut w.addresses, 2u8)
+    list.put_word_le(mut w.addresses, arm)
+    list.put_word_le(mut w.addresses, index)
+    if let Some(layout) = declared(c, ids, t) {
+        list.push(mut w.addresses, 1u8)
+        list.put_word_le(mut w.addresses, layout.row)
+    } else {
+        list.append(mut w.addresses, [0u8, 0, tag(t)?])
+    }
+    op(mut w, 11)
+    id(mut w, dst)
+    byte(mut w, 0)
+    Ok(dst)
+}
+
+fn get_field(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    base: u32,
+    arm: u32,
+    index: u32,
+    t: u32,
+) -> Result[u32, Issue] {
+    if t == types.UNIT {
+        return Ok(check.NONE)
+    }
+    let at = field_place(c, ids, mut w, base, arm, index, t)?
+    if option.is_some(declared(c, ids, t)) {
+        return Ok(at)
+    }
+    read(mut w, at, t)
+}
+
+fn transfer(mut w: Writer, dst: u32, src: u32) {
+    op(mut w, 48)
+    id(mut w, dst)
+    id(mut w, src)
+    byte(mut w, 0)
+}
+
+fn construct(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[u32, Issue] {
+    let i: u64 = int.widen(x.index)
+    let t = c.types[i]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let args = match source.syntax.expr(m, x) {
+        Call(args: a, ..) => a,
+        Tuple(items: a, ..) => a,
+        _ if c.kind[i] == check.VARIANT => source.syntax.Range(start: 0, len: 0),
+        _ => return Error(Expression(x.index)),
+    }
+    let to = declared_slot(mut w, layout.row, layout.size)
+    let mut arm = 0u32
+    if c.kind[i] == check.VARIANT {
+        arm = c.target[i]
+        op(mut w, 27)
+        id(mut w, to)
+        id(mut w, arm)
+    }
+    let fields = types.payload(m, c.tys, c.field_ty, t, arm)
+    if list.len(fields) != int.widen(args.len) {
+        return Error(Expression(x.index))
+    }
+    for k in check.low(args) .. check.high(args) {
+        let v = expression(m, c, ids, mut w, m.args[k].value)?
+        let index = if c.arg_field[k] == check.NONE {
+            int.narrow::[u64, u32](k - check.low(args))
+        } else {
+            c.arg_field[k]
+        }
+        let ty = fields[int.widen(index)]
+        if ty == types.UNIT {
+            continue
+        }
+        let at = field_place(c, ids, mut w, to, arm, index, ty)?
+        if option.is_some(declared(c, ids, ty)) {
+            transfer(mut w, at, v)
+        } else {
+            write(mut w, at, v)
+        }
+    }
+    Ok(to)
+}
+
+// A mutable scalar travels by address. Its pointee is a single scalar
+// field, separate from the by-value scalar register used by a read.
+fn scalar_pointer(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    t: u32,
+) -> Result[(), Issue] {
+    if let Some(_) = map.get(ids.pointers, t) {
+        return Ok(())
+    }
+    let kind = tag(t)?
+    let Some(size) = types.logical_size(m, c.tys, c.field_ty, t) else {
+        return Error(Layout(t))
+    }
+    map.insert(mut ids.pointers, t, ids.rows)
+    ids.rows += 1
+    for _ in 0u64 .. 4 {
+        list.put_word_le(mut ids.tables, size)
+    }
+    list.append(mut ids.tables, [7u8, 0])
+    list.put_word_le(mut ids.tables, 1u32)
+    list.put_word_le(mut ids.tables, 1u32)
+    list.put_word_le(mut ids.tables, 0u64)
+    list.append(mut ids.tables, [0u8, kind, 0])
+    Ok(())
+}
