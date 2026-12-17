@@ -145,7 +145,10 @@ impl UpConfig {
                     fleet_listen = Some(parsed);
                 }
                 UpOption::Invitation(path) => invitation = Some(PathBuf::from(path)),
-                UpOption::Join(token) => join = Some(token.clone()),
+                UpOption::Join(token) => {
+                    super::joining::check_version(token)?;
+                    join = Some(token.clone());
+                }
                 UpOption::HostRole(role) if role == "runner" => runner = true,
                 UpOption::HostRole(_) => return Err("unknown host role (expected runner)".into()),
                 UpOption::RunnerProfile(path) => runner_profile = Some(PathBuf::from(path)),

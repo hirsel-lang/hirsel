@@ -291,7 +291,7 @@ def exercise(driver, root):
     refused = subprocess.run([driver, "up"], capture_output=True)
     assert refused.returncode and b"other role" in refused.stderr, refused
     assert not (UNITS / "hirsel.service").exists()
-    assert [request(invalid, "GET", "0"*32 + "/results?after=0") for invalid in ("hj1_"+"a"*64, "ht1_"+"b"*64)] == [401, 401]
+    assert [request(invalid, "GET", "0"*32 + "/results?after=0") for invalid in ("hj2_"+"a"*64, "ht1_"+"b"*64)] == [401, 401]
     # Keep the accepted worker start queued behind a real system-manager job.
     delay = "hirsel-9212-start-delay.service"
     (UNITS / delay).write_text("[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/sleep 1\n")

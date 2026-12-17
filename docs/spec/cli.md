@@ -85,7 +85,7 @@ resource limits and attempt custody. Serving and joined hosts reject
 `--runner-profile`. A changed installation refuses with `RunnerBusy` while a
 slot holds custody. See [Runner installation and profiles](launch.md#runner-installation).
 
-To join an existing Fleet, run `sudo hirsel up --join <hj1_…>` on a fresh host.
+To join an existing Fleet, run `sudo hirsel up --join <hj2_…>` on a fresh host.
 Use the single-use token printed by `hirsel fleet invite` on the controller. The
 host generates its link key locally, pins the controller from the token, and
 installs the assigned node identity before starting the service. The controller encrypts
@@ -1974,7 +1974,7 @@ configuration a restore reads, without the checkpoint key. A Place with no row, 
 not yet pinned, an erased Place and a Place retired with no receipt exit 1.
 
 `hirsel fleet invite --state DIR [--failure-domain LABEL] [--expires-at UNIX_MS] [--json]`
-prints a single-use `hj1_` bearer or a JSON envelope with `result.token`. Expiry
+prints a single-use `hj2_` bearer or a JSON envelope with `result.token`. Expiry
 defaults to 15 minutes from minting. An optional failure domain must match
 `[a-z0-9][a-z0-9._-]{0,62}`. The domain is fixed for that enrollment. Omission
 appears as `null` in the member's status row. The JSON mint reply also supplies the public

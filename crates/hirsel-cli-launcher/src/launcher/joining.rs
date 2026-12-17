@@ -1,5 +1,6 @@
 use super::session::Wire;
 use crate::operator::{self, Answer, Ask};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hirsel_durable_publish::{durable_publish_new, sync_dir};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -163,10 +164,18 @@ fn redeem_staged(
     result
 }
 
-pub(super) fn install(state: &Path, token: &str) -> Result<(), Error> {
-    if !token.starts_with("hj1_") {
+pub(super) fn check_version(token: &str) -> Result<(), Error> {
+    let current = token
+        .strip_prefix("hj2_")
+        .and_then(|body| URL_SAFE_NO_PAD.decode(body).ok())
+        .is_some_and(|body| body.starts_with(&2u32.to_le_bytes()) && body.len() > 4);
+    if !current {
         return Err("invalid Fleet join token".into());
     }
+    Ok(())
+}
+
+pub(super) fn install(state: &Path, token: &str) -> Result<(), Error> {
     let config = Path::new(super::up::KEY_CONFIG);
     let lock = OpenOptions::new()
         .write(true)

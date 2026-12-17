@@ -95,7 +95,7 @@ fn runner_profile_flag_requires_runner_installation() {
         UpConfig::parse(&[
             profile,
             UpOption::HostRole("runner".into()),
-            UpOption::Join("ticket".into())
+            UpOption::Join("hj2_AgAAAAE".into())
         ])
         .is_err()
     );
@@ -104,6 +104,18 @@ fn runner_profile_flag_requires_runner_installation() {
 #[test]
 fn up_config_defaults_and_exclusions() {
     use hirsel_cli_args::UpOption;
+
+    let join = |text: &str| UpConfig::parse(&[UpOption::Join(text.into())]);
+    assert_eq!(
+        join("hj2_AgAAAAE").unwrap().join.as_deref(),
+        Some("hj2_AgAAAAE")
+    );
+    for invalid in ["hj1_AgAAAAE", "hj2_AQAAAAE", "hj2_AgAAAA", "hj2_!"] {
+        assert_eq!(
+            join(invalid).err().unwrap().to_string(),
+            "invalid Fleet join token"
+        );
+    }
 
     let default = UpConfig::parse(&[]).unwrap();
     assert_eq!(default.state, PathBuf::from(STATE));
@@ -140,7 +152,7 @@ fn up_config_defaults_and_exclusions() {
     assert!(
         UpConfig::parse(&[
             UpOption::HostRole("runner".into()),
-            UpOption::Join("hj1_abc".into()),
+            UpOption::Join("hj2_AgAAAAE".into()),
         ])
         .is_err()
     );
@@ -160,7 +172,7 @@ fn up_config_defaults_and_exclusions() {
     );
     assert!(
         UpConfig::parse(&[
-            UpOption::Join("hj1_abc".into()),
+            UpOption::Join("hj2_AgAAAAE".into()),
             UpOption::UpFleetListen("127.0.0.1:7443".into()),
         ])
         .is_err()

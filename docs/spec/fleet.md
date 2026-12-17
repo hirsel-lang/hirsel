@@ -818,8 +818,15 @@ can request local founder placement, which also verifies its Catalog attestation
   or the kernel seats another node, and then no order is signed. A fifth request reads
   a Place's order and its answer; with no answer the order is still pending. Law
   `fleet_deploy_delivers_signed_order`.
-- **Invitations.** Minting an `hj1_` token commits its public verifier and expiry.
-  Redemption on the pinned QUIC protocol `hirsel-fleet-join-1` binds a host identity
+- **Invitations.** Minting an `hj2_` token commits its public verifier and expiry.
+  The unpadded base64url body encodes a little-endian u32 version 2 followed by
+  the controller seed, expiry and secret seed. The launcher checks both version
+  markers before host setup. Only the new invitation table can authorize a join.
+  The verifier derives from SHA-256 of the length-framed domain
+  `hirsel fleet invite v2` and length-framed body. Both bearer and host sign the
+  length-framed join profile and length-framed binding of verifier, pin, listen
+  address, Catalog and recipient. Each length is a little-endian u32.
+  Redemption on the pinned QUIC protocol `hirsel-fleet-join-2` binds a host identity
   and listen address to the next roster ID. The controller signs the allocated ID,
   the host's public pin, the invitation's public seed digest and the catalog's
   Ed25519 attestation public key. The catalog verifies this receipt before it starts a Fleet link. Law

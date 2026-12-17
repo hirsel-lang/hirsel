@@ -129,7 +129,7 @@ def crash_link(host, pid):
 def worker(bridge, work, state, env):
     link_identity(state / "fleet", "host")
     token, public = bridge.expect("invite")
-    assert token.startswith("hj1_")
+    assert token.startswith("hj2_")
     receipt = redeem(state, env, bridge.listen, token)
     pin = work / "context.hcfg"
     settings = ("--set", "host.max_places=4", "--set", f"host.fleet.listen={bridge.listen}",

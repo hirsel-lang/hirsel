@@ -169,7 +169,7 @@ def redeem_host(hirsel, worker, control, listen, env, settings=()):
     invite = subprocess.check_output([hirsel, "fleet", "invite", "--state", control, "--json"],
                                      text=True, env=env)
     token = json.loads(invite)["result"]["token"]
-    assert token.startswith("hj1_")
+    assert token.startswith("hj2_")
     helper = hirsel.parent / "libexec/hirsel/fleet_redeem"
     recovery = subprocess.check_output([hirsel, "secret", "recovery-public"], input=os.urandom(32), env=env)
     info = subprocess.check_output([hirsel, "secret", "init", "--state", worker,
