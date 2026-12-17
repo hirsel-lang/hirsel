@@ -27,6 +27,7 @@ pub(crate) fn remove_managed(locked: &Locked, keep_startup: bool) -> Result<Opti
             })?,
         );
     }
+    generations::discard_scratch(state, None)?;
     let home = locked.prefix();
     let dir =
         rustix::fs::open(home, fsx::DIR, Mode::empty()).map_err(fsx::fs("open install prefix"))?;
@@ -124,10 +125,7 @@ fn clean_records(state: &rustix::fd::OwnedFd, home: &Path, kept: &mut Vec<PathBu
         });
         if matches!(text, "collecting-generation" | "staging-generation") {
             fsx::remove_tree(state, &name)?;
-        } else if hashed
-            || super::generations::scratch_name(text)
-            || matches!(text, "default.json" | "release-keys.json")
-        {
+        } else if hashed || matches!(text, "default.json" | "release-keys.json") {
             fsx::remove(state, &name)?;
         } else if !matches!(text, "owner.json" | "lock") {
             kept.push(home.join(crate::install::STATE).join(name));

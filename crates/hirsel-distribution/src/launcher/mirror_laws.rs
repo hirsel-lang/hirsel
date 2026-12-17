@@ -745,6 +745,10 @@ fn interrupted_host_download() {
                 .map(|(name, bytes)| (format!("/{}/{name}", r.tag.canonical()), bytes.to_vec()))
         })
         .collect::<Files>();
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    let slow = root.join("10-Resume");
+    let once = std::sync::Once::new();
     let replies = Arc::new(Mutex::new((Reply::Resume, Vec::new())));
     let script = replies.clone();
     let mirror = crate::transport::tests::mirror(move |path, range| {
@@ -762,6 +766,18 @@ fn interrupted_host_download() {
             assert!(range.is_none());
             return full(size);
         }
+        once.call_once(|| {
+            let start = std::time::Instant::now();
+            let writer = super::lock(&slow, false).unwrap().unwrap();
+            let acquired = start.elapsed();
+            let held = std::time::Instant::now();
+            assert_eq!(generations::collect(&writer, false, false).unwrap_err().code, Code::Busy);
+            assert_eq!(super::remove_managed(&writer, true).err().unwrap().code, Code::Busy);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let elapsed = held.elapsed();
+            drop(writer);
+            eprintln!("stalled HTTPS, competing prefix writer acquired in {acquired:?}, held for {elapsed:?}");
+        });
         let mut state = script.lock().unwrap();
         state.1.push(range.map(str::to_owned));
         let reply = state.0;
@@ -789,8 +805,6 @@ fn interrupted_host_download() {
         }
     });
     let authority = published.authority().with_assets(&mirror);
-    let work = tempfile::tempdir().unwrap();
-    let root = work.path().canonicalize().unwrap();
     for percent in [10, 50, 90] {
         let n = release.archive.len() * percent / 100;
         for reply in [

@@ -130,21 +130,45 @@ pub fn extract(
     stage_name: &OsStr,
     limits: ArchiveLimits,
 ) -> Result<Vec<Member>> {
-    if Path::new(stage_name).file_name() != Some(stage_name) {
-        return Err(Failure::input(
-            "stage",
-            "stage name must be one directory component",
-        ));
+    Verified::new(file, expected, limits)?.extract(stage_parent, stage_name)
+}
+
+pub(crate) struct Verified<'a> {
+    file: &'a mut File,
+    limits: ArchiveLimits,
+}
+
+impl<'a> Verified<'a> {
+    pub(crate) fn new(file: &'a mut File, expected: Digest, limits: ArchiveLimits) -> Result<Self> {
+        verify_archive(file, expected, limits)?;
+        Ok(Self { file, limits })
     }
-    verify_archive(file, expected, limits)?;
-    mkdirat(stage_parent, stage_name, Mode::from_bits_truncate(0o700)).map_err(stage_error)?;
-    let result = openat(stage_parent, stage_name, DIR_FLAGS, Mode::empty())
-        .map_err(stage_error)
-        .and_then(|root| unpack(file, root, limits));
-    if result.is_err() {
-        crate::fsx::remove_tree(stage_parent, stage_name)?;
+
+    pub(crate) fn file(&self) -> &File {
+        self.file
     }
-    result
+
+    pub(crate) fn extract(
+        self,
+        stage_parent: &impl AsFd,
+        stage_name: &OsStr,
+    ) -> Result<Vec<Member>> {
+        if Path::new(stage_name).file_name() != Some(stage_name) {
+            return Err(Failure::input(
+                "stage",
+                "stage name must be one directory component",
+            ));
+        }
+        let Self { file, limits } = self;
+        mkdirat(stage_parent, stage_name, Mode::from_bits_truncate(0o700)).map_err(stage_error)?;
+        let result = openat(stage_parent, stage_name, DIR_FLAGS, Mode::empty())
+            .map_err(stage_error)
+            .and_then(|root| unpack(file, root, limits));
+        if result.is_err() {
+            crate::fsx::remove_tree(stage_parent, stage_name)?;
+        }
+        result
+    }
 }
 
 fn unpack(file: &mut File, root: OwnedFd, limits: ArchiveLimits) -> Result<Vec<Member>> {

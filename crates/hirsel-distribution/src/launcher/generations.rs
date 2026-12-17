@@ -386,13 +386,17 @@ pub(super) fn admit(
     } else {
         None
     };
+    let owner = owned_id(state)?;
+    let parent = state
+        .try_clone()
+        .map_err(fsx::io_failure("pin archive directory"))?;
     let (mut file, source) = if let Some(file) = cached {
         (file, Reuse::Store)
     } else {
         if admission.archive.is_none() && admission.offline {
             return Err(missing(release));
         }
-        let file = stage_archive(&locked, release, admission, authority, &stage)?;
+        let file = open_scratch(state, &stage, release.size, admission.archive.is_none())?;
         (
             file,
             if admission.archive.is_some() {
@@ -402,8 +406,20 @@ pub(super) fn admit(
             },
         )
     };
+    let prefix = locked.prefix().to_owned();
+    drop(locked);
+    let mut interrupted = false;
     let result = (|| {
-        catalog::recheck(&locked, authority, release)?;
+        if let Some(path) = admission.archive {
+            supplied(path, release, &mut file)?;
+        } else if source != Reuse::Store {
+            authority.assets.download_to(
+                &plan(release),
+                release.size,
+                &mut file,
+                &mut interrupted,
+            )?;
+        }
         let before = file
             .metadata()
             .map_err(fsx::io_failure("inspect archive size"))?;
@@ -412,11 +428,13 @@ pub(super) fn admit(
                 "archive length differs from signed host size",
             ));
         }
-        if source == Reuse::Store && (installed.is_some() || admission.provenance.is_some()) {
-            crate::verify_archive(&mut file, release.archive, ArchiveLimits::default())?;
+        let verified =
+            crate::archive::Verified::new(&mut file, release.archive, ArchiveLimits::default())?;
+        if source != Reuse::Store {
+            fsx::sync(verified.file()).map_err(fsx::fs("sync verified archive"))?;
         }
         if let Some(token) = admission.provenance {
-            let path = locked.prefix().join(STATE);
+            let path = prefix.join(STATE);
             let archive = if source == Reuse::Store {
                 path.join("archives").join(&name)
             } else {
@@ -424,27 +442,61 @@ pub(super) fn admit(
             };
             authority.provenance.verify(&archive, release, token)?;
         }
+        let stale = || {
+            Failure::new(
+                Code::StaleInstall,
+                "manager changed during archive transfer",
+            )
+        };
+        let locked = super::lock(home, false)?.ok_or_else(stale)?;
+        let state = locked.state();
+        let identity = |dir: &OwnedFd| {
+            rustix::fs::fstat(dir)
+                .map(|m| (m.st_dev, m.st_ino))
+                .map_err(fsx::fs("inspect manager identity"))
+        };
+        if identity(&parent)? != identity(state)? || owned_id(state)? != owner {
+            return Err(stale());
+        }
+        catalog::recheck(&locked, authority, release)?;
+        let installed = lease(home, Some(state), release)?;
         let cold = installed.is_none();
-        let promote = |file: &File| {
-            let after = file
+        let check = || {
+            let opened = if source == Reuse::Store {
+                let cache =
+                    fsx::owned_dir(state, "archives", None)?.ok_or_else(|| missing(release))?;
+                fsx::open_owned_file(&cache, &name)?
+            } else {
+                fsx::open_owned_file(state, &stage)?
+            };
+            let after = opened
+                .ok_or_else(|| Failure::integrity("verified archive was replaced"))?
                 .metadata()
                 .map_err(fsx::io_failure("inspect verified archive"))?;
-            let stamp = |meta: &std::fs::Metadata| {
+            let stamp = |m: &std::fs::Metadata| {
                 (
-                    meta.len(),
-                    meta.ctime(),
-                    meta.ctime_nsec(),
-                    meta.mtime(),
-                    meta.mtime_nsec(),
+                    m.dev(),
+                    m.ino(),
+                    m.len(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                    m.mtime(),
+                    m.mtime_nsec(),
                 )
             };
-            if stamp(&before) != stamp(&after) {
+            if after.nlink() != 1 || stamp(&before) != stamp(&after) {
+                if source != Reuse::Store {
+                    fsx::remove(state, &stage)?;
+                }
                 return Err(Failure::integrity("archive changed during admission"));
             }
+            Ok(())
+        };
+        let promote = || {
+            check()?;
             if source != Reuse::Store {
-                retain(&locked, &stage, &name, file, &after, authority.hooks)?;
+                retain(&locked, &stage, &name, &before, authority.hooks)?;
             } else if cold {
-                // A writer could have exited between archive rename and directory sync.
                 let cache =
                     fsx::owned_dir(state, "archives", None)?.ok_or_else(|| missing(release))?;
                 collect_archives(&cache)?;
@@ -452,34 +504,64 @@ pub(super) fn admit(
             }
             Ok(())
         };
-        let (dir, reuse) = match installed {
+        match installed {
             Some(dir) => {
-                promote(&file)?;
-                (dir, Reuse::Installed)
+                promote()?;
+                Ok((dir, Reuse::Installed))
             }
             None => {
-                publish(&locked, release, &mut file, authority.hooks, promote)?;
-                (
+                if let Err(error) =
+                    publish(&locked, release, verified, authority.hooks, check, promote)
+                {
+                    fsx::remove_tree(state, OsStr::new("staging-generation"))?;
+                    return Err(error);
+                }
+                Ok((
                     lease(home, Some(state), release)?.ok_or_else(|| missing(release))?,
                     source,
-                )
+                ))
             }
-        };
-        if let Some(path) = admission.export {
-            export(path, release, &mut file)?;
         }
-        Ok((dir, reuse))
     })();
-    if result.is_err() {
-        fsx::remove_tree(state, OsStr::new("staging-generation"))?;
-        if source != Reuse::Store {
-            fsx::remove(state, &stage)?;
+    if result.is_err() && source != Reuse::Store {
+        let len = file
+            .metadata()
+            .map_err(fsx::io_failure("inspect interrupted archive"))?
+            .len();
+        if interrupted && len > 0 && len < release.size {
+            fsx::sync(&file)
+                .and_then(|_| fsx::sync(&parent))
+                .map_err(fsx::fs("sync partial archive"))?;
+        } else if let Some(current) = fsx::open_owned_file(&parent, &stage)? {
+            let inode = |f: &File| {
+                f.metadata()
+                    .map(|m| (m.dev(), m.ino()))
+                    .map_err(fsx::io_failure("inspect failed archive"))
+            };
+            if inode(&current)? == inode(&file)? {
+                fsx::remove(&parent, &stage)?;
+            }
         }
     }
-    result
+    let installed = result?;
+    if let Some(path) = admission.export {
+        export(path, release, &mut file)?;
+    }
+    Ok(installed)
 }
 
-pub(super) fn scratch_name(name: &str) -> bool {
+fn lock_scratch(file: &File) -> Result<()> {
+    match flock(file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(()),
+        Err(Errno::WOULDBLOCK) => Err(Failure::new(
+            Code::Busy,
+            "another installer is transferring a host archive",
+        )),
+        Err(error) => Err(Failure::filesystem("lock archive scratch", error.into())),
+    }
+}
+
+fn scratch_name(name: &str) -> bool {
     name == "staging-archive"
         || name
             .strip_prefix("partial-")
@@ -489,54 +571,33 @@ pub(super) fn scratch_name(name: &str) -> bool {
             })
 }
 
-fn discard_scratch(state: &OwnedFd, keep: Option<&str>) -> Result<()> {
+pub(super) fn discard_scratch(state: &OwnedFd, keep: Option<&str>) -> Result<()> {
     for (name, _) in fsx::entries(state)? {
         if let Some(name) = name.to_str()
             && scratch_name(name)
             && Some(name) != keep
+            && let Some(file) = fsx::open_owned_file(state, name)?
         {
+            lock_scratch(&file)?;
             fsx::remove(state, name)?;
         }
     }
     Ok(())
 }
 
-fn stage_archive(
-    locked: &Locked,
-    release: &Release,
-    admission: &Admission<'_>,
-    authority: &super::Authority<'_>,
-    stage: &str,
-) -> Result<File> {
-    let state = locked.state();
-    discard_scratch(state, admission.archive.is_none().then_some(stage))?;
-    let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    if let Some(file) = fsx::open_owned_file(state, stage)? {
-        let meta = file
-            .metadata()
-            .map_err(fsx::io_failure("inspect partial archive"))?;
-        if meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
-            return Err(Failure::integrity("partial archive is not private"));
-        }
-        if meta.len() >= release.size
-            || meta
-                .modified()
-                .map_err(fsx::io_failure("inspect partial archive age"))?
-                .elapsed()
-                .unwrap_or_default()
-                .as_secs()
-                > 7 * 86400
-        {
-            fsx::remove(state, stage)?;
-            flags |= OFlags::CREATE | OFlags::EXCL;
-        }
-    } else {
-        flags |= OFlags::CREATE | OFlags::EXCL;
-    }
-    let mut file = File::from(
-        openat(state, stage, flags, Mode::from_raw_mode(0o600))
-            .map_err(fsx::fs("open archive scratch"))?,
+fn open_scratch(state: &OwnedFd, stage: &str, size: u64, resume: bool) -> Result<File> {
+    discard_scratch(state, resume.then_some(stage))?;
+    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = File::from(
+        openat(
+            state,
+            stage,
+            flags | OFlags::CREATE,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(fsx::fs("open archive scratch"))?,
     );
+    lock_scratch(&file)?;
     let meta = file
         .metadata()
         .map_err(fsx::io_failure("inspect archive scratch"))?;
@@ -547,28 +608,18 @@ fn stage_archive(
     {
         return Err(Failure::integrity("partial archive is not private"));
     }
-    let mut interrupted = false;
-    let transfer = match admission.archive {
-        Some(path) => supplied(path, release, &mut file),
-        None => {
-            authority
-                .assets
-                .download_to(&plan(release), release.size, &mut file, &mut interrupted)
-        }
-    };
-    if let Err(error) = transfer {
-        let len = file
-            .metadata()
-            .map_err(fsx::io_failure("inspect interrupted archive"))?
-            .len();
-        if interrupted && len > 0 && len < release.size {
-            fsx::sync(&file)
-                .and_then(|_| fsx::sync(state))
-                .map_err(fsx::fs("sync partial archive"))?;
-        } else {
-            fsx::remove(state, stage)?;
-        }
-        return Err(error);
+    if !resume
+        || meta.len() >= size
+        || meta
+            .modified()
+            .map_err(fsx::io_failure("inspect partial archive age"))?
+            .elapsed()
+            .unwrap_or_default()
+            .as_secs()
+            > 7 * 86400
+    {
+        file.set_len(0)
+            .map_err(fsx::io_failure("discard stale partial archive"))?;
     }
     Ok(file)
 }
@@ -577,13 +628,11 @@ fn retain(
     locked: &Locked,
     stage: &str,
     name: &str,
-    file: &File,
     verified: &std::fs::Metadata,
     hooks: &dyn crate::Hooks,
 ) -> Result<()> {
     let state = locked.state();
     let cache = fsx::owned_dir(state, "archives", Some(0o700))?.expect("created archive cache");
-    fsx::sync(file).map_err(fsx::fs("sync verified archive"))?;
     let same_file = |dir: &OwnedFd, path: &str| -> Result<bool> {
         let Some(opened) = fsx::open_owned_file(dir, path)? else {
             return Ok(false);
@@ -642,9 +691,10 @@ fn export(path: &Path, release: &Release, file: &mut File) -> Result<()> {
 fn publish(
     locked: &Locked,
     release: &Release,
-    archive: &mut File,
+    archive: crate::archive::Verified<'_>,
     hooks: &dyn crate::Hooks,
-    promote: impl FnOnce(&File) -> Result<()>,
+    check: impl FnOnce() -> Result<()>,
+    promote: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let state = locked.state();
     let owner = owned_id(state)?;
@@ -655,13 +705,8 @@ fn publish(
     hooks
         .before(crate::Barrier::Extract)
         .map_err(fsx::io_failure("extract"))?;
-    let members = crate::extract(
-        archive,
-        release.archive,
-        state,
-        stage,
-        ArchiveLimits::default(),
-    )?;
+    check()?;
+    let members = archive.extract(state, stage)?;
     let dir = fsx::open_dir(state, stage).map_err(fsx::fs("open staged generation"))?;
     tree::check_contents(&dir, &members)?;
     let build = fsx::read_record::<crate::install::BuildRecord>(&dir, "hirsel-build.json")?
@@ -692,7 +737,7 @@ fn publish(
     };
     fsx::write_record(&dir, RECEIPT, &receipt)?;
     fsx::sync_tree(&dir)?;
-    promote(archive)?;
+    promote()?;
     let digest = inventory::write(state, release.archive, &members)?;
     #[derive(Deserialize)]
     struct Capabilities {
@@ -842,11 +887,11 @@ fn collect_archives(dir: &OwnedFd) -> Result<()> {
 pub(super) fn collect(locked: &Locked, dry: bool, quiesced: bool) -> Result<()> {
     let state = locked.state();
     let default = super::default_release(Some(state))?;
-    if !dry && let Some(cache) = fsx::owned_dir(state, "archives", None)? {
-        collect_archives(&cache)?;
-    }
     if !dry {
         discard_scratch(state, None)?;
+        if let Some(cache) = fsx::owned_dir(state, "archives", None)? {
+            collect_archives(&cache)?;
+        }
         fsx::remove_tree(state, OsStr::new("collecting-generation"))?;
         fsx::remove_tree(state, OsStr::new("staging-generation"))?;
     }

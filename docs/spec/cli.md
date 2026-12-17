@@ -296,8 +296,10 @@ the signed archive digest and length. It requests the remaining bytes from the
 selected source. An exact identity-encoded HTTP 206 continues the file after
 rehashing the prefix. A full HTTP 200 replaces it from byte zero. An inconsistent
 range or digest fails the operation. Only a complete, verified archive can enter
-the cache or supply an offline install. A competing writer can report busy during
-transfer. Already installed generations remain available to readers.
+the cache or supply an offline install. The transfer locks only its private file. A competing archive transfer or
+removal can report busy. Other prefix operations and installed generations
+remain available. The installer rechecks the prefix, signed decision and
+verified file identity under the prefix lock before extraction.
 
 | Manager command | Effect |
 |---|---|
