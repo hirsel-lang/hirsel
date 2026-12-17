@@ -2,6 +2,9 @@ fn check_shell_pin(shell: Shell, pin: Pin) -> Result[(), Fault] {
     if shell.target != pin.target {
         return Error(PinTarget)
     }
+    if shell.exec_binding != None && pin.shell_digest == None {
+        return Error(PinShellDigest)
+    }
     if let Some(want) = pin.shell_digest {
         if want != shell.descriptor_digest {
             return Error(PinShellDigest)
@@ -318,7 +321,63 @@ pub fn lay_out(
 ) -> Result[Bytes, Fault] {
     let shell = read_shell(pin.target, shell_bytes)?
     check_shell_pin(shell, pin)?
+    if shell.exec_binding != None {
+        return Error(ExecClosed)
+    }
     place(shell_bytes, shell, pin, prog, link)
+}
+
+// The object word has no caller-selected site or addend. It follows all
+// callable words and the mutable payload begins on the next page.
+type ImportPrefix {
+    words: List[u64],
+    size: u64,
+    rows: u64
+}
+
+fn import_prefix(shell: Shell, prog: Program) -> Result[ImportPrefix, Fault] {
+    let mut words: List[u64] = list.new()
+    for i in 0u64 .. list.len(prog.imports) {
+        let Some(addr) = find_export_addr(shell, prog.imports[i]) else {
+            return Error(UnauthorizedImport(name: clone(prog.imports[i])))
+        }
+        list.push(mut words, addr)
+    }
+    let mut typed = false
+    for i in 0u64 .. list.len(prog.data_relocs) {
+        if prog.data_relocs[i] == RelExecOps {
+            let Some(b) = shell.exec_binding else {
+                return Error(RelocInvalid(index: i))
+            }
+            if typed {
+                return Error(RelocInvalid(index: i))
+            }
+            list.push(mut words, b.object)
+            typed = true
+        }
+    }
+    if shell.exec_binding != None && !typed {
+        return Error(RelocInvalid(index: list.len(prog.data_relocs)))
+    }
+    let Some(word_bytes) = int.checked_mul(list.len(words), 8) else {
+        return Error(GeometryOverflow)
+    }
+    let size = if typed {
+        let Some(n) = page_ceil(word_bytes, shell.page) else {
+            return Error(GeometryOverflow)
+        }
+        n
+    } else {
+        word_bytes
+    }
+    if typed && prog.relro_growth != size {
+        return Error(RelroGrowth(growth: prog.relro_growth))
+    }
+    Ok(ImportPrefix(
+        words: take words,
+        size: size,
+        rows: list.len(prog.imports) + list.len(prog.data_relocs),
+    ))
 }
 
 fn place(
@@ -356,10 +415,8 @@ fn place(
         return Error(EntryRange)
     }
 
-    let import_count = list.len(prog.imports)
-    let Some(import_bytes) = int.checked_mul(import_count, 8) else {
-        return Error(GeometryOverflow)
-    }
+    let prefix = import_prefix(shell, prog)?
+    let import_bytes = prefix.size
     let Some(data_len) = int.checked_add(import_bytes, list.len(prog.data)) else {
         return Error(GeometryOverflow)
     }
@@ -373,15 +430,7 @@ fn place(
         return Error(RelroGrowth(growth: prog.relro_growth))
     }
 
-    let mut import_addrs: List[u64] = list.with_capacity(import_count)
-    for i in 0u64 .. import_count {
-        let Some(addr) = find_export_addr(shell, prog.imports[i]) else {
-            return Error(UnauthorizedImport(name: clone(prog.imports[i])))
-        }
-        list.push(mut import_addrs, addr)
-    }
-
-    let need_rela = import_count > 0 || list.len(prog.data_relocs) > 0
+    let need_rela = prefix.rows > 0
     let need_unwind = list.len(prog.unwind) > 0
     let need_ro = need_rela || need_unwind
     let appended_loads: u64 = if need_ro {
@@ -523,14 +572,15 @@ fn place(
 
     let mut added_sites: List[u64] = list.new()
     let mut added_addends: List[u64] = list.new()
-    for i in 0u64 .. import_count {
+    for i in 0u64 .. list.len(prefix.words) {
         let site = 8 * i
         list.push(mut added_sites, d + site)
-        list.push(mut added_addends, import_addrs[i])
-        set_u64_le(mut data_buf, site, import_addrs[i])
+        list.push(mut added_addends, prefix.words[i])
+        set_u64_le(mut data_buf, site, prefix.words[i])
     }
     for i in 0u64 .. list.len(prog.data_relocs) {
         let (site_off, target_addr) = match prog.data_relocs[i] {
+            RelExecOps => continue,
             RelCode(site: site, code_offset: off) => {
                 if off >= text_len {
                     return Error(RelocInvalid(index: i))
@@ -556,12 +606,15 @@ fn place(
         let Some(site_end) = int.checked_add(site_off, 8) else {
             return Error(RelocInvalid(index: i))
         }
-        if site_end > data_len {
+        if site_off < import_bytes || site_end > data_len {
             return Error(RelocInvalid(index: i))
         }
         let vaddr = d + site_off
         for prev in 0u64 .. list.len(added_sites) {
-            if added_sites[prev] == vaddr {
+            if range_overlaps(
+                ByteRange(start: added_sites[prev], len: 8),
+                ByteRange(start: vaddr, len: 8),
+            ) {
                 return Error(RelocInvalid(index: i))
             }
         }
@@ -897,7 +950,7 @@ fn place(
     if list.len(out) > pin.output_limit {
         return Error(OutputLimit)
     }
-    verify_filled(shell_bytes, pin, out)?
+    verify_planned(shell_bytes, pin, out, prog)?
     Ok(take out)
 }
 
@@ -974,6 +1027,28 @@ fn symtab_subsequence(
 pub fn verify_filled(shell_bytes: Bytes, pin: Pin, filled: Bytes) -> Result[(), Fault] {
     let shell = read_shell(pin.target, shell_bytes)?
     check_shell_pin(shell, pin)?
+    if shell.exec_binding != None {
+        return Error(ExecClosed)
+    }
+    verify_image(shell_bytes, shell, pin, filled, ImportPrefix(words: [], size: 0, rows: 0))
+}
+
+// Cold placement and reuse both start from the original authenticated bytes
+// and the typed plan. Never infer the expected object site from the output.
+fn verify_planned(shell_bytes: Bytes, pin: Pin, filled: Bytes, prog: Program) -> Result[(), Fault] {
+    let shell = read_shell(pin.target, shell_bytes)?
+    check_shell_pin(shell, pin)?
+    let prefix = import_prefix(shell, prog)?
+    verify_image(shell_bytes, shell, pin, filled, prefix)
+}
+
+fn verify_image(
+    shell_bytes: Bytes,
+    shell: Shell,
+    pin: Pin,
+    filled: Bytes,
+    prefix: ImportPrefix,
+) -> Result[(), Fault] {
     let total = list.len(filled)
     if total > pin.output_limit {
         return Error(OutputLimit)
@@ -1143,6 +1218,38 @@ pub fn verify_filled(shell_bytes: Bytes, pin: Pin, filled: Bytes) -> Result[(), 
         return Error(RelroGrowth(growth: relro_growth))
     }
 
+    if shell.exec_binding != None {
+        if relro_growth != prefix.size {
+            return Error(RelroGrowth(growth: relro_growth))
+        }
+        // The loader also applies all original dynamic and PLT relocations.
+        // None may overwrite the prefix, including any part of its padding.
+        let protected = ByteRange(start: data_addr, len: prefix.size)
+        let tables: List[Option[u64]] = [Some(shell.rela_index), shell.plt_index]
+        for i in 0u64 .. list.len(tables) {
+            let Some(index) = tables[i] else {
+                continue
+            }
+            let table = shell.sections[index]
+            for r in 0u64 .. table.size / RELA_SIZE {
+                let site = u64_le(shell_bytes, table.offset + r * RELA_SIZE)
+                if range_overlaps(protected, ByteRange(start: site, len: 8)) {
+                    return Error(VerifyRelocation(row: r))
+                }
+            }
+        }
+        for i in 0u64 .. list.len(prefix.words) {
+            if u64_le(filled, data_offset + 8 * i) != prefix.words[i] {
+                return Error(VerifyRelocation(row: i))
+            }
+        }
+        for i in list.len(prefix.words) * 8 .. prefix.size {
+            if filled[data_offset + i] != 0 {
+                return Error(VerifyStray(at: data_offset + i))
+            }
+        }
+    }
+
     let entry_sec = shell.sections[shell.entry_index]
     let stub = target_stub(shell.target)
     match shell.target {
@@ -1185,6 +1292,9 @@ pub fn verify_filled(shell_bytes: Bytes, pin: Pin, filled: Bytes) -> Result[(), 
     let rela_addr = u64_le(filled, shell.rela_at)
     let rela_size = u64_le(filled, shell.rela_size_at)
     let mut rela_moved: Option[(u64, u64, u64)] = None
+    if shell.exec_binding != None && (rela_addr == rela_sec.address || rela_size == rela_sec.size) {
+        return Error(VerifyRelocation(row: 0))
+    }
     if rela_addr != rela_sec.address || rela_size != rela_sec.size {
         if rela_size % RELA_SIZE != 0 || rela_size < rela_sec.size {
             return Error(VerifyRelocation(row: 0))
@@ -1201,6 +1311,9 @@ pub fn verify_filled(shell_bytes: Bytes, pin: Pin, filled: Bytes) -> Result[(), 
             lead += 1
         }
         let added = (rela_size - rela_sec.size) / RELA_SIZE
+        if shell.exec_binding != None && added != prefix.rows {
+            return Error(VerifyRelocation(row: lead))
+        }
         for r in 0u64 .. lead {
             if !bytes_eq_at(
                 shell_bytes,
@@ -1218,16 +1331,28 @@ pub fn verify_filled(shell_bytes: Bytes, pin: Pin, filled: Bytes) -> Result[(), 
             let site = u64_le(filled, at)
             let info = u64_le(filled, at + 8)
             let addend = u64_le(filled, at + 16)
-            let inside = site >= data_addr && site + 8 <= data_addr + data_size
+            let write = ByteRange(start: site, len: 8)
+            let inside = range_contains(ByteRange(start: data_addr, len: data_size), write)
             if info != relative || !inside {
                 return Error(VerifyRelocation(row: lead + r))
             }
             for s in 0u64 .. list.len(seen_sites) {
-                if seen_sites[s] == site {
+                if range_overlaps(ByteRange(start: seen_sites[s], len: 8), write) {
                     return Error(VerifyRelocation(row: lead + r))
                 }
             }
             list.push(mut seen_sites, site)
+            if let Some(b) = shell.exec_binding {
+                if r < list.len(prefix.words) {
+                    if site != data_addr + 8 * r || addend != prefix.words[r] {
+                        return Error(VerifyRelocation(row: lead + r))
+                    }
+                    continue
+                }
+                if site - data_addr < prefix.size || addend == b.object {
+                    return Error(VerifyRelocation(row: lead + r))
+                }
+            }
             let target_ok = is_shell_export_addr(shell, addend)
                 || find_load_offset(appended, 1, addend, 1) != None
                 || (addend >= data_addr && addend < data_addr + data_size)
@@ -1462,6 +1587,9 @@ pub fn compile_standalone(
 ) -> Result[Bytes, Fault] {
     let shell = read_shell(pin.target, shell_bytes)?
     check_shell_pin(shell, pin)?
+    if shell.exec_binding != None {
+        return Error(ExecClosed)
+    }
     let data = match native.standalone_link(mut s, m, c, grants) {
         Ok(take d) => take d,
         Error(why) => return Error(CompileFailed(reason: why)),
@@ -1490,6 +1618,7 @@ pub fn compile_standalone(
 /// A deterministic one-line diagnostic for a refused standalone layout.
 pub fn fault_text(f: Fault) -> String {
     match f {
+        ExecClosed => "exec binding closed",
         ShellTruncated => "shell truncated",
         ShellHeader => "shell header",
         ShellHeaderReservation => "shell program header reservation",

@@ -16,6 +16,8 @@ const MAX_PHDR_BYTES: u64 = 65536
 
 const PT_LOAD: u32 = 1
 
+const PT_DYNAMIC: u32 = 2
+
 const PT_INTERP: u32 = 3
 
 const PT_PHDR: u32 = 6
@@ -56,7 +58,19 @@ const DT_RELA: u64 = 7
 
 const DT_RELASZ: u64 = 8
 
+const DT_RELAENT: u64 = 9
+
+const DT_REL: u64 = 17
+
+const DT_PLTREL: u64 = 20
+
+const DT_JMPREL: u64 = 23
+
+const DT_PLTRELSZ: u64 = 2
+
 const DT_RELR: u64 = 36
+
+const DT_RELACOUNT: u64 = 0x6FFFFFF9
 
 const R_X86_64_RELATIVE: u64 = 8
 
@@ -102,7 +116,14 @@ pub type ShellExport: key {
     address: u64
 }
 
+pub type ExecBinding: key {
+    slot: u64,
+    relative: u64,
+    object: u64
+}
+
 pub type Shell {
+    exec_binding: Option[ExecBinding],
     target: member.Target,
     page: u64,
     phoff: u64,
@@ -116,6 +137,7 @@ pub type Shell {
     entry_index: u64,
     data_index: u64,
     rela_index: u64,
+    plt_index: Option[u64],
     eh_frame_hdr_index: Option[u64],
     data_load: Option[u64],
     eh_frame: ProgramHeader,
@@ -151,6 +173,7 @@ pub type CodeFixup: key =
 pub type DataReloc: key =
     RelCode(site: u64, code_offset: u64)
     | RelData(site: u64, target_offset: u64)
+    | RelExecOps
     | RelExport(site: u64, name: String, addend: i64)
 
 pub type UnwindFde: key {
@@ -202,6 +225,7 @@ pub type Fault: key =
     | ShellNames
     | ShellRelocation(slot: u64)
     | ShellWindow
+    | ExecClosed
     | PinTarget
     | PinShellDigest
     | PinImageDigest
@@ -549,6 +573,14 @@ fn put_ranges(mut out: Bytes, rs: List[ByteRange]) {
 }
 
 pub fn shell_abi_digest(target: member.Target, exports: List[String]) -> Bytes {
+    variant_abi_digest(target, exports, None)
+}
+
+fn variant_abi_digest(
+    target: member.Target,
+    exports: List[String],
+    binding: Option[ExecBinding],
+) -> Bytes {
     let mut out: Bytes = clone(string.as_bytes("hirsel-target-shell-abi"))
     list.push(mut out, 0u8)
     list.push(mut out, target_tag(target))
@@ -563,6 +595,12 @@ pub fn shell_abi_digest(target: member.Target, exports: List[String]) -> Bytes {
     }
     list.put_word_le(mut out, 1u64)
     put_str_len(mut out, DIRECT_ENTRY)
+    if let Some(b) = binding {
+        put_str_len(mut out, EXEC_ABI)
+        list.put_word_le(mut out, 8u64)
+        list.put_word_le(mut out, 8u64)
+        list.put_word_le(mut out, b.relative)
+    }
     sha256_bytes(out)
 }
 
@@ -579,6 +617,7 @@ fn shell_descriptor_digest(
     patchable: List[ByteRange],
     link_fields: List[ByteRange],
     unwind_anchor: u64,
+    binding: Option[ExecBinding],
 ) -> Bytes {
     let mut out: Bytes = clone(string.as_bytes("hirsel-target-shell"))
     list.push(mut out, 0u8)
@@ -603,6 +642,11 @@ fn shell_descriptor_digest(
     put_ranges(mut out, link_fields)
     list.put_word_le(mut out, 1u64)
     list.put_word_le(mut out, unwind_anchor)
+    if let Some(b) = binding {
+        list.put_word_le(mut out, b.slot)
+        list.put_word_le(mut out, b.relative)
+        list.put_word_le(mut out, b.object)
+    }
     sha256_bytes(out)
 }
 
@@ -668,6 +712,354 @@ fn address_in_exec_load(loads: List[ProgramHeader], address: u64) -> bool {
         }
     }
     false
+}
+
+const EXEC_MARKER: String = ".hirsel_exec_binding"
+
+const EXEC_ABI: String = "v1:relro-object:hirsel_core_os_exec_ops"
+
+const TASK_ABI: String = ".hirsel_task_abi"
+
+fn has_section(names: List[Bytes], name: String) -> bool {
+    for i in 0u64 .. list.len(names) {
+        if bytes_eq_str(names[i], name) {
+            return true
+        }
+    }
+    false
+}
+
+fn check_inventory(
+    raw: Bytes,
+    names: List[Bytes],
+    sections: List[SectionHeader],
+    surface: SectionHeader,
+    exports: List[String],
+    exec: bool,
+) -> Result[(), Fault] {
+    if !exec
+        && !has_section(names, TASK_ABI)
+        && list.len(exports) == 3
+        && exports[0] == "hirsel_core_main_error"
+        && exports[1] == "hirsel_core_os_run_output_streams"
+        && exports[2] == "hirsel_core_os_run_without_digest" {
+        return Ok(())
+    }
+    let index = find_unique_section(names, TASK_ABI)?
+    let abi = sections[index]
+    if abi.kind != SHT_PROGBITS || (abi.flags & SHF_ALLOC) != 0 {
+        return Error(ShellSection(what: TASK_ABI))
+    }
+    let mut inventory = clone(list.slice(raw, surface.offset, surface.offset + surface.size))
+    list.push(mut inventory, 0u8)
+    list.append(mut inventory, list.slice(raw, abi.offset, abi.offset + abi.size))
+    // Runtime LIVE_TASKS_V1. A pin alone cannot admit a partial task surface.
+    let live: Bytes = [
+        0x2f,
+        0x40,
+        0x6c,
+        0x69,
+        0x3b,
+        0x79,
+        0x4a,
+        0x64,
+        0x50,
+        0x10,
+        0x2c,
+        0x4d,
+        0x5a,
+        0xd7,
+        0x7b,
+        0x90,
+        0x31,
+        0xd2,
+        0xa2,
+        0xb9,
+        0x95,
+        0xf2,
+        0xfd,
+        0xe9,
+        0x02,
+        0x88,
+        0xe4,
+        0x80,
+        0x2c,
+        0x75,
+        0xf8,
+        0x13,
+    ]
+    if sha256_bytes(inventory) != live {
+        return Error(ShellSection(what: TASK_ABI))
+    }
+    Ok(())
+}
+
+fn mapped_section(loads: List[ProgramHeader], s: SectionHeader) -> bool {
+    (s.flags & SHF_ALLOC) != 0 && any_load_maps(loads, PF_R, s.address, s.size, s.offset)
+}
+
+type DynamicTables: key {
+    rela_index: u64,
+    rela_at: u64,
+    size_at: u64,
+    relative_count: u64,
+    plt: Option[u64]
+}
+
+fn relocation_section(
+    names: List[Bytes],
+    sections: List[SectionHeader],
+    loads: List[ProgramHeader],
+    name: String,
+    address: u64,
+    size: u64,
+) -> Result[u64, Fault] {
+    let index = find_unique_section(names, name)?
+    let s = sections[index]
+    if s.kind != SHT_RELA
+        || s.entry_size != RELA_SIZE
+        || s.size % RELA_SIZE != 0
+        || !mapped_section(loads, s)
+        || s.address != address
+        || s.size != size {
+        return Error(ShellSection(what: clone(name)))
+    }
+    Ok(index)
+}
+
+// Only the tables selected by the loader can supply authenticated pointers.
+fn dynamic_tables(
+    raw: Bytes,
+    programs: List[ProgramHeader],
+    loads: List[ProgramHeader],
+    names: List[Bytes],
+    sections: List[SectionHeader],
+) -> Result[DynamicTables, Fault] {
+    let index = find_unique_section(names, ".dynamic")?
+    let s = sections[index]
+    let p = find_unique_program(programs, PT_DYNAMIC, "PT_DYNAMIC")?
+    if s.kind != SHT_DYNAMIC
+        || s.entry_size != 16
+        || s.size % 16 != 0
+        || !mapped_section(loads, s)
+        || p.offset != s.offset
+        || p.address != s.address
+        || p.file_size != s.size
+        || p.memory_size != s.size {
+        return Error(ShellSection(what: ".dynamic"))
+    }
+    // Keep value offsets for the two link fields that move with the image.
+    let mut tags: Map[u64, u64] = map.new()
+    for i in 0u64 .. s.size / 16 {
+        let at = s.offset + i * 16
+        let tag = u64_le(raw, at)
+        if tag == DT_RELR || tag == DT_REL {
+            return Error(ShellSection(what: ".dynamic"))
+        }
+        if tag == DT_NULL
+            || tag == DT_RELA
+            || tag == DT_RELASZ
+            || tag == DT_RELAENT
+            || tag == DT_JMPREL
+            || tag == DT_PLTREL
+            || tag == DT_PLTRELSZ
+            || tag == DT_RELACOUNT {
+            if option.copied(map.get(tags, tag)) != None {
+                return Error(ShellSection(what: ".dynamic"))
+            }
+            map.insert(mut tags, tag, at + 8)
+        }
+        if tag == DT_NULL {
+            break
+        }
+    }
+    let Some(ent) = option.copied(map.get(tags, DT_RELAENT)) else {
+        return Error(ShellSection(what: ".dynamic"))
+    }
+    if option.copied(map.get(tags, DT_NULL)) == None || u64_le(raw, ent) != RELA_SIZE {
+        return Error(ShellSection(what: ".dynamic"))
+    }
+    let Some(rela_at) = option.copied(map.get(tags, DT_RELA)) else {
+        return Error(ShellMissing(what: "DT_RELA"))
+    }
+    let Some(size_at) = option.copied(map.get(tags, DT_RELASZ)) else {
+        return Error(ShellMissing(what: "DT_RELA"))
+    }
+    let rela_index = relocation_section(
+        names,
+        sections,
+        loads,
+        ".rela.dyn",
+        u64_le(raw, rela_at),
+        u64_le(raw, size_at),
+    )?
+    let count = match option.copied(map.get(tags, DT_RELACOUNT)) {
+        Some(at) => u64_le(raw, at),
+        None => 0u64,
+    }
+    if count > sections[rela_index].size / RELA_SIZE {
+        return Error(ShellSection(what: ".dynamic"))
+    }
+    let plt = match (
+        option.copied(map.get(tags, DT_JMPREL)),
+        option.copied(map.get(tags, DT_PLTREL)),
+        option.copied(map.get(tags, DT_PLTRELSZ)),
+    ) {
+        (None, None, None) => None,
+        (Some(ptr), Some(kind), Some(len)) => {
+            if u64_le(raw, kind) != DT_RELA {
+                return Error(ShellSection(what: ".dynamic"))
+            }
+            Some(
+                relocation_section(
+                    names,
+                    sections,
+                    loads,
+                    ".rela.plt",
+                    u64_le(raw, ptr),
+                    u64_le(raw, len),
+                )?,
+            )
+        }
+        _ => return Error(ShellSection(what: ".dynamic")),
+    }
+    Ok(DynamicTables(
+        rela_index: rela_index,
+        rela_at: rela_at,
+        size_at: size_at,
+        relative_count: count,
+        plt: plt,
+    ))
+}
+
+fn exec_pointer(
+    raw: Bytes,
+    at: u64,
+    info: u8,
+    index: u64,
+    storage: SectionHeader,
+    protected: ByteRange,
+    functions: ByteRange,
+    patches: List[ByteRange],
+    loads: List[ProgramHeader],
+) -> Result[u64, Fault] {
+    let address = u64_le(raw, at + 8)
+    let word = ByteRange(start: address, len: 8)
+    let section: u64 = int.widen(u16_le(raw, at + 6))
+    if raw[at + 4] != info
+        || u64_le(raw, at + 16) != 8
+        || section != index
+        || address % 8 != 0
+        || !range_contains(ByteRange(start: storage.address, len: storage.size), word)
+        || !range_contains(protected, word)
+        || range_overlaps(functions, word) {
+        return Error(ShellSection(what: EXEC_MARKER))
+    }
+    let file = ByteRange(start: storage.offset + (address - storage.address), len: 8)
+    for i in 0u64 .. list.len(patches) {
+        if range_overlaps(patches[i], file) {
+            return Error(ShellSection(what: EXEC_MARKER))
+        }
+    }
+    for i in 0u64 .. list.len(loads) {
+        if loads[i].flags == (PF_R | PF_W)
+            && ph_file_offset(loads[i], address, 8) == Some(file.start) {
+            return Ok(address)
+        }
+    }
+    Error(ShellSection(what: EXEC_MARKER))
+}
+
+fn check_loader_writes(
+    raw: Bytes,
+    target: member.Target,
+    tables: DynamicTables,
+    sections: List[SectionHeader],
+    loads: List[ProgramHeader],
+    functions: ByteRange,
+    targets: List[u64],
+    binding: Option[ExecBinding],
+    entry: ByteRange,
+) -> Result[(), Fault] {
+    let relative = target_relative(target)
+    let (global_data, jump_slot, alignment) = match target {
+        member.X86_64Linux => (6u64, 7u64, 1u64),
+        member.Aarch64Linux => (1025u64, 1026u64, 4u64),
+    }
+    let mut relocated: List[bool] = list.new()
+    list.fill(mut relocated, list.len(targets), false)
+    let mut saw_slot = false
+    let mut saw_object = false
+    for part in 0u64 .. 2 {
+        let plt = part == 1
+        let index = if plt {
+            let Some(i) = tables.plt else {
+                continue
+            }
+            i
+        } else {
+            tables.rela_index
+        }
+        let s = sections[index]
+        for r in 0u64 .. s.size / RELA_SIZE {
+            let at = s.offset + r * RELA_SIZE
+            let site = u64_le(raw, at)
+            let info = u64_le(raw, at + 8)
+            let value = u64_le(raw, at + 16)
+            let write = ByteRange(start: site, len: 8)
+            if range_end(write) == None || (!plt && r < tables.relative_count && info != relative) {
+                return Error(ShellSection(what: ".dynamic"))
+            }
+            if let Some(b) = binding {
+                if range_overlaps(write, ByteRange(start: b.slot, len: 8)) {
+                    if plt || saw_slot || site != b.slot || info != relative || value != b.object {
+                        return Error(ShellSection(what: EXEC_MARKER))
+                    }
+                    saw_slot = true
+                }
+                if range_overlaps(write, ByteRange(start: b.object, len: 8)) {
+                    if plt
+                        || saw_object
+                        || site != b.object
+                        || info != relative
+                        || !address_in_exec_load(loads, value)
+                        || value % alignment != 0
+                        || range_contains(entry, ByteRange(start: value, len: 1)) {
+                        return Error(ShellSection(what: EXEC_MARKER))
+                    }
+                    saw_object = true
+                }
+                let kind = info & 0xFFFFFFFFu64
+                if (plt && kind != jump_slot) || (!plt && info != relative && kind != global_data) {
+                    return Error(ShellSection(what: ".dynamic"))
+                }
+            }
+            if range_overlaps(write, functions) {
+                if site < functions.start {
+                    return Error(ShellRelocation(slot: 0))
+                }
+                let diff = site - functions.start
+                let slot = diff / 8
+                if plt
+                    || diff % 8 != 0
+                    || info != relative
+                    || targets[slot] != value
+                    || relocated[slot] {
+                    return Error(ShellRelocation(slot: slot))
+                }
+                relocated[slot] = true
+            }
+        }
+    }
+    if binding != None && (!saw_slot || !saw_object) {
+        return Error(ShellSection(what: EXEC_MARKER))
+    }
+    for i in 0u64 .. list.len(targets) {
+        if !relocated[i] {
+            return Error(ShellRelocation(slot: i))
+        }
+    }
+    Ok(())
 }
 
 pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
@@ -828,6 +1220,7 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
 
     let names_index = find_unique_section(section_names, ".hirsel_host_names")?
     let names_sec = sections[names_index]
+    let _ = check_range(total, names_sec.offset, names_sec.size, ShellTruncated)?
     if (names_sec.flags & SHF_ALLOC) != 0 {
         return Error(ShellSection(what: ".hirsel_host_names"))
     }
@@ -880,6 +1273,7 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
         return Error(ShellSection(what: ".symtab"))
     }
     let str_sec = sections[strtab_index]
+    let _ = check_range(total, str_sec.offset, str_sec.size, ShellTruncated)?
     let str_bytes = clone(list.slice(raw, str_sec.offset, str_sec.offset + str_sec.size))
 
     let mut table_addr = 0u64
@@ -891,6 +1285,8 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
     list.fill(mut target_addrs, n_exports, 0)
     list.fill(mut target_counts, n_exports, 0)
 
+    let mut slot_at: Option[u64] = None
+    let mut object_at: Option[u64] = None
     let sym_count = sym_sec.size / SYM_SIZE
     for i in 0u64 .. sym_count {
         let at = sym_sec.offset + i * SYM_SIZE
@@ -907,6 +1303,18 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
             table_addr = addr
             table_size = sz
         }
+        if bytes_eq_str(sym_name, "__hirsel_atom_exec_binding") {
+            if slot_at != None {
+                return Error(ShellSection(what: EXEC_MARKER))
+            }
+            slot_at = Some(at)
+        }
+        if bytes_eq_str(sym_name, "hirsel_core_os_exec_ops") {
+            if object_at != None {
+                return Error(ShellSection(what: EXEC_MARKER))
+            }
+            object_at = Some(at)
+        }
         if shndx != 0 && (info >> 4) == STB_GLOBAL && (info & 0xF) == STT_FUNC {
             for e in 0u64 .. n_exports {
                 if bytes_eq_str(sym_name, export_names[e]) {
@@ -922,10 +1330,9 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
     if table_size != 8 * n_exports {
         return Error(ShellNames)
     }
-    if table_addr < relro.address
-        || table_addr - relro.address >= relro.memory_size
-        || (table_addr + table_size - 1) < relro.address
-        || (table_addr + table_size - 1) - relro.address >= relro.memory_size {
+    let protected = ByteRange(start: relro.address, len: relro.memory_size)
+    let functions = ByteRange(start: table_addr, len: table_size)
+    if table_addr % 8 != 0 || !range_contains(protected, functions) {
         return Error(ShellRelro)
     }
     for e in 0u64 .. n_exports {
@@ -934,88 +1341,15 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
         }
     }
 
-    let relative = target_relative(target)
-    let mut relocated: List[u64] = list.new()
-    list.fill(mut relocated, n_exports, 0)
-    for i in 0u64 .. list.len(sections) {
-        let sec = sections[i]
-        if sec.kind != SHT_RELA || (sec.flags & SHF_ALLOC) == 0 {
-            continue
-        }
-        if sec.size % RELA_SIZE != 0 {
-            return Error(ShellSection(what: ".rela"))
-        }
-        let rows = sec.size / RELA_SIZE
-        for r in 0u64 .. rows {
-            let at = sec.offset + r * RELA_SIZE
-            let place = u64_le(raw, at)
-            let info = u64_le(raw, at + 8)
-            let addend = u64_le(raw, at + 16)
-            if place < table_addr || place - table_addr >= table_size {
-                continue
-            }
-            let diff = place - table_addr
-            let slot = diff / 8
-            if diff % 8 != 0 || info != relative || addend != target_addrs[slot] {
-                return Error(ShellRelocation(slot: slot))
-            }
-            relocated[slot] += 1
-        }
-    }
-    for e in 0u64 .. n_exports {
-        if relocated[e] != 1 {
-            return Error(ShellRelocation(slot: e))
-        }
-    }
     let mut exports: List[ShellExport] = list.with_capacity(n_exports)
     for e in 0u64 .. n_exports {
         list.push(mut exports, ShellExport(name: clone(export_names[e]), address: target_addrs[e]))
     }
 
-    let dyn_index = find_unique_section(section_names, ".dynamic")?
-    let dyn_sec = sections[dyn_index]
-    if dyn_sec.kind != SHT_DYNAMIC || dyn_sec.size % 16 != 0 {
-        return Error(ShellSection(what: ".dynamic"))
-    }
-    let mut rela_at_opt: Option[u64] = None
-    let mut rela_size_at_opt: Option[u64] = None
-    let dyn_rows = dyn_sec.size / 16
-    for i in 0u64 .. dyn_rows {
-        let at = dyn_sec.offset + i * 16
-        let tag = u64_le(raw, at)
-        if tag == DT_NULL {
-            break
-        }
-        if tag == DT_RELR {
-            return Error(ShellSection(what: ".dynamic"))
-        }
-        if tag == DT_RELA {
-            if rela_at_opt != None {
-                return Error(ShellSection(what: ".dynamic"))
-            }
-            rela_at_opt = Some(at + 8)
-        } else if tag == DT_RELASZ {
-            if rela_size_at_opt != None {
-                return Error(ShellSection(what: ".dynamic"))
-            }
-            rela_size_at_opt = Some(at + 8)
-        }
-    }
-    let Some(rela_at) = rela_at_opt else {
-        return Error(ShellMissing(what: "DT_RELA"))
-    }
-    let Some(rela_size_at) = rela_size_at_opt else {
-        return Error(ShellMissing(what: "DT_RELA"))
-    }
-    let rela_index = find_unique_section(section_names, ".rela.dyn")?
-    let rela_sec = sections[rela_index]
-    if rela_sec.kind != SHT_RELA
-        || rela_sec.size % RELA_SIZE != 0
-        || u64_le(raw, rela_at) != rela_sec.address
-        || u64_le(raw, rela_size_at) != rela_sec.size
-        || !any_load_maps(loads, 0, rela_sec.address, rela_sec.size, rela_sec.offset) {
-        return Error(ShellSection(what: ".rela.dyn"))
-    }
+    let tables = dynamic_tables(raw, programs, loads, section_names, sections)?
+    let rela_at = tables.rela_at
+    let rela_size_at = tables.size_at
+    let rela_index = tables.rela_index
 
     let mut eh_frame_hdr_index: Option[u64] = None
     for i in 0u64 .. list.len(section_names) {
@@ -1132,8 +1466,80 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
     ]
     sort_ranges(mut link_fields)
 
+    let has_exec = slot_at != None || object_at != None || has_section(section_names, EXEC_MARKER)
+    let mut binding: Option[ExecBinding] = None
+    if has_exec {
+        for i in 1u64 .. list.len(occupied) {
+            if occupied[i - 1].start + occupied[i - 1].len > occupied[i].start {
+                return Error(ShellRelro)
+            }
+        }
+        let Some(slot_sym) = slot_at else {
+            return Error(ShellSection(what: EXEC_MARKER))
+        }
+        let Some(obj_sym) = object_at else {
+            return Error(ShellSection(what: EXEC_MARKER))
+        }
+        let marker_index = find_unique_section(section_names, EXEC_MARKER)?
+        let marker = sections[marker_index]
+        if marker.kind != SHT_PROGBITS
+            || marker.flags != 0x200000
+            || marker.size != string.byte_len(EXEC_ABI)
+            || !bytes_eq_at(raw, marker.offset, string.as_bytes(EXEC_ABI), 0, marker.size)
+            || data_load == None
+            || data_sec.size < page {
+            return Error(ShellSection(what: EXEC_MARKER))
+        }
+        let index = find_unique_section(section_names, ".data.rel.ro")?
+        let storage = sections[index]
+        if storage.kind != SHT_PROGBITS
+            || !mapped_section(loads, storage)
+            || (storage.flags & (SHF_WRITE | SHF_EXECINSTR)) != SHF_WRITE {
+            return Error(ShellSection(what: EXEC_MARKER))
+        }
+        let mut patches = clone(patchable)
+        list.append(mut patches, link_fields)
+        let slot = exec_pointer(
+            raw,
+            slot_sym,
+            1,
+            index,
+            storage,
+            protected,
+            functions,
+            patches,
+            loads,
+        )?
+        let object = exec_pointer(
+            raw,
+            obj_sym,
+            17,
+            index,
+            storage,
+            protected,
+            functions,
+            patches,
+            loads,
+        )?
+        if slot == object || range_end(functions) != Some(slot) {
+            return Error(ShellSection(what: EXEC_MARKER))
+        }
+        binding = Some(ExecBinding(slot: slot, relative: target_relative(target), object: object))
+    }
+    check_loader_writes(
+        raw,
+        target,
+        tables,
+        sections,
+        loads,
+        functions,
+        target_addrs,
+        binding,
+        ByteRange(start: entry_sec.address, len: entry_sec.size),
+    )?
+    check_inventory(raw, section_names, sections, names_sec, export_names, has_exec)?
     let image_digest = sha256_bytes(raw)
-    let abi_digest = shell_abi_digest(target, export_names)
+    let abi_digest = variant_abi_digest(target, export_names, binding)
     let window = ByteRange(start: window_start, len: reach - window_start)
     let descriptor_digest = shell_descriptor_digest(
         target,
@@ -1148,9 +1554,11 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
         patchable,
         link_fields,
         eh_frame.offset,
+        binding,
     )
 
     Ok(Shell(
+        exec_binding: binding,
         target: target,
         page: page,
         phoff: phoff,
@@ -1164,6 +1572,7 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
         entry_index: entry_index,
         data_index: data_index,
         rela_index: rela_index,
+        plt_index: tables.plt,
         eh_frame_hdr_index: eh_frame_hdr_index,
         data_load: data_load,
         eh_frame: eh_frame,

@@ -1,0 +1,176 @@
+// Test entry for exec_shell_laws.py. The inert member and filled image never run.
+fn loader_row(raw: Bytes, s: SectionHeader, site: u64) -> u64 {
+    for i in 0u64 .. s.size / RELA_SIZE {
+        let at = s.offset + i * RELA_SIZE
+        if u64_le(raw, at) == site {
+            return at
+        }
+    }
+    fail("missing loader row")
+}
+
+fn check_bad_word(raw: Bytes, target: member.Target, at: u64, value: u64, want: Fault) {
+    let mut bad = clone(raw)
+    set_u64_le(mut bad, at, value)
+    let Error(why) = read_shell(target, bad) else {
+        fail("accepted altered shell")
+    }
+    assert(why == want)
+}
+
+fn check_exec(
+    raw: Bytes,
+    target: member.Target,
+    abi: Bytes,
+    descriptor: Bytes,
+) -> Result[(), Fault] {
+    let shell = read_shell(target, raw)?
+    assert(shell.abi_digest == abi)
+    assert(shell.descriptor_digest == descriptor)
+    assert(list.len(shell.exports) == 54)
+    let Some(b) = shell.exec_binding else {
+        fail("no binding")
+    }
+    assert(find_export_addr(shell, "hirsel_core_os_exec_ops") == None)
+    let rela = shell.sections[shell.rela_index]
+    let slot = loader_row(raw, rela, b.slot)
+    let object = loader_row(raw, rela, b.object)
+    let invalid = ShellSection(what: EXEC_MARKER)
+    let marker = find_unique_section(shell.section_names, EXEC_MARKER)?
+    let task = find_unique_section(shell.section_names, TASK_ABI)?
+    let plt = find_unique_section(shell.section_names, ".rela.plt")?
+    check_bad_word(raw, target, shell.sections[marker].offset, 0, invalid)
+    check_bad_word(raw, target, shell.sections[task].offset, 0, ShellSection(what: TASK_ABI))
+    check_bad_word(raw, target, shell.rela_size_at, 0, ShellSection(what: ".rela.dyn"))
+    check_bad_word(raw, target, slot + 16, shell.exports[0].address, invalid)
+    check_bad_word(raw, target, object + 16, shell.sections[shell.entry_index].address, invalid)
+    check_bad_word(raw, target, shell.sections[plt].offset, b.slot - 1, invalid)
+    let pin = Pin(
+        target: target,
+        shell_digest: Some(clone(descriptor)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: 33554432,
+    )
+    let m = match target {
+        member.X86_64Linux => st_x86_member(0, [0xC3u8]),
+        member.Aarch64Linux => st_arm_member(0, [0xD65F03C0u32]),
+    }
+    let link = st_link(layout.Plan(cell: 64, fill: 0), [take m])
+    let data = shell.sections[shell.data_index]
+    // Force moved backing on both page sizes, with a mutable word after the prefix.
+    let mut payload: Bytes = list.new()
+    list.fill(mut payload, data.size, 0x55u8)
+    let mut prog = Program(
+        entry: member.Function(0),
+        prefix: [],
+        enter_prefix: false,
+        text_align: 16,
+        code_fixups: [],
+        imports: [clone(shell.exports[0].name)],
+        data: take payload,
+        data_align: 8,
+        data_relocs: [RelExecOps],
+        relro_growth: shell.page,
+        unwind: [],
+        named_data: [],
+        notes: [],
+    )
+    assert(lay_out(raw, pin, prog, link) == Error(ExecClosed))
+    let filled = place(raw, shell, pin, prog, link)?
+    assert(verify_filled(raw, pin, filled) == Error(ExecClosed))
+    verify_planned(raw, pin, filled, prog)?
+    let mut stale = clone(pin)
+    stale.shell_digest = None
+    assert(verify_planned(raw, stale, filled, prog) == Error(PinShellDigest))
+    stale.shell_digest = Some(clone(abi))
+    assert(lay_out(raw, stale, prog, link) == Error(PinShellDigest))
+    prog.data_relocs = []
+    assert(verify_planned(raw, pin, filled, prog) == Error(RelocInvalid(index: 0)))
+    prog.data_relocs = [RelExecOps]
+    prog.imports = [clone(shell.exports[1].name)]
+    assert(verify_planned(raw, pin, filled, prog) == Error(VerifyRelocation(row: 0)))
+    prog.imports = [clone(shell.exports[0].name)]
+    let file = shell.window.start
+    assert(u64_le(filled, file) == shell.exports[0].address)
+    assert(u64_le(filled, file + 8) == b.object)
+    assert(filled[file + shell.page] == 0x55u8)
+    let mut bad = clone(filled)
+    set_u64_le(mut bad, file + 8, shell.exports[0].address)
+    assert(verify_planned(raw, pin, bad, prog) == Error(VerifyRelocation(row: 1)))
+    bad = clone(filled)
+    bad[file + 16] = 1u8
+    assert(verify_planned(raw, pin, bad, prog) == Error(VerifyStray(at: file + 16)))
+    let moved = u64_le(filled, shell.rela_at)
+    let mut lead = 0u64
+    while lead < rela.size / RELA_SIZE
+        && u64_le(raw, rela.offset + lead * RELA_SIZE + 8) == b.relative {
+        lead += 1
+    }
+    let row = moved + (lead + 1) * RELA_SIZE
+    assert(u64_le(filled, row) == data.address + 8)
+    assert(u64_le(filled, row + 8) == b.relative)
+    assert(u64_le(filled, row + 16) == b.object)
+    for i in 0u64 .. 3 {
+        bad = clone(filled)
+        let at = row + i * 8
+        bad[at] = bad[at] ^ 1u8
+        assert(verify_planned(raw, pin, bad, prog) == Error(VerifyRelocation(row: lead + 1)))
+    }
+    bad = clone(filled)
+    set_u64_le(mut bad, shell.rela_size_at, rela.size + RELA_SIZE)
+    assert(verify_planned(raw, pin, bad, prog) == Error(VerifyRelocation(row: lead)))
+    prog.relro_growth = 0
+    assert(verify_planned(raw, pin, filled, prog) == Error(RelroGrowth(growth: 0)))
+    assert(place(raw, shell, pin, prog, link) == Error(RelroGrowth(growth: 0)))
+    prog.relro_growth = shell.page
+    // A shell with a PLT write into the application data can be pinned, but
+    // the write would clobber the typed prefix even on a fresh layout.
+    let mut alias = clone(raw)
+    set_u64_le(mut alias, shell.sections[plt].offset, data.address + 8)
+    let other = read_shell(target, alias)?
+    stale.shell_digest = Some(clone(other.descriptor_digest))
+    assert(place(alias, other, stale, prog, link) == Error(VerifyRelocation(row: 0)))
+    prog.data_relocs = [RelExecOps, RelExecOps]
+    assert(place(raw, shell, pin, prog, link) == Error(RelocInvalid(index: 1)))
+    prog.data_relocs = [RelExecOps, RelData(site: shell.page - 1, target_offset: 0)]
+    assert(place(raw, shell, pin, prog, link) == Error(RelocInvalid(index: 1)))
+    prog.data_relocs = [RelExecOps]
+    prog.imports = ["hirsel_core_os_exec_ops"]
+    assert(
+        place(raw, shell, pin, prog, link)
+            == Error(UnauthorizedImport(name: "hirsel_core_os_exec_ops")),
+    )
+    Ok(())
+}
+
+pub fn main(input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let mut raw: Bytes = list.new()
+    loop {
+        let mut chunk: Bytes = list.with_capacity(65536)
+        let n = stdin.read(input, mut chunk, Never) ?=> |_| Exit(status: 74)
+        if n == 0 {
+            break
+        }
+        list.append(mut raw, list.slice(chunk, 0, n))
+    }
+    let target = if raw[0] == 0 {
+        member.X86_64Linux
+    } else {
+        member.Aarch64Linux
+    }
+    if let Error(
+        why,
+    ) = check_exec(
+        list.slice(raw, 65, list.len(raw)),
+        target,
+        list.slice(raw, 1, 33),
+        list.slice(raw, 33, 65),
+    ) {
+        let _ = stderr.write(err, fault_text(why))
+        return Error(Exit(status: 1))
+    }
+    stdout.write(out, "ok\n") ?=> |_| Exit(status: 74)
+    Ok(())
+}
