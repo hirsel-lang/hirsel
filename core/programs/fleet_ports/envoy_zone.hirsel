@@ -1,0 +1,202 @@
+// test-vectors
+// Envoy zone-aware routing, source/extensions/load_balancing_policies/common/load_balancer_impl.cc
+// (earlyExitNonLocalityRouting, calculateLocalityPercentages, regenerateLocalityRoutingStructures,
+// tryChooseLocalLocalityHosts) and the round-robin host pick it feeds.
+// bcc6af461cd552aa93fbdbdfa61dfce731a1aadd, Apache-2.0, copyright The Envoy Project Authors,
+// see vectors/envoy-LICENSE and vectors/envoy-NOTICE.
+
+pub type Locality {
+    zone: u64,
+    hosts: u64
+}
+
+pub type Fixture {
+    upstream: List[Locality],
+    local: List[Locality],
+    upstream_has_local: bool,
+    min_cluster: u64
+}
+
+pub type Routing = NoLocalityRouting | LocalityDirect | LocalityResidual
+
+pub type Plan {
+    routing: Routing,
+    local_percent_to_route: u64,
+    residual_capacity: List[u64]
+}
+
+pub type Percentages {
+    local: u64,
+    upstream: u64
+}
+
+pub type Route: key = Unrouted | Direct | Sampled | CrossZone | Spill
+
+pub type Pick {
+    route: Route,
+    locality: u64
+}
+
+pub type Observation {
+    local_draw: u64,
+    cross_draw: u64,
+    locality: u64,
+    host: u64,
+    sampled: u64,
+    cross: u64
+}
+
+pub fn total(ls: List[Locality]) -> u64 {
+    let mut n = 0u64
+    for l in ls {
+        n += l.hosts
+    }
+    n
+}
+
+pub fn weight(ls: List[Locality], zone: u64) -> u64 {
+    for l in ls {
+        if l.hosts > 0 && l.zone == zone {
+            return l.hosts
+        }
+    }
+    0
+}
+
+pub fn percentages(f: Fixture) -> List[Percentages] {
+    let local_total = total(f.local)
+    let upstream_total = total(f.upstream)
+    let mut out: List[Percentages] = list.new()
+    for u in f.upstream {
+        if u.hosts == 0 {
+            list.push(mut out, Percentages(local: 0, upstream: 0))
+            continue
+        }
+        let local = if local_total > 0 {
+            10000 * weight(f.local, u.zone) / local_total
+        } else {
+            0
+        }
+        let upstream = if upstream_total > 0 {
+            10000 * weight(f.upstream, u.zone) / upstream_total
+        } else {
+            0
+        }
+        list.push(mut out, Percentages(local, upstream))
+    }
+    out
+}
+
+fn early_exit(f: Fixture) -> bool {
+    list.len(f.upstream) < 2
+        || list.len(f.local) < 2
+        || f.local[0].hosts == 0
+        || total(f.upstream) < f.min_cluster
+}
+
+fn unrouted(routing: Routing) -> Plan {
+    Plan(routing, local_percent_to_route: 0, residual_capacity: list.new())
+}
+
+pub fn plan(f: Fixture) -> Plan {
+    if early_exit(f) {
+        return unrouted(NoLocalityRouting)
+    }
+    let p = percentages(f)
+    if f.upstream_has_local && p[0].upstream > 0 && p[0].upstream >= p[0].local {
+        return unrouted(LocalityDirect)
+    }
+    let local_percent_to_route = if f.upstream_has_local && p[0].local > 0 {
+        p[0].upstream * 10000 / p[0].local
+    } else {
+        0
+    }
+    let mut residual_capacity: List[u64] = list.new()
+    let mut last = 0u64
+    let mut i = 0u64
+    for q in p {
+        if !(i == 0 && f.upstream_has_local) && q.upstream > q.local {
+            last = last + q.upstream - q.local
+        }
+        list.push(mut residual_capacity, last)
+        i += 1
+    }
+    Plan(routing: LocalityResidual, local_percent_to_route, residual_capacity)
+}
+
+pub fn bucket(p: Plan, locality: u64) -> u64 {
+    if list.len(p.residual_capacity) == 0 {
+        return 0
+    }
+    if locality == 0 {
+        return p.residual_capacity[0]
+    }
+    p.residual_capacity[locality] - p.residual_capacity[locality - 1]
+}
+
+pub fn choose(p: Plan, localities: u64, local_draw: u64, cross_draw: u64) -> Pick {
+    match p.routing {
+        NoLocalityRouting => Pick(route: Unrouted, locality: 0),
+        LocalityDirect => Pick(route: Direct, locality: 0),
+        LocalityResidual => {
+            if local_draw % 10000 < p.local_percent_to_route {
+                return Pick(route: Sampled, locality: 0)
+            }
+            let residual_total = p.residual_capacity[localities - 1]
+            if residual_total == 0 {
+                return Pick(route: Spill, locality: cross_draw % localities)
+            }
+            let threshold = cross_draw % residual_total
+            let mut i = 0u64
+            while threshold >= p.residual_capacity[i] {
+                i += 1
+            }
+            Pick(route: CrossZone, locality: i)
+        },
+    }
+}
+
+pub fn check_vectors(
+    f: Fixture,
+    planner: fn(Fixture) -> Plan,
+    expected: List[Observation],
+) -> Result[(), String] {
+    let p = planner(f)
+    let localities = list.len(f.upstream)
+    let mut next: List[u64] = list.new()
+    for _ in f.upstream {
+        list.push(mut next, 0u64)
+    }
+    let mut sampled = 0u64
+    let mut cross = 0u64
+    let mut n = 0u64
+    for want in expected {
+        let pick = choose(p, localities, want.local_draw, want.cross_draw)
+        match pick.route {
+            Sampled => {
+                sampled += 1
+            },
+            CrossZone => {
+                cross += 1
+            },
+            Spill => {
+                cross += 1
+            },
+            _ => (),
+        }
+        let hosts = f.upstream[pick.locality].hosts
+        if hosts == 0 {
+            return Error("vector \(n) picked empty locality \(pick.locality)")
+        }
+        let host = next[pick.locality] % hosts
+        next[pick.locality] += 1
+        if pick.locality != want.locality || host != want.host {
+            return Error("vector \(n) picked [\(pick.locality)][\(host)]")
+        }
+        if sampled != want.sampled || cross != want.cross {
+            return Error("vector \(n) counted \(sampled) sampled \(cross) cross")
+        }
+        n += 1
+    }
+    Ok(())
+}

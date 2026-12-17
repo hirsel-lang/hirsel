@@ -1,0 +1,354 @@
+pub const PREFER_PPM: u64 = fleet.live.SCORE_ONE
+
+pub const MAX_PPM: u64 = 2 * fleet.live.SCORE_ONE
+
+pub const HOST_MAX: u64 = fleet.live.PLACE_HOST_MAX
+
+pub fn gauges(f: envoy.Fixture) -> List[fleet.live.ScoreView] {
+    let local_total = envoy.total(f.local)
+    let upstream_total = envoy.total(f.upstream)
+    let mut out: List[fleet.live.ScoreView] = list.new()
+    let mut node = 0u64
+    for u in f.upstream {
+        for _ in 0 .. u.hosts {
+            node += 1
+            list.push(
+                mut out,
+                fleet.live.ScoreView(
+                    node,
+                    held: 0,
+                    wanted_bytes: envoy.weight(f.local, u.zone) * upstream_total * MAX_PPM,
+                    capacity_bytes: local_total
+                        * envoy.weight(f.upstream, u.zone)
+                        * fleet.live.SCORE_ONE,
+                    shares_pool: false,
+                    preferred_anchor: false,
+                ),
+            )
+        }
+    }
+    out
+}
+
+pub fn locality_of(f: envoy.Fixture, node: u64) -> u64 {
+    let mut seen = 0u64
+    let mut i = 0u64
+    for u in f.upstream {
+        if node <= seen + u.hosts {
+            return i
+        }
+        seen += u.hosts
+        i += 1
+    }
+    i
+}
+
+pub fn zone_views(
+    all: List[fleet.live.ScoreView],
+    f: envoy.Fixture,
+    locality: u64,
+) -> List[fleet.live.ScoreView] {
+    let mut out: List[fleet.live.ScoreView] = list.new()
+    for v in all {
+        if locality_of(f, v.node) == locality {
+            list.push(mut out, v)
+        }
+    }
+    out
+}
+
+pub fn admits(
+    reducer: fn(List[fleet.live.ScoreView], u64, u64, u64) -> Option[u64],
+    views: List[fleet.live.ScoreView],
+) -> Option[u64] {
+    reducer(views, HOST_MAX, PREFER_PPM, MAX_PPM)
+}
+
+fn envoy_admits(f: envoy.Fixture, p: envoy.Plan, locality: u64) -> bool {
+    if locality == 0 && f.upstream_has_local {
+        return match p.routing {
+            LocalityDirect => true,
+            _ => false,
+        }
+    }
+    envoy.bucket(p, locality) > 0
+}
+
+pub fn check_residual_agreement(
+    f: envoy.Fixture,
+    observed: List[envoy.Observation],
+    gauge: fn(envoy.Fixture) -> List[fleet.live.ScoreView],
+    reducer: fn(List[fleet.live.ScoreView], u64, u64, u64) -> Option[u64],
+) -> Result[(), String] {
+    let p = envoy.plan(f)
+    let all = gauge(f)
+    let mut cross = 0u64
+    let mut n = 0u64
+    for o in observed {
+        if o.cross > cross && admits(reducer, zone_views(all, f, o.locality)) == None {
+            return Error("cross pick \(n) has no fleet capacity")
+        }
+        cross = o.cross
+        n += 1
+    }
+    let mut i = 0u64
+    for u in f.upstream {
+        if u.hosts > 0 {
+            let fleet_has = option.is_some(admits(reducer, zone_views(all, f, i)))
+            if envoy_admits(f, p, i) != fleet_has {
+                return Error("zone \(u.zone) disagrees")
+            }
+        }
+        i += 1
+    }
+    match admits(reducer, all) {
+        Some(node) => if !envoy_admits(f, p, locality_of(f, node)) {
+            return Error("fleet chose node \(node) outside the residual set")
+        },
+        None => return Error("fleet refused residual capacity"),
+    }
+    Ok(())
+}
+
+fn hosts(zone: u64, n: u64) -> envoy.Locality {
+    envoy.Locality(zone, hosts: n)
+}
+
+pub fn balanced_no_local() -> envoy.Fixture {
+    envoy.Fixture(
+        upstream: [hosts(4, 1), hosts(5, 1), hosts(6, 1)],
+        local: [hosts(4, 1), hosts(5, 1), hosts(6, 1)],
+        upstream_has_local: false,
+        min_cluster: 3,
+    )
+}
+
+pub fn floored_shares() -> envoy.Fixture {
+    envoy.Fixture(
+        upstream: [hosts(1, 1), hosts(2, 1), hosts(3, 1)],
+        local: [hosts(1, 3334), hosts(2, 3333), hosts(3, 3333)],
+        upstream_has_local: true,
+        min_cluster: 3,
+    )
+}
+
+pub fn check_no_spill(
+    reducer: fn(List[fleet.live.ScoreView], u64, u64, u64) -> Option[u64],
+) -> Result[(), String] {
+    if let Some(node) = admits(reducer, gauges(balanced_no_local())) {
+        return Error("fleet spilled to node \(node)")
+    }
+    let floored = floored_shares()
+    match admits(reducer, gauges(floored)) {
+        Some(node) => if locality_of(floored, node) == 0 {
+            return Error("fleet spilled to saturated node \(node)")
+        },
+        None => return Error("fleet refused eligible capacity"),
+    }
+    Ok(())
+}
+
+pub fn check_capacity_predicate(
+    gauge: fn(envoy.Fixture) -> List[fleet.live.ScoreView],
+    reducer: fn(List[fleet.live.ScoreView], u64, u64, u64) -> Option[u64],
+) -> Result[(), String] {
+    let f = envoy.residuals_mismatched()
+    if admits(reducer, zone_views(gauge(f), f, 0)) != None {
+        return Error("fleet admitted the saturated local zone")
+    }
+    let mut full = gauge(f)
+    let last = list.len(full) - 1
+    full[last].held = 2 * HOST_MAX
+    if admits(reducer, full) == Some(full[last].node) {
+        return Error("fleet admitted a full node")
+    }
+    let floored = floored_shares()
+    if admits(reducer, zone_views(gauge(floored), floored, 1)) == None {
+        return Error("fleet floored a share")
+    }
+    Ok(())
+}
+
+pub fn genesis() -> fleet_kernel.move_kernel.HeadView {
+    fleet_kernel.move_kernel.HeadView(
+        pair: fleet_kernel.move_kernel.HeadPair(
+            epoch: 1,
+            holder: fleet_kernel.move_kernel.id16_from_u64(1),
+        ),
+        origin: Some(fleet_kernel.move_kernel.OriginFrame(
+            epoch: 1,
+            attempt: fleet_kernel.move_kernel.id16_zero(),
+            class: Adopt,
+            permit_epoch: 0,
+            permit_attempt: fleet_kernel.move_kernel.id16_zero(),
+        )),
+    )
+}
+
+pub fn won_head(
+    holder: u64,
+    attempt: fleet_kernel.move_kernel.Id16,
+) -> fleet_kernel.move_kernel.HeadView {
+    fleet_kernel.move_kernel.HeadView(
+        pair: fleet_kernel.move_kernel.HeadPair(
+            epoch: 2,
+            holder: fleet_kernel.move_kernel.id16_from_u64(holder),
+        ),
+        origin: Some(fleet_kernel.move_kernel.OriginFrame(
+            epoch: 2,
+            attempt,
+            class: Permit,
+            permit_epoch: 2,
+            permit_attempt: attempt,
+        )),
+    )
+}
+
+pub fn check_release_not_authority(
+    step: fn(
+        fleet_kernel.move_kernel.State,
+        fleet_kernel.move_kernel.Event,
+    ) -> (fleet_kernel.move_kernel.State, List[fleet_kernel.move_kernel.Action]),
+    admit: fn(
+        Option[claim_rule.claim.Pair],
+        Option[u64],
+        bool,
+        claim_rule.claim.Pair,
+        u64,
+    ) -> claim_rule.claim.Verdict,
+) -> Result[(), String] {
+    let s0 = fleet_kernel.move_kernel.init_state(1, 1, 1, 1, genesis())
+    let stray = fleet_kernel.move_kernel.id16_from_u64(77)
+    let (s1, _) = step(s0, ClaimOutcome(stray, ClaimWon(won_head(2, stray))))
+    if s1.incumbent_node != 1 {
+        return Error("an unpermitted claim moved the writer")
+    }
+    let (s2, _) = step(s1, LateUnknownId(fleet_kernel.move_kernel.id16_from_u64(78)))
+    if s2.incumbent_node != 1 {
+        return Error("a late unknown attempt moved the writer")
+    }
+    let unpermitted = fleet_kernel.move_kernel.HeadView(
+        pair: fleet_kernel.move_kernel.HeadPair(
+            epoch: 2,
+            holder: fleet_kernel.move_kernel.id16_from_u64(2),
+        ),
+        origin: None,
+    )
+    let (s3, _) = step(s2, HeadRead(unpermitted))
+    if s3.incumbent_node != 1 {
+        return Error("a head read moved the writer")
+    }
+    let stale = claim_rule.claim.Pair(epoch: 1, hi: 0, lo: 1)
+    let current = claim_rule.claim.Pair(epoch: 2, hi: 0, lo: 2)
+    match admit(Some(stale), None, false, current, 0) {
+        Superseded => (),
+        _ => return Error("a released replica's stale expect was admitted"),
+    }
+    match admit(None, None, false, current, 0) {
+        Malformed => (),
+        _ => return Error("a claim without an expected head was admitted"),
+    }
+    Ok(())
+}
+
+pub fn serving_roster(nodes: List[u64]) -> fleet_kernel.roster.Roster {
+    let mut r = fleet_kernel.roster.empty()
+    let listen = fleet_kernel.roster.Listen(ip: Ip4(0x7f000001u32), port: 9101u16)
+    for node in nodes {
+        let pin = fleet_kernel.roster.Pin(a: node, b: 0, c: 0, d: 0)
+        let _ = result
+            .unwrap(fleet_kernel.roster.enroll(mut r, 64, node, pin, listen, None, None, None))
+        let _ = result.unwrap(fleet_kernel.roster.join(mut r, node, 1, pin))
+    }
+    r
+}
+
+pub fn survivors(
+    r: fleet_kernel.roster.Roster,
+    nodes: List[u64],
+    leaving: u64,
+    held: u64,
+) -> List[fleet.live.ScoreView] {
+    let mut out: List[fleet.live.ScoreView] = list.new()
+    for node in nodes {
+        let Some(m) = fleet_kernel.roster.lookup(r, node) else {
+            continue
+        }
+        if node == leaving || m.status != Serving {
+            continue
+        }
+        list.push(
+            mut out,
+            fleet.live.ScoreView(
+                node,
+                held,
+                wanted_bytes: 0,
+                capacity_bytes: 0,
+                shares_pool: false,
+                preferred_anchor: false,
+            ),
+        )
+    }
+    out
+}
+
+fn issued(
+    actions: List[fleet_kernel.move_kernel.Action],
+) -> Option[fleet_kernel.move_kernel.ClaimAuth] {
+    for act in actions {
+        if let EmitOutbox(entry) = act {
+            if let IssueClaim(_, _, _, auth) = entry.cmd {
+                return Some(auth)
+            }
+        }
+    }
+    None
+}
+
+pub fn check_drain_handoff(
+    step: fn(
+        fleet_kernel.move_kernel.State,
+        fleet_kernel.move_kernel.Event,
+    ) -> (fleet_kernel.move_kernel.State, List[fleet_kernel.move_kernel.Action]),
+    reducer: fn(List[fleet.live.ScoreView], u64, u64, u64) -> Option[u64],
+) -> Result[(), String] {
+    let mut n = 0u64
+    for c in [pollen.releases_at_target(), pollen.undrains_below_target()] {
+        let mut r = serving_roster(c.input.all_peers)
+        for (_, peer) in c.input.draining {
+            let _ = result.unwrap(fleet_kernel.roster.drain(mut r, peer, true))
+        }
+        let found = admits(reducer, survivors(r, c.input.all_peers, c.input.local, 0))
+        let kind: pollen.Kind = if found == None {
+            ActionClaim
+        } else {
+            ActionRelease
+        }
+        if c.expected != [pollen.Action(hash: pollen.H1, kind)] {
+            return Error("pollen case \(n) maps to another fleet decision")
+        }
+        n += 1
+    }
+    let mut pair = serving_roster([pollen.LOCAL, pollen.OTHER])
+    let _ = result.unwrap(fleet_kernel.roster.drain(mut pair, pollen.LOCAL, true))
+    let peers: List[u64] = [pollen.LOCAL, pollen.OTHER]
+    if admits(reducer, survivors(pair, peers, pollen.LOCAL, 2 * HOST_MAX)) != None {
+        return Error("a full survivor was counted as capacity")
+    }
+    let Some(target) = admits(reducer, survivors(pair, peers, pollen.LOCAL, 0)) else {
+        return Error("surviving capacity was not found")
+    }
+    let s0 = fleet_kernel.move_kernel.init_state(1, 1, pollen.LOCAL, 1, genesis())
+    let (s1, acts) = step(s0, RequestMove(target, 1, 1, 1))
+    if s1.incumbent_node != pollen.LOCAL {
+        return Error("the draining writer was released before its claim settled")
+    }
+    let Some(auth) = issued(acts) else {
+        return Error("no fenced claim was issued")
+    }
+    let (s2, _) = step(s1, ClaimOutcome(auth.attempt, ClaimWon(won_head(target, auth.attempt))))
+    if s2.incumbent_node != target {
+        return Error("the settled claim did not hand over")
+    }
+    Ok(())
+}
