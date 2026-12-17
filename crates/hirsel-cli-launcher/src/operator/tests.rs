@@ -480,6 +480,7 @@ fn operator_vectors() {
         ),
         (
             Answer::StackRollback(StackRollbackPlan {
+                installation: None,
                 stack: "app".into(),
                 revision: vec![0xaa; 32],
                 current_head: vec![0xbb; 32],
@@ -490,7 +491,7 @@ fn operator_vectors() {
                     action: StackRollbackAction::RollbackUnchanged("ok".into()),
                 }],
             }),
-            "1e0000000300000061707020000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa20000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0101000000030000006170690002000000020000006f6b",
+            "1e0000000300000061707020000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa20000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0101000000030000006170690002000000020000006f6b00000000",
         ),
         (
             Answer::PlaceNeed(Some((
@@ -638,4 +639,62 @@ fn published_birth_origin_requires_process_even_without_assets() {
     line.room = Some(ClassRoom::ScopedPool(2));
     line.check_room().unwrap();
     assert!(line.process_reason().is_none());
+}
+
+#[test]
+fn installation_review_binds_authority_and_complete_member_identity() {
+    let install = InstallPlan {
+        tenant: "t".into(),
+        alias: "site".into(),
+        install_id: d(),
+        operation: vec![0x42; 16],
+        root: vec![b'a'; 32],
+        declarations: vec![b'd'; 32],
+        release: Some(InstallRelease {
+            lineage: vec![b'l'; 32],
+            scoped_name: "example.test/a".into(),
+            version: "1.2.3".into(),
+            mapping: vec![b'm'; 32],
+        }),
+        evidence: vec![b'e'; 32],
+        bindings: vec![1, 0],
+        members: vec!["db".into()],
+        rollback: None,
+        decision: vec![],
+    };
+    let mut other = install.clone();
+    other.install_id[15] += 1;
+    assert_ne!(
+        install.group_name("db").unwrap(),
+        other.group_name("db").unwrap()
+    );
+    assert_ne!(
+        install.group_name("db").unwrap(),
+        install.group_name("DB").unwrap()
+    );
+    assert!(install.group_name(&"a".repeat(91)).is_ok());
+    assert!(install.group_name(&"a".repeat(92)).is_err());
+    assert!(install.group_name("a/b").is_err());
+    let mut plan = StackPlan {
+        name: install.stack_name(),
+        previous: None,
+        parallel: 1,
+        roots: vec![StackRoot {
+            begin: b"begin".to_vec(),
+            intent_digest: vec![b'i'; 32],
+            dependencies: vec![],
+            job: false,
+        }],
+        installation: Some(install),
+    };
+    let decision = plan.installation_decision(10, 20).unwrap();
+    assert_eq!(
+        decision,
+        hex("1e714836d0a877fa675f5e915297bebb902f55c06b4f641455c05e8877e7c877")
+    );
+    plan.installation.as_mut().unwrap().decision = decision.clone();
+    assert_eq!(plan.installation_decision(10, 20).unwrap(), decision);
+    assert_ne!(plan.installation_decision(10, 21).unwrap(), decision);
+    plan.roots[0].job = true;
+    assert_ne!(plan.installation_decision(10, 20).unwrap(), decision);
 }

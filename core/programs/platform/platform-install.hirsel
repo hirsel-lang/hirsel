@@ -1,0 +1,625 @@
+type InstallState: codec + send {
+    plan: operator.InstallPlan,
+    floor: Option[operator.InstallRelease],
+    floor_root: Bytes,
+    floor_declarations: Bytes,
+    roots: List[operator.StackRoot],
+}
+
+fn install_key(tenant: String, alias: String) -> Bytes {
+    digest_of(plan_bytes((string.from(tenant), string.from(alias))))
+}
+
+fn install_review(h: Host, plan: operator.StackPlan) -> Bytes {
+    let mut unsigned = clone(plan)
+    let mut install = option.unwrap(clone(plan.installation))
+    install.decision = list.new()
+    unsigned.installation = Some(take install)
+    let id = store.identity(h.db)
+    let mut body = b"hirsel.host.install.review.v1"
+    let raw = operator.ask_bytes(StackSaveAsk(take unsigned))
+    list.append(mut body, operator.ask_bytes(PinnedAsk(id.hi, id.lo, take raw)))
+    digest_of(body)
+}
+
+fn install_identifiers(text: String, build: bool, mut key: Bytes) -> bool {
+    if string.byte_len(text) > 255u64 {
+        return false
+    }
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(text, at, ".") {
+        let raw = string.as_bytes(part)
+        let n = list.len(raw)
+        if n == 0u64 || n > 64u64 {
+            return false
+        }
+        let mut numeric = true
+        for b in raw {
+            if b < 48u8 || b > 57u8 {
+                if b != 45u8 && !(b >= 65u8 && b <= 90u8) && !(b >= 97u8 && b <= 122u8) {
+                    return false
+                }
+                numeric = false
+            }
+        }
+        if !build {
+            if numeric && n > 1u64 && raw[0] == 48u8 {
+                return false
+            }
+            list.push(
+                mut key,
+                if numeric {
+                    int.truncate(n)
+                } else {
+                    65u8
+                },
+            )
+            list.append(mut key, clone(raw))
+            list.push(mut key, 0u8)
+        }
+        at = next
+    }
+    true
+}
+
+fn install_precedence(version: String) -> Option[Bytes] {
+    let mut key: Bytes = list.new()
+    let mut core_end = string.byte_len(version)
+    if core_end > 255u64 {
+        return None
+    }
+    if let Some((core_text, build)) = string.split_once(version, "+") {
+        if !install_identifiers(build, true, mut key) {
+            return None
+        }
+        core_end = string.byte_len(core_text)
+    }
+    let full = string.slice(version, 0u64, core_end)
+    let mut pre: Bytes = list.new()
+    if let Some((numbers, suffix)) = string.split_once(full, "-") {
+        core_end = string.byte_len(numbers)
+        if !install_identifiers(suffix, false, mut pre) {
+            return None
+        }
+    } else {
+        list.push(mut pre, 66u8)
+    }
+    let numbers = string.slice(version, 0u64, core_end)
+    let mut at = 0u64
+    for _ in 0 .. 3u64 {
+        let (part, next) = string.next_split(numbers, at, ".")?
+        let raw = string.as_bytes(part)
+        let n = list.len(raw)
+        if n == 0u64 || n > 10u64 || (n > 1u64 && raw[0] == 48u8) {
+            return None
+        }
+        for b in raw {
+            if b < 48u8 || b > 57u8 {
+                return None
+            }
+        }
+        if n == 10u64 && list.compare_bytes(raw, b"4294967295") == Greater {
+            return None
+        }
+        list.push(mut key, int.truncate(n))
+        list.append(mut key, clone(raw))
+        at = next
+    }
+    if at != core_end + 1u64 {
+        return None
+    }
+    list.append(mut key, take pre)
+    Some(take key)
+}
+
+fn install_settled(h: Host, revision: StackRevision) -> Result[bool, StackError] waits {
+    for id in revision.requests {
+        let member = stack_member(h, id)?
+        if member.job {
+            let Some(proof) = view member.job_result else {
+                return Ok(false)
+            }
+            if !proof.succeeded {
+                return Ok(false)
+            }
+        } else {
+            let Some(selected) = stack_selected(h, member.name)? else {
+                return Ok(false)
+            }
+            let Some(candidate) = view member.candidate else {
+                return Ok(false)
+            }
+            if !stack_same_release(selected, candidate) {
+                return Ok(false)
+            }
+        }
+        if !member.already_at {
+            let Some(row) = stack_request(h, id)? else {
+                return Ok(false)
+            }
+            let InstalledPhase(..) = phase_of(h, id, row) else {
+                return Ok(false)
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn installation(
+    h: Host,
+    tenant: String,
+    alias: String,
+) -> Result[operator.Answer, StackError] waits {
+    let Some(head) = stack_get(h, h.t.installations, install_key(tenant, alias))? else {
+        return Ok(InstallationAnswer(None))
+    }
+    let revision = stack_current(h, head)?
+    let saved = view revision.installation
+    let Some(state) = saved else {
+        return Error(StackStore(Missing("installation")))
+    }
+    if state.plan.tenant != tenant || state.plan.alias != alias {
+        return Error(StackConflict("installation identity mismatch"))
+    }
+    let settled = install_settled(h, revision)? && install_children_closed(h, head)?
+    Ok(InstallationAnswer(Some(operator.InstallationReceipt(
+        revision: take head,
+        plan: clone(state.plan),
+        floor: clone(state.floor),
+        settled: settled,
+    ))))
+}
+
+fn installation_intent(h: Host, digest: Bytes) -> Result[operator.Answer, StackError] waits {
+    let (revision, _) = stack_open(h, digest)?
+    let Some(state) = view revision.installation else {
+        return Error(StackUnknown)
+    }
+    Ok(InstallationIntentAnswer(operator.StackPlan(
+        name: string.from(revision.name),
+        previous: clone(revision.previous),
+        parallel: revision.parallel,
+        roots: clone(state.roots),
+        installation: Some(clone(state.plan)),
+    )))
+}
+
+fn install_rollback(
+    h: Host,
+    plan: operator.StackPlan,
+    install: operator.InstallPlan,
+    digest: Bytes,
+) -> Result[(), StackError] waits {
+    let (source, current) = stack_open(h, digest)?
+    if source.name != plan.name {
+        return Error(StackConflict("rollback names another installation"))
+    }
+    let target = if current {
+        let prior = clone(source.previous) ?=> |_| StackConflict("genesis requires retirement")
+        let (found, _) = stack_open(h, prior)?
+        take found
+    } else {
+        clone(source)
+    }
+    let retained = clone(target.installation) ?=> |_| StackConflict("no retained installation")
+    if install.root != retained.plan.root
+        || install.declarations != retained.plan.declarations
+        || plan_bytes(install.release) != plan_bytes(retained.plan.release)
+        || install.bindings != retained.plan.bindings {
+        return Error(StackConflict("rollback differs from the retained release"))
+    }
+    let StackRollbackAnswer(expected) = stack_rollback(h, digest)? else {
+        return Error(StackUnknown)
+    }
+    let mut at = 0u64
+    for step in expected.roots {
+        match step.action {
+            RollbackRelease(subject, spec, _, _, recipe) => {
+                if at >= list.len(plan.roots) || list.len(recipe) != 32u64 {
+                    return Error(StackConflict("missing retained rollback recipe"))
+                }
+                let root = view plan.roots[at]
+                let Some(
+                    BeginAsk(_, guard, PublicationBegin(actual), foreign, exec, registration, _),
+                ) = operator.decode_ask(root.begin) else {
+                    return Error(StackConflict("expected retained rollback intent"))
+                }
+                if actual != recipe
+                    || root.job
+                    || list.len(foreign) != 0u64
+                    || list.len(exec) != 0u64
+                    || plan_bytes(subject) != plan_bytes(guard)
+                    || plan_bytes(spec) != plan_bytes(registration) {
+                    return Error(StackConflict("rollback differs from the retained member"))
+                }
+                at += 1u64
+            },
+            RollbackRetire(
+                _,
+            ) => return Error(StackConflict("rollback requires reviewed retirement")),
+            RollbackUnchanged(_) => (),
+        }
+    }
+    if at != list.len(plan.roots) {
+        return Error(StackConflict("unexpected rollback member"))
+    }
+    Ok(())
+}
+
+fn install_guard(
+    h: Host,
+    plan: operator.StackPlan,
+    previous: Option[Bytes],
+) -> Result[Option[InstallState], StackError] waits {
+    let Some(install) = view plan.installation else {
+        if let Some(head) = previous {
+            let prior = stack_current(h, head)?
+            if option.is_some(prior.installation) {
+                return Error(StackConflict("installation requires a reviewed update"))
+            }
+        }
+        for root in plan.roots {
+            let (_, subject, _, _) = stack_intent(root)?
+            if option.is_some(stack_get(h, h.t.install_members, subject.name)?) {
+                return Error(StackConflict("group belongs to an installation"))
+            }
+        }
+        return Ok(None)
+    }
+    if !valid_tenant_key(install.tenant)
+        || !valid_tenant_key(install.alias)
+        || list.len(install.install_id) != 16u64
+        || list.len(install.operation) != 16u64
+        || plan.name != "app-\(install.install_id:x)"
+        || list.len(install.root) != 32u64
+        || list.len(install.declarations) != 32u64
+        || list.len(install.evidence) != 32u64
+        || list.len(install.members) != list.len(plan.roots) {
+        return Error(StackInvalid("invalid installation identity, declaration or member set"))
+    }
+    if install.decision != install_review(h, plan) {
+        return Error(StackConflict("the reviewed installation decision changed"))
+    }
+    let alias = install_key(install.tenant, install.alias)
+    if previous != plan.previous || stack_get(h, h.t.installations, alias)? != previous {
+        return Error(StackConflict("the installation predecessor changed"))
+    }
+    if let Some(release) = view install.release {
+        if list.len(release.lineage) != 32u64
+            || list.len(release.mapping) != 32u64
+            || release.scoped_name == ""
+            || option.is_none(install_precedence(release.version)) {
+            return Error(StackInvalid("invalid authenticated release"))
+        }
+    }
+    let mut state = InstallState(
+        plan: clone(install),
+        floor: clone(install.release),
+        floor_root: clone(install.root),
+        floor_declarations: clone(install.declarations),
+        roots: clone(plan.roots),
+    )
+    if let Some(head) = previous {
+        let prior = stack_current(h, head)?
+        if !install_children_closed(h, head)? {
+            return Error(StackWait("a Hub child operation of the previous revision is open"))
+        }
+        let Some(old) = view prior.installation else {
+            return Error(StackConflict("ordinary stacks cannot become installations"))
+        }
+        if old.plan.install_id != install.install_id
+            || old.plan.tenant != install.tenant
+            || old.plan.alias != install.alias {
+            return Error(StackConflict("installation identity changed"))
+        }
+        for id in prior.requests {
+            let member = stack_member(h, id)?
+            if member.job && option.is_none(member.job_result) {
+                if let Some(row) = stack_request(h, id)? {
+                    if let InstalledPhase(..) = phase_of(h, id, row) {
+                        return Error(StackWait("a release job has no durable result"))
+                    }
+                }
+            }
+        }
+        let Some(floor) = view old.floor else {
+            return Error(StackConflict("a root pin has no publisher update channel"))
+        }
+        let Some(next) = view install.release else {
+            return Error(StackConflict("a raw pin cannot replace an authenticated release"))
+        }
+        if floor.lineage != next.lineage || floor.scoped_name != next.scoped_name {
+            return Error(StackConflict("publisher lineage or scoped name changed"))
+        }
+        if let Some(digest) = view install.rollback {
+            install_rollback(h, plan, install, digest)?
+            state.floor = clone(old.floor)
+            state.floor_root = clone(old.floor_root)
+            state.floor_declarations = clone(old.floor_declarations)
+        } else {
+            let before = install_precedence(floor.version)
+                ?=> |_| StackStore(Missing("version floor"))
+            let after = install_precedence(next.version) ?=> |_| StackInvalid("invalid version")
+            match list.compare_bytes(after, before) {
+                Less => return Error(StackConflict("release is below the installation floor")),
+                Equal => {
+                    if plan_bytes(next) != plan_bytes(floor)
+                        || old.floor_root != install.root
+                        || old.floor_declarations != install.declarations {
+                        return Error(StackConflict("release precedence is already occupied"))
+                    }
+                    if option.is_none(old.plan.rollback) {
+                        if install_settled(h, prior)? {
+                            return Error(StackConflict("update must exceed the installation floor"))
+                        }
+                        if old.plan.bindings != install.bindings
+                            || old.plan.members != install.members {
+                            return Error(StackConflict("repair changed the accepted mapping"))
+                        }
+                        for i in 0 .. list.len(prior.requests) {
+                            let old_id = view prior.requests[i]
+                            let (new_id, _, _, _) = stack_intent(plan.roots[i])?
+                            if let Some(row) = stack_request(h, old_id)? {
+                                match phase_of(h, old_id, row) {
+                                    InstalledPhase(
+                                        ..,
+                                    ) if old_id
+                                        != new_id => return Error(StackConflict(
+                                        "repair must retain committed work",
+                                    )),
+                                    FailedPhase(
+                                        ..,
+                                    ) if old_id
+                                        == new_id => return Error(StackConflict(
+                                        "repair requires a fresh request for failed work",
+                                    )),
+                                    _ => (),
+                                }
+                            }
+                        }
+                    }
+                },
+                Greater => (),
+            }
+            for i in 0 .. list.len(old.plan.members) {
+                let key = view old.plan.members[i]
+                let mut retained = false
+                for j in 0 .. list.len(install.members) {
+                    if key == install.members[j] && old.roots[i].job == plan.roots[j].job {
+                        retained = true
+                    }
+                }
+                if !retained {
+                    return Error(StackConflict("removing a member requires reviewed retirement"))
+                }
+            }
+        }
+    } else if option.is_some(install.rollback) {
+        return Error(StackConflict("rollback requires a current installation"))
+    }
+    for i in 0 .. list.len(plan.roots) {
+        let (id, subject, spec, create) = stack_intent(plan.roots[i])?
+        let key = view install.members[i]
+        for b in string.as_bytes(key) {
+            if !int.is_ascii_alpha(b)
+                && !int.is_ascii_digit(b)
+                && b != 45u8
+                && b != 95u8
+                && b != 46u8
+                && b != 126u8 {
+                return Error(StackInvalid("invalid installation member key"))
+            }
+        }
+        if key == ""
+            || subject.name != "\(plan.name)-\(key)"
+            || string.byte_len(subject.name) > 128u64
+            || option.is_none(launcher.group_leaf(subject.name))
+            || spec.tenant != install.tenant {
+            return Error(StackInvalid("installation member identity or tenant mismatch"))
+        }
+        let owner = stack_get(h, h.t.install_members, subject.name)?
+        if let Some(found) = owner {
+            if found != install.install_id {
+                return Error(StackConflict("member belongs to another installation"))
+            }
+        } else if !create
+            || option.is_some(stack_get(h, h.t.name_generations, subject.name)?)
+            || option.is_some(stack_get(h, h.t.stack_members, id)?) {
+            return Error(StackConflict("cannot adopt an existing member"))
+        }
+    }
+    Ok(Some(take state))
+}
+
+fn install_record(
+    mut tx: store.Tx,
+    t: Tables,
+    revision: StackRevision,
+    digest: Bytes,
+) -> Result[(), Refused] {
+    if let Some(saved) = view revision.installation {
+        let plan = view saved.plan
+        let key = install_key(plan.tenant, plan.alias)
+        if st(store.fetch(tx, t.installations, key))? != revision.previous
+            || st(store.fetch(tx, t.stack_heads, revision.name))? != revision.previous
+            || option.is_some(st(store.fetch(tx, t.install_operations, plan.operation))?) {
+            return Error(Denied("installation guard changed"))
+        }
+        st(store.put(mut tx, t.installations, key, clone(digest)))?
+        st(store.put(mut tx, t.install_operations, plan.operation, clone(digest)))?
+        for member in plan.members {
+            st(store.put(
+                mut tx,
+                t.install_members, "\(revision.name)-\(member)",
+                clone(plan.install_id),
+            ))?
+        }
+    }
+    Ok(())
+}
+
+fn install_hub(
+    tx: store.Tx,
+    t: Tables,
+    class: ClassId,
+    hub: GroupRow,
+) -> Result[Option[(Bytes, Bytes)], Refused] {
+    let Some(owner) = st(store.fetch(tx, t.install_members, class.hub))? else {
+        return Ok(None)
+    }
+    let head = st(store.fetch(tx, t.stack_heads, "app-\(owner:x)"))?
+        ?=> |_| Missing("installation head")
+    let stack = st(store.fetch(tx, t.stack_revisions, head))?
+        ?=> |_| Missing("installation revision")
+    for id in stack.requests {
+        let root = st(store.fetch(tx, t.stack_members, id))? ?=> |_| Missing("installation member")
+        if root.name == class.hub {
+            if let Some(selected) = view root.candidate {
+                if selected.incarnation == hub.incarnation
+                    && selected.activation == hub.activation
+                    && selected.assembly == hub.assembly
+                    && !root.job {
+                    return Ok(Some((take head, clone(id))))
+                }
+            }
+            break
+        }
+    }
+    Error(Denied("the Hub is not selected by this installation revision"))
+}
+
+fn install_child_key(head: Bytes, request: Bytes) -> Bytes {
+    let mut key = clone(head)
+    list.append(mut key, clone(request))
+    take key
+}
+
+fn install_child(
+    mut tx: store.Tx,
+    t: Tables,
+    class: ClassId,
+    line: ClassRow,
+    group: launcher.Group,
+    row: GroupRow,
+    request: Option[Bytes],
+    template: Bytes,
+    assets: Option[Bytes],
+    fates: Option[places.Fates],
+) -> Result[(), Refused] {
+    let hub = st(store.fetch(tx, t.groups, class.hub))? ?=> |_| Unknown
+    let Some((head, root)) = install_hub(tx, t, class, hub)? else {
+        return Ok(())
+    }
+    let id = match request {
+        Some(found) => clone(found),
+        None => digest_of(plan_bytes(("hirsel.host.child.birth.v1", clone(class), clone(group)))),
+    }
+    let key = install_child_key(head, id)
+    let receipt = operator.StackChild(
+        revision: take head,
+        hub: string.from(class.hub),
+        hub_birth: hub.incarnation,
+        hub_activation: hub.activation,
+        dependency: take root,
+        param: string.from(class.param),
+        class_birth: line.incarnation,
+        ceiling: digest_of(plan_bytes(line.ceiling)),
+        child: clone(group),
+        key: clone(row.class_key),
+        activation: row.activation,
+        request: take id,
+        template: clone(template),
+        assets: clone(assets),
+        fates: clone(fates),
+    )
+    st(store.put(mut tx, t.install_children, key, take receipt))
+}
+
+fn install_children(
+    h: Host,
+    head: Bytes,
+    after: Option[Bytes],
+) -> Result[Option[operator.StackChild], StackError] waits {
+    let rd = st(store.reader(h.db)) ?=> |e| StackStore(take e)
+    let lower: store.Bound[Bytes] = match after {
+        Some(id) => Excluded(install_child_key(head, id)),
+        None => Included(clone(head)),
+    }
+    let mut rows = st(store.scan(
+        rd,
+        store.snapshot(h.db),
+        h.t.install_children,
+        take lower,
+        Unbounded,
+    ))
+        ?=> |e| StackStore(take e)
+    if let Some((key, child)) = st(store.next(rd, mut rows)) ?=> |e| StackStore(take e) {
+        if list.starts_with(key, head) {
+            return Ok(Some(take child))
+        }
+    }
+    Ok(None)
+}
+
+fn install_child_phase(
+    h: Host,
+    child: operator.StackChild,
+) -> Result[Option[operator.Phase], StackError] waits {
+    if option.is_none(child.fates) {
+        return Ok(None)
+    }
+    let row = stack_request(h, child.request)? ?=> |_| StackStore(Missing("Hub request"))
+    let Hub(class, _, target) = view row.principal else {
+        return Error(StackConflict("child receipt principal changed"))
+    }
+    if class.hub != child.hub
+        || class.param != child.param
+        || target != child.template
+        || row.group.name != child.child.name
+        || row.group.incarnation != child.child.incarnation {
+        return Error(StackConflict("child receipt scope changed"))
+    }
+    Ok(Some(phase_of(h, child.request, row)))
+}
+
+fn install_children_closed(h: Host, head: Bytes) -> Result[bool, StackError] waits {
+    let mut after: Option[Bytes] = None
+    while let Some(child) = install_children(h, head, after)? {
+        if let Some(phase) = install_child_phase(h, child)? {
+            if !operator.terminal(phase) {
+                return Ok(false)
+            }
+        }
+        after = Some(clone(child.request))
+    }
+    Ok(true)
+}
+
+fn install_child_status(
+    h: Host,
+    head: Bytes,
+    after: Option[Bytes],
+) -> Result[operator.Answer, StackError] waits {
+    let (stack, _) = stack_open(h, head)?
+    if list.len(head) != 32u64 || option.is_none(stack.installation) {
+        return Error(StackUnknown)
+    }
+    let Some(child) = install_children(h, head, after)? else {
+        return Ok(StackChildAnswer(None, None, None))
+    }
+    let phase = install_child_phase(h, child)?
+    let actual = match group_row(h, child.child.name) ?=> |e| StackStore(take e) {
+        Some(
+            g,
+        ) if g.incarnation == child.child.incarnation
+            && g.class_key == child.key => match view g.class {
+            Some(
+                owner,
+            ) if owner.hub == child.hub
+                && owner.param == child.param => Some(stack_selection(h, child.child.name, g)?),
+            _ => None,
+        },
+        _ => None,
+    }
+    Ok(StackChildAnswer(Some(take child), take phase, take actual))
+}

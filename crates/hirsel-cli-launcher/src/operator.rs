@@ -13,6 +13,50 @@ mod wire;
 pub use wire::{InlineBytes, StoreClaim};
 include!(concat!(env!("OUT_DIR"), "/operator_wire.rs"));
 
+impl InstallPlan {
+    pub fn stack_name(&self) -> String {
+        format!("app-{}", hirsel_core_ids::hex::encode(&self.install_id))
+    }
+
+    pub fn group_name(&self, member: &str) -> Result<String, &'static str> {
+        let group = format!("{}-{member}", self.stack_name());
+        let leaf_len: usize = group
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_') {
+                    1
+                } else {
+                    3
+                }
+            })
+            .sum();
+        if self.install_id.len() != 16
+            || member.is_empty()
+            || crate::launcher::place_key(&group).is_none()
+            || leaf_len > 255
+        {
+            return Err("invalid installation ID or physical member name");
+        }
+        Ok(group)
+    }
+}
+
+impl StackPlan {
+    pub fn installation_decision(&self, hi: u64, lo: u64) -> Option<Vec<u8>> {
+        use sha2::{Digest, Sha256};
+        let mut plan = self.clone();
+        plan.installation.as_mut()?.decision.clear();
+        let body = Ask::Pinned(hi, lo, Ask::StackSave(plan).encode()).encode();
+        Some(
+            Sha256::new()
+                .chain_update(b"hirsel.host.install.review.v1")
+                .chain_update(body)
+                .finalize()
+                .to_vec(),
+        )
+    }
+}
+
 pub fn process_allowance(
     cores: Option<&CoreAllowances>,
     net: Option<&NetAllowances>,

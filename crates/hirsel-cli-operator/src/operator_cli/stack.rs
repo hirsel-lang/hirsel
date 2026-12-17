@@ -39,6 +39,57 @@ pub(super) fn stack_root(begin: &Ask, dependencies: Vec<StackDependency>, job: b
     }
 }
 
+fn retained_members(
+    declaration: &Declaration,
+    target: &Target,
+    authority: u128,
+    wait: Option<&Wait>,
+) -> Result<std::collections::BTreeMap<String, (Vec<u8>, StackRoot)>, Failure> {
+    let mut retained = std::collections::BTreeMap::new();
+    let (Some(next), Some(previous)) = (&declaration.installation, &declaration.previous) else {
+        return Ok(retained);
+    };
+    let saved = match target.query(authority, &Ask::InstallationIntent(previous.clone()), wait)? {
+        Answer::InstallationIntent(saved) => saved,
+        Answer::Error(c, v) => return Err(Failure::authority(c, v)),
+        _ => return Err(Failure::damaged("expected saved installation intents")),
+    };
+    let prior = saved
+        .installation
+        .ok_or_else(|| Failure::damaged("missing installation"))?;
+    if prior.rollback.is_some()
+        || next.release != prior.release
+        || next.install_id != prior.install_id
+        || next.root != prior.root
+        || next.declarations != prior.declarations
+        || next.bindings != prior.bindings
+    {
+        return Ok(retained);
+    }
+    let status = match target.query(authority, &Ask::StackStatus(previous.clone()), wait)? {
+        Answer::StackStatus(hash, _, rows)
+            if hash == *previous && rows.len() == saved.roots.len() =>
+        {
+            rows
+        }
+        Answer::Error(c, v) => return Err(Failure::authority(c, v)),
+        _ => return Err(Failure::damaged("expected saved installation receipts")),
+    };
+    for (row, root) in status.into_iter().zip(saved.roots) {
+        if row.intent_digest != root.intent_digest
+            || row.intent_digest != Sha256::digest(&root.begin).as_slice()
+        {
+            return Err(Failure::damaged(
+                "installation receipt differs from the saved intent",
+            ));
+        }
+        if matches!(row.phase, Some(crate::operator::Phase::Installed(..))) {
+            retained.insert(row.name, (row.request, root));
+        }
+    }
+    Ok(retained)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn submit(
     compiler: hirsel_core_ids::CompilerIdentity,
@@ -55,6 +106,21 @@ pub(super) fn submit(
 ) -> Result<(), Failure> {
     let authority = target.authority()?;
     let bounds = target.bounds(authority, wait.map(Wait::observer))?;
+    let distributed = declaration.installation.is_some();
+    let mut stack_name = stack_name;
+    if let Some(install) = &declaration.installation {
+        if install.operation != request
+            || install.members != declaration.members()
+            || approve.is_some()
+        {
+            return Err(Failure::input(
+                "installation",
+                "expected the reviewed operation and complete member set without automatic approvals",
+            ));
+        }
+        stack_name = install.stack_name();
+    }
+    let mut retained = retained_members(&declaration, target, authority, wait)?;
     let mut children = Vec::new();
     let mut roots = Vec::new();
     let mut desired = None;
@@ -64,13 +130,14 @@ pub(super) fn submit(
         let group = declaration
             .group(name)
             .map_err(|why| Failure::input("manifest", why))?;
+        let physical = group.registration.name.clone();
         let job = group.job;
         desired = Some(hex::encode(&group.desired_digest));
         let dependencies = group.dependencies.clone();
         let mut hasher = Sha256::new();
         hasher.update(b"hirsel.stack.child.v1");
         hasher.update(request);
-        hasher.update(name);
+        hasher.update(&physical);
         let id = hasher.finalize()[..16].to_vec();
         let loc = Location::new(authority, &id)?;
         let prior = loc.read()?;
@@ -82,13 +149,22 @@ pub(super) fn submit(
             prior.as_ref().map(|r| r.input_digest.as_str()),
             group,
         )?;
-        prepared_roots.push((name, prior, inputs, prepared, loc, id, dependencies, job));
+        prepared_roots.push((
+            physical,
+            prior,
+            inputs,
+            prepared,
+            loc,
+            id,
+            dependencies,
+            job,
+        ));
     }
     let mut observed = Vec::new();
     for (name, prior, inputs, prepared, loc, id, dependencies, job) in prepared_roots {
         let subject = match prior {
             Some(r) => r.precondition()?,
-            None => match target.query(authority, &Ask::ObserveGroup(name.into()), wait)? {
+            None => match target.query(authority, &Ask::ObserveGroup(name.clone()), wait)? {
                 Answer::Precondition(p) if p.name == name => p,
                 Answer::Error(c, v) => return Err(Failure::authority(c, v)),
                 _ => return Err(Failure::damaged("expected matching group precondition")),
@@ -104,6 +180,13 @@ pub(super) fn submit(
     }
     before_effects()?;
     for (name, subject, inputs, prepared, loc, id, dependencies, job) in observed {
+        if let Some((request, root)) = retained.remove(&name) {
+            let loc = Location::new(authority, &request)?;
+            let ask = Ask::decode(&root.begin).map_err(Failure::io)?;
+            roots.push(root);
+            children.push((name, request, loc, ask, None, None));
+            continue;
+        }
         let ask = save_intent(
             &loc,
             &id,
@@ -112,7 +195,7 @@ pub(super) fn submit(
             prepared.registration,
             prepared.input,
             prepared.approvals,
-            plan,
+            plan && !distributed,
         )?;
         roots.push(stack_root(&ask, dependencies, job));
         children.push((
@@ -125,6 +208,7 @@ pub(super) fn submit(
         ));
     }
     let revision = StackPlan {
+        installation: declaration.installation,
         name: stack_name,
         previous: declaration.previous,
         parallel: roots.len() as u64,
@@ -133,6 +217,22 @@ pub(super) fn submit(
     env.set_target(json!(target));
     env.set_operation(json!({"kind":"stack","request_id":hex::encode(request)}));
     fits_frame(&revision)?;
+    if let Some(decision) =
+        revision.installation_decision((authority >> 64) as u64, authority as u64)
+    {
+        let install = revision.installation.as_ref().unwrap();
+        if plan {
+            env.set_outcome("Planned", super::finite::Effect::None);
+            env.set_result(json!({"installation_decision":hex::encode(&decision), "install_id":hex::encode(&install.install_id), "previous":revision.previous.as_deref().map(hex::encode), "members":install.members,"stack":revision.name,"desired_digest":desired}));
+            return Ok(());
+        }
+        if install.decision != decision {
+            return Err(Failure::input(
+                "installation",
+                "the installation differs from its reviewed plan",
+            ));
+        }
+    }
     env.outcome.effect = super::finite::Effect::Possible;
     eprintln!("stack request {}", hex::encode(request));
     let digest = match target.query(authority, &Ask::StackSave(revision), wait)? {
@@ -196,6 +296,10 @@ pub(super) fn submit(
             return Err(Failure::damaged(
                 "stack receipt differs from the saved intent",
             ));
+        }
+        if distributed && matches!(row.phase, Some(crate::operator::Phase::Installed(..))) {
+            results.push(json!({"group":row.name,"operation":loc.id,"outcome":{"kind":"Installed","effect":"none"}}));
+            continue;
         }
         loc.announce()?;
         if !row.blocked.is_empty() && row.phase.is_none() {
@@ -277,6 +381,7 @@ pub(super) fn rollback(
         Answer::Error(c, v) => return Err(Failure::authority(c, v)),
         _ => return Err(Failure::damaged("expected stack rollback plan")),
     };
+    let distributed = rb_plan.installation.is_some();
     let rev_out = hex::encode(&rb_plan.revision);
     env.set_target(json!(target));
     env.set_operation(json!({
@@ -374,7 +479,7 @@ pub(super) fn rollback(
                         foreign: Vec::new(),
                         exec: Vec::new(),
                     },
-                    plan,
+                    plan && !distributed,
                 )?;
                 stack_roots.push(stack_root(&ask, Vec::new(), false));
                 release_children.push((idx, name, activation, id, loc, ask, upload));
@@ -423,12 +528,53 @@ pub(super) fn rollback(
     let mut new_revision_hex: Option<String> = None;
 
     if !stack_roots.is_empty() {
-        let revision = StackPlan {
+        let mut installation = rb_plan.installation;
+        if let Some(install) = &mut installation {
+            install.operation = request.to_vec();
+        }
+        let mut revision = StackPlan {
+            installation,
             name: rb_plan.stack.clone(),
             previous: Some(rb_plan.current_head),
             parallel: stack_roots.len() as u64,
             roots: stack_roots,
         };
+        if let Some(decision) =
+            revision.installation_decision((authority >> 64) as u64, authority as u64)
+        {
+            let install = revision.installation.as_mut().unwrap();
+            let review = json!({
+                "installation_decision": hex::encode(&decision),
+                "install_id": hex::encode(&install.install_id),
+                "revision": rev_out,
+                "previous": revision.previous.as_deref().map(hex::encode),
+                "members": install.members,
+                "root": hex::encode(&install.root),
+                "declarations": hex::encode(&install.declarations),
+                "bindings": hex::encode(&install.bindings),
+            });
+            if plan {
+                env.set_outcome("Planned", super::finite::Effect::None);
+                env.set_result(review);
+                return Ok(());
+            }
+            let Some(DeployApprove::File(path)) = approve else {
+                return Err(Failure::input(
+                    "approve",
+                    "installation rollback requires its exact saved plan",
+                ));
+            };
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).map_err(Failure::io)?)
+                    .map_err(|why| Failure::input("approve", why))?;
+            if saved["result"] != review {
+                return Err(Failure::input(
+                    "approve",
+                    "installation rollback plan changed",
+                ));
+            }
+            install.decision = decision;
+        }
         fits_frame(&revision)?;
         let saved = match target.query(authority, &Ask::StackSave(revision), wait)? {
             Answer::AlreadyAt {
@@ -514,7 +660,7 @@ pub(super) fn rollback(
                     plan,
                 }
                 .run(&ask, &mut child)?;
-                if let Some(approve) = approve {
+                if let Some(approve) = approve.filter(|_| !distributed) {
                     decision::auto_approve(
                         target,
                         authority,
@@ -567,7 +713,7 @@ pub(super) fn rollback(
             plan,
         }
         .run(&ask, &mut child)?;
-        if let Some(approve) = approve {
+        if let Some(approve) = approve.filter(|_| !distributed) {
             decision::auto_approve(
                 target, authority, &id, &loc, None, None, None, wait, approve, &mut child,
             )?;

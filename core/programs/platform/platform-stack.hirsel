@@ -6,7 +6,8 @@ type StackRevision: codec + send {
     name: String,
     previous: Option[Bytes],
     parallel: u64,
-    requests: List[Bytes]
+    requests: List[Bytes],
+    installation: Option[InstallState] = None,
 }
 
 type StackMember: codec + send {
@@ -488,7 +489,20 @@ fn stack_save(mut h: Host, plan: operator.StackPlan) -> Result[operator.Answer, 
         operator.StackPlan,
     ) = ("hirsel.host.stack.plan.v1", authority, clone(plan))
     let digest = digest_of(plan_bytes(hash_input))
+    if let Some(install) = view plan.installation {
+        if let Some(saved) = stack_get(h, h.t.install_operations, install.operation)? {
+            if saved != digest {
+                return Error(StackConflict("operation ID belongs to another installation intent"))
+            }
+            let (recorded, current) = stack_open(h, saved)?
+            if current && install_settled(h, recorded)? && install_children_closed(h, saved)? {
+                return Ok(AlreadyAtAnswer(list.new(), clone(install.root)))
+            }
+            return Ok(StackSavedAnswer(take saved))
+        }
+    }
     let previous = stack_get(h, h.t.stack_heads, plan.name)?
+    let installation = install_guard(h, plan, previous)?
     if previous == Some(clone(digest)) {
         return Ok(StackSavedAnswer(take digest))
     }
@@ -507,7 +521,9 @@ fn stack_save(mut h: Host, plan: operator.StackPlan) -> Result[operator.Answer, 
                 }
             }
         }
-        if count == list.len(prior_revision.requests) && plan.parallel == prior_revision.parallel {
+        if option.is_none(installation)
+            && count == list.len(prior_revision.requests)
+            && plan.parallel == prior_revision.parallel {
             let mut all_matched = true
             let mut recipe: Bytes = list.new()
             let mut desired: Bytes = b"hirsel.host.stack.desired.v1"
@@ -603,6 +619,7 @@ fn stack_save(mut h: Host, plan: operator.StackPlan) -> Result[operator.Answer, 
         previous: clone(plan.previous),
         parallel: plan.parallel,
         requests: take requests,
+        installation: take installation,
     )
     let made = {
         let t = view h.t
@@ -616,6 +633,7 @@ fn stack_save(mut h: Host, plan: operator.StackPlan) -> Result[operator.Answer, 
                 store.copy_env(roots),
             ),
             fn(mut tx, e) -> Result[(), Refused] {
+                install_record(mut tx, e.0, e.2, e.1)?
                 for i in 0 .. list.len(e.3) {
                     st(store.put(mut tx, e.0.stack_members, e.2.requests[i], clone(e.3[i])))?
                 }
@@ -735,6 +753,21 @@ fn stack_allow(
     canonical: Option[Bytes],
     approval: bool,
 ) -> Result[Option[operator.StackApproval], StackError] waits {
+    if let Some(raw) = canonical {
+        let name = match operator.decode_ask(raw) {
+            Some(BeginAsk(_, target, ..))
+                | Some(RetireAsk(_, target, _)) => string.from(target.name),
+            Some(RegisterAsk(_, spec, ..)) => string.from(spec.name),
+            _ => return Error(StackInvalid("invalid stack request")),
+        }
+        if let Some(owner) = stack_get(h, h.t.install_members, name)? {
+            let entry = stack_get(h, h.t.stack_members, id)?
+                ?=> |_| StackConflict("group belongs to an installation")
+            if entry.stack != "app-\(owner:x)" || entry.name != name {
+                return Error(StackConflict("group belongs to another installation"))
+            }
+        }
+    }
     let Some(member) = stack_get(h, h.t.stack_members, id)? else {
         return Ok(None)
     }
@@ -1245,7 +1278,43 @@ fn stack_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, StackError]
             ),
         )
     }
+    let mut installation: Option[operator.InstallPlan] = None
+    if option.is_some(revision.installation) {
+        let target = if is_current {
+            let previous = clone(revision.previous)
+                ?=> |_| StackConflict("genesis requires reviewed retirement")
+            let (prior, _) = stack_open(h, previous)?
+            take prior
+        } else {
+            clone(revision)
+        }
+        let Some(saved) = view target.installation else {
+            return Error(StackConflict("missing retained installation"))
+        }
+        let mut plan = clone(saved.plan)
+        plan.members = list.new()
+        plan.rollback = Some(clone(digest))
+        plan.operation = list.new()
+        plan.decision = list.new()
+        for step in roots {
+            match step.action {
+                RollbackRelease(..) => {
+                    let prefix = string.byte_len(revision.name) + 1u64
+                    list.push(
+                        mut plan.members,
+                        string.from(string.slice(step.name, prefix, string.byte_len(step.name))),
+                    )
+                },
+                RollbackRetire(
+                    _,
+                ) => return Error(StackConflict("rollback requires reviewed retirement")),
+                RollbackUnchanged(_) => (),
+            }
+        }
+        installation = Some(take plan)
+    }
     Ok(StackRollbackAnswer(operator.StackRollbackPlan(
+        installation: take installation,
         stack: string.from(revision.name),
         revision: clone(digest),
         current_head: take current_head,

@@ -422,6 +422,7 @@ pub struct Declaration {
     /// The App key. A release of an `app.hirsel` saves one host revision under it.
     pub revision: Option<String>,
     pub previous: Option<Vec<u8>>,
+    pub installation: Option<crate::operator::InstallPlan>,
     /// Where `LocalAssets` directories resolve.
     pub base: PathBuf,
     package_store: Option<PackageStore>,
@@ -584,6 +585,7 @@ impl Declaration {
             challenges,
             revision,
             previous,
+            installation: None,
             base,
             package_store,
         })
@@ -842,14 +844,29 @@ impl Declaration {
             )
             .into());
         }
+        let mut dependencies = root.dependencies.clone();
+        let physical = match &self.installation {
+            Some(install) => {
+                for edge in &mut dependencies {
+                    edge.group = install.group_name(&edge.group)?;
+                }
+                install.group_name(name)?
+            }
+            None => name.to_owned(),
+        };
         Ok(GroupPlan {
-            dependencies: root.dependencies.clone(),
+            dependencies,
             job: root.job,
             registration: Registration {
                 desired: self.desired.clone(),
-                name: name.into(),
+                name: physical,
                 tenant: member
                     .and_then(|m| m.tenant.clone())
+                    .or_else(|| {
+                        self.installation
+                            .as_ref()
+                            .map(|install| install.tenant.clone())
+                    })
                     .unwrap_or_else(|| name.into()),
                 listen: listen.to_string(),
                 stream_listen,

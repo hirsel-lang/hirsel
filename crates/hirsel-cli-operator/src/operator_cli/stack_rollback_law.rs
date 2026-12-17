@@ -195,6 +195,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         write_ans(
             &mut s,
             Answer::StackRollback(StackRollbackPlan {
+                installation: None,
                 stack: "example".into(),
                 revision: target_rev_s.clone(),
                 current_head: current_head_s.clone(),
@@ -370,6 +371,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         write_ans(
             &mut s,
             Answer::StackRollback(StackRollbackPlan {
+                installation: None,
                 stack: "example".into(),
                 revision: target_rev_s,
                 current_head: current_head_s,

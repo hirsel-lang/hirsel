@@ -228,7 +228,7 @@ pub(super) fn offline_plan(
                 (Some(mut stack_roots), Some((input, approvals))) => {
                     let ask = intent(
                         &[0; 16],
-                        widest_subject(member),
+                        widest_subject(&registration.name),
                         registration,
                         input,
                         approvals,
@@ -241,11 +241,14 @@ pub(super) fn offline_plan(
             };
         }
         let stack_name = declaration
-            .revision
-            .clone()
+            .installation
+            .as_ref()
+            .map(|i| i.stack_name())
+            .or_else(|| declaration.revision.clone())
             .expect("a release names its revision");
         if let Some(stack_roots) = stack_roots {
             super::stack::fits_frame(&crate::operator::StackPlan {
+                installation: declaration.installation.clone(),
                 name: stack_name.clone(),
                 previous: Some(vec![0; 32]),
                 parallel: stack_roots.len() as u64,
