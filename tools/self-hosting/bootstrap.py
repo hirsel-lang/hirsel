@@ -1,23 +1,32 @@
 #!/usr/bin/env python3
-"""Offline bootstrap of the self-hosted compiler: a pinned seed builds C1, C1 builds C2, C2 builds C3.
+"""Offline bootstrap of the self-hosted compiler on the registered target shell: a pinned seed lays
+out C1, C1 lays out C2, C2 lays out C3.
 
     bootstrap.py run --seed ELF --seed-sha256 HEX --work DIR       S -> C1 -> C2 -> C3, then C3 again
     bootstrap.py controls --seed ELF --seed-sha256 HEX --work DIR  the negative controls, each must refuse
 
-Every stage compiles one frozen input: the sources of `compiler/hirsel-compiler` with its path
-dependencies first, as the package's `hirsel.hcfg` lists them, fed as `native UNIT:BYTES..`
-on standard input. A stage runs in its own fresh store, `DIR/<stage>`, which must not exist yet.
+Both commands compose the private dev kit and read its verified x86-64 target shell back first, as
+the registered shell test does, so they need that test's kit inputs in the environment.
+
+Every stage runs the compiler's standalone writer over one frozen input: the registered shell,
+then the sources of `compiler/hirsel-compiler` with its path dependencies first, as the package's
+`hirsel.hcfg` lists them, fed as `standalone --shell N --descriptor HEX UNIT:BYTES..` on standard
+input. A stage runs in its own fresh store, `DIR/<stage>`, which must not exist yet.
 The stage copies its predecessor's bytes there only after they match the SHA-256 recorded when
-they were produced (the seed: `--seed-sha256`). The copy is the only file the stage can see:
-`bwrap --unshare-all --clearenv` gives it no network, no environment and an empty root apart
-from `/compiler`, inside a `systemd-run --user --scope` with a hard memory cap, no swap and a
-runtime limit. A stage must exit 0 with a nonempty ELF on standard output. The predecessor copy
-is deleted when its stage ends, so the seed is gone after C1, and C1 is deleted once C2 has run.
-C3 is then built a second time by C3 itself in another fresh store. Stage outputs are compared
-byte for byte, never by build key: C2 and C3 must be identical, and so must C3 and its rebuild.
-C1 may differ from C2 when the seed's code generation differs from the sources it compiles.
-The receipt, `DIR/receipt.json`, names the bytes each stage ran and produced, its wall time and
-its cgroup's peak memory.
+they were produced (the seed: `--seed-sha256`). `bwrap --unshare-all --clearenv` gives the copy no
+network, no environment and an empty root apart from `/program` and the C runtime the registered
+shell is linked against: its interpreter and the objects that interpreter resolves for it, frozen
+into the work directory once and checked with the rest of the input before every stage. It runs
+inside a `systemd-run --user --scope` with a hard memory cap, no swap, a task limit and a runtime
+limit. A stage must exit 0 with a nonempty ELF on standard output. The
+predecessor copy is deleted when its stage ends, so the seed is gone after C1, and C1 is deleted
+once C2 has run. C3 is then laid out a second time by C3 itself in another fresh store. Stage
+outputs are compared byte for byte, never by build key: C2 and C3 must be identical, and so must
+C3 and its rebuild. C1 may differ from C2 when the seed's code generation differs from the
+sources it compiles. C3 then lays out one good program, which must run and return 42 in its own
+sandbox, and refuses one bad program at its source position.
+The receipt, `DIR/receipt.json`, names the shell, the bytes each stage ran and produced, its wall
+time and its cgroup's peak memory.
 """
 
 import argparse
@@ -27,6 +36,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -38,12 +48,13 @@ PACKAGE = ROOT / 'compiler/hirsel-compiler'
 BWRAP = '/usr/bin/bwrap'
 SYSTEMD_RUN = '/usr/bin/systemd-run'
 ELF_MAGIC = b'\x7fELF'
-# Runs in the stage's scope: the compiler alone in an empty namespace, then the scope's peak.
+# Runs in the stage's scope: the sandboxed program on the frozen input, then the scope's peak.
 STAGE_SHELL = (
-    '"$1" --unshare-all --clearenv --die-with-parent --new-session --ro-bind "$2" /compiler '
-    '-- /compiler native "${@:6}" < "$3" > "$4"; rc=$?; '
+    '"${@:4}" < "$1" > "$2"; rc=$?; '
     'read -r group < /proc/self/cgroup; read -r peak < "/sys/fs/cgroup${group##*:}/memory.peak"; '
-    'echo "$peak" > "$5"; exit $rc')
+    'echo "$peak" > "$3"; exit $rc')
+GOOD = ('good', b'fn twice(x: i64) -> i64 { x + x }\nfn main() -> i64 { twice(21) }\n', 42)
+BAD = ('bad', b'fn f() -> u8 { 256u8 }\n', 'exit 65: main:1:16: literal out of range for u8')
 
 
 class Refused(Exception):
@@ -110,7 +121,7 @@ def package_units(package):
 
 
 def freeze_input(package, work):
-    """Write the stage input once, read-only, under `work/input`; returns its record."""
+    """Write the package's sources once, read-only, as `work/input/stream.hirsel`; returns its record."""
     directory = Path(work) / 'input'
     directory.mkdir()
     stream = directory / 'stream.hirsel'
@@ -124,35 +135,119 @@ def freeze_input(package, work):
     return {'stream': str(stream), 'sha256': sha256(stream), 'bytes': stream.stat().st_size, 'units': args}
 
 
-def run_stage(work, name, predecessor, expected, inputs, memory_max, runtime_max):
-    """Run `predecessor` (whose bytes must hash to `expected`) on the frozen input in a fresh store."""
+def freeze_runtime(kit, work):
+    """Freeze the C runtime the registered shell is linked against: its interpreter and the objects
+    that interpreter resolves for it, each to be bound read-only at the path it was found."""
+    directory = Path(work) / 'input' / 'runtime'
+    directory.mkdir()
+    data = kit[0]
+    if data[:4] != ELF_MAGIC:
+        raise Refused('the registered shell is not an ELF image')
+    shell = directory / 'shell'
+    shell.write_bytes(data)
+    phoff, = struct.unpack_from('<Q', data, 32)
+    phentsize, phnum = struct.unpack_from('<HH', data, 54)
+    interpreter = None
+    for at in range(phoff, phoff + phentsize * phnum, phentsize):
+        kind, _, offset, _, _, size = struct.unpack_from('<IIQQQQ', data, at)
+        if kind == 3:
+            interpreter = data[offset:offset + size].rstrip(b'\0').decode()
+    if interpreter is None:
+        shell.unlink()
+        return []
+    listed = subprocess.run(['/usr/bin/env', '-i', interpreter, '--list', str(shell)],
+                            capture_output=True, text=True)
+    shell.unlink()
+    if listed.returncode:
+        raise Refused(f'{interpreter} cannot resolve the registered shell: {listed.stderr.strip()}')
+    paths = [interpreter]
+    for line in listed.stdout.splitlines():
+        found = re.fullmatch(r'\s*\S+ => (/\S+) \(0x[0-9a-f]+\)', line)
+        if found:
+            paths.append(found.group(1))
+        elif re.fullmatch(r'\s*\S+ => not found', line):
+            raise Refused(f'registered shell runtime: {line.strip()}')
+    runtime = []
+    for index, path in enumerate(paths):
+        frozen = directory / f'{index}-{Path(path).name}'
+        shutil.copyfile(path, frozen)
+        frozen.chmod(0o555)
+        runtime.append({'path': path, 'frozen': str(frozen), 'sha256': sha256(frozen)})
+    return runtime
+
+
+def freeze_layout(kit, units, sources, path):
+    """Freeze one standalone layout's standard input, the shell then `sources`, as `path`."""
+    shell, descriptor = kit
+    with open(path, 'xb') as out:
+        out.write(shell)
+        out.write(sources)
+    path.chmod(0o444)
+    return {'stdin': str(path), 'sha256': sha256(path),
+            'args': ['standalone', '--shell', str(len(shell)), '--descriptor', descriptor, *units]}
+
+
+def compiler_input(package, kit, work):
+    inputs = freeze_input(package, work)
+    layout = freeze_layout(kit, inputs['units'], Path(inputs['stream']).read_bytes(),
+                           Path(work) / 'input' / 'standalone')
+    return dict(inputs, **layout, runtime=freeze_runtime(kit, work))
+
+
+def program_input(kit, source, path, runtime):
+    return dict(freeze_layout(kit, [f'main:{len(source)}'], source, path), runtime=runtime)
+
+
+def _sandboxed(store, name, program, inputs, memory_max, runtime_max):
+    """Run the store's `program` alone on `inputs`; returns (rc, record)."""
+    frozen = [(inputs['stdin'], inputs['sha256'])] + [(o['frozen'], o['sha256']) for o in inputs['runtime']]
+    for path, digest in frozen:
+        if sha256(path) != digest:
+            raise Refused(f'stage {name}: input {path} changed since it was frozen')
+    out, err, peak = store / 'out', store / 'stderr', store / 'memory.peak'
+    os.close(os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+    binds = [arg for o in inputs['runtime'] for arg in ('--ro-bind', o['frozen'], o['path'])]
+    command = [SYSTEMD_RUN, '--user', '--quiet', '--scope', f'--unit=hirsel-bootstrap-{os.getpid()}-{name}',
+               '-p', f'MemoryMax={memory_max}', '-p', 'MemorySwapMax=0', '-p', 'TasksMax=128',
+               '-p', f'RuntimeMaxSec={runtime_max}',
+               '--', '/usr/bin/env', '-i', '/bin/bash', '-c', STAGE_SHELL, 'stage',
+               inputs['stdin'], str(out), str(peak),
+               BWRAP, '--unshare-all', '--clearenv', '--die-with-parent', '--new-session', *binds,
+               '--ro-bind', str(program), '/program', '--', '/program', *inputs['args']]
+    started = time.monotonic()
+    with open(err, 'wb') as stderr:
+        rc = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=stderr).returncode
+    wall = time.monotonic() - started
+    return rc, {'stage': name, 'rc': rc, 'wall_s': round(wall, 2),
+                'peak_bytes': int(peak.read_text()) if peak.is_file() and peak.read_text().strip() else None}
+
+
+def _store(work, name, predecessor, expected):
+    """A fresh store holding a checked private copy of `predecessor`."""
     store = Path(work) / name
     try:
         store.mkdir()
     except FileExistsError:
         raise Refused(f'stage {name}: store {store} already exists') from None
-    compiler = store / 'compiler'
-    shutil.copyfile(predecessor, compiler)
-    ran = sha256(compiler)
+    program = store / 'program'
+    shutil.copyfile(predecessor, program)
+    ran = sha256(program)
     if ran != expected:
-        compiler.unlink()
+        program.unlink()
         raise Refused(f'stage {name}: predecessor {predecessor} is {ran}, recorded {expected}')
-    compiler.chmod(0o555)
-    if sha256(inputs['stream']) != inputs['sha256']:
-        raise Refused(f'stage {name}: input {inputs["stream"]} changed since it was frozen')
-    out, err, peak = store / 'out.elf', store / 'stderr', store / 'memory.peak'
-    os.close(os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
-    command = [SYSTEMD_RUN, '--user', '--quiet', '--scope', f'--unit=hirsel-bootstrap-{os.getpid()}-{name}',
-               '-p', f'MemoryMax={memory_max}', '-p', 'MemorySwapMax=0', '-p', f'RuntimeMaxSec={runtime_max}',
-               '--', '/usr/bin/env', '-i', '/bin/bash', '-c', STAGE_SHELL, 'stage',
-               BWRAP, str(compiler), inputs['stream'], str(out), str(peak), *inputs['units']]
-    started = time.monotonic()
-    with open(err, 'wb') as stderr:
-        rc = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=stderr).returncode
-    wall = time.monotonic() - started
-    compiler.unlink()
-    record = {'stage': name, 'ran': ran, 'rc': rc, 'wall_s': round(wall, 2),
-              'peak_bytes': int(peak.read_text()) if peak.is_file() and peak.read_text().strip() else None}
+    program.chmod(0o555)
+    return store, program, ran
+
+
+def run_stage(work, name, predecessor, expected, inputs, memory_max, runtime_max):
+    """Lay out `inputs` with `predecessor` (whose bytes must hash to `expected`) in a fresh store."""
+    store, program, ran = _store(work, name, predecessor, expected)
+    try:
+        rc, record = _sandboxed(store, name, program, inputs, memory_max, runtime_max)
+    finally:
+        program.unlink()
+    record['ran'] = ran
+    out, err = store / 'out', store / 'stderr'
     if rc != 0:
         first = err.read_bytes().decode(errors='replace').strip().splitlines()[:1]
         raise Refused(f'stage {name}: exit {rc}: {first[0] if first else "no diagnostic"}')
@@ -176,17 +271,52 @@ def identical(a, b):
                 return True
 
 
-def bootstrap(seed, seed_sha256, work, package=PACKAGE, memory_max='3G', runtime_max=900, log=print):
-    """S -> C1 -> C2 -> C3 and C3 -> C3 again; returns the receipt or raises Refused."""
+def programs(work, compiler, expected, kit, runtime, memory_max, runtime_max, log):
+    """`compiler` lays out the good program, which must return its code, and refuses the bad one."""
+    work = Path(work)
+    records = {}
+    name, source, code = GOOD
+    layout = run_stage(work, name, compiler, expected, program_input(kit, source, work / 'input' / name, runtime),
+                       memory_max, runtime_max)
+    empty = work / 'input' / 'empty'
+    empty.touch(0o444)
+    store, program, _ = _store(work, f'{name}-run', layout['output'], layout['produced'])
+    try:
+        rc, run = _sandboxed(store, f'{name}-run', program, {'stdin': str(empty), 'sha256': sha256(empty),
+                                                             'args': [], 'runtime': runtime}, memory_max, runtime_max)
+    finally:
+        program.unlink()
+    if rc != code or (store / 'out').stat().st_size or (store / 'stderr').stat().st_size:
+        raise Refused(f'program {name}: exit {rc}, expected {code} and no output')
+    records[name] = dict(layout, run=run)
+    log(f'program {name}: laid out {layout["produced"]} ({layout["bytes"]} bytes), returned {rc}')
+    name, source, refusal = BAD
+    try:
+        run_stage(work, name, compiler, expected, program_input(kit, source, work / 'input' / name, runtime),
+                  memory_max, runtime_max)
+    except Refused as refused:
+        if str(refused) != f'stage {name}: {refusal}':
+            raise Refused(f'program {name}: refused for another reason: {refused}') from None
+        records[name] = {'refused': str(refused)}
+        log(f'program {name}: {refused}')
+        return records
+    raise Refused(f'program {name}: was laid out')
+
+
+def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', runtime_max=300, log=print):
+    """S -> C1 -> C2 -> C3 and C3 -> C3 again, then C3's programs; returns the receipt or raises Refused."""
     work = Path(work)
     try:
         work.mkdir(parents=True)
     except FileExistsError:
         raise Refused(f'work directory {work} already exists') from None
-    receipt = {'source': str(package), 'seed': {'path': str(seed), 'sha256': seed_sha256}, 'stages': [], 'compared': {}}
-    inputs = freeze_input(package, work)
+    receipt = {'source': str(package), 'seed': {'path': str(seed), 'sha256': seed_sha256},
+               'shell': {'sha256': hashlib.sha256(kit[0]).hexdigest(), 'bytes': len(kit[0]), 'descriptor': kit[1]},
+               'stages': [], 'compared': {}}
+    inputs = compiler_input(package, kit, work)
     receipt['input'] = inputs
-    log(f'input: {len(inputs["units"])} units, {inputs["bytes"]} bytes, sha256 {inputs["sha256"]}')
+    log(f'input: shell {receipt["shell"]["sha256"]}, {len(inputs["units"])} units, {inputs["bytes"]} bytes, '
+        f'sha256 {inputs["sha256"]}')
     previous, expected = Path(seed), seed_sha256
     chain = [('c1', None), ('c2', 'c1'), ('c3', 'c2'), ('c3-again', None)]
     outputs = {}
@@ -207,11 +337,13 @@ def bootstrap(seed, seed_sha256, work, package=PACKAGE, memory_max='3G', runtime
             outputs[retire][0].unlink()
         previous, expected = outputs[name]
     receipt['compared']['c3 = c3-again'] = identical(outputs['c3'][0], outputs['c3-again'][0])
-    (work / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
     for pair, same in receipt['compared'].items():
         log(f'{pair}: {"identical" if same else "DIFFERENT"}')
     if not (receipt['compared']['c2 = c3'] and receipt['compared']['c3 = c3-again']):
+        (work / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
         raise Refused('no fixed point: ' + ', '.join(p for p, same in receipt['compared'].items() if not same))
+    receipt['programs'] = programs(work, *outputs['c3'], kit, inputs['runtime'], memory_max, runtime_max, log)
+    (work / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
     return receipt
 
 
@@ -229,7 +361,17 @@ def _exit_zero_elf():
     return ehdr + phdr + code
 
 
-def controls(seed, seed_sha256, work, package=PACKAGE, memory_max='3G', runtime_max=900, log=print):
+def _flip(path):
+    """Flip one bit in the middle of `path`."""
+    path.chmod(0o644)
+    with open(path, 'r+b') as f:
+        f.seek(path.stat().st_size // 2)
+        byte = f.read(1)
+        f.seek(-1, 1)
+        f.write(bytes([byte[0] ^ 1]))
+
+
+def controls(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', runtime_max=300, log=print):
     """Each control must be refused for its own reason; returns {control: refusal}."""
     work = Path(work)
     work.mkdir(parents=True)
@@ -246,46 +388,56 @@ def controls(seed, seed_sha256, work, package=PACKAGE, memory_max='3G', runtime_
             return
         raise Refused(f'control {name}: was not refused')
 
+    def private_store(name):
+        store = work / name
+        store.mkdir()
+        return store, compiler_input(package, kit, store)
+
     def missing_input():
         with tempfile.TemporaryDirectory(dir=work) as copy:
             shutil.copytree(package.parent, Path(copy) / 'compiler', symlinks=True)
             victim = Path(copy) / 'compiler' / package.name / 'main.hirsel'
             victim.unlink()
-            bootstrap(seed, seed_sha256, work / 'missing-input', Path(copy) / 'compiler' / package.name, log=log)
+            bootstrap(seed, seed_sha256, work / 'missing-input', kit, Path(copy) / 'compiler' / package.name, log=log)
     expect('missing input', 'missing input: ', missing_input)
 
     def wrong_predecessor():
-        bootstrap(seed, '0' * 64, work / 'wrong-predecessor', package, memory_max, runtime_max, log=log)
+        bootstrap(seed, '0' * 64, work / 'wrong-predecessor', kit, package, memory_max, runtime_max, log=log)
     expect('wrong predecessor', 'stage c1: predecessor ', wrong_predecessor)
 
     def reused_store():
-        store = work / 'reused-store'
-        store.mkdir()
-        inputs = freeze_input(package, store)
+        store, inputs = private_store('reused-store')
         (store / 'c1').mkdir()
-        (store / 'c1' / 'out.elf').write_bytes(b'')
+        (store / 'c1' / 'out').write_bytes(b'')
         run_stage(store, 'c1', seed, seed_sha256, inputs, memory_max, runtime_max)
     expect('reused stage store', 'already exists', reused_store)
 
     def altered_artifact():
-        store = work / 'altered-artifact'
-        store.mkdir()
-        inputs = freeze_input(package, store)
+        store, inputs = private_store('altered-artifact')
         private = store / 'seed.elf'
         shutil.copyfile(seed, private)
         recorded = sha256(private)
-        with open(private, 'r+b') as f:
-            f.seek(private.stat().st_size // 2)
-            byte = f.read(1)
-            f.seek(-1, 1)
-            f.write(bytes([byte[0] ^ 1]))
+        _flip(private)
         run_stage(store, 'c1', private, recorded, inputs, memory_max, runtime_max)
     expect('altered private artifact', 'stage c1: predecessor ', altered_artifact)
 
-    def cached_no_op():
-        store = work / 'cached-no-op'
+    def altered_input():
+        store, inputs = private_store('altered-input')
+        _flip(Path(inputs['stdin']))
+        run_stage(store, 'c1', seed, seed_sha256, inputs, memory_max, runtime_max)
+    expect('altered frozen input', 'changed since it was frozen', altered_input)
+
+    def unregistered_shell():
+        shell = bytearray(kit[0])
+        shell[len(shell) // 2] ^= 1
+        store = work / 'unregistered-shell'
         store.mkdir()
-        inputs = freeze_input(package, store)
+        inputs = compiler_input(package, (bytes(shell), kit[1]), store)
+        run_stage(store, 'c1', seed, seed_sha256, inputs, memory_max, runtime_max)
+    expect('unregistered shell', 'shell descriptor differs from pin', unregistered_shell)
+
+    def cached_no_op():
+        store, inputs = private_store('cached-no-op')
         noop = store / 'noop.elf'
         noop.write_bytes(_exit_zero_elf())
         run_stage(store, 'c1', noop, sha256(noop), inputs, memory_max, runtime_max)
@@ -295,7 +447,7 @@ def controls(seed, seed_sha256, work, package=PACKAGE, memory_max='3G', runtime_
         done = work / 'repeated-run'
         done.mkdir()
         (done / 'receipt.json').write_text('{}\n')
-        bootstrap(seed, seed_sha256, done, package, memory_max, runtime_max, log=log)
+        bootstrap(seed, seed_sha256, done, kit, package, memory_max, runtime_max, log=log)
     expect('repeated run over a finished store', 'already exists', repeated_run)
     (work / 'controls.json').write_text(json.dumps(results, indent=2) + '\n')
     return results
@@ -308,14 +460,17 @@ def main(argv=None):
     parser.add_argument('--seed-sha256', required=True, help='the SHA-256 the seed bytes must have')
     parser.add_argument('--work', required=True, type=Path, help='a directory that does not exist yet')
     parser.add_argument('--package', type=Path, default=PACKAGE, help='the compiler package to build')
-    parser.add_argument('--memory-max', default='3G', help='hard memory cap per stage (systemd MemoryMax)')
-    parser.add_argument('--runtime-max', type=int, default=900, help='seconds per stage before it is stopped')
+    parser.add_argument('--memory-max', default='2G', help='hard memory cap per stage (systemd MemoryMax)')
+    parser.add_argument('--runtime-max', type=int, default=300, help='seconds per stage before it is stopped')
     args = parser.parse_args(argv)
     if not re.fullmatch(r'[0-9a-f]{64}', args.seed_sha256):
         parser.error('--seed-sha256 takes 64 lowercase hex digits')
+    import registered_shell
     action = bootstrap if args.command == 'run' else controls
     try:
-        action(args.seed.resolve(), args.seed_sha256, args.work.resolve(), args.package.resolve(),
+        with tempfile.TemporaryDirectory() as composed:
+            kit = registered_shell.registered_shell(Path(composed))
+        action(args.seed.resolve(), args.seed_sha256, args.work.resolve(), kit, args.package.resolve(),
                args.memory_max, args.runtime_max)
     except Refused as refusal:
         print(f'bootstrap: {refusal}', file=sys.stderr)
