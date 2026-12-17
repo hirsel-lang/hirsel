@@ -3255,5 +3255,5 @@ top-level `diagnostics` with severity `warning`. Distinct offline failures use d
 | Invalid flags or existing `dump` destination | `invalid_input` | `2` |
 | Local filesystem I/O failure | `filesystem` | `75` |
 
-The compiled-in `hirsel explain` offline guides (`primer`, `first-day`, `cookbook`) remain
-embedded for minimal installations where the sidecar is absent.
+Run `hirsel explain index` for the task map (`guide/index`). The compiler embeds
+`index`, `primer`, `first-day` and `cookbook`. All four work offline without the sidecar.

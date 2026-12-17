@@ -1,13 +1,14 @@
 # Hirsel task map
 
-Start here to find the guide, library and command for a common task: getting started, the language, permissions, HTTP and JSON, Store and Places, durable workflows, hot reload, debugging, profiling and deployment.
+Find a guide, library or command for getting started, permissions, web servers, Store, durable workflows, hot reload, debugging and profiling.
 
-Open an ID below with `hirsel docs show guide/places`, or a section with `hirsel docs show guide/place-store#add-a-recovered-transaction`. Search them with `hirsel docs search "durable workflow"`. Print this map with `hirsel explain index`. If `hirsel docs` reports a missing bundle, `hirsel explain index`, `hirsel explain primer`, `hirsel explain cookbook` and `hirsel inspect` still work offline, and every guide is at <https://hirsel.ai/docs/>.
+Run `hirsel explain index` for this map. With the signed docs bundle, try `hirsel docs search "hot reload"` and open an ID or section with `hirsel docs show spec/cli#dev-loop`. Without the bundle, use `hirsel explain first-day`, `hirsel explain cookbook` and `hirsel inspect` offline.
 
 ## Getting started
 
-- New project: `hirsel new app` (app), `hirsel new app --lib` (library), `hirsel new notes --place` (Place). Then `hirsel check`, `hirsel test`, `hirsel run`. `guide/first-day`
-- Learn the language: `hirsel explain primer`, worked examples in `hirsel explain cookbook`. `guide/primer`, `guide/cookbook`
+- App or library: `hirsel new app` or `hirsel new app --lib`. In `app/`, run `hirsel check`, `hirsel test` and `hirsel run`. `guide/first-day`
+- Place: `hirsel new notes --place`. In `notes/`, run `hirsel test` and `hirsel dev`, then open the sign-in link. `guide/places`
+- Learn the language with `hirsel docs show guide/primer` or `hirsel explain primer` without the bundle. `guide/cookbook` has worked examples.
 - Install and toolchains: `guide/faq`, `guide/building`, `hirsel help toolchain`
 - Working with a coding agent: `guide/with-agents`
 
@@ -15,13 +16,13 @@ Open an ID below with `hirsel docs show guide/places`, or a section with `hirsel
 
 - Offline guides, rules and symbols: `hirsel docs search "TOPIC"`, then `hirsel docs show ID` or `ID#anchor`.
 - Command flags: `hirsel help run`; the schema with `hirsel help run --json`.
-- Library signatures: `hirsel inspect --std --interface --filter json`, `hirsel inspect --core --interface --module list`. In a project, `hirsel inspect store --interface` reads a dependency by alias. Module overview: `guide/capabilities`, `guide/std-api`
+- Signatures: `hirsel inspect --std --module http --interface --filter response`, `hirsel inspect --core --interface --module list`. In a Place, inspect a dependency by alias with `hirsel inspect store --interface` or `hirsel inspect runner --interface`. `guide/capabilities`, `guide/std-api`
 - Errors: `hirsel check --json` gives rule IDs; `hirsel explain OWN-7` explains one, `hirsel explain --list` lists all, `hirsel fix` applies safe fixes.
 - Packages to add (the registry, not installed docs): `hirsel search decimal --registry`, `hirsel info hirsel.ai/decimal@1`, then `hirsel add` and `hirsel audit`. `guide/packages`, `spec/cli#finding-libraries`
 
-## Capabilities, grants and permissions
+## Capabilities, grants and permissions (abilities)
 
-- Effects arrive as parameters (`Stdout`, `Dir`, `Net`, `Clock`). Grant them with `hirsel run --grant Net` or `--dir PATH`, or in `hirsel.hcfg`. `guide/first-day#grant-a-capability-to-a-test`, `spec/capabilities#cap-4-entry-grants`
+- Effects arrive as parameters. Use `--grant Stdout` for output or `--dir PATH` for a directory. Network grants require rules. To listen on one loopback port, use `hirsel run --grant 'Net=Listen 127.0.0.1/32 8080-8080'`. Declare grants in `hirsel.hcfg` for tests. `guide/first-day#grant-a-capability-to-a-test`, `spec/capabilities#cap-4-entry-grants`, `spec/net`
 - Dependency authority: `hirsel audit`. `guide/packages#auditing-package-authority`
 
 ## HTTP, web servers, JSON, files and tasks
@@ -40,7 +41,7 @@ Open an ID below with `hirsel docs show guide/places`, or a section with `hirsel
 ## Durable workflows and restart-safe work
 
 - Scheduled and retried jobs: Runner `triggers.write` in the creating transaction; recurring jobs with `schedule.every`. `guide/places#add-a-room-or-a-scheduled-job`, `guide/runner-spec#12-6-claimed-work`
-- External effects: write an outbox row in the transaction and send it from a worker. `guide/place-store#transactions-isolation-and-boundaries`, `guide/fleet-and-scaling#why-hirsel-has-no-cross-place-2pc`
+- External effects: commit the change and an outbox row together. After `store.durable`, a worker sends with a stable key. The receiver deduplicates retries. Delete the row only after acknowledgement. `guide/place-store#transactions-isolation-and-boundaries`, `guide/fleet-and-scaling#why-hirsel-has-no-cross-place-2pc`
 - Idempotent retried requests: `guide/place-store#add-a-recovered-transaction`
 - Registry packages: `hirsel.ai/effect@1` (durable effects), `hirsel.ai/coordination@1` (outbox, delivery, quotas, reservations), `hirsel.ai/inbox@1` (deduplicated inbound messages). Read one with `hirsel info hirsel.ai/effect@1` before `hirsel add`.
 
@@ -50,9 +51,10 @@ Open an ID below with `hirsel docs show guide/places`, or a section with `hirsel
 
 ## Hot reload, debugging and profiling
 
-- Hot reload: `hirsel dev` rebuilds on save and keeps the Store. `spec/cli#dev-loop`
+- Hot reload: `hirsel dev` rebuilds on save and keeps the Store. Check the latest edit with `hirsel dev wait`. A failed build leaves the last working version live. `spec/cli#dev-loop`
 - Debugging: failing tests `spec/cli#test-debugging`; record and replay `guide/recording`; panics `guide/building#symbolize-a-runtime-panic`; debugger input `guide/debug-bundle`; coverage `guide/coverage`
-- CPU and memory profiles: `hirsel prof run`, then `hirsel prof top FILE.hprof`. `guide/cookbook#find-the-hot-spot-with-hirsel-prof`, `spec/cli#cpu-profiles`
+- CPU profile: `hirsel prof run --out cpu.hprof`, then `hirsel prof top cpu.hprof`. `guide/cookbook#find-the-hot-spot-with-hirsel-prof`, `spec/cli#cpu-profiles`
+- Sample memory: `hirsel prof run --mem --out mem.hprof`, then `hirsel prof peak-mem mem.hprof`. `spec/profiling`
 
 ## Deploy and publish
 

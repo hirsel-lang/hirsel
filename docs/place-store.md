@@ -23,7 +23,7 @@ For local development and crash testing against the `objects@1` protocol without
 
 - **Writes (`store.run`, `store.run_on`).** Each Place owns one fenced writer. Writes run inside `isolate` and commit in one total order (**strict serializability**). `store.run` takes one `Db`; ACID atomicity never spans two Places (there is no cross-Place 2PC).
 - **Reads (`store.look`, `store.snapshot` + `store.reader`).** Readers observe immutable copy-on-write `Snapshot`s (**MVCC snapshot isolation**). Reads never block writes, take a per-task `Reader`, and remain valid even if the `Db` closes or poisons. `store.open_read_only` opens a local Directory beside a live writer without taking the write lock, and `FollowerService` serves read-only followers over `log@1` or `objects@1`.
-- **Cross-Place effects.** A transaction body cannot wait or call out. Write a durable **outbox row** inside the transaction (or projector `apply`), let a separate worker read committed outbox rows, perform the external effect, and delete each row once acknowledged.
+- **Cross-Place effects.** A transaction body cannot wait or call out. Write an **outbox row** with a stable key inside the transaction (or projector `apply`). Wait for `store.durable` before a worker sends the effect. Delete the row only after acknowledgement. A crash between delivery and deletion can cause a retry, so the receiver must deduplicate by that key.
 
 ### `store.run` outcomes and committed refusals
 

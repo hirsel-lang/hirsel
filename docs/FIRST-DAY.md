@@ -1,5 +1,7 @@
 # First day with Hirsel
 
+Run `hirsel help` to see the commands in your installation. If it lists `hirsel explain index`, run that for the [task map](index.md).
+
 ## Install
 
 Install [Hirsel `v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 (`x86-64-v2`) or ARM64 with glibc 2.28 or later (musl is unsupported). For macOS (Apple Silicon `v0.4.2-pre` standalone workflow) or Windows 11 WSL2, see [Which release do I install?](FAQ.md#which-release-do-i-install).

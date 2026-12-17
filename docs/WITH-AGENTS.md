@@ -12,10 +12,9 @@ cd my-place
 hirsel test
 ```
 
-Open `my-place` in your coding agent and have it read the scaffolded `AGENTS.md`. The file points to the installed reference, the interface inspector, and the edit and verification loop. Start with the task map, which names the guide, library and command for each common job. Current releases also ship the signed offline docs bundle (`hirsel docs`).
+Open `my-place` in your coding agent and have it read the scaffolded `AGENTS.md`. The file points to the installed reference, the interface inspector, and the edit and verification loop. Run `hirsel help`. If it lists `hirsel explain index`, use that command for the [task map](index.md). Without the signed bundle, `hirsel explain cookbook` and `hirsel inspect --std --interface` still work offline. On releases with the bundle, including `v0.5.2-pre`, try these commands.
 
 ```sh
-hirsel explain index
 hirsel docs show guide/primer
 hirsel docs search ownership --json
 ```

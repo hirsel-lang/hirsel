@@ -289,7 +289,7 @@ The toolchain ships a pinned Global route for the unwitnessed preview registry a
 
 ## For agents
 
-Use the documentation from your installed binary as the authority for that version.
+Start with `hirsel help`. If it lists `hirsel explain index`, run it for the [task map](docs/index.md). Use the installed docs for the rules of your version.
 
 - On installations with the signed docs bundle, run `hirsel docs search OWN-7` to find the rule and related examples. Run `hirsel docs show guide/primer` to read the installed primer or `hirsel docs dump ./hirsel-docs` to export the bundle to a new directory. These commands work offline. Pass an ID from `search` to `show` to read a subsection.
 - On earlier releases, read the language primer offline with `hirsel explain primer` or look up a rule with `hirsel explain RULE`.
