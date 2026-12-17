@@ -23,7 +23,7 @@ export declare class OrderedDispatch {
     private adjacentStamp;
     private issueStamp;
     private readonly scratchQueues;
-    private readonly scratchCandidates;
+    private readonly scratchDemand;
     private readonly scratchBatchClaims;
     private readonly scratchBatchItems;
     private readonly scratchBatchPrices;

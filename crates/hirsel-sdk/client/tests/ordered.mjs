@@ -396,10 +396,10 @@ test('a suspended issue preserves its batch across a new submission and presents
   assert.deepEqual((await storage.read()).queue, {});
 });
 
-test('a stored issue split at the frame limit sends the remaining arguments exactly once', async t => {
+for (const storageKind of ['memory', 'patched']) test(`a ${storageKind} issue split at the frame limit sends the remaining arguments exactly once`, async t => {
   const {client, storage, calls, emit} = await openOrdered(t, [want], 3);
   const patch = storage.patch.bind(storage), issues = [];
-  storage.patch = async (scope, streams, edits) => {
+  if (storageKind === 'patched') storage.patch = async (scope, streams, edits) => {
     const positions = Object.values(edits).filter(row => row?.position !== undefined && !row.delivery).map(row => row.position);
     if (positions.length) issues.push(positions);
     return patch(scope, streams, edits);
@@ -408,7 +408,8 @@ test('a stored issue split at the frame limit sends the remaining arguments exac
   const args = [1, 2, 3].map(n => new Uint8Array(21772).fill(n));
   const pending = args.map(arg => client.call(want, arg, raw => raw[0]));
   await t.waitFor(() => assert.equal(calls.length, 3));
-  assert.deepEqual(issues, [[0n, 1n], [2n]]);
+  if (storageKind === 'patched') assert.deepEqual(issues, [[0n, 1n], [2n]]);
+  assert.deepEqual(calls.map(c => c.position), [0n, 1n, 2n]);
   assert.deepEqual(calls.map(c => c.arg), args);
   const replies = calls.map(({handle, epoch, position, send_id, arg}) =>
     ({handle, epoch, position, send_id, result: {tag: 'Decided', value: {tag: 'Returned', value: arg.slice(0, 1)}}}));

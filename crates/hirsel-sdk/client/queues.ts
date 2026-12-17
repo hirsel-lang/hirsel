@@ -421,7 +421,9 @@ export class Queues {
       if (slot !== undefined) {
         item.memorySlot = slot;
         item.durable = true;
-        this.tally(queue);
+        // A successor already contributed to the width on insertion. Only
+        // making the head durable can change it again.
+        if (queue.items.first === item) this.tally(queue);
         this.schedule(item);
         const head = queue.items.first;
         if (head && this.waiting(head)) this.host.issue();

@@ -108,7 +108,7 @@ export class OrderedDispatch {
     /**
      * @type {Item[]}
      */
-    scratchCandidates = [];
+    scratchDemand = [];
     /**
      * @type {Claim[]}
      */
@@ -117,6 +117,7 @@ export class OrderedDispatch {
      * @type {Item[]}
      */
     scratchBatchItems = [];
+    // Prices contain no references and only the priced prefix is read.
     /**
      * @type {number[]}
      */
@@ -473,7 +474,7 @@ export class OrderedDispatch {
         }
         const list = this.claimList;
         if (list.length !== 0 && calls < callsMax && !this.host.queues.allBusy) {
-            const candidates = this.scratchCandidates;
+            const candidates = this.scratchDemand;
             empty(candidates);
             for (let ci = 0; ci < list.length && calls < callsMax; ci++) {
                 const claim = list[ci];
@@ -740,7 +741,6 @@ export class OrderedDispatch {
         empty(this.scratchQueues);
         empty(this.scratchBatchClaims);
         empty(this.scratchBatchItems);
-        empty(this.scratchBatchPrices);
     }
     rejectDispatch = (/**
      * @param {unknown} error
@@ -755,7 +755,7 @@ export class OrderedDispatch {
      */
     pumpQueues(queues, window, startQueue) {
         const claims = this.scratchBatchClaims, items = this.scratchBatchItems, prices = this.scratchBatchPrices;
-        const candidates = this.scratchCandidates, hasOpening = this.opening.size !== 0;
+        const hasOpening = this.opening.size !== 0;
         // The session waits for this pump before dispatching again. Keep the batch
         // through the issue write, then release it before any continuation refills it.
         let deferred = false, count = 0, size = 0, availCalls = window.availableCallsNum, availBytes = window.availableBytesNum;
@@ -764,10 +764,11 @@ export class OrderedDispatch {
                 const queue = queues[qi], claim = queue.claim;
                 if (!claim || (hasOpening && this.opening.has(queue)))
                     continue;
-                empty(candidates);
-                this.eligible(claim, candidates, Math.min(callsMax + 1, availCalls + 1), true);
-                for (let ci = 0; ci < candidates.length; ci++) {
-                    const item = candidates[ci], slot = item.call.binding?.slot;
+                // Append candidates after the priced prefix. After a synchronous split,
+                // compact the next frame into the consumed prefix as we price it.
+                this.eligible(claim, items, count + Math.min(callsMax + 1, availCalls + 1), true);
+                for (let ci = count; ci < items.length; ci++) {
+                    const item = items[ci], slot = item.call.binding?.slot;
                     if (item.record.position === undefined && slot !== undefined && this.host.gone(slot)) {
                         if (item !== queue.items.first)
                             break;
@@ -788,7 +789,7 @@ export class OrderedDispatch {
                         if (issued === false)
                             return;
                         if (issued !== true && issued instanceof Promise) {
-                            const savedQueues = queues === this.scratchQueues ? queues.slice() : queues, rest = candidates.slice(ci);
+                            const savedQueues = queues === this.scratchQueues ? queues.slice() : queues, rest = items.slice(ci);
                             deferred = true;
                             return issued.then(ok => {
                                 this.clearDispatch();
@@ -801,13 +802,15 @@ export class OrderedDispatch {
                     }
                     if (count + 1 > availCalls || size + price > availBytes)
                         break;
+                    if (ci !== count)
+                        items[count] = item;
                     claims[count] = claim;
-                    items[count] = item;
                     prices[count] = price;
                     count++;
                     size += price;
                 }
-                empty(candidates);
+                while (items.length > count)
+                    items.pop();
             }
             if (count) {
                 const issued = count === 1 ? this.issueSingle(claims[0], items[0], prices[0], window)
@@ -830,7 +833,6 @@ export class OrderedDispatch {
         finally {
             if (!deferred)
                 this.clearDispatch();
-            empty(candidates);
         }
     }
     /**
