@@ -22,7 +22,37 @@ fn evaluate(source: &str, law: &str, grant: Option<hirsel_core_eval::CompilerGra
         .inputs
         .packages
         .remove(0);
-    app.dependencies = vec![package("core"), package("std")];
+    let compiler = root.join("compiler");
+    for (name, deps, modules) in [
+        ("source", vec!["core"], vec![("hirsel-source/lex", "lex")]),
+        (
+            "reader",
+            vec!["core", "std", "source"],
+            vec![
+                ("hirsel-read-source/content", "content"),
+                ("hirsel-read-source/archive", "package_archive"),
+            ],
+        ),
+    ] {
+        req.inputs.packages.push(crate::PackageManifest {
+            package: package(name),
+            dependencies: deps.into_iter().map(package).collect(),
+            sources: modules
+                .into_iter()
+                .map(|(file, module)| {
+                    hirsel_core_resolve::ModuleSource::disk(
+                        compiler.join(format!("{file}.hirsel")),
+                        vec![module.into()],
+                        false,
+                    )
+                })
+                .collect(),
+            comptime: Default::default(),
+            namespace: None,
+            toolchain: false,
+        });
+    }
+    app.dependencies = vec![package("core"), package("std"), package("reader")];
     let path = root.join("compiler/hirsel-code-admission");
     let mut files: Vec<_> = fs::read_dir(&path)
         .unwrap()
