@@ -21,6 +21,8 @@ pub fn zstd.decoder_bytes(window_log: u8, max_output: u64, max_input: u64) -> u6
 pub fn zstd.try_decoder(window_log: u8, max_output: u64, max_input: u64) -> Result[Decoder, Capacity]
 pub fn zstd.reset_decoder(mut d: Decoder, max_output: u64) noalloc
 pub fn zstd.decode_frame(mut d: Decoder, mut out: Bytes, data: Bytes) -> Result[(), Error] noalloc
+pub type FrameHeader { window: u64, content_size: Option[u64], single_segment: bool, checksum: bool, dictionary_id: Option[u64], header_len: u64 }
+pub fn zstd.inspect_header(data: Bytes) -> Result[FrameHeader, ZstdError] noalloc
 pub type FrameInfo { window: u64, content_size: Option[u64], single_segment: bool, checksum: bool, dictionary_id: Option[u64], frame_len: u64 }
 pub fn zstd.frame_info(data: Bytes) -> Result[FrameInfo, Error] noalloc
 pub fn zstd.checked_level(value: u8) -> Option[Level] noalloc
@@ -50,6 +52,21 @@ bounded by `max_window` and `max_output`, with an optional owned `Dictionary`. `
 is `flate.decode_step`'s push protocol, with the same [`Step` and stop reasons](flate.md#streaming),
 and it reports `Done` after each frame. A block larger than the decoder's block buffer is
 `TooLarge`, whatever the chunking of the input.
+
+**Streaming admission.** `inspect_header` reads at most 18 bytes from the start of
+an ordinary frame. A matching but incomplete prefix gives `Truncated`. Retain the
+prefix and append more bytes unless already at EOF. Any mismatching magic byte
+gives `BadMagic`, including for skippable frames. The reserved descriptor bit
+gives `ReservedBit`. On success, `header_len` includes the magic. The window is in
+bytes, `content_size` is absent for an unknown size, and `dictionary_id` distinguishes
+an absent field from an encoded zero. The caller applies its own limits to these
+fields. Inspection ignores all bytes following the header.
+
+Feed the retained prefix from byte zero to `decode_step`. Enforce a cumulative wire
+limit independently. `max_input` sizes the compressed block buffer for streaming,
+and `decode_frame` checks the total length for a complete input. To admit exactly
+one ordinary frame, require `Done` at EOF with no unconsumed bytes. `decode_step`
+alone also accepts skippable frames.
 
 **Reusable decoders.** `try_decoder` builds a decoder for frames whose window is at most
 `2^window_log` (clamped to 10 through 30), whose content is at most `max_output` bytes and
