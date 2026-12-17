@@ -22,7 +22,6 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "core/tools"))
-from store_tests import inputs as runner_inputs, place_fixture
 from omap_bench import OutputReader, PhaseTimeout, counter_command, remaining, wait_process
 from sdk_package import node_environment, stage_typescript
 
@@ -56,20 +55,6 @@ def checked(command, cwd=ROOT, stdout=None, env=None):
     return result
 
 
-def manifest(out, compiler=None):
-    document = runner_inputs(ROOT, tests=False, package="runner", compiler=compiler)
-    document["packages"].append({
-        "package": {"name": "local/store_transfer", "version": "1"},
-        "dependencies": [{"name": "core", "version": "1"}, {"name": "std", "version": "1"},
-                         {"name": "store", "version": "1"}, {"name": "runner", "version": "1"}],
-        "sources": [{"file": str(ROOT / "bench/store-transfer/main.hirsel"),
-                     "modules": ["main"], "signatures": False}],
-        "toolchain": False,
-    })
-    workspace = out / "workspace"
-    return place_fixture(workspace, document, "local/store_transfer@1/main/main", exports=[])
-
-
 def place_linker(args):
     return getattr(args, "cc", None) or ROOT / "tools/buck2/toolchains/llvm-files/bin/hirsel-clang"
 
@@ -92,8 +77,12 @@ def build_place(args, out, *, directory_grant=None, linker=None, listen_ports="0
     store.mkdir()
     compile_store.mkdir(parents=True, exist_ok=True)
     place = out / "store-transfer-place"
-    checked([
-        args.compiler, "build", *manifest(out, args.compiler), "--release", "--backend", "llvm",
+    app = out / "app"
+    app.mkdir()
+    for name in ("hirsel.hcfg", "main.hirsel"):
+        shutil.copyfile(Path(__file__).with_name(name), app / name)
+    command = [
+        args.compiler, "build", app, "--release", "--backend", "llvm",
         "--runtime", args.runtime, "--cc",
         linker or place_linker(args),
         "--store", compile_store, "--dir", directory_grant or store, "--set", f"build.root_limit={8 << 30}",
@@ -101,7 +90,9 @@ def build_place(args, out, *, directory_grant=None, linker=None, listen_ports="0
         "--grant", "Clock", "--grant", "Random", "--grant", "Telemetry", "--grant", "Tasks", "--grant", "Process",
         "--grant", "Stderr", "--grant", f"Net=Listen 127.0.0.1/32 {listen_ports}",
         "-o", place,
-    ], stdout=(out / "place-build.log").open("w"))
+    ]
+    with (out / "place-build.log").open("w") as log:
+        checked(command, stdout=log)
     return place
 
 

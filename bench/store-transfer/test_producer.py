@@ -369,6 +369,20 @@ class LawBoardEnvironmentTest(unittest.TestCase):
 
 
 class PreparePhase0aTest(unittest.TestCase):
+    def test_build_stages_only_the_client_and_uses_installed_dependencies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            args = Namespace(compiler=Path("hirsel"), runtime=Path("runtime"), compile_store=None)
+            with patch.object(producer, "checked") as checked:
+                producer.build_place(args, out)
+            command = checked.call_args.args[0]
+            self.assertEqual(command[:2], [args.compiler, "build"])
+            self.assertNotIn("--libraries", command)
+            app = command[2]
+            self.assertEqual({p.name for p in app.iterdir()}, {"hirsel.hcfg", "main.hirsel"})
+            for path in app.iterdir():
+                self.assertEqual(path.read_bytes(), Path(__file__).with_name(path.name).read_bytes())
+
     def test_prepare_phase0a_passes_port_4110_and_generates_ts_bindings(self):
         import prepare_phase0a
 
