@@ -166,33 +166,71 @@ try {
 
 if (linkOrigin) {
   const normal = await connect(origin, login());
+  const normalSocket = latestSocket;
   const relayed = await connect(linkOrigin, login());
   try {
     const heldText = 'held reply 43';
-    beforeSend = bytes => {
-      if (!bytes.includes(heldText)) return;
-      beforeSend = undefined;
-      hold('in');
-    };
-    let committed43;
-    const seen43 = new Promise(resolve => { committed43 = resolve; });
-    const unwatch = watch(normal, current => {
-      const row = current.get('notes', 43);
-      if (row.tag === 'Ready' && row.value?.value.tag === 'Some') committed43();
+    const held = {id: 43, text: heldText};
+    const barriers = [{id: 47, text: 'after recovering 43'}, {id: 47, text: 'after resubmitting 43'}];
+    const edits = normal.api.subscribeDecoded.modules.main.entries.note_edits(undefined);
+    const ready = Promise.withResolvers();
+    const fault = Promise.withResolvers();
+    const occurrences = [];
+    const arrived = new Map([held, ...barriers].map(edit => [edit.text, Promise.withResolvers()]));
+    const stopObserving = normal.client.observe(unit => {
+      if (unit.tag === 'Gap' || unit.tag === 'Ended') {
+        fault.reject(new Error(`the normal-port observer saw ${unit.tag}: ${JSON.stringify(unit, (_, v) => typeof v === 'bigint' ? `${v}` : v)}`));
+      } else if (unit.tag === 'Batch') {
+        if (edits.value().tag === 'Ready') ready.resolve();
+        for (const {handle, occurrence} of unit.events) {
+          if (handle !== edits.id) continue;
+          occurrences.push(occurrence.payload);
+          arrived.get(occurrence.payload.text)?.resolve();
+        }
+      }
     });
+    const resetOrClose = ({type, data}) => {
+      if (type === 'close') fault.reject(new Error('the normal-port observer disconnected'));
+      else if (Frame.decode(new Uint8Array(data)).tag === 'Reset') fault.reject(new Error('the normal-port observer was Reset'));
+    };
+    normalSocket.addEventListener('message', resetOrClose);
+    normalSocket.addEventListener('close', resetOrClose);
+    fault.promise.catch(() => {});
+    const observed = (promise, what) => within(Promise.race([promise, fault.promise]), what);
+    const barrier = async edit => {
+      assert.equal(ok(returned(await normal.api.call.modules.main.entries.write_note(edit))), edit.id);
+      await observed(arrived.get(edit.text).promise, `barrier "${edit.text}" observed`);
+    };
     try {
-      const uncertain = relayed.api.call.modules.main.entries.write_note({id: 43, text: heldText});
+      await observed(ready.promise, 'normal-port event feed initial image');
+      beforeSend = bytes => {
+        if (!bytes.includes(heldText)) return;
+        beforeSend = undefined;
+        hold('in');
+      };
+      const uncertain = relayed.api.call.modules.main.entries.write_note(held);
       let settledBeforeCut = false;
       uncertain.then(() => { settledBeforeCut = true; }, () => { settledBeforeCut = true; });
-      await within(seen43, 'committed write visible on the normal port');
+      await observed(arrived.get(heldText).promise, 'committed edit 43 observed on the normal port');
       assert.equal(beforeSend, undefined, 'the call frame passed the relay');
       assert.equal(settledBeforeCut, false, 'the held reply reached the client');
       control('cut');
       const outcome = await within(uncertain, 'cut relayed call');
       assert.equal(outcome.tag, 'Returned', JSON.stringify(outcome));
       assert.equal(ok(returned(outcome)), 43);
+      await barrier(barriers[0]);
+      assert.deepEqual(occurrences, [held, barriers[0]], 'recovery emitted edit 43 exactly once');
+      assert.equal(ok(returned(await normal.api.call.modules.main.entries.write_note({...held}))), 43);
+      await barrier(barriers[1]);
+      assert.deepEqual(occurrences, [held, barriers[0], held, barriers[1]],
+        'an identical fresh call emitted edit 43 exactly once more');
+      console.log('Edit 43 emitted once across a held reply, cut and recovery, and once more on resubmission');
     } finally {
-      unwatch();
+      beforeSend = undefined;
+      normalSocket.removeEventListener('message', resetOrClose);
+      normalSocket.removeEventListener('close', resetOrClose);
+      stopObserving();
+      edits.unsubscribe();
     }
 
     const relayedReader = await connect(linkOrigin, login());
@@ -259,7 +297,7 @@ if (linkOrigin) {
         const receipt = await within(gap.promise, 'held event feed reports a Gap after open');
         assert(receipt.reset, 'the SDK Gap must come from a wire Reset');
         const [version] = receipt.reset.values;
-        assert.deepEqual(receipt.reset, {tag: 'Reset', values: [version, {tag: 'Holder'}, 0n, [], []]});
+        assert.deepEqual(receipt.reset, {tag: 'Reset', values: [version, {tag: 'Holder'}, 0n, [], [], []]});
         assert(beforeHold.version <= receipt.previous && receipt.previous < version);
         assert.deepEqual(receipt.unit, {
           tag: 'Gap', after: receipt.previous, handles: [feed.id], events: [feed.id], fates: [],
