@@ -357,23 +357,44 @@ pub(super) fn scratch_boundaries(source: &str) {
     // Name table, layout base, recipe, offsets and drop rows, layout
     // facts, pointees, runtime-only marks, signatures, colors and stack.
     let recipe = size_of::<hirsel_core_layout::Recipe>();
-    let mut total = 0;
-    for charge in [32, 41, recipe, 56, 24, 32, 3, 96, 4, 16, 32] {
-        total += charge;
+    let short = |module: &hirsel_core_ir::Module, total: usize| {
         let budget = DecodeBudget::new(DecodeLimits {
             bytes: total - 1,
-            members: 64,
-            slots: 64,
+            members: 4096,
+            slots: 4096,
             depth: 32,
             deadline: None,
         });
-        let result = wf::metering_with_budget(&decoded.module, &budget.debit());
+        let result = wf::metering_with_budget(module, &budget.debit());
         let Err(wf::Error::Limit(DecodeLimit::Bytes { used, limit })) = result else {
             panic!("expected scratch limit at {total}, got {result:?}");
         };
         assert_eq!((used, limit), (total as u64, total as u64 - 1));
         assert_eq!(budget.used_bytes(), 0);
+    };
+    let mut total = 0;
+    for charge in [32, 41, recipe, 56, 24, 32, 3, 96, 4, 16, 32] {
+        total += charge;
+        short(&decoded.module, total);
     }
+    // Make graph storage dominate the structural peak. The extra rows
+    // are extern declarations and have no blocks or work of their own.
+    let mut graph = decoded.module;
+    let external = graph.functions[1].clone();
+    assert!(external.body.is_none());
+    graph.functions.resize(1024, external);
+    for total in [8192, 8240, 8256, 8264, 8288, 8289, 8297] {
+        short(&graph, total);
+    }
+    let exact = DecodeBudget::new(DecodeLimits {
+        bytes: 8297,
+        members: 4096,
+        slots: 4096,
+        depth: 32,
+        deadline: None,
+    });
+    wf::metering_with_budget(&graph, &exact.debit()).unwrap();
+    assert_eq!(exact.used_bytes(), 0);
     assert_eq!(recipe, 328);
     assert_eq!(size_of::<hirsel_core_layout::FieldDrop>(), 40);
     body_laws(&[(source, "")], true);
