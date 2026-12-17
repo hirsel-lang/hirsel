@@ -91,13 +91,12 @@ def session(kit, work, output, rates, seconds, *, env=None, place_cpu=None, acti
 
 def inputs(kit, locked):
     """The 12 Frames rows of a locked Frames kit, as {row: (contract, identity)}."""
-    from perf_board import wire
+    from perf_board import nightly, wire
     from perf_producer import digest
 
     wire.require(locked["peers"] == {} and set(locked["identities"]) == {"frames"}, "foreign Frames kit")
     identity = locked["identities"]["frames"]
     wire.object_fields(identity, {"mode", "place", "client", "timing"})
-    wire.require(identity["timing"] == SCHEMA, "frames: incompatible timing method")
     wire.object_fields(identity["place"], {"image_sha256", "flags", "grants"})
     wire.object_fields(identity["client"], {"image_sha256", "rustc_sha256", "flags"})
     wire.require(identity["mode"] == "release" and "--release" in identity["place"]["flags"],
@@ -106,6 +105,8 @@ def inputs(kit, locked):
         path = kit / image
         wire.require(os.access(path, os.X_OK) and build.sha256(path) == identity[role]["image_sha256"]
                      == locked["files"].get(image), f"frames: {role} image differs from the release kit")
+    if identity["timing"] != SCHEMA:
+        raise nightly.IncompatibleMethod("frames: incompatible timing method")
     method = (identity["place"]["flags"], identity["place"]["grants"], identity["client"]["flags"], PLACEMENT)
     return {f"frames/{hz}hz/{stat}": (digest((SCHEMA, hz, SECONDS, stat, *method)), identity)
             for hz in RATES for stat in STATS}

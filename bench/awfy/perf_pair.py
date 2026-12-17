@@ -20,11 +20,13 @@ import cross_place_bench
 sys.path.insert(0, str(build.ROOT / "bench/core-std"))
 import core_std_bench
 from perf_board import wire
-from perf_board.nightly import KITS, PAIR_SCHEMA, i9_host, kit_inventory, verify_metric_contract
+from perf_board.nightly import IncompatibleMethod, KITS, PAIR_SCHEMA, i9_host, kit_inventory, verify_metric_contract
 from perf_board_guest import calibrate
 from perf_producer import digest
 import pair_frames
 
+
+FAMILIES = {"frames": pair_frames, "cross-place": cross_place_bench, "core-std": core_std_bench}
 
 
 def tree_digest(kit):
@@ -45,10 +47,13 @@ def tree_digest(kit):
 
 
 def inputs(root, arm, *, parent=False):
+    """Return the full pin digest, runnable rows and reasons for any unavailable parent rows."""
     wire.object_fields(arm, {"commit", "kits"})
     wire.digest(arm["commit"], "kit source", (40,))
     names = kit_inventory(arm["kits"], parent=parent)
     plans, manifests = {}, {}
+    missing = {row: f"missing base kit for {name}" for name, family in FAMILIES.items()
+               if name not in names for row in family.ROWS}
     for name in names:
         asset = arm["kits"][name]
         wire.object_fields(asset, {"path", "tree", "manifest", "action", "producer", "source_commit"})
@@ -70,14 +75,17 @@ def inputs(root, arm, *, parent=False):
             wire.require(file.is_relative_to(kit) and build.sha256(file) == digest_value,
                          f"prepared {path} differs from its locked input")
         manifests[name] = {key: asset[key] for key in ("tree", "manifest", "action", "producer", "source_commit")}
-        if name == "frames":
-            plans |= pair_frames.inputs(kit, locked)
-            continue
-        if name == "cross-place":
-            plans |= cross_place_bench.inputs(kit, locked)
-            continue
-        if name == "core-std":
-            plans |= core_std_bench.inputs(kit, locked)
+        if name in FAMILIES:
+            family = FAMILIES[name]
+            try:
+                rows = family.inputs(kit, locked)
+            except IncompatibleMethod as error:
+                if not parent:
+                    raise
+                missing.update(dict.fromkeys(family.ROWS, str(error)))
+            else:
+                wire.require(tuple(rows) == tuple(family.ROWS), f"{name}: incomplete workload inventory")
+                plans |= rows
             continue
         wire.require(locked["peers"][name] == PINS[name], "foreign workload fixture")
         release = locked["release"]
@@ -105,15 +113,9 @@ def inputs(root, arm, *, parent=False):
                 method = tuple(identity[key] for key in ("argv", "marker", "fixture_sha256", "mode", "flags"))
                 plans[runtime_id(suite, case)] = (digest((2, method)), identity | {
                     "cwd": str(directory), "line_marker": True})
-    inventory = ("awfy/", "pool/", "arena/", "frames/")
-    wire.require(all(any(name.startswith(prefix) for name in plans) for prefix in inventory)
-                 and tuple(name for name in plans if name.startswith("frames/")) == pair_frames.ROWS
-                 and tuple(name for name in plans if name.startswith("cross-place/")) ==
-                 (tuple(cross_place_bench.ROWS) if "cross-place" in names else ())
-                 and tuple(name for name in plans if name.startswith("core-std/")) ==
-                 (core_std_bench.ROWS if "core-std" in names else ()),
+    wire.require(all(any(name.startswith(prefix) for name in plans) for prefix in ("awfy/", "pool/", "arena/")),
                  "nightly kit omitted an expected workload family")
-    return digest(manifests), plans
+    return digest(manifests), plans, missing
 
 
 def request_kit(plan, arm, name):
@@ -151,16 +153,15 @@ def acquire(plan, destination, *, preflight=False, started_at=None, expected_pla
     base, head = (request["arms"][name]["commit"] for name in ("base", "head"))
     staged = {name: inputs(plan.resolve().parent, arm, parent=name == "base" and base != head)
               for name, arm in request["arms"].items()}
-    missing = staged["head"][1].keys() - staged["base"][1].keys()
-    absent = request["arms"]["head"]["kits"].keys() - request["arms"]["base"]["kits"].keys()
-    wire.require(staged["base"][1].keys() <= staged["head"][1].keys()
-                 and all(row.split("/", 1)[0] in absent for row in missing), "arms have different workload inventories")
+    missing = staged["base"][2]
+    wire.require(staged["base"][1].keys() | missing.keys() == staged["head"][1].keys(),
+                 "arms have different workload inventories")
     if base == head:
         wire.require(staged["base"][0] == staged["head"][0], "A/A uses different release kit outputs")
     if preflight:
         return {"base": base, "head": head, "workloads": len(staged["head"][1]),
                 "rows": sorted(staged["head"][1]),
-                **({"missing_base": sorted(missing)} if missing else {}),
+                **({"missing_base": missing} if missing else {}),
                 "kits": {name: staged[name][0] for name in staged}, "reservation": digest(reservation)}
     wire.utc(started_at)
     wire.require(socket.gethostname() == host, "physical pairs require the configured i9 host")
@@ -187,17 +188,16 @@ def acquire(plan, destination, *, preflight=False, started_at=None, expected_pla
             awfy_measure.answer_cases(awfy / "awfy", awfy / "upstream"), ("hirsel",)))
     arms = {}
     for name in request["order"]:
-        kit_id, cases = staged[name]
+        kit_id, cases, _ = staged[name]
         output = raw / name
         output.mkdir()
-        samples = {}
+        samples = {row: {"contract": staged["head"][1][row][0], "outcome": "incomparable", "reason": reason}
+                   for row, reason in missing.items()}
         frames = {}
         cross_place = {}
         core_std = {}
         for index, (case, (contract, identity)) in enumerate(cases.items()):
             if case in missing:
-                samples[case] = {"contract": contract, "outcome": "invalid-oracle",
-                                 "reason": f"missing base kit for {case}"}
                 continue
             if case.startswith("frames/"):
                 frames[case] = contract
@@ -209,9 +209,10 @@ def acquire(plan, destination, *, preflight=False, started_at=None, expected_pla
                 core_std[case] = contract
                 continue
             samples[case] = {"contract": contract} | observe_compute(case, identity, output / f"{index:03d}", env, siblings)
-        frames_kit = request_kit(plan, request["arms"][name], "frames")
-        observed = pair_frames.observe(frames_kit, output / "frames", env, cpu, min(place_cpus), siblings)
-        samples |= {row: {"contract": contract} | observed[row] for row, contract in frames.items()}
+        if frames:
+            frames_kit = request_kit(plan, request["arms"][name], "frames")
+            observed = pair_frames.observe(frames_kit, output / "frames", env, cpu, min(place_cpus), siblings)
+            samples |= {row: {"contract": contract} | observed[row] for row, contract in frames.items()}
         if cross_place:
             cross_kit = request_kit(plan, request["arms"][name], "cross-place")
             place_cpu = min(place_cpus)

@@ -178,7 +178,7 @@ class PairInputsTest(unittest.TestCase):
             perf_pair.acquire(plan, None, preflight=True)
 
     def test_cross_place_kit_includes_both_paired_rows(self):
-        _, cases = perf_pair.inputs(self.plans, {"commit": HEAD, "kits": self.head})
+        _, cases, _ = perf_pair.inputs(self.plans, {"commit": HEAD, "kits": self.head})
         self.assertEqual([row for row in cases if row.startswith("cross-place/")],
                          ["cross-place/read-only", "cross-place/recovered-write"])
         self.assertIn("frames/240hz/over_budget", cases)

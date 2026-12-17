@@ -230,13 +230,14 @@ def prepare_kit(kit, arms):
 
 def inputs(kit, locked):
     """Validate a locked core-std kit before the nightly lease starts; {row: (contract, None)}."""
-    from perf_board import wire
+    from perf_board import nightly, wire
     from perf_producer import digest
     wire.object_fields(locked, {"suite", "peers", "files", "identities"})
-    wire.require(locked["suite"] == "core-std" and locked["peers"] == {} and locked["identities"] == METHOD,
-                 "foreign core-std method")
+    wire.require(locked["suite"] == "core-std" and locked["peers"] == {}, "foreign core-std kit")
     for image in ARMS.values():
         wire.require(os.access(kit / image, os.X_OK) and image in locked["files"], f"missing {image}")
+    if locked["identities"] != METHOD:
+        raise nightly.IncompatibleMethod("foreign core-std method")
     return {row: (digest((row, METHOD)), None) for row in ROWS}
 
 

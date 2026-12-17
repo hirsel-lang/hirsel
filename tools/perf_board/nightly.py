@@ -46,6 +46,10 @@ CORE_STD = "core-std/"
 KITS = ("awfy", "langarena", "frames", "cross-place", "core-std")
 
 
+class IncompatibleMethod(ValueError):
+    """An authenticated kit cannot supply rows under the current measurement method."""
+
+
 def kit_inventory(pins, *, parent=False):
     """Only an older AB parent can predate the two added families. HEAD always supplies the full inventory."""
     added = {"cross-place", "core-std"} if parent else set()
@@ -151,8 +155,8 @@ def pair_document(raw):
             wire.identifier(row)
             wire.object_fields(sample, {"contract", "outcome"}, {"metrics", "reason"})
             wire.digest(sample["contract"], "physical workload contract")
-            wire.require(sample["outcome"] in ("ok", "invalid-oracle", "counter-unavailable", "timeout"),
-                         "invalid workload outcome")
+            wire.require(sample["outcome"] in ("ok", "invalid-oracle", "counter-unavailable", "timeout")
+                         or (not is_control and sample["outcome"] == "incomparable"), "invalid workload outcome")
             if sample["outcome"] != "ok":
                 wire.require("metrics" not in sample, "unqualified workload supplied measurements")
                 wire.text(sample["reason"], "workload failure")
@@ -359,11 +363,18 @@ def _measure(pairs, eligible, failed, expected_rows=()):
     evicted, stale, struck = [], [], []
     inventory = eligible.keys() | samples.keys() | set(expected_rows)
     missing = {row for row in inventory if len(samples.get(row, ())) != 2 * len(pairs)}
+    incomparable = {}
+    for row, results in samples.items():
+        if any(s["outcome"] == "incomparable" for s in results):
+            wire.require(all(s == results[0] for s in results), f"{row}: inconsistent incomparable results")
+            if row not in missing:
+                incomparable[row] = results[0]["reason"]
     for row, rules in eligible.items():
         # Missing inputs are a producer error. Only complete trials can change a workload's strike history.
         if row in missing:
             continue
-        if rules["environment"] != environment or any(s["contract"] != rules["contract"] for s in samples[row]):
+        if (row in incomparable or rules["environment"] != environment
+                or any(s["contract"] != rules["contract"] for s in samples[row])):
             # A changed method is not a failing workload: it waits for qualify, without a strike.
             stale.append(row)
             continue
@@ -391,7 +402,7 @@ def _measure(pairs, eligible, failed, expected_rows=()):
     rank = lambda item: (item["kind"] != COUNT, -item["reading"], item["metric"])  # noqa: E731
     return {"readings": readings, "compared": compared, "suspects": sorted(suspects, key=rank),
             "partial": sorted(partial, key=rank), "evicted": evicted, "stale": stale, "retired": [], "missing": sorted(missing),
-            "failed": struck + sorted(missing), "measured": list(readings),
+            "incomparable": incomparable, "failed": struck + sorted(missing), "measured": list(readings),
             "uncovered": sorted(samples.keys() - eligible.keys() - missing)}
 
 
@@ -525,6 +536,7 @@ def summarize(state, night, base, head, outcome, files, *, reason=None, waits=()
         if measurement:
             result |= {"host": pairs[0]["host"], "environment": pairs[0]["environment"]}
             flagged = {item["metric"] for item in found["suspects"] + found["partial"]}
+            result["incomparable"] = found["incomparable"]
             result["drift"] = _drift(history, result, eligible, flagged)
             result["frames_over"] = _frames_over(pairs)
             result["cross_place"] = _cross_place(pairs, readings)

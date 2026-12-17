@@ -24,10 +24,10 @@ from unittest import mock
 from uuid import uuid4
 
 from perf_nightly import (
-    BASE, C1, COUNTED, E1, HEAD, HOST, KITS, NIGHT, OTHER, RATIO, RECOVERED, RESERVATION, ROOT, ROW, WRITE_ARM,
-    Clock,
-    Kiln, Night, ShutBox, anchor_night, planned, receipt, sample, suspected, without_release)
-from perf_board import flows, nightly, planner, render, vopr_status
+    BASE, C1, C2, COUNTED, E1, HEAD, HOST, KITS, NIGHT, OTHER, RATIO, RECOVERED, RESERVATION, ROOT, ROW, WRITE_ARM,
+    Clock, Kiln, Night, ShutBox, anchor_night, digest_file, planned, produce, receipt, sample, suspected,
+    without_release, write_plan)
+from perf_board import flows, nightly, planner, render, vopr_status, wire
 import perf_pair
 
 
@@ -54,6 +54,19 @@ class NightlyProbeTest(unittest.TestCase):
         page = render.nightly(night.state)
         self.assertIn("Measured this run", page)
         self.assertNotIn("the tables below reuse", page)
+
+    def test_incomparable_parent_leaves_other_readings_and_no_strike(self):
+        night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03),
+                             COUNTED: (C2, E1, {"over": 0, "missed_arrivals": 0}, 0)})
+        reason = "frames: incompatible timing method"
+        for index in range(5):
+            samples = {ROW: sample(C1, RATIO), COUNTED: {"contract": C2, "outcome": "incomparable", "reason": reason}}
+            night.window(index, samples, samples)
+        record = night.record()
+        self.assertEqual((record["outcome"], record["stale"], record["failures"]), ("complete", [COUNTED], {}))
+        self.assertEqual(record["readings"], {ROW: dict.fromkeys(RATIO, 0.0)})
+        self.assertEqual(record["incomparable"], {COUNTED: reason})
+        self.assertIn(reason, render.nightly(night.state))
 
     def test_identical_controls_of_every_family_are_clean(self):
         rows = {ROW: RATIO, COUNTED: {"over": 0, "missed_arrivals": 0},
@@ -371,6 +384,68 @@ class RefreshTest(unittest.TestCase):
 
 
 class KitAgreementTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.plans = Path(temporary.name)
+        self.base = produce(self.plans, BASE)
+        self.head = produce(self.plans, HEAD)
+
+    def refused(self, pattern):
+        with self.assertRaisesRegex(ValueError, pattern):
+            perf_pair.acquire(write_plan(self.plans, self.base, self.head), None, preflight=True)
+
+    def change_manifest(self, asset, change):
+        kit = self.plans / asset["path"]
+        manifest = kit / "kit.json"
+        locked = json.loads(manifest.read_text())
+        change(locked)
+        manifest.write_bytes(wire.canonical(locked))
+        asset.update(tree=perf_pair.tree_digest(kit), manifest=digest_file(manifest))
+        return kit
+
+    def test_parent_method_mismatch_keeps_all_other_families_paired(self):
+        accepted = perf_pair.acquire(write_plan(self.plans, self.base, self.head), None, preflight=True)
+        self.change_manifest(self.base["cross-place"], lambda m: m["files"].pop("source/place.hirsel"))
+        self.change_manifest(self.base["core-std"], lambda m: m.update(identities="different method"))
+        plan = write_plan(self.plans, self.base, self.head)
+        result = planner.preflight(plan, self.plans)
+        self.assertEqual(result["rows"], accepted["rows"])
+        self.assertEqual(result["missing_base"], {
+            **dict.fromkeys(perf_pair.cross_place_bench.ROWS, "recipes or their sources are not locked"),
+            **dict.fromkeys(perf_pair.core_std_bench.ROWS, "foreign core-std method")})
+        self.assertNotEqual(result["kits"]["base"], accepted["kits"]["base"])
+
+    def test_foreign_methods_are_incomparable_only_on_the_parent(self):
+        def change_method(manifest):
+            manifest["identities"]["version"] = 0
+
+        self.change_manifest(self.base["cross-place"], change_method)
+        self.change_manifest(self.base["frames"], lambda m: m["identities"]["frames"].update(timing="different"))
+        plan = write_plan(self.plans, self.base, self.head)
+        result = perf_pair.acquire(plan, None, preflight=True)
+        self.assertEqual(result["missing_base"], {
+            **dict.fromkeys(perf_pair.cross_place_bench.ROWS, "foreign cross-Place method"),
+            **dict.fromkeys(perf_pair.pair_frames.ROWS, "frames: incompatible timing method")})
+        self.change_manifest(self.head["cross-place"], change_method)
+        self.refused("foreign cross-Place method")
+
+    def test_incompatible_parent_still_requires_authenticated_complete_inputs(self):
+        asset = self.base["cross-place"]
+        kit = self.change_manifest(asset, lambda m: m["files"].pop("source/place.hirsel"))
+        with mock.patch.dict(asset, manifest="0" * 64):
+            self.refused("kit manifest differs")
+        (kit / "probe").write_text("different image")
+        self.refused("cross-place kit tree differs")
+        asset["tree"] = perf_pair.tree_digest(kit)
+        self.refused("prepared probe differs")
+        self.change_manifest(asset, lambda m: m["files"].pop("probe"))
+        self.refused("missing probe")
+
+    def test_head_requires_source_locks(self):
+        self.change_manifest(self.head["cross-place"], lambda m: m["files"].pop("source/place.hirsel"))
+        self.refused("recipes or their sources are not locked")
+
     def test_planner_producer_fixture_and_readme_name_the_same_five_kits(self):
         self.assertEqual(planner.KITS, perf_pair.KITS)
         self.assertEqual(tuple(KITS), planner.KITS)

@@ -19,7 +19,7 @@ class MetricContractTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         plans = Path(temporary.name)
-        _, cases = perf_pair.inputs(plans, {"commit": HEAD, "kits": produce(plans, HEAD)})
+        _, cases, _ = perf_pair.inputs(plans, {"commit": HEAD, "kits": produce(plans, HEAD)})
         declared = catalog()
         with (mock.patch.object(perf_pair.receipt, "smt_activity", return_value=nullcontext({})),
               mock.patch.object(perf_pair.awfy_measure.core_measure, "sample", side_effect=self.compute_sample)):

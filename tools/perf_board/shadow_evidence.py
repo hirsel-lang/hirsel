@@ -98,7 +98,7 @@ def plans(root, night, base, head, reservation, expected=None):
                 if link.is_symlink():
                     wire.require(link.resolve(strict=True).is_relative_to(path.absolute()), "escaping kit link")
             pins[arm][kit] = {k: v for k, v in asset.items() if k != "path"}
-        bundles[arm], cases = perf_pair.inputs(directory.resolve(), request)
+        bundles[arm], cases, _ = perf_pair.inputs(directory.resolve(), request)
         contracts[arm] = {row: value[0] for row, value in cases.items()}
     wire.require(list(contracts["head"].items()) == list(contracts["base"].items()), "inventory or contract changed")
     result = {"kits": bundles, "base": base, "head": head, "workloads": len(contracts["head"]),

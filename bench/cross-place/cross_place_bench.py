@@ -113,16 +113,17 @@ def prepare(toolchain, kit, *, laws=False):
 def inputs(kit, locked):
     """Validate the locked images and method before the nightly lease starts."""
     wire.object_fields(locked, {"suite", "peers", "files", "identities"})
-    wire.require(locked["suite"] == "cross-place" and locked["peers"] == {}
-                 and locked["identities"] == METHOD, "foreign cross-Place method")
+    wire.require(locked["suite"] == "cross-place" and locked["peers"] == {}, "foreign cross-Place kit")
     for image in ("toolchain/hirsel", "probe"):
         wire.require(os.access(kit / image, os.X_OK) and image in locked["files"], f"missing {image}")
     recipes = wire.decode((kit / "recipes.json").read_bytes())
     wire.object_fields(recipes, {"caller", "callee"})
-    wire.require({"recipes.json", *(f"source/{name}" for name in SOURCES)} <= locked["files"].keys(),
-                 "recipes or their sources are not locked")
     for name, recipe in recipes.items():
         wire.digest(recipe, f"{name} recipe")
+    if locked["identities"] != METHOD:
+        raise nightly.IncompatibleMethod("foreign cross-Place method")
+    if not {"recipes.json", *(f"source/{name}" for name in SOURCES)} <= locked["files"].keys():
+        raise nightly.IncompatibleMethod("recipes or their sources are not locked")
     return {row: (digest((row, METHOD)), None) for row in ROWS}
 
 

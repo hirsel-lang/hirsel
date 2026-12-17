@@ -152,6 +152,11 @@ def nightly(state, now=None):
                 f" · the tables below reuse `nightly/nights/{valid['night']}.json`; reuse is not a run")
             shown = valid
     sections.append(coverage(report.get("coverage")))
+    reasons = {}
+    for row, reason in report.get("incomparable", {}).items():
+        reasons.setdefault(reason, []).append(row)
+    for reason, rows in reasons.items():
+        sections.append(f"Incomparable · {_safe(', '.join(sorted(rows)))} · {_safe(reason)}")
     record = f"nightly/nights/{report['night']}.json"
     for title, items, describe in (
             ("Suspects: over the bound in all five pairs, ranked", suspects, _suspect),

@@ -323,9 +323,12 @@ pins each kit's source commit, Kiln action, original execution, manifest and
 tree digest, then stores the kit read-only under `STATE/nightly/kits/`. A
 HEAD whose kits fail the A/A self-check records `invalid-input`. A stored
 BASE kit that no longer matches its pins also records `invalid-input`.
-An older BASE can predate the cross-place or core-std kits. Preflight lists
-their missing rows, and the box measures the remaining pairs. Missing
-inputs or zero admitted comparisons make the night `producer-failed`.
+BASE may omit the cross-place or core-std kit. If a family is absent or
+its authenticated kit uses an incompatible method, preflight names the
+affected rows and the reason in `missing_base`. Both arms report those
+rows as `incomparable` without timing them. The board shows the reason
+and counts admitted rows in that family as stale without a strike.
+Missing results or zero admitted comparisons make the night `producer-failed`.
 The ledger keeps the original denominator and the valid comparisons.
 A missing row retains its admission and the previous BASE stays in force. Five plans alternate AB and BA order and
 use the `kiln-language` CPU 4 reservation from `STATE/deployment.json`.
