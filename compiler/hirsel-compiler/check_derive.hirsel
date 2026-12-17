@@ -1,13 +1,20 @@
-// Specialize the two calls in the built-in codec entry points. Only a function
+// Specialize the calls in the built-in codec entry points. Only a function
 // parsed beyond the program units can implement an implicit derived call.
 fn derived_function(m: source.syntax.Module, c: Ctx, n: u32) -> Option[u32] {
     if list.len(c.generic.types) != 1 { return None }
-    let (u, t) = match c.tys[int.widen(c.generic.types[0])] {
+    let ty = c.generic.types[0]
+    let (u, t) = match c.tys[int.widen(ty)] {
         types.RecordOf(r) => (m.records[int.widen(r)].unit, m.records[int.widen(r)].name),
         types.SumOf(s) => (m.sums[int.widen(s)].unit, m.sums[int.widen(s)].name),
         _ => return None,
     }
-    let prefix = if spelled(m, n, "derived_put") { "put" } else { "read" }
+    let prefix = if spelled(m, n, "derived_put") {
+        "put"
+    } else if spelled(m, n, "derived_read") {
+        "read"
+    } else {
+        "schema"
+    }
     let name = "codec_\(prefix)_\(t)"
     let start = m.units[int.widen(program_units(m))].start
     for i in 0u64 .. list.len(m.functions) {
@@ -23,6 +30,7 @@ type Wire {
     ty: String,
     put: String,
     read: String,
+    schema: String,
     least: u64,
 }
 
@@ -34,14 +42,22 @@ type Derivation {
 }
 
 fn methods(ty: String, key: String, least: u64) -> Wire {
-    Wire(ty: clone(ty), put: "codec_put_\(key)", read: "codec_read_\(key)", least: least)
+    Wire(
+        ty: clone(ty),
+        put: "codec_put_\(key)",
+        read: "codec_read_\(key)",
+        schema: "codec_schema_\(key)",
+        least: least,
+    )
 }
 
-fn emit_methods(mut d: Derivation, w: Wire, put: String, read: String) {
+fn emit_methods(mut d: Derivation, w: Wire, put: String, read: String, schema: String) {
     string.push(mut d.code,
         "fn \(w.put)(mut out: Bytes, x: \(w.ty)) -> Result[(), std.codec.EncodeError] {\n\(put)Ok(())\n}\n")
     string.push(mut d.code,
         "fn \(w.read)(b: Bytes, mut at: u64) -> Result[\(w.ty), std.codec.DecodeError] {\n\(read)\n}\n")
+    string.push(mut d.code,
+        "fn \(w.schema)(mut s: std.codec.Schema) -> Result[(), std.codec.EncodeError] {\n\(schema)\n}\n")
     list.push(mut d.seen, clone(w))
 }
 
@@ -60,16 +76,22 @@ fn wire_type(m: source.syntax.Module, mut d: Derivation, id: source.syntax.TypeI
             _ => return nominal_wire(m, mut d, t),
         }
         let w = methods(name, name, size)
+        let schema = match name {
+            "String" => "std.codec.schema_string(mut s)\nOk(())",
+            "Bytes" => "std.codec.schema_list_head(mut s)\nstd.codec.schema_u8(mut s)\nOk(())",
+            _ => "std.codec.schema_\(name)(mut s)\nOk(())",
+        }
         if name == "String" || name == "Bytes" {
             let octets = if name == "String" { "string.as_bytes(x)" } else { "x" }
-            emit_methods(mut d, w, "std.codec.put_bytes(mut out, \(octets))?\n", "std.codec.read_\(name)(b, mut at)")
+            emit_methods(mut d, w, "std.codec.put_bytes(mut out, \(octets))?\n", "std.codec.read_\(name)(b, mut at)", schema)
         } else if name == "bool" {
-            emit_methods(mut d, w, "list.push(mut out, if x { 1u8 } else { 0u8 })\n", "std.codec.read_bool(b, mut at)")
+            emit_methods(mut d, w, "list.push(mut out, if x { 1u8 } else { 0u8 })\n", "std.codec.read_bool(b, mut at)", schema)
         } else {
             let put = if size == 1 { "list.push(mut out, int.truncate(x))\n" } else { "list.put_word_le(mut out, x)\n" }
             let value = if size == 1 { "int.truncate(b[at])" } else { "list.word_le(b, at)" }
             emit_methods(mut d, w, put,
-                "if list.len(b) - at < \(size) { return Error(Truncated(at)) }\nlet v: \(name) = \(value)\nat += \(size)\nOk(v)")
+                "if list.len(b) - at < \(size) { return Error(Truncated(at)) }\nlet v: \(name) = \(value)\nat += \(size)\nOk(v)",
+                schema)
         }
         return Some(take w)
     }
@@ -83,12 +105,14 @@ fn wire_type(m: source.syntax.Module, mut d: Derivation, id: source.syntax.TypeI
     if name == "Option" {
         emit_methods(mut d, w,
             "match x { None => list.put_word_le(mut out, 0u32), Some(v) => {\nlist.put_word_le(mut out, 1u32)\n\(item.put)(mut out, v)?\n}, }\n",
-            "let tag = std.codec.read_tag(b, mut at, 2)?\nif tag == 0 { return Ok(None) }\nlet v = \(item.read)(b, mut at)?\nOk(Some(take v))")
+            "let tag = std.codec.read_tag(b, mut at, 2)?\nif tag == 0 { return Ok(None) }\nlet v = \(item.read)(b, mut at)?\nOk(Some(take v))",
+            "std.codec.schema_option_head(mut s)\n\(item.schema)(mut s)")
     } else {
         if item.least == 0 { return None }
         emit_methods(mut d, w,
             "std.codec.put_count(mut out, list.len(x))?\nfor v in x { \(item.put)(mut out, v)? }\n",
-            "let n = std.codec.read_count(b, mut at, \(item.least))?\nlet mut xs: \(ty) = list.with_capacity(n)\nfor _ in 0u64 .. n {\nlet v = \(item.read)(b, mut at)?\nlist.push(mut xs, take v)\n}\nOk(take xs)")
+            "let n = std.codec.read_count(b, mut at, \(item.least))?\nlet mut xs: \(ty) = list.with_capacity(n)\nfor _ in 0u64 .. n {\nlet v = \(item.read)(b, mut at)?\nlist.push(mut xs, take v)\n}\nOk(take xs)",
+            "std.codec.schema_list_head(mut s)\n\(item.schema)(mut s)")
     }
     Some(take w)
 }
@@ -110,11 +134,17 @@ fn nominal_wire(m: source.syntax.Module, mut d: Derivation, t: u32) -> Option[Wi
     list.push(mut d.path, root)
     let mut put = string.new()
     let mut read = string.new()
+    let prefix = m.units[int.widen(d.unit)].name
+    let path = if prefix == "" { clone(name) } else { "\(prefix).\(name)" }
+    let mut schema = "std.codec.define(mut s, \"\(path)\", 0)?\n"
     let mut least = 0u64
     let count: u64 = if sum { int.widen(cases.len) } else { 1u64 }
     if sum {
         string.push(mut put, "match x {\n")
         string.push(mut read, "let tag = std.codec.read_tag(b, mut at, \(count))?\n")
+        string.push(mut schema, "if std.codec.sum(mut s, \(count))? { return Ok(()) }\n")
+    } else {
+        string.push(mut schema, "if std.codec.record(mut s, \(cases.len))? { return Ok(()) }\n")
     }
     for k in 0u64 .. count {
         let (ctor, fields) = if sum {
@@ -126,7 +156,10 @@ fn nominal_wire(m: source.syntax.Module, mut d: Derivation, t: u32) -> Option[Wi
         let mut build = clone(ctor)
         let mut body = string.new()
         let mut size = if sum { 4u64 } else { 0u64 }
-        if sum { string.push(mut body, "list.put_word_le(mut out, \(k)u32)\n") }
+        if sum {
+            string.push(mut body, "list.put_word_le(mut out, \(k)u32)\n")
+            string.push(mut schema, "std.codec.variant(mut s, \"\(ctor)\", \(fields.len))?\n")
+        }
         if k + 1 < count { string.push(mut read, "if tag == \(k) {\n") }
         if fields.len > 0 || !sum {
             string.push(mut pattern, "(")
@@ -141,6 +174,10 @@ fn nominal_wire(m: source.syntax.Module, mut d: Derivation, t: u32) -> Option[Wi
                 string.push(mut body, "\(w.put)(mut out, \(arg))?\n")
                 string.push(mut read, "let v\(i) = \(w.read)(b, mut at)?\n")
                 string.push(mut build, "\(label)take v\(i), ")
+                if !sum {
+                    string.push(mut schema, "std.codec.field(mut s, \"\(token_text(m, f.name))\")?\n")
+                }
+                string.push(mut schema, "\(w.schema)(mut s)?\n")
             }
             string.push(mut pattern, ")")
             string.push(mut build, ")")
@@ -151,9 +188,10 @@ fn nominal_wire(m: source.syntax.Module, mut d: Derivation, t: u32) -> Option[Wi
         else { string.push(mut read, "Ok(\(build))") }
     }
     if sum { string.push(mut put, "}\n") }
+    string.push(mut schema, "std.codec.close(mut s)\nOk(())")
     let _ = list.pop(mut d.path)
     let w = methods(name, "\(root)", least)
-    emit_methods(mut d, w, put, read)
+    emit_methods(mut d, w, put, read, schema)
     Some(take w)
 }
 
@@ -175,7 +213,42 @@ fn derive_units(m: source.syntax.Module, mut all: Bytes, mut names: List[String]
             list.push(mut ends, list.len(all))
         }
     }
+    if missing_module(names, "std.utf8") {
+        list.append(mut all, string.as_bytes(UTF8_STD_SOURCE))
+        list.push(mut names, "std.utf8")
+        list.push(mut ends, list.len(all))
+    }
 }
+
+const UTF8_STD_SOURCE: String =
+    #|pub type Utf8Error = string.Utf8Error
+    #|pub fn validate(b: Bytes) -> Result[(), Utf8Error] noalloc {
+    #|    let n = list.len(b)
+    #|    let mut i = 0u64
+    #|    while i < n {
+    #|        let x = b[i]
+    #|        if x < 0x80 {
+    #|            i += 1
+    #|            continue
+    #|        }
+    #|        let Some(head) = string.utf8_head(x) else {
+    #|            return Error(string.Utf8Error(valid_up_to: i, error_len: Some(1)))
+    #|        }
+    #|        for delta in 1u64 .. head.width {
+    #|            if i + delta == n {
+    #|                return Error(string.Utf8Error(valid_up_to: i, error_len: None))
+    #|            }
+    #|            let byte = b[i + delta]
+    #|            if (delta == 1 && (byte < head.low || byte > head.high))
+    #|                || (delta != 1 && byte & 0xc0 != 0x80) {
+    #|                return Error(string.Utf8Error(valid_up_to: i, error_len: Some(delta)))
+    #|            }
+    #|        }
+    #|        i += head.width
+    #|    }
+    #|    Ok(())
+    #|}
+    #|
 
 const KEY_SINK_TYPES: String =
     #|pub opaque scoped type Sink { word: scoped fn(u64, u8) }
@@ -225,6 +298,219 @@ const CODEC_SOURCE: String =
     #|pub fn take_with[T: codec](b: Bytes, mut at: u64, c: Codec[T]) -> Result[T, DecodeError] {
     #|    if at > list.len(b) { return Error(Truncated(list.len(b))) }
     #|    derived_read(b, mut at)
+    #|}
+    #|pub fn describe[T: codec](c: Codec[T]) -> Result[Schema, EncodeError] {
+    #|    let mut s = Schema(
+    #|        cur: list.new(), saved: list.new(), open: list.new(), keys: list.new(), defs: list.new(),
+    #|        defaults: list.new(), aliases: list.new(), json: list.new(), storage: None, can_refuse: false,
+    #|    )
+    #|    derived_describe(mut s)?
+    #|    Ok(take s)
+    #|}
+    #|pub fn define(mut s: Schema, path: String, arguments: u64) -> Result[(), EncodeError] {
+    #|    let parent = replace(mut s.cur, list.new())
+    #|    list.push(mut s.saved, take parent)
+    #|    put_bytes(mut s.cur, string.as_bytes(path))?
+    #|    put_count(mut s.cur, arguments)
+    #|}
+    #|pub fn record(mut s: Schema, n: u64) -> Result[bool, EncodeError] {
+    #|    schema_body(mut s, 0, n)
+    #|}
+    #|pub fn sum(mut s: Schema, n: u64) -> Result[bool, EncodeError] {
+    #|    schema_body(mut s, 1, n)
+    #|}
+    #|fn schema_body(mut s: Schema, kind: u8, n: u64) -> Result[bool, EncodeError] {
+    #|    let count = list.len(s.keys)
+    #|    let mut index = 0u64
+    #|    while index < count && s.keys[index] != s.cur {
+    #|        index += 1
+    #|    }
+    #|    if index < count {
+    #|        let parent = match list.pop(mut s.saved) {
+    #|            Some(p) => take p,
+    #|            None => list.new(),
+    #|        }
+    #|        let _ = replace(mut s.cur, take parent)
+    #|        schema_reference(mut s.cur, index)?
+    #|        return Ok(true)
+    #|    }
+    #|    let key = clone(s.cur)
+    #|    list.push(mut s.keys, take key)
+    #|    list.push(mut s.defs, list.new())
+    #|    list.push(mut s.open, index)
+    #|    let referenced = match list.pop(mut s.saved) {
+    #|        Some(p) => {
+    #|            let mut q = take p
+    #|            let wrote = schema_reference(mut q, index)
+    #|            list.push(mut s.saved, take q)
+    #|            wrote
+    #|        },
+    #|        None => Ok(()),
+    #|    }
+    #|    referenced?
+    #|    list.push(mut s.cur, kind)
+    #|    put_count(mut s.cur, n)?
+    #|    Ok(false)
+    #|}
+    #|fn schema_reference(mut b: Bytes, index: u64) -> Result[(), EncodeError] {
+    #|    list.push(mut b, 19u8)
+    #|    put_count(mut b, index)
+    #|}
+    #|pub fn close(mut s: Schema) {
+    #|    let index = match list.pop(mut s.open) {
+    #|        Some(i) => i,
+    #|        None => return,
+    #|    }
+    #|    let parent = match list.pop(mut s.saved) {
+    #|        Some(p) => take p,
+    #|        None => list.new(),
+    #|    }
+    #|    let done = replace(mut s.cur, take parent)
+    #|    let _ = list.set(mut s.defs, index, take done)
+    #|}
+    #|pub fn field(mut s: Schema, path: String) -> Result[(), EncodeError] {
+    #|    list.push(mut s.cur, 0u8)
+    #|    put_bytes(mut s.cur, string.as_bytes(path))
+    #|}
+    #|pub fn variant(mut s: Schema, path: String, n: u64) -> Result[(), EncodeError] {
+    #|    list.push(mut s.cur, 0u8)
+    #|    put_bytes(mut s.cur, string.as_bytes(path))?
+    #|    put_count(mut s.cur, n)
+    #|}
+    #|pub fn schema_unit(mut s: Schema) { list.push(mut s.cur, 0u8) }
+    #|pub fn schema_bool(mut s: Schema) { list.push(mut s.cur, 1u8) }
+    #|pub fn schema_u8(mut s: Schema) { list.push(mut s.cur, 3u8) }
+    #|pub fn schema_u16(mut s: Schema) { list.push(mut s.cur, 4u8) }
+    #|pub fn schema_u32(mut s: Schema) { list.push(mut s.cur, 5u8) }
+    #|pub fn schema_u64(mut s: Schema) { list.push(mut s.cur, 6u8) }
+    #|pub fn schema_i8(mut s: Schema) { list.push(mut s.cur, 7u8) }
+    #|pub fn schema_i16(mut s: Schema) { list.push(mut s.cur, 8u8) }
+    #|pub fn schema_i32(mut s: Schema) { list.push(mut s.cur, 9u8) }
+    #|pub fn schema_i64(mut s: Schema) { list.push(mut s.cur, 10u8) }
+    #|pub fn schema_string(mut s: Schema) { list.push(mut s.cur, 13u8) }
+    #|pub fn schema_list_head(mut s: Schema) { list.push(mut s.cur, 14u8) }
+    #|pub fn schema_option_head(mut s: Schema) { list.push(mut s.cur, 16u8) }
+    #|pub fn schema_root(s: Schema) -> View[Bytes] in s noalloc {
+    #|    view s.cur
+    #|}
+    #|pub fn schema_definition(s: Schema, index: u64) -> View[Bytes] in s noalloc {
+    #|    let d = s.defs[index]
+    #|    list.slice(d, schema_kind_at(d, 0), list.len(d))
+    #|}
+    #|pub fn schema_word(b: Bytes, offset: u64) -> u64 noalloc {
+    #|    let a: u64 = int.widen(b[offset])
+    #|    let c: u64 = int.widen(b[offset + 1])
+    #|    let d: u64 = int.widen(b[offset + 2])
+    #|    let e: u64 = int.widen(b[offset + 3])
+    #|    a | (c << 8) | (d << 16) | (e << 24)
+    #|}
+    #|pub fn schema_next(b: Bytes, at: u64) -> u64 noalloc {
+    #|    let end = list.len(b)
+    #|    let mut i = at
+    #|    let mut owed = 1u64
+    #|    while owed > 0 {
+    #|        if i >= end { return i }
+    #|        let x = b[i]
+    #|        owed -= 1
+    #|        i += 1
+    #|        if x == 14 || x == 16 {
+    #|            owed += 1
+    #|        } else if x == 15 || x == 17 {
+    #|            owed += 2
+    #|        } else if x == 18 || x == 19 {
+    #|            if end - i < 4 { return i - 1 }
+    #|            let n = schema_word(b, i)
+    #|            if x == 18 {
+    #|                if n > end - i { return i - 1 }
+    #|                owed += n
+    #|            }
+    #|            i += 4
+    #|        } else if x > 13 && x != 20 {
+    #|            return i - 1
+    #|        }
+    #|    }
+    #|    i
+    #|}
+    #|fn schema_kind_at(b: Bytes, d: u64) -> u64 noalloc {
+    #|    let mut i = d + 4 + schema_word(b, d)
+    #|    let args = schema_word(b, i)
+    #|    i += 4
+    #|    for _ in 0u64 .. args {
+    #|        i = schema_next(b, i)
+    #|    }
+    #|    i
+    #|}
+    #|pub fn need(b: Bytes, at: u64, n: u64) -> Result[(), DecodeError] noalloc {
+    #|    if list.len(b) - at < n { return Error(Truncated(at)) }
+    #|    Ok(())
+    #|}
+    #|pub fn take_u8(b: Bytes, mut at: u64) -> Result[u8, DecodeError] noalloc {
+    #|    need(b, at, 1)?
+    #|    let x = b[at]
+    #|    at += 1
+    #|    Ok(x)
+    #|}
+    #|pub fn take_u32(b: Bytes, mut at: u64) -> Result[u32, DecodeError] noalloc {
+    #|    need(b, at, 4)?
+    #|    let x: u32 = list.word_le(b, at)
+    #|    at += 4
+    #|    Ok(x)
+    #|}
+    #|pub fn take_u64(b: Bytes, mut at: u64) -> Result[u64, DecodeError] noalloc {
+    #|    need(b, at, 8)?
+    #|    let x: u64 = list.word_le(b, at)
+    #|    at += 8
+    #|    Ok(x)
+    #|}
+    #|pub fn put_u32(mut out: Bytes, x: u32) {
+    #|    list.put_word_le(mut out, x)
+    #|}
+    #|pub fn skip_scalar(code: u64, b: Bytes, mut at: u64) -> Result[(), DecodeError] noalloc {
+    #|    let start = at
+    #|    if code == 0 {
+    #|        return Ok(())
+    #|    } else if code == 1 {
+    #|        need(b, at, 1)?
+    #|        if b[at] > 1 { return Error(Invalid(at)) }
+    #|        at += 1
+    #|    } else if code == 2 {
+    #|        let x = take_u32(b, mut at)?
+    #|        if x > 0x10ffff || (x >= 0xd800 && x <= 0xdfff) { return Error(Invalid(start)) }
+    #|    } else if code == 11 {
+    #|        let x = take_u32(b, mut at)?
+    #|        if x & 0x7f800000 == 0x7f800000 && x & 0x7fffff != 0 && x != 0x7fc00000 {
+    #|            return Error(Invalid(start))
+    #|        }
+    #|    } else if code == 12 {
+    #|        need(b, at, 8)?
+    #|        let x: u64 = list.word_le(b, at)
+    #|        if x & 0x7ff0000000000000 == 0x7ff0000000000000
+    #|            && x & 0xfffffffffffff != 0
+    #|            && x != 0x7ff8000000000000 {
+    #|            return Error(Invalid(at))
+    #|        }
+    #|        at += 8
+    #|    } else if code == 13 {
+    #|        let n: u64 = int.widen(take_u32(b, mut at)?)
+    #|        if list.len(b) - at < n { return Error(Truncated(start)) }
+    #|        if let Error(e) = utf8.validate(list.slice(b, at, at + n)) {
+    #|            return Error(Utf8(at + e.valid_up_to))
+    #|        }
+    #|        at += n
+    #|    } else {
+    #|        let width: u64 = if code == 3 || code == 7 {
+    #|            1
+    #|        } else if code == 4 || code == 8 {
+    #|            2
+    #|        } else if code == 5 || code == 9 {
+    #|            4
+    #|        } else {
+    #|            8
+    #|        }
+    #|        need(b, at, width)?
+    #|        at += width
+    #|    }
+    #|    Ok(())
     #|}
     #|pub fn put_count(mut out: Bytes, n: u64) -> Result[(), EncodeError] {
     #|    if n > 4294967295 { return Error(CountOverflow(n)) }
