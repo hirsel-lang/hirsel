@@ -104,6 +104,17 @@ def checks(changes):
         ('checker projections', full or touches('core/core', 'core/std', 'compiler/hirsel-compiler/project_format.py',
                                                 'compiler/hirsel-compiler/check_format_core.hirsel'),
          lambda: script('compiler/hirsel-compiler/project_format.py', '--check')),
+        ('codec projection', full or touches('core/std', 'compiler/hirsel-compiler/project_codec.py',
+                                             'compiler/hirsel-compiler/check_wire.hirsel'),
+         lambda: script('compiler/hirsel-compiler/project_codec.py', '--check')),
+        ('heap projection', full or touches('compiler/hirsel-compiler/native_heap.s',
+                                            'compiler/hirsel-compiler/project_heap.py',
+                                            'compiler/hirsel-compiler/native_heap.hirsel'),
+         lambda: script('compiler/hirsel-compiler/project_heap.py', '--check')),
+        # Only these inputs run it: the members depend on the exact clang++-21 build.
+        ('xxh3 projection', touches('tools/native-toolchain/wasm32/xxh3.cpp', 'compiler/hirsel-compiler/project_xxh3.py',
+                                    'compiler/hirsel-compiler/native_xxh3.hirsel'),
+         lambda: script('compiler/hirsel-compiler/project_xxh3.py', '--check')),
         ('notices', full or any(map(notices_input, paths)), lambda: script('tools/toolchain-dist/notices.py', '--check')),
         # The rolling and release tags read this floor; it must stay derivable from its terms.
         ('distribution floor', full or touches(*FLOOR_INPUTS),

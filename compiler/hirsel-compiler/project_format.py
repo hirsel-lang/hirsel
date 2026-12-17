@@ -2,7 +2,7 @@
 
 import sys
 
-from project_codec import HERE, STD, constant, declarations
+from project_codec import HERE, STD, constant, declarations, emit
 
 
 def main():
@@ -31,14 +31,7 @@ def main():
         items = [item for root, module, names in parts for item in declarations(module, names, root)]
         blocks.append(constant(name, items))
     text = "\n".join(blocks)
-    target = HERE / "check_format_core.hirsel"
-    if "--check" in sys.argv[1:]:
-        if target.read_text() != text:
-            print(f"{target.name} differs from its core sources; run project_format.py", file=sys.stderr)
-            return 1
-        return 0
-    target.write_text(text)
-    return 0
+    return emit(HERE / "check_format_core.hirsel", text, "project_format.py")
 
 
 if __name__ == "__main__":

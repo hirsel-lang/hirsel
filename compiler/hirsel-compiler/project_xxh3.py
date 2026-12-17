@@ -3,7 +3,10 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+from project_codec import emit
 
 
 HERE = Path(__file__).resolve().parent
@@ -50,8 +53,8 @@ def project():
             lines.extend(f'            "{data[i:i+80]}",' for i in range(0, len(data), 80))
             lines.append("        ]),")
     lines.extend(["    ]", "}", ""])
-    (HERE / "native_xxh3.hirsel").write_text("\n".join(lines))
+    return emit(HERE / "native_xxh3.hirsel", "\n".join(lines), "project_xxh3.py")
 
 
 if __name__ == "__main__":
-    project()
+    sys.exit(project())

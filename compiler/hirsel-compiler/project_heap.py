@@ -3,7 +3,10 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+from project_codec import emit
 
 
 HERE = Path(__file__).resolve().parent
@@ -23,4 +26,4 @@ with tempfile.TemporaryDirectory() as tmp:
         lines.extend(["", f"fn heap_{name}() -> Bytes {{", "    hex(["])
         lines.extend(f'        "{code[i:i+80]}",' for i in range(0, len(code), 80))
         lines.extend(["    ])", "}"])
-(HERE / "native_heap.hirsel").write_text("\n".join(lines) + "\n")
+sys.exit(emit(HERE / "native_heap.hirsel", "\n".join(lines) + "\n", "project_heap.py"))

@@ -3,11 +3,23 @@
 from hashlib import sha256
 from pathlib import Path
 import re
+import sys
 
 
 HERE = Path(__file__).resolve().parent
 STD = HERE.parents[1] / "core/std"
 SCALARS = "unit bool u8 u16 u32 u64 i8 i16 i32 i64".split()
+
+
+def emit(target, text, script):
+    """Write a projection, or with --check report whether it differs from its sources."""
+    if "--check" in sys.argv[1:]:
+        if target.read_text() != text:
+            print(f"{target.name} differs from its sources; run {script}", file=sys.stderr)
+            return 1
+        return 0
+    target.write_text(text)
+    return 0
 
 
 def declarations(module, names, root=STD):
@@ -82,8 +94,8 @@ def main():
         constant("CODEC_WIRE", wire + schema),
         constant("CODEC_SINK", sinks),
     ]
-    (HERE / "check_wire.hirsel").write_text("\n".join(blocks))
+    return emit(HERE / "check_wire.hirsel", "\n".join(blocks), "project_codec.py")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
