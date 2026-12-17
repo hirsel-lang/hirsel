@@ -1,4 +1,5 @@
-type PlaceLoopSeed {
+type PlaceLoopSeed[T] {
+    loan: Option[WorkspaceLoan[T]],
     explicit_share: bool,
     changes: List[Sender[()]],
     report_wake: bool,
@@ -152,8 +153,34 @@ fn publish_draining(
     Ok(true)
 }
 
-fn serve_place_loop(
-    take seed: PlaceLoopSeed,
+fn serve_place_loop[T](
+    take seed: PlaceLoopSeed[T],
+    on_ready: scoped fn(u64),
+    start_serving: scoped fn(
+        take ServeFrontAttach,
+        take PublisherPost,
+        take String,
+        take Bytes,
+        (u64, u64),
+        take Shared[StatusImage],
+        bool,
+    ) -> Result[(ServeHandle, RootServeRelays, Option[Addr]), StartError] waits,
+    start_staging: scoped fn(take Box[StageRequest]) -> Option[Task[()]],
+) -> Result[Ended, StartError] waits {
+    let mut owned = take seed
+    let mut loan = replace(mut owned.loan, None)
+    // All loop exits destroy the inbox and join or abandon the head before
+    // settlement. Late Released events cannot race this final debit.
+    let outcome = drive_place_loop(take owned, mut loan, on_ready, start_serving, start_staging)
+    if let Some(mut debit) = loan {
+        settle_workspace(mut debit)?
+    }
+    take outcome
+}
+
+fn drive_place_loop[T](
+    take seed: PlaceLoopSeed[T],
+    mut loan: Option[WorkspaceLoan[T]],
     on_ready: scoped fn(u64),
     start_serving: scoped fn(
         take ServeFrontAttach,
@@ -167,6 +194,7 @@ fn serve_place_loop(
     start_staging: scoped fn(take Box[StageRequest]) -> Option[Task[()]],
 ) -> Result[Ended, StartError] waits {
     let PlaceLoopSeed(
+        loan: _,
         explicit_share,
         changes: take pending_changes,
         report_wake,
@@ -648,18 +676,7 @@ fn serve_place_loop(
                     let lent = match replace(mut heading, None) {
                         Some(take handle) => {
                             let mut head = take handle
-                            let widened = match widen_unit_workspace(n) {
-                                Error(c) => Error(c),
-                                Ok(funded) => match task.widen(mut head, bytes n) {
-                                    Ok(()) => Ok(()),
-                                    Error(c) => {
-                                        if funded {
-                                            release_unit_workspace(n)
-                                        }
-                                        Error(c)
-                                    },
-                                },
-                            }
+                            let widened = widen_head_workspace(mut loan, mut head, n)?
                             heading = Some(take head)
                             widened
                         },
@@ -668,7 +685,9 @@ fn serve_place_loop(
                     // try_send-drop-ok: the asker's own reply slot; failure means it ended
                     let _ = channel.try_send(answer, lent)
                 },
-                Released(n) => release_unit_workspace(n),
+                Released(n) => if let Some(mut debit) = loan {
+                    return_workspace(mut debit, n)?
+                },
             },
             StageRequested(take asked) => {
                 if let Some(take prior) = replace(mut staging, None) {
@@ -827,6 +846,12 @@ fn serve_place_loop(
             HeadEnded(take ending) => {
                 if let Some(take handle) = replace(mut heading, None) {
                     let _ = task.join(take handle)
+                }
+                // The relay can still have events queued after the head's
+                // final report. Retire this balance before processing any.
+                if let Some(take residual) = replace(mut loan, None) {
+                    let mut debit = take residual
+                    settle_workspace(mut debit)?
                 }
                 match take ending {
                     Ok(due) => {

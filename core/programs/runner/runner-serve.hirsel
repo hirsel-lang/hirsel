@@ -357,17 +357,33 @@ fn fund_serving_head(
     flight: Option[FlightConfig],
     hosting: Option[HostControl],
     clock: Clock,
-) -> Result[(u64, u64, bool, CutActivity, Latest[CutStatus], Option[FlightRecorder]), StartError] {
+) -> Result[
+    (u64, Option[WorkspaceLoan[()]], CutActivity, Latest[CutStatus], Option[FlightRecorder]),
+    StartError,
+] {
     let with_broker = add_place_bytes(head, broker_bytes) ?=> hosting_shortage
     let funded_head = add_place_bytes(with_broker, claims - recovery_inbox_slot())
         ?=> hosting_shortage
     let allowance = add_place_bytes(funded_head, store_bytes) ?=> hosting_shortage
     let phase = store.opening_phase_bytes(options)
-    let (opening, lent) = fund_open(allowance, phase, widen_unit_workspace)?
     let activity = cut_activity()?
     let cut = latest.handle(activity.root)
     let recorder = flight_recorder(flight, hosting, clock)
-    Ok((opening, phase, lent, take activity, take cut, take recorder))
+    // Reserve cleanup before widening. No resource charge on an unphased open.
+    let mut loan = if phase == 0u64 {
+        None
+    } else {
+        Some(new_workspace_loan()?)
+    }
+    let (opening, lent) = fund_open(allowance, phase, widen_unit_workspace)?
+    if lent {
+        if let Some(mut debit) = loan {
+            debit.outstanding = phase
+        }
+    } else {
+        loan = None
+    }
+    Ok((opening, take loan, take activity, take cut, take recorder))
 }
 
 type ServePorts {
@@ -807,12 +823,12 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
     let mut serve_http = take split_http
     let (
         opening,
-        phase,
-        lent,
+        take opening_loan,
         take activity,
         take cut,
         take recorder,
     ) = fund_serving_head(head, broker_bytes, claims, store_bytes, options, flight, hosting, clock)?
+    let mut loan = take opening_loan
     let rebind: Option[HttpRebind[A]] = None
     let explicit_share = option.is_some(backing.share)
     let dev_events = match view head_registry.dev_open {
@@ -877,8 +893,8 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
     ] = match task.try_spawn(tasks, bytes opening, take head_job, head_run) {
         Ok(take running) => Some(take running),
         Error((cap, _)) => {
-            if lent {
-                release_unit_workspace(phase)
+            if let Some(mut debit) = loan {
+                settle_workspace(mut debit)?
             }
             return Error(hosting_shortage(cap))
         },
@@ -893,6 +909,7 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         take pub_round_reader,
     ))
     let seed = PlaceLoopSeed(
+        loan: take loan,
         explicit_share,
         changes: take changes,
         report_wake,
