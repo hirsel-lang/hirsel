@@ -357,6 +357,16 @@ impl Packed {
                         desk.answer(ask, pin, reply);
                     }
                 }
+                Event::Placed(child, HostReply::EventMeta(ask, body)) => {
+                    if let Some(desk) = self
+                        .members
+                        .values_mut()
+                        .find(|s| s.child.as_ref() == Some(&child))
+                        .and_then(|s| s.desk.as_mut())
+                    {
+                        desk.answer(ask, 0, body);
+                    }
+                }
                 Event::Launched(..) => {}
                 Event::Ended(child, end) => {
                     if let Some(member) = self.member_of(&child) {

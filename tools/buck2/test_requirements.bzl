@@ -245,7 +245,7 @@ NATIVE_EXEC_TEST_CASES = [
 # even when the fixture's input and content stores come from the pool.
 DEV_TEST_CASES = ["native::tests::dev_laws::" + case for case in [
     "epochs::package_dev_cold_index_upgrade",
-    "calls_law::dev_replay_of_the_starter_note_save_refuses_without_a_second_call",
+    "calls_law::dev_replay_runs_an_emitting_writer_on_its_pre_call_head_across_edits",
     "commit_law::dev_save_pack_commit_budget",
     "checkpoint_law::package_dev_checkpoint_restore_round_trip",
     "dedicated_first_build_skips_packed_publication",

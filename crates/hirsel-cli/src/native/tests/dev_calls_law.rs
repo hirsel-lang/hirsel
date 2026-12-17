@@ -447,7 +447,7 @@ fn dev_replay_refuses_an_unbound_head_unless_latest_is_requested() {
 }
 
 #[test]
-fn dev_replay_of_the_starter_note_save_refuses_without_a_second_call() {
+fn dev_replay_runs_an_emitting_writer_on_its_pre_call_head_across_edits() {
     let law = PackageLaw::new();
     let command = starter(&law);
     let dev = start_dev(&law, command("dev"), false);
@@ -498,7 +498,21 @@ fn dev_replay_of_the_starter_note_save_refuses_without_a_second_call() {
         let calls = command("dev").args(["calls", "--json"]).output().unwrap();
         serde_json::from_slice(&calls.stdout).unwrap()
     };
+    let live_notes = || -> Value {
+        let rows = command("store")
+            .args(["rows", "dev", "notes", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            rows.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&rows.stdout),
+            String::from_utf8_lossy(&rows.stderr)
+        );
+        serde_json::from_slice(&rows.stdout).unwrap()
+    };
     let before = ring();
+    let notes_before = live_notes();
     let calls = before["calls"].as_array().unwrap();
     assert_eq!(calls.len(), 1, "{before}");
     let save = &calls[0];
@@ -510,11 +524,114 @@ fn dev_replay_of_the_starter_note_save_refuses_without_a_second_call() {
     );
     assert_eq!(save["entry_kind"], "Transact", "{before}");
     let seq = save["seq"].as_u64().unwrap().to_string();
+    let post = save["post_call_version"].as_u64().unwrap();
 
-    let replay = |extra: &[&str]| -> (Option<i32>, Value) {
+    let mut watch_cmd = |extra: &[&str]| -> (Child, BufReader<ChildStdout>) {
+        let mut child = command("dev")
+            .args(["replay", &seq, "--watch"])
+            .args(extra)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        (child, out)
+    };
+    let (mut machine, mut lines) = watch_cmd(&["--json"]);
+    let (mut human, mut text) = watch_cmd(&[]);
+
+    let one = line_json(&mut lines);
+    assert_eq!(one["exit_code"], 0, "{one}");
+    assert_eq!(one["mode"], "exact", "{one}");
+    let requested = one["requested_head"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{one}"));
+    assert!(requested < post, "{one}");
+    assert_eq!(one["effective_head"], requested, "{one}");
+    assert!(
+        one["new_value"]
+            .as_str()
+            .is_some_and(|v| v.contains("Ok(1)") && !v.contains("Error")),
+        "{one}"
+    );
+    assert!(
+        one["diff"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|e| e["collection"] == "notes")),
+        "{one}"
+    );
+    assert_eq!(
+        one["events"].as_array().map(Vec::len),
+        Some(1),
+        "expected 1 validated would-be edit event: {one}"
+    );
+    assert!(
+        one["events"][0]["payload_bytes"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "{one}"
+    );
+
+    let heads = format!("requested v{requested} effective v{requested} (exact)");
+    let one_header = line_text(&mut text);
+    assert!(
+        one_header.contains(&heads) && one_header.contains("Ok(1)"),
+        "{one_header}"
+    );
+    let mut saw_event_line = false;
+    for _ in 0..4 {
+        let line = line_text(&mut text);
+        if line.contains("! event feed#") {
+            saw_event_line = true;
+            break;
+        }
+    }
+    assert!(
+        saw_event_line,
+        "human replay output missing would-be event line"
+    );
+
+    // Tighten the note bound below the recorded five bytes; only the replay sees it.
+    let main_path = law.path("app/main.hirsel");
+    let original_source = fs::read_to_string(&main_path).unwrap();
+    edit_source(&main_path, "> 16384u64", "> 4u64");
+    let two = line_json(&mut lines);
+    assert_eq!(two["exit_code"], 0, "{two}");
+    assert_eq!(
+        (&two["requested_head"], &two["effective_head"]),
+        (&json!(requested), &json!(requested))
+    );
+    assert!(
+        two["new_value"]
+            .as_str()
+            .is_some_and(|v| v.contains("Error(Invalid)")),
+        "{two}"
+    );
+    assert!(two.get("diff").is_none(), "{two}");
+    assert!(two.get("events").is_none(), "{two}");
+    let two_text = line_text(&mut text);
+    assert!(
+        two_text.contains(&heads) && two_text.contains("Error(Invalid)"),
+        "{two_text}"
+    );
+    for child in [&mut machine, &mut human] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let wait_edit = || {
+        let waited = command("dev").arg("wait").output().unwrap();
+        assert!(
+            waited.status.success(),
+            "dev wait failed: {}\n{}\n{}",
+            String::from_utf8_lossy(&waited.stdout),
+            String::from_utf8_lossy(&waited.stderr),
+            dev.log()
+        );
+    };
+    let replay_once = || -> (Option<i32>, Value) {
         let replayed = command("dev")
             .args(["replay", &seq, "--json"])
-            .args(extra)
             .output()
             .unwrap();
         let doc = serde_json::from_slice(&replayed.stdout).unwrap_or_else(|e| {
@@ -526,33 +643,59 @@ fn dev_replay_of_the_starter_note_save_refuses_without_a_second_call() {
         });
         (replayed.status.code(), doc)
     };
-    let post = save["post_call_version"].as_u64().unwrap();
-    for (mode, extra) in [("exact", &[][..]), ("latest", &["--latest"][..])] {
-        let (code, doc) = replay(extra);
-        assert_eq!(code, Some(1), "{doc}");
-        assert_eq!(doc["mode"], mode, "{doc}");
-        let head = doc["requested_head"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("{doc}"));
-        assert!(head < post, "{doc}");
-        assert_eq!(
-            doc["effective_head"],
-            if mode == "exact" { head } else { post },
-            "{doc}"
+
+    // Exceed registered EventLimits(count: 1u32, ...) -> fail closed.
+    let over_limit = original_source.replace(
+        "runner.emit(mut tx, edit_feed(), (), edit) ?=> |_| Store",
+        "runner.emit(mut tx, edit_feed(), (), edit) ?=> |_| Store\n    runner.emit(mut tx, edit_feed(), (), edit) ?=> |_| Store",
+    );
+    assert_ne!(over_limit, original_source);
+    fs::write(&main_path, &over_limit).unwrap();
+    wait_edit();
+    let (over_code, over_doc) = replay_once();
+    assert_eq!(over_code, Some(1), "{over_doc}");
+    assert!(over_doc.get("new_value").is_none(), "{over_doc}");
+    assert!(over_doc.get("diff").is_none(), "{over_doc}");
+    assert!(over_doc.get("events").is_none(), "{over_doc}");
+    assert!(
+        over_doc["causes"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|m| {
+                m.as_str()
+                    .is_some_and(|s| s.contains("replay event budget exhausted"))
+            })),
+        "{over_doc}"
+    );
+
+    // Emit to an undeclared feed -> fail closed.
+    let undeclared = original_source
+        .replace(
+            "fn edit_feed() -> runner.Feed[Tables, (), (), Edit] {",
+            "fn ghost_edits(\n    _tx: store.Tx,\n    _tables: Tables,\n    _caller: runner.Caller,\n    take _topic: (),\n) -> Result[runner.Access[()], Capacity] {\n    Ok(Allow(runner.Answer(value: (), covers: runner.covers())))\n}\n\nfn ghost_feed() -> runner.Feed[Tables, (), (), Edit] {\n    runner.feed(code.describe(ghost_edits), std.codec.of())\n}\n\nfn edit_feed() -> runner.Feed[Tables, (), (), Edit] {",
+        )
+        .replace(
+            "runner.emit(mut tx, edit_feed(), (), edit) ?=> |_| Store",
+            "runner.emit(mut tx, ghost_feed(), (), edit) ?=> |_| Store",
         );
-        assert!(doc.get("new_value").is_none(), "{doc}");
-        assert!(doc.get("diff").is_none(), "{doc}");
-        assert!(
-            doc["diagnostics"]
-                .as_array()
-                .is_some_and(|d| d.iter().any(|d| {
-                    d["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains("event-emitting writer"))
-                })),
-            "{doc}"
-        );
-        assert_eq!(ring(), before, "replay touched the call ring");
-    }
+    assert_ne!(undeclared, original_source);
+    fs::write(&main_path, &undeclared).unwrap();
+    wait_edit();
+    let (undec_code, undec_doc) = replay_once();
+    assert_eq!(undec_code, Some(1), "{undec_doc}");
+    assert!(undec_doc.get("new_value").is_none(), "{undec_doc}");
+    assert!(undec_doc.get("diff").is_none(), "{undec_doc}");
+    assert!(undec_doc.get("events").is_none(), "{undec_doc}");
+    assert!(
+        undec_doc["causes"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|m| {
+                m.as_str()
+                    .is_some_and(|s| s.contains("replay event feed undeclared"))
+            })),
+        "{undec_doc}"
+    );
+
+    assert_eq!(ring(), before, "replay touched the call ring");
+    assert_eq!(live_notes(), notes_before, "replay mutated live notes");
     dev.stop();
 }

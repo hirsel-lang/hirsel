@@ -2,7 +2,9 @@ use super::super::{fallback_sources, sources};
 use super::{IO_WAIT, State, at_socket, edit, eval_control, socket_path};
 use crate::eval::{
     EvalDiagnostic, EvalHistory, EvalReceipt, EvalReplaySpec, EvalWireRequest, OverlayDiffEntry,
+    ReplayEventEntry,
 };
+use crate::launcher::session::EVENT_META_BYTES_MAX;
 use crate::request::launch::dev::calls::{CallRecord, format_call_line, read_persisted_calls};
 use hirsel_cli_launcher::operator_cli::wait::Wait;
 use hirsel_cli_output::Failure;
@@ -14,7 +16,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::atomic::AtomicUsize,
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -58,6 +60,8 @@ pub(crate) struct ReplayWireReply {
     pub(crate) new_json: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) diff: Vec<OverlayDiffEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) events: Vec<ReplayEventEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) refused: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -102,6 +106,7 @@ fn refused_reply(
         new_value: None,
         new_json: None,
         diff: Vec::new(),
+        events: Vec::new(),
         refused: Some(reason),
         diagnostics: Vec::new(),
         causes: Vec::new(),
@@ -155,6 +160,111 @@ fn serve_replay(mut peer: UnixStream, state: &State, body: &[u8]) -> io::Result<
     let reply = execute_replay(state, &req);
     serde_json::to_writer(&mut peer, &reply)?;
     Ok(())
+}
+
+fn project_edit_stamp(project: &Path) -> String {
+    let files = sources(project)
+        .map(|s| s.files)
+        .unwrap_or_else(|_| fallback_sources(project));
+    edit(&files)
+}
+
+pub(crate) fn validate_event_meta_reply(raw: &[u8]) -> Result<u64, String> {
+    let mut at = 0usize;
+    let take_u32 = |at: &mut usize| -> Result<u32, String> {
+        let bytes: [u8; 4] = raw
+            .get(*at..*at + 4)
+            .ok_or_else(|| "malformed serving Place event metadata".to_owned())?
+            .try_into()
+            .map_err(|_| "malformed serving Place event metadata".to_owned())?;
+        *at += 4;
+        Ok(u32::from_le_bytes(bytes))
+    };
+    let take_u64 = |at: &mut usize| -> Result<u64, String> {
+        let bytes: [u8; 8] = raw
+            .get(*at..*at + 8)
+            .ok_or_else(|| "malformed serving Place event metadata".to_owned())?
+            .try_into()
+            .map_err(|_| "malformed serving Place event metadata".to_owned())?;
+        *at += 8;
+        Ok(u64::from_le_bytes(bytes))
+    };
+    let take_bytes = |at: &mut usize| -> Result<usize, String> {
+        let len = usize::try_from(take_u32(at)?)
+            .map_err(|_| "malformed serving Place event metadata".to_owned())?;
+        if raw.get(*at..*at + len).is_none() {
+            return Err("malformed serving Place event metadata".to_owned());
+        }
+        *at += len;
+        Ok(len)
+    };
+    match take_u32(&mut at)? {
+        0 => {
+            let activation = take_u64(&mut at)?;
+            let writer_count = take_u32(&mut at)?;
+            for _ in 0..writer_count {
+                take_bytes(&mut at)?;
+                let _number = take_u32(&mut at)?;
+                let recovery = take_u32(&mut at)?;
+                if recovery > 2 {
+                    return Err("malformed serving Place event metadata".to_owned());
+                }
+                let _count = take_u32(&mut at)?;
+                let _byte_count = take_u64(&mut at)?;
+            }
+            let feed_count = take_u32(&mut at)?;
+            for _ in 0..feed_count {
+                take_bytes(&mut at)?;
+                let _number = take_u32(&mut at)?;
+                take_bytes(&mut at)?;
+            }
+            if at != raw.len() {
+                return Err("malformed serving Place event metadata".to_owned());
+            }
+            Ok(activation)
+        }
+        1 => {
+            let reason = match take_u32(&mut at)? {
+                0 => "serving Place denied event metadata request".to_owned(),
+                1 => {
+                    let activation = take_u64(&mut at)?;
+                    format!(
+                        "serving Place is in cutover or switched activation (activation {activation}); retry replay"
+                    )
+                }
+                2 => {
+                    let needed = take_u64(&mut at)?;
+                    let allowed = take_u64(&mut at)?;
+                    format!(
+                        "serving Place event metadata ({needed} bytes) exceeds limit ({allowed} bytes)"
+                    )
+                }
+                3 => "serving Place is busy and could not serve event metadata".to_owned(),
+                _ => return Err("malformed serving Place event metadata".to_owned()),
+            };
+            if at != raw.len() {
+                return Err("malformed serving Place event metadata".to_owned());
+            }
+            Err(reason)
+        }
+        _ => Err("malformed serving Place event metadata".to_owned()),
+    }
+}
+
+fn fetch_event_meta(state: &State, want: u64) -> Result<(u64, Vec<u8>), String> {
+    let endpoint = state.desk.lock().unwrap().clone();
+    let Some(endpoint) = endpoint else {
+        return Err(
+            "replaying an event-emitting writer needs a serving Place for registered event limits and feeds"
+                .to_owned(),
+        );
+    };
+    let ask = state.desk_ask.fetch_add(1, Ordering::Relaxed) + 1;
+    let raw = endpoint
+        .event_meta(ask, want, EVENT_META_BYTES_MAX, IO_WAIT)
+        .map_err(|why| format!("could not read serving Place event metadata: {why}"))?;
+    let activation = validate_event_meta_reply(&raw)?;
+    Ok((activation, raw))
 }
 
 fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
@@ -264,6 +374,18 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
             })
         }
     };
+    let project_path = Path::new(&req.project);
+    let before_edit = project_edit_stamp(project_path);
+    let event_meta = if record.entry_kind == "Transact" {
+        Some(fetch_event_meta(state, 0))
+    } else {
+        None
+    };
+    let (event_meta_hex, event_meta_error, event_meta_activation) = match event_meta {
+        Some(Ok((activation, raw))) => (Some(hex::encode(&raw)), None, Some(activation)),
+        Some(Err(why)) => (None, Some(why), None),
+        None => (None, None, None),
+    };
     eval_req.replay = Some(EvalReplaySpec {
         entry_path: record.entry_path.clone(),
         entry_kind: record.entry_kind.clone(),
@@ -271,6 +393,8 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
         caller_issuer: record.caller_issuer,
         caller_subject_hex: record.caller_subject_hex.clone(),
         history,
+        event_meta_hex,
+        event_meta_error,
     });
     let eval_reply = eval_control::eval_on_worker(state, eval_req);
     if let Some(lease) = &lease
@@ -281,6 +405,18 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
         let why = "the Store was restored or reset while the replay ran; its result is discarded"
             .to_owned();
         return refused_reply(mode, Some(&record), requested_head, old_outcome, why);
+    }
+    if eval_reply.exit_code == 0 {
+        if project_edit_stamp(project_path) != before_edit {
+            let why = "the source changed while the replay ran; rerun to replay against a consistent generation"
+                .to_owned();
+            return refused_reply(mode, Some(&record), requested_head, old_outcome, why);
+        }
+        if let Some(activation) = event_meta_activation
+            && let Err(why) = fetch_event_meta(state, activation)
+        {
+            return refused_reply(mode, Some(&record), requested_head, old_outcome, why);
+        }
     }
     let effective_head = lease.as_ref().map(|lease| lease.image().head());
     drop(lease);
@@ -297,6 +433,7 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
         new_value: eval_reply.value,
         new_json: eval_reply.json,
         diff: eval_reply.diff,
+        events: eval_reply.events,
         refused: None,
         diagnostics: eval_reply.diagnostics,
         causes: eval_reply.causes,
@@ -437,10 +574,13 @@ fn render_replay(reply: &ReplayWireReply, machine: bool) -> io::Result<()> {
         head(reply.requested_head),
         head(reply.effective_head)
     );
-    if !reply.diagnostics.is_empty() {
+    if !reply.diagnostics.is_empty() || (reply.exit_code != 0 && !reply.causes.is_empty()) {
         writeln!(out, "replay #{} {} {heads}", reply.seq, reply.entry_path)?;
         for d in &reply.diagnostics {
             writeln!(out, "error[{}]: {}", d.rule, d.message)?;
+        }
+        for cause in &reply.causes {
+            writeln!(out, "error[EVAL]: {cause}")?;
         }
         return out.flush();
     }
@@ -481,6 +621,13 @@ fn render_replay(reply: &ReplayWireReply, machine: bool) -> io::Result<()> {
             )?,
             _ => {}
         }
+    }
+    for event in &reply.events {
+        writeln!(
+            out,
+            "  ! event feed#{} topic={} payload={} ({}B)",
+            event.feed_id, event.topic_hex, event.payload_hex, event.payload_bytes
+        )?;
     }
     out.flush()
 }

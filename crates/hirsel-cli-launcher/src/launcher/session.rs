@@ -59,6 +59,20 @@ pub enum CountWant {
     PoolsAtMost(u32),
 }
 
+pub const EVENT_META_BYTES_MAX: u64 = 1_048_576;
+
+pub(super) fn bounded_bytes(
+    r: &mut Reader<'_>,
+    max: usize,
+    msg: &'static str,
+) -> io::Result<Vec<u8>> {
+    let body = r.slice()?;
+    if body.len() > max {
+        return Err(malformed(msg));
+    }
+    Ok(body.to_vec())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostCommand {
     Export(Vec<u8>, bool),
@@ -108,6 +122,7 @@ pub enum HostCommand {
     ChildCall(ChildCall),
     FinishOwned(HubTicket, bool),
     HubLink(HubLink),
+    EventMeta(u64, DeskAsker, u64, u64),
     ExecutionReceipt(Vec<u8>),
     ExecutionPin(Vec<u8>),
     FrontCall(FrontCall),
@@ -246,6 +261,7 @@ pub enum HostReply {
     OwnedPin(HubTicket, PinResult),
     OwnedClosing(HubTicket),
     OwnedFinished(HubTicket, bool),
+    EventMeta(u64, Vec<u8>),
     History(u64, Vec<u8>),
     StageDeclined(StageDecline),
     StageRestart(String),

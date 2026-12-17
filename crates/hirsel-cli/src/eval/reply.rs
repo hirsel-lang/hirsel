@@ -22,6 +22,14 @@ pub(crate) struct OverlayDiffEntry {
     pub(crate) after_hex: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReplayEventEntry {
+    pub(crate) feed_id: u32,
+    pub(crate) topic_hex: String,
+    pub(crate) payload_hex: String,
+    pub(crate) payload_bytes: usize,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct EvalReceipt {
     pub(crate) status: String,
@@ -54,6 +62,8 @@ pub(crate) struct EvalWireReply {
     pub(crate) trace: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) diff: Vec<OverlayDiffEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) events: Vec<ReplayEventEntry>,
     pub(crate) receipt: EvalReceipt,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) desk_head: Option<u64>,

@@ -241,7 +241,8 @@ def exercise_workers(observe, compare):
             + b"\0" + words(0, 0, 0) + tags(1, 2, 3, 4) + bytes(2) + words(5))
     compare("doc_examples", b"\0" + words(1, 1) + fields(b"module") + b"\1" + fields(b"foo.hirsel") + b"\0")
     compare("eval_replay", fields(b"app@1/math/double", b"Compute", b"01ff") + b"\0" + fields(b"")
-            + b"\0" + fields(b"__hirsel_eval_entry", b"__hirsel_eval_sink") + b"\0" + words(0))
+            + b"\0" + fields(b"__hirsel_eval_entry", b"__hirsel_eval_sink") + b"\0" + words(0)
+            + fields(b"__hirsel_eval_event_sink") + b"\0" + fields(b""))
 
     observe(b"\0" + fields(b"build") + b"\1", b"\1", "remote_build_plan")
     compare("remote_build_plan", b"\3\1" + fields(b"https://example.test") + words(1) + fields(b"A1" * 32))

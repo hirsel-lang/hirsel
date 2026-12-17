@@ -1,8 +1,8 @@
-use super::OverlayDiffEntry;
 use super::desk::{
     Collection, DeskReply, DeskRequest, DeskWriteOp, Form, KeyBound, PageLimits, Row, State,
     decode, encode,
 };
+use super::{OverlayDiffEntry, ReplayEventEntry};
 use crate::launcher::session::DeskTarget;
 use hirsel_core_eval::PureStop;
 use hirsel_core_eval::eval_host::{EvalHost, EvalHostCall, EvalHostResult};
@@ -659,7 +659,9 @@ impl<'a> DeskState<'a> {
 
 pub(crate) struct DeskHost<'a> {
     pub(crate) sink_def: DefPath,
+    pub(crate) event_sink_def: Option<DefPath>,
     pub(crate) captured: Option<(String, Value)>,
+    pub(crate) events: Vec<ReplayEventEntry>,
     pub(crate) desk: Option<DeskState<'a>>,
 }
 
@@ -667,23 +669,56 @@ impl<'a> DeskHost<'a> {
     pub(crate) fn pure(sink_def: DefPath) -> Self {
         Self {
             sink_def,
+            event_sink_def: None,
             captured: None,
+            events: Vec::new(),
             desk: None,
         }
     }
 
-    pub(crate) fn with_desk(sink_def: DefPath, desk: DeskState<'a>) -> Self {
+    pub(crate) fn with_desk(
+        sink_def: DefPath,
+        event_sink_def: Option<DefPath>,
+        desk: DeskState<'a>,
+    ) -> Self {
         Self {
             sink_def,
+            event_sink_def,
             captured: None,
+            events: Vec::new(),
             desk: Some(desk),
         }
     }
 }
 
+fn decode_replay_event_frame(frame: &[u8]) -> Option<ReplayEventEntry> {
+    let mut at = 0usize;
+    let take_u64 = |at: &mut usize| -> Option<u64> {
+        let bytes: [u8; 8] = frame.get(*at..*at + 8)?.try_into().ok()?;
+        *at += 8;
+        Some(u64::from_le_bytes(bytes))
+    };
+    let feed_id = u32::try_from(take_u64(&mut at)?).ok()?;
+    let topic_len = usize::try_from(take_u64(&mut at)?).ok()?;
+    let topic = frame.get(at..at + topic_len)?;
+    at += topic_len;
+    let payload_len = usize::try_from(take_u64(&mut at)?).ok()?;
+    let payload = frame.get(at..at + payload_len)?;
+    at += payload_len;
+    if at != frame.len() {
+        return None;
+    }
+    Some(ReplayEventEntry {
+        feed_id,
+        topic_hex: hex::encode(topic),
+        payload_hex: hex::encode(payload),
+        payload_bytes: payload.len(),
+    })
+}
+
 impl EvalHost for DeskHost<'_> {
     fn handles(&self, def: &DefPath) -> bool {
-        if *def == self.sink_def {
+        if *def == self.sink_def || self.event_sink_def.as_ref() == Some(def) {
             return true;
         }
         if self.desk.is_none() {
@@ -702,6 +737,13 @@ impl EvalHost for DeskHost<'_> {
             let json = render_json(&show, base, &mem);
             self.captured = Some((text, json));
             return Ok((EvalHostResult::Unit, 0));
+        }
+        if self.event_sink_def.as_ref() == Some(call.def) {
+            let frame = call.read_bytes(0).ok_or(PureStop::WorldOperation)?;
+            let entry = decode_replay_event_frame(&frame).ok_or(PureStop::WorldOperation)?;
+            let steps = 1u64.saturating_add(frame.len() as u64);
+            self.events.push(entry);
+            return Ok((EvalHostResult::Unit, steps));
         }
         let def_name = call.def.to_string();
         if def_name == DESK_EXCHANGE_DEF {

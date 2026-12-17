@@ -248,11 +248,84 @@ fn host_command_desk_timeline_and_at_round_trip() {
             DeskTarget::DiffBase,
             b"get".to_vec(),
         ),
+        HostCommand::EventMeta(1, DeskAsker::Operator, 2, 3),
     ] {
         let encoded = cmd.encode();
         let decoded = HostCommand::decode(&encoded).unwrap();
         assert_eq!(decoded, cmd);
     }
+
+    let event_meta_cmd = HostCommand::EventMeta(1, DeskAsker::Operator, 2, 3).encode();
+    assert_eq!(
+        event_meta_cmd,
+        [
+            0x1eu8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0,
+            0, 0, 0, 0, 0,
+        ]
+    );
+    let event_meta_reply = HostReply::EventMeta(7, vec![0xab]).encode();
+    assert_eq!(
+        event_meta_reply,
+        [0x26u8, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0xab]
+    );
+    assert_eq!(
+        HostReply::decode(&event_meta_reply).unwrap(),
+        HostReply::EventMeta(7, vec![0xab])
+    );
+
+    let mut valid_meta = Vec::new();
+    valid_meta.extend_from_slice(&0u32.to_le_bytes()); // MetaRead
+    valid_meta.extend_from_slice(&42u64.to_le_bytes()); // activation
+    valid_meta.extend_from_slice(&1u32.to_le_bytes()); // 1 writer
+    valid_meta.extend_from_slice(&2u32.to_le_bytes());
+    valid_meta.extend_from_slice(b"w1");
+    valid_meta.extend_from_slice(&0u32.to_le_bytes()); // number
+    valid_meta.extend_from_slice(&0u32.to_le_bytes()); // Recovered
+    valid_meta.extend_from_slice(&1u32.to_le_bytes()); // count
+    valid_meta.extend_from_slice(&32768u64.to_le_bytes()); // byte_count
+    valid_meta.extend_from_slice(&1u32.to_le_bytes()); // 1 feed
+    valid_meta.extend_from_slice(&2u32.to_le_bytes());
+    valid_meta.extend_from_slice(b"f1");
+    valid_meta.extend_from_slice(&1u32.to_le_bytes()); // number
+    valid_meta.extend_from_slice(&2u32.to_le_bytes());
+    valid_meta.extend_from_slice(b"s1");
+    assert_eq!(
+        super::calls_control::validate_event_meta_reply(&valid_meta),
+        Ok(42)
+    );
+
+    let mut trailing = valid_meta.clone();
+    trailing.push(0);
+    assert!(super::calls_control::validate_event_meta_reply(&trailing).is_err());
+    assert!(super::calls_control::validate_event_meta_reply(&[]).is_err());
+
+    let denied = [1u32.to_le_bytes(), 0u32.to_le_bytes()].concat();
+    assert!(
+        super::calls_control::validate_event_meta_reply(&denied)
+            .unwrap_err()
+            .contains("denied")
+    );
+    let mut cutover = [1u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
+    cutover.extend_from_slice(&9u64.to_le_bytes());
+    assert!(
+        super::calls_control::validate_event_meta_reply(&cutover)
+            .unwrap_err()
+            .contains("cutover")
+    );
+    let mut cap = [1u32.to_le_bytes(), 2u32.to_le_bytes()].concat();
+    cap.extend_from_slice(&200u64.to_le_bytes());
+    cap.extend_from_slice(&100u64.to_le_bytes());
+    assert!(
+        super::calls_control::validate_event_meta_reply(&cap)
+            .unwrap_err()
+            .contains("exceeds limit")
+    );
+    let busy = [1u32.to_le_bytes(), 3u32.to_le_bytes()].concat();
+    assert!(
+        super::calls_control::validate_event_meta_reply(&busy)
+            .unwrap_err()
+            .contains("busy")
+    );
 }
 
 #[test]

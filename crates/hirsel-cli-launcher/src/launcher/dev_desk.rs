@@ -49,6 +49,54 @@ impl DeskEndpoint {
             }
         }
     }
+
+    pub fn event_meta(
+        &self,
+        ask: u64,
+        want: u64,
+        most: u64,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Dedicated(endpoint) => event_meta_child(endpoint, ask, want, most, timeout),
+            Self::Packed(requests) => {
+                let (reply, answer) = mpsc::channel();
+                let deadline = Instant::now() + timeout;
+                let mut call = DeskCall {
+                    ask,
+                    command: HostCommand::EventMeta(ask, DeskAsker::Operator, want, most),
+                    deadline,
+                    reply,
+                };
+                loop {
+                    match requests.try_send(call) {
+                        Ok(()) => break,
+                        Err(TrySendError::Disconnected(_)) => {
+                            return Err("Conflict: dev Place stopped".to_owned());
+                        }
+                        Err(TrySendError::Full(returned)) => {
+                            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                                return Err("Busy: a dev desk call is queued".to_owned());
+                            };
+                            call = returned;
+                            std::thread::sleep(Duration::from_millis(5).min(left));
+                        }
+                    }
+                }
+                let (_, body) = answer
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|error| match error {
+                        mpsc::RecvTimeoutError::Timeout => {
+                            "Busy: dev Place event metadata reply timed out".to_owned()
+                        }
+                        mpsc::RecvTimeoutError::Disconnected => {
+                            "Conflict: dev Place stopped".to_owned()
+                        }
+                    })??;
+                Ok(body)
+            }
+        }
+    }
 }
 
 pub(crate) struct DeskCall {
@@ -227,4 +275,65 @@ fn exchange_child(
         );
     }
     Err("Busy: dev Place desk reply timed out".to_owned())
+}
+
+fn event_meta_child(
+    endpoint: &Arc<Mutex<Option<DevEndpoint>>>,
+    ask: u64,
+    want: u64,
+    most: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let mut guard = endpoint
+        .lock()
+        .map_err(|_| "Conflict: dev desk endpoint poisoned".to_owned())?;
+    let Some(conn) = guard.as_mut() else {
+        return Err("Conflict: no serving Place in dev session".to_owned());
+    };
+    if conn.closed {
+        return Err("Conflict: dev Place stopped".to_owned());
+    }
+    let deadline = Instant::now() + timeout;
+    let send = (|| -> io::Result<()> {
+        conn.stream.set_nonblocking(false)?;
+        hirsel_host_tools::socket_option(conn.stream.set_write_timeout(Some(timeout)))?;
+        write_frame(
+            &mut conn.stream,
+            &HostCommand::EventMeta(ask, DeskAsker::Operator, want, most),
+        )?;
+        conn.stream.set_nonblocking(true)?;
+        Ok(())
+    })();
+    if let Err(error) = send {
+        let _ = conn.stream.set_nonblocking(true);
+        return Err(format!("Conflict: dev event metadata send failed: {error}"));
+    }
+    while Instant::now() < deadline {
+        conn.fill();
+        while let Some(raw) = conn.frame() {
+            match HostReply::decode(&raw) {
+                Ok(HostReply::EventMeta(got_ask, body)) if got_ask == ask => {
+                    return Ok(body);
+                }
+                Ok(HostReply::History(ask, body)) => {
+                    if let Some(route) = &mut conn.history {
+                        route.answer(ask, &body);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Err(format!(
+                        "Conflict: malformed dev event metadata reply: {error}"
+                    ));
+                }
+            }
+        }
+        if conn.closed {
+            return Err("Conflict: dev Place stopped".to_owned());
+        }
+        std::thread::sleep(
+            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    Err("Busy: dev Place event metadata reply timed out".to_owned())
 }

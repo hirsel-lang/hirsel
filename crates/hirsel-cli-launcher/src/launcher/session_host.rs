@@ -1,11 +1,9 @@
 use super::mode::{get_horizon, get_recipe, put_horizon, put_recipe};
 use super::{
-    AwakeWhy, ChildAnswer, ChildFill, CutoverAnswer, Handed, HostCommand, HostReply,
-    InstallRefusal, Origin, PlaceReady, Reader, ResolvedRoom, Wire, Writer, malformed,
-};
-use super::{
-    ChildCall, ClassCountKey, CountWant, FrontCall, FrontPolicyCut, HubCall, HubLink, HubTicket,
-    OwnerStamp, PinResult,
+    AwakeWhy, ChildAnswer, ChildCall, ChildFill, ClassCountKey, CountWant, CutoverAnswer,
+    EVENT_META_BYTES_MAX, FrontCall, FrontPolicyCut, Handed, HostCommand, HostReply, HubCall,
+    HubLink, HubTicket, InstallRefusal, Origin, OwnerStamp, PinResult, PlaceReady, Reader,
+    ResolvedRoom, Wire, Writer, malformed,
 };
 use std::io;
 
@@ -399,6 +397,13 @@ impl Wire for HostCommand {
                 w.u32(29);
                 link.put(w);
             }
+            Self::EventMeta(ask, asker, want, most) => {
+                w.u32(30);
+                w.u64(*ask);
+                asker.put(w);
+                w.u64(*want);
+                w.u64(*most);
+            }
             Self::CallCancel(ticket) => {
                 w.u32(23);
                 ticket.put(w);
@@ -513,6 +518,7 @@ impl Wire for HostCommand {
             34 => Self::FrontDelivery(r.u64()?, HubTicket::get(r)?, r.u64()?, r.bytes()?),
             22 => Self::HubCall(HubCall::get(r)?),
             29 => Self::HubLink(HubLink::get(r)?),
+            30 => Self::EventMeta(r.u64()?, DeskAsker::get(r)?, r.u64()?, r.u64()?),
             23 => Self::CallCancel(HubTicket::get(r)?),
             25 => Self::ForkStatus(r.string()?, r.u64()?, r.bytes()?, r.u64()?, r.u64()?),
             24 => Self::FenceForkCapture(r.u64()?, r.u64()?, fork_attempt(r)?),
@@ -754,22 +760,12 @@ impl Wire for HostReply {
                 w.u64(note.read_bytes);
                 w.bool(note.refused);
             }
-            Self::Rows(body) => {
-                w.u32(18);
-                w.bytes(body);
-            }
+            Self::Rows(body) => (w.u32(18), w.bytes(body)).1,
             Self::Staged(version, describe) => (w.u32(17), w.u64(*version), w.bytes(describe)).2,
-            Self::Cutover(attempt, answer) => {
-                w.u32(20);
-                w.bytes(attempt);
-                answer.put(w);
-            }
+            Self::Cutover(attempt, answer) => (w.u32(20), w.bytes(attempt), answer.put(w)).2,
             Self::Drained => w.u32(21),
             Self::Published => w.u32(22),
-            Self::Held(held) => {
-                w.u32(23);
-                w.bool(*held);
-            }
+            Self::Held(held) => (w.u32(23), w.bool(*held)).1,
             Self::Owed(bytes) => (w.u32(24), w.bytes(bytes)).1,
             Self::Child(place_key, ask, answer) => {
                 w.u32(25);
@@ -777,14 +773,8 @@ impl Wire for HostReply {
                 w.u64(*ask);
                 answer.put(w);
             }
-            Self::Awake(why) => {
-                w.u32(26);
-                why.put(w);
-            }
-            Self::HorizonTimeAsk(ask) => {
-                w.u32(27);
-                w.u64(*ask);
-            }
+            Self::Awake(why) => (w.u32(26), why.put(w)).1,
+            Self::HorizonTimeAsk(ask) => (w.u32(27), w.u64(*ask)).1,
             Self::RegistryCounts(ask, found) => {
                 w.u32(29);
                 w.bytes(ask);
@@ -843,6 +833,7 @@ impl Wire for HostReply {
                 ticket.put(w);
                 w.bool(*released);
             }
+            Self::EventMeta(ask, body) => (w.u32(38), w.u64(*ask), w.bytes(body)).2,
             Self::ForkRefused(attempt, reason) => {
                 w.u32(33);
                 w.bytes(attempt);
@@ -971,14 +962,22 @@ impl Wire for HostReply {
             35 => Self::OwnedPin(HubTicket::get(r)?, PinResult::get(r)?),
             36 => Self::OwnedClosing(HubTicket::get(r)?),
             37 => Self::OwnedFinished(HubTicket::get(r)?, r.bool()?),
-            39 => {
-                let ask = r.u64()?;
-                let body = r.slice()?;
-                if body.len() > super::super::dev::history::MAX_RESPONSE {
-                    return Err(malformed("history reply too large"));
-                }
-                Self::History(ask, body.to_vec())
-            }
+            38 => Self::EventMeta(
+                r.u64()?,
+                super::bounded_bytes(
+                    r,
+                    EVENT_META_BYTES_MAX as usize,
+                    "event meta reply too large",
+                )?,
+            ),
+            39 => Self::History(
+                r.u64()?,
+                super::bounded_bytes(
+                    r,
+                    super::super::dev::history::MAX_RESPONSE,
+                    "history reply too large",
+                )?,
+            ),
             40 => Self::StageDeclined(super::StageDecline::get(r)?),
             0x8000_0001 => Self::StageRestart(r.string()?),
             _ => return Err(malformed("host reply tag")),
