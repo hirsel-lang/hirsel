@@ -18,6 +18,60 @@ fn identity_unavailable() {
 
 #[test]
 fn artifact_identity_and_embedder_inputs_are_owned() {
+    let names = [
+        "read_link_data",
+        "classify_executable",
+        "create_executable",
+        "create_link",
+    ];
+    for mask in 0u8..16 {
+        let selected = names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| (mask & (1 << i) != 0).then_some(*name))
+            .collect::<Vec<_>>();
+        for read_only in [false, true] {
+            let slot = dir_view_slot("a:b", read_only, &selected);
+            if read_only && mask > 3 {
+                assert_eq!(slot.unwrap_err(), "read-only DirView cannot grant creation");
+                continue;
+            }
+            let slot = slot.unwrap();
+            let mode = if read_only { "ro" } else { "rw" };
+            assert_eq!(slot, format!("\0view:{mode}:{}:a:b", selected.join(",")));
+            let (root, ro, rights) = dir_view_slot_parts(&slot).unwrap().unwrap();
+            assert_eq!((root, ro, rights.bits()), ("a:b", read_only, mask));
+        }
+    }
+    for slot in [
+        "dir",
+        "\0ro:dir",
+        "\0ro:\0install:x",
+        SIM_DIR_SLOT,
+        SIM_FS_SLOT,
+        INHERITED_SLOT,
+    ] {
+        assert_eq!(dir_view_slot_parts(slot), Ok(None));
+    }
+    for slot in [
+        "\0view:",
+        "\0view:rw:a:x",
+        "\0view:rw::",
+        "\0view:rw::a\0b",
+        "\0view:ro:create_link:x",
+        "\0view:rw:create_link,create_link:x",
+    ] {
+        assert!(dir_view_slot_parts(slot).is_err());
+    }
+    for name in ["", "create_link,read_link_data", "create_link:other"] {
+        assert!(dir_view_slot("root", false, &[name]).is_err());
+    }
+    let view = dir_view_slot("a:b", true, &["classify_executable", "read_link_data"]).unwrap();
+    assert_eq!(
+        DirViewAudit::from_slot(3, &view).unwrap().to_string(),
+        r#"Dir[3] DirView(path: "a:b", read_only: true, rights: [classify_executable,read_link_data])"#
+    );
+
     let path = std::env::temp_dir().join(format!("hirsel-launch-image-{}", std::process::id()));
     std::fs::write(&path, b"abc").unwrap();
     let launch = Metadata::artifact(&path, "target", 419, true);

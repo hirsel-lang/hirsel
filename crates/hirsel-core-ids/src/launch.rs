@@ -83,6 +83,8 @@ macro_rules! grant_kinds {
 
 include!(concat!(env!("OUT_DIR"), "/grant_kinds.rs"));
 
+mod dir_view;
+pub use dir_view::{DIR_VIEW_PREFIX, DirViewAudit, dir_view_slot, dir_view_slot_parts};
 mod installed;
 pub use installed::{
     INSTALLED_DIR_MARKER, installed_dir_path, installed_dir_slot, installed_path_problem,
