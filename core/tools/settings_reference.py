@@ -17,7 +17,10 @@ PROBE = """pub fn main(out: Stdout) -> Result[(), Exit] waits {
 }
 """
 
+FLEET_SETTINGS = "compiler/hirsel-guest-eval/fleet_settings.hirsel"
+
 DECLARATIONS = (
+    FLEET_SETTINGS,
     "core/programs/fleet/compute_links.hirsel", "core/programs/fleet/links.hirsel",
     "core/programs/platform/local-shards.hirsel", "core/programs/platform/local.hirsel",
     "core/programs/registry_policy/policy-schema.hirsel", "core/programs/runner/runner-place-http.hirsel",
@@ -30,7 +33,7 @@ DECLARATIONS = (
     "crates/hirsel-config-schema/schemas/product_v1.hirsel", "crates/hirsel-core-ids/src/foreign_settings.rs",
     "crates/hirsel-core-ids/src/prof_settings.rs", "crates/hirsel-core-layout/src/stack.rs",
     "crates/hirsel-rt-reactor/src/udp/send.rs", "crates/hirsel-sdk/src/swift/EmbeddedPlace.swift",
-    "crates/hirsel-sdk/client/client-api.ts", "crates/hirsel-cli-launcher/src/operator_cli/fleet_settings.rs",
+    "crates/hirsel-sdk/client/client-api.ts",
 )
 
 
@@ -320,12 +323,15 @@ def network_reference():
 
 
 def fleet_bucket_reference():
-    source = declaration("crates/hirsel-cli-launcher/src/operator_cli/fleet_settings.rs")
+    source = declaration(FLEET_SETTINGS)
     rows = []
-    for key, name, prose in re.findall(
-            r'\(\s*"((?:fleet\.(?:bucket|place|control|horizon|score)|place\.move)\.\w+)",\s*"(\w*)",\s*"((?:[^"\\]|\\.)*)",\s*\)', source):
+    for docs, name, key in re.findall(
+            r'((?:^/// .+\n)*)^const (HIRSEL_\w+): String = "([\w.]+)"$', source, re.M):
+        if not docs:
+            raise ValueError(f"undocumented setting {name} in {FLEET_SETTINGS}")
+        prose = " ".join(line[4:] for line in docs.splitlines())
         owner = "The Fleet controller"
-        kind, origin = ("String", f" The launcher reads it from its `{name}`.") if name else ("Secret", "")
+        kind = "String"
         given = "from the bucket rights the launcher gives it"
         if key.startswith("place.move."):
             kind, given = "u64", "from the argument the launcher gives it"
@@ -336,9 +342,9 @@ def fleet_bucket_reference():
         anchor = key.replace("_", "-").replace(".", "-")
         rows.append(f'\n<a id="{anchor}"></a>\n\n## `{key}`\n\n'
                     f'{owner} binds this `{kind}` at start, {given}. '
-                    f'{prose.replace(chr(92) + chr(34), chr(34))}{origin}\n')
+                    f'{prose} The launcher reads it from its `{name}`.\n')
     if len(rows) != 17:
-        raise ValueError("expected 15 Fleet settings and two move limits in fleet_settings.rs")
+        raise ValueError(f"{FLEET_SETTINGS}: expected 15 Fleet settings and two move limits, found {len(rows)} rows")
     return "".join(rows).encode()
 
 
@@ -358,9 +364,10 @@ def transport_references():
 
 
 def operator_reference(compiler, runtime):
-    return (generate(compiler, runtime) + store_reference() + store_tool_reference() + stack_reserve_reference()
-            + local_reference() + place_references()
-            + client_host_reference() + network_reference() + transport_references())
+    declarations = (store_reference() + store_tool_reference() + stack_reserve_reference()
+                    + local_reference() + place_references()
+                    + client_host_reference() + network_reference() + transport_references())
+    return generate(compiler, runtime) + declarations
 
 
 def main():

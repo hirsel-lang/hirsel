@@ -492,6 +492,21 @@ class GateSelection(Fixture):
                 else:
                     self.write(file, previous)
 
+    def test_changed_compiler_declaration_checks_operator_reference(self):
+        source = 'compiler/hirsel-guest-eval/fleet_settings.hirsel'
+        reference = SimpleNamespace(DECLARATIONS=(source,), operator_inputs=lambda: [source])
+        self.write('core/tools/settings_reference.py', '''import sys
+if 'operator' in sys.argv and '--check' in sys.argv:
+    sys.exit(7)
+''')
+        self.git('commit', '-qam', 'operator check')
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        with patch.dict(sys.modules, {'settings_reference': reference}):
+            self.write('compiler/hirsel-guest-eval/other.hirsel', '')
+            self.assertEqual(self.run_ci('--changed'), 0)
+            self.write(source, '')
+            self.assertEqual(self.run_ci('--changed'), 7)
+
     def test_full_ci_runs_every_gate_and_builds_the_compiler_once(self):
         self.write('docs/operator-settings.md', 'Settings\n')
         with patch.object(ci_gates, 'check_ci_reach', return_value=True) as reach:

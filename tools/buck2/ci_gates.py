@@ -153,7 +153,7 @@ def check_cases(cases):
 def settings_selection(paths):
     launch = any(under(path, *LAUNCH_SETTINGS_PATHS, 'crates/hirsel-config-schema') for path in paths)
     operator_candidates = ('core/core', 'core/std', 'core/programs', 'core/vendor', 'core/tools',
-                           'crates', 'docs/operator-settings.md')
+                           'compiler', 'crates', 'docs/operator-settings.md')
     if not any(under(path, *operator_candidates) for path in paths):
         return launch, False
     sys.path.insert(0, str(ROOT / 'core/tools'))
