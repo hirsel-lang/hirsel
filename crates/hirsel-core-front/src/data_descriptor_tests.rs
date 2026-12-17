@@ -16,7 +16,7 @@ fn compiler_and_bootstrap_descriptors_agree() {
             .push(descriptor);
     }
     for (module, embedded) in roots {
-        let source = match hirsel_config_schema::schema_sources(module) {
+        let source = match hirsel_config_schema_sources::schema_sources(module) {
             Some(files) => files
                 .iter()
                 .map(|&(_, text)| text)

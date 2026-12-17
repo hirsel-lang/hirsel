@@ -27,7 +27,6 @@ fn main() {
         .flatten()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
-    let mut sources = String::new();
     for &(module, roots, with_grants) in MODULES {
         let files: Vec<PathBuf> = parts(module, with_grants)
             .iter()
@@ -37,19 +36,6 @@ fn main() {
             .iter()
             .map(|file| fs::read_to_string(file).unwrap())
             .collect();
-        let rows: Vec<_> = files
-            .iter()
-            .enumerate()
-            .map(|(i, file)| {
-                let copy = format!("{module}.{i}.hirsel");
-                fs::copy(file, dir.join(&copy)).unwrap();
-                format!(
-                    "({:?},include_str!(concat!(env!(\"OUT_DIR\"),\"/{copy}\")))",
-                    file.file_name().unwrap().to_str().unwrap(),
-                )
-            })
-            .collect();
-        writeln!(sources, "{module:?}=>Some(&[{}]),", rows.join(",")).unwrap();
         writeln!(out, "pub mod {module} {{use super::*;").unwrap();
         if matches!(module, "host_v1" | "registry") {
             for decl in source
@@ -200,11 +186,6 @@ fn main() {
         out,
         "pub fn catalog() -> Vec<&'static Descriptor> {{ vec![{}] }}",
         catalog.join(",")
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "/// The schema files built-in `module` is joined from: each file's name and text.\npub fn schema_sources(module:&str)->Option<&'static [(&'static str,&'static str)]>{{match module{{{sources}_=>None}}}}"
     )
     .unwrap();
     if let Some(orphan) = shipped.first() {

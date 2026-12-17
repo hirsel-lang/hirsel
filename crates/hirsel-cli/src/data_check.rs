@@ -427,7 +427,7 @@ impl Sites {
         module: &str,
         directory: &Path,
     ) -> Option<(Self, Vec<(PathBuf, &'static str)>)> {
-        let files = hirsel_config_schema::schema_sources(module)?;
+        let files = hirsel_config_schema_sources::schema_sources(module)?;
         let mut sites = Self::default();
         let mut placed = Vec::new();
         for (name, text) in files {
