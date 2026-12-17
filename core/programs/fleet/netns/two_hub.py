@@ -186,11 +186,13 @@ def session(fixture):
         if phase == 'launch' and all(hub.values()) and client:
             for h, argv in hub.items():
                 fixture.spawn(h, argv)
+            observers.wake_holder(fixture)
             fixture.spawn('client', client)
         if phase == 'restart' and hub['hub-a']:
             fixture.record(phase, 'harness', observation=None, kind='process', outcome='stopped', attempt=None,
                            grant=None, host='hub-a', detail=dict(exit=stop(fixture.procs['hub-a'])))
             fixture.spawn('hub-a', hub['hub-a'])
+            observers.wake_holder(fixture)
         observe(fixture, phase)
     fixture.counters('collect')
 

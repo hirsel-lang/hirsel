@@ -1,13 +1,17 @@
 """Check the launch contract without starting a process or network namespace."""
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 import observers
+import two_hub
+import wake_holder
 
 
 class LaunchTest(unittest.TestCase):
@@ -21,6 +25,8 @@ class LaunchTest(unittest.TestCase):
         )
         for hub in self.ctx.hosts:
             (self.ctx.run / hub / 'state').mkdir(parents=True)
+        self.holder = self.ctx.run / 'hub-a/state/groups/holder'
+        self.holder.mkdir(parents=True)
         self.kit, self.client = root / 'kit', root / 'native client'
         inventory = b''
         for name in ('hirsel', 'libexec/hirsel/store_desk'):
@@ -33,7 +39,7 @@ class LaunchTest(unittest.TestCase):
         (root / 'receipt.json').write_text(json.dumps(dict(inventory_sha256=hashlib.sha256(inventory).hexdigest())))
         self.client.touch(mode=0o700)
         self.manifest = root / 'launch.json'
-        self.inputs = dict(kit=str(self.kit), client=str(self.client), group='group:holder@3', collection='effects')
+        self.inputs = dict(kit=str(self.kit), client=str(self.client), group='group:holder@1', collection='effects')
         self.manifest.write_text(json.dumps(self.inputs))
 
     def test_isolated_launch_and_restart(self):
@@ -53,8 +59,87 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(observers.client_argv(self.ctx), [self.client, '10.77.0.1:8443', '10.77.0.2:8443'])
         self.assertEqual(observers.hub_argv(self.ctx, 'hub-a'), first)
         self.assertEqual(self.ctx.holder_store, dict(kit=self.kit, state=self.ctx.run / 'hub-a/state',
-                                                    group='group:holder@3', collection='effects'))
+                                                    group='group:holder@1', collection='effects'))
         self.assertEqual(self.records, [])
+
+    def test_unstaged_holder_keeps_client_stopped(self):
+        self.holder.rmdir()
+        self.assertIsNone(observers.hub_argv(self.ctx, 'hub-a'))
+        self.assertIsNone(observers.client_argv(self.ctx))
+        self.assertFalse(hasattr(self.ctx, 'holder_store'))
+
+    def test_wrong_incarnation_or_effect_collection_refused(self):
+        for changed in [dict(group='group:holder@2'), dict(group='group:other@1'), dict(collection='decisions')]:
+            with self.subTest(changed=changed):
+                self.manifest.write_text(json.dumps(dict(self.inputs, **changed)))
+                with self.assertRaisesRegex(ValueError, 'pinned holder'):
+                    observers.hub_argv(self.ctx, 'hub-a')
+
+    def test_holder_wakes_before_client_and_on_restart(self):
+        events = []
+        self.ctx.procs = {'hub-a': object()}
+        self.ctx.spawn = lambda host, argv: events.append(host)
+
+        def execute(host, argv, timeout):
+            self.assertEqual(host, 'hub-a')
+            self.assertGreater(timeout, 0)
+            if argv[0] == sys.executable:
+                self.assertEqual(argv[1], '-I')
+                self.assertTrue(Path(argv[2]).is_file())
+                events.append('wake')
+                return SimpleNamespace(returncode=0, stdout='a' * 64 + '\n')
+            self.assertEqual(argv, [self.kit / 'hirsel', 'store', 'inspect', 'group:holder@1',
+                                    '--state', self.ctx.run / 'hub-a/state'])
+            events.append('inspect')
+            return SimpleNamespace(returncode=0, stdout='store ' + 'b' * 32 + ' head 1\n')
+
+        self.ctx.exec = execute
+        with patch.object(two_hub, 'observe'), patch.object(two_hub, 'stop', return_value=0):
+            self.ctx.counters = lambda phase: None
+            two_hub.session(self.ctx)
+        self.assertEqual(events, ['hub-a', 'hub-b', 'wake', 'inspect', 'client', 'hub-a', 'wake', 'inspect'])
+
+    def test_wake_requires_recovered_holder_entry(self):
+        def reply(value):
+            body = json.dumps(value).encode()
+            conn = Mock()
+            conn.makefile.return_value = BytesIO(
+                b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
+            return conn
+
+        entry = dict(kind='transact', recovery='recovered',
+                     identity=list(b'\x03local%2Fholder@1/main/apply_work(take Work)'))
+        for changed in [{}, dict(recovery='unrecovered'), dict(kind='query'),
+                        dict(identity=list(b'\x03local%2Fother@1/main/apply_work(take Work)'))]:
+            status = reply(dict(phase='ready', release='a' * 64))
+            manifest = reply(dict(entries=[dict(entry, **changed)]))
+            with self.subTest(changed=changed), patch('socket.create_connection', side_effect=[status, manifest]) as connect:
+                if changed:
+                    with self.assertRaisesRegex(RuntimeError, 'unexpected holder'):
+                        wake_holder.wake()
+                else:
+                    self.assertEqual(wake_holder.wake(), 'a' * 64)
+                self.assertEqual([call.args[0] for call in connect.call_args_list], [('127.0.0.1', 8081)] * 2)
+                self.assertIn(b'GET /hirsel/status ', status.sendall.call_args.args[0])
+                self.assertIn(b'GET /hirsel/manifest.json ', manifest.sendall.call_args.args[0])
+
+    def test_wake_failure_blocks_client_and_replacement_identity_is_refused(self):
+        self.ctx.spawn = Mock()
+        good = SimpleNamespace(returncode=0, stdout='a' * 64 + '\n')
+        failure = SimpleNamespace(returncode=1, stdout='')
+        desk = SimpleNamespace(returncode=0, stdout='store ' + 'b' * 32 + ' head 1\n')
+        for results in [[failure], [good, failure]]:
+            self.ctx.exec = Mock(side_effect=results)
+            with self.assertRaisesRegex(RuntimeError, 'holder'):
+                two_hub.session(self.ctx)
+            self.assertNotIn('client', [c.args[0] for c in self.ctx.spawn.call_args_list])
+        self.ctx.exec = Mock(side_effect=[good, desk, good, SimpleNamespace(
+            returncode=0, stdout='store ' + 'c' * 32 + ' head 1\n'),
+            SimpleNamespace(returncode=0, stdout='d' * 64 + '\n'), desk])
+        observers.wake_holder(self.ctx)
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, 'changed across restart'):
+                observers.wake_holder(self.ctx)
 
     def test_incomplete_fixture_is_open_for_every_process(self):
         (self.ctx.run / 'hub-b/state').rmdir()

@@ -7,7 +7,8 @@ grant, host and detail; the harness adds seq, t_ns, phase and source.
 two_hub.evaluate defines how decisions and deliveries are judged.
 
 Stage launch.json next to run/ with absolute kit and client paths, the pinned
-holder group (group:NAME@INCARNATION) and its effect collection. Both Hubs
+group:holder@1 and collection effects. Stage tools/tests/fixtures/fleet-holder
+with deploy.listen=127.0.0.1:8081 in run/hub-a/state before launch. Both Hubs
 reuse run/HOST/state. The native client takes hub-a and hub-b IP:port in order.
 """
 import json
@@ -43,12 +44,13 @@ def _launch_inputs(ctx):
     kit, client = Path(inputs['kit']), Path(inputs['client'])
     if not kit.is_absolute() or not client.is_absolute():
         raise ValueError('kit and native client paths must be absolute')
-    if not re.fullmatch(r'group:[^@]+@[1-9][0-9]*', inputs['group']) or inputs['collection'].startswith('-'):
+    if inputs['group'] != 'group:holder@1' or inputs['collection'] != 'effects':
         raise ValueError('expected a pinned holder group and effect collection')
     states = {hub: ctx.run / hub / 'state' for hub in HUBS}
-    if not all(state.is_dir() for state in states.values()):
+    holder = states['hub-a'] / 'groups/holder'
+    if not holder.is_dir() or not all(state.is_dir() for state in states.values()):
         return None
-    if any(state.resolve() != state for state in states.values()):
+    if any(path.resolve() != path for path in (*states.values(), holder)):
         raise ValueError('Hub state must be private to its run directory')
     for path in (kit / 'hirsel', client):
         if not path.is_file() or not os.access(path, os.X_OK):
@@ -79,6 +81,23 @@ def hub_argv(ctx, hub):
             kit / 'hirsel', 'dev', 'launcher', '--state', state,
             '--control', state / 'launcher.sock', '--operator-listen', state / 'operator.sock',
             '--set', f'host.fleet.listen={address}:7443', '--set', 'host.idle_ms=3600000']
+
+
+def wake_holder(ctx):
+    """Wait for the launched Place before client traffic or any post-restart observation."""
+    binding = ctx.holder_store
+    wake = ctx.exec('hub-a', [sys.executable, '-I', Path(__file__).with_name('wake_holder.py')], 45)
+    if wake.returncode or not re.fullmatch(r'[0-9a-f]{64}', wake.stdout.strip()):
+        raise RuntimeError(f'holder wake failed (exit {wake.returncode})')
+    desk = ctx.exec('hub-a', [binding['kit'] / 'hirsel', 'store', 'inspect', binding['group'],
+                              '--state', binding['state']], 10)
+    match = re.match(r'store ([0-9a-f]{32}) head [0-9]+(?:\n|$)', desk.stdout)
+    if desk.returncode or not match:
+        raise RuntimeError(f'holder Store unavailable (exit {desk.returncode})')
+    identity = wake.stdout.strip(), match[1]
+    if getattr(ctx, '_holder_identity', identity) != identity:
+        raise RuntimeError('holder release or Store changed across restart')
+    ctx._holder_identity = identity
 
 
 def client_argv(ctx):
