@@ -1245,8 +1245,10 @@ RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
   offers, and asks the ingress to dial the local holder for each session a peer opens under a
   grant it serves. It rechecks the grant, tenure and session on every frame in both
   directions and ends the leg when any of them no longer holds. A helper without the stream
-  resets every session and registers nothing. When the stream ends the helper exits, and its
-  successor starts with no routes.
+  resets every session and registers nothing. Once the helper observes stream loss it
+  discards queued ingress notices and clears both pending and registered routes, even
+  if the data channel remains healthy. The helper exits. Its successor starts empty
+  and must confirm routes again before advertising them.
 - **Stream delivery.** A launcher that runs an ingress creates the stream when it starts the
   process that hosts the node's routes: the founder controller where one runs, otherwise the
   link helper. That process inherits its end at start and can take it once. The launcher gives
