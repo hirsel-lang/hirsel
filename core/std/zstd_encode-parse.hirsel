@@ -1,3 +1,162 @@
+// Look ahead two positions from each improving match. The short head
+// preserves four-byte matches without walking a chain of common prefixes.
+fn scan_lazy2(
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base: u64,
+    ring: u64,
+    hlog: u64,
+    clog: u64,
+    window: u64,
+    initial_reps: Inline[u64, 3],
+    mut heads: List[u32],
+    mut chains: List[u32],
+    mut block_lits: Bytes,
+    mut seqs: List[u64],
+) -> (Inline[u64, 3], u64, u64) noalloc {
+    let half = 1u64 << (hlog - 1)
+    let short_shift: u32 = int.narrow(33 - hlog)
+    let long_shift = 65 - hlog
+    let mask = (1u64 << clog) - 1
+    let mut reps = initial_reps
+    let mut at = start
+    let mut anchor = at
+    let mut insert = at
+    let mut count = 0u64
+    let mut literals = 0u64
+    while at + 8 <= end {
+        let first = at
+        let mut j = at
+        let mut score = 0u64
+        let mut length = 0u64
+        let mut distance = 0u64
+        while j + 8 <= end && j <= at + 2 {
+            let mut short = 0u64
+            let mut cand = 0u64
+            let mut prefix = 0u64
+            // The chosen match covers the two lookahead positions. Insert
+            // each intervening prefix once, including the current position.
+            while insert <= j {
+                prefix = list.word_le(src, insert)
+                let word: u32 = int.truncate(prefix)
+                let h: u64 = int.widen(int.wrapping_mul(word, 2654435761u32) >> short_shift)
+                let key = int.wrapping_mul(prefix & 0xffffffffff, 11400714819323198485u64)
+                let bucket = half + (key >> long_shift)
+                let pos = base + insert
+                let stored: u32 = int.narrow(pos + 1)
+                short = int.widen(heads[h])
+                cand = int.widen(heads[bucket])
+                chains[pos & mask] = heads[bucket]
+                heads[h] = stored
+                heads[bucket] = stored
+                insert += 1
+            }
+            let rel = base + j
+            let cap = zstd.smaller(j + ring, window)
+            let oldest = rel + 1 - cap
+            let mut best = 2u64
+            let avail = end - j
+            for k in 0u64 .. 20 {
+                let dist = if k < 3 {
+                    let d = if j > anchor {
+                        reps[k]
+                    } else if k == 2 {
+                        reps[0] - 1
+                    } else {
+                        reps[k + 1]
+                    }
+                    if d == 0 || d > cap {
+                        continue
+                    }
+                    d
+                } else if k == 3 {
+                    if short == cand || short < oldest {
+                        continue
+                    }
+                    rel + 1 - short
+                } else {
+                    if cand < oldest {
+                        break
+                    }
+                    let d = rel + 1 - cand
+                    cand = if d > mask {
+                        0u64
+                    } else {
+                        int.widen(chains[(cand - 1) & mask])
+                    }
+                    d
+                }
+                let idx = history_at(j, dist, ring)
+                if src[idx + best] != src[j + best] {
+                    continue
+                }
+                let word: u64 = list.word_le(src, idx)
+                let diff = word ^ prefix
+                let n: u64 = if diff != 0 {
+                    int.widen(int.trailing_zeros(diff)) >> 3
+                } else {
+                    8 + shared(src, idx + 8, j + 8, avail - 8)
+                }
+                if n <= best {
+                    continue
+                }
+                best = n
+                let cost = (j - first) * 2
+                    + if k < 3 {
+                        0u64
+                    } else {
+                        zstd.log2(dist + 3) + 2
+                    }
+                if n * 4 > score + cost {
+                    score = n * 4 - cost
+                    length = n
+                    at = j
+                    distance = dist
+                }
+                if best >= 128 || best == avail {
+                    break
+                }
+            }
+            if length == 0 || length >= 128 {
+                break
+            }
+            j += 1
+        }
+        if length == 0 {
+            // Thin out long literal runs, retaining the last eight prefixes
+            // before a probe so short local repetitions remain visible.
+            at += 1 + ((at - anchor) >> 6)
+            if at - anchor > 128 && insert + 8 < at {
+                insert = at - 8
+            }
+            continue
+        }
+        let stop = at + length
+        while at > anchor
+            && at + ring > distance
+            && src[at - 1] == src[history_at(at - 1, distance, ring)] {
+            at -= 1
+        }
+        let run = at - anchor
+        let offset = encode_offset_value(run, distance, mut reps)
+        if run > 0 {
+            copy_lits_at(mut block_lits, mut literals, src, anchor, at)
+        }
+        seqs[count] = run | ((stop - at) << 18) | (offset << 36)
+        count += 1
+        anchor = stop
+        at = stop
+        if insert + 128 < at {
+            insert = at - 128
+        }
+    }
+    if count > 0 && anchor < end {
+        copy_lits_at(mut block_lits, mut literals, src, anchor, end)
+    }
+    (reps, literals, count)
+}
+
 type PathStep {
     cost: u64,
     prev: u64,
@@ -40,8 +199,8 @@ fn write_step(mut path: Bytes, i: u64, step: PathStep) noalloc {
     list.set_word_le(mut path, at + 16, last)
 }
 
-// Even with the seeding pass, a symbol occurs at most twice per
-// three input bytes. Keep its weight beside the count until it changes.
+// A block and its seeding pass contribute at most 2 * 4 * BLOCK_LIMIT
+// to one literal count. Keep the weight beside the count until it changes.
 type SymbolPrice {
     count: u32,
     bits: u32
@@ -55,7 +214,7 @@ fn observe(mut symbol: SymbolPrice) noalloc {
 type Prices {
     bytes_seen: u64,
     sequences: u64,
-    literal: Inline[u64, 256],
+    literal: Inline[SymbolPrice, 256],
     ll: Inline[SymbolPrice, 64],
     ml: Inline[SymbolPrice, 64],
     of: Inline[SymbolPrice, 64],
@@ -82,28 +241,38 @@ fn offer_match(
     low: u64,
     high: u64,
     dist: u64,
+    regular: u64,
     mut reach: u64,
 ) noalloc {
     if from + low > reach + 1 {
         unreachable_step(mut path, (reach + 1) * 2)
     }
+    let mut parent = regular
     let mut best = UNREACHED
-    let mut parent = from * 2
     let mut next: Inline[u64, 3] = [0; 3]
-    for side in 0u64 .. 2 {
-        let index = from * 2 + side
-        let here = read_step(path, index)
-        if here.cost >= best {
-            continue
-        }
-        let mut r = here.repeats
-        let off = encode_offset_value(here.literals, dist, mut r)
-        let oc = zstd.log2(off)
-        let cost = here.cost + (oc << 8) + p.of_total - int.widen(p.of[oc].bits)
-        if cost < best {
-            best = cost
-            parent = index
-            next = r
+    if regular != UNREACHED {
+        // The tree only offers lengths beyond all repeat matches. Both
+        // paths therefore pay the same new-offset price for this distance.
+        let here = read_step(path, regular)
+        let oc = zstd.log2(dist + 3)
+        best = here.cost + (oc << 8) + p.of_total - int.widen(p.of[oc].bits)
+        next = [dist, here.repeats[0], here.repeats[1]]
+    } else {
+        for side in 0u64 .. 2 {
+            let index = from * 2 + side
+            let here = read_step(path, index)
+            if here.cost >= best {
+                continue
+            }
+            let mut r = here.repeats
+            let off = encode_offset_value(here.literals, dist, mut r)
+            let oc = zstd.log2(off)
+            let cost = here.cost + (oc << 8) + p.of_total - int.widen(p.of[oc].bits)
+            if cost < best {
+                best = cost
+                parent = index
+                next = r
+            }
         }
     }
     let base = best + p.match_base
@@ -163,11 +332,17 @@ fn insert_suffix(
     let mut tail_dist = 0u64
     let mut offsets: Inline[u64, 6] = [0; 6]
     let mut reps = 0u64
+    let mut regular = from * 2
+    let mut cheapest = UNREACHED
     if horizon > 0 {
         for side in 0u64 .. 2 {
             let here = read_step(path, from * 2 + side)
             if here.cost == UNREACHED {
                 continue
+            }
+            if here.cost < cheapest {
+                cheapest = here.cost
+                regular = from * 2 + side
             }
             let first = if here.literals == 0 {
                 here.repeats[0] - 1
@@ -182,11 +357,14 @@ fn insert_suffix(
             }
         }
     }
+    // Relative positions are stored plus one. Anything before this
+    // threshold is outside the window or belongs to an earlier frame.
+    let oldest = rel + 1 - limit
     for j in 0u64 .. depth + reps {
         let dist = if j < reps {
             offsets[j]
         } else {
-            if cand == 0 || cand > rel || rel + 1 - cand > limit {
+            if cand < oldest || cand > rel {
                 break
             }
             rel + 1 - cand
@@ -216,7 +394,20 @@ fn insert_suffix(
                 } else {
                     best + 1
                 }
-                offer_match(mut path, p, from, low, n, dist, mut reach)
+                offer_match(
+                    mut path,
+                    p,
+                    from,
+                    low,
+                    n,
+                    dist,
+                    if j < reps {
+                        UNREACHED
+                    } else {
+                        regular
+                    },
+                    mut reach,
+                )
             }
             if n > best {
                 best = n
@@ -274,7 +465,7 @@ fn scan_priced(
     let mut prices = Prices(
         bytes_seen: 256,
         sequences: 0,
-        literal: [1; 256],
+        literal: [SymbolPrice(count: 1, bits: 0); 256],
         ll: [SymbolPrice(count: 1, bits: 0); 64],
         ml: [SymbolPrice(count: 1, bits: 0); 64],
         of: [SymbolPrice(count: 1, bits: 0); 64],
@@ -351,6 +542,7 @@ fn price_block(
     let mut anchor = start
     let mut at = start
     while at + 4 <= end {
+        let total = weight(prices.bytes_seen)
         let ll = at - anchor
         write_step(
             mut path,
@@ -365,8 +557,7 @@ fn price_block(
         while true {
             let pos = at + i
             let byte: u64 = int.widen(src[pos])
-            let price = weight(prices.bytes_seen) -
-                zstd.smaller(weight(prices.bytes_seen) - 256, weight(prices.literal[byte]))
+            let price = total - zstd.smaller(total - 256, int.widen(prices.literal[byte].bits))
             let to = (i + 1) * 2
             let mut best = UNREACHED
             let mut winner = i * 2
@@ -489,7 +680,10 @@ fn price_block(
             let length = edge & 0xffffffff
             let pos = at + j
             if length == 1 {
-                prices.literal[int.widen(src[pos])] += 4
+                let byte: u64 = int.widen(src[pos])
+                prices.literal[byte].count += 4
+                prices.literal[byte]
+                    .bits = int.narrow(weight(int.widen(prices.literal[byte].count)))
                 prices.bytes_seen += 4
             } else {
                 let run = pos - anchor
