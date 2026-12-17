@@ -130,6 +130,9 @@ fn poll_slot_into(p: &Pool, ix: usize, timeout_ns: Option<u64>, evs: &mut [Event
     for e in evs.iter().take(n).filter(|e| e.token() != WAKE_TAG) {
         bump(S_GPOLL_EVENTS);
         let tag = e.token();
+        if p.pollers.dispatch_places(tag) {
+            continue;
+        }
         let unit = (tag >> hirsel_rt_reactor::SHARED_UNIT_SHIFT) as u32;
         if let Some(u) = unit_ref(unit) {
             let ident = tag & ((1 << hirsel_rt_reactor::SHARED_UNIT_SHIFT) - 1);

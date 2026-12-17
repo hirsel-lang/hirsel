@@ -358,7 +358,15 @@ fn link_answers_and_offers_carry_their_carriers() -> std::io::Result<()> {
 
 #[test]
 fn dropped_tier0_offer_answers_gone_immediately() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_dropped_tier0_offer_answers_gone()
+    if hirsel_test_platform::process::run_isolated(
+        "host::entry_grants::tests::dropped_tier0_offer_answers_gone_immediately",
+    ) {
+        return Ok(());
+    }
+    hirsel_rt_kernel::units::HostPool::scope(1, 64 << 20, |_| {
+        hirsel_rt_host::places::check_dropped_tier0_offer_answers_gone()
+    })
+    .map_err(std::io::Error::other)?
 }
 
 #[test]

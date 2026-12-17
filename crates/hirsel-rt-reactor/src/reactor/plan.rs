@@ -481,6 +481,35 @@ impl Poller {
 }
 
 impl SlotPollers {
+    #[cfg(target_os = "linux")]
+    pub fn watch_places(fd: &Arc<std::os::fd::OwnedFd>, ready: fn()) -> bool {
+        let Some(pool) = super::SHARED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+        else {
+            return false;
+        };
+        pool.places
+            .get_or_init(|| {
+                pool.get(0)?.add(fd, super::PLACES_READY, false).ok()?;
+                Some(ready)
+            })
+            .is_some()
+    }
+
+    #[inline]
+    pub fn dispatch_places(&self, tag: u64) -> bool {
+        if tag != super::PLACES_READY {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(Some(ready)) = self.places.get() {
+            ready();
+        }
+        true
+    }
+
     pub fn choice(&self) -> Choice {
         self.choice
     }

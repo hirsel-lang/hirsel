@@ -125,7 +125,10 @@ unsafe extern "C" fn reclaim_on_worker(_: *mut Context, _: *mut u8, input: *mut 
 
 #[test]
 fn idle_pool_reclaims_late_external_returns() {
-    use std::time::{Duration, Instant};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
     let _lock = super::super::hooks::TEST_POOL_LOCK.lock().unwrap();
     super::super::HostPool::scope(1, 64 << 20, |_| {
         let pool = super::super::pool();
@@ -147,6 +150,16 @@ fn idle_pool_reclaims_late_external_returns() {
         thread::sleep(Duration::from_millis(20));
         drop(slab);
         wait(&|| resident() == 0);
+        wait(&|| pool.memory.work.lock().unwrap().retired);
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.memory.post(move || {
+            tx.send(thread::current().name().unwrap().to_owned())
+                .unwrap()
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "hirsel-memory"
+        );
         neighbor.dispose().unwrap();
     })
     .unwrap();

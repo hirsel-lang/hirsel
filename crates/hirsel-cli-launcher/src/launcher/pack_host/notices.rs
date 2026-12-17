@@ -1,9 +1,9 @@
 use super::{Child, Notice, Phase, Wire};
-use crate::fd_message::write_message;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 
 const NOTICE_BACKLOG: usize = 1024;
@@ -23,8 +23,8 @@ impl std::fmt::Display for NoticesStalled {
 impl std::error::Error for NoticesStalled {}
 
 pub(super) struct Board {
-    queue: SyncSender<Vec<u8>>,
-    stream: UnixStream,
+    queue: Option<SyncSender<Vec<u8>>>,
+    stream: Arc<UnixStream>,
     reap_tx: UnixStream,
     reap_rx: Option<UnixStream>,
     stalled: bool,
@@ -37,20 +37,9 @@ impl Board {
         let (reap_rx, reap_tx) = UnixStream::pair()?;
         reap_rx.set_nonblocking(true)?;
         reap_tx.set_nonblocking(true)?;
-        let (queue, queued) = sync_channel::<Vec<u8>>(NOTICE_BACKLOG);
-        let mut writer = notices.try_clone()?;
-        std::thread::Builder::new()
-            .name("pack-host-notices".into())
-            .spawn(move || {
-                for notice in queued {
-                    if write_message(&mut writer, &notice, &[]).is_err() {
-                        return;
-                    }
-                }
-            })?;
         Ok(Self {
-            queue,
-            stream: notices,
+            queue: None,
+            stream: Arc::new(notices),
             reap_tx,
             reap_rx: Some(reap_rx),
             stalled: false,
@@ -68,14 +57,73 @@ impl Board {
     }
 
     pub(super) fn tell(&mut self, notice: Notice) {
-        match self.queue.try_send(notice.encode()) {
-            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-            Err(TrySendError::Full(_)) => {
-                self.stalled = true;
-                self.notify_reap();
-                let _ = self.stream.shutdown(std::net::Shutdown::Both);
-            }
+        if self.stalled {
+            return;
         }
+        let mut writer = super::Writer::default();
+        writer.u32(0);
+        notice.put(&mut writer);
+        let mut frame = writer.0;
+        let length = (frame.len() - 4) as u32;
+        frame[..4].copy_from_slice(&length.to_le_bytes());
+        if let Some(queue) = &self.queue {
+            if let Err(TrySendError::Full(_)) = queue.try_send(frame) {
+                self.stall();
+            }
+            return;
+        }
+
+        // O_NONBLOCK would also affect the order reader. Keep the board
+        // lock through the first send and hand off only the unwritten tail.
+        let sent = loop {
+            // SAFETY: the stream and frame remain live for this send.
+            let n = unsafe {
+                libc::send(
+                    self.stream.as_raw_fd(),
+                    frame.as_ptr().cast(),
+                    frame.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if n >= 0 {
+                break n as usize;
+            }
+            match io::Error::last_os_error().kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => break 0,
+                _ => return,
+            }
+        };
+        if sent == frame.len() {
+            return;
+        }
+        let (queue, queued) = sync_channel::<Vec<u8>>(NOTICE_BACKLOG);
+        let stream = self.stream.clone();
+        if std::thread::Builder::new()
+            .name("pack-host-notices".into())
+            .spawn(move || {
+                let mut writer = &*stream;
+                if writer.write_all(&frame[sent..]).is_err() {
+                    return;
+                }
+                for notice in queued {
+                    if writer.write_all(&notice).is_err() {
+                        return;
+                    }
+                }
+            })
+            .is_ok()
+        {
+            self.queue = Some(queue);
+        } else {
+            self.stall();
+        }
+    }
+
+    fn stall(&mut self) {
+        self.stalled = true;
+        self.notify_reap();
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
@@ -184,6 +232,32 @@ mod tests {
         pfd.revents = 0;
         // SAFETY: `pfd` references an open nonblocking socket.
         assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+    }
+
+    #[test]
+    fn backpressured_notices_preserve_frame_tails_and_order() {
+        use crate::launcher::{laws::group, session::Role};
+        let (socket, mut reader) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut board = Board::new(socket).unwrap();
+        let child = Child {
+            group: group(),
+            role: Role::Serving(1),
+        };
+        let reason = "x".repeat(2 << 20);
+        board.tell(Notice::Refused(child.clone(), reason.clone()));
+        board.tell(Notice::Started(child.clone()));
+        board.check().unwrap();
+        for expected in [
+            Notice::Refused(child.clone(), reason),
+            Notice::Started(child),
+        ] {
+            let (frame, fds) = crate::fd_message::read_message(&mut reader).unwrap();
+            assert!(fds.is_empty());
+            assert_eq!(Notice::decode(&frame).unwrap(), expected);
+        }
     }
 
     #[test]

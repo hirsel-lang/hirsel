@@ -6,14 +6,15 @@
 mod platform {
     use std::{
         collections::HashMap,
-        os::fd::RawFd,
-        sync::{Mutex, OnceLock, PoisonError},
+        os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        sync::{Arc, Mutex, OnceLock, PoisonError},
     };
 
     type Wake = Box<dyn FnOnce() + Send + 'static>;
 
     struct Watcher {
-        epfd: RawFd,
+        epfd: Arc<OwnedFd>,
+        standalone: OnceLock<bool>,
         entries: Mutex<HashMap<u64, (RawFd, Wake)>>,
     }
 
@@ -25,7 +26,9 @@ mod platform {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(Self {
-                epfd,
+                // SAFETY: epoll_create1 transferred a new descriptor.
+                epfd: Arc::new(unsafe { OwnedFd::from_raw_fd(epfd) }),
+                standalone: OnceLock::new(),
                 entries: Mutex::new(HashMap::new()),
             })
         }
@@ -33,18 +36,25 @@ mod platform {
         fn spawn(&'static self) -> std::io::Result<()> {
             std::thread::Builder::new()
                 .name("hirsel-places-watch".into())
-                .spawn(move || self.run())?;
+                .spawn(move || self.run(-1))?;
             Ok(())
         }
 
-        fn register(&self, id: u64, fd: RawFd, wake: Wake) -> bool {
+        fn register(&'static self, id: u64, fd: RawFd, wake: Wake) -> bool {
+            if !hirsel_rt_reactor::SlotPollers::watch_places(&self.epfd, dispatch)
+                && !*self.standalone.get_or_init(|| self.spawn().is_ok())
+            {
+                return false;
+            }
             let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
             let mut ev = libc::epoll_event {
                 events: (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLONESHOT) as u32,
                 u64: id,
             };
             // SAFETY: `self.epfd` is a valid epoll instance and `fd` is an open stream owned by the caller.
-            if unsafe { libc::epoll_ctl(self.epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
+            if unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev) }
+                < 0
+            {
                 return false;
             }
             entries.insert(id, (fd, wake));
@@ -56,23 +66,31 @@ mod platform {
             if let Some((fd, _)) = entries.remove(&id) {
                 // SAFETY: `fd` remains owned and open in the caller until this returns.
                 unsafe {
-                    libc::epoll_ctl(self.epfd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut());
+                    libc::epoll_ctl(
+                        self.epfd.as_raw_fd(),
+                        libc::EPOLL_CTL_DEL,
+                        fd,
+                        std::ptr::null_mut(),
+                    );
                 }
             }
         }
 
-        fn run(&self) {
+        fn run(&self, timeout: i32) {
             let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
             loop {
                 // SAFETY: `self.epfd` is open for process lifetime and `events` is a valid buffer.
                 let n = unsafe {
                     libc::epoll_wait(
-                        self.epfd,
+                        self.epfd.as_raw_fd(),
                         events.as_mut_ptr(),
                         events.len() as libc::c_int,
-                        -1,
+                        timeout,
                     )
                 };
+                if n == 0 {
+                    return;
+                }
                 if n < 0 {
                     if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                         continue;
@@ -89,7 +107,7 @@ mod platform {
                             // SAFETY: `fd` stays owned by the caller while listed in `entries`.
                             unsafe {
                                 libc::epoll_ctl(
-                                    self.epfd,
+                                    self.epfd.as_raw_fd(),
                                     libc::EPOLL_CTL_DEL,
                                     fd,
                                     std::ptr::null_mut(),
@@ -106,23 +124,23 @@ mod platform {
         }
     }
 
-    fn watcher() -> Option<&'static Watcher> {
-        static WATCHER: OnceLock<Option<&'static Watcher>> = OnceLock::new();
-        *WATCHER.get_or_init(|| {
-            let watcher = Box::leak(Box::new(Watcher::start().ok()?));
-            if watcher.spawn().is_err() {
-                return None;
-            }
-            Some(watcher)
-        })
+    static WATCHER: OnceLock<Option<Watcher>> = OnceLock::new();
+
+    fn dispatch() {
+        if let Some(Some(watcher)) = WATCHER.get() {
+            watcher.run(0);
+        }
     }
 
     pub(crate) fn register(id: u64, fd: RawFd, wake: impl FnOnce() + Send + 'static) -> bool {
-        watcher().is_some_and(|w| w.register(id, fd, Box::new(wake)))
+        WATCHER
+            .get_or_init(|| Watcher::start().ok())
+            .as_ref()
+            .is_some_and(|w| w.register(id, fd, Box::new(wake)))
     }
 
     pub(crate) fn unregister(id: u64) {
-        if let Some(w) = watcher() {
+        if let Some(Some(w)) = WATCHER.get() {
             w.unregister(id);
         }
     }

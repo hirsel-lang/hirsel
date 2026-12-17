@@ -9,10 +9,10 @@
 //! when it cannot be opened), or outside a dedicated mapping, the whole span is
 //! written.
 
-use std::cell::OnceCell;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 
 use hirsel_rt_kernel::extent::page_bytes;
 use hirsel_rt_kernel::task_heap::is_dedicated;
@@ -22,10 +22,7 @@ const SWAPPED: u64 = 1 << 62;
 /// Pagemap entries read per `pread`.
 const BATCH: usize = 512;
 
-thread_local! {
-    // Embedded workers exit at stop. Each worker releases the descriptor it opened.
-    static PAGE_MAP: OnceCell<Option<File>> = const { OnceCell::new() };
-}
+static PAGE_MAP: OnceLock<Option<(u32, File)>> = OnceLock::new();
 
 /// Zero `len` bytes at `at`.
 ///
@@ -48,44 +45,48 @@ pub unsafe extern "C" fn hirsel_core_zero_bytes(block: *mut u8, at: *mut u8, len
         unsafe { at.write_bytes(0, len) };
         return;
     }
-    PAGE_MAP.with(|slot| {
-        let Some(file) = slot.get_or_init(hirsel_rt_kernel::host::sys::page_map) else {
-            // SAFETY: the caller's span is writable.
-            unsafe { at.write_bytes(0, len) };
-            return;
+    // A fork inherits an open pagemap for the parent's address space.
+    let pid = std::process::id();
+    let Some((_, file)) = PAGE_MAP
+        .get_or_init(|| hirsel_rt_kernel::host::sys::page_map().map(|file| (pid, file)))
+        .as_ref()
+        .filter(|(owner, _)| *owner == pid)
+    else {
+        // SAFETY: the caller's span is writable.
+        unsafe { at.write_bytes(0, len) };
+        return;
+    };
+    // Only a confirmed hole ends a run. Partial pages and unread
+    // batches stay in the run, including across page-map reads.
+    let mut run = start;
+    let mut entries = [0u64; BATCH];
+    let mut next = first;
+    while next < last {
+        let count = ((last - next) / page).min(BATCH);
+        let bytes = count * 8;
+        let buffer = unsafe {
+            // SAFETY: `entries` is `BATCH` initialized words, viewed as bytes.
+            std::slice::from_raw_parts_mut(entries.as_mut_ptr().cast::<u8>(), bytes)
         };
-        // Only a confirmed hole ends a run. Partial pages and unread
-        // batches stay in the run, including across page-map reads.
-        let mut run = start;
-        let mut entries = [0u64; BATCH];
-        let mut next = first;
-        while next < last {
-            let count = ((last - next) / page).min(BATCH);
-            let bytes = count * 8;
-            let buffer = unsafe {
-                // SAFETY: `entries` is `BATCH` initialized words, viewed as bytes.
-                std::slice::from_raw_parts_mut(entries.as_mut_ptr().cast::<u8>(), bytes)
-            };
-            let offset = (next / page * 8) as u64;
-            if file.read_exact_at(buffer, offset).is_ok() {
-                for (i, &entry) in entries[..count].iter().enumerate() {
-                    if entry & (PRESENT | SWAPPED) == 0 {
-                        let hole = next + i * page;
-                        if run < hole {
-                            // SAFETY: the run ends before this whole absent page.
-                            unsafe { at.add(run - start).write_bytes(0, hole - run) };
-                        }
-                        run = hole + page;
+        let offset = (next / page * 8) as u64;
+        if file.read_exact_at(buffer, offset).is_ok() {
+            for (i, &entry) in entries[..count].iter().enumerate() {
+                if entry & (PRESENT | SWAPPED) == 0 {
+                    let hole = next + i * page;
+                    if run < hole {
+                        // SAFETY: the run ends before this whole absent page.
+                        unsafe { at.add(run - start).write_bytes(0, hole - run) };
                     }
+                    run = hole + page;
                 }
             }
-            next += count * page;
         }
-        if run < end {
-            // SAFETY: the final run lies entirely inside the caller's span.
-            unsafe { at.add(run - start).write_bytes(0, end - run) };
-        }
-    });
+        next += count * page;
+    }
+    if run < end {
+        // SAFETY: the final run lies entirely inside the caller's span.
+        unsafe { at.add(run - start).write_bytes(0, end - run) };
+    }
 }
 
 /// # Safety

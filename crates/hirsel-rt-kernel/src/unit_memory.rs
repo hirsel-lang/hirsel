@@ -2,19 +2,21 @@
 //! while a turn of it is on that stack (PACK-18): each worker keeps one spare
 //! and the rest wait in the shared retention. Reclamation runs under its own
 //! bounded budget so releases never stall maps.
-use crate::Joined;
+#[path = "unit_memory_service.rs"]
+mod service;
 use crate::extent::Extent;
 use crate::fiber::{Stack, stock::StackStock};
 use crate::heap::HostMemory;
 use crate::shards::Slab;
 use hirsel_core_ids::launch::Metadata;
+pub use service::MemoryThread;
 use std::{
     collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
 };
 
 #[path = "unit_retention.rs"]
@@ -83,6 +85,9 @@ pub struct Work {
     purge_idle: bool,
     peak_pending_bytes: usize,
     closing: bool,
+    on_demand: Option<std::sync::Weak<Memory>>,
+    service: Option<JoinHandle<()>>,
+    retired: bool,
     #[cfg(feature = "unit-check")]
     pub trace: MemoryTrace,
 }
@@ -102,8 +107,7 @@ pub struct Memory {
     stackful: AtomicUsize,
     pub retained_used: AtomicUsize,
     retained_peak: AtomicUsize,
-    /// Set while `hirsel-memory` is parked in an unbounded `ready.wait` with no
-    /// evictable retention so `keep()` wakes it once to arm `DECAY_TICK_MS`.
+    /// Wake or restart the service on the first evictable return.
     decay_sleeping: AtomicBool,
     pub work: Mutex<Work>,
     ready: Condvar,
@@ -156,64 +160,14 @@ impl Memory {
                 purge_idle: false,
                 peak_pending_bytes: 0,
                 closing: false,
+                on_demand: None,
+                service: None,
+                retired: false,
                 #[cfg(feature = "unit-check")]
                 trace: MemoryTrace::default(),
             }),
             ready: Condvar::new(),
         })
-    }
-
-    pub fn start(self: &Arc<Self>, stack_bytes: usize) -> std::io::Result<MemoryThread> {
-        let memory = self.clone();
-        let thread = thread::Builder::new()
-            .name("hirsel-memory".into())
-            .stack_size(stack_bytes)
-            .spawn(move || memory.run())?;
-        Ok(MemoryThread {
-            memory: self.clone(),
-            thread: Some(thread),
-        })
-    }
-
-    /// Start `hirsel-memory`, optionally pinning it to `pool_cpus` when
-    /// dedicated shards are configured so Linux CFS never co-schedules it onto
-    /// a dedicated physical core.
-    pub(super) fn start_with_cpus(
-        self: &Arc<Self>,
-        stack_bytes: usize,
-        pool_cpus: Option<Vec<usize>>,
-    ) -> Result<MemoryThread, String> {
-        let Some(cpus) = pool_cpus else {
-            return self.start(stack_bytes).map_err(|e| e.to_string());
-        };
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let memory = self.clone();
-        let thread = thread::Builder::new()
-            .name("hirsel-memory".into())
-            .stack_size(stack_bytes)
-            .spawn(move || {
-                let pinned = crate::host::sys::pin_current_thread_to_cpus(&cpus);
-                let ok = pinned.is_ok();
-                let _ = tx.send(pinned);
-                if ok {
-                    memory.run();
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        match rx.recv() {
-            Ok(Ok(())) => Ok(MemoryThread {
-                memory: self.clone(),
-                thread: Some(thread),
-            }),
-            Ok(Err(error)) => {
-                thread.joined();
-                Err(error)
-            }
-            Err(_) => {
-                thread.joined();
-                Err("memory thread stopped before pinning".into())
-            }
-        }
     }
 
     fn try_reserve_retained(&self, bytes: usize) -> bool {
@@ -255,6 +209,14 @@ impl Memory {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if work.closing {
             drop(work);
+            return job();
+        }
+        if !self.ensure_service(&mut work) {
+            drop(work);
+            if super::in_unit() {
+                drop(job);
+                crate::run_stop::raise(crate::run_stop::Stop::from_static(b"HostThreads"));
+            }
             return job();
         }
         work.maps.push_back(Box::new(job));
@@ -341,11 +303,15 @@ impl Memory {
                 if self.decay_sleeping.load(Ordering::SeqCst)
                     && self.decay_sleeping.swap(false, Ordering::AcqRel)
                 {
-                    let _work = self
+                    let mut work = self
                         .work
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    self.ready.notify_one();
+                    if !work.closing && self.ensure_service(&mut work) {
+                        self.ready.notify_one();
+                    } else {
+                        self.decay_sleeping.store(true, Ordering::SeqCst);
+                    }
                 }
                 return;
             }
@@ -494,6 +460,7 @@ impl Memory {
         if work.closing
             || bytes > self.plan.reclaim_bytes - work.pending_bytes
             || work.pending_slots == self.plan.reclaim_slots
+            || !self.ensure_service(&mut work)
         {
             if self.stats || cfg!(feature = "unit-check") {
                 work.sync_dispose_count += 1;
@@ -519,11 +486,18 @@ impl Memory {
     }
 
     pub(super) fn request_idle_purge(&self) {
-        self.work
+        let mut work = self
+            .work
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .purge_idle = true;
-        self.ready.notify_one();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !work.closing && self.ensure_service(&mut work) {
+            work.purge_idle = true;
+            self.ready.notify_one();
+        } else {
+            drop(work);
+            self.purge_stocks(true);
+            crate::task_heap::purge();
+        }
     }
 
     fn purge_stocks(&self, yield_to_maps: bool) {
@@ -670,10 +644,32 @@ impl Memory {
                             self.decay_sleeping.store(false, Ordering::Relaxed);
                             continue;
                         }
-                        work = self
-                            .ready
-                            .wait(work)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if work.on_demand.is_some() {
+                            let (guard, waited) = self
+                                .ready
+                                .wait_timeout(
+                                    work,
+                                    std::time::Duration::from_millis(self.plan.host_idle_ms),
+                                )
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            work = guard;
+                            if waited.timed_out()
+                                && !work.closing
+                                && work.maps.is_empty()
+                                && work.releases.is_empty()
+                                && !work.purge_idle
+                                && !self.has_evictable_retained()
+                                && !crate::shards::retaining()
+                            {
+                                work.retired = true;
+                                return;
+                            }
+                        } else {
+                            work = self
+                                .ready
+                                .wait(work)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
                         self.decay_sleeping.store(false, Ordering::Relaxed);
                     }
                 }
@@ -956,24 +952,6 @@ unsafe impl crate::extent::HeapStock for Memory {
         prefix: usize,
     ) -> Option<crate::heap::Mapping> {
         self.map(move || crate::extent::reserve_range(granules, align, prefix))
-    }
-}
-
-pub struct MemoryThread {
-    memory: Arc<Memory>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Drop for MemoryThread {
-    #[expect(clippy::unwrap_used, reason = "the thread is joined only here")]
-    fn drop(&mut self) {
-        self.memory
-            .work
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .closing = true;
-        self.memory.ready.notify_one();
-        self.thread.take().unwrap().joined();
     }
 }
 

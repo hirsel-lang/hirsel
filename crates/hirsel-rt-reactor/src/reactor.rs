@@ -563,6 +563,8 @@ pub struct Here {
 /// own events wherever it runs. A shared tag is the unit in the top 24 bits,
 /// the low 16 bits of the slot generation, then the slot index.
 pub struct SlotPollers {
+    #[cfg(target_os = "linux")]
+    places: OnceLock<Option<fn()>>,
     pollers: Vec<OnceLock<Arc<Poller>>>,
     plan: ReactorPlan,
     choice: Choice,
@@ -571,6 +573,7 @@ pub struct SlotPollers {
 /// The transmit completion ring's eventfd tag; poller-owned tags (UDP groups)
 /// stay below `TIMER`.
 const COMPLETION_READY: u64 = u64::MAX - 2;
+const PLACES_READY: u64 = u64::MAX - 4;
 /// Epoll's per-poller one-shot deadline timerfd token.
 #[cfg(target_os = "linux")]
 pub(super) const TIMER: u64 = u64::MAX - 3;
@@ -605,6 +608,8 @@ fn share(
         let _ = pollers[0].set(first);
     }
     Ok(Arc::new(SlotPollers {
+        #[cfg(target_os = "linux")]
+        places: OnceLock::new(),
         pollers,
         plan,
         choice,

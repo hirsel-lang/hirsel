@@ -300,8 +300,6 @@ impl Helpers {
         drop(Completion(removed));
     }
 
-    /// A peer serves calls until it idles out. The only idle peer stays, so
-    /// a wake's peer call starts no thread and discards no stack.
     fn peer(p: &Pool, mut job: HostJob) {
         if let Some(pool_cpus) = p.dedicated_pool_cpus() {
             let _ = crate::host::sys::pin_current_thread_to_cpus(pool_cpus);
@@ -314,11 +312,7 @@ impl Helpers {
             s.peers -= 1;
             drop(done);
             s.idle_peers += 1;
-            let wait = if s.idle_peers == 1 {
-                Duration::MAX
-            } else {
-                Duration::from_millis(p.plan.host_idle_ms)
-            };
+            let wait = Duration::from_millis(p.plan.host_idle_ms);
             let (mut s, _) = pool
                 .peer_ready
                 .wait_timeout_while(s, wait, |s| !s.closing && s.peer_jobs.is_empty())

@@ -516,7 +516,7 @@ impl UntiedPlan {
             max_host_threads,
             kept_host_threads: (2 * total_slots).min(max_host_threads).min(16),
             reserved_system_threads: if max_host_threads >= 4 { 2 } else { 0 },
-            host_idle_ms: 10_000,
+            host_idle_ms: if k == 0 { 1_000 } else { 10_000 },
             reactor,
             retained_bytes: retained,
             reclaim_bytes: reclaim,

@@ -484,7 +484,7 @@ fn with_workers<R>(
     let output = {
         let _join = JoinWorkers(&p);
         start_initial_workers(&p, || {
-            // SAFETY: worker 0, any dedicated shards, and the memory thread have started.
+            // SAFETY: worker 0 and dedicated shards have started and memory service is installed.
             unsafe { crate::unit::enable_pool() };
             if crate::wake_phases::enabled() {
                 crate::wake_phases::record_phase(None, "pool_adopted");
