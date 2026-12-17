@@ -2254,3 +2254,78 @@
     parent_close 200
     leave
     finish
+
+# file_read_at(file, at, buf) appends one pread at offset at into buf's spare capacity and
+# leaves the cursor.
+.section .text.file_read_at,"ax"
+    mov rax, 0x100000000
+    and rax, rdi
+    jz .Lpread_denied
+    mov edi, edi
+    mov r10, rsi
+    mov r8, rdx
+    mov rsi, [r8]
+    add r8, 8
+    mov r9, [r8]
+    add rsi, r9
+    mov rdx, r8
+    add rdx, 8
+    mov rdx, [rdx]
+    sub rdx, r9
+    jz .Lpread_full
+.Lpread:
+    mov eax, 17
+    syscall
+    cmp rax, -4
+    je .Lpread
+    test rax, rax
+    js .Lpread_done
+    add r9, rax
+    mov [r8], r9
+.Lpread_done:
+    finish
+.Lpread_denied:
+    mov rax, -13
+    finish
+.Lpread_full:
+    mov rax, -28
+    finish
+
+# file_write_at(file, at, data) writes all of data from offset at and leaves the cursor; the
+# second result is the committed prefix.
+.section .text.file_write_at,"ax"
+    xor r8d, r8d
+    mov rax, 0x200000000
+    and rax, rdi
+    jz .Lpwrite_denied
+    mov edi, edi
+    mov r10, rsi
+    mov rsi, rdx
+    add rsi, 8
+    mov rcx, [rsi]
+    mov rsi, [rdx]
+    mov rdx, rcx
+.Lpwrite_more:
+    xor eax, eax
+    test rdx, rdx
+    jz .Lpwrite_written
+    mov eax, 18
+    syscall
+    cmp rax, -4
+    je .Lpwrite_more
+    test rax, rax
+    js .Lpwrite_written
+    jz .Lpwrite_zero
+    add r8, rax
+    add rsi, rax
+    add r10, rax
+    sub rdx, rax
+    jmp .Lpwrite_more
+.Lpwrite_zero:
+    mov rax, -5
+    jmp .Lpwrite_written
+.Lpwrite_denied:
+    mov rax, -13
+.Lpwrite_written:
+    mov r11, r8
+    finish

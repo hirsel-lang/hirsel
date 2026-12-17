@@ -157,6 +157,8 @@ def check_capabilities(compiler, kit, work):
     if ((child / "renamed").read_bytes() != b"staged" or any(os.path.lexists(child / n) for n in gone)
             or not (child / "taken").is_dir()):
         raise SystemExit("file rename or removal changed the wrong entries")
+    if (child / "positioned").read_bytes() != b"abXYef\0\0z":
+        raise SystemExit("positioned writes changed the wrong bytes")
     temps = sorted(child / n for n in os.listdir(child) if n.startswith(("tmp-", "h")) or n == "a")
     pid = f"tmp-h{result.args:x}x"
     if (len(temps) != 2 or not all(t.name.startswith(pid) and t.name[len(pid):].isalnum()
