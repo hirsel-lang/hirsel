@@ -78,13 +78,88 @@ fn encode_staged_at(
     )
 }
 
+type GroupDraft {
+    prepared: Box[txn.Prepared],
+    base: pages.PageTree,
+    ci: CallInfo,
+    start: u64,
+    available: u64,
+    seq: u64,
+    offset: u64,
+    frame_limit: u64,
+    group_limit: u64,
+    single_hint: bool
+}
+
+fn write_group_draft(
+    mut active: Bytes,
+    take input: GroupDraft,
+) -> Result[Box[txn.Prepared], Capacity] {
+    let mut group = take input
+    list.truncate(mut active, group.start)
+    write_prepared_frame(
+        mut active,
+        mut group.prepared,
+        group.base,
+        group.ci,
+        group.available,
+        group.seq,
+        group.offset,
+        group.frame_limit,
+        Some(group.group_limit),
+        group.single_hint,
+    )?
+    let GroupDraft(prepared: take framed, ..) = take group
+    Ok(take framed)
+}
+
+fn write_prepared_frame(
+    mut active: Bytes,
+    mut draft: txn.Prepared,
+    base: pages.PageTree,
+    ci: CallInfo,
+    available: u64,
+    seq: u64,
+    offset: u64,
+    frame_limit: u64,
+    group_limit: Option[u64],
+    single_hint: bool,
+) -> Result[(), Capacity] {
+    let deltas = txn.prepared_plan_deltas(draft.pages)
+    let keyed_view: Option[View[format.KeyedDraft]] = match view draft.keyed {
+        Some(keyed) => Some(view keyed),
+        None => None,
+    }
+    let frame = encode_staged_at(
+        mut active,
+        available,
+        ci,
+        Some(view base),
+        Some(draft.base_stamp),
+        deltas,
+        mut draft.ops,
+        draft.order,
+        draft.frame_tail,
+        draft.stream_ops,
+        keyed_view,
+        seq,
+        offset,
+        frame_limit,
+        group_limit,
+        single_hint,
+    )?
+    draft.frame = Some(take frame)
+    Ok(())
+}
+
 fn frame_draft(
     db: Db,
     base: pages.PageTree,
     ci: CallInfo,
     force_frame: bool,
-    mut prepared: txn.Prepared,
-) -> Result[(), Capacity] {
+    take input: Box[txn.Prepared],
+) -> Result[Box[txn.Prepared], Capacity] {
+    let mut prepared = take input
     let keyed_empty = match view prepared.keyed {
         None => true,
         Some(
@@ -113,64 +188,41 @@ fn frame_draft(
             } else {
                 journal.group_cursor(group, file_end(db))
             }
-            let deltas = txn.prepared_plan_deltas(prepared.pages)
-            let keyed_view: Option[View[format.KeyedDraft]] = match view prepared.keyed {
-                Some(draft) => Some(view draft),
-                None => None,
-            }
-            let single_hint = journal.group_single_hint(group)
-            // The group's buffer leaves its cell while the frame encodes, so the encoder
-            // reads `base` through a view and nothing shares the tree.
-            let buffer = journal.group_buffer(group)
-            let mut active = cell.replace(buffer, list.new())
-            list.truncate(mut active, start)
-            let encoded = encode_staged_at(
-                mut active,
-                available,
+            // A step stop can interrupt any call, including returning a buffer
+            // to its cell. Keep the published prefix in place throughout encoding.
+            return cell.with(
+                journal.group_buffer(group),
+                GroupDraft(
+                    prepared: take prepared,
+                    base: pages.share_page_tree(base),
+                    ci,
+                    start,
+                    available,
+                    seq: file_seq(db),
+                    offset: file_end(db),
+                    frame_limit: db.limits.frame,
+                    group_limit,
+                    single_hint: journal.group_single_hint(group),
+                ),
+                write_group_draft,
+            )
+        } else {
+            let mut empty: Bytes = list.new()
+            write_prepared_frame(
+                mut empty,
+                mut prepared,
+                base,
                 ci,
-                Some(view base),
-                Some(prepared.base_stamp),
-                deltas,
-                mut prepared.ops,
-                prepared.order,
-                prepared.frame_tail,
-                prepared.stream_ops,
-                keyed_view,
+                0,
                 file_seq(db),
                 file_end(db),
                 db.limits.frame,
-                Some(group_limit),
-                single_hint,
-            )
-            cell.set(buffer, take active)
-            let frame = encoded?
-            prepared.frame = Some(take frame)
-        } else {
-            let deltas = txn.prepared_plan_deltas(prepared.pages)
-            let keyed_view: Option[View[format.KeyedDraft]] = match view prepared.keyed {
-                Some(draft) => Some(view draft),
-                None => None,
-            }
-            prepared
-                .frame = Some(Detached(
-                encode_staged(
-                    ci,
-                    Some(view base),
-                    Some(prepared.base_stamp),
-                    deltas,
-                    mut prepared.ops,
-                    prepared.order,
-                    prepared.frame_tail,
-                    prepared.stream_ops,
-                    keyed_view,
-                    file_seq(db),
-                    file_end(db),
-                    db.limits.frame,
-                )?,
-            ))
+                None,
+                false,
+            )?
         }
     }
-    Ok(())
+    Ok(take prepared)
 }
 
 fn take_journal_zstd(mut db: Db) -> manifest.JournalZstdEncoder {
