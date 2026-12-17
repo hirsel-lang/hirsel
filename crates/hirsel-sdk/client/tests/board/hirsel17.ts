@@ -369,6 +369,19 @@ class Relay implements Wire {
 
 // --- The transport ---------------------------------------------------------------------------------------
 
+export async function seedBoard(client: Client, b: Binding, seed: Seed) {
+  for (const [command, args] of seeding(seed)) {
+    const name: CommandName = COMMANDS[command];
+    const outcome = await client.call(b.wants[b.names.indexOf(name)]!, b.args(name, args), bytes => bytes);
+    const cause = outcome.tag === 'Failed' || outcome.tag === 'Refused' ? outcome.value : outcome;
+    const reason = cause.tag === 'Returned' ? b.refusal(name, cause.value) : cause.tag;
+    if (reason === undefined) continue;
+    const room = cause.tag === 'OutOfBytes' || cause.tag === 'Budget'
+      ? ` requested=${cause.value.requested} available=${cause.value.available}` : '';
+    throw new Error(`SeedRefused ${command} ${reason}${room}`);
+  }
+}
+
 export class Hirsel17 implements BoardTransport, Net {
   readonly source = 'hirsel.17';
   batch?: (install: RealInstallation, batch: Batch) => void;
@@ -413,12 +426,7 @@ export class Hirsel17 implements BoardTransport, Net {
       stubs: b.stubs, identity: b.identity, credential: () => this.credential(OWNER),
       socket: (url, protocols) => this.plain(url, protocols)});
     try {
-      for (const [command, args] of seeding(seed)) {
-        const name: CommandName = COMMANDS[command];
-        const outcome = await client.call(b.wants[b.names.indexOf(name)]!, b.args(name, args), bytes => bytes);
-        const refused = outcome.tag !== 'Returned' ? outcome.tag : b.refusal(name, outcome.value);
-        if (refused !== undefined) throw new Error(`SeedRefused ${command} ${refused}`);
-      }
+      await seedBoard(client, b, seed);
       const effects = client.subscribe(b.wants[SLOTS.effects.index]!, b.args('board_effects', undefined), b.query('effects'));
       this.owner = {client, effects, seeded: 0};
     } catch (error) {

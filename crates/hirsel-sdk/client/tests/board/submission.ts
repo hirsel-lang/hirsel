@@ -3,7 +3,27 @@ import {test} from 'node:test';
 import {ClientError} from '../../client/live.js';
 import {Frame} from '../../client/protocol/frame.js';
 import {fresh, queueKey, queueLock, tryMemoryLock, unlockMemoryLock} from '../../client/persistence.js';
+import {seedBoard} from './hirsel17.ts';
 import {Loopback, RealInstallation} from './real-client.ts';
+import {OWNER} from './transport.ts';
+
+test('a seed claim one byte short reports OutOfBytes and the allocation instead of just Failed', async t => {
+  class ShortGrant extends Loopback {
+    override stream(key: string) {
+      const stream = super.stream(key);
+      // Replay the first queue decision from Store's ordered_first_claim_fits_attempt.
+      stream.through = 0n;
+      stream.replies.set(0n, {tag: 'Failed', value: {tag: 'OutOfBytes', value: {requested: 552n, available: 551n}}});
+      return stream;
+    }
+  }
+  const seed = {project: 7n, cards: [], roster: {}};
+  const net = new ShortGrant(seed);
+  t.after(() => net.close());
+  const owner = await RealInstallation.install(net, 'owner', OWNER);
+  await assert.rejects(seedBoard(owner['client'], net.binding, seed),
+    {message: 'SeedRefused claim OutOfBytes requested=552 available=551'});
+});
 
 for (const ahead of ['idle', 'runIssue', 'active', 'reset'] as const) for (const pump of [false, true]) {
   test(`memory submission order with ${ahead} work${pump ? ' and a queued pump' : ''}`, async t => {
