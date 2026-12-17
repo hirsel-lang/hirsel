@@ -278,6 +278,7 @@ pub struct BindingEntry<'a> {
     pub revision: &'a [u8],
     pub args_fp: u64,
     pub result_fp: u64,
+    pub reply_max: u64,
     pub args: &'a Schema,
     pub binding: &'a EntryBinding,
 }
@@ -488,6 +489,7 @@ impl<'a> BindingEntry<'a> {
             revision: &entry.revision,
             args_fp: entry.args_fp,
             result_fp: entry.result_fp,
+            reply_max: entry.reply_max,
             args: &entry.args,
             binding: &entry.binding,
         }

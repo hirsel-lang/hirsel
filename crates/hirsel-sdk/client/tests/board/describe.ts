@@ -33,7 +33,8 @@ test('Describe v13 preserves Rust entry order, exact words, schema roles and bot
   assert.deepEqual(d.stubs.map(e => e.key), ['m/view', 'm/move', 'm/chat', 'm/news']);
   const [query, move, room, event] = d.stubs;
   assert.equal(query.kind, 'query');
-  assert.equal(query.want.args_fp, max);
+  assert.equal(query.want.args_fp, 0x679b0e2adaf39430n);
+  assert.equal(query.want.result_fp, 0x3f880858cf8f5db9n);
   assert.deepEqual(query.reads, {tag: 'Primary'});
   assert.deepEqual(query.slots.map(s => [s.name, s.kind, s.disclosed]), [['cards', 'table', true], ['count', 'cell', false]]);
   assert.deepEqual(query.slots[0].key.encode(1n), b(0,0,0,0,0,0,0,1));

@@ -56,6 +56,7 @@ fn entry_json(entry: &BindingEntry<'_>) -> Value {
         "revision": entry.revision,
         "args_fp": entry.args_fp.to_string(),
         "result_fp": entry.result_fp.to_string(),
+        "reply_max": entry.reply_max.to_string(),
         "args": entry.args,
         "result": entry.result(),
         "slots": entry.slots(),

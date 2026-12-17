@@ -56,13 +56,8 @@ pub(super) fn exported_wire(
     if kind == EntryKind::Query {
         wire.extend_from_slice(&0u32.to_le_bytes()); // Reads::Primary
     }
-    let (args_fp, result_fp) = if kind == EntryKind::Event {
-        (codec_fingerprint(args), codec_fingerprint(result))
-    } else {
-        (u64::MAX, 7)
-    };
-    wire.extend_from_slice(&args_fp.to_le_bytes());
-    wire.extend_from_slice(&result_fp.to_le_bytes());
+    wire.extend_from_slice(&codec_fingerprint(args).to_le_bytes());
+    wire.extend_from_slice(&codec_fingerprint(result).to_le_bytes());
     blob(&mut wire, &[1; 32]);
     wire
 }
@@ -219,3 +214,164 @@ fn browser_describe_golden() {
         include_str!("../../client/tests/board/describe.hex").trim()
     );
 }
+
+pub(super) fn board_description() -> Describe {
+    let tx = exported(
+        "main",
+        "write_note",
+        EntryKind::Transact,
+        &scalar(13),
+        &[3, 0, 0, 0, 0, 17, 5, 13],
+        Some(Recovery::Recovered),
+    );
+    let granted = exported(
+        "main",
+        "secret_ping",
+        EntryKind::Granted,
+        &scalar(0),
+        &scalar(6),
+        None,
+    );
+
+    // Query with a typed descending key, an encoded suffix, and a Cell.
+    let mut result = query_result(0, 3);
+    slot(
+        &mut result,
+        "ranked",
+        0,
+        &[4, 0, 0, 0, 0, 18, 2, 0, 0, 0, 5, 21, 13],
+        &[3, 0, 0, 0, 0, 18, 2, 0, 0, 0, 5, 13],
+        &scalar(13),
+        true,
+    );
+    slot(
+        &mut result,
+        "scores",
+        0,
+        &[4, 0, 0, 0, 0, 18, 2, 0, 0, 0, 13, 12],
+        &[3, 0, 0, 0, 0, 18, 2, 0, 0, 0, 13, 12],
+        &scalar(6),
+        false,
+    );
+    slot(&mut result, "counter", 1, &[], &scalar(0), &scalar(6), true);
+    let mut query = exported("main", "board", EntryKind::Query, &scalar(0), &result, None);
+    retain(&mut query, Retention::Pinnable { max_bytes: 4096 });
+
+    let mut ev_result = Vec::new();
+    blob(&mut ev_result, b"hirsel.event.v1");
+    ev_result.extend(query_result(0, 0));
+    blob(&mut ev_result, &scalar(13));
+    let event = exported(
+        "main",
+        "updates",
+        EntryKind::Event,
+        &scalar(0),
+        &ev_result,
+        None,
+    );
+
+    // Second module entry sharing leaf name `board` to test collision-free disambiguation.
+    let other_compute = entry("extra", "board");
+    let room = exported(
+        "main",
+        "lounge",
+        EntryKind::Room,
+        &scalar(0),
+        &room_result(4, 16, 64),
+        None,
+    );
+
+    Describe {
+        digest: vec![1, 2, 3],
+        target: "x86_64-unknown-linux-gnu".into(),
+        n_place: 16_777_216,
+        revision: vec![9; 32],
+        exported: vec![tx, granted, query, event, other_compute, room],
+        tables: vec![],
+        bindings: vec![],
+        hooks: vec![],
+        host_entries: vec![],
+        sizing: None,
+    }
+}
+
+pub(super) fn installed(exports: &[&[u8]]) -> Vec<u8> {
+    let mut wire = u32::MAX.to_le_bytes().to_vec();
+    wire.extend(hirsel_core_ids::launch::DESCRIBE_VERSION.to_le_bytes());
+    blob(&mut wire, &[7; 32]);
+    blob(&mut wire, b"t");
+    wire.extend(17u64.to_le_bytes());
+    blob(&mut wire, &[42; 32]);
+    wire.extend((exports.len() as u32).to_le_bytes());
+    for entry in exports {
+        wire.extend_from_slice(entry);
+    }
+    wire.extend([0; 20]);
+    wire
+}
+
+pub(super) fn compute_with_claim(args_fp: u64, result: u8) -> Vec<u8> {
+    let mut row = exported_wire(
+        "m",
+        "commit",
+        EntryKind::Compute,
+        &scalar(6),
+        &scalar(result),
+        None,
+    );
+    let at = row.len() - (8 + 8 + 4 + 32);
+    row[at..at + 8].copy_from_slice(&args_fp.to_le_bytes());
+    row[at + 8..at + 16].copy_from_slice(&codec_fingerprint(&scalar(6)).to_le_bytes());
+    row
+}
+
+pub(super) fn describe_sections(collection: u8, mode: u32, role: u32) -> Vec<u8> {
+    let mut wire = vec![255, 255, 255, 255];
+    wire.extend(hirsel_core_ids::launch::DESCRIBE_VERSION.to_le_bytes());
+    blob(&mut wire, &[]);
+    blob(&mut wire, b"t");
+    wire.extend(17u64.to_le_bytes());
+    blob(&mut wire, &[]);
+    wire.extend(0u32.to_le_bytes());
+    wire.extend(1u32.to_le_bytes());
+    blob(&mut wire, b"items");
+    wire.extend(1u32.to_le_bytes());
+    wire.extend(0u32.to_le_bytes());
+    wire.push(collection);
+    wire.extend(1u32.to_le_bytes());
+    blob(&mut wire, b"watch");
+    wire.extend(0u32.to_le_bytes());
+    blob(&mut wire, b"/watch");
+    blob(&mut wire, b"entry");
+    wire.extend(0u32.to_le_bytes());
+    wire.extend(mode.to_le_bytes());
+    wire.extend(200u16.to_le_bytes());
+    wire.extend(400u16.to_le_bytes());
+    for bound in [1024u64, 1024, 1000, 1000] {
+        wire.extend(bound.to_le_bytes());
+    }
+    wire.extend(0u32.to_le_bytes());
+    wire.extend(1u32.to_le_bytes());
+    wire.extend(role.to_le_bytes());
+    blob(&mut wire, b"\x03app@1/main/leave");
+    blob(&mut wire, &[1; 32]);
+    wire.extend(8192u64.to_le_bytes());
+    wire.extend(50u64.to_le_bytes());
+    wire.extend(0u32.to_le_bytes()); // host entries
+    wire.extend(0u32.to_le_bytes());
+    wire
+}
+
+pub(super) const PIN: MemberPin<'static> = MemberPin {
+    executable: &[7; 32],
+    revision: &[42; 32],
+    n_place: 17,
+};
+pub(super) const COMPUTE: ExportContract<'static> = ExportContract {
+    identity: b"\x03app@1/m/commit(take u64)->u64",
+    kind: EntryKind::Compute,
+    recovery: None,
+    args_fp: 0x8dbfb7fd6918702c,
+    result_fp: 0x8dbfb7fd6918702c,
+    reply_max: 8192,
+};

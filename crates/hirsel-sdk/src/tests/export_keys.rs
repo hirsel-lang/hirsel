@@ -26,8 +26,8 @@ fn sdk_export_keys_separate_entries_from_child_modules() {
 import assert from 'node:assert/strict';
 import {bind, stub, want} from './entries.js';
 const {call, subscribe, subscribeDecoded, room} = bind({call: (id, frame, decode) => {
-  assert.equal(id.args_fp, 0xffffffffffffffffn);
-  assert.equal(id.result_fp, 7n);
+  assert.equal(id.args_fp, 0x8dbfb7fd6918702cn);
+  assert.equal(id.result_fp, 0x8dbfb7fd6918702cn);
   assert.equal(id.recovery.tag, 'None');
   return [want.indexOf(id), decode(frame)];
 }});

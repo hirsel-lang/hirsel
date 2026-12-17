@@ -24,6 +24,7 @@ mod schema_wire;
 use binding::{BindingIr, EntryBinding};
 pub use binding::{CollectionKind, Disclosure, EntryKind, HookRole, Retention, SlotKind};
 mod describe;
+pub use describe::{ExportContract, MemberPin};
 mod http;
 mod manifest;
 mod stubs;
@@ -399,7 +400,7 @@ impl Exported {
     }
 }
 
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Recovery {
     Recovered,

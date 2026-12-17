@@ -8,8 +8,8 @@ mod native_exports;
 mod permissions;
 
 use describe_wire::{
-    blob, board_entries, entry, exported, exported_wire, query_result, retain, room_result, scalar,
-    slot,
+    COMPUTE, PIN, blob, board_entries, entry, exported, exported_wire, query_result, room_result,
+    scalar, slot,
 };
 
 /// Whitespace-insensitive containment: line breaks belong to the printer, so
@@ -171,7 +171,7 @@ fn sdk_generation_preserves_identity_fingerprints_and_entry_kinds() {
     assert!(files["place.js"].contains("export async function openPlace("));
     assert!(!files["place.js"].contains("from './http.js'"));
     assert!(files["entries.js"].contains("n_place:18446744073709551615n"));
-    assert!(files["entries.js"].contains("args_fp:18446744073709551615n"));
+    assert!(files["entries.js"].contains("args_fp:10214084778917392428n"));
     assert!(files["entries.js"].contains("entryDict(call,[\"m\"])[\"toggle\"]"));
     for name in ["rows", "total"] {
         for role in ["subscribe", "subscribeDecoded"] {
@@ -287,42 +287,7 @@ fn sdk_describe_names_or_refuses_every_collection_kind_hook_role_and_http_mode()
     // Oracle: store-catalog-work.hirsel `kind_byte` (1..=6, SequenceKind is 6),
     // runner-lifecycle.hirsel `HookRole` (Connect, Disconnect) and
     // runner-http-binding.hirsel `Mode` (Read, Subscribe, Stream, Keyed).
-    fn describe(collection: u8, mode: u32, role: u32) -> Vec<u8> {
-        let mut wire = vec![255, 255, 255, 255];
-        wire.extend(hirsel_core_ids::launch::DESCRIBE_VERSION.to_le_bytes());
-        blob(&mut wire, &[]);
-        blob(&mut wire, b"t");
-        wire.extend(17u64.to_le_bytes());
-        blob(&mut wire, &[]);
-        wire.extend(0u32.to_le_bytes());
-        wire.extend(1u32.to_le_bytes());
-        blob(&mut wire, b"items");
-        wire.extend(1u32.to_le_bytes());
-        wire.extend(0u32.to_le_bytes());
-        wire.push(collection);
-        wire.extend(1u32.to_le_bytes());
-        blob(&mut wire, b"watch");
-        wire.extend(0u32.to_le_bytes());
-        blob(&mut wire, b"/watch");
-        blob(&mut wire, b"entry");
-        wire.extend(0u32.to_le_bytes());
-        wire.extend(mode.to_le_bytes());
-        wire.extend(200u16.to_le_bytes());
-        wire.extend(400u16.to_le_bytes());
-        for bound in [1024u64, 1024, 1000, 1000] {
-            wire.extend(bound.to_le_bytes());
-        }
-        wire.extend(0u32.to_le_bytes());
-        wire.extend(1u32.to_le_bytes());
-        wire.extend(role.to_le_bytes());
-        blob(&mut wire, b"\x03app@1/main/leave");
-        blob(&mut wire, &[1; 32]);
-        wire.extend(8192u64.to_le_bytes());
-        wire.extend(50u64.to_le_bytes());
-        wire.extend(0u32.to_le_bytes()); // host entries
-        wire.extend(0u32.to_le_bytes());
-        wire
-    }
+    use describe_wire::describe_sections as describe;
     let known = Describe::read(&describe(6, 3, 1)).unwrap();
     assert!(known.bindings[0].mode == HttpMode::Keyed);
     let manifest: Value = serde_json::from_str(&manifest_json(&known).unwrap()).unwrap();
@@ -381,7 +346,7 @@ fn sdk_describe_result_is_the_complete_returned_codec() {
     bytes.extend_from_slice(&e.reply_max.to_le_bytes());
     bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(&e.args_fp().to_le_bytes());
-    bytes.extend_from_slice(&e.result_fp().to_le_bytes());
+    bytes.extend_from_slice(&0xbd31124003ba99bbu64.to_le_bytes());
     blob(&mut bytes, &e.revision);
     bytes.extend_from_slice(&0u32.to_le_bytes());
     let bindings_start = bytes.len();
@@ -403,8 +368,8 @@ fn sdk_describe_result_is_the_complete_returned_codec() {
         description.exported[0].recovery(),
         Some(Recovery::Recovered)
     ));
-    assert_eq!(description.exported[0].args_fp(), u64::MAX);
-    assert_eq!(description.exported[0].result_fp(), 7);
+    assert_eq!(description.exported[0].args_fp(), 0x8dbfb7fd6918702c);
+    assert_eq!(description.exported[0].result_fp(), 0xbd31124003ba99bb);
     assert_eq!(description.exported[0].revision, e.revision);
     let files = generate(&description).unwrap();
     assert!(files["codec.d.ts"].contains("export type Result0 = Result<bigint, string>"));
@@ -412,6 +377,132 @@ fn sdk_describe_result_is_the_complete_returned_codec() {
     assert!(!files["codec.js"].contains("export const Error0"));
 
     http_contract::assert_form_with_host_entry(&bytes[..bindings_start], &e.identity);
+}
+
+#[test]
+fn installed_compute_refuses_a_forged_argument_fingerprint() {
+    let claim = ExportContract {
+        args_fp: u64::MAX,
+        ..COMPUTE
+    };
+    let row = describe_wire::compute_with_claim(claim.args_fp, 6);
+    let bytes = describe_wire::installed(&[&row]);
+    assert!(Describe::read_with_identity(&bytes).is_err());
+    assert_eq!(
+        Describe::read_installed(&bytes, PIN, claim)
+            .err()
+            .unwrap()
+            .to_string(),
+        "Malformed: entry schema fingerprint"
+    );
+}
+
+#[test]
+fn installed_compute_refuses_a_swapped_result_with_unchanged_fingerprints() {
+    let row = describe_wire::compute_with_claim(COMPUTE.args_fp, 13);
+    let bytes = describe_wire::installed(&[&row]);
+    assert!(Describe::read_with_identity(&bytes).is_err());
+    assert!(Describe::read_installed(&bytes, PIN, COMPUTE).is_err());
+    assert!(COMPUTE.read_schema(&scalar(6), &scalar(13)).is_err());
+}
+
+#[test]
+fn installed_join_refuses_substituted_members_ambiguous_exports_and_contract_drift() {
+    let row = describe_wire::compute_with_claim(COMPUTE.args_fp, 6);
+    let other = exported_wire(
+        "m",
+        "other",
+        EntryKind::Compute,
+        &scalar(6),
+        &scalar(13),
+        None,
+    );
+    let bytes = describe_wire::installed(&[&other, &row]);
+    let (args, binding) = Describe::read_installed(&bytes, PIN, COMPUTE).unwrap();
+    assert_eq!(args.root, json!([6]));
+    assert_eq!(binding.result().root, json!([6]));
+    for member in [
+        MemberPin {
+            executable: &[8; 32],
+            ..PIN
+        },
+        MemberPin {
+            revision: &[43; 32],
+            ..PIN
+        },
+        MemberPin { n_place: 18, ..PIN },
+    ] {
+        assert!(Describe::read_installed(&bytes, member, COMPUTE).is_err());
+    }
+    for contract in [
+        ExportContract {
+            identity: b"\x03other@1/m/commit(take u64)->u64",
+            ..COMPUTE
+        },
+        ExportContract {
+            kind: EntryKind::Granted,
+            ..COMPUTE
+        },
+        ExportContract {
+            args_fp: 0,
+            ..COMPUTE
+        },
+        ExportContract {
+            result_fp: 0,
+            ..COMPUTE
+        },
+        ExportContract {
+            reply_max: 4096,
+            ..COMPUTE
+        },
+    ] {
+        assert!(Describe::read_installed(&bytes, PIN, contract).is_err());
+    }
+    let duplicate = describe_wire::installed(&[&row, &row]);
+    assert!(Describe::read_installed(&duplicate, PIN, COMPUTE).is_err());
+    let tx = exported_wire(
+        "m",
+        "commit",
+        EntryKind::Transact,
+        &scalar(6),
+        &scalar(6),
+        Some(Recovery::Unrecovered),
+    );
+    let recovered = ExportContract {
+        kind: EntryKind::Transact,
+        recovery: Some(Recovery::Recovered),
+        ..COMPUTE
+    };
+    assert!(Describe::read_installed(&describe_wire::installed(&[&tx]), PIN, recovered).is_err());
+}
+
+#[test]
+fn installed_query_fingerprints_cover_slot_disclosure_even_when_the_value_is_unchanged() {
+    let mut result = query_result(6, 1);
+    slot(&mut result, "count", 1, &[], &scalar(0), &scalar(5), true);
+    let approved = ExportContract {
+        kind: EntryKind::Query,
+        result_fp: codec_fingerprint(&result),
+        ..COMPUTE
+    };
+    let wire = |result: &[u8]| {
+        describe_wire::installed(&[&exported_wire(
+            "m",
+            "commit",
+            EntryKind::Query,
+            &scalar(6),
+            result,
+            None,
+        )])
+    };
+    let (_, binding) = Describe::read_installed(&wire(&result), PIN, approved).unwrap();
+    assert_eq!(binding.slots()[0].disclosure, Disclosure::Disclosed);
+    let (_, remote) = approved.read_schema(&scalar(6), &result).unwrap();
+    assert_eq!(remote.result().root, json!([6]));
+    assert_eq!(remote.slots()[0].name, "count");
+    *result.last_mut().unwrap() = 0;
+    assert!(approved.read_schema(&scalar(6), &result).is_err());
+    assert!(Describe::read_installed(&wire(&result), PIN, approved).is_err());
 }
 
 #[test]
@@ -483,7 +574,7 @@ fn sdk_event_entry_contract() {
             "tables": [],
             "entries": [{"module":["main"],"name":"board","kind":"event","recovery":null,
                 "identity":feed.identity, "revision":feed.revision, "args_fp":"7465576384521540656",
-                "result_fp":fp.to_string(), "slots":[], "args":scalar_ast(0),
+                "result_fp":fp.to_string(), "reply_max":"8192", "slots":[], "args":scalar_ast(0),
                 "result":scalar_ast(0), "retention":{"tag":"cached"},
                 "event":{"payload":scalar_ast(3)}}],
             "hooks":[{"role":"connect","identity":b"\x03app@1/main/admit".to_vec(),
@@ -731,84 +822,7 @@ fn sdk_compute_packet_opens_use_the_reservation_type() {
 
 #[test]
 fn sdk_hirsel_generates_typed_bindings_without_server_bodies() {
-    let tx = exported(
-        "main",
-        "write_note",
-        EntryKind::Transact,
-        &scalar(13),
-        &[3, 0, 0, 0, 0, 17, 5, 13],
-        Some(Recovery::Recovered),
-    );
-    let granted = exported(
-        "main",
-        "secret_ping",
-        EntryKind::Granted,
-        &scalar(0),
-        &scalar(6),
-        None,
-    );
-
-    // Query with a typed descending key, an encoded suffix, and a Cell.
-    let mut result = query_result(0, 3);
-    slot(
-        &mut result,
-        "ranked",
-        0,
-        &[4, 0, 0, 0, 0, 18, 2, 0, 0, 0, 5, 21, 13],
-        &[3, 0, 0, 0, 0, 18, 2, 0, 0, 0, 5, 13],
-        &scalar(13),
-        true,
-    );
-    slot(
-        &mut result,
-        "scores",
-        0,
-        &[4, 0, 0, 0, 0, 18, 2, 0, 0, 0, 13, 12],
-        &[3, 0, 0, 0, 0, 18, 2, 0, 0, 0, 13, 12],
-        &scalar(6),
-        false,
-    );
-    slot(&mut result, "counter", 1, &[], &scalar(0), &scalar(6), true);
-    let mut query = exported("main", "board", EntryKind::Query, &scalar(0), &result, None);
-    retain(&mut query, Retention::Pinnable { max_bytes: 4096 });
-
-    let mut ev_result = Vec::new();
-    blob(&mut ev_result, b"hirsel.event.v1");
-    ev_result.extend(query_result(0, 0));
-    blob(&mut ev_result, &scalar(13));
-    let event = exported(
-        "main",
-        "updates",
-        EntryKind::Event,
-        &scalar(0),
-        &ev_result,
-        None,
-    );
-
-    // Second module entry sharing leaf name `board` to test collision-free disambiguation.
-    let other_compute = entry("extra", "board");
-    let room = exported(
-        "main",
-        "lounge",
-        EntryKind::Room,
-        &scalar(0),
-        &room_result(4, 16, 64),
-        None,
-    );
-
-    let description = Describe {
-        digest: vec![1, 2, 3],
-        target: "x86_64-unknown-linux-gnu".into(),
-        n_place: 16_777_216,
-        revision: vec![9; 32],
-        exported: vec![tx, granted, query, event, other_compute, room],
-        tables: vec![],
-        bindings: vec![],
-        hooks: vec![],
-        host_entries: vec![],
-        sizing: None,
-    };
-
+    let description = describe_wire::board_description();
     let files = generate_hirsel(&description, "board_sdk").unwrap();
     assert_eq!(files, generate_hirsel(&description, "board_sdk").unwrap());
     // Published bytes are a fixed point of the printer that produced them: a

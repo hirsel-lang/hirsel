@@ -13,6 +13,43 @@ const DESCRIBE_MAGIC: usize = u32::MAX as usize;
 // Cached retention.
 const DECLARED_RETENTION: Retention = Retention::Cached;
 
+#[derive(Clone, Copy)]
+pub struct MemberPin<'a> {
+    pub executable: &'a [u8],
+    pub revision: &'a [u8],
+    pub n_place: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExportContract<'a> {
+    pub identity: &'a [u8],
+    pub kind: EntryKind,
+    pub recovery: Option<Recovery>,
+    pub args_fp: u64,
+    pub result_fp: u64,
+    pub reply_max: u64,
+}
+
+impl ExportContract<'_> {
+    /// Decode the two blobs from AppSchemaAnswer after matching its complete
+    /// selection, member and offer to the authenticated approval.
+    pub fn read_schema(self, args: &[u8], result: &[u8]) -> Result<(Schema, EntryBinding), Error> {
+        super::ExportKey::from_identity(self.identity)?;
+        if (self.kind == EntryKind::Transact) != self.recovery.is_some() {
+            return Err("Malformed: entry recovery option".into());
+        }
+        if self.args_fp != codec_fingerprint(args) || self.result_fp != codec_fingerprint(result) {
+            return Err("Malformed: entry schema fingerprint".into());
+        }
+        let binding = read_result(self.kind, self.recovery, result)?;
+        let args = Schema::read(args)?;
+        if args.is_key() || binding.result().is_key() {
+            return Err("Malformed: entry needs value schemas".into());
+        }
+        Ok((args, binding))
+    }
+}
+
 impl Exported {
     pub(super) fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
         let kind = EntryKind::try_from(r.count()? as u32)?;
@@ -46,16 +83,15 @@ impl Exported {
         let args_fp = r.word()?;
         let result_fp = r.word()?;
         let revision = r.bytes()?;
-        if kind == EntryKind::Event
-            && (args_fp != codec_fingerprint(args) || result_fp != codec_fingerprint(result))
-        {
-            return Err("Malformed: event schema fingerprint".into());
+        let (args, binding) = ExportContract {
+            identity: &identity_bytes,
+            kind,
+            recovery,
+            args_fp,
+            result_fp,
+            reply_max,
         }
-        let binding = read_result(kind, recovery, result)?;
-        let args = Schema::read(args)?;
-        if args.is_key() || binding.result().is_key() {
-            return Err("Malformed: entry needs value schemas".into());
-        }
+        .read_schema(args, result)?;
         Ok(Self {
             identity: identity_bytes,
             reply_max,
@@ -204,6 +240,39 @@ impl Describe {
 
     pub fn read_from(r: &mut Reader<'_>) -> Result<Self, Error> {
         Self::read_projected(r, None)
+    }
+
+    /// Return only the approved operation, keeping other exports and hooks private.
+    pub fn read_installed(
+        bytes: &[u8],
+        member: MemberPin<'_>,
+        approved: ExportContract<'_>,
+    ) -> Result<(Schema, EntryBinding), Error> {
+        let (description, _) = Self::read_with_identity(bytes)?;
+        if description.digest != member.executable
+            || description.revision != member.revision
+            || member.n_place == 0
+            || description.n_place != member.n_place
+        {
+            return Err("Installed member differs from approval".into());
+        }
+        let mut matches = description
+            .exported
+            .into_iter()
+            .filter(|entry| entry.identity == approved.identity);
+        let entry = matches.next().ok_or("Missing installed export")?;
+        if matches.next().is_some() {
+            return Err("Ambiguous installed export".into());
+        }
+        if entry.kind() != approved.kind
+            || entry.recovery() != approved.recovery
+            || entry.args_fp != approved.args_fp
+            || entry.result_fp != approved.result_fp
+            || entry.reply_max != approved.reply_max
+        {
+            return Err("Installed export differs from approval".into());
+        }
+        Ok((entry.args, entry.binding))
     }
 
     pub fn read_with_identity(bytes: &[u8]) -> Result<(Self, [u8; 32]), Error> {
