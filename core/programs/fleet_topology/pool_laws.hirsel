@@ -1,0 +1,268 @@
+// Project the owner codec directly. The observer retains independent funding,
+// exact reservation identities and the amounts originally charged.
+type Policy: key = SingleUse | Placement | Transit
+
+type Ledger[P: key + shareable, R: key + shareable] {
+    policy: Policy,
+    pool: P,
+    funded: u64,
+    remaining: u64,
+    reservations: Map[R, (compute.pool.State, u64)]
+}
+
+fn ledger[P: key + shareable, R: key + shareable](
+    pool: P,
+    funded: u64,
+    policy: Policy,
+) -> Ledger[P, R] {
+    Ledger(pool: clone(pool), policy, funded, remaining: funded, reservations: map.new())
+}
+
+fn delta[P: key + shareable, R: key + shareable, C](
+    mut l: Ledger[P, R],
+    d: compute.pool.PoolDelta[P, R, C],
+    proven_unused: bool,
+) -> bool {
+    if d.pool != l.pool || d.units == 0 {
+        return false
+    }
+    let old = match map.get(l.reservations, d.reservation_id) {
+        Some((state, units)) => Some((state, units)),
+        None => None
+    }
+    if d.from_state == Available {
+        if d.units > l.remaining {
+            return false
+        }
+        match l.policy {
+            SingleUse => {
+                if old != Some((Available, 1u64)) || d.units != 1 {
+                    return false
+                }
+                if d.to_state == Available {
+                    return proven_unused
+                }
+            },
+            Placement => {
+                if d.units != 1 || (old != None && old != Some((Available, 1u64))) {
+                    return false
+                }
+            },
+            Transit => {
+                if old != None || d.to_state != Reserved {
+                    return false
+                }
+            },
+        }
+        if d.to_state == Available {
+            return false
+        }
+        l.remaining -= d.units
+    } else {
+        if old != Some((d.from_state, d.units)) {
+            return false
+        }
+        match (d.from_state, d.to_state) {
+            (Reserved, Spent) | (Reserved, Stranded) | (Stranded, Spent) => (),
+            (Reserved, Available) | (Stranded, Available) | (Spent, Available) => {
+                if !proven_unused
+                    || l.policy == SingleUse
+                    || (d.from_state == Spent && l.policy != Placement) {
+                    return false
+                }
+                l.remaining += d.units
+            },
+            _ => return false,
+        }
+    }
+    map.insert(mut l.reservations, clone(d.reservation_id), (d.to_state, d.units))
+    true
+}
+
+fn reconciled[P: key + shareable, R: key + shareable](
+    l: Ledger[P, R],
+    recovered: compute.pool.PoolReconciled[P],
+) -> bool {
+    let mut counted = compute.pool.PoolReconciled(
+        pool: clone(l.pool),
+        funded: l.funded,
+        available: l.remaining,
+        reserved: 0,
+        spent: 0,
+        stranded: 0,
+    )
+    for (_, (bucket, n)) in l.reservations {
+        match bucket {
+            Available => (),
+            Reserved => {
+                counted.reserved += n
+            },
+            Spent => {
+                counted.spent += n
+            },
+            Stranded => {
+                counted.stranded += n
+            },
+        }
+    }
+    recovered == counted
+}
+
+@test
+fn topology_pool_recovery() -> Result[(), ()] {
+    let mut book: Ledger[u64, u64] = ledger(1, 42, Transit)
+    let mut d: compute.pool.PoolDelta[
+        u64,
+        u64,
+        u64,
+    ] = compute.pool.PoolDelta(
+        pool: 1,
+        reservation_id: 1,
+        from_state: Available,
+        to_state: Reserved,
+        units: 42,
+        cause: 1,
+    )
+    assert(delta(mut book, d, false))
+    d.reservation_id = 2
+    assert(!delta(mut book, d, false))
+    d.reservation_id = 1
+    d.from_state = Reserved
+    d.to_state = Stranded
+    d.cause = 2
+    assert(delta(mut book, d, false))
+    let mut recovered: compute.pool.PoolReconciled[
+        u64,
+    ] = compute.pool.PoolReconciled(
+        pool: 1,
+        funded: 42,
+        available: 0,
+        reserved: 0,
+        spent: 0,
+        stranded: 42,
+    )
+    assert(reconciled(book, recovered))
+    recovered.available = 42
+    recovered.stranded = 0
+    assert(!reconciled(book, recovered))
+    d.from_state = Stranded
+    d.to_state = Available
+    d.cause = 3
+    assert(!delta(mut book, d, false))
+    assert(delta(mut book, d, true) && reconciled(book, recovered))
+    assert(!delta(mut book, d, true))
+    d.from_state = Available
+    d.to_state = Reserved
+    assert(!delta(mut book, d, false))
+    d.reservation_id = 2
+    assert(delta(mut book, d, false))
+    d.from_state = Reserved
+    d.to_state = Spent
+    d.units -= 1
+    assert(!delta(mut book, d, false))
+    d.units += 1
+    assert(delta(mut book, d, false))
+    recovered.available = 0
+    recovered.spent = 42
+    assert(reconciled(book, recovered))
+    Ok(())
+}
+
+@test
+fn topology_worker_pool() -> Result[(), ()] {
+    let mut desk = lab.script.start(6, 2)
+    let mut book: Ledger[
+        u64,
+        compute.protocol.Credit[u64, u64],
+    ] = ledger(desk.session, 0, SingleUse)
+    for id in 1u64 .. 3 {
+        lab.script.ready(mut desk, id, 10000000)
+        let token = lab.script.credit(desk, id, 0, 1)
+        if !map.contains(book.reservations, token) {
+            map.insert(mut book.reservations, token, (Available, 1))
+            book.funded += 1
+            book.remaining += 1
+        }
+    }
+    let refused = option.unwrap(lab.script.send(mut desk, false))
+    let mut d = compute.pool.PoolDelta(
+        pool: desk.session,
+        reservation_id: refused.1,
+        from_state: Available,
+        to_state: Available,
+        units: 1u64,
+        cause: 1u64,
+    )
+    assert(delta(mut book, d, true) && book.remaining == desk.desk[0].ready_count[0])
+    let actual = option.unwrap(lab.script.send(mut desk, true))
+    assert(actual == refused)
+    d.to_state = Reserved
+    d.cause = 2
+    d.reservation_id.serial += 1
+    assert(!delta(mut book, d, false))
+    d.reservation_id = actual.1
+    assert(delta(mut book, d, false) && book.remaining == desk.desk[0].ready_count[0])
+    assert(!delta(mut book, d, false))
+    d.from_state = Reserved
+    d.to_state = Available
+    assert(!delta(mut book, d, true))
+    d.to_state = Spent
+    assert(delta(mut book, d, false))
+    let second = option.unwrap(lab.script.send(mut desk, true))
+    d.reservation_id = second.1
+    d.from_state = Available
+    d.to_state = Reserved
+    assert(delta(mut book, d, false))
+    d.from_state = Reserved
+    d.to_state = Stranded
+    assert(delta(mut book, d, false))
+    assert(reconciled(
+        book,
+        compute.pool.PoolReconciled(
+            pool: desk.session,
+            funded: 2,
+            available: 0,
+            reserved: 0,
+            spent: 1,
+            stranded: 1,
+        ),
+    ))
+    Ok(())
+}
+
+@test
+fn topology_placement_pool() -> Result[(), ()] {
+    let mut book: Ledger[u64, u64] = ledger(2, 1, Placement)
+    let mut d = compute.pool.PoolDelta(
+        pool: 2u64,
+        reservation_id: 17u64,
+        from_state: Available,
+        to_state: Reserved,
+        units: 1u64,
+        cause: 1u64,
+    )
+    assert(delta(mut book, d, false))
+    assert(!delta(mut book, d, false))
+    d.from_state = Reserved
+    d.to_state = Spent
+    assert(delta(mut book, d, false))
+    d.from_state = Spent
+    d.to_state = Available
+    assert(!delta(mut book, d, false))
+    assert(delta(mut book, d, true))
+    d.from_state = Available
+    d.to_state = Reserved
+    assert(delta(mut book, d, false))
+    assert(reconciled(
+        book,
+        compute.pool.PoolReconciled(
+            pool: 2,
+            funded: 1,
+            available: 0,
+            reserved: 1,
+            spent: 0,
+            stranded: 0,
+        ),
+    ))
+    Ok(())
+}
