@@ -1,4 +1,4 @@
-"""Private compiler-worker inputs. The command stages the reference package for hirsel test."""
+"""Private compiler-worker inputs. One staged package for the entry and its laws."""
 
 from pathlib import Path
 import hashlib
@@ -21,6 +21,7 @@ def worker_sources(compiler=bootstrap.PACKAGE):
     paths = [(reader / name, unit) for name, unit in selected]
     for name in ("guest_worker.hirsel", "guest_overlay.hirsel", "guest_installed.hirsel", "guest_resolve.hirsel"):
         paths.append((compiler / name, "guest_worker"))
+    paths.append((compiler / "guest_entry.hirsel", "main"))
     return tuple((path.relative_to(compiler.parent), unit, path.read_bytes()) for path, unit in paths)
 
 
@@ -43,7 +44,7 @@ def package_inputs(directory):
 
 def workspace_inputs(workspace):
     rows = [(Path(name), "workspace", (workspace / name).read_bytes())
-            for name in ("hirsel.hcfg", "hirsel.lock")]
+            for name in ("hirsel.hcfg", "hirsel.test.lock")]
     for package in ("hirsel-source", "hirsel-guest-eval"):
         rows.extend((package / path, unit, data)
                     for path, unit, data in package_inputs(workspace / package))
@@ -80,21 +81,35 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
                       for path in sorted(core.rglob("*.hirsel")))
     if not providers:
         raise bootstrap.Refused("missing core provider sources")
-    identity = worker_identity(producer, sources, workspace, standard, providers)
+    # Project the existing evaluation dependency and the compiler's stream
+    # grants together. The test lock already resolves these exact edges.
+    text = (compiler / "hirsel.hcfg").read_text()
+    program = text[text.index("    program: Some("):]
+    deps = bootstrap._list(text, "dependencies")
+    extra = text.split("        dependencies: Some([", 1)[1].split("        ]),", 1)[0]
+    rows = "".join(f'        ("{path.name}", "{unit}"),\n' for path, unit, _ in sources)
+    rows += '        ("installation.hirsel", "supply"),\n'
+    header = producer.manifest.rstrip().removesuffix(")").rstrip()
+    header = header.replace(deps, deps.rstrip() + extra + "\n    ", 1)
+    original = bootstrap._list(header, "sources")
+    header = header.replace(original, original.rstrip() + "\n" + rows + "    ", 1)
+    production = header + "\n" + program
+    manifest = (Path(compiler.name) / "hirsel.hcfg", "manifest", production.encode())
+    identity = worker_identity(producer, (*sources, manifest), workspace, standard, providers)
     shutil.copytree(compiler.parent, root, ignore=shutil.ignore_patterns(compiler.name))
     if workspace_inputs(root) != workspace:
         raise bootstrap.Refused("staged guest workspace differs from captured inputs")
+    lock = (root / "hirsel.test.lock").read_bytes()
+    (root / "hirsel.lock").write_bytes(lock.replace(b"// hirsel.test.lock:", b"// hirsel.lock:", 1))
     package = root / compiler.name
     producer.write_package(package)
-    rows = []
-    for path, unit, data in sources:
-        name = path.name
-        with (package / name).open("xb") as dest:
+    for path, _, data in sources:
+        with (package / path.name).open("xb") as dest:
             dest.write(data)
-        rows.append(f'            ("{name}", "{unit}"),')
+    tests = []
     for name in ("guest_inputs.hirsel", "guest_overlay_laws.hirsel"):
         shutil.copyfile(compiler / "tests" / name, package / name)
-        rows.append(f'            ("{name}", "laws"),')
+        tests.append(f'            ("{name}", "laws"),')
     modules = {"codec", "codec_mismatch", "codec_sink", "codec_storage", "utf8", "int",
                "key_sink", "sha256", "float", "crc64avro", "guest"}
     inputs = []
@@ -109,17 +124,31 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
                       f'digest: [{digest}], text: b"{literal}"),')
     if found != modules:
         raise bootstrap.Refused(f"missing std inputs for guest laws: {sorted(modules - found)}")
-    identity = ", ".join(str(b) for b in identity)
+    # This private projection has no host calls, extra authorities or
+    # installed package registrations. Use the full common implementation
+    # for policy, layout and charging until narrower closures are proved.
+    tag = ", ".join(str(b) for b in identity)
     (package / "installation.hirsel").write_text(
         'fn guest_library() -> List[guest_worker.StandardSource] {\n    [\n'
         + "\n".join(inputs) + '\n    ]\n}\n'
-        + f'fn producer_identity() -> Inline[u8, 32] {{ [{identity}] }}\n')
-    rows.append('            ("installation.hirsel", "laws"),')
-    text = (compiler / "hirsel.hcfg").read_text()
-    deps = text[text.index("        dependencies: Some(["):text.index("    program: Some(")]
-    header = producer.manifest.rstrip().removesuffix(")").rstrip()
-    manifest = header + "\n    tests: Some(Tests(\n        sources: [\n" + "\n".join(rows)
-    (package / "hirsel.hcfg").write_text(manifest + "\n        ],\n" + deps + ")\n")
+        + f"""pub fn installation() -> guest_worker.Installation {{
+    let common: Inline[u8, 32] = [{tag}]
+    let env = closed.GuestEnvironment(
+        compiler: common, target: "x86_64-unknown-linux-gnu",
+        schema: common, prices: common, manifests: common, bindings: common,
+        authority: common, published_sources: common, declared: common, host_functions: common,
+    )
+    guest_worker.Installation(
+        running: content.Release(major: 0, minor: 0, patch: 0),
+        environment: take env, standard: guest_library(),
+        registrations: map.new(), packages: map.new(),
+    )
+}}
+""")
+    laws = ("    tests: Some(Tests(\n        sources: [\n" + "\n".join(tests)
+            + "\n        ],\n        grants: [],\n        runs: [],\n    )),\n")
+    (package / "hirsel.hcfg").write_text(header + "\n" + laws + program)
+    return identity
 
 
 if __name__ == "__main__":
