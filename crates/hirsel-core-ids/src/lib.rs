@@ -8,6 +8,7 @@ pub use comptime::ComptimeEnvelope;
 pub mod darwin_abi;
 pub mod dev_diag;
 pub mod dir_port;
+pub mod dir_rights;
 pub mod embed;
 pub mod encoding;
 pub mod field_bounds;

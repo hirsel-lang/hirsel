@@ -1,11 +1,17 @@
 macro_rules! host_ops {
-    ($($(#[$attr:meta])* $name:ident = $code:literal),+ $(,)?) => {
+    (live { $($live:ident = $id:literal,)+ } $($(#[$attr:meta])* $name:ident = $code:literal),+ $(,)?) => {
+        $(pub const $live: u8 = $id;)+
         $($(#[$attr])* pub const $name: u8 = $code;)+
 
+        /// Recording vocabulary. Live-only operations must never enter a tape.
         pub const OPERATIONS: &[u8] = &[$($code),+];
 
         const _: () = {
             let mut used = [false; 256];
+            $(
+                assert!(!used[$id], concat!("duplicate live host request number ", stringify!($id)));
+                used[$id] = true;
+            )+
             $(
                 assert!(!used[$code], concat!("duplicate host ABI request number ", stringify!($code)));
                 used[$code] = true;
@@ -15,6 +21,13 @@ macro_rules! host_ops {
 }
 
 host_ops! {
+    live {
+        OPEN_REGULAR = 81,
+        CLASSIFY_EXECUTABLE = 82,
+        READ_LINK = 83,
+        CREATE_EXECUTABLE = 84,
+        CREATE_LINK = 85,
+    }
     OPEN = 0,
     READ = 1,
     WRITE = 2,
@@ -237,7 +250,15 @@ pub const DIR_READ_ONLY: u64 = 1 << 62;
 pub fn needs_writable_dir(op: u8, mode: u8) -> bool {
     matches!(
         op,
-        MKDIR | MKDTEMP | MKSTEMP | REMOVE | REMOVE_TREE | RENAME | RENAME_DIR
+        MKDIR
+            | MKDTEMP
+            | MKSTEMP
+            | REMOVE
+            | REMOVE_TREE
+            | RENAME
+            | RENAME_DIR
+            | CREATE_EXECUTABLE
+            | CREATE_LINK
     ) || (op == OPEN && !matches!(mode, 0 | MODE_READ_DEVICE))
 }
 

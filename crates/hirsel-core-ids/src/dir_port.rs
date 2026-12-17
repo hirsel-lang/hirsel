@@ -15,49 +15,52 @@ pub mod reply {
     pub const ENTRIES: u64 = 8;
     pub const ZERO_EXTENSION: u64 = 9;
     pub const WINDOWS_BACKED: u64 = 10;
+    pub const EXECUTABLE: u64 = 11;
+    pub const CREATED_FAILED: u64 = 12;
 }
 
 macro_rules! dir_ops {
-    ($($name:ident = $word:literal $(from $host:ident)? => [$($reply:ident),*],)+) => {
+    ($ty:ident, $first:literal, $($name:ident = $word:literal $(from $host:ident)? => [$($reply:ident),*],)+) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         #[repr(u64)]
-        pub enum DirOp {
+        pub enum $ty {
             $($name = $word,)+
         }
 
-        impl DirOp {
-            pub const fn from_word(word: u64) -> Option<DirOp> {
+        impl $ty {
+            pub const fn word(self) -> u64 { self as u64 }
+            pub const fn from_word(word: u64) -> Option<$ty> {
                 match word {
-                    $($word => Some(DirOp::$name),)+
+                    $($word => Some($ty::$name),)+
                     _ => None,
                 }
             }
 
-            pub const fn from_host(code: u8) -> Option<DirOp> {
+            pub const fn from_host(code: u8) -> Option<$ty> {
                 match code {
-                    $($(crate::host_op::$host => Some(DirOp::$name),)?)+
+                    $($(crate::host_op::$host => Some($ty::$name),)?)+
                     _ => None,
                 }
             }
 
             pub const fn replies(self) -> &'static [u64] {
                 match self {
-                    $(DirOp::$name => &[$(reply::$reply),*],)+
+                    $($ty::$name => &[$(reply::$reply),*],)+
                 }
             }
         }
 
         const _: () = {
-            let mut next = 0;
+            let mut next = $first;
             $(
-                assert!($word == next, concat!("DirOp ", stringify!($name), " is out of order"));
+                assert!($word == next, concat!(stringify!($ty), " ", stringify!($name), " is out of order"));
                 next += 1;
             )+
         };
     };
 }
 
-dir_ops! {
+dir_ops! { DirOp, 0,
     Open = 0 from OPEN => [FILE],
     OpenDir = 1 from OPEN_DIR => [DIR],
     Mkdtemp = 2 from MKDTEMP => [DIR],
@@ -88,9 +91,18 @@ dir_ops! {
     DirWindowsBacked = 26 from DIR_WINDOWS_BACKED => [WINDOWS_BACKED],
 }
 
-impl DirOp {
-    pub const fn word(self) -> u64 {
-        self as u64
+// This vocabulary is deliberately separate from the recorded Dir decoder.
+dir_ops! { LiveDirOp, 27,
+    OpenRegular = 27 from OPEN_REGULAR => [FILE],
+    ClassifyExecutable = 28 from CLASSIFY_EXECUTABLE => [EXECUTABLE],
+    ReadLink = 29 from READ_LINK => [COUNT],
+    CreateExecutable = 30 from CREATE_EXECUTABLE => [FILE, CREATED_FAILED],
+    CreateLink = 31 from CREATE_LINK => [DONE],
+}
+
+impl LiveDirOp {
+    pub fn answers(self, reply: u64) -> bool {
+        reply == reply::FAILED || self.replies().contains(&reply)
     }
 }
 
