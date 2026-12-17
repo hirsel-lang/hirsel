@@ -23,6 +23,7 @@ type Writer {
     result: u32,
     borrowed: u32,
     output: u32,
+    result_slot: u32,
     returned_local: u32,
     source_steps: bool,
     move_flags: Map[u32, u32],
@@ -308,6 +309,7 @@ fn writer(base: u32) -> Writer {
         result: types.UNIT,
         borrowed: 0,
         output: check.NONE,
+        result_slot: check.NONE,
         returned_local: check.NONE,
         source_steps: true,
         move_flags: map.new(),
@@ -347,6 +349,72 @@ fn emit_body(
     )
 }
 
+fn enter(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    sig: check.Signature,
+    environment: u32,
+) -> Result[(u32, u32), Issue] {
+    let destination = declared(c, ids, carried(ids, sig.result, source.syntax.PLAIN))
+    if let Some(layout) = destination {
+        let _ = pointer(mut w, layout.row)
+    }
+    let env = if environment == check.NONE {
+        check.NONE
+    } else {
+        pointer(mut w, environment)
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        let t = carried(ids, sig.params[k], sig.modes[k])
+        let reg = if t == types.UNIT {
+            check.NONE
+        } else if let Some(layout) = declared(c, ids, t) {
+            pointer(mut w, layout.row)
+        } else if sig.modes[k] == source.syntax.MUT {
+            let Some(row) = map.get(ids.pointers, t) else {
+                return Error(Layout(t))
+            }
+            pointer(mut w, row)
+        } else if let Some(row) = code_row(ids, t) {
+            pointer(mut w, row)
+        } else {
+            register(mut w, t)?
+        }
+        list.push(mut w.locals, reg)
+    }
+    let first = block(mut w)
+    let parameters = w.registers
+    start(mut w, first, parameters)
+    // Rebuild the places at entry before the source stack check.
+    let mut dst = 0u32
+    if option.is_some(map.get(ids.tag_words, sig.result)) {
+        let Some(layout) = declared(c, ids, sig.result) else {
+            return Error(Layout(sig.result))
+        }
+        let at = declared_slot(mut w, layout.row, layout.size)
+        w.result_slot = at
+        dst = address_of(mut w, at, layout.row)
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        let t = sig.params[k]
+        let word = carried(ids, t, sig.modes[k])
+        if word == t {
+            continue
+        }
+        let Some(layout) = declared(c, ids, t) else {
+            return Error(Layout(t))
+        }
+        let at = declared_slot(mut w, layout.row, layout.size)
+        let ptr = address_of(mut w, at, layout.row)
+        let addr = place(mut w, 2, at, None, word)?
+        let value = w.locals[k]
+        write(mut w, addr, value)
+        w.locals[k] = ptr
+    }
+    Ok((dst, env))
+}
+
 fn body_at(
     m: source.syntax.Module,
     c: check.Checked,
@@ -371,41 +439,16 @@ fn body_at(
             }
         }
     }
-    let destination = declared(c, ids, sig.result)
-    if let Some(layout) = destination {
-        let _ = pointer(mut w, layout.row)
-    }
-    let env = if let Some(id) = lifted {
-        let row = if let Some(frame) = map.get(ids.environments, id) {
+    let environment = if let Some(id) = lifted {
+        if let Some(frame) = map.get(ids.environments, id) {
             frame.row
         } else {
             ENV
         }
-        pointer(mut w, row)
     } else {
         check.NONE
     }
-    for k in 0u64 .. list.len(sig.params) {
-        let t = sig.params[k]
-        let reg = if t == types.UNIT {
-            check.NONE
-        } else if let Some(layout) = declared(c, ids, t) {
-            pointer(mut w, layout.row)
-        } else if sig.modes[k] == source.syntax.MUT {
-            let Some(row) = map.get(ids.pointers, t) else {
-                return Error(Layout(t))
-            }
-            pointer(mut w, row)
-        } else if let Some(row) = code_row(ids, t) {
-            pointer(mut w, row)
-        } else {
-            register(mut w, t)?
-        }
-        list.push(mut w.locals, reg)
-    }
-    let first = block(mut w)
-    let parameters = w.registers
-    start(mut w, first, parameters)
+    let (dest, env) = enter(c, ids, mut w, sig, environment)?
     for k in 0u64 .. list.len(sig.params) {
         if option.is_some(map.get(ids.unit_params, (w.function, k))) {
             let ptr = unit_place(ids, mut w)?
@@ -439,8 +482,8 @@ fn body_at(
         op(mut w, 50)
         byte(mut w, 0)
     }
-    if let Some(layout) = destination {
-        let dst = declared_place(mut w, 1, 0, layout.row)
+    if let Some(layout) = declared(c, ids, sig.result) {
+        let dst = declared_place(mut w, 1, dest, layout.row)
         w.output = dst
     }
     if octets(c, sig.result) {
@@ -471,17 +514,24 @@ fn return_value(
             let dst = w.output
             transfer(mut w, dst, from)
         }
-        returned(mut w, check.NONE)
+        returned(ids, mut w, check.NONE)?
     } else {
-        returned(mut w, v)
+        returned(ids, mut w, v)?
     }
     Ok(())
 }
 
-fn returned(mut w: Writer, v: u32) {
+fn returned(ids: Indices, mut w: Writer, value: u32) -> Result[(), Issue] {
     // An early return exits every enclosing borrow scope. Keep the writer's
     // stack intact for any sibling branch that continues after this edge.
     drop_live_text(mut w, 0)
+    let v = if let Some(word) = map.get(ids.tag_words, w.result) {
+        let at = w.result_slot
+        let addr = place(mut w, 2, at, None, word)?
+        read(mut w, addr, word)?
+    } else {
+        value
+    }
     end(mut w, 67)
     if w.compact {
         let at = w.core.value_count
@@ -499,6 +549,7 @@ fn returned(mut w: Writer, v: u32) {
             id(mut w, v)
         }
     }
+    Ok(())
 }
 
 fn call(
@@ -648,14 +699,17 @@ fn emit_call(
     let mut operands: Bytes = list.new()
     let mut n = 0u32
     let destination = declared(c, ids, sig.result)
+    let ty = carried(ids, sig.result, source.syntax.PLAIN)
     let mut result = output
     if let Some(layout) = destination {
         if result == check.NONE {
             result = declared_slot(mut w, layout.row, layout.size)
         }
-        list.push(mut operands, 1u8)
-        index_word(mut operands, result, w.compact)
-        n += 1
+        if ty == sig.result {
+            list.push(mut operands, 1u8)
+            index_word(mut operands, result, w.compact)
+            n += 1
+        }
     }
     if env != check.NONE {
         list.push(mut operands, 0u8)
@@ -670,8 +724,16 @@ fn emit_call(
         let v = values[k]
         if let Some(layout) = declared(c, ids, t) {
             let addr = declared_place(mut w, 1, v, layout.row)
-            list.push(mut operands, 1u8)
-            index_word(mut operands, addr, w.compact)
+            let word = carried(ids, t, sig.modes[k])
+            if word == t {
+                list.push(mut operands, 1u8)
+                index_word(mut operands, addr, w.compact)
+            } else {
+                let at = place(mut w, 2, addr, None, word)?
+                let value = read(mut w, at, word)?
+                list.push(mut operands, 0u8)
+                index_word(mut operands, value, w.compact)
+            }
         } else if sig.modes[k] == source.syntax.MUT {
             let addr = place(mut w, 1, v, None, t)?
             list.push(mut operands, 1u8)
@@ -689,10 +751,14 @@ fn emit_call(
         signature,
         n,
         operands,
-        sig.result,
-        option.is_some(destination),
+        ty,
+        ty == sig.result && option.is_some(destination),
     )?
     if let Some(layout) = destination {
+        if ty != sig.result {
+            let at = place(mut w, 2, result, None, ty)?
+            write(mut w, at, returned)
+        }
         return Ok(address_of(mut w, result, layout.row))
     }
     Ok(returned)
@@ -1031,9 +1097,16 @@ fn expression_to(
             if operator == source.syntax.OR || operator == source.syntax.AND {
                 return short_circuit(m, c, ids, mut w, operator, left, right)
             }
+            let ty = c.types[int.widen(left.index)]
+            if (operator == source.syntax.EQ || operator == source.syntax.NE)
+                && (types.is_product(c.tys, ty) || types.tags(m, c.tys, ty) != 0) {
+                let a = key_operand(m, c, ids, mut w, left)?
+                let b = key_operand(m, c, ids, mut w, right)?
+                return key_equality(m, c, ids, mut w, operator, ty, a, b)
+            }
             let a = expression(m, c, ids, mut w, left)?
             let b = expression(m, c, ids, mut w, right)?
-            binary(mut w, operator, c.types[int.widen(left.index)], a, b)
+            binary(mut w, operator, ty, a, b)
         },
         Call(
             args: args,
