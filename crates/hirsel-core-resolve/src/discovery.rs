@@ -120,7 +120,7 @@ pub struct PackageNamespace {
     /// The package header's checked field bounds (LANG-22), in canonical key order.
     /// Signed library content: a published copy carries them.
     #[serde(default)]
-    pub bounds: Vec<hirsel_core_layout::driver_abi::FieldBoundDecl>,
+    pub bounds: Vec<hirsel_core_ids::field_bounds::FieldBoundDecl>,
 }
 
 /// A selected program's driver as its check reads it: the entry choice, the

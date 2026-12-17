@@ -265,7 +265,7 @@ impl Keys {
 /// endpoint, as definitions; a row that names nothing resolves nothing here and is
 /// refused by checking.
 fn bound_reads(index: &NameIndex) -> Vec<(DefinitionId, DefinitionId)> {
-    use hirsel_core_layout::driver_abi::{BoundEndpoint, FieldBoundDecl};
+    use hirsel_core_ids::field_bounds::{BoundEndpoint, FieldBoundDecl};
     let at = |package: &PackageId, module: &str, name: &str| {
         let path: Vec<String> = module.split('.').map(str::to_owned).collect();
         let module = index.module_at(package, &path)?;

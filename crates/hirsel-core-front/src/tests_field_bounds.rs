@@ -4,6 +4,7 @@
 use crate::tests::program_inputs;
 use crate::*;
 use hirsel_core_ids::PackageId;
+use hirsel_core_ids::field_bounds::{BoundEndpoint, FieldBoundDecl};
 
 fn app() -> PackageId {
     PackageId {

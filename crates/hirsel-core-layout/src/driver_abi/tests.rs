@@ -176,6 +176,37 @@ fn declarations() -> ExtendedDeclarations {
 }
 
 #[test]
+fn field_bound_wire_tags_and_endpoint_order() {
+    let header = ExtendedDeclarations {
+        bounds: vec![bound(
+            "Batch",
+            128,
+            BoundEndpoint::Constant {
+                module: "limits".into(),
+                name: "MAX".into(),
+            },
+        )],
+        ..Default::default()
+    };
+    let bytes =
+        b"\x01\x00\x06limits\x05Batch\x05count\x00\x80\x01\x01\x06limits\x03MAX\x00\x00\x00";
+    assert_eq!(header.encode(), bytes);
+    assert_eq!(ExtendedDeclarations::decode(bytes), Ok(header));
+    for (offset, reason) in [
+        (1, "field bound tag"),
+        (21, "bound endpoint tag"),
+        (24, "bound endpoint tag"),
+    ] {
+        let mut malformed = *bytes;
+        malformed[offset] = 2;
+        assert_eq!(
+            ExtendedDeclarations::decode(&malformed),
+            Err(DriverAbiError::Malformed(reason.into()))
+        );
+    }
+}
+
+#[test]
 fn extended_declarations_have_one_encoding_and_refuse_others() {
     let canonical = declarations().canonical().unwrap();
     let bytes = canonical.encode();

@@ -6,6 +6,7 @@ const FIXTURE_COMPILER: hirsel_core_ids::CompilerIdentity =
 
 use hirsel_core_driver::{CheckProduct, CheckRequest, Driver, InstanceLimit, LibraryInput, Meter};
 use hirsel_core_ids::DefPath;
+use hirsel_core_ids::field_bounds::{BoundEndpoint, FieldBoundDecl};
 use hirsel_core_resolve::{Corpus, CorpusManifest, ModuleSource, PackageManifest};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -185,8 +186,7 @@ fn fixture_packages(source: &str, inputs: &mut CorpusManifest) {
 }
 
 /// One `// fixture: bound` row: `MODULE RECORD FIELD MIN MAX`.
-fn fixture_bound(words: &str) -> hirsel_core_layout::driver_abi::FieldBoundDecl {
-    use hirsel_core_layout::driver_abi::{BoundEndpoint, FieldBoundDecl};
+fn fixture_bound(words: &str) -> FieldBoundDecl {
     let endpoint = |w: &str| match w.parse() {
         Ok(v) => BoundEndpoint::Literal(v),
         Err(_) => {

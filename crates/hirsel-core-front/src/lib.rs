@@ -16,7 +16,7 @@ mod decls;
 mod defaults;
 mod element;
 mod field_bounds;
-pub use field_bounds::{BoundEndpoint, FieldBound, FieldBoundDecl};
+pub use field_bounds::FieldBound;
 mod fn_flags;
 pub(crate) use fn_flags::*;
 mod foreign;

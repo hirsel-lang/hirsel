@@ -10,6 +10,7 @@ pub mod dev_diag;
 pub mod dir_port;
 pub mod embed;
 pub mod encoding;
+pub mod field_bounds;
 pub mod foreign_settings;
 
 /// Static host declaration for a pinned Wasm module. Empty optional names

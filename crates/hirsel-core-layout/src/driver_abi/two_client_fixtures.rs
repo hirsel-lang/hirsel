@@ -1,8 +1,7 @@
 //! A driver on a different host: independent third-party ABI fixtures.
 //!
-//! Consumes only the `driver_abi` and `driver_abi::inventory` records, with no
-//! Runner or Store dependency, no parallel schema and no mock launcher. Runtime
-//! admission and launch refusals are not exercised here.
+//! No Runner or Store dependency, parallel schema or mock launcher.
+//! Runtime admission and launch refusals are not exercised here.
 
 use crate::driver_abi::inventory::{
     Call, ClosedType, DriverInventory, Entry, ExportEntry, FunctionIdentity, GrantBindingPlan,
@@ -10,11 +9,12 @@ use crate::driver_abi::inventory::{
     ProjectionDigest, Protocol, ProviderImport, ResultLayout, RootAbi, SlotAbi,
 };
 use crate::driver_abi::{
-    BoundEndpoint, DriverAbiError, ExtendedDeclarations, FieldBoundDecl, HandleError, HandleTable,
-    OperationParam, OperationSignature, PROVIDER_POLICY_MAX, PackageEncoding,
-    PackageExtensionFacts, ParamMode, ProviderAbi, ProviderBinding, ProviderGrantRequest,
-    ProviderInputDecl, ProviderOperationDecl, ProviderProtocolDecl,
+    DriverAbiError, ExtendedDeclarations, HandleError, HandleTable, OperationParam,
+    OperationSignature, PROVIDER_POLICY_MAX, PackageEncoding, PackageExtensionFacts, ParamMode,
+    ProviderAbi, ProviderBinding, ProviderGrantRequest, ProviderInputDecl, ProviderOperationDecl,
+    ProviderProtocolDecl,
 };
+use hirsel_core_ids::field_bounds::{BoundEndpoint, FieldBoundDecl};
 
 const POOL_PACKED: u64 = 1 << 0;
 const POOL_DEDICATED: u64 = 1 << 1;

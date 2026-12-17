@@ -437,7 +437,7 @@ fn recorded_edits_preserve_unaffected_callers_and_reject_damage() {
 
 #[test]
 fn a_bound_constant_edit_rechecks_the_clients_that_construct_the_record() {
-    use hirsel_core_layout::driver_abi::{BoundEndpoint, FieldBoundDecl};
+    use hirsel_core_ids::field_bounds::{BoundEndpoint, FieldBoundDecl};
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);

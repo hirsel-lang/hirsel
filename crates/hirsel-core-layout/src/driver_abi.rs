@@ -20,6 +20,7 @@ mod tests;
 mod two_client_fixtures;
 
 use codec::{Reader, Writer};
+use hirsel_core_ids::field_bounds::{BoundEndpoint, FieldBoundDecl};
 use std::num::NonZeroU32;
 
 /// Why a driver or provider record was refused.
@@ -615,132 +616,82 @@ fn lower(declared: &[String], names: &[String]) -> Option<u64> {
 // ---------------------------------------------------------------------------
 // Field bounds (LANG-22)
 
-/// One end of an inclusive unsigned interval.
-#[derive(
-    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum BoundEndpoint {
-    Literal(u64),
-    /// A same-package typed constant of the field's type.
-    Constant {
-        module: String,
-        name: String,
-    },
-}
-
-impl BoundEndpoint {
-    fn encode(&self, out: &mut Writer) {
-        match self {
-            Self::Literal(value) => {
-                out.number(0);
-                out.number(*value);
-            }
-            Self::Constant { module, name } => {
-                out.number(1);
-                out.text(module);
-                out.text(name);
-            }
+fn validate_bound(bound: &FieldBoundDecl) -> Result<(), DriverAbiError> {
+    let FieldBoundDecl::Unsigned {
+        module,
+        record,
+        field,
+        min,
+        max,
+    } = bound;
+    nonempty(module, "bound module")?;
+    nonempty(record, "bound record")?;
+    nonempty(field, "bound field")?;
+    for endpoint in [min, max] {
+        if let BoundEndpoint::Constant { module, name } = endpoint {
+            nonempty(module, "bound constant module")?;
+            nonempty(name, "bound constant name")?;
         }
     }
-
-    fn decode(input: &mut Reader<'_>) -> Result<Self, DriverAbiError> {
-        Ok(match input.number()? {
-            0 => Self::Literal(input.number()?),
-            1 => Self::Constant {
-                module: input.text()?,
-                name: input.text()?,
-            },
-            _ => return Err(DriverAbiError::Malformed("bound endpoint tag".into())),
-        })
+    if let (BoundEndpoint::Literal(low), BoundEndpoint::Literal(high)) = (min, max)
+        && low > high
+    {
+        return Err(invalid(format!(
+            "bound on {module}.{record}.{field} is reversed: {low}..={high}"
+        )));
     }
-
-    fn validate(&self) -> Result<(), DriverAbiError> {
-        match self {
-            Self::Literal(_) => Ok(()),
-            Self::Constant { module, name } => {
-                nonempty(module, "bound constant module")?;
-                nonempty(name, "bound constant name")
-            }
-        }
-    }
+    Ok(())
 }
 
-/// `bounds` row: a checked inclusive interval on an unsigned record field of
-/// the declaring package. Checking resolves the path, field ordinal and
-/// constants; this record refuses what is wrong without resolution.
-#[derive(
-    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum FieldBoundDecl {
-    Unsigned {
-        module: String,
-        record: String,
-        field: String,
-        min: BoundEndpoint,
-        max: BoundEndpoint,
-    },
-}
-
-impl FieldBoundDecl {
-    /// The field the bound applies to: its canonical key.
-    pub fn field_key(&self) -> (&str, &str, &str) {
-        match self {
-            Self::Unsigned {
-                module,
-                record,
-                field,
-                ..
-            } => (module, record, field),
-        }
-    }
-
-    fn validate(&self) -> Result<(), DriverAbiError> {
-        let Self::Unsigned {
+impl Writer {
+    fn field_bound(&mut self, bound: &FieldBoundDecl) {
+        let FieldBoundDecl::Unsigned {
             module,
             record,
             field,
             min,
             max,
-        } = self;
-        nonempty(module, "bound module")?;
-        nonempty(record, "bound record")?;
-        nonempty(field, "bound field")?;
-        min.validate()?;
-        max.validate()?;
-        if let (BoundEndpoint::Literal(low), BoundEndpoint::Literal(high)) = (min, max)
-            && low > high
-        {
-            return Err(invalid(format!(
-                "bound on {module}.{record}.{field} is reversed: {low}..={high}"
-            )));
+        } = bound;
+        self.number(0);
+        self.text(module);
+        self.text(record);
+        self.text(field);
+        for endpoint in [min, max] {
+            match endpoint {
+                BoundEndpoint::Literal(value) => {
+                    self.number(0);
+                    self.number(*value);
+                }
+                BoundEndpoint::Constant { module, name } => {
+                    self.number(1);
+                    self.text(module);
+                    self.text(name);
+                }
+            }
         }
-        Ok(())
+    }
+}
+
+impl Reader<'_> {
+    fn bound_endpoint(&mut self) -> Result<BoundEndpoint, DriverAbiError> {
+        match self.number()? {
+            0 => Ok(BoundEndpoint::Literal(self.number()?)),
+            1 => Ok(BoundEndpoint::Constant {
+                module: self.text()?,
+                name: self.text()?,
+            }),
+            _ => Err(DriverAbiError::Malformed("bound endpoint tag".into())),
+        }
     }
 
-    fn encode(&self, out: &mut Writer) {
-        let Self::Unsigned {
-            module,
-            record,
-            field,
-            min,
-            max,
-        } = self;
-        out.number(0);
-        out.text(module);
-        out.text(record);
-        out.text(field);
-        min.encode(out);
-        max.encode(out);
-    }
-
-    fn decode(input: &mut Reader<'_>) -> Result<Self, DriverAbiError> {
-        match input.number()? {
-            0 => Ok(Self::Unsigned {
-                module: input.text()?,
-                record: input.text()?,
-                field: input.text()?,
-                min: BoundEndpoint::decode(input)?,
-                max: BoundEndpoint::decode(input)?,
+    fn field_bound(&mut self) -> Result<FieldBoundDecl, DriverAbiError> {
+        match self.number()? {
+            0 => Ok(FieldBoundDecl::Unsigned {
+                module: self.text()?,
+                record: self.text()?,
+                field: self.text()?,
+                min: self.bound_endpoint()?,
+                max: self.bound_endpoint()?,
             }),
             _ => Err(DriverAbiError::Malformed("field bound tag".into())),
         }
@@ -801,7 +752,7 @@ impl ExtendedDeclarations {
             "provider operation",
         )?;
         for bound in &self.bounds {
-            bound.validate()?;
+            validate_bound(bound)?;
         }
         let mut types = Vec::with_capacity(self.provider_inputs.len());
         for input in &self.provider_inputs {
@@ -840,7 +791,7 @@ impl ExtendedDeclarations {
         let mut out = Writer::default();
         out.number(self.bounds.len() as u64);
         for bound in &self.bounds {
-            bound.encode(&mut out);
+            out.field_bound(bound);
         }
         out.number(self.provider_inputs.len() as u64);
         for input in &self.provider_inputs {
@@ -864,7 +815,7 @@ impl ExtendedDeclarations {
     pub fn decode(bytes: &[u8]) -> Result<Self, DriverAbiError> {
         let mut input = Reader::new(bytes);
         let bounds = (0..input.count()?)
-            .map(|_| FieldBoundDecl::decode(&mut input))
+            .map(|_| input.field_bound())
             .collect::<Result<_, _>>()?;
         let provider_inputs = (0..input.count()?)
             .map(|_| ProviderInputDecl::decode(&mut input))

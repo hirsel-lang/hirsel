@@ -10,11 +10,12 @@ use crate::package_content::{Id, Root, toolchain_major};
 use crate::package_dir::module_path;
 use hirsel_config_schema::pkg_v1 as cfg;
 use hirsel_core_ids::DefPath;
+use hirsel_core_ids::field_bounds::{BoundEndpoint, FieldBoundDecl};
 use hirsel_core_layout::driver_abi::inventory::Call;
 use hirsel_core_layout::driver_abi::{
-    BoundEndpoint, ExtendedDeclarations, FieldBoundDecl, OperationParam, OperationSignature,
-    PackageEncoding, PackageExtensionFacts, ParamMode, ProviderAbi, ProviderBinding,
-    ProviderInputDecl, ProviderOperationDecl, ProviderProtocolDecl,
+    ExtendedDeclarations, OperationParam, OperationSignature, PackageEncoding,
+    PackageExtensionFacts, ParamMode, ProviderAbi, ProviderBinding, ProviderInputDecl,
+    ProviderOperationDecl, ProviderProtocolDecl,
 };
 use std::collections::BTreeMap;
 

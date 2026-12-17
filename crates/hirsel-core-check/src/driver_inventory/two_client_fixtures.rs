@@ -8,10 +8,10 @@
 use super::tests::provider_roots;
 use super::*;
 use hirsel_core_ids::ContentHash;
+use hirsel_core_ids::field_bounds::{BoundEndpoint, FieldBoundDecl};
 use hirsel_core_layout::driver_abi::{
-    BoundEndpoint, ExtendedDeclarations, FieldBoundDecl, HandleError, HandleTable, OperationParam,
-    OperationSignature, ProviderAbi, ProviderBinding, ProviderInputDecl, ProviderOperationDecl,
-    ProviderProtocolDecl,
+    ExtendedDeclarations, HandleError, HandleTable, OperationParam, OperationSignature,
+    ProviderAbi, ProviderBinding, ProviderInputDecl, ProviderOperationDecl, ProviderProtocolDecl,
 };
 
 const POOL_PACKED: u64 = 1 << 0;

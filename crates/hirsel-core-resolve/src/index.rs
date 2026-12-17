@@ -1,6 +1,6 @@
+use hirsel_core_ids::field_bounds::FieldBoundDecl;
 use hirsel_core_ids::published::{Map, Publisher, Table};
 use hirsel_core_ids::{DefPath, ItemPath, PackageId};
-use hirsel_core_layout::driver_abi::FieldBoundDecl;
 use hirsel_core_syntax::{Item, NodeId, NodeKind, Span, Symbol, Symbols};
 use std::sync::Arc;
 mod image;

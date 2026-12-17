@@ -9,10 +9,10 @@ use super::{OpenInput, OpenTarget, Workspace, resolve_open_targets};
 use crate::package_content::Id;
 use crate::package_dir::MANIFEST;
 use crate::package_manifest::{DriverSelection, DriverTarget, Manifest, capability_mask};
+use hirsel_core_ids::field_bounds::{BoundEndpoint, FieldBoundDecl};
 use hirsel_core_layout::driver_abi::{
-    BoundEndpoint, FieldBoundDecl, OperationParam, OperationSignature, PackageEncoding,
-    PackageExtensionFacts, ParamMode, ProviderAbi, ProviderBinding, ProviderInputDecl,
-    ProviderOperationDecl, ProviderProtocolDecl,
+    OperationParam, OperationSignature, PackageEncoding, PackageExtensionFacts, ParamMode,
+    ProviderAbi, ProviderBinding, ProviderInputDecl, ProviderOperationDecl, ProviderProtocolDecl,
 };
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -7,8 +7,8 @@
 
 use crate::*;
 use hirsel_core_ids::PackageId;
+use hirsel_core_ids::field_bounds::{BoundEndpoint, FieldBoundDecl};
 use hirsel_core_layout::Scalar;
-pub use hirsel_core_layout::driver_abi::{BoundEndpoint, FieldBoundDecl};
 use hirsel_core_resolve::{CausalRole, Cause};
 
 /// A bound resolved against the program: the record, the field's declared ordinal
