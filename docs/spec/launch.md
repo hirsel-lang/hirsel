@@ -5505,8 +5505,11 @@ difference, so a lost or repeated record needs no repair beyond the next one. A 
 encoding is at most 262,144 bytes; a `front` write that would pass that is refused
 `TableFull`.
 
-A connection keeps the route it was accepted under. A name that leaves the table is
-declined from the next ClientHello.
+Ordinary connections keep their accepted route. The next ClientHello for a removed
+name is declined. For a supervised birth, the ingress also checks the current class
+and suffix when a TLS handshake completes. Installing a table that withdraws that
+binding closes its connections and discards queued replies, including a late reply
+from the host. A sibling still covered by the table keeps its independent connection.
 
 The grant is the control stream itself: only the launcher holds its other end, and the
 ingress has proven itself to the launcher by the challenge ("Ingress rights" above). The
