@@ -1,5 +1,7 @@
 // Exercise the Hirsel readers with real writer output. No receipt or expected
 // result is obtained from the Rust admission path.
+mod archive_laws;
+
 use super::*;
 use hirsel_pkg::publication_closure::{Key, write_bundle_prefix, write_member_prefix};
 
@@ -506,7 +508,7 @@ pub(super) fn foreign_rows(recipe: &Recipe) {
     let mut fixture = Fixture::new("entry");
     fixture.recipe = recipe.clone();
     fixture.object(ObjectKind::ForeignArchive, b"abc".to_vec());
-    fixture_source(&fixture, "tests/foreign_rows", "");
+    fixture_source(&fixture, "tests/foreign_rows", &archive_laws::cases());
 }
 
 pub(super) fn packed_inline() {
