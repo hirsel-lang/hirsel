@@ -176,7 +176,7 @@ impl Evaluator {
             })
             .map(|(r, _, _)| (&r.key, r.value.as_str()))
             .collect::<BTreeMap<_, _>>();
-        for (r, origin, _) in &result.rows {
+        for (r, origin, front) in &result.rows {
             let span = capture.source.sites.get(*origin).unwrap_or(site);
             let fail = |e: String| {
                 let mut d = span.error("APP-INPUT", e);
@@ -201,6 +201,11 @@ impl Evaluator {
                 }
                 roots.insert(r.peer.clone(), r.selector.clone());
                 if r.kind == Kind::Class {
+                    if let Some(ClassFront::BrowserAssets { surface, .. }) = front {
+                        packages[&r.selector]
+                            .check_browser_root(surface)
+                            .map_err(fail)?;
+                    }
                     class_templates.insert(r.peer.clone());
                 }
             }

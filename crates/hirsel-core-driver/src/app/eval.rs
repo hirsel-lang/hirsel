@@ -175,6 +175,7 @@ pub(super) fn composition(
                     | "app.workdir"
                     | "app.tool"
                     | "app.class"
+                    | "app.browser_class"
                     | "app.placement"
                     | "app.limits"
                     | "app.grants"

@@ -100,6 +100,29 @@ impl Package {
         class_grants(&self.grants).map(grant_text).collect()
     }
 
+    pub(super) fn check_browser_root(&self, surface: &str) -> Result<(), String> {
+        let mut allowed = false;
+        for grant in class_grants(&self.grants) {
+            match grant {
+                Grant::ReadOnlyDir(path) if path == surface => allowed = true,
+                Grant::Dir(path) | Grant::ReadOnlyDir(path)
+                    if path.split('/').next() == Some(surface) =>
+                {
+                    return Err(format!(
+                        "BrowserAssets requires ReadOnlyDir({surface:?}) without overlapping directory grants"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if !allowed {
+            return Err(format!(
+                "BrowserAssets requires ReadOnlyDir({surface:?}) in the template ceiling"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn check(&self, r: &Fact, function: &str, dev: bool) -> Result<(), String> {
         if matches!(
             r.kind,

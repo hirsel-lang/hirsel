@@ -238,6 +238,13 @@ fn explicit_front_decisions_bind_before_review() {
 fn site_review_binds_approved_browser_front_and_exact_issuer() {
     use super::app_deploy::distribution::site;
     let dir = project();
+    let template = dir.path().join("seed/hirsel.hcfg");
+    let manifest = fs::read_to_string(&template).unwrap();
+    fs::write(
+        template,
+        manifest.replace("Some([])", r#"Some([ReadOnlyDir("site")])"#),
+    )
+    .unwrap();
     let source = COMPOSE.replace("app.host(api),", r#"app.host(api),
         http.publish(http.site("*.jobs.example", api)),
         app.browser_class(api, "jobs", app.pinned(app.template("worker","seed")),

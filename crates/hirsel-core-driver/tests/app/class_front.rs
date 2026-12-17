@@ -162,6 +162,60 @@ fn browser_class_requires_hub_approval_of_the_same_kind() {
         ])
     }"#;
     let suffix = "*.jobs.example";
+    for template in ["app.pinned(worker)", "app.published(worker, 3)"] {
+        let declaration = source.replace("app.pinned(worker)", template);
+        for grants in [
+            "",
+            r#"ReadOnlyDir("other")"#,
+            r#"Dir("."), Dir("site")"#,
+            r#"ReadOnlyDir("site"), ReadOnlyDir("site/other")"#,
+            r#"Dir("."), ReadOnlyDir("site"), Dir("site/cache")"#,
+        ] {
+            project.package("other", "local/p6", grants);
+            let err = project.plan(&declaration, Command::Deploy).unwrap_err();
+            assert_eq!(err.category, "APP-INPUT");
+            assert_eq!(err.key, "manager");
+            assert_eq!(err.slot, "jobs");
+            assert_eq!(err.sites[0].line, 8);
+            assert!(err.message.contains("ReadOnlyDir(\"site\")"), "{err}");
+        }
+        project.package("other", "local/p6", r#"ReadOnlyDir("site"), Dir(".")"#);
+        project.write("other/main.hirsel", "pub fn main(site: Dir, data: Dir) {}");
+        project.plan(&declaration, Command::Deploy).unwrap();
+    }
+    let pack = |text: &str| {
+        project.write("app.hirsel", text);
+        let capture = project.capture(".").unwrap();
+        evaluator()
+            .portable(&capture, &Selection::default())
+            .unwrap()
+            .0
+    };
+    let app = pack(source);
+    for changed in [
+        source.replace("/app/", "/public/"),
+        source.replace("a.example", "b.example"),
+        source
+            .replace("app.browser_class", "app.wire_class")
+            .replace("app.BrowserAssets", "app.WireOnly"),
+    ] {
+        assert_ne!(pack(&changed).declarations(), app.declarations());
+    }
+    let mut reopened = evaluator()
+        .reopen(
+            &app.archive(None).unwrap(),
+            Some(app.root()),
+            &request(Command::Deploy, &[]),
+            |_, _, _| panic!(),
+        )
+        .unwrap();
+    assert_eq!(reopened.content.declarations(), app.declarations());
+    assert!(
+        reopened
+            .plan
+            .approved_class_front("manager", "jobs")
+            .is_err()
+    );
     let mut plan = project.plan(source, Command::Deploy).unwrap();
     let wire = ClassFront::WireOnly {
         surface: "site".into(),
@@ -182,6 +236,10 @@ fn browser_class_requires_hub_approval_of_the_same_kind() {
         wake: false,
         admission: ClassAdmission::ByHub("admit".into()),
     };
+    reopened
+        .plan
+        .bind_class_front("manager", "jobs", suffix, Some(approved.clone()))
+        .unwrap();
     plan.bind_class_front("manager", "jobs", suffix, Some(approved.clone()))
         .unwrap();
     plan.check_class_front("manager", "jobs", suffix, &approved)
