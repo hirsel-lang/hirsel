@@ -58,3 +58,15 @@ install the CI scanner with `tools/install-gitleaks ~/.local/bin`. With
 `git config core.hooksPath .githooks`, Git scans outgoing commits before pushing.
 Run `.githooks/scan-secrets --staged` to check the index before committing.
 Add exceptions to `.gitleaks.toml` only after verifying the exact fixture.
+
+## Editor clients
+
+The [editors repository](https://github.com/hirsel-lang/editors) checks the
+client queries and mock servers. To test a client update with the candidate
+Hirsel server, put the full public editor commit in `editors/clients.rev`.
+Linux CI and `editor-release.yml` both use that pin. To stage the same source
+locally, run `python3 tools/editor_clients.py /path/to/new-directory`.
+
+Editor tags and releases belong to Hirsel. The tag must match the pinned VS Code
+package version. Approval covers the Hirsel commit containing the pin. A manual
+dispatch builds and tests the VSIX without publishing it.

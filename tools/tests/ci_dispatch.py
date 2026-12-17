@@ -34,7 +34,7 @@ class Dispatch(unittest.TestCase):
         self.git('config', 'user.name', 'Fixture')
         self.git('config', 'user.email', 'fixture@example.invalid')
         self.git('remote', 'add', 'origin', self.origin)
-        for workflow in ('nightly.yml', 'release.yml', 'release-macos.yml'):
+        for workflow in ('nightly.yml', 'release.yml', 'release-macos.yml', 'editor-release.yml'):
             self.file(f'.github/workflows/{workflow}', '# fixture\n')
         self.file('tools/check_workflows.py', 'def check(root): return True\n')
         self.executable('tools/toolchain-dist/link-probe/check', f'echo probe >> "{self.calls}"')
@@ -119,6 +119,51 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v1.2.3^{}'),
                          f'{self.head}\trefs/tags/v1.2.3^{{}}')
         self.assertEqual(self.calls.read_text().splitlines()[-1], 'probe')
+
+    def test_editor_cut_checks_pinned_package_and_approval_for_the_hirsel_commit(self):
+        tools = Path(__file__).resolve().parents[1]
+        shutil.copyfile(tools / 'editor_clients.py', self.root / 'tools/editor_clients.py')
+        self.file('vscode/package.json', '{"version":"1.2.3"}')
+        self.git('add', 'vscode/package.json')
+        self.git('commit', '-qm', 'pinned client')
+        pin = self.git('rev-parse', 'HEAD')
+        self.file('vscode/package.json', '{"version":"1.2.4"}')
+        self.file('editors/clients.rev', pin + '\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'candidate with a different version at tip')
+        self.git('push', '-q', 'origin', 'main')
+        head = self.git('rev-parse', 'HEAD')
+        self.home.mkdir(exist_ok=True)
+        self.git('config', '--file', self.home / '.gitconfig', f'url.{self.origin.as_uri()}.insteadOf',
+                 'https://github.com/hirsel-lang/editors.git')
+
+        def refused(tag, message):
+            result = subprocess.run(
+                [sys.executable, '-B', 'tools/ci-dispatch', 'editor-release.yml', tag, '--push-tag', '--dry-run'],
+                cwd=self.root, env=self.env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(message, result.stderr)
+            self.assertEqual(self.git('tag', '--list'), '')
+
+        tag = 'editor-v1.2.3'
+        refused('editor-v1.2.4', 'must match pinned vscode/package.json (editor-v1.2.3)')
+        refused(tag, 'missing release evidence')
+        path = self.file(f'../home/state/candidates/{tag}/ready.json', '')
+        path.chmod(0o600)
+        path.parent.chmod(0o700)
+
+        def approve(commit):
+            record = decision(tag, commit)
+            for row in [record, *record['rows'].values()]:
+                row['configuration'] = 'editor'
+            path.write_text(json.dumps(dict(verification=record)))
+
+        approve(pin)
+        refused(tag, 'wrong candidate or configuration')
+        approve(head)
+        out = self.dispatch('editor-release.yml', tag, '--push-tag', '--dry-run')
+        self.assertIn('every gate passed', out)
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/*'), '')
 
     def test_sibling_repo_dispatch_stays_in_that_repo_and_off_release_cuts(self):
         self.dispatch('qns.yml', 'main', '-R', 'hirsel-lang/quic', '-f', 'fixture=value')

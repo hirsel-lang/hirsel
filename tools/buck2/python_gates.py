@@ -154,7 +154,7 @@ def python_gates(out, reads, root):
                            host=True, needs_llvm=False, data=qualification))
     out.append("\n" + call("hirsel_script_test", name="test-ci-dispatch", script="tools/tests/ci_dispatch.py",
                            host=True, needs_llvm=False,
-                           data=["tools/ci-dispatch", "//tools/toolchain-dist:release_version.py",
+                           data=["tools/ci-dispatch", "tools/editor_clients.py", "//tools/toolchain-dist:release_version.py",
                                  "//tools/toolchain-dist:release_decision.py", "//tools/toolchain-dist:fixtures/verification.py"]))
     out.append("\n" + call("hirsel_script_test", name="test-bb9-accept", script="tools/bb9/test_accept.py",
                            needs_llvm=False, data=["tools/bb9/accept.py", "tools/bb9/observe.py"]))

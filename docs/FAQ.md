@@ -51,7 +51,7 @@ hirsel test
 hirsel run
 ```
 
-For Place development, follow the instructions for your installed release. With Microsoft's WSL extension in VS Code, run `code .` from the Ubuntu project directory and add the Hirsel VSIX in that WSL window. If Hirsel lives outside the default prefix, set the remote `hirsel.executable` to the guest path from `command -v hirsel`. See the [extension README](../editors/vscode/README.md).
+For Place development, follow the instructions for your installed release. With Microsoft's WSL extension in VS Code, run `code .` from the Ubuntu project directory and add the Hirsel VSIX in that WSL window. If Hirsel lives outside the default prefix, set the remote `hirsel.executable` to the guest path from `command -v hirsel`. See the [extension README](https://github.com/hirsel-lang/editors/blob/main/vscode/README.md).
 
 ## Why can't my shell find Hirsel?
 
