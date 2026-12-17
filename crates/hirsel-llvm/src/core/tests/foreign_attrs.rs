@@ -637,3 +637,70 @@ b0(v0: u64):
         assert_eq!(direct, calls, "{caller}");
     }
 }
+
+#[test]
+fn shared_refill_site_tail_calls_the_runtime_without_changing_live_callers() {
+    use object::{Object, ObjectSection, ObjectSymbol};
+    // A duplicated relocated site is shared after the release passes.
+    // The last call still needs the ordinary register-preserving adapter.
+    let (ir, object) = copy_tests::optimized(
+        r#"
+declare zeroext i8 @hirsel_core_step_out(ptr, i64) cold
+define i64 @poll(ptr %ctx, i64 %live) {
+  %a = call zeroext i8 @hirsel_core_step_out(ptr %ctx, i64 4294967297)
+  %b = call zeroext i8 @hirsel_core_step_out(ptr %ctx, i64 4294967297)
+  %c = call zeroext i8 @hirsel_core_step_out(ptr %ctx, i64 4294967297)
+  %d = call zeroext i8 @hirsel_core_step_out(ptr %ctx, i64 4294967297)
+  %e = call zeroext i8 @hirsel_core_step_out(ptr %ctx, i64 42)
+  %ab = add i8 %a, %b
+  %cd = add i8 %c, %d
+  %abcd = add i8 %ab, %cd
+  %sum = add i8 %abcd, %e
+  %z = zext i8 %sum to i64
+  %answer = add i64 %live, %z
+  ret i64 %answer
+}
+"#,
+    );
+    assert!(ir.contains("@hirsel.step.out("), "{ir}");
+    let file = object::File::parse(object.as_slice()).unwrap();
+    let mut jumps = 0;
+    let mut calls = 0;
+    for section in file
+        .sections()
+        .filter(|s| s.kind() == object::SectionKind::Text)
+    {
+        for (at, relocation) in section.relocations() {
+            let object::RelocationTarget::Symbol(id) = relocation.target() else {
+                continue;
+            };
+            if file.symbol_by_index(id).unwrap().name().unwrap() != "hirsel_core_step_out" {
+                continue;
+            }
+            match section.data().unwrap()[at as usize - 1] {
+                0xe9 => jumps += 1,
+                0xe8 => calls += 1,
+                op => panic!("unexpected refill opcode {op:x}"),
+            }
+        }
+    }
+    assert_eq!((jumps, calls), (1, 1), "{ir}");
+    copy_tests::link_and_run(
+        object,
+        &[],
+        r#"
+#include <assert.h>
+#include <stdint.h>
+extern uint64_t poll(void *, uint64_t);
+uint8_t hirsel_core_step_out(void *ctx, uint64_t site) {
+    unsigned n = ++*(unsigned *)ctx;
+    assert(site == (n == 5 ? 42 : UINT64_C(4294967297)));
+    return n;
+}
+int main(void) {
+    unsigned n = 0;
+    assert(poll(&n, 123) == 138 && n == 5);
+}
+"#,
+    );
+}

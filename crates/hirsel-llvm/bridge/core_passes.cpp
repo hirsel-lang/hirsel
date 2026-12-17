@@ -456,8 +456,23 @@ static void outline_step_refill(llvm::Module &m) {
     for (Use &use : make_early_inc_range(runtime->uses())) {
         auto *call = dyn_cast<CallBase>(use.getUser());
         if (!call || !call->isCallee(&use)) continue;
+        // A cold C forwarder has nothing live across its final call. Keep
+        // its tail jump: switching conventions here would add two frames
+        // and save registers already treated as clobbered by its caller.
+        auto *caller = call->getCaller();
+        if (call->isTailCall() && call->getCallingConv() == CallingConv::C &&
+            caller->getCallingConv() == CallingConv::C && caller->hasLocalLinkage() &&
+            caller->hasFnAttribute(Attribute::Cold) && caller->size() == 1 &&
+            call->getParent()->size() == 2) {
+            auto *ret = dyn_cast<ReturnInst>(call->getNextNode());
+            if (ret && ret->getReturnValue() == call) continue;
+        }
         call->setCalledFunction(thunk);
         call->setCallingConv(CallingConv::PreserveMost);
+    }
+    if (thunk->use_empty()) {
+        thunk->eraseFromParent();
+        return;
     }
     IRBuilder<> builder(BasicBlock::Create(m.getContext(), "", thunk));
     auto *status = builder.CreateCall(runtime, {thunk->getArg(0), thunk->getArg(1)});
