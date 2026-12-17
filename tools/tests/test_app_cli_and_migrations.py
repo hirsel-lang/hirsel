@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 for rel in ("tools", "core/tools", "tools/tests", "bench/cross-place"):
@@ -22,6 +23,7 @@ import app_acceptance_fixtures as fx  # noqa: E402
 import cross_place_bench  # noqa: E402
 import deploy_e2e_golden_manifest as golden  # noqa: E402
 import operator_fixture  # noqa: E402
+from scratch_xdg import scratch_xdg  # noqa: E402
 import sdk_recovery  # noqa: E402
 
 MIGRATED_CONSUMER_PATHS = (
@@ -131,8 +133,8 @@ class MigratedConsumersTests(unittest.TestCase):
             assert_valid_app_source(self, source, "cross_place_bench")
             self.assertIn('app.place("caller", "caller")', source)
             self.assertIn('app.template("callee", "callee")', source)
-            self.assertIn('app.class(caller, "near", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: 268435456u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None))', source)
-            self.assertIn('app.class(caller, "apart", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: 268435456u64, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None))', source)
+            self.assertIn('app.class(caller, "near", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: 2147483648u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None))', source)
+            self.assertIn('app.class(caller, "apart", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: 2147483648u64, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None))', source)
             self.assertTrue((app_file.parent / "caller/hirsel.hcfg").is_file())
             self.assertTrue((app_file.parent / "callee/hirsel.hcfg").is_file())
 
@@ -193,6 +195,37 @@ class MigratedConsumersTests(unittest.TestCase):
             assert_valid_app_source(self, sdk_src, "sdk_recovery")
             self.assertIn("app.local(board)", sdk_src)
             self.assertIn('app.sdk(board, "ts", "sdk/board")', sdk_src)
+
+
+class CrossPlaceCompilerStoreLaw(unittest.TestCase):
+    def test_a_moved_kit_deploys_from_sources_its_own_compiler_cache_checked(self):
+        """Bug: a deployment assembled the recipes its kit had published under another
+        machine's store key, so creating the `apart` class was refused with an untrusted
+        core work cursor."""
+        bundle = Path(os.environ["HIRSEL_TOOLCHAIN_BUNDLE"]).resolve()
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            base = Path(tmp)
+
+            def private(name):
+                env = {key: value for key, value in os.environ.items() if key != "HIRSEL_CACHE_DIR"}
+                return env | {"HIRSEL_JOBS": "2", "HIRSEL_MEMORY_LIMIT": "2G"} | scratch_xdg(
+                    base / name / "cache", base / name / "state")
+
+            kit = base / "kit"
+            with mock.patch.dict(os.environ, private("producer"), clear=True):
+                cross_place_bench.prepare(bundle, kit)
+            with cross_place_bench.deployment(kit, base / "local", private("consumer"), base):
+                pass
+
+            publish = cross_place_bench.publish
+
+            def elsewhere(hirsel, work, env, **options):
+                return publish(hirsel, work, private("foreign"), **options)
+
+            with mock.patch.object(cross_place_bench, "publish", elsewhere):
+                with self.assertRaisesRegex(ValueError, "untrusted core work cursor"):
+                    with cross_place_bench.deployment(kit, base / "foreign", private("other"), base):
+                        pass
 
 
 class AppCliAndRejectionTests(unittest.TestCase):

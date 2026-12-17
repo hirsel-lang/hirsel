@@ -114,7 +114,7 @@ def frames_kit(kit, commit):
 
 
 def cross_place_kit(kit, commit):
-    images = [kit / "toolchain/hirsel", kit / "probe"]
+    images = [kit / "toolchain/hirsel", kit / "probe", *(kit / "source" / name for name in cross_place_bench.SOURCES)]
     for image in images:
         executable(image, commit)
     recipes = kit / "recipes.json"

@@ -57,46 +57,55 @@ def write_json(path, value):
     path.write_bytes(wire.canonical(value) + b"\n")
 
 
+def publish(hirsel, work, env, *, laws=False):
+    """Check the Place sources staged in `work` and publish both recipes into its code store.
+
+    A recipe that uses core work cursors assembles only against the compiler cache that
+    checked its sources, so the launcher must run under this same `env`."""
+    common = [hirsel, "build", work / "source", "--release", "--set", f"build.root_limit={BUILD_LIMIT}",
+              "--grant", "Clock", "--grant", "Random", "--grant", "Tasks"]
+    place = [*common, "--backend", METHOD["place_backend"], "--emit", "recipe", "--code-store", work / "code",
+             "--set", f"place.n_place={N_PLACE}", "--dir", "."]
+    callee = "law_callee" if laws else "callee"
+    law_grants = []
+    if laws:
+        law_grants = ["--grant", "Net=Listen 127.0.0.1/32 0-65535", "--grant", "Process",
+                      "--grant", "Stderr", "--grant", "Telemetry"]
+    recipes = {
+        "caller": [*place, "--entry", "local/cross_place@1/place/caller", "--grant", NETWORK,
+                   "--grant", "Telemetry", "--grant", "Process", "--grant", "Stderr"],
+        "callee": [*place, "--entry", f"local/cross_place@1/place/{callee}", *law_grants],
+    }
+    for name, command in recipes.items():
+        recipes[name] = subprocess.check_output(command, cwd=work, env=env, text=True).strip()
+        wire.digest(recipes[name], f"{name} recipe")
+    return common, recipes
+
+
 def prepare(toolchain, kit, *, laws=False):
-    """Build the release probe and both recipes with the staged release toolchain."""
+    """Build the release probe and lock both recipes with the staged release toolchain."""
     kit.mkdir()
     prefix = kit / "toolchain"
     shutil.copytree(toolchain, prefix, symlinks=True)
     hirsel = prefix / "hirsel"
     meta = kit / "recipes.json"
-    code = kit / "code"
+    sources = kit / "source"
+    sources.mkdir()
+    for name in SOURCES:
+        shutil.copyfile(HERE / name, sources / name)
     with tempfile.TemporaryDirectory(prefix="cross-place-build-") as scratch:
         work = Path(scratch)
-        source = work / "source"
-        source.mkdir()
-        for name in SOURCES:
-            shutil.copyfile(HERE / name, source / name)
+        shutil.copytree(sources, work / "source")
         env = os.environ | {"HIRSEL_JOBS": "2", "HIRSEL_MEMORY_LIMIT": "2G", "HIRSEL_NO_RESIDENT": "1",
                             "XDG_CONFIG_HOME": str(work / "config")}
         if "HIRSEL_CACHE_DIR" not in env:
             env |= scratch_xdg(work / "cache", work / "state")
-        common = [hirsel, "build", source, "--release", "--set", f"build.root_limit={BUILD_LIMIT}",
-                  "--grant", "Clock", "--grant", "Random", "--grant", "Tasks"]
-        place = [*common, "--backend", METHOD["place_backend"], "--emit", "recipe", "--code-store", code,
-                 "--set", f"place.n_place={N_PLACE}", "--dir", "."]
-        callee = "law_callee" if laws else "callee"
-        law_grants = []
-        if laws:
-            law_grants = ["--grant", "Net=Listen 127.0.0.1/32 0-65535", "--grant", "Process",
-                          "--grant", "Stderr", "--grant", "Telemetry"]
-        recipes = {
-            "caller": [*place, "--entry", "local/cross_place@1/place/caller", "--grant", NETWORK,
-                       "--grant", "Telemetry", "--grant", "Process", "--grant", "Stderr"],
-            "callee": [*place, "--entry", f"local/cross_place@1/place/{callee}", *law_grants],
-        }
-        for name, command in recipes.items():
-            recipes[name] = subprocess.check_output(command, cwd=work, env=env, text=True).strip()
-            wire.digest(recipes[name], f"{name} recipe")
+        common, recipes = publish(hirsel, work, env, laws=laws)
         subprocess.run([*common, "--grant", NETWORK, "--backend", "llvm", "--entry", "local/cross_place@1/probe/main",
                         "--grant", "Stdout", "-o", kit / "probe"], cwd=work, env=env, check=True)
     write_json(meta, recipes)
     files = {path.relative_to(kit).as_posix(): hash_file(path)
-             for path in (hirsel, kit / "probe", meta)}
+             for path in (hirsel, kit / "probe", meta, *(sources / name for name in SOURCES))}
     write_json(kit / "kit.json", {"suite": "cross-place", "peers": {}, "files": files,
                                  "identities": METHOD})
 
@@ -110,7 +119,8 @@ def inputs(kit, locked):
         wire.require(os.access(kit / image, os.X_OK) and image in locked["files"], f"missing {image}")
     recipes = wire.decode((kit / "recipes.json").read_bytes())
     wire.object_fields(recipes, {"caller", "callee"})
-    wire.require("recipes.json" in locked["files"], "recipes are not locked")
+    wire.require({"recipes.json", *(f"source/{name}" for name in SOURCES)} <= locked["files"].keys(),
+                 "recipes or their sources are not locked")
     for name, recipe in recipes.items():
         wire.digest(recipe, f"{name} recipe")
     return {row: (digest((row, METHOD)), None) for row in ROWS}
@@ -126,7 +136,7 @@ def render_app():
         '\n'
         '    app.new("cross-place", [\n'
         '        app.host(caller),\n'
-        '        app.class(caller, "near", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: 268435456u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
+        f'        app.class(caller, "near", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: {BUILD_LIMIT}u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
         f'        app.class(caller, "apart", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: {BUILD_LIMIT}u64, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
         '    ])\n'
         '}\n'
@@ -242,6 +252,9 @@ def deployment(kit, output, env, disk_root, place_cpu=None, *, gate_writes=False
         env = env | {"XDG_CONFIG_HOME": str(work / "config"), "HIRSEL_NO_RESIDENT": "1"}
         hirsel = kit / "toolchain/hirsel"
         recipes = wire.decode((kit / "recipes.json").read_bytes())
+        shutil.copytree(kit / "source", work / "source")
+        _, checked = publish(hirsel, work, env, laws=laws)
+        wire.require(checked == recipes, f"the kit's sources publish {checked}, not its locked {recipes}")
         command = [hirsel, "dev", "launcher", "--control", state / "launcher.sock", "--state", state,
                    "--operator-listen", state / "operator.sock",
                    "--set", "host.max_places=4", "--set", "host.idle_ms=120000"]
@@ -250,7 +263,7 @@ def deployment(kit, output, env, disk_root, place_cpu=None, *, gate_writes=False
         if place_cpu is not None:
             command = ["taskset", "-c", str(place_cpu), *command]
         host = stack.enter_context(process(command, env, state / "operator.sock", stderr=log))
-        port = deploy(hirsel, state, work, env, recipes, kit / "code", laws=laws)
+        port = deploy(hirsel, state, work, env, recipes, work / "code", laws=laws)
         yield host, port, work, env, gate
 
 
