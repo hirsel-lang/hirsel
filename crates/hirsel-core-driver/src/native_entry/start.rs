@@ -77,6 +77,14 @@ pub(super) fn emit(
         let addr = f.b.ins().func_addr(I64, func);
         f.void_call("hirsel_core_test_db_teardown_register", &[addr])?;
     }
+    if entries.len() > 1 && !plan.exec.is_empty() {
+        match target.os() {
+            hirsel_core_layout::Os::Macos => {
+                f.void_call("hirsel_core_os_exec_helper", &parameters)?;
+            }
+            hirsel_core_layout::Os::Linux | hirsel_core_layout::Os::Ios => {}
+        }
+    }
     let entry = select_entry(&mut f, entries, plan, parameters[0], parameters[1])?;
     let (n, process_argv) = if entries.len() == 1 {
         let argc = f.b.ins().uextend(I64, parameters[0]);
