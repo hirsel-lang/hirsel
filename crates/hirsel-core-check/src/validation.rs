@@ -249,6 +249,38 @@ impl CheckProduct {
         hook: &DefPath,
         target: Target,
     ) -> Result<(ContentHash, closed_ops::Code), Refused> {
+        let (address, module, entry) = self.closed_entry(hook, target)?;
+        let code = closed_ops::lower(&module, entry).map_err(Refused::Code)?;
+        Ok((address, code))
+    }
+
+    /// The exact request for the confined sizing worker, bound to this product.
+    pub fn sizing_request(
+        &self,
+        entry: &DefPath,
+        triple: &str,
+        root: Option<u64>,
+    ) -> Result<Vec<u8>, EvaluateRefused> {
+        let target = hirsel_core_layout::Target::from_triple(triple)
+            .ok_or_else(|| EvaluateRefused::Unbuilt("sizing requires a native target".into()))?;
+        let (address, module, function) =
+            self.closed_entry(entry, target.into())
+                .map_err(|why| match why {
+                    Refused::Code(reason) => EvaluateRefused::Code(reason),
+                    Refused::Elsewhere(reason) => {
+                        EvaluateRefused::Unbuilt(format!("{entry} is not built: {reason}"))
+                    }
+                })?;
+        let code = closed_ops::guest(module, function).map_err(EvaluateRefused::Code)?;
+        code.sizing(address, &entry.to_string(), triple, root)
+            .map_err(EvaluateRefused::Code)
+    }
+
+    fn closed_entry(
+        &self,
+        hook: &DefPath,
+        target: Target,
+    ) -> Result<(ContentHash, Module, FuncId), Refused> {
         let (address, mut module, entry) = self.joined(hook, target)?;
         admit(&module, entry).map_err(Refused::Code)?;
         let address = address.ok_or_else(|| Refused::Elsewhere("it has no code address".into()))?;
@@ -257,8 +289,7 @@ impl CheckProduct {
             .map_err(|constant| {
                 Refused::Elsewhere(format!("{hook} reads {constant}, which has no value"))
             })?;
-        let code = closed_ops::lower(&module, entry).map_err(Refused::Code)?;
-        Ok((address, code))
+        Ok((address, module, entry))
     }
 
     fn joined(

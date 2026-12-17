@@ -9,7 +9,7 @@ impl Graph<'_> {
         if let Some(id) = self.interned.get(field) {
             return *id;
         }
-        let id = (self.m.types.len() + self.m.pointees.len() + self.leaves.len()) as u32;
+        let id = (self.types + self.pointers + self.leaves.len()) as u32;
         self.interned.insert(field.clone(), id);
         self.leaves.push(field.clone());
         id
@@ -20,7 +20,7 @@ impl Graph<'_> {
             match self.m.pointees.get(pt.index()).ok_or("Layout.Pointer")? {
                 Pointee::Place(PlaceTy::Declared(t)) => t.0,
                 Pointee::PackEntry(_) => return Err("Layout.PackEntry".into()),
-                _ => self.m.types.len() as u32 + pt.0,
+                _ => self.types as u32 + pt.0,
             },
         )
     }
@@ -201,7 +201,7 @@ impl Graph<'_> {
     pub(super) fn layouts(&mut self) -> Result<Wire> {
         let mut out = Wire::default();
         out.u(0);
-        for (shape, recipe) in self.m.types.iter().zip(self.recipes) {
+        for (shape, recipe) in self.m.types[..self.types].iter().zip(self.recipes) {
             let fields = |i: usize| match &shape.body {
                 layout::Body::Record(fields) => fields.as_slice(),
                 layout::Body::Variant(cases) => cases[i].fields.as_slice(),
@@ -250,9 +250,19 @@ impl Graph<'_> {
                     }
                 }
             }
-            out.option(shape.finalizer.map(|f| self.local[&FuncId(f.0)]));
+            out.option(
+                shape
+                    .finalizer
+                    .map(|f| {
+                        self.local
+                            .get(&FuncId(f.0))
+                            .copied()
+                            .ok_or("Layout.Finalizer")
+                    })
+                    .transpose()?,
+            );
         }
-        for pt in &self.m.pointees {
+        for pt in &self.m.pointees[..self.pointers] {
             self.pointee(&mut out, pt)?;
         }
         let mut i = 0;
@@ -260,8 +270,7 @@ impl Graph<'_> {
             self.synthetic(&mut out, 7, &self.leaves[i].clone())?;
             i += 1;
         }
-        let count = u32::try_from(self.m.types.len() + self.m.pointees.len() + i)
-            .map_err(|_| "Layout.Count")?;
+        let count = u32::try_from(self.types + self.pointers + i).map_err(|_| "Layout.Count")?;
         out.0[..4].copy_from_slice(&count.to_le_bytes());
         Ok(out)
     }

@@ -216,6 +216,51 @@ fn runner_sizing_description_and_pure_check() {
 }
 
 #[test]
+fn confined_typed_cleanup() {
+    use hirsel_core_check::validation::EvaluateRefused;
+
+    let directory = tempfile::tempdir().unwrap();
+    let triple = hirsel_core_layout::Target::X86_64Linux.triple();
+    let entry = DefPath::from_full("runner@1/runner_launch/sized_check").unwrap();
+    let product = runner_launch_fixture(directory.path(), None);
+    let request = |root| product.sizing_request(&entry, triple, Some(root)).unwrap();
+    let fit = request(528_960);
+    let short = request(528_959);
+    let section = |bytes: &Vec<u8>| {
+        let header = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        24 + header as usize
+    };
+    assert_ne!(&fit[..section(&fit)], &short[..section(&short)]);
+    assert_eq!(&fit[section(&fit)..], &short[section(&short)..]);
+    drop(product);
+
+    let runner = include_str!("../../../core/programs/runner/runner.hirsel");
+    let source = format!(
+        "{runner}\n{}",
+        r#"
+type Checkout { owner: Option[RoomLease] }
+pub fn nested_drop(input: Bytes) -> Bytes {
+    let v = Checkout(owner: None)
+    drop(take v)
+    clone(input)
+}
+"#
+    );
+    let path = directory.path().join("runner.hirsel");
+    std::fs::write(&path, source).unwrap();
+    let product = runner_launch_fixture(directory.path(), Some(&path));
+    let entry = DefPath::from_full("runner@1/runner/nested_drop").unwrap();
+    let Err(EvaluateRefused::Code(reason)) = product.sizing_request(&entry, triple, Some(528_960))
+    else {
+        panic!("nested cleanup was not refused at admission");
+    };
+    assert!(
+        reason.contains("TrySend") && reason.contains("RoomLease"),
+        "{reason}"
+    );
+}
+
+#[test]
 fn release_sizing_uses_the_selected_native_target_and_root() {
     use crate::code_admission::{limits::control_limits, read_stored_recipe};
     use crate::code_store::CodeStore;

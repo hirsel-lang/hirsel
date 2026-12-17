@@ -5,6 +5,7 @@ use hirsel_core_ir::*;
 use hirsel_core_layout::{self as layout, FieldTy, Layout, RecipeRow, Repr};
 use std::collections::HashMap;
 
+mod guest;
 mod layouts;
 mod operands;
 
@@ -13,6 +14,39 @@ type Result<T> = std::result::Result<T, String>;
 pub(super) struct Code(Vec<u8>);
 
 impl Code {
+    pub(super) fn sizing(
+        &self,
+        address: ContentHash,
+        entry: &str,
+        triple: &str,
+        root: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        let mut section = Wire::default();
+        section.u(4);
+        section.u(1);
+        self.append(&mut section.0, 0, address, entry)?;
+        let mut header = Wire::default();
+        header.blob(triple.as_bytes())?;
+        header.u(u32::from(root.is_some()));
+        if let Some(root) = root {
+            header.w(root);
+        }
+        header.0.extend_from_slice(&address.0);
+        header.blob(entry.as_bytes())?;
+        let digest = ContentHash::of_parts(
+            "hirsel.closed-sizing.v1",
+            [header.0.as_slice(), section.0.as_slice()],
+        );
+        header.0.extend_from_slice(&digest.0);
+        let mut request = Wire::default();
+        request.w((header.0.len() + section.0.len()) as u64);
+        request.w(header.0.len() as u64);
+        request.0.extend_from_slice(&header.0);
+        request.w(section.0.len() as u64);
+        request.0.extend_from_slice(&section.0);
+        Ok(request.0)
+    }
+
     pub(super) fn append(
         &self,
         out: &mut Vec<u8>,
@@ -78,6 +112,8 @@ impl Wire {
 struct Graph<'a> {
     m: &'a Module,
     recipes: &'a [RecipeRow],
+    types: usize,
+    pointers: usize,
     functions: Vec<(FuncId, Option<FuncId>)>,
     local: HashMap<FuncId, u32>,
     descriptors: Vec<(FuncId, StaticId)>,
@@ -337,11 +373,30 @@ pub(super) fn lower(m: &Module, entry: FuncId) -> Result<Code> {
     wf::module(m).map_err(|why| format!("invalid validation module: {why}"))?;
     let recipes = layout::compute(&m.types).map_err(|_| "invalid validation layout")?;
     let resolved = native_layout::resolve(std::borrow::Cow::Borrowed(m), &recipes);
-    let m = resolved.as_ref();
-    let prices = hirsel_core_eval::frame_charges(m, &recipes);
+    emit(&resolved, entry, &recipes, None)
+}
+
+pub(super) fn guest(m: Module, entry: FuncId) -> Result<Code> {
+    wf::module(&m).map_err(|why| format!("invalid guest module: {why}"))?;
+    let recipes = layout::compute(&m.types).map_err(|_| "invalid guest layout")?;
+    let mut m = native_layout::resolve(std::borrow::Cow::Owned(m), &recipes).into_owned();
+    let projection = guest::project(&mut m, entry)?;
+    let recipes = layout::compute(&m.types).map_err(|_| "invalid guest projection")?;
+    emit(&m, entry, &recipes, Some(projection))
+}
+
+fn emit(
+    m: &Module,
+    entry: FuncId,
+    recipes: &[RecipeRow],
+    guest: Option<guest::Guest>,
+) -> Result<Code> {
+    let prices = hirsel_core_eval::frame_charges(m, recipes);
     let mut graph = Graph {
         m,
-        recipes: &recipes,
+        recipes,
+        types: guest.as_ref().map_or(m.types.len(), |g| g.types),
+        pointers: guest.as_ref().map_or(m.pointees.len(), |g| g.pointers),
         functions: Vec::new(),
         local: HashMap::new(),
         descriptors: Vec::new(),
@@ -360,7 +415,7 @@ pub(super) fn lower(m: &Module, entry: FuncId) -> Result<Code> {
         bodies.blob(&body.0)?;
         i += 1;
         if i == graph.functions.len() {
-            for shape in &m.types {
+            for shape in &m.types[..graph.types] {
                 if let Some(cleanup) = shape.finalizer {
                     graph.intern(FuncId(cleanup.0), Some(entry));
                 }
@@ -369,7 +424,14 @@ pub(super) fn lower(m: &Module, entry: FuncId) -> Result<Code> {
     }
     let mut signatures = Wire::default();
     signatures.count(m.signatures.len())?;
-    for signature in &m.signatures {
+    for (i, signature) in m.signatures.iter().enumerate() {
+        if guest.as_ref().is_some_and(|g| !g.called[i]) {
+            signatures.b(2);
+            signatures
+                .0
+                .extend_from_slice(&normal::abi_signature(m, signature).0);
+            continue;
+        }
         graph
             .signature(&mut signatures, signature)
             .map_err(|e| graph.reason(entry, &e))?;
@@ -381,7 +443,7 @@ pub(super) fn lower(m: &Module, entry: FuncId) -> Result<Code> {
         if matches!(data, Static::Computed { .. } | Static::DataWitness { .. }) {
             return Err(graph.reason(entry, "Static.Unbound"));
         }
-        let (align, bytes) = data.native(&m.types, &recipes);
+        let (align, bytes) = data.native(&m.types, recipes);
         out.w(align.into());
         out.blob(&bytes)?;
         // Constant values contain bits, fields and length-prefixed static
