@@ -687,7 +687,7 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
     }
     let report = if matches!(
         args.first().map(String::as_str),
-        Some("test" | "sdk" | crate::sdk_command::BUILD_DESCRIBE)
+        Some("build" | "test" | "sdk" | crate::sdk_command::BUILD_DESCRIBE)
     ) {
         match hirsel_meter::law_report::Report::from_env() {
             Ok(report) => report,

@@ -368,9 +368,12 @@ fn executable_recipe_links_prepared_dependencies_and_launches() {
             .replace(", seed: places.Seed", "")
             .replace("_seed: places.Seed,", ""),
     );
+    let report = law.path("build.jsonl");
+    std::fs::File::create(&report).unwrap();
     let run = |args: &[&str]| {
         Command::new(&cli)
             .current_dir(law.dir.path())
+            .env(hirsel_core_ids::law_report::OUTPUT_ENV, &report)
             .env("HIRSEL_CACHE_DIR", law.path("cache"))
             .env("HIRSEL_NO_RESIDENT", "1")
             .args(args)
@@ -392,8 +395,14 @@ fn executable_recipe_links_prepared_dependencies_and_launches() {
         "recipe",
         "--code-store",
         "code",
+        "--metrics",
+        "recipe.json",
     ]);
     assert!(emitted.status.success(), "{emitted:?}");
+    let metrics: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(law.path("recipe.json")).unwrap()).unwrap();
+    assert_eq!(metrics["image_selection"], "image used: package images");
+    assert!(!law.path("cold/images").exists());
     let root = std::str::from_utf8(&emitted.stdout).unwrap().trim();
     let hash = super::recipe_build::parse_root(root).unwrap();
     std::fs::remove_dir_all(law.path("app")).unwrap();
@@ -456,6 +465,29 @@ fn executable_recipe_links_prepared_dependencies_and_launches() {
         "--json",
     ]);
     assert!(built.status.success(), "{built:?}");
+    let events: Vec<serde_json::Value> = std::fs::read_to_string(&report)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut previous_end = 0;
+    for phase in [
+        "images",
+        "compile_check",
+        "reach",
+        "std_side",
+        "unit_objects",
+        "link",
+    ] {
+        let end = events.iter().find(|row| row["phase"] == phase).unwrap();
+        let start = end["start_ns"].as_u64().unwrap();
+        assert!(events.iter().any(|row| row["begin"] == phase
+            && row["pid"] == end["pid"]
+            && row["start_ns"] == start));
+        assert!(previous_end <= start, "{phase}");
+        previous_end = end["end_ns"].as_u64().unwrap();
+        assert!(start <= previous_end, "{phase}");
+    }
     let result: serde_json::Value = serde_json::from_slice(&built.stdout).unwrap();
     let native = &result["result"]["native"];
     assert_eq!(native["recipe"], serde_json::json!(hash));

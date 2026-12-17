@@ -337,6 +337,25 @@ requested helpers. `//:place-fault-install` builds separate products and
 images with the fault compiler and runtime. Use `//:hirsel-toolchain` for
 the full layout and release checks.
 
+For a release executable using the installed Runner and Store, build
+`//:place-test-images`. This prefix includes the package archives, checked
+images and prepared LLVM objects. `//:hirsel-toolchain-base` ends before
+package installation. Use `Toolchain` dependencies in the client manifest and
+leave out `--libraries`, which selects a source tree. Stage only the client
+outside any source workspace.
+
+```sh
+prefix="$(.buck2/bin/buck2 build --target-platforms //tools/buck2:release //:place-test-images --show-full-simple-output)"
+touch build.jsonl
+HIRSEL_LAW_REPORT="$PWD/build.jsonl" "$prefix/hirsel" build "$client" --release --backend llvm "$@"
+```
+
+The report appends a begin record and a completion record per phase. Match
+them by PID, phase and start time. Subtract `start_ns` from `end_ns` for the
+duration. A stopped build can leave an unmatched begin record. For LLVM
+executables, `std_side` includes prepared library selection, `unit_objects`
+covers the remaining units and `link` records an actual link.
+
 Builds use Buck2's default isolation dir, `v2`: never pass
 `--isolation-dir` (or pass only `--isolation-dir v2`) and leave
 `BUCK_ISOLATION_DIR` unset. Each worktree already has its own `v2` daemon.

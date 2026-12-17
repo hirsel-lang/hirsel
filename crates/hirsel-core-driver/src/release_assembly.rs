@@ -459,6 +459,7 @@ impl Publication {
         if !options.llvm_release() {
             return Ok(None);
         }
+        let _timing = crate::meter::law_report::span("std_side");
         let entry = &self
             .recipe
             .serve()
@@ -689,6 +690,7 @@ impl Publication {
         let mut release_debug_sites = Vec::new();
         let mut remarks = Vec::new();
         let load = crate::meter::trace::span("unit objects");
+        let object_time = crate::meter::law_report::span("unit_objects");
         if let Some(probe) = &memory {
             probe.sample("unit-objects", self.units.len(), 0);
         }
@@ -908,6 +910,7 @@ impl Publication {
                 || Ok(Cow::Borrowed(&module)),
             )?);
         }
+        drop(object_time);
         drop(load);
         let launch = crate::native_entry::launch_plan(
             &entry.definition.to_string(),
