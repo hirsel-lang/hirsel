@@ -96,8 +96,30 @@ def stage(root, hirsel):
     member(root, "hub", [(name, "places.Places") for name in (*PINS, "open")], probe='''    let class = match std.http.field(req, b"x-class") {
         Some(v) if v == b"checks" => app.checks,
         Some(v) if v == b"retire" => {
-            let prior = result.unwrap(places.inspect(app.checks, b"item"))
-            result.unwrap(places.remove(app.checks, b"item", prior.place))
+            let prior = match places.inspect(app.checks, b"item") {
+                Ok(take value) => take value,
+                Error(Conflict) => return Ok(Reply(std.http.response(500u16, b"inspect Conflict", false)?)),
+                Error(Gone) => return Ok(Reply(std.http.response(500u16, b"inspect Gone", false)?)),
+                Error(Denied) => return Ok(Reply(std.http.response(500u16, b"inspect Denied", false)?)),
+                Error(Unavailable) => return Ok(Reply(std.http.response(500u16, b"inspect Unavailable", false)?)),
+                Error(Unpublished) => return Ok(Reply(std.http.response(500u16, b"inspect Unpublished", false)?)),
+                Error(Busy) => return Ok(Reply(std.http.response(500u16, b"inspect Busy", false)?)),
+                Error(InDoubt) => return Ok(Reply(std.http.response(500u16, b"inspect InDoubt", false)?)),
+                Error(RequestTooLarge) => return Ok(Reply(std.http.response(500u16, b"inspect RequestTooLarge", false)?)),
+                Error(Full(_)) => return Ok(Reply(std.http.response(500u16, b"inspect Full", false)?)),
+            }
+            match places.remove(app.checks, b"item", prior.place) {
+                Ok(_) => {},
+                Error(Conflict) => return Ok(Reply(std.http.response(500u16, b"remove Conflict", false)?)),
+                Error(Gone) => return Ok(Reply(std.http.response(500u16, b"remove Gone", false)?)),
+                Error(Denied) => return Ok(Reply(std.http.response(500u16, b"remove Denied", false)?)),
+                Error(Unavailable) => return Ok(Reply(std.http.response(500u16, b"remove Unavailable", false)?)),
+                Error(Unpublished) => return Ok(Reply(std.http.response(500u16, b"remove Unpublished", false)?)),
+                Error(Busy) => return Ok(Reply(std.http.response(500u16, b"remove Busy", false)?)),
+                Error(InDoubt) => return Ok(Reply(std.http.response(500u16, b"remove InDoubt", false)?)),
+                Error(RequestTooLarge) => return Ok(Reply(std.http.response(500u16, b"remove RequestTooLarge", false)?)),
+                Error(Full(_)) => return Ok(Reply(std.http.response(500u16, b"remove Full", false)?)),
+            }
             return Ok(Reply(std.http.response(200u16, b"retired", false)?))
         },
         Some(v) if v == b"listed" => {
