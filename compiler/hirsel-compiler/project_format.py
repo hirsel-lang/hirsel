@@ -18,6 +18,7 @@ def main():
         """)]),
         ("FORMAT_CHAR", [(core, "char", "utf8_len utf8_byte")]),
         ("FORMAT_BYTES", [(core, "bytebuf", "HEX_DIGITS hex_chunk")]),
+        ("DECIMAL_FIELD_BYTE", [(core, "core_decimal", "whole_digits Runs runs ZEROS reserved_zero field_byte")]),
         ("COMPILER_TYPES", [(core, "compiler", "Coverage Span Applicability Edit Fix Related Diagnostic Report MemberResult")]),
         ("STD_ZSTD_TYPES", [
             (STD, "zstd", "Fse Huffman Tables DictionaryState Xxh64 Phase ZstdError Frame Scratch DecodeState Decoder"),
