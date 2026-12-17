@@ -376,8 +376,6 @@ shutil.copyfile(src, out)
                 runner.SealedSession(Path(rec1["run_dir"]) / "launch_record.json", root / "env2", use_bwrap=False)
 
     def test_bwrap_session_isolates_candidate(self):
-        if not runner.BWRAP.is_file():
-            self.skipTest("bwrap not installed")
         elf = make_session_candidate("graph", 0, b"frame size 8\n")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -397,12 +395,7 @@ shutil.copyfile(src, out)
                 namespace_dir=root / "env",
             )
             sess = runner.SealedSession(rec, root / "env", use_bwrap=True)
-            try:
-                reply = sess.request("graph", b"graph v1\n")
-            except Refused as exc:
-                if "Operation not permitted" in str(exc):
-                    self.skipTest("user namespaces unavailable in this container")
-                raise
+            reply = sess.request("graph", b"graph v1\n")
             launch = sess.close()
             self.assertEqual(launch["isolation"], "bwrap-unshare-all")
             self.assertEqual(reply["status"], 0)

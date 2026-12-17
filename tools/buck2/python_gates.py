@@ -342,6 +342,16 @@ def python_gates(out, reads, root):
     for target, script, inputs in python_units:
         files_env = perf_test_git if target in ("test-perf-nightly", "test-perf-nightly-verdicts") else exporter if product[0] in inputs else {}
         out.append("\n" + call("hirsel_script_test", name=target, script=script, data=inputs, files_env=files_env))
+    # The sealed-session law launches its candidate in its own bubblewrap namespace, which cannot
+    # nest inside the launcher's loopback namespace; no step of the suite opens a socket.
+    out.append("\n" + call("hirsel_script_test", name="test-compiler-cycle", script="tools/tests/test_compiler_cycle.py",
+                           host=True, needs_llvm=False, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
+                           data=["tools/self-hosting/bootstrap.py"]
+                                + [f"tools/compiler_cycle/{name}" for name in (
+                                    "__init__.py", "cases.py", "cli.py", "errors.py", "runner.py", "seed.py", "session.py",
+                                    "fixtures/MANIFEST.json", "fixtures/e1_failure_edge.graph",
+                                    "fixtures/e1_source_witness.hirsel", "fixtures/e2_literal_refusal.hirsel",
+                                    "fixtures/e2_loan_refusal.hirsel")]))
     out.append("\n" + call("hirsel_script_test", name="test-pinned-workspace",
                            script="tools/tests/test_pinned_workspace.py", needs_llvm=False, files_env=exporter,
                            data=Raw('glob(["core/programs/realtime_cohort/**", "core/vendor/**"]) + '

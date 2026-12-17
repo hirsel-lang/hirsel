@@ -83,7 +83,10 @@ class SessionV1Client:
                     stream.close()
             except OSError:
                 pass
-        err = self._proc.stderr.read() if self._proc.stderr else b""
+        err = b""
+        if self._proc.stderr is not None:
+            err = self._proc.stderr.read()
+            self._proc.stderr.close()
         self._proc.wait()
         return err.decode("utf-8", errors="replace")
 
@@ -162,6 +165,9 @@ class SessionV1Client:
         try:
             tail_out = self._proc.stdout.read() if self._proc.stdout else b""
             err = self._proc.stderr.read() if self._proc.stderr else b""
+            for stream in (self._proc.stdout, self._proc.stderr):
+                if stream is not None:
+                    stream.close()
             rc = self._proc.wait(timeout=self._timeout_s)
         except subprocess.TimeoutExpired:
             self._proc.kill()
