@@ -16,6 +16,7 @@ import shutil
 import signal
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -204,7 +205,10 @@ def host(compiler, state, log_path, *, measured=False, places=PLACES, idle_ms=HO
                         probe.connect(str(state / "operator.sock"))
                     except (FileNotFoundError, ConnectionRefusedError):
                         return False
-                return True
+                    # The prior catalog can still hold its inherited listener after launcher exit.
+                    creds = struct.Struct("iII")
+                    peer = probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, creds.size)
+                    return creds.unpack(peer)[0] == process.pid
 
             wait_until(listening, "launcher did not open its operator socket")
             yield process.pid

@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 import json
 import os
+import socket
 from pathlib import Path
 import sys
 import tempfile
@@ -18,6 +19,34 @@ from perf_board_fixture import Feed, suite
 
 
 class PlaceDensityDispatchTest(unittest.TestCase):
+    def test_restart_waits_for_the_new_launchers_operator(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            launcher = state / "hirsel"
+            launcher.write_text(f"""#!{sys.executable}
+import os, socket, sys
+path = sys.argv[sys.argv.index("--operator-listen") + 1]
+def serve(answer):
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(path)
+        listener.listen()
+        for _ in range(2):
+            with listener.accept()[0] as peer:
+                if peer.recv(1):
+                    peer.sendall(answer)
+if os.fork() == 0:
+    serve(b"previous")
+    os._exit(0)
+os.wait()
+os.unlink(path)
+serve(b"current")
+""")
+            launcher.chmod(0o700)
+            with place_density.host(launcher, state, state / "log"), socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(state / "operator.sock"))
+                client.sendall(b"?")
+                self.assertEqual(client.recv(16), b"current")
+
     def test_guest_binding_reaches_the_density_worker_and_sample(self):
         rows = density_rows()
         booked = suite(rows)
