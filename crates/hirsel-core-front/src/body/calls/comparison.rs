@@ -422,7 +422,35 @@ impl Cx<'_, '_, '_> {
                 _ => {}
             }
         }
-        (Difference::Type, self.shown(a), self.shown(b))
+        let (provided, expected) = self.shown_pair(a, b);
+        (Difference::Type, provided, expected)
+    }
+
+    #[cold]
+    pub(in crate::body) fn shown_pair(&self, a: TyId, b: TyId) -> (String, String) {
+        let (left, right) = (self.shown(a), self.shown(b));
+        let failure = if a != b && left == right {
+            self.fixed_failure(a, b)
+        } else if let (Some((_, _, Some(x))), Some((_, _, Some(y)))) =
+            (self.result_parts(a), self.result_parts(b))
+            && x != y
+            && self.shown(x) == self.shown(y)
+        {
+            self.fixed_failure(x, y)
+        } else {
+            return (left, right);
+        };
+        let label = |shape: String, ty: TyId, leaf: TyId| {
+            if ty == leaf {
+                format!("{shape} (type #{})", leaf.0)
+            } else {
+                format!("{shape} ({} is type #{})", self.shown(leaf), leaf.0)
+            }
+        };
+        (
+            label(left, a, failure.found),
+            label(right, b, failure.expected),
+        )
     }
 
     fn context(&self) -> Option<(NodeId, Option<&FnDecl>, Option<Want>)> {

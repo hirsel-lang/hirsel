@@ -684,3 +684,45 @@ fn workspace_extends_only_an_identical_ordered_image_prefix() {
     assert_ne!(reversed.identity, both.identity);
     assert_ne!(paths(&reversed), paths(&both));
 }
+
+#[test]
+fn result_error_identity_survives_reopening_the_toolchain() {
+    let compiler = hirsel_compiler_id::IDENTITY;
+    let temp = tempfile::tempdir().unwrap();
+    let mut meter = Meter::new(false);
+    let core = PackageProduct::bundled(compiler, temp.path(), &mut meter)
+        .unwrap()
+        .image;
+    let mut dep = crate::test_requests::request(
+        "pub fn finish() -> Result[(), Exit] { Ok(()) }\n",
+        temp.path(),
+    );
+    dep.store = temp.path().join("helper");
+    dep.inputs.packages[0].package = package("helper");
+    dep.inputs.packages[0].sources[0].modules = vec!["helper".into()];
+    dep.inputs.packages[0].dependencies = vec![package("core")];
+    let layer = Driver::new(compiler.checker())
+        .produce_package_image(
+            dep,
+            &core,
+            ContentHash::of_bytes(b"helper"),
+            &mut meter,
+            None,
+        )
+        .unwrap();
+    let layer = match layer {
+        ProducedPackageImage::Image(image) => image.unwrap(),
+        ProducedPackageImage::Refused(error) => panic!("{error}"),
+    };
+    let reopened = CoreImage::open(compiler, &core.store_root())
+        .unwrap()
+        .unwrap();
+    let mut app = crate::test_requests::request(
+        "fn run() -> Result[(), Exit] { helper.finish()?; helper.finish() }\n",
+        temp.path(),
+    );
+    app.inputs.packages[0].dependencies = vec![package("core"), package("helper")];
+    app.library = LibraryInput::Image(CoreImage::compose(&reopened, &[layer]).unwrap());
+    let checked = Driver::new(compiler).check(app, &mut meter).unwrap();
+    assert!(checked.accepted(), "{:?}", checked.diagnostics);
+}

@@ -149,7 +149,7 @@ impl Cx<'_, '_, '_> {
         if !fits || !whole || self.copies(at.ty) {
             return false;
         }
-        let (a, b) = (self.shown(w.ty), self.shown(at.ty));
+        let (a, b) = self.shown_pair(w.ty, at.ty);
         let message = format!("expected `{a}`, found `{b}`: {VIEW_THE_PLACE}");
         self.refuse_compared_detail(
             "LANG-11",

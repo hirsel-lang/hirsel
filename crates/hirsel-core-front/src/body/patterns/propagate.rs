@@ -72,7 +72,7 @@ impl Cx<'_, '_, '_> {
                 return (ERROR, None);
             };
             if d != od || error != oe {
-                let (a, b) = (self.shown(subject.ty), self.shown(self.fd.result));
+                let (a, b) = self.shown_pair(subject.ty, self.fd.result);
                 let capacity_only = d == od
                     && oe.is_some_and(|capacity| {
                         matches!(self.t.kind(capacity), TyKind::Adt(d, _)

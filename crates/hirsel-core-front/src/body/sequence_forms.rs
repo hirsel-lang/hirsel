@@ -146,7 +146,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         expected: TyId,
         message: &str,
     ) {
-        let (a, b) = (self.shown(expected), self.shown(found));
+        let (a, b) = self.shown_pair(expected, found);
         let message = if failure.repeated() {
             let message = self.spelled(e, message.to_owned(), found, expected);
             format!("{message}: this is `{b}`, determined before as `{a}`")
@@ -199,7 +199,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     }
 
     pub(super) fn refuse_callable_fit(&mut self, n: NodeId, found: TyId, expected: TyId) {
-        let (a, b) = (self.shown(expected), self.shown(found));
+        let (a, b) = self.shown_pair(expected, found);
         let mut message = format!("expected `{a}`, found `{b}`");
         if let Some(difference) = self.callable_difference(found, expected) {
             message.push_str(&format!("; {difference}"));

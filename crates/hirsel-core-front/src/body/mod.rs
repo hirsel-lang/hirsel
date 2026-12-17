@@ -1251,7 +1251,7 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         match self.region_fit(t, w.ty) {
             Some(true) => return,
             Some(false) => {
-                let (a, b) = (self.shown(w.ty), self.shown(t));
+                let (a, b) = self.shown_pair(w.ty, t);
                 let message =
                     format!("expected `{a}`, found `{b}`, whose region does not outlive it");
                 self.refuse_compared("MEM-6", n, b, a, message);
@@ -1294,7 +1294,7 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
             && !mentions_error(&self.t, t)
             && !mentions_error(&self.t, w.ty)
         {
-            let (a, b) = (self.shown(w.ty), self.shown(t));
+            let (a, b) = self.shown_pair(w.ty, t);
             let message = self.spelled(n, format!("expected `{a}`, found `{b}`"), t, w.ty);
             let previous = self.diagnostic_callee;
             if previous.is_none()

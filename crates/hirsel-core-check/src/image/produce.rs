@@ -185,7 +185,10 @@ impl Driver {
         drop(anchors);
         let published_offsets = writer.cold_map(&offsets)?;
         drop(offsets);
-        let declarations = store.put(&encode(&library.publish(&mut writer, &outward)?)?)?;
+        // A dependent image may reuse only type IDs that a reopened image can intern.
+        let published = library.publish(&mut writer, &outward)?;
+        drop(library);
+        let declarations = store.put(&encode(&published)?)?;
         drop(outward);
         let published_definitions = writer.cold_map(&definitions)?;
         drop(definitions);
@@ -218,7 +221,7 @@ impl Driver {
         };
         let directory_hash = store.put(&encode(&directory)?)?;
         if !retain_product {
-            drop((product, library, directory));
+            drop((product, published, directory));
             crate::working_sets::release_unused_pages();
             let (sections, pages) = writer.finish(&store)?;
             drop(pages);
@@ -271,7 +274,7 @@ impl Driver {
                 .files
                 .get_or_try_init(i as u64, || Ok(Arc::clone(file)))?;
         }
-        let _ = image.declarations.set(library);
+        let _ = image.declarations.set(Arc::new(published));
         meter.finish("image publication");
         Ok(ProducedPackage::Retained(product, Some(image)))
     }

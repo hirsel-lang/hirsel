@@ -273,3 +273,35 @@ fn explicit_generic_calls_and_descriptor_projection() {
         );
     }
 }
+
+#[test]
+fn same_spelling_does_not_hide_distinct_result_errors() {
+    let (index, modules) = program_inputs(
+        "type First { status: u8 }\ntype Second { status: u8 }\n\
+         fn read() -> Result[(), First] { Ok(()) }\n\
+         fn run() -> Result[(), Second] { read()?; read() }\n",
+    );
+    let mut p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
+    let id = |name: &str| p.decls.iter().position(|d| d.path.0.name == name).unwrap();
+    let (first, second) = (id("First"), id("Second"));
+    p.decls[second].path = p.decls[first].path.clone();
+    let f = p
+        .fns
+        .iter()
+        .position(|f| f.path.0.name == "run" && f.path.package_is("app", "1"))
+        .unwrap();
+    let checked = p.check_lower(f, &mut Emitter::new());
+    for rule in ["LANG-11", "LANG-18"] {
+        let refusal = checked
+            .refusals
+            .iter()
+            .find(|r| r.rule == rule)
+            .unwrap_or_else(|| panic!("{checked:?}"));
+        assert_ne!(refusal.declared, refusal.required, "{refusal:?}");
+        if rule == "LANG-11" {
+            let comparison = refusal.comparison.as_ref().unwrap();
+            assert_ne!(comparison.provided.value, comparison.expected.value);
+        }
+    }
+}
