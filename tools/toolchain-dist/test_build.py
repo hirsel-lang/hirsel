@@ -7,6 +7,7 @@ from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -112,6 +113,11 @@ class BuildRecordTest(unittest.TestCase):
                 compiler.write_bytes(elf([(b'.rodata', ALLOC, EMPTY)]))
                 builder = Path(host) / 'hirsel' if cross else None
                 target = 'aarch64-unknown-linux-gnu' if cross else build.HOST_TARGET
+                helpers = output / 'libexec/hirsel'
+                helpers.mkdir(parents=True)
+                source = 'ARM_SOURCE' if cross else 'SOURCE'
+                shutil.copy(os.environ[f'{source}_WORKER'], helpers)
+                shutil.copy(os.environ[f'{source}_PIN'], helpers)
                 record_path = output / 'hirsel-build.json'
                 docs = output / 'share/hirsel/docs/manifest.v1'
                 pack = output / 'core-packages/platform/release.hpack'

@@ -416,6 +416,10 @@ def python_gates(out, reads, root):
                             data=["//tools/toolchain-dist:verified_kit.py"]))
     out.append("\n" + call("hirsel_script_test", name="test-toolchain-build-record",
                             script="//tools/toolchain-dist:test_build.py", needs_llvm=False,
+                            files_env={"SOURCE_WORKER": "//:hirsel-read-source",
+                                       "SOURCE_PIN": "//:hirsel-read-source[pin]",
+                                       "ARM_SOURCE_WORKER": "//:hirsel-read-source-arm",
+                                       "ARM_SOURCE_PIN": "//:hirsel-read-source-arm[pin]"},
                             data=["//tools/toolchain-dist:" + path for path in (
                                 "build", "compute_smoke.py", "hcfg.py", "notices.py", "product.py",
                                 "release_version.py", "version_stamp.py")]))
