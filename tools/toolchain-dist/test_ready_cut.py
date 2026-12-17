@@ -1,6 +1,7 @@
 """Exercise the ready-candidate controller with Git and scripted release services."""
 from concurrent.futures import ThreadPoolExecutor
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -828,6 +829,11 @@ class EvidenceTest(unittest.TestCase):
                     limit=1 << 20,
                 )
                 actual = archive.stat().st_size
+                expanded = len(gzip.decompress(archive.read_bytes()))
+                with patch("archive_members.MAX_HOST_EXPANDED_BYTES", expanded - 1):
+                    with self.assertRaisesRegex(ValueError, "expanded host archive"):
+                        pack_asset(prefix, root / "oversized", asset, target,
+                                   archive_cache=cache if use_cache else None)
                 self.assertEqual(verify_size(archive, target, limit=actual), actual)
                 with self.assertRaisesRegex(
                     ValueError,

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Signed host payload and serving worker laws."""
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -11,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools/toolchain-dist'))
 
@@ -50,6 +52,46 @@ class HostProduct(unittest.TestCase):
                         self.assertEqual(manifest["linux_floor"]["glibc"], "2.28")
                     else:
                         self.assertIsNone(manifest["linux_floor"])
+
+    def test_release_record_refuses_oversized_and_truncated_host_archives(self):
+        from fixtures.synthetic_releases import write_release
+        import release_record
+
+        target = "x86_64-unknown-linux-gnu"
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            write_release(directory, "1.0.0", targets=[target], inventory_members=1)
+            asset = directory / f"hirsel-v1.0.0-{target}.tar.gz"
+
+            def read():
+                return release_record.targets(asset, "v1.0.0", "0" * 40, target)
+
+            raw = gzip.decompress(asset.read_bytes())
+            with tarfile.open(asset) as tar:
+                entries = tar.getmembers()
+                end = tar.offset
+            limits = {
+                "MAX_HOST_ARCHIVE_BYTES": (asset.stat().st_size, "compressed host archive"),
+                "MAX_HOST_EXPANDED_BYTES": (len(raw), "expanded host archive"),
+                "MAX_HOST_MEMBERS": (len(entries), "member count"),
+                "MAX_HOST_MEMBER_BYTES": (max(e.size for e in entries), "host member"),
+                "MAX_HOST_HEADER_BYTES": (max(e.offset_data - e.offset for e in entries), "headers"),
+                "MAX_HOST_PATH_BYTES": (sum(len(e.name) + len(e.linkname) for e in entries), "inventory paths"),
+            }
+            with patch.multiple(release_record, **{k: v[0] for k, v in limits.items()}):
+                self.assertEqual(read(), [target])
+            for key, (limit, message) in limits.items():
+                with self.subTest(key=key), patch.object(release_record, key, limit - 1):
+                    with self.assertRaisesRegex(ValueError, message):
+                        read()
+            for tail in (b"", bytes(512), bytes(1023), bytes(1024) + b"x"):
+                asset.write_bytes(gzip.compress(raw[:end] + tail))
+                with self.assertRaisesRegex(ValueError, "tar end marker"):
+                    read()
+
+            asset.write_bytes(gzip.compress(raw[:end] + b"x" + bytes(1023)))
+            with self.assertRaisesRegex(ValueError, "invalid host tar header"):
+                read()
 
     def test_release_record_refuses_incomplete_host_payload(self):
         from product import HOST_INVENTORY, host_inventory, load, runtime_flavour, runtime_slots

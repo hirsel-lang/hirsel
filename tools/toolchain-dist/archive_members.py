@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 import zlib
 
 from release_queue import read_json, sync_directory, write_json
-from release_record import check, sha
+from release_record import MAX_HOST_EXPANDED_BYTES, check, sha
 
 END = bytes(1024)
 STABLE = ("bin", "lib", "link")
@@ -126,6 +126,7 @@ class Archive:
         for chunk in chunks:
             self.checksum = zlib.crc32(chunk, self.checksum)
             self.size += len(chunk)
+            check(self.size <= MAX_HOST_EXPANDED_BYTES, "expanded host archive exceeds byte limit")
             yield chunk
 
     def add_cached(self, raw, cache, target, member):
