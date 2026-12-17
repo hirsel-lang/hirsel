@@ -14,6 +14,7 @@ fn join(
     ids: Indices,
     mut w: Writer,
     x: source.syntax.ExprId,
+    output: u32,
 ) -> Result[Join, Issue] {
     let t = c.types[int.widen(x.index)]
     let mut result = check.NONE
@@ -21,7 +22,11 @@ fn join(
     let mut row = check.NONE
     if let Some(layout) = declared(c, ids, t) {
         row = layout.row
-        result = declared_slot(mut w, layout.row, layout.size)
+        result = if output != check.NONE {
+            output
+        } else {
+            declared_slot(mut w, layout.row, layout.size)
+        }
     } else if t != types.NEVER && t != types.UNIT {
         scalar = true
         result = register(mut w, t)?
@@ -43,7 +48,7 @@ fn leg(mut w: Writer, mut j: Join, v: u32) -> Result[(), Issue] {
     if j.block == check.NONE {
         j.block = block(mut w)
     }
-    if j.result != check.NONE && !j.scalar {
+    if j.result != check.NONE && !j.scalar && v != check.NONE {
         if j.bytes && v < w.borrowed {
             return Error(Expression(j.site))
         }
@@ -77,6 +82,9 @@ fn resume(mut w: Writer, j: Join) -> u32 {
         start(mut w, j.block, 0)
     }
     if j.row != check.NONE {
+        if j.result == w.output {
+            return check.NONE
+        }
         return address_of(mut w, j.result, j.row)
     }
     j.result
@@ -100,7 +108,7 @@ fn conditional(
     no: Option[source.syntax.ExprId],
 ) -> Result[u32, Issue] {
     let pred = expression(m, c, ids, mut w, cond)?
-    let mut j = join(c, ids, mut w, x)?
+    let mut j = join(c, ids, mut w, x, check.NONE)?
     let a = block(mut w)
     let b = block(mut w)
     split(mut w, pred, a, b)
@@ -126,7 +134,7 @@ fn bind(mut w: Writer, key: u32, value: u32) {
 }
 
 fn selector(mut w: Writer, addr: u32) -> Result[u32, Issue] {
-    let value = register(mut w, types.U64)?
+    let value = register(mut w, types.U32)?
     op(mut w, 26)
     id(mut w, value)
     id(mut w, addr)
@@ -175,10 +183,73 @@ fn bind_parts(
         if c.pat_kind[at] != patterns.P_BIND && c.pat_kind[at] != patterns.P_RECORD {
             return Error(Expression(site))
         }
-        let v = get_field(c, ids, mut w, value, arm, c.pat_field[k], c.pat_ty[at])?
-        bind_parts(m, c, ids, mut w, part, v, site)?
+        let ty = c.pat_ty[at]
+        if ty == types.UNIT && c.pat_kind[at] != patterns.P_BIND {
+            continue
+        }
+        let Some(parent) = declared(c, ids, c.pat_ty[index]) else {
+            return Error(Layout(c.pat_ty[index]))
+        }
+        let from = declared_place(mut w, 1, value, parent.row)
+        let v = get_field(c, ids, mut w, from, arm, c.pat_field[k], ty)?
+        let held = if let Some(layout) = declared(c, ids, ty) {
+            if c.pat_kind[at] == patterns.P_BIND {
+                let to = declared_slot(mut w, layout.row, layout.size)
+                let src = declared_place(mut w, 1, v, layout.row)
+                transfer(mut w, to, src)
+                address_of(mut w, to, layout.row)
+            } else {
+                v
+            }
+        } else {
+            v
+        }
+        bind_parts(m, c, ids, mut w, part, held, site)?
     }
     Ok(())
+}
+
+fn tag_test(mut w: Writer, ptr: u32, row: u32, arm: u32, yes: u32, no: u32) -> Result[(), Issue] {
+    let at = declared_place(mut w, 1, ptr, row)
+    let key = selector(mut w, at)?
+    let wanted = literal(mut w, types.U32, int.widen(arm))?
+    let matches = binary(mut w, source.syntax.EQ, types.U32, key, wanted)?
+    split(mut w, matches, yes, no)
+    Ok(())
+}
+
+fn jump_to(mut w: Writer, to: u32) {
+    end(mut w, 64)
+    edge(mut w, to)
+    start(mut w, to, 0)
+}
+
+// Selection and binding are different operations. The binding edge
+// proves the selected tag again before projecting any payload places.
+fn chosen_arm(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ptr: u32,
+    row: u32,
+    p: source.syntax.PatId,
+    site: u32,
+) -> Result[(), Issue] {
+    let i: u64 = int.widen(p.index)
+    if c.pat_kind[i] == patterns.P_WILD {
+        return Ok(())
+    }
+    if c.pat_kind[i] != patterns.P_TAG {
+        return Error(Expression(site))
+    }
+    let yes = block(mut w)
+    let bad = block(mut w)
+    tag_test(mut w, ptr, row, c.pat_target[i], yes, bad)?
+    start(mut w, bad, 0)
+    end(mut w, 68)
+    start(mut w, yes, 0)
+    bind_parts(m, c, ids, mut w, p, ptr, site)
 }
 
 fn match_value(
@@ -189,40 +260,76 @@ fn match_value(
     x: source.syntax.ExprId,
     subject: source.syntax.ExprId,
     arms: source.syntax.Range,
+    token: u32,
+    output: u32,
 ) -> Result[u32, Issue] {
     let t = c.types[int.widen(subject.index)]
     if types.tags(m, c.tys, t) == 0 || arms.len == 0 {
         return Error(Expression(x.index))
     }
-    let from = operand(m, c, ids, mut w, subject)?
-    let key = selector(mut w, from)?
-    let mut j = join(c, ids, mut w, x)?
-    let mut labels: List[u32] = list.new()
-    end(mut w, 66)
-    id(mut w, key)
-    id(mut w, arms.len - 1)
-    for k in check.low(arms) .. check.high(arms) {
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let ptr = expression(m, c, ids, mut w, subject)?
+    let first = check.low(arms)
+    let end_at = check.high(arms)
+    let binding = check.token_text(m, token) == "let"
+    if binding && arms.len == 2 {
+        let a = m.arms[first]
+        let other = m.arms[first + 1]
+        let at: u64 = int.widen(a.pattern.index)
+        if c.pat_kind[at] != patterns.P_TAG
+            || c.pat_kind[int.widen(other.pattern.index)] != patterns.P_WILD
+            || a.guard != None
+            || other.guard != None {
+            return Error(Expression(x.index))
+        }
+        let yes = block(mut w)
+        let no = block(mut w)
+        tag_test(mut w, ptr, layout.row, c.pat_target[at], yes, no)?
+        start(mut w, no, 0)
+        let _ = expression(m, c, ids, mut w, other.body)?
+        if !w.terminated {
+            return Error(Expression(other.body.index))
+        }
+        start(mut w, yes, 0)
+        let chosen = block(mut w)
+        jump_to(mut w, chosen)
+        chosen_arm(m, c, ids, mut w, ptr, layout.row, a.pattern, x.index)?
+        return expression_to(m, c, ids, mut w, a.body, output)
+    }
+    let mut j = join(c, ids, mut w, x, output)?
+    let head = block(mut w)
+    jump_to(mut w, head)
+    for k in first .. end_at {
         let a = m.arms[k]
         let at: u64 = int.widen(a.pattern.index)
         if a.guard != None {
             return Error(Expression(x.index))
         }
-        if k + 1 < check.high(arms) {
-            if c.pat_kind[at] != patterns.P_TAG {
-                return Error(Expression(x.index))
-            }
-            list.put_word_le(mut w.blocks[w.here], int.widen::[u32, u64](c.pat_target[at]))
+        let mut next = check.NONE
+        if c.pat_kind[at] == patterns.P_TAG {
+            let yes = block(mut w)
+            next = block(mut w)
+            tag_test(mut w, ptr, layout.row, c.pat_target[at], yes, next)?
+            start(mut w, yes, 0)
+        } else if c.pat_kind[at] != patterns.P_WILD || k + 1 != end_at {
+            return Error(Expression(x.index))
         }
-        let label = block(mut w)
-        list.push(mut labels, label)
-        edge(mut w, label)
-    }
-    for k in check.low(arms) .. check.high(arms) {
-        let a = m.arms[k]
-        start(mut w, labels[k - check.low(arms)], 0)
-        bind_parts(m, c, ids, mut w, a.pattern, from, x.index)?
-        let v = expression(m, c, ids, mut w, a.body)?
+        chosen_arm(m, c, ids, mut w, ptr, layout.row, a.pattern, x.index)?
+        let dest = if j.scalar {
+            check.NONE
+        } else {
+            j.result
+        }
+        let v = expression_to(m, c, ids, mut w, a.body, dest)?
         leg(mut w, mut j, v)?
+        if next != check.NONE {
+            start(mut w, next, 0)
+            if k + 1 == end_at {
+                end(mut w, 68)
+            }
+        }
     }
     Ok(resume(mut w, j))
 }
@@ -247,37 +354,37 @@ fn propagate(
     if dest != err {
         return Error(Expression(x.index))
     }
-    let Some(_) = declared(c, ids, w.result) else {
+    let Some(layout) = declared(c, ids, w.result) else {
         return Error(Layout(w.result))
     }
-    let from = operand(m, c, ids, mut w, subject)?
-    let value = selector(mut w, from)?
+    let Some(src) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let ptr = expression(m, c, ids, mut w, subject)?
     let success = block(mut w)
     let error = block(mut w)
-    end(mut w, 66)
-    id(mut w, value)
-    id(mut w, 1)
-    list.put_word_le(mut w.blocks[w.here], 0u64)
-    edge(mut w, success)
-    edge(mut w, error)
+    tag_test(mut w, ptr, src.row, 1, error, success)?
     start(mut w, error, 0)
-    let dst = w.output
+    let from = declared_place(mut w, 1, ptr, src.row)
+    let part = get_field(c, ids, mut w, from, 1, 0, err)?
+    let dst = declared_slot(mut w, layout.row, layout.size)
     op(mut w, 27)
     id(mut w, dst)
     id(mut w, 1)
     if err != types.UNIT {
-        let part = get_field(c, ids, mut w, from, 1, 0, err)?
         let at = field_place(c, ids, mut w, dst, 1, 0, err)?
         if let Some(child) = declared(c, ids, err) {
-            let from = declared_place(mut w, 1, part, child.row)
-            transfer(mut w, at, from)
+            let source = declared_place(mut w, 1, part, child.row)
+            transfer(mut w, at, source)
         } else {
             write(mut w, at, part)
         }
     }
-    returned(mut w, check.NONE)
+    let result = address_of(mut w, dst, layout.row)
+    return_value(c, ids, mut w, result, x.index)?
     start(mut w, success, 0)
-    get_field(c, ids, mut w, from, 0, 0, ok)
+    let payload = declared_place(mut w, 1, ptr, src.row)
+    get_field(c, ids, mut w, payload, 0, 0, ok)
 }
 
 fn unwrap_value(
