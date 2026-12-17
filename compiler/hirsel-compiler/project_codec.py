@@ -10,11 +10,11 @@ STD = HERE.parents[1] / "core/std"
 SCALARS = "unit bool u8 u16 u32 u64 i8 i16 i32 i64".split()
 
 
-def declarations(module, names):
-    text = (STD / f"{module}.hirsel").read_text()
+def declarations(module, names, root=STD):
+    text = (root / f"{module}.hirsel").read_text()
     items = {}
-    for item in re.split(r"(?m)(?=^(?:pub |type |fn |const |//))", text):
-        match = re.match(r"(?:(?:pub|opaque|scoped) )*(?:type|fn|const) (\w+)", item)
+    for item in re.split(r"(?m)(?=^(?:pub |pkg |type |fn |const |//))", text):
+        match = re.match(r"(?:(?:pub|pkg|opaque|scoped) )*(?:type|fn|const) (\w+)", item)
         if match:
             name = match[1]
             if name in items:

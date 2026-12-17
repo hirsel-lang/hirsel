@@ -90,7 +90,7 @@ fn store_buffer(m: source.syntax.Module, mut c: Ctx, t: u32, data: Bytes, capaci
     Ok(cursor)
 }
 
-pub fn hex_format_spec(m: source.syntax.Module, t: u32) -> Option[(u64, bool)] {
+fn hex_format_spec(m: source.syntax.Module, t: u32) -> Option[(u64, bool)] {
     let s = source.syntax.token(m, t).span
     let lo: u64 = int.widen(s.start)
     let hi = source.lex.end(s)
@@ -121,4 +121,176 @@ pub fn hex_format_spec(m: source.syntax.Module, t: u32) -> Option[(u64, bool)] {
         width = width * 10 + d
     }
     Some((width, upper))
+}
+
+pub type FormatPlan { pieces: List[FormatPiece], init: u32 }
+pub type FormatPiece = FormatLiteral(Bytes) | FormatField(value: source.syntax.ExprId, render: Render)
+pub type Render =
+    FormatInteger(field: u32, size: u32, byte: u32, width: u64, base: u32, upper: bool)
+    | FormatText
+    | FormatBool(u32)
+    | FormatChar(size: u32, byte: u32)
+    | FormatHex(u32)
+
+fn format_intrinsic(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    at: u64,
+    n: u32,
+    args: source.syntax.Range,
+) -> Result[Option[u32], Refusal] {
+    let unit = m.units[int.widen(c.unit)].name
+    if (unit == "core.string" || unit == "core.int") && spelled(m, n, "work_steps") {
+        arity(m, n, args, 2)?
+        let _ = plain_arg(m, mut c, args, 0, types.U64)?
+        let _ = plain_arg(m, mut c, args, 1, types.U64)?
+        c.kind[at] = WORK_STEPS
+        return Ok(Some(types.UNIT))
+    }
+    if unit == "core.string" && spelled(m, n, "of_bytes") {
+        arity(m, n, args, 1)?
+        let raw = intern(mut c, types.ListOf(types.U8))
+        let _ = plain_arg(m, mut c, args, 0, raw)?
+        c.kind[at] = OF_BYTES
+        return Ok(Some(types.STRING))
+    }
+    if unit == "core.string" && spelled(m, n, "as_bytes") {
+        arity(m, n, args, 1)?
+        let _ = plain_arg(m, mut c, args, 0, types.STRING)?
+        c.kind[at] = SAME_WORDS
+        return Ok(Some(intern(mut c, types.ListOf(types.U8))))
+    }
+    if unit == "core.char" && spelled(m, n, "to_u32") {
+        arity(m, n, args, 1)?
+        let _ = plain_arg(m, mut c, args, 0, types.CHAR)?
+        c.kind[at] = SAME_WORDS
+        return Ok(Some(types.U32))
+    }
+    Ok(None)
+}
+
+fn format_helper(m: source.syntax.Module, t: u32, unit: String, name: String) -> Result[u32, Refusal] {
+    if let Some(rows) = map.get(m.symbols, string.as_bytes(name)) {
+        for row in rows {
+            if row.kind == source.syntax.FUNCTION_NAME && m.units[int.widen(row.unit)].name == unit
+                && row.unit > program_units(m) {
+                return Ok(row.row)
+            }
+        }
+    }
+    Error(refuse(m, t, "missing interpolation helper \(unit).\(name)"))
+}
+
+fn field_render(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    a: source.syntax.Arg,
+    replay: bool,
+) -> Result[Render, Refusal] {
+    let t = token_of(m, a.value)
+    let hex = a.label != source.syntax.NO_TOKEN
+    let (width, upper) = if hex {
+        let Some(spec) = hex_format_spec(m, a.label) else {
+            return Error(refuse(m, a.label, "a format specification other than `:x` is outside the subset"))
+        }
+        spec
+    } else { (0u64, false) }
+    let ft = if replay { c.types[int.widen(a.value.index)] } else { expr(m, mut c, a.value, types.NO_TYPE)? }
+    if hex {
+        if width == 0 && !upper && types.element(c.tys, ft) == Some(types.U8) {
+            return Ok(FormatHex(format_helper(m, t, "core.bytebuf", "hex_chunk")?))
+        }
+        if !types.is_integer(ft) || types.is_signed(ft) {
+            return Error(refuse(
+                m,
+                a.label,
+                if width == 0 && !upper {
+                    "`:x` formats bytes or unsigned integers, found \(text(m, c, ft))"
+                } else {
+                    "`\(token_text(m, a.label))` formats unsigned integers, found \(text(m, c, ft))"
+                },
+            ))
+        }
+    }
+    if types.is_integer(ft) {
+        let template = format_helper(m, t, "core.string", "integer_field")?
+        let field = instance_of(m, mut c, GENERIC_FUNCTION, template, [ft], t)?
+        return Ok(FormatInteger(
+            field: option.unwrap_or(field, NONE),
+            size: format_helper(m, t, "core.string", "integer_size")?,
+            byte: format_helper(m, t, "core.string", "integer_byte")?,
+            width: width,
+            base: if hex { 16 } else { 10 },
+            upper: upper,
+        ))
+    }
+    if ft == types.STRING { return Ok(FormatText) }
+    if ft == types.BOOL { return Ok(FormatBool(format_helper(m, t, "core.string", "bool_text")?)) }
+    if ft == types.CHAR {
+        return Ok(FormatChar(
+            size: format_helper(m, t, "core.char", "utf8_len")?,
+            byte: format_helper(m, t, "core.char", "utf8_byte")?,
+        ))
+    }
+    Error(refuse(m, t, "a formatted \(text(m, c, ft)) is outside the subset"))
+}
+
+fn plan_format(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    id: u32,
+    fields: source.syntax.Range,
+    t: u32,
+    replay: bool,
+) -> Result[(), Refusal] {
+    let mut pieces: List[FormatPiece] = list.new()
+    let mut i = 0u64
+    let mut depth = 0u64
+    let mut k: u64 = int.widen(t)
+    while k < list.len(m.tokens) {
+        let tok = m.tokens[k]
+        k += 1
+        let ours = depth == 1
+        if tok.kind == source.lex.FORMAT_START {
+            depth += 1
+            if depth != 1 {
+                continue
+            }
+        } else if tok.kind == source.lex.FORMAT_END {
+            depth -= 1
+            if depth != 0 {
+                continue
+            }
+        } else if tok.kind != source.lex.FORMAT_MIDDLE || !ours {
+            continue
+        }
+        let cut: u32 = if tok.kind == source.lex.FORMAT_END {
+            0
+        } else {
+            1
+        }
+        let piece = source.lex.Token(
+            kind: source.lex.STRING,
+            span: source.lex.Span(start: tok.span.start, len: tok.span.len - cut),
+        )
+        let mut data: Bytes = list.new()
+        if !source.lex.decode(m.source, piece, mut data, 4294967295) {
+            break
+        }
+        if !list.is_empty(data) {
+            list.push(mut pieces, FormatLiteral(take data))
+        }
+        if depth == 0 {
+            if i != int.widen(fields.len) { break }
+            let init = format_helper(m, t, "core.string", "with_capacity")?
+            map.insert(mut c.formats, id, FormatPlan(pieces: take pieces, init: init))
+            return Ok(())
+        }
+        if i >= int.widen(fields.len) { break }
+        let a = arg(m, fields, i)
+        let render = field_render(m, mut c, a, replay)?
+        list.push(mut pieces, FormatField(value: a.value, render: take render))
+        i += 1
+    }
+    Error(refuse(m, t, "an interpolated string that does not decode"))
 }
