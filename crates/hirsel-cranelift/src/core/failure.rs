@@ -87,6 +87,7 @@ impl Function<'_, '_, '_> {
         if let Some(block) = self.propagation {
             self.b.switch_to_block(block);
             self.b.set_srcloc(ir::SourceLoc::default());
+            self.settle_prefix()?;
             self.law_leave(false)?;
             let mut results = std::mem::take(&mut self.calls.results);
             results.clear();

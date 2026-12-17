@@ -897,6 +897,7 @@ fn emit_with(
     )?;
     task_entries.define_units(&mut object, input, layouts, &functions, &glues)?;
     let tables = tables!(&functions);
+    let mut windows = component::window::Windows::new(&mut object, &tables)?;
     drop(setup);
     let mut debug_functions = Vec::new();
     let format = target.object_format();
@@ -930,6 +931,7 @@ fn emit_with(
             byte_scopes
                 .get(&c::FuncId(index as u32))
                 .unwrap_or(c::byte_scopes::NativeRows::empty()),
+            windows.take(index),
         )?;
         if let Some(record) = record {
             fragment.add(input, c::FuncId(index as u32), &record.sites);
@@ -957,6 +959,7 @@ fn emit_with(
         abi::emit_public_entry(builder, &mut object, body, c_abi, public, sig);
         tables.define(observer, &mut object, functions[index], context)?;
     }
+    windows.emit(&mut object, &tables, scratch, observer, symbols)?;
     if let Some(id) = tables.refill.get() {
         memory::define_refill(&mut object, &tables, id, observer, scratch)?;
     }

@@ -612,6 +612,9 @@ fn substituted_cursor_source_is_refused_before_native_emission() {
 /// cannot switch release code to the instrumented path.
 #[test]
 fn metered_byte_loops() {
+    mod words {
+        include!("metered_words.rs");
+    }
     let source = r#"
 fn digest(raw: Bytes, offset: u64) -> u64 {
     if offset > list.len(raw) || list.len(raw) - offset < 32u64 { return 0 }
@@ -683,7 +686,8 @@ fn cancelled(tasks: Tasks) -> u64 waits {
     }
 }
 "#;
-    let (program, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);
+    let source = [words::SOURCE, source].concat();
+    let (program, names) = hirsel_core_program_tests::SourceProgram::lower(&source, None);
     let ir =
         emit_ir_for_test_with_facts(&program, Target::X86_64Linux, false, false, true).unwrap();
     verify_ir(&ir);
@@ -791,6 +795,7 @@ fn cancelled(tasks: Tasks) -> u64 waits {
 typedef struct {{ uint8_t *p; uint64_t len, cap; }} Buffer;
 static void check_bytes(HirselCoreContext *ctx) {{
     _Alignas(HIRSEL_CORE_BOUND_SLOT_ALIGN) uint8_t slot[HIRSEL_CORE_BOUND_SLOT_BYTES];
+    {mix}
     static uint8_t page[8195];
     memset(page, 7, sizeof page);
     Buffer b = {{page, sizeof page, sizeof page}};
@@ -907,6 +912,7 @@ static void check_bytes(HirselCoreContext *ctx) {{
 }}
 #define SETUP_CASE(ctx) check_bytes(ctx)
 "#,
+        mix = words::CHECK.replace("MIX_WORDS", &symbol(&program, names["mix_words"])),
         wide = symbol(&program, names["wide"]),
         shift_site = source_site("shift"),
         order_site = source_site("order"),
@@ -931,6 +937,7 @@ static void check_bytes(HirselCoreContext *ctx) {{
         "shift",
         "order",
         "wide",
+        "mix_words",
     ]
     .map(|name| names[name]);
     let cranelift = program.cranelift_object("x86_64-unknown-linux-gnu", false, false, false);

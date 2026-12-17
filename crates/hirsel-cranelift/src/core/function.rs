@@ -78,6 +78,7 @@ pub(super) struct Function<'a, 'b, 'c> {
     pub refill: Option<cranelift_module::FuncId>,
     pub cause_owner_reference: Option<ir::GlobalValue>,
     pub propagation: Option<ir::Block>,
+    pub(super) window: Option<component::window::Window>,
     pub calls: calls::Calls<'c>,
     pub testing: bool,
     pub empty_bounds: &'c c::byte_scopes::NativeRows,
@@ -88,6 +89,7 @@ pub(super) struct Function<'a, 'b, 'c> {
     pub(super) coverage: Option<super::coverage::Flags>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     object: &mut ObjectModule,
     mut b: FunctionBuilder<'_>,
@@ -96,6 +98,7 @@ pub(super) fn emit(
     tables: &super::Tables<'_>,
     coverage: Option<&super::coverage::Record>,
     empty_bounds: &c::byte_scopes::NativeRows,
+    window: Option<component::window::Setup<'_>>,
 ) -> Result<()> {
     let function = &tables.input.functions[id.index()];
     let body = function.body.as_ref().unwrap();
@@ -482,6 +485,7 @@ pub(super) fn emit(
     let coverage = coverage.map(|record| super::coverage::Flags::new(record, object, b.func));
     let scope_omitted = (!empty_bounds.is_empty()).then(|| b.declare_var(types::I8));
     let mut f = Function {
+        window: window.map(|(plan, ids)| plan.begin(&mut b, ids)),
         refill: super::memory::refill(object, tables, body, cyclic)?,
         checks: Default::default(),
         b,
@@ -713,6 +717,9 @@ impl Function<'_, '_, '_> {
                         .get(&(index - 1))
                         .is_some_and(paired_work::Pair::consumes_next)
                 {
+                    if self.window.is_some() && self.window_row(index, inst)? {
+                        continue;
+                    }
                     if combine_steps && let Inst::Step { fail } = *inst {
                         next = offset + self.step_run(index, &rows[offset..], fail, &mut uses)?;
                     } else {

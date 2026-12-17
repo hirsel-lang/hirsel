@@ -4,6 +4,7 @@
 use super::*;
 mod limits;
 mod release_zstd;
+pub(super) mod window;
 mod work;
 use cranelift_codegen::ir::{
     InstructionData, MemFlagsData, Opcode, StackSlotData, StackSlotKind, Value, condcodes::IntCC,

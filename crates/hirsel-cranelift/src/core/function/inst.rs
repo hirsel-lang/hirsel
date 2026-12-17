@@ -144,7 +144,11 @@ impl Function<'_, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn emit_call(&mut self, call: CallId) -> Result<()> {
+    pub(in crate::core) fn emit_call(
+        &mut self,
+        call: CallId,
+        deferred: Option<cranelift_module::FuncId>,
+    ) -> Result<()> {
         let call = &self.body.calls[call.index()];
         if self
             .law
@@ -275,9 +279,9 @@ impl Function<'_, '_, '_> {
         }
         let inst = match call.callee {
             Callee::Direct(_) => {
-                let f = self
-                    .calls
-                    .reference(self.object, &mut self.b, direct.unwrap());
+                let f =
+                    self.calls
+                        .reference(self.object, &mut self.b, deferred.or(direct).unwrap());
                 self.b.ins().call(f, &args)
             }
             Callee::Indirect(v) => {
@@ -750,7 +754,7 @@ impl Function<'_, '_, '_> {
                 };
                 self.set(result, v);
             }
-            Inst::Call { call } => self.emit_call(call)?,
+            Inst::Call { call } => self.emit_call(call, None)?,
             Inst::Closure { to, code, env } => self.emit_closure(to, code, env),
             Inst::Carrier { to, kind } => self.write_carrier(to, kind),
             _ => self.memory(inst)?,
