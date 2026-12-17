@@ -304,6 +304,7 @@ fn asset_mirror_https_upgrade_fails_closed() {
     let home = scratch.path().canonicalize().unwrap().join("home");
     let published = Published::new();
     let old = published.release("9.0.0");
+    let skipped = published.release("9.0.1");
     let next = published.release("9.1.0+build.1");
     for release in [&old, &next] {
         let tag = release.tag.canonical().replace('+', "%2B");
@@ -317,6 +318,11 @@ fn asset_mirror_https_upgrade_fails_closed() {
     }
     install(&home, &old, &published.authority());
     assert_eq!(published.web.asset_requests().len(), 2);
+    fs::remove_file(
+        home.join(".install/archives")
+            .join(Digest::of(&old.archive).to_string()),
+    )
+    .unwrap();
     let mirror = ReleaseSource::mirror(BASE.as_ref(), DOWNLOAD_BASE).unwrap();
     published.web.attach(&mirror);
     let authority = published.authority().with_assets(&mirror);
@@ -369,6 +375,12 @@ fn asset_mirror_https_upgrade_fails_closed() {
     published.web.put(archive.clone(), &next.archive);
     assert_eq!(upgrade_to(&home, &next, &[], &authority).unwrap(), 0);
     assert_eq!(published.web.asset_requests(), [image, archive]);
+    assert!(
+        !home
+            .join("toolchains")
+            .join(skipped.tag.canonical())
+            .exists()
+    );
     assert_eq!(
         default_release(state(&home).unwrap().as_ref())
             .unwrap()
@@ -776,6 +788,7 @@ fn interrupted_host_download() {
         WrongTarget,
         Expired,
         ChangedPrefix,
+        Revoked(usize),
     }
     let published = Published::new();
     let release = published.release("9.0.0");
@@ -790,6 +803,7 @@ fn interrupted_host_download() {
     let work = tempfile::tempdir().unwrap();
     let root = work.path().canonicalize().unwrap();
     let slow = root.join("10-Resume");
+    let homes = root.clone();
     let once = std::sync::Once::new();
     let replies = Arc::new(Mutex::new((Reply::Resume, Vec::new())));
     let script = replies.clone();
@@ -823,6 +837,22 @@ fn interrupted_host_download() {
         let mut state = script.lock().unwrap();
         state.1.push(range.map(str::to_owned));
         let reply = state.0;
+        if let Reply::Revoked(percent) = reply {
+            let home = homes.join(format!("{percent}-{reply:?}"));
+            let writer = super::lock(&home, false).unwrap().unwrap();
+            let root = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+            let keys = br#"{"schema":2,"sequence":2,"keys":[]}"#;
+            let envelope = statements::authorize(&root, keys).unwrap();
+            fsx::write_record(
+                writer.state(),
+                "release-keys.json",
+                &json!({
+                    "sequence": 2, "digest": Digest::of(keys),
+                    "envelope": String::from_utf8(envelope).unwrap(),
+                }),
+            )
+            .unwrap();
+        }
         match reply {
             Reply::Cut(n) => full(n),
             Reply::Ignore | Reply::WrongTarget | Reply::Expired => full(size),
@@ -858,6 +888,7 @@ fn interrupted_host_download() {
             Reply::WrongLength,
             Reply::Encoded,
             Reply::ChangedPrefix,
+            Reply::Revoked(percent),
         ] {
             let home = root.join(format!("{percent}-{reply:?}"));
             let run = |r: &TestRelease| {
@@ -928,6 +959,10 @@ fn interrupted_host_download() {
                     Code::IntegrityFailure,
                     "{reply:?}: {failure:?}"
                 );
+                if matches!(reply, Reply::Revoked(_)) {
+                    assert_eq!(failure.detail, "unauthorized signer for release scope");
+                    assert!(!home.join("toolchains").exists() && !home.join("bin/hirsel").exists());
+                }
                 assert!(!cache.exists() && !state.join("default.json").exists());
             }
         }
