@@ -1,0 +1,291 @@
+pub const DEMAND: u64 = 0
+
+pub const NETWORK: u64 = 1
+
+pub const DISK: u64 = 2
+
+pub const SCHEDULING: u64 = 3
+
+pub const CONTACT: u64 = 4
+
+pub const CLOCK: u64 = 5
+
+pub type Sample: key + codec + send {
+    mono: u64,
+    boot: u64
+}
+
+pub type Report: codec + send {
+    samples: List[Sample],
+    turns: u64,
+    exercised_links: u64,
+    timer_fired_at: u64,
+    observers: List[carrier.Observer],
+    disk_dropped: u64
+}
+
+fn drive(take job: (std.sim.world.Clocks, Tasks)) -> u64 waits {
+    let (take clocks, tasks) = take job
+    let mut turns = 0u64
+    std.sim.world.drive_observed(
+        take clocks,
+        tasks,
+        scoped fn() -> () {
+            turns += 1
+        },
+    )
+    turns
+}
+
+fn timer(take clock: Clock) -> u64 waits {
+    host.sleep_until(clock, oracle.LEASE)
+    std.clock.boot_ns(clock)
+}
+
+fn socket_options() -> UdpOptions {
+    UdpOptions(
+        slots: 16,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+}
+
+fn send(mut socket: UdpSocket, to: Addr, tag: u8) waits {
+    let tx = UdpTx(to, at: 0, len: 1, ecn: 0, dscp: 0)
+    assert(result.unwrap(host.udp_send(mut socket, [tag], [tx], Never)) == 1)
+}
+
+fn receive(mut socket: UdpSocket, clock: Clock, tag: u8) -> Addr waits {
+    let mut data: Bytes = list.with_capacity(1)
+    let mut packets: List[UdpPacket] = list.with_capacity(1)
+    let until = host.mono_ns(clock) + 50000
+    assert(result.unwrap(host.udp_recv(mut socket, mut data, mut packets, At(clock, until))) == 1)
+    assert(data[0] == tag)
+    let UdpPacket(peer, ..) = packets[0]
+    peer
+}
+
+fn absent(mut socket: UdpSocket, clock: Clock) -> bool waits {
+    let mut data: Bytes = list.with_capacity(1)
+    let mut packets: List[UdpPacket] = list.with_capacity(1)
+    match host.udp_recv(mut socket, mut data, mut packets, At(clock, host.mono_ns(clock) + 2000)) {
+        Error(TimedOut) => true,
+        _ => false,
+    }
+}
+
+fn packets(n: Net, base: Clock, a: Ip, b: Ip, mut observer: carrier.Observer) -> u64 waits {
+    let to_a = Addr(ip: a, port: 4000)
+    let to_b = Addr(ip: b, port: 4000)
+    let (take sa, _) = result.unwrap(host.udp_bind(n, to_a, socket_options()))
+    let (take sb, _) = result.unwrap(host.udp_bind(n, to_b, socket_options()))
+    let mut client = take sa
+    let mut peer = take sb
+    let mut links: Map[(Ip, Ip), bool] = map.new()
+    send(mut client, to_b, 1)
+    let src = receive(mut peer, base, 1)
+    assert(src == to_a)
+    map.insert(mut links, (src.ip, b), true)
+    send(mut peer, to_a, 2)
+    let reply = receive(mut client, base, 2)
+    assert(reply == to_b)
+    map.insert(mut links, (reply.ip, a), true)
+    // An already in-flight packet must survive a cut armed on validation.
+    send(mut client, to_b, 3)
+    let Some(Cut(1, 2)) = carrier.arm(mut observer, Validation(2)) else {
+        fail("missing cut")
+    }
+    let start = host.mono_ns(base)
+    let episode = std.sim.partition.Episode(
+        starts_ns: start,
+        ends_ns: start + 10000,
+        side: [true, false],
+        open: Some(false),
+    )
+    let schedule = std.sim.partition.Schedule(
+        mode: IsolateSingle,
+        symmetry: Asymmetric,
+        episodes: [take episode],
+    )
+    let mut faults = std.sim.partition.faults(take schedule, [a, b], Some(n), None)
+    result.unwrap(std.sim.partition.step(mut faults, start))
+    assert(std.sim.partition.cuts(faults) == 1)
+    send(mut client, to_b, 4)
+    send(mut peer, to_a, 5)
+    assert(receive(mut peer, base, 3) == to_a)
+    assert(receive(mut client, base, 5) == to_b)
+    assert(absent(mut peer, base) && carrier.confirm(mut observer, Cut(1, 2)))
+    host.sleep_until(base, start + 10000)
+    result.unwrap(std.sim.partition.step(mut faults, host.mono_ns(base)))
+    let mut rule = std.sim.udp.Impairment(
+        loss: 1000000,
+        delay_ns: 100,
+        jitter_ns: 0,
+        reorder: 0,
+        reorder_ns: 5000,
+        duplicate: 0,
+    )
+    result.unwrap(std.sim.udp.link(n, a, b, Impaired(rule)))
+    for _ in 0u64 .. 3 {
+        send(mut client, to_b, 6)
+    }
+    assert(absent(mut peer, base))
+    rule.loss = 0
+    rule.duplicate = 1000000
+    rule.reorder = 1000000
+    result.unwrap(std.sim.udp.link(n, a, b, Impaired(rule)))
+    send(mut client, to_b, 7)
+    result.unwrap(std.sim.udp.restore(n, a, b))
+    send(mut client, to_b, 8)
+    assert(receive(mut peer, base, 8) == to_a)
+    assert(receive(mut peer, base, 7) == to_a)
+    assert(receive(mut peer, base, 7) == to_a)
+    let mut mobile = result.unwrap(host.udp_open(n, false, socket_options()))
+    send(mut mobile, to_b, 9)
+    let old = receive(mut peer, base, 9)
+    send(mut mobile, to_b, 10)
+    let fresh = receive(mut peer, base, 10)
+    assert(old.ip == fresh.ip && old.port != fresh.port)
+    map.len(links)
+}
+
+fn tcp(take input: (Tasks, Net, Clock, Served[NetOp], std.sim.world.Plan)) waits {
+    let (tasks, n, clock, take port, take plan) = take input
+    let mut decisions = take plan
+    let network = std
+        .sim
+        .net
+        .new(std.sim.net.Config(queue_bytes: 64, fragment_bytes: 64, latency_ns: 0))
+    let _ = std.sim.net.serve(tasks, n, network, mut decisions, clock, take port)
+}
+
+fn stalled(tasks: Tasks, s: std.sim.world.Script, base: Clock, a: Ip, b: Ip) waits {
+    let (n, port) = provide.net(bytes 65536)
+    let server = task.spawn(
+        tasks,
+        bytes 4194304,
+        (tasks, n, base, take port, std.sim.world.plan_from(s, CONTACT)),
+        tcp,
+    )
+    result.unwrap(std.sim.net.connect_as(n, a))
+    let at = Addr(ip: b, port: 443)
+    let (take made, _) = result.unwrap(host.listen(n, at, 4))
+    let mut listener = take made
+    let (rx, tx) = std.net.split(result.unwrap(host.connect(n, at, Never)))
+    let (accepted, _) = result.unwrap(host.accept(mut listener, Never))
+    let (reader, writer) = std.net.split(take accepted)
+    let mut w = take tx
+    let mut r = take reader
+    result.unwrap(std.sim.net.cut(n, a, b, Stall))
+    let until = host.mono_ns(base) + 5000
+    let Error(TimedOut) = host.send_pair(mut w, b"a", b"", At(base, until)) else {
+        fail("missed stall")
+    }
+    result.unwrap(std.sim.net.restore(n, a, b))
+    assert(result.unwrap(host.send_pair(mut w, b"b", b"", Never)) == 1)
+    let mut data: Bytes = list.with_capacity(1)
+    assert(result.unwrap(host.recv_bounded(mut r, mut data, 1, Never)) == 1 && data == b"b")
+    let _ = take rx
+    let _ = take writer
+    let _ = take w
+    let _ = take r
+    let _ = take listener
+    result.unwrap(task.join(take server))
+}
+
+fn crash(tasks: Tasks, s: std.sim.world.Script, mut observer: carrier.Observer) -> u64 waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let (dir, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 8192, bytes 1048576)
+    let mut file = result.unwrap(host.open(dir, "head", CreateNew))
+    result.unwrap(host.write(mut file, b"commit"))
+    result.unwrap(host.sync(mut file))
+    result.unwrap(host.sync_dir(dir))
+    result.unwrap(host.close(take file))
+    let Some(Crash(1)) = carrier.arm(mut observer, Durable(1)) else {
+        fail("missing crash")
+    }
+    let image = result.unwrap(std.sim.fs.power_cut(take disk, std.sim.world.plan_from(s, DISK)))
+    let dropped = std.sim.fs.receipts_dropped(image)
+    let (fresh, remounted) = std.sim.fs.mount(tasks, clock, take image, 8192, bytes 1048576)
+    let Error(Closed) = host.stat(dir, "head") else {
+        fail("old mount survived")
+    }
+    let mut data: Bytes = list.new()
+    result.unwrap(std.file.read(fresh, mut data, "head"))
+    assert(data == b"commit" && carrier.confirm(mut observer, Crash(1)))
+    let _ = result.unwrap(task.join(take remounted))
+    drop(take hand)
+    dropped
+}
+
+pub fn run(tasks: Tasks, s: std.sim.world.Script, seed: u64) -> Report waits {
+    let mut cut = carrier.Observer(
+        trigger: Validation(2),
+        fault: Cut(1, 2),
+        armed: 0,
+        fired: 0,
+        saturated: false,
+    )
+    let mut power = carrier.Observer(
+        trigger: Durable(1),
+        fault: Crash(1),
+        armed: 0,
+        fired: 0,
+        saturated: false,
+    )
+    let (take made, base) = std.sim.world.new(seed, 0, 0)
+    let mut world = take made
+    let mut clocks = std.sim.world.clocks(mut world)
+    let (index, node) = std.sim.world.drifting(mut clocks, 0, 0, 0)
+    let mut clock_plan = std.sim.world.plan_from(s, CLOCK)
+    let pause = 1000000 + std.sim.world.pick(mut clock_plan, 1000000)
+    std.sim.world.pause_at(mut clocks, index, pause, oracle.LEASE + 2)
+    let (other, _) = std.sim.world.drifting(mut clocks, 0, 0, 5)
+    std.sim.world.step_at(mut clocks, other, 100000, 10)
+    let mut config = std.sim.udp.defaults()
+    config.delay_ns = 1000
+    config.source_v4 = V4(10, 0, 0, 1)
+    config.rebind = 1000000
+    let (
+        net,
+        server,
+    ) = std.sim.udp.start(
+        tasks,
+        config,
+        std.sim.world.plan_from(s, NETWORK),
+        take world,
+        base,
+        [],
+        1048576,
+    )
+    let driver = task.spawn(tasks, bytes 262144, (take clocks, tasks), drive)
+    let pending = task.spawn(tasks, bytes 65536, node, timer)
+    let a = config.source_v4
+    let b = V4(10, 0, 0, 2)
+    let exercised_links = packets(net, base, a, b, mut cut)
+    let mut samples: List[Sample] = list.new()
+    for t in oracle.LEASE - 1 .. oracle.LEASE + 2 {
+        host.sleep_until(base, t)
+        let sample = Sample(mono: host.mono_ns(node), boot: std.clock.boot_ns(node))
+        if sample.boot != t || sample.mono != pause {
+            fail("sample at \(t) boot \(sample.boot) mono \(sample.mono) pause \(pause)")
+        }
+        list.push(mut samples, sample)
+    }
+    stalled(tasks, s, base, a, b)
+    let timer_fired_at = result.unwrap(task.join(take pending))
+    let turns = result.unwrap(task.join(take driver))
+    result.unwrap(task.join(take server))
+    let disk_dropped = crash(tasks, s, mut power)
+    Report(
+        samples: take samples,
+        turns,
+        exercised_links,
+        timer_fired_at,
+        observers: [cut, power],
+        disk_dropped,
+    )
+}
