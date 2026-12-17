@@ -327,10 +327,16 @@ impl Memory {
         }
         loop {
             if self.try_reserve_retained(bytes) {
-                self.retention
+                let mut stock = self
+                    .retention
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .keep(select, item, bytes);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                stock.keep(select, item, bytes);
+                if !stock.has_evictable((self.plan.total_slots(), 1)) {
+                    return;
+                }
+                drop(stock);
+                crate::extent::HeapStock::rearm_idle_purge(self);
                 std::sync::atomic::fence(Ordering::SeqCst);
                 if self.decay_sleeping.load(Ordering::SeqCst)
                     && self.decay_sleeping.swap(false, Ordering::AcqRel)
@@ -572,7 +578,7 @@ impl Memory {
         }
     }
 
-    fn has_evictable_retained(&self) -> bool {
+    pub(super) fn has_evictable_retained(&self) -> bool {
         if !self.has_retained() {
             return false;
         }
@@ -910,6 +916,10 @@ impl StackStock for Memory {
 // granule count, alignment and prefix before transferring the extent, which
 // covers at least the requested claim.
 unsafe impl crate::extent::HeapStock for Memory {
+    fn rearm_idle_purge(&self) {
+        super::poll::rearm_idle_purge(self.plan.workers);
+    }
+
     fn take_slab(&self) -> Option<Slab> {
         self.take(|stock| &mut stock.slabs, |_| true)
     }

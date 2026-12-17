@@ -49,6 +49,11 @@ pub(super) unsafe fn publish(page: PagePointer, payload: NonNull<u8>) {
                 }
             });
     }
+    if orphaned_pending()
+        && let Some(stock) = crate::extent::stock()
+    {
+        stock.rearm_idle_purge();
+    }
 }
 
 /// # Safety

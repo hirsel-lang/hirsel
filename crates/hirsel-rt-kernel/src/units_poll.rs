@@ -197,6 +197,26 @@ impl WorkerCollect {
     }
 }
 
+pub(super) fn rearm_idle_purge(workers: usize) {
+    // A pool worker will check retention when it parks. An external
+    // return must pair with the last worker joining the idle list.
+    if !crate::worker_tls::pool_ptr().is_null() && worker_ix() < workers {
+        return;
+    }
+    with_installed_pool(|p| {
+        let idle = p
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if idle.len() == p.workers.live_count()
+            && let Some(&ix) = idle.last()
+        {
+            drop(idle);
+            wake_slot(p, ix);
+        }
+    });
+}
+
 /// Wait for a wake, socket readiness, or the earliest timer. A wake sent
 /// after the slot joins the idle list stays pending until the poll returns.
 /// Return whether a notifier handed this slot the search role.
@@ -215,7 +235,8 @@ pub(crate) fn park_slot(p: &Pool, ix: usize, collect: &mut WorkerCollect) -> boo
         sleepers == p.workers.live_count()
     };
     let nt = p.slots[ix].next_timer.load(Ordering::SeqCst);
-    let wants_purge = last && (p.memory.has_retained() || crate::task_heap::has_retaining());
+    let wants_purge =
+        last && (p.memory.has_evictable_retained() || crate::task_heap::has_retaining());
     let wants_collect = collect.dirty && has_allocator_collect_hook();
     let before_poll_ns = (wants_purge || wants_collect || nt != u64::MAX).then(now);
     let purge_at = wants_purge.then(|| {

@@ -11,6 +11,7 @@ use std::{cell::Cell, ptr::NonNull};
 /// Return only exclusively owned, empty mappings with at least the requested
 /// size, alignment and prefix. A returned mapping must cover the complete claim.
 pub unsafe trait HeapStock: Sync {
+    fn rearm_idle_purge(&self);
     fn take_slab(&self) -> Option<Slab>;
     fn put_slab(&self, slab: Slab);
     fn dispose_slab(&self, slab: Slab);

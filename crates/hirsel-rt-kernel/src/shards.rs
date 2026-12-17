@@ -153,7 +153,12 @@ impl Drop for Slab {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         shard.retained.push((self.range, self.index));
-        RETAINED.fetch_add(1, Ordering::Relaxed);
+        if RETAINED.fetch_add(1, Ordering::Relaxed) == 0 {
+            drop(shard);
+            if let Some(stock) = crate::extent::stock() {
+                stock.rearm_idle_purge();
+            }
+        }
     }
 }
 

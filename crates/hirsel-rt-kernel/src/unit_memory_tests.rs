@@ -122,3 +122,32 @@ unsafe extern "C" fn reclaim_on_worker(_: *mut Context, _: *mut u8, input: *mut 
     reclaim.memory.release(SLAB, Reclaim::Slab(slab));
     0
 }
+
+#[test]
+fn idle_pool_reclaims_late_external_returns() {
+    use std::time::{Duration, Instant};
+    let _lock = super::super::hooks::TEST_POOL_LOCK.lock().unwrap();
+    super::super::HostPool::scope(1, 64 << 20, |_| {
+        let pool = super::super::pool();
+        let wait = |ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !ready() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let slab = claim_slab();
+        let neighbor = claim_slab();
+        let start = slab.start().addr().get();
+        // SAFETY: this slab is exclusively owned and page aligned.
+        unsafe { slab.start().as_ptr().write_bytes(0x55, SLAB) };
+        let resident = || unsafe { crate::host::resident_pages(start, SLAB) };
+        assert!(resident() > 0);
+        wait(&|| pool.nsleep.load(Ordering::SeqCst) == 1);
+        thread::sleep(Duration::from_millis(20));
+        drop(slab);
+        wait(&|| resident() == 0);
+        neighbor.dispose().unwrap();
+    })
+    .unwrap();
+}
