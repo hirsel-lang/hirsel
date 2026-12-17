@@ -351,17 +351,96 @@ fn append_receipt_frame(
             std.codec.encode(codec, mut dst, local) ?=> |_| 1011u16
             let ordered: std.codec.Codec[List[QueueReply]] = std.codec.of_list()
             std.codec.encode(ordered, mut dst, queued) ?=> |_| 1011u16
-            let grant: std.codec.Codec[Option[CallCredit]] = std.codec.of()
-            std.codec.encode(grant, mut dst, credit) ?=> |_| 1011u16
-            let marks: std.codec.Codec[Option[Round]] = std.codec.of()
-            std.codec.encode(marks, mut dst, round) ?=> |_| 1011u16
-            Ok(())
+            put_batch_tail(mut dst, credit, round)
         },
     )
 }
 
+fn put_batch_tail(
+    mut dst: Bytes,
+    credit: Option[CallCredit],
+    round: Option[Round],
+) -> Result[(), u16] {
+    let grant: std.codec.Codec[Option[CallCredit]] = std.codec.of()
+    std.codec.encode(grant, mut dst, credit) ?=> |_| 1011u16
+    let marks: std.codec.Codec[Option[Round]] = std.codec.of()
+    std.codec.encode(marks, mut dst, round) ?=> |_| 1011u16
+    Ok(())
+}
+
+fn append_ordered_value(mut dst: Bytes, port: QueueSendPort, row: QueueStaged) -> Result[(), u16] {
+    let id = row.credit.sequence
+    let Some((handle, epoch, position)) = queue_port_get(port, id) else {
+        return Error(1011u16)
+    }
+    std.codec.put_u64(mut dst, id)
+    std.codec.put_u64(mut dst, handle)
+    std.codec.put_u64(mut dst, epoch)
+    std.codec.put_u64(mut dst, position)
+    let tag = match row.position {
+        Numbered(_) | CrossNumbered(..) => 0u32,
+        Unnumbered(..) => 1u32,
+        QueueStatus(..) => 2u32,
+        AlreadySettled(_, _, cursor) => {
+            std.codec.put_u32(mut dst, 4u32)
+            std.codec.put_u64(mut dst, cursor)
+            return Ok(())
+        },
+        InvalidQueueSend => return Error(1011u16),
+    }
+    std.codec.put_u32(mut dst, tag)
+    list.append(mut dst, row.payload)
+    Ok(())
+}
+
+fn encode_ordered_frame(
+    framing: RowFraming,
+    frame: Frame,
+    wire: WireOrdered,
+    payload_bytes: u64,
+) -> Result[Bytes, std.wsock.Error] {
+    let Batch(version, by, age_ms, groups, done, local, queued, credit, round) = view frame else {
+        return Error(Protocol(1011u16))
+    }
+    if list.len(groups) + list.len(done) + list.len(local) + list.len(queued) != 0u64 {
+        return Error(Protocol(1011u16))
+    }
+    let mut packet: Bytes = list.new()
+    row_frame_parts(
+        framing,
+        mut packet,
+        wire_output_size(frame) + payload_bytes,
+        scoped fn(mut dst: Bytes) -> Result[(), u16] {
+            put_batch_prefix(mut dst, version, by, age_ms)
+            std.codec.put_u32(mut dst, 0u32)
+            std.codec.put_u32(mut dst, 0u32)
+            std.codec.put_u32(mut dst, 0u32)
+            std.codec.put_u32(mut dst, int.truncate(list.len(wire.writing)))
+            for unit in wire.writing {
+                let QueueValue(row) = view unit else {
+                    return Error(1011u16)
+                }
+                append_ordered_value(mut dst, wire.port, row)?
+            }
+            put_batch_tail(mut dst, credit, round)
+        },
+    )?
+    Ok(take packet)
+}
+
+fn selected_frame_size(work: WireWork, frame: Frame) -> u64 {
+    let extra = match work.state.retained.ordered {
+        Some(wire) => wire.splice_bytes,
+        None => 0u64,
+    }
+    wire_output_size(frame)
+        + cached_groups_size(work.state.writes.packing)
+        + encoded_done_bytes(work.state.writes.encoded)
+        + extra
+}
+
 fn pack_owner_frame_core(
-    mut writes: WireWriteProgress,
+    mut state: WireProgress,
     framing: RowFraming,
     max_frame: u64,
     first_write_none: bool,
@@ -371,20 +450,29 @@ fn pack_owner_frame_core(
     grant: bool,
     check: Option[u64],
 ) -> Result[Bytes, std.wsock.Error] {
-    let groups = replace(mut writes.packing, list.new())
-    let rows = replace(mut writes.encoded, list.new())
+    let groups = replace(mut state.writes.packing, list.new())
+    let rows = replace(mut state.writes.encoded, list.new())
     let collect = (list.len(rows) != 0u64 || grant)
-        && list.len(writes.output) != 0u64
+        && list.len(state.writes.output) != 0u64
         && option.is_none(check)
-        && held_external_bytes(writes.sending) == 0u64
+        && held_external_bytes(state.writes.sending) == 0u64
         && first_write_none
         && auth_end_none
         && !auth_guarded
-        && option.is_none(writes.reader_relay)
-        && option.is_none(writes.reader_named)
-    let mut packet = shared_pack(framing, take f, take groups, take rows)?
+        && option.is_none(state.writes.reader_relay)
+        && option.is_none(state.writes.reader_named)
+    let mut packet = if let Some(mut wire) = state.retained.ordered && wire.splice_bytes != 0u64 {
+        let size = replace(mut wire.splice_bytes, 0u64)
+        match encode_ordered_frame(framing, f, wire, size) {
+            Error(Allocation(_)) => return Error(Protocol(1013u16)),
+            Error(take e) => return Error(take e),
+            Ok(take bytes_out) => take bytes_out,
+        }
+    } else {
+        shared_pack(framing, take f, take groups, take rows)?
+    }
     if collect {
-        append_front_receipts(framing, max_frame, mut packet, mut writes)
+        append_front_receipts(framing, max_frame, mut packet, mut state.writes)
     }
     Ok(take packet)
 }
@@ -396,7 +484,7 @@ fn pack_owner_frame[C: send](
     check: Option[u64],
 ) -> Result[Bytes, std.wsock.Error] {
     pack_owner_frame_core(
-        mut st.work.state.writes,
+        mut st.work.state,
         st.turn.framing,
         st.turn.turn_route.c.max_frame,
         option.is_none(st.turn.output.first_write),

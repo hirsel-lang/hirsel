@@ -11,6 +11,8 @@ type WireOrdered: send {
     staged: Deque[QueueStaged],
     checking: Option[Receiver[List[QueueHandoff]]],
     writing: List[QueueWriting],
+    // Bytes in writing that still need to be spliced into the selected Batch.
+    splice_bytes: u64,
     revoked: Deque[QueueWriting],
     retry_at: Option[u64],
     cross_credits: Map[u64, CreditParts],
@@ -27,6 +29,7 @@ fn wire_ordered(epoch: u64) -> WireOrdered {
         staged: deque.new(),
         checking: None,
         writing: list.new(),
+        splice_bytes: 0u64,
         revoked: deque.new(),
         retry_at: None,
         cross_credits: map.new(),
@@ -447,13 +450,54 @@ fn ordered_wire_reply(wire: WireOrdered, row: QueueStaged) -> Result[QueueReply,
     Ok(QueueReply(send_id: id, handle, epoch: owner_epoch, position, result: take result))
 }
 
+fn ordered_value_bytes(row: QueueStaged) -> u64 noalloc {
+    QUEUE_REPLY_HEADER_BYTES
+        + match row.position {
+            AlreadySettled(..) => bytes[u64],
+            _ => list.len(row.payload),
+        }
+}
+
+fn check_ordered_value(port: QueueSendPort, row: QueueStaged) -> Result[(), u16] {
+    if !queue_port_contains(port, row.credit.sequence) {
+        return Error(1011u16)
+    }
+    match row.position {
+        AlreadySettled(..) => return Ok(()),
+        InvalidQueueSend => return Error(1011u16),
+        _ => (),
+    }
+    // Returned is tag zero followed by one byte string. Check its exact
+    // boundary without allocating a second copy of the stored result.
+    let mut at = 0u64
+    let tag = std.codec.take_u32(row.payload, mut at) ?=> |_| 1011u16
+    if tag == 0u32 {
+        let _ = std.codec.take_bytes_view(row.payload, mut at) ?=> |_| 1011u16
+        if at != list.len(row.payload) {
+            return Error(1011u16)
+        }
+    } else {
+        let codec: std.codec.Codec[Outcome] = std.codec.of()
+        std.codec.validate(codec, row.payload) ?=> |_| 1011u16
+    }
+    Ok(())
+}
+
 fn ordered_wire_batch(
     mut wire: WireOrdered,
     take checked: List[QueueHandoff],
     base: u64,
     maximum: u64,
+    splice: bool,
 ) -> Result[Option[Frame], u16] {
-    let mut replies: List[QueueReply] = list.with_capacity(list.len(checked))
+    // The owner packs directly from writing. The typed service still returns
+    // complete QueueReply values to its caller.
+    let mut splice_bytes = 0u64
+    let mut replies: List[QueueReply] = if splice {
+        list.new()
+    } else {
+        list.with_capacity(list.len(checked))
+    }
     let mut writing: List[QueueWriting] = list.with_capacity(list.len(checked))
     let mut version = base
     let mut awaiting: List[QueueStaged] = list.new()
@@ -461,7 +505,12 @@ fn ordered_wire_batch(
         match take unit {
             WriteQueueUnit(QueueValue(take row)) => {
                 version = order.max(version, row.version)
-                list.push(mut replies, ordered_wire_reply(wire, row)?)
+                if splice {
+                    check_ordered_value(wire.port, row)?
+                    splice_bytes += ordered_value_bytes(row)
+                } else {
+                    list.push(mut replies, ordered_wire_reply(wire, row)?)
+                }
                 list.push(mut writing, QueueValue(take row))
             },
             WriteQueueUnit(take retired) => deque.push_back(mut wire.revoked, take retired),
@@ -473,7 +522,7 @@ fn ordered_wire_batch(
     while let Some(take row) = list.pop(mut awaiting) {
         deque.push_front(mut wire.staged, take row)
     }
-    if list.len(replies) == 0u64 {
+    if list.len(writing) == 0u64 {
         return Ok(None)
     }
     let frame = Batch(
@@ -487,9 +536,10 @@ fn ordered_wire_batch(
         None,
         None,
     )
-    if wire_output_size(frame) > maximum {
+    if wire_output_size(frame) + splice_bytes > maximum {
         return Error(1009u16)
     }
+    wire.splice_bytes = splice_bytes
     wire.writing = take writing
     Ok(Some(take frame))
 }
@@ -507,11 +557,7 @@ fn take_ordered_rows(mut wire: WireOrdered, maximum: u64) -> List[QueueStaged] {
     for _ in 0u64 .. count {
         let size = {
             let row = option.unwrap(deque.front(wire.staged))
-            QUEUE_REPLY_HEADER_BYTES
-                + match row.position {
-                    AlreadySettled(..) => bytes[u64],
-                    _ => list.len(row.payload),
-                }
+            ordered_value_bytes(row)
         }
         if size > room && list.len(rows) != 0u64 {
             break
@@ -881,7 +927,13 @@ fn wire_ordered_handoff_core(
             while let Some(take row) = list.pop(mut fallback) {
                 deque.push_front(mut wire.staged, take row)
             }
-            let ready = ordered_wire_batch(mut wire, take checked, last, origin.frame_max)?
+            let ready = ordered_wire_batch(
+                mut wire,
+                take checked,
+                last,
+                origin.frame_max,
+                work.state.retained.splice,
+            )?
             if option.is_some(ready) {
                 return Ok(take ready)
             }
@@ -933,7 +985,13 @@ fn wire_ordered_handoff_core(
             },
             Error(_) => return Error(1013u16),
             Ok(take checked) => {
-                let ready = ordered_wire_batch(mut wire, take checked, last, origin.frame_max)?
+                let ready = ordered_wire_batch(
+                    mut wire,
+                    take checked,
+                    last,
+                    origin.frame_max,
+                    work.state.retained.splice,
+                )?
                 if option.is_some(ready) {
                     return Ok(take ready)
                 }
@@ -971,7 +1029,13 @@ fn wire_ordered_handoff_core(
         while let Some(take row) = list.pop(mut asked) {
             deque.push_front(mut wire.staged, take row)
         }
-        return ordered_wire_batch(mut wire, take fenced, last, origin.frame_max)
+        return ordered_wire_batch(
+            mut wire,
+            take fenced,
+            last,
+            origin.frame_max,
+            work.state.retained.splice,
+        )
     }
     let rows = take asked
     let LifecycleHead(head_ch) = view head else {

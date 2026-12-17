@@ -1515,3 +1515,117 @@ fn direct_wire_binds_head_and_caller() -> Result[(), ()] {
     assert(option.is_none(wire_welcome(take frame, decision)))
     Ok(())
 }
+
+@test
+fn ordered_payload_parity() -> Result[(), u16] {
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(32u64)
+    let mut wire = wire_ordered(1)
+    let mut replies: List[QueueReply] = list.new()
+    let mut checked: List[QueueHandoff] = list.new()
+    let mut size = BATCH_HEADER_BYTES
+    for id in 0u64 .. 5u64 {
+        outstanding_insert(
+            mut wire.port,
+            OutstandingSend(
+                id,
+                handle: 10,
+                owner_tag: 0,
+                owner_epoch: 2,
+                local: false,
+                position: id,
+                verified: false,
+            ),
+        )
+        let CreditParts(owner: take credit, ..) = credit_parts(release, 1, id, 128, 64, None)
+        let position = match id {
+            0 => CrossNumbered(10, id),
+            1 => Unnumbered(store.queue_owner_placeholder(), id),
+            2 => QueueStatus(store.queue_owner_placeholder(), id),
+            3 => AlreadySettled(store.queue_owner_placeholder(), id, 73),
+            _ => CrossNumbered(10, id),
+        }
+        let result: Outcome = match id {
+            0 => Returned(clone(b"abcd")),
+            1 => Returned(list.new()),
+            2 => Failed(Conflict("bad key")),
+            _ => InDoubt,
+        }
+        let raw = encode_runner_reply(result) ?=> |_| 1011u16
+        let row = QueueStaged(
+            position: take position,
+            version: 7,
+            payload: take raw,
+            credit: take credit,
+            fence: None,
+        )
+        size += ordered_value_bytes(row)
+        list.push(mut replies, ordered_wire_reply(wire, row)?)
+        list.push(mut checked, WriteQueueUnit(QueueValue(take row)))
+    }
+    let grant = Some(CallCredit(calls: 9, byte_count: 111, share_calls: 3, share_bytes: 83))
+    let canonical = Batch(
+        7,
+        Holder,
+        0,
+        list.new(),
+        list.new(),
+        list.new(),
+        take replies,
+        grant,
+        None,
+    )
+    let expected = result.unwrap(row_frame(BareFraming(4096), canonical))
+    assert(list.len(expected) == size + CALL_CREDIT_BYTES)
+    let mut work = wire_work()
+    let Some(take selected) = ordered_wire_batch(mut wire, take checked, 0, size, true)? else {
+        return Error(1011u16)
+    }
+    work.state.retained.ordered = Some(box.new(take wire))
+    assert(selected_frame_size(work, selected) == size)
+    let window = new_credit_update()
+    work.state.retained.announced = Some(latest.read(window))
+    let mut update = copy_credit_update(latest.read(window))
+    update.grant = option.unwrap(grant)
+    latest.publish(window, arc.new(take update))
+    work.state.retained.window = Some(take window)
+    let bare = wire_piggyback_credit(mut work, take selected, list.len(expected) - 1)
+    assert(wire_has_pending_credit(work) && selected_frame_size(work, bare) == size)
+    let frame = wire_piggyback_credit(mut work, take bare, list.len(expected))
+    assert(!wire_has_pending_credit(work) && selected_frame_size(work, frame) == list.len(expected))
+    let bytes_out = result
+        .unwrap(pack_owner_frame_core(
+        mut work.state,
+        BareFraming(list.len(expected)),
+        4096,
+        true,
+        true,
+        false,
+        take frame,
+        true,
+        None,
+    ))
+    let Some(wire) = view work.state.retained.ordered else {
+        return Error(1011u16)
+    }
+    assert(bytes_out == expected && list.len(wire.writing) == 5)
+    assert(wire.splice_bytes == 0)
+    for raw_case in [
+        b"",
+        b"bad",
+        b"\x00\x00\x00\x00",
+        b"\x00\x00\x00\x00\x05\x00\x00\x00abcd",
+        b"\x00\x00\x00\x00\x00\x00\x00\x00z",
+        b"\xff\xff\xff\xff",
+    ] {
+        let CreditParts(owner: take credit, ..) = credit_parts(release, 1, 0, 128, 64, None)
+        let row = QueueStaged(
+            position: CrossNumbered(10, 0),
+            version: 7,
+            payload: clone(raw_case),
+            credit: take credit,
+            fence: None,
+        )
+        assert(check_ordered_value(wire.port, row) == Error(1011u16))
+    }
+    Ok(())
+}
