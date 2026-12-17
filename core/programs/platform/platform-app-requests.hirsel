@@ -156,3 +156,178 @@ fn app_paired_mint(
     }
     app_mint(mut h, grant, operation, selection, args)
 }
+
+fn app_hosted_current(h: Host, caller: operator.AppHostedCaller) -> bool waits {
+    let Ok(Some(row)) = group_row(h, caller.place) else {
+        return false
+    }
+    if row.incarnation != caller.birth || option.is_some(row.retiring) {
+        return false
+    }
+    let prefix = "app-\(caller.install_id:x)-"
+    match view row.class {
+        Some(class) => string.starts_with(class.hub, prefix),
+        None => string.starts_with(caller.place, prefix),
+    }
+}
+
+fn app_hosted_session(
+    mut h: Host,
+    principal: OperatorIdentity,
+    caller: operator.AppHostedCaller,
+    until_ms: u64,
+) -> Result[operator.Answer, StackError] waits {
+    expire_sessions(mut h, None)
+    let head = stack_get(h, h.t.stack_heads, "app-\(caller.install_id:x)")? ?=> |_| app_denied()
+    let revision = stack_get(h, h.t.stack_revisions, head)? ?=> |_| app_denied()
+    let Some(state) = view revision.installation else {
+        return Error(app_denied())
+    }
+    if state.owner != plan_bytes(principal) || !app_hosted_current(h, caller) {
+        return Error(app_denied())
+    }
+    for (_, session) in h.sessions {
+        if let Some(held) = view session.hosted {
+            if held.place == caller.place && held.birth == caller.birth {
+                return Error(StackConflict("hosted caller already holds a session"))
+            }
+        }
+    }
+    let reply = app_issue(
+        mut h,
+        principal,
+        plan_bytes(("hirsel.app-hosted.v1", clone(caller))),
+        until_ms,
+        None,
+        Some(clone(caller)),
+    )
+        ?=> |e| StackStore(take e)
+    Ok(take reply)
+}
+
+fn app_hosted_asked(
+    mut h: Host,
+    c: launcher.Child,
+    n: u64,
+    frame: Bytes,
+    mut out: List[launcher.Request],
+) waits {
+    match app_hosted(mut h, c, n, frame, mut out) {
+        Ok(Some(body)) => {
+            let mut reply = place_tag(PLACE_OK)
+            list.append(mut reply, body)
+            list.push(mut out, PlacesAnswered(clone(c), n, take reply))
+        },
+        Ok(None) => (),
+        Error(e) => {
+            let tag = match e {
+                StackConflict(_) => PLACE_CONFLICT,
+                StackWait(_) => PLACE_UNAVAILABLE,
+                _ => PLACE_DENIED,
+            }
+            list.push(mut out, PlacesAnswered(clone(c), n, place_tag(tag)))
+        },
+    }
+}
+
+fn app_hosted(
+    mut h: Host,
+    c: launcher.Child,
+    n: u64,
+    frame: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[Option[Bytes], StackError] waits {
+    expire_sessions(mut h, None)
+    let mut at = 1u64
+    let field = place_field(frame, mut at) ?=> |_| app_denied()
+    if at != list.len(frame) {
+        return Error(app_denied())
+    }
+    let codec: std.codec.Codec[operator.AppHostedAsk] = std.codec.of()
+    let ask = std.codec.decode(codec, field_bytes(frame, field)) ?=> |_| app_denied()
+    let Serving(gen) = c.role else {
+        return Error(app_denied())
+    }
+    if run_gen(h, c.group.name) != Some(gen) {
+        return Error(app_denied())
+    }
+    let mut found: Option[Bytes] = None
+    for (id, session) in h.sessions {
+        if let Some(caller) = view session.hosted {
+            if caller.place == c.group.name
+                && caller.birth == c.group.incarnation
+                && app_live(h, session, session.grant)
+                && app_hosted_current(h, caller) {
+                found = Some(clone(id))
+            }
+        }
+    }
+    let id = found ?=> |_| app_denied()
+    match ask {
+        HostedObserve => {
+            let session = map.get(h.sessions, id) ?=> |_| app_denied()
+            let mut offers: List[operator.AppHostedOffer] = list.new()
+            for (_, choice) in session.selections {
+                if let Some((offer, _, _)) = app_offer(h, choice.selection)? {
+                    list.push(
+                        mut offers,
+                        operator.AppHostedOffer(
+                            selection: clone(choice.selection),
+                            offer: take offer,
+                        ),
+                    )
+                }
+            }
+            Ok(Some(plan_bytes(operator.AppHostedView(
+                grant: clone(session.grant),
+                revision: session.revision,
+                offers: take offers,
+            ))))
+        },
+        HostedIssue(operation, selection, args) => {
+            let grant = match map.get(h.sessions, id) {
+                Some(session) => clone(session.grant),
+                None => return Error(app_denied()),
+            }
+            match app_mint(mut h, grant, operation, selection, args)? {
+                AppRequestAnswer(take request) => Ok(Some(take request)),
+                _ => Error(app_denied()),
+            }
+        },
+        HostedDispatch(selection, request, args) => {
+            let Some(take held) = map.remove(mut h.sessions, id) else {
+                return Error(app_denied())
+            }
+            let mut session = take held
+            let decision = app_dispatch(
+                mut h,
+                mut session,
+                0,
+                Some((clone(c), n)),
+                selection,
+                request,
+                args,
+                mut out,
+            )
+            map.insert(mut h.sessions, take id, take session)
+            decision?
+            Ok(None)
+        },
+    }
+}
+
+fn app_place_cancel(mut h: Host, child: launcher.Child, n: u64, mut out: List[launcher.Request]) {
+    let mut found: Option[runner.HubTicket] = None
+    for (ticket, call) in h.calls.apps {
+        if let Some((source, ask)) = view call.place {
+            if ask == n && launcher.same_child(source, child) {
+                found = Some(ticket)
+            }
+        }
+    }
+    if let Some(ticket) = found {
+        if let Some(call) = map.remove(mut h.calls.apps, ticket) {
+            list.push(mut out, Command(clone(call.target), HostCallCancel(ticket)))
+        }
+    }
+}

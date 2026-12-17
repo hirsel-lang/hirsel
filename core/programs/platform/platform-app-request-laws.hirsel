@@ -592,3 +592,240 @@ fn installation_consent_edits(c: Clock, rnd: Random) -> Result[(), ()] waits {
     unplug(mut r)
     Ok(())
 }
+
+fn hosted_ask(mut r: Rig, caller: launcher.Child, n: u64, ask: operator.AppHostedAsk) waits {
+    let mut frame: Bytes = [21u8]
+    put_place_bytes(mut frame, plan_bytes(ask))
+    feed(mut r, [PlacesAsked(clone(caller), n, "", take frame)])
+}
+
+fn hosted_refused(r: Rig, caller: launcher.Child, n: u64, tag: u8) -> bool {
+    open_place_answer(r, caller, n) == Some(bytes_of(1, tag))
+}
+
+fn hosted_body(r: Rig, caller: launcher.Child, n: u64) -> Bytes {
+    let Some(reply) = open_place_answer(r, caller, n) else {
+        fail("hosted caller was not answered")
+    }
+    expect(list.len(reply) > 0 && reply[0] == 0u8, "hosted caller was refused")
+    let mut body: Bytes = list.new()
+    for i in 1 .. list.len(reply) {
+        list.push(mut body, reply[i])
+    }
+    take body
+}
+
+fn hosted_delivery(
+    r: Rig,
+    from: u64,
+) -> (launcher.Child, runner.HubTicket, runner.PermissionContext) {
+    let mut found: Option[(launcher.Child, runner.HubTicket, runner.PermissionContext)] = None
+    for i in from .. list.len(r.asked) {
+        if let Command(child, HostFrontDelivery(_, ticket, _, raw)) = view r.asked[i] {
+            let codec: std.codec.Codec[runner.FrontDelivery] = std.codec.of()
+            let delivery = result.unwrap(std.codec.decode(codec, raw))
+            let InvokePermission(context, _, _) = view delivery.request else {
+                fail("untyped hosted delivery")
+            }
+            expect(option.is_none(found), "hosted call was delivered twice")
+            found = Some((clone(child), ticket, clone(context)))
+        }
+    }
+    option.unwrap(take found)
+}
+
+@test
+fn installation_hosted_caller(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 8)
+    let desc = consent_description(image())
+    let item = view desc.exported[0]
+    let offer = runner.PermissionOffer(
+        key: "read",
+        member: "child",
+        interface: "numbers",
+        identity: clone(item.described.identity),
+        kind: item.described.kind,
+        recovery: item.described.recovery,
+        args_fp: item.args_fp,
+        result_fp: item.result_fp,
+        args_max: 8,
+        reply_max: item.described.reply_max,
+        review: "Apply a number operation",
+    )
+    let (birth, _) = published_child_ready(mut r, desc, offer)
+    r.h.calls.origin = Some(0)
+    let page = option.unwrap(consent_observe(mut r, "child"))
+    let one = consent_selection(page, 0)
+    let hub = last(r, "app-\(one.scope.install_id:x)-hub")
+    let child = last(r, birth)
+    let args = plan_bytes(7u64)
+    let host = operator.AppHostedCaller(
+        install_id: clone(one.scope.install_id),
+        place: clone(hub.group.name),
+        birth: hub.group.incarnation,
+    )
+    hosted_ask(mut r, hub, 1, HostedObserve)
+    expect(hosted_refused(r, hub, 1, 4u8), "hosted caller acted without an owner session")
+    let until = r.now.wall_ms + 10000
+    let mut recycled = clone(host)
+    recycled.birth += 1
+    send(mut r, 990, AppHostedSessionAsk(take recycled, until))
+    let mut foreign = clone(host)
+    foreign.install_id = request_id(99)
+    send(mut r, 991, AppHostedSessionAsk(take foreign, until))
+    expect(
+        errored(r, 990, DeniedClass) && errored(r, 991, DeniedClass),
+        "session opened for another birth or installation",
+    )
+    send(mut r, 992, AppHostedSessionAsk(clone(host), until))
+    let mut held: Option[operator.AppGrant] = None
+    for answer in got_on(r, 992) {
+        if let AppGrantAnswer(issued) = answer {
+            held = Some(clone(issued))
+        }
+    }
+    let grant = option.unwrap(take held)
+    send(mut r, 993, AppHostedSessionAsk(clone(host), until))
+    expect(errored(r, 993, ConflictClass), "hosted caller received a second session")
+    let approved = consent_edit_on(mut r, grant, 1, 0, 11, [clone(one)])
+    expect(consent_revised(r, approved) == Some(1), "owner could not approve")
+    consent_unissued(mut r, grant, request_id(90), one, args, DeniedClass)
+    consent_replay(mut r, grant, one, request_id(55), args, Some(DeniedClass))
+    hang_up(mut r, 992)
+    hang_up(mut r, approved)
+    hosted_ask(mut r, hub, 2, HostedObserve)
+    let codec: std.codec.Codec[operator.AppHostedView] = std.codec.of()
+    let seen = result.unwrap(std.codec.decode(codec, hosted_body(r, hub, 2)))
+    expect(
+        plan_bytes(seen.grant) == plan_bytes(grant)
+            && seen.revision == 1
+            && list.len(seen.offers) == 1
+            && plan_bytes(seen.offers[0].selection) == plan_bytes(one)
+            && seen.offers[0].offer.identity == offer.identity,
+        "hosted caller saw other than the approved offers",
+    )
+    let version = store.version(store.snapshot(r.h.db))
+    hosted_ask(mut r, hub, 3, HostedIssue(request_id(91), clone(one), clone(args)))
+    let request = hosted_body(r, hub, 3)
+    let issued = store.version(store.snapshot(r.h.db))
+    hosted_ask(mut r, hub, 4, HostedIssue(request_id(91), clone(one), clone(args)))
+    hosted_ask(mut r, hub, 5, HostedIssue(request_id(91), clone(one), plan_bytes(8u64)))
+    let mut other = clone(one)
+    other.key = "write"
+    hosted_ask(mut r, hub, 6, HostedIssue(request_id(92), take other, clone(args)))
+    expect(
+        list.len(request) == 16
+            && issued != version
+            && hosted_body(r, hub, 4) == request
+            && hosted_refused(r, hub, 5, 2u8)
+            && hosted_refused(r, hub, 6, 4u8)
+            && issued == store.version(store.snapshot(r.h.db)),
+        "hosted issuance was not bound to its operation and selection",
+    )
+    let quiet = list.len(r.asked)
+    hosted_ask(mut r, child, 7, HostedObserve)
+    hosted_ask(mut r, child, 8, HostedDispatch(clone(one), clone(request), clone(args)))
+    let mut reborn = clone(hub)
+    reborn.group.incarnation += 1
+    hosted_ask(mut r, reborn, 9, HostedDispatch(clone(one), clone(request), clone(args)))
+    let mut delivered = false
+    for i in quiet .. list.len(r.asked) {
+        if let Command(_, HostFrontDelivery(..)) = view r.asked[i] {
+            delivered = true
+        }
+    }
+    expect(
+        !delivered
+            && hosted_refused(r, child, 7, 4u8)
+            && hosted_refused(r, child, 8, 4u8)
+            && hosted_refused(r, reborn, 9, 4u8),
+        "sibling or recycled caller used the session",
+    )
+    let before = list.len(r.asked)
+    hosted_ask(mut r, hub, 10, HostedDispatch(clone(one), clone(request), clone(args)))
+    let (target, ticket, context) = hosted_delivery(r, before)
+    expect(
+        target.group.name == birth
+            && target.role == Serving(one.scope.generation)
+            && context.request == request
+            && context.grant == grant.grant
+            && context.caller == grant.caller
+            && option.is_none(open_place_answer(r, hub, 10)),
+        "hosted call did not reach exactly the selected child",
+    )
+    let mut reply: Bytes = [0u8]
+    list.append(mut reply, b"done")
+    feed(mut r, [Placed(clone(target), PlaceCallAnswer(ticket, clone(reply)))])
+    expect(hosted_body(r, hub, 10) == reply, "hosted caller lost the child's reply")
+    hosted_ask(mut r, hub, 11, HostedIssue(request_id(93), clone(one), clone(args)))
+    let second = hosted_body(r, hub, 11)
+    let queued = list.len(r.asked)
+    hosted_ask(mut r, hub, 12, HostedDispatch(clone(one), clone(second), clone(args)))
+    let (_, waiting, _) = hosted_delivery(r, queued)
+    let durable = store.version(store.snapshot(r.h.db))
+    let mark = list.len(r.asked)
+    feed(mut r, [PlacesCancelled(clone(hub), 12)])
+    let mut cancelled = 0u64
+    for i in mark .. list.len(r.asked) {
+        if let Command(_, HostCallCancel(gone)) = view r.asked[i] {
+            expect(gone == waiting, "withdrawal cancelled another call")
+            cancelled += 1
+        }
+    }
+    expect(
+        cancelled == 1
+            && durable == store.version(store.snapshot(r.h.db))
+            && !map.contains(r.h.calls.apps, waiting)
+            && option.is_none(open_place_answer(r, hub, 12)),
+        "withdrawing a queued hosted call wrote or left it queued",
+    )
+    hosted_ask(mut r, hub, 13, HostedIssue(request_id(94), clone(one), clone(args)))
+    let third = hosted_body(r, hub, 13)
+    hosted_ask(mut r, hub, 14, HostedDispatch(clone(one), clone(third), clone(args)))
+    let withdrawn = consent_edit_on(mut r, grant, 2, 1, 11, [])
+    hosted_ask(mut r, hub, 15, HostedDispatch(clone(one), clone(third), clone(args)))
+    hosted_ask(mut r, hub, 16, HostedObserve)
+    let empty = result.unwrap(std.codec.decode(codec, hosted_body(r, hub, 16)))
+    expect(
+        consent_revised(r, withdrawn) == Some(2)
+            && hosted_refused(r, hub, 14, 5u8)
+            && map.len(r.h.calls.apps) == 0
+            && hosted_refused(r, hub, 15, 2u8)
+            && empty.revision == 2
+            && list.len(empty.offers) == 0,
+        "owner withdrawal left hosted authority",
+    )
+    let again = consent_edit_on(mut r, grant, 3, 2, 11, [clone(one)])
+    hosted_ask(mut r, hub, 17, HostedDispatch(clone(one), clone(third), clone(args)))
+    expect(
+        consent_revised(r, again) == Some(3) && hosted_refused(r, hub, 17, 2u8),
+        "approving again revived a withdrawn hosted call",
+    )
+    let mut r = stack_law_restart(take r)
+    let Ok(Some(row)) = stack_get(r.h, r.h.t.app_grants, grant.grant) else {
+        fail("hosted session was not durable")
+    }
+    let recovered = match map.get(r.h.sessions, grant.grant) {
+        Some(session) => {
+            plan_bytes(session.hosted) == plan_bytes(Some(clone(host))) && session.revision == 3
+        },
+        None => false,
+    }
+    expect(
+        plan_bytes(row.grant) == plan_bytes(grant)
+            && plan_bytes(row.hosted) == plan_bytes(Some(clone(host)))
+            && row.revision == 3
+            && list.len(row.choices) == 1
+            && plan_bytes(row.choices[0].selection) == plan_bytes(one)
+            && recovered,
+        "restart changed the hosted caller binding",
+    )
+    r.now.wall_ms += 10001
+    hosted_ask(mut r, hub, 18, HostedObserve)
+    expect(
+        hosted_refused(r, hub, 18, 4u8) && !map.contains(r.h.sessions, grant.grant),
+        "expired grant served a hosted caller",
+    )
+    unplug(mut r)
+    Ok(())
+}

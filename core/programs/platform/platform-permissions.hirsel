@@ -306,10 +306,12 @@ type AppSession {
     edits: List[AppEdit],
     manager: Bytes,
     paired: Option[(Bytes, Bytes)],
+    hosted: Option[operator.AppHostedCaller],
 }
 
 type AppCall {
     conn: u64,
+    place: Option[(launcher.Child, u64)],
     target: launcher.Child,
     deadline: u64,
     grant: Bytes,
@@ -343,7 +345,7 @@ fn app_session(
     principal: OperatorIdentity,
     until_ms: u64,
 ) -> Result[operator.Answer, Refused] waits {
-    app_issue(mut h, principal, plan_bytes(principal), until_ms, None)
+    app_issue(mut h, principal, plan_bytes(principal), until_ms, None, None)
 }
 
 fn app_issue(
@@ -352,6 +354,7 @@ fn app_issue(
     take caller: Bytes,
     until_ms: u64,
     take paired: Option[(Bytes, Bytes)],
+    take hosted: Option[operator.AppHostedCaller],
 ) -> Result[operator.Answer, Refused] waits {
     expire_sessions(mut h, None)
     if until_ms <= h.observed_ms || !h.binds_sent || h.failed {
@@ -377,6 +380,7 @@ fn app_issue(
         AppSession(
             manager: plan_bytes(principal),
             paired: take paired,
+            hosted: take hosted,
             grant: clone(grant),
             expires_ns,
             revision: 0,
@@ -461,6 +465,11 @@ fn app_consent_edit(
             Some(kept) => kept.since,
             None => revision,
         }
+        if let Some(caller) = view session.hosted {
+            if choice.scope.install_id != caller.install_id {
+                return Error(app_denied())
+            }
+        }
         if let Some((ref_id, owner)) = view session.paired {
             let (_, manager) = app_pairing(h, ref_id)?
             if choice.scope.install_id != owner || session.manager != manager {
@@ -517,6 +526,7 @@ fn app_dispatch(
     mut h: Host,
     mut session: AppSession,
     conn: u64,
+    place: Option[(launcher.Child, u64)],
     selection: operator.AppSelection,
     request: Bytes,
     args: Bytes,
@@ -581,6 +591,7 @@ fn app_dispatch(
             conn,
             target: clone(target),
             deadline,
+            place: clone(place),
             grant: clone(grant.grant),
             selection: clone(selection),
         ),
@@ -594,6 +605,7 @@ fn app_session_current(h: Host, principal: OperatorIdentity, grant: operator.App
         return false
     }
     option.is_none(session.paired)
+        && option.is_none(session.hosted)
         && session.manager == plan_bytes(principal)
         && app_live(h, session, grant)
 }
@@ -683,13 +695,15 @@ fn app_request(
             Error(take e) => Error(take e),
         },
         AppConsentAsk(_) => Ok(()),
-        AppDispatchAsk(..) if option.is_some(session.paired) => Error(app_denied()),
+        AppDispatchAsk(..) if option.is_some(session.paired) || option.is_some(session.hosted) => {
+            Error(app_denied())
+        },
         AppDispatchAsk(
             _,
             selection,
             request,
             args,
-        ) => app_dispatch(mut h, mut session, conn, selection, request, args, mut out),
+        ) => app_dispatch(mut h, mut session, conn, None, selection, request, args, mut out),
         _ => Error(app_denied()),
     }
     if changed {
@@ -731,14 +745,35 @@ fn app_pending_current(h: Host, call: AppCall) -> bool waits {
         }
         return row.install_id == install && session.manager == manager
     }
+    if let Some(caller) = view session.hosted {
+        return app_hosted_current(h, caller)
+    }
     true
 }
 
-fn app_answer(mut h: Host, ticket: runner.HubTicket, take reply: Bytes) waits {
+fn app_answer(
+    mut h: Host,
+    ticket: runner.HubTicket,
+    take reply: Bytes,
+    mut out: List[launcher.Request],
+) waits {
     let Some(call) = map.remove(mut h.calls.apps, ticket) else {
         return
     }
-    if app_pending_current(h, call) {
+    let current = app_pending_current(h, call)
+    if let Some((child, n)) = view call.place {
+        let mut body = place_tag(
+            if current {
+                PLACE_OK
+            } else {
+                PLACE_DENIED
+            },
+        )
+        if current {
+            list.append(mut body, reply)
+        }
+        list.push(mut out, PlacesAnswered(clone(child), n, take body))
+    } else if current {
         say(mut h, call.conn, AppResultAnswer(take reply), true)
     } else {
         stack_refuse(mut h, call.conn, app_denied())
@@ -749,14 +784,21 @@ fn app_cancel(mut h: Host, conn: Option[u64], reset: bool, mut out: List[launche
     let mut expired: List[runner.HubTicket] = list.new()
     for (ticket, call) in h.calls.apps {
         if reset
-            || conn == Some(call.conn)
+            || (conn == Some(call.conn) && option.is_none(call.place))
             || (option.is_none(conn) && !app_pending_current(h, call)) {
             list.push(mut expired, ticket)
         }
     }
     for ticket in expired {
         if let Some(call) = map.remove(mut h.calls.apps, ticket) {
-            if option.is_none(conn) {
+            if let Some((child, n)) = view call.place {
+                if !reset {
+                    list.push(
+                        mut out,
+                        PlacesAnswered(clone(child), n, place_tag(PLACE_UNAVAILABLE)),
+                    )
+                }
+            } else if option.is_none(conn) {
                 refuse(mut h, call.conn, BusyClass, "application call outcome unknown")
             }
             if !reset {
