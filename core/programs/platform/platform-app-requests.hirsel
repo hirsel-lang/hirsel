@@ -2,12 +2,31 @@ fn app_intent(grant: operator.AppGrant, selection: operator.AppSelection, args: 
     digest_of(plan_bytes((clone(grant), clone(selection), clone(args))))
 }
 
+type AppOperation: codec + send {
+    intent: Bytes,
+    request: Bytes,
+    until_ms: u64,
+}
+
+fn app_operation_key(grant: operator.AppGrant, operation: Bytes) -> Bytes {
+    digest_of(plan_bytes((
+        "hirsel.app-operation.v1",
+        clone(grant.issuer),
+        clone(grant.caller),
+        clone(operation),
+    )))
+}
+
 fn app_mint(
     mut h: Host,
     grant: operator.AppGrant,
+    operation: Bytes,
     selection: operator.AppSelection,
     args: Bytes,
 ) -> Result[operator.Answer, StackError] waits {
+    if list.len(operation) != 16 {
+        return Error(StackInvalid("application operation id must be 16 bytes"))
+    }
     if !app_selected(h, grant.grant, selection) {
         return Error(app_denied())
     }
@@ -21,23 +40,75 @@ fn app_mint(
     let nonce = std.codec.take_u64(fresh_claim_attempt(h), mut at) ?=> |_| app_denied()
     let request = plan_bytes(store.StreamId(t: h.observed_ms, n: nonce))
     let intent = app_intent(grant, selection, args)
+    let row = AppOperation(intent: take intent, request: take request, until_ms: grant.until_ms)
     let written = {
-        let table = view h.t.app_requests
+        let requests = view h.t.app_requests
+        let operations = view h.t.app_operations
         store.run(
             mut h.db,
             None,
-            (store.copy_env(table), store.copy_env(request), store.copy_env(intent)),
-            fn(mut tx, e) -> Result[(), Refused] {
-                if option.is_some(st(store.fetch(tx, e.0, e.1))?) {
+            (
+                store.copy_env(requests),
+                store.copy_env(operations),
+                store.copy_env(app_operation_key(grant, operation)),
+                store.copy_env(row),
+            ),
+            fn(mut tx, e) -> Result[Option[Bytes], Refused] {
+                if let Some(bound) = st(store.fetch(tx, e.1, e.2))? {
+                    if bound.intent != e.3.intent {
+                        return Ok(None)
+                    }
+                    return Ok(Some(clone(bound.request)))
+                }
+                if option.is_some(st(store.fetch(tx, e.0, e.3.request))?) {
                     return Error(Busy(0))
                 }
-                st(store.put(mut tx, e.0, e.1, clone(e.2)))
+                st(store.put(mut tx, e.0, e.3.request, clone(e.3.intent)))?
+                st(store.put(mut tx, e.1, e.2, clone(e.3)))?
+                Ok(Some(clone(e.3.request)))
             },
         )
     }
-    decided(mut h, take written) ?=> |e| StackStore(take e)
+    let issued = decided(mut h, take written) ?=> |e| StackStore(take e)
     synced(mut h) ?=> |e| StackStore(take e)
+    let request = issued
+        ?=> |_| StackConflict("application operation differs from its original intent")
     Ok(AppRequestAnswer(take request))
+}
+
+fn app_operations_expire(mut h: Host) -> Result[(), Refused] waits {
+    let mut stale: List[(Bytes, Bytes)] = list.new()
+    {
+        let rd = st(store.reader(h.db))?
+        let snap = store.snapshot(h.db)
+        let mut rows = st(store.scan(rd, snap, h.t.app_operations, Unbounded, Unbounded))?
+        while let Some((id, row)) = st(store.next(rd, mut rows))? {
+            if h.observed_ms >= row.until_ms {
+                list.push(mut stale, (clone(id), clone(row.request)))
+            }
+        }
+    }
+    if list.len(stale) == 0 {
+        return Ok(())
+    }
+    let written = {
+        let requests = view h.t.app_requests
+        let operations = view h.t.app_operations
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(requests), store.copy_env(operations), store.copy_env(stale)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                for (id, request) in e.2 {
+                    let _ = st(store.delete(mut tx, e.1, id))?
+                    let _ = st(store.delete(mut tx, e.0, request))?
+                }
+                Ok(())
+            },
+        )
+    }
+    decided(mut h, take written)?
+    synced(mut h)
 }
 
 fn app_bound_request(
@@ -62,6 +133,7 @@ fn app_paired_mint(
     peer: Bytes,
     pairing: Bytes,
     proof: Bytes,
+    operation: Bytes,
     selection: operator.AppSelection,
     args: Bytes,
     now: Now,
@@ -76,5 +148,5 @@ fn app_paired_mint(
         Some(s) => clone(s.grant),
         None => return Error(app_denied()),
     }
-    app_mint(mut h, grant, selection, args)
+    app_mint(mut h, grant, operation, selection, args)
 }
