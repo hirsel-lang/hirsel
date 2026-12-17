@@ -211,6 +211,7 @@ impl Install<'_> {
                 transfer: None,
                 rollback: None,
                 publications: install_publications(resolved.app.content.publications()),
+                sites: Vec::new(),
                 decision: Vec::new(),
             };
             report["tenant"] = json!(install.tenant);

@@ -670,6 +670,7 @@ fn installation_review_binds_authority_and_complete_member_identity() {
             member_key: "item".into(),
             permissions: vec![],
         }],
+        sites: Vec::new(),
         decision: vec![],
     };
     let mut other = install.clone();
@@ -700,7 +701,7 @@ fn installation_review_binds_authority_and_complete_member_identity() {
     let decision = plan.installation_decision(10, 20).unwrap();
     assert_eq!(
         decision,
-        hex("1fd757668a74d442ce4976803ebbd96276dd7a4d0fe230c01a32e72a5d34f6cb")
+        hex("8e0182bf4f20be793d6f07c9a1cd9395cde3d89d9da1b89b329ce5893ce06e98")
     );
     plan.installation.as_mut().unwrap().decision = decision.clone();
     assert_eq!(plan.installation_decision(10, 20).unwrap(), decision);
@@ -708,6 +709,19 @@ fn installation_review_binds_authority_and_complete_member_identity() {
     plan.installation.as_mut().unwrap().publications[0].tree[0] += 1;
     assert_ne!(plan.installation_decision(10, 20).unwrap(), decision);
     plan.installation.as_mut().unwrap().publications[0].tree[0] -= 1;
+    plan.installation.as_mut().unwrap().sites.push(SiteReview {
+        hub: "db".into(),
+        param: "items".into(),
+        suffix: "apps.example".into(),
+        environment: SiteEnvironment::Hosted,
+        issuer: vec![42; 32],
+        until_ms: 100,
+    });
+    let reviewed = plan.installation_decision(10, 20).unwrap();
+    assert_ne!(reviewed, decision);
+    plan.installation.as_mut().unwrap().sites[0].issuer[0] += 1;
+    assert_ne!(plan.installation_decision(10, 20).unwrap(), reviewed);
+    plan.installation.as_mut().unwrap().sites.clear();
     plan.roots[0].job = true;
     assert_ne!(plan.installation_decision(10, 20).unwrap(), decision);
 }
