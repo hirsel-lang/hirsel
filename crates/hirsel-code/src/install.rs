@@ -194,13 +194,16 @@ impl Loader {
         let writer_text = (shared.writer + at) as *mut u8;
         let data_ptr = d as *mut u8;
         room.written = Some((at, owned, words, data_len));
-        host::populate_writer(writer_text as usize, logical);
         // SAFETY: `place` gave this install exclusive writable ranges in the text writer
         // window and the Access::Write data window, disjoint from `module` and each other.
         let mut fixup_result = Ok(());
         host::write(&mut || unsafe {
-            if logical > 0 {
-                std::ptr::copy_nonoverlapping(src_text.as_ptr(), writer_text, logical);
+            // Copy each batch while the pages populated through the writer are still hot.
+            let mut dst = writer_text;
+            for batch in src_text.chunks(2 << 20) {
+                host::populate_writer(dst as usize, batch.len());
+                std::ptr::copy_nonoverlapping(batch.as_ptr(), dst, batch.len());
+                dst = dst.add(batch.len());
             }
             if owned > logical {
                 std::ptr::write_bytes(writer_text.add(logical), 0, owned - logical);

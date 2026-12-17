@@ -12,6 +12,7 @@ fn word(bytes: &mut [u8], site: usize) -> Option<&mut [u8; 4]> {
     bytes.get_mut(site..)?.first_chunk_mut()
 }
 
+#[inline]
 fn in_text(arch: Arch, text: &mut [u8], t: u64, d: u64, data: usize, fixup: Fixup) -> Option<()> {
     let to = inside(d, data, fixup.addend)?;
     let site = fixup.site as usize;
@@ -48,6 +49,7 @@ fn in_text(arch: Arch, text: &mut [u8], t: u64, d: u64, data: usize, fixup: Fixu
     Some(())
 }
 
+#[inline]
 fn in_data(data: &mut [u8], t: u64, d: u64, text: usize, fixup: Fixup) -> Option<()> {
     let value = match fixup.kind {
         Kind::Abs64Text => inside(t, text, fixup.addend)?,

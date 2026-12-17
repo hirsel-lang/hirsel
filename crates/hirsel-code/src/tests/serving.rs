@@ -142,6 +142,15 @@ fn push_descriptor(data: &mut Vec<u8>, pinned: &PinnedDescriptor) -> u32 {
 }
 
 fn serving_module(density: Density, blocks: usize, edit_byte: u8) -> (Vec<u8>, ServingRecipe) {
+    let (image, recipe) = serving_image(density, blocks, edit_byte);
+    (image.encode(), recipe)
+}
+
+fn serving_image(
+    density: Density,
+    blocks: usize,
+    edit_byte: u8,
+) -> (hirsel_mod::Image, ServingRecipe) {
     let root = ContentHash([0x11; 32]);
     let schema = ContentHash([0x22; 32]);
     let registration = PinnedDescriptor {
@@ -320,7 +329,7 @@ fn serving_module(density: Density, blocks: usize, edit_byte: u8) -> (Vec<u8>, S
         },
         schema,
     };
-    (image.encode(), recipe)
+    (image, recipe)
 }
 
 struct Counted<'a> {
@@ -542,6 +551,52 @@ fn serving_install_place_uses_file_backed_base_and_preserves_incremental_hotswap
 
     drop((held1, held2, held_packed));
     installer.loader().reclaim().unwrap();
+}
+
+#[test]
+fn edited_place_checks_the_current_binding_directory_before_publication() {
+    if !crate::host::slab() {
+        return;
+    }
+    let installer = ServingInstaller::new(Config {
+        mask: Mask::PROVIDER,
+        band_bytes: 32 << 20,
+        installed_bytes: 32 << 20,
+        ..config()
+    })
+    .unwrap();
+    let (mut image, recipe) = serving_image(Density::Edit, 33, 0x90);
+    let original = image.encode_ref();
+    let first = hirsel_mod::digest(&original);
+    let held = installer.install_place(&recipe, &original, first).unwrap();
+    let before = installer.loader().installed();
+    assert_eq!(held.bindings().activator() + 32, held.class_install());
+
+    image.names[0].replace_range(..1, "x");
+    let missing = image.encode_ref();
+    image.names[0] = ACTIVATOR.into();
+    image.names[1] = ACTIVATOR.into();
+    let duplicate = image.encode_ref();
+    image.names[1] = "factory".into();
+    let footer = image.data.len() - 7 * 4;
+    image.data[footer..footer + 4].copy_from_slice(&1u32.to_le_bytes());
+    let interior = image.encode();
+    for bytes in [&missing, &duplicate, &interior] {
+        let changed = hirsel_mod::digest(bytes);
+        assert_ne!(first, changed);
+        assert_eq!(
+            installer.install_place(&recipe, bytes, changed).err(),
+            Some(Refusal::Malformed(hirsel_mod::Malformed::Bindings))
+        );
+        assert_eq!(installer.loader().installed(), before);
+        assert!(installer.live_place(&recipe, changed).unwrap().is_none());
+    }
+    assert_eq!(
+        installer.install_place(&recipe, &missing, first).err(),
+        Some(Refusal::NotAdmitted)
+    );
+    let live = installer.live_place(&recipe, first).unwrap().unwrap();
+    assert!(Arc::ptr_eq(held.bindings(), live.bindings()));
 }
 
 #[test]

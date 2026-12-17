@@ -162,36 +162,19 @@ impl Module<'_> {
     pub fn binding_candidates(
         &self,
     ) -> Result<Option<impl ExactSizeIterator<Item = BindingCandidate> + '_>, Malformed> {
-        Ok(self.bindings()?.map(|(_, rows)| rows))
+        Ok(self.bindings()?.map(|(_, rows)| {
+            rows.chunks_exact(WIDTH)
+                .map(|r| decode(r).expect("validated binding record"))
+        }))
     }
 
     pub fn binding_table(&self) -> Result<Option<BindingTable>, Malformed> {
         Ok(self.bindings()?.map(|(table, _)| table))
     }
 
-    #[allow(clippy::type_complexity)]
-    fn bindings(
-        &self,
-    ) -> Result<
-        Option<(
-            BindingTable,
-            impl ExactSizeIterator<Item = BindingCandidate> + '_,
-        )>,
-        Malformed,
-    > {
-        let mut activators = self.spans().filter(|(_, name)| *name == ACTIVATOR);
-        let registration = self
-            .entries()
-            .find(|e| e.role == crate::EntryRole::Activation);
-        let Some(_) = activators.next() else {
-            return if registration.is_some() {
-                Err(Malformed::Bindings)
-            } else {
-                Ok(None)
-            };
-        };
-        if registration.is_none() || activators.next().is_some() {
-            return Err(Malformed::Bindings);
+    fn bindings(&self) -> Result<Option<(BindingTable, &[u8])>, Malformed> {
+        if self.activator.is_none() {
+            return Ok(None);
         }
         let end = self
             .data()
@@ -293,11 +276,15 @@ impl Module<'_> {
         {
             return Err(Malformed::Bindings);
         }
-        let starts: Vec<u32> = self.spans().map(|(span, _)| span.start).collect();
-        let text_start = |offset: u32| starts.binary_search(&offset).is_ok();
-        let records = self.data()[start..records_end].chunks_exact(WIDTH);
+        Ok(Some((table, &self.data()[start..records_end])))
+    }
+
+    pub(super) fn check_bindings(&self, text_start: impl Fn(u32) -> bool) -> Result<(), Malformed> {
+        let Some((table, records)) = self.bindings()? else {
+            return Ok(());
+        };
         let mut previous = None;
-        for record in records.clone() {
+        for record in records.chunks_exact(WIDTH) {
             let row = decode(record).ok_or(Malformed::Bindings)?;
             if previous.is_some_and(|p| p >= row.identity)
                 || !text_start(row.adapter)
@@ -317,10 +304,7 @@ impl Module<'_> {
         {
             return Err(Malformed::Bindings);
         }
-        Ok(Some((
-            table,
-            records.map(|r| decode(r).expect("validated binding record")),
-        )))
+        Ok(())
     }
 }
 

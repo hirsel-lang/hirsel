@@ -34,6 +34,7 @@ pub enum Malformed {
 #[derive(Clone, Copy, Debug)]
 pub struct Module<'a> {
     pub header: Header,
+    activator: Option<u32>,
     geometry: &'a [u8],
     table: &'a [u8],
     sections: [&'a [u8]; SECTIONS],
@@ -180,8 +181,9 @@ impl<'a> Module<'a> {
             }
             *section = &bytes[offset..offset + len];
         }
-        let module = Self {
+        let mut module = Self {
             header,
+            activator: None,
             geometry: &bytes[HEADER..file.front],
             table: &bytes[file.front..table_end],
             sections,
@@ -261,7 +263,7 @@ impl<'a> Module<'a> {
             .ok()
     }
 
-    fn check(&self, delta: Option<&crate::assemble::VerifiedDelta>) -> Result<(), Malformed> {
+    fn check(&mut self, delta: Option<&crate::assemble::VerifiedDelta>) -> Result<(), Malformed> {
         let (text, data) = (self.text().len() as u64, self.data().len() as u64);
         let arch = self.header.target.arch();
 
@@ -629,8 +631,22 @@ impl<'a> Module<'a> {
                 return Err(Malformed::Entries);
             }
         }
-        self.binding_candidates()?;
-        Ok(())
+        self.activator = {
+            let mut activators = self.spans().filter(|(_, name)| *name == ACTIVATOR);
+            let first = activators.next().map(|(span, _)| span.start);
+            if first.is_some() != activation_descriptor.is_some() || activators.next().is_some() {
+                return Err(Malformed::Bindings);
+            }
+            first
+        };
+        self.check_bindings(|offset| {
+            self.find_span_name(&geometry, &span_layout, &name_layout, offset)
+                .is_some()
+        })
+    }
+
+    pub fn activator(&self) -> Option<u32> {
+        self.activator
     }
 
     pub fn text(&self) -> &'a [u8] {
@@ -792,6 +808,7 @@ impl ExactSizeIterator for WithPart<'_> {}
 
 impl<'a> Iterator for Parted<'a> {
     type Item = &'a [u8];
+    #[inline]
     fn next(&mut self) -> Option<&'a [u8]> {
         while self.part < self.parts.len() {
             let (start, count) = self.parts[self.part];
@@ -813,6 +830,7 @@ impl<'a> Iterator for Parted<'a> {
 
 impl ExactSizeIterator for Parted<'_> {}
 
+#[inline]
 fn fixup(record: &[u8]) -> Fixup {
     Fixup {
         site: u32_at(record, 0),

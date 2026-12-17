@@ -67,11 +67,7 @@ impl Installed {
             .entry_records()
             .filter(|entry| entry.role == EntryRole::LocalCallable)
             .collect();
-        let activator = module
-            .spans()
-            .find(|(_, name)| *name == hirsel_mod::ACTIVATOR)
-            .map(|(span, _)| span.start as usize)
-            .ok_or(Refusal::NoEntry)?;
+        let activator = module.activator().ok_or(Refusal::NoEntry)? as usize;
         let candidates: Box<[_]> = module
             .binding_candidates()
             .map_err(Refusal::Malformed)?
